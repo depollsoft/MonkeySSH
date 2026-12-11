@@ -769,6 +769,12 @@ void registerTmuxWindowNavigatorTests() {
             AgentLaunchTool.codex,
           },
         );
+        when(() => defaultTmux.refreshInstalledAgentTools(session)).thenAnswer(
+          (_) async => const <AgentLaunchTool>{
+            AgentLaunchTool.claudeCode,
+            AgentLaunchTool.codex,
+          },
+        );
       });
       Widget recentHost({
         required bool inBar,
@@ -1258,17 +1264,26 @@ void registerTmuxWindowNavigatorTests() {
         );
 
         testWidgets(
-          'retries installed-tool detection after failure and picks up newly installed tools on re-expand inBar=$inBar',
+          'retries installed-tool detection after failure, refreshes without invalidating cache, and updates via listenable inBar=$inBar',
           (tester) async {
-            var attempt = 0;
+            var refreshAttempt = 0;
             final tmux = _MockTmuxService();
+            final toolsNotifier = ValueNotifier<Set<AgentLaunchTool>?>(null);
+            addTearDown(toolsNotifier.dispose);
+            when(() => tmux.installedAgentToolsListenable(session.connectionId))
+                .thenReturn(toolsNotifier);
             when(() => tmux.detectInstalledAgentTools(session))
+                .thenAnswer((_) async => throw StateError('probe failed'));
+            when(() => tmux.refreshInstalledAgentTools(session))
                 .thenAnswer((_) async {
-                  attempt++;
-                  if (attempt == 1) {
-                    throw StateError('probe failed');
+                  refreshAttempt++;
+                  if (refreshAttempt == 1) {
+                    return const <AgentLaunchTool>{};
                   }
-                  if (attempt == 2) {
+                  if (refreshAttempt == 2) {
+                    throw StateError('refresh failed after empty');
+                  }
+                  if (refreshAttempt == 3) {
                     return const <AgentLaunchTool>{AgentLaunchTool.claudeCode};
                   }
                   return const <AgentLaunchTool>{
@@ -1296,6 +1311,7 @@ void registerTmuxWindowNavigatorTests() {
             );
             await tester.pumpAndSettle();
 
+            // Initial expand fails -> retry row shown.
             await tester.tap(find.text('History'));
             await tester.pumpAndSettle();
             expect(
@@ -1304,27 +1320,65 @@ void registerTmuxWindowNavigatorTests() {
             );
             expect(find.text('Tap to retry'), findsOneWidget);
 
+            // Retry returns empty -> tappable empty state shown.
+            await tester.tap(find.text('Could not detect installed CLIs'));
+            await tester.pumpAndSettle();
+            expect(
+              find.text('No installed agents with resumable sessions.'),
+              findsOneWidget,
+            );
+            expect(find.text('Tap to refresh'), findsOneWidget);
+
+            // Refresh after empty fails -> retry row surfaces instead of hiding behind empty state.
+            await tester.tap(
+              find.text('No installed agents with resumable sessions.'),
+            );
+            await tester.pumpAndSettle();
+            expect(
+              find.text('Could not detect installed CLIs'),
+              findsOneWidget,
+            );
+
+            // Next retry succeeds with Claude Code.
             await tester.tap(find.text('Could not detect installed CLIs'));
             await tester.pumpAndSettle();
             expect(find.text('Claude Code'), findsOneWidget);
             expect(find.text('Pi'), findsNothing);
 
-            // Collapse and re-expand after Pi is installed.
+            // Background update via listenable updates an already-expanded section live.
+            toolsNotifier.value = const <AgentLaunchTool>{
+              AgentLaunchTool.claudeCode,
+              AgentLaunchTool.codex,
+            };
+            await tester.pumpAndSettle();
+            expect(find.text('Claude Code'), findsOneWidget);
+            expect(find.text('Codex'), findsOneWidget);
+
+            // Collapse and re-expand refreshes without wiping the shared cache.
             await tester.tap(find.text('History'));
             await tester.pumpAndSettle();
             await tester.tap(find.text('History'));
             await tester.pumpAndSettle();
             expect(find.text('Claude Code'), findsOneWidget);
             expect(find.text('Pi'), findsOneWidget);
+            verifyNever(
+              () => tmux.invalidateInstalledAgentTools(session.connectionId),
+            );
           },
         );
 
         testWidgets(
-          'retains live MonkeyMux resumable window when tool detection fails inBar=$inBar',
+          'retains live MonkeyMux resumable window and offers retry when tool detection fails inBar=$inBar',
           (tester) async {
             final tmux = _MockTmuxService();
             when(() => tmux.detectInstalledAgentTools(session))
                 .thenAnswer((_) async => throw StateError('probe failed'));
+            when(() => tmux.refreshInstalledAgentTools(session)).thenAnswer(
+              (_) async => const <AgentLaunchTool>{
+                AgentLaunchTool.claudeCode,
+                AgentLaunchTool.pi,
+              },
+            );
             when(
               () => discovery.discoverSessionsStream(
                 session,
@@ -1359,7 +1413,21 @@ void registerTmuxWindowNavigatorTests() {
             await tester.pumpAndSettle();
 
             expect(find.text('Pi'), findsOneWidget);
-            expect(find.text('Could not detect installed CLIs'), findsNothing);
+            expect(
+              find.text('Could not detect other installed CLIs'),
+              findsOneWidget,
+            );
+
+            await tester.tap(
+              find.text('Could not detect other installed CLIs'),
+            );
+            await tester.pumpAndSettle();
+            expect(find.text('Claude Code'), findsOneWidget);
+            expect(find.text('Pi'), findsOneWidget);
+            expect(
+              find.text('Could not detect other installed CLIs'),
+              findsNothing,
+            );
           },
         );
       }

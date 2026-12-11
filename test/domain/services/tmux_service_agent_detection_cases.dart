@@ -1293,6 +1293,158 @@ printf '%s\\n' "\$ps_output" | $awkSnippet
           ),
         ).called(1);
       });
+
+      test('throws instead of caching empty when MonkeyMux probe exits non-zero with no output', () async {
+        final client = MockSshClient();
+        final session =
+            SshSession(
+                connectionId: 886,
+                hostId: 6,
+                client: client,
+                config: const SshConnectionConfig(
+                  hostname: 'dash.example.com',
+                  port: 22,
+                  username: 'dev',
+                ),
+              )
+              ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+              ..remoteMuxSessionName = 'work';
+        final monkeyMux = _MockMonkeyMuxService();
+        final service = TmuxService(monkeyMux: monkeyMux);
+        addTearDown(() => service.clearCache(886));
+
+        when(
+          () => monkeyMux.runClientCommand(
+            session,
+            'work',
+            any(),
+            priority: any(named: 'priority'),
+          ),
+        ).thenAnswer(
+          (_) async =>
+              const TerminalClientCommandResult(output: '', exitCode: 2),
+        );
+
+        await expectLater(
+          service.detectInstalledAgentTools(session),
+          throwsA(isA<StateError>()),
+        );
+        expect(TmuxService.hasInstalledAgentToolsCacheEntry(886), isFalse);
+        verify(
+          () => monkeyMux.runClientCommand(
+            session,
+            'work',
+            any(
+              that: allOf(
+                contains('[ -r ~/.profile ] && . ~/.profile'),
+                contains('[ -r ~/.bash_profile ] && . ~/.bash_profile'),
+                contains('[ -r ~/.zprofile ] && . ~/.zprofile'),
+              ),
+            ),
+            priority: any(named: 'priority'),
+          ),
+        ).called(1);
+      });
+
+      test('refreshInstalledAgentTools preserves cache during probe/failure and notifies listenable on change', () async {
+        final client = MockSshClient();
+        final session =
+            SshSession(
+                connectionId: 887,
+                hostId: 7,
+                client: client,
+                config: const SshConnectionConfig(
+                  hostname: 'unix.example.com',
+                  port: 22,
+                  username: 'dev',
+                ),
+              )
+              ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+              ..remoteMuxSessionName = 'work';
+        final monkeyMux = _MockMonkeyMuxService();
+        final service = TmuxService(monkeyMux: monkeyMux);
+        addTearDown(() => service.clearCache(887));
+
+        final observed = <Set<AgentLaunchTool>?>[];
+        final listenable = service.installedAgentToolsListenable(887)!;
+        void listener() => observed.add(listenable.value);
+        listenable.addListener(listener);
+        addTearDown(() => listenable.removeListener(listener));
+
+        var callCount = 0;
+        final refreshCompleter = Completer<TerminalClientCommandResult>();
+        when(
+          () => monkeyMux.runClientCommand(
+            session,
+            'work',
+            any(),
+            priority: any(named: 'priority'),
+          ),
+        ).thenAnswer((_) {
+          callCount++;
+          if (callCount == 1) {
+            return Future.value(
+              const TerminalClientCommandResult(
+                output: '/usr/local/bin/github-copilot\n',
+                exitCode: 0,
+              ),
+            );
+          }
+          if (callCount == 2) {
+            return refreshCompleter.future;
+          }
+          return Future.value(
+            const TerminalClientCommandResult(output: '', exitCode: 2),
+          );
+        });
+
+        expect(await service.detectInstalledAgentTools(session), {
+          AgentLaunchTool.copilotCli,
+        });
+        expect(observed, [
+          {AgentLaunchTool.copilotCli},
+        ]);
+
+        // Start a non-destructive refresh: existing cache & preferred executable stay intact.
+        final refresh1 = service.refreshInstalledAgentTools(session);
+        final refresh2 = service.refreshInstalledAgentTools(session);
+        expect(
+          await service.resolveAgentToolExecutable(
+            session,
+            AgentLaunchTool.copilotCli,
+          ),
+          'github-copilot',
+        );
+        expect(callCount, 2);
+
+        refreshCompleter.complete(
+          const TerminalClientCommandResult(
+            output:
+                '/usr/local/bin/github-copilot\n'
+                '/usr/local/bin/pi\n',
+            exitCode: 0,
+          ),
+        );
+        expect(await refresh1, {
+          AgentLaunchTool.copilotCli,
+          AgentLaunchTool.pi,
+        });
+        expect(await refresh2, {
+          AgentLaunchTool.copilotCli,
+          AgentLaunchTool.pi,
+        });
+        expect(observed.last, {AgentLaunchTool.copilotCli, AgentLaunchTool.pi});
+
+        // A failing refresh leaves the previously cached tools intact.
+        await expectLater(
+          service.refreshInstalledAgentTools(session),
+          throwsA(isA<StateError>()),
+        );
+        expect(await service.detectInstalledAgentTools(session), {
+          AgentLaunchTool.copilotCli,
+          AgentLaunchTool.pi,
+        });
+      });
     });
   });
 }

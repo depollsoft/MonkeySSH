@@ -2,6 +2,7 @@ import '../../domain/models/agent_launch_preset.dart';
 import '../../domain/models/host_cli_launch_preferences.dart';
 import '../../domain/models/remote_multiplexer.dart';
 import '../../domain/models/tmux_state.dart';
+import '../../domain/services/agent_session_discovery_service.dart';
 
 /// Moves an available preferred tool first, preserving the remaining order.
 List<AgentLaunchTool> orderedAgentLaunchTools(
@@ -67,30 +68,126 @@ List<AgentLaunchTool> resolveResumableInstalledAgentTools(
   );
 }
 
+/// Extracts live high-confidence resumable sessions from MonkeyMux [windows]
+/// (both interactive terminal agent windows and initialized built-in native ACP
+/// windows).
+///
+/// Terminal windows that explicitly report `agentResumable == false` (such as
+/// a shell pane retaining exited agent metadata) are excluded.
+List<ToolSessionInfo> liveMonkeyMuxAgentSessions(
+  RemoteMuxBackend backend,
+  Iterable<TmuxWindow> windows, {
+  String? toolName,
+}) {
+  if (backend != RemoteMuxBackend.monkeyMux) {
+    return const <ToolSessionInfo>[];
+  }
+
+  final sessions = <ToolSessionInfo>[];
+  for (final window in windows) {
+    final AgentLaunchTool? tool;
+    final String? sessionId;
+    if (window.isNativeAcp) {
+      tool = window.displayAgentTool;
+      sessionId = window.nativeAcpSessionId?.trim();
+    } else {
+      if (window.agentResumable == false) continue;
+      if (window.activeAgentSessionConfidence != AgentSessionConfidence.high) {
+        continue;
+      }
+      tool = window.foregroundAgentTool;
+      sessionId = window.activeAgentSessionId?.trim();
+    }
+    final discoveredToolName = tool?.discoveredSessionToolName;
+    if (tool == null ||
+        discoveredToolName == null ||
+        sessionId == null ||
+        sessionId.isEmpty ||
+        (toolName != null && discoveredToolName != toolName)) {
+      continue;
+    }
+    final lastActivityEpochSeconds = window.lastActivityEpochSeconds;
+    sessions.add(
+      ToolSessionInfo(
+        toolName: discoveredToolName,
+        sessionId: sessionId,
+        workingDirectory: window.currentPath,
+        lastActive: lastActivityEpochSeconds == null
+            ? null
+            : DateTime.fromMillisecondsSinceEpoch(
+                lastActivityEpochSeconds * 1000,
+              ),
+        summary:
+            window.agentSessionDisplayTitle ?? 'Active ${tool.label} session',
+      ),
+    );
+  }
+  return sessions;
+}
+
 /// Returns resumable agent tools actively running in high-confidence MonkeyMux
 /// windows.
 List<AgentLaunchTool> liveMonkeyMuxResumableAgentTools(
   RemoteMuxBackend backend,
   Iterable<TmuxWindow> windows,
-) {
-  if (backend != RemoteMuxBackend.monkeyMux) {
-    return const <AgentLaunchTool>[];
+) => [
+  for (final session in liveMonkeyMuxAgentSessions(backend, windows))
+    ?session.tool,
+];
+
+/// Merges live high-confidence MonkeyMux sessions into [result], filtering both
+/// discovered and live entries to [toolName] and [allowedToolNames] when set.
+DiscoveredSessionsResult mergeLiveMonkeyMuxAgentSessions(
+  DiscoveredSessionsResult result, {
+  required RemoteMuxBackend backend,
+  required Iterable<TmuxWindow> windows,
+  String? toolName,
+  Set<String>? allowedToolNames,
+}) {
+  bool isAllowed(String candidate) {
+    if (toolName != null && candidate != toolName) return false;
+    if (allowedToolNames != null && !allowedToolNames.contains(candidate)) {
+      return false;
+    }
+    return true;
   }
 
-  final tools = <AgentLaunchTool>[];
-  for (final window in windows) {
-    final tool = window.foregroundAgentTool;
-    final sessionId = window.activeAgentSessionId?.trim();
-    if (tool == null ||
-        tool.discoveredSessionToolName == null ||
-        window.activeAgentSessionConfidence != AgentSessionConfidence.high ||
-        sessionId == null ||
-        sessionId.isEmpty) {
-      continue;
-    }
-    tools.add(tool);
+  final filteredResult = toolName == null && allowedToolNames == null
+      ? result
+      : DiscoveredSessionsResult(
+          sessions: result.sessions.where(
+            (session) => isAllowed(session.toolName),
+          ),
+          failedTools: result.failedTools.where(isAllowed),
+          attemptedTools: result.attemptedTools.where(isAllowed),
+        );
+  final liveSessions = liveMonkeyMuxAgentSessions(
+    backend,
+    windows,
+    toolName: toolName,
+  ).where((session) => isAllowed(session.toolName)).toList(growable: false);
+  if (liveSessions.isEmpty) return filteredResult;
+
+  final sessionsByIdentity = <String, ToolSessionInfo>{
+    for (final session in liveSessions)
+      '${session.toolName}\u001f${session.sessionId}': session,
+  };
+  // Prefer file-discovered metadata when it exists because it usually has a
+  // richer title. Live MonkeyMux identity fills the gap when history scanning
+  // is empty or still in flight.
+  for (final session in filteredResult.sessions) {
+    sessionsByIdentity['${session.toolName}\u001f${session.sessionId}'] =
+        session;
   }
-  return tools;
+  final sessions = sessionsByIdentity.values.toList(growable: false);
+  final liveTools = liveSessions.map((session) => session.toolName).toSet();
+  return DiscoveredSessionsResult(
+    sessions: sessions,
+    failedTools: filteredResult.failedTools.where(
+      (tool) => !liveTools.contains(tool),
+    ),
+    attemptedTools: <String>{...filteredResult.attemptedTools, ...liveTools},
+  );
 }
 
 /// Presentation mode for a supported coding-agent mux window.

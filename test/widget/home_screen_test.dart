@@ -47,6 +47,7 @@ import 'package:monkeyssh/presentation/widgets/acp_native_badge.dart';
 import 'package:monkeyssh/presentation/widgets/keyboard_list_navigation.dart';
 import 'package:monkeyssh/presentation/widgets/agent_tool_icon.dart';
 import 'package:monkeyssh/presentation/widgets/agent_worktree_removal.dart';
+import 'package:monkeyssh/presentation/widgets/ai_session_picker.dart';
 import 'package:monkeyssh/presentation/widgets/connection_preview_snippet.dart';
 import 'package:monkeyssh/presentation/widgets/display_fold.dart';
 import 'package:monkeyssh/presentation/widgets/mono_header_title.dart';
@@ -3872,15 +3873,17 @@ void main() {
         ],
       );
 
-      var detectAttempt = 0;
+      var refreshAttempt = 0;
       when(() => tmuxService.detectInstalledAgentTools(session))
+          .thenAnswer((_) async => throw StateError('probe failed'));
+      when(() => tmuxService.refreshInstalledAgentTools(session))
           .thenAnswer((_) async {
-            detectAttempt++;
-            if (detectAttempt == 1) {
-              throw StateError('probe failed');
-            }
-            if (detectAttempt == 2) {
+            refreshAttempt++;
+            if (refreshAttempt == 1) {
               return const <AgentLaunchTool>{AgentLaunchTool.openclaw};
+            }
+            if (refreshAttempt == 2) {
+              throw StateError('refresh failed after empty');
             }
             return const <AgentLaunchTool>{
               AgentLaunchTool.claudeCode,
@@ -3943,27 +3946,173 @@ void main() {
       );
       expect(probedTools, isNull);
 
-      // Attempt 2: only non-resumable OpenClaw installed -> shows empty state.
+      // Attempt 2: only non-resumable OpenClaw installed -> shows tappable empty state.
       await tester.tap(
         find.text('Could not detect installed CLIs. Tap to retry.'),
       );
       await tester.pumpAndSettle();
       expect(
-        find.text('No installed agents with resumable sessions.'),
+        find.text(
+          'No installed agents with resumable sessions. Tap to refresh.',
+        ),
         findsOneWidget,
       );
       expect(probedTools, isNull);
 
-      // Attempt 3 (collapse & re-expand): Claude Code + OpenClaw -> only Claude Code shown & probed.
-      await tester.tap(find.text('AI Sessions'));
+      // Attempt 3: refresh fails after empty -> retry row returns.
+      await tester.tap(
+        find.text(
+          'No installed agents with resumable sessions. Tap to refresh.',
+        ),
+      );
       await tester.pumpAndSettle();
-      await tester.tap(find.text('AI Sessions'));
+      expect(
+        find.text('Could not detect installed CLIs. Tap to retry.'),
+        findsOneWidget,
+      );
+
+      // Attempt 4: retry succeeds with Claude Code + OpenClaw -> only Claude Code shown & probed.
+      await tester.tap(
+        find.text('Could not detect installed CLIs. Tap to retry.'),
+      );
       await tester.pumpAndSettle();
 
       expect(probedTools, const [AgentLaunchTool.claudeCode]);
       expect(find.text('Claude Code'), findsOneWidget);
       expect(find.text('Codex'), findsNothing);
       expect(find.text('OpenClaw'), findsNothing);
+      verifyNever(
+        () => tmuxService.invalidateInstalledAgentTools(session.connectionId),
+      );
+    },
+  );
+
+  testWidgets(
+    'Connections tab AI Sessions surfaces a live MonkeyMux session when history scan is empty',
+    (tester) async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      final settingsService = SettingsService(db);
+      final tmuxService = MockTmuxService();
+      final monkeyMuxService = MockMonkeyMuxService();
+      final discoveryService = MockAgentSessionDiscoveryService();
+      final monetizationService = MockMonetizationService();
+
+      final host = _buildHost(
+        id: 1,
+        label: 'MuxBox',
+        sortOrder: 0,
+        tmuxSessionName: 'work',
+        remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+      );
+      final session =
+          SshSession(
+              connectionId: 10,
+              hostId: host.id,
+              client: MockSshClient(),
+              config: _buildActiveConnection(
+                connectionId: 10,
+                hostId: host.id,
+              ).config,
+            )
+            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+            ..remoteMuxSessionName = 'work';
+      final sessionsNotifier = _MutableActiveSessionsNotifier(
+        initialConnections: [
+          _buildActiveConnection(connectionId: 10, hostId: host.id),
+        ],
+        initialSessions: [session],
+      );
+
+      when(() => monetizationService.currentState)
+          .thenReturn(_proMonetizationState);
+      when(() => monetizationService.states)
+          .thenAnswer((_) => Stream.value(_proMonetizationState));
+      when(monetizationService.initialize)
+          .thenAnswer((_) => Future<void>.value());
+      when(() => monetizationService.canUseFeature(any()))
+          .thenAnswer((_) async => true);
+      when(() => monkeyMuxService.watchWindowChanges(session, 'work'))
+          .thenAnswer((_) => _idleWindowChanges());
+      when(() => monkeyMuxService.listWindows(session, 'work')).thenAnswer(
+        (_) async => const <TmuxWindow>[
+          TmuxWindow(
+            index: 0,
+            name: 'pi',
+            isActive: true,
+            currentCommand: 'pi',
+            currentPath: '/home/dev/project',
+            agentTool: AgentLaunchTool.pi,
+            activeAgentSessionId: 'pi-live-99',
+            activeAgentSessionConfidence: AgentSessionConfidence.high,
+            agentSessionTitle: 'Live Pi work',
+          ),
+        ],
+      );
+      when(() => tmuxService.detectInstalledAgentTools(session))
+          .thenAnswer((_) async => const <AgentLaunchTool>{});
+      when(
+        () => discoveryService.discoverSessionsStream(
+          session,
+          workingDirectory: any(named: 'workingDirectory'),
+          maxPerTool: any(named: 'maxPerTool'),
+          toolName: any(named: 'toolName'),
+          tools: any(named: 'tools'),
+        ),
+      ).thenAnswer(
+        (_) => Stream<DiscoveredSessionsResult>.value(
+          DiscoveredSessionsResult(sessions: const <ToolSessionInfo>[]),
+        ),
+      );
+
+      await tester.pumpWidget(
+        buildMobileHomeScreen(
+          db: db,
+          overrides: [
+            settingsServiceProvider.overrideWithValue(settingsService),
+            monetizationServiceProvider.overrideWithValue(monetizationService),
+            monetizationStateProvider.overrideWith(
+              (ref) => Stream.value(_proMonetizationState),
+            ),
+            activeSessionsProvider.overrideWith(() => sessionsNotifier),
+            allHostsProvider.overrideWith((ref) => Stream.value([host])),
+            tmuxServiceProvider.overrideWithValue(tmuxService),
+            monkeyMuxServiceProvider.overrideWithValue(monkeyMuxService),
+            agentSessionDiscoveryServiceProvider.overrideWithValue(
+              discoveryService,
+            ),
+          ],
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Connections').first);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('work · 1 windows'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('AI Sessions'));
+      await tester.pumpAndSettle();
+
+      final piProviderRow = find.byKey(
+        const ValueKey<String>('ai-session-provider-Pi'),
+      );
+      expect(piProviderRow, findsOneWidget);
+      expect(
+        find.descendant(of: piProviderRow, matching: find.text('ready')),
+        findsOneWidget,
+      );
+
+      await tester.tap(piProviderRow);
+      await tester.pumpAndSettle();
+
+      expect(
+        find.descendant(
+          of: find.byType(AiSessionPickerSheet),
+          matching: find.text('Live Pi work'),
+        ),
+        findsOneWidget,
+      );
+      expect(find.text('No recent sessions found.'), findsNothing);
     },
   );
 

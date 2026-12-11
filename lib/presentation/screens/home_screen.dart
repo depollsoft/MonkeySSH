@@ -3,6 +3,7 @@ import 'dart:collection';
 import 'dart:math';
 import 'dart:ui' show DisplayFeature, DisplayFeatureState, DisplayFeatureType;
 
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/misc.dart' show ProviderListenable;
@@ -80,7 +81,10 @@ import '../widgets/snippet_folder_dialog.dart';
 import '../widgets/system_vertical_bar.dart';
 import '../widgets/tmux_window_navigator.dart' show confirmMuxWindowClose;
 import '../widgets/tmux_window_policy.dart'
-    show liveMonkeyMuxResumableAgentTools, resolveResumableInstalledAgentTools;
+    show
+        liveMonkeyMuxResumableAgentTools,
+        mergeLiveMonkeyMuxAgentSessions,
+        resolveResumableInstalledAgentTools;
 import 'snippet_edit_screen.dart';
 import 'transfer_screen.dart';
 
@@ -3168,6 +3172,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
   bool _detectingInstalledTools = false;
   bool _installedToolsFailed = false;
   int _installedToolsGeneration = 0;
+  ValueListenable<Set<AgentLaunchTool>?>? _installedToolsListenable;
   RemoteMuxBackend? _preferredAgentMuxBackend;
   String? _preferredAgentSessionName;
   bool _tmuxQueryScheduled = false;
@@ -3190,6 +3195,10 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
       _badge.invalidateQuery();
       setState(() {
         if (connectionChanged || tmuxExtraFlagsChanged) {
+          _installedToolsListenable?.removeListener(
+            _handleInstalledToolsUpdated,
+          );
+          _installedToolsListenable = null;
           _installedTools = null;
           _detectingInstalledTools = false;
           _installedToolsFailed = false;
@@ -3233,6 +3242,8 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
 
   @override
   void dispose() {
+    _installedToolsListenable?.removeListener(_handleInstalledToolsUpdated);
+    _installedToolsListenable = null;
     _installedToolsGeneration++;
     _badge.removeListener(_badgeChanged);
     _badge.dispose();
@@ -3262,12 +3273,48 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
     }
   }
 
-  void _loadInstalledTools({bool notify = true}) {
+  void _bindInstalledToolsListenable() {
+    final next = ref
+        .read(tmuxServiceProvider)
+        .installedAgentToolsListenable(widget.connectionId);
+    if (identical(_installedToolsListenable, next)) return;
+    _installedToolsListenable?.removeListener(_handleInstalledToolsUpdated);
+    _installedToolsListenable = next;
+    next?.addListener(_handleInstalledToolsUpdated);
+  }
+
+  void _handleInstalledToolsUpdated() {
+    if (!mounted || !_hasInitializedSessionProviders) return;
+    final updated = _installedToolsListenable?.value;
+    if (updated == null) return;
+    _applyDetectedInstalledTools(updated);
+  }
+
+  void _applyDetectedInstalledTools(Set<AgentLaunchTool> detected) {
+    final next = Set<AgentLaunchTool>.unmodifiable(detected);
+    final changed =
+        _installedTools == null ||
+        _installedTools!.length != next.length ||
+        !_installedTools!.containsAll(next);
+    if (changed || _detectingInstalledTools || _installedToolsFailed) {
+      setState(() {
+        _installedTools = next;
+        _detectingInstalledTools = false;
+        _installedToolsFailed = false;
+      });
+    }
+    if (_showSessions) {
+      unawaited(_prefetchPreferredSessionProvider());
+    }
+  }
+
+  void _loadInstalledTools({bool notify = true, bool forceRefresh = false}) {
     final session = ref
         .read(activeSessionsProvider.notifier)
         .getSession(widget.connectionId);
     if (session == null) return;
 
+    _bindInstalledToolsListenable();
     final generation = ++_installedToolsGeneration;
     final shouldShowLoading = _installedTools == null;
     if (shouldShowLoading != _detectingInstalledTools ||
@@ -3282,36 +3329,25 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
         _installedToolsFailed = false;
       }
     }
+    final tmuxService = ref.read(tmuxServiceProvider);
     unawaited(() async {
       try {
-        final detected = await ref
-            .read(tmuxServiceProvider)
-            .detectInstalledAgentTools(session);
+        final detected = forceRefresh
+            ? await tmuxService.refreshInstalledAgentTools(session)
+            : await tmuxService.detectInstalledAgentTools(session);
         if (!mounted || generation != _installedToolsGeneration) return;
-        final next = Set<AgentLaunchTool>.unmodifiable(detected);
-        final changed =
-            _installedTools == null ||
-            _installedTools!.length != next.length ||
-            !_installedTools!.containsAll(next);
-        if (changed || _detectingInstalledTools || _installedToolsFailed) {
-          setState(() {
-            _installedTools = next;
-            _detectingInstalledTools = false;
-            _installedToolsFailed = false;
-          });
-        }
-        if (_showSessions) {
-          unawaited(_prefetchPreferredSessionProvider());
-        }
+        _applyDetectedInstalledTools(detected);
       } on Object {
         if (!mounted || generation != _installedToolsGeneration) return;
+        final shouldSurfaceFailure =
+            _installedTools == null || _resolvedSessionTools().isEmpty;
         if (!_detectingInstalledTools &&
-            (_installedTools != null || _installedToolsFailed)) {
+            (!shouldSurfaceFailure || _installedToolsFailed)) {
           return;
         }
         setState(() {
           _detectingInstalledTools = false;
-          if (_installedTools == null) {
+          if (shouldSurfaceFailure) {
             _installedToolsFailed = true;
           }
         });
@@ -3629,6 +3665,8 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
                 behavior: HitTestBehavior.opaque,
                 onTap: () {
                   final showSessions = !_showSessions;
+                  final shouldForceRefresh =
+                      _installedTools != null || _installedToolsFailed;
                   setState(() {
                     _showSessions = showSessions;
                     if (showSessions) {
@@ -3637,7 +3675,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
                   });
                   _persistUiState();
                   if (showSessions) {
-                    _loadInstalledTools();
+                    _loadInstalledTools(forceRefresh: shouldForceRefresh);
                   }
                 },
                 child: Padding(
@@ -3727,47 +3765,26 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
                       final orderedTools = _resolvedSessionTools();
                       if (orderedTools.isEmpty) {
                         if (_installedToolsFailed) {
-                          return InkWell(
-                            onTap: _loadInstalledTools,
-                            borderRadius: BorderRadius.circular(6),
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(
-                                vertical: 6,
-                                horizontal: 6,
-                              ),
-                              child: Row(
-                                children: [
-                                  Expanded(
-                                    child: Text(
-                                      'Could not detect installed CLIs. Tap to retry.',
-                                      style: theme.textTheme.labelSmall
-                                          ?.copyWith(
-                                            color: theme.colorScheme.error,
-                                          ),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
+                          return _buildSessionActionNotice(
+                            theme,
+                            message: 'Could not detect installed CLIs. Tap to retry.',
+                            isError: true,
                           );
                         }
-                        return Padding(
-                          padding: const EdgeInsets.symmetric(
-                            vertical: 6,
-                            horizontal: 6,
-                          ),
-                          child: Text(
-                            'No installed agents with resumable sessions.',
-                            style: theme.textTheme.labelSmall?.copyWith(
-                              color: theme.colorScheme.onSurfaceVariant,
-                            ),
-                          ),
+                        return _buildSessionActionNotice(
+                          theme,
+                          message: 'No installed agents with resumable sessions. Tap to refresh.',
+                          isError: false,
                         );
                       }
 
                       final scopeWorkingDirectory =
                           _resolveRecentSessionScopeWorkingDirectory(session);
-                      return AiSessionProviderList(
+                      final allowedToolNames = <String>{
+                        for (final tool in orderedTools)
+                          ?tool.discoveredSessionToolName,
+                      };
+                      final providerList = AiSessionProviderList(
                         key: ValueKey<Object>(
                           Object.hashAll(<Object?>[
                             widget.connectionId,
@@ -3783,10 +3800,33 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
                               workingDirectory: scopeWorkingDirectory,
                               maxPerTool: maxSessions,
                               tools: orderedTools,
+                            )
+                            .map(
+                              (result) => mergeLiveMonkeyMuxAgentSessions(
+                                result,
+                                backend: _badge.muxBackend,
+                                windows: _badge.windows ?? const <TmuxWindow>[],
+                                allowedToolNames: allowedToolNames,
+                              ),
                             ),
                         itemBuilder: (context, provider) =>
                             _buildSessionProviderRow(theme, provider),
                       );
+                      if (_installedToolsFailed) {
+                        return Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            providerList,
+                            _buildSessionActionNotice(
+                              theme,
+                              message: 'Could not detect other installed CLIs. Tap to retry.',
+                              isError: true,
+                            ),
+                          ],
+                        );
+                      }
+                      return providerList;
                     },
                   ),
                 ),
@@ -4054,11 +4094,45 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
             ),
             maxPerTool: maxSessions,
             toolName: provider.toolName,
+          )
+          .map(
+            (result) => mergeLiveMonkeyMuxAgentSessions(
+              result,
+              backend: _badge.muxBackend,
+              windows: _badge.windows ?? const <TmuxWindow>[],
+              toolName: provider.toolName,
+            ),
           ),
     );
     if (!mounted || selected == null) return;
     _runTmuxPreviewAction(_resumeSession(selected));
   }
+
+  Widget _buildSessionActionNotice(
+    ThemeData theme, {
+    required String message,
+    required bool isError,
+  }) => InkWell(
+    onTap: () => _loadInstalledTools(forceRefresh: true),
+    borderRadius: BorderRadius.circular(6),
+    child: ConstrainedBox(
+      constraints: const BoxConstraints(minHeight: 40),
+      child: Align(
+        alignment: Alignment.centerLeft,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 6),
+          child: Text(
+            message,
+            style: theme.textTheme.labelSmall?.copyWith(
+              color: isError
+                  ? theme.colorScheme.error
+                  : theme.colorScheme.onSurfaceVariant,
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
 
   Widget _buildSessionProviderRow(
     ThemeData theme,
