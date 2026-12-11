@@ -2,7 +2,9 @@
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
+import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
+import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/agent_session_discovery_service.dart';
 import 'package:monkeyssh/presentation/models/acp_resumable_sessions.dart';
 
@@ -115,6 +117,148 @@ void registerAcpResumableSessionsTests() {
         ).drain<void>(),
         throwsA(anything),
       );
+    });
+
+    test('findLiveAcpSessionForProvider ranks preferred, ready, writable, and '
+        'richer capability sessions first', () {
+      final detached = fakeAcpSession(
+        key: fakeAcpKey(
+          providerId: 'codex',
+          bridgeId: 'b-detached',
+          acpSessionId: 'ses-detached',
+        ),
+        status: AcpConnectionStatus.detached,
+      );
+      final otherHost = fakeAcpSession(
+        key: fakeAcpKey(
+          hostId: 2,
+          providerId: 'codex',
+          bridgeId: 'b-host2',
+          acpSessionId: 'ses-host2',
+        ),
+        capabilities: const AcpAgentCapabilities(
+          session: AcpSessionCapabilities(
+            list: true,
+            archive: true,
+            status: true,
+          ),
+        ),
+      );
+      final basicReady = fakeAcpSession(
+        key: fakeAcpKey(
+          providerId: 'codex',
+          bridgeId: 'b-basic',
+          acpSessionId: 'ses-basic',
+        ),
+        cwd: '/repo-a',
+        lastActivityAt: DateTime.utc(2026, 12, 10, 12),
+      );
+      final richReady = fakeAcpSession(
+        key: fakeAcpKey(
+          providerId: 'codex',
+          bridgeId: 'b-rich',
+          acpSessionId: 'ses-rich',
+        ),
+        cwd: '/repo-b',
+        capabilities: const AcpAgentCapabilities(
+          session: AcpSessionCapabilities(
+            list: true,
+            archive: true,
+            status: true,
+          ),
+        ),
+        lastActivityAt: DateTime.utc(2026, 12, 10, 11),
+      );
+      final state = AcpSessionManagerState(
+        sessions: [detached, otherHost, basicReady, richReady],
+      );
+
+      expect(
+        findLiveAcpSessionForProvider(state, hostId: 1, providerId: 'claude'),
+        isNull,
+      );
+      expect(
+        findLiveAcpSessionForProvider(
+          state,
+          hostId: 1,
+          providerId: 'codex',
+        )?.key,
+        richReady.key,
+      );
+      expect(
+        findLiveAcpSessionForProvider(
+          state,
+          hostId: 1,
+          providerId: 'codex',
+          preferredKey: basicReady.key,
+        )?.key,
+        basicReady.key,
+      );
+    });
+
+    test('AcpResumableSessionPickerConfig wires ACP listing, archive, status, '
+        'and non-archived enrichment', () async {
+      final session = fakeAcpSession(
+        key: key,
+        cwd: '/repo',
+        capabilities: const AcpAgentCapabilities(
+          session: AcpSessionCapabilities(
+            list: true,
+            archive: true,
+            status: true,
+          ),
+        ),
+      );
+      final manager = FakeAcpSessionManager(sessions: [session])
+        ..storedSessions = const [
+          AcpSessionInfo(
+            sessionId: 'ses-1',
+            cwd: '/repo',
+            title: 'Active session',
+            archived: false,
+          ),
+        ]
+        ..sessionStatuses = {'ses-1': AcpSessionStatus.open};
+
+      final archivedOnlyFlags = <bool>[];
+      final config = AcpResumableSessionPickerConfig.resolve(
+        toolName: 'Codex',
+        manager: manager,
+        acpSession: session,
+        workingDirectory: '/override',
+        discoverFallback: (_) => Stream.value(fromFiles()),
+        enrichResult: (result, {required archivedOnly}) {
+          archivedOnlyFlags.add(archivedOnly);
+          return result;
+        },
+      );
+
+      expect(config.supportsArchive, isTrue);
+      expect(config.querySessionStatus, isNotNull);
+      expect(config.loadSessionsWithArchiveFilter, isNotNull);
+      expect(config.onArchiveSession, isNotNull);
+      expect(config.onUnarchiveSession, isNotNull);
+
+      final activeResult = await config
+          .loadSessionsWithArchiveFilter!(12, AcpSessionArchiveFilter.exclude)
+          .single;
+      expect(activeResult.sessions.single.sessionId, 'ses-1');
+      expect(manager.storedSessionLists.single, (max: 12, cwd: '/override'));
+      expect(
+        manager.storedSessionArchiveFilters.single,
+        AcpSessionArchiveFilter.exclude,
+      );
+
+      await config
+          .loadSessionsWithArchiveFilter!(12, AcpSessionArchiveFilter.only)
+          .single;
+      expect(archivedOnlyFlags, [false, true]);
+
+      expect(await config.querySessionStatus!('ses-1'), AcpSessionStatus.open);
+      await config.onArchiveSession!(activeResult.sessions.single);
+      expect(manager.archivedRemote, [(key.value, 'ses-1')]);
+      await config.onUnarchiveSession!(activeResult.sessions.single);
+      expect(manager.unarchivedRemote, [(key.value, 'ses-1')]);
     });
   });
 }

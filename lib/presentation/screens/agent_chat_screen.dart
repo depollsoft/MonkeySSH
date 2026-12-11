@@ -37,7 +37,7 @@ import '../../domain/models/acp_content.dart'
 import '../../domain/models/acp_handoff.dart';
 import '../../domain/models/acp_native_preview.dart';
 import '../../domain/models/acp_protocol.dart'
-    show AcpAuthState, AcpSessionArchiveFilter, AcpSteeringOutcome;
+    show AcpAuthState, AcpSteeringOutcome;
 import '../../domain/models/acp_provider.dart';
 import '../../domain/models/acp_session_activity.dart';
 import '../../domain/models/acp_session_keys.dart';
@@ -5308,54 +5308,34 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
               .read(sshServiceProvider)
               .getSessionsForHost(widget.hostId)
               .firstOrNull;
-    final supportsArchive = session.capabilities.session.archive;
+    final pickerConfig = AcpResumableSessionPickerConfig.resolve(
+      toolName: toolName,
+      manager: manager,
+      acpSession: session,
+      workingDirectory: session.cwd,
+      discoverFallback: sshSession == null
+          ? null
+          : (maxSessions) => ref
+                .read(agentSessionDiscoveryServiceProvider)
+                .discoverSessionsStream(
+                  sshSession,
+                  workingDirectory: session.cwd,
+                  maxPerTool: maxSessions,
+                  toolName: toolName,
+                ),
+    );
     final selected = await showAiSessionPickerDialog(
       context: context,
       toolName: toolName,
+      tool: tool,
       title: 'Resume $toolName session',
       currentSessionId: _key.acpSessionId,
-      supportsArchive: supportsArchive,
-      querySessionStatus: session.capabilities.session.status
-          ? (id) => manager.sessionStatus(
-              hostId: _key.hostId,
-              bridgeId: _key.bridgeId,
-              acpSessionId: id,
-            )
-          : null,
-      loadSessions: (maxSessions) => loadResumableAcpSessions(
-        manager: manager,
-        key: _key,
-        toolName: toolName,
-        max: maxSessions,
-        cwd: session.cwd,
-        archived: supportsArchive ? AcpSessionArchiveFilter.exclude : null,
-        fallback: sshSession == null
-            ? null
-            : () => ref
-                  .read(agentSessionDiscoveryServiceProvider)
-                  .discoverSessionsStream(
-                    sshSession,
-                    workingDirectory: session.cwd,
-                    maxPerTool: maxSessions,
-                    toolName: toolName,
-                  ),
-      ),
-      loadSessionsWithArchiveFilter: supportsArchive
-          ? (maxSessions, archiveFilter) => loadResumableAcpSessions(
-              manager: manager,
-              key: _key,
-              toolName: toolName,
-              max: maxSessions,
-              cwd: session.cwd,
-              archived: archiveFilter,
-            )
-          : null,
-      onArchiveSession: supportsArchive
-          ? (target) => manager.archiveRemoteSession(_key, target.sessionId)
-          : null,
-      onUnarchiveSession: supportsArchive
-          ? (target) => manager.unarchiveRemoteSession(_key, target.sessionId)
-          : null,
+      supportsArchive: pickerConfig.supportsArchive,
+      querySessionStatus: pickerConfig.querySessionStatus,
+      loadSessions: pickerConfig.loadSessions,
+      loadSessionsWithArchiveFilter: pickerConfig.loadSessionsWithArchiveFilter,
+      onArchiveSession: pickerConfig.onArchiveSession,
+      onUnarchiveSession: pickerConfig.onUnarchiveSession,
     );
     if (!mounted || selected == null) return;
     await _loadStoredSession(selected);

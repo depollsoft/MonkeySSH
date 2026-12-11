@@ -1225,12 +1225,16 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
   String? _resolveRecentSessionScopeWorkingDirectory([
     List<TmuxWindow>? windows,
   ]) {
+    if (widget.scopeWorkingDirectory != null) {
+      return widget.scopeWorkingDirectory;
+    }
+    final activeNativeCwd = _activeNativeAcpEntry?.cwd;
     final activeWindow = activeTmuxWindow(windows ?? _windows ?? const []);
-    return widget.scopeWorkingDirectory ??
-        resolveAgentSessionScopeWorkingDirectory(
-          activeWorkingDirectory: activeWindow?.currentPath,
-          sessionWorkingDirectory: widget.session.workingDirectory,
-        );
+    return resolveTmuxAiSessionScopeWorkingDirectory(
+      activeNativeWorkingDirectory: activeNativeCwd,
+      liveTerminalWorkingDirectory: activeWindow?.currentPath,
+      sessionWorkingDirectory: widget.session.workingDirectory,
+    );
   }
 
   void _applyWindowReload(
@@ -2943,6 +2947,10 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
     isProUser: widget.isProUser,
     startClisInYoloMode: widget.startClisInYoloMode,
     preferredTool: _preferredLaunchTool,
+    activeNativeAcpSessionKey: widget.activeNativeAcpSessionKey,
+    acpSessionManager: widget.activeMuxBackend == RemoteMuxBackend.monkeyMux
+        ? widget.ref.read(acpSessionManagerProvider)
+        : null,
     loadModePreference: _loadAgentWindowModePreference,
     inBar: true,
     onAction: (action) {

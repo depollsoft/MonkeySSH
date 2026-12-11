@@ -44,6 +44,7 @@ import '../../domain/services/telemetry_service.dart';
 import '../../domain/services/terminal_theme_service.dart';
 import '../../domain/services/tmux_service.dart';
 import '../../domain/services/transfer_intent_service.dart';
+import '../models/acp_resumable_sessions.dart';
 import '../providers/connection_actions.dart';
 import '../providers/connection_attention_provider.dart';
 import '../providers/entity_list_providers.dart';
@@ -78,7 +79,8 @@ import '../widgets/premium_access.dart';
 import '../widgets/reorder_helpers.dart';
 import '../widgets/snippet_folder_dialog.dart';
 import '../widgets/system_vertical_bar.dart';
-import '../widgets/tmux_window_navigator.dart' show confirmMuxWindowClose;
+import '../widgets/tmux_window_navigator.dart'
+    show builtinNativeAcpProvidersByTool, confirmMuxWindowClose;
 import 'snippet_edit_screen.dart';
 import 'transfer_screen.dart';
 
@@ -3809,7 +3811,10 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
     );
   }
 
-  Future<void> _resumeSession(ToolSessionInfo info) async {
+  Future<void> _resumeSession(
+    ToolSessionInfo info, {
+    AcpSessionState? acpSession,
+  }) async {
     if (!_hasAgentSessionAccess) {
       await _handleLockedAiSessionsTap();
       return;
@@ -3818,6 +3823,13 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
         .read(activeSessionsProvider.notifier)
         .getSession(widget.connectionId);
     if (session == null || _badge.sessionName == null) return;
+
+    if (info.archived && acpSession != null) {
+      await ref
+          .read(acpSessionManagerProvider)
+          .unarchiveRemoteSession(acpSession.key, info.sessionId);
+      if (!mounted) return;
+    }
 
     final cliLaunchPreferences = await ref
         .read(hostCliLaunchPreferencesServiceProvider)
@@ -3869,24 +3881,55 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
         .getSession(widget.connectionId);
     if (session == null) return;
 
-    final selected = await showAiSessionPickerDialog(
-      context: context,
+    final scopeWorkingDirectory = _resolveRecentSessionScopeWorkingDirectory(
+      session,
+    );
+    final tool = provider.resolvedTool;
+    final providerId = tool == null
+        ? null
+        : builtinNativeAcpProvidersByTool()[tool];
+    final acpManager = _badge.muxBackend == RemoteMuxBackend.monkeyMux
+        ? ref.read(acpSessionManagerProvider)
+        : null;
+    final acpSession = acpManager != null && providerId != null
+        ? findLiveAcpSessionForProvider(
+            acpManager.state,
+            hostId: session.hostId,
+            providerId: providerId,
+            workingDirectory: scopeWorkingDirectory,
+          )
+        : null;
+    final pickerConfig = AcpResumableSessionPickerConfig.resolve(
       toolName: provider.toolName,
-      tool: provider.resolvedTool,
-      initialMaxSessions: _initialSessionFetchLimit,
-      loadSessions: (maxSessions) => ref
+      manager: acpManager,
+      acpSession: acpSession,
+      workingDirectory: scopeWorkingDirectory,
+      discoverFallback: (maxSessions) => ref
           .read(agentSessionDiscoveryServiceProvider)
           .discoverSessionsStream(
             session,
-            workingDirectory: _resolveRecentSessionScopeWorkingDirectory(
-              session,
-            ),
+            workingDirectory: scopeWorkingDirectory,
             maxPerTool: maxSessions,
             toolName: provider.toolName,
           ),
     );
+
+    final selected = await showAiSessionPickerDialog(
+      context: context,
+      toolName: provider.toolName,
+      tool: tool,
+      initialMaxSessions: _initialSessionFetchLimit,
+      supportsArchive: pickerConfig.supportsArchive,
+      querySessionStatus: pickerConfig.querySessionStatus,
+      loadSessions: pickerConfig.loadSessions,
+      loadSessionsWithArchiveFilter: pickerConfig.loadSessionsWithArchiveFilter,
+      onArchiveSession: pickerConfig.onArchiveSession,
+      onUnarchiveSession: pickerConfig.onUnarchiveSession,
+    );
     if (!mounted || selected == null) return;
-    _runTmuxPreviewAction(_resumeSession(selected));
+    _runTmuxPreviewAction(
+      _resumeSession(selected, acpSession: pickerConfig.acpSession),
+    );
   }
 
   Widget _buildSessionProviderRow(

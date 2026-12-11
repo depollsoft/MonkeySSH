@@ -644,13 +644,20 @@ String? resolveAgentSessionScopeWorkingDirectory({
   return trimmedActive;
 }
 
-/// Chooses the best tmux AI-session scope, preferring the live terminal cwd and
-/// using tmux metadata only as a last resort when no live cwd is available.
+/// Chooses the best tmux AI-session scope, preferring the focused native chat
+/// cwd when a native window is active, then the live terminal cwd, and using
+/// tmux metadata only as a last resort when no live cwd is available.
 String? resolveTmuxAiSessionScopeWorkingDirectory({
+  String? activeNativeWorkingDirectory,
   String? liveTerminalWorkingDirectory,
   String? tmuxWorkingDirectory,
   Uri? sessionWorkingDirectory,
 }) {
+  final nativeScope = resolveAgentSessionScopeWorkingDirectory(
+    activeWorkingDirectory: activeNativeWorkingDirectory,
+  );
+  if (nativeScope != null) return nativeScope;
+
   final liveScope = resolveAgentSessionScopeWorkingDirectory(
     activeWorkingDirectory: liveTerminalWorkingDirectory,
     sessionWorkingDirectory: sessionWorkingDirectory,

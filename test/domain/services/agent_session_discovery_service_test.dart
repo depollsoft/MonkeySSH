@@ -599,6 +599,30 @@ branch refs/heads/fix/session-resumption
         '/Users/depoll/Code/flutty',
       );
     });
+
+    test('prefers the focused native chat cwd over stale terminal paths', () {
+      expect(
+        resolveTmuxAiSessionScopeWorkingDirectory(
+          activeNativeWorkingDirectory: '/Users/depoll/Code/native-project',
+          liveTerminalWorkingDirectory: '/Users/depoll/Code/terminal-project',
+          tmuxWorkingDirectory: '/Users/depoll/Code/other-project',
+          sessionWorkingDirectory: Uri.parse(
+            'file:///Users/depoll/Code/terminal-project',
+          ),
+        ),
+        '/Users/depoll/Code/native-project',
+      );
+    });
+
+    test('falls back to terminal cwd when native cwd is empty', () {
+      expect(
+        resolveTmuxAiSessionScopeWorkingDirectory(
+          activeNativeWorkingDirectory: '   ',
+          liveTerminalWorkingDirectory: '/Users/depoll/Code/terminal-project',
+        ),
+        '/Users/depoll/Code/terminal-project',
+      );
+    });
   });
 
   group('readClaudeHistoryWorkingDirectory', () {
