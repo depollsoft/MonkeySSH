@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/presentation/models/acp_timeline.dart';
+import 'package:monkeyssh/presentation/widgets/acp_model_change_entry.dart';
 import 'package:monkeyssh/presentation/widgets/acp_plan.dart';
 import 'package:monkeyssh/presentation/widgets/acp_usage.dart';
 
@@ -257,6 +258,46 @@ void main() {
       expect(find.text('GPT-5.4'), findsNothing);
       expect(find.byIcon(Icons.data_usage_rounded), findsNothing);
     });
+  });
+
+  group('AcpModelChangeView', () {
+    testWidgets(
+      'renders subtle italic model transition with accessible semantics and safe wrapping',
+      (tester) async {
+        final semantics = tester.ensureSemantics();
+        await tester.pumpWidget(
+          _wrap(
+            const SizedBox(
+              width: 220,
+              child: AcpModelChangeView(
+                entry: AcpModelChangeEntry(
+                  id: 'model-change-2',
+                  previousModelLabel: 'Claude Opus 4.6',
+                  modelLabel: 'Claude Sonnet 4.6',
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        expect(tester.takeException(), isNull);
+        final textFinder = find.text('Claude Opus 4.6 → Claude Sonnet 4.6');
+        expect(textFinder, findsOneWidget);
+        final textWidget = tester.widget<Text>(textFinder);
+        expect(textWidget.style?.fontStyle, FontStyle.italic);
+        expect(tester.getRect(textFinder).right, lessThanOrEqualTo(220.1));
+
+        final label = tester
+            .getSemantics(find.byType(AcpModelChangeView))
+            .label;
+        expect(
+          label,
+          'Model changed from Claude Opus 4.6 to Claude Sonnet 4.6',
+        );
+        semantics.dispose();
+      },
+    );
   });
 
   group('AcpPlanView priority indicators', () {

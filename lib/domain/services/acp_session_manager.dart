@@ -8,6 +8,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:uuid/uuid.dart';
 
+import '../models/acp_active_model.dart';
 import '../models/acp_authentication.dart';
 import '../models/acp_background_work.dart';
 import '../models/acp_client_capabilities.dart' as cap;
@@ -8227,6 +8228,11 @@ class _SessionController {
     _startedEmptyWithoutHistory = false;
     _loadedHistoryCleanly = false;
     _applyReceivedSessionUpdates();
+    final ownTurnRunning = _promptActive;
+    final turnModelChange =
+        !ownTurnRunning && _state.promptStatus == AcpPromptStatus.idle
+        ? _beginTurnModel(recordChange: true)
+        : null;
     // A prompt the bridge sent from its queue leaves this chat's queue for
     // the conversation, as this chat has it: the notice leaves out a block
     // too large for it.
@@ -8262,7 +8268,6 @@ class _SessionController {
       }
       _peerPromptMessageIds[requestId] = messageId;
     }
-    final ownTurnRunning = _promptActive;
     if (!ownTurnRunning) _activeTurnToken++;
     if (queueId != null && requestId != null) {
       // The bridge says how its turn ended: see [_onQueueDone].
@@ -8279,6 +8284,7 @@ class _SessionController {
     }
     _update(
       (s) => s.copyWith(
+        activeModel: turnModelChange?.activeModel,
         promptStatus: AcpPromptStatus.streaming,
         activeTurnToken: _activeTurnToken,
         clearLastStopReason: true,
@@ -8344,12 +8350,17 @@ class _SessionController {
       return;
     }
     _activeTurnToken++;
+    final turnModelChange = _beginTurnModel(recordChange: true);
     _update(
       (s) => s.copyWith(
+        activeModel: turnModelChange.activeModel,
         promptStatus: AcpPromptStatus.streaming,
         activeTurnToken: _activeTurnToken,
         clearLastStopReason: true,
         lastActivityAt: _clock(),
+        timeline: turnModelChange.changeOrder == null
+            ? null
+            : _timelineBuilder.snapshot(),
       ),
     );
     _startDetachedTurnMonitor(refreshSetup: false);
@@ -10967,6 +10978,7 @@ class _SessionController {
     if (!_historyReplayPublicationHeld) return;
     _state = _state.copyWith(timeline: _timelineBuilder.snapshot());
     _historyReplayPublicationHeld = false;
+    _syncActiveModelMetadata();
   }
 
   Future<void> _drainHistoryReplayNotifications() async {
@@ -12102,6 +12114,12 @@ class _SessionController {
     Object? requestId,
     _ConcurrentV1Turn? turn,
     int seq = 0,
+    ({
+      AcpActiveModel? activeModel,
+      AcpActiveModel? previousModel,
+      int? changeOrder,
+    })?
+    modelChange,
   }) {
     if (error is AcpRemoteException &&
         AcpCopilotEventBridge.isDeadSessionError(error)) {
@@ -12183,6 +12201,13 @@ class _SessionController {
                         error.code == -32601 ||
                         error.code == -32602))));
     final midTurn = sent && error is AcpRemoteException && !preAdmission;
+    final rollbackModel =
+        !midTurn &&
+        modelChange != null &&
+        (turn == null || !turn.hasOlderInFlight(seq));
+    if (rollbackModel && modelChange.changeOrder != null) {
+      _timelineBuilder.removeModelChange(modelChange.changeOrder!);
+    }
     final rolledBackTimeline = midTurn
         ? _timelineBuilder.snapshot()
         : _timelineBuilder.removeLocalUserPrompt(queued.localMessageId);
@@ -12203,6 +12228,9 @@ class _SessionController {
                 : s.status,
             pendingAuthentication: mapped.kind.requiresAuthentication,
             error: recordTurnError ? mapped : null,
+            activeModel: rollbackModel ? modelChange.previousModel : null,
+            clearActiveModel:
+                rollbackModel && modelChange.previousModel == null,
             timeline: rolledBackTimeline,
           ),
         );
@@ -12220,6 +12248,8 @@ class _SessionController {
               : s.status,
           pendingAuthentication: mapped.kind.requiresAuthentication,
           promptStatus: AcpPromptStatus.idle,
+          activeModel: rollbackModel ? modelChange.previousModel : null,
+          clearActiveModel: rollbackModel && modelChange.previousModel == null,
           error: mapped,
           timeline: rolledBackTimeline,
         ),
@@ -13089,6 +13119,7 @@ class _SessionController {
         final turnToken = ++_activeTurnToken;
         _queuedPromptBytes -= queued.encodedBytes;
         _applyReceivedSessionUpdates();
+        final turnModelChange = _beginTurnModel(recordChange: true);
         final dispatchedTimeline = _timelineBuilder
             .markLocalUserPromptDispatched(
               queued.localMessageId,
@@ -13106,6 +13137,7 @@ class _SessionController {
         _update(
           (s) => s.copyWith(
             backgroundWork: _effectiveBackgroundWork(),
+            activeModel: turnModelChange.activeModel,
             promptStatus: AcpPromptStatus.streaming,
             activeTurnToken: turnToken,
             clearLastStopReason: true,
@@ -13275,6 +13307,7 @@ class _SessionController {
             requestId: requestId,
             turn: v1Turn,
             seq: v1Seq,
+            modelChange: turnModelChange,
           );
         }
         if (v1Turn != null) {
@@ -13435,6 +13468,11 @@ class _SessionController {
     required Object value,
   }) async {
     _sessionSetupChangeCount++;
+    final preChangeActiveModel =
+        _state.activeModel == null &&
+            _state.promptStatus != AcpPromptStatus.idle
+        ? _resolveReportedModel(_state)
+        : null;
     final options = await attachment.client.setConfigOption(
       sessionId: _key.acpSessionId,
       configId: configId,
@@ -13449,6 +13487,7 @@ class _SessionController {
     );
     _update(
       (s) => s.copyWith(
+        activeModel: s.activeModel ?? preChangeActiveModel,
         configOptions: _withDeferredConfigValues(options),
         deferredConfigOptionIds: _deferredConfigValues.keys.toSet(),
       ),
@@ -13515,6 +13554,80 @@ class _SessionController {
     return option;
   }
 
+  /// Resolves the agent-reported model for [state], ignoring any deferred
+  /// mid-turn selection so the running turn's model is preserved.
+  AcpActiveModel? _resolveReportedModel([AcpSessionState? state]) {
+    final target = state ?? _state;
+    return resolveAcpSessionModel(
+      providerId: _key.providerId,
+      configOptions: target.configOptions,
+      modelState: target.modelState,
+      overrideOptionValues: _deferredConfigValues.isEmpty
+          ? const <String, String>{}
+          : {
+              for (final entry in _deferredConfigValues.entries)
+                entry.key: entry.value.replaces,
+            },
+    );
+  }
+
+  /// Locks the in-use model for a turn that is about to start and records a
+  /// timeline model-change marker when the model changed since the prior turn.
+  ({
+    AcpActiveModel? activeModel,
+    AcpActiveModel? previousModel,
+    int? changeOrder,
+  })
+  _beginTurnModel({required bool recordChange}) {
+    final previousModel = _state.activeModel;
+    final nextModel = _resolveReportedModel(_state);
+    if (nextModel == null) {
+      return (
+        activeModel: previousModel,
+        previousModel: previousModel,
+        changeOrder: null,
+      );
+    }
+    int? changeOrder;
+    if (recordChange &&
+        previousModel != null &&
+        !previousModel.sameModelAs(nextModel) &&
+        previousModel.label != nextModel.label) {
+      changeOrder = _timelineBuilder.appendModelChange(
+        previousModelLabel: previousModel.label,
+        modelLabel: nextModel.label,
+        previousModelId: previousModel.id,
+        modelId: nextModel.id,
+      );
+    }
+    return (
+      activeModel: nextModel,
+      previousModel: previousModel,
+      changeOrder: changeOrder,
+    );
+  }
+
+  /// Seeds [AcpSessionState.activeModel] once a session has conversation
+  /// history or an active turn, or refreshes its display label when the same
+  /// model identifier gains a human-readable name later in setup.
+  void _syncActiveModelMetadata() {
+    if (_isActivelyLoadingSession || _historyReplayPublicationHeld) return;
+    final reported = _resolveReportedModel(_state);
+    if (reported == null) return;
+    final current = _state.activeModel;
+    if (current == null) {
+      if (_state.promptStatus != AcpPromptStatus.idle ||
+          _state.timeline.entries.isNotEmpty ||
+          _state.lastTurnUsage != null) {
+        _state = _state.copyWith(activeModel: reported);
+      }
+      return;
+    }
+    if (current.sameModelAs(reported) && current.label != reported.label) {
+      _state = _state.copyWith(activeModel: reported);
+    }
+  }
+
   Future<void> setMode(String modeId) async {
     _sessionSetupChangeCount++;
     await attachment.client.setMode(
@@ -13538,6 +13651,13 @@ class _SessionController {
 
   Future<void> setModel(String modelId) async {
     _sessionSetupChangeCount++;
+    if (_state.activeModel == null &&
+        _state.promptStatus != AcpPromptStatus.idle) {
+      final snapshot = _resolveReportedModel(_state);
+      if (snapshot != null) {
+        _update((s) => s.copyWith(activeModel: s.activeModel ?? snapshot));
+      }
+    }
     await attachment.client.setModel(
       sessionId: _key.acpSessionId,
       modelId: modelId,
@@ -14713,6 +14833,7 @@ class _SessionController {
       _deferredConfigValues.clear();
       _state = _state.copyWith(deferredConfigOptionIds: const <String>{});
     }
+    _syncActiveModelMetadata();
     final nextNeedsAuth =
         _state.status == AcpConnectionStatus.authenticationRequired ||
         (_state.error?.kind.requiresAuthentication ?? false);

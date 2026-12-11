@@ -13,6 +13,7 @@ library;
 import 'dart:convert';
 import 'dart:typed_data';
 
+import '../../domain/models/acp_active_model.dart';
 import '../../domain/models/acp_attachment.dart';
 import '../../domain/models/acp_background_work.dart' as d;
 import '../../domain/models/acp_content.dart' as d;
@@ -31,7 +32,6 @@ import '../../domain/services/remote_file_service.dart'
 import '../screens/sftp_browser_logic.dart'
     show isPreviewableImageFileName, isSvgFileName;
 import '../widgets/syntax_highlight_language.dart';
-import 'acp_provider_chat_adapter.dart' show copilotFusionModelId;
 import 'acp_subagent_presentation.dart';
 import 'acp_timeline.dart';
 import 'acp_tool_presentation_mapper.dart';
@@ -197,7 +197,7 @@ String? buildAcpConversationPreview(
               : entry.plan.isFileReference
               ? 'Plan file: ${clean(entry.plan.path ?? entry.plan.uri!)}'
               : 'Plan: ${entry.plan.completedCount}/${entry.plan.totalCount}',
-        AcpUsageEntry() || AcpThoughtEntry() => '',
+        AcpUsageEntry() || AcpThoughtEntry() || AcpModelChangeEntry() => '',
         AcpStatusEntry() => clean(entry.message),
         AcpInlineTerminalEntry(:final command) =>
           'Terminal: !${clean(command)}',
@@ -218,6 +218,7 @@ String? buildAcpConversationPreview(
 /// domain [entry], so callers can relate rendered rows to domain entries.
 String acpPresentationEntryId(d.AcpTimelineEntry entry) => switch (entry) {
   d.AcpActivityRecord(:final order) => 'activity-$order',
+  d.AcpModelChangeEntry(:final order) => 'model-change-$order',
   d.AcpMessageEntry() when entry.isLocalPrompt => entry.messageId!,
   d.AcpMessageEntry(:final order) => 'msg-$order',
   d.AcpToolCallEntry(:final toolCallId) => 'tool-$toolCallId',
@@ -390,6 +391,12 @@ AcpTimelineEntry? _mapTimelineEntryCached(
 
   final mapped = switch (entry) {
     d.AcpActivityRecord() => _mapActivity(entry),
+    d.AcpModelChangeEntry() => AcpModelChangeEntry(
+      id: acpPresentationEntryId(entry),
+      previousModelLabel: entry.previousModelLabel,
+      modelLabel: entry.modelLabel,
+      changedAt: entry.changedAt,
+    ),
     d.AcpMessageEntry() => _mapMessage(entry, streaming: streaming),
     d.AcpToolCallEntry() => _mapToolCall(entry, inBackground: inBackground),
   };
@@ -649,7 +656,10 @@ int? _firstConversationOrder(
       AcpSubagentTranscriptEntry() =>
         (entry.owner == null ? null : orderByEntryId[entry.owner!.id]) ??
             _firstConversationOrder(entry.entries, orderByEntryId),
-      AcpPlanEntry() || AcpUsageEntry() || AcpStatusEntry() => null,
+      AcpPlanEntry() ||
+      AcpUsageEntry() ||
+      AcpStatusEntry() ||
+      AcpModelChangeEntry() => null,
     };
     if (order != null) return order;
   }
@@ -1131,6 +1141,8 @@ final class _SubagentRuntimeResolver {
       <String, _ResolvedSubagentRuntime>{};
 
   String? get rootUsageModelLabel {
+    final active = _nonBlankText(_state.activeModel?.label);
+    if (active != null) return active;
     final root = _ensureRootInfo().root;
     if (_state.key.providerId == kAgentAnyProviderId) {
       return acpSubagentRuntimeText(
@@ -1145,13 +1157,7 @@ final class _SubagentRuntimeResolver {
     String? providerId,
     String rawId,
     String? resolved,
-  ) {
-    if (providerId == AcpBuiltinProviderIds.copilotCli &&
-        rawId.trim() == copilotFusionModelId) {
-      return 'Copilot Fusion';
-    }
-    return resolved;
-  }
+  ) => normalizeAcpProviderModelLabel(providerId, rawId, resolved);
 
   ({
     _ResolvedSubagentRuntime root,

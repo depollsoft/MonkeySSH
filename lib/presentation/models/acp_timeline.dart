@@ -486,6 +486,32 @@ final class AcpStatusEntry extends AcpTimelineEntry {
   ];
 }
 
+/// A subtle chat-log marker noting that the active model changed between turns.
+final class AcpModelChangeEntry extends AcpTimelineEntry {
+  /// Creates a model-change entry.
+  const AcpModelChangeEntry({
+    required super.id,
+    required this.previousModelLabel,
+    required this.modelLabel,
+    this.changedAt,
+  });
+
+  /// Display label of the model used before the change.
+  final String previousModelLabel;
+
+  /// Display label of the model used after the change.
+  final String modelLabel;
+
+  /// When the model transition occurred live, if known.
+  final DateTime? changedAt;
+
+  /// Compact transition label shown in the transcript (`model1 → model2`).
+  String get displayText => '$previousModelLabel → $modelLabel';
+
+  @override
+  List<Object?> get props => [id, previousModelLabel, modelLabel, changedAt];
+}
+
 /// An inline interactive miniature terminal launched directly from the
 /// composer with a leading `!` command.
 final class AcpInlineTerminalEntry extends AcpTimelineEntry {

@@ -230,6 +230,11 @@ final class _ExportWriter {
         _writePrompt(entry);
         continue;
       }
+      if (entry is AcpModelChangeEntry) {
+        _flushTools();
+        _block('_${_escapeInline(_oneLine(entry.displayText))}_');
+        continue;
+      }
       if (entry is AcpUsageEntry ||
           entry is AcpInlineTerminalEntry ||
           (entry is AcpStatusEntry && entry.id == 'status-connection')) {
@@ -294,6 +299,7 @@ final class _ExportWriter {
         return;
       case AcpUsageEntry():
       case AcpInlineTerminalEntry():
+      case AcpModelChangeEntry():
         return;
       case AcpAssistantMessageEntry():
       case AcpThoughtEntry():
@@ -364,6 +370,7 @@ final class _ExportWriter {
       case AcpUserPromptEntry():
       case AcpUsageEntry():
       case AcpInlineTerminalEntry():
+      case AcpModelChangeEntry():
         break;
     }
   }

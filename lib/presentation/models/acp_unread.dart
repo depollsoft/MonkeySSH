@@ -111,6 +111,17 @@ final class AcpLastSeenMarker {
     }
     final newestOrder = entries.last.order;
     return switch (seen) {
+      d.AcpModelChangeEntry(:final order) => AcpLastSeenMarker._(
+        order: order,
+        newestOrder: newestOrder,
+        source: timeline.source,
+        ordinal: ordinal,
+        sessionErrorFingerprint: sessionErrorFingerprint,
+        pendingRequestIds: pendingRequestIds,
+        runningToolIds: tracked.toSet(),
+        messageSizes: messageSizes,
+        activityRevisions: revisions,
+      ),
       d.AcpActivityRecord() => AcpLastSeenMarker._(
         order: seen.order,
         newestOrder: newestOrder,
@@ -252,6 +263,7 @@ final class AcpLastSeenMarker {
       if (entryKind != kind) continue;
       switch (entry) {
         case d.AcpActivityRecord():
+        case d.AcpModelChangeEntry():
           break;
         case d.AcpToolCallEntry(:final toolCallId):
           if (toolCallId == this.toolCallId) {
@@ -660,6 +672,7 @@ final class _DigestCounter {
           AcpPlanEntry() ||
           AcpUsageEntry() ||
           AcpStatusEntry() ||
+          AcpModelChangeEntry() ||
           AcpInlineTerminalEntry():
         return _visitNested(entry);
     }
@@ -698,6 +711,7 @@ String _activityKey(d.AcpActivityRecord entry) =>
 
 String _kindOf(d.AcpTimelineEntry entry) => switch (entry) {
   d.AcpActivityRecord() => 'activity',
+  d.AcpModelChangeEntry() => 'model-change',
   d.AcpToolCallEntry() => _toolKind,
   d.AcpMessageEntry(:final role) => role.name,
 };

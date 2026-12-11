@@ -3,6 +3,7 @@
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:monkeyssh/domain/models/acp_active_model.dart';
 import 'package:monkeyssh/domain/models/acp_attachment.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_handoff.dart';
@@ -33,6 +34,7 @@ AcpSessionState _state({
   List<AcpPlanEntry> plan = const <AcpPlanEntry>[],
   List<AcpSessionConfigOption> configOptions = const <AcpSessionConfigOption>[],
   AcpModelState? modelState,
+  AcpActiveModel? activeModel,
   AcpUsageUpdate? usage,
   AcpTokenUsage? lastTurnUsage,
   AcpSessionError? error,
@@ -52,6 +54,7 @@ AcpSessionState _state({
     plan: plan,
     configOptions: configOptions,
     modelState: modelState,
+    activeModel: activeModel,
     usage: usage,
     lastTurnUsage: lastTurnUsage,
     error: error,
@@ -613,6 +616,88 @@ void registerAcpTimelineMapperTests() {
       );
 
       expect(entries.whereType<p.AcpUsageEntry>(), isEmpty);
+    });
+
+    test('prefers activeModel over selected configOptions on AcpUsage', () {
+      final entries = mapAcpSessionTimeline(
+        _state(
+          timeline: AcpTimeline(),
+          promptStatus: AcpPromptStatus.streaming,
+          usage: const AcpUsageUpdate(used: 120000, size: 1000000),
+          activeModel: const AcpActiveModel(
+            id: 'claude-opus-4-6',
+            label: 'Claude Opus 4.6',
+          ),
+          configOptions: const [
+            AcpSelectConfigOption(
+              id: 'model',
+              name: 'Model',
+              category: 'model',
+              currentValue: 'claude-sonnet-4-6',
+              options: [
+                AcpConfigValue(
+                  value: 'claude-opus-4-6',
+                  name: 'Claude Opus 4.6',
+                ),
+                AcpConfigValue(
+                  value: 'claude-sonnet-4-6',
+                  name: 'Claude Sonnet 4.6',
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+
+      final usage = entries.whereType<p.AcpUsageEntry>().single.usage;
+      expect(usage.modelLabel, 'Claude Opus 4.6');
+    });
+
+    test('maps domain AcpModelChangeEntry and excludes it from conversation preview', () {
+      final changedAt = DateTime(2026, 4, 1, 12);
+      final entries = mapAcpSessionTimeline(
+        _state(
+          timeline: AcpTimeline(
+            entries: [
+              AcpMessageEntry(
+                role: AcpMessageRole.user,
+                order: 0,
+                content: const [AcpTextContent('First turn')],
+              ),
+              AcpMessageEntry(
+                role: AcpMessageRole.agent,
+                order: 1,
+                content: const [AcpTextContent('First reply')],
+              ),
+              AcpModelChangeEntry(
+                order: 2,
+                previousModelLabel: 'Claude Opus 4.6',
+                modelLabel: 'Claude Sonnet 4.6',
+                previousModelId: 'claude-opus-4-6',
+                modelId: 'claude-sonnet-4-6',
+                changedAt: changedAt,
+              ),
+              AcpMessageEntry(
+                role: AcpMessageRole.user,
+                order: 3,
+                content: const [AcpTextContent('Second turn')],
+              ),
+            ],
+          ),
+        ),
+      );
+
+      final change = entries.whereType<p.AcpModelChangeEntry>().single;
+      expect(change.id, 'model-change-2');
+      expect(change.previousModelLabel, 'Claude Opus 4.6');
+      expect(change.modelLabel, 'Claude Sonnet 4.6');
+      expect(change.displayText, 'Claude Opus 4.6 → Claude Sonnet 4.6');
+      expect(change.changedAt, changedAt);
+
+      final preview = buildAcpConversationPreview(entries);
+      expect(preview, contains('First reply'));
+      expect(preview, contains('Second turn'));
+      expect(preview, isNot(contains('Claude Opus 4.6 → Claude Sonnet 4.6')));
     });
 
     test(

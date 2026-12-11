@@ -64,4 +64,13 @@ Object? _describeEntry(AcpTimelineEntry entry) => switch (entry) {
     entry.contentRevision,
     _describeEntry(entry.body),
   ],
+  AcpModelChangeEntry() => [
+    'model_change',
+    entry.order,
+    entry.previousModelLabel,
+    entry.modelLabel,
+    entry.previousModelId,
+    entry.modelId,
+    entry.changedAt,
+  ],
 };

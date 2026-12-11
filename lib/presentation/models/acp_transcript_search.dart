@@ -422,6 +422,7 @@ AcpTranscriptMatchSource? _sourceOf(AcpTimelineEntry entry) => switch (entry) {
   AcpToolCallEntry() => AcpTranscriptMatchSource.tool,
   AcpPlanEntry() => AcpTranscriptMatchSource.plan,
   AcpStatusEntry() => AcpTranscriptMatchSource.status,
+  AcpModelChangeEntry() => AcpTranscriptMatchSource.status,
   AcpInlineTerminalEntry() => AcpTranscriptMatchSource.tool,
   // A subagent transcript's own row is only its header; its descendants are
   // separate children and are searched individually.
@@ -475,6 +476,7 @@ String _segmentText(AcpThreadChild child) {
       message,
       detail,
     ]),
+    AcpModelChangeEntry(:final displayText) => displayText,
     AcpInlineTerminalEntry(:final command, :final cwd) => _joinNonEmpty([
       '!$command',
       cwd,

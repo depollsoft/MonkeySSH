@@ -929,6 +929,7 @@ String? resolveAcpInlineTerminalAnchorId(List<AcpTimelineEntry> entries) {
     if (entry is AcpUsageEntry ||
         entry is AcpPlanEntry ||
         entry is AcpStatusEntry ||
+        entry is AcpModelChangeEntry ||
         entry is AcpInlineTerminalEntry) {
       continue;
     }
