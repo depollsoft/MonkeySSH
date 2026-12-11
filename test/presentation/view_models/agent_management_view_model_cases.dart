@@ -1043,6 +1043,237 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
       expect(publishedRuntimes.last, [verifiedFirst, verifiedSecond]);
     });
 
+    test('updating an agent after progressive discovery finds another agent updated preserves the discovered row', () async {
+      // Seed the session snapshot with both agents needing updates.
+      await model.refresh();
+      model.dispose();
+
+      final first = runtimes.first;
+      final second = runtimes[1];
+      final discoveredSecond = AgentRuntimeInfo(
+        definition: second.definition,
+        status: AgentRuntimeStatus.installed,
+        installedVersion: '2.0',
+        executablePath: second.executablePath,
+        managedByPackageManager: true,
+      );
+      final verifiedFirst = AgentRuntimeInfo(
+        definition: first.definition,
+        status: AgentRuntimeStatus.installed,
+        installedVersion: '2.0',
+        latestVersion: '2.0',
+        managedByPackageManager: true,
+      );
+      final progressController = StreamController<List<AgentRuntimeInfo>>();
+      addTearDown(progressController.close);
+      final pendingRefresh = Completer<List<AgentRuntimeInfo>>();
+      when(() => service.cachedState(session))
+          .thenReturn((runtimes: runtimes, usage: const {}));
+      when(() => service.watchDiscoveryProgress(session))
+          .thenAnswer((_) => progressController.stream);
+      when(
+        () => service.refreshAll(
+          session,
+          onDiscovered: any(named: 'onDiscovered'),
+        ),
+      ).thenAnswer((_) => pendingRefresh.future);
+      when(
+        () => service.installOrUpdate(
+          session,
+          first.definition,
+          update: true,
+          current: first,
+          onOutput: any(named: 'onOutput'),
+        ),
+      ).thenAnswer(
+        (_) async => AgentRuntimeActionResult(
+          succeeded: true,
+          output: 'done',
+          verifiedRuntime: verifiedFirst,
+        ),
+      );
+
+      publishedRuntimes.clear();
+      final reopened = AgentManagementViewModel(
+        session: () => session,
+        service: () => service,
+        canManageAgents: () async => permitted,
+        onRuntimesRefreshed: publishedRuntimes.add,
+        onProvidersRefreshed: () => providerRefreshes++,
+        showActionResult: (_, result) async => failures.add(result.output),
+        showBulkFailures: (labels) async => bulkFailures.addAll(labels),
+      );
+      addTearDown(() {
+        if (reopened.mounted) reopened.dispose();
+      });
+      reopened.initialize();
+      await pumpEventQueue();
+
+      // Progressive discovery reports B is already updated before the full
+      // refresh completes.
+      progressController.add([
+        AgentRuntimeInfo(
+          definition: first.definition,
+          status: AgentRuntimeStatus.checking,
+        ),
+        discoveredSecond,
+      ]);
+      await pumpEventQueue();
+      expect(reopened.runtimes[1], discoveredSecond);
+
+      // Updating A invalidates the in-flight refresh and must keep B updated.
+      await reopened.runAction(first);
+      expect(reopened.runtimes, [verifiedFirst, discoveredSecond]);
+      expect(publishedRuntimes.last, [verifiedFirst, discoveredSecond]);
+      expect(
+        publishedRuntimes.last.any((runtime) => runtime.hasUpdate),
+        isFalse,
+      );
+    });
+
+    test('updating an agent after cachedState loads a newer row preserves the cached row', () async {
+      // Earlier screen left both agents outdated in the shared session state.
+      await model.refresh();
+      model.dispose();
+
+      final first = runtimes.first;
+      final second = runtimes[1];
+      final cachedSecond = AgentRuntimeInfo(
+        definition: second.definition,
+        status: AgentRuntimeStatus.installed,
+        installedVersion: '2.0',
+        latestVersion: '2.0',
+        managedByPackageManager: true,
+      );
+      final verifiedFirst = AgentRuntimeInfo(
+        definition: first.definition,
+        status: AgentRuntimeStatus.installed,
+        installedVersion: '2.0',
+        latestVersion: '2.0',
+        managedByPackageManager: true,
+      );
+      final pendingRefresh = Completer<List<AgentRuntimeInfo>>();
+      when(() => service.cachedState(session))
+          .thenReturn((runtimes: [first, cachedSecond], usage: const {}));
+      when(
+        () => service.refreshAll(
+          session,
+          onDiscovered: any(named: 'onDiscovered'),
+        ),
+      ).thenAnswer((_) => pendingRefresh.future);
+      when(
+        () => service.installOrUpdate(
+          session,
+          first.definition,
+          update: true,
+          current: first,
+          onOutput: any(named: 'onOutput'),
+        ),
+      ).thenAnswer(
+        (_) async => AgentRuntimeActionResult(
+          succeeded: true,
+          output: 'done',
+          verifiedRuntime: verifiedFirst,
+        ),
+      );
+
+      publishedRuntimes.clear();
+      final reopened = AgentManagementViewModel(
+        session: () => session,
+        service: () => service,
+        canManageAgents: () async => permitted,
+        onRuntimesRefreshed: publishedRuntimes.add,
+        onProvidersRefreshed: () => providerRefreshes++,
+        showActionResult: (_, result) async => failures.add(result.output),
+        showBulkFailures: (labels) async => bulkFailures.addAll(labels),
+      );
+      addTearDown(() {
+        if (reopened.mounted) reopened.dispose();
+      });
+      reopened.initialize();
+      await pumpEventQueue();
+
+      await reopened.runAction(first);
+      expect(reopened.runtimes, [verifiedFirst, cachedSecond]);
+      expect(publishedRuntimes.last, [verifiedFirst, cachedSecond]);
+      expect(
+        publishedRuntimes.last.any((runtime) => runtime.hasUpdate),
+        isFalse,
+      );
+    });
+
+    test('superseded dismissed recheck is discarded before merging over a newer update', () async {
+      await model.refresh();
+      publishedRuntimes.clear();
+      final first = runtimes.first;
+      final second = runtimes[1];
+      final inspectStarted = Completer<void>();
+      final staleInspect = Completer<AgentRuntimeInfo>();
+      final staleV1 = AgentRuntimeInfo(
+        definition: first.definition,
+        status: AgentRuntimeStatus.updateAvailable,
+        installedVersion: '1.0',
+        latestVersion: '2.0',
+        managedByPackageManager: true,
+      );
+      final updatedV2 = AgentRuntimeInfo(
+        definition: first.definition,
+        status: AgentRuntimeStatus.installed,
+        installedVersion: '2.0',
+        latestVersion: '2.0',
+        managedByPackageManager: true,
+      );
+      when(() => service.inspect(session, first.definition)).thenAnswer((_) {
+        inspectStarted.complete();
+        return staleInspect.future;
+      });
+      when(
+        () => service.installOrUpdate(
+          session,
+          first.definition,
+          update: true,
+          current: first,
+          onOutput: any(named: 'onOutput'),
+        ),
+      ).thenAnswer(
+        (_) async => AgentRuntimeActionResult(
+          succeeded: true,
+          output: 'done',
+          verifiedRuntime: updatedV2,
+        ),
+      );
+
+      final recheck = model.recheck(first);
+      await inspectStarted.future;
+      model.dispose();
+
+      // Reopen Agent Management and update A to v2 while the old re-check is
+      // still waiting on metadata.
+      final reopened = AgentManagementViewModel(
+        session: () => session,
+        service: () => service,
+        canManageAgents: () async => permitted,
+        onRuntimesRefreshed: publishedRuntimes.add,
+        onProvidersRefreshed: () => providerRefreshes++,
+        showActionResult: (_, result) async => failures.add(result.output),
+        showBulkFailures: (labels) async => bulkFailures.addAll(labels),
+      );
+      addTearDown(() {
+        if (reopened.mounted) reopened.dispose();
+      });
+      await reopened.refresh();
+      await reopened.runAction(first);
+      expect(publishedRuntimes.last, [updatedV2, second]);
+      final countBeforeStaleRecheck = publishedRuntimes.length;
+
+      // Stale v1 re-check completes and must be discarded before merging.
+      staleInspect.complete(staleV1);
+      await recheck;
+
+      expect(publishedRuntimes, hasLength(countBeforeStaleRecheck));
+      expect(publishedRuntimes.last, [updatedV2, second]);
+    });
+
     test(
       'a single update finishes without UI callbacks after dismissal',
       () async {
