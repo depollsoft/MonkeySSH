@@ -786,6 +786,88 @@ func TestRequestAcpBridgeStopAndWaitPreservesStatusFailures(t *testing.T) {
 	}
 }
 
+func TestCloseNativeWindowPreservesRetryableWindowOnStopReplyFailures(t *testing.T) {
+	previousTimeout := acpRequestTimeout
+	acpRequestTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { acpRequestTimeout = previousTimeout })
+
+	for _, response := range []string{
+		"",
+		"invalid\n",
+		`{"version":1,"type":"error","error":"refused"}` + "\n",
+		`{"version":1,"type":"status"}` + "\n",
+		`{"version":2,"type":"stopping"}` + "\n",
+		`{"version":1,"type":"stopping","bridgeId":"00000000000000000000000000000000"}` + "\n",
+	} {
+		t.Run(response, func(t *testing.T) {
+			t.Setenv("XDG_RUNTIME_DIR", shortUnixSocketDir(t))
+			bridge := newTestAcpBridge()
+			socket, err := acpSocketPath(bridge.id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			listener, err := net.Listen("unix", socket)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listener.Close()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				for {
+					conn, err := listener.Accept()
+					if err != nil {
+						return
+					}
+					_ = conn.SetDeadline(time.Now().Add(2 * socketTimeout))
+					message, err := readAcpWireFrame(bufio.NewReader(conn))
+					if err == nil && message.Command == "stop" {
+						if response == "" {
+							_, _ = io.Copy(io.Discard, conn)
+						} else {
+							_, _ = io.WriteString(conn, response)
+						}
+					}
+					_ = conn.Close()
+				}
+			}()
+			server := newMuxServer("test")
+			server.windows = []*muxWindow{{id: "@1", nativeAcpBridgeID: bridge.id}}
+			server.activeID = "@1"
+
+			started := time.Now()
+			shutdown, err := server.closeWindow("@1")
+			if err == nil {
+				t.Fatal("bad stop reply was treated as successful shutdown")
+			}
+			if shutdown || server.windows[0].closed || server.windows[0].closing {
+				t.Fatal("bad stop reply did not preserve a retryable window")
+			}
+			if response == "" {
+				var timeout net.Error
+				if !errors.As(err, &timeout) || !timeout.Timeout() {
+					t.Fatalf("stop error = %v, want preserved timeout", err)
+				}
+			}
+			if response == "invalid\n" {
+				var syntax *json.SyntaxError
+				if !errors.As(err, &syntax) {
+					t.Fatalf("stop error = %v, want preserved JSON error", err)
+				}
+			}
+			if time.Since(started) > acpRequestTimeout+time.Second {
+				t.Error("stop request exceeded its deadline")
+			}
+
+			_ = listener.Close()
+			<-done
+			if _, err := server.closeWindow("@1"); err != nil {
+				t.Fatalf("retry after bridge disappeared: %v", err)
+			}
+		})
+	}
+}
+
 func TestGCAcpArtifactsPreservesUnconfirmedSockets(t *testing.T) {
 	for _, state := range []string{"live", "abandoned", "live_without_identity", "abandoned_without_identity", "runtime_error", "permission"} {
 		t.Run(state, func(t *testing.T) {

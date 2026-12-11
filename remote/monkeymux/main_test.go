@@ -11103,8 +11103,8 @@ func TestDiscoverClaudeSessionIDsDoesNotResumeSessionFromBeforeFreshProcess(t *t
 }
 
 func TestCloseNativeWindowWaitsForRetryableBridgeStop(t *testing.T) {
-	originalStop := stopNativeAcpBridgeForWindow
-	defer func() { stopNativeAcpBridgeForWindow = originalStop }()
+	originalBeginStop := beginStopNativeAcpBridgeForWindow
+	defer func() { beginStopNativeAcpBridgeForWindow = originalBeginStop }()
 
 	server := newMuxServer("test")
 	server.windows = []*muxWindow{
@@ -11118,11 +11118,11 @@ func TestCloseNativeWindowWaitsForRetryableBridgeStop(t *testing.T) {
 	window := server.windows[0]
 	server.activeID = "@1"
 
-	stopNativeAcpBridgeForWindow = func(id string) error {
+	beginStopNativeAcpBridgeForWindow = func(id string) (string, bool, error) {
 		if id != "bridge-1" {
 			t.Fatalf("bridge id = %q, want bridge-1", id)
 		}
-		return errors.New("stop failed")
+		return "", false, errors.New("stop failed")
 	}
 	shouldShutdown, err := server.closeWindow("@1")
 	if err == nil {
@@ -11138,11 +11138,11 @@ func TestCloseNativeWindowWaitsForRetryableBridgeStop(t *testing.T) {
 		t.Fatalf("snapshot count after failed close = %d, want 1", len(snapshots))
 	}
 
-	stopNativeAcpBridgeForWindow = func(id string) error {
+	beginStopNativeAcpBridgeForWindow = func(id string) (string, bool, error) {
 		if window.closed {
 			t.Fatal("window closed before bridge stop succeeded")
 		}
-		return nil
+		return "", false, nil
 	}
 	shouldShutdown, err = server.closeWindow("@1")
 	if err != nil {

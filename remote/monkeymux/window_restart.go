@@ -577,6 +577,7 @@ func (c *controlClient) replaceAcpBridgeWindow(
 		return true, err
 	}
 	bridgeID := bridge.id
+	s.trackInProcessAcpBridge(bridge)
 	windowArgs, err := nativeAcpWindowArguments(bridgeID)
 	if err != nil {
 		_ = stopNativeAcpBridgeForWindow(bridgeID)

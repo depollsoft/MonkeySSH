@@ -410,6 +410,7 @@ var (
 )
 
 var stopNativeAcpBridgeForWindow = requestAcpBridgeStopAndWait
+var beginStopNativeAcpBridgeForWindow = requestAcpBridgeStopBegin
 
 var nativeAcpWindowArguments = func(bridgeID string) ([]string, error) {
 	exe, err := os.Executable()
@@ -1040,6 +1041,13 @@ type muxServer struct {
 	// membership prevents a second replacement request from racing after the
 	// old window has been retired.
 	replacingBridges map[string]struct{}
+	// inProcessBridges maps in-process native ACP bridge IDs started by this
+	// server to their serveAcpBridge completion channels, guarded by mu.
+	inProcessBridges map[string]<-chan struct{}
+	// closingBridges tracks background native ACP bridge teardowns initiated by
+	// closeWindow so close() waits for their providers to exit before returning.
+	// Add is guarded by s.mu and !s.closed.
+	closingBridges sync.WaitGroup
 	// socketRepublishers tracks the path-healing goroutine so close cannot
 	// return while it still owns a replacement listener with unlink disabled.
 	socketRepublishers sync.WaitGroup
@@ -7233,9 +7241,6 @@ func (s *muxServer) markWindowClosed(windowID string) {
 	if windowPty != nil {
 		_ = window.closePty(windowPty)
 	}
-	if nativeAcpBridgeID != "" {
-		_ = stopNativeAcpBridgeForWindow(nativeAcpBridgeID)
-	}
 
 	s.broadcast(controlResponse{
 		Type:          "window_removed",
@@ -7265,6 +7270,9 @@ func (s *muxServer) markWindowClosed(windowID string) {
 		if redrew {
 			signalForegroundResize(foregroundProcessGroup)
 		}
+	}
+	if nativeAcpBridgeID != "" {
+		_ = stopNativeAcpBridgeForWindow(nativeAcpBridgeID)
 	}
 	if teardown != nil {
 		go teardown()
@@ -10348,6 +10356,7 @@ func (c *controlClient) startAcpBridgeAsync(s *muxServer, request controlMessage
 			return
 		}
 		bridgeID := bridge.id
+		s.trackInProcessAcpBridge(bridge)
 		windowArgs, err := nativeAcpWindowArguments(bridgeID)
 		if err != nil {
 			_ = stopNativeAcpBridgeForWindow(bridgeID)
@@ -11242,6 +11251,27 @@ func (s *muxServer) selectWindowWithSkip(
 	return nil
 }
 
+func (s *muxServer) trackInProcessAcpBridge(bridge *acpBridge) {
+	if bridge == nil || bridge.id == "" || bridge.servedDone == nil {
+		return
+	}
+	done := bridge.servedDone
+	s.mu.Lock()
+	if s.inProcessBridges == nil {
+		s.inProcessBridges = map[string]<-chan struct{}{}
+	}
+	s.inProcessBridges[bridge.id] = done
+	s.mu.Unlock()
+	go func(id string, ch <-chan struct{}) {
+		<-ch
+		s.mu.Lock()
+		if s.inProcessBridges[id] == ch {
+			delete(s.inProcessBridges, id)
+		}
+		s.mu.Unlock()
+	}(bridge.id, done)
+}
+
 func (s *muxServer) closeWindow(windowID string) (bool, error) {
 	var replay []byte
 	var imageFollowUp []byte
@@ -11253,16 +11283,22 @@ func (s *muxServer) closeWindow(windowID string) (bool, error) {
 	var process muxProcess
 	var windowPty muxPty
 	var nativeAcpBridgeID string
+	var nativeAcpBridgeSocket string
+	var nativeAcpBridgeStopping bool
 	var nativeAcpBridgeStopped bool
+	var inProcessBridgeDone <-chan struct{}
+	var trackBackgroundBridgeStop bool
 	var snapshots []windowSnapshot
 	var resetViewportParser bool
 	var targetWidth int
 	var targetHeight int
 
 	// Native windows retain their window/concurrency identity until the bridge
-	// confirms shutdown. Mark the stop in flight without closing the window so
-	// a failed request remains visible and retryable. Never wait for bridge I/O
-	// while holding s.mu or attachMu.
+	// confirms it accepted shutdown (or has already exited). Mark the stop in
+	// flight without closing the window so a failed request remains visible and
+	// retryable, and let the provider's SIGTERM grace period finish in the
+	// background rather than stalling the close response. Never wait for bridge
+	// I/O while holding s.mu or attachMu.
 	s.mu.Lock()
 	initialWindow := s.windowByIDLocked(windowID)
 	if initialWindow == nil || initialWindow.closed || initialWindow.closing {
@@ -11276,7 +11312,9 @@ func (s *muxServer) closeWindow(windowID string) (bool, error) {
 	s.mu.Unlock()
 
 	if nativeAcpBridgeID != "" {
-		if err := stopNativeAcpBridgeForWindow(nativeAcpBridgeID); err != nil {
+		var err error
+		nativeAcpBridgeSocket, nativeAcpBridgeStopping, err = beginStopNativeAcpBridgeForWindow(nativeAcpBridgeID)
+		if err != nil {
 			s.mu.Lock()
 			if current := s.windowByIDLocked(windowID); current != nil && !current.closed {
 				current.closing = false
@@ -11289,11 +11327,30 @@ func (s *muxServer) closeWindow(windowID string) (bool, error) {
 
 	s.attachMu.Lock()
 	s.mu.Lock()
+	if nativeAcpBridgeStopping && !s.closed {
+		inProcessBridgeDone = s.inProcessBridges[nativeAcpBridgeID]
+		s.closingBridges.Add(1)
+		trackBackgroundBridgeStop = true
+	}
+	startBackgroundBridgeWait := func() {
+		if !trackBackgroundBridgeStop {
+			return
+		}
+		go func(id string, socket string, done <-chan struct{}) {
+			defer s.closingBridges.Done()
+			if done != nil {
+				<-done
+				return
+			}
+			_ = waitForAcpBridgeStop(context.Background(), socket, id)
+		}(nativeAcpBridgeID, nativeAcpBridgeSocket, inProcessBridgeDone)
+	}
 	window := s.windowByIDLocked(windowID)
 	if window == nil || window.closed {
 		shouldShutdown = len(s.snapshotsLocked()) == 0
 		s.mu.Unlock()
 		s.attachMu.Unlock()
+		startBackgroundBridgeWait()
 		if nativeAcpBridgeStopped {
 			// The bridge's `acp wait` watcher committed and broadcast the close
 			// while shutdown was being confirmed. Treat the requested close as
@@ -11410,6 +11467,7 @@ func (s *muxServer) closeWindow(windowID string) (bool, error) {
 	if windowPty != nil {
 		_ = window.closePty(windowPty)
 	}
+	startBackgroundBridgeWait()
 	return shouldShutdown, nil
 }
 
@@ -19949,6 +20007,7 @@ func (s *muxServer) beginShutdownLocked(flushAttach bool) func() {
 			}()
 		}
 		teardowns.Wait()
+		s.closingBridges.Wait()
 		// Closing the ptys ends the reader goroutines and the hangup above ends the
 		// child processes, so the watchers finish promptly. Wait for them so no
 		// goroutine mutates server state after close returns. The wait is bounded

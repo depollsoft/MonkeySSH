@@ -157,14 +157,61 @@ func findAcpBridgeForSession(providerID string, sessionID string, except string)
 	return *found, true
 }
 
-func acpBridgeRunsSession(info acpBridgeInfo, providerID string, sessionID string) bool {
+func acpBridgeMatchesSession(info acpBridgeInfo, providerID string, sessionID string) bool {
 	// An agent another agent handed a task to answers that agent's bridge,
 	// not a chat of its own.
-	if info.State != "running" || info.HandoffChild || info.ProviderID != providerID {
+	if info.HandoffChild || info.ProviderID != providerID {
 		return false
 	}
 	return info.SessionID == sessionID ||
 		slices.Contains(info.OpenSessionIDs, acpOpenSessionRef(sessionID))
+}
+
+func acpBridgeRunsSession(info acpBridgeInfo, providerID string, sessionID string) bool {
+	return info.State == "running" && acpBridgeMatchesSession(info, providerID, sessionID)
+}
+
+// waitForStoppingAcpBridgesForSession waits for any already-stopping bridge
+// that owned (providerID, sessionID) to finish stopping its provider process
+// before a fresh bridge starts for the same session. That lets window close
+// return immediately while still guaranteeing two providers never touch one
+// session's files at the same time if the user reopens the session right away.
+func waitForStoppingAcpBridgesForSession(
+	ctx context.Context,
+	providerID string,
+	sessionID string,
+	except string,
+) error {
+	ids, err := listAcpBridgeIDs()
+	if err != nil {
+		return nil
+	}
+	for _, id := range ids {
+		if id == except {
+			continue
+		}
+		info, err := acpBridgeStatusContext(ctx, id)
+		if err != nil {
+			if ctx.Err() != nil {
+				return errAcpSessionStartBusy
+			}
+			continue
+		}
+		if info.State != "stopped" || !acpBridgeMatchesSession(info, providerID, sessionID) {
+			continue
+		}
+		socket, err := acpSocketPath(id)
+		if err != nil {
+			return err
+		}
+		if err := waitForAcpBridgeStop(ctx, socket, id); err != nil {
+			if ctx.Err() != nil {
+				return errAcpSessionStartBusy
+			}
+			return err
+		}
+	}
+	return nil
 }
 
 // claimAcpSessionStart begins starting an agent for sessionID. It returns the
@@ -195,6 +242,10 @@ func claimAcpSessionStart(
 		unlock()
 		return &info, started, nil
 	}
+	if err := waitForStoppingAcpBridgesForSession(ctx, providerID, sessionID, except); err != nil {
+		unlock()
+		return nil, started, err
+	}
 	return nil, unlock, nil
 }
 
@@ -202,6 +253,9 @@ func claimAcpSessionStart(
 // sessionID, as far as the bridge knows: the one it was started to load, and
 // those its clients show.
 func (b *acpBridge) openSessionIDsLocked() []string {
+	if b.state == "stopped" && len(b.stoppingOpenSessionIDs) > 0 {
+		return slices.Clone(b.stoppingOpenSessionIDs)
+	}
 	listed := func(id string) bool {
 		return id != b.sessionID && validAcpSessionID(id)
 	}

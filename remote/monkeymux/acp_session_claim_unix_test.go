@@ -4,8 +4,11 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
+	"errors"
 	"net"
+	"os"
 	"slices"
 	"sync"
 	"testing"
@@ -215,5 +218,177 @@ func TestStartAcpBridgeForASessionThatIsRunningReturnsItsBridge(t *testing.T) {
 	bridgeIDs = append(bridgeIDs, again.BridgeID)
 	if _, err := acpBridgeStatus(fresh.BridgeID); err == nil {
 		t.Fatal("the second agent still runs after its restart")
+	}
+}
+
+func TestCloseNativeWindowReturnsBeforeSlowProviderExits(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", shortUnixSocketDir(t))
+	dir := t.TempDir()
+
+	// Start an in-process native ACP bridge whose provider ignores SIGTERM so
+	// stopAcpProvider hits its 2-second grace period before SIGKILL.
+	bridge, err := startAcpBridgeInProcess(
+		context.Background(),
+		"test:agent",
+		"Slow Agent",
+		"trap '' TERM; sleep 30",
+		dir,
+		acpBridgeForChat("session-slow"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	socket, err := acpSocketPath(bridge.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Attach a client so we can also verify it is disconnected immediately on
+	// close rather than hanging open for the provider's SIGTERM grace period.
+	clientConn, err := dialAcpBridge(bridge.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clientConn.Close()
+	if err := writeAcpWireFrame(clientConn, acpWireMessage{
+		Version:      acpBridgeProtocolVersion,
+		Type:         "hello",
+		BridgeID:     bridge.id,
+		ClientToken:  "11111111111111111111111111111111",
+		Capabilities: []string{acpWriterLeaseCapability, acpSharedAttachCapability},
+		Sessions:     []string{"session-client-only"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	clientReader := bufio.NewReader(clientConn)
+	helloReply, err := readAcpWireFrame(clientReader)
+	if err != nil || helloReply.Type != "hello" {
+		t.Fatalf("hello reply = %#v, %v", helloReply, err)
+	}
+	clientDisconnected := make(chan struct{})
+	go func() {
+		defer close(clientDisconnected)
+		for {
+			if _, err := readAcpWireFrame(clientReader); err != nil {
+				return
+			}
+		}
+	}()
+
+	server := newMuxServer("fast-close")
+	server.trackInProcessAcpBridge(bridge)
+	server.windows = []*muxWindow{
+		{
+			id:                  "@1",
+			index:               0,
+			nativeAcpBridgeID:   bridge.id,
+			nativeAcpProviderID: "test:agent",
+			lastActivity:        time.Now(),
+		},
+	}
+	server.activeID = "@1"
+
+	started := time.Now()
+	shouldShutdown, err := server.closeWindow("@1")
+	elapsed := time.Since(started)
+	if err != nil {
+		t.Fatalf("closeWindow = %v, want nil", err)
+	}
+	if !shouldShutdown {
+		t.Fatal("closing the last window did not request shutdown")
+	}
+	if len(server.snapshots()) != 0 {
+		t.Fatalf("snapshots after close = %d, want 0", len(server.snapshots()))
+	}
+	if elapsed >= 750*time.Millisecond {
+		t.Fatalf("closeWindow took %v; expected it to return before the 2s provider SIGTERM grace", elapsed)
+	}
+
+	// Attached clients are cancelled immediately instead of waiting for SIGKILL.
+	select {
+	case <-clientDisconnected:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("attached client stayed open during provider shutdown")
+	}
+
+	// The bridge is already marked stopped and preserves both resumeSessionID
+	// and client-reported open sessions while its provider exits.
+	if info, err := acpBridgeStatus(bridge.id); err == nil {
+		if info.State != "stopped" {
+			t.Fatalf("bridge state immediately after close = %q, want stopped", info.State)
+		}
+		if !acpBridgeMatchesSession(info, "test:agent", "session-slow") {
+			t.Fatalf("stopping bridge lost resume session identity: %#v", info)
+		}
+		if !acpBridgeMatchesSession(info, "test:agent", "session-client-only") {
+			t.Fatalf("stopping bridge lost client open session identity: %#v", info)
+		}
+	}
+
+	// Starting an unrelated session does not wait for the stopping provider.
+	otherStart := time.Now()
+	existing, unlockOther, err := claimAcpSessionStart(context.Background(), "test:agent", "session-unrelated", "")
+	if err != nil || existing != nil {
+		t.Fatalf("unrelated session claim = %#v, %v", existing, err)
+	}
+	unlockOther()
+	if time.Since(otherStart) >= 500*time.Millisecond {
+		t.Fatalf("unrelated session claim waited %v on a stopping bridge", time.Since(otherStart))
+	}
+
+	// Reopening the SAME session waits until the stopping provider finishes
+	// exiting so two processes never touch the same session files concurrently.
+	reopenExisting, unlockReopen, err := claimAcpSessionStart(context.Background(), "test:agent", "session-client-only", "")
+	if err != nil || reopenExisting != nil {
+		t.Fatalf("same-session claim after close = %#v, %v", reopenExisting, err)
+	}
+	unlockReopen()
+	if _, statErr := os.Lstat(socket); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("old bridge socket still exists after same-session claim returned: %v", statErr)
+	}
+	if got := probeAcpBridgeLifetime(socket); got != acpBridgeLifetimeAbsent {
+		t.Fatalf("old bridge lifetime after same-session claim = %v, want absent", got)
+	}
+
+	// Verify server.close() also waits for any background bridge teardown.
+	bridge2, err := startAcpBridgeInProcess(
+		context.Background(),
+		"test:agent",
+		"Slow Agent 2",
+		"trap '' TERM; sleep 30",
+		dir,
+		nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	socket2, err := acpSocketPath(bridge2.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server.trackInProcessAcpBridge(bridge2)
+	server.windows = []*muxWindow{
+		{
+			id:                  "@2",
+			index:               0,
+			nativeAcpBridgeID:   bridge2.id,
+			nativeAcpProviderID: "test:agent",
+			lastActivity:        time.Now(),
+		},
+	}
+	server.activeID = "@2"
+	close2Start := time.Now()
+	if _, err := server.closeWindow("@2"); err != nil {
+		t.Fatalf("closeWindow(@2) = %v", err)
+	}
+	if time.Since(close2Start) >= 750*time.Millisecond {
+		t.Fatalf("closeWindow(@2) took %v, expected immediate return", time.Since(close2Start))
+	}
+	server.close()
+	if _, statErr := os.Lstat(socket2); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("bridge2 socket still exists after server.close(): %v", statErr)
+	}
+	if got := probeAcpBridgeLifetime(socket2); got != acpBridgeLifetimeAbsent {
+		t.Fatalf("bridge2 lifetime after server.close() = %v, want absent", got)
 	}
 }
