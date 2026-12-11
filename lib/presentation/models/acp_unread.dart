@@ -251,6 +251,7 @@ final class AcpLastSeenMarker {
           .firstOrNull
           ?.order;
     }
+    if (toolCallId == null && role == null) return null;
     final kind = toolCallId != null ? _toolKind : role!.name;
     final byId = <(int, int)>[];
     final byPrefix = <(int, int)>[];

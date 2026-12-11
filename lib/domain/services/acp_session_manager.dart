@@ -6115,6 +6115,13 @@ class _PendingQueueOp {
   String get op => message['op']! as String;
 }
 
+/// Rollback metadata for a model change recorded when a turn starts.
+typedef _TurnModelChange = ({
+  AcpActiveModel? activeModel,
+  AcpActiveModel? previousModel,
+  int? changeOrder,
+});
+
 /// A prompt the bridge sent from its queue, until its turn is reported.
 class _BridgeTurn {
   _BridgeTurn({
@@ -6123,6 +6130,7 @@ class _BridgeTurn {
     required this.outputAtDispatch,
     required this.turnToken,
     this.queued,
+    this.modelChange,
   });
 
   final String sharedId;
@@ -6134,6 +6142,9 @@ class _BridgeTurn {
 
   /// The prompt as this chat had it queued, when it did.
   final _QueuedAcpPrompt? queued;
+
+  /// Model transition recorded when this turn started, for refusal rollback.
+  final _TurnModelChange? modelChange;
 }
 
 final class _ConcurrentV1Turn {
@@ -7338,6 +7349,12 @@ class _SessionController {
   // A prompt from outside this client arrived while its own turn ran. Queued
   // prompts wait until its turn is known to have ended.
   var _remotePromptCrossedOwnTurn = false;
+  // Message ID of the crossed remote prompt so a confirmed model transition
+  // can be inserted immediately before it.
+  String? _crossedRemotePromptMessageId;
+  // Re-establish the in-use model baseline from the next remote history or
+  // setup restore after a detach, reconnect, or history reload.
+  var _reseedActiveModelFromRemote = false;
   // Questions to the bridge, still unanswered, about whether such a turn runs.
   var _crossedRemotePromptChecks = 0;
   // Prompts other devices sent while this one was loading the conversation.
@@ -7349,6 +7366,9 @@ class _SessionController {
   // The latest prompts shown for other devices, by the ID of the request
   // that carried each, for a steer the agent then declines.
   final _peerPromptMessageIds = <Object, String>{};
+  // Model transitions recorded for peer/bridge prompts, keyed by request ID,
+  // so a withdrawn or pre-admission refused prompt rolls back cleanly.
+  final _peerPromptModelChanges = <Object, _TurnModelChange>{};
   static const _maxPeerPromptMessageIds = 32;
   StreamSubscription<void>? _backgroundWorkChangesSub;
   StreamSubscription<AcpSessionSetupResult>? _sessionSetupsSub;
@@ -7959,6 +7979,8 @@ class _SessionController {
         !_detachedTurnInFlight &&
         _state.promptStatus == AcpPromptStatus.idle;
     _applyReceivedSessionUpdates();
+    final peerModelChange = _peerPromptModelChanges.remove(done.requestId);
+    final turnModelChange = turn.modelChange ?? peerModelChange;
     final queued = turn.queued;
     if (result != null) {
       if (running) {
@@ -7992,6 +8014,10 @@ class _SessionController {
       // conversation above that output. One it refused outright comes out.
       final refused = _rootOutputRevision == turn.outputAtDispatch;
       final messageId = turn.messageId;
+      final rollbackModel = refused && turnModelChange != null;
+      if (rollbackModel && turnModelChange.changeOrder != null) {
+        _timelineBuilder.removeModelChange(turnModelChange.changeOrder!);
+      }
       final timeline = refused && messageId != null
           ? _timelineBuilder.removeLocalUserPrompt(messageId)
           : _timelineBuilder.snapshot();
@@ -7999,6 +8025,8 @@ class _SessionController {
       if (running || justEnded) {
         if (running) _stopDetachedTurnMonitor();
         _backgroundWork.endAgentTurn();
+        final restoreModel =
+            rollbackModel && _state.activeModel == turnModelChange.activeModel;
         _update(
           (s) => s.copyWith(
             backgroundWork: _effectiveBackgroundWork(),
@@ -8007,12 +8035,26 @@ class _SessionController {
                 : s.status,
             pendingAuthentication: mapped.kind.requiresAuthentication,
             promptStatus: AcpPromptStatus.idle,
+            activeModel: restoreModel ? turnModelChange.previousModel : null,
+            clearActiveModel:
+                restoreModel && turnModelChange.previousModel == null,
             error: mapped,
             timeline: timeline,
           ),
+          syncActiveModel: !restoreModel,
         );
       } else if (refused) {
-        _update((s) => s.copyWith(timeline: timeline));
+        final restoreModel =
+            rollbackModel && _state.activeModel == turnModelChange.activeModel;
+        _update(
+          (s) => s.copyWith(
+            activeModel: restoreModel ? turnModelChange.previousModel : null,
+            clearActiveModel:
+                restoreModel && turnModelChange.previousModel == null,
+            timeline: timeline,
+          ),
+          syncActiveModel: !restoreModel,
+        );
       }
       if (queued != null && !queued.completer.isCompleted) {
         queued.completer.completeError(
@@ -8031,6 +8073,8 @@ class _SessionController {
   void _settleBridgeTurns() {
     final turns = _bridgeTurns.values.toList();
     _bridgeTurns.clear();
+    _peerPromptModelChanges.clear();
+    _crossedRemotePromptMessageId = null;
     for (final turn in turns) {
       final queued = turn.queued;
       if (queued != null && !queued.completer.isCompleted) {
@@ -8126,10 +8170,21 @@ class _SessionController {
       return;
     }
     final messageId = _peerPromptMessageIds.remove(withdrawn.requestId);
-    final queued = _bridgeTurns.remove(withdrawn.requestId)?.queued;
-    if (messageId == null) return;
+    final peerModelChange = _peerPromptModelChanges.remove(withdrawn.requestId);
+    final bridgeTurn = _bridgeTurns.remove(withdrawn.requestId);
+    final modelChange = peerModelChange ?? bridgeTurn?.modelChange;
+    final queued = bridgeTurn?.queued;
+    if (messageId != null && _crossedRemotePromptMessageId == messageId) {
+      _crossedRemotePromptMessageId = null;
+    }
+    if (messageId == null && modelChange == null) return;
     _applyReceivedSessionUpdates();
-    var timeline = _timelineBuilder.removeLocalUserPrompt(messageId);
+    if (modelChange?.changeOrder case final order?) {
+      _timelineBuilder.removeModelChange(order);
+    }
+    var timeline = messageId != null
+        ? _timelineBuilder.removeLocalUserPrompt(messageId)
+        : _timelineBuilder.snapshot();
     if (queued != null && !_promptQueue.contains(queued)) {
       // The bridge could not send it, so it is first in its queue again.
       queued.home = _QueueHome.bridge;
@@ -8144,7 +8199,16 @@ class _SessionController {
     }
     // A conversation still loading is published when it has loaded.
     if (_historyReplayPublicationHeld) return;
-    _update((s) => s.copyWith(timeline: timeline));
+    final restoreModel =
+        modelChange != null && _state.activeModel == modelChange.activeModel;
+    _update(
+      (s) => s.copyWith(
+        activeModel: restoreModel ? modelChange.previousModel : null,
+        clearActiveModel: restoreModel && modelChange.previousModel == null,
+        timeline: timeline,
+      ),
+      syncActiveModel: !restoreModel,
+    );
   }
 
   /// Starts holding the conversation's publication while it loads.
@@ -8255,7 +8319,7 @@ class _SessionController {
     // show, and its turn runs all the same.
     if (messageId == null && content.isNotEmpty) {
       if (peer == null) {
-        _timelineBuilder.appendLocalUserPrompt(content);
+        messageId = _timelineBuilder.appendLocalUserPrompt(content);
       } else {
         // The agent may not have echoed this client's own prompt yet.
         messageId = _timelineBuilder.appendPeerUserPrompt(content);
@@ -8267,6 +8331,12 @@ class _SessionController {
         _peerPromptMessageIds.remove(_peerPromptMessageIds.keys.first);
       }
       _peerPromptMessageIds[requestId] = messageId;
+    }
+    if (requestId != null && turnModelChange != null) {
+      while (_peerPromptModelChanges.length >= _maxPeerPromptMessageIds) {
+        _peerPromptModelChanges.remove(_peerPromptModelChanges.keys.first);
+      }
+      _peerPromptModelChanges[requestId] = turnModelChange;
     }
     if (!ownTurnRunning) _activeTurnToken++;
     if (queueId != null && requestId != null) {
@@ -8280,6 +8350,7 @@ class _SessionController {
         outputAtDispatch: _rootOutputRevision,
         turnToken: _activeTurnToken,
         queued: queued,
+        modelChange: turnModelChange,
       );
     }
     _update(
@@ -8301,6 +8372,7 @@ class _SessionController {
     // for once the response is in.
     if (ownTurnRunning) {
       _remotePromptCrossedOwnTurn = true;
+      _crossedRemotePromptMessageId ??= messageId;
       return;
     }
     _startDetachedTurnMonitor(refreshSetup: false);
@@ -8313,6 +8385,8 @@ class _SessionController {
     // Another of this client's turns may have started; it ends here too.
     if (!_remotePromptCrossedOwnTurn || _promptActive) return;
     _remotePromptCrossedOwnTurn = false;
+    final crossedMessageId = _crossedRemotePromptMessageId;
+    _crossedRemotePromptMessageId = null;
     final watched = attachment;
     bool usable() =>
         !_disposed &&
@@ -8350,7 +8424,10 @@ class _SessionController {
       return;
     }
     _activeTurnToken++;
-    final turnModelChange = _beginTurnModel(recordChange: true);
+    final turnModelChange = _beginTurnModel(
+      recordChange: true,
+      beforeMessageId: crossedMessageId,
+    );
     _update(
       (s) => s.copyWith(
         activeModel: turnModelChange.activeModel,
@@ -9565,6 +9642,7 @@ class _SessionController {
       );
       loadingTimeline = ownTimeline;
       _loadingTimelineBuilder = ownTimeline;
+      _reseedActiveModelFromRemote = true;
       _loadingChildLabels = <String, AcpChildLabel>{};
       _deferredLoadLabelFields =
           <String, ({bool needsTitle, bool needsDescription})>{};
@@ -9855,6 +9933,7 @@ class _SessionController {
             ? s.availableCommands
             : _bounded(result.availableCommands!, _maxSessionListEntries),
       ),
+      fromRemoteBaseline: true,
     );
   }
 
@@ -10978,7 +11057,7 @@ class _SessionController {
     if (!_historyReplayPublicationHeld) return;
     _state = _state.copyWith(timeline: _timelineBuilder.snapshot());
     _historyReplayPublicationHeld = false;
-    _syncActiveModelMetadata();
+    _syncActiveModelMetadata(fromRemote: true);
   }
 
   Future<void> _drainHistoryReplayNotifications() async {
@@ -11194,170 +11273,179 @@ class _SessionController {
           break;
       }
     }
-    _update((s) {
-      var next = s.copyWith(lastActivityAt: _clock());
-      if (update is AcpNoticeUpdate) {
-        if (update.title.trim().isNotEmpty) {
-          next = next.copyWith(notices: _enqueueNotice(next.notices, update));
+    final remoteModelUpdate =
+        notification.sessionId == _key.acpSessionId &&
+        (update is AcpConfigOptionsUpdate || update is AcpCurrentModelUpdate);
+    _update(
+      (s) {
+        var next = s.copyWith(lastActivityAt: _clock());
+        if (update is AcpNoticeUpdate) {
+          if (update.title.trim().isNotEmpty) {
+            next = next.copyWith(notices: _enqueueNotice(next.notices, update));
+          }
+          return next;
         }
-        return next;
-      }
-      // Child config, usage and lifecycle updates never change root controls.
-      if (notification.sessionId != _key.acpSessionId) return next;
-      switch (update) {
-        case AcpNoticeUpdate():
-        case AcpActivityUpdate():
-          break;
-        case AcpPlanUpdate(:final entries):
-          next = next.copyWith(plan: _bounded(entries, _maxSessionListEntries));
-        case AcpAvailableCommandsUpdate(:final commands):
-          next = next.copyWith(
-            availableCommands: _bounded(commands, _maxSessionListEntries),
-          );
-        case AcpConfigOptionsUpdate(:final options):
-          if (!_isActivelyLoadingSession && !notification.isReplay) {
-            _sessionSetupChangeCount++;
-          }
-          final reported = _bounded(options, _maxSessionListEntries);
-          // The bridge passes on the agent's answer to a change another
-          // device asked for, and names the change. That choice is now the
-          // one waiting for the turn to end, in place of one made here.
-          if (update.requestedConfig case (:final configId, :final value)?
-              when !_isActivelyLoadingSession && !notification.isReplay) {
-            _noteConfigChoice(
-              configId,
-              value,
-              reported,
-              duringTurn: next.promptStatus != AcpPromptStatus.idle,
-            );
-          }
-          next = next.copyWith(
-            configOptions: _withDeferredConfigValues(reported),
-            deferredConfigOptionIds: _deferredConfigValues.keys.toSet(),
-          );
-        case AcpUsageUpdate():
-          next = next.copyWith(usage: update);
-        case AcpCurrentModeUpdate(:final modeId):
-          if (!_isActivelyLoadingSession && !notification.isReplay) {
-            _sessionSetupChangeCount++;
-          }
-          final modes = next.modeState;
-          if (modes != null) {
+        // Child config, usage and lifecycle updates never change root controls.
+        if (notification.sessionId != _key.acpSessionId) return next;
+        switch (update) {
+          case AcpNoticeUpdate():
+          case AcpActivityUpdate():
+            break;
+          case AcpPlanUpdate(:final entries):
             next = next.copyWith(
-              modeState: AcpSessionModeState(
-                currentModeId: modeId,
-                availableModes: modes.availableModes,
-                meta: modes.meta,
-                extensions: modes.extensions,
-              ),
+              plan: _bounded(entries, _maxSessionListEntries),
             );
-          }
-        case AcpCurrentModelUpdate(:final modelId):
-          final models = next.modelState;
-          if (models != null) {
+          case AcpAvailableCommandsUpdate(:final commands):
             next = next.copyWith(
-              modelState: AcpModelState(
-                currentModelId: modelId,
-                availableModels: models.availableModels,
-                meta: models.meta,
-                extensions: models.extensions,
-              ),
+              availableCommands: _bounded(commands, _maxSessionListEntries),
             );
-          }
-        case AcpSessionInfoUpdate(
-          :final hasTitle,
-          :final title,
-          :final hasUpdatedAt,
-          :final updatedAt,
-        ):
-          final isHistorical =
-              notification.isReplay ||
-              notification.meta['isReplay'] == true ||
-              notification.update.meta['isReplay'] == true ||
-              _historicalNotifications[notification] == true;
-          var changed = false;
-          if (hasTitle) {
-            next = title == null
-                ? next.copyWith(clearTitle: true)
-                : next.copyWith(title: title);
-            changed = true;
-          }
-          if (hasUpdatedAt) {
-            if (updatedAt == null) {
-              // Explicit `updatedAt: null` clears the agent timestamp without
-              // making an old session appear newly active locally.
-              next = next.copyWith(
-                clearSessionUpdatedAt: true,
-                lastActivityAt: s.lastActivityAt,
+          case AcpConfigOptionsUpdate(:final options):
+            if (!_isActivelyLoadingSession && !notification.isReplay) {
+              _sessionSetupChangeCount++;
+            }
+            final reported = _bounded(options, _maxSessionListEntries);
+            // The bridge passes on the agent's answer to a change another
+            // device asked for, and names the change. That choice is now the
+            // one waiting for the turn to end, in place of one made here.
+            if (update.requestedConfig case (:final configId, :final value)?
+                when !_isActivelyLoadingSession && !notification.isReplay) {
+              _noteConfigChoice(
+                configId,
+                value,
+                reported,
+                duringTurn: next.promptStatus != AcpPromptStatus.idle,
               );
+            }
+            next = next.copyWith(
+              configOptions: _withDeferredConfigValues(reported),
+              deferredConfigOptionIds: _deferredConfigValues.keys.toSet(),
+            );
+          case AcpUsageUpdate():
+            next = next.copyWith(usage: update);
+          case AcpCurrentModeUpdate(:final modeId):
+            if (!_isActivelyLoadingSession && !notification.isReplay) {
+              _sessionSetupChangeCount++;
+            }
+            final modes = next.modeState;
+            if (modes != null) {
+              next = next.copyWith(
+                modeState: AcpSessionModeState(
+                  currentModeId: modeId,
+                  availableModes: modes.availableModes,
+                  meta: modes.meta,
+                  extensions: modes.extensions,
+                ),
+              );
+            }
+          case AcpCurrentModelUpdate(:final modelId):
+            final models = next.modelState;
+            if (models != null) {
+              next = next.copyWith(
+                modelState: AcpModelState(
+                  currentModelId: modelId,
+                  availableModels: models.availableModels,
+                  meta: models.meta,
+                  extensions: models.extensions,
+                ),
+              );
+            }
+          case AcpSessionInfoUpdate(
+            :final hasTitle,
+            :final title,
+            :final hasUpdatedAt,
+            :final updatedAt,
+          ):
+            final isHistorical =
+                notification.isReplay ||
+                notification.meta['isReplay'] == true ||
+                notification.update.meta['isReplay'] == true ||
+                _historicalNotifications[notification] == true;
+            var changed = false;
+            if (hasTitle) {
+              next = title == null
+                  ? next.copyWith(clearTitle: true)
+                  : next.copyWith(title: title);
               changed = true;
-            } else if (!isHistorical) {
-              final now = _clock();
-              final clamped = updatedAt.isAfter(now) ? now : updatedAt;
-              next = next.copyWith(sessionUpdatedAt: clamped);
-              changed = true;
-            } else {
+            }
+            if (hasUpdatedAt) {
+              if (updatedAt == null) {
+                // Explicit `updatedAt: null` clears the agent timestamp without
+                // making an old session appear newly active locally.
+                next = next.copyWith(
+                  clearSessionUpdatedAt: true,
+                  lastActivityAt: s.lastActivityAt,
+                );
+                changed = true;
+              } else if (!isHistorical) {
+                final now = _clock();
+                final clamped = updatedAt.isAfter(now) ? now : updatedAt;
+                next = next.copyWith(sessionUpdatedAt: clamped);
+                changed = true;
+              } else {
+                next = next.copyWith(lastActivityAt: s.lastActivityAt);
+              }
+            } else if (isHistorical) {
               next = next.copyWith(lastActivityAt: s.lastActivityAt);
             }
-          } else if (isHistorical) {
-            next = next.copyWith(lastActivityAt: s.lastActivityAt);
-          }
-          if (changed) {
-            _scheduleRecentPersistence();
-          }
-        // A replayed or reloaded list is stale: a loaded session starts with
-        // none, and the agent sends a fresh list for it.
-        // History was dropped on arrival (_onSessionUpdate).
-        case AcpPromptSuggestionsUpdate(:final suggestions)
-            when !notification.isReplay:
-          next = next.copyWith(
-            promptSuggestions: suggestions.length <= _maxPromptSuggestions
-                ? suggestions
-                : suggestions.sublist(0, _maxPromptSuggestions),
-          );
-        case AcpPromptSuggestionsUpdate():
-        // Cursors are tracked by the timeline, which owns their anchors.
-        case AcpCursorUpdate():
-        case AcpContentChunkUpdate():
-        case AcpMessageUpdate():
-        case AcpToolCallUpdate():
-        case AcpToolCallContentChunkUpdate():
-        case AcpTerminalUpdate():
-        case AcpTerminalOutputChunkUpdate():
-        case AcpReplayCompleteUpdate():
-        case AcpUnknownSessionUpdate():
-          break;
-        case AcpStateUpdate(
-          :final state,
-          :final stopReason,
-          :final usage,
-          :final background,
-        ):
-          final previousApplied = _appliedRootExecutionState;
-          _appliedRootExecutionState = state;
-          final distinctTurnCompletedWithoutUsage =
-              !notification.isReplay &&
-              _historicalNotifications[notification] != true &&
-              state == AcpSessionExecutionState.idle &&
-              usage == null &&
-              (previousApplied == AcpSessionExecutionState.running ||
-                  previousApplied == AcpSessionExecutionState.requiresAction);
-          if (distinctTurnCompletedWithoutUsage) {
-            _hadCompletedTurn = true;
-          }
-          next = next.copyWith(
-            lastTurnUsage: usage,
-            clearLastTurnUsage: distinctTurnCompletedWithoutUsage,
-            v2BackgroundWork: background == null
-                ? next.v2BackgroundWork
-                : _bounded(background, _maxSessionListEntries),
-            lastStopReason: state == AcpSessionExecutionState.idle
-                ? (stopReason ?? next.lastStopReason)
-                : next.lastStopReason,
-          );
-      }
-      return next;
-    }, notifyManager: false);
+            if (changed) {
+              _scheduleRecentPersistence();
+            }
+          // A replayed or reloaded list is stale: a loaded session starts with
+          // none, and the agent sends a fresh list for it.
+          // History was dropped on arrival (_onSessionUpdate).
+          case AcpPromptSuggestionsUpdate(:final suggestions)
+              when !notification.isReplay:
+            next = next.copyWith(
+              promptSuggestions: suggestions.length <= _maxPromptSuggestions
+                  ? suggestions
+                  : suggestions.sublist(0, _maxPromptSuggestions),
+            );
+          case AcpPromptSuggestionsUpdate():
+          // Cursors are tracked by the timeline, which owns their anchors.
+          case AcpCursorUpdate():
+          case AcpContentChunkUpdate():
+          case AcpMessageUpdate():
+          case AcpToolCallUpdate():
+          case AcpToolCallContentChunkUpdate():
+          case AcpTerminalUpdate():
+          case AcpTerminalOutputChunkUpdate():
+          case AcpReplayCompleteUpdate():
+          case AcpUnknownSessionUpdate():
+            break;
+          case AcpStateUpdate(
+            :final state,
+            :final stopReason,
+            :final usage,
+            :final background,
+          ):
+            final previousApplied = _appliedRootExecutionState;
+            _appliedRootExecutionState = state;
+            final distinctTurnCompletedWithoutUsage =
+                !notification.isReplay &&
+                _historicalNotifications[notification] != true &&
+                state == AcpSessionExecutionState.idle &&
+                usage == null &&
+                (previousApplied == AcpSessionExecutionState.running ||
+                    previousApplied == AcpSessionExecutionState.requiresAction);
+            if (distinctTurnCompletedWithoutUsage) {
+              _hadCompletedTurn = true;
+            }
+            next = next.copyWith(
+              lastTurnUsage: usage,
+              clearLastTurnUsage: distinctTurnCompletedWithoutUsage,
+              v2BackgroundWork: background == null
+                  ? next.v2BackgroundWork
+                  : _bounded(background, _maxSessionListEntries),
+              lastStopReason: state == AcpSessionExecutionState.idle
+                  ? (stopReason ?? next.lastStopReason)
+                  : next.lastStopReason,
+            );
+        }
+        return next;
+      },
+      notifyManager: false,
+      fromRemoteBaseline: remoteModelUpdate,
+    );
   }
 
   static const _maxNotices = 5;
@@ -12114,12 +12202,7 @@ class _SessionController {
     Object? requestId,
     _ConcurrentV1Turn? turn,
     int seq = 0,
-    ({
-      AcpActiveModel? activeModel,
-      AcpActiveModel? previousModel,
-      int? changeOrder,
-    })?
-    modelChange,
+    _TurnModelChange? modelChange,
   }) {
     if (error is AcpRemoteException &&
         AcpCopilotEventBridge.isDeadSessionError(error)) {
@@ -12233,6 +12316,7 @@ class _SessionController {
                 rollbackModel && modelChange.previousModel == null,
             timeline: rolledBackTimeline,
           ),
+          syncActiveModel: !rollbackModel,
         );
       }
       if (turn.finish(seq) && !turn.detachedOrigin) {
@@ -12253,6 +12337,7 @@ class _SessionController {
           error: mapped,
           timeline: rolledBackTimeline,
         ),
+        syncActiveModel: !rollbackModel,
       );
     }
     if (!queued.completer.isCompleted) {
@@ -13468,6 +13553,7 @@ class _SessionController {
     required Object value,
   }) async {
     _sessionSetupChangeCount++;
+    _reseedActiveModelFromRemote = false;
     final preChangeActiveModel =
         _state.activeModel == null &&
             _state.promptStatus != AcpPromptStatus.idle
@@ -13573,12 +13659,11 @@ class _SessionController {
 
   /// Locks the in-use model for a turn that is about to start and records a
   /// timeline model-change marker when the model changed since the prior turn.
-  ({
-    AcpActiveModel? activeModel,
-    AcpActiveModel? previousModel,
-    int? changeOrder,
-  })
-  _beginTurnModel({required bool recordChange}) {
+  _TurnModelChange _beginTurnModel({
+    required bool recordChange,
+    String? beforeMessageId,
+  }) {
+    _reseedActiveModelFromRemote = false;
     final previousModel = _state.activeModel;
     final nextModel = _resolveReportedModel(_state);
     if (nextModel == null) {
@@ -13598,6 +13683,7 @@ class _SessionController {
         modelLabel: nextModel.label,
         previousModelId: previousModel.id,
         modelId: nextModel.id,
+        beforeMessageId: beforeMessageId,
       );
     }
     return (
@@ -13608,17 +13694,27 @@ class _SessionController {
   }
 
   /// Seeds [AcpSessionState.activeModel] once a session has conversation
-  /// history or an active turn, or refreshes its display label when the same
-  /// model identifier gains a human-readable name later in setup.
-  void _syncActiveModelMetadata() {
+  /// history or an active turn, refreshes its display label when the same
+  /// model identifier gains a human-readable name later in setup, or
+  /// re-establishes the baseline from remote state after a detach/reload.
+  void _syncActiveModelMetadata({bool fromRemote = false}) {
     if (_isActivelyLoadingSession || _historyReplayPublicationHeld) return;
     final reported = _resolveReportedModel(_state);
     if (reported == null) return;
+    final hasActivity =
+        _state.promptStatus != AcpPromptStatus.idle ||
+        _state.timeline.entries.isNotEmpty ||
+        _state.lastTurnUsage != null;
+    if (_reseedActiveModelFromRemote && fromRemote && hasActivity) {
+      _reseedActiveModelFromRemote = false;
+      if (_state.activeModel != reported) {
+        _state = _state.copyWith(activeModel: reported);
+      }
+      return;
+    }
     final current = _state.activeModel;
     if (current == null) {
-      if (_state.promptStatus != AcpPromptStatus.idle ||
-          _state.timeline.entries.isNotEmpty ||
-          _state.lastTurnUsage != null) {
+      if (hasActivity) {
         _state = _state.copyWith(activeModel: reported);
       }
       return;
@@ -13651,6 +13747,7 @@ class _SessionController {
 
   Future<void> setModel(String modelId) async {
     _sessionSetupChangeCount++;
+    _reseedActiveModelFromRemote = false;
     if (_state.activeModel == null &&
         _state.promptStatus != AcpPromptStatus.idle) {
       final snapshot = _resolveReportedModel(_state);
@@ -14041,6 +14138,7 @@ class _SessionController {
       _subscribeCapabilityRequests();
       final remoteTurnRunning = remoteBridge.inFlightTurnCount > 0;
       if (remoteTurnRunning) _activeTurnToken++;
+      _reseedActiveModelFromRemote = true;
       final restoredStatus =
           priorStatus == AcpConnectionStatus.authenticationRequired
           ? AcpConnectionStatus.authenticationRequired
@@ -14199,6 +14297,7 @@ class _SessionController {
       ),
     );
     _setupStatus = AcpConnectionStatus.connecting;
+    _reseedActiveModelFromRemote = true;
     try {
       _subscribeTransport();
       _subscribeSessionNotifications();
@@ -14255,7 +14354,7 @@ class _SessionController {
           clearError: promoted,
           clearDetachReason: promoted,
         );
-      });
+      }, fromRemoteBaseline: !detachedTurnRunning);
       if (_backgroundIngest) setBackgroundIngest(background: false);
       _showHeldPeerPrompts();
       if (detachedTurnRunning) {
@@ -14477,6 +14576,7 @@ class _SessionController {
     final reconnected = connected && !_queueTransportConnected;
     _queueTransportConnected = connected;
     if (reconnected) {
+      _reseedActiveModelFromRemote = true;
       // The bridge may not have read what was last written to the
       // connection this one replaces.
       scheduleMicrotask(() {
@@ -14817,6 +14917,8 @@ class _SessionController {
     AcpSessionState Function(AcpSessionState) transform, {
     AcpSessionKey? key,
     bool notifyManager = true,
+    bool syncActiveModel = true,
+    bool fromRemoteBaseline = false,
   }) {
     final previousStatus = _state.status;
     final previousNeedsAuth =
@@ -14833,7 +14935,9 @@ class _SessionController {
       _deferredConfigValues.clear();
       _state = _state.copyWith(deferredConfigOptionIds: const <String>{});
     }
-    _syncActiveModelMetadata();
+    if (syncActiveModel) {
+      _syncActiveModelMetadata(fromRemote: fromRemoteBaseline);
+    }
     final nextNeedsAuth =
         _state.status == AcpConnectionStatus.authenticationRequired ||
         (_state.error?.kind.requiresAuthentication ?? false);

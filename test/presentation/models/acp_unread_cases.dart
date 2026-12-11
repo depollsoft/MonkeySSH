@@ -956,6 +956,34 @@ void registerAcpUnreadTests() {
       expect(acpChangedSince(marker, back), isTrue);
       expect(_unread(marker, back)?.digest?.replies, 1);
     });
+
+    test(
+      'a model-change entry as last-seen marker falls back cleanly on reload',
+      () {
+        final marker = AcpLastSeenMarker.of(
+          _timeline([
+            _user(0, 'First'),
+            _agent(1, 'Done.'),
+            const d.AcpModelChangeEntry(
+              order: 2,
+              previousModelLabel: 'Claude Opus 4.6',
+              modelLabel: 'Claude Sonnet 4.6',
+            ),
+          ], source: Object()),
+        )!;
+        final rebuilt = _timeline([
+          _user(0, 'First'),
+          _agent(1, 'Done.'),
+          _user(2, 'Second'),
+          _agent(3, 'Next reply.'),
+        ], source: Object());
+
+        expect(marker.relocateIn(rebuilt.entries), isNull);
+        final state = _unread(marker, rebuilt)!;
+        expect(state.earlierHistoryUnavailable, isTrue);
+        expect(state.digest, isNull);
+      },
+    );
   });
 
   group('acpSeenSnapshot', () {

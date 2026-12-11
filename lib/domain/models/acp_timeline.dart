@@ -1750,7 +1750,9 @@ class AcpTimelineBuilder {
     return messageId;
   }
 
-  /// Appends a model-change marker at the current conversation tail.
+  /// Appends a model-change marker at the current conversation tail, or
+  /// inserts it immediately before the user message identified by
+  /// [beforeMessageId] when present.
   ///
   /// Returns the entry's [AcpModelChangeEntry.order] so callers can roll it
   /// back if a prompt fails before admission.
@@ -1759,6 +1761,7 @@ class AcpTimelineBuilder {
     required String modelLabel,
     String? previousModelId,
     String? modelId,
+    String? beforeMessageId,
   }) {
     final order = _nextOrder++;
     final entry = AcpModelChangeEntry(
@@ -1770,8 +1773,21 @@ class AcpTimelineBuilder {
       changedAt: _clock(),
     );
     _totalBytes += approximateTimelineEntryBytes(entry);
-    _entries.add(entry);
-    _openMessages.remove(null);
+    final insertIndex = beforeMessageId == null
+        ? -1
+        : _entries.indexWhere(
+            (candidate) =>
+                candidate is AcpMessageEntry &&
+                candidate.role == AcpMessageRole.user &&
+                candidate.messageId == beforeMessageId,
+          );
+    if (insertIndex >= 0) {
+      _entries.insert(insertIndex, entry);
+      _rebuildIndexes();
+    } else {
+      _entries.add(entry);
+      _openMessages.remove(null);
+    }
     _enforceLimits();
     return order;
   }
