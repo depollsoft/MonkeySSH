@@ -1402,6 +1402,101 @@ void registerDomainServicesMonkeymuxServiceTests() {
         },
       );
 
+      test('confirmedWindowSnapshot advances version when window_list arrives before window_closed', () async {
+        final client = MockSshClient();
+        final installer = _MockMonkeyMuxInstaller();
+        final session = _buildSession(client);
+        final output = StreamController<Uint8List>();
+        final control = _buildSilentControlSession(output);
+        when(() => installer.ensureInstalled(session))
+            .thenAnswer((_) async => _fakeInstallation);
+        when(() => client.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((_) async => control);
+
+        void send(Map<String, Object?> frame) {
+          output.add(Uint8List.fromList(utf8.encode('${jsonEncode(frame)}\n')));
+        }
+
+        when(() => control.write(any())).thenAnswer((invocation) {
+          final data = invocation.positionalArguments.single as List<int>;
+          final request = jsonDecode(utf8.decode(data)) as Map<String, Object?>;
+          if (request['type'] == 'list_windows') {
+            send({
+              'id': request['id'],
+              'type': 'window_list',
+              'status': 'ok',
+              'serverId': 'srv-1',
+              'orderRevision': 1,
+              'stateRevision': 1,
+              'windows': [
+                {
+                  'index': 0,
+                  'id': '@1',
+                  'name': 'shell',
+                  'active': false,
+                  'command': 'zsh',
+                },
+                {
+                  'index': 1,
+                  'id': '@2',
+                  'name': 'Claude',
+                  'active': true,
+                  'command': 'monkeymux',
+                  'nativeAcpBridgeId': '0123456789abcdef0123456789abcdef',
+                  'nativeAcpProviderId': 'claude-agent',
+                },
+              ],
+            });
+          } else if (request['type'] == 'close_window') {
+            send({
+              'type': 'window_list',
+              'status': 'ok',
+              'serverId': 'srv-1',
+              'orderRevision': 2,
+              'stateRevision': 2,
+              'windows': [
+                {
+                  'index': 0,
+                  'id': '@1',
+                  'name': 'shell',
+                  'active': true,
+                  'command': 'zsh',
+                },
+              ],
+            });
+            send({
+              'id': request['id'],
+              'type': 'window_closed',
+              'status': 'ok',
+            });
+          }
+        });
+
+        final service = MonkeyMuxService(
+          installer: installer,
+          agentSessionMetadataPeriodicRefreshInterval: Duration.zero,
+        );
+        final sub = service.watchWindowChanges(session, 'work').listen((_) {});
+        addTearDown(() async {
+          await sub.cancel();
+          await service.clearCache(session.connectionId);
+          await output.close();
+        });
+
+        expect(service.confirmedWindowSnapshot(session, 'work'), isNull);
+        await service.listWindows(session, 'work');
+        final beforeClose = service.confirmedWindowSnapshot(session, 'work');
+        expect(beforeClose, isNotNull);
+        expect(beforeClose!.windows.map((w) => w.id), ['@1', '@2']);
+
+        await service.killWindow(session, 'work', 1, windowId: '@2');
+        final afterClose = service.confirmedWindowSnapshot(session, 'work');
+        expect(afterClose, isNotNull);
+        expect(afterClose!.version, greaterThan(beforeClose.version));
+        expect(afterClose.windows.map((w) => w.id), ['@1']);
+        expect(afterClose.windows.single.isActive, isTrue);
+      });
+
       for (final serverKnowsCommand in [true, false]) {
         test('replays the active window without naming it '
             '(server knows the command: $serverKnowsCommand)', () async {

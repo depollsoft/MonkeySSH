@@ -468,8 +468,19 @@ type acpBridge struct {
 	optionsUpdateCh             chan struct{}
 	orchestratorWatches         *orchestratorWatchState
 	onSessionChange             func(sessionID string)
+	beginStopOnce               sync.Once
+	stoppingOpenSessionIDs      []string
 	stopOnce                    sync.Once
 	done                        chan struct{}
+	servedDone                  chan struct{}
+	servedDoneOnce              sync.Once
+}
+
+func (b *acpBridge) markServeDone() {
+	if b.servedDone == nil {
+		return
+	}
+	b.servedDoneOnce.Do(func() { close(b.servedDone) })
 }
 
 func (b *acpBridge) setOnSessionChange(fn func(sessionID string)) string {
@@ -771,6 +782,62 @@ func requestAcpBridgeStop(id string) error {
 	})
 }
 
+const acpAsyncStopCapability = "async_stop"
+
+var errAcpBridgeStopNoAck = errors.New("ACP bridge closed stop connection without acknowledgement")
+var errAcpBridgeStopLegacyAck = errors.New("ACP bridge does not advertise async_stop capability")
+
+// acpStopProtocolError wraps a non-transient error reading the bridge's reply
+// to a stop command so requestAcpBridgeStopIfRunningWith returns the underlying
+// error immediately instead of retrying it as a transient connect failure.
+type acpStopProtocolError struct {
+	err error
+}
+
+func (e *acpStopProtocolError) Error() string { return e.err.Error() }
+func (e *acpStopProtocolError) Unwrap() error { return e.err }
+
+func requestAcpBridgeStopWithAck(id string) error {
+	conn, err := dialAcpBridge(id)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(acpRequestTimeout)); err != nil {
+		return err
+	}
+	if err := writeAcpWireFrame(conn, acpWireMessage{
+		Version: acpBridgeProtocolVersion,
+		Type:    "command",
+		Command: "stop",
+	}); err != nil {
+		return err
+	}
+	answer, err := readAcpWireFrame(bufio.NewReader(conn))
+	if err != nil {
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || isAcpConnectionResetError(err) {
+			return errAcpBridgeStopNoAck
+		}
+		return &acpStopProtocolError{err: err}
+	}
+	if answer.Version != acpBridgeProtocolVersion {
+		return &acpStopProtocolError{err: errors.New("unsupported ACP bridge protocol")}
+	}
+	if answer.Type != "stopping" {
+		if answer.Error != "" {
+			return &acpStopProtocolError{err: errors.New(answer.Error)}
+		}
+		return &acpStopProtocolError{err: errors.New("unexpected ACP bridge stop response")}
+	}
+	if answer.BridgeID != "" && answer.BridgeID != id {
+		return &acpStopProtocolError{err: errors.New("unexpected ACP bridge identity")}
+	}
+	if !slices.Contains(answer.Capabilities, acpAsyncStopCapability) {
+		return errAcpBridgeStopLegacyAck
+	}
+	return nil
+}
+
 // acpExpectClientCommand tells a bridge that a start was answered with it, so
 // a client is about to attach.
 const acpExpectClientCommand = "expect_client"
@@ -932,6 +999,10 @@ func requestAcpBridgeStopIfRunningWith(id string, request func(string) error) (s
 		if err == nil {
 			return socket, true, nil
 		}
+		var stopProtoErr *acpStopProtocolError
+		if errors.As(err, &stopProtoErr) {
+			return socket, false, stopProtoErr.err
+		}
 		refused := isStaleUnixSocketError(err)
 		if refused || acpBridgeSocketGone(socket, err) {
 			switch probeAcpBridgeLifetime(socket) {
@@ -966,15 +1037,42 @@ func requestAcpBridgeStopIfRunningWith(id string, request func(string) error) (s
 	return socket, false, err
 }
 
+// requestAcpBridgeStopBegin asks bridge id to stop and confirms that the
+// bridge either accepted shutdown ("stopping") or has already exited, without
+// blocking on the provider process group's SIGTERM grace period. When a live
+// bridge accepted shutdown, running is true and the caller can track its exit
+// asynchronously while retiring the window immediately.
+func requestAcpBridgeStopBegin(id string) (string, bool, error) {
+	socket, running, err := requestAcpBridgeStopIfRunningWith(id, requestAcpBridgeStopWithAck)
+	if errors.Is(err, errAcpBridgeStopNoAck) || errors.Is(err, errAcpBridgeStopLegacyAck) {
+		// Either the peer closed the stop connection without a "stopping"
+		// frame, or it is a pre-0.1.304 bridge without async_stop semantics
+		// (for example preserved across an upgrade). Fall back to waiting for
+		// full exit via status and lifetime lock before retiring the window.
+		return socket, false, waitForAcpBridgeStop(context.Background(), socket, id)
+	}
+	return socket, running, err
+}
+
 func requestAcpBridgeStopAndWait(id string) error {
 	socket, running, err := requestAcpBridgeStopIfRunning(id)
 	if err != nil || !running {
 		return err
 	}
+	return waitForAcpBridgeStop(context.Background(), socket, id)
+}
+
+func waitForAcpBridgeStop(ctx context.Context, socket string, id string) error {
 	deadline := time.Now().Add(acpStopWaitTimeout)
 	var refusedSince time.Time
 	for {
-		if _, err := acpBridgeStatus(id); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if _, err := acpBridgeStatusContext(ctx, id); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			refused := isStaleUnixSocketError(err)
 			if refused || acpBridgeSocketGone(socket, err) {
 				switch probeAcpBridgeLifetime(socket) {
@@ -1015,7 +1113,13 @@ func requestAcpBridgeStopAndWait(id string) error {
 		if !time.Now().Before(deadline) {
 			break
 		}
-		time.Sleep(10 * time.Millisecond)
+		timer := time.NewTimer(10 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
 	}
 	return errAcpBridgeStopTimeout
 }
@@ -1304,6 +1408,7 @@ func newAcpBridge(
 		providerOutput:         stdout,
 		providerOutputDone:     make(chan struct{}),
 		done:                   make(chan struct{}),
+		servedDone:             make(chan struct{}),
 	}
 	go func() {
 		defer stdout.Close()
@@ -1322,6 +1427,7 @@ func serveAcpBridge(bridge *acpBridge) error {
 	defer func() {
 		bridge.stop()
 		releaseLifetime()
+		bridge.markServeDone()
 	}()
 	socket, err := acpSocketPath(bridge.id)
 	if err != nil {
@@ -2223,7 +2329,11 @@ func (b *acpBridge) trackClientRequestFromClient(clientID string, envelope acpEn
 	b.push.trackClientRequestAtLocked(envelope.method, id, envelope.Params, b.nextSequence)
 	b.noteConfigOptionRequestLocked(id, clientID, envelope)
 	if isAcpSessionSetupMethod(envelope.method) {
-		b.sessionSetupRequests[id] = acpSessionID(envelope.Params)
+		targetSessionID := acpSessionID(envelope.Params)
+		b.sessionSetupRequests[id] = targetSessionID
+		if b.state == "stopped" {
+			b.recordStoppingSessionLocked(targetSessionID)
+		}
 	}
 	if isAcpSessionOptionMethod(envelope.method) {
 		if req, ok := parseAcpSessionOptionRequest(envelope.method, envelope.Params); ok && len(b.sessionOptionRequests) < acpSessionOptionRequestsMax {
@@ -2954,6 +3064,13 @@ func (b *acpBridge) publishRouted(
 					effectiveSessionID = requestedSessionID
 				}
 				if effectiveSessionID != "" {
+					if b.state == "stopped" {
+						// Preserve both the previous primary session and the
+						// late session across teardown so reopening either
+						// still waits for this provider to exit.
+						b.recordStoppingSessionLocked(b.sessionID)
+						b.recordStoppingSessionLocked(effectiveSessionID)
+					}
 					if effectiveSessionID != b.sessionID {
 						onSessionChange = b.onSessionChange
 						changedSessionID = effectiveSessionID
@@ -3391,11 +3508,17 @@ func (b *acpBridge) handleCommand(conn net.Conn, message acpWireMessage) {
 			})
 			return
 		}
+		// Mark stopped, close provider stdin, and detach clients before
+		// acknowledging so callers that do not wait for the provider's
+		// SIGTERM grace period immediately observe a stopped bridge.
+		b.beginStop()
 		_ = writeAcpWireFrame(conn, acpWireMessage{
-			Version:  acpBridgeProtocolVersion,
-			Type:     "stopping",
-			BridgeID: b.id,
+			Version:      acpBridgeProtocolVersion,
+			Type:         "stopping",
+			BridgeID:     b.id,
+			Capabilities: []string{acpAsyncStopCapability},
 		})
+		_ = conn.Close()
 		b.stop()
 	default:
 		_ = writeAcpWireFrame(conn, acpWireMessage{
@@ -4372,6 +4495,7 @@ func (b *acpBridge) claimUnattachedStop() bool {
 	if len(b.clients) > 0 || b.clock().Before(b.expectedClientUntil) {
 		return false
 	}
+	b.snapshotStoppingSessionsLocked()
 	b.state = "stopped"
 	return true
 }
@@ -4390,9 +4514,13 @@ func (b *acpBridge) expectClient() bool {
 	return true
 }
 
-func (b *acpBridge) stop() {
-	b.stopOnce.Do(func() {
+// beginStop performs the non-blocking half of shutdown: marking the bridge
+// stopped, recording its open sessions for claimAcpSessionStart, detaching
+// clients, stopping orchestrator watches, and closing provider stdin.
+func (b *acpBridge) beginStop() {
+	b.beginStopOnce.Do(func() {
 		b.mu.Lock()
+		b.snapshotStoppingSessionsLocked()
 		b.state = "stopped"
 		b.lastActivity = time.Now()
 		clients := make([]*acpBridgeClient, 0, len(b.clients))
@@ -4402,13 +4530,25 @@ func (b *acpBridge) stop() {
 		b.clients = map[string]*acpBridgeClient{}
 		b.mu.Unlock()
 		b.closeProviderInput()
-		b.stopProviderProcess()
+		// Re-snapshot after closing provider input so any already-admitted
+		// request that registered a session setup target before stdin closed
+		// is present in stopping status before shutdown is acknowledged.
+		b.mu.Lock()
+		b.snapshotStoppingSessionsLocked()
+		b.mu.Unlock()
 		b.stopOrchestratorWatches()
-		b.cleanupBrowserShims()
-		close(b.done)
 		for _, client := range clients {
 			client.cancel()
 		}
+	})
+}
+
+func (b *acpBridge) stop() {
+	b.beginStop()
+	b.stopOnce.Do(func() {
+		b.stopProviderProcess()
+		b.cleanupBrowserShims()
+		close(b.done)
 	})
 }
 

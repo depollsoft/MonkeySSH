@@ -758,11 +758,13 @@ class _NativeAcpCloseRecovery {
     this.session,
     this.closedKey, {
     required this.bridgeWide,
+    this.preCloseWindowListVersion,
   });
 
   final SshSession session;
   AcpSessionKey closedKey;
   final bool bridgeWide;
+  final int? preCloseWindowListVersion;
   bool closeConfirmed = false;
   bool isRestoring = false;
 }
@@ -9988,6 +9990,14 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
               _activeNativeAcpSessionKey?.bridgeId == bridgeId
               ? _activeNativeAcpSessionKey
               : null;
+          final preCloseWindowListVersion =
+              _activeMuxBackend == RemoteMuxBackend.monkeyMux &&
+                  _tmuxSessionName != null
+              ? _monkeyMuxService
+                        .confirmedWindowSnapshot(session, _tmuxSessionName!)
+                        ?.version ??
+                    0
+              : null;
           final closeNavigationGeneration = _nativeAcpNavigationGeneration;
           final closeRecovery = closedActiveKey == null
               ? null
@@ -9995,6 +10005,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
                   session,
                   closedActiveKey,
                   bridgeWide: true,
+                  preCloseWindowListVersion: preCloseWindowListVersion,
                 );
 
           // The mux close owns remote bridge termination. Keep every local
@@ -11372,6 +11383,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     SshSession session,
     AcpSessionKey closedKey, {
     required bool bridgeWide,
+    int? preCloseWindowListVersion,
   }) {
     final activeKey = _activeNativeAcpSessionKey;
     if (bridgeWide
@@ -11383,6 +11395,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       session,
       closedKey,
       bridgeWide: bridgeWide,
+      preCloseWindowListVersion: preCloseWindowListVersion,
     );
     _pendingNativeAcpCloseRecovery = recovery;
     return recovery;
@@ -11461,12 +11474,23 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       final sessionName = _tmuxSessionName;
       if (_activeMuxBackend == RemoteMuxBackend.monkeyMux &&
           sessionName != null) {
-        // The server chooses the replacement window. Its previous snapshot may
-        // still name the closed window, and a native replacement has no terminal UI.
-        final windows = await _monkeyMuxService.refreshWindows(
-          session,
-          sessionName,
-        );
+        // The server broadcasts the post-close window_list right before
+        // answering close_window on the same control stream. Reuse that fresh
+        // snapshot when it already removed the closed bridge instead of paying
+        // for a redundant list_windows round-trip.
+        final preCloseVersion = recovery.preCloseWindowListVersion;
+        final postCloseSnapshot = preCloseVersion != null
+            ? _monkeyMuxService.confirmedWindowSnapshot(session, sessionName)
+            : null;
+        final canReusePostCloseSnapshot =
+            postCloseSnapshot != null &&
+            postCloseSnapshot.version != preCloseVersion &&
+            !postCloseSnapshot.windows.any(
+              (window) => window.nativeAcpBridgeId == closedKey.bridgeId,
+            );
+        final windows = canReusePostCloseSnapshot
+            ? postCloseSnapshot.windows
+            : await _monkeyMuxService.refreshWindows(session, sessionName);
         if (!stillShowingClosedSession()) return;
         final active = activeTmuxWindow(windows);
         if (active != null &&
