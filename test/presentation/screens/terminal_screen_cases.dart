@@ -15809,6 +15809,31 @@ void registerTerminalScreenTests({required int partIndex}) {
       }
 
       testWidgets(
+        'narrowing the open MonkeyMux sidebar hides composer selection controls',
+        (tester) async {
+          await tester.binding.setSurfaceSize(const Size(1100, 800));
+          addTearDown(() => tester.binding.setSurfaceSize(null));
+          final editable = await selectComposerDraft(tester);
+          final draft = editable.textEditingValue;
+          await tester.tap(find.byKey(const ValueKey('tmux-handle-bar')));
+          await _settle(tester);
+          expect(editable.selectionOverlay!.toolbarIsVisible, isTrue);
+          expect(editable.selectionOverlay!.handlesAreVisible, isTrue);
+
+          await tester.binding.setSurfaceSize(const Size(430, 800));
+          await _settle(tester);
+          expect(
+            find.byKey(const ValueKey('tmux-terminal-dismiss-region')),
+            findsOneWidget,
+          );
+          expect(editable.selectionOverlay!.toolbarIsVisible, isFalse);
+          expect(editable.selectionOverlay!.handlesAreVisible, isFalse);
+          expect(editable.textEditingValue, draft);
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.android),
+      );
+
+      testWidgets(
         'swiping down on closed MonkeyMux keeps composer selection controls',
         (tester) async {
           final editable = await selectComposerDraft(tester);

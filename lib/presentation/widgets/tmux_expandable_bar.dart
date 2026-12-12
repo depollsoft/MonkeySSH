@@ -464,6 +464,15 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
   @override
   void didUpdateWidget(covariant _TmuxExpandableBar oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.placement != widget.placement && !_isSidebar && _expanded) {
+      // An open sidebar now covers the composer. Let both widgets finish
+      // moving to the narrow layout before touching the selection overlay.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && !_isSidebar && _expanded) {
+          widget.onOverlayOpening?.call();
+        }
+      });
+    }
     if (oldWidget.session.connectionId != widget.session.connectionId) {
       pushLocalAlertListeners
         ..remove(oldWidget.session.connectionId)
