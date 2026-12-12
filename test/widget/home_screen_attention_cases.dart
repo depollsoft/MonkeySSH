@@ -255,10 +255,14 @@ void registerWidgetHomeScreenAttentionTests() {
       await db.close();
     });
 
-    Future<void> pumpHome(WidgetTester tester) async {
-      // Tall enough that every connection row is built.
+    Future<void> pumpHome(
+      WidgetTester tester, {
+      List<SshSession>? connections,
+      // By default every connection row is built.
+      Size size = const Size(1200, 6000),
+    }) async {
       tester.view
-        ..physicalSize = const Size(1200, 6000)
+        ..physicalSize = size
         ..devicePixelRatio = 3;
       addTearDown(tester.view.reset);
       await tester.pumpWidget(
@@ -277,7 +281,9 @@ void registerWidgetHomeScreenAttentionTests() {
             pinnedHomeScreenShortcutHostIdsProvider.overrideWith(
               (ref) => Stream<Set<int>>.value(const <int>{}),
             ),
-            activeSessionsProvider.overrideWith(() => _Sessions(sessions)),
+            activeSessionsProvider.overrideWith(
+              () => _Sessions(connections ?? sessions),
+            ),
             allHostsProvider.overrideWith(
               (ref) => Stream.value([_host(1, 'Alpha'), _host(2, 'Beta')]),
             ),
@@ -601,6 +607,106 @@ void registerWidgetHomeScreenAttentionTests() {
           'tmuxWindow': '3',
           'tmuxWindowId': '@42',
         });
+      },
+    );
+
+    testWidgets(
+      'offscreen connection keeps a reindexed blocked window after a removal '
+      'without a badge or a poll',
+      (tester) async {
+        final target = sessions.last;
+        final changes = StreamController<TmuxWindowChangeEvent>.broadcast();
+        addTearDown(changes.close);
+        when(() => monkeyMux.watchWindowChanges(target, 'side'))
+            .thenAnswer((_) => changes.stream);
+
+        // Keep the target beyond the list's cache extent even before the
+        // inbox appears. Only the inbox can observe this workspace.
+        final ahead = [for (var id = 10; id < 20; id++) _session(id, 1)];
+        for (final session in ahead) {
+          when(() => monkeyMux.watchWindowChanges(session, _workspace))
+              .thenAnswer((_) => const Stream.empty());
+          when(() => monkeyMux.listWindows(session, _workspace))
+              .thenAnswer((_) async => const [_shell]);
+        }
+        await pumpHome(
+          tester,
+          connections: [...ahead, target],
+          size: const Size(1200, 1800),
+        );
+        final badge = find.byKey(
+          const ValueKey('tmux-badge-9'),
+          skipOffstage: false,
+        );
+        expect(badge, findsNothing);
+        final polls = listCalls;
+        const removed = TmuxWindow(
+          index: 1,
+          id: '@41',
+          name: 'other',
+          isActive: false,
+        );
+        const blocked = TmuxWindow(
+          index: 2,
+          id: '@42',
+          name: 'agent',
+          isActive: false,
+          programStatus: TerminalProgramStatus(
+            state: TerminalProgramState.blocked,
+            kind: TerminalProgramBlockedKind.permission,
+          ),
+        );
+        const neighbor = TmuxWindow(
+          index: 3,
+          id: '@43',
+          name: 'neighbor',
+          isActive: false,
+        );
+        changes.add(
+          const TmuxWindowListEvent([_shell, removed, blocked, neighbor]),
+        );
+        await tester.pump();
+        await tester.pump();
+        final row = find.byType(WaitingOnYouRow);
+        expect(
+          tester.widget<WaitingOnYouRow>(row).item.title,
+          contains('window 2'),
+        );
+
+        // MonkeyMux broadcasts window_removed followed by window_list. The
+        // old index now belongs to a different, unblocked window.
+        changes
+          ..add(const TmuxWindowReloadEvent())
+          ..add(
+            TmuxWindowListEvent([
+              _shell,
+              blocked.copyWith(index: 1),
+              neighbor.copyWith(index: 2),
+            ]),
+          );
+        // Let both events reach the widget before the next bridge poll.
+        await tester.pump(const Duration(milliseconds: 16));
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(badge, findsNothing);
+        expect(row, findsOneWidget);
+        expect(
+          tester.widget<WaitingOnYouRow>(row).item.title,
+          contains('window 1'),
+        );
+        await tester.tap(row);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        final uri = Uri.parse(opened.single);
+        expect(uri.path, '/terminal/2');
+        expect(uri.queryParameters, {
+          'connectionId': '9',
+          'tmuxSession': 'side',
+          'tmuxWindow': '1',
+          'tmuxWindowId': '@42',
+        });
+        expect(listCalls, polls);
+        verify(() => monkeyMux.watchWindowChanges(target, 'side')).called(1);
+        verifyNever(() => monkeyMux.listWindows(target, 'side'));
       },
     );
 
