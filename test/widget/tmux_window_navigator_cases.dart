@@ -40,9 +40,11 @@ import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/domain/services/terminal_notification.dart';
 import 'package:monkeyssh/domain/services/tmux_service.dart';
 import 'package:monkeyssh/presentation/controllers/acp_chat_actions_controller.dart';
+import 'package:monkeyssh/presentation/controllers/acp_composer_controller.dart';
 import 'package:monkeyssh/presentation/providers/agent_usage_rings_provider.dart';
 import 'package:monkeyssh/presentation/screens/terminal_screen.dart';
 import 'package:monkeyssh/presentation/shortcuts/app_shortcuts.dart';
+import 'package:monkeyssh/presentation/widgets/acp_composer.dart';
 import 'package:monkeyssh/presentation/widgets/acp_message_thread.dart'
     show kAcpMessageThreadPadding;
 import 'package:monkeyssh/presentation/widgets/acp_mux_window_status_badge.dart';
@@ -2507,7 +2509,8 @@ void registerTmuxWindowNavigatorTests() {
           FakeAcpSessionManager? acpManager,
           RemoteMuxBackend activeMuxBackend = RemoteMuxBackend.tmux,
           List<TmuxWindow>? initialWindows,
-          AgentUsageRings? usageRings,
+          Stream<AgentUsageRings?>? usageRings,
+          Widget? aboveBar,
           bool initiallyExpanded = true,
         }) async {
           addTearDown(windowNotificationSlots.clear);
@@ -2527,7 +2530,7 @@ void registerTmuxWindowNavigatorTests() {
                   acpSessionManagerProvider.overrideWithValue(acpManager),
                 if (usageRings != null)
                   agentUsageRingsProvider.overrideWith(
-                    (ref, request) => Stream.value(usageRings),
+                    (ref, request) => usageRings,
                   ),
                 tmuxServiceProvider.overrideWithValue(tmuxService),
                 agentLaunchPresetServiceProvider.overrideWithValue(
@@ -2543,16 +2546,22 @@ void registerTmuxWindowNavigatorTests() {
               child: MaterialApp(
                 home: Scaffold(
                   body: Consumer(
-                    builder: (context, ref, _) =>
-                        buildTmuxExpandableBarTestHost(
-                          ref: ref,
-                          session: session,
-                          remoteMultiplexerService: tmuxService,
-                          activeMuxBackend: activeMuxBackend,
-                          activeNativeAcpSessionKey: activeNativeAcpSessionKey,
-                          nativeChatActions: nativeChatActions,
-                          initiallyExpanded: initiallyExpanded,
-                        ),
+                    builder: (context, ref, _) {
+                      final bar = buildTmuxExpandableBarTestHost(
+                        ref: ref,
+                        session: session,
+                        remoteMultiplexerService: tmuxService,
+                        activeMuxBackend: activeMuxBackend,
+                        activeNativeAcpSessionKey: activeNativeAcpSessionKey,
+                        nativeChatActions: nativeChatActions,
+                        initiallyExpanded: initiallyExpanded,
+                      );
+                      if (aboveBar == null) return bar;
+                      return Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [aboveBar, bar],
+                      );
+                    },
                   ),
                 ),
               ),
@@ -2663,7 +2672,7 @@ void registerTmuxWindowNavigatorTests() {
                   agentTool: AgentLaunchTool.claudeCode,
                 ),
               ],
-              usageRings: rings,
+              usageRings: Stream.value(rings),
               initiallyExpanded: false,
             );
             final semantics = tester.ensureSemantics();
@@ -2708,70 +2717,113 @@ void registerTmuxWindowNavigatorTests() {
                 terminalToggle.value,
                 '5-hour: 74 percent remaining; weekly: 58 percent remaining',
               );
-
-              // Unmount before switching ProviderScope overrides for the native
-              // ACP chat with a 32 pt usage ring.
-              await tester.pumpWidget(const SizedBox.shrink());
-              await tester.pumpAndSettle();
-
-              final nativeKey = fakeAcpKey(
-                hostId: session.hostId,
-                providerId: AcpBuiltinProviderIds.claudeAgent,
-              );
-              final acpManager = FakeAcpSessionManager(
-                sessions: [fakeAcpSession(key: nativeKey)],
-              );
-              addTearDown(acpManager.dispose);
-              await pumpBar(
-                tester,
-                activeMuxBackend: RemoteMuxBackend.monkeyMux,
-                activeNativeAcpSessionKey: nativeKey,
-                acpManager: acpManager,
-                usageRings: rings,
-                initiallyExpanded: false,
-              );
-              final nativeBar = tester.getRect(handle);
-              final nativeRing = tester.getRect(
-                find.descendant(
-                  of: handle,
-                  matching: find.byType(SplitUsageRing),
-                ),
-              );
-              final nativeLabel = tester.getRect(
-                find.descendant(of: handle, matching: find.byType(Text)).first,
-              );
-              final nativeChevron = tester.getRect(
-                find.descendant(
-                  of: handle,
-                  matching: find.byIcon(Icons.expand_less),
-                ),
-              );
-              final nativeCardLeft =
-                  nativeBar.left +
-                  kAcpMessageThreadPadding.left +
-                  AcpCardMetrics.inset;
-              expect(nativeRing.size, const Size.square(32));
-              expect(nativeRing.left, moreOrLessEquals(nativeCardLeft));
-              expect(
-                nativeLabel.left - nativeRing.right,
-                moreOrLessEquals(AcpCardMetrics.leadingGap),
-              );
-              expect(
-                nativeBar.right - nativeChevron.right,
-                moreOrLessEquals(
-                  kAcpMessageThreadPadding.right + AcpCardMetrics.inset,
-                ),
-              );
-              final nativeToggle = tester.getSemantics(
-                find.bySemanticsLabel(RegExp('^tmux windows:')),
-              );
-              expect(
-                nativeToggle.value,
-                '5-hour: 74 percent remaining; weekly: 58 percent remaining',
-              );
             } finally {
               semantics.dispose();
+              // Let the window list's database subscriptions finish closing.
+              await tester.pumpWidget(const SizedBox.shrink());
+              await tester.pumpAndSettle();
             }
+          },
+        );
+
+        testWidgets(
+          'native handle stays aligned with the composer as usage loads',
+          (tester) async {
+            tester.view.devicePixelRatio = 3;
+            tester.view.physicalSize = const Size(1280, 2856);
+            addTearDown(tester.view.resetDevicePixelRatio);
+            addTearDown(tester.view.resetPhysicalSize);
+            final handle = find.byKey(const ValueKey('tmux-handle-bar'));
+            final nativeKey = fakeAcpKey(
+              hostId: session.hostId,
+              providerId: AcpBuiltinProviderIds.claudeAgent,
+            );
+            const title = 'Review the release checklist';
+            final chat = fakeAcpSession(key: nativeKey, title: title);
+            final acpManager = FakeAcpSessionManager(sessions: [chat]);
+            addTearDown(acpManager.dispose);
+            final composer = AcpComposerController(
+              manager: acpManager,
+              sessionKey: nativeKey,
+              initialSession: chat,
+            );
+            addTearDown(composer.dispose);
+            final usage = StreamController<AgentUsageRings?>.broadcast();
+            addTearDown(usage.close);
+            final actions = AcpChatActionsController();
+            addTearDown(actions.dispose);
+            final owner = Object();
+            actions
+              ..attach(
+                owner,
+                openSearch: () {},
+                exportTranscript: () {},
+                resumeSession: () {},
+              )
+              ..updateActivityChip(
+                owner,
+                AcpChatActivityChip(
+                  label: '1 subagent · 1 running',
+                  icon: Icons.account_tree_outlined,
+                  needsInput: false,
+                  onTap: () {},
+                ),
+              );
+            await pumpBar(
+              tester,
+              activeMuxBackend: RemoteMuxBackend.monkeyMux,
+              activeNativeAcpSessionKey: nativeKey,
+              acpManager: acpManager,
+              usageRings: usage.stream,
+              initiallyExpanded: false,
+              nativeChatActions: actions,
+              aboveBar: AcpComposer(
+                controller: composer,
+                collapsesWhenUnfocused: true,
+              ),
+            );
+            final label = find.descendant(
+              of: handle,
+              matching: find.textContaining(title),
+            );
+            final mark = find.byKey(const ValueKey('native-acp-handle-icon'));
+            final chevron = find.descendant(
+              of: handle,
+              matching: find.byIcon(Icons.expand_less),
+            );
+            final add = tester.getCenter(
+              find.byKey(const ValueKey('acp-add-button-visual')),
+            );
+            final hint = tester.getTopLeft(find.text('Message the agent'));
+            final send = tester.getCenter(
+              find.byIcon(Icons.arrow_upward_rounded),
+            );
+            expect(find.byType(SplitUsageRing), findsNothing);
+            expect(tester.getCenter(mark).dx, moreOrLessEquals(add.dx));
+            expect(tester.getTopLeft(label).dx, moreOrLessEquals(hint.dx));
+
+            usage.add(const AgentUsageRings(shortTerm: 74, weekly: 58));
+            await tester.pumpAndSettle();
+            final ring = tester.getRect(find.byType(SplitUsageRing));
+            expect(ring.size, const Size.square(32));
+            expect(ring.center.dx, moreOrLessEquals(add.dx));
+            expect(tester.getTopLeft(label).dx, moreOrLessEquals(hint.dx));
+            expect(tester.getCenter(chevron).dx, moreOrLessEquals(send.dx));
+            expect(
+              tester.getCenter(chevron).dy,
+              moreOrLessEquals(ring.center.dy),
+            );
+            expect(
+              tester.getCenter(find.text('1 subagent · 1 running')).dy,
+              moreOrLessEquals(ring.center.dy),
+            );
+            final nativeToggle = tester.getSemantics(
+              find.bySemanticsLabel(RegExp('^tmux windows:')),
+            );
+            expect(
+              nativeToggle.value,
+              '5-hour: 74 percent remaining; weekly: 58 percent remaining',
+            );
           },
         );
 

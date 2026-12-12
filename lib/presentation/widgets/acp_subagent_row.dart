@@ -1,3 +1,4 @@
+import 'package:flutter/rendering.dart' show OverflowBoxFit;
 import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
@@ -7,7 +8,8 @@ import '../models/acp_timeline.dart';
 import 'acp_chat_typography.dart';
 import 'acp_live_tool_ticker.dart';
 import 'acp_subagent_controls.dart';
-import 'acp_tool_chrome.dart' show AcpCardLeading, AcpCardMetrics;
+import 'acp_tool_chrome.dart'
+    show AcpCardLeading, AcpCardMetrics, acpLineHeight;
 import 'agent_tool_icon.dart';
 import 'cursor_block.dart';
 
@@ -155,6 +157,11 @@ class AcpSubagentRow extends StatelessWidget {
         color: statusColor,
       ),
     );
+    final runtimeStyle = theme.textTheme.bodySmall?.copyWith(
+      fontSize: compact ? 11.5 : 12,
+      fontWeight: FontWeight.w500,
+      color: runtimeColor,
+    );
     final titleColumn = Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
@@ -172,13 +179,20 @@ class AcpSubagentRow extends StatelessWidget {
             children: [
               if (agent.agentLabel != null ||
                   agent.agentProviderId != null) ...[
-                Padding(
-                  padding: EdgeInsets.only(top: compact ? 2 : 2.5),
-                  child: AgentToolIcon(
-                    tool: agentTool,
-                    toolName: agent.agentLabel,
-                    size: compact ? 11.5 : 12.5,
-                    color: runtimeColor,
+                // Center on the first line even when it wraps or the zoom
+                // makes the line shorter than the square mark.
+                SizedBox(
+                  height: acpLineHeight(context, runtimeStyle),
+                  child: OverflowBox(
+                    fit: OverflowBoxFit.deferToChild,
+                    minHeight: 0,
+                    maxHeight: double.infinity,
+                    child: AgentToolIcon(
+                      tool: agentTool,
+                      toolName: agent.agentLabel,
+                      size: compact ? 11.5 : 12.5,
+                      color: runtimeColor,
+                    ),
                   ),
                 ),
                 const SizedBox(width: 4),
@@ -188,11 +202,7 @@ class AcpSubagentRow extends StatelessWidget {
                   runtimeText,
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    fontSize: compact ? 11.5 : 12,
-                    fontWeight: FontWeight.w500,
-                    color: runtimeColor,
-                  ),
+                  style: runtimeStyle,
                 ),
               ),
             ],

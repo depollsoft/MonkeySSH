@@ -2160,9 +2160,29 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
 
   Widget _buildHandleBar(ThemeData theme) {
     final presentation = _resolveHandlePresentation(theme);
-    final activityListenable = widget.activeNativeAcpSessionKey != null
+    final nativeChat = widget.activeNativeAcpSessionKey != null;
+    final activityListenable = nativeChat
         ? widget.nativeChatActions?.activityChip
         : null;
+    // Match the composer above a native handle. Reserve the whole add-button
+    // slot even before the usage ring arrives so the title never shifts.
+    final leadingWidth = nativeChat
+        ? AcpComposer.actionSize
+        : AcpCardMetrics.leadingExtent;
+    final leadingGap = nativeChat
+        ? AcpComposer.fieldGap
+        : AcpCardMetrics.leadingGap;
+    final padding = nativeChat
+        ? EdgeInsetsDirectional.only(
+            start: kAcpMessageThreadPadding.left + AcpComposer.actionInset,
+            end:
+                kAcpMessageThreadPadding.right +
+                AcpComposer.actionInset +
+                (AcpComposer.actionSize - AcpCardMetrics.disclosureSize) / 2,
+          )
+        : EdgeInsets.symmetric(
+            horizontal: kAcpMessageThreadPadding.left + AcpCardMetrics.inset,
+          );
     final showArrangeAction = _expanded && (_arranging || _canArrangeWindows);
 
     Widget buildRow(AcpChatActivityChip? activityChip) => GestureDetector(
@@ -2173,9 +2193,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
       child: SizedBox(
         height: _TmuxExpandableBar.handleHeight,
         child: Padding(
-          padding: EdgeInsets.symmetric(
-            horizontal: kAcpMessageThreadPadding.left + AcpCardMetrics.inset,
-          ),
+          padding: padding,
           child: LayoutBuilder(
             builder: (context, constraints) {
               final maxChipWidth = (constraints.maxWidth * 0.48).clamp(
@@ -2200,8 +2218,8 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
                         child: Row(
                           children: [
                             ConstrainedBox(
-                              constraints: const BoxConstraints(
-                                minWidth: AcpCardMetrics.leadingExtent,
+                              constraints: BoxConstraints(
+                                minWidth: leadingWidth,
                                 minHeight: AcpCardMetrics.leadingExtent,
                               ),
                               child: Center(
@@ -2210,7 +2228,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
                                 child: presentation.icon,
                               ),
                             ),
-                            const SizedBox(width: AcpCardMetrics.leadingGap),
+                            SizedBox(width: leadingGap),
                             Expanded(
                               child: ExcludeSemantics(
                                 child: Text(

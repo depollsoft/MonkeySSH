@@ -303,6 +303,15 @@ class AcpComposer extends StatefulWidget {
     this.onSteerFallbackToQueue,
   });
 
+  /// Inset from the capsule edge to the add and send tap targets.
+  static const actionInset = _focusedBorderWidth + _composerToolbarInset;
+
+  /// Width and height reserved for each action, also used by the window bar.
+  static const actionSize = 44.0;
+
+  /// The folded field starts this far past the add button's tap target.
+  static const fieldGap = FluttyTheme.spacingXs;
+
   /// The controller holding composer state and behaviour.
   final AcpComposerController controller;
 
@@ -353,6 +362,8 @@ const _collapsedComposerHeight = 52.0;
 /// Smallest margin above and below the folded line once large text has
 /// outgrown the row.
 const _collapsedFieldMinPadding = 4.0;
+const _foldedFieldPadding = 14.0;
+const _foldedFieldOverlap = _foldedFieldPadding - AcpComposer.fieldGap;
 
 const _composerFontSize = 15.5;
 const _composerLineHeight = 1.45;
@@ -1162,8 +1173,8 @@ class _AcpComposerState extends State<AcpComposer>
             ? expansion
             : (_focusNode.hasFocus ? 1.0 : 0.0);
         final trailingWidth =
-            _composerControlTapDimension +
-            (queueing ? _composerControlTapDimension + 2 : 0);
+            AcpComposer.actionSize +
+            (queueing ? AcpComposer.actionSize + 2 : 0);
         final attachmentCount = _controller.attachments.length;
         final borderWidth = lerpDouble(1, _focusedBorderWidth, emphasis)!;
         // The folded row grows past its 52 px once large text needs it, so
@@ -1340,13 +1351,13 @@ class _AcpComposerState extends State<AcpComposer>
                                         padding: EdgeInsetsDirectional.only(
                                           start:
                                               (_composerToolbarInset +
-                                                  _composerControlTapDimension -
-                                                  10) *
+                                                  AcpComposer.actionSize -
+                                                  _foldedFieldOverlap) *
                                               folded,
                                           end:
                                               (_composerToolbarInset +
                                                   trailingWidth -
-                                                  10) *
+                                                  _foldedFieldOverlap) *
                                               folded,
                                         ),
                                         child: _ComposerReveal(
@@ -1374,7 +1385,8 @@ class _AcpComposerState extends State<AcpComposer>
                                                   _expansion.isDismissed,
                                               contentPadding: EdgeInsets.lerp(
                                                 EdgeInsets.symmetric(
-                                                  horizontal: 14,
+                                                  horizontal:
+                                                      _foldedFieldPadding,
                                                   vertical: foldedPadding,
                                                 ),
                                                 _expandedFieldPadding,
@@ -1569,7 +1581,6 @@ class _AcpComposerState extends State<AcpComposer>
   }
 }
 
-const _composerControlTapDimension = 44.0;
 const _composerControlVisualDimension = 38.0;
 // Matches the 4 px bottom toolbar inset so the 38 px circular buttons sit
 // concentric with the 55 px folded capsule ends (8.5 px margin all around).
@@ -1594,7 +1605,7 @@ class _ComposerToolbarButton extends StatelessWidget {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     return SizedBox.square(
-      dimension: _composerControlTapDimension,
+      dimension: AcpComposer.actionSize,
       child: Center(
         child: IconButton(
           tooltip: tooltip,
@@ -1773,7 +1784,7 @@ class _AddButtonState extends State<_AddButton> {
           ),
       ],
       builder: (context, menuController, _) => SizedBox.square(
-        dimension: _composerControlTapDimension,
+        dimension: AcpComposer.actionSize,
         child: Center(
           child: IconButton(
             tooltip: 'Add to prompt',
@@ -2926,7 +2937,7 @@ class _PrimaryActionButtonState extends State<_PrimaryActionButton> {
                         : TooltipTriggerMode.longPress,
                     child: SizedBox.square(
                       key: _buttonAnchorKey,
-                      dimension: _composerControlTapDimension,
+                      dimension: AcpComposer.actionSize,
                       child: Center(
                         child: Stack(
                           clipBehavior: Clip.none,
