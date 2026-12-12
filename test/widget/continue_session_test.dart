@@ -674,6 +674,29 @@ void main() {
     expect(first.commands, isEmpty);
   });
 
+  void prepareRemoteChat(AcpRecentSessionRef selected) {
+    manager
+      ..recents = [selected]
+      ..remoteBridges = [
+        MonkeyMuxAcpBridgeMetadata(
+          id: selected.bridgeId,
+          provider: 'Codex',
+          providerId: selected.providerId,
+          sessionId: selected.acpSessionId,
+          commandHash: 'hash',
+          state: MonkeyMuxAcpProviderState.running,
+          clientCount: 0,
+          pendingRequestCount: 0,
+          inFlightTurnCount: 0,
+          lastActivity: DateTime(2026),
+          startedAt: DateTime(2026),
+          nextSequence: 1,
+        ),
+      ]
+      ..reconnectSessionResult = AcpSessionLaunchStarted(selected.key)
+      ..reconnectSessionState = fakeAcpSession(key: selected.key);
+  }
+
   for (final cancel in [false, true]) {
     testWidgets(
       'cold chat only releases the verified connection (cancel=$cancel)',
@@ -684,26 +707,7 @@ void main() {
             .read(lastSessionProvider.notifier)
             .remember(host, first, chat: selected.key);
         await tester.pump();
-        manager
-          ..recents = [selected]
-          ..remoteBridges = [
-            MonkeyMuxAcpBridgeMetadata(
-              id: selected.bridgeId,
-              provider: 'Codex',
-              providerId: selected.providerId,
-              sessionId: selected.acpSessionId,
-              commandHash: 'hash',
-              state: MonkeyMuxAcpProviderState.running,
-              clientCount: 0,
-              pendingRequestCount: 0,
-              inFlightTurnCount: 0,
-              lastActivity: DateTime(2026),
-              startedAt: DateTime(2026),
-              nextSequence: 1,
-            ),
-          ]
-          ..reconnectSessionResult = AcpSessionLaunchStarted(selected.key)
-          ..reconnectSessionState = fakeAcpSession(key: selected.key);
+        prepareRemoteChat(selected);
         container = makeContainer(cold: true);
         final remote = _Terminal(host, 19, cold: true)
           ..shellGate = Completer<void>();
@@ -810,6 +814,238 @@ void main() {
     });
   }
 
+  void stubColdAttach(
+    MockMonkeyMuxService mux,
+    _Installer installer,
+    _Terminal remote,
+  ) {
+    const installation = MonkeyMuxInstallation(
+      executablePath: '/helper/monkeymux',
+      platform: 'linux-amd64',
+      version: '0.1.151',
+    );
+    when(
+      () => installer.ensureInstalled(
+        remote,
+        priority: SshExecPriority.normal,
+        confirmInstall: any(named: 'confirmInstall'),
+        reuseInstallation: any(named: 'reuseInstallation'),
+      ),
+    ).thenAnswer((_) async => installation);
+    when(() => mux.runningServerStatus(remote, installation, _workspace))
+        .thenAnswer((_) async => null);
+    when(() => mux.clearCache(remote.connectionId)).thenAnswer((_) async {});
+  }
+
+  void stubMux(
+    MockMonkeyMuxService mux,
+    _Terminal remote,
+    List<TmuxWindow> windows, {
+    bool replaced = false,
+  }) {
+    when(() => mux.windowServerId(remote, _workspace)).thenAnswer(
+      (_) =>
+          !replaced || remote.commands.isEmpty ? 'daemon' : 'different-daemon',
+    );
+    when(() => mux.refreshWindows(remote, _workspace))
+        .thenAnswer((_) async => windows);
+    when(() => mux.listWindows(remote, _workspace))
+        .thenAnswer((_) async => windows);
+    when(() => mux.hasForegroundClientOrThrow(remote, _workspace))
+        .thenAnswer((_) async => true);
+    when(() => mux.detectedVersion(remote, _workspace))
+        .thenAnswer((_) async => null);
+    when(() => mux.hasLiveControlChannel(remote, _workspace)).thenReturn(false);
+    when(
+      () => mux.selectWindow(
+        remote,
+        _workspace,
+        1,
+        windowId: '@2',
+        clientImageSignatures: any(named: 'clientImageSignatures'),
+      ),
+    ).thenAnswer((_) async {});
+    when(() => tmux.prefetchInstalledAgentTools(remote))
+        .thenAnswer((_) async {});
+    when(() => mux.watchWindowChanges(remote, _workspace))
+        .thenAnswer((_) => const Stream.empty());
+    when(() => mux.supportsWindowRestart(remote, _workspace)).thenReturn(false);
+    when(() => mux.supportsWindowPromoteDemote(remote, _workspace))
+        .thenReturn(false);
+    when(() => mux.isExecChannelCoolingDown(remote)).thenReturn(false);
+    when(() => mux.supportsBracketedPasteControlInput(remote, _workspace))
+        .thenReturn(false);
+    when(
+      () => mux.focusClient(
+        remote,
+        _workspace,
+        columns: any(named: 'columns'),
+        rows: any(named: 'rows'),
+        cellWidth: any(named: 'cellWidth'),
+        cellHeight: any(named: 'cellHeight'),
+      ),
+    ).thenAnswer((_) async => true);
+    when(
+      () => mux.resizeTerminal(
+        remote,
+        _workspace,
+        columns: any(named: 'columns'),
+        rows: any(named: 'rows'),
+        cellWidth: any(named: 'cellWidth'),
+        cellHeight: any(named: 'cellHeight'),
+        redraw: any(named: 'redraw'),
+        priority: any(named: 'priority'),
+      ),
+    ).thenAnswer((_) async {});
+  }
+
+  for (final scenario in [
+    'present',
+    'cold start',
+    'removed during reconnect',
+    'removed',
+    'window reused',
+    'provider changed',
+    'session changed',
+  ]) {
+    testWidgets(
+      'Continue keeps shared terminal A active while restoring local chat B ($scenario)',
+      (tester) async {
+        final selected = _chat();
+        final mux = MockMonkeyMuxService();
+        container = makeContainer(mux: mux);
+        manager
+          ..recents = [selected]
+          ..emit(
+            AcpSessionManagerState(
+              sessions: [fakeAcpSession(key: selected.key)],
+            ),
+          );
+        await container.read(acpRecentSessionsServiceProvider).record(selected);
+        const terminalA = TmuxWindow(
+          index: 0,
+          id: '@1',
+          name: 'A',
+          isActive: true,
+        );
+        TmuxWindow chatB({
+          String? bridge,
+          String? provider,
+          String? sessionId,
+        }) => TmuxWindow(
+          index: 1,
+          id: '@2',
+          name: 'B',
+          isActive: false,
+          nativeAcpBridgeId: bridge ?? selected.bridgeId,
+          nativeAcpProviderId: provider ?? selected.providerId,
+          nativeAcpSessionId: sessionId ?? selected.acpSessionId,
+        );
+        first
+          ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+          ..remoteMuxSessionName = _workspace
+          ..activeMuxWindowSessionName = _workspace
+          ..activeMuxWindowId = terminalA.id
+          ..activeNativeAcpSessionKey = selected.key;
+        final displayed = [terminalA, chatB()];
+        var confirmed = displayed;
+        stubMux(mux, first, displayed);
+        when(() => mux.confirmedWindowSnapshot(first, _workspace))
+            .thenAnswer((_) => (windows: confirmed, version: 1));
+        await pumpHome(tester);
+        final router = container.read(routerProvider);
+        unawaited(router.push<void>('/terminal/1?connectionId=4'));
+        for (var i = 0; i < 8; i++) {
+          await tester.pump(const Duration(milliseconds: 100));
+        }
+        expect(find.byType(AgentChatScreen), findsOneWidget);
+        expect(first.activeMuxWindowId, '@1');
+        final saved = container.read(lastSessionProvider);
+        expect(saved?.chat, selected.key);
+        expect(saved?.window?.id, '@2');
+        expect(saved?.window?.server, isNotNull);
+        expect(
+          (await settings.getJson(SettingKeys.lastSession))?['window'],
+          '@2',
+        );
+        router.pop();
+        await tester.pumpAndSettle();
+
+        // The displayed projection can still include B after the server has
+        // removed it or reassigned its stable id.
+        confirmed = switch (scenario) {
+          'removed' => [terminalA],
+          'window reused' => [terminalA, chatB(bridge: '2' * 32)],
+          'provider changed' => [
+            terminalA,
+            chatB(provider: AcpBuiltinProviderIds.copilotCli),
+          ],
+          'session changed' => [terminalA, chatB(sessionId: 'other')],
+          _ => displayed,
+        };
+        final cold =
+            scenario == 'cold start' || scenario == 'removed during reconnect';
+        final remote = cold ? _Terminal(host, 19, cold: true) : first;
+        if (cold) {
+          await tester.pumpWidget(const SizedBox.shrink());
+          manager.emit(AcpSessionManagerState());
+          prepareRemoteChat(selected);
+          final installer = _Installer();
+          stubColdAttach(mux, installer, remote);
+          stubMux(mux, remote, displayed);
+          when(() => mux.confirmedWindowSnapshot(remote, _workspace))
+              .thenAnswer((_) {
+                final gone =
+                    scenario == 'removed during reconnect' &&
+                    manager.reconnects.isNotEmpty;
+                return (
+                  windows: gone ? [terminalA] : displayed,
+                  version: gone ? 2 : 1,
+                );
+              });
+          container = makeContainer(cold: true, mux: mux, installer: installer);
+          sessions.nextConnection = remote;
+          await pumpHome(tester);
+          expect(container.read(lastSessionProvider)?.window?.id, '@2');
+        }
+        await tester.tap(find.text(_title));
+        for (var i = 0; i < 10; i++) {
+          await tester.pump(const Duration(milliseconds: 100));
+        }
+        verifyNever(
+          () => mux.selectWindow(
+            remote,
+            _workspace,
+            any(),
+            windowId: any(named: 'windowId'),
+            suppressReplay: any(named: 'suppressReplay'),
+            clientImageSignatures: any(named: 'clientImageSignatures'),
+          ),
+        );
+        expect(first.activeMuxWindowId, '@1');
+        expect(sessions.attempts, cold ? 1 : 0);
+        if (cold) expect(manager.reconnects.single.bridgeId, selected.bridgeId);
+        if (scenario == 'present' || scenario == 'cold start') {
+          final chat = tester.widget<AgentChatScreen>(
+            find.byType(AgentChatScreen),
+          );
+          expect(chat.bridgeId, selected.bridgeId);
+          expect(chat.acpSessionId, selected.acpSessionId);
+          expect(container.read(lastSessionProvider)?.window?.id, '@2');
+          expect(remote.activeMuxWindowId, '@1');
+          container.read(routerProvider).pop();
+          await tester.pumpAndSettle();
+        } else {
+          expect(find.byType(TerminalScreen), findsNothing);
+          expect(sessions.disconnected, cold ? [19] : isEmpty);
+          expect(sessions.forwardingReleases, 0);
+          expect(container.read(lastSessionProvider), isNull);
+          expect(find.text(_title), findsNothing);
+        }
+      },
+    );
+  }
+
   for (final replaced in [false, true]) {
     testWidgets(
       'cold attach verifies the daemon before selection and forwarding (replaced=$replaced)',
@@ -821,82 +1057,11 @@ void main() {
         container = makeContainer(cold: true, mux: mux, installer: installer);
         final remote = _Terminal(host, 19, cold: true);
         sessions.nextConnection = remote;
-        const installation = MonkeyMuxInstallation(
-          executablePath: '/helper/monkeymux',
-          platform: 'linux-amd64',
-          version: '0.1.151',
-        );
+        stubColdAttach(mux, installer, remote);
         const windows = [
           TmuxWindow(index: 1, id: '@2', name: '', isActive: true),
         ];
-        when(
-          () => installer.ensureInstalled(
-            remote,
-            priority: SshExecPriority.normal,
-            confirmInstall: any(named: 'confirmInstall'),
-            reuseInstallation: any(named: 'reuseInstallation'),
-          ),
-        ).thenAnswer((_) async => installation);
-        when(() => mux.runningServerStatus(remote, installation, _workspace))
-            .thenAnswer((_) async => null);
-        when(() => mux.windowServerId(remote, _workspace)).thenAnswer(
-          (_) => !replaced || remote.commands.isEmpty
-              ? 'daemon'
-              : 'different-daemon',
-        );
-        when(() => mux.refreshWindows(remote, _workspace))
-            .thenAnswer((_) async => windows);
-        when(() => mux.listWindows(remote, _workspace))
-            .thenAnswer((_) async => windows);
-        when(() => mux.hasForegroundClientOrThrow(remote, _workspace))
-            .thenAnswer((_) async => true);
-        when(() => mux.detectedVersion(remote, _workspace))
-            .thenAnswer((_) async => null);
-        when(() => mux.hasLiveControlChannel(remote, _workspace))
-            .thenReturn(false);
-        when(
-          () => mux.selectWindow(
-            remote,
-            _workspace,
-            1,
-            windowId: '@2',
-            clientImageSignatures: any(named: 'clientImageSignatures'),
-          ),
-        ).thenAnswer((_) async {});
-        when(() => tmux.prefetchInstalledAgentTools(remote))
-            .thenAnswer((_) async {});
-        when(() => mux.watchWindowChanges(remote, _workspace))
-            .thenAnswer((_) => const Stream.empty());
-        when(() => mux.supportsWindowRestart(remote, _workspace))
-            .thenReturn(false);
-        when(() => mux.supportsWindowPromoteDemote(remote, _workspace))
-            .thenReturn(false);
-        when(() => mux.isExecChannelCoolingDown(remote)).thenReturn(false);
-        when(() => mux.supportsBracketedPasteControlInput(remote, _workspace))
-            .thenReturn(false);
-        when(
-          () => mux.focusClient(
-            remote,
-            _workspace,
-            columns: any(named: 'columns'),
-            rows: any(named: 'rows'),
-            cellWidth: any(named: 'cellWidth'),
-            cellHeight: any(named: 'cellHeight'),
-          ),
-        ).thenAnswer((_) async => true);
-        when(
-          () => mux.resizeTerminal(
-            remote,
-            _workspace,
-            columns: any(named: 'columns'),
-            rows: any(named: 'rows'),
-            cellWidth: any(named: 'cellWidth'),
-            cellHeight: any(named: 'cellHeight'),
-            redraw: any(named: 'redraw'),
-            priority: any(named: 'priority'),
-          ),
-        ).thenAnswer((_) async {});
-        when(() => mux.clearCache(19)).thenAnswer((_) async {});
+        stubMux(mux, remote, windows, replaced: replaced);
         await pumpHome(tester);
         await tester.tap(find.text(_title));
         for (var i = 0; i < 12; i++) {

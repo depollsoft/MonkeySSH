@@ -65,6 +65,12 @@ bool matchesContinueHost(Host host, SshSession session) =>
     session.config.username == host.username &&
     !session.isClosing;
 
+bool _matchesChatWindow(TmuxWindow window, AcpSessionKey key) =>
+    window.nativeAcpBridgeId == key.bridgeId &&
+    window.nativeAcpProviderId == key.providerId &&
+    (window.nativeAcpSessionId == null ||
+        window.nativeAcpSessionId == key.acpSessionId);
+
 /// Identity checks shared by Home and the terminal after the liveness probe.
 extension ContinueIdentity on ContinueTarget {
   /// A host edit or a replacement import can leave the integer id unchanged.
@@ -123,10 +129,9 @@ extension ContinueIdentity on ContinueTarget {
     }
     final key = chat;
     if (key == null) return !candidate.isNativeAcp;
-    return candidate.nativeAcpBridgeId == key.bridgeId &&
-        candidate.nativeAcpProviderId == key.providerId &&
-        (candidate.nativeAcpSessionId == null ||
-            candidate.nativeAcpSessionId == key.acpSessionId);
+    return mux.backend == RemoteMuxBackend.monkeyMux &&
+        key.hostId == hostId &&
+        _matchesChatWindow(candidate, key);
   }
 }
 
@@ -239,17 +244,27 @@ class LastSession extends Notifier<ContinueTarget?> {
       return;
     }
     final backend = session.remoteMuxBackend;
-    final workspace = session.activeMuxWindowSessionName;
-    final id = session.activeMuxWindowId;
     ContinueWindow? window;
     if (backend != null && backend != RemoteMuxBackend.auto) {
-      if (workspace == null ||
-          workspace.isEmpty ||
-          workspace != session.remoteMuxSessionName ||
-          id == null ||
-          !isValidTmuxWindowId(id)) {
-        return;
+      final workspace = session.remoteMuxSessionName;
+      if (workspace == null || workspace.isEmpty) return;
+      final String? id;
+      if (chat != null) {
+        // The shared foreground belongs to the terminal. This device may
+        // independently be viewing a chat in a different window.
+        if (backend != RemoteMuxBackend.monkeyMux) return;
+        final confirmed = ref
+            .read(monkeyMuxServiceProvider)
+            .confirmedWindowSnapshot(session, workspace);
+        id = confirmed?.windows
+            .where((candidate) => _matchesChatWindow(candidate, chat))
+            .singleOrNull
+            ?.id;
+      } else {
+        if (session.activeMuxWindowSessionName != workspace) return;
+        id = session.activeMuxWindowId;
       }
+      if (id == null || !isValidTmuxWindowId(id)) return;
       window = (
         backend: backend,
         workspace: workspace,

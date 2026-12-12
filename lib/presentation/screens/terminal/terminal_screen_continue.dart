@@ -35,14 +35,19 @@ extension _TerminalContinuation on _TerminalScreenState {
               chatState?.isLive != true)) {
         return;
       }
-      final workspace = session.activeMuxWindowSessionName;
-      if (workspace != null) {
+      final workspace = session.remoteMuxSessionName;
+      if (chat != null &&
+          workspace != null &&
+          (!_tmuxOwnershipConfirmed || _tmuxSessionName != workspace)) {
+        return;
+      }
+      if (chat == null && workspace != null) {
         final active = activeTmuxWindow(
           _currentTmuxWindowsSnapshot ?? const [],
         );
         if (active == null ||
             active.id != session.activeMuxWindowId ||
-            active.nativeAcpBridgeId != chat?.bridgeId) {
+            active.nativeAcpBridgeId != null) {
           return;
         }
       }
@@ -108,13 +113,30 @@ extension _TerminalContinuation on _TerminalScreenState {
     final monkey = mux.backend == RemoteMuxBackend.monkeyMux;
     final List<TmuxWindow> windows;
     try {
-      windows = monkey
-          ? await _monkeyMuxService.refreshWindows(session, mux.workspace)
-          : await _tmuxService.listWindows(
-              session,
-              mux.workspace,
-              extraFlags: _host?.tmuxExtraFlags,
-            );
+      if (monkey) {
+        final refreshed = await _monkeyMuxService.refreshWindows(
+          session,
+          mux.workspace,
+        );
+        if (target.chat == null) {
+          windows = refreshed;
+        } else {
+          // refreshWindows may return the displayed projection. Only the
+          // server-confirmed snapshot can establish that a chat still exists.
+          final confirmed = _monkeyMuxService.confirmedWindowSnapshot(
+            session,
+            mux.workspace,
+          );
+          if (confirmed == null) return null;
+          windows = confirmed.windows;
+        }
+      } else {
+        windows = await _tmuxService.listWindows(
+          session,
+          mux.workspace,
+          extraFlags: _host?.tmuxExtraFlags,
+        );
+      }
     } on MonkeyMuxSessionMissingException {
       if (_continuationCurrent) {
         ref.read(lastSessionProvider.notifier).forget(target);
@@ -136,7 +158,11 @@ extension _TerminalContinuation on _TerminalScreenState {
 
   // A normal foreground chat reconnect may recreate an expired bridge.
   // Continue only adopts a live session or attaches to its existing bridge.
-  Future<bool> _continueChat(ContinueTarget target, AcpSessionKey key) async {
+  Future<bool> _continueChat(
+    ContinueTarget target,
+    AcpSessionKey key,
+    SshSession session,
+  ) async {
     final manager = ref.read(acpSessionManagerProvider);
     final recent = (await manager.loadRecentSessions())
         .where((entry) => entry.key == key)
@@ -198,7 +224,17 @@ extension _TerminalContinuation on _TerminalScreenState {
         return false;
       }
     }
-    if (manager.state.byKeyValue(key.value)?.isLive != true) return false;
+    // A bridge can close or move while its history loads. Recheck the
+    // original id, daemon and chat key without selecting the placeholder.
+    if (target.window != null &&
+        await _findContinueWindow(target, session) == null) {
+      return false;
+    }
+    if (!_continuationCurrent ||
+        ref.read(lastSessionProvider) != target ||
+        manager.state.byKeyValue(key.value)?.isLive != true) {
+      return false;
+    }
     _pendingInitialNativeAcpSessionKey = null;
     _openNativeAcpSession(key, allowWithoutMux: target.window == null);
     return _activeNativeAcpSessionKey == key;
@@ -225,17 +261,12 @@ extension _TerminalContinuation on _TerminalScreenState {
       }
       final match = await _findContinueWindow(target, session);
       if (match == null || !_continuationCurrent) return false;
-      await _switchTmuxWindow(
-        session,
-        match.index,
-        windowId: window.id,
-        suppressTerminalReplay: target.chat != null,
-      );
-      if (!_continuationCurrent ||
-          (await _findContinueWindow(target, session))?.isActive != true) {
-        return false;
-      }
       if (target.chat == null) {
+        await _switchTmuxWindow(session, match.index, windowId: window.id);
+        if (!_continuationCurrent ||
+            (await _findContinueWindow(target, session))?.isActive != true) {
+          return false;
+        }
         ref
             .read(activeSessionsProvider.notifier)
             .updateSessionNativeAcpFocus(session.connectionId, key: null);
@@ -253,7 +284,7 @@ extension _TerminalContinuation on _TerminalScreenState {
       }
     }
     if (target.chat case final key?) {
-      if (!await _continueChat(target, key)) return false;
+      if (!await _continueChat(target, key, session)) return false;
     }
     return _continuationCurrent &&
         ref.read(lastSessionProvider) == target &&
