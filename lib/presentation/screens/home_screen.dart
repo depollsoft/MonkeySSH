@@ -4190,6 +4190,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
               backend: _badge.muxBackend,
               windows: _badge.windows ?? const <TmuxWindow>[],
               toolName: provider.toolName,
+              acpBridgeId: acpBridgeId,
               workingDirectory: scopeWorkingDirectory,
               includeTerminalWindows: !authoritativeArchiveFilter,
               excludedSessionIds: archivedSessionIds,

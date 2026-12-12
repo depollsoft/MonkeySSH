@@ -552,6 +552,58 @@ void registerTmuxToolPickerSheetTests() {
         });
         expect(merged.incompleteTools, const <String>{'Claude Code'});
       });
+
+      test(
+        'acpBridgeId scopes native ACP windows without restricting previews',
+        () {
+          const windows = <TmuxWindow>[
+            TmuxWindow(
+              index: 0,
+              name: 'Codex profile A',
+              isActive: true,
+              currentPath: '/project-a',
+              nativeAcpBridgeId: 'bridge-a',
+              nativeAcpProviderId: AcpBuiltinProviderIds.codex,
+              nativeAcpSessionId: 'codex-a',
+              agentSessionTitle: 'Profile A work',
+            ),
+            TmuxWindow(
+              index: 1,
+              name: 'Codex profile B',
+              isActive: false,
+              currentPath: '/project-a',
+              nativeAcpBridgeId: 'bridge-b',
+              nativeAcpProviderId: AcpBuiltinProviderIds.codex,
+              nativeAcpSessionId: 'codex-b',
+              agentSessionTitle: 'Profile B work',
+            ),
+          ];
+
+          final bridgeScoped = mergeLiveMonkeyMuxAgentSessions(
+            DiscoveredSessionsResult(sessions: const <ToolSessionInfo>[]),
+            backend: RemoteMuxBackend.monkeyMux,
+            windows: windows,
+            toolName: 'Codex',
+            acpBridgeId: 'bridge-a',
+            workingDirectory: '/project-a',
+          );
+          expect(bridgeScoped.sessions.map((s) => s.sessionId).toList(), const [
+            'codex-a',
+          ]);
+
+          final unrestricted = mergeLiveMonkeyMuxAgentSessions(
+            DiscoveredSessionsResult(sessions: const <ToolSessionInfo>[]),
+            backend: RemoteMuxBackend.monkeyMux,
+            windows: windows,
+            toolName: 'Codex',
+            workingDirectory: '/project-a',
+          );
+          expect(
+            unrestricted.sessions.map((s) => s.sessionId).toSet(),
+            const <String>{'codex-a', 'codex-b'},
+          );
+        },
+      );
     });
   });
 }

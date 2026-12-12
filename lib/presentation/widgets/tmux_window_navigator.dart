@@ -3469,6 +3469,7 @@ class _MuxRecentSessionsSectionState
       backend: widget.remoteMuxBackend,
       windows: widget.liveWindows,
       toolName: toolName,
+      acpBridgeId: acpBridgeId,
       allowedToolNames: allowedToolNames,
       includeTerminalWindows: includeTerminalWindows,
       excludedSessionIds: excludedSessionIds,

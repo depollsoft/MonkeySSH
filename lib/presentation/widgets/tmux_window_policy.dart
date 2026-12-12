@@ -73,11 +73,14 @@ List<AgentLaunchTool> resolveResumableInstalledAgentTools(
 /// windows).
 ///
 /// Terminal windows that explicitly report `agentResumable == false` (such as
-/// a shell pane retaining exited agent metadata) are excluded.
+/// a shell pane retaining exited agent metadata) are excluded. When
+/// [acpBridgeId] is non-null, native ACP windows from other bridges are
+/// excluded.
 List<ToolSessionInfo> liveMonkeyMuxAgentSessions(
   RemoteMuxBackend backend,
   Iterable<TmuxWindow> windows, {
   String? toolName,
+  String? acpBridgeId,
   bool includeTerminalWindows = true,
   Set<String> excludedSessionIds = const <String>{},
 }) {
@@ -90,6 +93,9 @@ List<ToolSessionInfo> liveMonkeyMuxAgentSessions(
     final AgentLaunchTool? tool;
     final String? sessionId;
     if (window.isNativeAcp) {
+      if (acpBridgeId != null && window.nativeAcpBridgeId != acpBridgeId) {
+        continue;
+      }
       tool = window.displayAgentTool;
       sessionId = window.nativeAcpSessionId?.trim();
     } else {
@@ -150,6 +156,7 @@ DiscoveredSessionsResult mergeLiveMonkeyMuxAgentSessions(
   required RemoteMuxBackend backend,
   required Iterable<TmuxWindow> windows,
   String? toolName,
+  String? acpBridgeId,
   Set<String>? allowedToolNames,
   String? workingDirectory,
   bool includeTerminalWindows = true,
@@ -181,6 +188,7 @@ DiscoveredSessionsResult mergeLiveMonkeyMuxAgentSessions(
               backend,
               windows,
               toolName: toolName,
+              acpBridgeId: acpBridgeId,
               includeTerminalWindows: includeTerminalWindows,
               excludedSessionIds: excludedSessionIds,
             ),
