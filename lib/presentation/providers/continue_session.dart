@@ -36,7 +36,7 @@ typedef ContinueWindow = ({
 typedef ContinueTarget = ({
   int hostId,
   String hostIdentity,
-  ({int id, String client})? connection,
+  ({int id, Object shell})? connection,
   ContinueWindow? window,
   AcpSessionKey? chat,
 });
@@ -50,6 +50,7 @@ String _identity(Host host) => _digest(
     host.hostname,
     host.port,
     host.username,
+    host.keyId,
     host.jumpHostId,
     host.tmuxExtraFlags,
   ]),
@@ -76,13 +77,13 @@ extension ContinueIdentity on ContinueTarget {
   /// Only the original shell, or an exact workspace or chat on cold start.
   bool matchesConnection(Host host, SshSession session) {
     if (!matchesContinueHost(host, session) ||
-        !session.hasOpenShell ||
+        session.resumableShell == null ||
         session.terminal == null) {
       return false;
     }
     if (connection case final live?) {
       if (session.connectionId != live.id ||
-          session.monkeyMuxClientId != live.client) {
+          session.resumableShell?.id != live.shell) {
         return false;
       }
     }
@@ -94,6 +95,23 @@ extension ContinueIdentity on ContinueTarget {
         session.activeNativeAcpSessionKey == chat &&
         (connection != null || chat != null);
   }
+
+  /// Only destinations that can be verified independently of the socket.
+  bool get durable =>
+      (chat == null || isAcpAppDefinedProviderId(chat!.providerId)) &&
+      (window == null
+          ? chat != null
+          : window!.backend == RemoteMuxBackend.monkeyMux &&
+                window!.server != null);
+
+  /// Reconnect to the same remote work after the original transport died.
+  ContinueTarget get detached => (
+    hostId: hostId,
+    hostIdentity: hostIdentity,
+    connection: null,
+    window: window,
+    chat: chat,
+  );
 
   /// Never substitute a sibling chat, a reused index or a new daemon.
   bool matchesWindow(TmuxWindow candidate, String? serverId) {
@@ -123,12 +141,53 @@ final lastSessionProvider = NotifierProvider<LastSession, ContinueTarget?>(
 class LastSession extends Notifier<ContinueTarget?> {
   final _writes = SerialTaskQueue();
   int _revision = 0;
+  SshSession? _observed;
+  StreamSubscription<void>? _shellDone;
+  ProviderSubscription<bool?>? _chatStatus;
+
+  void _observeChat(AcpSessionKey? key) {
+    _chatStatus?.close();
+    if (key == null) return;
+    _chatStatus = ref.listen(
+      acpSessionManagerStateProvider.select(
+        (value) => value.asData?.value.byKeyValue(key.value)?.isOpenMuxWindow,
+      ),
+      (_, open) {
+        final current = state;
+        if (open == false && current != null && current.chat == key) {
+          forget(current);
+        }
+      },
+    );
+  }
+
+  void _stopObserving() {
+    unawaited(_shellDone?.cancel());
+    _shellDone = null;
+    _observed = null;
+  }
 
   @override
   ContinueTarget? build() {
-    final generation = ref.watch(settingsGenerationProvider);
-    // Never restore over a selection (or a close) made during async reads.
-    _restore(generation, _revision).ignore();
+    ref.onDispose(_stopObserving);
+    void restore() {
+      // Never restore over a selection (or a close) made during async reads.
+      _restore(++_revision).ignore();
+    }
+
+    restore();
+    ref.listen(settingsGenerationProvider, (_, _) {
+      // Imports can replace saved references. A still-live shell keeps its
+      // identity and remains subject to Home's current host check.
+      if (state?.connection != null) return;
+      state = null;
+      restore();
+    });
+    if (ref.read(authStateProvider.exists)) {
+      ref.listen(authStateProvider, (_, next) {
+        if (canContinue(next) && state == null) restore();
+      });
+    }
     ref.listen(activeSessionsProvider, (previous, next) {
       final current = state;
       final id = current?.connection?.id;
@@ -136,7 +195,12 @@ class LastSession extends Notifier<ContinueTarget?> {
           id != null &&
           previous?.containsKey(id) == true &&
           !next.containsKey(id)) {
-        forget(current);
+        if (_observed?.transportLost == true && current.durable) {
+          _stopObserving();
+          state = current.detached;
+        } else {
+          forget(current);
+        }
       }
     });
     final subscription = ref.watch(monkeyMuxSessionWindowStatesProvider).listen(
@@ -163,8 +227,10 @@ class LastSession extends Notifier<ContinueTarget?> {
     SshSession session, {
     AcpSessionKey? chat,
     String? serverId,
+    String? presetWorkspace,
   }) {
-    if (!matchesContinueHost(host, session) || !session.hasOpenShell) return;
+    final shell = session.resumableShell;
+    if (shell == null || !matchesContinueHost(host, session)) return;
     if (chat != null &&
         (chat.hostId != host.id ||
             chat.acpSessionId.isEmpty ||
@@ -194,23 +260,38 @@ class LastSession extends Notifier<ContinueTarget?> {
     final target = (
       hostId: host.id,
       hostIdentity: _identity(host),
-      connection: (id: session.connectionId, client: session.monkeyMuxClientId),
+      connection: (id: session.connectionId, shell: shell.id),
       window: window,
       chat: chat,
     );
     if (target == state) return;
+    if (state?.connection != target.connection) {
+      _stopObserving();
+      _observed = session;
+      void completed() {
+        final current = state;
+        if (current != null &&
+            current.connection == target.connection &&
+            !session.isClosing) {
+          forget(current);
+        }
+      }
+
+      _shellDone = shell.channel.done.asStream().listen(
+        (_) => completed(),
+        onError: (Object _) => completed(),
+      );
+    }
     _revision++;
+    _observeChat(chat);
     state = target;
     // Plain shells and tmux lack a durable, verifiable server identity.
     // Clear any previous bookmark instead of resurrecting an older chat.
-    final persistent =
-        (chat == null || isAcpAppDefinedProviderId(chat.providerId)) &&
-        (window == null
-            ? chat != null
-            : window.backend == RemoteMuxBackend.monkeyMux &&
-                  window.server != null);
     _save(
-      persistent
+      target.durable &&
+              (window == null ||
+                  window.workspace == host.tmuxSessionName?.trim() ||
+                  window.workspace == presetWorkspace?.trim())
           ? <String, dynamic>{
               'host': host.id,
               'identity': target.hostIdentity,
@@ -228,6 +309,8 @@ class LastSession extends Notifier<ContinueTarget?> {
   /// Drops a closed target without erasing a more recent selection.
   void forget(ContinueTarget target) {
     if (state != target) return;
+    _stopObserving();
+    _observeChat(null);
     _revision++;
     state = null;
     _save(null);
@@ -246,7 +329,7 @@ class LastSession extends Notifier<ContinueTarget?> {
 
   /// Restores only by matching configured workspace names and exact local
   /// recent keys. A stored string is never passed to a shell or a router.
-  Future<void> _restore(Object generation, int revision) async {
+  Future<void> _restore(int revision) async {
     final data = await ref
         .read(settingsServiceProvider)
         .getJson(SettingKeys.lastSession);
@@ -315,9 +398,10 @@ class LastSession extends Notifier<ContinueTarget?> {
     if (!ref.mounted ||
         revision != _revision ||
         (chat == null && window == null) ||
-        ref.read(settingsGenerationProvider) != generation) {
+        !canContinue(ref.read(authStateProvider))) {
       return;
     }
+    _observeChat(chat);
     state = (
       hostId: host.id,
       hostIdentity: _identity(host),
@@ -332,49 +416,66 @@ class LastSession extends Notifier<ContinueTarget?> {
 bool canContinue(AuthState auth) =>
     auth == AuthState.unlocked || auth == AuthState.notConfigured;
 
+final _recentKeyProvider = FutureProvider.autoDispose
+    .family<bool, AcpSessionKey>((ref, key) async {
+      final recents = ref.watch(acpRecentSessionsServiceProvider);
+      final revision = recents.revision..addListener(ref.invalidateSelf);
+      ref.onDispose(() => revision.removeListener(ref.invalidateSelf));
+      return (await recents.list()).any((item) => item.key == key);
+    });
+
 /// Returns nothing while locked or whenever the exact target is unavailable.
-final continueSessionProvider = FutureProvider.autoDispose<ContinueTarget?>((
-  ref,
-) async {
+final continueSessionProvider = Provider.autoDispose<ContinueTarget?>((ref) {
   final target = ref.watch(lastSessionProvider);
   if (target == null) return null;
   final auth = ref.watch(authStateProvider);
   if (!canContinue(auth)) return null;
-  final host = ref
-      .watch(allHostsProvider)
-      .asData
-      ?.value
-      .firstWhereOrNull((h) => h.id == target.hostId);
+  final host = ref.watch(
+    allHostsProvider.select(
+      (hosts) =>
+          hosts.asData?.value.firstWhereOrNull((h) => h.id == target.hostId),
+    ),
+  );
   if (host == null || !target.matchesHost(host)) return null;
-  if (target.connection case final connection?) {
-    final sessions = ref.watch(activeSessionsProvider.notifier);
-    final valid = ref.watch(
-      activeSessionsProvider.select((states) {
-        final session = sessions.getSession(connection.id);
-        return states[connection.id] == SshConnectionState.connected &&
-            session != null &&
-            target.matchesConnection(host, session);
-      }),
-    );
-    if (!valid) return null;
-  }
+  final sessions = ref.watch(activeSessionsProvider.notifier);
+  final availability = ref.watch(
+    activeSessionsProvider.select((states) {
+      var count = 0;
+      var matches = false;
+      for (final id in states.keys) {
+        final session = sessions.getSession(id);
+        if (session == null || session.hostId != host.id) continue;
+        count++;
+        if (states[id] == SshConnectionState.connected &&
+            target.matchesConnection(host, session)) {
+          matches = true;
+        }
+      }
+      final canConnect =
+          target.connection == null &&
+          count == 0 &&
+          sessions.getConnectionAttempt(host.id)?.isInProgress != true;
+      return (canOpen: matches || canConnect, multiple: count > 1);
+    }),
+  );
+  if (!availability.canOpen) return null;
   if (target.chat case final chat?) {
     final manager = ref.watch(acpSessionManagerProvider);
-    final open = ref.watch(
-      acpSessionManagerStateProvider.select(
-        (value) => (value.asData?.value ?? manager.state)
-            .byKeyValue(chat.value)
-            ?.isOpenMuxWindow,
-      ),
+    final eligible = ref.watch(
+      acpSessionManagerStateProvider.select((value) {
+        final tracked = (value.asData?.value ?? manager.state).byKeyValue(
+          chat.value,
+        );
+        if (tracked?.isLive == true) return true;
+        // Detached bridge discovery needs an unambiguous host transport.
+        return tracked?.isOpenMuxWindow != false &&
+            !availability.multiple &&
+            isAcpAppDefinedProviderId(chat.providerId);
+      }),
     );
-    if (open == false ||
-        (open == null && !isAcpAppDefinedProviderId(chat.providerId))) {
-      return null;
-    }
-    final recents = ref.watch(acpRecentSessionsServiceProvider);
-    final revision = recents.revision..addListener(ref.invalidateSelf);
-    ref.onDispose(() => revision.removeListener(ref.invalidateSelf));
-    if (!(await recents.list()).any((item) => item.key == chat)) return null;
+    if (!eligible) return null;
+    final recent = ref.watch(_recentKeyProvider(chat));
+    if (recent.hasError || recent.value != true) return null;
   }
   return target;
 });

@@ -15,7 +15,7 @@ class ContinueSessionTile extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final target = ref.watch(continueSessionProvider).asData?.value;
+    final target = ref.watch(continueSessionProvider);
     if (target == null) return const SizedBox.shrink();
     final host = ref
         .watch(allHostsProvider)
@@ -52,7 +52,7 @@ class ContinueSessionTile extends ConsumerWidget {
           trailing: const Icon(Icons.chevron_right),
           onTap: () {
             if (ModalRoute.isCurrentOf(context) == false ||
-                ref.read(continueSessionProvider).asData?.value != target) {
+                ref.read(continueSessionProvider) != target) {
               return;
             }
             onOpen(target);

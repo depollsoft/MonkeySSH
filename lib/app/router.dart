@@ -375,7 +375,19 @@ _LiveMaterialPage<void> _buildTerminalRoutePage({
               initialNativeAcpSessionKey: target.chat,
               initialTmuxSessionName: target.window?.workspace,
             )
-          : const Scaffold(body: Center(child: Text('Session unavailable.'))),
+          : Scaffold(
+              body: SafeArea(
+                child: Center(
+                  child: Builder(
+                    builder: (context) => TextButton(
+                      onPressed: () =>
+                          context.canPop() ? context.pop() : context.go('/'),
+                      child: const Text('Session unavailable. Return to Home'),
+                    ),
+                  ),
+                ),
+              ),
+            ),
     );
   }
   final connectionId = int.tryParse(
