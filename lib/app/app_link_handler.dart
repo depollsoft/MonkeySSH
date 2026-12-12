@@ -94,6 +94,9 @@ enum AppLinkOutcome {
 
 /// Side effects the [AppLinkHandler] asks the app to perform.
 abstract interface class AppLinkEffects {
+  /// Resolves a Live Activity tap locally, falling back to Connections.
+  void openLiveActivity(String? tapId);
+
   /// Opens terminal route [location] above Connections, matching the stack a
   /// manual open produces.
   void openTerminal(String location);
@@ -153,6 +156,7 @@ class AppLinkHandler {
   Future<AppLinkOutcome> handle(AppLink link) async {
     final outcome = switch (link) {
       RejectedAppLink(:final reason) => _reject(reason),
+      LiveActivityAppLink(:final tapId) => _openLiveActivity(tapId),
       OpenHostAppLink() => await _openHost(link),
       OpenChatAppLink() => await _openChat(link),
       LaunchPresetAppLink() => await _launchPreset(link),
@@ -164,6 +168,11 @@ class AppLinkHandler {
       fields: {'action': link.diagnosticsAction, 'outcome': outcome.name},
     );
     return outcome;
+  }
+
+  AppLinkOutcome _openLiveActivity(String? tapId) {
+    _effects.openLiveActivity(tapId);
+    return AppLinkOutcome.opened;
   }
 
   AppLinkOutcome _reject(AppLinkRejection reason) {

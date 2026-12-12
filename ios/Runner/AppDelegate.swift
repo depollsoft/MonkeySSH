@@ -459,6 +459,27 @@ import UserNotifications
     result: @escaping FlutterResult
   ) {
     switch call.method {
+    case "liveActivitiesEnabled":
+      if #available(iOS 16.1, *) {
+        result(ConnectionStatusLiveActivityManager.isEnabled)
+      } else {
+        result(false)
+      }
+    case "updateAgentStatus":
+      if #available(iOS 16.1, *), let args = call.arguments as? [String: Any],
+        let running = args["running"] as? Int, running >= 0,
+        let requests = args["requests"] as? Int, requests >= 0
+      {
+        ConnectionStatusLiveActivityManager.shared.updateAgents(
+          running: running, requests: requests,
+          tapId: (args["tapId"] as? String).flatMap(UUID.init(uuidString:)),
+          protect: args["protect"] as? Bool ?? false,
+          observedAt: (args["observedAtMs"] as? Int).map {
+            Date(timeIntervalSince1970: Double($0) / 1000)
+          } ?? Date()
+        )
+      }
+      result(nil)
     case "updateStatus":
       guard
         let arguments = call.arguments as? [String: Any],

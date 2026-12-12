@@ -18,6 +18,7 @@ import '../domain/services/monetization_service.dart';
 import '../domain/services/ssh_service.dart';
 import '../presentation/widgets/app_link_preset_sheet.dart';
 import '../presentation/widgets/connection_attempt_dialog.dart';
+import 'agent_live_activity.dart';
 import 'app_link_handler.dart';
 import 'notification_navigation.dart';
 import 'router.dart';
@@ -64,9 +65,15 @@ class AppLinkNavigationBridge extends ConsumerStatefulWidget {
 
 /// Takes platform deep links for the bridge before the router sees them.
 class _DeepLinkObserver with WidgetsBindingObserver {
-  _DeepLinkObserver(this._links);
+  _DeepLinkObserver(this._links, this._onResume);
 
   final AppLinkService _links;
+  final VoidCallback _onResume;
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) _onResume();
+  }
 
   @override
   Future<bool> didPushRouteInformation(RouteInformation routeInformation) {
@@ -100,7 +107,7 @@ class _AppLinkNavigationBridgeState
     _links = ref.read(appLinkServiceProvider)..addListener(_takePendingLink);
     // Registered before the router below starts listening, so platform
     // route pushes reach this bridge first.
-    _deepLinks = _DeepLinkObserver(_links);
+    _deepLinks = _DeepLinkObserver(_links, _scheduler.flush);
     WidgetsBinding.instance.addObserver(_deepLinks);
     _authSubscription = ref.listenManual<AuthState>(authStateProvider, (
       previous,
@@ -122,8 +129,20 @@ class _AppLinkNavigationBridgeState
     super.dispose();
   }
 
-  bool _canNavigate() =>
-      mounted && appLinkNavigationAllowed(ref.read(authStateProvider));
+  bool _canNavigate() {
+    if (!mounted) return false;
+    final auth = ref.read(authStateProvider);
+    // A scene can deliver a URL before the resume callback evaluates
+    // auto-lock. Wait for that callback and the scheduler's frame check.
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    if (defaultTargetPlatform == TargetPlatform.iOS &&
+        auth == AuthState.unlocked &&
+        lifecycle != null &&
+        lifecycle != AppLifecycleState.resumed) {
+      return false;
+    }
+    return appLinkNavigationAllowed(auth);
+  }
 
   /// Whether an effect may run now. When the app locked during the
   /// handler's lookups, records it so [_drain] keeps the link waiting.
@@ -201,6 +220,31 @@ class _AppLinkNavigationBridgeState
   GoRouter get _router => ref.read(routerProvider);
 
   BuildContext? get _navigatorContext => appNavigatorKey.currentContext;
+
+  @override
+  void openLiveActivity(String? tapId) {
+    if (!_effectAllowed()) return;
+    final location =
+        tapId == null || !ref.read(agentActivityReportProvider.exists)
+        ? null
+        : ref.read(agentActivityReportProvider).resolve(tapId);
+    if (location == null) {
+      _router.go(buildTmuxAlertHomeLocation());
+      return;
+    }
+    // Keep all external-link safety checks, including auto-connect review.
+    final uri = Uri.parse(location);
+    openTerminal(
+      uri
+          .replace(
+            queryParameters: {
+              ...uri.queryParameters,
+              appLinkTapQueryKey: '${DateTime.now().microsecondsSinceEpoch}',
+            },
+          )
+          .toString(),
+    );
+  }
 
   @override
   void openTerminal(String location) {

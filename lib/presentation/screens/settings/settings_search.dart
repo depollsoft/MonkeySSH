@@ -239,6 +239,19 @@ List<SettingsSearchEntry> buildSettingsSearchIndex({
     ),
 
     // Notifications
+    if (defaultTargetPlatform == TargetPlatform.iOS)
+      const SettingsSearchEntry(
+        title: 'Show agent activity',
+        subtitle: 'Include agent counts in the SSH Live Activity',
+        category: SettingsCategory.notifications,
+        icon: Icons.dynamic_feed_outlined,
+        keywords: [
+          'lock screen',
+          'dynamic island',
+          'requests',
+          'live activities',
+        ],
+      ),
     const SettingsSearchEntry(
       title: 'Bell sound',
       subtitle: 'Play sound on terminal bell',
