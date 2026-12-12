@@ -32,12 +32,13 @@ type acpCustomInstructionsState struct {
 }
 
 type acpCustomInstructionsBridgeState struct {
-	deliveredViaEnv bool
-	pendingSetup    map[string]acpCustomInstructionsState
-	sessions        map[string]acpCustomInstructionsState
-	sessionOrder    []string
-	promptSession   map[string]string // prompt requestID -> sessionID
-	outputFilter    *acpCustomInstructionsOutputFilter
+	deliveredViaEnv    bool
+	pendingSetup       map[string]acpCustomInstructionsState
+	sessions           map[string]acpCustomInstructionsState
+	sessionOrder       []string
+	promptSession      map[string]string // prompt requestID -> sessionID
+	resetPromptSession map[string]string // /clear|/new|/reset requestID -> sessionID
+	outputFilter       *acpCustomInstructionsOutputFilter
 }
 
 // acpInitializeSupportsSystemPrompt reports whether an ACP initialize result
@@ -480,7 +481,7 @@ func (b *acpBridge) completeCustomInstructionsSetupLocked(
 	b.recordCustomInstructionsSessionLocked(effectiveSessionID, pending)
 }
 
-func acpPromptStartsWithSlashCommand(blocks []json.RawMessage) bool {
+func acpPromptSlashCommandName(blocks []json.RawMessage) string {
 	for _, raw := range blocks {
 		var block struct {
 			Type string `json:"type"`
@@ -490,10 +491,13 @@ func acpPromptStartsWithSlashCommand(blocks []json.RawMessage) bool {
 			continue
 		}
 		if block.Type == "text" {
-			return anySlashCommand.MatchString(block.Text)
+			if match := anySlashCommand.FindStringSubmatch(block.Text); match != nil {
+				return strings.ToLower(match[1])
+			}
+			return ""
 		}
 	}
-	return false
+	return ""
 }
 
 // injectCustomInstructionsForPrompt prepends MonkeyMux custom instructions to
@@ -518,7 +522,7 @@ func (b *acpBridge) injectCustomInstructionsForPrompt(
 	}
 	state, ok := b.customInstructions.sessions[sessionID]
 	b.mu.Unlock()
-	if !ok || state.mode != acpCustomInstructionsPromptPending {
+	if !ok || (state.mode != acpCustomInstructionsPromptPending && state.mode != acpCustomInstructionsPromptDelivered) {
 		return raw
 	}
 
@@ -534,7 +538,21 @@ func (b *acpBridge) injectCustomInstructionsForPrompt(
 	if json.Unmarshal(params["prompt"], &blocks) != nil || len(blocks) == 0 {
 		return raw
 	}
-	if acpPromptStartsWithSlashCommand(blocks) {
+	slashCmd := acpPromptSlashCommandName(blocks)
+	if state.mode == acpCustomInstructionsPromptDelivered {
+		if requestID != "" && slices.Contains(anyFreshCommands, slashCmd) {
+			b.mu.Lock()
+			if cur, exists := b.customInstructions.sessions[sessionID]; exists && cur.mode == acpCustomInstructionsPromptDelivered {
+				if b.customInstructions.resetPromptSession == nil {
+					b.customInstructions.resetPromptSession = make(map[string]string)
+				}
+				b.customInstructions.resetPromptSession[requestID] = sessionID
+			}
+			b.mu.Unlock()
+		}
+		return raw
+	}
+	if slashCmd != "" {
 		return raw
 	}
 
@@ -606,6 +624,7 @@ func (b *acpBridge) forgetCustomInstructionsRequest(requestID string) {
 		return
 	}
 	delete(b.customInstructions.pendingSetup, requestID)
+	delete(b.customInstructions.resetPromptSession, requestID)
 	if sessionID, ok := b.customInstructions.promptSession[requestID]; ok {
 		delete(b.customInstructions.promptSession, requestID)
 		if cur, exists := b.customInstructions.sessions[sessionID]; exists &&
@@ -622,6 +641,17 @@ func (b *acpBridge) completeCustomInstructionsPromptLocked(requestID string, env
 	if requestID == "" || b.customInstructions == nil {
 		return
 	}
+	failed := len(envelope.Error) > 0 && string(bytes.TrimSpace(envelope.Error)) != "null"
+	if sessionID, ok := b.customInstructions.resetPromptSession[requestID]; ok {
+		delete(b.customInstructions.resetPromptSession, requestID)
+		if !failed {
+			if cur, exists := b.customInstructions.sessions[sessionID]; exists && cur.mode == acpCustomInstructionsPromptDelivered {
+				cur.mode = acpCustomInstructionsPromptPending
+				b.customInstructions.sessions[sessionID] = cur
+			}
+		}
+		return
+	}
 	sessionID, ok := b.customInstructions.promptSession[requestID]
 	if !ok {
 		return
@@ -632,7 +662,7 @@ func (b *acpBridge) completeCustomInstructionsPromptLocked(requestID string, env
 		return
 	}
 	cur.promptRequestID = ""
-	if len(envelope.Error) > 0 && string(bytes.TrimSpace(envelope.Error)) != "null" {
+	if failed {
 		cur.mode = acpCustomInstructionsPromptPending
 	} else {
 		cur.mode = acpCustomInstructionsPromptDelivered
@@ -855,6 +885,23 @@ func (f *acpCustomInstructionsOutputFilter) filter(
 // response correlated with responseSessionID (such as a `session/load` or
 // `session/prompt` reply), flushes only that session's active stream while
 // preserving streams belonging to other sessions or unrelated requests.
+// acpUpdateEndsUserMessageStream reports whether a `session/update` kind marks
+// the end of a streamed user message rather than an interleaved metadata or
+// status update.
+func acpUpdateEndsUserMessageStream(kind string) bool {
+	switch kind {
+	case "config_option_update",
+		"current_mode_update",
+		"available_commands_update",
+		"usage_update",
+		"session_info_update",
+		"plan":
+		return false
+	default:
+		return true
+	}
+}
+
 func (f *acpCustomInstructionsOutputFilter) filterForResponseSession(
 	envelope acpEnvelope,
 	data json.RawMessage,
@@ -904,6 +951,9 @@ func (f *acpCustomInstructionsOutputFilter) filterForResponseSession(
 	}
 	sessionID := acpSessionID(msg["params"])
 	if kind != "user_message_chunk" {
+		if !acpUpdateEndsUserMessageStream(kind) {
+			return nil, nil, false
+		}
 		flushed = f.flushSessionLocked(sessionID)
 		if kind == "user_message" && bytes.Contains(data, []byte(customInstructionsPromptHeader)) {
 			rewritten, drop = filterSingleCustomInstructionsUserMessage(msg, params, update)

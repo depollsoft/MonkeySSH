@@ -504,6 +504,30 @@ func TestAcpBridgeCustomInstructionsPromptFallbackAndEchoFilter(t *testing.T) {
 		t.Fatalf("subsequent prompt must not re-inject instructions: %s", secondOut)
 	}
 
+	// A failed /clear must not re-arm instructions, while a successful /clear does.
+	clearFailReq := json.RawMessage(`{"jsonrpc":"2.0","id":6,"method":"session/prompt","params":{"sessionId":"sess-fb","prompt":[{"type":"text","text":"/clear"}]}}`)
+	if got := bridge.injectCustomInstructionsForPrompt(clearFailReq, parseAcpEnvelope(clearFailReq), "6"); string(got) != string(clearFailReq) {
+		t.Fatalf("/clear prompt itself must not be mutated: %s", got)
+	}
+	bridge.mu.Lock()
+	bridge.completeCustomInstructionsPromptLocked("6", acpEnvelope{Error: json.RawMessage(`{"code":-32000,"message":"unsupported"}`)})
+	bridge.mu.Unlock()
+	stillDeliveredReq := json.RawMessage(`{"jsonrpc":"2.0","id":7,"method":"session/prompt","params":{"sessionId":"sess-fb","prompt":[{"type":"text","text":"Still same context"}]}}`)
+	if got := bridge.injectCustomInstructionsForPrompt(stillDeliveredReq, parseAcpEnvelope(stillDeliveredReq), "7"); string(got) != string(stillDeliveredReq) {
+		t.Fatalf("failed /clear must not re-arm instructions: %s", got)
+	}
+
+	clearOkReq := json.RawMessage(`{"jsonrpc":"2.0","id":8,"method":"session/prompt","params":{"sessionId":"sess-fb","prompt":[{"type":"text","text":"/clear"}]}}`)
+	_ = bridge.injectCustomInstructionsForPrompt(clearOkReq, parseAcpEnvelope(clearOkReq), "8")
+	bridge.mu.Lock()
+	bridge.completeCustomInstructionsPromptLocked("8", acpEnvelope{Result: json.RawMessage(`{"stopReason":"end_turn"}`)})
+	bridge.mu.Unlock()
+	afterClearReq := json.RawMessage(`{"jsonrpc":"2.0","id":9,"method":"session/prompt","params":{"sessionId":"sess-fb","prompt":[{"type":"text","text":"Fresh turn"}]}}`)
+	afterClearOut := bridge.injectCustomInstructionsForPrompt(afterClearReq, parseAcpEnvelope(afterClearReq), "9")
+	if !strings.Contains(string(afterClearOut), "Fallback ACP rule.") {
+		t.Fatalf("expected successful /clear to re-arm custom instructions: %s", afterClearOut)
+	}
+
 	// Provider echo/replay filtering drops standalone instruction chunks and strips concatenated prefixes.
 	blockText := parsedPrompt.Params.Prompt[0].Text
 	standaloneEcho, _ := json.Marshal(map[string]any{
@@ -1139,6 +1163,40 @@ func TestAcpCustomInstructionsOutputFilterMultiChunk(t *testing.T) {
 	flushedLoad, _, _ := f5.filterForResponseSession(envLoad, loadResp, "s5")
 	if len(flushedLoad) != 1 {
 		t.Fatalf("expected correlated session/load response to flush held prefix for s5, got %d", len(flushedLoad))
+	}
+
+	// 6. Interleaved metadata updates (usage_update, config_option_update)
+	// between user_message_chunk frames must not reset an in-progress block.
+	usageFrame := json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s6","update":{"sessionUpdate":"usage_update","used":100,"size":1000}}}`)
+	configFrame := json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s6","update":{"sessionUpdate":"config_option_update","configOptions":[]}}}`)
+	out6 := run(
+		f5,
+		makeUserChunkFrame("s6", "m1", block[:footerStart]),
+		usageFrame,
+		configFrame,
+		makeUserChunkFrame("s6", "m1", block[footerStart:]+"\n\nClean prompt"),
+		makeAgentChunkFrame("s6", "Answer"),
+	)
+	var userText6 strings.Builder
+	for _, frame := range out6 {
+		if strings.Contains(string(frame), customInstructionsPromptHeader) || strings.Contains(string(frame), "Secret workspace rule.") {
+			t.Fatalf("interleaved metadata update leaked custom instructions: %s", frame)
+		}
+		var meta struct {
+			Params struct {
+				Update struct {
+					Kind string `json:"sessionUpdate"`
+				} `json:"update"`
+			} `json:"params"`
+		}
+		_ = json.Unmarshal(frame, &meta)
+		if meta.Params.Update.Kind == "user_message_chunk" {
+			_, text := extractChunkText(t, frame)
+			userText6.WriteString(text)
+		}
+	}
+	if userText6.String() != "Clean prompt" {
+		t.Fatalf("userText after interleaved metadata updates = %q, want \"Clean prompt\"", userText6.String())
 	}
 }
 

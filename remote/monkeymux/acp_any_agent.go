@@ -2920,22 +2920,10 @@ func (a *anyAgentRouter) backendNotify(session *anySession, backend *anyBackend,
 		// Leave nested subagent_update frames unstamped so they inherit
 		// runtime metadata from their announcing parent subagent.
 		if replay != anyReplayDrop {
-			if replay == anyReplayShow && replayFilter != nil {
-				if flushed := replayFilter.flushAll(); len(flushed) > 0 {
-					a.publishBatch(session, rawMessagesToBytes(flushed), backend, true)
-				}
-			}
 			a.flushProvisionalSteers(session, backend)
 			a.publish(session, shown, backend, true)
 		}
 		return
-	}
-	if replay == anyReplayShow && replayFilter != nil &&
-		params.Update.Kind != "user_message_chunk" &&
-		params.Update.Kind != "user_message" {
-		if flushed := replayFilter.flushAll(); len(flushed) > 0 {
-			a.publishBatch(session, rawMessagesToBytes(flushed), backend, true)
-		}
 	}
 	switch params.Update.Kind {
 	case "config_option_update":
@@ -3027,6 +3015,11 @@ func (a *anyAgentRouter) backendNotify(session *anySession, backend *anyBackend,
 		}
 	default:
 		if replay != anyReplayDrop {
+			if replay == anyReplayShow && replayFilter != nil && acpUpdateEndsUserMessageStream(params.Update.Kind) {
+				if flushed := replayFilter.flushAll(); len(flushed) > 0 {
+					a.publishBatch(session, rawMessagesToBytes(flushed), backend, true)
+				}
+			}
 			if params.Update.Kind == "subagent_update" {
 				shown = a.stampSubagentRuntime(session, shown, backend)
 			}
