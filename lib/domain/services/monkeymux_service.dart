@@ -653,6 +653,13 @@ class MonkeyMuxService
     return _startWindowListRequest(session, sessionName, key);
   }
 
+  /// The daemon that supplied the current window list. Window ids can be
+  /// reused when a workspace is recreated under the same name.
+  String? windowServerId(SshSession session, String sessionName) =>
+      _states[_MonkeyMuxWatchKey(session.connectionId, sessionName)]
+          ?.layoutController
+          .activeServerId;
+
   /// Returns the latest server-confirmed window list and its monotonic update
   /// version for [sessionName], or `null` before any confirmed list arrives.
   ({int version, List<TmuxWindow> windows})? confirmedWindowSnapshot(

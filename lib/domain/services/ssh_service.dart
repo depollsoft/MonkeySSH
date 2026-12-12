@@ -4891,6 +4891,10 @@ class SshSession {
     returnToLoginShell: returnToLoginShell,
   );
 
+  /// Whether this connection still owns a shell. A retained terminal buffer
+  /// alone is insufficient to resume after the channel has closed.
+  bool get hasOpenShell => _runtime.hasShell;
+
   /// Shell stdout as a broadcast stream for screen re-attachment.
   Stream<String> get shellStdoutStream => _runtime.shellStdoutStream;
 

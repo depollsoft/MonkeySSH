@@ -114,6 +114,7 @@ import '../controllers/terminal_visibility_controller.dart';
 import '../models/acp_resumable_sessions.dart';
 import '../models/app_platform_file.dart';
 import '../providers/connection_actions.dart';
+import '../providers/continue_session.dart';
 import '../providers/entity_list_providers.dart';
 import '../providers/push_page_focus.dart';
 import '../shortcuts/app_shortcut_scope.dart';
@@ -184,6 +185,7 @@ export 'terminal/terminal_screen_policy.dart';
 
 part '../widgets/tmux_expandable_bar.dart';
 part 'terminal/terminal_screen_clipboard.dart';
+part 'terminal/terminal_screen_continue.dart';
 part 'terminal/terminal_screen_path_links.dart';
 part 'terminal/terminal_screen_shortcuts.dart';
 part 'terminal/terminal_screen_theme.dart';
@@ -785,6 +787,7 @@ class TerminalScreen extends ConsumerStatefulWidget {
   const TerminalScreen({
     required this.hostId,
     this.connectionId,
+    this.continueTarget,
     this.initialTmuxSessionName,
     this.initialNativeAcpSessionKey,
     this.initialNativeAcpBridgeId,
@@ -806,6 +809,9 @@ class TerminalScreen extends ConsumerStatefulWidget {
 
   /// Optional existing connection ID to reuse.
   final int? connectionId;
+
+  /// Exact local selection from Home. Never falls back to a host-wide open.
+  final ContinueTarget? continueTarget;
 
   /// Native session to select inside the owning MonkeyMux window.
   final AcpSessionKey? initialNativeAcpSessionKey;
@@ -1065,6 +1071,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   double _terminalViewportReservedBottomPadding = 0;
   bool _reserveMuxChromeBeforeActivation = false;
   _InitialTmuxWindowTarget? _pendingInitialTmuxWindowTarget;
+  late bool _awaitingContinueWindow = widget.continueTarget?.window != null;
   AcpSessionKey? _pendingInitialNativeAcpSessionKey;
   String? _pendingInitialNativeAcpBridgeId;
   String? _pendingInitialNativeAcpSessionRef;
@@ -3929,6 +3936,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       connectionId: widget.connectionId,
     );
     if (!mounted) return;
+    if (widget.continueTarget case final target?) {
+      await _continueSession(target, sessions);
+      return;
+    }
     bool isReusableLiveSession(SshSession session) =>
         !session.isClosing &&
         sessions.getState(session.connectionId) == SshConnectionState.connected;
@@ -4334,6 +4345,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           reusedTerminal: true,
         );
         if (!stillOwned) return false;
+
+        if (widget.continueTarget != null &&
+            widget.continueTarget!.window == null) {
+          _activateWindowlessInitialNativeTargetIfNeeded(session);
+          return true;
+        }
 
         // Detect tmux on existing sessions too (may not have been detected
         // yet if the terminal was opened before tmux started). Reopening a
@@ -6122,6 +6139,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       return (command: attachCommand, handled: true);
     }
 
+    // A continuation may attach an existing MonkeyMux workspace above,
+    // but never starts a preset, runs a snippet or offers a new workspace.
+    if (widget.continueTarget != null) {
+      _suppressRemoteMuxDetectionConnectionId = session.connectionId;
+      return (command: null, handled: true);
+    }
+
     var tmuxSession = _initialTmuxSessionName ?? host.tmuxSessionName;
     if ((tmuxSession == null || tmuxSession.isEmpty) &&
         _autoConnectAgentPreset == null &&
@@ -6775,6 +6799,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         _connectionId != session.connectionId) {
       return MonkeyMuxServerUpdatePolicy.never;
     }
+    // Continuing an existing window cannot replace the daemon we verified.
+    if (_awaitingContinueWindow) return MonkeyMuxServerUpdatePolicy.never;
     final forcedPolicy = _forcedMonkeyMuxReloadRequest?.consumePolicy(
       sessionName,
     );
@@ -7820,6 +7846,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   void _reportPushFocus() {
     final session = _activeSession();
     final monkeyMux = session?.remoteMuxBackend == RemoteMuxBackend.monkeyMux;
+    _rememberVisibleSession(session);
     _pushFocus?.report((
       hostId: widget.hostId,
       connectionId: _connectionId,
@@ -8809,6 +8836,14 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     String sessionName,
     List<TmuxWindow> windows,
   ) async {
+    if (_awaitingContinueWindow) {
+      final target = widget.continueTarget!;
+      if (!_matchesContinueWindow(target, session, sessionName, windows)) {
+        _leaveContinuation(target, stale: true);
+        return;
+      }
+      _awaitingContinueWindow = false;
+    }
     if (_pendingInitialNativeAcpSessionKey != null &&
         _activeMuxBackend == RemoteMuxBackend.monkeyMux) {
       final target = _pendingInitialNativeAcpSessionKey!;
@@ -9527,6 +9562,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     SshSession session,
     List<TmuxWindow> windows,
   ) {
+    // Wait for ownership and the final identity check before auto-opening
+    // any window from a newly attached workspace.
+    if (_awaitingContinueWindow) return;
     final target = _pendingInitialNativeAcpSessionKey;
     TmuxWindow? requestedWindow;
     String? requestedSessionId;
@@ -11410,6 +11448,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   }
 
   void _activateWindowlessInitialNativeTargetIfNeeded(SshSession session) {
+    if (_awaitingContinueWindow) {
+      _leaveContinuation(widget.continueTarget!);
+      return;
+    }
     final target = _pendingInitialNativeAcpSessionKey;
     if (target == null ||
         !mounted ||
@@ -13391,6 +13433,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     final cancelled = ref
         .read(activeSessionsProvider.notifier)
         .cancelConnectionAttempt(widget.hostId);
+    if (widget.continueTarget != null && _connectionId == null) {
+      _connectionCancelled = true;
+      Navigator.of(context).pop();
+      return;
+    }
     if (!cancelled && mounted) {
       setState(() {
         _isConnecting = false;

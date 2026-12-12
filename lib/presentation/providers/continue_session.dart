@@ -1,0 +1,380 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:collection/collection.dart';
+import 'package:crypto/crypto.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import '../../data/database/database.dart';
+import '../../data/repositories/host_repository.dart';
+import '../../domain/models/acp_provider.dart';
+import '../../domain/models/acp_session_keys.dart';
+import '../../domain/models/monkeymux_acp_bridge.dart';
+import '../../domain/models/remote_multiplexer.dart';
+import '../../domain/models/tmux_state.dart';
+import '../../domain/services/acp_recent_sessions_service.dart';
+import '../../domain/services/acp_session_manager.dart';
+import '../../domain/services/agent_launch_preset_service.dart';
+import '../../domain/services/app_review_demo_service.dart';
+import '../../domain/services/auth_service.dart';
+import '../../domain/services/monkeymux_service.dart';
+import '../../domain/services/serial_task_queue.dart';
+import '../../domain/services/settings_service.dart';
+import '../../domain/services/ssh_service.dart';
+import 'entity_list_providers.dart';
+
+/// A window id is meaningful only in its original workspace and daemon.
+typedef ContinueWindow = ({
+  RemoteMuxBackend backend,
+  String workspace,
+  String id,
+  String? server,
+});
+
+/// The last successful foreground selection. Connection numbers are local
+/// to a process and must never be restored from storage.
+typedef ContinueTarget = ({
+  int hostId,
+  String hostIdentity,
+  ({int id, String client})? connection,
+  ContinueWindow? window,
+  AcpSessionKey? chat,
+});
+
+String _digest(String value) => sha256.convert(utf8.encode(value)).toString();
+
+String _identity(Host host) => _digest(
+  jsonEncode([
+    host.id,
+    host.createdAt.millisecondsSinceEpoch,
+    host.hostname,
+    host.port,
+    host.username,
+    host.jumpHostId,
+    host.tmuxExtraFlags,
+  ]),
+);
+
+/// Checks both the saved host and the connection that will carry the session.
+bool matchesContinueHost(Host host, SshSession session) =>
+    !isAppReviewDemoHost(host) &&
+    session.hostId == host.id &&
+    session.config.hostname == host.hostname &&
+    session.config.port == host.port &&
+    session.config.username == host.username &&
+    !session.isClosing;
+
+/// Identity checks shared by Home and the terminal after the liveness probe.
+extension ContinueIdentity on ContinueTarget {
+  /// A host edit or a replacement import can leave the integer id unchanged.
+  bool matchesHost(Host? host) =>
+      host != null &&
+      host.id == hostId &&
+      !isAppReviewDemoHost(host) &&
+      _identity(host) == hostIdentity;
+
+  /// Only the original shell, or an exact workspace or chat on cold start.
+  bool matchesConnection(Host host, SshSession session) {
+    if (!matchesContinueHost(host, session) ||
+        !session.hasOpenShell ||
+        session.terminal == null) {
+      return false;
+    }
+    if (connection case final live?) {
+      if (session.connectionId != live.id ||
+          session.monkeyMuxClientId != live.client) {
+        return false;
+      }
+    }
+    if (window case final mux?) {
+      return session.remoteMuxBackend == mux.backend &&
+          session.remoteMuxSessionName == mux.workspace;
+    }
+    return session.remoteMuxSessionName == null &&
+        session.activeNativeAcpSessionKey == chat &&
+        (connection != null || chat != null);
+  }
+
+  /// Never substitute a sibling chat, a reused index or a new daemon.
+  bool matchesWindow(TmuxWindow candidate, String? serverId) {
+    final mux = window;
+    if (mux == null || candidate.id != mux.id) return false;
+    if (mux.server != null &&
+        (serverId == null || _digest(serverId) != mux.server)) {
+      return false;
+    }
+    final key = chat;
+    if (key == null) return !candidate.isNativeAcp;
+    return candidate.nativeAcpBridgeId == key.bridgeId &&
+        candidate.nativeAcpProviderId == key.providerId &&
+        (candidate.nativeAcpSessionId == null ||
+            candidate.nativeAcpSessionId == key.acpSessionId);
+  }
+}
+
+/// Shared by the foreground terminal and the Home row. Background output,
+/// service connections and recent-list reordering never select a destination.
+final lastSessionProvider = NotifierProvider<LastSession, ContinueTarget?>(
+  LastSession.new,
+);
+
+/// Keeps one local bookmark. Only opaque digests and numeric routing ids
+/// survive a restart. No session names, paths, titles, commands or URLs.
+class LastSession extends Notifier<ContinueTarget?> {
+  final _writes = SerialTaskQueue();
+  int _revision = 0;
+
+  @override
+  ContinueTarget? build() {
+    final generation = ref.watch(settingsGenerationProvider);
+    // Never restore over a selection (or a close) made during async reads.
+    _restore(generation, _revision).ignore();
+    ref.listen(activeSessionsProvider, (previous, next) {
+      final current = state;
+      final id = current?.connection?.id;
+      if (current != null &&
+          id != null &&
+          previous?.containsKey(id) == true &&
+          !next.containsKey(id)) {
+        forget(current);
+      }
+    });
+    final subscription = ref.watch(monkeyMuxSessionWindowStatesProvider).listen(
+      (event) {
+        final current = state;
+        final mux = current?.window;
+        if (current != null &&
+            mux?.backend == RemoteMuxBackend.monkeyMux &&
+            current.hostId == event.hostId &&
+            mux!.workspace == event.sessionName &&
+            (event.isWindowClosed(mux.id) ||
+                event.closedBridgeIds.contains(current.chat?.bridgeId))) {
+          forget(current);
+        }
+      },
+    );
+    ref.onDispose(() => unawaited(subscription.cancel()));
+    return null;
+  }
+
+  /// Records a visible, connected shell or a fully named native chat.
+  void remember(
+    Host host,
+    SshSession session, {
+    AcpSessionKey? chat,
+    String? serverId,
+  }) {
+    if (!matchesContinueHost(host, session) || !session.hasOpenShell) return;
+    if (chat != null &&
+        (chat.hostId != host.id ||
+            chat.acpSessionId.isEmpty ||
+            chat.providerId.isEmpty ||
+            chat.bridgeId.isEmpty)) {
+      return;
+    }
+    final backend = session.remoteMuxBackend;
+    final workspace = session.activeMuxWindowSessionName;
+    final id = session.activeMuxWindowId;
+    ContinueWindow? window;
+    if (backend != null && backend != RemoteMuxBackend.auto) {
+      if (workspace == null ||
+          workspace.isEmpty ||
+          workspace != session.remoteMuxSessionName ||
+          id == null ||
+          !isValidTmuxWindowId(id)) {
+        return;
+      }
+      window = (
+        backend: backend,
+        workspace: workspace,
+        id: id,
+        server: serverId == null || serverId.isEmpty ? null : _digest(serverId),
+      );
+    }
+    final target = (
+      hostId: host.id,
+      hostIdentity: _identity(host),
+      connection: (id: session.connectionId, client: session.monkeyMuxClientId),
+      window: window,
+      chat: chat,
+    );
+    if (target == state) return;
+    _revision++;
+    state = target;
+    // Plain shells and tmux lack a durable, verifiable server identity.
+    // Clear any previous bookmark instead of resurrecting an older chat.
+    final persistent =
+        (chat == null || isAcpAppDefinedProviderId(chat.providerId)) &&
+        (window == null
+            ? chat != null
+            : window.backend == RemoteMuxBackend.monkeyMux &&
+                  window.server != null);
+    _save(
+      persistent
+          ? <String, dynamic>{
+              'host': host.id,
+              'identity': target.hostIdentity,
+              if (chat != null) 'chat': _digest(chat.value),
+              if (window != null) ...{
+                'workspace': _digest(window.workspace),
+                'window': window.id,
+                'server': window.server,
+              },
+            }
+          : null,
+    );
+  }
+
+  /// Drops a closed target without erasing a more recent selection.
+  void forget(ContinueTarget target) {
+    if (state != target) return;
+    _revision++;
+    state = null;
+    _save(null);
+  }
+
+  void _save(Map<String, dynamic>? data) {
+    final settings = ref.read(settingsServiceProvider);
+    _writes
+        .run(
+          () => data == null
+              ? settings.delete(SettingKeys.lastSession)
+              : settings.setJson(SettingKeys.lastSession, data),
+        )
+        .ignore();
+  }
+
+  /// Restores only by matching configured workspace names and exact local
+  /// recent keys. A stored string is never passed to a shell or a router.
+  Future<void> _restore(Object generation, int revision) async {
+    final data = await ref
+        .read(settingsServiceProvider)
+        .getJson(SettingKeys.lastSession);
+    if (!ref.mounted ||
+        data == null ||
+        data['host'] is! int ||
+        !canContinue(ref.read(authStateProvider))) {
+      return;
+    }
+    final host = await ref
+        .read(hostRepositoryProvider)
+        .getById(data['host'] as int);
+    if (!ref.mounted ||
+        host == null ||
+        data['identity'] != _identity(host) ||
+        isAppReviewDemoHost(host)) {
+      return;
+    }
+    AcpSessionKey? chat;
+    if (data.containsKey('chat')) {
+      final recent = await ref.read(acpRecentSessionsServiceProvider).list();
+      chat = recent
+          .map((entry) => entry.key)
+          .firstWhereOrNull(
+            (key) =>
+                key.hostId == host.id && _digest(key.value) == data['chat'],
+          );
+      if (!ref.mounted ||
+          chat == null ||
+          !isValidMonkeyMuxAcpBridgeId(chat.bridgeId) ||
+          !isAcpAppDefinedProviderId(chat.providerId)) {
+        return;
+      }
+    }
+    ContinueWindow? window;
+    if (data.containsKey('workspace') ||
+        data.containsKey('window') ||
+        data.containsKey('server')) {
+      final id = data['window'];
+      final server = data['server'];
+      if (id is! String ||
+          !isValidTmuxWindowId(id) ||
+          server is! String ||
+          server.length != 64) {
+        return;
+      }
+      final preset = await ref
+          .read(agentLaunchPresetServiceProvider)
+          .getPresetForHost(host.id);
+      final name =
+          [
+            host.tmuxSessionName?.trim(),
+            if (preset?.usesMonkeyMuxSession ?? false)
+              preset?.tmuxSessionName?.trim(),
+          ].nonNulls.firstWhereOrNull(
+            (value) => value.isNotEmpty && _digest(value) == data['workspace'],
+          );
+      if (name == null || name.startsWith('-')) return;
+      window = (
+        backend: RemoteMuxBackend.monkeyMux,
+        workspace: name,
+        id: id,
+        server: server,
+      );
+    }
+    if (!ref.mounted ||
+        revision != _revision ||
+        (chat == null && window == null) ||
+        ref.read(settingsGenerationProvider) != generation) {
+      return;
+    }
+    state = (
+      hostId: host.id,
+      hostIdentity: _identity(host),
+      connection: null,
+      window: window,
+      chat: chat,
+    );
+  }
+}
+
+/// App links and Continue both wait until authentication is resolved.
+bool canContinue(AuthState auth) =>
+    auth == AuthState.unlocked || auth == AuthState.notConfigured;
+
+/// Returns nothing while locked or whenever the exact target is unavailable.
+final continueSessionProvider = FutureProvider.autoDispose<ContinueTarget?>((
+  ref,
+) async {
+  final target = ref.watch(lastSessionProvider);
+  if (target == null) return null;
+  final auth = ref.watch(authStateProvider);
+  if (!canContinue(auth)) return null;
+  final host = ref
+      .watch(allHostsProvider)
+      .asData
+      ?.value
+      .firstWhereOrNull((h) => h.id == target.hostId);
+  if (host == null || !target.matchesHost(host)) return null;
+  if (target.connection case final connection?) {
+    final sessions = ref.watch(activeSessionsProvider.notifier);
+    final valid = ref.watch(
+      activeSessionsProvider.select((states) {
+        final session = sessions.getSession(connection.id);
+        return states[connection.id] == SshConnectionState.connected &&
+            session != null &&
+            target.matchesConnection(host, session);
+      }),
+    );
+    if (!valid) return null;
+  }
+  if (target.chat case final chat?) {
+    final manager = ref.watch(acpSessionManagerProvider);
+    final open = ref.watch(
+      acpSessionManagerStateProvider.select(
+        (value) => (value.asData?.value ?? manager.state)
+            .byKeyValue(chat.value)
+            ?.isOpenMuxWindow,
+      ),
+    );
+    if (open == false ||
+        (open == null && !isAcpAppDefinedProviderId(chat.providerId))) {
+      return null;
+    }
+    final recents = ref.watch(acpRecentSessionsServiceProvider);
+    final revision = recents.revision..addListener(ref.invalidateSelf);
+    ref.onDispose(() => revision.removeListener(ref.invalidateSelf));
+    if (!(await recents.list()).any((item) => item.key == chat)) return null;
+  }
+  return target;
+});
