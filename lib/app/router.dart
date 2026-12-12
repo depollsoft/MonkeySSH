@@ -413,6 +413,13 @@ _LiveMaterialPage<void> _buildTerminalRoutePage({
           isValidPushSessionRef(rawSessionRef)
       ? rawSessionRef
       : null;
+  final extra = state.extra;
+  final initiallyShowShell =
+      extra is TerminalNotificationPayload &&
+      extra.hostId == hostId &&
+      extra.connectionId == connectionId &&
+      extra.tmuxWindowIndex == null;
+  final initialRequest = extra is AcpRequestFocus ? extra : null;
   return _buildTerminalPage(
     state: state,
     child: TerminalScreen(
@@ -426,6 +433,8 @@ _LiveMaterialPage<void> _buildTerminalRoutePage({
           initialNativeAcpSessionKey,
           initialNativeAcpBridgeId,
           initialNativeAcpSessionRef,
+          initiallyShowShell,
+          initialRequest,
           state.uri.queryParameters['notificationTap'],
           linkTap,
           startPresetAgent,
@@ -437,10 +446,8 @@ _LiveMaterialPage<void> _buildTerminalRoutePage({
       hostId: hostId,
       connectionId: connectionId,
       initialNativeAcpSessionKey: initialNativeAcpSessionKey,
-      initialRequest: switch (state.extra) {
-        final AcpRequestFocus request => request,
-        _ => null,
-      },
+      initiallyShowShell: initiallyShowShell,
+      initialRequest: initialRequest,
       initialNativeAcpBridgeId: initialNativeAcpBridgeId,
       initialNativeAcpSessionRef: initialNativeAcpSessionRef,
       initialTmuxSessionName: initialTmuxSessionName,

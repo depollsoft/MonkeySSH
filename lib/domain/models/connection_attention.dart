@@ -105,6 +105,17 @@ bool bridgeRequestUnanswered(
 bool acpChildNeedsAction(AcpSessionState session) => session.childStates.values
     .any((child) => child.status == 'requires_action');
 
+/// Session-level work without a decision card, including on a fork that
+/// shares another session's request-scoped question.
+AttentionReason? acpSessionAction(AcpSessionState session) {
+  if (session.status == AcpConnectionStatus.authenticationRequired ||
+      session.pendingAuthentication ||
+      (session.error?.kind.requiresAuthentication ?? false)) {
+    return AttentionReason.signIn;
+  }
+  return acpChildNeedsAction(session) ? AttentionReason.blocked : null;
+}
+
 /// Returns why a tracked native [session] is blocked on the user, if it is.
 ///
 /// Local session state is authoritative while a client is attached. Once
@@ -149,10 +160,6 @@ AttentionReason? acpSessionWaitingReason(
         AcpConnectionStatus.detached:
       break;
   }
-  final needsSignIn =
-      session.status == AcpConnectionStatus.authenticationRequired ||
-      session.pendingAuthentication ||
-      authFailed;
   if (session.isLive) {
     if (session.pendingPermissions.any((request) => !request.isInteraction) ||
         session.pendingWrites.isNotEmpty) {
@@ -163,8 +170,7 @@ AttentionReason? acpSessionWaitingReason(
         session.awaitingElicitations.isNotEmpty) {
       return AttentionReason.input;
     }
-    if (needsSignIn) return AttentionReason.signIn;
-    return acpChildNeedsAction(session) ? AttentionReason.blocked : null;
+    return acpSessionAction(session);
   }
   if (bridge == null || bridge.state != MonkeyMuxAcpProviderState.running) {
     return null;
@@ -177,7 +183,9 @@ AttentionReason? acpSessionWaitingReason(
     final permissions = bridge.pendingPermissionCount;
     if (session.pendingPermissions.isNotEmpty &&
         (permissions == null || permissions > 0)) {
-      return AttentionReason.permission;
+      return session.pendingPermissions.every((p) => p.isInteraction)
+          ? AttentionReason.input
+          : AttentionReason.permission;
     }
     // A file write the client asks the user to approve is a file request to
     // the host, which counts it but does not type it. If every request is
@@ -196,7 +204,9 @@ AttentionReason? acpSessionWaitingReason(
   // that every fork on the bridge shares. An attached client or a request in
   // flight means something else is talking to the agent and may have signed
   // it in, so only an untouched bridge keeps the retained sign-in.
-  if (needsSignIn && bridge.clientCount == 0 && bridge.inFlightTurnCount == 0) {
+  if (acpSessionAction(session) == AttentionReason.signIn &&
+      bridge.clientCount == 0 &&
+      bridge.inFlightTurnCount == 0) {
     return AttentionReason.signIn;
   }
   final bridgeSession = bridge.sessionId;

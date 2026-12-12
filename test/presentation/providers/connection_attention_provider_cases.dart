@@ -115,6 +115,8 @@ MonkeyMuxAcpBridgeMetadata _bridge({
   int pending = 0,
   int? permissions,
   int? inputs,
+  String? permissionRef,
+  String? inputRef,
   int inFlight = 0,
   int activeSubagents = 0,
   int clients = 0,
@@ -132,6 +134,8 @@ MonkeyMuxAcpBridgeMetadata _bridge({
   pendingRequestCount: pending,
   pendingPermissionCount: permissions,
   pendingInputCount: inputs,
+  permissionSessionRef: permissionRef,
+  inputSessionRef: inputRef,
   inFlightTurnCount: inFlight,
   activeSubagentCount: activeSubagents,
   lastActivity: lastActivity ?? DateTime(2026, 1, 1, 12),
@@ -209,6 +213,16 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
                 acceptedAt: now,
               ),
             ],
+          );
+          final withAuth = buildWaitingOnYouItems(
+            sessions: [first, fork.copyWith(pendingAuthentication: true)],
+            bridges: HostBridgeMetadata.empty,
+            connectedHosts: const {1},
+            hostLabels: const {},
+          );
+          expect(
+            withAuth.where((item) => item.key == fork.key).single.reason,
+            AttentionReason.signIn,
           );
           final items = buildWaitingOnYouItems(
             sessions: [first, fork, second, second],
@@ -409,6 +423,98 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
           hostLabels: const {},
         );
 
+        test(
+          'a live question and detached permission resolve independently',
+          () {
+            final question = AcpSessionElicitation(
+              requestKey: 'ask',
+              requestedAt: DateTime(2026),
+              request: AcpElicitationRequest.parse(
+                const {
+                  'sessionId': 'fork-b',
+                  'mode': 'form',
+                  'message': 'Pick one',
+                  'requestedSchema': {
+                    'type': 'object',
+                    'properties': <String, Object?>{},
+                  },
+                },
+                formSupported: true,
+                urlSupported: true,
+              ),
+            );
+            final a = fakeAcpSession(
+              key: fakeAcpKey(bridgeId: 'shared', acpSessionId: 'fork-a'),
+              status: AcpConnectionStatus.detached,
+              pendingPermissions: [_permission(DateTime(2026))],
+            );
+            final b = fakeAcpSession(
+              key: fakeAcpKey(bridgeId: 'shared', acpSessionId: 'fork-b'),
+              pendingElicitations: [question],
+            );
+            MonkeyMuxAcpBridgeMetadata report(int permissions, int inputs) =>
+                _bridge(
+                  id: 'shared',
+                  sessionId: 'fork-b',
+                  clients: 1,
+                  pending: permissions + inputs,
+                  permissions: permissions,
+                  inputs: inputs,
+                );
+            expect(items([b, a], report(1, 1)).map((item) => item.key), [
+              a.key,
+              b.key,
+            ]);
+            expect(items([b, a], report(0, 1)).single.key, b.key);
+            expect(
+              items([
+                b.copyWith(pendingElicitations: []),
+                a,
+              ], report(1, 0)).single.key,
+              a.key,
+            );
+            // The helper can identify both detached owners even with no retained cards.
+            final detachedB = b.copyWith(
+              status: AcpConnectionStatus.detached,
+              pendingElicitations: [],
+              attached: false,
+            );
+            final detachedA = a.copyWith(pendingPermissions: []);
+            final both = items(
+              [detachedB, detachedA],
+              _bridge(
+                id: 'shared',
+                sessionId: 'fork-b',
+                pending: 2,
+                permissions: 1,
+                inputs: 1,
+                permissionRef: MonkeyMuxAcpBridgeMetadata.sessionRef('fork-a'),
+                inputRef: MonkeyMuxAcpBridgeMetadata.sessionRef('fork-b'),
+              ),
+            );
+            expect(both.map((item) => item.key), [a.key, b.key]);
+            expect(
+              both.every((item) => item.reported && !item.alsoNeedsInput),
+              isTrue,
+            );
+          },
+        );
+
+        test('retained interaction permissions remain questions', () {
+          final session = fakeAcpSession(
+            key: fakeAcpKey(bridgeId: 'shared', acpSessionId: 'fork-a'),
+            status: AcpConnectionStatus.detached,
+            pendingPermissions: [
+              _permission(DateTime(2026), interaction: true),
+            ],
+          );
+          final result = items([
+            session,
+          ], _bridge(id: 'shared', pending: 1, permissions: 1, inputs: 0));
+          expect(result.single.key, session.key);
+          expect(result.single.reason, AttentionReason.input);
+        });
+
         test('a tracked fork does not hide an untracked sibling', () {
           final tracked = fakeAcpSession(
             key: fakeAcpKey(bridgeId: 'shared', acpSessionId: 'fork-a'),
@@ -449,6 +555,33 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
           );
           expect(listed.map((item) => item.key.acpSessionId), ['fork-a']);
           expect(listed.single.reason, AttentionReason.permission);
+
+          final blocked = live.copyWith(
+            childStates: {
+              'child': (
+                status: 'requires_action',
+                title: null,
+                description: null,
+                canCancel: false,
+                stopping: false,
+              ),
+            },
+          );
+          final both = items(
+            [blocked, detached],
+            _bridge(
+              id: 'shared',
+              sessionId: 'fork-b',
+              clients: 1,
+              pending: 1,
+              permissions: 1,
+              inputs: 0,
+            ),
+          );
+          expect(both.map((item) => (item.key, item.reason)), [
+            (detached.key, AttentionReason.permission),
+            (blocked.key, AttentionReason.blocked),
+          ]);
         });
       });
 
@@ -895,7 +1028,9 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
               lister: (_) async {
                 calls++;
                 if (calls == 2) return old.future;
-                return [_bridge(pending: calls == 1 ? 1 : 0)];
+                return [
+                  _bridge(id: calls == 1 ? 'original' : 'new', pending: 1),
+                ];
               },
             );
             var watcher = container.listen(waitingOnYouProvider, (_, _) {});
@@ -903,16 +1038,17 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
             expect(watcher.read().items, hasLength(1));
             async.elapse(connectionAttentionPollInterval);
             watcher.close();
-            async.elapse(const Duration(seconds: 2));
+            async.elapse(const Duration(milliseconds: 200));
             watcher = container.listen(waitingOnYouProvider, (_, _) {});
+            expect(watcher.read().items, isEmpty);
+            expect(_read(container).bridge(1, 'original'), isNotNull);
             async.flushMicrotasks();
-            expect(watcher.read().items, isEmpty);
-            old.complete([_bridge(pending: 1)]);
+            expect(calls, 2);
+            old.complete([_bridge(id: 'original', pending: 1)]);
             async.flushMicrotasks();
-            expect(watcher.read().items, isEmpty);
-            async.elapse(connectionAttentionPollInterval);
-            expect(watcher.read().items, isEmpty);
             expect(calls, 3);
+            final row = watcher.read().items.single as WaitingOnYouItem;
+            expect(row.key.bridgeId, 'new');
             watcher.close();
             container.dispose();
             unawaited(manager.dispose());
@@ -1078,6 +1214,48 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
         });
       });
     });
+
+    testWidgets(
+      'resuming during a bridge read refreshes as soon as the stale read finishes',
+      (tester) async {
+        final manager = FakeAcpSessionManager();
+        final old = Completer<List<MonkeyMuxAcpBridgeMetadata>>();
+        var calls = 0;
+        final container = _container(
+          sessions: _Sessions([_session(connectionId: 10, hostId: 1)]),
+          manager: manager,
+          lister: (_) async {
+            calls++;
+            if (calls == 1) return old.future;
+            return [_bridge(id: 'new', pending: 1)];
+          },
+        );
+        final subscription = container.listen(waitingOnYouProvider, (_, _) {});
+        await tester.pump();
+        for (final state in [
+          AppLifecycleState.inactive,
+          AppLifecycleState.hidden,
+          AppLifecycleState.paused,
+          AppLifecycleState.hidden,
+          AppLifecycleState.inactive,
+          AppLifecycleState.resumed,
+        ]) {
+          tester.binding.handleAppLifecycleStateChanged(state);
+        }
+        await tester.pump();
+        expect(calls, 1);
+        old.complete([_bridge(id: 'old', pending: 1)]);
+        await tester.pump();
+        expect(calls, 2);
+        expect(
+          (subscription.read().items.single as WaitingOnYouItem).key.bridgeId,
+          'new',
+        );
+        subscription.close();
+        container.dispose();
+        await manager.dispose();
+      },
+    );
 
     testWidgets('polling follows the app lifecycle, not window focus', (
       tester,

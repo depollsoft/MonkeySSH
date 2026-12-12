@@ -3898,15 +3898,16 @@ void main() {
         sessions: [fakeAcpSession(pendingWrites: writes)],
       );
       addTearDown(manager.dispose);
-      await tester.pumpWidget(
-        _wrap(
-          manager,
-          embedded: true,
-          initialRequest: AcpRequestFocus.write(
-            replaced ? write(5, DateTime(2025)) : writes.last,
-          ),
+      final chat = _wrap(
+        manager,
+        embedded: true,
+        initialRequest: AcpRequestFocus.write(
+          replaced ? write(5, DateTime(2025)) : writes.last,
         ),
       );
+      await tester.pumpWidget(TickerMode(enabled: false, child: chat));
+      await tester.pump();
+      await tester.pumpWidget(TickerMode(enabled: true, child: chat));
       await tester.pumpAndSettle();
       final target = find.text('Write to file-5');
       final panel = find

@@ -78,9 +78,14 @@ final class HostBridges {
   HostBridges({
     required this.connectionId,
     required Iterable<MonkeyMuxAcpBridgeMetadata> bridges,
+    this.verified = true,
   }) : byId = Map.unmodifiable({
          for (final bridge in bridges) bridge.id: bridge,
        });
+
+  /// Retained metadata keeps badge layouts stable but cannot authorize an
+  /// inbox target until the next successful poll of this host.
+  final bool verified;
 
   /// Connection the metadata was read over.
   final int connectionId;
@@ -100,6 +105,8 @@ final class HostBridges {
     bridge.pendingRequestCount,
     bridge.pendingPermissionCount,
     bridge.pendingInputCount,
+    bridge.permissionSessionRef,
+    bridge.inputSessionRef,
     bridge.inFlightTurnCount,
     bridge.activeSubagentCount,
     bridge.lastActivity,
@@ -109,6 +116,7 @@ final class HostBridges {
   bool operator ==(Object other) =>
       identical(this, other) ||
       other is HostBridges &&
+          verified == other.verified &&
           connectionId == other.connectionId &&
           setEquals(
             byId.values.map(_signature).toSet(),
@@ -118,6 +126,7 @@ final class HostBridges {
   @override
   int get hashCode => Object.hash(
     connectionId,
+    verified,
     Object.hashAllUnordered(byId.values.map(_signature)),
   );
 }
@@ -181,7 +190,7 @@ final connectionBridgeMetadataProvider =
 const connectionAttentionRetainAfterHidden = Duration(seconds: 30);
 
 /// How long polling continues after the last watcher leaves.
-const _pauseAfterUnwatched = Duration(seconds: 1);
+const _pauseAfterUnwatched = Duration(milliseconds: 100);
 
 /// Longest wait, in poll intervals, before retrying a host whose list failed.
 const _maxFailureBackoffIntervals = 12;
@@ -217,6 +226,14 @@ class ConnectionBridgeMetadataNotifier extends Notifier<HostBridgeMetadata> {
           _pause = null;
           _stopTimer();
           _generation++;
+          state = HostBridgeMetadata({
+            for (final entry in state.hosts.entries)
+              entry.key: HostBridges(
+                connectionId: entry.value.connectionId,
+                bridges: entry.value.byId.values,
+                verified: false,
+              ),
+          });
           _release?.cancel();
           _release = Timer(connectionAttentionRetainAfterHidden, link.close);
         });
@@ -231,7 +248,7 @@ class ConnectionBridgeMetadataNotifier extends Notifier<HostBridgeMetadata> {
         _release = null;
         _startTimer();
         // Lifecycle callbacks may not read other providers; poll right after.
-        _scheduleImmediatePoll(clearRetained: true);
+        _scheduleImmediatePoll();
       })
       ..onDispose(() {
         _stopTimer();
@@ -246,13 +263,9 @@ class ConnectionBridgeMetadataNotifier extends Notifier<HostBridgeMetadata> {
     return HostBridgeMetadata.empty;
   }
 
-  void _scheduleImmediatePoll({bool clearRetained = false}) =>
-      scheduleMicrotask(() {
-        if (!ref.mounted) return;
-        // A covered route may have answered the very request we kept in memory.
-        if (clearRetained) state = HostBridgeMetadata.empty;
-        unawaited(poll());
-      });
+  void _scheduleImmediatePoll() => scheduleMicrotask(() {
+    if (ref.mounted) unawaited(poll());
+  });
 
   void _startTimer() {
     _timer?.cancel();
@@ -405,6 +418,13 @@ class ConnectionBridgeMetadataNotifier extends Notifier<HostBridgeMetadata> {
       }
     } finally {
       _inFlight.remove(session.connectionId);
+      // A return to the foreground during the old read skipped this host.
+      // Refresh just that host immediately, without overlapping executions.
+      if (generation != _generation &&
+          _timer != null &&
+          _stillTarget(hostId, session)) {
+        unawaited(_pollHost(lister, hostId, session));
+      }
     }
   }
 }
@@ -598,32 +618,23 @@ List<WaitingOnYouItem> buildWaitingOnYouItems({
   final items = <WaitingOnYouItem>[];
   final tracked = {for (final session in sessions) session.key: session};
   final attachedHere = locallyAttachedBridges(tracked.values);
-  final claimed = <(int, String)>{};
-  // One capability registry per bridge. Request-scoped questions are
-  // mirrored on every live fork, including their browser continuation.
+  final forks = <(int, String), List<AcpSessionState>>{};
   final seen = <(AcpBridgeKey, String)>{};
-  // A detached bridge reports only aggregate counts. Prefer a live claimant,
-  // then a retained decision, then the session named in the host report.
-  final detached = tracked.values.where((s) => !s.isLive);
-  for (final session in [
-    ...tracked.values.where((s) => s.isLive),
-    ...detached.where(_hasRetainedDecision),
-    ...detached.where((s) => !_hasRetainedDecision(s)),
-  ]) {
+  for (final session in tracked.values) {
     final key = session.key;
     final hostId = key.hostId;
     if (!connectedHosts.contains(hostId)) continue;
     final bridgeKey = (hostId, key.bridgeId);
-    if (!session.isLive && claimed.contains(bridgeKey)) continue;
-    final bridge = bridges.bridge(hostId, key.bridgeId);
+    (forks[bridgeKey] ??= []).add(session);
     final reason = acpSessionWaitingReason(
       session,
-      bridge: bridge,
+      bridge: bridges.bridge(hostId, key.bridgeId),
       attachedHere: attachedHere.contains(bridgeKey),
     );
     if (reason == null) continue;
+    // Detached request counts are allocated across the bridge below.
+    if (!session.isLive && reason != AttentionReason.signIn) continue;
     void add(AttentionReason reason, {AcpRequestFocus? request}) {
-      final reported = !session.isLive && reason != AttentionReason.signIn;
       items.add(
         WaitingOnYouItem(
           reason: reason,
@@ -632,83 +643,81 @@ List<WaitingOnYouItem> buildWaitingOnYouItems({
           title: acpSessionDisplayTitle(session),
           providerLabel: session.providerLabel,
           cwdSummary: acpCwdSummary(session.cwd),
-          since:
-              request?.since ??
-              (bridge != null && _waitsOnHostRequest(session, reason)
-                  ? bridge.lastActivity
-                  : acpSessionWaitingSince(session)),
+          since: request?.since ?? session.lastActivityAt,
           tracked: true,
           request: request,
-          reported: reported,
-          alsoNeedsInput:
-              reported &&
-              reason == AttentionReason.permission &&
-              (bridge?.pendingInputCount ?? 0) > 0,
         ),
       );
     }
 
-    claimed.add(bridgeKey);
-    if (!session.isLive || !_hasRetainedDecision(session)) {
+    if (!session.isLive) {
       add(reason);
       continue;
     }
+    // A request-scoped question is mirrored on all forks. A sibling may
+    // still have a sign-in or blocked child of its own.
+    var added = false;
     for (final request in AcpRequestFocus.pending(session)) {
       if (seen.add((key.bridge, request.anchor))) {
         add(request.kind.reason, request: request);
+        added = true;
       }
+    }
+    final action = acpSessionAction(session);
+    if (action != null && (!added || action == AttentionReason.signIn)) {
+      add(action);
     }
   }
   for (final MapEntry(key: hostId, value: host) in bridges.hosts.entries) {
     if (!connectedHosts.contains(hostId)) continue;
     for (final bridge in host.byId.values) {
       final bridgeKey = (hostId, bridge.id);
-      if (claimed.contains(bridgeKey)) continue;
       final reason = bridgeWaitingReason(
         bridge,
         attachedHere: attachedHere.contains(bridgeKey),
       );
-      final providerId = bridge.providerId?.trim();
-      final sessionId = bridge.sessionId?.trim();
-      if (reason == null ||
-          providerId == null ||
-          providerId.isEmpty ||
-          sessionId == null ||
-          sessionId.isEmpty) {
-        continue;
+      if (reason == null) continue;
+      final reports = _hostRequests(
+        hostId,
+        bridge,
+        forks[bridgeKey] ?? const [],
+        reason,
+      );
+      for (final MapEntry(key: key, value: reasons) in reports.entries) {
+        final session = tracked[key];
+        // Local decisions (including a resolution) supersede a host poll.
+        if (session != null &&
+            (session.isLive ||
+                session.remoteWriter != null ||
+                session.status == AcpConnectionStatus.reconnecting ||
+                !(session.isOpenMuxWindow ||
+                    session.status == AcpConnectionStatus.failed))) {
+          continue;
+        }
+        final bridgeTitle = bridge.sessionTitle?.trim();
+        final label = bridge.provider.trim().isEmpty
+            ? 'Native agent'
+            : bridge.provider.trim();
+        final cwd = session?.cwd ?? bridge.cwd;
+        items.add(
+          WaitingOnYouItem(
+            reason: reasons.first,
+            key: key,
+            hostLabel: hostLabel(hostId),
+            title: session != null
+                ? acpSessionDisplayTitle(session)
+                : (bridgeTitle?.isNotEmpty ?? false)
+                ? bridgeTitle!
+                : label,
+            providerLabel: session?.providerLabel ?? label,
+            cwdSummary: cwd == null ? null : acpCwdSummary(cwd),
+            since: bridge.lastActivity,
+            tracked: session != null,
+            reported: true,
+            alsoNeedsInput: reasons.length > 1,
+          ),
+        );
       }
-      final key = AcpSessionKey.of(
-        hostId: hostId,
-        providerId: providerId,
-        bridgeId: bridge.id,
-        acpSessionId: sessionId,
-      );
-      // A tracked session already had its say, including an explicit close
-      // that may be newer than the host snapshot.
-      if (tracked.containsKey(key)) continue;
-      final bridgeTitle = bridge.sessionTitle?.trim();
-      final label = bridge.provider.trim().isEmpty
-          ? 'Native agent'
-          : bridge.provider.trim();
-      items.add(
-        WaitingOnYouItem(
-          reason: reason,
-          key: key,
-          hostLabel: hostLabel(hostId),
-          title: (bridgeTitle?.isNotEmpty ?? false) ? bridgeTitle! : label,
-          providerLabel: label,
-          cwdSummary: switch (bridge.cwd) {
-            final cwd? => acpCwdSummary(cwd),
-            null => null,
-          },
-          since: bridge.lastActivity,
-          tracked: false,
-          reported: true,
-          alsoNeedsInput:
-              reason == AttentionReason.permission &&
-              (bridge.pendingInputCount ?? 0) > 0,
-        ),
-      );
     }
   }
   items.sort((a, b) {
@@ -729,17 +738,116 @@ bool _hasRetainedDecision(AcpSessionState session) =>
     session.pendingElicitations.isNotEmpty ||
     session.awaitingElicitations.isNotEmpty;
 
-/// Whether [session] waits for [reason] only because its host reports a
-/// request, with no retained request of that kind to date it.
-bool _waitsOnHostRequest(AcpSessionState session, AttentionReason reason) =>
-    !session.isLive &&
-    switch (reason) {
-      AttentionReason.hostRequest => true,
-      AttentionReason.permission =>
-        session.pendingPermissions.isEmpty && session.pendingWrites.isEmpty,
-      AttentionReason.input => session.pendingElicitations.isEmpty,
-      _ => false,
-    };
+/// The host names the oldest owner of each kind, never individual cards.
+/// Prefer those references, then retained requests on older helpers. A live
+/// fork only accounts for the kind it actually holds. Browser continuations
+/// are already accepted and cannot claim a new host question.
+Map<AcpSessionKey, Set<AttentionReason>> _hostRequests(
+  int hostId,
+  MonkeyMuxAcpBridgeMetadata bridge,
+  List<AcpSessionState> forks,
+  AttentionReason reason,
+) {
+  final provider = bridge.providerId?.trim();
+  final id = bridge.sessionId?.trim();
+  final fallback =
+      provider != null && provider.isNotEmpty && id != null && id.isNotEmpty
+      ? AcpSessionKey.of(
+          hostId: hostId,
+          providerId: provider,
+          bridgeId: bridge.id,
+          acpSessionId: id,
+        )
+      : null;
+  final candidates = [
+    for (final live in [true, false])
+      for (final session in forks)
+        if (session.isLive == live &&
+            (session.isOpenMuxWindow ||
+                session.status == AcpConnectionStatus.failed))
+          session,
+  ];
+  final reports = <AcpSessionKey, Set<AttentionReason>>{};
+  void report(AcpSessionKey? key, AttentionReason kind) {
+    if (key != null) (reports[key] ??= {}).add(kind);
+  }
+
+  if (reason == AttentionReason.hostRequest) {
+    // Untyped legacy counts or file requests.
+    for (final session in candidates) {
+      if (session.pendingWrites.isNotEmpty) {
+        report(session.key, AttentionReason.permission);
+        return reports;
+      }
+      if (bridge.pendingPermissionCount == null &&
+          session.pendingPermissions.isNotEmpty) {
+        report(
+          session.key,
+          session.pendingPermissions.every((p) => p.isInteraction)
+              ? AttentionReason.input
+              : AttentionReason.permission,
+        );
+        return reports;
+      }
+      if (bridge.pendingInputCount == null &&
+          session.pendingElicitations.isNotEmpty) {
+        report(session.key, AttentionReason.input);
+        return reports;
+      }
+    }
+    report(fallback, reason);
+    return reports;
+  }
+
+  AcpSessionKey? owner(String? ref, bool Function(AcpSessionState) holds) {
+    if (ref != null) {
+      for (final session in candidates) {
+        if (MonkeyMuxAcpBridgeMetadata.sessionRef(session.key.acpSessionId) ==
+            ref) {
+          return session.key;
+        }
+      }
+      return fallback != null &&
+              MonkeyMuxAcpBridgeMetadata.sessionRef(fallback.acpSessionId) ==
+                  ref
+          ? fallback
+          : null;
+    }
+    return candidates.where(holds).firstOrNull?.key;
+  }
+
+  AcpSessionKey? permission;
+  if ((bridge.pendingPermissionCount ?? 0) > 0) {
+    permission = owner(
+      bridge.permissionSessionRef,
+      (s) => s.pendingPermissions.isNotEmpty,
+    );
+    if (bridge.permissionSessionRef == null) permission ??= fallback;
+    final retained = candidates
+        .where((s) => s.key == permission)
+        .firstOrNull
+        ?.pendingPermissions;
+    report(
+      permission,
+      retained != null &&
+              retained.isNotEmpty &&
+              retained.every((p) => p.isInteraction)
+          ? AttentionReason.input
+          : AttentionReason.permission,
+    );
+  }
+  if ((bridge.pendingInputCount ?? 0) > 0) {
+    final input = owner(
+      bridge.inputSessionRef,
+      (s) => s.pendingElicitations.isNotEmpty,
+    );
+    report(
+      bridge.inputSessionRef == null ? input ?? permission ?? fallback : input,
+      AttentionReason.input,
+    );
+  }
+  return reports;
+}
 
 /// Value-equal digest over a projected list of ACP sessions, used with
 /// Riverpod `.select` so streamed timeline chunks never rebuild consumers that
@@ -828,16 +936,14 @@ final class AcpSessionsDigest {
   int get hashCode => Object.hashAll(entries);
 }
 
-/// Listen to the shared MonkeyMux control stream, seeded from the service's
-/// confirmed snapshot. No list command or periodic probe is needed here.
+/// Subscribe only to status on the live MonkeyMux channel. No list command
+/// or periodic agent discovery is needed for the inbox.
 final _blockedWindows = StreamProvider.autoDispose
     .family<List<TmuxWindow>, (SshSession, String)>((ref, workspace) {
       final (session, name) = workspace;
       final mux = ref.watch(monkeyMuxServiceProvider);
       return Stream<List<TmuxWindow>>.multi((controller) {
-        var windows =
-            mux.confirmedWindowSnapshot(session, name)?.windows ??
-            const <TmuxWindow>[];
+        var windows = const <TmuxWindow>[];
         void publish() => controller.add([
           for (final window in windows)
             if (!window.isNativeAcp &&
@@ -845,7 +951,7 @@ final _blockedWindows = StreamProvider.autoDispose
               window,
         ]);
         final subscription = mux
-            .watchWindowChanges(session, name)
+            .watchWindowStatusChanges(session, name)
             .listen(
               (event) {
                 // A removal invalidates indices until the shared observer refreshes.
@@ -864,22 +970,27 @@ final _blockedWindows = StreamProvider.autoDispose
       }).distinct(listEquals);
     });
 
-/// Plain shells deliver OSC 7501 via the existing SSH metadata listener.
-final _plainReason = Provider.autoDispose.family<AttentionReason?, SshSession>((
-  ref,
-  session,
-) {
-  AttentionReason? reason() =>
-      terminalProgramWaitingReason(session.programStatus);
-  final current = reason();
-  void changed() {
-    if (current != reason()) ref.invalidateSelf();
-  }
+/// Mux attachment and OSC status can change without an SSH connection-state
+/// transition. Ignore other metadata such as output titles and progress.
+typedef _TerminalSource = (RemoteMuxBackend?, String?, AttentionReason?);
+final _terminalSource = Provider.autoDispose
+    .family<_TerminalSource, SshSession>((ref, session) {
+      _TerminalSource source() => (
+        session.remoteMuxBackend,
+        session.remoteMuxSessionName,
+        session.remoteMuxBackend == null
+            ? terminalProgramWaitingReason(session.programStatus)
+            : null,
+      );
+      final current = source();
+      void changed() {
+        if (current != source()) ref.invalidateSelf();
+      }
 
-  session.addMetadataListener(changed);
-  ref.onDispose(() => session.removeMetadataListener(changed));
-  return current;
-});
+      session.addMetadataListener(changed);
+      ref.onDispose(() => session.removeMetadataListener(changed));
+      return current;
+    });
 
 Iterable<WaitingTerminal> _terminalItems(
   Ref ref,
@@ -891,8 +1002,8 @@ Iterable<WaitingTerminal> _terminalItems(
     final id = session.connectionId;
     final hostId = session.hostId;
     final hostLabel = hostLabels[hostId] ?? 'Host $hostId';
-    if (session.remoteMuxBackend == null) {
-      final reason = ref.watch(_plainReason(session));
+    final (backend, name, reason) = ref.watch(_terminalSource(session));
+    if (backend == null) {
       if (reason != null) {
         yield WaitingTerminal(
           hostLabel: hostLabel,
@@ -904,8 +1015,7 @@ Iterable<WaitingTerminal> _terminalItems(
       }
       continue;
     }
-    final name = session.remoteMuxSessionName;
-    if (session.remoteMuxBackend != RemoteMuxBackend.monkeyMux ||
+    if (backend != RemoteMuxBackend.monkeyMux ||
         name == null ||
         name.isEmpty ||
         !workspaces.add((hostId, name))) {
@@ -949,7 +1059,6 @@ final waitingOnYouProvider = Provider.autoDispose<WaitingOnYouSnapshot>((ref) {
   final sessions =
       ref.read(acpSessionManagerStateProvider).asData?.value.sessions ??
       manager.state.sessions;
-  final metadata = ref.watch(connectionBridgeMetadataProvider);
   final states = ref.watch(activeSessionsProvider);
   final activeSessions = ref.read(activeSessionsProvider.notifier);
   final connections = {
@@ -962,10 +1071,14 @@ final waitingOnYouProvider = Provider.autoDispose<WaitingOnYouSnapshot>((ref) {
   final connectedHosts = {
     for (final session in connections.values) session.hostId,
   };
+  final metadata = connections.isEmpty
+      ? HostBridgeMetadata.empty
+      : ref.watch(connectionBridgeMetadataProvider);
   // A replacement connection to the same host must wait for its own poll.
   final bridges = HostBridgeMetadata({
     for (final entry in metadata.hosts.entries)
-      if (connections[entry.value.connectionId]?.hostId == entry.key)
+      if (entry.value.verified &&
+          connections[entry.value.connectionId]?.hostId == entry.key)
         entry.key: entry.value,
   });
   final hosts = ref.watch(allHostsProvider).asData?.value ?? const <Host>[];
@@ -983,17 +1096,25 @@ final waitingOnYouProvider = Provider.autoDispose<WaitingOnYouSnapshot>((ref) {
   ).toList();
   final unavailable = <int, String>{};
   for (final session in sessions) {
-    if (!_hasRetainedDecision(session) ||
+    final hostId = session.key.hostId;
+    final reconnecting = session.status == AcpConnectionStatus.reconnecting;
+    final reportedWhileReconnecting =
+        reconnecting &&
+        (bridges.bridge(hostId, session.key.bridgeId)?.pendingRequestCount ??
+                0) >
+            0;
+    if ((!_hasRetainedDecision(session) && !reportedWhileReconnecting) ||
         !(session.isOpenMuxWindow ||
             session.status == AcpConnectionStatus.failed)) {
       continue;
     }
-    final hostId = session.key.hostId;
     final host = hostLabels[hostId] ?? 'Host $hostId';
     if (!connectedHosts.contains(hostId)) {
       unavailable[hostId] = '$host · disconnected';
-    } else if (session.status == AcpConnectionStatus.reconnecting ||
-        (!session.isLive && !bridges.hosts.containsKey(hostId))) {
+    } else if (reconnecting ||
+        (!session.isLive &&
+            !bridges.hosts.containsKey(hostId) &&
+            !native.any((item) => item.key == session.key))) {
       unavailable[hostId] = '$host · requests unverified';
     }
   }

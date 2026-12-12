@@ -789,6 +789,7 @@ class TerminalScreen extends ConsumerStatefulWidget {
     this.initialTmuxSessionName,
     this.initialNativeAcpSessionKey,
     this.initialRequest,
+    this.initiallyShowShell = false,
     this.initialNativeAcpBridgeId,
     this.initialNativeAcpSessionRef,
     this.initialTmuxWindowIndex,
@@ -814,6 +815,9 @@ class TerminalScreen extends ConsumerStatefulWidget {
 
   /// Pending decision to reveal only in the requested native session.
   final AcpRequestFocus? initialRequest;
+
+  /// Select the existing plain shell even if a windowless chat had focus.
+  final bool initiallyShowShell;
 
   /// Opaque MonkeyMux ACP bridge ID from a push notification tap.
   final String? initialNativeAcpBridgeId;
@@ -1071,6 +1075,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   bool _reserveMuxChromeBeforeActivation = false;
   _InitialTmuxWindowTarget? _pendingInitialTmuxWindowTarget;
   AcpSessionKey? _pendingInitialNativeAcpSessionKey;
+  late bool _pendingInitialShell = widget.initiallyShowShell;
   String? _pendingInitialNativeAcpBridgeId;
   String? _pendingInitialNativeAcpSessionRef;
   bool _activatingInitialTmuxWindow = false;
@@ -4280,7 +4285,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         _pendingInitialNativeAcpSessionKey != null ||
         _pendingInitialNativeAcpBridgeId != null ||
         _pendingInitialTmuxWindowTarget != null;
-    _activeNativeAcpSessionKey = hasExplicitInitialTarget
+    final showShell =
+        _pendingInitialShell &&
+        !hasExplicitInitialTarget &&
+        session.connectionId == widget.connectionId &&
+        session.remoteMuxBackend == null;
+    _activeNativeAcpSessionKey = hasExplicitInitialTarget || showShell
         ? null
         : session.activeNativeAcpSessionKey;
     final isMonkeyMuxSession =
@@ -4339,6 +4349,15 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           reusedTerminal: true,
         );
         if (!stillOwned) return false;
+        if (showShell) {
+          _pendingInitialShell = false;
+          if (_activeNativeAcpSessionKey == null &&
+              session.activeNativeAcpSessionKey != null) {
+            ref
+                .read(activeSessionsProvider.notifier)
+                .updateSessionNativeAcpFocus(session.connectionId, key: null);
+          }
+        }
 
         // Detect tmux on existing sessions too (may not have been detected
         // yet if the terminal was opened before tmux started). Reopening a

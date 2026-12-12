@@ -18,6 +18,7 @@ import 'package:monkeyssh/domain/models/terminal_program_status.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/home_screen_shortcut_service.dart';
+import 'package:monkeyssh/domain/services/local_notification_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/domain/services/tmux_service.dart';
@@ -185,6 +186,8 @@ void registerWidgetHomeScreenAttentionTests() {
       };
       for (final session in sessions) {
         final workspace = session.remoteMuxSessionName!;
+        when(() => monkeyMux.watchWindowStatusChanges(session, workspace))
+            .thenAnswer((_) => const Stream.empty());
         when(
           () => monkeyMux.watchWindowChanges(
             session,
@@ -523,11 +526,87 @@ void registerWidgetHomeScreenAttentionTests() {
     );
 
     testWidgets(
+      'the last disconnected host still shows a non-actionable notice',
+      (tester) async {
+        manager.emit(
+          AcpSessionManagerState(
+            sessions: [
+              decisions(
+                ['a'],
+              ).copyWith(status: AcpConnectionStatus.detached, attached: false),
+            ],
+          ),
+        );
+        await pumpHome(tester, connections: const []);
+        expect(find.text('Beta · disconnected'), findsOneWidget);
+        expect(find.text('no active sessions'), findsOneWidget);
+        expect(find.byType(WaitingOnYouRow), findsNothing);
+        expect(listCalls, 0);
+      },
+    );
+
+    testWidgets(
+      'inbox follows a late mux attachment and returns to the plain shell',
+      (tester) async {
+        final target = sessions.last;
+        final changes = StreamController<TmuxWindowChangeEvent>.broadcast();
+        addTearDown(changes.close);
+        addTearDown(() {
+          target
+            ..debugHandlePrivateOsc('7501', const ['state=idle'])
+            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+            ..remoteMuxSessionName = 'side';
+        });
+        when(() => monkeyMux.watchWindowStatusChanges(target, 'late'))
+            .thenAnswer((_) => changes.stream);
+        await pumpHome(tester);
+        target.remoteMuxSessionName = 'late';
+        await tester.pump();
+        await tester.pump();
+        changes.add(
+          const TmuxWindowListEvent([
+            TmuxWindow(
+              index: 0,
+              id: '@3',
+              name: 'agent',
+              isActive: true,
+              programStatus: TerminalProgramStatus(
+                state: TerminalProgramState.blocked,
+              ),
+            ),
+          ]),
+        );
+        await tester.pump(const Duration(milliseconds: 16));
+        await tester.pump();
+        expect(find.byType(WaitingOnYouRow), findsOneWidget);
+        target
+          ..remoteMuxBackend = null
+          ..remoteMuxSessionName = null;
+        await tester.pump();
+        await tester.pump();
+        expect(find.byType(WaitingOnYouRow), findsNothing);
+        target.debugHandlePrivateOsc('7501', const [
+          'state=blocked:kind=question',
+        ]);
+        await tester.pump();
+        await tester.pump();
+        await tester.tap(find.byType(WaitingOnYouRow));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(opened.single, '/terminal/2?connectionId=9');
+        expect(
+          extras.single,
+          const TerminalNotificationPayload(hostId: 2, connectionId: 9),
+        );
+      },
+    );
+
+    testWidgets(
       'blocked terminal windows follow events and keep their stable target',
       (tester) async {
         final changes = StreamController<TmuxWindowChangeEvent>.broadcast();
         addTearDown(changes.close);
-        when(() => monkeyMux.watchWindowChanges(sessions.last, 'side'))
+        when(() => monkeyMux.watchWindowStatusChanges(sessions.last, 'side'))
             .thenAnswer((_) => changes.stream);
         const blocked = TmuxWindow(
           index: 3,
@@ -617,13 +696,15 @@ void registerWidgetHomeScreenAttentionTests() {
         final target = sessions.last;
         final changes = StreamController<TmuxWindowChangeEvent>.broadcast();
         addTearDown(changes.close);
-        when(() => monkeyMux.watchWindowChanges(target, 'side'))
+        when(() => monkeyMux.watchWindowStatusChanges(target, 'side'))
             .thenAnswer((_) => changes.stream);
 
         // Keep the target beyond the list's cache extent even before the
         // inbox appears. Only the inbox can observe this workspace.
         final ahead = [for (var id = 10; id < 20; id++) _session(id, 1)];
         for (final session in ahead) {
+          when(() => monkeyMux.watchWindowStatusChanges(session, _workspace))
+              .thenAnswer((_) => const Stream.empty());
           when(() => monkeyMux.watchWindowChanges(session, _workspace))
               .thenAnswer((_) => const Stream.empty());
           when(() => monkeyMux.listWindows(session, _workspace))
@@ -705,7 +786,9 @@ void registerWidgetHomeScreenAttentionTests() {
           'tmuxWindowId': '@42',
         });
         expect(listCalls, polls);
-        verify(() => monkeyMux.watchWindowChanges(target, 'side')).called(1);
+        verify(() => monkeyMux.watchWindowStatusChanges(target, 'side'))
+            .called(1);
+        verifyNever(() => monkeyMux.watchWindowChanges(target, 'side'));
         verifyNever(() => monkeyMux.listWindows(target, 'side'));
       },
     );

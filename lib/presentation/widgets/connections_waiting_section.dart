@@ -54,11 +54,11 @@ class _ConnectionsWaitingSectionState
   bool _expanded = false;
   static const _previewLimit = 3;
 
-  void _navigate(String location, {AcpRequestFocus? request}) {
+  void _navigate(String location, {Object? extra}) {
     if (widget.onOpen case final open?) {
       open(context, location);
     } else {
-      unawaited(GoRouter.of(context).push<void>(location, extra: request));
+      unawaited(GoRouter.of(context).push<void>(location, extra: extra));
     }
   }
 
@@ -73,7 +73,10 @@ class _ConnectionsWaitingSectionState
   Future<void> _open(WaitingEntry item) async {
     if (_opening != null || !_pending(item)) return;
     if (item is WaitingTerminal) {
-      _navigate(buildTerminalNotificationLocation(item.target));
+      _navigate(
+        buildTerminalNotificationLocation(item.target),
+        extra: item.target.tmuxWindowIndex == null ? item.target : null,
+      );
       return;
     }
     if (item is! WaitingOnYouItem) return;
@@ -108,7 +111,7 @@ class _ConnectionsWaitingSectionState
       )) {
         return;
       }
-      _navigate(location, request: item.request);
+      _navigate(location, extra: item.request);
     } finally {
       if (mounted) setState(() => _opening = null);
     }

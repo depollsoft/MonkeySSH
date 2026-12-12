@@ -448,6 +448,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   List<ui.AcpTimelineEntry>? _mergedEntries;
   final _requestAnchor = GlobalKey();
   String? _selectedRequest;
+  late AcpRequestFocus? _initialRequest = widget.initialRequest;
   AcpThreadSearchFocus? _activityFocus;
   AcpSessionKey? _activitySession;
   int _activitySerial = 0;
@@ -2476,15 +2477,16 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       connectionId: _currentConnectionId(),
       ensureSftpClient: _ensureSftpClient,
     );
-    // The first frame can precede the session stream. Check exactly once,
-    // when the panel can actually mount, including the request timestamp so
-    // a reused ID never scrolls to a replacement.
-    final request = widget.initialRequest;
-    if (_lastSession == null &&
-        request != null &&
-        session.key == _key &&
-        AcpRequestFocus.pending(session).contains(request)) {
-      _revealRequest(request.anchor);
+    // Wait for both the route and its panel. A dialog or preloaded view
+    // can cover the first frame of a chat that already has session data.
+    final request = _initialRequest;
+    if (request != null) {
+      if (session.key != _key ||
+          !AcpRequestFocus.pending(session).contains(request)) {
+        _initialRequest = null;
+      } else if (_isOnScreen() && TickerMode.valuesOf(context).enabled) {
+        _revealRequest(request.anchor);
+      }
     }
     _lastSession = session;
     final baseEntries = _lastBaseEntries = _timelineMapperCache.map(session);
@@ -3707,6 +3709,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     WidgetsBinding.instance.addPostFrameCallback((_) {
       final anchor = _requestAnchor.currentContext;
       if (_isOnScreen() && anchor != null && _selectedRequest == key) {
+        _initialRequest = null;
         unawaited(Scrollable.ensureVisible(anchor));
       }
     });

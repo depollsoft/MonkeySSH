@@ -4286,14 +4286,13 @@ class SshSession {
   RemoteMuxBackend? get remoteMuxBackend => _remoteMuxBackend;
   set remoteMuxBackend(RemoteMuxBackend? value) {
     if (_remoteMuxBackend == value) return;
-    final hadProgramStatus = programStatus != null || programStatusReporter;
     _remoteMuxBackend = value;
     _programStatusRecords.clear();
     _plainProgramStatus = null;
     _muxProgramStatus = null;
     _muxProgramStatusReporter = false;
     _runtime._syncKittyGraphicsAvailability();
-    if (hadProgramStatus) _notifyMetadataChanged();
+    _notifyMetadataChanged();
   }
 
   RemoteMuxBackend? _remoteMuxBackend;
@@ -4309,7 +4308,14 @@ class SshSession {
       remoteMuxBackend == RemoteMuxBackend.monkeyMux;
 
   /// The terminal multiplexer session name currently attached in this session.
-  String? remoteMuxSessionName;
+  String? get remoteMuxSessionName => _remoteMuxSessionName;
+  set remoteMuxSessionName(String? value) {
+    if (value == _remoteMuxSessionName) return;
+    _remoteMuxSessionName = value;
+    _notifyMetadataChanged();
+  }
+
+  String? _remoteMuxSessionName;
 
   /// Multiplexer session that owned the foreground window the last time the
   /// terminal UI published its window list.
