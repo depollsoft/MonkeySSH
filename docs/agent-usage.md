@@ -174,13 +174,18 @@ a prompt with a usage limit error. The check uses the active connection and
 provider, respects cooldowns and the 30-second refresh floor, and requires a
 matching exhausted window. Fable, Opus and Sonnet errors are scoped to their
 own model budgets. A generic error from Fable checks the Fable budget.
+When an account reports separate Fable versions, only the active version
+can match. Hermes provider prefixes can use a colon or slash. If a recently
+cached reading predates the failure and shows no usable reset, the chat
+can check once more after the refresh floor while the failure is current.
 Ambiguous saved accounts, unrecognized providers, generic throttling and
 expired windows produce no offer. Both providers require a positive balance.
 Claude needs a grant that covers the failed budget and any other exhausted
 main limits. The narrowest matching reset is offered first.
 
 Dismissing the notice leaves the failed turn in place. Changing the model,
-retrying or leaving the chat clears the offer. Usage rings alone cannot
+retrying or leaving the chat clears the offer. A confirmed attempt reloads
+usage even after dismissal and with usage rings disabled. Usage rings alone cannot
 trigger it. Plain terminal panes have no structured prompt failure to match,
 so the app leaves their output alone. Agent Management remains available.
 

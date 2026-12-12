@@ -68,7 +68,18 @@ typedef AcpResetTarget = ({
   AgentLaunchTool tool,
   String account,
   AcpUsageLimit limit,
+  String? fableVersion,
 });
+
+/// Retain only the numerical scope, never the raw model or its display label.
+String? _fableVersion(String model) {
+  final match = RegExp(
+    r'\bfable[- ._](\d+)(?:[-.](\d+))?\b',
+    caseSensitive: false,
+  ).firstMatch(model);
+  if (match == null) return null;
+  return [match[1]!, ?match[2]].join('.');
+}
 
 /// Never substitute another provider or a default credential for an
 /// unidentified model on a multi-provider runtime.
@@ -90,7 +101,14 @@ AcpResetTarget? acpResetTarget({
   }
   if (agent == null) return null;
   final tool = agent.identity.tool;
-  final provider = id.contains('/') ? id.split('/').first : null;
+  // Hermes prefixes model IDs with provider: and the model itself may
+  // contain a slash. Other multi-provider agents use provider/model.
+  final separator = tool == AgentLaunchTool.hermes
+      ? id.indexOf(RegExp('[:/]'))
+      : id.indexOf('/');
+  final provider = separator > 0 && separator < id.length - 1
+      ? id.substring(0, separator)
+      : null;
   final account = switch (tool) {
     AgentLaunchTool.codex => 'Codex',
     AgentLaunchTool.claudeCode => 'Claude',
@@ -120,10 +138,12 @@ AcpResetTarget? acpResetTarget({
       claude &&
       selected.contains('fable') &&
       (limit == AcpUsageLimit.account || limit == AcpUsageLimit.weekly);
+  final scope = fable ? AcpUsageLimit.fable : limit;
   return (
     tool: tool,
     account: account,
-    limit: fable ? AcpUsageLimit.fable : limit,
+    limit: scope,
+    fableVersion: scope == AcpUsageLimit.fable ? _fableVersion(selected) : null,
   );
 }
 
@@ -134,6 +154,14 @@ AgentUsageReset? resetForFailedTurn(
   AgentUsage usage,
   DateTime now,
 ) {
+  final prefix = target.account == 'Claude' || target.account == 'Codex'
+      ? ''
+      : '${target.account} · ';
+  // Accept an unversioned family allowance only when the account reports
+  // no version-specific windows. Never guess between versions.
+  final versioned =
+      target.limit == AcpUsageLimit.fable &&
+      usage.windows.any((w) => w.label.startsWith('${prefix}Weekly · Fable '));
   final matches = agentUsageResets(
     agentDescriptorFor(target.tool).identity.usageId,
     usage,
@@ -142,7 +170,11 @@ AgentUsageReset? resetForFailedTurn(
       AcpUsageLimit.session => label == '5 hours',
       AcpUsageLimit.weekly => label == 'Weekly',
       AcpUsageLimit.account => label == '5 hours' || label == 'Weekly',
-      AcpUsageLimit.fable => label.startsWith('Weekly · Fable'),
+      AcpUsageLimit.fable =>
+        versioned
+            ? target.fableVersion != null &&
+                  label == 'Weekly · Fable ${target.fableVersion}'
+            : label == 'Weekly · Fable',
       AcpUsageLimit.opus => label == 'Weekly · Opus',
       AcpUsageLimit.sonnet => label == 'Weekly · Sonnet',
     },
@@ -152,7 +184,6 @@ AgentUsageReset? resetForFailedTurn(
     final grant = reset.grant;
     if (grant == null) return true;
     // A session-only refill won't unblock a simultaneously depleted week.
-    final prefix = target.account == 'Claude' ? '' : '${target.account} · ';
     for (final window in usage.windows) {
       if (!window.label.startsWith(prefix) ||
           (window.usedPercent ?? 0) < 100 ||

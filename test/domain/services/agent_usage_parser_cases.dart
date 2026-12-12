@@ -90,6 +90,85 @@ void registerDomainServicesAgentUsageParserTests() {
         expect(resetForFailedTurn(generic, main, now), isNull);
       });
 
+      test(
+        'Fable failures match only the selected version and Hermes provider',
+        () {
+          const error = 'Weekly Fable limit reached';
+          const claude = AcpBuiltinProviderIds.claudeAgent;
+          const hermes = AcpBuiltinProviderIds.hermes;
+          final version52 = match(claude, 'claude-fable-5-2', error)!;
+          final version53 = match(claude, 'claude-fable-5.3', error)!;
+          final generic = match(claude, 'fable', error)!;
+          const grants = [
+            ClaudeResetGrant(
+              kind: ClaudeResetKind.fable,
+              clears: {'fable'},
+              count: 1,
+            ),
+          ];
+          const usage = AgentUsage(
+            status: AgentUsageStatus.available,
+            windows: [
+              AgentUsageWindow(label: 'Weekly · Fable 5.2', usedPercent: 40),
+              AgentUsageWindow(label: 'Weekly · Fable 5.3', usedPercent: 100),
+              AgentUsageWindow(label: 'Weekly · Fable', usedPercent: 100),
+            ],
+            claudeResetsByAccount: {'Claude': grants},
+          );
+          expect(resetForFailedTurn(version52, usage, now), isNull);
+          expect(resetForFailedTurn(generic, usage, now), isNull);
+          expect(
+            resetForFailedTurn(version53, usage, now)?.exhausted?.label,
+            'Weekly · Fable 5.3',
+          );
+          const saved = AgentUsage(
+            status: AgentUsageStatus.available,
+            windows: [
+              AgentUsageWindow(
+                label: 'Anthropic · Weekly · Fable 5.2',
+                usedPercent: 100,
+              ),
+              AgentUsageWindow(
+                label: 'OpenAI Codex · Weekly',
+                usedPercent: 100,
+              ),
+            ],
+            claudeResetsByAccount: {'Anthropic': grants},
+            resetCreditsByAccount: {'OpenAI Codex': 1},
+          );
+          final hermesFable = match(
+            hermes,
+            'anthropic:claude-fable-5-2',
+            error,
+          )!;
+          final hermesCodex = match(
+            hermes,
+            'openai-codex:gpt-5.4',
+            'Weekly limit reached',
+          )!;
+          expect(
+            resetForFailedTurn(hermesFable, saved, now)?.account,
+            'Anthropic',
+          );
+          expect(
+            resetForFailedTurn(hermesCodex, saved, now)?.account,
+            'OpenAI Codex',
+          );
+          expect(
+            match(hermes, 'custom:openai-codex/gpt', 'Usage limit reached'),
+            isNull,
+          );
+          expect(
+            match(
+              AcpBuiltinProviderIds.pi,
+              'openai-codex:gpt',
+              'Usage limit reached',
+            ),
+            isNull,
+          );
+        },
+      );
+
       test('Claude groups matching scope, expires old grants and isolates saved accounts', () {
         final key = 'a' * 64;
         final later = 'b' * 64;

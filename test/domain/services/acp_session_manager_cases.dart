@@ -4832,6 +4832,7 @@ void registerDomainServicesAcpSessionManagerTests() {
             tool: AgentLaunchTool.codex,
             account: 'Codex',
             limit: AcpUsageLimit.account,
+            fableVersion: null,
           ));
           server.promptErrorMessage = 'Rate limited — retrying';
           expect(await send(), isNull);

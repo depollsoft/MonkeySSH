@@ -21,6 +21,7 @@ class AcpUsageResetBanner extends ConsumerStatefulWidget {
   const AcpUsageResetBanner({
     required super.key,
     required this.session,
+    required this.failedAt,
     required this.target,
     required this.onDismiss,
     required this.isCurrent,
@@ -28,6 +29,9 @@ class AcpUsageResetBanner extends ConsumerStatefulWidget {
 
   /// The chat's own SSH connection.
   final SshSession session;
+
+  /// When the visible turn failed, for detecting a pre-failure cached read.
+  final DateTime failedAt;
 
   /// Confirmed provider and budget from this turn.
   final AcpResetTarget target;
@@ -60,7 +64,7 @@ class _AcpUsageResetBannerState extends ConsumerState<AcpUsageResetBanner> {
       (WidgetsBinding.instance.lifecycleState == null ||
           WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed);
 
-  Future<void> _check() async {
+  Future<void> _check({bool recheck = false}) async {
     if (!_current() ||
         ModalRoute.isCurrentOf(context) == false ||
         !TickerMode.valuesOf(context).enabled) {
@@ -80,7 +84,25 @@ class _AcpUsageResetBannerState extends ConsumerState<AcpUsageResetBanner> {
       if (!_current() || usage == null) return;
       final now = DateTime.now();
       final offer = resetForFailedTurn(target, usage, now);
-      if (offer == null) return;
+      if (offer == null) {
+        // A just-polled 99% reading may predate the failed request. Give
+        // this failure one more read after the shared refresh floor.
+        final checked = usage.checkedAt;
+        if (!recheck &&
+            !usage.isRateLimited &&
+            usage.status == AgentUsageStatus.available &&
+            checked != null &&
+            checked.isBefore(widget.failedAt)) {
+          final wait = checked
+              .add(agentUsageForcedRefreshInterval)
+              .difference(now);
+          _expiry = Timer(
+            wait.isNegative ? Duration.zero : wait,
+            () => unawaited(_check(recheck: true)),
+          );
+        }
+        return;
+      }
       final deadline = [
         now.add(agentUsageRefreshInterval(target.tool)),
         ?offer.expiresAt,
@@ -103,25 +125,30 @@ class _AcpUsageResetBannerState extends ConsumerState<AcpUsageResetBanner> {
     if (!_current() || _busy) return AgentResetOutcome.changed;
     setState(() => _busy = true);
     final session = widget.session;
+    final tool = widget.target.tool;
+    final service = ref.read(agentManagementServiceProvider);
+    final container = ProviderScope.containerOf(context, listen: false);
     try {
-      return await ref
-          .read(agentManagementServiceProvider)
-          .consumeUsageReset(
-            session,
-            agentDescriptorFor(widget.target.tool).identity.usageId,
-            key,
-          );
+      return await service.consumeUsageReset(
+        session,
+        agentDescriptorFor(tool).identity.usageId,
+        key,
+      );
     } finally {
-      if (mounted) {
-        ref.invalidate(
-          agentUsageRingsProvider((
-            session: session,
-            tool: widget.target.tool,
-            modelProvider: null,
-          )),
-        );
-        widget.onDismiss();
+      // An uncertain write can still have spent a credit. Reload even if
+      // the user closed this banner or disabled the usage rings.
+      try {
+        await service.readUsageForTool(session, tool, forceRefresh: true);
+      } on Object {
+        // A failed read must not change the result of the write.
       }
+      final rings = agentUsageRingsProvider((
+        session: session,
+        tool: tool,
+        modelProvider: null,
+      ));
+      container.invalidate(rings);
+      if (mounted) widget.onDismiss();
     }
   }
 

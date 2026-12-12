@@ -246,6 +246,7 @@ class _UsageRingsFeaturePreviewState extends State<UsageRingsFeaturePreview> {
                             padding: const EdgeInsets.all(8),
                             child: AcpUsageResetBanner(
                               key: const ValueKey('preview-failed-turn'),
+                              failedAt: DateTime.now(),
                               session: session,
                               isCurrent: () => mounted && showFailure,
                               onDismiss: () =>
@@ -255,11 +256,13 @@ class _UsageRingsFeaturePreviewState extends State<UsageRingsFeaturePreview> {
                                       tool: AgentLaunchTool.claudeCode,
                                       account: 'Claude',
                                       limit: AcpUsageLimit.fable,
+                                      fableVersion: null,
                                     )
                                   : const (
                                       tool: AgentLaunchTool.codex,
                                       account: 'Codex',
                                       limit: AcpUsageLimit.weekly,
+                                      fableVersion: null,
                                     ),
                             ),
                           ),

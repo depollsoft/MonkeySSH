@@ -467,7 +467,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   AcpProviderChatState? _providerChatState;
   late final AcpUnreadVisit _unread;
   AcpSessionState? _lastSession;
-  ({AcpSessionError error, SshSession connection})? _usageFailure;
+  ({AcpSessionError error, SshSession connection, DateTime at})? _usageFailure;
 
   List<ui.AcpTimelineEntry>? _lastEntries;
   domain.AcpTimeline? _forkPointsTimeline;
@@ -2224,10 +2224,17 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
           session.promptStatus == AcpPromptStatus.idle &&
           (!identical(previousSession?.error, session.error) ||
               previousSession?.promptStatus != AcpPromptStatus.idle) &&
-          _isOnScreen()) {
+          _isOnScreen() &&
+          (WidgetsBinding.instance.lifecycleState == null ||
+              WidgetsBinding.instance.lifecycleState ==
+                  AppLifecycleState.resumed)) {
         final origin = _usageConnection();
         if (origin != null && origin.hostId == session.key.hostId) {
-          _usageFailure = (error: session.error!, connection: origin);
+          _usageFailure = (
+            error: session.error!,
+            connection: origin,
+            at: DateTime.now(),
+          );
         }
       }
       _composer.updateSession(session);
@@ -3075,10 +3082,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       padding: EdgeInsets.symmetric(horizontal: gutter + FluttyTheme.spacingSm),
       child: AcpUsageResetBanner(
         key: ObjectKey(failure.error),
+        failedAt: failure.at,
         session: failure.connection,
         target: target,
         isCurrent: () =>
-            mounted &&
+            _isOnScreen() &&
             session.key == _key &&
             identical(_usageFailure?.error, failure.error) &&
             identical(_usageConnection(), failure.connection),
