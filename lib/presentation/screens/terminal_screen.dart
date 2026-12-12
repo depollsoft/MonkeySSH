@@ -9443,6 +9443,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       initiallyExpanded: widget.initiallyExpandTmuxWindows,
       ref: ref,
       onAction: _handleTmuxAction,
+      onOverlayOpening: _nativeComposerFocusController.hideSelectionOverlay,
       onExpandedChanged: _handleTmuxBarExpandedChanged,
       onArrangingChanged: _handleTmuxBarArrangingChanged,
       onSidebarDragOffsetChanged: _handleTmuxSidebarDragOffsetChanged,

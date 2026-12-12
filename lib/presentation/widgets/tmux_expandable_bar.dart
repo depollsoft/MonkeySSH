@@ -157,6 +157,7 @@ class _TmuxExpandableBar extends StatefulWidget {
     required this.onAction,
     required this.onExpandedChanged,
     required this.onSidebarDragOffsetChanged,
+    this.onOverlayOpening,
     this.onArrangingChanged,
     this.pinnedOpen = false,
     this.pinnedHeader,
@@ -232,6 +233,10 @@ class _TmuxExpandableBar extends StatefulWidget {
 
   /// Callback for navigator actions.
   final Future<void> Function(TmuxNavigatorAction) onAction;
+
+  /// Called as the bottom panel starts covering the terminal, including
+  /// during a drag before [onExpandedChanged] fires.
+  final VoidCallback? onOverlayOpening;
 
   /// Called when the expanded/collapsed state changes.
   final ValueChanged<bool> onExpandedChanged;
@@ -1996,6 +2001,9 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
         child: child,
       ),
       child: GestureDetector(
+        onVerticalDragStart: _expanded
+            ? null
+            : (_) => widget.onOverlayOpening?.call(),
         onVerticalDragUpdate: _arranging ? null : _onVerticalDragUpdate,
         onVerticalDragEnd: _arranging ? null : _onVerticalDragEnd,
         child: Material(
@@ -2102,6 +2110,9 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
   void _toggleExpanded() {
     if (widget.pinnedOpen) return;
     final wasExpanded = _expanded;
+    if (!wasExpanded && !_isSidebar) {
+      widget.onOverlayOpening?.call();
+    }
     final wasArranging = _arranging;
     if (wasExpanded) {
       _reorderCoordinator.reset();

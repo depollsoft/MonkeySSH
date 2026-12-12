@@ -15789,6 +15789,58 @@ void registerTerminalScreenTests({required int partIndex}) {
         expect(find.byType(AgentChatScreen), findsNothing);
       }
 
+      for (final drag in [false, true]) {
+        testWidgets(
+          '${drag ? 'Dragging' : 'Tapping'} open MonkeyMux hides the composer '
+          'selection controls but keeps focus',
+          (tester) async {
+            await pumpNativeChatOverShell(tester);
+            final field = find.byKey(const ValueKey('acp-composer-field'));
+            await tester.enterText(field, 'Hello');
+            await _settle(tester);
+            final editable = tester.state<EditableTextState>(
+              find.descendant(of: field, matching: find.byType(EditableText)),
+            );
+            await tester.longPressAt(
+              tester.getTopLeft(field) + const Offset(10, 10),
+            );
+            await _settle(tester);
+            final draft = editable.textEditingValue;
+            expect(draft.selection.textInside(draft.text), 'Hello');
+            expect(editable.selectionOverlay!.toolbarIsVisible, isTrue);
+            expect(editable.selectionOverlay!.handlesAreVisible, isTrue);
+
+            final handle = find.byKey(const ValueKey('tmux-handle-bar'));
+            if (drag) {
+              final gesture = await tester.startGesture(
+                tester.getCenter(handle),
+              );
+              await gesture.moveBy(const Offset(0, -30));
+              await gesture.moveBy(const Offset(0, -100));
+              await tester.pump();
+              // The panel covers the field before the finger lifts.
+              expect(editable.selectionOverlay!.toolbarIsVisible, isFalse);
+              expect(editable.selectionOverlay!.handlesAreVisible, isFalse);
+              await gesture.up();
+            } else {
+              await tester.tap(handle);
+            }
+            await _settle(tester);
+
+            expect(
+              find.byKey(const ValueKey('tmux-terminal-dismiss-region')),
+              findsOneWidget,
+            );
+            expect(editable.selectionOverlay!.toolbarIsVisible, isFalse);
+            expect(editable.selectionOverlay!.handlesAreVisible, isFalse);
+            expect(editable.textEditingValue, draft);
+            expect(editable.widget.focusNode.hasFocus, isTrue);
+            expect(tester.testTextInput.isVisible, isTrue);
+          },
+          variant: TargetPlatformVariant.only(TargetPlatform.android),
+        );
+      }
+
       testWidgets(
         'returning from a native chat that missed nothing requests no replay',
         (tester) async {
