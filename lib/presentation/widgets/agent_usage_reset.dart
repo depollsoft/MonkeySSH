@@ -2,9 +2,10 @@ import 'package:material_ui/material_ui.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../domain/models/agent_usage.dart';
+import 'terminal_overlay_focus.dart';
 
 /// One account's balance and the action applicable to that account.
-class AgentUsageResetRow extends StatelessWidget {
+class AgentUsageResetRow extends StatefulWidget {
   /// Shows the offer inline so the alternative scheduled refill stays visible.
   const AgentUsageResetRow({
     required this.reset,
@@ -27,11 +28,20 @@ class AgentUsageResetRow extends StatelessWidget {
   final bool busy;
 
   @override
+  State<AgentUsageResetRow> createState() => _AgentUsageResetRowState();
+}
+
+class _AgentUsageResetRowState extends State<AgentUsageResetRow> {
+  bool _dismissed = false;
+
+  @override
   Widget build(BuildContext context) {
+    final AgentUsageResetRow(:reset, :expanded, :busy, :onRedeem) = widget;
     final theme = Theme.of(context);
     final count = reset.credits;
     final direct = reset.key != null;
-    final showAction = count != 0 && (expanded || reset.exhausted != null);
+    final showAction =
+        count != 0 && (expanded || (!_dismissed && reset.exhausted != null));
     if (!showAction && !expanded && (count ?? 0) == 0) {
       return const SizedBox.shrink();
     }
@@ -57,27 +67,45 @@ class AgentUsageResetRow extends StatelessWidget {
               ),
             ),
             if (showAction)
-              if (direct)
-                FilledButton.icon(
-                  onPressed: onRedeem == null
-                      ? null
-                      : () => reviewUsageReset(context, reset, onRedeem!),
-                  style: FilledButton.styleFrom(minimumSize: const Size(0, 48)),
-                  icon: busy
-                      ? const SizedBox.square(
-                          dimension: 16,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : const Icon(Icons.restore_rounded, size: 18),
-                  label: Text(busy ? 'Resetting…' : 'Use reset'),
-                )
-              else
-                TextButton.icon(
-                  onPressed: () => openUsageSettings(context, reset),
-                  style: TextButton.styleFrom(minimumSize: const Size(0, 48)),
-                  icon: const Icon(Icons.open_in_new_rounded, size: 16),
-                  label: Text(reset.claude ? 'Claude usage' : 'ChatGPT usage'),
-                ),
+              Wrap(
+                crossAxisAlignment: WrapCrossAlignment.center,
+                spacing: 8,
+                children: [
+                  if (direct)
+                    FilledButton.icon(
+                      onPressed: onRedeem == null
+                          ? null
+                          : () => reviewUsageReset(context, reset, onRedeem),
+                      style: FilledButton.styleFrom(
+                        minimumSize: const Size(0, 48),
+                      ),
+                      icon: busy
+                          ? const SizedBox.square(
+                              dimension: 16,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.restore_rounded, size: 18),
+                      label: Text(busy ? 'Resetting…' : 'Use reset'),
+                    )
+                  else
+                    TextButton.icon(
+                      onPressed: () => openUsageSettings(context, reset),
+                      style: TextButton.styleFrom(
+                        minimumSize: const Size(0, 48),
+                      ),
+                      icon: const Icon(Icons.open_in_new_rounded, size: 16),
+                      label: Text(
+                        reset.claude ? 'Claude usage' : 'ChatGPT usage',
+                      ),
+                    ),
+                  if (!expanded && !busy)
+                    IconButton(
+                      tooltip: 'Dismiss reset offer',
+                      onPressed: () => setState(() => _dismissed = true),
+                      icon: const Icon(Icons.close_rounded, size: 18),
+                    ),
+                ],
+              ),
           ],
         ),
       ),
@@ -114,6 +142,7 @@ Future<void> reviewUsageReset(
   final messenger = ScaffoldMessenger.of(context);
   final approved = await showDialog<bool>(
     context: context,
+    requestFocus: terminalOverlayRouteRequestFocus(context),
     builder: (context) {
       String when(DateTime time) {
         final local = time.toLocal();
@@ -124,7 +153,7 @@ Future<void> reviewUsageReset(
       final cost = reset.credits == 1
           ? 'your last reset'
           : '1 of your ${reset.credits} resets';
-      final refill = reset.exhausted?.resetsAt;
+      final refill = reset.exhausted?.resetsAt ?? reset.nextRefill;
       final expiry = reset.expiresAt;
       return AlertDialog(
         scrollable: true,

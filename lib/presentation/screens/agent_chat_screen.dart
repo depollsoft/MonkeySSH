@@ -122,6 +122,7 @@ import '../widgets/acp_tool_chrome.dart'
 import '../widgets/acp_transcript_export_sheet.dart';
 import '../widgets/acp_transcript_search_bar.dart';
 import '../widgets/acp_unread_digest_bar.dart';
+import '../widgets/acp_usage_reset_banner.dart';
 import '../widgets/acp_writer_lease_banner.dart';
 import '../widgets/agent_outdated_restart_banner.dart';
 import '../widgets/ai_session_picker.dart';
@@ -282,6 +283,7 @@ class AgentChatScreen extends ConsumerStatefulWidget {
     this.attachmentActionsBuilder,
     this.composerFocusController,
     this.embedded = false,
+    this.connectionId,
     this.connectOnMount = true,
     this.preferredFontSize,
     this.preferredFontFamily,
@@ -319,6 +321,9 @@ class AgentChatScreen extends ConsumerStatefulWidget {
 
   /// Lets the containing terminal shell control the native composer keyboard.
   final AcpComposerFocusController? composerFocusController;
+
+  /// Originating SSH connection for an embedded chat.
+  final int? connectionId;
 
   /// Whether the conversation replaces a terminal viewport inside its shell.
   final bool embedded;
@@ -462,6 +467,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   AcpProviderChatState? _providerChatState;
   late final AcpUnreadVisit _unread;
   AcpSessionState? _lastSession;
+  ({AcpSessionError error, SshSession connection})? _usageFailure;
+
   List<ui.AcpTimelineEntry>? _lastEntries;
   domain.AcpTimeline? _forkPointsTimeline;
   Map<String, List<AcpForkPoint>> _forkPoints = const {};
@@ -2203,6 +2210,26 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
           if (widget.embedded) widget.onEmbeddedSetupRemoved?.call();
         }
       }
+      // Only a newly failed turn in this visible chat can prompt. Reopening
+      // history, model changes and fresh ring snapshots must not re-offer it.
+      if (previousSession?.key != session?.key ||
+          previousSession?.activeModel != session?.activeModel ||
+          !identical(_usageFailure?.error, session?.error)) {
+        _usageFailure = null;
+      }
+      if (session != null &&
+          previousSession?.key == session.key &&
+          previousSession?.activeModel == session.activeModel &&
+          session.error?.resetTarget != null &&
+          session.promptStatus == AcpPromptStatus.idle &&
+          (!identical(previousSession?.error, session.error) ||
+              previousSession?.promptStatus != AcpPromptStatus.idle) &&
+          _isOnScreen()) {
+        final origin = _usageConnection();
+        if (origin != null && origin.hostId == session.key.hostId) {
+          _usageFailure = (error: session.error!, connection: origin);
+        }
+      }
       _composer.updateSession(session);
       _syncClientCommands();
       _syncSwitchAgents(session);
@@ -2632,6 +2659,15 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                                 text: 'handing off to $agent',
                                 gutter: gutter,
                               ),
+                            if (composerVisible &&
+                                !_search.isOpen &&
+                                !hasVisiblePendingCard &&
+                                !hasTerminalDisconnect &&
+                                session.remoteWriter == null &&
+                                session.attached &&
+                                session.status == AcpConnectionStatus.ready &&
+                                session.promptStatus == AcpPromptStatus.idle)
+                              ?_buildUsageReset(session, gutter),
                             if (_outdatedRestartOffer(session) case final offer?
                                 when composerVisible &&
                                     !_search.isOpen &&
@@ -3016,6 +3052,42 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
           ),
         _buildOverflowMenu(session),
       ],
+    );
+  }
+
+  SshSession? _usageConnection() {
+    final ssh = ref.read(sshServiceProvider);
+    return widget.connectionId == null
+        ? ssh.getSessionsForHost(_key.hostId).singleOrNull
+        : ssh.getSession(widget.connectionId!);
+  }
+
+  Widget? _buildUsageReset(AcpSessionState session, double gutter) {
+    final failure = _usageFailure;
+    final target = failure?.error.resetTarget;
+    if (failure == null ||
+        target == null ||
+        !identical(failure.error, session.error) ||
+        !identical(failure.connection, _usageConnection())) {
+      return null;
+    }
+    return Padding(
+      padding: EdgeInsets.symmetric(horizontal: gutter + FluttyTheme.spacingSm),
+      child: AcpUsageResetBanner(
+        key: ObjectKey(failure.error),
+        session: failure.connection,
+        target: target,
+        isCurrent: () =>
+            mounted &&
+            session.key == _key &&
+            identical(_usageFailure?.error, failure.error) &&
+            identical(_usageConnection(), failure.connection),
+        onDismiss: () {
+          if (mounted && identical(_usageFailure?.error, failure.error)) {
+            setState(() => _usageFailure = null);
+          }
+        },
+      ),
     );
   }
 

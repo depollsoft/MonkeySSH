@@ -32,6 +32,9 @@ import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_session_workspace.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
+import 'package:monkeyssh/domain/models/acp_usage_limit.dart';
+import 'package:monkeyssh/domain/models/agent_catalog.dart';
+import 'package:monkeyssh/domain/models/agent_usage.dart';
 import 'package:monkeyssh/domain/models/git_working_tree.dart';
 import 'package:monkeyssh/domain/models/host_agent_features.dart';
 import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
@@ -41,6 +44,7 @@ import 'package:monkeyssh/domain/models/terminal_themes.dart';
 import 'package:monkeyssh/domain/services/acp_concurrency_policy.dart';
 import 'package:monkeyssh/domain/services/acp_handoff_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
+import 'package:monkeyssh/domain/services/agent_management_service.dart';
 import 'package:monkeyssh/domain/services/git_working_tree_service.dart';
 import 'package:monkeyssh/domain/services/host_agent_features_service.dart';
 import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
@@ -472,7 +476,112 @@ Future<void> _openComposer(WidgetTester tester) async {
   await tester.pumpAndSettle();
 }
 
+class _UsageReader extends Fake implements AgentManagementService {
+  int reads = 0;
+  int writes = 0;
+
+  @override
+  Future<AgentUsage?> readUsageForTool(
+    SshSession session,
+    AgentLaunchTool tool, {
+    bool Function()? shouldContinue,
+    bool forceRefresh = false,
+  }) async {
+    reads++;
+    expect(tool, AgentLaunchTool.codex);
+    expect(forceRefresh, isTrue);
+    return const AgentUsage(
+      status: AgentUsageStatus.available,
+      resetKey: 'credit',
+      resetCredits: 1,
+      windows: [AgentUsageWindow(label: 'Weekly', usedPercent: 100)],
+    );
+  }
+
+  @override
+  Future<AgentResetOutcome> consumeCodexReset(
+    SshSession session,
+    String key,
+  ) async {
+    writes++;
+    return AgentResetOutcome.reset;
+  }
+}
+
 void main() {
+  testWidgets(
+    'a failed usage-limited chat turn offers one dismissible reset without replaying older errors',
+    (tester) async {
+      FluttyTheme.debugUseSystemFonts = true;
+      addTearDown(() => FluttyTheme.debugUseSystemFonts = false);
+      final key = fakeAcpKey(providerId: AcpBuiltinProviderIds.codex);
+      final session = fakeAcpSession(
+        key: key,
+        providerLabel: 'Codex',
+        timeline: fakeAcpTimeline('Started'),
+      );
+      final reader = _UsageReader();
+      final manager = FakeAcpSessionManager(sessions: [session]);
+      await tester.pumpWidget(
+        _wrap(
+          manager,
+          routeKey: key,
+          hasActiveSshSession: true,
+          connectOnMount: false,
+          overrides: [agentManagementServiceProvider.overrideWithValue(reader)],
+        ),
+      );
+      await tester.pump();
+      void emit(AcpSessionState state) =>
+          manager.emit(AcpSessionManagerState(sessions: [state]));
+      const error = AcpSessionError(
+        kind: AcpSessionErrorKind.protocol,
+        message: 'Usage limit reached',
+        resetTarget: (
+          tool: AgentLaunchTool.codex,
+          account: 'Codex',
+          limit: AcpUsageLimit.weekly,
+        ),
+      );
+      emit(
+        session.copyWith(
+          error: const AcpSessionError(
+            kind: AcpSessionErrorKind.protocol,
+            message: 'Rate limited',
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(reader.reads, 0);
+      final failed = session.copyWith(error: error);
+      emit(failed);
+      await tester.pumpAndSettle();
+      expect(reader.reads, 1);
+      expect(find.text('Review'), findsOneWidget);
+      await tester.tap(find.text('Review'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
+      await tester.tap(findTooltip('Dismiss reset offer'));
+      await tester.pumpAndSettle();
+      emit(failed.copyWith(title: 'Changed'));
+      await tester.pumpAndSettle();
+      expect(find.text('Review'), findsNothing);
+      expect(reader.reads, 1);
+      expect(reader.writes, 0);
+      emit(session);
+      await tester.pumpAndSettle();
+      emit(failed);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Review'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Use 1 reset'));
+      await tester.pumpAndSettle();
+      expect(reader.writes, 1);
+      expect(find.text('Review'), findsNothing);
+    },
+  );
+
   testWidgets(
     'parent summary and bottom list open the same live subagent window',
     (tester) async {

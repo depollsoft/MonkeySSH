@@ -1,6 +1,9 @@
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:monkeyssh/domain/models/acp_active_model.dart';
+import 'package:monkeyssh/domain/models/acp_usage_limit.dart';
+import 'package:monkeyssh/domain/models/agent_catalog.dart';
 import 'package:monkeyssh/domain/models/agent_usage.dart';
 import 'package:monkeyssh/domain/services/agent_usage_parser.dart';
 
@@ -10,6 +13,137 @@ void registerDomainServicesAgentUsageParserTests() {
     final now = DateTime.utc(2026, 9, 10);
     String record(Map<String, Object?> values) =>
         '__monkeyssh_usage__=${jsonEncode(values)}';
+
+    group('budget matching', () {
+      AcpResetTarget? match(String provider, String model, String error) {
+        final limit = classifyAcpUsageLimit(error, null);
+        return limit == null
+            ? null
+            : acpResetTarget(
+                providerId: provider,
+                model: AcpActiveModel(id: model, label: model),
+                limit: limit,
+              );
+      }
+
+      test('only hard usage failures qualify', () {
+        for (final error in [
+          'HTTP 429',
+          'Rate limit reached',
+          'Token limit reached',
+          'Session expired',
+          'Context window exceeded',
+          'Your limit resets tomorrow',
+        ]) {
+          expect(classifyAcpUsageLimit(error, null), isNull, reason: error);
+        }
+        expect(
+          classifyAcpUsageLimit('Internal error', {
+            'error': {'type': 'usage_limit_reached'},
+          }),
+          AcpUsageLimit.account,
+        );
+        expect(
+          classifyAcpUsageLimit('You have reached your 5-hour limit.', null),
+          AcpUsageLimit.session,
+        );
+      });
+      test('a Fable budget cannot stand in for a different model or weekly allowance', () {
+        const claude = AcpBuiltinProviderIds.claudeAgent;
+        const fableError = 'You’ve hit your weekly Fable limit';
+        final fable = match(claude, 'claude-fable-5-2', fableError)!;
+        expect(fable.limit, AcpUsageLimit.fable);
+        expect(match(claude, 'sonnet', fableError), isNull);
+        expect(match(AcpBuiltinProviderIds.codex, 'gpt', fableError), isNull);
+        const scoped = AgentUsage(
+          status: AgentUsageStatus.available,
+          windows: [
+            AgentUsageWindow(label: 'Weekly', usedPercent: 16),
+            AgentUsageWindow(label: 'Weekly · Fable 5.2', usedPercent: 100),
+          ],
+        );
+        const main = AgentUsage(
+          status: AgentUsageStatus.available,
+          windows: [
+            AgentUsageWindow(label: 'Weekly', usedPercent: 100),
+            AgentUsageWindow(label: 'Weekly · Fable', usedPercent: 45),
+          ],
+        );
+        expect(
+          resetForFailedTurn(fable, scoped, now)?.exhausted?.label,
+          'Weekly · Fable 5.2',
+        );
+        expect(resetForFailedTurn(fable, main, now), isNull);
+        final ordinary = match(claude, 'sonnet', 'Weekly limit reached')!;
+        expect(resetForFailedTurn(ordinary, scoped, now), isNull);
+        final generic = match(claude, 'fable', 'Usage limit reached')!;
+        expect(resetForFailedTurn(generic, main, now), isNull);
+      });
+
+      test('the active provider must have a matching spent window and banked reset', () {
+        const error = 'Weekly limit reached';
+        final target = match(
+          AcpBuiltinProviderIds.pi,
+          'openai-codex/gpt',
+          error,
+        )!;
+        expect(match(AcpBuiltinProviderIds.pi, 'unknown/gpt', error), isNull);
+        expect(match(AcpBuiltinProviderIds.copilotCli, 'gpt', error), isNull);
+        expect(
+          match(kAgentAnyProviderId, 'codex/gpt', error)?.tool,
+          AgentLaunchTool.codex,
+        );
+        AgentUsage sample(
+          String account,
+          int count, {
+          String label = 'Weekly',
+          DateTime? deadline,
+        }) => AgentUsage(
+          status: AgentUsageStatus.available,
+          resetCreditsByAccount: {account: count},
+          windows: [
+            AgentUsageWindow(
+              label: '$account · $label',
+              usedPercent: 100,
+              resetsAt: deadline,
+            ),
+          ],
+        );
+        expect(
+          resetForFailedTurn(target, sample('OpenAI Codex', 1), now)?.offerNow,
+          isTrue,
+        );
+        expect(resetForFailedTurn(target, sample('OpenAI', 1), now), isNull);
+        expect(
+          resetForFailedTurn(
+            target,
+            sample('OpenAI Codex · Account 1', 1),
+            now,
+          ),
+          isNull,
+        );
+        expect(
+          resetForFailedTurn(target, sample('OpenAI Codex', 0), now),
+          isNull,
+        );
+        expect(
+          resetForFailedTurn(
+            target,
+            sample('OpenAI Codex', 1, label: '5 hours'),
+            now,
+          ),
+          isNull,
+        );
+        expect(
+          resetForFailedTurn(
+            target,
+            sample('OpenAI Codex', 1, deadline: now),
+            now,
+          ),
+          isNull,
+        );
+      });
+    });
 
     test('preserves sanitized Retry-After only for throttled responses', () {
       final held = parseAgentUsageOutput(

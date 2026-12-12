@@ -37,6 +37,52 @@ void registerWidgetAgentUsageSummaryTests() {
     }
 
     testWidgets(
+      'a partial usage reset shows the earliest scheduled refill before confirmation',
+      (tester) async {
+        final first = DateTime(2030, 10, 23, 12, 30);
+        final usage = AgentUsage(
+          status: AgentUsageStatus.available,
+          resetCredits: 1,
+          resetKey: 'preview',
+          windows: [
+            AgentUsageWindow(
+              label: 'Weekly',
+              usedPercent: 55,
+              resetsAt: first.add(const Duration(days: 1)),
+            ),
+            AgentUsageWindow(
+              label: '5 hours',
+              usedPercent: 30,
+              resetsAt: first,
+            ),
+          ],
+        );
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: AgentUsageSummary(
+                usageId: 'codex',
+                usage: usage,
+                expanded: true,
+                now: now,
+                onRedeem: (_) async => throw StateError('No reset approved'),
+              ),
+            ),
+          ),
+        );
+        await tester.tap(find.text('Use reset'));
+        await tester.pumpAndSettle();
+        expect(find.textContaining('Scheduled refill'), findsOneWidget);
+        expect(
+          find.textContaining('Scheduled refill\nOct 23, 2030, 12:30'),
+          findsOneWidget,
+        );
+        await tester.tap(find.text('Cancel'));
+        await tester.pumpAndSettle();
+      },
+    );
+
+    testWidgets(
       'provider handoffs and direct resets fit large text without assuming credits',
       (tester) async {
         const spent = AgentUsage(

@@ -9,6 +9,7 @@ import 'acp_protocol.dart';
 import 'acp_session_keys.dart';
 import 'acp_timeline.dart';
 import 'acp_updates.dart';
+import 'acp_usage_limit.dart';
 import 'mcp_ui.dart';
 import 'monkeymux_acp_bridge.dart';
 
@@ -146,7 +147,11 @@ final class AcpSessionError {
     required this.kind,
     required this.message,
     this.retryable = false,
+    this.resetTarget,
   });
+
+  /// Provider and quota identified by a failed prompt, when applicable.
+  final AcpResetTarget? resetTarget;
 
   /// Stable error category.
   final AcpSessionErrorKind kind;
@@ -163,10 +168,11 @@ final class AcpSessionError {
       other is AcpSessionError &&
           kind == other.kind &&
           message == other.message &&
-          retryable == other.retryable;
+          retryable == other.retryable &&
+          resetTarget == other.resetTarget;
 
   @override
-  int get hashCode => Object.hash(kind, message, retryable);
+  int get hashCode => Object.hash(kind, message, retryable, resetTarget);
 
   @override
   String toString() => 'AcpSessionError(${kind.name})';

@@ -149,11 +149,22 @@ ran out. No check, notification or retry spends a credit.
   after using a reset on the provider's site. Other providers keep their
   scheduled refill information. MonkeySSH never buys a reset or enables overage.
 
-With usage rings enabled, a visible MonkeyMux session can offer a reset when
-its next quota check reports an exhausted main allowance and a positive reset
-count. The prompt appears once per exhausted window on that connection.
-**Review** opens the same confirmation. **Open usage** opens provider settings.
-Pi uses only its active provider. This adds no polling or terminal text parsing.
+Both Agent Management and native chat have a **Dismiss reset offer** control.
+In the manager, expand a dismissed row to use its reset options again.
+
+Native chat checks for a matching reset only after the visible agent rejects
+a prompt with a usage limit error. The check uses the active connection and
+provider, respects cooldowns and the 30-second refresh floor, and requires a
+matching exhausted window. Fable, Opus and Sonnet errors are scoped to their
+own model budgets. A generic error from Fable checks the Fable budget.
+Ambiguous saved accounts, unrecognized providers, generic throttling and
+expired windows produce no offer. Codex needs a positive balance. For Claude,
+**Check resets** opens its Usage page without claiming an available balance.
+
+Dismissing the notice leaves the failed turn in place. Changing the model,
+retrying or leaving the chat clears the offer. Usage rings alone cannot
+trigger it. Plain terminal panes have no structured prompt failure to match,
+so the app leaves their output alone. Agent Management remains available.
 
 ## MonkeyMux usage rings · Pro
 

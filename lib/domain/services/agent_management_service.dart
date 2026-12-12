@@ -2243,6 +2243,7 @@ class AgentManagementService {
     SshSession session,
     AgentLaunchTool tool, {
     bool Function()? shouldContinue,
+    bool forceRefresh = false,
   }) async {
     bool current() => shouldContinue?.call() ?? true;
     if (!current() || !await _canManageAgents() || !current()) return null;
@@ -2315,9 +2316,12 @@ class AgentManagementService {
       cache[tool] = runtime;
     }
     if (!runtimeCurrent()) return null;
-    final usage = await _readUsageWhenCurrent(session, [
-      runtime.runtime,
-    ], shouldContinue: runtimeCurrent);
+    final usage = await _readUsageWhenCurrent(
+      session,
+      [runtime.runtime],
+      shouldContinue: runtimeCurrent,
+      forceRefresh: forceRefresh,
+    );
     return runtimeCurrent() ? usage[definition.id] : null;
   }
 

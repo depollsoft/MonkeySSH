@@ -15,6 +15,7 @@ import 'package:monkeyssh/presentation/screens/agent_management_screen.dart';
 import 'package:monkeyssh/presentation/widgets/monkey_terminal_view.dart';
 
 import '../helpers/mocks.dart';
+import '../helpers/tooltip_finder.dart';
 
 class _MockAgentManagementService extends Mock
     implements AgentManagementService {}
@@ -283,6 +284,13 @@ void main() {
       );
       await pumpScreen(tester);
       expect(find.text('2 resets available'), findsOneWidget);
+      await tester.tap(findTooltip('Dismiss reset offer'));
+      await tester.pumpAndSettle();
+      expect(find.text('2 resets available'), findsOneWidget);
+      expect(find.text('Use reset'), findsNothing);
+      await tester.tap(find.byKey(const ValueKey('agent-details-cli:codex')));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('Use reset'));
       await tester.tap(find.text('Use reset'));
       await tester.pumpAndSettle();
       expect(find.textContaining('Scheduled refill'), findsOneWidget);

@@ -200,6 +200,7 @@ class AgentUsageReset {
     required this.account,
     required this.credits,
     required this.exhausted,
+    this.nextRefill,
     this.key,
     this.expiresAt,
   });
@@ -215,6 +216,9 @@ class AgentUsageReset {
 
   /// A current, exhausted account window, if any.
   final AgentUsageWindow? exhausted;
+
+  /// Earliest refill among eligible windows, including partial usage.
+  final DateTime? nextRefill;
 
   /// Non-null only when a particular host-side credit can be redeemed.
   final String? key;
@@ -246,8 +250,9 @@ final _savedResetAccount = RegExp(
 List<AgentUsageReset> agentUsageResets(
   String usageId,
   AgentUsage usage,
-  DateTime now,
-) {
+  DateTime now, {
+  bool Function(String label)? appliesTo,
+}) {
   if (usage.status != AgentUsageStatus.available) return const [];
   final direct = usageId == 'codex' || usageId == 'claude';
   if (!direct &&
@@ -265,6 +270,7 @@ List<AgentUsageReset> agentUsageResets(
         ? (usageId == 'codex' ? 'Codex' : 'Claude')
         : prefix!.group(1)!;
     final label = window.label.substring(prefix?.end ?? 0);
+    if (appliesTo != null && !appliesTo(label)) continue;
     if (label.contains(' · ') &&
         !account.startsWith('Anthropic') &&
         account != 'Claude') {
@@ -276,6 +282,13 @@ List<AgentUsageReset> agentUsageResets(
       !usage.isRateLimited && (usage.resetExpiresAt?.isAfter(now) ?? true);
   bool current(AgentUsageWindow w) =>
       active && !w.overageAllowed && (w.resetsAt?.isAfter(now) ?? true);
+  DateTime? nextRefill(List<AgentUsageWindow> windows) {
+    final eligible = windows.where((w) => current(w) && w.usedPercent! > 20);
+    final dates = eligible.map((w) => w.resetsAt).whereType<DateTime>().toList()
+      ..sort();
+    return dates.firstOrNull;
+  }
+
   return [
     for (final entry in groups.entries)
       AgentUsageReset(
@@ -283,6 +296,7 @@ List<AgentUsageReset> agentUsageResets(
         credits: direct
             ? usage.resetCredits
             : usage.resetCreditsByAccount[entry.key],
+        nextRefill: nextRefill(entry.value),
         exhausted: entry.value
             .where((w) => current(w) && w.usedPercent! >= 100)
             .firstOrNull,

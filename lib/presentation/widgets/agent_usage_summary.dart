@@ -249,6 +249,11 @@ class AgentUsageSummary extends StatelessWidget {
         if (retryLabel != null) Text(retryLabel, style: style),
         for (final reset in resets)
           AgentUsageResetRow(
+            key: ValueKey((
+              reset.account,
+              reset.exhausted?.label,
+              reset.exhausted?.resetsAt,
+            )),
             reset: reset,
             expanded: expanded,
             onRedeem: checking || resetting ? null : onRedeem,

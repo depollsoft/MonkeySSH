@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
@@ -8,11 +7,9 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../domain/models/agent_launch_preset.dart';
 import '../../domain/models/agent_usage_rings.dart';
-import '../../domain/services/agent_management_service.dart';
 import '../../domain/services/ssh_service.dart';
 import '../providers/agent_usage_rings_provider.dart';
 import 'agent_tool_icon.dart';
-import 'agent_usage_reset.dart';
 
 /// Adds read-only account rings while the current MonkeyMux handle is visible.
 /// Contains no gesture recognizer: window navigation belongs to the parent bar.
@@ -70,83 +67,6 @@ class _AgentUsageRingIconState extends ConsumerState<AgentUsageRingIcon>
     if (_foreground != foreground) setState(() => _foreground = foreground);
   }
 
-  // The same handle can move between the bottom bar and a sidebar or
-  // remount after switching panes. Offer once per exhausted window.
-  static final _offers = Expando<Map<String, (String, DateTime?)>>();
-
-  void _offerReset(AgentUsageRingRequest request, AgentUsageRings rings) {
-    final seen = _offers[request.session] ??= {};
-    final provider = request.modelProvider ?? request.tool.name;
-    final reset = rings.resetOffer;
-    if (reset == null) {
-      if (rings.segments.every((segment) => segment.remaining > 0)) {
-        seen.remove(provider);
-      }
-      return;
-    }
-    final window = reset.exhausted!;
-    final period = (window.label, window.resetsAt);
-    if (seen[provider] == period) return;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      bool current() =>
-          mounted &&
-          _foreground &&
-          widget.session == request.session &&
-          widget.tool == request.tool &&
-          widget.modelProvider == request.modelProvider &&
-          ModalRoute.isCurrentOf(context) != false &&
-          TickerMode.valuesOf(context).enabled &&
-          ref
-                  .read(agentUsageRingsProvider(request))
-                  .asData
-                  ?.value
-                  ?.resetOffer ==
-              reset;
-      if (!current() || seen[provider] == period) return;
-      final messenger = ScaffoldMessenger.maybeOf(context);
-      if (messenger == null || Scaffold.maybeOf(context) == null) return;
-      seen[provider] = period;
-      final view = MediaQuery.of(context);
-      // On phones the handle is inside the body. Keep navigation reachable
-      // unless a short landscape viewport or keyboard leaves too little room.
-      final aboveHandle =
-          view.size.width < 750 &&
-          view.size.height - view.viewInsets.bottom > 260;
-      messenger.showSnackBar(
-        SnackBar(
-          content: Text('${reset.account} limit reached. ${reset.countLabel}.'),
-          duration: const Duration(seconds: 10),
-          persist: false,
-          behavior: SnackBarBehavior.floating,
-          margin: aboveHandle ? const EdgeInsets.fromLTRB(16, 0, 16, 56) : null,
-          action: SnackBarAction(
-            label: reset.key == null ? 'Open usage' : 'Review',
-            onPressed: () {
-              if (!current()) return;
-              if (reset.key == null) {
-                unawaited(openUsageSettings(context, reset));
-                return;
-              }
-              unawaited(
-                reviewUsageReset(context, reset, (key) async {
-                  try {
-                    return await ref
-                        .read(agentManagementServiceProvider)
-                        .consumeCodexReset(request.session, key);
-                  } finally {
-                    if (mounted) {
-                      ref.invalidate(agentUsageRingsProvider(request));
-                    }
-                  }
-                }),
-              );
-            },
-          ),
-        ),
-      );
-    });
-  }
-
   @override
   Widget build(BuildContext context) {
     // Support, the preference and the connection state are gated by the
@@ -156,15 +76,17 @@ class _AgentUsageRingIconState extends ConsumerState<AgentUsageRingIcon>
         ModalRoute.isCurrentOf(context) == false) {
       return widget.child;
     }
-    final request = (
-      session: widget.session,
-      tool: widget.tool,
-      modelProvider: widget.modelProvider,
-    );
-    final rings = ref.watch(agentUsageRingsProvider(request)).asData?.value;
+    final rings = ref
+        .watch(
+          agentUsageRingsProvider((
+            session: widget.session,
+            tool: widget.tool,
+            modelProvider: widget.modelProvider,
+          )),
+        )
+        .asData
+        ?.value;
     if (rings == null) return widget.child;
-    // An immediately cached result can arrive before the first layout.
-    if (!MediaQuery.sizeOf(context).isEmpty) _offerReset(request, rings);
     return SplitUsageRing(
       rings: rings,
       agentLabel: widget.tool.label,

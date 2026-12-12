@@ -11853,6 +11853,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         ref.watch(fontFamilyNotifierProvider) ??
         'monospace';
     return AgentChatScreen(
+      connectionId: _connectionId,
       key: _nativeAgentViewKeys.putIfAbsent(key.value, GlobalKey.new),
       hostId: key.hostId,
       providerId: key.providerId,

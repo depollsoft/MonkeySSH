@@ -20,6 +20,7 @@ import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
+import 'package:monkeyssh/domain/models/acp_usage_limit.dart';
 import 'package:monkeyssh/domain/models/acp_writer_lease.dart';
 import 'package:monkeyssh/domain/models/agent_catalog.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
@@ -4803,6 +4804,39 @@ void registerDomainServicesAcpSessionManagerTests() {
             .singleWhere((entry) => entry.role == AcpMessageRole.user);
         expect((userMessage.content.single as AcpTextContent).text, 'Hi there');
       });
+
+      test(
+        'a failed prompt records a reset target only for a quota refusal',
+        () async {
+          final server = _FakeAcpServer(
+            promptErrorMessage: 'You’ve hit your usage limit.',
+          );
+          final target = buildManagerWith(
+            _FakeConnector(serverFactory: (_, _) => server),
+          );
+          final started = await target.startNewSession(
+            hostId: 1,
+            providerId: AcpBuiltinProviderIds.codex,
+            cwd: '/repo',
+          );
+          final key = (started as AcpSessionLaunchStarted).key;
+          Future<AcpResetTarget?> send() async {
+            await expectLater(
+              target.prompt(key, const [AcpTextContent('hello')]),
+              throwsA(isA<AcpRemoteException>()),
+            );
+            return target.state.byKeyValue(key.value)!.error?.resetTarget;
+          }
+
+          expect(await send(), (
+            tool: AgentLaunchTool.codex,
+            account: 'Codex',
+            limit: AcpUsageLimit.account,
+          ));
+          server.promptErrorMessage = 'Rate limited — retrying';
+          expect(await send(), isNull);
+        },
+      );
 
       test('clears a stale prompt error when the next prompt starts', () async {
         final transientConnector = _FakeConnector(
