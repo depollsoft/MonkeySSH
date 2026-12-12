@@ -2238,6 +2238,23 @@ void main() {
       },
     );
 
+    testWidgets('opens large Markdown as paged source without rendering it', (
+      tester,
+    ) async {
+      final host = await _pumpMarkdownBrowser(
+        tester,
+        readme: '# Heading\n' * 110000,
+      );
+      await tester.tap(find.text('README.md'));
+      await tester.pumpAndSettle();
+      expect(host.opened, ['/home/demo/README.md']);
+      expect(find.byType(RemoteTextEditorScreen), findsOneWidget);
+      expect(find.byType(RemoteMarkdownViewerScreen), findsNothing);
+      expect(findTooltip('Preview'), findsNothing);
+      expect(findTooltip('Next page'), findsOneWidget);
+      await _tearDownMarkdownBrowser(tester);
+    });
+
     testWidgets('the options sheet offers View for Markdown files only', (
       tester,
     ) async {

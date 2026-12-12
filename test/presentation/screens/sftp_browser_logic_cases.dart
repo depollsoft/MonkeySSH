@@ -370,11 +370,24 @@ void registerPresentationScreensSftpBrowserLogicTests() {
       );
     });
 
-    test('blocks oversized and binary text edits', () {
+    test('accepts text through 10 MB and keeps rendered Markdown bounded', () {
+      const limit = 10 * 1024 * 1024;
+      expect(resolveSftpTextEditBlockMessage(byteCount: limit), isNull);
       expect(
-        resolveSftpTextEditBlockMessage(byteCount: 1024 * 1024 + 1),
-        'File is too large to edit here (max 1 MB)',
+        resolveSftpTextEditBlockMessage(byteCount: limit + 1),
+        'File is too large to edit here (max 10 MB)',
       );
+      expect(
+        resolveSftpMarkdownViewBlockMessage(byteCount: 1024 * 1024),
+        isNull,
+      );
+      expect(
+        resolveSftpMarkdownViewBlockMessage(byteCount: 1024 * 1024 + 1),
+        'File is too large to render here (max 1 MB)',
+      );
+    });
+
+    test('blocks binary and non-UTF-8 text edits', () {
       expect(
         resolveSftpTextEditBlockMessage(
           byteCount: 4,
