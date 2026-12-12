@@ -121,6 +121,63 @@ void main() {
     const quota =
         '__monkeyssh_usage__={"id":"claude","status":"available","windows":[{"label":"Weekly","usedPercent":25}]}';
 
+    test(
+      'Claude usage reset commands target only Claude and respect cooldowns',
+      () async {
+        final client = MockSshClient();
+        final session = _remoteSession(client);
+        final service = _unlockedManagementService(_MockDiscovery());
+        final key = 'e' * 64;
+        final commands = <String>[];
+        when(() => client.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((invocation) async {
+              final command = invocation.positionalArguments.first as String;
+              commands.add(command);
+              if (command.contains(key)) {
+                return _execOutput('__monkeyssh_reset__=cooldown');
+              }
+              return _execOutput(
+                '__monkeyssh_usage__=${jsonEncode({
+                  'id': 'claude',
+                  'status': 'available',
+                  'claudeResets': [
+                    {
+                      'count': 1,
+                      'kind': 'weekly',
+                      'clears': ['weekly'],
+                      'key': key,
+                    },
+                  ],
+                  'windows': [
+                    {'label': 'Weekly', 'usedPercent': 100},
+                  ],
+                })}',
+              );
+            });
+        await service.readUsage(session, [runtime]);
+        expect(
+          await service.consumeUsageReset(session, 'pi', key),
+          AgentResetOutcome.changed,
+        );
+        expect(
+          await service.consumeUsageReset(session, 'claude', key),
+          AgentResetOutcome.cooldown,
+        );
+        expect(commands, hasLength(2));
+        expect(
+          commands.last,
+          contains(
+            base64.encode(utf8.encode(jsonEncode({'claude': '/bin/claude'}))),
+          ),
+        );
+        final refreshed = await service.readUsage(session, [
+          runtime,
+        ], forceRefresh: true);
+        expect(refreshed['cli:claude']!.isRateLimited, isTrue);
+        expect(commands, hasLength(2));
+      },
+    );
+
     test('a reset requires the originating session, serializes writes and refreshes Codex only', () async {
       final client = MockSshClient();
       final session = _remoteSession(client);
@@ -153,12 +210,12 @@ void main() {
       final runtimes = [runtime, codex];
       await service.readUsage(session, runtimes);
       expect(
-        await service.consumeCodexReset(_remoteSession(client), key),
+        await service.consumeUsageReset(_remoteSession(client), 'codex', key),
         AgentResetOutcome.changed,
       );
-      final action = service.consumeCodexReset(session, key);
+      final action = service.consumeUsageReset(session, 'codex', key);
       expect(
-        await service.consumeCodexReset(session, key),
+        await service.consumeUsageReset(session, 'codex', key),
         AgentResetOutcome.changed,
       );
       final refreshed = service.readUsage(session, runtimes);

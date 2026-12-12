@@ -499,8 +499,9 @@ class _UsageReader extends Fake implements AgentManagementService {
   }
 
   @override
-  Future<AgentResetOutcome> consumeCodexReset(
+  Future<AgentResetOutcome> consumeUsageReset(
     SshSession session,
+    String usageId,
     String key,
   ) async {
     writes++;

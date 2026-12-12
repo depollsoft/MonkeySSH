@@ -316,8 +316,9 @@ class _Reader extends Fake implements AgentManagementService {
   double codexUsedPercent;
 
   @override
-  Future<AgentResetOutcome> consumeCodexReset(
+  Future<AgentResetOutcome> consumeUsageReset(
     SshSession session,
+    String usageId,
     String key,
   ) async {
     codexUsedPercent = 0;
@@ -333,6 +334,18 @@ class _Reader extends Fake implements AgentManagementService {
   }) async => AgentUsage(
     status: AgentUsageStatus.available,
     checkedAt: DateTime.now(),
+    claudeResetsByAccount: {
+      if (_fableLimit)
+        'Claude': [
+          ClaudeResetGrant(
+            kind: ClaudeResetKind.fable,
+            count: 1,
+            clears: const {'fable', 'session'},
+            key: 'fable',
+            expiresAt: DateTime.now().add(const Duration(days: 2)),
+          ),
+        ],
+    },
     resetCredits: tool == AgentLaunchTool.codex && codexUsedPercent >= 100
         ? 2
         : null,

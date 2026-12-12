@@ -12,11 +12,15 @@ class AgentUsageResetRow extends StatefulWidget {
     required this.expanded,
     required this.onRedeem,
     required this.busy,
+    required this.primary,
     super.key,
   });
 
   /// The account and any verified credit.
   final AgentUsageReset reset;
+
+  /// Only one automatic suggestion per account. All choices remain in details.
+  final bool primary;
 
   /// Whether to show options before exhaustion.
   final bool expanded;
@@ -41,10 +45,13 @@ class _AgentUsageResetRowState extends State<AgentUsageResetRow> {
     final count = reset.credits;
     final direct = reset.key != null;
     final showAction =
-        count != 0 && (expanded || (!_dismissed && reset.exhausted != null));
+        count != 0 &&
+        (expanded ||
+            (widget.primary && !_dismissed && reset.exhausted != null));
     if (!showAction && !expanded && (count ?? 0) == 0) {
       return const SizedBox.shrink();
     }
+    final highlighted = widget.primary && reset.offerNow;
     final name = reset.account;
     final prefix = name == 'Claude' || name == 'Codex' ? '' : '$name · ';
     final label = count == null
@@ -59,12 +66,25 @@ class _AgentUsageResetRowState extends State<AgentUsageResetRow> {
           crossAxisAlignment: WrapCrossAlignment.center,
           spacing: 8,
           children: [
-            Text(
-              label,
-              style: theme.textTheme.bodyMedium?.copyWith(
-                fontWeight: reset.offerNow ? FontWeight.w600 : null,
-                color: theme.colorScheme.onSurface,
-              ),
+            Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  label,
+                  style: theme.textTheme.bodyMedium?.copyWith(
+                    fontWeight: highlighted ? FontWeight.w600 : null,
+                    color: theme.colorScheme.onSurface,
+                  ),
+                ),
+                if (reset.expiresAt case final expiry? when reset.grant != null)
+                  Text(
+                    '${reset.grant!.count == count ? 'Expires' : 'Next expires'} ${MaterialLocalizations.of(context).formatShortDate(expiry.toLocal())}',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+              ],
             ),
             if (showAction)
               Wrap(
@@ -78,6 +98,18 @@ class _AgentUsageResetRowState extends State<AgentUsageResetRow> {
                           : () => reviewUsageReset(context, reset, onRedeem),
                       style: FilledButton.styleFrom(
                         minimumSize: const Size(0, 48),
+                        padding: const EdgeInsets.symmetric(horizontal: 14),
+                        backgroundColor: highlighted
+                            ? null
+                            : theme.colorScheme.surface,
+                        foregroundColor: highlighted
+                            ? null
+                            : theme.colorScheme.onSurface,
+                        side: highlighted
+                            ? null
+                            : BorderSide(
+                                color: theme.colorScheme.outlineVariant,
+                              ),
                       ),
                       icon: busy
                           ? const SizedBox.square(
@@ -85,7 +117,12 @@ class _AgentUsageResetRowState extends State<AgentUsageResetRow> {
                               child: CircularProgressIndicator(strokeWidth: 2),
                             )
                           : const Icon(Icons.restore_rounded, size: 18),
-                      label: Text(busy ? 'Resetting…' : 'Use reset'),
+                      label: Text(
+                        busy ? 'Resetting…' : 'Use reset',
+                        semanticsLabel: !busy && reset.grant != null
+                            ? 'Use ${reset.grant!.kind.label} reset'
+                            : null,
+                      ),
                     )
                   else
                     TextButton.icon(
@@ -114,8 +151,11 @@ class _AgentUsageResetRowState extends State<AgentUsageResetRow> {
 }
 
 /// Opens only an app-defined destination. No account data accompanies the URL.
-Future<void> openUsageSettings(
-  BuildContext context,
+Future<void> openUsageSettings(BuildContext context, AgentUsageReset reset) =>
+    _openSettings(ScaffoldMessenger.of(context), reset);
+
+Future<void> _openSettings(
+  ScaffoldMessengerState messenger,
   AgentUsageReset reset,
 ) async {
   try {
@@ -125,8 +165,8 @@ Future<void> openUsageSettings(
   } on Object {
     // A device may not have a browser.
   }
-  if (!context.mounted) return;
-  ScaffoldMessenger.of(context).showSnackBar(
+  if (!messenger.mounted) return;
+  messenger.showSnackBar(
     SnackBar(content: Text('Open ${reset.settings} to check for resets.')),
   );
 }
@@ -139,6 +179,8 @@ Future<void> reviewUsageReset(
 ) async {
   final key = reset.key;
   if (key == null) return;
+  final provider = reset.account;
+  final grant = reset.grant;
   final messenger = ScaffoldMessenger.of(context);
   final approved = await showDialog<bool>(
     context: context,
@@ -150,19 +192,25 @@ Future<void> reviewUsageReset(
             '${TimeOfDay.fromDateTime(local).format(context)}';
       }
 
+      final type = grant == null ? '' : '${grant.kind.label} ';
       final cost = reset.credits == 1
-          ? 'your last reset'
-          : '1 of your ${reset.credits} resets';
+          ? 'your last ${type}reset'
+          : '1 of your ${reset.credits} ${type}resets';
       final refill = reset.exhausted?.resetsAt ?? reset.nextRefill;
       final expiry = reset.expiresAt;
       return AlertDialog(
         scrollable: true,
-        title: const Text('Reset Codex usage?'),
+        title: Text(
+          grant == null
+              ? 'Reset Codex usage?'
+              : 'Use a ${grant.kind.label} reset?',
+        ),
         content: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 400),
           child: Text(
             [
-              'This uses $cost for the Codex account on this host. You can’t undo it.',
+              if (grant != null) _claudeEffect(grant),
+              'This uses $cost for the $provider account on this host. You can’t undo it.',
               if (refill != null) 'Scheduled refill\n${when(refill)}',
               if (expiry != null) 'Reset expires\n${when(expiry)}',
             ].join('\n\n'),
@@ -194,14 +242,46 @@ Future<void> reviewUsageReset(
   if (!messenger.mounted) return;
   final message = switch (result) {
     AgentResetOutcome.reset =>
-      'Codex reset applied. Usage may take a moment to update.',
-    AgentResetOutcome.nothingToReset => 'Codex doesn’t need a reset yet.',
-    AgentResetOutcome.noCredit => 'No Codex resets available.',
-    AgentResetOutcome.alreadyRedeemed => 'That Codex reset was already used.',
+      '$provider reset applied. Usage may take a moment to update.',
+    AgentResetOutcome.nothingToReset => '$provider doesn’t need a reset yet.',
+    AgentResetOutcome.noCredit => 'No matching $provider reset available.',
+    AgentResetOutcome.alreadyRedeemed =>
+      'That $provider reset was already used.',
+    AgentResetOutcome.cooldown =>
+      '$provider needs more time. Check usage again later.',
     AgentResetOutcome.changed =>
       'Usage changed. Review the latest limits before trying again.',
     AgentResetOutcome.unknown =>
-      'Couldn’t confirm the reset. Check Codex usage before trying again.',
+      'Couldn’t confirm the reset. Check $provider usage before trying again.',
   };
-  messenger.showSnackBar(SnackBar(content: Text(message)));
+  messenger.showSnackBar(
+    SnackBar(
+      content: Text(message),
+      persist: false,
+      action: grant != null && result != AgentResetOutcome.reset
+          ? SnackBarAction(
+              label: 'Open usage',
+              onPressed: () => _openSettings(messenger, reset),
+            )
+          : null,
+    ),
+  );
+}
+
+String _claudeEffect(ClaudeResetGrant grant) {
+  if (grant.kind == ClaudeResetKind.fable) {
+    final session = grant.clears.contains('session')
+        ? ' and the 5-hour allowance'
+        : '';
+    return 'Refills Fable$session. Usage from other models still counts toward the weekly limit.';
+  }
+  final names = [
+    if (grant.clears.contains('session')) '5-hour',
+    if (grant.clears.contains('weekly')) 'weekly',
+    if (grant.clears.contains('fable')) 'Fable',
+    if (grant.clears.contains('sonnet')) 'Sonnet',
+    if (grant.clears.contains('opus')) 'Opus',
+  ];
+  if (names.length == 1) return 'Refills the ${names.single} allowance.';
+  return 'Refills the ${names.take(names.length - 1).join(', ')} and ${names.last} allowances.';
 }

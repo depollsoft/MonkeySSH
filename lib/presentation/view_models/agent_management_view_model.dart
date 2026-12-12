@@ -80,25 +80,33 @@ class AgentManagementViewModel extends ChangeNotifier {
   int completedUpdates = 0;
   int totalUpdates = 0;
 
-  bool resettingUsage = false;
-  bool get busy => updatingAll || runningActions.isNotEmpty || resettingUsage;
+  String? resettingUsageKey;
+  bool get busy =>
+      updatingAll || runningActions.isNotEmpty || resettingUsageKey != null;
 
-  Future<AgentResetOutcome> redeemReset(String key) async {
+  Future<AgentResetOutcome> redeemReset(String usageId, String key) async {
     final target = session();
-    if (!await canManageAgents() ||
+    final allowed = await canManageAgents();
+    final snapshot = usage['cli:$usageId'];
+    if (!allowed ||
         !mounted ||
         busy ||
         refreshing ||
         !identical(target, session()) ||
-        usage['cli:codex']?.resetKey != key) {
+        snapshot == null ||
+        !agentUsageResets(
+          usageId,
+          snapshot,
+          DateTime.now(),
+        ).any((reset) => reset.key == key)) {
       return AgentResetOutcome.changed;
     }
-    _change(() => resettingUsage = true);
+    _change(() => resettingUsageKey = key);
     try {
-      return await service().consumeCodexReset(target, key);
+      return await service().consumeUsageReset(target, usageId, key);
     } finally {
       if (mounted) {
-        _change(() => resettingUsage = false);
+        _change(() => resettingUsageKey = null);
         unawaited(_refreshUsage());
       }
     }

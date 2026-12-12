@@ -2331,42 +2331,52 @@ class AgentManagementService {
 
   /// Redeems the confirmed credit only on the connection and executable
   /// which produced the offer. The host independently checks the credit again.
-  Future<AgentResetOutcome> consumeCodexReset(
+  Future<AgentResetOutcome> consumeUsageReset(
     SshSession session,
+    String usageId,
     String key,
   ) async {
+    if (usageId != 'codex' && usageId != 'claude') {
+      return AgentResetOutcome.changed;
+    }
     final id = session.connectionId;
     if (_usageResets.containsKey(id)) return AgentResetOutcome.changed;
     final done = _usageResets[id] = Completer<void>();
     try {
       await _inFlightUsageChecks[id]?.future;
       final cached = _usageCache[id];
-      final executable = cached?.paths['codex'];
-      final usage = cached?.values['codex'];
+      final executable = cached?.paths[usageId];
+      final usage = cached?.values[usageId];
       if (cached == null ||
           !identical(cached.session, session) ||
           executable == null ||
           usage == null ||
           !RegExp(r'^[a-f0-9]{64}$').hasMatch(key) ||
           !agentUsageResets(
-            'codex',
+            usageId,
             usage,
             _now(),
           ).any((reset) => reset.key == key) ||
-          _activeUsageCooldown(session, 'codex') != null ||
+          _activeUsageCooldown(session, usageId) != null ||
           !await _canManageAgents()) {
         return AgentResetOutcome.changed;
       }
       final probe = await _loadUsageProbeBundle();
-      final agents = {'codex': executable};
+      final agents = {usageId: executable};
+      final versions = <String, String>{usageId: ?cached.versions[usageId]};
       // Never use the cached-probe retry path for a write.
       final command = session.remoteIsWindows
-          ? buildWindowsAgentUsageCommand(agents, resetKey: key)
+          ? buildWindowsAgentUsageCommand(
+              agents,
+              resetKey: key,
+              versions: versions,
+            )
           : _posixPathPrefix(_cachedResolvedPath(session)) +
                 buildPosixAgentUsageCommand(
                   "process.env.MONKEYSSH_USAGE_PROBE='1';eval(Buffer.from('${probe.source}','base64').toString())",
                   agents,
                   resetKey: key,
+                  versions: versions,
                 );
       final result = await _run(
         session,
@@ -2374,11 +2384,14 @@ class AgentManagementService {
         input: session.remoteIsWindows
             ? Uint8List.fromList(utf8.encode('${probe.source}\n'))
             : null,
-        timeout: _timeouts.usageProbe,
+        timeout: usageId == 'claude'
+            ? const Duration(seconds: 32)
+            : _timeouts.usageProbe,
         stdoutOnlyOutput: true,
         shouldContinue: () => identical(_usageCache[id], cached),
       );
-      return AgentResetOutcome.values
+      final outcome =
+          AgentResetOutcome.values
               .where(
                 (outcome) =>
                     result.output.trim() ==
@@ -2386,6 +2399,14 @@ class AgentManagementService {
               )
               .firstOrNull ??
           AgentResetOutcome.unknown;
+      if (outcome == AgentResetOutcome.cooldown) {
+        _rememberUsageCooldown(
+          session,
+          usageId,
+          AgentUsage(status: AgentUsageStatus.rateLimited, checkedAt: _now()),
+        );
+      }
+      return outcome;
     } on Object {
       return AgentResetOutcome.unknown;
     } finally {
@@ -2393,7 +2414,7 @@ class AgentManagementService {
       // that the old balance is safe to use or subtracting a credit locally.
       final cached = _usageCache[id];
       if (cached != null && identical(cached.session, session)) {
-        cached.values.remove('codex');
+        cached.values.remove(usageId);
       }
       _usageResets.remove(id);
       done.complete();

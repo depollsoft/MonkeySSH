@@ -120,14 +120,21 @@ class _PreviewManagement extends Fake implements AgentManagementService {
   };
 
   bool _redeemed = false;
+  String? _claimedClaude;
+  final _start = DateTime.now();
 
   @override
-  Future<AgentResetOutcome> consumeCodexReset(
+  Future<AgentResetOutcome> consumeUsageReset(
     SshSession session,
+    String usageId,
     String key,
   ) async {
     await Future<void>.delayed(const Duration(milliseconds: 500));
-    _redeemed = true;
+    if (usageId == 'claude') {
+      _claimedClaude = key;
+    } else {
+      _redeemed = true;
+    }
     return AgentResetOutcome.reset;
   }
 
@@ -152,6 +159,42 @@ class _PreviewManagement extends Fake implements AgentManagementService {
       resetExpiresAt: id == 'cli:codex' && !_redeemed
           ? now.add(const Duration(days: 6))
           : null,
+      claudeResetsByAccount: {
+        if (id == 'cli:claude')
+          'Claude': [
+            if (_claimedClaude != 'fable')
+              ClaudeResetGrant(
+                kind: ClaudeResetKind.fable,
+                count: 1,
+                clears: const {'fable', 'session'},
+                key: 'fable',
+                expiresAt: _start.add(const Duration(days: 2)),
+              ),
+            if (_claimedClaude != 'weekly')
+              ClaudeResetGrant(
+                kind: ClaudeResetKind.weekly,
+                count: 1,
+                clears: const {'weekly'},
+                key: 'weekly',
+                expiresAt: _start.add(const Duration(days: 12)),
+              ),
+            ClaudeResetGrant(
+              kind: ClaudeResetKind.session,
+              count: _claimedClaude == 'session' ? 1 : 2,
+              clears: const {'session'},
+              key: 'session',
+              expiresAt: _start.add(const Duration(days: 5)),
+            ),
+            if (_claimedClaude != 'full')
+              ClaudeResetGrant(
+                kind: ClaudeResetKind.full,
+                count: 1,
+                clears: const {'session', 'weekly'},
+                key: 'full',
+                expiresAt: _start.add(const Duration(days: 20)),
+              ),
+          ],
+      },
       resetCreditsByAccount: id == 'cli:opencode'
           ? const {'OpenAI': 1}
           : const {},
@@ -195,18 +238,38 @@ class _PreviewManagement extends Fake implements AgentManagementService {
         _ => [
           AgentUsageWindow(
             label: id == 'cli:opencode' ? 'OpenAI · 5 hours' : '5 hours',
-            usedPercent: id == 'cli:codex' ? (_redeemed ? 0 : 100) : 42,
+            usedPercent: id == 'cli:codex'
+                ? (_redeemed ? 0 : 100)
+                : id == 'cli:claude' &&
+                      const {
+                        'session',
+                        'fable',
+                        'full',
+                      }.contains(_claimedClaude)
+                ? 0
+                : 42,
             resetsAt: reset,
           ),
           AgentUsageWindow(
             label: id == 'cli:opencode' ? 'OpenAI · Weekly' : 'Weekly',
-            usedPercent: id == 'cli:codex' && _redeemed ? 0 : 28,
+            usedPercent:
+                id == 'cli:codex' && _redeemed ||
+                    id == 'cli:claude' &&
+                        const {'weekly', 'full'}.contains(_claimedClaude)
+                ? 0
+                : id == 'cli:claude' && _claimedClaude == 'fable'
+                ? 18
+                : 28,
             resetsAt: now.add(const Duration(days: 3)),
           ),
           if (id == 'cli:claude')
             AgentUsageWindow(
               label: 'Weekly · Fable',
-              usedPercent: 15,
+              usedPercent: _claimedClaude == 'fable'
+                  ? 0
+                  : const bool.fromEnvironment('PREVIEW_FABLE_RESET')
+                  ? 100
+                  : 15,
               resetsAt: now.add(const Duration(days: 3)),
             ),
         ],

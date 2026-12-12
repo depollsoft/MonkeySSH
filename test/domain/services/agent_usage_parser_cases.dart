@@ -57,6 +57,16 @@ void registerDomainServicesAgentUsageParserTests() {
         expect(match(AcpBuiltinProviderIds.codex, 'gpt', fableError), isNull);
         const scoped = AgentUsage(
           status: AgentUsageStatus.available,
+          claudeResetsByAccount: {
+            'Claude': [
+              ClaudeResetGrant(
+                kind: ClaudeResetKind.fable,
+                count: 1,
+                clears: {'fable'},
+                key: 'fable',
+              ),
+            ],
+          },
           windows: [
             AgentUsageWindow(label: 'Weekly', usedPercent: 16),
             AgentUsageWindow(label: 'Weekly · Fable 5.2', usedPercent: 100),
@@ -78,6 +88,141 @@ void registerDomainServicesAgentUsageParserTests() {
         expect(resetForFailedTurn(ordinary, scoped, now), isNull);
         final generic = match(claude, 'fable', 'Usage limit reached')!;
         expect(resetForFailedTurn(generic, main, now), isNull);
+      });
+
+      test('Claude groups matching scope, expires old grants and isolates saved accounts', () {
+        final key = 'a' * 64;
+        final later = 'b' * 64;
+        Map<String, Object?> grant(
+          String kind,
+          List<String> clears,
+          String id,
+          int days,
+        ) => {
+          'kind': kind,
+          'clears': clears,
+          'key': id,
+          'count': 1,
+          'expiresAt': now.add(Duration(days: days)).toIso8601String(),
+        };
+        final grants = [
+          grant('session', ['session'], later, 8),
+          grant('weekly', ['weekly'], later, 7),
+          grant('full', ['session', 'weekly'], later, 4),
+          grant('fable', ['fable', 'session'], later, 6),
+          grant('fable', ['fable', 'session'], key, 1),
+          grant('fable', ['fable', 'session'], key, -1),
+          grant('fable', ['weekly'], key, 2),
+          grant('unknown', ['fable'], key, 2),
+        ];
+        final usage = parseAgentUsageOutput(
+          record({
+            'id': 'claude',
+            'status': 'available',
+            'claudeResets': grants,
+            'windows': [
+              {'label': 'Weekly · Fable', 'usedPercent': 100},
+              {'label': 'Weekly', 'usedPercent': 30},
+              {'label': '5 hours', 'usedPercent': 15},
+            ],
+          }),
+          checkedAt: now,
+        )['claude']!;
+        final options = agentUsageResets('claude', usage, now);
+        expect(options, hasLength(4));
+        expect(
+          options.where((r) => r.offerNow).single.grant!.kind,
+          ClaudeResetKind.fable,
+        );
+        expect(options.first.countLabel, '2 Fable resets available');
+        expect(options.first.key, key);
+        expect(options.first.expiresAt, now.add(const Duration(days: 1)));
+        final after = agentUsageResets(
+          'claude',
+          usage,
+          now.add(const Duration(days: 2)),
+        );
+        expect(after.first.countLabel, '1 Fable reset available');
+        expect(after.first.key, later);
+        final saved = parseAgentUsageOutput(
+          record({
+            'id': 'opencode',
+            'status': 'available',
+            'windows': [
+              {'label': 'Anthropic · Weekly · Fable', 'usedPercent': 100},
+            ],
+            'claudeResetsByAccount': {'Anthropic': grants, 'Other': grants},
+          }),
+          checkedAt: now,
+        )['opencode']!;
+        expect(saved.claudeResetsByAccount.keys, ['Anthropic']);
+        expect(
+          saved.claudeResetsByAccount['Anthropic']!.every((g) => g.key == null),
+          isTrue,
+        );
+        final handoff = agentUsageResets('opencode', saved, now).first;
+        expect(handoff.credits, 2);
+        expect(handoff.key, isNull);
+      });
+
+      test('Claude failures require a usable reset that clears all blocking main limits', () {
+        final target = match(
+          AcpBuiltinProviderIds.claudeAgent,
+          'sonnet',
+          'Weekly limit reached',
+        )!;
+        const weekly = ClaudeResetGrant(
+          kind: ClaudeResetKind.weekly,
+          clears: {'weekly'},
+          count: 1,
+          key: 'weekly',
+        );
+        const full = ClaudeResetGrant(
+          kind: ClaudeResetKind.full,
+          clears: {'session', 'weekly'},
+          count: 1,
+          key: 'full',
+        );
+        const fable = ClaudeResetGrant(
+          kind: ClaudeResetKind.fable,
+          clears: {'session', 'fable'},
+          count: 1,
+          key: 'fable',
+        );
+        AgentUsage sample(
+          List<ClaudeResetGrant>? grants, {
+          double session = 15,
+        }) => AgentUsage(
+          status: AgentUsageStatus.available,
+          windows: [
+            const AgentUsageWindow(label: 'Weekly', usedPercent: 100),
+            AgentUsageWindow(label: '5 hours', usedPercent: session),
+          ],
+          claudeResetsByAccount: {'Claude': ?grants},
+        );
+        expect(resetForFailedTurn(target, sample(null), now), isNull);
+        expect(resetForFailedTurn(target, sample([]), now), isNull);
+        expect(resetForFailedTurn(target, sample([fable]), now), isNull);
+        expect(
+          resetForFailedTurn(target, sample([full, weekly]), now)?.key,
+          'weekly',
+        );
+        expect(
+          resetForFailedTurn(
+            target,
+            sample([weekly, fable], session: 100),
+            now,
+          ),
+          isNull,
+        );
+        expect(
+          resetForFailedTurn(
+            target,
+            sample([full, weekly], session: 100),
+            now,
+          )?.key,
+          'full',
+        );
       });
 
       test('the active provider must have a matching spent window and banked reset', () {

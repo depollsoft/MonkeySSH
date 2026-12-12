@@ -251,7 +251,7 @@ class _AgentManagementScreenState extends ConsumerState<AgentManagementScreen> {
       isCheckingUsage: _model.isCheckingUsage,
       locked: _model.busy || _model.refreshing,
       onRedeem: _model.redeemReset,
-      resetting: _model.resettingUsage,
+      resettingKey: _model.resettingUsageKey,
       onAction: _model.runAction,
       onRecheck: _model.recheck,
     );
@@ -532,7 +532,7 @@ class _RuntimeSection extends StatelessWidget {
     required this.isCheckingUsage,
     required this.locked,
     required this.onRedeem,
-    required this.resetting,
+    required this.resettingKey,
     required this.onAction,
     required this.onRecheck,
   });
@@ -551,8 +551,8 @@ class _RuntimeSection extends StatelessWidget {
   final Map<String, AgentUsage> usage;
   final bool Function(String) isCheckingUsage;
   final bool locked;
-  final Future<AgentResetOutcome> Function(String) onRedeem;
-  final bool resetting;
+  final Future<AgentResetOutcome> Function(String, String) onRedeem;
+  final String? resettingKey;
   final ValueChanged<AgentRuntimeInfo> onAction;
   final ValueChanged<AgentRuntimeInfo> onRecheck;
 
@@ -599,8 +599,8 @@ class _RuntimeSection extends StatelessWidget {
         rechecking: recheckingActions.contains(id),
         locked: locked,
         actionOutput: actionOutput[id],
-        onRedeem: onRedeem,
-        resetting: resetting && runtime.definition.usageId == 'codex',
+        onRedeem: (key) => onRedeem(runtime.definition.usageId!, key),
+        resettingKey: resettingKey,
         onAction: () => onAction(runtime),
         onRecheck: () => onRecheck(runtime),
       );
@@ -880,7 +880,7 @@ class _RuntimeRow extends StatefulWidget {
     required this.usage,
     required this.checkingUsage,
     required this.onRedeem,
-    required this.resetting,
+    required this.resettingKey,
     required this.onAction,
     required this.onRecheck,
     super.key,
@@ -894,7 +894,7 @@ class _RuntimeRow extends StatefulWidget {
   final AgentUsage? usage;
   final bool checkingUsage;
   final Future<AgentResetOutcome> Function(String) onRedeem;
-  final bool resetting;
+  final String? resettingKey;
   final VoidCallback onAction;
   final VoidCallback onRecheck;
 
@@ -1086,7 +1086,7 @@ class _RuntimeRowState extends State<_RuntimeRow> {
                     usage: widget.usage,
                     usageId: runtime.definition.usageId,
                     onRedeem: widget.locked ? null : widget.onRedeem,
-                    resetting: widget.resetting,
+                    resettingKey: widget.resettingKey,
                     checking: widget.checkingUsage,
                     expanded: _expanded,
                   ),

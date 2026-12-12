@@ -17,7 +17,7 @@ Every supported agent has a reader:
 
 | Agent | Source and reported information |
 | --- | --- |
-| Claude Code | Existing host OAuth credentials and the account usage endpoint. Reports the plan's five-hour session limit when it has one, weekly, and model-specific windows, including Fable weekly allowances when returned. |
+| Claude Code | Existing host OAuth credentials and the account usage endpoint. Reports the plan's five-hour session limit when it has one, weekly, and model-specific windows, including Fable weekly allowances and banked resets when returned. |
 | Codex | Installed CLI's `account/rateLimits/read` app-server method. Reports every returned bucket and the banked reset balance. Redemption requires a separate, confirmed action. |
 | Copilot CLI | Installed CLI's `account.getQuota` stdio method. Reports allowances, unlimited categories, resets, and paid overage availability. |
 | OpenCode | Its saved provider accounts (OpenCode 2 through `opencode auth export`). Reads the applicable provider quota endpoint for each account. For an OpenCode 2 Console sign-in, OpenCode's own `experimental.usage.limits` operation (OpenCode 2.2+) reports the Go plan's five-hour, weekly, and monthly meters and the workspace's spending budgets. |
@@ -143,10 +143,27 @@ ran out. No check, notification or retry spends a credit.
   OpenCode, Pi and Hermes keep each saved account's reported balance separate.
   Check that the browser has the right account selected. These rows never
   redeem against the host's default Codex sign-in.
-- **Claude Code and saved Anthropic accounts** link to [Claude Usage](https://claude.ai/settings/usage)
-  to check for and use [eligible resets](https://support.claude.com/en/articles/17007452-what-is-a-limit-reset).
-  Claude's usage reader does not report a reset balance. Refresh Agent Management
-  after using a reset on the provider's site. Other providers keep their
+- **Claude Code** shows usable five-hour, weekly, Fable and full resets by
+  count, coverage and next expiry. The host asks the existing OAuth usage
+  endpoint for the optional `cedar_ember` block. It excludes spent, paused,
+  future, expired and unusable grants. The provider can label a Fable reset
+  as full or weekly. The reader uses `gives_back_weekly` and `clears` to
+  distinguish it. Restoring Fable can also refill a five-hour allowance
+  without clearing the general weekly meter. See
+  [Anthropic's reset guide](https://support.claude.com/en/articles/17007452-what-is-a-limit-reset)
+  and [T3 Code's implementation](https://github.com/pingdotgg/t3code/blob/main/apps/server/src/provider/claudeResetCredits.ts).
+- **Claude redemption** uses the earliest expiring grant of the selected
+  type and coverage. A separate confirmation shows its effect and refill.
+  The host rechecks the same login, organization, credit and limits before
+  one claim. It sends a stable request ID for the same unit of a grant. The
+  account and grant identifiers stay on the host. These are undocumented
+  provider interfaces and may change.
+- **Saved Anthropic accounts** in OpenCode, Pi and Hermes report balances
+  separately and open [Claude Usage](https://claude.ai/settings/usage) for
+  redemption. The same fallback applies when a Claude Code login lacks an
+  organization in its account config or uses an environment token override.
+  A missing inventory leaves ordinary usage intact. Check the account in the
+  browser and refresh after redeeming there. Other providers retain their
   scheduled refill information. MonkeySSH never buys a reset or enables overage.
 
 Both Agent Management and native chat have a **Dismiss reset offer** control.
@@ -158,8 +175,9 @@ provider, respects cooldowns and the 30-second refresh floor, and requires a
 matching exhausted window. Fable, Opus and Sonnet errors are scoped to their
 own model budgets. A generic error from Fable checks the Fable budget.
 Ambiguous saved accounts, unrecognized providers, generic throttling and
-expired windows produce no offer. Codex needs a positive balance. For Claude,
-**Check resets** opens its Usage page without claiming an available balance.
+expired windows produce no offer. Both providers require a positive balance.
+Claude needs a grant that covers the failed budget and any other exhausted
+main limits. The narrowest matching reset is offered first.
 
 Dismissing the notice leaves the failed turn in place. Changing the model,
 retrying or leaving the chat clears the offer. Usage rings alone cannot

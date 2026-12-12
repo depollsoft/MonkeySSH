@@ -88,6 +88,7 @@ Map<String, AgentUsage> parseAgentUsageOutput(
       }
       final credits = _count(data['resetCredits']);
       final saved = data['resetCreditsByAccount'];
+      final savedClaude = data['claudeResetsByAccount'];
       final resetKey = data['resetKey'];
       final expires = data['resetExpiresAt'];
       final expiry = expires is String
@@ -121,6 +122,23 @@ Map<String, AgentUsage> parseAgentUsageOutput(
             ? resetKey
             : null,
         resetExpiresAt: id == 'codex' ? expiry : null,
+        claudeResetsByAccount: {
+          if (id == 'claude' && data['claudeResets'] is List)
+            'Claude': _claudeGrants(
+              data['claudeResets'] as List<dynamic>,
+              direct: true,
+            ),
+          if (const {'pi', 'opencode', 'hermes'}.contains(id) &&
+              savedClaude is Map<String, dynamic>)
+            for (final entry in savedClaude.entries)
+              if (RegExp(r'^Anthropic( · Account [1-9][0-9]*)?$')
+                      .hasMatch(entry.key) &&
+                  entry.value is List<dynamic>)
+                entry.key: _claudeGrants(
+                  entry.value as List<dynamic>,
+                  direct: false,
+                ),
+        },
         resetCreditsByAccount: {
           if (saved is Map<String, dynamic>)
             for (final entry in saved.entries)
@@ -141,3 +159,54 @@ double? _number(Object? value) =>
 
 int? _count(Object? value) =>
     value is int && value >= 0 && value <= 9007199254740991 ? value : null;
+
+List<ClaudeResetGrant> _claudeGrants(
+  List<dynamic> rows, {
+  required bool direct,
+}) {
+  final grants = <ClaudeResetGrant>[];
+  const allowed = {'session', 'weekly', 'fable', 'opus', 'sonnet'};
+  for (final row in rows) {
+    if (row is! Map<String, dynamic>) continue;
+    final kind = ClaudeResetKind.values
+        .where((k) => k.name == row['kind'])
+        .firstOrNull;
+    final count = _count(row['count']);
+    final scopes = row['clears'];
+    if (kind == null ||
+        count == null ||
+        count == 0 ||
+        scopes is! List<dynamic> ||
+        scopes.isEmpty ||
+        !scopes.every(allowed.contains)) {
+      continue;
+    }
+    final clears = scopes.cast<String>().toSet();
+    final valid = switch (kind) {
+      ClaudeResetKind.session =>
+        clears.length == 1 && clears.contains('session'),
+      ClaudeResetKind.weekly =>
+        clears.contains('weekly') && !clears.contains('session'),
+      ClaudeResetKind.full => clears.containsAll({'weekly', 'session'}),
+      ClaudeResetKind.fable =>
+        clears.contains('fable') &&
+            clears.every(const {'fable', 'session'}.contains),
+    };
+    final raw = row['expiresAt'];
+    final expiry = raw is String ? DateTime.tryParse(raw)?.toUtc() : null;
+    if (!valid || (raw != null && expiry == null)) continue;
+    final key = row['key'];
+    grants.add(
+      ClaudeResetGrant(
+        kind: kind,
+        count: count,
+        clears: clears,
+        expiresAt: expiry,
+        key: direct && key is String && RegExp(r'^[a-f0-9]{64}$').hasMatch(key)
+            ? key
+            : null,
+      ),
+    );
+  }
+  return grants;
+}

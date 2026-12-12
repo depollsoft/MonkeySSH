@@ -262,6 +262,7 @@ function requestJson(url, {token, headers = {}, body, local = false, timeoutMs} 
         response.resume();
         const error = new Error(response.statusCode === 429 ? 'rateLimited' :
           response.statusCode === 401 ? 'signInRequired' : 'unavailable');
+        error.statusCode = response.statusCode;
         if (response.statusCode === 429) {
           const serverNow = Date.parse(response.headers.date);
           error.retryAfterSeconds = retryAfterSeconds(response.headers['retry-after'],
@@ -376,10 +377,146 @@ async function claudeOAuth({readKeychain = keychain, platform = process.platform
   return signIns.reduce((best, oauth) => expiry(oauth) > expiry(best) ? oauth : best);
 }
 
+// Claude's optional banked-reset inventory. "type" alone is ambiguous:
+// some Fable grants are advertised as full or weekly. Preserve the actual
+// windows covered, never substitute a weekly credit for a Fable-only one.
+function claudeGrantScope(grant) {
+  const raw = grant.clears;
+  if (raw != null && !Array.isArray(raw)) return null;
+  const reported = new Set(raw || []);
+  const fable = grant.gives_back_weekly === true || grant.type === 'fable' ||
+    (reported.has('seven_day_overage_included') && !reported.has('seven_day'));
+  const session = reported.has('five_hour');
+  const weekly = reported.has('seven_day');
+  if (fable) return {kind: 'fable', clears: session ? ['fable', 'session'] : ['fable']};
+  const fallback = {session: ['session'], weekly: ['weekly'], full: ['session', 'weekly']};
+  if (!reported.size) {
+    return typeof grant.type === 'string' && Object.prototype.hasOwnProperty.call(fallback, grant.type)
+      ? {kind: grant.type, clears: fallback[grant.type]} : null;
+  }
+  if (!weekly && !session) return null;
+  const kind = weekly && session ? 'full' : weekly ? 'weekly' : 'session';
+  const clears = [...fallback[kind]];
+  for (const [field, scope] of [['seven_day_overage_included', 'fable'],
+    ['seven_day_opus', 'opus'], ['seven_day_sonnet', 'sonnet']]) {
+    if (reported.has(field)) clears.push(scope);
+  }
+  return {kind, clears};
+}
+
+function claudeWindow(label) {
+  if (label === '5 hours') return 'session';
+  if (label === 'Weekly') return 'weekly';
+  if (label.startsWith('Weekly · Fable')) return 'fable';
+  if (label === 'Weekly · Opus') return 'opus';
+  if (label === 'Weekly · Sonnet') return 'sonnet';
+}
+
+function claudeGrantTime(value) {
+  if (typeof value !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(value)) return NaN;
+  const [year, month, day] = value.slice(0, 10).split('-').map(Number);
+  if (!day || day > new Date(Date.UTC(year, month, 0)).getUTCDate()) return NaN;
+  return Date.parse(value);
+}
+
+// Recompute this on the SSH host before each claim. Never return a login,
+// organization, grant ID, provider prose or raw request to the client.
+function claudeGrants(block, windows, token, organization, now = Date.now()) {
+  if (block?.eligible === false) return [];
+  if (block?.eligible !== true || !Array.isArray(block.grants)) return null;
+  const grants = [];
+  const seen = new Set();
+  for (const item of block.grants) {
+    if (typeof item?.id !== 'string' || !/^[a-z0-9_-]{1,40}$/.test(item.id) ||
+        seen.has(item.id) || item.usable_now !== true ||
+        (item.paused != null && item.paused !== false) ||
+        (item.gives_back_weekly != null && typeof item.gives_back_weekly !== 'boolean') ||
+        !Number.isSafeInteger(item.resets_left) || item.resets_left <= 0 ||
+        (item.starts_at != null && !(claudeGrantTime(item.starts_at) <= now)) ||
+        (item.ends_at != null && !(claudeGrantTime(item.ends_at) > now))) continue;
+    const scope = claudeGrantScope(item);
+    if (!scope) continue;
+    seen.add(item.id);
+    const option = {...scope, count: item.resets_left, expiresAt: date(item.ends_at)};
+    const affected = windows.filter(w => scope.clears.includes(claudeWindow(w.label)) &&
+      w.usedPercent > 0 && (!w.resetsAt || Date.parse(w.resetsAt) > now));
+    if (organization && affected.length &&
+        (!item.use_requires_limit || affected.some(w => w.usedPercent >= 100))) {
+      option.key = crypto.createHmac('sha256', token).update(JSON.stringify([
+        organization, item.id, option, affected.map(w => [w.label, w.resetsAt, w.usedPercent >= 100]),
+        windows.filter(w => ['session', 'weekly'].includes(claudeWindow(w.label)) && w.usedPercent >= 100)
+          .map(w => [w.label, w.resetsAt]),
+      ])).digest('hex');
+    }
+    grants.push({id: item.id, option});
+  }
+  return grants;
+}
+
+function claudeOrganization() {
+  // A token override can belong to a different account from the CLI config.
+  if (process.env.CLAUDE_CODE_OAUTH_TOKEN) return null;
+  try {
+    const dir = process.env.CLAUDE_CONFIG_DIR || os.homedir();
+    const org = readJson(path.join(dir, '.claude.json')).oauthAccount?.organizationUuid;
+    return typeof org === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(org) ? org : null;
+  } catch { return null; }
+}
+
+async function claudeSnapshot(token, fetch, organization, version) {
+  const headers = {'anthropic-beta': 'oauth-2025-04-20'};
+  const installed = /^(\d+\.\d+\.\d+)(?:\s|$)/.exec(version || '');
+  if (installed) headers['User-Agent'] = `claude-cli/${installed[1]} (external, cli)`;
+  const url = 'https://api.anthropic.com/api/oauth/usage';
+  let data;
+  try {
+    data = await fetch(url + '?cedar_ember=1&skip_spend=1', {token, headers});
+  } catch (error) {
+    // If the optional parameters stop being accepted, retain ordinary
+    // usage. Never retry a throttle, authentication failure or claim.
+    if (![400, 404, 422].includes(error?.statusCode)) throw error;
+    return {usage: claudeUsage(await fetch(url, {token, headers})), grants: null, headers};
+  }
+  const usage = claudeUsage(data);
+  const grants = claudeGrants(data.cedar_ember, usage.windows, token, organization);
+  if (grants) usage.claudeResets = grants.map(g => g.option);
+  return {usage, grants, headers};
+}
+
 async function fetchAnthropicOAuthUsage(token, fetch = requestJson) {
-  return claudeUsage(await fetch('https://api.anthropic.com/api/oauth/usage', {
-    token, headers: {'anthropic-beta': 'oauth-2025-04-20'},
-  }));
+  return (await claudeSnapshot(token, fetch, null)).usage;
+}
+
+// Only the explicit reset command calls this. A lost response must not make
+// a second attempt spend another unit of the same multi-use grant.
+async function consumeClaudeReset(key, version, fetch = requestJson, options = {}) {
+  try {
+    const organization = claudeOrganization();
+    if (!organization) return 'changed';
+    const token = (await claudeOAuth(options))?.accessToken;
+    if (!token) return 'changed';
+    const {grants, headers} = await claudeSnapshot(token, fetch, organization, version);
+    const grant = grants?.find(g => g.option.key === key);
+    if (!grant || !key) return 'changed';
+    const digest = crypto.createHash('sha256').update(JSON.stringify([
+      'monkeyssh-claude', organization, grant.id, grant.option.count, grant.option.expiresAt,
+    ])).digest('hex');
+    const requestId = `${digest.slice(0,8)}-${digest.slice(8,12)}-5${digest.slice(13,16)}-a${digest.slice(17,20)}-${digest.slice(20,32)}`;
+    const result = await fetch(`https://api.anthropic.com/api/organizations/${organization}/reset_rate_limits`, {
+      token, headers, timeoutMs: 18000,
+      body: {program: 'cedar_ember', grant_id: grant.id, request_id: requestId},
+    });
+    switch (result?.result) {
+      case 'reset': return 'reset';
+      case 'already_used': return 'alreadyRedeemed';
+      case 'not_limited': return 'nothingToReset';
+      case 'ineligible': return 'noCredit';
+      case 'cooldown': return 'cooldown';
+      default: return 'unknown';
+    }
+  } catch (error) {
+    return error?.message === 'rateLimited' ? 'cooldown' : 'unknown';
+  }
 }
 
 async function fetchChatGPTPlanUsage(token, account, fetch = requestJson) {
@@ -391,7 +528,7 @@ async function fetchChatGPTPlanUsage(token, account, fetch = requestJson) {
 async function claude(fetch = requestJson, options = {}) {
   const token = process.env.CLAUDE_CODE_OAUTH_TOKEN || (await claudeOAuth(options))?.accessToken;
   if (!token) throw new Error('signInRequired');
-  return fetchAnthropicOAuthUsage(token, fetch);
+  return (await claudeSnapshot(token, fetch, claudeOrganization(), options.version)).usage;
 }
 
 // Provider-specific account readers. Authentication is read only; never refreshed.
@@ -1096,21 +1233,25 @@ async function multiProvider(id, accounts = configuredAccounts(id), reader = pro
       const result = await reader(provider, credential, requestJson, accounts);
       const count = result.resetCredits;
       const resets = result.windows.length && Number.isSafeInteger(count) && count >= 0 ? {[name]: count} : {};
-      return {resets, windows: result.windows.map(w => ({...w, label: `${name} · ${w.label}`.slice(0, 100)})),
+      const claudeResets = provider === 'anthropic' && result.claudeResets
+        ? {[name]: result.claudeResets.map(({kind, clears, count, expiresAt}) => ({kind, clears, count, expiresAt}))} : {};
+      return {resets, claudeResets, windows: result.windows.map(w => ({...w, label: `${name} · ${w.label}`.slice(0, 100)})),
         notices: result.windows.length ? [] : [{provider: name, status: result.status || 'unavailable'}]};
     } catch (error) { return {windows: [], notices: [{provider: name, status: statusOf(error)}], ...retryFields(error)}; }
   }));
   const windows = results.flatMap(r => r.windows), notices = results.flatMap(r => r.notices);
   const retry = results.reduce((max, result) => Math.max(max, result.retryAfterSeconds || 0), 0);
   const resetCreditsByAccount = Object.assign({}, ...results.map(r => r.resets));
+  const claudeResetsByAccount = Object.assign({}, ...results.map(r => r.claudeResets));
   return {windows, notices, status: windows.length ? 'available' : 'notReported',
     ...(Object.keys(resetCreditsByAccount).length && {resetCreditsByAccount}),
+    ...(Object.keys(claudeResetsByAccount).length && {claudeResetsByAccount}),
     ...(retry > 0 ? {retryAfterSeconds: retry} : {})};
 }
 
 const AGENT_PROBES = {
   claude: {
-    probe: () => claude(),
+    probe: (_, env, version) => claude(requestJson, {version}),
   },
   copilot: {
     env: {COPILOT_TELEMETRY_ENABLED: 'false'},
@@ -1166,7 +1307,7 @@ async function probe(id, executable, versionHint = null) {
     return {status: statusOf(error), ...retryFields(error)};
   }
 }
-module.exports = {consumeCodexReset, AGENT_PROBES, ACCOUNT_READERS, providerNames, formatWindowDuration, fetchAnthropicOAuthUsage, fetchChatGPTPlanUsage,
+module.exports = {consumeClaudeReset, consumeCodexReset, AGENT_PROBES, ACCOUNT_READERS, providerNames, formatWindowDuration, fetchAnthropicOAuthUsage, fetchChatGPTPlanUsage,
   hermesHome, requestJson, retryAfterSeconds, claude, cursor, grok, providerUsage, codexUsage, copilotUsage, claudeUsage, grokUsage, cursorUsage, antigravityUsage,
   antigravitySupportsHeadlessUsage, antigravityCli, extractAntigravityCsrf, parseAntigravityLsof, parseAntigravityProcNet, parseAntigravityWindowsListeners, openclawUsage, museUsage, openCodeLimitsUsage, openCodeReader, codexOAuthUsage, copilotOAuthUsage, openrouterUsage, nousUsage, configuredAccounts, openCodeAccounts, multiProvider, antigravity, rpc, probe};
 if (require.main === module || process.env.MONKEYSSH_USAGE_PROBE === '1') {
@@ -1180,8 +1321,11 @@ if (require.main === module || process.env.MONKEYSSH_USAGE_PROBE === '1') {
   }
   const resetKey = process.env.MONKEYSSH_USAGE_PROBE === '1' && process.argv[2];
   if (resetKey && /^[0-9a-f]{64}$/.test(resetKey) && Object.keys(input).length === 1 &&
-      typeof input.codex === 'string') {
-    consumeCodexReset(input.codex, resetKey).then(outcome =>
+      (typeof input.codex === 'string' || typeof input.claude === 'string')) {
+    const claim = typeof input.claude === 'string'
+      ? consumeClaudeReset(resetKey, versionHints.claude)
+      : consumeCodexReset(input.codex, resetKey);
+    claim.then(outcome =>
       process.stdout.write('__monkeyssh_reset__=' + outcome + '\n'));
   } else Promise.all(Object.entries(input).map(async ([id, executable]) => {
     const versionHint = typeof versionHints[id] === 'string' ? versionHints[id] : null;

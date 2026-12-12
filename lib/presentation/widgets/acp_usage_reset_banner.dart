@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
 import '../../domain/models/acp_usage_limit.dart';
+import '../../domain/models/agent_catalog.dart';
 import '../../domain/models/agent_usage.dart';
 import '../../domain/services/agent_management_service.dart';
 import '../../domain/services/ssh_service.dart';
@@ -105,7 +106,11 @@ class _AcpUsageResetBannerState extends ConsumerState<AcpUsageResetBanner> {
     try {
       return await ref
           .read(agentManagementServiceProvider)
-          .consumeCodexReset(session, key);
+          .consumeUsageReset(
+            session,
+            agentDescriptorFor(widget.target.tool).identity.usageId,
+            key,
+          );
     } finally {
       if (mounted) {
         ref.invalidate(
@@ -124,11 +129,7 @@ class _AcpUsageResetBannerState extends ConsumerState<AcpUsageResetBanner> {
   Widget build(BuildContext context) {
     final reset = _offer;
     if (reset == null) return const SizedBox.shrink();
-    final action = reset.key != null
-        ? 'Review'
-        : reset.claude
-        ? 'Check resets'
-        : 'Open usage';
+    final action = reset.key != null ? 'Review' : 'Open usage';
     final budget = reset.exhausted!.label;
     final label = reset.account == 'Claude' || reset.account == 'Codex'
         ? '${reset.account} · $budget'
@@ -152,11 +153,7 @@ class _AcpUsageResetBannerState extends ConsumerState<AcpUsageResetBanner> {
               color: scheme.onSurfaceVariant,
             ),
             message: Text(
-              '$label\n${_busy
-                  ? 'Resetting…'
-                  : reset.credits == null
-                  ? 'Limit reached'
-                  : reset.countLabel}',
+              '$label\n${_busy ? 'Resetting…' : reset.countLabel}',
               style: Theme.of(context).textTheme.bodySmall
                   ?.copyWith(color: scheme.onSurface),
             ),

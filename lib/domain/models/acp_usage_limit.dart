@@ -147,12 +147,25 @@ AgentUsageReset? resetForFailedTurn(
       AcpUsageLimit.sonnet => label == 'Weekly · Sonnet',
     },
   );
-  return matches
-      .where(
-        (r) =>
-            r.account == target.account &&
-            r.exhausted != null &&
-            (r.offerNow || (r.claude && r.credits == null)),
-      )
-      .singleOrNull;
+  return matches.where((reset) {
+    if (reset.account != target.account || !reset.offerNow) return false;
+    final grant = reset.grant;
+    if (grant == null) return true;
+    // A session-only refill won't unblock a simultaneously depleted week.
+    final prefix = target.account == 'Claude' ? '' : '${target.account} · ';
+    for (final window in usage.windows) {
+      if (!window.label.startsWith(prefix) ||
+          (window.usedPercent ?? 0) < 100 ||
+          window.unlimited ||
+          window.overageAllowed ||
+          !(window.resetsAt?.isAfter(now) ?? true)) {
+        continue;
+      }
+      final label = window.label.substring(prefix.length);
+      if ((label == 'Weekly' || label == '5 hours') && !grant.covers(label)) {
+        return false;
+      }
+    }
+    return true;
+  }).firstOrNull;
 }

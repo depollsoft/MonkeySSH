@@ -15,7 +15,7 @@ class AgentUsageSummary extends StatelessWidget {
     this.now,
     this.usageId,
     this.onRedeem,
-    this.resetting = false,
+    this.resettingKey,
     super.key,
   });
 
@@ -35,7 +35,7 @@ class AgentUsageSummary extends StatelessWidget {
   final Future<AgentResetOutcome> Function(String)? onRedeem;
 
   /// A reset request is pending.
-  final bool resetting;
+  final String? resettingKey;
 
   /// Test clock, otherwise the current local time.
   final DateTime? now;
@@ -251,13 +251,16 @@ class AgentUsageSummary extends StatelessWidget {
           AgentUsageResetRow(
             key: ValueKey((
               reset.account,
+              reset.grant?.group,
               reset.exhausted?.label,
               reset.exhausted?.resetsAt,
             )),
             reset: reset,
             expanded: expanded,
-            onRedeem: checking || resetting ? null : onRedeem,
-            busy: resetting,
+            primary:
+                resets.firstWhere((r) => r.account == reset.account) == reset,
+            onRedeem: checking || resettingKey != null ? null : onRedeem,
+            busy: resettingKey != null && resettingKey == reset.key,
           ),
         if (resets.isEmpty && expanded && snapshot.resetCredits != null)
           Text(
