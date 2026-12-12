@@ -43,6 +43,28 @@ viewport. Other clients stay attached and follow the same window; interacting
 with one immediately makes its screen size authoritative. A stalled client is
 disconnected instead of blocking the others.
 
+### Downgrade the signed Mac helper
+
+On a Mac with [Developer ID builds](../../docs/monkeymux-assets.md#mac-helper-identity),
+list the verified older builds available for your architecture. Pick one of
+the listed versions, for example `0.1.310` if you have it.
+
+```sh
+monkeymux downgrade --list
+monkeymux downgrade 0.1.310
+```
+
+Check both versions and type `yes` to switch the default for new sessions.
+If multiple builds share a version, append the full SHA-256 shown by
+`--list`. The command checks both builds again after confirmation. If a
+different device changed the default, run the command again to review it.
+Only retained signed builds qualify. Old ad hoc helpers and PR previews
+cannot be selected.
+
+Running workspaces and connected clients keep their selected builds.
+Reconnect to use the new default. A newer app can still ask to install an
+upgrade. Approving it advances the default again.
+
 ### Prefix keys
 
 The default prefix is `Ctrl-B`:
@@ -983,7 +1005,8 @@ terminal only. Ordinary output and notifications still reach every attached
 terminal. This prevents several real terminals from returning duplicate query
 responses to the foreground program.
 
-When `attach` finds an existing server from a different helper version, it asks
+When `attach` finds a newer running server, it keeps it even with an automatic
+update or forced reload. For an older server the default policy asks
 before replacing that session. Choosing no attaches to the running server
 best-effort so app updates do not silently discard in-progress windows. If the
 old helper predates safe shutdown support, the prompt says the update may

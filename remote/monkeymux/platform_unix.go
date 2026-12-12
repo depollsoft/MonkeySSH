@@ -804,7 +804,7 @@ func programResumeCommand(
 	resume programResumeState,
 	directory string,
 ) (cmd *exec.Cmd, direct bool, input []byte, err error) {
-	self, err := os.Executable()
+	self, err := helperExecutable()
 	if err != nil {
 		return nil, false, nil, err
 	}

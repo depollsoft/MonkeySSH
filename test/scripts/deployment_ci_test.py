@@ -235,13 +235,14 @@ class DeploymentContractsTest(unittest.TestCase):
                              consumers[1]['with'][f'{platform}-reuse-{artifact}-artifact-name'])
         firebase = self.workflows['firebase-distribution.yml']
         self.assertNotIn('push', firebase.get('on', firebase.get('true')))
-        groups = [job['with']['deployment-concurrency-group'] for job in jobs.values() if 'uses' in job]
+        groups = [job['with']['deployment-concurrency-group'] for job in jobs.values()
+                  if job.get('uses') == './.github/workflows/build-deploy.yml']
         self.assertEqual(len(groups), len(set(groups)))
         # deploy-private builds MonkeyMux assets once and shares the artifact
         # across build-android and build-ios.
-        self.assertIn('monkeymux-assets', jobs)
+        assets = self.workflows['monkeymux-release-assets.yml']['jobs']['monkeymux-assets']
         upload = next(
-            s for s in jobs['monkeymux-assets']['steps']
+            s for s in assets['steps']
             if s.get('uses', '').startswith('actions/upload-artifact@')
         )
         shared_artifact = upload['with']['name']
@@ -249,6 +250,10 @@ class DeploymentContractsTest(unittest.TestCase):
             self.assertEqual(jobs[f'build-{platform}']['needs'], ['compute-version', 'monkeymux-assets'])
             self.assertEqual(jobs[f'build-{platform}']['with']['monkeymux-assets-artifact-name'], shared_artifact)
             self.assertTrue(jobs[f'build-{platform}']['with']['monkeymux-assets-reuse-existing'])
+        release = self.workflows['release.yml']['jobs']['deploy']
+        self.assertIn('monkeymux-assets', release['needs'])
+        self.assertTrue(release['with']['monkeymux-assets-reuse-existing'])
+        self.assertEqual(release['with']['monkeymux-assets-artifact-name'], shared_artifact)
         # Android source deploy builds use ubicloud-standard-8, while reuse-only
         # Android distribute jobs run on free ubuntu-latest.
         self.assertEqual(
@@ -264,6 +269,37 @@ class DeploymentContractsTest(unittest.TestCase):
             self.workflows['preview-deploy.yml']['jobs']['deploy']['with']['android-runner'],
             'ubicloud-standard-8',
         )
+
+    def test_only_distribution_jobs_can_sign_monkeymux(self):
+        name = 'monkeymux-release-assets.yml'
+        callers = {filename: job for filename, workflow in self.workflows.items()
+                   for job in workflow['jobs'].values()
+                   if job.get('uses') == './.github/workflows/' + name}
+        self.assertEqual(set(callers), {'deploy-private.yml', 'release.yml'})
+        for job in callers.values():
+            self.assertEqual(set(job['secrets']), {'MATCH_GIT_URL', 'MATCH_PASSWORD',
+                                                   'MATCH_GIT_BASIC_AUTHORIZATION'})
+        assets = self.workflows[name]['jobs']['monkeymux-assets']
+        self.assertIn("vars.MONKEYMUX_DEVELOPER_ID == 'true' && 'macos-", assets['runs-on'])
+        steps = assets['steps']
+        guard = steps[0]['run']
+        for event, ref, ok in [('push', 'refs/heads/main', True), ('release', 'refs/tags/v1.2.3', True),
+                               ('pull_request', 'refs/pull/1/merge', False),
+                               ('workflow_dispatch', 'refs/heads/branch', False)]:
+            result = subprocess.run(['bash', '-ec', guard], capture_output=True, env={
+                **os.environ, 'SIGNING': 'true', 'GITHUB_EVENT_NAME': event, 'GITHUB_REF': ref})
+            self.assertEqual(result.returncode == 0, ok)
+        match, = [s for s in steps if 'MATCH_PASSWORD' in s.get('env', {})]
+        self.assertIn('setup_monkeymux_signing', match['run'])
+        self.assertIn("steps.signed.outputs.cache-hit != 'true'", match['if'])
+        sign = next(s for s in steps if 'python3 scripts/sign_monkeymux_assets.py' in s.get('run', ''))
+        self.assertEqual(sign['if'], "vars.MONKEYMUX_DEVELOPER_ID == 'true'")
+        self.assertLess(steps.index(match), steps.index(sign))
+        self.assertLess(steps.index(sign), next(i for i, s in enumerate(steps)
+                                                if s.get('uses', '').startswith('actions/upload-artifact@')))
+        save = next(s for s in steps if s.get('uses', '').startswith('actions/cache/save@'))
+        self.assertIn("github.ref == 'refs/heads/main'", save['if'])
+        self.assertNotIn('assets/monkeymux/', save['with']['path'])
 
     def test_build_deploy_skips_monkeymux_when_reusing_artifacts_and_preserves_source_sha(self):
         jobs = self.workflows['build-deploy.yml']['jobs']

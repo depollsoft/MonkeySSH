@@ -114,7 +114,7 @@ func ensurePiIdentityExtension() (string, error) {
 }
 
 func monkeyMuxPiAgentLaunchCommand() string {
-	executable, err := os.Executable()
+	executable, err := helperExecutable()
 	if err == nil {
 		if invocation, ok := shellExecutableCommand(executable); ok {
 			return invocation + " pi-agent"

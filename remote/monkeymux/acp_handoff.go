@@ -59,7 +59,7 @@ var (
 	// handoffCommandSpec returns the executable and argv of the handoff MCP
 	// server. Tests may override it to invoke the test binary helper.
 	handoffCommandSpec = func(socketPath string, scope string) (string, []string, error) {
-		exe, err := os.Executable()
+		exe, err := helperExecutable()
 		if err != nil {
 			return "", nil, err
 		}

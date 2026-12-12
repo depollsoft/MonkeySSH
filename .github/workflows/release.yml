@@ -156,15 +156,25 @@ jobs:
             echo "- **Android:** ${RELEASE_ANDROID}"
           } >> "$GITHUB_STEP_SUMMARY"
 
+  monkeymux-assets:
+    needs: compute-version
+    uses: ./.github/workflows/monkeymux-release-assets.yml
+    secrets:
+      MATCH_GIT_URL: ${{ secrets.MATCH_GIT_URL }}
+      MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+      MATCH_GIT_BASIC_AUTHORIZATION: ${{ secrets.MATCH_GIT_BASIC_AUTHORIZATION }}
+
   deploy:
     name: Build & Deploy Release
-    needs: compute-version
+    needs: [compute-version, monkeymux-assets]
     permissions:
       actions: read
       contents: read
       deployments: write
     uses: ./.github/workflows/build-deploy.yml
     with:
+      monkeymux-assets-artifact-name: monkeymux-assets-main
+      monkeymux-assets-reuse-existing: true
       build-name: ${{ needs.compute-version.outputs.build-name }}
       build-number: ${{ needs.compute-version.outputs.build-number }}
       build-codename: ${{ needs.compute-version.outputs.build-codename }}

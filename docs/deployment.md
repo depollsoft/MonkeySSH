@@ -98,6 +98,12 @@ project `monkeyssh`:
     bundle exec fastlane match appstore --app_identifier xyz.depollsoft.monkeyssh.private.NotificationService
     ```
 
+### Mac helper signing
+
+Private and production builds for both mobile platforms use the same Mac
+helper. Follow [the Developer ID setup](monkeymux-assets.md#enable-developer-id-signing)
+to add its identity to match and enable signing.
+
 ### Android Upload Keystore
 
 Generate a release keystore:

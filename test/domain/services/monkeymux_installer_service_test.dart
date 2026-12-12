@@ -530,6 +530,129 @@ void main() {
     });
   }
 
+  for (final arch in ['arm64', 'amd64']) {
+    test(
+      'Mac connection pins a build while the launcher stays stable on $arch',
+      () async {
+        final home = await Directory.systemTemp.createTemp("monkeymux 'mac' ");
+        addTearDown(() => home.delete(recursive: true));
+        final platform = 'darwin-$arch';
+        final root = '${home.path}/.monkeyssh/bin/monkeymux';
+        final current = File('$root/current/$platform/monkeymux');
+        final launcher = Link('${home.path}/.local/bin/monkeymux');
+        await launcher.parent.create(recursive: true);
+        await launcher.create('$root/9.9.7/$platform/monkeymux');
+
+        // Exercise the real installer shell, substituting only codesign and the
+        // helper's reply. The Go tests cover selection, promotion and locking.
+        Future<MonkeyMuxInstallation> install(
+          String version, {
+          bool approve = true,
+          bool signed = true,
+          String selection = 'missing',
+          bool trusted = true,
+        }) async {
+          final remote = _FakeRemoteFileService(
+            homeDirectory: home.path,
+            writeUploads: true,
+          );
+          final harness = _InstallHarness(
+            remote: remote,
+            version: version,
+            darwinArch: arch,
+            signed: signed,
+            binaryText: signed
+                ? '#!/bin/sh\n'
+                      'case "\$1" in\n'
+                      'mac-select) echo "\$SELECTION" ;;\n'
+                      'mac-install) echo "\$2 \$3" ;;\n'
+                      'esac\n# $version\n'
+                : 'preview $version',
+          );
+          when(
+            () => harness.client.execute(any(), pty: any(named: 'pty')),
+          ).thenAnswer((invocation) async {
+            final command = invocation.positionalArguments.single as String;
+            if (command.contains('uname -s')) {
+              return _execSession(
+                _markedOutput(
+                  'Darwin\n${arch == 'amd64' ? 'x86_64' : 'arm64'}\n',
+                ),
+              );
+            }
+            if (command.contains('mac-select') ||
+                command.contains('mac-install')) {
+              expect(command, contains('43AWMS3YJX'));
+              expect(command, contains('xyz.depollsoft.monkeyssh.monkeymux'));
+              expect(command, contains("'${harness.digest}' 1"));
+            }
+            final result = await Process.run(
+              '/bin/sh',
+              [
+                '-c',
+                command.replaceAll(
+                  '/usr/bin/codesign',
+                  trusted ? 'true' : 'false',
+                ),
+              ],
+              environment: {'SELECTION': selection},
+            );
+            return _execSession(result.stdout as String);
+          });
+          final result = await harness.installer.ensureInstalled(
+            harness.session,
+            confirmInstall: (_) async => approve,
+          );
+          if (signed && result.installedDuringCall) {
+            expect(
+              result.executablePath,
+              '$root/signed-$version-${harness.digest}/$platform/monkeymux',
+            );
+            await File(harness.remote.uploadedPath!).rename(current.path);
+          }
+          return result;
+        }
+
+        final fresh = await install('9.9.9');
+        expect(fresh.installedDuringCall, isTrue);
+        expect(await launcher.target(), current.path);
+        final digest = sha256.convert(await current.readAsBytes()).toString();
+        final older = await install(
+          '9.9.8',
+          approve: false,
+          selection: '9.9.9 $digest',
+        );
+        expect(older.installedDuringCall, isFalse);
+        expect(older.executablePath, fresh.executablePath);
+        expect(older.version, '9.9.9');
+        for (final trusted in [true, false]) {
+          await expectLater(
+            install(
+              '9.9.10',
+              approve: false,
+              trusted: trusted,
+              selection: trusted ? 'missing' : '9.9.9 $digest',
+            ),
+            throwsA(isA<MonkeyMuxInstallDeclinedException>()),
+          );
+        }
+        await expectLater(
+          install('9.9.10', selection: '9.9.9 ../../wrong'),
+          throwsA(isA<MonkeyMuxInstallException>()),
+        );
+        await expectLater(
+          install('9.9.10', trusted: false),
+          throwsA(isA<MonkeyMuxInstallException>()),
+        );
+        final preview = await install('9.9.8', signed: false);
+        expect(preview.executablePath, '$root/9.9.8/$platform/monkeymux');
+        expect(await launcher.target(), current.path);
+        expect(sha256.convert(await current.readAsBytes()).toString(), digest);
+      },
+      skip: Platform.isWindows,
+    );
+  }
+
   for (final scenario in [
     'sha256sum',
     'shasum',
@@ -993,8 +1116,13 @@ class _InstallHarness {
     String? encoding,
     _FakeRemoteFileService? remote,
     bool windows = false,
+    String version = '9.9.9',
+    String darwinArch = 'arm64',
+    bool signed = false,
+    String binaryText = 'monkeymux-binary',
     Map<String, Uint8List>? assets,
-  }) : remote = remote ?? _FakeRemoteFileService() {
+  }) : remote = remote ?? _FakeRemoteFileService(),
+       binary = Uint8List.fromList(utf8.encode(binaryText)) {
     bundle = _FakeAssetBundle(
       assets ??
           {
@@ -1011,20 +1139,22 @@ class _InstallHarness {
     );
     installer = MonkeyMuxInstallerService(
       manifestFuture: Future.value(
-        MonkeyMuxManifest(
-          version: '9.9.9',
-          entries: [
-            MonkeyMuxManifestEntry(
-              platform: windows ? 'windows-amd64' : 'darwin-arm64',
-              asset: 'assets/test/monkeymux',
-              encoding: (encoding?.contains('gzip') ?? false)
+        MonkeyMuxManifest.fromJson({
+          'version': version,
+          'entries': [
+            {
+              'platform': windows ? 'windows-amd64' : 'darwin-$darwinArch',
+              'asset': 'assets/test/monkeymux',
+              'encoding': (encoding?.contains('gzip') ?? false)
                   ? 'gzip'
                   : encoding,
-              sha256: digest,
-              size: binary.length,
-            ),
+              'sha256': digest,
+              'size': binary.length,
+              if (signed)
+                'macosSigningIdentifier': 'xyz.depollsoft.monkeyssh.monkeymux',
+            },
           ],
-        ),
+        }),
       ),
       remoteFileService: this.remote,
       assetBundle: bundle,
@@ -1064,7 +1194,7 @@ class _InstallHarness {
   }
 
   static int _nextConnectionId = 800000;
-  final binary = Uint8List.fromList(utf8.encode('monkeymux-binary'));
+  final Uint8List binary;
   String get digest => sha256.convert(binary).toString();
   final _FakeRemoteFileService remote;
   final client = MockSshClient();
