@@ -46,10 +46,11 @@ func (s buildStore) archive(b macBuild) string {
 	return s.path("signed-" + b.version + "-" + b.digest)
 }
 
-// The platform directory is never replaced. The kernel releases the lock
-// when the installer exits, including after a crash or lost connection.
+// All architectures and both signed and preview builds share one launcher.
+// The install root exists even before the first signed promotion. The kernel
+// releases its lock on exit, including after a crash or lost connection.
 func (s buildStore) lock(mode int) (func(), error) {
-	dir, err := os.Open(filepath.Dir(s.path("current")))
+	dir, err := os.Open(s.root)
 	if err != nil {
 		return nil, err
 	}
@@ -58,6 +59,77 @@ func (s buildStore) lock(mode int) (func(), error) {
 		return nil, err
 	}
 	return func() { dir.Close() }, nil
+}
+
+// updateMacLauncher makes the decision and publishes the symlink under the
+// same lock as promotion. A preview queued before the first signed install
+// must recheck current after acquiring the lock.
+func (s buildStore) updateMacLauncher(launcher, exe string) error {
+	unlock, err := s.lock(unix.LOCK_EX)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	target := s.path("current")
+	info, err := os.Lstat(target)
+	if os.IsNotExist(err) {
+		// Only a versioned preview can provide a fallback. Never point the
+		// launcher directly at a signed archive or a temporary upload.
+		slot := filepath.Base(filepath.Dir(filepath.Dir(exe)))
+		if !validHelperVersion(slot) || exe != s.path(slot) {
+			return errors.New("no managed Mac helper available")
+		}
+		target = exe
+	} else if err != nil {
+		return err
+	} else if !info.Mode().IsRegular() || info.Mode()&0111 == 0 {
+		return errMacNotExecutable
+	}
+
+	existing, err := os.Lstat(launcher)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if existing != nil {
+		if existing.Mode()&os.ModeSymlink == 0 {
+			return nil
+		}
+		previous, err := os.Readlink(launcher)
+		if err != nil {
+			return err
+		}
+		if previous == target || !strings.HasPrefix(previous, s.root+string(filepath.Separator)) {
+			return nil
+		}
+		if target == exe && strings.HasPrefix(previous, filepath.Join(s.root, "current")+string(filepath.Separator)) {
+			return nil // Another architecture already has a signed launcher.
+		}
+	}
+	if target != exe {
+		if _, _, err := s.inspect(target); err != nil {
+			return err
+		}
+	}
+	dir := filepath.Dir(launcher)
+	if existing == nil {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			return err
+		}
+		return os.Symlink(target, launcher)
+	}
+	// Replace only managed links and avoid a gap when invoking the CLI.
+	stage, err := os.MkdirTemp(dir, ".monkeymux-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(stage)
+	link := filepath.Join(stage, "monkeymux")
+	if err := os.Symlink(target, link); err != nil {
+		return err
+	}
+	defer os.Remove(link)
+	return os.Rename(link, launcher)
 }
 
 func macDigest(path string) (string, error) {

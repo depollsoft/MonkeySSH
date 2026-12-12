@@ -270,8 +270,7 @@ void main() {
           .thenAnswer((invocation) async {
             final command = invocation.positionalArguments.single as String;
             commands.add(command);
-            if (scenario.launcherFails &&
-                command.contains('.local/bin/monkeymux')) {
+            if (scenario.launcherFails && command.contains(' mac-launcher')) {
               throw StateError('launcher directory is read-only');
             }
             return _execSession(
@@ -307,8 +306,8 @@ void main() {
         commands,
         contains(
           allOf(
-            contains('.local/bin/monkeymux'),
-            contains('ln -s'),
+            contains(' mac-launcher'),
+            isNot(contains('ln -s')),
             contains('.monkeyssh/bin/monkeymux/'),
           ),
         ),
@@ -586,9 +585,7 @@ void main() {
         final platform = 'darwin-$arch';
         final root = '${home.path}/.monkeyssh/bin/monkeymux';
         final current = File('$root/current/$platform/monkeymux');
-        final launcher = Link('${home.path}/.local/bin/monkeymux');
-        await launcher.parent.create(recursive: true);
-        await launcher.create('$root/9.9.7/$platform/monkeymux');
+        final launcherCommands = <String>[];
 
         // Exercise the real installer shell, substituting only codesign and the
         // helper's reply. The Go tests cover selection, promotion and locking.
@@ -627,6 +624,11 @@ void main() {
                 ),
               );
             }
+            if (command.contains(' mac-launcher')) {
+              launcherCommands.add(command);
+              return _execSession(_markedOutput(''));
+            }
+            if (command.endsWith(' prune-builds')) return _execSession('');
             if (command.contains('mac-select') ||
                 command.contains('mac-install')) {
               expect(command, contains('43AWMS3YJX'));
@@ -662,7 +664,7 @@ void main() {
 
         final fresh = await install('9.9.9');
         expect(fresh.installedDuringCall, isTrue);
-        expect(await launcher.target(), current.path);
+        expect(launcherCommands.single, contains('signed-9.9.9-'));
         final digest = sha256.convert(await current.readAsBytes()).toString();
         final older = await install(
           '9.9.8',
@@ -693,7 +695,9 @@ void main() {
         );
         final preview = await install('9.9.8', signed: false);
         expect(preview.executablePath, '$root/9.9.8/$platform/monkeymux');
-        expect(await launcher.target(), current.path);
+        expect(launcherCommands, hasLength(3));
+        expect(launcherCommands[1], launcherCommands.first);
+        expect(launcherCommands.last, contains('9.9.8/$platform/monkeymux'));
         expect(sha256.convert(await current.readAsBytes()).toString(), digest);
       },
       skip: Platform.isWindows,

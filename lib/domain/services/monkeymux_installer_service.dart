@@ -905,24 +905,21 @@ class MonkeyMuxInstallerService {
           relativeTarget: relativeTarget,
         ),
       );
+    } else if (platform.startsWith('darwin-')) {
+      // Run the verified, pinned build. Preview and signed installs must
+      // decide which link to publish under the host's promotion lock.
+      await _runRemoteCommand(
+        session,
+        '${shellEscapePosixArg(installation.executablePath)} mac-launcher',
+        priority: priority,
+      );
     } else {
       final managedPrefix = joinRemotePath(
         homeDirectory,
         '.monkeyssh/bin/monkeymux',
       );
-      final current = '$managedPrefix/current/$platform/monkeymux';
-      final preview =
-          platform.startsWith('darwin-') && executablePath != current;
-      final skipExisting = preview
-          ? '[ -f ${shellEscapePosixArg(current)} ] || '
-          : '';
-      final keepCurrent = preview
-          ? "${shellEscapePosixArg('$managedPrefix/current/')}*) ;; "
-          : '';
       await _runRemoteCommand(
         session,
-        '$skipExisting'
-        '{ '
         'mkdir -p ${shellEscapePosixArg(launcherDirectory)} && '
         'if [ ! -e ${shellEscapePosixArg(launcherSftpPath)} ] && '
         '[ ! -L ${shellEscapePosixArg(launcherSftpPath)} ]; then '
@@ -932,11 +929,10 @@ class MonkeyMuxInstallerService {
         r'__monkeymux_link="$(readlink '
         '${shellEscapePosixArg(launcherSftpPath)} 2>/dev/null || true)"; '
         r'case "$__monkeymux_link" in '
-        '$keepCurrent'
         '${shellEscapePosixArg('$managedPrefix/')}*) '
         'ln -sfn ${shellEscapePosixArg(executablePath)} '
         '${shellEscapePosixArg(launcherSftpPath)} ;; '
-        'esac; fi; }',
+        'esac; fi',
         priority: priority,
       );
     }

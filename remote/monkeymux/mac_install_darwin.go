@@ -26,6 +26,17 @@ func macManagementCommand(args []string) error {
 	if err != nil {
 		return err
 	}
+	if args[0] == "mac-launcher" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return err
+		}
+		exe, err := os.Executable()
+		if err != nil {
+			return err
+		}
+		return store.updateMacLauncher(filepath.Join(home, ".local", "bin", "monkeymux"), exe)
+	}
 	if args[0] == "downgrade" {
 		return store.downgrade(args[1:], os.Stdin, os.Stdout)
 	}

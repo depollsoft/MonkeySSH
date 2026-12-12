@@ -12,6 +12,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func testMacStore(t *testing.T) buildStore {
@@ -272,5 +274,99 @@ func TestMacRepairRequiresVerifiedUpload(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestMacLauncherSerializesPreviewWithFirstPromotion(t *testing.T) {
+	s := testMacStore(t)
+	launcher := filepath.Join(t.TempDir(), "local bin", "monkeymux")
+	preview := s.path("0.1.9")
+	if err := os.MkdirAll(filepath.Dir(preview), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(preview, []byte("preview"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	requireTarget := func(want string) {
+		t.Helper()
+		if target, err := os.Readlink(launcher); err != nil || target != want {
+			t.Fatalf("launcher %q, %v; want %q", target, err, want)
+		}
+	}
+	// A preview may arrive before a signed build has created current/.
+	if err := os.Remove(filepath.Dir(s.path("current"))); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.updateMacLauncher(launcher, preview); err != nil {
+		t.Fatal(err)
+	}
+	requireTarget(preview)
+	if err := os.MkdirAll(filepath.Dir(s.path("current")), 0700); err != nil {
+		t.Fatal(err)
+	}
+	build, source := stageMacBuild(t, s, "0.1.10", "1", "signed")
+	if err := s.retain(source, build); err != nil {
+		t.Fatal(err)
+	}
+
+	// A preview that starts before promotion must decide after the lock
+	// is released, even if the signed installer disconnects after rename.
+	unlock, err := s.lock(unix.LOCK_EX)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	done := make(chan error, 1)
+	go func() { done <- s.updateMacLauncher(launcher, preview) }()
+	select {
+	case err := <-done:
+		t.Fatalf("preview escaped promotion lock: %v", err)
+	case <-time.After(40 * time.Millisecond):
+	}
+	if err := s.promote(build); err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("preview never finished")
+	}
+	requireTarget(s.path("current"))
+	for _, exe := range []string{s.archive(build), preview} {
+		if err := s.updateMacLauncher(launcher, exe); err != nil {
+			t.Fatal(err)
+		}
+		requireTarget(s.path("current"))
+	}
+}
+
+func TestMacLauncherPreservesCustomTargets(t *testing.T) {
+	s := testMacStore(t)
+	build := installMacBuild(t, s, "0.1.10", "1", "signed")
+	dir := t.TempDir()
+	launcher := filepath.Join(dir, "monkeymux")
+	if err := os.WriteFile(launcher, []byte("custom"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.updateMacLauncher(launcher, s.archive(build)); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(launcher); err != nil || string(data) != "custom" {
+		t.Fatalf("custom launcher changed: %v", err)
+	}
+	customLink := filepath.Join(dir, "custom-link")
+	target := s.root + "-custom/monkeymux"
+	if err := os.Symlink(target, customLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.updateMacLauncher(customLink, s.archive(build)); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.Readlink(customLink); err != nil || got != target {
+		t.Fatalf("custom target changed: %q %v", got, err)
 	}
 }

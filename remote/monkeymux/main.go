@@ -1651,7 +1651,7 @@ func main() {
 		}
 	case "cursor-agent-auth":
 		cursorAgentAuthCommand(os.Args[2:])
-	case "mac-info", "mac-select", "mac-install", "downgrade":
+	case "mac-info", "mac-select", "mac-install", "mac-launcher", "downgrade":
 		if err := macManagementCommand(os.Args[1:]); err != nil {
 			fatal(err)
 		}

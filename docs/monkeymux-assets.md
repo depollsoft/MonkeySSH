@@ -46,10 +46,13 @@ For a Mac host, a signed release installs a regular executable at
 `~/.monkeyssh/bin/monkeymux/current/<platform>/monkeymux`. The platform is
 `darwin-arm64` or `darwin-amd64`. The managed `~/.local/bin/monkeymux` launcher
 points there. Local builds and PR previews use separate versioned paths.
+Both kinds of install update the launcher under the same host lock as
+promotion. A preview rechecks the signed default before changing a link.
+Custom launchers are preserved.
 
 An approved install verifies the upload and keeps an immutable hard link
 under `signed-<version>-<sha256>/<platform>/`. The installer locks the
-platform directory, checks the active helper's signature and version, and
+install root, checks the active helper's signature and version, and
 atomically promotes a newer release. A verified upload can also repair a
 damaged default after approval. Equal-version rebuilds coexist by hash.
 A newer signed helper can serve an older client when both support the same
