@@ -13,6 +13,7 @@ import 'package:monkeyssh/domain/models/acp_recent_session.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
+import 'package:monkeyssh/domain/models/host_notifications.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/models/terminal_backend.dart';
 import 'package:monkeyssh/domain/models/terminal_program_status.dart';
@@ -32,6 +33,7 @@ import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/domain/services/tmux_service.dart';
 import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
 import 'package:monkeyssh/presentation/providers/host_row_providers.dart';
+import 'package:monkeyssh/presentation/providers/host_setup_checklist_providers.dart';
 import 'package:monkeyssh/presentation/widgets/connection_agent_onboarding.dart';
 import 'package:monkeyssh/presentation/widgets/connection_window_status.dart';
 
@@ -58,10 +60,30 @@ const _working = TmuxWindow(
 );
 const _available = PushNotificationState(available: true, loaded: true);
 
+// Keep all configured switches on while varying the effective delivery policy.
+class _EffectivePrefs extends HostNotificationPrefs {
+  const _EffectivePrefs(this.allowed);
+
+  final Set<HostNotificationKind> allowed;
+
+  @override
+  bool allows(HostNotificationKind kind, {DateTime? now}) =>
+      allowed.contains(kind);
+}
+
 class _SlowSettings extends SettingsService {
   _SlowSettings(super.db);
 
   final save = Completer<void>();
+  Completer<String?>? checklistRead;
+
+  @override
+  Future<String?> getString(String key) {
+    if (key == SettingKeys.hostSetupChecklist && checklistRead != null) {
+      return checklistRead!.future;
+    }
+    return super.getString(key);
+  }
 
   @override
   Future<void> setBool(String key, {required bool value}) async {
@@ -276,6 +298,21 @@ void main() {
     await tester.pumpAndSettle();
   }
 
+  test(
+    'effective mute overrides enabled switches for eligibility and wording',
+    () {
+      const muted = _EffectivePrefs({});
+      expect(muted.agentAttention && muted.agentFinished, isTrue);
+      expect(agentAlertSuggestionDetail(muted), isNull);
+      const finishedOnly = _EffectivePrefs({
+        HostNotificationKind.agentFinished,
+      });
+      final detail = agentAlertSuggestionDetail(finishedOnly);
+      expect(detail, endsWith('finishes a turn.'));
+      expect(detail, isNot(contains('needs you')));
+    },
+  );
+
   testWidgets(
     'free chat from a password host probes only on tap and follows the launch',
     (tester) async {
@@ -362,6 +399,49 @@ void main() {
       });
       await pump(tester);
       expect(setup, findsNothing);
+      expect(probes, 0);
+    },
+  );
+
+  testWidgets(
+    'a dismissed setup stays hidden during a reload and retained-data error',
+    (tester) async {
+      final slow = _SlowSettings(db);
+      settings = slow;
+      await tester.runAsync(
+        () => settings.setString(
+          SettingKeys.hostSetupChecklist,
+          '{"1":{"dismissed":true}}',
+        ),
+      );
+      await pump(tester);
+      expect(setup, findsNothing);
+      final container = ProviderScope.containerOf(
+        tester.element(find.byType(Scaffold)),
+        listen: false,
+      );
+      final read = slow.checklistRead = Completer<String?>();
+      container.invalidate(settingsGenerationProvider);
+      await tester.pump();
+      expect(setup, findsNothing);
+      await tester.pumpAndSettle();
+      final loading = container.read(hostSetupPersistedStateProvider);
+      expect(loading.isLoading, isTrue);
+      expect(loading.value?[host.id]?.dismissed, isTrue);
+      expect(setup, findsNothing);
+      read.completeError(StateError('reload failed'));
+      await tester.pump();
+      expect(setup, findsNothing);
+      await tester.pumpAndSettle();
+      final failed = container.read(hostSetupPersistedStateProvider);
+      expect(failed.hasError, isTrue);
+      expect(failed.value?[host.id]?.dismissed, isTrue);
+      expect(setup, findsNothing);
+      // A successful replacement without a record for this host is different.
+      slow.checklistRead = Completer<String?>()..complete('{}');
+      container.invalidate(settingsGenerationProvider);
+      await tester.pumpAndSettle();
+      expect(setup, findsOneWidget);
       expect(probes, 0);
     },
   );
@@ -503,7 +583,7 @@ void main() {
   );
 
   testWidgets(
-    'inspecting alert settings leaves opt-in available without asking',
+    'backing out of alert settings retires the suggestion without opting in',
     (tester) async {
       show(_working);
       await pump(tester);
@@ -511,14 +591,36 @@ void main() {
       await tester.pumpAndSettle();
       await tester.binding.handlePopRoute();
       await tester.pumpAndSettle();
-      expect(alerts, findsOneWidget);
+      expect(alerts, findsNothing);
       expect(push.calls, 0);
       expect(
         permissionCalls.map((call) => call.method),
         everyElement('canOfferNotifications'),
       );
+      expect(
+        await tester.runAsync(() => hasPushNotificationChoice(settings)),
+        isFalse,
+      );
       await pump(tester);
-      expect(alerts, findsOneWidget);
+      expect(alerts, findsNothing);
+    },
+  );
+
+  testWidgets(
+    'a persisted opt-out marker alone suppresses the offer across restarts',
+    (tester) async {
+      show(_working);
+      await tester.runAsync(
+        () =>
+            settings.setBool('push_notifications_opt_out_pending', value: true),
+      );
+      await pump(tester);
+      expect(alerts, findsNothing);
+      settings = SettingsService(db);
+      await pump(tester);
+      expect(alerts, findsNothing);
+      expect(permissionCalls, isEmpty);
+      expect(push.calls, 0);
     },
   );
 
@@ -536,6 +638,31 @@ void main() {
       await pump(tester);
       expect(setup, findsNothing);
       expect(alerts, findsNothing);
+      for (final window in [
+        const TmuxWindow(
+          index: 1,
+          name: 'agent',
+          isActive: true,
+          agentTool: AgentLaunchTool.claudeCode,
+          programStatus: TerminalProgramStatus(
+            state: TerminalProgramState.idle,
+          ),
+        ),
+        const TmuxWindow(
+          index: 2,
+          name: 'unknown',
+          isActive: true,
+          hasUnsupportedAgentTool: true,
+          programStatus: TerminalProgramStatus(
+            state: TerminalProgramState.working,
+          ),
+        ),
+      ]) {
+        show(window);
+        await tester.pumpAndSettle();
+        expect(alerts, findsNothing);
+        expect(setup, findsNothing);
+      }
       expect(permissionCalls, isEmpty);
     },
   );

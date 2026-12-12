@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:collection/collection.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
@@ -5,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../data/database/database.dart';
 import '../../domain/models/acp_session_state.dart';
 import '../../domain/models/host_cli_launch_preferences.dart';
+import '../../domain/models/host_notifications.dart';
 import '../../domain/models/terminal_program_status.dart';
 import '../../domain/services/app_permission_service.dart';
 import '../../domain/services/app_review_demo_service.dart';
@@ -75,7 +78,12 @@ class ConnectionAgentOnboarding extends ConsumerWidget {
 
     if (entries.any(_workingAgent)) return _AlertSuggestion(host: host);
     if (entries.any(
-      (entry) => entry.isNative || entry.window?.foregroundAgentTool != null,
+      (entry) =>
+          entry.isNative ||
+          entry.window?.foregroundAgentTool != null ||
+          entry.window?.hasUnsupportedAgentTool == true ||
+          entry.window?.programStatus != null ||
+          entry.window?.programStatusReporter == true,
     )) {
       return const SizedBox.shrink();
     }
@@ -88,7 +96,8 @@ class ConnectionAgentOnboarding extends ConsumerWidget {
     final window = entry.window;
     if (window == null || entry.reason != null) return false;
     if (!entry.isNative) {
-      return window.programStatus?.state == TerminalProgramState.working &&
+      return !window.hasUnsupportedAgentTool &&
+          window.programStatus?.state == TerminalProgramState.working &&
           window.foregroundAgentTool != null;
     }
     final session = entry.session;
@@ -135,12 +144,17 @@ class _SetupSuggestion extends ConsumerWidget {
         ref.watch(_suggestChatProvider(hostId)).asData?.value != true) {
       return const SizedBox.shrink();
     }
-    final dismissed = ref.watch(
+    // Only a successful load can establish that a missing host entry is new.
+    final canSuggest = ref.watch(
       hostSetupPersistedStateProvider.select(
-        (states) => states.asData?.value[hostId]?.dismissed ?? false,
+        (states) =>
+            !states.isLoading &&
+            !states.hasError &&
+            states.hasValue &&
+            states.value?[hostId]?.dismissed != true,
       ),
     );
-    if (dismissed) return const SizedBox.shrink();
+    if (!canSuggest) return const SizedBox.shrink();
     final checklist = ref.watch(hostSetupChecklistProvider(hostId));
     if (checklist?.statusOf(HostSetupStep.agentSignIn) !=
         HostSetupStepStatus.missing) {
@@ -200,6 +214,24 @@ class _AlertOffer extends AsyncNotifier<bool> {
   }
 }
 
+/// Uses the effective delivery choices, including temporary mutes, for
+/// both eligibility and the events the suggestion promises.
+String? agentAlertSuggestionDetail(HostNotificationPrefs prefs) {
+  if (!prefs.pushWhenClosed) return null;
+  final when = switch ((
+    prefs.allows(HostNotificationKind.agentAttention),
+    prefs.allows(HostNotificationKind.agentFinished),
+  )) {
+    (true, true) => 'needs you or finishes a turn',
+    (true, false) => 'needs you',
+    (false, true) => 'finishes a turn',
+    (false, false) => null,
+  };
+  if (when == null) return null;
+  return 'Your agent keeps working when you close MonkeySSH. '
+      'Get notified when it $when.';
+}
+
 class _AlertSuggestion extends ConsumerWidget {
   const _AlertSuggestion({required this.host});
 
@@ -207,8 +239,10 @@ class _AlertSuggestion extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    if (!host.pushWhenClosed ||
-        (!host.notifyAgentAttention && !host.notifyAgentFinished) ||
+    final detail = agentAlertSuggestionDetail(
+      HostNotificationPrefs.fromHost(host),
+    );
+    if (detail == null ||
         !ref.watch(pushNotificationsAvailableProvider) ||
         ref.watch(_offerAlertsProvider).asData?.value != true ||
         ref
@@ -217,24 +251,22 @@ class _AlertSuggestion extends ConsumerWidget {
             .contains(host.id)) {
       return const SizedBox.shrink();
     }
-    final when = switch ((
-      host.notifyAgentAttention,
-      host.notifyAgentFinished,
-    )) {
-      (true, true) => 'needs you or finishes a turn',
-      (true, false) => 'needs you',
-      _ => 'finishes a turn',
-    };
+    final offer = ref.read(_offerAlertsProvider.notifier);
     return _Suggestion(
       title: 'Background alert settings',
-      detail:
-          'Your agent keeps working when you close MonkeySSH. '
-          'Get notified when it $when.',
+      detail: detail,
       dismissLabel: 'Hide background alert suggestion',
-      onDismiss: ref.read(_offerAlertsProvider.notifier).dismiss,
-      onOpen: () => Navigator.of(context).push<void>(
-        MaterialPageRoute<void>(builder: (_) => const _AlertSettings()),
-      ),
+      onDismiss: offer.dismiss,
+      onOpen: () {
+        unawaited(
+          Navigator.of(context).push<void>(
+            MaterialPageRoute<void>(builder: (_) => const _AlertSettings()),
+          ),
+        );
+        // Visiting settings retires only the suggestion. The device switch
+        // remains the sole way to opt in, here or in Settings.
+        unawaited(offer.dismiss());
+      },
     );
   }
 }

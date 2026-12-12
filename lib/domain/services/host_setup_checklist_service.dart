@@ -138,9 +138,14 @@ class HostSetupChecklist {
 
   /// A working SSH login is enough for chat. Changing authentication is
   /// optional even when the user signed in with a password.
-  HostSetupStep? get nextAgentStep => _next(
-    HostSetupStep.values.where((step) => step != HostSetupStep.keyLogin),
-  );
+  static const agentSteps = [
+    HostSetupStep.monkeyMux,
+    HostSetupStep.agents,
+    HostSetupStep.agentSignIn,
+  ];
+
+  /// Next required step for a native chat.
+  HostSetupStep? get nextAgentStep => _next(agentSteps);
 
   HostSetupStep? _next(Iterable<HostSetupStep> steps) {
     for (final step in steps) {
@@ -156,10 +161,12 @@ class HostSetupChecklist {
     return null;
   }
 
-  /// Number of completed steps.
-  int get doneCount => HostSetupStep.values
-      .where((step) => statusOf(step) == HostSetupStepStatus.done)
-      .length;
+  /// Number of completed steps in the full checklist.
+  int get doneCount => doneCountFor(HostSetupStep.values);
+
+  /// Counts completed steps among those required by the current flow.
+  int doneCountFor(Iterable<HostSetupStep> steps) =>
+      steps.where((step) => statusOf(step) == HostSetupStepStatus.done).length;
 
   /// Whether every step is done.
   bool get isComplete => doneCount == HostSetupStep.values.length;

@@ -144,6 +144,10 @@ class _HostSetupChecklistSheetState
       return const SizedBox(height: 120);
     }
     _probeWhenConnected(ref, checklist);
+    final requiredSteps = widget.forAgentChat
+        ? HostSetupChecklist.agentSteps
+        : HostSetupStep.values;
+    final done = checklist.doneCountFor(requiredSteps);
     final next = widget.forAgentChat
         ? checklist.nextAgentStep
         : checklist.nextStep;
@@ -184,8 +188,7 @@ class _HostSetupChecklistSheetState
           ),
           const SizedBox(height: FluttyTheme.spacingXs),
           Text(
-            '${host.label} · ${checklist.doneCount} of '
-            '${HostSetupStep.values.length} done',
+            '${host.label} · $done of ${requiredSteps.length} done',
             style: FluttyTheme.monoStyle.copyWith(
               color: colorScheme.onSurfaceVariant,
             ),
@@ -196,7 +199,7 @@ class _HostSetupChecklistSheetState
               step: step,
               status: checklist.statusOf(step),
               isNext: step == next,
-              optional: widget.forAgentChat && step == HostSetupStep.keyLogin,
+              optional: !requiredSteps.contains(step),
               connected: connected,
               checked: checked,
             ),
@@ -219,10 +222,7 @@ class _HostSetupChecklistSheetState
             ),
           if (next != null)
             _stepButton(host, next, hasAgentManagement: hasAgentManagement)
-          else if (checklist.isComplete ||
-              (widget.forAgentChat &&
-                  checklist.statusOf(HostSetupStep.agentSignIn) ==
-                      HostSetupStepStatus.done))
+          else if (done == requiredSteps.length)
             Text(
               'All set. This host is ready for agents.',
               textAlign: TextAlign.center,
