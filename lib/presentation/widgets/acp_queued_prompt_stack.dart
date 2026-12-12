@@ -1,5 +1,7 @@
 import 'dart:math' as math;
 
+import 'package:flutter_markdown_plus/flutter_markdown_plus.dart'
+    show MarkdownTapLinkCallback;
 import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
@@ -584,7 +586,8 @@ class AcpQueuedPromptStackItemSegment extends StatelessWidget {
     this.onOpenResource,
     this.onCopyResource,
     this.onCopyText,
-    this.onTapPath,
+    this.onTapLink,
+    this.onCopyCode,
     this.expandedPartIndices = const <int>{},
     this.onTogglePartExpanded,
     this.toggleFocusNodeForPart,
@@ -668,8 +671,11 @@ class AcpQueuedPromptStackItemSegment extends StatelessWidget {
   /// Copies full text from a collapsible block and announces label.
   final void Function(String text, String label)? onCopyText;
 
-  /// Opens detected remote paths in literal prompt text.
-  final ValueChanged<String>? onTapPath;
+  /// Opens Markdown links and detected remote paths in the prompt.
+  final MarkdownTapLinkCallback? onTapLink;
+
+  /// Called after copying a code block from the prompt.
+  final ValueChanged<String>? onCopyCode;
 
   /// Expanded collapsible-text part indices for [entry].
   final Set<int> expandedPartIndices;
@@ -748,7 +754,8 @@ class AcpQueuedPromptStackItemSegment extends StatelessWidget {
                 onOpenResource: onOpenResource,
                 onCopyResource: onCopyResource,
                 onCopyText: onCopyText,
-                onTapPath: onTapPath,
+                onTapLink: onTapLink,
+                onCopyCode: onCopyCode,
                 expandedPartIndices: expandedPartIndices,
                 onTogglePartExpanded: onTogglePartExpanded,
                 toggleFocusNodeForPart: toggleFocusNodeForPart,
@@ -794,7 +801,8 @@ class AcpQueuedPromptStack extends StatefulWidget {
     this.onOpenResource,
     this.onCopyResource,
     this.onCopyText,
-    this.onTapPath,
+    this.onTapLink,
+    this.onCopyCode,
     this.expandedPartIndicesForEntry,
     this.onTogglePartExpanded,
     this.toggleFocusNodeForPart,
@@ -867,8 +875,11 @@ class AcpQueuedPromptStack extends StatefulWidget {
   /// Copies full text from a collapsible large-text block and announces label.
   final void Function(String text, String label)? onCopyText;
 
-  /// Opens detected remote paths in literal prompt text.
-  final ValueChanged<String>? onTapPath;
+  /// Opens Markdown links and detected remote paths in the prompt.
+  final MarkdownTapLinkCallback? onTapLink;
+
+  /// Called after copying a code block from the prompt.
+  final ValueChanged<String>? onCopyCode;
 
   /// Returns the expanded collapsible-text part indices for [entry].
   final Set<int> Function(AcpUserPromptEntry entry)?
@@ -1132,7 +1143,8 @@ class _AcpQueuedPromptStackState extends State<AcpQueuedPromptStack> {
                           onOpenResource: widget.onOpenResource,
                           onCopyResource: widget.onCopyResource,
                           onCopyText: widget.onCopyText,
-                          onTapPath: widget.onTapPath,
+                          onTapLink: widget.onTapLink,
+                          onCopyCode: widget.onCopyCode,
                           expandedPartIndices:
                               widget.expandedPartIndicesForEntry?.call(
                                 widget.entries[i],
@@ -1300,7 +1312,8 @@ class _QueuedPromptStackItem extends StatelessWidget {
     this.onOpenResource,
     this.onCopyResource,
     this.onCopyText,
-    this.onTapPath,
+    this.onTapLink,
+    this.onCopyCode,
     this.expandedPartIndices = const <int>{},
     this.onTogglePartExpanded,
     this.toggleFocusNodeForPart,
@@ -1336,7 +1349,8 @@ class _QueuedPromptStackItem extends StatelessWidget {
   final ValueChanged<AcpResourceRef>? onOpenResource;
   final ValueChanged<AcpResourceRef>? onCopyResource;
   final void Function(String text, String label)? onCopyText;
-  final ValueChanged<String>? onTapPath;
+  final MarkdownTapLinkCallback? onTapLink;
+  final ValueChanged<String>? onCopyCode;
   final Set<int> expandedPartIndices;
   final void Function(
     int partIndex, {
@@ -1477,7 +1491,8 @@ class _QueuedPromptStackItem extends StatelessWidget {
       onOpenResource: onOpenResource,
       onCopyResource: onCopyResource,
       onCopyText: onCopyText,
-      onTapPath: onTapPath,
+      onTapLink: onTapLink,
+      onCopyCode: onCopyCode,
     );
 
     final showEditingInActionBar = isMultiple && editing && hasActionSlot;
