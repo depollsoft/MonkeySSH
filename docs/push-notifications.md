@@ -220,12 +220,43 @@ App Check settings differ between the two Android apps:
   recognizes (the default for Play Integrity).
 - **β** (`xyz.depollsoft.monkeyssh.private`) also accepts installs Play does not
   recognize (`appIntegrity.allowUnrecognizedVersion`), so PR previews can opt
-  in. Its Firebase app lists one SHA-256 certificate per way a β build reaches a
-  phone: Play's app signing key (Play tracks), the Internal test certificate
-  from Play Console > Test and release > Internal app sharing, and the upload
-  key, which signs the APKs sent through Firebase App Distribution. App Check
+  in. Its Firebase app lists one SHA-256 certificate per supported
+  distribution channel, covering Play's app signing key (Play tracks), the
+  Internal test certificate from Play Console > Test and release > Internal
+  app sharing, and the upload key for Firebase App Distribution. App Check
   rejects a build whose signing certificate is not on that list with a 403 from
   `ExchangePlayIntegrityToken`, even though Play Integrity itself succeeded.
+
+The **Download APK artifact** link on a PR serves the same release build
+signed with the CI runner's debug key. It still uses Play Integrity, and
+that temporary certificate is outside the registered set. For push tests
+use Play Internal App Sharing or Firebase App Distribution.
+
+#### Diagnosing Android registration
+
+With analytics consent, `android_push_registration` records one outcome per
+attempt. Split by `flavor`, `preview_build`, `provider` and `phase` (`opt_in`,
+`renewal` or `retry`). Retries count separately within a running app. After
+a restart the first renewal counts as `renewal` again. The same preview can
+ship through multiple channels. Its preview flag cannot identify its signer.
+Beta diagnostics show `push android_registration` locally and retain known
+numeric error codes under `push app_check_failed`.
+
+- `app_check_attestation403` means Firebase explicitly reported a failed
+  attestation. Check the install channel, Play recognition policy and
+  registered signing certificates for that flavor. Other App Check 403s
+  are `app_check_forbidden`. Neither reveals the exact Play verdict.
+- For `play_project`, check the Play Console project link. For
+  `play_unavailable`, check the Play Store and Play services versions.
+  For `play_account`, check that an account is signed in to the Play Store.
+- `sdk_backoff` means the SDK deferred a request locally after a failure.
+  Count it separately from server responses. `throttled` covers App Check
+  or Play Integrity rate limiting, and `callable_throttled` means the
+  registration endpoint returned 429.
+- `cleanup_pending` means a previous installation could not be retired.
+  `fcm_unavailable` and `fcm_timeout` precede attestation. For `callable_auth`,
+  check the registration function's App Check verification and replay
+  rejection. The client already obtained a limited-use token.
 
 ### `pushNotify` (HTTPS)
 
@@ -694,13 +725,14 @@ The endpoint is `https://us-central1-monkeyssh.cloudfunctions.net/pushNotify`.
   app was not running is never redelivered) and renews the ticket when it
   changed, when it is a week old, or when a host reports it refused. A ticket
   from a build before FID registration sealed a token, which never matches, so
-  it is renewed at the first start after the update. Each renewal spends
-  an App Check attestation, so a failed renewal is retried from later syncs
-  after 1 minute, then 2, 4 and so on up to an hour. A ticket a host refused is
-  not offered again. After `token_unregistered` the app must unregister from
-  FCM before registering again, because `register()` otherwise reports the
-  cached registration; until that succeeds it keeps retrying rather than
-  sealing the dead FID again.
+  it is renewed at the first start after the update. To conserve App Check
+  quota, a failed renewal retries from later syncs after 1 minute, then 2,
+  4 and so on up to an hour. Test notifications respect this delay. When
+  FCM failed before attestation, resuming can retry after a minute.
+  A ticket a host refused is never offered again. After `token_unregistered`
+  the app must unregister from FCM before registering again, because
+  `register()` otherwise reports the cached registration. Once FCM accepts
+  the unregister, later ticket retries keep the new registration.
 - **Opt out:** wait for any sync in flight, send `push_unregister` to reachable
   hosts and remember the rest for their next attach (deleted saved hosts are
   dropped from that list), turn auto-init off, unregister from FCM and delete

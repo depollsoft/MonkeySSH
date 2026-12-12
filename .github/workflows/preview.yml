@@ -289,6 +289,8 @@ jobs:
             | 🍎 **iOS** | Builds in a separate run; available after a PR preview deploy |
             | 🤖 **Android** | ${{ steps.preview-status.outputs.android-link }} |
 
+            For Android push tests, install via Play Internal App Sharing or Firebase App Distribution. The downloadable APK uses a debug signing key that App Check won't accept.
+
             ### Promote
             Comment `/deploy` on this PR to deploy the current PR head to TestFlight and the Play Store internal track. The deploy workflow reuses these unsigned preview intermediates when their build number is still deployable; otherwise it rebuilds with a newer build number before uploading.
 

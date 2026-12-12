@@ -11,6 +11,7 @@ import '../../app/app_metadata.dart';
 import '../models/agent_catalog.dart';
 import '../models/monetization.dart';
 import 'diagnostics_log_service.dart';
+import 'push/push_registration_outcome.dart';
 import 'settings_service.dart';
 
 /// Compile-time flag that allows Firebase-backed telemetry to initialize.
@@ -708,6 +709,21 @@ class TelemetryService {
         enabled ? 'push_opt_in' : 'push_opt_out',
         const <String, Object?>{},
       );
+
+  /// Records one Android registration attempt, including automatic retries.
+  Future<void> logAndroidPushRegistration({
+    required PushRegistrationPhase phase,
+    required PushRegistrationOutcome outcome,
+  }) => _logEvent('android_push_registration', {
+    'phase': _normalizeToken(phase.name),
+    'outcome': _normalizeToken(outcome.name),
+    'flavor': _allowlistedValue(appFlavor ?? '', const {
+      'private',
+      'production',
+    }),
+    'preview_build': isPreviewBuild,
+    'provider': kDebugMode ? 'debug' : 'play_integrity',
+  });
 
   /// Records explicit system-keyboard toggles from terminal UI.
   Future<void> logSystemKeyboardToggled({required bool visible}) => _logEvent(

@@ -2,8 +2,11 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:drift/native.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart' show appFlavor;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:monkeyssh/app/app_metadata.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/models/host_notifications.dart';
 import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
@@ -14,9 +17,12 @@ import 'package:monkeyssh/domain/services/push/push_event.dart';
 import 'package:monkeyssh/domain/services/push/push_messaging_gateway.dart';
 import 'package:monkeyssh/domain/services/push/push_notification_context.dart';
 import 'package:monkeyssh/domain/services/push/push_notification_service.dart';
+import 'package:monkeyssh/domain/services/push/push_registration_outcome.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
+import 'package:monkeyssh/domain/services/telemetry_service.dart';
 
 import '../../../helpers/recording_diagnostics_logger.dart';
+import '../../../helpers/telemetry_test_fakes.dart';
 
 const _fid = 'cTestFidThatMustNeverBeLogged';
 const _ticket = 'v1.k1.sealed-ticket-that-must-never-be-logged';
@@ -29,6 +35,7 @@ class _FakeGateway implements PushMessagingGateway {
   Exception? unregisterError;
   Exception? deleteError;
   Completer<void>? registrationGate;
+  Completer<void>? ticketGate;
   Exception? autoInitError;
   Exception? autoInitOffError;
   final calls = <String>[];
@@ -101,6 +108,7 @@ class _FakeGateway implements PushMessagingGateway {
     calls.add('register');
     appNotificationFlags.add(appNotifications);
     registrations.add({'fid': fid, 'platform': platform, 'deviceId': deviceId});
+    await ticketGate?.future;
     if (registerError case final Exception error) throw error;
     ticketGeneration++;
     return PushRegistration(
@@ -121,34 +129,6 @@ class _MemorySecretStore implements PushSecretStore {
 
   @override
   Future<void> write(String key, String value) async => values[key] = value;
-}
-
-class _GatedRegisterGateway extends _FakeGateway {
-  _GatedRegisterGateway(this.gate);
-
-  final Completer<void> gate;
-
-  @override
-  Future<PushRegistration> register({
-    required String fid,
-    required String platform,
-    String? deviceId,
-    bool appNotifications = false,
-  }) async {
-    calls.add('register');
-    await gate.future;
-    return super
-        .register(
-          fid: fid,
-          platform: platform,
-          deviceId: deviceId,
-          appNotifications: appNotifications,
-        )
-        .then((registration) {
-          calls.removeLast();
-          return registration;
-        });
-  }
 }
 
 class _ThrowingSecretStore implements PushSecretStore {
@@ -266,16 +246,24 @@ class _MemoryContextStore implements PushNotificationContextStore {
 }
 
 class _Harness {
-  _Harness({_FakeGateway? gateway}) : gateway = gateway ?? _FakeGateway() {
+  _Harness() {
     database = AppDatabase.forTesting(NativeDatabase.memory());
     settings = SettingsService(database);
   }
 
   late final AppDatabase database;
   late final SettingsService settings;
-  final _FakeGateway gateway;
+  final gateway = _FakeGateway();
   final secrets = _MemorySecretStore();
   final logger = RecordingDiagnosticsLogger();
+  final analytics = FakeTelemetryAnalyticsClient();
+  late final telemetry = TelemetryService(
+    status: TelemetryServiceStatus.ready,
+    collectionEnabled: false,
+    diagnosticsLogger: logger,
+    analyticsClient: analytics,
+    crashReporter: FakeTelemetryCrashReporter(),
+  );
   final links = <_FakeLink>[];
   DateTime now = DateTime.utc(2026, 10, 9, 12);
   List<int> Function() hostIds = () => [1, 2, 3];
@@ -316,6 +304,7 @@ class _Harness {
       ),
       settingsServiceProvider.overrideWithValue(settings),
       diagnosticsLoggerProvider.overrideWithValue(logger),
+      telemetryServiceProvider.overrideWithValue(telemetry),
       pushHostLinksProvider.overrideWithValue(() => List.of(links)),
       pushHostIdsProvider.overrideWithValue(() async => hostIds()),
       pushHostSettingsProvider.overrideWithValue(
@@ -521,7 +510,30 @@ void registerDomainServicesPushPushNotificationServiceTests() {
           ..unregisterError = Exception('offline');
         await h.start();
 
-        expect(await h.controller.enable(), PushSetupFailure.appCheckFailed);
+        // No navigation or host changes after the failed opt-in. Only the
+        // periodic sync can finish cleanup while the app stays open.
+        void Function()? tick;
+        Timer? heartbeat;
+        final failure = await runZoned(
+          h.controller.enable,
+          zoneSpecification: ZoneSpecification(
+            createPeriodicTimer: (self, parent, zone, duration, callback) {
+              final timer = parent.createPeriodicTimer(
+                zone,
+                duration,
+                callback,
+              );
+              if (duration == pushPresenceHeartbeatInterval) {
+                heartbeat = timer;
+                tick = () {
+                  if (timer.isActive) callback(timer);
+                };
+              }
+              return timer;
+            },
+          ),
+        );
+        expect(failure, PushSetupFailure.appCheckFailed);
         expect(
           await h.settings.getBool('push_notifications_token_delete_pending'),
           isTrue,
@@ -529,11 +541,111 @@ void registerDomainServicesPushPushNotificationServiceTests() {
 
         h.gateway.calls.clear();
         h.now = h.now.add(pushRegistrationRetryInterval);
-        await h.controller.syncNow();
+        tick?.call();
         await pumpEventQueue();
         expect(h.gateway.calls, ['autoInit:false', 'deleteInstallation']);
+        tick?.call();
+        await pumpEventQueue();
+        expect(heartbeat?.isActive, isFalse);
       },
     );
+
+    test(
+      'Android reports only coarse opted-in registration outcomes',
+      () async {
+        await h.start();
+        h.gateway.registerError = const PushSetupException(
+          PushSetupFailure.appCheckFailed,
+          outcome: PushRegistrationOutcome.appCheckForbidden,
+        );
+        expect(await h.controller.enable(), PushSetupFailure.appCheckFailed);
+        expect(h.analytics.events, isEmpty);
+
+        await h.telemetry.setCollectionEnabled(enabled: true);
+        expect(await h.controller.enable(), PushSetupFailure.appCheckFailed);
+        final event = h.analytics.events.single;
+        expect(event.name, 'android_push_registration');
+        expect(event.parameters, {
+          'phase': 'opt_in',
+          'outcome': 'app_check_forbidden',
+          'flavor': const {'private', 'production'}.contains(appFlavor)
+              ? appFlavor
+              : 'unknown',
+          'preview_build': isPreviewBuild ? 1 : 0,
+          'provider': 'debug',
+        });
+
+        h.gateway.registerError = null;
+        expect(await h.controller.enable(), isNull);
+        h.gateway
+          ..registerError = Exception('$_fid $_ticket $_deviceId')
+          ..fid = 'rotated'
+          ..registered.add('rotated');
+        await pumpEventQueue();
+        h.gateway.registerError = null;
+        h.now = h.now.add(pushRegistrationRetryInterval);
+        await h.controller.syncNow();
+        await pumpEventQueue();
+        final attempts = h.analytics.events.where((e) => e.name == event.name);
+        expect(
+          attempts.map((e) => (e.parameters['phase'], e.parameters['outcome'])),
+          [
+            ('opt_in', 'app_check_forbidden'),
+            ('opt_in', 'success'),
+            ('renewal', 'other'),
+            ('retry', 'success'),
+          ],
+        );
+        h.expectLogsClean();
+
+        await h.telemetry.setCollectionEnabled(enabled: false);
+        h.gateway
+          ..fid = 'rotated-again'
+          ..registered.add('rotated-again');
+        await pumpEventQueue();
+        expect(attempts, hasLength(4));
+      },
+    );
+
+    test(
+      'Android registration events exclude iOS and permission denial',
+      () async {
+        await h.start();
+        await h.telemetry.setCollectionEnabled(enabled: true);
+        h.gateway.permission = false;
+        expect(await h.controller.enable(), PushSetupFailure.permissionDenied);
+        debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+        addTearDown(() => debugDefaultTargetPlatformOverride = null);
+        h.gateway
+          ..permission = true
+          ..fid = null;
+        expect(await h.controller.enable(), PushSetupFailure.tokenUnavailable);
+        expect(h.analytics.events, isEmpty);
+        expect(
+          h.logger.events.map((e) => e.message),
+          isNot(contains('android_registration')),
+        );
+      },
+    );
+
+    test('an FCM timeout stops before App Check', () async {
+      await h.start();
+      await h.telemetry.setCollectionEnabled(enabled: true);
+      final gate = Completer<void>();
+      h.gateway.registrationGate = gate;
+      final result = h.controller.enable();
+      await pumpEventQueue();
+      gate.completeError(TimeoutException(_fid));
+      expect(await result, PushSetupFailure.tokenUnavailable);
+      expect(h.gateway.registrations, isEmpty);
+      expect(h.analytics.events.single.parameters['outcome'], 'fcm_timeout');
+      expect(
+        h.gateway.calls,
+        containsAllInOrder(['autoInit:false', 'unregisterInstallation']),
+      );
+      expect(h.gateway.calls, isNot(contains('deleteInstallation')));
+      h.expectLogsClean();
+    });
 
     test('a missing FID is reported and cleaned up', () async {
       h.gateway.fid = null;
@@ -1674,29 +1786,27 @@ void registerDomainServicesPushPushNotificationServiceTests() {
         'an opt-in finishes a pending installation deletion before registering',
         () async {
           final gate = Completer<void>();
-          final gateway = _GatedRegisterGateway(gate);
-          final harness = _Harness(gateway: gateway);
-          addTearDown(harness.dispose);
-          await harness.settings.setBool(
+          final gateway = h.gateway..ticketGate = gate;
+          await h.settings.setBool(
             'push_notifications_token_delete_pending',
             value: true,
           );
           // The retry at start fails, so the deletion is still pending.
           gateway.deleteError = Exception('offline');
-          await harness.start();
+          await h.start();
           gateway
             ..deleteError = null
             ..calls.clear();
-          final enabling = harness.controller.enable();
+          final enabling = h.controller.enable();
           await pumpEventQueue();
           expect(gateway.calls, contains('register'));
           // A heartbeat during the opt-in must not delete the new registration.
-          harness.now = harness.now.add(pushRegistrationRetryMax);
-          await harness.controller.syncNow();
+          h.now = h.now.add(pushRegistrationRetryMax);
+          await h.controller.syncNow();
           await pumpEventQueue();
           gate.complete();
           await enabling;
-          await harness.controller.syncNow();
+          await h.controller.syncNow();
           await pumpEventQueue();
           expect(
             gateway.calls.where((call) => call == 'deleteInstallation'),
@@ -1707,12 +1817,10 @@ void registerDomainServicesPushPushNotificationServiceTests() {
             lessThan(gateway.calls.indexOf('registerInstallation')),
           );
           expect(
-            await harness.settings.getBool(
-              'push_notifications_token_delete_pending',
-            ),
+            await h.settings.getBool('push_notifications_token_delete_pending'),
             isFalse,
           );
-          expect(harness.state.enabled, isTrue);
+          expect(h.state.enabled, isTrue);
         },
       );
 
@@ -1727,10 +1835,15 @@ void registerDomainServicesPushPushNotificationServiceTests() {
           h.gateway.deleteError = Exception('offline');
           await h.start();
           h.gateway.calls.clear();
+          await h.telemetry.setCollectionEnabled(enabled: true);
 
           expect(
             await h.controller.enable(),
             PushSetupFailure.tokenUnavailable,
+          );
+          expect(
+            h.analytics.events.single.parameters['outcome'],
+            'cleanup_pending',
           );
           // The old FID is never registered again under a new device key, and
           // the failed opt-in keeps trying to delete it rather than unregister.
@@ -1792,6 +1905,183 @@ void registerDomainServicesPushPushNotificationServiceTests() {
         },
       );
 
+      for (final (event, callback, resume) in [
+        ('callback', true, false),
+        ('resume', false, true),
+        ('callback and resume', true, true),
+        ('duplicate callback', false, false),
+      ]) {
+        test('FID $event during attestation is reconciled once', () async {
+          await h.start();
+          await h.controller.enable();
+          final gate = Completer<void>();
+          h.gateway
+            ..ticketGate = gate
+            ..fid = 'fid-b'
+            ..registered.add('fid-b');
+          await pumpEventQueue();
+          expect(h.gateway.registrations.last['fid'], 'fid-b');
+
+          // FCM may repeat the registration being sealed or report a new one.
+          h.gateway.registered.add('fid-b');
+          if (callback || resume) h.gateway.fid = 'fid-c';
+          if (callback) h.gateway.registered.add('fid-c');
+          if (resume) {
+            h.controller
+              ..reportVisibility(foreground: false)
+              ..reportVisibility(foreground: true);
+          }
+          await pumpEventQueue();
+          gate.complete();
+          await pumpEventQueue();
+          await h.controller.syncNow();
+          await pumpEventQueue();
+          expect(h.gateway.registrations.map((r) => r['fid']), [
+            _fid,
+            'fid-b',
+            if (callback || resume) 'fid-c',
+          ]);
+        });
+      }
+
+      test('correcting a fast clock cannot stall renewal retries', () async {
+        await h.start();
+        await h.controller.enable();
+        h.now = h.now.add(const Duration(days: 1));
+        h.gateway
+          ..registerError = const PushSetupException(
+            PushSetupFailure.appCheckFailed,
+          )
+          ..fid = 'fid-b'
+          ..registered.add('fid-b');
+        await pumpEventQueue();
+        expect(h.gateway.registrations, hasLength(2));
+        h.gateway.registerError = null;
+        h.now = h.now.subtract(const Duration(days: 1));
+        await h.controller.syncNow();
+        await pumpEventQueue();
+        h.now = h.now.add(pushRegistrationRetryInterval);
+        await h.controller.syncNow();
+        await pumpEventQueue();
+        expect(h.gateway.registrations, hasLength(3));
+      });
+
+      test('an overdue ticket waits after failure even on resume', () async {
+        await h.start();
+        await h.controller.enable();
+        h.gateway.registerError = const PushSetupException(
+          PushSetupFailure.appCheckFailed,
+        );
+        h.now = h.now.add(pushTicketRefreshAge);
+        await h.restart();
+        expect(h.gateway.registrations, hasLength(2));
+
+        h.controller
+          ..reportVisibility(foreground: false)
+          ..reportVisibility(foreground: true);
+        await pumpEventQueue();
+        expect(h.gateway.registrations, hasLength(2));
+
+        // Opting out and back in clears the old renewal delay.
+        await h.controller.disable();
+        h.gateway.registerError = null;
+        expect(await h.controller.enable(), isNull);
+        h.gateway
+          ..fid = 'fid-new'
+          ..registered.add('fid-new');
+        await pumpEventQueue();
+        expect(h.gateway.registrations, hasLength(4));
+      });
+
+      test(
+        'a duplicate refusal during repair does not tear down FCM twice',
+        () async {
+          await h.start();
+          await h.controller.enable();
+          final gate = Completer<void>();
+          h.gateway.ticketGate = gate;
+          final link = _FakeLink(connectionId: 10, hostId: 1)
+            ..registerResult = 'token_unregistered'
+            ..testResult = 'unregistered';
+          h.links.add(link);
+          await h.controller.syncNow();
+          await pumpEventQueue();
+          expect(h.gateway.registrations, hasLength(2));
+          expect(
+            await h.controller.sendTest(),
+            PushTestOutcome.registrationRejected,
+          );
+          gate.complete();
+          await pumpEventQueue();
+          expect(h.state.registeredHostIds, {1});
+          await h.controller.syncNow();
+          await pumpEventQueue();
+          expect(
+            h.gateway.calls.where((c) => c == 'unregisterInstallation'),
+            hasLength(1),
+          );
+          expect(h.gateway.registrations, hasLength(2));
+        },
+      );
+
+      test(
+        'resume can retry FCM sooner when no attestation was attempted',
+        () async {
+          await h.start();
+          await h.controller.enable();
+          h.gateway
+            ..fid = null
+            ..registered.add('fid-b');
+          await pumpEventQueue();
+          h.now = h.now.add(pushRegistrationRetryInterval);
+          await h.controller.syncNow();
+          await pumpEventQueue();
+          h.gateway.fid = 'fid-b';
+          h.now = h.now.add(pushRegistrationRetryInterval);
+          await h.controller.syncNow();
+          await pumpEventQueue();
+          expect(h.gateway.registrations, hasLength(1));
+          h.controller
+            ..reportVisibility(foreground: false)
+            ..reportVisibility(foreground: true);
+          await pumpEventQueue();
+          expect(h.gateway.registrations, hasLength(2));
+        },
+      );
+
+      test('a ticket retry keeps a repaired FCM registration', () async {
+        await h.start();
+        await h.controller.enable();
+        h.gateway.registerError = const PushSetupException(
+          PushSetupFailure.appCheckFailed,
+        );
+        h.links.add(
+          _FakeLink(connectionId: 10, hostId: 1)
+            ..registerResult = 'token_unregistered',
+        );
+        await h.controller.syncNow();
+        await pumpEventQueue();
+        expect(h.gateway.registrations, hasLength(2));
+
+        h.gateway.registerError = null;
+        h.links.single.testResult = 'unregistered';
+        expect(
+          await h.controller.sendTest(),
+          PushTestOutcome.registrationRejected,
+        );
+        await pumpEventQueue();
+        expect(h.gateway.registrations, hasLength(2));
+        h.now = h.now.add(pushRegistrationRetryInterval);
+        await h.controller.syncNow();
+        await pumpEventQueue();
+        expect(h.gateway.registrations, hasLength(3));
+        expect(
+          h.gateway.calls.where((c) => c == 'unregisterInstallation'),
+          hasLength(1),
+        );
+        expect(h.state.registeredHostIds, {1});
+      });
+
       test('ticket renewal retries back off', () async {
         final link = _FakeLink(connectionId: 10, hostId: 1);
         h.links.add(link);
@@ -1810,17 +2100,33 @@ void registerDomainServicesPushPushNotificationServiceTests() {
         expect(attempts(), 1);
         Future<void> after(Duration delay) async {
           h.now = h.now.add(delay);
+          // Both resume checks and FCM callbacks used to force a retry,
+          // bypassing the delay a heartbeat alone would respect.
+          h.controller
+            ..reportVisibility(foreground: false)
+            ..reportVisibility(foreground: true);
+          h.gateway.registered.add('fid-rotated');
           await h.controller.syncNow();
           await pumpEventQueue();
         }
 
+        await after(Duration.zero);
+        expect(attempts(), 1);
         await after(pushRegistrationRetryInterval);
         expect(attempts(), 2);
         // The next wait is twice as long.
+        h.gateway.registerError = null;
         await after(pushRegistrationRetryInterval);
         expect(attempts(), 2);
         await after(pushRegistrationRetryInterval);
         expect(attempts(), 3);
+
+        // Success clears the delay for a new rotation.
+        h.gateway
+          ..fid = 'fid-new'
+          ..registered.add('fid-new');
+        await pumpEventQueue();
+        expect(h.gateway.registrations.last['fid'], 'fid-new');
       });
 
       test('a reconnected terminal still counts as viewed', () async {
