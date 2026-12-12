@@ -2575,7 +2575,12 @@ void registerTmuxWindowNavigatorTests() {
         // A window that rang and posted a notification in one snapshot is one
         // event: it gets one notification, in its slot, with the program's
         // text rather than the generic bell.
-        TmuxWindow ringing(String id, List<String> payloads) => TmuxWindow(
+        TmuxWindow ringing(
+          String id,
+          List<String> payloads, {
+          int? bellSequence,
+        }) => TmuxWindow(
+          bellSequence: bellSequence,
           index: int.parse(id.substring(1)),
           id: id,
           name: 'agent',
@@ -3318,7 +3323,7 @@ void registerTmuxWindowNavigatorTests() {
             updates.add(enabled.withMuteUntil(clock.now().add(duration)));
             await tester.pumpAndSettle();
             final muted = [
-              ringing('@2', []),
+              ringing('@2', [], bellSequence: 1),
               agent('@3', ['9;Muted']),
             ];
             await show(tester, muted);
@@ -3329,15 +3334,14 @@ void registerTmuxWindowNavigatorTests() {
             await show(tester, muted);
             expect(notifications.shown, isEmpty);
             final fresh = [
-              ...muted,
-              ringing('@4', []),
-              agent('@5', ['9;New']),
+              ringing('@2', [], bellSequence: 2),
+              agent('@3', ['9;Muted', '9;New']),
             ];
             await show(tester, fresh);
             await show(tester, fresh);
             expect(
               notifications.shown.map((n) => n.windowId),
-              unorderedEquals(['@4', '@5']),
+              unorderedEquals(['@2', '@3']),
             );
           },
         );

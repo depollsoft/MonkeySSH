@@ -28,6 +28,7 @@ const (
 	// unreadable and never write it. A version 2 file reads as is; its
 	// records predate the events list and want everything. A version 1 file
 	// reads as empty; its records named no session and received nothing.
+	pushStateEventsVersion = 3
 	pushStateSchemaVersion = 4
 	pushStateFileMode      = 0o600
 	pushStateDirMode       = 0o700
@@ -365,7 +366,7 @@ func readPushStateFile(path string) (pushStateFile, error) {
 	if parsed.Version > pushStateSchemaVersion {
 		return empty, errPushStateVersion
 	}
-	if parsed.Version == 2 || parsed.Version == 3 {
+	if parsed.Version == 2 || parsed.Version == pushStateEventsVersion {
 		// Already session-scoped, with no active mute. Version 2 records
 		// want every event until the app registers them again.
 		parsed.Version = pushStateSchemaVersion
@@ -524,7 +525,16 @@ func (st *pushStore) mutate(change func(state *pushStateFile, now time.Time) boo
 		st.setStateLocked(state)
 		return nil
 	}
-	state.Version = pushStateSchemaVersion
+	// A version 4 file stops older running servers from sending anything.
+	// Keep the shared file compatible whenever no deadline needs protecting.
+	state.Version = pushStateEventsVersion
+	for i := range state.Devices {
+		if state.Devices[i].MutedUntilMs > now.UnixMilli() {
+			state.Version = pushStateSchemaVersion
+		} else {
+			state.Devices[i].MutedUntilMs = 0
+		}
+	}
 	if _, err := ensurePushSalt(&state); err != nil {
 		return err
 	}

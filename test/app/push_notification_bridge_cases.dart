@@ -205,6 +205,7 @@ Future<(_Gateway, _Controller, GoRouter)> _pump(
   PushNavigationTarget? target,
   HostNotificationPrefs prefs = const HostNotificationPrefs(),
   Future<HostNotificationPrefs> Function(int)? readPrefs,
+  Stream<HostNotificationPrefs> Function(int)? watchPrefs,
   bool terminalNotifications = true,
   LocalNotificationService? notifications,
   Stream<MonkeyMuxSessionWindowState>? windowStates,
@@ -223,6 +224,9 @@ Future<(_Gateway, _Controller, GoRouter)> _pump(
         authStateProvider.overrideWith(_UnlockedAuth.new),
         hostNotificationPrefsReaderProvider.overrideWithValue(
           readPrefs ?? (_) async => prefs,
+        ),
+        hostNotificationPrefsProvider.overrideWith(
+          (ref, id) => watchPrefs?.call(id) ?? Stream.value(prefs),
         ),
         terminalNotificationsNotifierProvider.overrideWith(
           () => _TerminalNotifications(enabled: terminalNotifications),
@@ -615,6 +619,37 @@ void registerAppPushNotificationBridgeTests() {
       gateway.messages.add(_message);
       await tester.pumpAndSettle();
       expect(find.text(pushForegroundMessage(native.kind)), findsOneWidget);
+    });
+
+    testWidgets('muting a queued host keeps the other request visible', (
+      tester,
+    ) async {
+      final edits = StreamController<HostNotificationPrefs>();
+      addTearDown(edits.close);
+      final (gateway, controller, _) = await _pump(
+        tester,
+        target: target,
+        watchPrefs: (id) => id == 5 ? edits.stream : const Stream.empty(),
+      );
+      gateway.messages.add(_message);
+      await tester.pumpAndSettle();
+      controller.target = const PushNavigationTarget(
+        hostId: 5,
+        kind: PushEventKind.input,
+      );
+      gateway.messages.add(_message);
+      await tester.pumpAndSettle();
+      edits.add(
+        const HostNotificationPrefs().withMuteUntil(
+          DateTime.now().add(const Duration(hours: 1)),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text(pushForegroundMessage(target.kind)), findsOneWidget);
+      ScaffoldMessenger.of(tester.element(find.byType(Scaffold)))
+          .hideCurrentSnackBar();
+      await tester.pumpAndSettle();
+      expect(find.byType(SnackBar), findsNothing);
     });
 
     testWidgets('viewing a queued turn leaves the current snackbar alone', (

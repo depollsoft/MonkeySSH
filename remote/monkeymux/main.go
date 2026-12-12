@@ -817,6 +817,7 @@ type windowSnapshot struct {
 	CurrentPath               string                    `json:"currentPath,omitempty"`
 	PanePid                   int                       `json:"panePid,omitempty"`
 	Flags                     string                    `json:"flags,omitempty"`
+	BellSeq                   uint64                    `json:"bellSeq,omitempty"`
 	PaneTitle                 string                    `json:"paneTitle,omitempty"`
 	AgentTool                 string                    `json:"agentTool,omitempty"`
 	AgentToolConfirmed        bool                      `json:"agentToolConfirmed,omitempty"`
@@ -1254,6 +1255,7 @@ type muxWindow struct {
 	mouseTrackingProcessID               int
 	themeRefreshModeProcessID            int
 	alert                                bool
+	bellSeq                              uint64
 	closed                               bool
 	closing                              bool
 	restarting                           bool
@@ -6670,7 +6672,6 @@ func (s *muxServer) handleWindowOutputForWindow(target *muxWindow, windowID stri
 		s.activeID == windowID && s.attachCountLocked() > 0
 	window.visibility.potentiallyVisible = s.windowPotentiallyVisibleLocked(window)
 	window.kittyClipboard.route = s.kittyClipboardRouteLocked(window)
-	wasAlert := window.alert
 	wasNotificationOscSeq := window.notificationOscSeq
 	// PTY output may contain real work even during a resize redraw pause.
 	// Replaying retained bytes bypasses this path and must not count as activity.
@@ -6738,6 +6739,7 @@ func (s *muxServer) handleWindowOutputForWindow(target *muxWindow, windowID stri
 		maxAttachSequence = s.nextAttachSequence
 	} else if terminalBell {
 		window.alert = true
+		window.bellSeq++
 	}
 	// Desktop notification escapes from a background window never reach the
 	// attached terminal, so without this they would be lost silently — the
@@ -6817,7 +6819,7 @@ func (s *muxServer) handleWindowOutputForWindow(target *muxWindow, windowID stri
 		)
 	}
 	if before != after ||
-		(!wasAlert && window.alert) ||
+		(terminalBell && window.alert) ||
 		window.notificationOscSeq != wasNotificationOscSeq ||
 		window.lastBroadcast.IsZero() ||
 		now.Sub(window.lastBroadcast) >= windowUpdateMinInterval {
@@ -10862,6 +10864,7 @@ func (s *muxServer) snapshotLocked(window *muxWindow) windowSnapshot {
 		CurrentPath:               window.cwd,
 		PanePid:                   window.metadataProcessIDLocked(),
 		Flags:                     flags,
+		BellSeq:                   window.bellSeq,
 		PaneTitle:                 window.paneTitle,
 		AgentTool:                 window.agentToolLocked(),
 		AgentToolConfirmed:        window.agentToolConfirmedLocked(),

@@ -767,10 +767,12 @@ void registerDomainServicesMonkeymuxServiceTests() {
           'currentCommand': 'claude',
           'panePid': 4321,
           'flags': '#',
+          'bellSeq': 2,
         });
 
         expect(window, isNotNull);
-        expect(window!.flags, '#');
+        expect(window!.bellSequence, 2);
+        expect(window.flags, '#');
         expect(window.hasAlert, isTrue);
       });
 

@@ -285,7 +285,7 @@ func present(_ json: String, hosts: [String: String] = ["h": "Box"]) -> PushNoti
 do {
   let json = """
     {"v":1,"seed":"\(encode(deviceSeed))","hosts":{"h":"Box"},
-     "allow":{"h":["attention","bell"]},"mutedUntilMs":{"h":100000}}
+     "allow":{"h":["attention","bell",42],"invalid":7},"mutedUntilMs":{"h":100000}}
     """
   let prefs = PushNotificationContext(json: Data(json.utf8))!
   func quiet(_ kind: String, at seconds: TimeInterval, alert: [String] = []) -> Bool? {

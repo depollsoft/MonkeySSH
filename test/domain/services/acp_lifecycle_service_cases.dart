@@ -4,6 +4,7 @@ import 'dart:async';
 
 import 'package:clock/clock.dart';
 import 'package:drift/native.dart';
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/models/acp_elicitation.dart';
@@ -579,6 +580,74 @@ void registerDomainServicesAcpLifecycleServiceTests() {
         });
       },
     );
+
+    test('mute expiry only reminds for still-pending background approvals', () {
+      fakeAsync((async) {
+        final initial = fakeAcpSession();
+        final fakeManager = FakeAcpSessionManager(sessions: [initial]);
+        final notifications = _RecordingAcpNotificationService();
+        const duration = Duration(minutes: 15);
+        var prefs = const HostNotificationPrefs().withMuteUntil(
+          clock.now().add(duration),
+        );
+        final observer = AcpLifecycleService(
+          sessionManager: fakeManager,
+          hasActiveSshSession: (_) => true,
+          notificationService: notifications,
+          resolveNotificationPrefs: (_) async => prefs,
+          diagnostics: const NoopDiagnosticsLogger(),
+        )..start();
+        unawaited(observer.handleBackground());
+        async.flushMicrotasks();
+        void request(String id) {
+          fakeManager.emit(
+            AcpSessionManagerState(
+              sessions: [
+                initial.copyWith(
+                  pendingPermissions: [
+                    AcpPendingPermission(
+                      requestKey: id,
+                      sessionId: initial.key.acpSessionId,
+                      toolCallId: id,
+                      options: const [],
+                      requestedAt: clock.now(),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          );
+          async.flushMicrotasks();
+        }
+
+        request('pending');
+        expect(notifications.calls, isEmpty);
+        prefs = prefs.withMuteUntil(clock.now().add(duration * 2));
+        async.elapse(duration);
+        expect(notifications.calls, isEmpty);
+        async.elapse(duration);
+        expect(
+          notifications.calls.single.payload.kind,
+          AcpNotificationKind.permission,
+        );
+        fakeManager.emit(AcpSessionManagerState(sessions: [initial]));
+        async.flushMicrotasks();
+        prefs = prefs.withMuteUntil(clock.now().add(duration));
+        request('withdrawn');
+        fakeManager.emit(AcpSessionManagerState(sessions: [initial]));
+        async.elapse(duration);
+        expect(notifications.calls, hasLength(1));
+        prefs = prefs.withMuteUntil(clock.now().add(duration));
+        request('locked');
+        unawaited(observer.handleAuthLocked());
+        async.elapse(duration);
+        expect(notifications.calls, hasLength(1));
+        unawaited(observer.dispose());
+        unawaited(fakeManager.dispose());
+        notifications.dispose();
+        async.flushMicrotasks();
+      });
+    });
 
     test('a new elicitation raises a content-free input alert', () async {
       final key = fakeAcpKey();

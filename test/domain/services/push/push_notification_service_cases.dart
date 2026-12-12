@@ -199,6 +199,7 @@ class _FakeLink implements PushHostLink {
   /// Whether the helper applies registration events (0.1.233+) and echoes
   /// them on push_registered.
   bool filtersEvents = true;
+  bool loseRegisterReply = false;
 
   /// Whether push_unregister fails, as when the connection drops mid-way.
   bool failUnregister = false;
@@ -227,6 +228,7 @@ class _FakeLink implements PushHostLink {
     }
     if (command['type'] == 'push_register') {
       await registerGate?.future;
+      if (loseRegisterReply) throw StateError('registration reply lost');
       final result = registerResult;
       if (result != null) {
         registerResult = null;
@@ -251,9 +253,11 @@ class _FakeLink implements PushHostLink {
 class _MemoryContextStore implements PushNotificationContextStore {
   String? stored;
   int writes = 0;
+  Completer<void>? writeGate;
 
   @override
   Future<void> write(String encoded) async {
+    await writeGate?.future;
     stored = encoded;
     writes++;
   }
@@ -790,6 +794,87 @@ void registerDomainServicesPushPushNotificationServiceTests() {
           link.commands.lastWhere((command) => command['type'] == type)['push']!
               as Map<String, Object?>;
 
+      test(
+        'an unrelated blocked SSH sync cannot delay the device mute',
+        () async {
+          await h.start();
+          await h.controller.enable();
+          await h.controller.syncNow();
+          final gate = Completer<void>();
+          final link = _FakeLink(connectionId: 10, hostId: 1)
+            ..registerGate = gate;
+          h.links.add(link);
+          final blocked = h.controller.syncNow();
+          try {
+            await pumpEventQueue();
+            expect(link.types, contains('push_register'));
+            final until = h.now.add(const Duration(hours: 1));
+            await h.editHost(
+              2,
+              const HostNotificationPrefs().withMuteUntil(until),
+            );
+            final cached = PushNotificationContext.decode(h.context.stored)!;
+            final host = cached.hostIds.keys.singleWhere(
+              (ref) => cached.hostIds[ref] == 2,
+            );
+            expect(cached.mutedUntilMs[host], until.millisecondsSinceEpoch);
+          } finally {
+            gate.complete();
+            await blocked;
+          }
+          await h.controller.disable();
+          expect(h.context.stored, isNull);
+        },
+      );
+
+      test('opt-out removes a mute context write still in flight', () async {
+        await h.start();
+        await h.controller.enable();
+        await h.controller.syncNow();
+        final gate = Completer<void>();
+        h.context.writeGate = gate;
+        await h.editHost(
+          1,
+          const HostNotificationPrefs().withMuteUntil(
+            h.now.add(const Duration(hours: 1)),
+          ),
+        );
+        final disabled = h.controller.disable();
+        await pumpEventQueue();
+        gate.complete();
+        await disabled;
+        await pumpEventQueue();
+        expect(h.context.stored, isNull);
+        expect(h.state.enabled, isFalse);
+      });
+
+      test(
+        'early unmute replaces a registration whose reply was lost',
+        () async {
+          final link = _FakeLink(connectionId: 10, hostId: 1);
+          h.links.add(link);
+          await h.start();
+          await h.controller.enable();
+          await h.controller.syncNow();
+          link.loseRegisterReply = true;
+          await h.editHost(
+            1,
+            const HostNotificationPrefs().withMuteUntil(
+              h.now.add(const Duration(hours: 1)),
+            ),
+          );
+          await h.controller.syncNow();
+          expect(lastOf(link, 'push_register')['events'], isEmpty);
+          link.loseRegisterReply = false;
+          await h.editHost(1, const HostNotificationPrefs());
+          await h.controller.syncNow();
+          expect(
+            lastOf(link, 'push_register')['events'],
+            const HostNotificationPrefs().pushEvents,
+          );
+        },
+      );
+
       test('mute, edits, expiry and early unmute refresh registration and cached context', () async {
         final link = _FakeLink(connectionId: 10, hostId: 1);
         h.links.add(link);
@@ -804,7 +889,10 @@ void registerDomainServicesPushPushNotificationServiceTests() {
         Map<String, Object?> registration() => lastOf(link, 'push_register');
         final hostRef = registration()['hostRef']! as String;
         expect(registration()['events'], isEmpty);
-        expect(registration()['mutedUntilMs'], until.millisecondsSinceEpoch);
+        expect(
+          registration()['muteForMs'],
+          const Duration(hours: 1).inMilliseconds,
+        );
         expect(registration()['resumeEvents'], [
           'attention',
           'finished',
@@ -812,9 +900,14 @@ void registerDomainServicesPushPushNotificationServiceTests() {
         ]);
         expect(h.state.disabledHostIds, isEmpty);
 
+        h.now = h.now.add(const Duration(minutes: 45));
         final changed = muted.withPreset(HostNotificationPreset.attention);
         await h.editHost(1, changed);
         await h.controller.syncNow();
+        expect(
+          registration()['muteForMs'],
+          const Duration(minutes: 15).inMilliseconds,
+        );
         expect(registration()['resumeEvents'], ['attention']);
         expect(registration()['events'], isEmpty);
         final cached = PushNotificationContext.decode(h.context.stored)!;
@@ -831,7 +924,7 @@ void registerDomainServicesPushPushNotificationServiceTests() {
         h.now = until;
         await h.controller.syncNow();
         expect(registration()['events'], ['attention']);
-        expect(registration().containsKey('mutedUntilMs'), isFalse);
+        expect(registration().containsKey('muteForMs'), isFalse);
 
         await h.editHost(
           1,
@@ -904,6 +997,24 @@ void registerDomainServicesPushPushNotificationServiceTests() {
           expect(link.types, contains('push_register'));
         },
       );
+
+      test('a mute takes back a legacy unfiltered registration even with every kind on', () async {
+        final link = _FakeLink(connectionId: 10, hostId: 1)
+          ..filtersEvents = false;
+        h.links.add(link);
+        h.hostPrefs[1] = const HostNotificationPrefs().withMuteUntil(
+          h.now.add(const Duration(minutes: 15)),
+        );
+        await h.start();
+        await h.controller.enable();
+        await h.controller.syncNow();
+        expect(lastOf(link, 'push_register')['events'], isEmpty);
+        expect(
+          link.types,
+          containsAllInOrder(['push_register', 'push_unregister']),
+        );
+        expect(h.state.registeredHostIds, isEmpty);
+      });
 
       test('a helper that cannot filter is not left sending what was turned '
           'off', () async {
@@ -1039,15 +1150,13 @@ void registerDomainServicesPushPushNotificationServiceTests() {
         h.controller.reportVisibility(foreground: false);
         await h.controller.syncNow();
 
-        expect(
-          lastOf(link, 'push_register')['mutedUntilMs'],
-          until.millisecondsSinceEpoch,
-        );
+        expect(lastOf(link, 'push_register')['muteForMs'], 1000);
         final presence = lastOf(link, 'push_presence');
         expect(presence['local'], isTrue);
         expect(presence['alerts'], isTrue);
         expect(presence['notices'], isTrue);
         expect(presence['bridges'], [bridge]);
+        expect(presence['hostRef'], lastOf(link, 'push_register')['hostRef']);
         expect(
           HostNotificationKind.values.where(
             (kind) => prefs.allows(kind, now: h.now),

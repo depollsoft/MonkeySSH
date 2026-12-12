@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:clock/clock.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/services/local_notification_service.dart';
@@ -230,29 +231,37 @@ void registerDomainServicesPushPushBackgroundMessageTests() {
     test(
       'Android drops a stale approval push only for the muted host',
       () async {
+        final until = DateTime.utc(2027);
         final stored = PushNotificationContext(
           seed: device.seed,
           hosts: const {},
-          mutedUntilMs: {
-            'one': DateTime.now()
-                .add(const Duration(hours: 1))
-                .millisecondsSinceEpoch,
-          },
+          mutedUntilMs: {'one': until.millisecondsSinceEpoch},
         ).encode();
-        for (final host in ['one', 'two']) {
+        Future<int> posts(String host, String kind) async {
           final payload = await seal({
             'v': 1,
             'hostRef': host,
-            'kind': 'permission',
+            'kind': kind,
             'ts': 1,
           });
-          final posts = await show({
+          return (await show({
             'v': '1',
             'p': payload,
-            'k': 'permission',
-          }, context: stored);
-          expect(posts, hasLength(host == 'one' ? 0 : 1));
+            'k': kind,
+          }, context: stored)).length;
         }
+
+        await withClock(
+          Clock.fixed(until.subtract(const Duration(milliseconds: 1))),
+          () async {
+            expect(await posts('one', 'permission'), 0);
+            expect(await posts('two', 'permission'), 1);
+            expect(await posts('one', 'test'), 1);
+          },
+        );
+        await withClock(Clock.fixed(until), () async {
+          expect(await posts('one', 'permission'), 1);
+        });
       },
     );
 

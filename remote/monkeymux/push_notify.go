@@ -267,7 +267,8 @@ type pushControlRequest struct {
 	// (pushEventCategories); absent means all of them.
 	Events *[]string `json:"events,omitempty"`
 	// Older helpers see empty Events. ResumeEvents holds the actual choices.
-	MutedUntilMs int64     `json:"mutedUntilMs,omitempty"`
+	MutedUntilMs int64     `json:"mutedUntilMs,omitempty"` // initial 0.1.311 previews
+	MuteForMs    int64     `json:"muteForMs,omitempty"`
 	ResumeEvents *[]string `json:"resumeEvents,omitempty"`
 	Foreground   bool      `json:"foreground,omitempty"`
 	// Local reports that the app is alive in the background with this attach.
@@ -301,9 +302,10 @@ type pushControlResult struct {
 
 // pushPresence is what one device last told this server about itself.
 type pushPresence struct {
-	clientID   string
-	foreground bool
-	local      bool
+	clientID     string
+	foreground   bool
+	local        bool
+	localHostRef string
 	// localBells and localNotices say the backgrounded app raises a window's
 	// bell alerts and desktop notifications itself.
 	localBells   bool
@@ -563,8 +565,15 @@ func (s *muxServer) pushControlResponse(request controlMessage) controlResponse 
 			HostRef:   strings.TrimSpace(push.HostRef),
 			Events:    normalizePushEvents(push.Events),
 		}
-		if push.MutedUntilMs > 0 {
-			record.MutedUntilMs = push.MutedUntilMs
+		if push.MuteForMs > 0 || push.MutedUntilMs > 0 {
+			// Anchor the remaining duration to this machine's clock. The
+			// first preview sent only an absolute deadline.
+			now := notifier.now().UnixMilli()
+			remaining := push.MuteForMs
+			if remaining <= 0 {
+				remaining = max(0, push.MutedUntilMs-now)
+			}
+			record.MutedUntilMs = now + min(remaining, (24*time.Hour).Milliseconds())
 			if push.ResumeEvents != nil {
 				record.Events = normalizePushEvents(push.ResumeEvents)
 			}
@@ -1009,6 +1018,7 @@ func (n *pushNotifier) recordPresence(
 	presence.clientID = clientID
 	presence.foreground = foreground
 	presence.local = report.Local && !foreground
+	presence.localHostRef = report.HostRef
 	presence.localBells = presence.local && report.Alerts
 	notices := report.Alerts
 	if report.Notices != nil {
@@ -1057,6 +1067,7 @@ func (n *pushNotifier) attendingLocked(
 // device would be told about, and the app must cover each of them. The claim
 // lapses after pushLocalTTL.
 func (n *pushNotifier) coveredLocallyLocked(
+	devices []pushDeviceRecord,
 	deviceID string,
 	kind string,
 	bridgeID string,
@@ -1069,6 +1080,14 @@ func (n *pushNotifier) coveredLocallyLocked(
 		now.Sub(presence.reportedAt) > pushLocalTTL ||
 		!view.attached[presence.clientID] {
 		return false
+	}
+	// Presence is per device and session, but a mute is per saved host.
+	// A muted listener cannot cover an unmuted alias of this same session.
+	for _, record := range devices {
+		if record.DeviceID == deviceID && record.HostRef == presence.localHostRef &&
+			record.MutedUntilMs > now.UnixMilli() {
+			return false
+		}
 	}
 	if kind == pushKindAlert {
 		if alerts == 0 ||
@@ -1757,7 +1776,7 @@ func (s *muxServer) raisePush(windowID string, kind string, chat pushNativeChat,
 			continue
 		}
 		wanted := device.wantedAlerts(alerts)
-		if notifier.coveredLocallyLocked(device.DeviceID, kind, chat.BridgeID, wanted, view, now) {
+		if notifier.coveredLocallyLocked(devices, device.DeviceID, kind, chat.BridgeID, wanted, view, now) {
 			notifier.noteWindowPushedLocked(device.DeviceID, windowID, device.HostRef, now)
 			notifier.deferLocked(pushDeferred{
 				deviceID: device.DeviceID,
@@ -1837,7 +1856,7 @@ func (s *muxServer) raisePushAttention(
 		if notifier.attendingLocked(device.DeviceID, windowID, chat, view, now) {
 			continue
 		}
-		if notifier.coveredLocallyLocked(device.DeviceID, kind, chat.BridgeID, 0, view, now) {
+		if notifier.coveredLocallyLocked(devices, device.DeviceID, kind, chat.BridgeID, 0, view, now) {
 			notifier.noteWindowPushedLocked(device.DeviceID, windowID, device.HostRef, now)
 			continue
 		}
@@ -2556,7 +2575,7 @@ func (s *muxServer) flushPushDeferred() {
 		if _, closed := notifier.closedWindows[event.windowID]; closed {
 			continue
 		}
-		if notifier.coveredLocallyLocked(event.deviceID, event.kind, event.chat.BridgeID, event.alerts, view, now) {
+		if notifier.coveredLocallyLocked(devices, event.deviceID, event.kind, event.chat.BridgeID, event.alerts, view, now) {
 			kept = append(kept, event)
 			continue
 		}

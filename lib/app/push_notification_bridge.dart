@@ -662,6 +662,18 @@ class _PushNotificationBridgeState
     _navigation.add(_PushTap(target));
   }
 
+  bool _allowed(PushNavigationTarget target, HostNotificationPrefs prefs) =>
+      pushKindAllowedByHost(
+        target.kind,
+        ref.read(terminalNotificationsNotifierProvider)
+            ? prefs
+            : prefs.withKind(
+                HostNotificationKind.shellNotifications,
+                enabled: false,
+              ),
+        alertCategories: target.alertCategories,
+      );
+
   Future<void> _handleForegroundMessage(PushRemoteMessage message) async {
     if (message.encryptedPayload == null) return;
     final arrivedDuringAwait = <MonkeyMuxSessionWindowState>[];
@@ -697,21 +709,9 @@ class _PushNotificationBridgeState
         target.hostId,
       );
       if (!mounted) return;
-      // The app-wide switch for program notifications turns them off for
-      // every host, as it does for registrations.
-      final effective = ref.read(terminalNotificationsNotifierProvider)
-          ? prefs
-          : prefs.withKind(
-              HostNotificationKind.shellNotifications,
-              enabled: false,
-            );
       if (_shouldSuppress(controller, target) ||
           _isClosedTarget(target, arrivedDuringAwait) ||
-          !pushKindAllowedByHost(
-            target.kind,
-            effective,
-            alertCategories: target.alertCategories,
-          )) {
+          !_allowed(target, prefs)) {
         return;
       }
     } finally {
@@ -744,10 +744,33 @@ class _PushNotificationBridgeState
       messenger.showSnackBar(snackBar);
       return;
     }
+    // A banner can sit behind another request indefinitely. Stop both
+    // visible and queued notices as soon as their host silences them.
+    var latest = prefs;
+    void recheck() {
+      if (!_allowed(notice.target, latest)) notice.value = true;
+    }
+
+    final host = ref.listenManual(
+      hostNotificationPrefsProvider(target.hostId),
+      (_, next) {
+        if (next.value case final value?) {
+          latest = value;
+          recheck();
+        }
+      },
+      fireImmediately: true,
+    );
+    final shell = ref.listenManual(
+      terminalNotificationsNotifierProvider,
+      (_, _) => recheck(),
+    );
     _notices.add(notice);
     final bar = messenger.showSnackBar(_ViewableSnackBar(notice, snackBar));
     notice.close = bar.close;
     await bar.closed;
+    host.close();
+    shell.close();
     _notices.remove(notice);
     notice
       ..close = null

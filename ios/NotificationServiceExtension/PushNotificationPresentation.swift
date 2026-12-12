@@ -117,6 +117,12 @@ struct PushNotificationContext {
         }
       }
     }
+    var allowed: [String: [String]] = [:]
+    if let entries = root["allow"] as? [String: Any] {
+      for (hostRef, raw) in entries {
+        allowed[hostRef] = (raw as? [Any])?.compactMap { $0 as? String }
+      }
+    }
     var mutes: [String: Int64] = [:]
     if let entries = root["mutedUntilMs"] as? [String: Any] {
       for (hostRef, rawDeadline) in entries {
@@ -125,7 +131,7 @@ struct PushNotificationContext {
     }
     self.init(
       seed: seed, hosts: hosts, hostIds: hostIds,
-      allowed: root["allow"] as? [String: [String]] ?? [:], mutedUntilMs: mutes
+      allowed: allowed, mutedUntilMs: mutes
     )
   }
 }

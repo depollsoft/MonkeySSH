@@ -62,7 +62,9 @@ func TestPushMuteResumesUpdatedPreferencesWithoutReconnecting(t *testing.T) {
 	request := pushTestRegisterRequest(device)
 	request.Push.Events = pushTestEvents()
 	request.Push.ResumeEvents = &pushEventCategories
-	request.Push.MutedUntilMs = h.clock.Now().Add(time.Hour).UnixMilli()
+	// The device clock is seven hours ahead of the host.
+	request.Push.MutedUntilMs = h.clock.Now().Add(8 * time.Hour).UnixMilli()
+	request.Push.MuteForMs = time.Hour.Milliseconds()
 	if result := h.control(t, request); result.Type != "push_registered" {
 		t.Fatalf("mute failed: %+v", result)
 	}
@@ -76,7 +78,7 @@ func TestPushMuteResumesUpdatedPreferencesWithoutReconnecting(t *testing.T) {
 	path, _ := pushStatePath()
 	state, err := readPushStateFile(path)
 	if err != nil || len(state.Devices) != 1 ||
-		state.Devices[0].MutedUntilMs != request.Push.MutedUntilMs {
+		state.Devices[0].MutedUntilMs != h.clock.Now().Add(time.Hour).UnixMilli() {
 		t.Fatalf("mute missing from registration file: %v", err)
 	}
 	h.clock.Advance(time.Hour - time.Millisecond)
@@ -91,6 +93,34 @@ func TestPushMuteResumesUpdatedPreferencesWithoutReconnecting(t *testing.T) {
 	}
 }
 
+func TestPushMuteOnlyRequiresNewSchemaWhileActive(t *testing.T) {
+	h := newPushTestHarness(t)
+	phone := newPushTestDevice(t, 1)
+	other := newPushTestDevice(t, 2)
+	path, _ := pushStatePath()
+	check := func(version int, until int64) {
+		t.Helper()
+		data, err := os.ReadFile(path)
+		var state pushStateFile
+		if err != nil || json.Unmarshal(data, &state) != nil ||
+			state.Version != version || len(state.Devices) == 0 || state.Devices[0].MutedUntilMs != until {
+			t.Fatalf("expected version %d and deadline %d, got version %d", version, until, state.Version)
+		}
+	}
+	h.register(t, phone)
+	check(3, 0)
+	request := pushTestRegisterRequest(phone)
+	request.Push.Events = pushTestEvents()
+	request.Push.ResumeEvents = pushTestEvents(pushEventAttention)
+	request.Push.MuteForMs = (48 * time.Hour).Milliseconds()
+	h.control(t, request)
+	h.register(t, other)
+	check(4, h.clock.Now().Add(24*time.Hour).UnixMilli())
+	h.clock.Advance(24 * time.Hour)
+	h.register(t, other)
+	check(3, 0)
+}
+
 func TestPushMuteKeepsLocalCoverageAcrossExpiry(t *testing.T) {
 	h := newPushTestHarness(t)
 	phone := newPushTestDevice(t, 1)
@@ -99,7 +129,7 @@ func TestPushMuteKeepsLocalCoverageAcrossExpiry(t *testing.T) {
 		request := pushTestRegisterRequest(device)
 		request.Push.Events = pushTestEvents()
 		request.Push.ResumeEvents = &pushEventCategories
-		request.Push.MutedUntilMs = h.clock.Now().Add(time.Second).UnixMilli()
+		request.Push.MuteForMs = time.Second.Milliseconds()
 		if result := h.control(t, request); result.Type != "push_registered" {
 			t.Fatalf("mute failed: %+v", result)
 		}
@@ -143,6 +173,65 @@ func TestPushMuteKeepsLocalCoverageAcrossExpiry(t *testing.T) {
 	}
 }
 
+func TestPushMutePendingApprovalSurvivesExpiry(t *testing.T) {
+	h := newPushTestHarness(t)
+	phone := newPushTestDevice(t, 1)
+	request := pushTestRegisterRequest(phone)
+	request.Push.Events = pushTestEvents()
+	request.Push.ResumeEvents = pushTestEvents(pushEventAttention)
+	// The initial preview only supplies the absolute deadline.
+	request.Push.MutedUntilMs = h.clock.Now().Add(time.Minute).UnixMilli()
+	h.control(t, request)
+	recheck := func() {
+		h.server.raisePushAttention("@2", pushNativeChat{BridgeID: pushTestBridgeID}, pushKindPermission, 1, nil)
+		h.notifier.inflight.Wait()
+	}
+	recheck()
+	if got := h.kinds(); got != "" {
+		t.Fatalf("muted approval escaped: %q", got)
+	}
+	h.clock.Advance(time.Minute)
+	recheck()
+	recheck()
+	if got := h.kinds(); got != "permission" {
+		t.Fatalf("still pending approval = %q, want exactly one push", got)
+	}
+}
+
+func TestPushMuteDoesNotCoverUnmutedAlias(t *testing.T) {
+	h := newPushTestHarness(t)
+	phone := newPushTestDevice(t, 1)
+	alias := phone
+	alias.record.HostRef = "other"
+	h.register(t, alias)
+	request := pushTestRegisterRequest(phone)
+	request.Push.Events = pushTestEvents()
+	request.Push.ResumeEvents = &pushEventCategories
+	request.Push.MuteForMs = time.Second.Milliseconds()
+	h.control(t, request)
+	registerTestAttachClient(t, h.server, &recordingConn{}, "client", 80, 24)
+	h.presenceReport(t, phone, "client", pushControlRequest{
+		Local: true, HostRef: phone.record.HostRef, Alerts: true, Bridges: []string{pushTestBridgeID},
+	})
+	h.raiseEveryCategory()
+	if got := h.sortedKinds(); got != "alert,alert,finished,input,permission" {
+		t.Fatalf("muted local listener suppressed the other alias: %q", got)
+	}
+	for _, sent := range h.endpoint.received() {
+		var event struct{ HostRef string }
+		if err := json.Unmarshal(openPushPayloadForTest(t, phone.private, sent.Payload), &event); err != nil || event.HostRef != alias.record.HostRef {
+			t.Fatalf("push did not use the unmuted alias: %v", err)
+		}
+	}
+	h.clock.Advance(time.Second)
+	h.server.raisePushAlert("@7", pushAlertBell)
+	h.server.raisePushEvent("@8", pushKindFinished, pushTestBridgeID)
+	h.notifier.inflight.Wait()
+	if len(h.endpoint.received()) != 5 {
+		t.Fatal("local coverage did not resume at expiry")
+	}
+}
+
 func TestPushMuteIsScopedAndCanBeRemovedEarly(t *testing.T) {
 	h := newPushTestHarness(t)
 	device := newPushTestDevice(t, 1)
@@ -150,7 +239,7 @@ func TestPushMuteIsScopedAndCanBeRemovedEarly(t *testing.T) {
 	request := pushTestRegisterRequest(device)
 	request.Push.Events = pushTestEvents()
 	request.Push.ResumeEvents = pushTestEvents(pushEventFinished)
-	request.Push.MutedUntilMs = h.clock.Now().Add(time.Hour).UnixMilli()
+	request.Push.MuteForMs = time.Hour.Milliseconds()
 	h.control(t, request)
 	h.server.raisePushEvent("@2", pushKindFinished, pushTestBridgeID)
 	h.notifier.inflight.Wait()
@@ -429,7 +518,7 @@ func TestPushVersion2FileKeepsItsRegistrations(t *testing.T) {
 		t.Fatalf("a version 2 registration received %q, want everything", got)
 	}
 
-	// The next write stamps the current version, which helpers that only know version
+	// The next write stamps version 3, which helpers that only know version
 	// 2 refuse to read or write, and keeps the version 2 record.
 	h.registerEvents(t, newPushTestDevice(t, 2), pushTestEvents(pushEventAttention))
 	data, err := os.ReadFile(path)
@@ -440,7 +529,7 @@ func TestPushVersion2FileKeepsItsRegistrations(t *testing.T) {
 	if err := json.Unmarshal(data, &state); err != nil {
 		t.Fatal(err)
 	}
-	if state.Version != pushStateSchemaVersion || len(state.Devices) != 2 || state.Devices[0].Events != nil {
+	if state.Version != pushStateEventsVersion || len(state.Devices) != 2 || state.Devices[0].Events != nil {
 		t.Fatalf("after a write, file = %s", data)
 	}
 }
