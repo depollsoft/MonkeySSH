@@ -134,6 +134,7 @@ void main() {
   ) async {
     for (final compact in [false, true]) {
       for (final (scale, model, lines) in [
+        (8 / 14, 'Mini', 1),
         (0.75, 'Mini', 1),
         (1.5, 'Long model name that wraps across lines', 2),
       ]) {
@@ -154,6 +155,7 @@ void main() {
           ),
         );
         final mark = tester.getRect(find.byType(AgentToolIcon));
+        expect(mark.size, Size.square(compact ? 11.5 : 12.5));
         final label = tester.getRect(find.text('Codex · $model'));
         expect(
           mark.center.dy,

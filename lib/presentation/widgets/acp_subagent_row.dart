@@ -1,3 +1,4 @@
+import 'package:flutter/rendering.dart' show OverflowBoxFit;
 import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
@@ -178,10 +179,14 @@ class AcpSubagentRow extends StatelessWidget {
             children: [
               if (agent.agentLabel != null ||
                   agent.agentProviderId != null) ...[
-                // Center on the first line, including when the model wraps.
+                // Center on the first line even when it wraps or the zoom
+                // makes the line shorter than the square mark.
                 SizedBox(
                   height: acpLineHeight(context, runtimeStyle),
-                  child: Center(
+                  child: OverflowBox(
+                    fit: OverflowBoxFit.deferToChild,
+                    minHeight: 0,
+                    maxHeight: double.infinity,
                     child: AgentToolIcon(
                       tool: agentTool,
                       toolName: agent.agentLabel,
