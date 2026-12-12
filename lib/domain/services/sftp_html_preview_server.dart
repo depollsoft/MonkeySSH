@@ -22,6 +22,7 @@ class SftpHtmlPreviewServer {
     this._siteRoot,
     this._maxBytes,
     this._draft,
+    this._timeout,
   ) {
     final random = Random.secure();
     final token = base64Url.encode(
@@ -48,6 +49,7 @@ class SftpHtmlPreviewServer {
     required int maxBytes,
     String? draft,
     String? siteRoot,
+    Duration requestTimeout = const Duration(seconds: 30),
   }) async {
     final root = siteRoot ?? parentSftpPath(remotePath);
     if (!path.posix.isWithin(root, remotePath)) {
@@ -62,6 +64,7 @@ class SftpHtmlPreviewServer {
       root,
       maxBytes,
       draft,
+      requestTimeout,
     );
   }
 
@@ -71,8 +74,12 @@ class SftpHtmlPreviewServer {
   final String _siteRoot;
   final int _maxBytes;
   final String? _draft;
+  final Duration _timeout;
   bool _closed = false;
-  int _pending = 0;
+
+  // The SFTP client is shared with the editor. Reopening a preview must not
+  // reset the limit while operations from its predecessor are still pending.
+  static final _pending = Expando<int>();
 
   /// URL of the selected file, including a random per-view capability.
   late final Uri entry;
@@ -162,31 +169,42 @@ class SftpHtmlPreviewServer {
         );
         return;
       }
-      if (_pending >= 8) {
+      if (_closed) return;
+      final pending = _pending[_sftp] ?? 0;
+      if (pending >= 8) {
         response.statusCode = HttpStatus.serviceUnavailable;
         return;
       }
-      _pending++;
-      final timer = Stopwatch()..start();
+      _pending[_sftp] = pending + 1;
+      var expired = false;
+      // A timeout ends the HTTP response, not the underlying SFTP request.
+      // Release the slot only once that operation and any handle close finish.
+      final operation = _serve(uri, request, () => expired || _closed);
       try {
-        await _serve(uri, request, timer).timeout(_timeout);
+        await operation
+            .whenComplete(() {
+              _pending[_sftp] = _pending[_sftp]! - 1;
+            })
+            .timeout(_timeout);
       } finally {
-        timer.stop();
-        _pending--;
+        expired = true;
       }
     } on TimeoutException {
+      if (_closed) return;
       _error(
         response,
         HttpStatus.gatewayTimeout,
         'The SFTP request timed out.',
       );
     } on SftpStatusError catch (error) {
+      if (_closed) return;
       if (error.code == SftpStatusCode.noSuchFile) {
         _missing(response);
       } else {
         _error(response, HttpStatus.forbidden, 'Cannot read this file.');
       }
     } on Object {
+      if (_closed) return;
       // Never send a raw SSH exception or a remote path to the page.
       _error(
         response,
@@ -203,9 +221,11 @@ class SftpHtmlPreviewServer {
     }
   }
 
-  static const _timeout = Duration(seconds: 30);
-
-  Future<void> _serve(Uri uri, HttpRequest request, Stopwatch timer) async {
+  Future<void> _serve(
+    Uri uri,
+    HttpRequest request,
+    bool Function() cancelled,
+  ) async {
     final response = request.response;
     if (uri.path.endsWith('/') || uri.pathSegments.length == 1) {
       _redirect(
@@ -233,9 +253,9 @@ class SftpHtmlPreviewServer {
       var current = _siteRoot;
       late SftpFileAttrs attrs;
       for (final part in uri.pathSegments.skip(1)) {
-        if (_closed || !timer.isRunning) return;
         current = joinRemotePath(current, part);
         attrs = await _sftp.stat(current, followLink: false);
+        if (cancelled()) return;
         if (attrs.isSymbolicLink || (current != target && !attrs.isDirectory)) {
           return _missing(response);
         }
@@ -251,18 +271,15 @@ class SftpHtmlPreviewServer {
         return _missing(response);
       }
       if ((attrs.size ?? 0) > _maxBytes) return _tooLarge(response);
-      if (_closed || !timer.isRunning) return;
       final file = await _sftp.open(target);
       try {
-        if (_closed || !timer.isRunning) return;
-        bytes = await file
-            .readBytes(length: _maxBytes + 1)
-            .timeout(_timeout - timer.elapsed);
+        if (cancelled()) return;
+        bytes = await file.readBytes(length: _maxBytes + 1);
       } finally {
         await file.close();
       }
     }
-    if (_closed || !timer.isRunning) return;
+    if (cancelled()) return;
     if (bytes.length > _maxBytes) return _tooLarge(response);
     // Module and font loads from an opaque sandbox require CORS. Only
     // authorize those resource destinations, never a script's fetch/XHR.
@@ -382,17 +399,24 @@ class SftpHtmlPreviewServer {
     }
   }
 
-  // Skip comments and string literals so CSS content such as "url(/text)"
-  // stays unchanged. Only the URL and import branches capture a leading /.
+  // Consume whole strings, including closing quotes, so consecutive URLs
+  // stay separate. Capture a prefix only for quoted URLs/imports (group 1)
+  // and unquoted URLs (group 2), skipping plain strings and comments.
   static final _cssToken = RegExp(
-    r'''/\*[\s\S]*?(?:\*/|$)|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|'''
-    r'''(?:\burl\(\s*["']?|@import\s*["'])(/(?!/))''',
+    r'''/\*[\s\S]*?(?:\*/|$)|'''
+    r'''(\burl\(\s*|@import\s*)?(?:"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*')|'''
+    r'''(\burl\(\s*)(?:[^"'\\()\s]|\\[\s\S])+''',
     caseSensitive: false,
   );
 
   static Iterable<int> _cssRoots(String css) sync* {
     for (final token in _cssToken.allMatches(css)) {
-      if (token[1] != null) yield token.end - 1;
+      final prefix = token[1] ?? token[2];
+      if (prefix == null) continue;
+      final start = token.start + prefix.length + (token[1] == null ? 0 : 1);
+      if (css.startsWith('/', start) && !css.startsWith('//', start)) {
+        yield start;
+      }
     }
   }
 

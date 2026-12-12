@@ -1,10 +1,34 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/services/sftp_html_preview_server.dart';
 
 import '../../helpers/in_memory_sftp.dart';
+
+class _StalledSftp extends InMemorySftpClient {
+  final resume = Completer<void>();
+  int stats = 0;
+  int opens = 0;
+
+  @override
+  Future<SftpFileAttrs> stat(String path, {bool followLink = true}) async {
+    stats++;
+    await resume.future;
+    return super.stat(path, followLink: followLink);
+  }
+
+  @override
+  Future<SftpFile> open(
+    String path, {
+    SftpFileOpenMode mode = SftpFileOpenMode.read,
+  }) {
+    opens++;
+    return super.open(path, mode: mode);
+  }
+}
 
 void main() {
   const root = '/home/demo/site';
@@ -130,6 +154,65 @@ void main() {
     expect((await fetch(image)).bytes, [0, 1, 255]);
     expect((await fetch(image.resolve('/logo.png'))).status, 403);
   });
+
+  test('consecutive quoted URLs and imports each receive a token', () async {
+    const css = '''
+@import "/one.css"; @import '/two.css';
+a{background:url("/one.png")} b{background:url("/two.png")}
+c{background:url('/three.png'),url('/four.png'),url(/five.png)}
+''';
+    final preview = await SftpHtmlPreviewServer.start(
+      sftp: sftp,
+      remotePath: page,
+      maxBytes: 1024,
+    );
+    addTearDown(preview.close);
+    sftp.writeFile('$root/styles/base.css', utf8.encode(css));
+    final response = await fetch(preview.entry.resolve('styles/base.css'));
+    expect(
+      utf8.decode(response.bytes),
+      css.replaceAll('/', '/${preview.entry.pathSegments.first}/'),
+    );
+  });
+
+  test(
+    'timed-out SFTP work stays counted across closing and reopening',
+    () async {
+      final stalled = _StalledSftp()..writeFile(page, utf8.encode('ready'));
+      addTearDown(() {
+        if (!stalled.resume.isCompleted) stalled.resume.complete();
+      });
+      Future<SftpHtmlPreviewServer> start() => SftpHtmlPreviewServer.start(
+        sftp: stalled,
+        remotePath: page,
+        maxBytes: 100,
+        requestTimeout: const Duration(milliseconds: 50),
+      );
+      final first = await start();
+      try {
+        final responses = await Future.wait(
+          List.generate(8, (_) => fetch(first.entry)),
+        );
+        expect(responses.map((r) => r.status), everyElement(504));
+        expect((await fetch(first.entry)).status, 503);
+      } finally {
+        await first.close();
+      }
+      final second = await start();
+      addTearDown(second.close);
+      expect((await fetch(second.entry)).status, 503);
+      expect(stalled.stats, 8);
+      stalled.resume.complete();
+      await Future<void>.delayed(Duration.zero);
+      expect(
+        stalled.opens,
+        0,
+        reason: 'Expired stat calls must not start reads.',
+      );
+      expect((await fetch(second.entry)).status, 200);
+      expect(stalled.opens, 1);
+    },
+  );
 
   test('rooted stylesheet resources work without a referrer', () async {
     const css = 'body{background:url("/logo.png")}';
