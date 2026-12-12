@@ -36,6 +36,35 @@ class BackgroundSshService {
   static bool get supportsBatteryOptimizationControls =>
       _supportsBatteryOptimizationControls;
 
+  /// Whether this OS currently allows Live Activities for MonkeySSH.
+  static Future<bool> liveActivitiesEnabled() async {
+    if (!_supportsPlatform || defaultTargetPlatform != TargetPlatform.iOS) {
+      return false;
+    }
+    try {
+      return await _channel.invokeMethod<bool>('liveActivitiesEnabled') ??
+          false;
+    } on PlatformException {
+      return false;
+    } on MissingPluginException {
+      return false;
+    }
+  }
+
+  /// Sends only aggregate counts and an optional, ephemeral tap identifier.
+  static Future<void> updateAgentStatus({
+    required int running,
+    required int requests,
+    String? tapId,
+  }) async {
+    if (defaultTargetPlatform != TargetPlatform.iOS) return;
+    await _dispatchStatus('updateAgentStatus', 'update agent counts', {
+      'running': running,
+      'requests': requests,
+      'tapId': ?tapId,
+    });
+  }
+
   /// Publish the latest active connection status to native background UI.
   static Future<void> updateStatus({
     required int connectionCount,

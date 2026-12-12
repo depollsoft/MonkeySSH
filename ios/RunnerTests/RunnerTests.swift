@@ -4,6 +4,84 @@ import XCTest
 @available(iOS 16.1, *)
 @MainActor
 final class RunnerTests: XCTestCase {
+  func testAgentsFollowSSHAndClearOnLockDisconnectAndStop() async throws {
+    var statuses: [ConnectionStatusAttributes.ContentState?] = []
+    let manager = ConnectionStatusLiveActivityManager { status, _ in statuses.append(status) }
+    let id = UUID()
+    manager.updateAgents(running: 2, requests: 1, tapId: id)
+    XCTAssertNil(manager.reconciliationTask)
+    manager.updateStatus(connectionCount: 2, connectedCount: 1)
+    await manager.reconciliationTask?.value
+    let first = try XCTUnwrap(statuses.last.flatMap { $0?.agents })
+    XCTAssertEqual(first.running, 2)
+    XCTAssertEqual(first.requests, 1)
+    XCTAssertEqual(first.tapId, id)
+    XCTAssertEqual(first.staleDate.timeIntervalSince(first.observedAt), 120)
+
+    manager.setForegroundState(isForeground: false)
+    manager.updateStatus(connectionCount: 2, connectedCount: 2)
+    await manager.reconciliationTask?.value
+    XCTAssertEqual(statuses.last.flatMap { $0?.agents }, first)
+
+    manager.updateAgents(running: 0, requests: 0, tapId: nil)
+    await manager.reconciliationTask?.value
+    XCTAssertEqual(statuses.last.flatMap { $0?.connectedCount }, 2)
+    XCTAssertNil(statuses.last.flatMap { $0?.agents })
+
+    manager.updateAgents(running: 1, requests: 0, tapId: id)
+    manager.updateStatus(connectionCount: 1, connectedCount: 0)
+    manager.updateStatus(connectionCount: 1, connectedCount: 1)
+    await manager.reconciliationTask?.value
+    XCTAssertNil(statuses.last.flatMap { $0?.agents })
+    manager.updateAgents(running: 1, requests: 0, tapId: id)
+    manager.stop()
+    await manager.reconciliationTask?.value
+    XCTAssertNil(statuses.last.flatMap { $0 })
+    manager.updateStatus(connectionCount: 1, connectedCount: 1)
+    await manager.reconciliationTask?.value
+    XCTAssertNil(statuses.last.flatMap { $0?.agents })
+  }
+
+  func testAgentStatusDuringUpdateReconcilesOnlyLatestObservation() async {
+    let activity = SuspendedActivity()
+    let manager = ConnectionStatusLiveActivityManager(reconcile: activity.reconcile)
+    manager.updateStatus(connectionCount: 1, connectedCount: 1)
+    await fulfillment(of: [activity.started], timeout: 1)
+    manager.updateAgents(running: 1, requests: 0, tapId: UUID())
+    manager.setForegroundState(isForeground: false)
+    manager.updateAgents(running: 0, requests: 2, tapId: nil)
+    activity.resume()
+    await manager.reconciliationTask?.value
+    XCTAssertEqual(activity.requests.map { $0.canStartNewActivity }, [true, false])
+    XCTAssertEqual(activity.status?.agents?.requests, 2)
+    XCTAssertEqual(activity.maximumConcurrentOperations, 1)
+  }
+
+  func testActivityPresentationPrioritizesRequestsAndExpiresLinks() throws {
+    var state = try JSONDecoder().decode(
+      ConnectionStatusAttributes.ContentState.self,
+      from: Data(#"{"connectionCount":2,"connectedCount":1}"#.utf8)
+    )
+    XCTAssertNil(state.agents)
+    XCTAssertEqual(state.sshSummary, "1/2 SSH connected")
+    XCTAssertEqual(state.destination(stale: false)?.absoluteString, "monkeyssh://activity")
+    let id = UUID()
+    state.agents = .init(running: 2, requests: 1, tapId: id, observedAt: Date())
+    XCTAssertEqual(state.agents?.headline, "1 request waiting")
+    XCTAssertEqual(state.agents?.compactCount, "1")
+    XCTAssertEqual(
+      state.destination(stale: false)?.absoluteString,
+      "monkeyssh://activity?id=\(id.uuidString.lowercased())"
+    )
+    XCTAssertEqual(state.destination(stale: true)?.absoluteString, "monkeyssh://activity")
+    state.agents = .init(running: 101, requests: 0, tapId: nil, observedAt: Date())
+    XCTAssertEqual(state.agents?.headline, "101 agents running")
+    XCTAssertEqual(state.agents?.compactCount, "99+")
+    let data = try JSONEncoder().encode(state)
+    XCTAssertLessThan(data.count, 4096)
+    XCTAssertEqual(try JSONDecoder().decode(type(of: state), from: data), state)
+  }
+
   func testUpdateThenStopBeforeWorkerStartsDoesNotCreateActivity() async {
     var statuses: [ConnectionStatusAttributes.ContentState?] = []
     let manager = ConnectionStatusLiveActivityManager { status, _ in

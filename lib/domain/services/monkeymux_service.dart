@@ -509,6 +509,12 @@ class MonkeyMuxService
   final Duration _clientVisibilityRetryDelay;
 
   static final _states = <_MonkeyMuxWatchKey, _MonkeyMuxSessionState>{};
+  static final _windowChanges = StreamController<void>.broadcast();
+
+  /// Invalidates passive readers of [confirmedWindowSnapshot] without opening
+  /// another control channel or extending the lifetime of a window observer.
+  static Stream<void> get confirmedWindowsChanged => _windowChanges.stream;
+
   static final _sessionWindowStates =
       StreamController<MonkeyMuxSessionWindowState>.broadcast();
   static final _controlChannelReady =
@@ -952,6 +958,7 @@ class MonkeyMuxService
                 orderRevision: null,
               );
             }
+            _windowChanges.add(null);
             final windows = state.layoutController.confirmedWindows;
             if (windows != null) {
               final panePids = _monkeyMuxAgentPanePids(windows);
@@ -3240,6 +3247,7 @@ class MonkeyMuxService
       return result;
     }
     state.confirmedWindowListVersion++;
+    _windowChanges.add(null);
     if (hostId == null) {
       return result;
     }

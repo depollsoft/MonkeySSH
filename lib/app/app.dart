@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -22,6 +23,7 @@ import '../domain/services/terminal_theme_service.dart';
 import '../presentation/shortcuts/app_shortcut_scope.dart';
 import '../presentation/widgets/display_fold.dart';
 import '../presentation/widgets/system_bottom_inset.dart';
+import 'agent_live_activity.dart';
 import 'app_link_navigation.dart';
 import 'app_metadata.dart';
 import 'auth_lifecycle_controller.dart';
@@ -193,6 +195,13 @@ class _BackgroundLifecycleBridgeState
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _startTmuxAlertNotificationRouting();
+    if (defaultTargetPlatform == TargetPlatform.iOS) {
+      ref.listenManual(
+        agentActivityReportProvider,
+        (_, report) => unawaited(report.publish()),
+        fireImmediately: true,
+      );
+    }
     _runLifecycleSync(
       _initializeTmuxAlertNotificationRouting,
       errorContext: 'while initializing tmux alert notification routing during app startup',
@@ -435,6 +444,11 @@ class _BackgroundLifecycleBridgeState
     _runLifecycleSync(
       () async {
         await _syncAuthLifecycle(state);
+        if (returningToForeground &&
+            mounted &&
+            defaultTargetPlatform == TargetPlatform.iOS) {
+          ref.invalidate(liveActivitiesAvailableProvider);
+        }
         if (isForeground) {
           await _syncForegroundBackgroundStatus();
           if (returningToForeground && mounted) {

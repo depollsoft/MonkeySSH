@@ -1006,6 +1006,32 @@ void main() {
       );
     });
 
+    testWidgets('Live Activity agent counts are opt-in on this iPhone', (
+      tester,
+    ) async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      BackgroundSshService.debugIsSupportedPlatformOverride = true;
+      addTearDown(
+        () => BackgroundSshService.debugIsSupportedPlatformOverride = null,
+      );
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        _backgroundSshChannel,
+        (call) async => call.method == 'liveActivitiesEnabled',
+      );
+      await _pumpSettingsScreen(tester, db: db);
+      await _openCategory(tester, SettingsCategory.notifications);
+      final tile = find.widgetWithText(SwitchListTile, 'Show agent activity');
+      expect(tester.widget<SwitchListTile>(tile).value, isFalse);
+      await tester.tap(tile);
+      await tester.pumpAndSettle();
+      expect(tester.widget<SwitchListTile>(tile).value, isTrue);
+      expect(
+        await SettingsService(db).getBool(SettingKeys.agentLiveActivity),
+        isTrue,
+      );
+    }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
     testWidgets('toggles desktop notifications from notifications settings', (
       tester,
     ) async {

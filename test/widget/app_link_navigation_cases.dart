@@ -8,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
+import 'package:monkeyssh/app/agent_live_activity.dart';
 import 'package:monkeyssh/app/app_link_handler.dart';
 import 'package:monkeyssh/app/app_link_navigation.dart';
 import 'package:monkeyssh/app/notification_navigation.dart';
@@ -330,6 +331,7 @@ void registerWidgetAppLinkNavigationTests() {
       WidgetTester tester, {
       AuthState authState = AuthState.notConfigured,
       _PushGateway? push,
+      AgentActivityReport? activity,
     }) async {
       final auth = _TestAuth(authState);
       Widget app = AppLinkNavigationBridge(
@@ -346,6 +348,8 @@ void registerWidgetAppLinkNavigationTests() {
         ProviderScope(
           overrides: [
             authStateProvider.overrideWith(() => auth),
+            if (activity != null)
+              agentActivityReportProvider.overrideWithValue(activity),
             routerProvider.overrideWithValue(router),
             appLinkServiceProvider.overrideWithValue(links),
             hostRepositoryProvider.overrideWithValue(hosts),
@@ -578,6 +582,54 @@ void registerWidgetAppLinkNavigationTests() {
       );
       await tester.pumpAndSettle();
     }
+
+    testWidgets(
+      'a cold Live Activity tap waits for unlock and opens Connections',
+      (tester) async {
+        final auth = await pumpBridge(tester, authState: AuthState.locked);
+        await platformPush(
+          tester,
+          'monkeyssh://activity?id=e47d2294-87aa-44be-943d-531817fd355c',
+        );
+        expect(router.state.uri.toString(), '/');
+        auth.current = AuthState.unlocked;
+        await tester.pumpAndSettle();
+        expect(router.state.uri.toString(), buildTmuxAlertHomeLocation());
+        expect(sessions.connects, isEmpty);
+      },
+    );
+
+    testWidgets(
+      'a current activity opens only its in-memory location above Connections',
+      (tester) async {
+        final report = AgentActivityReport((
+          running: 0,
+          requests: 1,
+          location: '/terminal/3?connectionId=8&tmuxWindow=1',
+        ));
+        await pumpBridge(tester, activity: report);
+        final container = ProviderScope.containerOf(
+          tester.element(find.byType(AppLinkNavigationBridge)),
+          listen: false,
+        );
+        final subscription = container.listen(
+          agentActivityReportProvider,
+          (_, _) {},
+        );
+        addTearDown(subscription.close);
+        await platformPush(tester, 'monkeyssh://activity?id=${report.tapId}');
+        expect(
+          find.textContaining(
+            'terminal /terminal/3?connectionId=8&tmuxWindow=1&linkTap=',
+          ),
+          findsOneWidget,
+        );
+        router.pop();
+        await tester.pumpAndSettle();
+        expect(router.state.uri.toString(), buildTmuxAlertHomeLocation());
+        expect(sessions.connects, isEmpty);
+      },
+    );
 
     testWidgets('a platform deep link reaches the bridge, not the router', (
       tester,

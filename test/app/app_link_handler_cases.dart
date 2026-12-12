@@ -36,6 +36,11 @@ class _RecordingEffects implements AppLinkEffects {
   bool launchSucceeds = true;
 
   @override
+  void openLiveActivity(String? tapId) => activityTaps.add(tapId);
+
+  final activityTaps = <String?>[];
+
+  @override
   void openTerminal(String location) => terminals.add(location);
 
   @override
@@ -143,6 +148,36 @@ void registerAppAppLinkHandlerTests() {
           .thenAnswer((_) async => (preset: null, isUnsupported: false));
       when(() => cliPreferences.getPreferencesForHost(any()))
           .thenAnswer((_) async => const HostCliLaunchPreferences());
+    });
+
+    test('Live Activity links only forward a random identifier', () async {
+      const id = 'e47d2294-87aa-44be-943d-531817fd355c';
+      for (final link in [
+        'monkeyssh://activity',
+        'monkeyssh://activity/?id=$id',
+      ]) {
+        expect(
+          await handler.handle(parseAppLinkString(link)),
+          AppLinkOutcome.opened,
+        );
+      }
+      for (final extra in [
+        'id=private',
+        'id=$id&id=$id',
+        'host=1',
+        'id=$id&command=echo',
+        'id=$id#chat',
+      ]) {
+        expect(
+          await handler.handle(
+            parseAppLinkString('monkeyssh://activity?$extra'),
+          ),
+          AppLinkOutcome.rejected,
+        );
+      }
+      expect(effects.activityTaps, [null, id]);
+      expect(effects.terminals, isEmpty);
+      verifyNever(() => hosts.getById(any()));
     });
 
     group('rejected links', () {

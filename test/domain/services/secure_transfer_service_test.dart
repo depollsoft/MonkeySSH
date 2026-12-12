@@ -623,6 +623,21 @@ void main() {
         );
       });
 
+      test('Live Activity consent stays on this device', () async {
+        const key = SettingKeys.agentLiveActivity;
+        await SettingsService(db).setBool(key, value: true);
+        final data = await transferService.createMigrationData();
+        final settings = data['settings']! as Map;
+        expect(settings.containsKey(key), isFalse);
+        await SettingsService(db).setBool(key, value: false);
+        settings[key] = 'true';
+        await transferService.importMigrationData(
+          data: data,
+          mode: MigrationImportMode.merge,
+        );
+        expect(await SettingsService(db).getBool(key), isFalse);
+      });
+
       test('agent runtime snapshots stay on this device', () async {
         final localSnapshot = <String, Object?>{
           '1': {

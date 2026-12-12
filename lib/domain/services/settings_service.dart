@@ -48,6 +48,9 @@ abstract final class SettingKeys {
   /// Terminal bell sound enabled.
   static const bellSound = 'bell_sound';
 
+  /// Device-local consent to show agent counts on the iOS Lock Screen.
+  static const agentLiveActivity = 'agent_live_activity';
+
   /// Whether the remote shell may post desktop notifications (OSC 9/777/99).
   static const terminalNotifications = 'terminal_notifications';
 
@@ -568,6 +571,12 @@ Expression<bool> settingKeyStartsWith(
       prefix.substring(0, prefix.length - 1) + String.fromCharCode(last + 1);
   return key.isBiggerOrEqualValue(prefix) & key.isSmallerThanValue(upperBound);
 }
+
+/// Adds agent counts to the existing iOS connection Live Activity.
+final agentLiveActivityEnabledProvider = _booleanSettingsProvider(
+  SettingKeys.agentLiveActivity,
+  defaultValue: false,
+);
 
 /// Provider for [SettingsService].
 final settingsServiceProvider = Provider<SettingsService>(

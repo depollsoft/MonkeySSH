@@ -1,9 +1,50 @@
 import ActivityKit
+import Foundation
 
 @available(iOS 16.1, *)
 struct ConnectionStatusAttributes: ActivityAttributes {
+  // Only counts, a timestamp and a random, process-local lookup key cross
+  // into ActivityKit. No remote strings, identifiers or routes.
+  struct Agents: Codable, Hashable {
+    let running: Int
+    let requests: Int
+    let tapId: UUID?
+    let observedAt: Date
+
+    var staleDate: Date { observedAt.addingTimeInterval(120) }
+
+    var headline: String {
+      if requests > 0 {
+        return requests == 1 ? "1 request waiting" : "\(requests) requests waiting"
+      }
+      return running == 1 ? "1 agent running" : "\(running) agents running"
+    }
+
+    var symbol: String {
+      requests > 0 ? "exclamationmark.bubble.fill" : "bolt.fill"
+    }
+
+    var compactCount: String {
+      let count = requests > 0 ? requests : running
+      return count > 99 ? "99+" : String(count)
+    }
+  }
+
   struct ContentState: Codable, Hashable {
     let connectionCount: Int
     let connectedCount: Int
+    // Optional for activities created before the app was upgraded.
+    var agents: Agents?
+
+    var sshSummary: String {
+      "\(connectedCount)/\(connectionCount) SSH connected"
+    }
+
+    func destination(stale: Bool) -> URL? {
+      guard !stale, let id = agents?.tapId else {
+        return URL(string: "monkeyssh://activity")
+      }
+      return URL(string: "monkeyssh://activity?id=\(id.uuidString.lowercased())")
+    }
   }
 }
