@@ -481,6 +481,8 @@ class _UsageReader extends Fake implements AgentManagementService {
   int writes = 0;
   AgentUsage? cached;
   Completer<AgentResetOutcome>? pendingWrite;
+  Completer<AgentUsage?>? pendingRead;
+  bool Function()? current;
 
   @override
   Future<AgentUsage?> readUsageForTool(
@@ -492,6 +494,8 @@ class _UsageReader extends Fake implements AgentManagementService {
     reads++;
     expect(tool, AgentLaunchTool.codex);
     expect(forceRefresh, isTrue);
+    current = shouldContinue;
+    if (pendingRead != null) return pendingRead!.future;
     if (cached != null) return cached;
     return const AgentUsage(
       status: AgentUsageStatus.available,
@@ -522,15 +526,29 @@ void main() {
       void Function(AcpSessionState) emit,
     })
   >
-  pumpResetChat(WidgetTester tester) async {
+  pumpResetChat(WidgetTester tester, {bool modelPicker = false}) async {
     FluttyTheme.debugUseSystemFonts = true;
     addTearDown(() => FluttyTheme.debugUseSystemFonts = false);
     final key = fakeAcpKey(providerId: AcpBuiltinProviderIds.codex);
-    final session = fakeAcpSession(
-      key: key,
-      providerLabel: 'Codex',
-      timeline: fakeAcpTimeline('Started'),
-    );
+    final session =
+        fakeAcpSession(
+          key: key,
+          providerLabel: 'Codex',
+          timeline: fakeAcpTimeline('Started'),
+          modelState: modelPicker
+              ? const AcpModelState(
+                  currentModelId: 'model-one',
+                  availableModels: [
+                    AcpModelInfo(id: 'model-one', name: 'First'),
+                    AcpModelInfo(id: 'model-two', name: 'Second'),
+                  ],
+                )
+              : null,
+        ).copyWith(
+          activeModel: modelPicker
+              ? const AcpActiveModel(id: 'model-one', label: 'First')
+              : null,
+        );
     final reader = _UsageReader();
     final manager = FakeAcpSessionManager(sessions: [session]);
     await tester.pumpWidget(
@@ -560,6 +578,109 @@ void main() {
       emit: (state) => manager.emit(AcpSessionManagerState(sessions: [state])),
     );
   }
+
+  testWidgets(
+    'usage offer is revoked on picker changes even when the turn model is latched',
+    (tester) async {
+      final chat = await pumpResetChat(tester, modelPicker: true);
+      chat.emit(chat.failed);
+      await tester.pumpAndSettle();
+      expect(find.text('Review'), findsOneWidget);
+      final switched = chat.failed.copyWith(
+        configOptions: const [
+          AcpSelectConfigOption(
+            id: 'model',
+            name: 'Model',
+            category: 'model',
+            currentValue: 'model-two',
+            options: [
+              AcpConfigValue(value: 'model-one', name: 'First'),
+              AcpConfigValue(value: 'model-two', name: 'Second'),
+            ],
+          ),
+        ],
+      );
+      expect(switched.activeModel, chat.failed.activeModel);
+      chat.emit(switched);
+      await tester.pumpAndSettle();
+      expect(find.text('Review'), findsNothing);
+      expect(chat.reader.current!(), isFalse);
+      chat.emit(chat.failed);
+      await tester.pumpAndSettle();
+      expect(find.text('Review'), findsNothing);
+      expect(chat.reader.reads, 1);
+    },
+  );
+
+  testWidgets('a model change during usage confirmation prevents redemption', (
+    tester,
+  ) async {
+    final chat = await pumpResetChat(tester, modelPicker: true);
+    chat.emit(chat.failed);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Review'));
+    await tester.pumpAndSettle();
+    chat.emit(
+      chat.failed.copyWith(
+        modelState: const AcpModelState(
+          currentModelId: 'model-two',
+          availableModels: [AcpModelInfo(id: 'model-two', name: 'Second')],
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Use 1 reset'));
+    await tester.pumpAndSettle();
+    expect(chat.reader.writes, 0);
+    expect(find.text('Review'), findsNothing);
+  });
+
+  testWidgets(
+    'covering a chat cancels pending usage checks and clears displayed offers',
+    (tester) async {
+      final chat = await pumpResetChat(tester);
+      final navigator = Navigator.of(
+        tester.element(find.byType(AgentChatScreen)),
+      );
+      Future<void> leaveAndReturn() async {
+        unawaited(
+          navigator.push<void>(
+            MaterialPageRoute<void>(
+              builder: (_) => const Scaffold(body: Text('Another screen')),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(chat.reader.current!(), isFalse);
+        navigator.pop();
+        await tester.pumpAndSettle();
+      }
+
+      final pending = chat.reader.pendingRead = Completer<AgentUsage?>();
+      chat.emit(chat.failed);
+      await tester.pumpAndSettle();
+      await leaveAndReturn();
+      expect(chat.reader.current!(), isFalse);
+      pending.complete(
+        const AgentUsage(
+          status: AgentUsageStatus.available,
+          resetKey: 'credit',
+          resetCredits: 1,
+          windows: [AgentUsageWindow(label: 'Weekly', usedPercent: 100)],
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Review'), findsNothing);
+      chat.emit(chat.session);
+      await tester.pumpAndSettle();
+      chat.emit(chat.failed);
+      await tester.pumpAndSettle();
+      expect(find.text('Review'), findsOneWidget);
+      await leaveAndReturn();
+      expect(find.text('Review'), findsNothing);
+      expect(chat.reader.reads, 2);
+    },
+  );
 
   testWidgets('background usage failures never replay as foreground offers', (
     tester,

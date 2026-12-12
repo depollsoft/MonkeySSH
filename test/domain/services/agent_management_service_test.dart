@@ -92,6 +92,7 @@ void main() {
     expect(timeouts.metadataProbe, const Duration(seconds: 30));
     expect(timeouts.metadataProbeBase, const Duration(seconds: 20));
     expect(timeouts.usageProbe, const Duration(seconds: 14));
+    expect(timeouts.usageReset, const Duration(seconds: 32));
     expect(timeouts.install, const Duration(seconds: 18));
     expect(timeouts.defaultRun, const Duration(seconds: 15));
     final command = buildAgentBatchProbeCommand(const [], windows: false);

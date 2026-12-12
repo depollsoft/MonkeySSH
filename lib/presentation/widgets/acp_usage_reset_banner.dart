@@ -25,6 +25,7 @@ class AcpUsageResetBanner extends ConsumerStatefulWidget {
     required this.target,
     required this.onDismiss,
     required this.isCurrent,
+    this.onReviewing,
   });
 
   /// The chat's own SSH connection.
@@ -38,6 +39,9 @@ class AcpUsageResetBanner extends ConsumerStatefulWidget {
 
   /// Suppress this notice until a new failed prompt.
   final VoidCallback onDismiss;
+
+  /// Identifies the temporary route used to confirm this particular offer.
+  final ValueChanged<bool>? onReviewing;
 
   /// Stops pending work if the initiating session changes.
   final bool Function() isCurrent;
@@ -192,7 +196,16 @@ class _AcpUsageResetBannerState extends ConsumerState<AcpUsageResetBanner> {
                     : () {
                         if (!_current()) return;
                         if (reset.key != null) {
-                          unawaited(reviewUsageReset(context, reset, _redeem));
+                          final reviewing = widget.onReviewing;
+                          reviewing?.call(true);
+                          unawaited(
+                            reviewUsageReset(
+                              context,
+                              reset,
+                              _redeem,
+                              onDialogClosed: () => reviewing?.call(false),
+                            ),
+                          );
                         } else {
                           unawaited(openUsageSettings(context, reset));
                           widget.onDismiss();

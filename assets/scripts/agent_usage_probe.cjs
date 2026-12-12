@@ -162,6 +162,9 @@ function rpc(executable, args, method, framed, initialize, env, followUp) {
           const next = followUp(message.result || {});
           if (!next) return finish(null, {outcome: 'changed'});
           expected = 3;
+          // Reserve another 12 seconds for the write's reply. Only this
+          // one transition can renew the deadline, never arbitrary output.
+          timer.refresh();
           send({id: expected, ...next});
         } else {
           finish(null, message.result || {});

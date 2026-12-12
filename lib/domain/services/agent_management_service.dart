@@ -819,6 +819,7 @@ class AgentProbeTimeouts {
     this.metadataProbeBase = const Duration(seconds: 20),
     this.metadataProbePerBatch = const Duration(seconds: 10),
     this.usageProbe = const Duration(seconds: 14),
+    this.usageReset = const Duration(seconds: 32),
     this.install = const Duration(seconds: 18),
     this.defaultRun = const Duration(seconds: 15),
   });
@@ -841,6 +842,9 @@ class AgentProbeTimeouts {
 
   /// Timeout for a usage probe.
   final Duration usageProbe;
+
+  /// Covers preflight and claim (Codex 12 + 12s, Claude 8 + 18s) and startup.
+  final Duration usageReset;
 
   /// Timeout for an install-related probe.
   final Duration install;
@@ -2384,9 +2388,7 @@ class AgentManagementService {
         input: session.remoteIsWindows
             ? Uint8List.fromList(utf8.encode('${probe.source}\n'))
             : null,
-        timeout: usageId == 'claude'
-            ? const Duration(seconds: 32)
-            : _timeouts.usageProbe,
+        timeout: _timeouts.usageReset,
         stdoutOnlyOutput: true,
         shouldContinue: () => identical(_usageCache[id], cached),
       );

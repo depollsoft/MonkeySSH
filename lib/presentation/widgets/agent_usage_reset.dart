@@ -175,8 +175,9 @@ Future<void> _openSettings(
 Future<void> reviewUsageReset(
   BuildContext context,
   AgentUsageReset reset,
-  Future<AgentResetOutcome> Function(String) redeem,
-) async {
+  Future<AgentResetOutcome> Function(String) redeem, {
+  VoidCallback? onDialogClosed,
+}) async {
   final key = reset.key;
   if (key == null) return;
   final provider = reset.account;
@@ -231,7 +232,7 @@ Future<void> reviewUsageReset(
         ],
       );
     },
-  );
+  ).whenComplete(() => onDialogClosed?.call());
   if (approved != true || !context.mounted) return;
   AgentResetOutcome result;
   try {

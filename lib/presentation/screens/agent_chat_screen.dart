@@ -27,6 +27,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../app/theme.dart';
+import '../../domain/models/acp_active_model.dart';
 import '../../domain/models/acp_attachment.dart';
 import '../../domain/models/acp_authentication.dart';
 import '../../domain/models/acp_background_work.dart'
@@ -467,7 +468,16 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   AcpProviderChatState? _providerChatState;
   late final AcpUnreadVisit _unread;
   AcpSessionState? _lastSession;
-  ({AcpSessionError error, SshSession connection, DateTime at})? _usageFailure;
+  ({
+    AcpSessionError error,
+    SshSession connection,
+    DateTime at,
+    Object revision,
+    String? model,
+  })?
+  _usageFailure;
+  Object? _reviewingUsage;
+  bool _usageTickerEnabled = true;
 
   List<ui.AcpTimelineEntry>? _lastEntries;
   domain.AcpTimeline? _forkPointsTimeline;
@@ -688,6 +698,13 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   void didChangeDependencies() {
     super.didChangeDependencies();
     _route = ModalRoute.of(context);
+    _usageTickerEnabled = TickerMode.valuesOf(context).enabled;
+    // A covered chat must forget the failed turn. Its own confirmation is
+    // the one overlay that needs to retain the exact offer being reviewed.
+    if ((!_isOnScreen() || !_usageTickerEnabled) &&
+        !identical(_usageFailure?.revision, _reviewingUsage)) {
+      _usageFailure = null;
+    }
   }
 
   /// Lets the composers that sent the returned prompts claim them first,
@@ -1079,6 +1096,10 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.paused) {
+      if (_usageFailure != null) setState(() => _usageFailure = null);
+    }
     if (state != AppLifecycleState.resumed || !_isOnScreen()) return;
     final session = _lastSession;
     if (session == null ||
@@ -2212,7 +2233,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       }
       // Only a newly failed turn in this visible chat can prompt. Reopening
       // history, model changes and fresh ring snapshots must not re-offer it.
-      if (previousSession?.key != session?.key ||
+      final selectionChanged =
+          (_usageFailure != null || session?.error?.resetTarget != null) &&
+          _selectedUsageModel(previousSession) != _selectedUsageModel(session);
+      if (selectionChanged ||
+          previousSession?.key != session?.key ||
           previousSession?.activeModel != session?.activeModel ||
           !identical(_usageFailure?.error, session?.error)) {
         _usageFailure = null;
@@ -2221,6 +2246,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
           previousSession?.key == session.key &&
           previousSession?.activeModel == session.activeModel &&
           session.error?.resetTarget != null &&
+          !selectionChanged &&
+          _usageTickerEnabled &&
           session.promptStatus == AcpPromptStatus.idle &&
           (!identical(previousSession?.error, session.error) ||
               previousSession?.promptStatus != AcpPromptStatus.idle) &&
@@ -2234,6 +2261,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
             error: session.error!,
             connection: origin,
             at: DateTime.now(),
+            revision: Object(),
+            model: _selectedUsageModel(session),
           );
         }
       }
@@ -3062,6 +3091,16 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     );
   }
 
+  // activeModel describes the last turn. The picker can already point at
+  // another model even while that turn's error is still in session state.
+  String? _selectedUsageModel(AcpSessionState? session) => session == null
+      ? null
+      : resolveAcpSessionModel(
+          providerId: session.key.providerId,
+          configOptions: session.configOptions,
+          modelState: session.modelState,
+        )?.id;
+
   SshSession? _usageConnection() {
     final ssh = ref.read(sshServiceProvider);
     return widget.connectionId == null
@@ -3081,17 +3120,26 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     return Padding(
       padding: EdgeInsets.symmetric(horizontal: gutter + FluttyTheme.spacingSm),
       child: AcpUsageResetBanner(
-        key: ObjectKey(failure.error),
+        key: ObjectKey(failure.revision),
+        onReviewing: (reviewing) {
+          if (reviewing) {
+            _reviewingUsage = failure.revision;
+          } else if (identical(_reviewingUsage, failure.revision)) {
+            _reviewingUsage = null;
+          }
+        },
         failedAt: failure.at,
         session: failure.connection,
         target: target,
         isCurrent: () =>
             _isOnScreen() &&
+            _usageTickerEnabled &&
             session.key == _key &&
-            identical(_usageFailure?.error, failure.error) &&
+            identical(_usageFailure?.revision, failure.revision) &&
+            _selectedUsageModel(_lastSession) == failure.model &&
             identical(_usageConnection(), failure.connection),
         onDismiss: () {
-          if (mounted && identical(_usageFailure?.error, failure.error)) {
+          if (mounted && identical(_usageFailure?.revision, failure.revision)) {
             setState(() => _usageFailure = null);
           }
         },
