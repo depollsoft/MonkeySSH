@@ -207,6 +207,7 @@ String buildMonkeyMuxAcpProviderCommand(
             // A value the user set, even an empty one, is kept. A profile
             // can set it without `export`, so export it either way.
             '${defaultEnvironment.entries.map((entry) => '[ -n "\${${entry.key}+x}" ] || ${entry.key}=${shellEscapePosix(entry.value)}; export ${entry.key}; ').join()}'
+            '${builtinProvider?.posixLaunchPreamble ?? ''}'
             'exec ${launchArgv.map(shellEscapePosix).join(' ')}';
   if (utf8.encode(command).length > 8192) {
     throw const MonkeyMuxAcpBridgeException(
