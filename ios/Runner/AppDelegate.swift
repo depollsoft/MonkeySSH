@@ -212,6 +212,19 @@ import UserNotifications
     socksBrowserProxyChannel = SocksBrowserProxyChannel.register(with: registrar)
     setupPushNotificationContextChannel(with: registrar)
     setupDeliveredPushChannel(with: registrar)
+    let actions = FlutterMethodChannel(
+      name: "xyz.depollsoft.monkeyssh/acp_notification_actions",
+      binaryMessenger: registrar.messenger()
+    )
+    actions.setMethodCallHandler { call, result in
+      guard call.method == "isDeviceUnlocked" else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
+      // The category requires device authentication. Fail closed if protected
+      // data became unavailable while Dart checked the app lock.
+      result(UIApplication.shared.isProtectedDataAvailable)
+    }
     registrar.addSceneDelegate(self)
   }
 

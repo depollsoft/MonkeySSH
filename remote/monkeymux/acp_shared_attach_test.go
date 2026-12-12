@@ -258,6 +258,58 @@ func TestAcpSharedAttachSendsTheFirstAnswerToARequestForEveryDevice(t *testing.T
 	expectNoProviderLine(t, lines)
 }
 
+func TestAcpDelayedNotificationAnswerCannotClaimReusedID(t *testing.T) {
+	for _, tc := range []struct{ method, stale, fresh string }{
+		{acpPermissionRequestMethod, `{"outcome":{"outcome":"selected","optionId":"once"}}`, `{"outcome":{"outcome":"selected","optionId":"deny"}}`},
+		{acpElicitationMethod, `{"action":"accept","content":{"note":"old"}}`, `{"action":"accept","content":{"note":"new"}}`},
+	} {
+		t.Run(tc.method, func(t *testing.T) {
+			bridge, lines := newCancelTestBridge(t)
+			newTestLeaseClock(bridge)
+			phone, reader, hello := attachSharedClient(t, bridge, "phone", testTokenIPhone, 0)
+			if !slices.Contains(hello.Capabilities, "sequenced_answer") {
+				t.Fatal("bridge did not advertise sequence-checked answers")
+			}
+			peer, peerReader, _ := attachSharedClient(t, bridge, "tablet", testTokenIPad, 0)
+			request := `{"jsonrpc":"2.0","id":1,"method":"` + tc.method + `","params":{"sessionId":"s"}}`
+			reply := func(result string) string { return `{"jsonrpc":"2.0","id":1,"result":` + result + `}` }
+			publishTestProviderFrame(t, bridge, request)
+			first := readTestAcpFrame(t, reader, phone)
+			readSharedOutput(t, peerReader, peer, 1)
+			sendTestClientInput(t, peer, reply(tc.fresh))
+			if got := nextProviderLine(t, lines); got != reply(tc.fresh) {
+				t.Fatal("peer answer did not reach provider")
+			}
+			readSharedPassive(t, peerReader, peer, 2)
+
+			// The agent reused the id before the first device learned of the peer's
+			// answer. Even the bytes of the two requests can be identical.
+			publishTestProviderFrame(t, bridge, request)
+			send := func(sequence uint64, result string) {
+				t.Helper()
+				_ = phone.SetWriteDeadline(time.Now().Add(time.Second))
+				if err := writeAcpWireFrame(phone, acpWireMessage{
+					Version: acpBridgeProtocolVersion, Type: "answer",
+					Sequence: sequence, Data: json.RawMessage(reply(result)),
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			send(first.Sequence, tc.stale)
+			send(0, tc.stale)
+			readSharedOutput(t, reader, phone, 2)
+			second := readTestAcpFrame(t, reader, phone)
+			if first.Sequence != 1 || second.Sequence != 3 {
+				t.Fatal("missing request sequence")
+			}
+			send(second.Sequence, tc.fresh)
+			if got := nextProviderLine(t, lines); got != reply(tc.fresh) {
+				t.Fatal("delayed answer claimed the replacement request")
+			}
+		})
+	}
+}
+
 func TestAcpSharedAttachGivesAFileRequestToThePrimaryAlone(t *testing.T) {
 	t.Parallel()
 	bridge, lines := newCancelTestBridge(t)

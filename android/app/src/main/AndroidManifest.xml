@@ -108,6 +108,9 @@
             android:foregroundServiceType="dataSync"
             android:stopWithTask="false" />
         <receiver
+            android:name=".AcpNotificationReceiver"
+            android:exported="false" />
+        <receiver
             android:name=".DevicePairingCodeReceiver"
             android:enabled="true"
             android:exported="false" />

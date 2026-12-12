@@ -168,6 +168,7 @@ final class AcpJsonRpcNotification {
 /// A received JSON-RPC request that must be answered by the client.
 final class AcpJsonRpcServerRequest {
   AcpJsonRpcServerRequest._({
+    required AcpLiveRequest? liveRequest,
     required this.byteLength,
     required this.id,
     required this.method,
@@ -177,7 +178,8 @@ final class AcpJsonRpcServerRequest {
     required Future<void> Function(int code, String message, Object? data)
     respondError,
     void Function(AcpJsonRpcServerRequest request)? onAnswered,
-  }) : _respond = respond,
+  }) : _liveRequest = liveRequest,
+       _respond = respond,
        _respondError = respondError,
        _onAnswered = onAnswered;
 
@@ -196,6 +198,7 @@ final class AcpJsonRpcServerRequest {
   /// Complete request object.
   final AcpJsonMap raw;
 
+  final AcpLiveRequest? _liveRequest;
   final Future<void> Function(Object? result) _respond;
   final Future<void> Function(int code, String message, Object? data)
   _respondError;
@@ -368,6 +371,7 @@ final class AcpJsonRpcConnection {
   final _errors = StreamController<AcpJsonRpcException>.broadcast(sync: true);
   late final StreamSubscription<Object?> _incomingSubscription;
   Future<void> _writeTail = Future<void>.value();
+  int _writesPending = 0;
   Future<void>? _closeFuture;
   var _closed = false;
 
@@ -559,6 +563,7 @@ final class AcpJsonRpcConnection {
       frame.byteLength,
       immutable: true,
       isReplay: frame.isReplay,
+      liveRequest: frame.liveRequest,
     );
   }
 
@@ -577,6 +582,7 @@ final class AcpJsonRpcConnection {
     int byteLength, {
     bool immutable = false,
     bool isReplay = false,
+    AcpLiveRequest? liveRequest,
   }) {
     if (message == null || message['jsonrpc'] != '2.0') {
       _protocolFailure(
@@ -610,6 +616,7 @@ final class AcpJsonRpcConnection {
         return;
       }
       final request = AcpJsonRpcServerRequest._(
+        liveRequest: isReplay ? null : liveRequest,
         byteLength: byteLength,
         id: id,
         method: method,
@@ -731,6 +738,28 @@ final class AcpJsonRpcConnection {
     return true;
   }
 
+  /// Only a current inbound request on its original live channel qualifies.
+  bool canRespondImmediately(AcpJsonRpcServerRequest request) =>
+      !_closed &&
+      !request.isAnswered &&
+      identical(_inboundRequests[request.id], request) &&
+      request._liveRequest != null &&
+      _transport is AcpLiveResponseTransport &&
+      _transport.responseGeneration == request._liveRequest.generation;
+
+  /// Answer without waiting behind another write or entering a reconnect
+  /// queue. On refusal the request remains available for in-app review.
+  bool tryRespondImmediately(AcpJsonRpcServerRequest request, Object result) {
+    if (_writesPending != 0 || !canRespondImmediately(request)) return false;
+    final sent = (_transport as AcpLiveResponseTransport).tryWriteResponse(
+      {'jsonrpc': '2.0', 'id': request.id, 'result': result},
+      request: request._liveRequest!,
+      maxPayloadBytes: maxFrameSize,
+    );
+    if (sent) request._markAnswered();
+    return sent;
+  }
+
   /// Withdraws the unanswered peer request [id] without answering it, and
   /// reports whether there was one.
   ///
@@ -786,6 +815,7 @@ final class AcpJsonRpcConnection {
         );
       }
     }
+    _writesPending++;
     final operation = _writeTail.then<void>((_) async {
       _ensureOpen();
       // A request may expire while waiting for an earlier write. Check the
@@ -811,8 +841,12 @@ final class AcpJsonRpcConnection {
       pending?.markWritten();
     });
     _writeTail = operation.then<void>(
-      (_) {},
-      onError: (Object _, StackTrace _) {},
+      (_) {
+        _writesPending--;
+      },
+      onError: (Object _, StackTrace _) {
+        _writesPending--;
+      },
     );
     unawaited(operation.then<void>((_) {}, onError: _handleTransportError));
     return operation;

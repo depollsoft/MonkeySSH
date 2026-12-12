@@ -181,11 +181,19 @@ class _BackgroundLifecycleBridgeState
         canNavigate: () =>
             mounted &&
             _canOpenTmuxAlertNotification(ref.read(authStateProvider)),
-        open: (payload) => openAcpNotificationStack(
-          router: ref.read(routerProvider),
-          payload: payload,
-          notificationTapId: '${DateTime.now().microsecondsSinceEpoch}',
-        ),
+        open: (payload) {
+          // A tap can wait here through app unlock or a frame transition.
+          if (ref
+              .read(localNotificationServiceProvider)
+              .isAcpRequestResolved(payload)) {
+            return;
+          }
+          openAcpNotificationStack(
+            router: ref.read(routerProvider),
+            payload: payload,
+            notificationTapId: '${DateTime.now().microsecondsSinceEpoch}',
+          );
+        },
       );
 
   @override

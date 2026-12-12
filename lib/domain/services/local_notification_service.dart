@@ -7,6 +7,7 @@ import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../models/tmux_state.dart';
+import 'acp_notification_buttons.dart';
 import 'app_permission_service.dart';
 import 'diagnostics_log_service.dart';
 import 'push/push_notification_service.dart'
@@ -632,6 +633,7 @@ class AcpNotificationPayload {
     required this.providerId,
     required this.bridgeId,
     required this.acpSessionId,
+    this.requestRef,
     this.tmuxSessionName,
     this.tmuxWindowId,
   });
@@ -641,6 +643,10 @@ class AcpNotificationPayload {
 
   /// Notification category.
   final AcpNotificationKind kind;
+
+  /// Random, process-local reference to a pending decision. Neither a wire
+  /// request id nor an option, and never sufficient to authorize a response.
+  final String? requestRef;
 
   /// Host that owns the ACP session.
   final int hostId;
@@ -666,6 +672,7 @@ class AcpNotificationPayload {
     'type': _type,
     'version': _version,
     'kind': kind.name,
+    'requestRef': ?requestRef,
     'hostId': hostId,
     'providerId': providerId,
     'bridgeId': bridgeId,
@@ -718,8 +725,15 @@ class AcpNotificationPayload {
           rawWindowId is String && isValidTmuxWindowId(rawWindowId)
           ? rawWindowId
           : null;
+      final requestRef = decoded['requestRef'];
       return AcpNotificationPayload(
         kind: kind,
+        requestRef:
+            requestRef is String &&
+                RegExp(r'^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$')
+                    .hasMatch(requestRef)
+            ? requestRef
+            : null,
         hostId: hostId,
         providerId: providerId,
         bridgeId: bridgeId,
@@ -737,6 +751,7 @@ class AcpNotificationPayload {
       identical(this, other) ||
       other is AcpNotificationPayload &&
           kind == other.kind &&
+          requestRef == other.requestRef &&
           hostId == other.hostId &&
           providerId == other.providerId &&
           bridgeId == other.bridgeId &&
@@ -747,6 +762,7 @@ class AcpNotificationPayload {
   @override
   int get hashCode => Object.hash(
     kind,
+    requestRef,
     hostId,
     providerId,
     bridgeId,
@@ -772,6 +788,9 @@ const acpAgentChatBridgeQueryKey = 'b';
 /// chat route.
 const acpAgentChatSessionQueryKey = 's';
 
+/// Query key for a process-local card reference. Used only for scrolling.
+const acpNotificationRequestQueryKey = 'acpRequest';
+
 /// Query key carrying the SHA-256 reference of the originating ACP session
 /// from a push notification tap.
 const acpAgentChatSessionRefQueryKey = 'sr';
@@ -792,6 +811,7 @@ String buildAgentChatLocation({
   required String providerId,
   required String bridgeId,
   required String acpSessionId,
+  String? requestRef,
   int? connectionId,
   String? tmuxSessionName,
   int? tmuxWindowIndex,
@@ -815,6 +835,7 @@ String buildAgentChatLocation({
       acpAgentChatProviderQueryKey: providerId,
       acpAgentChatBridgeQueryKey: bridgeId,
       acpAgentChatSessionQueryKey: acpSessionId,
+      acpNotificationRequestQueryKey: ?requestRef,
     },
   ).toString();
 }
@@ -829,6 +850,7 @@ String buildAcpNotificationLocation(AcpNotificationPayload payload) =>
       providerId: payload.providerId,
       bridgeId: payload.bridgeId,
       acpSessionId: payload.acpSessionId,
+      requestRef: payload.requestRef,
       tmuxSessionName: payload.tmuxSessionName,
       tmuxWindowId: payload.tmuxWindowId,
     );
@@ -904,6 +926,141 @@ class LocalNotificationService {
     importance: Importance.high,
   );
 
+  static const _actionsChannel = MethodChannel(
+    'xyz.depollsoft.monkeyssh/acp_notification_actions',
+  );
+
+  // Keep only opaque references, including for Open taps pending app unlock.
+  final _resolvedRequests = <String>{};
+
+  /// Whether the live registry confirmed this request was answered or withdrawn.
+  bool isAcpRequestResolved(AcpNotificationPayload payload) =>
+      _resolvedRequests.contains(payload.requestRef);
+
+  /// A peer or the user resolved this precise request.
+  Future<void> retireAcpRequest(AcpNotificationPayload payload) async {
+    final reference = payload.requestRef;
+    if (reference == null || !_resolvedRequests.add(reference)) return;
+    if (_resolvedRequests.length > 128) {
+      _resolvedRequests.remove(_resolvedRequests.first);
+    }
+    await _updateAcpRequest(payload);
+  }
+
+  /// Remove live controls after a lock or detach, retaining Open.
+  Future<void> requireAcpReview(AcpNotificationPayload payload) =>
+      _updateAcpRequest(payload, review: true);
+
+  // A new request or push may own the slot. Recheck the opaque reference
+  // before changing the delivered notification. Never prompt for permission.
+  Future<void> _updateAcpRequest(
+    AcpNotificationPayload payload, {
+    bool review = false,
+  }) {
+    final id = acpNotificationIdFor(payload);
+    return _enqueueNotification(id, () async {
+      if (review && isAcpRequestResolved(payload)) return;
+      try {
+        if (defaultTargetPlatform == TargetPlatform.android) {
+          await _actionsChannel.invokeMethod<void>(
+            review ? 'review' : 'remove',
+            {'id': id, 'reference': payload.requestRef},
+          );
+        } else if (defaultTargetPlatform == TargetPlatform.iOS) {
+          final active = await _plugin.getActiveNotifications();
+          final current = active
+              .where(
+                (item) => item.id == id && item.payload == payload.encode(),
+              )
+              .firstOrNull;
+          if (current == null) return;
+          if (review) {
+            await _plugin.show(
+              id: id,
+              title: current.title,
+              body: 'Open the app to review and respond.',
+              payload: payload.encode(),
+              notificationDetails: _alertDetails(
+                _acpNotificationChannel,
+                buttons: AcpNotificationButtons.review,
+              ),
+            );
+          } else {
+            await _plugin.cancel(id: id);
+          }
+        }
+      } on MissingPluginException {
+        // The stale reference is still blocked at tap time.
+      } on PlatformException {
+        // Listing and removal are best effort.
+      }
+    });
+  }
+
+  // A cached engine can see a prior activity intent again, even after
+  // another notification was opened. Never replay a consumed request tap.
+  final _openedRequests = <String>{};
+
+  bool _takeAcpTap(AcpNotificationPayload payload) {
+    final reference = payload.requestRef;
+    if (reference == null) return true;
+    if (isAcpRequestResolved(payload) || !_openedRequests.add(reference)) {
+      return false;
+    }
+    if (_openedRequests.length > 128) {
+      _openedRequests.remove(_openedRequests.first);
+    }
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      // An explicit Open action doesn't get the body tap's auto-cancel.
+      unawaited(_updateAcpRequest(payload));
+    }
+    return true;
+  }
+
+  void _openAcpRequest(AcpNotificationPayload payload) {
+    if (!_acpNotificationTapController.isClosed && _takeAcpTap(payload)) {
+      _acpNotificationTapController.add(payload);
+    }
+  }
+
+  /// Registered by the lifecycle coordinator that owns the live sessions.
+  Future<bool> Function(AcpNotificationPayload, AcpNotificationAction, String?)?
+  onAcpAction;
+
+  /// Recheck at dispatch time, after asynchronous settings lookups.
+  Future<bool> isDeviceUnlocked(String reference) async =>
+      await _actionsChannel.invokeMethod<bool>('isDeviceUnlocked', reference) ==
+      true;
+
+  // Only the private Android receiver can deliver answers. MainActivity is
+  // exported, so plugin intents reaching it can *only* navigate.
+  Future<bool> _androidAction(MethodCall call) async {
+    if (call.method != 'answer' ||
+        defaultTargetPlatform != TargetPlatform.android) {
+      return false;
+    }
+    if (call.arguments case {
+      'payload': final String encoded,
+      'id': final int id,
+      'action': final String action,
+      'input': final String? input,
+    }) {
+      final payload = AcpNotificationPayload.decode(encoded);
+      if (payload != null &&
+          payload.requestRef != null &&
+          id == acpNotificationIdFor(payload)) {
+        if (_openedRequests.contains(payload.requestRef)) return true;
+        return await onAcpAction?.call(
+              payload,
+              AcpNotificationAction.fromId(action),
+              input,
+            ) ==
+            true;
+      }
+    }
+    return false;
+  }
+
   final FlutterLocalNotificationsPlugin _plugin;
   final AppPermissionService _permissions;
   final StreamController<TmuxAlertNotificationPayload> _tmuxAlertTapController =
@@ -966,11 +1123,43 @@ class LocalNotificationService {
     return decodePushTapPayload(details?.notificationResponse?.payload);
   }
 
+  /// A new Android activity can start on the still-running SSH engine. In
+  /// that case there is no onNewIntent callback and the launch payload has
+  /// already been consumed. Read just the destination, never an answer.
+  Future<void> checkForAcpActivityTap() async {
+    if (defaultTargetPlatform != TargetPlatform.android ||
+        _initializeFuture == null ||
+        !await initialize()) {
+      return;
+    }
+    try {
+      final launch = await _plugin.getNotificationAppLaunchDetails();
+      if (launch?.didNotificationLaunchApp != true) return;
+      final payload = AcpNotificationPayload.decode(
+        launch?.notificationResponse?.payload,
+      );
+      if (payload == null ||
+          payload.requestRef == null ||
+          _acpNotificationTapController.isClosed) {
+        return;
+      }
+      _openAcpRequest(payload);
+    } on MissingPluginException {
+      // No activity attached.
+    } on PlatformException {
+      // An activity disappearing during resume has no tap to route here.
+    }
+  }
+
   /// Ensures the underlying notification plugin is initialized.
   Future<bool> initialize() => _initializeFuture ??= _initializeInternal();
 
   /// Releases notification routing resources.
   void dispose() {
+    if (defaultTargetPlatform == TargetPlatform.android &&
+        _initializeFuture != null) {
+      _actionsChannel.setMethodCallHandler(null);
+    }
     unawaited(_tmuxAlertTapController.close());
     unawaited(_terminalNotificationTapController.close());
     unawaited(_acpNotificationTapController.close());
@@ -1007,7 +1196,8 @@ class LocalNotificationService {
       return null;
     }
     _didConsumeLaunchAcpNotification = true;
-    return _launchAcpNotification;
+    final launch = _launchAcpNotification;
+    return launch != null && _takeAcpTap(launch) ? launch : null;
   }
 
   /// Shows or refreshes a tmux alert notification.
@@ -1263,31 +1453,38 @@ class LocalNotificationService {
   /// Shows an ACP agent notification (completion or permission-needed).
   ///
   /// Callers must only invoke this while the app is backgrounded and a
-  /// network/SSH path to the host still exists: there is no push path when
-  /// disconnected, so no notification can ever be delivered in that case.
+  /// network/SSH path to the host still exists. A push is navigation-only.
   /// [title], [subtitle], and [body] must never include prompt text, tool
   /// arguments or output, paths, or commands. [subtitle] carries the host
   /// and session context the tap navigates to; see
   /// [buildNotificationSubtitle].
-  Future<void> showAcpNotification({
+  Future<bool> showAcpNotification({
     required int notificationId,
     required String title,
     required String body,
     required AcpNotificationPayload payload,
     String? subtitle,
+    AcpNotificationButtons? buttons,
   }) => _showNotification(
     notificationId: notificationId,
     title: title,
     body: body,
     payload: payload.encode(),
-    details: _alertDetails(_acpNotificationChannel, subtitle: subtitle),
+    acpButtons: buttons,
+    details: _alertDetails(
+      _acpNotificationChannel,
+      subtitle: subtitle,
+      buttons: buttons,
+    ),
   );
 
   NotificationDetails _alertDetails(
     AndroidNotificationChannel channel, {
     String? subtitle,
+    AcpNotificationButtons? buttons,
   }) {
     final darwinDetails = DarwinNotificationDetails(
+      categoryIdentifier: buttons?.category,
       presentAlert: true,
       presentBadge: false,
       presentSound: false,
@@ -1303,6 +1500,15 @@ class LocalNotificationService {
         icon: _androidNotificationIcon,
         onlyAlertOnce: true,
         subText: subtitle,
+        actions: buttons == null
+            ? null
+            : const [
+                AndroidNotificationAction(
+                  'acp.open',
+                  'Open',
+                  showsUserInterface: true,
+                ),
+              ],
       ),
       iOS: darwinDetails,
       macOS: darwinDetails,
@@ -1315,11 +1521,34 @@ class LocalNotificationService {
     required String body,
     required String payload,
     required NotificationDetails details,
+    AcpNotificationButtons? acpButtons,
     bool allowSound = false,
   }) => _enqueueNotification(notificationId, () async {
     if (!await initialize()) return false;
     if (!await _requestNotificationPermission(allowSound: allowSound)) {
       return false;
+    }
+    // The plugin's background actions use a separate engine, reuse
+    // PendingIntents and cannot require authentication. Use the shared
+    // engine on Android 12+, otherwise keep the foreground Open button.
+    if (defaultTargetPlatform == TargetPlatform.android && acpButtons != null) {
+      try {
+        if (await _actionsChannel.invokeMethod<bool>('show', {
+              'id': notificationId,
+              'title': title,
+              'body': body,
+              'channel': acpNotificationChannelId,
+              'payload': payload,
+              'answers': {for (final a in acpButtons.answers) a.id: a.label},
+            }) ==
+            true) {
+          return true;
+        }
+      } on MissingPluginException {
+        // Fall through to Open.
+      } on PlatformException {
+        // Fall through to Open.
+      }
     }
     try {
       await _plugin.show(
@@ -1341,14 +1570,18 @@ class LocalNotificationService {
     if (_disableNotificationsForStoreScreenshots) return false;
 
     try {
-      const initializationSettings = InitializationSettings(
-        android: AndroidInitializationSettings(_androidNotificationIcon),
+      if (defaultTargetPlatform == TargetPlatform.android) {
+        _actionsChannel.setMethodCallHandler(_androidAction);
+      }
+      final initializationSettings = InitializationSettings(
+        android: const AndroidInitializationSettings(_androidNotificationIcon),
         iOS: DarwinInitializationSettings(
+          notificationCategories: AcpNotificationButtons.categories,
           requestAlertPermission: false,
           requestBadgePermission: false,
           requestSoundPermission: false,
         ),
-        macOS: DarwinInitializationSettings(
+        macOS: const DarwinInitializationSettings(
           requestAlertPermission: false,
           requestBadgePermission: false,
           requestSoundPermission: false,
@@ -1448,8 +1681,29 @@ class LocalNotificationService {
       return;
     }
     final acpPayload = AcpNotificationPayload.decode(response.payload);
-    if (acpPayload != null) {
-      _acpNotificationTapController.add(acpPayload);
+    if (acpPayload == null || _openedRequests.contains(acpPayload.requestRef)) {
+      return;
+    }
+    final action = AcpNotificationAction.fromId(response.actionId);
+    if (defaultTargetPlatform == TargetPlatform.iOS &&
+        response.notificationResponseType ==
+            NotificationResponseType.selectedNotificationAction &&
+        action != AcpNotificationAction.open &&
+        acpPayload.requestRef != null &&
+        response.id == acpNotificationIdFor(acpPayload)) {
+      unawaited(_handleIosAction(acpPayload, action, response.input));
+    } else {
+      _openAcpRequest(acpPayload);
+    }
+  }
+
+  Future<void> _handleIosAction(
+    AcpNotificationPayload payload,
+    AcpNotificationAction action,
+    String? input,
+  ) async {
+    if (await onAcpAction?.call(payload, action, input) != true) {
+      _openAcpRequest(payload);
     }
   }
 }

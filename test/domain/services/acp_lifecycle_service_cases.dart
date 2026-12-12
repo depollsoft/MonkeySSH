@@ -13,6 +13,7 @@ import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/host_notifications.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/services/acp_lifecycle_service.dart';
+import 'package:monkeyssh/domain/services/acp_notification_buttons.dart';
 import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
@@ -43,12 +44,13 @@ class _RecordingAcpNotificationService extends LocalNotificationService {
       >[];
 
   @override
-  Future<void> showAcpNotification({
+  Future<bool> showAcpNotification({
     required int notificationId,
     required String title,
     required String body,
     required AcpNotificationPayload payload,
     String? subtitle,
+    AcpNotificationButtons? buttons,
   }) async {
     calls.add((
       id: notificationId,
@@ -57,6 +59,7 @@ class _RecordingAcpNotificationService extends LocalNotificationService {
       body: body,
       payload: payload,
     ));
+    return true;
   }
 }
 

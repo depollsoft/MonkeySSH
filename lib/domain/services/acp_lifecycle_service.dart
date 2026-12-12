@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:uuid/uuid.dart';
 
 import '../../data/repositories/host_repository.dart';
 import '../models/acp_protocol.dart';
@@ -9,6 +10,8 @@ import '../models/acp_session_activity.dart';
 import '../models/acp_session_keys.dart';
 import '../models/acp_session_state.dart';
 import '../models/host_notifications.dart';
+import 'acp_notification_actions.dart';
+import 'acp_notification_buttons.dart';
 import 'acp_session_manager.dart';
 import 'auth_service.dart';
 import 'diagnostics_log_service.dart';
@@ -38,15 +41,17 @@ String acpSafeAgentDisplayLabel(AcpSessionState session) =>
 /// live in the background; only auth lock or loss of the host's SSH path asks
 /// [AcpSessionManager.detachSession] for an idempotent local detach.
 ///
-/// No push notification is ever possible while the phone has no network path
-/// to the SSH host: local notifications here are best-effort, in-app-only
-/// signals shown while this process is still running in the background.
+/// Local notifications are best-effort while this process is running in
+/// the background. Push events lack a live request identity and only open
+/// the target chat or window.
 class AcpLifecycleService {
   /// Creates an ACP lifecycle coordinator.
   AcpLifecycleService({
     required AcpSessionManager sessionManager,
     required bool Function(int hostId) hasActiveSshSession,
     required LocalNotificationService notificationService,
+    Future<bool> Function()? isAuthEnabled,
+    bool Function()? isAuthUnconfigured,
     Future<String?> Function(int hostId)? resolveHostLabel,
     Future<HostNotificationPrefs> Function(int hostId)?
     resolveNotificationPrefs,
@@ -60,6 +65,8 @@ class AcpLifecycleService {
   }) : _sessionManager = sessionManager,
        _hasActiveSshSession = hasActiveSshSession,
        _notificationService = notificationService,
+       _isAuthEnabled = isAuthEnabled,
+       _isAuthUnconfigured = isAuthUnconfigured,
        _resolveHostLabel = resolveHostLabel,
        _resolveNotificationPrefs = resolveNotificationPrefs,
        _resolveMuxWindow = resolveMuxWindow,
@@ -87,6 +94,96 @@ class AcpLifecycleService {
   final LocalNotificationService _notificationService;
 
   final DiagnosticsLogger _diagnostics;
+  final Future<bool> Function()? _isAuthEnabled;
+  final bool Function()? _isAuthUnconfigured;
+  final _decisions = <String, AcpNotificationDecision>{};
+
+  /// Resolve a tap to the exact card, even among multiple pending requests.
+  /// After process death only the stable session/window route survives.
+  String? takeNotificationCard(AcpSessionKey key, String reference) {
+    final decision = _decisions[reference];
+    if (decision == null ||
+        decision.key != key ||
+        _notificationService.isAcpRequestResolved(decision.payload)) {
+      return null;
+    }
+    return decision.takeCard();
+  }
+
+  Future<bool> _canAnswer() async {
+    try {
+      return _isAuthUnconfigured?.call() == true &&
+          await _isAuthEnabled?.call() == false &&
+          _isAuthUnconfigured?.call() == true;
+    } on Object {
+      return false;
+    }
+  }
+
+  // Only the safe agent label and tool kind distinguish these alerts.
+  // Hosts, chat titles, subjects and questions are deliberately hidden.
+  static bool _distinguishable(
+    AcpSessionManagerState state,
+    AcpNotificationDecision decision,
+  ) {
+    final session = state.byKeyValue(decision.key.value);
+    if (session == null) return false;
+    final label = acpSafeAgentDisplayLabel(session);
+    if (state.sessions.any(
+      (other) =>
+          other.key != session.key &&
+          other.isOpenMuxWindow &&
+          acpSafeAgentDisplayLabel(other) == label,
+    )) {
+      return false;
+    }
+    final requestKey = decision.requestKey;
+    if (decision.payload.kind == AcpNotificationKind.input) {
+      return session.pendingElicitations.singleOrNull?.requestKey == requestKey;
+    }
+    final permission = session.pendingPermissions
+        .where((p) => p.requestKey == requestKey)
+        .firstOrNull;
+    return permission != null &&
+        !session.pendingPermissions.any(
+          (p) =>
+              p.requestKey != requestKey && p.toolKind == permission.toolKind,
+        );
+  }
+
+  Future<bool> _answer(
+    AcpNotificationPayload payload,
+    AcpNotificationAction action,
+    String? input,
+  ) async {
+    final reference = payload.requestRef;
+    if (reference == null) return false;
+    if (_notificationService.isAcpRequestResolved(payload)) return true;
+    final decision = _decisions[reference];
+    if (decision == null || decision.payload != payload) return false;
+    try {
+      if (!await _hostAllows(payload.hostId, payload.kind, onError: false) ||
+          !await _canAnswer() ||
+          !await _notificationService.isDeviceUnlocked(reference) ||
+          _disposed ||
+          _isAuthUnconfigured?.call() != true ||
+          !_hasActiveSshSession(payload.hostId)) {
+        decision.disarm();
+        return false;
+      }
+      if (_notificationService.isAcpRequestResolved(payload)) return true;
+      if (!identical(_decisions[reference], decision)) return false;
+      if (!_distinguishable(_sessionManager.state, decision)) {
+        decision.disarm();
+        return false;
+      }
+      return decision.answer(_sessionManager, action, input);
+    } on Object {
+      // Never retry a response after an ambiguous write or log user input.
+      decision.disarm();
+      return false;
+    }
+  }
 
   StreamSubscription<AcpSessionManagerState>? _stateSubscription;
   StreamSubscription<MonkeyMuxSessionWindowState>? _windowStateSubscription;
@@ -106,6 +203,7 @@ class AcpLifecycleService {
   void start() {
     if (_started) return;
     _started = true;
+    _notificationService.onAcpAction = _answer;
     _stateSubscription = _sessionManager.states.listen(_onManagerStateChanged);
     _windowStateSubscription = _windowStates?.listen(_onWindowStateChanged);
   }
@@ -116,6 +214,10 @@ class AcpLifecycleService {
   Future<void> dispose() async {
     if (_disposed) return;
     _disposed = true;
+    if (_notificationService.onAcpAction == _answer) {
+      _notificationService.onAcpAction = null;
+    }
+    _decisions.clear();
     await _stateSubscription?.cancel();
     _stateSubscription = null;
     await _windowStateSubscription?.cancel();
@@ -123,7 +225,24 @@ class AcpLifecycleService {
     _pendingNotifications.clear();
   }
 
+  void _requireReview(AcpNotificationDecision decision) {
+    if (decision.disarm()) {
+      unawaited(_notificationService.requireAcpReview(decision.payload));
+    }
+  }
+
   void _onWindowStateChanged(MonkeyMuxSessionWindowState state) {
+    for (final decision in _decisions.values) {
+      final payload = decision.payload;
+      if (payload.hostId == state.hostId &&
+          (state.closedBridgeIds.contains(payload.bridgeId) ||
+              (payload.tmuxSessionName == state.sessionName &&
+                  payload.tmuxWindowId != null &&
+                  state.isWindowClosed(payload.tmuxWindowId!)))) {
+        decision.disarm();
+        unawaited(_notificationService.retireAcpRequest(payload));
+      }
+    }
     for (final pending in _pendingNotifications) {
       if (pending.hostId != state.hostId) continue;
       if (state.closedBridgeIds.contains(pending.bridgeId) ||
@@ -141,6 +260,7 @@ class AcpLifecycleService {
   /// nudged to retry right away.
   Future<void> handleForeground() async {
     _isForeground = true;
+    unawaited(_notificationService.checkForAcpActivityTap());
     for (final session in _sessionManager.state.sessions) {
       if (session.status == AcpConnectionStatus.reconnecting) {
         _sessionManager.retryReconnect(session.key);
@@ -168,6 +288,9 @@ class AcpLifecycleService {
   Future<void> handleAuthLocked() async {
     // Also covers a background attach the list below misses because it
     // isn't live yet.
+    for (final decision in _decisions.values) {
+      _requireReview(decision);
+    }
     _sessionManager.setAppLocked(locked: true);
     final live = _sessionManager.state.sessions
         .where((session) => session.isLive)
@@ -243,6 +366,27 @@ class AcpLifecycleService {
   };
 
   void _onManagerStateChanged(AcpSessionManagerState state) {
+    _decisions.removeWhere((_, decision) {
+      final session = state.byKeyValue(decision.key.value);
+      if (session == null) {
+        _requireReview(decision);
+        return true;
+      }
+      final pending = _containsRequest(session, decision.requestKey);
+      if (!session.attached || session.status != AcpConnectionStatus.ready) {
+        _requireReview(decision);
+      } else if (!pending &&
+          _sessionManager.notificationDecisionEnded(
+            decision.key,
+            decision.requestKey,
+          )) {
+        unawaited(_notificationService.retireAcpRequest(decision.payload));
+      } else if (!pending ||
+          (decision.isActionable && !_distinguishable(state, decision))) {
+        _requireReview(decision);
+      }
+      return !pending;
+    });
     final currentKeyValues = <String>{};
     for (final session in state.sessions) {
       currentKeyValues.add(session.key.value);
@@ -259,19 +403,29 @@ class AcpLifecycleService {
     );
   }
 
+  static bool _containsRequest(AcpSessionState session, String key) =>
+      session.pendingPermissions.any((p) => p.requestKey == key) ||
+      session.pendingElicitations.any((e) => e.requestKey == key);
+
   void _maybeNotifyNewPermission(
     AcpSessionState session,
     _AcpNotificationSnapshot? previous,
   ) {
-    final previousCount = previous?.pendingPermissionCount ?? 0;
-    if (session.pendingPermissions.length <= previousCount) return;
+    final permission = session.pendingPermissions.lastOrNull;
+    if (permission == null ||
+        previous?.permissionKey == permission.requestKey) {
+      return;
+    }
+    final kind = acpNotificationToolLabel(permission.toolKind);
     if (!_canNotify(session.key.hostId)) return;
     unawaited(
       _notify(
         session,
         AcpNotificationKind.permission,
         title: '${acpSafeAgentDisplayLabel(session)} needs your permission',
-        body: 'Open the app to review and respond.',
+        body: kind ?? 'Open the app to review and respond.',
+        requestKey: permission.requestKey,
+        cardKey: 'session:${permission.sessionId}:${permission.requestKey}',
       ),
     );
   }
@@ -297,14 +451,18 @@ class AcpLifecycleService {
     AcpSessionState session,
     _AcpNotificationSnapshot? previous,
   ) {
-    final previousCount = previous?.pendingElicitationCount ?? 0;
-    if (session.pendingElicitations.length <= previousCount) return;
+    final question = session.pendingElicitations.lastOrNull;
+    if (question == null || previous?.questionKey == question.requestKey) {
+      return;
+    }
     if (!_canNotify(session.key.hostId)) return;
     unawaited(
       _notify(
         session,
         AcpNotificationKind.input,
         title: '${acpSafeAgentDisplayLabel(session)} needs your input',
+        requestKey: question.requestKey,
+        cardKey: 'elicitation:${question.requestKey}',
         body: 'Open the app to review and respond.',
       ),
     );
@@ -345,8 +503,8 @@ class AcpLifecycleService {
   /// opens. The working directory is deliberately left out: paths never
   /// appear in OS notifications.
   ///
-  /// The host lookup is asynchronous, so [_canNotify] is re-checked after it
-  /// resolves: the app may have come back to the foreground, the host's SSH
+  /// Request alerts omit this subtitle. Recheck [_canNotify] after the
+  /// async lookups. The app may have returned to the foreground, the host's SSH
   /// path may have dropped, or this service may have been disposed while
   /// the lookup was pending, and a notification for stale state must not
   /// be shown.
@@ -355,6 +513,8 @@ class AcpLifecycleService {
     AcpNotificationKind kind, {
     required String title,
     required String body,
+    String? requestKey,
+    String? cardKey,
   }) async {
     // Capture the MonkeyMux window association before async lookups so a
     // window close during the await invalidates this notification instead of
@@ -371,22 +531,96 @@ class AcpLifecycleService {
     );
     _pendingNotifications.add(pending);
     try {
-      final hostLabel = await _hostLabelFor(session.key.hostId);
+      // A request notification never shows a host or an agent-supplied
+      // session title. The title may itself contain the command or question.
+      final hostLabel = requestKey == null
+          ? await _hostLabelFor(session.key.hostId)
+          : null;
       if (!await _hostAllows(session.key.hostId, kind)) return;
+      final allowAnswers = requestKey != null && await _canAnswer();
       if (_disposed || pending.invalidated || !_canNotify(session.key.hostId)) {
         return;
       }
-      final payload = _payload(session, kind, muxWindow: muxWindow);
-      await _notificationService.showAcpNotification(
-        notificationId: acpNotificationIdFor(payload),
+      final payload = _payload(
+        session,
+        kind,
+        muxWindow: muxWindow,
+        requestRef: requestKey == null ? null : const Uuid().v4(),
+      );
+      final id = acpNotificationIdFor(payload);
+      AcpNotificationDecision? decision;
+      if (requestKey != null && cardKey != null) {
+        final current = _sessionManager.state.byKeyValue(session.key.value);
+        if (current == null ||
+            (kind == AcpNotificationKind.permission
+                    ? current.pendingPermissions.lastOrNull?.requestKey
+                    : current.pendingElicitations.lastOrNull?.requestKey) !=
+                requestKey) {
+          return;
+        }
+        decision = AcpNotificationDecision(
+          payload: payload,
+          key: session.key,
+          requestKey: requestKey,
+          cardKey: cardKey,
+          pending: allowAnswers
+              ? _sessionManager.liveNotificationRequest(session.key, requestKey)
+              : null,
+        );
+      }
+      var buttons = decision?.buttons;
+      if (decision != null &&
+          !_distinguishable(_sessionManager.state, decision)) {
+        decision.disarm();
+        buttons = AcpNotificationButtons.review;
+      }
+      final shown = await _notificationService.showAcpNotification(
+        notificationId: id,
+        buttons: buttons,
         title: title,
-        subtitle: buildNotificationSubtitle(<String?>[
-          hostLabel,
-          session.title,
-        ], title: title),
-        body: body,
+        subtitle: requestKey != null
+            ? null
+            : buildNotificationSubtitle(<String?>[
+                hostLabel,
+                session.title,
+              ], title: title),
+        body: buttons == AcpNotificationButtons.input
+            ? 'Open to read the question. Never reply with secrets.'
+            : body,
         payload: payload,
       );
+      if (!shown || decision == null || _disposed) return;
+      // Retire the previous buttons only after a successful replacement.
+      // An Open tap in flight can still focus its original pending card.
+      _decisions.removeWhere((_, previous) {
+        if (acpNotificationIdFor(previous.payload) != id) return false;
+        previous.disarm();
+        return previous.requestKey == requestKey;
+      });
+      final current = _sessionManager.state.byKeyValue(session.key.value);
+      if (pending.invalidated) {
+        await _notificationService.retireAcpRequest(payload);
+        return;
+      }
+      if (current == null || !_containsRequest(current, decision.requestKey)) {
+        if (_sessionManager.notificationDecisionEnded(
+          session.key,
+          decision.requestKey,
+        )) {
+          await _notificationService.retireAcpRequest(payload);
+        } else {
+          _requireReview(decision);
+        }
+        return;
+      }
+      if (!current.attached ||
+          current.status != AcpConnectionStatus.ready ||
+          !_canNotify(session.key.hostId) ||
+          _isAuthUnconfigured?.call() != true ||
+          !_distinguishable(_sessionManager.state, decision)) {
+        _requireReview(decision);
+      }
+      _decisions[payload.requestRef!] = decision;
     } finally {
       _pendingNotifications.remove(pending);
     }
@@ -394,14 +628,18 @@ class AcpLifecycleService {
 
   /// Whether the host's notification preferences allow [kind]: completion
   /// is "agent finished", everything else is "agent needs you".
-  Future<bool> _hostAllows(int hostId, AcpNotificationKind kind) async {
+  Future<bool> _hostAllows(
+    int hostId,
+    AcpNotificationKind kind, {
+    bool onError = true,
+  }) async {
     final resolve = _resolveNotificationPrefs;
     if (resolve == null) return true;
     final HostNotificationPrefs prefs;
     try {
       prefs = await resolve(hostId);
     } on Object {
-      return true;
+      return onError;
     }
     return prefs.allows(switch (kind) {
       AcpNotificationKind.completion => HostNotificationKind.agentFinished,
@@ -424,8 +662,7 @@ class AcpLifecycleService {
   /// A local notification is only ever safe/useful while the app is
   /// backgrounded (so the user wouldn't otherwise see it) and there is a live
   /// SSH path to the host (so the state that triggered it is not already
-  /// stale). There is no push path when disconnected, so this coordinator
-  /// never attempts to notify in that case.
+  /// stale). Push delivery when disconnected is independent.
   bool _canNotify(int hostId) {
     if (_isForeground) return false;
     return _hasActiveSshSession(hostId);
@@ -435,8 +672,10 @@ class AcpLifecycleService {
     AcpSessionState session,
     AcpNotificationKind kind, {
     ({String sessionName, String windowId})? muxWindow,
+    String? requestRef,
   }) => AcpNotificationPayload(
     kind: kind,
+    requestRef: requestRef,
     hostId: session.key.hostId,
     providerId: session.key.providerId,
     bridgeId: session.key.bridgeId,
@@ -463,25 +702,26 @@ final class _PendingAcpNotification {
 
 final class _AcpNotificationSnapshot {
   const _AcpNotificationSnapshot({
-    required this.pendingPermissionCount,
+    required this.permissionKey,
+    required this.questionKey,
     required this.pendingWriteCount,
-    required this.pendingElicitationCount,
     required this.promptStatus,
     required this.activeWork,
   });
 
   factory _AcpNotificationSnapshot.fromSession(AcpSessionState session) =>
       _AcpNotificationSnapshot(
-        pendingPermissionCount: session.pendingPermissions.length,
+        permissionKey: session.pendingPermissions.lastOrNull?.requestKey,
+        questionKey: session.pendingElicitations.lastOrNull?.requestKey,
         pendingWriteCount: session.pendingWrites.length,
-        pendingElicitationCount: session.pendingElicitations.length,
         promptStatus: session.promptStatus,
         activeWork: session.hasActiveWork,
       );
 
-  final int pendingPermissionCount;
+  // When the top request goes away, notify for the next one still waiting.
+  final String? permissionKey;
+  final String? questionKey;
   final int pendingWriteCount;
-  final int pendingElicitationCount;
   final AcpPromptStatus promptStatus;
   final bool activeWork;
 }
@@ -492,6 +732,9 @@ final acpLifecycleServiceProvider = Provider<AcpLifecycleService>((ref) {
   final hostRepository = ref.watch(hostRepositoryProvider);
   final service = AcpLifecycleService(
     sessionManager: ref.watch(acpSessionManagerProvider),
+    isAuthEnabled: ref.watch(authServiceProvider).isAuthEnabled,
+    isAuthUnconfigured: () =>
+        ref.read(authStateProvider) == AuthState.notConfigured,
     hasActiveSshSession: (hostId) =>
         sshService.getSessionsForHost(hostId).isNotEmpty,
     notificationService: ref.watch(localNotificationServiceProvider),

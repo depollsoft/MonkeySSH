@@ -16,12 +16,16 @@ import (
 // it over, and receives a `lease` frame when another client takes it.
 const acpWriterLeaseCapability = "writer_lease"
 
+// A notification answer names the original output sequence as well as
+// the provider's reusable JSON-RPC id.
+const acpSequencedAnswerCapability = "sequenced_answer"
+
 // capabilities is what the bridge's hello advertises.
 func (b *acpBridge) capabilities() []string {
 	if b.offersHandoff() {
-		return []string{acpWriterLeaseCapability, acpSharedAttachCapability, acpSharedQueueCapability, acpAgentHandoffCapability, acpBackgroundWorkCapability, acpOpenURLCapability, acpSessionSetupCapability}
+		return []string{acpWriterLeaseCapability, acpSharedAttachCapability, acpSharedQueueCapability, acpAgentHandoffCapability, acpBackgroundWorkCapability, acpOpenURLCapability, acpSessionSetupCapability, acpSequencedAnswerCapability}
 	}
-	return []string{acpWriterLeaseCapability, acpSharedAttachCapability, acpSharedQueueCapability, acpBackgroundWorkCapability, acpOpenURLCapability, acpSessionSetupCapability}
+	return []string{acpWriterLeaseCapability, acpSharedAttachCapability, acpSharedQueueCapability, acpBackgroundWorkCapability, acpOpenURLCapability, acpSessionSetupCapability, acpSequencedAnswerCapability}
 }
 
 const acpDeviceLabelMaxRunes = 48
