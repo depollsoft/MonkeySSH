@@ -16,12 +16,14 @@ import 'package:monkeyssh/domain/services/monetization_service.dart';
 import 'package:monkeyssh/domain/services/remote_file_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/models/app_platform_file.dart';
+import 'package:monkeyssh/presentation/models/incoming_share.dart';
 import 'package:monkeyssh/presentation/screens/remote_html_preview.dart';
 import 'package:monkeyssh/presentation/screens/remote_markdown_viewer_screen.dart';
 import 'package:monkeyssh/presentation/screens/remote_text_editor_screen.dart';
 import 'package:monkeyssh/presentation/screens/sftp_browser_view.dart';
 import 'package:monkeyssh/presentation/screens/sftp_screen.dart';
 import 'package:monkeyssh/presentation/widgets/brand_list_skeleton.dart';
+import 'package:monkeyssh/presentation/widgets/incoming_share.dart';
 import 'package:monkeyssh/presentation/widgets/zoomable_image_viewer.dart';
 import 'package:url_launcher_platform_interface/link.dart';
 import 'package:url_launcher_platform_interface/url_launcher_platform_interface.dart';
@@ -1310,6 +1312,75 @@ void main() {
         await tester.pumpWidget(const SizedBox.shrink());
       });
     }
+
+    testWidgets('incoming share confirms the SFTP path and never overwrites', (
+      tester,
+    ) async {
+      final ssh = ClosableMockSshClient();
+      final session = _sftpSession(ssh);
+      addTearDown(session.close);
+      final sftp = _MockSftpClient();
+      final files = MockRemoteFileService();
+      when(ssh.sftp).thenAnswer((_) async => sftp);
+      when(() => sftp.absolute('.')).thenAnswer((_) async => '/home/demo');
+      when(() => sftp.listdir(any())).thenAnswer((_) async => []);
+      when(() => files.resolveInitialDirectory(sftp))
+          .thenAnswer((_) async => '/home/demo');
+      final item = IncomingShare.decode({
+        'name': 'shot.png',
+        'bytes': Uint8List(3),
+      });
+      Future<void> create() => files.createFileBytes(
+        sftp: sftp,
+        remotePath: '/home/demo/shot.png',
+        bytes: item.attachment!.bytes,
+      );
+      var finished = 0;
+      when(create).thenThrow(const RemoteFileAlreadyExistsException());
+      await tester.pumpWidget(
+        _buildSftpTestApp(
+          session: session,
+          remoteFileService: files,
+          child: IncomingShareScope(
+            item: item,
+            destination: const ShareDestination.host(1, upload: true),
+            chooseAgain: () {},
+            finish: () {
+              finished++;
+              return true;
+            },
+            child: const SftpScreen(hostId: 1, connectionId: 7),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      for (final choice in ['Cancel', 'Upload']) {
+        await tester.tap(find.text('Upload here'));
+        await tester.pumpAndSettle();
+        expect(find.textContaining('/home/demo/shot.png'), findsOneWidget);
+        verifyNever(create);
+        await tester.tap(
+          find.descendant(
+            of: find.byType(AlertDialog),
+            matching: find.text(choice),
+          ),
+        );
+        await tester.pumpAndSettle();
+      }
+      verify(create).called(1);
+      expect(
+        find.text('A file with that name already exists.'),
+        findsOneWidget,
+      );
+      expect(finished, 0);
+      when(create).thenAnswer((_) async {});
+      await tester.tap(find.text('Upload here'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, 'Upload'));
+      await tester.pumpAndSettle();
+      verify(create).called(1);
+      expect(finished, 1);
+    });
 
     testWidgets('upload picker platform failure returns with feedback', (
       tester,

@@ -80,6 +80,7 @@ import 'package:monkeyssh/domain/services/terminal_notification.dart';
 import 'package:monkeyssh/domain/services/terminal_theme_service.dart';
 import 'package:monkeyssh/domain/services/tmux_service.dart';
 import 'package:monkeyssh/presentation/controllers/system_keyboard_visibility_controller.dart';
+import 'package:monkeyssh/presentation/models/incoming_share.dart';
 import 'package:monkeyssh/presentation/providers/push_page_focus.dart';
 import 'package:monkeyssh/presentation/screens/agent_chat_screen.dart';
 import 'package:monkeyssh/presentation/screens/port_forward_browser_screen.dart';
@@ -93,6 +94,7 @@ import 'package:monkeyssh/presentation/widgets/agent_usage_rings.dart';
 import 'package:monkeyssh/presentation/widgets/agent_worktree_removal.dart';
 import 'package:monkeyssh/presentation/widgets/display_fold.dart'
     show displayFoldContentGutter;
+import 'package:monkeyssh/presentation/widgets/incoming_share.dart';
 import 'package:monkeyssh/presentation/widgets/keyboard_toolbar.dart';
 import 'package:monkeyssh/presentation/widgets/monkey_terminal_view.dart';
 import 'package:monkeyssh/presentation/widgets/snippet_key_sender.dart';
@@ -9945,6 +9947,51 @@ void registerTerminalScreenTests({required int partIndex}) {
 
     if (partIndex == 1) {
       testWidgets(
+        'incoming share reviews even plain terminal text and respects Cancel',
+        (tester) async {
+          var confirmations = 0;
+          await tester.pumpWidget(
+            buildScreen(
+              child: MaterialApp(
+                home: IncomingShareScope(
+                  item: IncomingShare.decode({'text': 'ordinary text'}),
+                  destination: ShareDestination.host(host.id, upload: false),
+                  chooseAgain: () {},
+                  finish: () {
+                    confirmations++;
+                    return true;
+                  },
+                  child: TerminalScreen(
+                    hostId: host.id,
+                    connectionId: session.connectionId,
+                  ),
+                ),
+              ),
+            ),
+          );
+          await _settle(tester);
+          shellWrites.clear();
+          for (final choice in ['Cancel', 'Paste']) {
+            await tester.tap(find.text('Review paste'));
+            await _settle(tester);
+            expect(find.text('Review shared text'), findsOneWidget);
+            expect(confirmations, 0);
+            expect(shellWrites, isEmpty);
+            await tester.tap(
+              find.descendant(
+                of: find.byType(AlertDialog),
+                matching: find.text(choice),
+              ),
+            );
+            await _settle(tester);
+          }
+          expect(confirmations, 1);
+          expect(pastedText(), 'ordinary text');
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.android),
+      );
+
+      testWidgets(
         'the overflow menu opens working tree changes and pastes a hunk',
         (tester) async {
           const workingDirectory = '/Users/tester/project';
@@ -13898,6 +13945,94 @@ void registerTerminalScreenTests({required int partIndex}) {
                 .acpSessionId,
             targetKey.acpSessionId,
           );
+        },
+      );
+
+      testWidgets(
+        'incoming share reopens a recent without its MonkeyMux window and stays with that chat',
+        (tester) async {
+          final tmuxService = _MockTmuxService();
+          final mux = _MockMonkeyMuxService();
+          final old = fakeAcpKey(
+            hostId: host.id,
+            bridgeId: '11112222333344445555666677778888',
+          );
+          final resumed = fakeAcpKey(
+            hostId: host.id,
+            bridgeId: '99998888777766665555444433332222',
+          );
+          final manager = FakeAcpSessionManager()
+            ..reconnectSessionResult = AcpSessionLaunchStarted(resumed)
+            ..reconnectSessionState = fakeAcpSession(
+              key: resumed,
+              title: 'Selected agent',
+            );
+          addTearDown(manager.dispose);
+          host = _buildHost(
+            id: host.id,
+            tmuxSessionName: 'work',
+            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+          );
+          session
+            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+            ..remoteMuxSessionName = 'work';
+          const windows = [
+            TmuxWindow(index: 0, id: '@0', name: 'shell', isActive: true),
+          ];
+          when(() => mux.hasForegroundClientOrThrow(session, 'work'))
+              .thenAnswer((_) async => true);
+          when(() => mux.listWindows(session, 'work'))
+              .thenAnswer((_) async => windows);
+          when(() => mux.watchWindowChanges(session, 'work'))
+              .thenAnswer((_) => const Stream.empty());
+          when(() => tmuxService.prefetchInstalledAgentTools(session))
+              .thenAnswer((_) async {});
+          final target = ValueNotifier(ShareDestination.agent(old));
+          addTearDown(target.dispose);
+          final item = IncomingShare.decode({'text': 'pending share'});
+          await tester.pumpWidget(
+            buildScreen(
+              overrides: [
+                sshServiceProvider.overrideWithValue(
+                  _SingleSessionSshService(session),
+                ),
+                tmuxServiceProvider.overrideWithValue(tmuxService),
+                monkeyMuxServiceProvider.overrideWithValue(mux),
+                acpSessionManagerProvider.overrideWithValue(manager),
+              ],
+              child: MaterialApp(
+                home: ValueListenableBuilder(
+                  valueListenable: target,
+                  builder: (_, value, child) => IncomingShareScope(
+                    item: item,
+                    destination: value,
+                    onReconnect: (from, to) =>
+                        target.value = value.reconnected(from, to)!,
+                    chooseAgain: () {},
+                    finish: () => true,
+                    child: child!,
+                  ),
+                  child: TerminalScreen(
+                    hostId: host.id,
+                    connectionId: session.connectionId,
+                    initialTmuxSessionName: 'work',
+                    initialNativeAcpSessionKey: old,
+                  ),
+                ),
+              ),
+            ),
+          );
+          await _settle(tester);
+          expect(manager.reconnects.single.bridgeId, old.bridgeId);
+          expect(target.value.session, resumed);
+          expect(find.text('Add to draft'), findsOneWidget);
+          tester
+              .widget<AgentChatScreen>(find.byType(AgentChatScreen))
+              .onExitEmbedded!();
+          await _settle(tester);
+          expect(find.text('Add to draft'), findsNothing);
+          expect(find.text('Choose agent'), findsOneWidget);
+          expect(find.text('Review paste'), findsNothing);
         },
       );
 

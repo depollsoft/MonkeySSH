@@ -197,6 +197,17 @@ class _SessionSwitcherSheet extends StatelessWidget {
   );
 }
 
+/// Uses the normal live, recent and new chat list for a shared draft.
+Widget buildShareSessionPicker(ValueChanged<AcpSessionKey> onOpen) =>
+    _SessionEntriesList(
+      currentKey: null,
+      header: 'Add to an agent draft',
+      headerFontSize: 18,
+      shrinkWrap: true,
+      forShare: true,
+      onOpen: onOpen,
+    );
+
 /// The recents-backed session list shared by the sheet and the wide rail.
 class _SessionEntriesList extends ConsumerStatefulWidget {
   const _SessionEntriesList({
@@ -205,9 +216,11 @@ class _SessionEntriesList extends ConsumerStatefulWidget {
     required this.headerFontSize,
     required this.shrinkWrap,
     required this.onOpen,
+    this.forShare = false,
   });
 
   final AcpSessionKey? currentKey;
+  final bool forShare;
   final String header;
   final double headerFontSize;
   final bool shrinkWrap;
@@ -221,6 +234,7 @@ class _SessionEntriesList extends ConsumerStatefulWidget {
 class _SessionEntriesListState extends ConsumerState<_SessionEntriesList> {
   late Future<List<AcpRecentSessionRef>> _recents;
   int _trackedCount = 0;
+  bool _awaitingShareTarget = false;
   HostBridgeMetadata? _bridges;
 
   @override
@@ -237,6 +251,29 @@ class _SessionEntriesListState extends ConsumerState<_SessionEntriesList> {
     final launch = await showAcpNewSessionSheet(context);
     if (launch == null || !mounted) return;
     final open = widget.onOpen;
+    // A share must not follow an unnamed bridge to whichever conversation
+    // happens to be active later. Wait for this launch's actual session ID.
+    if (widget.forShare && launch.key.acpSessionId.isEmpty) {
+      setState(() => _awaitingShareTarget = true);
+      final result = await launch.outcome;
+      if (!mounted) return;
+      setState(() => _awaitingShareTarget = false);
+      if (result is AcpSessionLaunchStarted &&
+          result.key.acpSessionId.isNotEmpty &&
+          result.key.bridge == launch.key.bridge &&
+          result.key.providerId == launch.key.providerId) {
+        open(result.key);
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Couldn’t open that agent. Choose a session to continue.',
+            ),
+          ),
+        );
+      }
+      return;
+    }
     open(launch.key);
     final openChats = ref.read(acpOpenChatsProvider);
     final manager = ref.read(acpSessionManagerProvider);
@@ -268,6 +305,12 @@ class _SessionEntriesListState extends ConsumerState<_SessionEntriesList> {
 
   @override
   Widget build(BuildContext context) {
+    if (_awaitingShareTarget) {
+      return const ListTile(
+        leading: CircularProgressIndicator(),
+        title: Text('Starting agent…'),
+      );
+    }
     final colorScheme = Theme.of(context).colorScheme;
     final manager = ref.watch(acpSessionManagerProvider);
     ref.watch(
@@ -301,26 +344,30 @@ class _SessionEntriesListState extends ConsumerState<_SessionEntriesList> {
           for (final entry in entries)
             entry.session?.key.hostId ?? entry.recent!.hostId,
         };
-        final showHost = distinctHosts.length > 1;
+        final showHost = widget.forShare || distinctHosts.length > 1;
         Widget buildList(Map<int, String> hostLabels) => ListView(
           shrinkWrap: widget.shrinkWrap,
           children: [
             for (final entry in entries)
-              AcpSessionTile(
-                entry: entry,
-                hostLabel: showHost
-                    ? hostLabels[entry.session?.key.hostId ??
-                          entry.recent!.hostId]
-                    : null,
-                selected: entry.keyValue == widget.currentKey?.value,
-                waitingReason: acpSwitcherEntryWaitingReason(
-                  entry,
-                  bridges: bridges,
-                  attachedHere: attachedHere,
+              if (!widget.forShare ||
+                  (entry.session?.key ?? entry.recent!.key)
+                      .acpSessionId
+                      .isNotEmpty)
+                AcpSessionTile(
+                  entry: entry,
+                  hostLabel: showHost
+                      ? hostLabels[entry.session?.key.hostId ??
+                            entry.recent!.hostId]
+                      : null,
+                  selected: entry.keyValue == widget.currentKey?.value,
+                  waitingReason: acpSwitcherEntryWaitingReason(
+                    entry,
+                    bridges: bridges,
+                    attachedHere: attachedHere,
+                  ),
+                  onTap: () =>
+                      widget.onOpen(entry.session?.key ?? entry.recent!.key),
                 ),
-                onTap: () =>
-                    widget.onOpen(entry.session?.key ?? entry.recent!.key),
-              ),
           ],
         );
         if (!showHost) return buildList(const <int, String>{});

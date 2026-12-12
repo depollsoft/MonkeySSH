@@ -16,6 +16,8 @@ class MonkeySshApplication : Application() {
             context.applicationContext as MonkeySshApplication
     }
 
+    internal val incomingShares = IncomingShares(this)
+
     @Volatile
     private var sharedFlutterEngine: FlutterEngine? = null
 
@@ -29,6 +31,7 @@ class MonkeySshApplication : Application() {
         SshServiceChannelHandler.attachToEngine(engine, applicationContext)
         DeviceDebugChannelHandler.attachToEngine(engine, applicationContext)
         SocksBrowserProxyChannelHandler.attachToEngine(engine)
+        incomingShares.attach(engine.dartExecutor.binaryMessenger)
         engine.dartExecutor.executeDartEntrypoint(
             DartExecutor.DartEntrypoint.createDefault()
         )

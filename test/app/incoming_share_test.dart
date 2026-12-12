@@ -1,0 +1,147 @@
+import 'dart:typed_data';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:monkeyssh/domain/models/acp_attachment.dart';
+import 'package:monkeyssh/domain/models/acp_protocol.dart';
+import 'package:monkeyssh/domain/models/acp_session_keys.dart';
+import 'package:monkeyssh/domain/services/acp_attachment_service.dart';
+import 'package:monkeyssh/presentation/controllers/acp_composer_controller.dart';
+import 'package:monkeyssh/presentation/models/incoming_share.dart';
+
+import '../support/fake_acp_session_manager.dart';
+
+void main() {
+  group('incoming shares', () {
+    test('limits bytes and rejects paths and composer control types', () {
+      for (final name in [
+        '..',
+        '../oops',
+        r'..\oops',
+        'C:bad',
+        '\u202eexe',
+        'a\n',
+      ]) {
+        expect(
+          () => IncomingShare.decode({'name': name, 'bytes': Uint8List(1)}),
+          throwsFormatException,
+          reason: name,
+        );
+      }
+      expect(
+        () => IncomingShare.decode({'text': 'é' * 32769}),
+        throwsFormatException,
+      );
+      expect(
+        () => IncomingShare.decode({
+          'name': 'photo.png',
+          'bytes': Uint8List(kAcpAttachmentImageDisplayMaxBytes + 1),
+        }),
+        throwsFormatException,
+      );
+      final item = IncomingShare.decode({
+        'name': 'data',
+        'bytes': Uint8List(1),
+        'mime': kAcpPastedTextMimeType,
+      });
+      expect(item.attachment!.isPastedText, isFalse);
+    });
+
+    test('normalizes screenshot times to portable file names', () {
+      expect(
+        IncomingShare.decode({
+          'name': ' Screen 12:34.png ',
+          'bytes': Uint8List(1),
+        }).attachment?.name,
+        'Screen 12_34.png',
+      );
+    });
+
+    test(
+      'only a confirmed reconnect can move an agent share to a new bridge',
+      () {
+        AcpSessionKey key(String id, {String bridge = 'b', int host = 3}) =>
+            AcpSessionKey.of(
+              hostId: host,
+              providerId: 'agent',
+              bridgeId: bridge,
+              acpSessionId: id,
+            );
+        expect(ShareDestination.agent(key('')).matches(key('ready')), isFalse);
+        final target = ShareDestination.agent(key('ready'));
+        expect(target.matches(key('ready')), isTrue);
+        final newBridge = key('ready', bridge: 'other');
+        expect(target.matches(newBridge), isFalse);
+        expect(
+          target.reconnected(key('ready'), newBridge)?.matches(newBridge),
+          isTrue,
+        );
+        expect(target.reconnected(key('ready'), key('sibling')), isNull);
+        expect(target.reconnected(key('other'), newBridge), isNull);
+        expect(target.matches(key('ready', host: 4)), isFalse);
+        expect(
+          ShareDestination.agent(key('ready')).matches(key('other')),
+          isFalse,
+        );
+      },
+    );
+
+    test(
+      'incompatible or over-limit shares leave the whole existing draft intact',
+      () {
+        final manager = FakeAcpSessionManager();
+        addTearDown(manager.dispose);
+        final composer = AcpComposerController(
+          manager: manager,
+          sessionKey: fakeAcpKey(),
+          initialSession: fakeAcpSession(),
+          preparationService: const AcpAttachmentPreparationService(
+            limits: AcpAttachmentLimits(maxTotalBytes: 5, maxCount: 2),
+          ),
+        )..setText('draft');
+        addTearDown(composer.dispose);
+        final image = IncomingShare.decode({
+          'name': 'screen.png',
+          'bytes': Uint8List(3),
+        }).attachment!;
+        expect(composer.appendShare('caption', image), isFalse);
+        expect(composer.attachments, isEmpty);
+        composer.updateSession(
+          fakeAcpSession(
+            capabilities: const AcpAgentCapabilities(
+              prompt: AcpPromptCapabilities(image: true),
+            ),
+          ),
+        );
+        expect(composer.appendShare('', image), isTrue);
+        expect(composer.appendShare('caption', image), isFalse);
+        expect(composer.text, 'draft');
+        expect(composer.attachments.single.candidate, same(image));
+        final tiny = IncomingShare.decode({
+          'name': 'a.png',
+          'bytes': Uint8List(1),
+        }).attachment!;
+        expect(composer.appendShare('', tiny), isTrue);
+        expect(composer.appendShare('caption', tiny), isFalse);
+        expect(composer.text, 'draft');
+      },
+    );
+
+    test('shared commands stay literal in the draft', () {
+      final manager = FakeAcpSessionManager();
+      addTearDown(manager.dispose);
+      final composer = AcpComposerController(
+        manager: manager,
+        sessionKey: fakeAcpKey(),
+        initialSession: fakeAcpSession(),
+        onShellCommand: (_) => fail('must never run a command'),
+      );
+      addTearDown(composer.dispose);
+      expect(composer.appendShare('!date', null), isTrue);
+      expect(composer.isShellCommandMode, isFalse);
+      expect(composer.text, contains('!date'));
+      composer.setText('!pending');
+      expect(composer.appendShare('more', null), isFalse);
+      expect(composer.text, '!pending');
+    });
+  });
+}

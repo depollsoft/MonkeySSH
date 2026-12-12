@@ -729,6 +729,49 @@ class AcpComposerController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Checks the whole shared item before changing any part of a draft.
+  String? sharedDraftProblem(AcpMemoryAttachmentCandidate? file) {
+    if (!isSessionReady) return 'Connect to this agent first.';
+    if (!isEditable ||
+        isEditingQueuedPrompt ||
+        _session?.remoteWriter != null) {
+      return 'Finish editing or sending first.';
+    }
+    if (isShellCommandMode || _clientCommandForDraft() != null) {
+      return 'Finish the current command first.';
+    }
+    if (file == null) return null;
+    final used = _attachments.fold<int>(
+      0,
+      (sum, item) => sum + (item.candidate.sizeBytes ?? 0),
+    );
+    if (!canAddAttachment ||
+        file.bytes.length > limits.maxFileBytes ||
+        used + file.bytes.length > limits.maxTotalBytes) {
+      return 'Remove an attachment to make room.';
+    }
+    if (!_preparationService.canEmbed(file, promptCapabilities)) {
+      return 'This agent can’t accept this file. Try another agent or SFTP.';
+    }
+    return null;
+  }
+
+  /// Appends an external share verbatim, keeping it out of shell and slash
+  /// command mode. There is deliberately no send or queue operation here.
+  bool appendShare(String text, AcpMemoryAttachmentCandidate? file) {
+    if (sharedDraftProblem(file) != null) return false;
+    if (file != null && !addAttachment(file)) return false;
+    if (text.isNotEmpty) {
+      final separator = _text.isEmpty ? '' : '\n\n';
+      final literal =
+          _text.trim().isEmpty &&
+          (text.startsWith('!') || text.trimLeft().startsWith('/'));
+      final addition = literal ? 'Shared text\n$text' : text;
+      setText('$_text$separator$addition');
+    }
+    return true;
+  }
+
   /// Adds [candidate] as an ordered attachment.
   ///
   /// Obvious oversize selections (whose reported size already exceeds the

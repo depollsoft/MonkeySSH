@@ -21,6 +21,7 @@ import UserNotifications
     "xyz.depollsoft.monkeyssh/delivered_push_notifications"
   private let maxTransferPayloadBytes = 10 * 1024 * 1024
   private var backgroundSshChannel: FlutterMethodChannel?
+  private var incomingShares: IncomingShareChannel?
   private var transferChannel: FlutterMethodChannel?
   private var appleDatabaseChannel: FlutterMethodChannel?
   private var keyboardVisibilityChannel: FlutterMethodChannel?
@@ -206,6 +207,7 @@ import UserNotifications
     }
     setupBackgroundSshChannel(with: registrar)
     setupTransferChannel(with: registrar)
+    incomingShares = IncomingShareChannel(registrar)
     setupAppleDatabaseChannel(with: registrar)
     setupKeyboardVisibilityChannel(with: registrar)
     setupClipboardChannel(with: registrar)
@@ -726,6 +728,7 @@ extension AppDelegate: FlutterSceneLifeCycleDelegate {
   }
 
   func sceneWillEnterForeground(_ scene: UIScene) {
+    incomingShares?.prune()
     if #available(iOS 16.1, *) {
       ConnectionStatusLiveActivityManager.shared.setForegroundState(
         isForeground: true

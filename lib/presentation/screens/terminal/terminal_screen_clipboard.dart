@@ -469,7 +469,10 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
 
   /// Pastes the clipboard into the terminal. [promptText], when given, is
   /// pasted instead of the clipboard, through the same review.
-  Future<void> _pasteClipboard({String? promptText}) async {
+  Future<void> _pasteClipboard({
+    String? promptText,
+    IncomingShareScope? share,
+  }) async {
     if (_isRestartingActiveTerminalWindow) return;
     var inputGeneration = _terminalUserInputGeneration;
     // Whatever path the paste takes, it goes only where it was asked for.
@@ -532,6 +535,7 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
       // other program that is not a known agent (psql, a REPL, a nested
       // shell), where a line break without bracketed paste runs a line.
       final requiredReview =
+          share != null ||
           _shouldReviewTerminalCommandInsertion ||
           (promptText != null && !_isAgentToolActive);
       var reviewedBracketedPasteMode = _effectiveTerminalBracketedPasteMode(
@@ -547,13 +551,18 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
               commandText,
               bracketedPasteModeEnabled: reviewedBracketedPasteMode,
             ),
-            title: promptText == null
+            share: share,
+            title: share != null
+                ? 'Review shared text'
+                : promptText == null
                 ? 'Review clipboard paste'
                 : 'Review prompt paste',
-            messageBuilder: (review) => review.bracketedPasteModeEnabled
+            messageBuilder: (review) => share != null
+                ? 'Paste into this terminal? Line breaks or control characters can run commands.'
+                : review.bracketedPasteModeEnabled
                 ? 'This ${promptText == null ? 'clipboard content' : 'prompt'} looks risky even with bracketed paste enabled.'
                 : 'This ${promptText == null ? 'clipboard content' : 'prompt'} could execute multiple or reshaped commands.',
-            confirmLabel: 'Paste anyway',
+            confirmLabel: share != null ? 'Paste' : 'Paste anyway',
             onReviewShown: () => reviewShown = true,
           );
           if (!shouldPaste) {
@@ -622,6 +631,7 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
       final usedBracketedPaste = _effectiveTerminalBracketedPasteMode(
         pasteMode,
       );
+      if (share != null && (!mounted || !share.finish())) return;
       _followLiveOutput();
       pasteTerminalTextWithBracketedPasteMode(
         terminal: pasteMode.terminal,
@@ -643,16 +653,18 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
           'modeRefreshSucceeded': pasteMode.refreshSucceeded,
         },
       );
-      unawaited(
-        ref
-            .read(telemetryServiceProvider)
-            .logTerminalPasteUsed(
-              source: promptText == null
-                  ? 'clipboard_text'
-                  : 'working_tree_hunk',
-              requiredReview: requiredReview,
-            ),
-      );
+      if (share == null) {
+        unawaited(
+          ref
+              .read(telemetryServiceProvider)
+              .logTerminalPasteUsed(
+                source: promptText == null
+                    ? 'clipboard_text'
+                    : 'working_tree_hunk',
+                requiredReview: requiredReview,
+              ),
+        );
+      }
       _terminalController.clearSelection();
       _restoreTerminalFocus(showSystemKeyboard: _isMobilePlatform);
     } on PlatformException catch (error) {
@@ -2104,36 +2116,46 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
     required String message,
     required String confirmLabel,
     required TerminalCommandReview review,
+    IncomingShareScope? share,
   }) async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      requestFocus: terminalOverlayRouteRequestFocus(context),
-      builder: (context) => AlertDialog(
-        title: Text(title),
-        content: _buildCommandReviewContent(review: review, message: message),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: Text(confirmLabel),
-          ),
-        ],
+    final requestFocus = terminalOverlayRouteRequestFocus(context);
+    Widget buildReview(BuildContext context) => AlertDialog(
+      title: Text(title),
+      content: _buildCommandReviewContent(
+        review: review,
+        message: message,
+        showFullCommand: share != null,
       ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context, false),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.pop(context, true),
+          child: Text(confirmLabel),
+        ),
+      ],
     );
+    final confirmed = share == null
+        ? await showDialog<bool>(
+            context: context,
+            requestFocus: requestFocus,
+            builder: buildReview,
+          )
+        : await share.confirm(context, buildReview, requestFocus: requestFocus);
     return confirmed ?? false;
   }
 
   Widget _buildCommandReviewContent({
     required TerminalCommandReview review,
     required String message,
+    bool showFullCommand = false,
   }) {
     final reasons = describeTerminalCommandReview(review);
     const maxPreviewLength = 2000;
     final command = review.command;
-    final commandPreview = command.length <= maxPreviewLength
+    final commandPreview = showFullCommand || command.length <= maxPreviewLength
         ? command
         : '${command.substring(0, maxPreviewLength)}\n'
               '... truncated ${command.length - maxPreviewLength} characters ...';
