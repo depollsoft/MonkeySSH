@@ -38,6 +38,15 @@ class _MutedPrefs extends HostNotificationPrefs {
   @override
   bool allows(HostNotificationKind kind, {DateTime? now}) =>
       !(now ?? clock.now()).isBefore(until) && super.allows(kind);
+
+  // The preferences stream is distinct. A deadline-only edit must be a
+  // new value even though every underlying switch is still enabled.
+  @override
+  bool operator ==(Object other) =>
+      other is _MutedPrefs && other.until == until && super == other;
+
+  @override
+  int get hashCode => Object.hash(super.hashCode, until);
 }
 
 AcpAwaitingElicitation _browser(String id) => AcpAwaitingElicitation(
@@ -808,6 +817,122 @@ void main() {
       visible.close();
       container.dispose();
     },
+  );
+
+  test('a muted host cannot take the tap from another host', () {
+    final summary = summarizeAgentActivity(
+      sessions: [
+        waiting,
+        working.copyWith(key: fakeAcpKey(hostId: 2)),
+      ],
+      bridges: HostBridgeMetadata.empty,
+      connectedHosts: {
+        1: _MutedPrefs(clock.now().add(const Duration(minutes: 1))),
+        2: const HostNotificationPrefs(),
+      },
+      workspaces: const [],
+    );
+    expect(summary.requests, 0);
+    expect(summary.running, 1);
+    expect(Uri.parse(summary.location!).path, '/terminal/2');
+  });
+
+  testWidgets(
+    'muting an active host clears the iOS report and revokes its tap through expiry',
+    (tester) async {
+      const channel = MethodChannel('xyz.depollsoft.monkeyssh/ssh_service');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      final calls = <MethodCall>[];
+      BackgroundSshService.debugIsSupportedPlatformOverride = true;
+      addTearDown(() {
+        BackgroundSshService.debugIsSupportedPlatformOverride = null;
+        messenger.setMockMethodCallHandler(channel, null);
+      });
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        calls.add(call);
+        return null;
+      });
+
+      final prefs = StreamController<HostNotificationPrefs>();
+      final manager = FakeAcpSessionManager(
+        sessions: [
+          waiting,
+          working.copyWith(key: fakeAcpKey(bridgeId: 'second')),
+        ],
+      );
+      final auth = _Auth();
+      final enabled = _Enabled();
+      addTearDown(prefs.close);
+      addTearDown(manager.dispose);
+      final container =
+          ProviderContainer(
+              overrides: [
+                authStateProvider.overrideWith(() => auth),
+                agentLiveActivityEnabledProvider.overrideWith(() => enabled),
+                liveActivitiesAvailableProvider.overrideWith((_) async => true),
+                activeSessionsProvider.overrideWith(_Connections.new),
+                acpSessionManagerProvider.overrideWithValue(manager),
+                hostNotificationPrefsProvider(1)
+                    .overrideWith((_) => prefs.stream.distinct()),
+                connectionBridgeListerProvider.overrideWithValue(
+                  (_) async => [],
+                ),
+              ],
+            )
+            ..read(authStateProvider)
+            ..read(agentLiveActivityEnabledProvider);
+      auth.current = AuthState.notConfigured;
+      enabled.current = true;
+      final reports = container.listen(
+        agentActivityReportProvider,
+        (_, report) => unawaited(report.publish()),
+        fireImmediately: true,
+      );
+      prefs.add(_MutedPrefs(clock.now()));
+      await tester.pump(Duration.zero);
+      final active = reports.read();
+      final id = active.tapId!;
+      expect(active.resolve(id), isNotNull);
+      expect(calls.last.arguments, {
+        'running': 1,
+        'requests': 2,
+        'tapId': id,
+        'observedAtMs': active.observedAt.millisecondsSinceEpoch,
+      });
+
+      // No agent state changes. Only the effective host policy changes.
+      final muted = _MutedPrefs(clock.now().add(const Duration(seconds: 30)));
+      expect(muted.agentAttention && muted.agentFinished, isTrue);
+      prefs.add(muted);
+      await tester.pump(Duration.zero);
+      expect(reports.read().resolve(id), isNull);
+      expect(reports.read().tapId, isNull);
+      expect(calls.last.arguments, {'running': 0, 'requests': 0});
+
+      // No identifying fields or replacement tap while the phone is asleep.
+      final cleared = calls.length;
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      await tester.pump(const Duration(minutes: 1));
+      expect(calls, hasLength(cleared));
+      expect(reports.read().resolve(id), isNull);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump(Duration.zero);
+      final restored = reports.read();
+      expect(restored.summary, active.summary);
+      expect(restored.resolve(id), isNull);
+      expect(restored.resolve(restored.tapId), active.summary.location);
+      expect(calls.last.arguments, containsPair('tapId', restored.tapId));
+      expect(
+        calls.map((call) => call.method),
+        everyElement('updateAgentStatus'),
+      );
+      container.dispose();
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.iOS),
   );
 
   testWidgets(
