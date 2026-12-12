@@ -8950,7 +8950,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         forceVisibleTmux: target?.requiresVisibleSession ?? false,
         deferPostSwitchExec: false,
       );
-      if (mounted && _activeNativeAcpSessionKey != null) {
+      if (!mounted) return;
+      if (_activeNativeAcpSessionKey != null) {
         _showTerminalViewport();
       } else if (session.activeNativeAcpSessionKey != null) {
         ref
@@ -12272,6 +12273,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     // Input still held back belongs to the window it was typed in.
     final heldInput = _terminalEnterPacer?.idle;
     if (heldInput != null) await heldInput;
+    if (!mounted) return;
     final backend = _activeTerminalConnectionBackend(session);
     final targetWindowId = windowId != null && isValidTmuxWindowId(windowId)
         ? windowId
@@ -12300,6 +12302,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         suppressReplay: suppressTerminalReplay,
       );
     }
+    if (!mounted) return;
     final activeTool =
         targetWindow?.foregroundAgentTool ?? targetWindow?.agentTool;
     if (activeTool != null) {
@@ -16253,7 +16256,19 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     final windowKey = resolveTmuxBarActiveWindowKey(
       _currentTmuxWindowsSnapshot,
     );
-    final paneContext = await backend.currentPaneContext();
+    TmuxPaneContext? paneContext;
+    try {
+      paneContext = await backend.currentPaneContext();
+    } on Object catch (error) {
+      if (error is! Exception && !isExpectedSshOperationError(error)) rethrow;
+      // The directory hint is optional. A control timeout or rejected
+      // command shouldn't prevent the file browser from opening.
+      DiagnosticsLogService.instance.debug(
+        'tmux.ui',
+        'pane_directory_failed',
+        fields: {'errorType': error.runtimeType},
+      );
+    }
     if (!_ownsTerminalConnectionBackend(session, backend, windowKey)) {
       return null;
     }

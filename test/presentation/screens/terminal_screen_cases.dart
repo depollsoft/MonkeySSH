@@ -7811,6 +7811,7 @@ void registerTerminalScreenTests({required int partIndex}) {
         Future<int> paneContextQueriesForSwitch(
           WidgetTester tester, {
           required int? eventWhileSelecting,
+          bool leaveBeforeReply = false,
         }) async {
           final tmuxService = _MockTmuxService();
           final monkeyMuxService = _MockMonkeyMuxService();
@@ -7826,6 +7827,7 @@ void registerTerminalScreenTests({required int partIndex}) {
                 name: name,
                 isActive: index == active,
                 id: '@$index',
+                agentTool: index == 1 ? AgentLaunchTool.pi : null,
               ),
           ];
           var active = 0;
@@ -7875,9 +7877,12 @@ void registerTerminalScreenTests({required int partIndex}) {
           await tester.tap(find.byKey(const ValueKey('tmux-handle-bar')));
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 350));
-          await tester.tap(find.text('agent'));
+          await tester.tap(find.byKey(muxWindowRowKey(windowsFor(active)[1])));
           await tester.pump();
 
+          if (leaveBeforeReply) {
+            await tester.pumpWidget(const SizedBox.shrink());
+          }
           final announced = eventWhileSelecting;
           if (announced != null) {
             active = announced;
@@ -7892,6 +7897,22 @@ void registerTerminalScreenTests({required int partIndex}) {
           await tester.pump(const Duration(seconds: 2));
           return paneContextQueries;
         }
+
+        testWidgets(
+          'leaving before the agent window selection returns skips refresh',
+          (tester) async {
+            expect(
+              await paneContextQueriesForSwitch(
+                tester,
+                eventWhileSelecting: null,
+                leaveBeforeReply: true,
+              ),
+              0,
+            );
+            expect(tester.takeException(), isNull);
+          },
+          variant: TargetPlatformVariant.only(TargetPlatform.android),
+        );
 
         testWidgets('the announcement during the select is the only refresh', (
           tester,
@@ -25038,6 +25059,28 @@ void registerTerminalScreenTests({required int partIndex}) {
                 utf8.decode(shellWrites.expand((chunk) => chunk).toList()),
                 contains('\x1b[I'),
               );
+
+              // A failed control query still leaves a usable last directory.
+              for (final error in [
+                TimeoutException('MonkeyMux control command timed out.'),
+                const MonkeyMuxInstallException('Command failed'),
+              ]) {
+                when(
+                  () => monkeyMuxService.currentPaneContext(
+                    session,
+                    'agents',
+                    priority: any(named: 'priority'),
+                    extraFlags: any(named: 'extraFlags'),
+                  ),
+                ).thenAnswer((_) async => throw error);
+                await tester.tap(findTooltip('Browse files'));
+                await _settle(tester);
+                expect(tester.takeException(), isNull);
+                expect(find.text('SFTP opened'), findsOneWidget);
+                expect(openedPaths.last, '/active-monkeymux');
+                router.pop();
+                await _settle(tester);
+              }
             }
           },
           variant: TargetPlatformVariant.only(

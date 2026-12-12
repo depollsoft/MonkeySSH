@@ -263,11 +263,13 @@ void registerAppReviewDemoSshServiceTests() {
 
       const uploadedText = 'streamed demo upload';
       const uploadedPath = '/home/reviewer/work/monkeyssh-demo/upload.txt';
+      expect(await RemoteFileService.exists(sftp, uploadedPath), isFalse);
       await const RemoteFileService().uploadBytes(
         sftp: sftp,
         remotePath: uploadedPath,
         bytes: Uint8List.fromList(utf8.encode(uploadedText)),
       );
+      expect(await RemoteFileService.exists(sftp, uploadedPath), isTrue);
       var uploadedFile = await sftp.open(uploadedPath);
       expect(utf8.decode(await uploadedFile.readBytes()), uploadedText);
       await uploadedFile.close();

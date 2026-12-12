@@ -1406,7 +1406,14 @@ void main() {
           verify(() => sftp.listdir('/home/demo'))
               .called(hasEarlierSuccess ? 2 : 1);
           expect(tester.takeException(), isNull);
+          // The messenger can carry the snackbar to the next route.
+          final details = tester.widget<SnackBarAction>(
+            find.byType(SnackBarAction),
+          );
           await tester.pumpWidget(const SizedBox.shrink());
+          details.onPressed();
+          await tester.pump();
+          expect(tester.takeException(), isNull);
         });
       }
     }

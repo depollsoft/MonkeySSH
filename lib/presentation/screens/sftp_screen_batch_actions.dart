@@ -281,16 +281,23 @@ extension _SftpScreenBatchActions on _SftpScreenState {
       SnackBar(
         content: Text(summary),
         action: report.results.length > 1 || !report.allDone
-            ? SnackBarAction(
-                label: 'Details',
-                onPressed: () => unawaited(
-                  showSftpBatchResults(context, title: title, report: report),
-                ),
-              )
+            ? _batchDetailsAction(title, report)
             : null,
       ),
     );
   }
+
+  SnackBarAction _batchDetailsAction(String title, SftpBatchReport report) =>
+      SnackBarAction(
+        label: 'Details',
+        onPressed: () {
+          // ScaffoldMessenger can carry the snackbar to the next route.
+          if (!mounted) return;
+          unawaited(
+            showSftpBatchResults(context, title: title, report: report),
+          );
+        },
+      );
 
   Future<void> _deleteSelection() async {
     final sftp = _sftp;

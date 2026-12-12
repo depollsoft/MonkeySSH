@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:local_auth/local_auth.dart';
@@ -26,6 +28,16 @@ class _BiometricAvailableAuthService extends AuthService {
       );
 }
 
+class _DelayedPinService extends _BiometricAvailableAuthService {
+  final saving = Completer<void>();
+
+  @override
+  Future<void> setupPin(String pin) => saving.future;
+
+  @override
+  Future<bool> isAuthEnabled() async => saving.isCompleted;
+}
+
 class _BiometricSupportedAuthService extends AuthService {
   @override
   Future<bool> isDeviceAuthSupported() async => true;
@@ -48,6 +60,35 @@ class _BiometricSupportedAuthService extends AuthService {
 /// Registers tests from auth_setup_screen_test.dart.
 void registerWidgetAuthSetupScreenTests() {
   group('auth_setup_screen', () {
+    testWidgets('finishing a PIN save after leaving setup refreshes auth', (
+      tester,
+    ) async {
+      final service = _DelayedPinService();
+      final container = ProviderContainer.test(
+        overrides: [authServiceProvider.overrideWithValue(service)],
+      );
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: const MaterialApp(home: AuthSetupScreen()),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('PIN Code'));
+      await tester.pumpAndSettle();
+      for (final button in ['Next', 'Complete']) {
+        await tester.enterText(find.byType(TextField), '123456');
+        await tester.pump();
+        await tester.tap(find.widgetWithText(ElevatedButton, button));
+        await tester.pump();
+      }
+      await tester.pumpWidget(const SizedBox.shrink());
+      service.saving.complete();
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+      expect(container.read(authStateProvider), AuthState.locked);
+    });
+
     for (final keyboard in [false, true]) {
       testWidgets(
         'requires six digits to advance via ${keyboard ? 'keyboard' : 'Next'}',
