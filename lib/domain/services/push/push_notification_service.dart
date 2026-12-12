@@ -1630,10 +1630,10 @@ class PushNotificationController extends Notifier<PushNotificationState> {
         !_foreground &&
         _localPresenceSupported &&
         _hasAlertListener(link.connectionId);
-    // Claim only what the window bar will really raise: a bell when the
-    // host's window alerts are on, a program's notification when both its
-    // shell notifications and the app-wide switch are on. The host pushes
-    // whatever is not claimed.
+    // Keep reporting the live window and bridge listeners during a mute.
+    // Both sides check the deadline at delivery. Reporting idle would let
+    // MonkeyMux push a second copy between expiry and the next heartbeat.
+    // Permanent switches still limit the window bar's coverage.
     final localAlerts = windowBar && prefs.windowAlerts;
     final localNotices =
         windowBar &&

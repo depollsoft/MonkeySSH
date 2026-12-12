@@ -2,6 +2,7 @@
 
 import 'dart:async';
 
+import 'package:clock/clock.dart';
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/data/database/database.dart';
@@ -488,13 +489,17 @@ void registerDomainServicesAcpLifecycleServiceTests() {
         fakeManager.emit(
           AcpSessionManagerState(
             sessions: [
-              initial.copyWith(pendingWrites: [write('muted')]),
+              initial.copyWith(
+                pendingWrites: [write('write-1'), write('muted')],
+              ),
             ],
           ),
         );
         await _pump();
         expect(notifications.calls, isEmpty);
 
+        fakeManager.emit(AcpSessionManagerState(sessions: [initial]));
+        await _pump();
         // "Agent finished" being off does not silence approvals.
         prefs = const HostNotificationPrefs(agentFinished: false);
         fakeManager.emit(
@@ -508,6 +513,70 @@ void registerDomainServicesAcpLifecycleServiceTests() {
         );
         await _pump();
         expect(notifications.calls, hasLength(1));
+      },
+    );
+
+    test(
+      'background agent alerts resume once per event at mute expiry',
+      () async {
+        var now = DateTime.utc(2026, 12, 12);
+        final until = now.add(const Duration(minutes: 15));
+        final prefs = const HostNotificationPrefs().withMuteUntil(until);
+        await withClock(Clock(() => now), () async {
+          final initial = fakeAcpSession();
+          final fakeManager = FakeAcpSessionManager(sessions: [initial]);
+          final notifications = _RecordingAcpNotificationService();
+          final observer = AcpLifecycleService(
+            sessionManager: fakeManager,
+            hasActiveSshSession: (_) => true,
+            notificationService: notifications,
+            resolveNotificationPrefs: (_) async => prefs,
+            diagnostics: const NoopDiagnosticsLogger(),
+          )..start();
+          addTearDown(observer.dispose);
+          addTearDown(fakeManager.dispose);
+          addTearDown(notifications.dispose);
+          await _pump();
+          await observer.handleBackground();
+
+          Future<void> emit(AcpSessionState session) async {
+            fakeManager.emit(AcpSessionManagerState(sessions: [session]));
+            await _pump();
+          }
+
+          final finished = initial.copyWith(
+            lastStopReason: AcpStopReason.endTurn,
+          );
+          Future<void> turn(String id) async {
+            final waiting = initial.copyWith(
+              promptStatus: AcpPromptStatus.streaming,
+              pendingPermissions: [
+                AcpPendingPermission(
+                  requestKey: id,
+                  sessionId: initial.key.acpSessionId,
+                  toolCallId: id,
+                  options: const [],
+                  requestedAt: now,
+                ),
+              ],
+            );
+            await emit(waiting);
+            await emit(waiting);
+            await emit(finished);
+            await emit(finished);
+          }
+
+          await turn('muted');
+          expect(notifications.calls, isEmpty);
+          now = until;
+          await emit(finished);
+          expect(notifications.calls, isEmpty);
+          await turn('fresh');
+          expect(notifications.calls.map((call) => call.payload.kind), [
+            AcpNotificationKind.permission,
+            AcpNotificationKind.completion,
+          ]);
+        });
       },
     );
 

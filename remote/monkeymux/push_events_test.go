@@ -91,6 +91,58 @@ func TestPushMuteResumesUpdatedPreferencesWithoutReconnecting(t *testing.T) {
 	}
 }
 
+func TestPushMuteKeepsLocalCoverageAcrossExpiry(t *testing.T) {
+	h := newPushTestHarness(t)
+	phone := newPushTestDevice(t, 1)
+	// Both devices are muted. Only the first is handling alerts locally.
+	for _, device := range []pushTestDevice{phone, newPushTestDevice(t, 2)} {
+		request := pushTestRegisterRequest(device)
+		request.Push.Events = pushTestEvents()
+		request.Push.ResumeEvents = &pushEventCategories
+		request.Push.MutedUntilMs = h.clock.Now().Add(time.Second).UnixMilli()
+		if result := h.control(t, request); result.Type != "push_registered" {
+			t.Fatalf("mute failed: %+v", result)
+		}
+	}
+	registerTestAttachClient(t, h.server, &recordingConn{}, "phone-client", 80, 24)
+	notices := true
+	report := func() {
+		h.presenceReport(t, phone, "phone-client", pushControlRequest{
+			Local: true, Alerts: true, Notices: &notices, Bridges: []string{pushTestBridgeID},
+		})
+	}
+	report()
+	h.raiseEveryCategory()
+	if got := h.kinds(); got != "" || len(h.notifier.deferred) != 0 {
+		t.Fatalf("muted events pushed %q or deferred %d", got, len(h.notifier.deferred))
+	}
+
+	// No fresh presence or registration at expiry. The phone still covers
+	// both alert categories, finished turns, approvals and questions.
+	h.clock.Advance(time.Second)
+	h.raiseEveryCategory()
+	if got := h.sortedKinds(); got != "alert,alert,finished,input,permission" {
+		t.Fatalf("pushes at expiry = %q, want one per event", got)
+	}
+	if got := h.ticketsSent(); got != "2,2,2,2,2" {
+		t.Fatalf("pushes at expiry went to %q, want only the idle device", got)
+	}
+
+	// With continuous local coverage, deferred events must age out without
+	// a second notification even when the phone eventually disconnects.
+	for elapsed := time.Duration(0); elapsed <= pushDeferWindow; elapsed += 20 * time.Second {
+		h.clock.Advance(20 * time.Second)
+		report()
+		h.server.flushPushDeferred()
+	}
+	h.clock.Advance(pushLocalTTL + time.Second)
+	h.server.flushPushDeferred()
+	h.notifier.inflight.Wait()
+	if got := h.ticketsSent(); got != "2,2,2,2,2" {
+		t.Fatalf("locally covered events pushed later: %q", got)
+	}
+}
+
 func TestPushMuteIsScopedAndCanBeRemovedEarly(t *testing.T) {
 	h := newPushTestHarness(t)
 	device := newPushTestDevice(t, 1)

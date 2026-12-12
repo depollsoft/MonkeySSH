@@ -1,3 +1,4 @@
+import 'package:clock/clock.dart';
 import 'package:flutter/foundation.dart';
 
 import '../../data/database/database.dart';
@@ -122,7 +123,7 @@ class HostNotificationPrefs {
   /// Whether all alerts, including approvals, are temporarily silenced.
   bool isMuted({DateTime? now}) =>
       mutedUntilMs != null &&
-      (now ?? DateTime.now()).millisecondsSinceEpoch < mutedUntilMs!;
+      (now ?? clock.now()).millisecondsSinceEpoch < mutedUntilMs!;
 
   /// Whether [kind] may notify at delivery time.
   bool allows(HostNotificationKind kind, {DateTime? now}) =>

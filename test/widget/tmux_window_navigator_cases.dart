@@ -2,6 +2,7 @@
 
 import 'dart:async';
 
+import 'package:clock/clock.dart';
 import 'package:drift/native.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -3313,11 +3314,8 @@ void registerTmuxWindowNavigatorTests() {
             addTearDown(updates.close);
             await pumpBar(tester, preferenceUpdates: updates.stream);
             const enabled = HostNotificationPrefs();
-            updates.add(
-              enabled.withMuteUntil(
-                DateTime.now().add(const Duration(hours: 1)),
-              ),
-            );
+            const duration = Duration(minutes: 15);
+            updates.add(enabled.withMuteUntil(clock.now().add(duration)));
             await tester.pumpAndSettle();
             final muted = [
               ringing('@2', []),
@@ -3326,16 +3324,21 @@ void registerTmuxWindowNavigatorTests() {
             await show(tester, muted);
             expect(notifications.shown, isEmpty);
 
-            updates.add(enabled);
-            await tester.pumpAndSettle();
+            // Expiry needs no preferences update or new connection.
+            await tester.pump(duration);
             await show(tester, muted);
             expect(notifications.shown, isEmpty);
-            await show(tester, [
+            final fresh = [
               ...muted,
               ringing('@4', []),
               agent('@5', ['9;New']),
-            ]);
-            expect(notifications.shown, hasLength(2));
+            ];
+            await show(tester, fresh);
+            await show(tester, fresh);
+            expect(
+              notifications.shown.map((n) => n.windowId),
+              unorderedEquals(['@4', '@5']),
+            );
           },
         );
 

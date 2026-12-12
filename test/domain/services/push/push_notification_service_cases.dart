@@ -1025,6 +1025,49 @@ void registerDomainServicesPushPushNotificationServiceTests() {
         expect(h.state.disabledHostIds, {2});
       });
 
+      test('background presence covers local windows and bridges across mute expiry', () async {
+        const bridge = '0123456789abcdef0123456789abcdef';
+        final link = _FakeLink(connectionId: 10, hostId: 1);
+        h.links.add(link);
+        h.alertListeners.add(link.connectionId);
+        h.bridgesByHost[1] = [bridge];
+        final until = h.now.add(const Duration(seconds: 1));
+        final prefs = const HostNotificationPrefs().withMuteUntil(until);
+        h.hostPrefs[1] = prefs;
+        await h.start();
+        await h.controller.enable();
+        h.controller.reportVisibility(foreground: false);
+        await h.controller.syncNow();
+
+        expect(
+          lastOf(link, 'push_register')['mutedUntilMs'],
+          until.millisecondsSinceEpoch,
+        );
+        final presence = lastOf(link, 'push_presence');
+        expect(presence['local'], isTrue);
+        expect(presence['alerts'], isTrue);
+        expect(presence['notices'], isTrue);
+        expect(presence['bridges'], [bridge]);
+        expect(
+          HostNotificationKind.values.where(
+            (kind) => prefs.allows(kind, now: h.now),
+          ),
+          isEmpty,
+        );
+
+        // Local delivery resumes before any new registration or heartbeat.
+        h.now = until;
+        expect(
+          HostNotificationKind.values.every(
+            (kind) => prefs.allows(kind, now: h.now),
+          ),
+          isTrue,
+        );
+        await h.controller.syncNow();
+        expect(lastOf(link, 'push_presence'), presence);
+        expect(lastOf(link, 'push_register')['events'], prefs.pushEvents);
+      });
+
       test('the background claims follow the host\'s kinds and the app-wide '
           'switch for program notifications', () async {
         final link = _FakeLink(connectionId: 10, hostId: 1);
