@@ -274,7 +274,11 @@ class SftpHtmlPreviewServer {
                 mime.startsWith('font/')))) {
       response.headers.set('Access-Control-Allow-Origin', 'null');
     }
-    final body = mime == 'text/html' ? _rootedLinks(bytes) : bytes;
+    final body = switch (mime) {
+      'text/html' => _rootedLinks(bytes, _htmlRoots),
+      'text/css' => _rootedLinks(bytes, _cssRoots),
+      _ => bytes,
+    };
     if (body.length > _maxBytes) return _tooLarge(response);
     response
       // Only editor text was encoded here. Saved HTML and CSS can declare
@@ -287,28 +291,15 @@ class SftpHtmlPreviewServer {
   }
 
   // Sandboxed documents can omit the referrer needed for a root-relative
-  // request. Prefix those HTML attributes with this preview's token. Use
-  // one character per byte for offsets, leaving the source encoding intact.
-  Uint8List _rootedLinks(Uint8List bytes) {
-    final source = latin1.decode(bytes);
-    if (!_hasRootedLink.hasMatch(source)) return bytes;
-    // The parser folds CRLF to LF before reporting offsets. Replace CR in
-    // its private copy so spans still index the original bytes.
-    final document = html.parse(
-      source.replaceAll('\r', ' '),
-      generateSpans: true,
-    );
-    final offsets = <int>{};
-    for (final node in document.querySelectorAll('[href], [src], [poster]')) {
-      for (final name in const ['href', 'src', 'poster']) {
-        final span = node.attributeValueSpans?[name];
-        if (span == null) continue;
-        final value = span.text.trimLeft();
-        if (!value.startsWith('/') || value.startsWith('//')) continue;
-        final offset = span.end.offset - value.length;
-        if (bytes[offset] == 0x2f) offsets.add(offset);
-      }
-    }
+  // request. Prefix the URLs themselves with this preview's token. Use one
+  // character per byte for offsets, leaving the source encoding intact.
+  Uint8List _rootedLinks(
+    Uint8List bytes,
+    Iterable<int> Function(String) findRoots,
+  ) {
+    final offsets = findRoots(latin1.decode(bytes))
+        .where((offset) => bytes[offset] == 0x2f)
+        .toSet();
     final prefix = ascii.encode('/${entry.pathSegments.first}');
     if (offsets.isEmpty ||
         bytes.length + offsets.length * prefix.length > _maxBytes) {
@@ -326,9 +317,84 @@ class SftpHtmlPreviewServer {
   }
 
   static final _hasRootedLink = RegExp(
-    r'''(?:href|src|poster)\s*=\s*["']?\s*/(?!/)''',
+    r'''(?:href|src|poster)\s*=\s*["']?\s*/(?!/)|srcset\s*=|\burl\(|@import''',
     caseSensitive: false,
   );
+
+  static Iterable<int> _htmlRoots(String source) sync* {
+    if (!_hasRootedLink.hasMatch(source)) return;
+    // The parser folds CRLF to LF before reporting offsets. Replace CR in
+    // its private copy so spans still index the original bytes.
+    final document = html.parse(
+      source.replaceAll('\r', ' '),
+      generateSpans: true,
+    );
+    for (final node in document.querySelectorAll(
+      '[href], [src], [poster], [srcset], [imagesrcset], [style], style',
+    )) {
+      if (node.localName == 'style' && node.sourceSpan != null) {
+        final start = node.sourceSpan!.end.offset;
+        for (final index in _cssRoots(node.text)) {
+          yield start + index;
+        }
+      }
+      final spans = node.attributeValueSpans;
+      if (spans == null) continue;
+      for (final attr in spans.entries) {
+        final span = attr.value;
+        switch (attr.key) {
+          case 'src' || 'href' || 'poster':
+            final value = span.text.trimLeft();
+            if (value.startsWith('/') && !value.startsWith('//')) {
+              yield span.end.offset - value.length;
+            }
+          case 'srcset' || 'imagesrcset':
+            for (final index in _srcsetRoots(span.text)) {
+              yield span.start.offset + index;
+            }
+          case 'style':
+            for (final index in _cssRoots(span.text)) {
+              yield span.start.offset + index;
+            }
+        }
+      }
+    }
+  }
+
+  // A URL candidate runs to whitespace. Commas inside the URL (notably in
+  // data URLs) are part of it. A trailing comma ends a descriptorless URL.
+  static final _srcsetUrl = RegExp(r'[^,\s]\S*');
+
+  static Iterable<int> _srcsetRoots(String value) sync* {
+    var cursor = 0;
+    while (cursor < value.length) {
+      final url = _srcsetUrl.allMatches(value, cursor).firstOrNull;
+      if (url == null) return;
+      if (value.startsWith('/', url.start) &&
+          !value.startsWith('//', url.start)) {
+        yield url.start;
+      }
+      cursor = url.end;
+      if (value[cursor - 1] == ',') continue;
+      final comma = value.indexOf(',', cursor);
+      if (comma < 0) return;
+      cursor = comma + 1;
+    }
+  }
+
+  // Skip comments and string literals so CSS content such as "url(/text)"
+  // stays unchanged. Only the URL and import branches capture a leading /.
+  static final _cssToken = RegExp(
+    r'''/\*[\s\S]*?(?:\*/|$)|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|'''
+    r'''(?:\burl\(\s*["']?|@import\s*["'])(/(?!/))''',
+    caseSensitive: false,
+  );
+
+  static Iterable<int> _cssRoots(String css) sync* {
+    for (final token in _cssToken.allMatches(css)) {
+      if (token[1] != null) yield token.end - 1;
+    }
+  }
 
   static bool _allowedType(String? mime) =>
       mime == 'text/html' ||

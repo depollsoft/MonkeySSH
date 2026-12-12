@@ -102,6 +102,48 @@ void main() {
     },
   );
 
+  test('srcset and inline CSS work without a referrer', () async {
+    const source = '''
+<meta name="referrer" content="no-referrer">
+<style>
+  /* url(/untouched) */
+  .cover { background: url( '/logo.png?cover' ) }
+  .label::before { content: "url(/untouched)" }
+</style>
+<picture>
+  <source srcset="data:image/png;base64,/abc 1x,/logo.png?large 2x">
+  <img srcset="/logo.png 1x, /logo.png?retina 2x, //example.org/x 3x"
+       referrerpolicy="no-referrer" style="background:URL(/logo.png?inline)">
+</picture>
+<script>const unchanged = 'url(/untouched)'</script>
+''';
+    final preview = await SftpHtmlPreviewServer.start(
+      sftp: sftp,
+      remotePath: page,
+      maxBytes: 4096,
+      draft: source,
+    );
+    addTearDown(preview.close);
+    final image = preview.entry.resolve('logo.png');
+    final html = await fetch(preview.entry);
+    expect(utf8.decode(html.bytes), source.replaceAll('/logo.png', image.path));
+    expect((await fetch(image)).bytes, [0, 1, 255]);
+    expect((await fetch(image.resolve('/logo.png'))).status, 403);
+  });
+
+  test('rooted stylesheet resources work without a referrer', () async {
+    const css = 'body{background:url("/logo.png")}';
+    sftp.writeFile('$root/styles/base.css', utf8.encode(css));
+    final response = await fetch(entry.resolve('styles/base.css'));
+    final image = entry.resolve('logo.png');
+    expect(
+      utf8.decode(response.bytes),
+      css.replaceFirst('/logo.png', image.path),
+    );
+    expect((await fetch(image)).status, 200);
+    expect((await fetch(entry.resolve('/logo.png'))).status, 403);
+  });
+
   test(
     'keeps Windows drive paths and literal percent escapes intact',
     () async {
