@@ -405,7 +405,10 @@ class _PushNotificationBridgeState
     final viewing =
         _foreground &&
         hostId != null &&
-        (focus?.bridgeId == null || chat != null);
+        (focus == null
+            ? route?.uri.queryParameters[acpAgentChatBridgeQueryKey] == null
+            : focus.connectionId != null &&
+                  (focus.bridgeId == null || chat != null));
     final controller = ref.read(pushNotificationControllerProvider.notifier)
       ..reportVisibility(
         foreground: _foreground,
@@ -622,12 +625,23 @@ class _PushNotificationBridgeState
       if (target.hasWindow &&
           focus.sessionName != null &&
           focus.windowId != null) {
-        // The bar handles alerts from background windows. The shared
-        // terminal's own alerts arrive on its stream, which a chat pauses.
-        return focus.sessionName == target.sessionName &&
-            (focus.windowId == target.windowId
-                ? focus.bridgeId == null
-                : target.kind == PushEventKind.alert);
+        if (focus.sessionName != target.sessionName) return false;
+        if (focus.windowId != target.windowId) {
+          return target.kind == PushEventKind.alert;
+        }
+        if (focus.bridgeId == null) return true;
+        // A chat pauses the active terminal stream. Older helpers cannot
+        // forward its alert to the bar, so only drop an actual duplicate.
+        return [false, true].any(
+          (request) => windowNotificationSlots.isClaimed(
+            buildWindowNotificationId(
+              target.hostId,
+              target.sessionName!,
+              target.windowId!,
+              request: request,
+            ),
+          ),
+        );
       }
     }
     return target.bridgeId == null &&

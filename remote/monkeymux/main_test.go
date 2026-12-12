@@ -7023,6 +7023,38 @@ func TestActiveWindowNotificationOscStreamsWithoutCapture(t *testing.T) {
 	}
 }
 
+func TestActiveWindowAlertsWhileCoveredByChats(t *testing.T) {
+	t.Parallel()
+	server := newMuxServer("test")
+	shell := &muxWindow{id: "@1", lastActivity: time.Now()}
+	server.windows = []*muxWindow{shell}
+	server.activeID = shell.id
+	registerTestAttachClient(t, server, &recordingConn{}, "phone", 80, 24)
+	registerTestAttachClient(t, server, &recordingConn{}, "tablet", 80, 24)
+	hide := func(id string, hidden bool) {
+		server.handleControlRequest(newControlClient(nil), controlMessage{
+			Type: "client_visibility", ClientID: id, Hidden: hidden, ParsingPaused: hidden,
+		})
+	}
+	check := func(wantAlert bool, wantNotices int) {
+		t.Helper()
+		server.mu.Lock()
+		defer server.mu.Unlock()
+		if shell.alert != wantAlert || len(shell.notificationOscs) != wantNotices || server.activeID != shell.id {
+			t.Fatalf("alert=%v notices=%d active=%s, want %v, %d, @1", shell.alert, len(shell.notificationOscs), server.activeID, wantAlert, wantNotices)
+		}
+	}
+	output := []byte("\a\x1b]9;done\a")
+	hide("phone", true)
+	server.handleWindowOutput(shell.id, output)
+	check(false, 0)
+	hide("tablet", true)
+	server.handleWindowOutput(shell.id, output)
+	check(true, 1)
+	hide("tablet", false)
+	check(false, 0)
+}
+
 func TestSelectWindowClearsPendingNotifications(t *testing.T) {
 	t.Parallel()
 	server := newMuxServer("test")
@@ -11131,6 +11163,29 @@ func TestDiscoverClaudeSessionIDsDoesNotResumeSessionFromBeforeFreshProcess(t *t
 
 	if len(sessions) != 0 {
 		t.Fatalf("fresh Claude process inherited stale sessions %#v, want none", sessions)
+	}
+}
+
+func TestClosingNativeWindowDoesNotPromoteItsClient(t *testing.T) {
+	old := beginStopNativeAcpBridgeForWindow
+	defer func() { beginStopNativeAcpBridgeForWindow = old }()
+	beginStopNativeAcpBridgeForWindow = func(string) (string, bool, error) { return "", false, nil }
+	s := newMuxServer("test")
+	s.windows = []*muxWindow{
+		{id: "@1", index: 0},
+		{id: "@2", index: 1, nativeAcpBridgeID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+	}
+	s.activeID = "@1"
+	registerTestAttachClient(t, s, &recordingConn{}, "phone", 60, 20)
+	tablet := &recordingConn{}
+	registerTestAttachClient(t, s, tablet, "tablet", 120, 40)
+	s.handleControlRequest(newControlClient(nil), controlMessage{
+		Type: "close_window", ClientID: "phone", WindowID: "@2",
+	})
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.windows) != 1 || s.attachConn != tablet || s.width != 120 || s.height != 40 {
+		t.Fatal("closing an unrelated native window changed terminal ownership")
 	}
 }
 

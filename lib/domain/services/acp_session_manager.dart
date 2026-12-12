@@ -2722,6 +2722,11 @@ class AcpSessionManager {
   /// A provisional setup key can be replaced when the agent names its session.
   AcpSessionKey resolveCurrentKey(AcpSessionKey key) => _currentKey(key);
 
+  /// Whether the chat is waiting for its own replacement bridge to start.
+  /// Losing the old window during that operation does not dismiss the chat.
+  bool isReplacingBridge(AcpSessionKey key) =>
+      _controllerFor(key)?._replacementSessionId != null;
+
   /// Notes that the user is closing [bridgeId]'s MonkeyMux window, before
   /// the close is sent. Nothing queued in its sessions is sent from now on,
   /// even if a setup finishes first, and a setup on it that fails ended on

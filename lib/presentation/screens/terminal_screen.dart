@@ -766,12 +766,14 @@ class _NativeAcpCloseRecovery {
     this.closedKey, {
     required this.bridgeWide,
     this.preCloseWindowListVersion,
+    this.remote = false,
   });
 
   final SshSession session;
   AcpSessionKey closedKey;
   final bool bridgeWide;
   final int? preCloseWindowListVersion;
+  final bool remote;
   bool closeConfirmed = false;
   bool isRestoring = false;
 }
@@ -7823,6 +7825,21 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   void _reportPushFocus() {
     final session = _activeSession();
     final monkeyMux = session?.remoteMuxBackend == RemoteMuxBackend.monkeyMux;
+    // During lookup or setup the starting view covers both the previous
+    // chat and the terminal. Neither should have its notifications cleared.
+    if (_nativeAcpLaunchState != null ||
+        _pendingInitialNativeAcpSessionKey != null ||
+        _pendingInitialNativeAcpBridgeId != null) {
+      _pushFocus?.report((
+        hostId: widget.hostId,
+        connectionId: null,
+        sessionName: null,
+        windowId: null,
+        bridgeId: null,
+        acpSessionId: null,
+      ));
+      return;
+    }
     _pushFocus?.report((
       hostId: widget.hostId,
       connectionId: _connectionId,
@@ -9438,6 +9455,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           }
           _syncTerminalProgressFromActiveMonkeyMuxWindow(session, windows);
           _openPendingNativeAcpTarget(session, windows);
+          _acknowledgeVisibleNativeAlerts(session, windows);
           _preloadNativeAcpMuxWindows(session, windows);
         }
         _publishActiveMuxWindowSnapshot(session, windows);
@@ -9549,6 +9567,30 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         }
       }),
     );
+  }
+
+  // Also cover restored chats, launches that reuse an existing bridge,
+  // and alerts that arrive after a chat has opened.
+  void _acknowledgeVisibleNativeAlerts(
+    SshSession session,
+    List<TmuxWindow> windows,
+  ) {
+    final key = _activeNativeAcpSessionKey;
+    final name = _tmuxSessionName;
+    if (key == null ||
+        name == null ||
+        _nativeAcpLaunchState != null ||
+        _wasBackgrounded ||
+        !(ModalRoute.of(context)?.isCurrent ?? false) ||
+        !windows.any(
+          (w) =>
+              w.nativeAcpBridgeId == key.bridgeId &&
+              (w.hasAlert || w.pendingNotifications.isNotEmpty),
+        ) ||
+        ref.read(authStateProvider) == AuthState.locked) {
+      return;
+    }
+    unawaited(_monkeyMuxService.viewAcpWindow(session, name, key.bridgeId));
   }
 
   /// Attaches this connection's other native windows in the background, after
@@ -11388,6 +11430,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       _activeNativeAcpSessionKey = key;
     });
     _persistNativeAcpFocus(key);
+    if (isMonkeyMuxActive && !preserveNavigationGeneration) {
+      _acknowledgeVisibleNativeAlerts(activeSession, _terminalMuxWindows);
+    }
     _collapseTmuxBarIfExpanded();
   }
 
@@ -11444,6 +11489,14 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (_hasPendingNativeAcpNavigation) {
       return;
     }
+    if (recovery.remote) {
+      if (mounted && identical(recovery.session, _activeSession())) {
+        _showTerminalViewport();
+      } else {
+        _cancelNativeAcpCloseRecovery(recovery);
+      }
+      return;
+    }
     await _restoreViewportAfterNativeAcpClose(
       recovery.session,
       recovery.closedKey,
@@ -11472,12 +11525,24 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         _tmuxSessionName != state.sessionName ||
         !state.closedBridgeIds.contains(key.bridgeId) ||
         _pendingNativeAcpCloseRecovery != null ||
-        _hasPendingNativeAcpNavigation ||
-        key.acpSessionId.isEmpty ||
-        ref.read(acpSessionManagerProvider).setupFailure(key) != null) {
+        key.acpSessionId.isEmpty) {
       return;
     }
-    _showTerminalViewport();
+    final manager = ref.read(acpSessionManagerProvider);
+    final session = _activeSession();
+    if (session == null ||
+        manager.setupFailure(key) != null ||
+        manager.isReplacingBridge(key)) {
+      return;
+    }
+    // A pending switch may still fail and reveal this closed chat.
+    _pendingNativeAcpCloseRecovery = _NativeAcpCloseRecovery(
+      session,
+      key,
+      bridgeWide: true,
+      remote: true,
+    )..closeConfirmed = true;
+    unawaited(_retryPendingNativeAcpCloseRecovery());
   }
 
   void _handleNativeAcpSetupRemoved(AcpSessionKey key) {
@@ -11629,7 +11694,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   /// right after a switch the window list can still name the window that was
   /// left, and selecting that one would switch back to it.
   void _resumeTerminalParsing(SshSession session) {
-    if (session.setTerminalParsingPaused(paused: false)) {
+    final missedOutput = session.setTerminalParsingPaused(paused: false);
+    _syncMonkeyMuxClientVisibility(session);
+    if (missedOutput) {
       unawaited(_replayActiveMonkeyMuxWindow(session));
     }
   }
@@ -12082,15 +12149,30 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     for (final key in closingKeys) {
       _nativeAcpScrollStates.remove(key.value);
     }
-    if (mounted &&
+    bool stillViewing() =>
+        mounted &&
+        identical(session, _activeSession()) &&
         _activeNativeAcpSessionKey?.bridgeId == bridgeId &&
-        navigationGeneration == _nativeAcpNavigationGeneration) {
-      _showTerminalViewport();
-      // Drop to Terminal explicitly requests this terminal. Its native
-      // placeholder may never have been the shared active window.
+        navigationGeneration == _nativeAcpNavigationGeneration;
+    if (stillViewing()) {
+      // Select the demoted terminal before resuming its parser so the first
+      // replay comes from the correct window.
       if (demoted != null && !demoted.isNativeAcp && !demoted.isActive) {
-        await _switchTmuxWindow(session, demoted.index, windowId: windowId);
+        try {
+          await _switchTmuxWindow(session, demoted.index, windowId: windowId);
+        } on Object catch (error) {
+          if (error is! Exception && !isExpectedSshOperationError(error)) {
+            rethrow;
+          }
+          if (stillViewing()) {
+            _showTmuxActionFailure(
+              error,
+              TmuxSwitchWindowAction(demoted.index),
+            );
+          }
+        }
       }
+      if (stillViewing()) _showTerminalViewport();
     }
     DiagnosticsLogService.instance.info(
       'terminal_chat_bridge',
@@ -13509,6 +13591,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       if (_isTmuxActive &&
           _activeMuxBackend == RemoteMuxBackend.monkeyMux &&
           session != null) {
+        _acknowledgeVisibleNativeAlerts(session, _terminalMuxWindows);
         if (isWindowsMonkeyMux) {
           _beginAppResumeTerminalMetricsSettle();
           _refreshTerminalAfterWindowsMonkeyMuxResume();
@@ -15685,6 +15768,33 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
               message: overlayMessage,
               showsDisconnectedOverlay: showsDisconnectedOverlay,
             );
+    }
+
+    // A legacy client can select a native placeholder without replaying it.
+    // Keep any stale shell contents out of view until the user chooses a
+    // terminal or explicitly opens this chat.
+    final placeholder = _activeTerminalMuxWindow;
+    if (overlayMessage == null &&
+        _activeMuxBackend == RemoteMuxBackend.monkeyMux &&
+        placeholder != null &&
+        placeholder.isNativeAcp) {
+      return Center(
+        child: FilledButton.tonalIcon(
+          icon: const Icon(Icons.chat_outlined),
+          label: const Text('Open native chat'),
+          onPressed: () => unawaited(
+            _handleTmuxAction(
+              TmuxOpenAcpWindowAction(
+                windowIndex: placeholder.index,
+                windowId: placeholder.id,
+                bridgeId: placeholder.nativeAcpBridgeId!,
+                providerId: placeholder.nativeAcpProviderId!,
+                workingDirectory: placeholder.currentPath,
+              ),
+            ),
+          ),
+        ),
+      );
     }
 
     // Use a session override when pinch-zoom has customized this connection.

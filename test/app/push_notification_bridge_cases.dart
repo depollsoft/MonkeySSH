@@ -549,6 +549,20 @@ void registerAppPushNotificationBridgeTests() {
       expect(find.byType(SnackBar), findsNothing);
     });
 
+    testWidgets('a pending native link does not claim terminal presence', (
+      tester,
+    ) async {
+      final (_, controller, router) = await _pump(tester);
+      unawaited(
+        router.push<void>(
+          '/terminal/4?connectionId=21&b=0123456789abcdef0123456789abcdef',
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(controller.visibility.last, (true, null));
+      expect(controller.connections.last, isNull);
+    });
+
     testWidgets(
       'an embedded chat reports its own presence and leaves the shared terminal alert visible',
       (tester) async {
@@ -584,6 +598,14 @@ void registerAppPushNotificationBridgeTests() {
         await tester.pump();
         expect(controller.chats.last, pushNativeChat(bridge, 'chat-a'));
         expect(controller.connections.last, 21);
+        final slot = buildWindowNotificationId(4, 'main', '@3');
+        final owner = Object();
+        windowNotificationSlots.claim(slot, owner);
+        addTearDown(windowNotificationSlots.clear);
+        gateway.messages.add(_message);
+        await tester.pumpAndSettle();
+        expect(find.byType(SnackBar), findsNothing);
+        windowNotificationSlots.release(slot, owner);
         gateway.messages.add(_message);
         await tester.pumpAndSettle();
         expect(find.byType(SnackBar), findsOneWidget);

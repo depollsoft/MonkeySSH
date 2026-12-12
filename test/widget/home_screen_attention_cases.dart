@@ -494,6 +494,30 @@ void registerWidgetHomeScreenAttentionTests() {
       expect(manager.stopped, isEmpty);
     });
 
+    testWidgets('choosing a terminal on Home clears the saved chat', (
+      tester,
+    ) async {
+      final session = sessions.first;
+      session
+        ..activeNativeAcpSessionKey = fakeAcpKey(hostId: session.hostId)
+        ..setTerminalParsingPaused(paused: true);
+      addTearDown(() => session.activeNativeAcpSessionKey = null);
+      windows[7] = [_shell, _nativeWindow('bridge-a', 'builtin:copilot-cli')];
+      when(() => monkeyMux.selectWindow(session, _workspace, 0))
+          .thenAnswer((_) async {
+            expect(session.terminalParsingPaused, isFalse);
+          });
+      await pumpHome(tester);
+      await tester.tap(find.text('$_workspace · 2 windows').first);
+      await tester.pump();
+      await tester.tap(
+        find.byKey(ValueKey('connection-window-row-${_shell.stableKey}')),
+      );
+      await tester.pump();
+      expect(session.activeNativeAcpSessionKey, isNull);
+      verify(() => monkeyMux.selectWindow(session, _workspace, 0)).called(1);
+    });
+
     testWidgets('a native window without a local session opens by bridge', (
       tester,
     ) async {

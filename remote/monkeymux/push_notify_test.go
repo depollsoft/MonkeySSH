@@ -437,6 +437,37 @@ func TestPushAttendanceFollowsEachDevicesChat(t *testing.T) {
 	check("@2", a, phone, tablet)
 }
 
+func TestPushGraceOnlyFollowsTheChatLastShown(t *testing.T) {
+	h := newPushTestHarness(t)
+	client := "phone"
+	view := pushServerView{activeID: "@1", attached: map[string]bool{client: true}}
+	a := pushNativeChat{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", acpPushSessionIDRef("one")}
+	b := pushNativeChat{a.BridgeID, acpPushSessionIDRef("two")}
+	report := func(chat pushNativeChat, foreground bool) {
+		h.notifier.recordPresence(client, client, &pushControlRequest{Foreground: foreground, pushNativeChat: chat}, view)
+		h.clock.Advance(time.Second)
+	}
+	report(pushNativeChat{}, true)
+	report(a, true)
+	report(b, true)
+	report(pushNativeChat{}, false)
+	h.notifier.mu.Lock()
+	defer h.notifier.mu.Unlock()
+	for _, tc := range []struct {
+		window string
+		chat   pushNativeChat
+		want   bool
+	}{
+		{"@1", pushNativeChat{}, false},
+		{"@2", a, false},
+		{"@2", b, true},
+	} {
+		if got := h.notifier.attendingLocked(client, tc.window, tc.chat, view, h.clock.Now()); got != tc.want {
+			t.Errorf("attendance for %s = %v, want %v", tc.window, got, tc.want)
+		}
+	}
+}
+
 func TestPushAttendanceGraceAndPresenceExpiry(t *testing.T) {
 	h := newPushTestHarness(t)
 	phone := newPushTestDevice(t, 1)

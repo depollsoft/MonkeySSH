@@ -987,14 +987,16 @@ func (n *pushNotifier) recordPresence(
 			presence.viewed[pushViewedTarget{windowID: view.activeID}] = now
 		}
 	}
-	if presence.foreground && n.presentLocked(presence, view, now) {
+	viewing := foreground && clientID != "" && view.attached[clientID]
+	if viewing {
+		record(chat)
+	} else if presence.foreground && n.presentLocked(presence, view, now) {
 		record(presence.chat)
 	}
-	if foreground && clientID != "" && view.attached[clientID] {
-		record(chat)
-	}
+	// A new chat supersedes the previous conversation or terminal. Do not
+	// resurrect that target's grace period when the app backgrounds.
 	for target, at := range presence.viewed {
-		if now.Sub(at) > pushViewGrace {
+		if now.Sub(at) > pushViewGrace || (viewing && target.chat != chat) {
 			delete(presence.viewed, target)
 		}
 	}

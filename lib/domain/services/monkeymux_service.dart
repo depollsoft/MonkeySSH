@@ -280,6 +280,9 @@ class MonkeyMuxServerStatus {
   bool get supportsClientVisibility =>
       capabilities.contains('client-visibility');
 
+  /// Whether chat views and push attendance are independent of the terminal.
+  bool get supportsChatViews => capabilities.contains('view-acp-window');
+
   /// Whether native chats can attach over the workspace control connection.
   bool get supportsAcpStreams =>
       capabilities.contains(monkeyMuxAcpStreamCapability);
@@ -1182,16 +1185,32 @@ class MonkeyMuxService
     String sessionName,
     String bridgeId,
   ) async {
-    final status =
-        _states[_MonkeyMuxWatchKey(session.connectionId, sessionName)]
-            ?.serverStatus;
-    if (status == null || !status.capabilities.contains('view-acp-window')) {
+    final state =
+        _states[_MonkeyMuxWatchKey(session.connectionId, sessionName)];
+    if (state == null || !(state.serverStatus?.supportsChatViews ?? false)) {
       return;
     }
-    await _runControlCommand(session, sessionName, {
-      'type': 'view_acp_window',
-      'bridgeId': bridgeId,
-    });
+    final window = state.windows
+        ?.where((w) => w.nativeAcpBridgeId == bridgeId)
+        .firstOrNull;
+    if (window != null &&
+        !window.hasAlert &&
+        window.pendingNotifications.isEmpty) {
+      return;
+    }
+    // Alert acknowledgement is advisory. A slow control connection must
+    // never hold up a chat that already has a live bridge.
+    unawaited(
+      _runControlCommand(session, sessionName, {
+        'type': 'view_acp_window',
+        'bridgeId': bridgeId,
+      }).then<void>(
+        (_) {},
+        onError: (Object _) {
+          // A subsequent alert snapshot or foreground transition can retry.
+        },
+      ),
+    );
   }
 
   /// Asks the server to replay whichever window is active, as selecting it
@@ -1698,16 +1717,19 @@ class MonkeyMuxService
       return;
     }
     final hidden = session.terminalViewHidden;
+    final paused = hidden && session.terminalParsingPaused;
     final latest = state.clientVisibilityLatest;
     if (latest != null &&
         identical(latest.connection, connection) &&
         latest.hidden == hidden &&
+        latest.paused == paused &&
         !state.clientVisibilityLatestFailed) {
       return;
     }
     final send = (
       connection: connection,
       hidden: hidden,
+      paused: paused,
       serial: ++state.clientVisibilitySerial,
     );
     state
@@ -1722,6 +1744,7 @@ class MonkeyMuxService
             'type': 'client_visibility',
             'clientId': session.monkeyMuxClientId,
             if (hidden) 'hidden': true,
+            if (paused) 'parsingPaused': true,
           }, priority: SshExecPriority.low)
           .then<void>(
             (_) {
@@ -2702,12 +2725,39 @@ class MonkeyMuxService
     if (isAppReviewDemoSession(session)) {
       return const MonkeyMuxPushControlResult(ok: false, unsupported: true);
     }
+    // Older servers assign every foreground report to their active terminal.
+    // An idle report lets that terminal's pushes through. The app still
+    // suppresses a foreground push for the exact chat it shows.
+    var payload = command;
+    if (command case {
+      'type': 'push_presence',
+      'push': final Map<String, Object?> report,
+    }) {
+      final status =
+          _states[_MonkeyMuxWatchKey(session.connectionId, sessionName)]
+              ?.serverStatus;
+      if (!(status?.supportsChatViews ?? false)) {
+        if (report['foreground'] == true && report['bridgeId'] != null) {
+          payload = {
+            ...command,
+            'push': {'deviceId': report['deviceId'], 'foreground': false},
+          };
+        } else if (report['local'] == true && session.terminalParsingPaused) {
+          // A legacy server does not forward the covered terminal's alerts
+          // to the bar. Keep coverage for any live bridges only.
+          payload = {
+            ...command,
+            'push': {...report, 'alerts': false, 'notices': false},
+          };
+        }
+      }
+    }
     final _MonkeyMuxControlResponse response;
     try {
       response = await _runControlCommand(
         session,
         sessionName,
-        command,
+        payload,
         priority: priority,
       );
     } on _MonkeyMuxControlCommandException catch (error) {
@@ -3367,7 +3417,8 @@ class _MonkeyMuxSessionState {
 
   /// The latest client_visibility send, whether it is still in flight or
   /// acknowledged, and whether it failed (leaving the server's state unknown).
-  ({Object connection, bool hidden, int serial})? clientVisibilityLatest;
+  ({Object connection, bool hidden, bool paused, int serial})?
+  clientVisibilityLatest;
   bool clientVisibilityLatestFailed = false;
   int clientVisibilitySerial = 0;
 

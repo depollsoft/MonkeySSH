@@ -4041,6 +4041,9 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
         return;
       }
       if (session.activeNativeAcpSessionKey != null) {
+        // The shared terminal replays during selectWindow, before its route
+        // can finish opening. Start accepting that frame now.
+        session.setTerminalParsingPaused(paused: false);
         ref
             .read(activeSessionsProvider.notifier)
             .updateSessionNativeAcpFocus(session.connectionId, key: null);

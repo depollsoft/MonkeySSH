@@ -1052,9 +1052,24 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
     final previousTerminalModeSignature = activeTmuxWindowTerminalModeSignature(
       _windows,
     );
+    // The shared active terminal may be hidden behind this device's chat.
+    // Only project local focus for notifications. Keep the server snapshot
+    // intact for terminal input, replay and its window-change events.
+    final chat = widget.activeNativeAcpSessionKey;
+    final notificationWindows =
+        chat == null || widget.activeMuxBackend != RemoteMuxBackend.monkeyMux
+        ? windows
+        : [
+            for (final window in windows)
+              if (window.isActive !=
+                  (window.nativeAcpBridgeId == chat.bridgeId))
+                window.copyWith(isActive: !window.isActive)
+              else
+                window,
+          ];
     // A request slot a closed bar left showing goes once its window's program
     // no longer waits on the request, or once the window is viewed.
-    for (final window in windows) {
+    for (final window in notificationWindows) {
       if (!window.isActive &&
           window.programStatus?.state == TerminalProgramState.blocked) {
         continue;
@@ -1075,7 +1090,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
     final newAlerts =
         <({TmuxWindow window, int notificationId, String? windowId})>[];
     final hasNewAlert = _alertTracker.applyWindows(
-      windows,
+      notificationWindows,
       hostId: widget.session.hostId,
       tmuxSessionName: widget.tmuxSessionName,
       onAlert: (window, _, notificationId, windowId) => newAlerts.add((
@@ -1090,7 +1105,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
         !(MediaQuery.maybeDisableAnimationsOf(context) ?? false)) {
       unawaited(_bounceController.forward(from: 0));
     }
-    final notifiedWindowKeys = _syncForwardedNotifications(windows);
+    final notifiedWindowKeys = _syncForwardedNotifications(notificationWindows);
     for (final alert in newAlerts) {
       final key = _tmuxAlertWindowKey(alert.window);
       if (notifiedWindowKeys.contains(key)) continue;

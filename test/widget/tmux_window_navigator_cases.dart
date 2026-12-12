@@ -3056,6 +3056,41 @@ void registerTmuxWindowNavigatorTests() {
           },
         );
 
+        testWidgets(
+          'a chat covering the shared terminal receives its bells and notices',
+          (tester) async {
+            final key = fakeAcpKey(hostId: session.hostId);
+            final manager = FakeAcpSessionManager(
+              sessions: [fakeAcpSession(key: key)],
+            );
+            addTearDown(manager.dispose);
+            await pumpBar(
+              tester,
+              activeMuxBackend: RemoteMuxBackend.monkeyMux,
+              activeNativeAcpSessionKey: key,
+              acpManager: manager,
+            );
+            events.add(
+              TmuxWindowListEvent([ringing('@1', []).copyWith(isActive: true)]),
+            );
+            await tester.pumpAndSettle();
+            expect(notifications.shown, hasLength(1));
+            events.add(
+              TmuxWindowListEvent([
+                agent('@1', ['9;Build finished']).copyWith(isActive: true),
+              ]),
+            );
+            await tester.pumpAndSettle();
+            expect(notifications.shown.last.body, 'Build finished');
+            events.add(const TmuxWindowListEvent([shell]));
+            await tester.pumpAndSettle();
+            expect(
+              notifications.cleared.last,
+              buildWindowNotificationId(session.hostId, 'main', '@1'),
+            );
+          },
+        );
+
         // While its program waits on the user, a window's bell goes to the
         // slot the push for that request uses (one notification on Android)
         // and says what it waits for; otherwise it stays out of that slot so

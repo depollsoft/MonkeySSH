@@ -46,6 +46,45 @@ func windowReplies(t *testing.T, server *muxServer, index int, pty *recordingPty
 	return got
 }
 
+func TestChatYieldsTerminalQueriesAndSize(t *testing.T) {
+	t.Parallel()
+	s, _, _, phone := newVisibilityTestServer(t)
+	tablet := &recordingConn{}
+	registerTestAttachClient(t, s, tablet, "tablet", 112, 36)
+	paused := func(id string, pause bool) {
+		s.handleControlRequest(newControlClient(nil), controlMessage{
+			Type: "client_visibility", ClientID: id, Hidden: pause, ParsingPaused: pause,
+		})
+	}
+	s.focusAttachClientByID("phone", 50, 18, false)
+	paused("phone", true)
+	s.mu.Lock()
+	primary, width, height := s.attachConn, s.width, s.height
+	s.mu.Unlock()
+	if primary != tablet || width != 112 || height != 36 {
+		t.Fatalf("opening a chat failed to restore tablet grid: %dx%d", width, height)
+	}
+	s.focusAttachClientByID("phone", 50, 18, false)
+	const query = "\x1b[14t"
+	s.handleWindowOutput("@1", []byte("a"+query+"b"))
+	waitForTestAttachWrites(t, s)
+	if strings.Contains(phone.String(), query) || strings.Count(tablet.String(), query) != 1 {
+		t.Fatal("terminal query was not routed solely to the visible tablet")
+	}
+	tablet.Reset()
+	paused("tablet", true)
+	s.handleWindowOutput("@1", []byte(query))
+	waitForTestAttachWrites(t, s)
+	if strings.Contains(phone.String(), query) || strings.Contains(tablet.String(), query) {
+		t.Fatal("a paused terminal received the query")
+	}
+	paused("phone", false)
+	waitForTestAttachWrites(t, s)
+	if strings.Count(phone.String(), query) != 1 || strings.Contains(tablet.String(), query) {
+		t.Fatal("the terminal that resumed did not receive the deferred query exactly once")
+	}
+}
+
 func TestVisibilityReportsAreAnsweredByMonkeyMux(t *testing.T) {
 	t.Parallel()
 	server, ptys, _, attach := newVisibilityTestServer(t)

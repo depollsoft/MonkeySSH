@@ -1746,10 +1746,75 @@ void registerDomainServicesMonkeymuxServiceTests() {
             );
             const bridge = '0123456789abcdef0123456789abcdef';
             await service.viewAcpWindow(session, 'work', bridge);
+            await pumpEventQueue();
             expect(server.views, supported ? [bridge] : isEmpty);
+            final chat = {
+              'deviceId': 'device',
+              'foreground': true,
+              'bridgeId': bridge,
+              'acpSessionRef': 'f' * 64,
+            };
+            await service.runPushControl(session, 'work', {
+              'type': 'push_presence',
+              'push': chat,
+            });
+            expect(
+              server.presence.single,
+              supported ? chat : {'deviceId': 'device', 'foreground': false},
+            );
+            const terminal = {'deviceId': 'device', 'foreground': true};
+            await service.runPushControl(session, 'work', {
+              'type': 'push_presence',
+              'push': terminal,
+            });
+            expect(server.presence.last, terminal);
+            session.setTerminalParsingPaused(paused: true);
+            const background = {
+              'deviceId': 'device',
+              'foreground': false,
+              'local': true,
+              'alerts': true,
+              'notices': true,
+              'bridges': [bridge],
+            };
+            await service.runPushControl(session, 'work', {
+              'type': 'push_presence',
+              'push': background,
+            });
+            expect(server.presence.last, {
+              ...background,
+              'alerts': supported,
+              'notices': supported,
+            });
           },
         );
       }
+
+      test('a failed alert acknowledgement does not block a chat', () async {
+        final (:service, :session, :server) = await start(
+          capabilities: ['view-acp-window'],
+          connectionId: 956,
+        );
+        server.failView = true;
+        await service.viewAcpWindow(session, 'work', 'a' * 32);
+        await pumpEventQueue();
+        expect(server.views, ['a' * 32]);
+      });
+
+      test('a hidden chat reports that it cannot answer queries until parsing resumes', () async {
+        final (:service, :session, :server) = await start(
+          capabilities: ['client-visibility', 'view-acp-window'],
+          connectionId: 948,
+        );
+        session.setTerminalParsingPaused(paused: true);
+        service.setClientHidden(session, 'work', hidden: true);
+        await pumpEventQueue();
+        expect(server.paused.last, isTrue);
+        session.setTerminalParsingPaused(paused: false);
+        service.setClientHidden(session, 'work', hidden: true);
+        await pumpEventQueue();
+        expect(server.paused.last, isFalse);
+      });
 
       test('sends the state on connect, then each change once', () async {
         final (:service, :session, :server) = await start(
@@ -3928,6 +3993,9 @@ class _FakeVisibilityServer {
   _FakeVisibilityServer({required this.capabilities});
 
   final views = <String>[];
+  bool failView = false;
+  final paused = <bool>[];
+  final presence = <Object?>[];
 
   final List<String> capabilities;
   final requests = <(int, bool)>[];
@@ -3964,9 +4032,13 @@ class _FakeVisibilityServer {
       if (request['type'] == 'view_acp_window') {
         views.add(request['bridgeId']! as String);
       }
+      if (request['type'] == 'push_presence') presence.add(request['push']);
       final visibility = request['type'] == 'client_visibility';
-      final fails = visibility && (failVisibility || failNextVisibility > 0);
+      final fails =
+          (visibility && (failVisibility || failNextVisibility > 0)) ||
+          (request['type'] == 'view_acp_window' && failView);
       if (visibility) {
+        paused.add(request['parsingPaused'] == true);
         requests.add((connection, request['hidden'] == true));
         if (failNextVisibility > 0) failNextVisibility--;
         if (!fails) {
