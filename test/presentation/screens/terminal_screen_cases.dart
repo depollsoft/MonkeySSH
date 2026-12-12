@@ -15809,6 +15809,36 @@ void registerTerminalScreenTests({required int partIndex}) {
       }
 
       testWidgets(
+        'narrowing during a sidebar drag leaves the bottom panel closed',
+        (tester) async {
+          await tester.binding.setSurfaceSize(const Size(1100, 800));
+          addTearDown(() => tester.binding.setSurfaceSize(null));
+          final editable = await selectComposerDraft(tester);
+          final handle = find.byKey(const ValueKey('tmux-handle-bar'));
+          final gesture = await tester.startGesture(tester.getCenter(handle));
+          await gesture.moveBy(const Offset(180, 0));
+          await tester.pump();
+          expect(
+            tester.getSize(handle).width,
+            greaterThan(tmuxSidebarCollapsedWidth),
+          );
+
+          await tester.binding.setSurfaceSize(const Size(430, 800));
+          await tester.pump();
+          await gesture.up();
+          await _settle(tester);
+          expect(find.text('New window'), findsNothing);
+          expect(editable.selectionOverlay!.toolbarIsVisible, isTrue);
+          expect(editable.selectionOverlay!.handlesAreVisible, isTrue);
+
+          await tester.binding.setSurfaceSize(const Size(1100, 800));
+          await _settle(tester);
+          expect(tester.getSize(handle).width, tmuxSidebarCollapsedWidth);
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.android),
+      );
+
+      testWidgets(
         'narrowing the open MonkeyMux sidebar hides composer selection controls',
         (tester) async {
           await tester.binding.setSurfaceSize(const Size(1100, 800));
