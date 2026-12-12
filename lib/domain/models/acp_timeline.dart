@@ -1651,7 +1651,7 @@ class AcpTimelineBuilder {
   // edits must never consume a second replayed prompt.
   int _reconciledThroughOrder = -1;
   int _turnStartOrder = 0;
-  ({int order, int target, String id})? _ambiguousReplayEcho;
+  ({int order, int target})? _ambiguousReplayEcho;
   AcpJsonMap? _openTailMeta;
   AcpJsonMap? _openTailExtensions;
   int _totalBytes = 0;
@@ -2574,15 +2574,13 @@ class AcpTimelineBuilder {
     String? childSessionId,
     bool? recordTimestamps,
   }) {
-    if (childSessionId == null) {
-      final settled =
-          _ambiguousReplayEcho != null && _settleReplayEchoBefore(update);
-      if (update is AcpStateUpdate &&
-          update.state == AcpSessionExecutionState.idle &&
-          !acpMetaIsSubagentTurn(update.meta)) {
-        _turnStartOrder = _nextOrder;
-        return settled && createSnapshot ? snapshot() : null;
-      }
+    if (childSessionId == null &&
+        update is AcpStateUpdate &&
+        update.state == AcpSessionExecutionState.idle &&
+        !acpMetaIsSubagentTurn(update.meta)) {
+      final settled = _settleReplayEcho();
+      _turnStartOrder = _nextOrder;
+      return settled && createSnapshot ? snapshot() : null;
     }
     switch (update) {
       case AcpContentChunkUpdate():
@@ -2949,6 +2947,7 @@ class AcpTimelineBuilder {
       }
     }
 
+    if (!isSubagentTurn) _settleReplayEcho();
     final entry = _boundedMessageEntry(
       AcpMessageEntry(
         role: role,
@@ -3253,36 +3252,18 @@ class AcpTimelineBuilder {
       _ambiguousReplayEcho = (
         order: echo.order,
         target: _entries[matched].order,
-        id: id,
       );
       return index;
     }
     return _adoptReplayEcho(matched, index);
   }
 
-  // If the next message starts before the echo grows any further, the
-  // shorter prompt was the complete match. A continuation is checked afresh.
-  bool _settleReplayEchoBefore(AcpSessionUpdate update) {
-    final pending = _ambiguousReplayEcho!;
-    if (acpMetaIsSubagentTurn(update.meta)) return false;
-    switch (update) {
-      case AcpMessageUpdate(hasContent: false):
-        return false;
-      case AcpContentChunkUpdate(kind: 'user_message_chunk', :final messageId)
-          when messageId == pending.id:
-      case AcpMessageUpdate(kind: 'user_message', :final messageId)
-          when messageId == pending.id:
-        _ambiguousReplayEcho = null;
-        return false;
-      case AcpContentChunkUpdate() ||
-          AcpMessageUpdate() ||
-          AcpToolCallUpdate() ||
-          AcpToolCallContentChunkUpdate() ||
-          AcpStateUpdate(state: AcpSessionExecutionState.idle):
-        break;
-      default:
-        return false;
-    }
+  // A new root message or tool, or the end of the turn, confirms the
+  // shorter match. Wait until after looking up existing entries because
+  // continuations can omit the parent metadata of the original update.
+  bool _settleReplayEcho() {
+    final pending = _ambiguousReplayEcho;
+    if (pending == null) return false;
     _ambiguousReplayEcho = null;
     final index = _entries.lastIndexWhere(
       (entry) => entry.order == pending.order,
@@ -3322,6 +3303,10 @@ class AcpTimelineBuilder {
     int messageIndex,
     AcpSessionUpdate update,
   ) {
+    // The echo itself grew or was edited. Match its new contents afresh.
+    if (_ambiguousReplayEcho?.order == _entries[messageIndex].order) {
+      _ambiguousReplayEcho = null;
+    }
     final index = child == null
         ? _reconcileReplayedPrompt(messageIndex, update)
         : messageIndex;
@@ -3439,6 +3424,7 @@ class AcpTimelineBuilder {
       }
     }
 
+    if (!isSubagentTurn) _settleReplayEcho();
     final entry = _boundedMessageEntry(
       AcpMessageEntry(
         role: role,
@@ -3618,6 +3604,11 @@ class AcpTimelineBuilder {
         ? _absorbMatchingSyntheticMcpUi(merged)
         : merged;
     final entry = _boundedToolCall(absorbed);
+    if (child == null &&
+        entry.parentToolCallId == null &&
+        !acpMetaIsSubagentTurn(update.meta)) {
+      _settleReplayEcho();
+    }
     _toolCallIndex[id] = _entries.length;
     _totalBytes += approximateTimelineEntryBytes(entry);
     _entries.add(entry);
@@ -3656,6 +3647,11 @@ class AcpTimelineBuilder {
       child: child,
     );
     final entry = _boundedToolCall(created);
+    if (child == null &&
+        entry.parentToolCallId == null &&
+        !acpMetaIsSubagentTurn(update.meta)) {
+      _settleReplayEcho();
+    }
     _toolCallIndex[id] = _entries.length;
     _totalBytes += approximateTimelineEntryBytes(entry);
     _entries.add(entry);

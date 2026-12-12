@@ -560,6 +560,54 @@ void registerDomainModelsAcpTimelineTests() {
           expect(builder.snapshot().entries, hasLength(4));
         });
 
+        test('child continuations without parent metadata do not settle a root echo', () {
+          const parent = {'parentToolUseId': 'launch'};
+          for (final continuation in <AcpSessionUpdate>[
+            _chunk('agent_message_chunk', 'continued', messageId: 'child'),
+            const AcpMessageUpdate(
+              kind: 'agent_message',
+              messageId: 'child',
+              hasContent: true,
+              content: [AcpTextContent('updated')],
+            ),
+            const AcpToolCallUpdate(toolCallId: 'tool'),
+          ]) {
+            final builder = AcpTimelineBuilder()
+              ..apply(prompt(inputId, 'hello world'), recordTimestamps: false)
+              ..apply(
+                prompt('monkeymux-input-bridge-1', 'hello'),
+                recordTimestamps: false,
+              )
+              ..apply(
+                const AcpContentChunkUpdate(
+                  kind: 'agent_message_chunk',
+                  messageId: 'child',
+                  content: AcpTextContent('started'),
+                  meta: parent,
+                ),
+              )
+              ..apply(
+                const AcpToolCallUpdate(
+                  isInitial: true,
+                  toolCallId: 'tool',
+                  meta: parent,
+                ),
+              )
+              ..apply(prompt('provider', 'hello'))
+              ..apply(continuation)
+              ..apply(prompt('provider', ' world'));
+            final prompts = builder
+                .snapshot()
+                .entries
+                .whereType<AcpMessageEntry>()
+                .where((m) => m.role == AcpMessageRole.user);
+            expect(prompts.map((m) => m.messageId), [
+              'provider',
+              'monkeymux-input-bridge-1',
+            ]);
+          }
+        });
+
         test('only a root idle ends replay matching', () {
           const idle = AcpStateUpdate(state: AcpSessionExecutionState.idle);
           final ended = replay()
