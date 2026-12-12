@@ -1192,6 +1192,52 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
         },
       );
 
+      test(
+        'a visible subscription and inbox returning together share one refresh',
+        () {
+          fakeAsync((async) {
+            final manager = FakeAcpSessionManager();
+            final pending = _bridge(pending: 1);
+            var calls = 0;
+            final container = _container(
+              sessions: _Sessions([_session(connectionId: 10, hostId: 1)]),
+              manager: manager,
+              lister: (_) async {
+                calls++;
+                return [pending];
+              },
+            );
+            var inbox = container.listen(waitingOnYouProvider, (_, _) {});
+            async.flushMicrotasks();
+            final cached = _read(container).hosts[1]!;
+            expect(calls, 1);
+            inbox.close();
+            async.elapse(const Duration(milliseconds: 250));
+
+            // The shared worker is retained but no visible reader remains.
+            // Another surface resumes it before the inbox mounts in this turn.
+            final visible = container.listen(
+              connectionBridgeMetadataProvider,
+              (_, _) {},
+            );
+            inbox = container.listen(waitingOnYouProvider, (_, _) {});
+            expect(visible.read().hosts[1], same(cached));
+            expect(inbox.read().items, isEmpty);
+            async.flushMicrotasks();
+            expect(calls, 2);
+            expect(visible.read().hosts[1]!.generation, cached.generation + 1);
+            expect(inbox.read().items, hasLength(1));
+            async.elapse(connectionAttentionPollInterval);
+            expect(calls, 3);
+
+            inbox.close();
+            visible.close();
+            container.dispose();
+            unawaited(manager.dispose());
+          });
+        },
+      );
+
       test('stops polling without watchers but keeps the snapshot briefly', () {
         fakeAsync((async) {
           final sessions = _Sessions([_session(connectionId: 10, hostId: 1)]);
