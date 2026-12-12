@@ -3,7 +3,10 @@ import 'dart:async';
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
+import 'package:monkeyssh/domain/models/agent_catalog.dart';
+import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
+import 'package:monkeyssh/domain/models/tmux_state.dart';
+import 'package:monkeyssh/domain/services/agent_session_discovery_service.dart';
 import 'package:monkeyssh/presentation/controllers/system_keyboard_visibility_controller.dart';
 import 'package:monkeyssh/presentation/widgets/agent_tool_icon.dart';
 import 'package:monkeyssh/presentation/widgets/agent_tool_marks.dart';
@@ -386,6 +389,221 @@ void registerTmuxToolPickerSheetTests() {
           lessThan(tools.indexOf(AgentLaunchTool.claudeCode)),
         );
       });
+
+      test('resolveResumableInstalledAgentTools keeps only resumable installed or live tools', () {
+        final tools = resolveResumableInstalledAgentTools(
+          const [
+            AgentLaunchTool.openclaw,
+            AgentLaunchTool.claudeCode,
+            AgentLaunchTool.codex,
+          ],
+          liveTools: const [AgentLaunchTool.pi, AgentLaunchTool.openclaw],
+          preferredTool: AgentLaunchTool.codex,
+        );
+        expect(tools, const [
+          AgentLaunchTool.codex,
+          AgentLaunchTool.claudeCode,
+          AgentLaunchTool.pi,
+        ]);
+      });
+
+      test('liveMonkeyMuxAgentSessions skips exited terminal agents and includes initialized built-in native ACP windows', () {
+        final sessions = liveMonkeyMuxAgentSessions(
+          RemoteMuxBackend.monkeyMux,
+          const <TmuxWindow>[
+            // Exited terminal agent retaining stale metadata (agentResumable: false).
+            TmuxWindow(
+              index: 0,
+              name: 'claude',
+              isActive: false,
+              currentCommand: 'zsh',
+              agentTool: AgentLaunchTool.claudeCode,
+              activeAgentSessionId: 'exited-claude-id',
+              activeAgentSessionConfidence: AgentSessionConfidence.high,
+              agentResumable: false,
+            ),
+            // Live terminal Pi session.
+            TmuxWindow(
+              index: 1,
+              name: 'pi',
+              isActive: false,
+              currentCommand: 'pi',
+              agentTool: AgentLaunchTool.pi,
+              activeAgentSessionId: 'live-pi-id',
+              activeAgentSessionConfidence: AgentSessionConfidence.high,
+              agentSessionTitle: 'Live Pi task',
+            ),
+            // Initialized built-in native ACP Codex window (no terminal fields).
+            TmuxWindow(
+              index: 2,
+              name: 'Codex',
+              isActive: true,
+              currentPath: '/repo',
+              nativeAcpBridgeId: 'bridge-codex',
+              nativeAcpProviderId: AcpBuiltinProviderIds.codex,
+              nativeAcpSessionId: 'native-codex-id',
+              agentSessionTitle: 'Native Codex task',
+            ),
+            // Non-resumable built-in native ACP OpenClaw window.
+            TmuxWindow(
+              index: 3,
+              name: 'OpenClaw',
+              isActive: false,
+              nativeAcpBridgeId: 'bridge-openclaw',
+              nativeAcpProviderId: AcpBuiltinProviderIds.openClaw,
+              nativeAcpSessionId: 'native-openclaw-id',
+            ),
+            // Any-agent native window (no canonical built-in tool).
+            TmuxWindow(
+              index: 4,
+              name: 'Any agent',
+              isActive: false,
+              nativeAcpBridgeId: 'bridge-any',
+              nativeAcpProviderId: kAgentAnyProviderId,
+              nativeAcpSessionId: 'native-any-id',
+            ),
+          ],
+        );
+
+        expect(
+          sessions.map((s) => (s.tool, s.sessionId, s.summary)).toList(),
+          const [
+            (AgentLaunchTool.pi, 'live-pi-id', 'Live Pi task'),
+            (AgentLaunchTool.codex, 'native-codex-id', 'Native Codex task'),
+          ],
+        );
+        expect(
+          liveMonkeyMuxResumableAgentTools(
+            RemoteMuxBackend.monkeyMux,
+            const <TmuxWindow>[
+              TmuxWindow(
+                index: 0,
+                name: 'claude',
+                isActive: false,
+                currentCommand: 'zsh',
+                agentTool: AgentLaunchTool.claudeCode,
+                activeAgentSessionId: 'exited-claude-id',
+                activeAgentSessionConfidence: AgentSessionConfidence.high,
+                agentResumable: false,
+              ),
+              TmuxWindow(
+                index: 2,
+                name: 'Codex',
+                isActive: true,
+                nativeAcpBridgeId: 'bridge-codex',
+                nativeAcpProviderId: AcpBuiltinProviderIds.codex,
+                nativeAcpSessionId: 'native-codex-id',
+              ),
+            ],
+          ),
+          const [AgentLaunchTool.codex],
+        );
+      });
+
+      test('mergeLiveMonkeyMuxAgentSessions preserves incompleteTools and filters live sessions by workingDirectory', () {
+        final base = DiscoveredSessionsResult(
+          sessions: const <ToolSessionInfo>[
+            ToolSessionInfo(
+              toolName: 'Claude Code',
+              sessionId: 'claude-1',
+              workingDirectory: '/project-a',
+              summary: 'Scoped Claude work',
+            ),
+          ],
+          attemptedTools: const <String>['Claude Code', 'Codex'],
+          incompleteTools: const <String>['Claude Code', 'Codex'],
+        );
+        const windows = <TmuxWindow>[
+          TmuxWindow(
+            index: 0,
+            name: 'pi-a',
+            isActive: true,
+            currentCommand: 'pi',
+            currentPath: '/project-a/sub',
+            agentTool: AgentLaunchTool.pi,
+            activeAgentSessionId: 'pi-in-scope',
+            activeAgentSessionConfidence: AgentSessionConfidence.high,
+            agentSessionTitle: 'In-scope Pi work',
+          ),
+          TmuxWindow(
+            index: 1,
+            name: 'pi-b',
+            isActive: false,
+            currentCommand: 'pi',
+            currentPath: '/project-b',
+            agentTool: AgentLaunchTool.pi,
+            activeAgentSessionId: 'pi-out-of-scope',
+            activeAgentSessionConfidence: AgentSessionConfidence.high,
+            agentSessionTitle: 'Other repo Pi work',
+          ),
+        ];
+
+        final merged = mergeLiveMonkeyMuxAgentSessions(
+          base,
+          backend: RemoteMuxBackend.monkeyMux,
+          windows: windows,
+          allowedToolNames: const <String>{'Claude Code', 'Pi'},
+          workingDirectory: '/project-a',
+        );
+
+        expect(merged.sessions.map((s) => s.sessionId).toSet(), const <String>{
+          'claude-1',
+          'pi-in-scope',
+        });
+        expect(merged.incompleteTools, const <String>{'Claude Code'});
+      });
+
+      test(
+        'acpBridgeId scopes native ACP windows without restricting previews',
+        () {
+          const windows = <TmuxWindow>[
+            TmuxWindow(
+              index: 0,
+              name: 'Codex profile A',
+              isActive: true,
+              currentPath: '/project-a',
+              nativeAcpBridgeId: 'bridge-a',
+              nativeAcpProviderId: AcpBuiltinProviderIds.codex,
+              nativeAcpSessionId: 'codex-a',
+              agentSessionTitle: 'Profile A work',
+            ),
+            TmuxWindow(
+              index: 1,
+              name: 'Codex profile B',
+              isActive: false,
+              currentPath: '/project-a',
+              nativeAcpBridgeId: 'bridge-b',
+              nativeAcpProviderId: AcpBuiltinProviderIds.codex,
+              nativeAcpSessionId: 'codex-b',
+              agentSessionTitle: 'Profile B work',
+            ),
+          ];
+
+          final bridgeScoped = mergeLiveMonkeyMuxAgentSessions(
+            DiscoveredSessionsResult(sessions: const <ToolSessionInfo>[]),
+            backend: RemoteMuxBackend.monkeyMux,
+            windows: windows,
+            toolName: 'Codex',
+            acpBridgeId: 'bridge-a',
+            workingDirectory: '/project-a',
+          );
+          expect(bridgeScoped.sessions.map((s) => s.sessionId).toList(), const [
+            'codex-a',
+          ]);
+
+          final unrestricted = mergeLiveMonkeyMuxAgentSessions(
+            DiscoveredSessionsResult(sessions: const <ToolSessionInfo>[]),
+            backend: RemoteMuxBackend.monkeyMux,
+            windows: windows,
+            toolName: 'Codex',
+            workingDirectory: '/project-a',
+          );
+          expect(
+            unrestricted.sessions.map((s) => s.sessionId).toSet(),
+            const <String>{'codex-a', 'codex-b'},
+          );
+        },
+      );
     });
   });
 }

@@ -437,6 +437,20 @@ class TmuxService implements RemoteMultiplexerService {
     }
   }
 
+  /// Returns a listenable notified whenever cached installed agent tools for
+  /// [connectionId] are updated by detection or background refresh.
+  ValueListenable<Set<AgentLaunchTool>?>? installedAgentToolsListenable(
+    int connectionId,
+  ) => _stateFor(connectionId).installedAgentToolsNotifier;
+
+  /// Refreshes installed agent CLI detection for [session] without clearing the
+  /// existing cached result while the probe runs.
+  ///
+  /// Joins an in-flight detection probe if one is already running, and leaves
+  /// the previous cached result intact if the refresh fails.
+  Future<Set<AgentLaunchTool>> refreshInstalledAgentTools(SshSession session) =>
+      _refreshInstalledAgentTools(session);
+
   /// Warms the installed agent CLI cache in the background.
   Future<void> prefetchInstalledAgentTools(SshSession session) async {
     final cached = _connectionStates[session.connectionId]?.installedAgentTools;
@@ -498,12 +512,18 @@ class TmuxService implements RemoteMultiplexerService {
                 buildWindowsAgentToolDetectionScript(),
               )
             : _wrapCommand(session, buildAgentToolDetectionCommand());
-        output = (await monkeyMux.runClientCommand(
+        final result = await monkeyMux.runClientCommand(
           session,
           workspace,
           command,
           priority: priority,
-        )).output;
+        );
+        if (result.exitCode != 0 && result.output.trim().isEmpty) {
+          throw StateError(
+            'Agent tool detection failed with exit code ${result.exitCode}',
+          );
+        }
+        output = result.output;
       } else {
         output = session.remoteIsWindows
             ? await _execWindowsPowerShell(
@@ -524,13 +544,20 @@ class TmuxService implements RemoteMultiplexerService {
       };
       if (_ownsState(session.connectionId, state) &&
           identical(state.installedAgentToolsRequest, request)) {
+        final unmodifiableTools = Set<AgentLaunchTool>.unmodifiable(installed);
         state.installedAgentTools = _CachedInstalledAgentTools(
-          tools: Set<AgentLaunchTool>.unmodifiable(installed),
+          tools: unmodifiableTools,
           preferredExecutables: Map<AgentLaunchTool, String>.unmodifiable(
             preferredExecutables,
           ),
           cachedAt: _now(),
         );
+        final previousNotified = state.installedAgentToolsNotifier.value;
+        if (previousNotified == null ||
+            previousNotified.length != unmodifiableTools.length ||
+            !previousNotified.containsAll(unmodifiableTools)) {
+          state.installedAgentToolsNotifier.value = unmodifiableTools;
+        }
       }
       DiagnosticsLogService.instance.info(
         'tmux.agent',
@@ -2446,10 +2473,13 @@ class TmuxService implements RemoteMultiplexerService {
   String _profilePrefix(int connectionId) {
     final cached = _connectionStates[connectionId]?.profileSource;
     if (cached != null) return cached;
-    // Fallback — source all common profiles until shell is detected.
-    // Redirect stdout to avoid profile greeting/MOTD output corrupting
-    // our parsed command results.
-    return '{ . ~/.profile; . ~/.bash_profile; . ~/.zprofile; } '
+    // Fallback — source common profiles if readable until shell is detected.
+    // Guarding with `[ -r ... ]` prevents POSIX shells like `dash` from
+    // aborting the command on a missing `.` target, and redirecting stdout
+    // avoids profile greeting/MOTD output corrupting parsed command results.
+    return '{ [ -r ~/.profile ] && . ~/.profile; '
+        '[ -r ~/.bash_profile ] && . ~/.bash_profile; '
+        '[ -r ~/.zprofile ] && . ~/.zprofile; :; } '
         '>/dev/null 2>&1; ';
   }
 
@@ -2942,9 +2972,12 @@ class TmuxService implements RemoteMultiplexerService {
       if (lines.isNotEmpty) {
         final shellName = lines[0].trim();
         state.profileSource = switch (shellName) {
-          'zsh' => '{ . ~/.zprofile; } >/dev/null 2>&1; ',
-          'bash' => '{ . ~/.bash_profile; . ~/.profile; } >/dev/null 2>&1; ',
-          _ => '{ . ~/.profile; } >/dev/null 2>&1; ',
+          'zsh' =>
+            '{ [ -r ~/.zprofile ] && . ~/.zprofile; :; } >/dev/null 2>&1; ',
+          'bash' =>
+            '{ [ -r ~/.bash_profile ] && . ~/.bash_profile; '
+                '[ -r ~/.profile ] && . ~/.profile; :; } >/dev/null 2>&1; ',
+          _ => '{ [ -r ~/.profile ] && . ~/.profile; :; } >/dev/null 2>&1; ',
         };
       }
       if (lines.length > 1) {
@@ -3088,6 +3121,9 @@ class _TmuxConnectionState {
   Future<void>? tmuxPathRequest;
   DateTime? execQuietUntil;
   _CachedInstalledAgentTools? installedAgentTools;
+  final installedAgentToolsNotifier = ValueNotifier<Set<AgentLaunchTool>?>(
+    null,
+  );
   Future<Set<AgentLaunchTool>>? installedAgentToolsRequest;
   final windowObservers = <_TmuxWindowWatchKey, _TmuxWindowChangeObserver>{};
   final windowListRequests = <_TmuxWindowWatchKey, Future<List<TmuxWindow>>>{};

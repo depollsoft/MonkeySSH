@@ -20953,6 +20953,7 @@ void registerTerminalScreenTests({required int partIndex}) {
               workingDirectory: any(named: 'workingDirectory'),
               maxPerTool: any(named: 'maxPerTool'),
               toolName: any(named: 'toolName'),
+              tools: any(named: 'tools'),
             ),
           ).thenAnswer((invocation) {
             final toolName = invocation.namedArguments[#toolName] as String?;
@@ -20980,6 +20981,9 @@ void registerTerminalScreenTests({required int partIndex}) {
             settingsServiceOverride: settingsService,
             agentSessionDiscoveryServiceOverride: discoveryService,
           );
+          when(() => tmuxService.detectInstalledAgentTools(session)).thenAnswer(
+            (_) async => const <AgentLaunchTool>{AgentLaunchTool.codex},
+          );
 
           await tester.tap(find.byKey(const ValueKey('tmux-handle-bar')));
           await tester.pump();
@@ -20988,6 +20992,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           await tester.tap(find.text('AI Sessions'));
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 100));
+          expect(find.text('Claude Code'), findsNothing);
           await tester.ensureVisible(find.text('Codex'));
           await tester.tap(find.text('Codex'));
           await tester.pump();

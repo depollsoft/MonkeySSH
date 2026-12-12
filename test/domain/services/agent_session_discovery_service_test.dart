@@ -7096,6 +7096,82 @@ branch refs/heads/main
         }
       }
     });
+
+    test('discoverSessionsStream with tools probes only the requested adapters and caches order-invariantly', () async {
+      final client = MockSshClient();
+      final commands = <String>[];
+      _stubDiscoveryExec(client, (command) async {
+        commands.add(command);
+        return _buildExecSession();
+      });
+
+      final discovery = AgentSessionDiscoveryService();
+      final session = _buildDiscoverySession(client);
+
+      final first = await discovery
+          .discoverSessionsStream(
+            session,
+            tools: const [AgentLaunchTool.codex, AgentLaunchTool.claudeCode],
+          )
+          .last;
+
+      expect(first.attemptedTools, const {'Claude Code', 'Codex'});
+      expect(commands.any((c) => c.contains('.claude')), isTrue);
+      expect(commands.any((c) => c.contains('.codex')), isTrue);
+      expect(commands.any((c) => c.contains('.copilot')), isFalse);
+      expect(commands.any((c) => c.contains('.hermes')), isFalse);
+      expect(commands.any((c) => c.contains('.pi')), isFalse);
+      expect(commands.any((c) => c.contains('.cursor')), isFalse);
+
+      final countAfterFirst = commands.length;
+      final second = await discovery
+          .discoverSessionsStream(
+            session,
+            tools: const [AgentLaunchTool.claudeCode, AgentLaunchTool.codex],
+          )
+          .last;
+      expect(second.attemptedTools, const {'Claude Code', 'Codex'});
+      expect(commands.length, countAfterFirst);
+
+      // A different tool subset does not reuse the previous subset's cache.
+      final third = await discovery
+          .discoverSessionsStream(
+            session,
+            tools: const [AgentLaunchTool.hermes],
+          )
+          .last;
+      expect(third.attemptedTools, const {'Hermes'});
+      expect(commands.length, greaterThan(countAfterFirst));
+      expect(commands.any((c) => c.contains('.hermes')), isTrue);
+    });
+
+    test('discoverSessionsStream with empty or non-discoverable tools skips remote execs', () async {
+      final client = MockSshClient();
+      final commands = <String>[];
+      _stubDiscoveryExec(client, (command) async {
+        commands.add(command);
+        return _buildExecSession();
+      });
+
+      final discovery = AgentSessionDiscoveryService();
+      final session = _buildDiscoverySession(client);
+
+      final emptyResult = await discovery
+          .discoverSessionsStream(session, tools: const <AgentLaunchTool>[])
+          .last;
+      expect(emptyResult.sessions, isEmpty);
+      expect(emptyResult.attemptedTools, isEmpty);
+
+      final openClawOnly = await discovery
+          .discoverSessionsStream(
+            session,
+            tools: const [AgentLaunchTool.openclaw],
+          )
+          .last;
+      expect(openClawOnly.sessions, isEmpty);
+      expect(openClawOnly.attemptedTools, isEmpty);
+      expect(commands, isEmpty);
+    });
   });
 }
 

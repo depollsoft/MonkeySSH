@@ -3316,129 +3316,164 @@ class _MuxRecentSessionsSectionState
     extends ConsumerState<MuxRecentSessionsSection> {
   bool _expanded = false;
   bool _initialized = false;
+  Set<AgentLaunchTool>? _installedTools;
+  bool _detectingInstalledTools = false;
+  bool _installedToolsFailed = false;
+  int _installedToolsGeneration = 0;
+  ValueListenable<Set<AgentLaunchTool>?>? _installedToolsListenable;
+
   AgentSessionDiscoveryService get _discovery =>
       ref.read(agentSessionDiscoveryServiceProvider);
+
+  @override
+  void dispose() {
+    _installedToolsListenable?.removeListener(_handleInstalledToolsUpdated);
+    _installedToolsListenable = null;
+    _installedToolsGeneration++;
+    super.dispose();
+  }
 
   @override
   void didUpdateWidget(covariant MuxRecentSessionsSection oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.session.connectionId != widget.session.connectionId ||
         oldWidget.tmuxSessionName != widget.tmuxSessionName) {
+      _installedToolsListenable?.removeListener(_handleInstalledToolsUpdated);
+      _installedToolsListenable = null;
       _expanded = false;
       _initialized = false;
+      _installedTools = null;
+      _detectingInstalledTools = false;
+      _installedToolsFailed = false;
+      _installedToolsGeneration++;
     }
   }
 
-  List<ToolSessionInfo> _liveMonkeyMuxAgentSessions({
-    String? toolName,
-    String? acpBridgeId,
-    bool includeTerminalWindows = true,
-    Set<String> excludedSessionIds = const <String>{},
-  }) {
-    if (widget.remoteMuxBackend != RemoteMuxBackend.monkeyMux) {
-      return const <ToolSessionInfo>[];
-    }
+  void _bindInstalledToolsListenable() {
+    final next = ref
+        .read(tmuxServiceProvider)
+        .installedAgentToolsListenable(widget.session.connectionId);
+    if (identical(_installedToolsListenable, next)) return;
+    _installedToolsListenable?.removeListener(_handleInstalledToolsUpdated);
+    _installedToolsListenable = next;
+    next?.addListener(_handleInstalledToolsUpdated);
+  }
 
-    final sessions = <ToolSessionInfo>[];
-    if (includeTerminalWindows) {
-      for (final window in widget.liveWindows) {
-        final tool = window.foregroundAgentTool;
-        final discoveredToolName = tool?.discoveredSessionToolName;
-        final sessionId = window.activeAgentSessionId?.trim();
-        if (tool == null ||
-            discoveredToolName == null ||
-            window.activeAgentSessionConfidence !=
-                AgentSessionConfidence.high ||
-            sessionId == null ||
-            sessionId.isEmpty ||
-            excludedSessionIds.contains(sessionId) ||
-            (toolName != null && discoveredToolName != toolName)) {
-          continue;
-        }
-        final lastActivityEpochSeconds = window.lastActivityEpochSeconds;
-        sessions.add(
-          ToolSessionInfo(
-            toolName: discoveredToolName,
-            sessionId: sessionId,
-            workingDirectory: window.currentPath,
-            lastActive: lastActivityEpochSeconds == null
-                ? null
-                : DateTime.fromMillisecondsSinceEpoch(
-                    lastActivityEpochSeconds * 1000,
-                  ),
-            summary:
-                window.agentSessionDisplayTitle ??
-                'Active ${tool.label} session',
-          ),
-        );
-      }
+  void _handleInstalledToolsUpdated() {
+    if (!mounted || !_initialized) return;
+    final updated = _installedToolsListenable?.value;
+    if (updated == null) return;
+    _applyDetectedInstalledTools(updated);
+  }
+
+  void _applyDetectedInstalledTools(Set<AgentLaunchTool> detected) {
+    final next = Set<AgentLaunchTool>.unmodifiable(detected);
+    final changed =
+        _installedTools == null ||
+        _installedTools!.length != next.length ||
+        !_installedTools!.containsAll(next);
+    if (!changed && !_detectingInstalledTools && !_installedToolsFailed) {
+      return;
     }
-    final acpManager = widget.acpSessionManager;
-    if (acpManager != null) {
-      sessions.addAll(
-        liveAcpToolSessionsForHost(
+    setState(() {
+      _installedTools = next;
+      _detectingInstalledTools = false;
+      _installedToolsFailed = false;
+    });
+  }
+
+  void _loadInstalledTools({bool forceRefresh = false}) {
+    _bindInstalledToolsListenable();
+    final generation = ++_installedToolsGeneration;
+    final shouldShowLoading = _installedTools == null;
+    if (shouldShowLoading != _detectingInstalledTools ||
+        _installedToolsFailed) {
+      setState(() {
+        _detectingInstalledTools = shouldShowLoading;
+        _installedToolsFailed = false;
+      });
+    }
+    final tmuxService = ref.read(tmuxServiceProvider);
+    unawaited(() async {
+      try {
+        final detected = forceRefresh
+            ? await tmuxService.refreshInstalledAgentTools(widget.session)
+            : await tmuxService.detectInstalledAgentTools(widget.session);
+        if (!mounted || generation != _installedToolsGeneration) return;
+        _applyDetectedInstalledTools(detected);
+      } on Object {
+        if (!mounted || generation != _installedToolsGeneration) return;
+        final shouldSurfaceFailure =
+            _installedTools == null || _resolvedSessionTools().isEmpty;
+        if (!_detectingInstalledTools &&
+            (!shouldSurfaceFailure || _installedToolsFailed)) {
+          return;
+        }
+        setState(() {
+          _detectingInstalledTools = false;
+          if (shouldSurfaceFailure) {
+            _installedToolsFailed = true;
+          }
+        });
+      }
+    }());
+  }
+
+  List<AgentLaunchTool> _liveMonkeyMuxAgentTools() {
+    final acpManager = widget.remoteMuxBackend == RemoteMuxBackend.monkeyMux
+        ? widget.acpSessionManager
+        : null;
+    return [
+      ...liveMonkeyMuxResumableAgentTools(
+        widget.remoteMuxBackend,
+        widget.liveWindows,
+      ),
+      if (acpManager != null)
+        for (final session in liveAcpToolSessionsForHost(
           acpManager.state,
           hostId: widget.session.hostId,
-          toolName: toolName,
-          acpBridgeId: acpBridgeId,
-          excludedSessionIds: excludedSessionIds,
-        ),
-      );
-    }
-    return sessions;
+        ))
+          ?session.tool,
+    ];
   }
+
+  List<AgentLaunchTool> _resolvedSessionTools() =>
+      resolveResumableInstalledAgentTools(
+        _installedTools ?? const <AgentLaunchTool>{},
+        liveTools: _liveMonkeyMuxAgentTools(),
+        preferredTool: widget.preferredTool,
+      );
 
   DiscoveredSessionsResult _includeLiveMonkeyMuxAgentSessions(
     DiscoveredSessionsResult result, {
     String? toolName,
+    Set<String>? allowedToolNames,
     String? acpBridgeId,
     bool includeTerminalWindows = true,
     Set<String> excludedSessionIds = const <String>{},
   }) {
-    final filteredResult = toolName == null
-        ? result
-        : DiscoveredSessionsResult(
-            sessions: result.sessions.where(
-              (session) => session.toolName == toolName,
-            ),
-            failedTools: result.failedTools.where((tool) => tool == toolName),
-            attemptedTools: result.attemptedTools.where(
-              (tool) => tool == toolName,
-            ),
-            incompleteTools: result.incompleteTools.where(
-              (tool) => tool == toolName,
-            ),
+    final acpManager = widget.remoteMuxBackend == RemoteMuxBackend.monkeyMux
+        ? widget.acpSessionManager
+        : null;
+    final extraLiveSessions = acpManager == null
+        ? const <ToolSessionInfo>[]
+        : liveAcpToolSessionsForHost(
+            acpManager.state,
+            hostId: widget.session.hostId,
+            toolName: toolName,
+            acpBridgeId: acpBridgeId,
+            excludedSessionIds: excludedSessionIds,
           );
-    final liveSessions = _liveMonkeyMuxAgentSessions(
+    return mergeLiveMonkeyMuxAgentSessions(
+      result,
+      backend: widget.remoteMuxBackend,
+      windows: widget.liveWindows,
       toolName: toolName,
       acpBridgeId: acpBridgeId,
+      allowedToolNames: allowedToolNames,
       includeTerminalWindows: includeTerminalWindows,
       excludedSessionIds: excludedSessionIds,
-    );
-    if (liveSessions.isEmpty) return filteredResult;
-
-    // Prefer agent-listed or file-discovered metadata and ordering when it
-    // exists. Live MonkeyMux identity fills the gap when history scanning is
-    // empty or still in flight.
-    final sessionsByIdentity = <String, ToolSessionInfo>{
-      for (final session in filteredResult.sessions)
-        '${session.toolName}\u001f${session.sessionId}': session,
-    };
-    for (final session in liveSessions) {
-      sessionsByIdentity.putIfAbsent(
-        '${session.toolName}\u001f${session.sessionId}',
-        () => session,
-      );
-    }
-    final sessions = sessionsByIdentity.values.toList(growable: false);
-    final liveTools = liveSessions.map((session) => session.toolName).toSet();
-    return DiscoveredSessionsResult(
-      sessions: sessions,
-      failedTools: filteredResult.failedTools.where(
-        (tool) => !liveTools.contains(tool),
-      ),
-      attemptedTools: <String>{...filteredResult.attemptedTools, ...liveTools},
-      incompleteTools: filteredResult.incompleteTools,
+      extraLiveSessions: extraLiveSessions,
     );
   }
 
@@ -3620,16 +3655,26 @@ class _MuxRecentSessionsSectionState
     );
   }
 
-  Stream<DiscoveredSessionsResult> _loadSessions(int maxSessions) {
+  Stream<DiscoveredSessionsResult> _loadSessions(
+    int maxSessions,
+    List<AgentLaunchTool> tools,
+  ) {
     final loggedTools = <String>{};
+    final allowedToolNames = <String>{
+      for (final tool in tools) ?tool.discoveredSessionToolName,
+    };
     return _discovery
         .discoverSessionsStream(
           widget.session,
           workingDirectory: widget.scopeWorkingDirectory,
           maxPerTool: maxSessions,
+          tools: tools,
         )
         .map((result) {
-          final merged = _includeLiveMonkeyMuxAgentSessions(result);
+          final merged = _includeLiveMonkeyMuxAgentSessions(
+            result,
+            allowedToolNames: allowedToolNames,
+          );
           if (widget.logTelemetry) {
             for (final toolName in merged.attemptedTools) {
               if (!loggedTools.add(toolName)) continue;
@@ -3650,6 +3695,119 @@ class _MuxRecentSessionsSectionState
         });
   }
 
+  EdgeInsets get _contentPadding => widget.inBar
+      ? const EdgeInsets.only(left: 52, right: 12)
+      : _tmuxNavigatorGroupTilePadding;
+
+  Widget _buildExpandedContent(ThemeData theme) {
+    if (_detectingInstalledTools && _installedTools == null) {
+      return Padding(
+        padding: _contentPadding.add(const EdgeInsets.symmetric(vertical: 8)),
+        child: Row(
+          children: [
+            const SizedBox(
+              width: 14,
+              height: 14,
+              child: CircularProgressIndicator.adaptive(strokeWidth: 2),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                'Detecting installed CLIs…',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: theme.colorScheme.onSurfaceVariant,
+                ),
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    final orderedTools = _resolvedSessionTools();
+    if (orderedTools.isEmpty) {
+      if (_installedToolsFailed) {
+        return _buildDetectionRetryTile(
+          theme,
+          title: 'Could not detect installed CLIs',
+        );
+      }
+      return ListTile(
+        dense: true,
+        visualDensity: _tmuxNavigatorDenseVisualDensity,
+        contentPadding: _contentPadding,
+        title: Text(
+          'No installed agents with resumable sessions.',
+          style: theme.textTheme.bodySmall?.copyWith(
+            color: theme.colorScheme.onSurfaceVariant,
+          ),
+        ),
+        subtitle: Text(
+          'Tap to refresh',
+          style: theme.textTheme.bodySmall?.copyWith(
+            color: theme.colorScheme.onSurfaceVariant,
+          ),
+        ),
+        onTap: () => _loadInstalledTools(forceRefresh: true),
+      );
+    }
+
+    final providerList = AiSessionProviderList(
+      key: ValueKey((
+        widget.session.connectionId,
+        widget.tmuxSessionName,
+        widget.scopeWorkingDirectory,
+      )),
+      tools: orderedTools,
+      loadSessions: (maxSessions) => _loadSessions(maxSessions, orderedTools),
+      itemBuilder: (context, provider) => AiSessionProviderTile(
+        provider: provider,
+        onTap: () => unawaited(_showSessionPickerForTool(provider)),
+        visualDensity: _tmuxNavigatorDenseVisualDensity,
+        contentPadding: _contentPadding,
+        minLeadingWidth: widget.inBar ? 18 : 20,
+        iconSize: widget.inBar ? 16 : 20,
+        iconColor: widget.inBar && provider.hasFailure
+            ? theme.colorScheme.error
+            : theme.colorScheme.primary,
+      ),
+    );
+    if (_installedToolsFailed) {
+      return Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          providerList,
+          _buildDetectionRetryTile(
+            theme,
+            title: 'Could not detect other installed CLIs',
+          ),
+        ],
+      );
+    }
+    return providerList;
+  }
+
+  Widget _buildDetectionRetryTile(ThemeData theme, {required String title}) =>
+      ListTile(
+        dense: true,
+        visualDensity: _tmuxNavigatorDenseVisualDensity,
+        contentPadding: _contentPadding,
+        title: Text(
+          title,
+          style: theme.textTheme.bodySmall?.copyWith(
+            color: theme.colorScheme.error,
+          ),
+        ),
+        subtitle: Text(
+          'Tap to retry',
+          style: theme.textTheme.bodySmall?.copyWith(
+            color: theme.colorScheme.onSurfaceVariant,
+          ),
+        ),
+        onTap: () => _loadInstalledTools(forceRefresh: true),
+      );
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -3657,49 +3815,26 @@ class _MuxRecentSessionsSectionState
       mainAxisSize: MainAxisSize.min,
       children: [
         widget.headerBuilder(context, () {
-          if (!_expanded && widget.logTelemetry) {
+          final nextExpanded = !_expanded;
+          if (nextExpanded && widget.logTelemetry) {
             unawaited(
               ref
                   .read(telemetryServiceProvider)
                   .logSessionHistoryOpened(tool: 'all', sessionCount: 0),
             );
           }
+          final shouldForceRefresh =
+              _installedTools != null || _installedToolsFailed;
           setState(() {
-            _expanded = !_expanded;
-            _initialized = _initialized || _expanded;
+            _expanded = nextExpanded;
+            _initialized = _initialized || nextExpanded;
           });
+          if (nextExpanded) {
+            _loadInstalledTools(forceRefresh: shouldForceRefresh);
+          }
         }, expanded: _expanded),
         if (_initialized)
-          Offstage(
-            offstage: !_expanded,
-            child: AiSessionProviderList(
-              key: ValueKey((
-                widget.session.connectionId,
-                widget.tmuxSessionName,
-                widget.scopeWorkingDirectory,
-              )),
-              orderedTools: orderedDiscoveredSessionTools(
-                const <String, List<ToolSessionInfo>>{},
-                const <String>{},
-                preferredToolName:
-                    widget.preferredTool?.discoveredSessionToolName,
-              ),
-              loadSessions: _loadSessions,
-              itemBuilder: (context, provider) => AiSessionProviderTile(
-                provider: provider,
-                onTap: () => unawaited(_showSessionPickerForTool(provider)),
-                visualDensity: _tmuxNavigatorDenseVisualDensity,
-                contentPadding: widget.inBar
-                    ? const EdgeInsets.only(left: 52, right: 12)
-                    : _tmuxNavigatorGroupTilePadding,
-                minLeadingWidth: widget.inBar ? 18 : 20,
-                iconSize: widget.inBar ? 16 : 20,
-                iconColor: widget.inBar && provider.hasFailure
-                    ? theme.colorScheme.error
-                    : theme.colorScheme.primary,
-              ),
-            ),
-          ),
+          Offstage(offstage: !_expanded, child: _buildExpandedContent(theme)),
       ],
     );
   }
