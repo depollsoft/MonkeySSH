@@ -78,7 +78,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.308"
+	monkeyMuxVersion                  = "0.1.309"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -10306,29 +10306,26 @@ func startAcpBridgeInProcess(
 	if configure != nil {
 		configure(bridge)
 	}
+	// We own the listener. Wait for it to bind instead of racing it with
+	// repeated connections to a socket that may not exist yet.
+	ready := make(chan struct{})
 	serveDone := make(chan error, 1)
-	go func() { serveDone <- serveAcpBridge(bridge) }()
+	go func() { serveDone <- serveAcpBridgeWithReady(bridge, ready) }()
 
-	ticker := time.NewTicker(25 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		select {
-		case err := <-serveDone:
-			if err == nil {
-				err = errors.New("ACP bridge stopped before startup")
-			}
-			return nil, err
-		case <-ctx.Done():
-			bridge.stop()
-			return nil, errors.New("ACP bridge did not start")
-		case <-ticker.C:
-			conn, err := dialAcpBridge(id)
-			if err == nil {
-				_ = conn.Close()
-				return bridge, nil
-			}
+	select {
+	case err := <-serveDone:
+		if err == nil {
+			err = errors.New("ACP bridge stopped before startup")
 		}
+		return nil, err
+	case <-ready:
+		if ctx.Err() == nil {
+			return bridge, nil
+		}
+	case <-ctx.Done():
 	}
+	bridge.stop()
+	return nil, errors.New("ACP bridge did not start")
 }
 
 // offerAgentHandoff lets a bridge's agent hand tasks to other agents. Each
@@ -10399,7 +10396,7 @@ func (c *controlClient) startAcpBridgeAsync(s *muxServer, request controlMessage
 		muxSession := s.session
 		muxSocket := s.socketPath
 		s.mu.Unlock()
-		startCtx, startCancel := context.WithTimeout(ctx, socketTimeout)
+		startCtx, startCancel := context.WithTimeout(ctx, acpBridgeStartTimeout)
 		defer startCancel()
 		bridge, err := startAcpBridgeInProcess(
 			startCtx,

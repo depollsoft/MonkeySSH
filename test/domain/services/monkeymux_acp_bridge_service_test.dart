@@ -264,6 +264,42 @@ Future<void> _waitUntil(
 void main() {
   tearDown(resetQueuedSshExecsForTesting);
 
+  testWidgets('standalone start allows time for a session claim and launch', (
+    tester,
+  ) async {
+    final client = MockSshClient();
+    final channel = _TestChannel();
+    when(() => client.execute(any(), pty: any(named: 'pty')))
+        .thenAnswer((_) async => channel.session);
+    final start = _bridgeService().start(
+      session: _sshSession(client),
+      providerId: 'builtin:codex-acp',
+      providerLabel: 'Codex',
+      launchArgv: const ['codex-acp'],
+      cwd: '/repo',
+      resumeSessionId: 'session-1',
+    );
+    String? bridgeId;
+    unawaited(
+      start.then((result) {
+        bridgeId = result.bridgeId;
+      }),
+    );
+    await tester.pump();
+    expect(channel.stdout.hasListener, isTrue);
+    await tester.pump(const Duration(seconds: 18));
+    expect(channel.localCloseCount, 0);
+    channel.addText(
+      _frame({'version': 1, 'type': 'started', 'bridgeId': _bridgeId}),
+    );
+    await channel.remoteClose();
+    await tester.pump();
+    // Stream cancellation can complete outside the fake microtask queue.
+    await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+    await tester.pump();
+    expect(bridgeId, _bridgeId);
+  });
+
   testWidgets('stalled helper open fails and releases its queue slot', (
     tester,
   ) async {
@@ -1700,6 +1736,14 @@ void main() {
     expect(missing.kind, MonkeyMuxAcpBridgeErrorKind.startRefused);
     expect(missing.startRefusal, MonkeyMuxAcpStartRefusal.workingDirectory);
     expect(lastFailure().fields['refusal'], 'workingDirectory');
+
+    final timeout = await refused('ACP bridge did not start');
+    expect(timeout.startRefusal, MonkeyMuxAcpStartRefusal.bridgeTimeout);
+    expect(lastFailure().fields['refusal'], 'bridgeTimeout');
+
+    final failed = await refused('unable to start ACP provider');
+    expect(failed.startRefusal, MonkeyMuxAcpStartRefusal.providerStart);
+    expect(lastFailure().fields['refusal'], 'providerStart');
 
     // What the server said is not kept: it can name a path.
     final unknown = await refused('listen unix /home/demo/.run/x.sock: bind');

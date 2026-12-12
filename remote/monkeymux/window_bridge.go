@@ -192,7 +192,7 @@ func (s *muxServer) promoteWindowToAcp(
 	// replacement with a bounded context independent of the requesting control
 	// client so a dropped SSH connection cannot abort bridge startup and
 	// permanently remove the user's window.
-	startCtx, startCancel := context.WithTimeout(context.Background(), socketTimeout)
+	startCtx, startCancel := context.WithTimeout(context.Background(), acpBridgeStartTimeout)
 	defer startCancel()
 	bridge, err := startAcpBridgeForPromote(
 		startCtx,

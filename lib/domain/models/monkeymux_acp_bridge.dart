@@ -376,6 +376,9 @@ enum MonkeyMuxAcpStartRefusal {
   /// The agent's process or its bridge did not start.
   providerStart,
 
+  /// The server timed out waiting for the bridge to listen.
+  bridgeTimeout,
+
   /// The agent started but the server could not make its window.
   windowCreate,
 
@@ -409,8 +412,9 @@ MonkeyMuxAcpBridgeException monkeyMuxAcpStartRefused(String helperMessage) {
     'provider id is invalid' => MonkeyMuxAcpStartRefusal.launchRejected,
     'unable to allocate ACP bridge' ||
     'unable to start ACP provider' ||
-    'ACP bridge stopped before startup' ||
-    'ACP bridge did not start' => MonkeyMuxAcpStartRefusal.providerStart,
+    'ACP bridge stopped before startup' =>
+      MonkeyMuxAcpStartRefusal.providerStart,
+    'ACP bridge did not start' => MonkeyMuxAcpStartRefusal.bridgeTimeout,
     'unable to create native agent window' =>
       MonkeyMuxAcpStartRefusal.windowCreate,
     'this session is still starting on another device' =>

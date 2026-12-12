@@ -24,7 +24,7 @@ import (
 // acpSessionStartWait is how long a start waits for another start of the same
 // session. A restart holds the session while the old agent stops and the new
 // one starts.
-var acpSessionStartWait = acpStopWaitTimeout + 2*socketTimeout + time.Second
+var acpSessionStartWait = acpStopWaitTimeout + acpBridgeStartTimeout + socketTimeout + time.Second
 
 const (
 	// acpOpenSessionIDsMax bounds the sessions a bridge's status lists, and

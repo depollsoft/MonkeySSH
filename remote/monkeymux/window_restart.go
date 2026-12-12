@@ -554,7 +554,7 @@ func (c *controlClient) replaceAcpBridgeWindow(
 	disableChildOrchestrator := oldOrchestratorMcpDisable ||
 		(request.WindowOrchestratorMcp != nil && !*request.WindowOrchestratorMcp)
 
-	startCtx, startCancel := context.WithTimeout(ctx, socketTimeout)
+	startCtx, startCancel := context.WithTimeout(ctx, acpBridgeStartTimeout)
 	defer startCancel()
 	bridge, err := startAcpBridgeForReplace(
 		startCtx,

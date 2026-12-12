@@ -1314,7 +1314,14 @@ final class MonkeyMuxAcpBridgeService {
           'workspace.',
         );
       }
-      return _runHelper(session, installation, arguments);
+      // A standalone start can wait for another device's session claim
+      // before launching the provider. Match the workspace start deadline.
+      return _runHelper(
+        session,
+        installation,
+        arguments,
+        responseTimeout: const Duration(seconds: 25),
+      );
     }
 
     // Host the ACP bridge directly inside the running MonkeyMux server. The
@@ -1679,6 +1686,7 @@ final class MonkeyMuxAcpBridgeService {
     MonkeyMuxInstallation installation,
     List<String> arguments, {
     SshExecPriority priority = SshExecPriority.normal,
+    Duration responseTimeout = _helperTimeout,
   }) async {
     final command = _buildHelperCommand(installation, arguments);
     final workspace = MonkeyMuxService.workspaceName(session);
@@ -1701,7 +1709,7 @@ final class MonkeyMuxAcpBridgeService {
         bytes = utf8.encode(result.output);
       } else {
         bytes = await session.runQueuedExec(
-          () => _readHelperOutput(session, command),
+          () => _readHelperOutput(session, command, responseTimeout),
           priority: priority,
         );
       }
@@ -1725,12 +1733,13 @@ final class MonkeyMuxAcpBridgeService {
   Future<List<int>> _readHelperOutput(
     SshSession session,
     String command,
+    Duration responseTimeout,
   ) async {
     final channel = await openSshExec(session.execute(command), _helperTimeout);
     final stderr = channel.stderr.listen((_) {}, onError: _ignoreStreamError);
     try {
       final bytes = <int>[];
-      await for (final chunk in channel.stdout.timeout(_helperTimeout)) {
+      await for (final chunk in channel.stdout.timeout(responseTimeout)) {
         bytes.addAll(chunk);
         if (bytes.length > _metadataMaxBytes) {
           throw const MonkeyMuxAcpBridgeException(

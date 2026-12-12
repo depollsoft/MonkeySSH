@@ -69,6 +69,11 @@ const (
 	acpMcpDetachedErrorMessage  = "MCP-over-ACP server unavailable while detached"
 )
 
+// Starting the provider and publishing its listener can take longer on a
+// cold host than a single socket operation. Leave time for window creation
+// within the client's start request.
+const acpBridgeStartTimeout = 5 * time.Second
+
 var acpBridgeIDPattern = regexp.MustCompile(`^[a-f0-9]{32}$`)
 
 // acpStopRetryWindow is how long stopping a bridge keeps retrying, counted
@@ -619,9 +624,10 @@ func acpStartCommand(args []string) {
 		fatal(errors.New("unable to start ACP bridge"))
 	}
 	_ = started.Process.Release()
-	deadline := time.Now().Add(socketTimeout)
+	deadline := time.Now().Add(acpBridgeStartTimeout)
 	for time.Now().Before(deadline) {
-		if _, err := dialAcpBridge(id); err == nil {
+		if conn, err := dialAcpBridge(id); err == nil {
+			_ = conn.Close()
 			sessionStarted()
 			printAcpJSON(acpWireMessage{
 				Version:  acpBridgeProtocolVersion,
@@ -1526,6 +1532,10 @@ func newAcpBridge(
 }
 
 func serveAcpBridge(bridge *acpBridge) error {
+	return serveAcpBridgeWithReady(bridge, nil)
+}
+
+func serveAcpBridgeWithReady(bridge *acpBridge, ready chan<- struct{}) error {
 	// The provider is already running, so even socket setup failures must stop
 	// it. The lifetime lock goes only after the provider has stopped and the
 	// socket is gone, so a free lock never belongs to a running provider.
@@ -1565,6 +1575,9 @@ func serveAcpBridge(bridge *acpBridge) error {
 		}
 		_ = listener.Close()
 	}()
+	if ready != nil {
+		close(ready)
+	}
 	// Native ACP sessions persist like MonkeyMux windows. Idle cleanup runs only
 	// through an explicit `monkeymux acp gc`, never from a hidden timer.
 
