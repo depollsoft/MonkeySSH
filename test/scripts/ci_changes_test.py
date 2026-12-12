@@ -24,7 +24,8 @@ class ClassificationTest(unittest.TestCase):
         self.assertFalse(any(changes.classify(['README.md', 'docs/setup.md']).values()))
 
     def test_dart_changes_keep_analyzer_and_tests_without_native_builds(self):
-        for path in ['lib/main.dart', 'test/widget/example_test.dart', 'analysis_options.yaml']:
+        for path in ['lib/main.dart', 'test/widget/example_test.dart', 'analysis_options.yaml',
+                     'scripts/ci_test_timings.json']:
             with self.subTest(path=path):
                 result = self.assert_platforms([path], [])
                 self.assertTrue(result['run_check'])
@@ -816,6 +817,22 @@ class WorkflowContractsTest(unittest.TestCase):
         zsh_step = next(s for s in test_steps if s.get('id') == 'install-zsh')
         self.assertTrue(zsh_step['background'])
         self.assertIn('zsh', zsh_step['run'])
+        linux_step = next(s for s in jobs['build-linux']['steps'] if s.get('id') == 'apt-packages')
+        for step in (zsh_step, linux_step):
+            self.assertIn('Acquire::Retries=3', step['run'])
+            self.assertIn('Acquire::Languages=none', step['run'])
+            self.assertIn('Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false', step['run'])
+            self.assertIn('Acquire::IndexTargets::deb::CNF::DefaultEnabled=false', step['run'])
+
+    def test_writeback_benchmark_requires_opt_in_on_same_repo_pr(self):
+        steps = self.workflows['ci.yml']['jobs']['test']['steps']
+        tuning = next(s for s in steps if 'sysctl -w' in s.get('run', ''))
+        self.assertIn("github.event_name == 'pull_request'", tuning['if'])
+        self.assertIn('github.event.pull_request.head.repo.full_name == github.repository', tuning['if'])
+        self.assertIn("contains(github.event.pull_request.body, '[benchmark-writeback]')", tuning['if'])
+        self.assertIn("contains(fromJSON('[1,3,5,7,9]'), matrix.shard-index)", tuning['if'])
+        setup = next(s for s in steps if s.get('uses') == '$/.github/actions/flutter-setup')
+        self.assertLess(steps.index(tuning), steps.index(setup))
 
     def test_jobs_downstream_of_skippable_prerequisites_override_implicit_success(self):
         # cache-probe only runs on push to main and monkeymux-assets is skipped
@@ -1656,8 +1673,10 @@ class TestShardAndHelperScriptsTest(unittest.TestCase):
         self.assertGreater(len(discovered), 0)
         expected = sorted(p.relative_to(ROOT).as_posix() for p in discovered)
 
-        shards_a = sharder.partition_shards(discovered, 10, test_root, base_dir=ROOT)
-        shards_b = sharder.partition_shards(discovered, 10, test_root, base_dir=ROOT)
+        timings = json.loads((ROOT / 'scripts/ci_test_timings.json').read_text())
+        self.assertTrue(timings)
+        shards_a = sharder.partition_shards(discovered, 10, test_root, ROOT, timings=timings)
+        shards_b = sharder.partition_shards(discovered[::-1], 10, test_root, ROOT, timings=timings)
         self.assertEqual(shards_a, shards_b)
 
         seen = []
@@ -1671,6 +1690,49 @@ class TestShardAndHelperScriptsTest(unittest.TestCase):
         self.assertEqual(sorted(seen), expected)
         # LPT packing keeps shard weights tightly balanced.
         self.assertLessEqual(max(weights) - min(weights), max(weights) * 0.15)
+
+    def test_ci_test_shard_uses_history_and_runs_slowest_first(self):
+        # With identical source and misleading filenames, the longest
+        # suites should start on different runners, ahead of the short ones.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / 'test').mkdir()
+            (root / 'scripts').mkdir()
+            for name in 'abcde':
+                (root / f'test/{name}_test.dart').write_text('void main() {}')
+            (root / 'scripts/ci_test_timings.json').write_text(json.dumps({
+                'test/a_test.dart': 0.0,
+                'test/b_test.dart': 1.0,
+                'test/d_test.dart': 25.0,
+                'test/e_test.dart': 26.0,
+                'test/deleted_test.dart': 300.0,
+            }))
+            shards = []
+            for index in range(2):
+                proc = subprocess.run(
+                    [sys.executable, str(ROOT / 'scripts/ci_test_shard.py'),
+                     '--total-shards', '2', '--shard-index', str(index), '--run', '--',
+                     sys.executable, '-c', 'import json, sys; print(json.dumps(sys.argv[1:]))'],
+                    cwd=root, capture_output=True, text=True, check=True,
+                )
+                shards.append(json.loads(proc.stdout))
+            self.assertEqual([items[0] for items in shards], ['test/e_test.dart', 'test/d_test.dart'])
+            self.assertEqual(sorted(p for items in shards for p in items),
+                             [f'test/{name}_test.dart' for name in 'abcde'])
+
+    def test_ci_timings_distinguish_interleaved_suites_and_other_jobs(self):
+        from ci_test_timings import suite_spans
+
+        def line(stamp, path, job='Test (Shard 1/10)'):
+            return (f'{job}\tRun tests\t2026-12-12T00:00:{stamp}Z '
+                    f'✅ /home/runner/work/repo/repo/test/{path}_test.dart: passes')
+
+        spans = suite_spans([
+            line('01.0000000', 'a'), line('02.0000000', 'b'), line('02.5000000', 'a'),
+            line('03.0000000', 'c'), line('04.0000000', 'b'), line('05.0000000', 'b'),
+            line('06.0000000', 'a', job='Build Windows'), 'unrelated log line',
+        ])
+        self.assertEqual(spans, {'test/a_test.dart': 1.5, 'test/b_test.dart': 3.0})
 
     def test_ci_test_shard_weights_bundled_cases_and_handles_empty_shards(self):
         import ci_test_shard as sharder
