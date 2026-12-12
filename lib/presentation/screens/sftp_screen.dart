@@ -44,6 +44,7 @@ import '../widgets/syntax_highlight_controller.dart';
 import '../widgets/syntax_highlight_language.dart';
 import '../widgets/syntax_highlight_theme.dart';
 import '../widgets/system_vertical_bar.dart';
+import 'remote_html_preview.dart';
 import 'remote_markdown_targets.dart';
 import 'remote_markdown_viewer_screen.dart';
 import 'remote_text_editor_conflict.dart';
@@ -2230,6 +2231,15 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
                     }
                   },
                 ),
+              if (!file.attr.isDirectory && canPreviewSftpHtml(file.filename))
+                ListTile(
+                  leading: const Icon(Icons.language),
+                  title: const Text('Preview HTML'),
+                  onTap: () {
+                    Navigator.pop(context);
+                    unawaited(_openHtmlFile(file));
+                  },
+                ),
               if (!file.attr.isDirectory && isMarkdownFileName(file.filename))
                 ListTile(
                   leading: const Icon(Icons.article_outlined),
@@ -2889,6 +2899,50 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     }
   }
 
+  // Only the explicit Preview HTML menu action opens the browser directly.
+  // Normal file taps open the source editor before any scripts run.
+  Future<void> _openHtmlFile(SftpName file) async {
+    final sftp = _sftp;
+    if (sftp == null) return;
+    final siteRoot = _currentPath;
+    final remotePath = joinRemotePath(siteRoot, file.filename);
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        fullscreenDialog: true,
+        builder: (context) => RemoteHtmlPreview(
+          sftp: sftp,
+          remotePath: remotePath,
+          edit: (target) => _editFromDocument(
+            SftpName(
+              filename: path.posix.basename(target),
+              longname: '',
+              attr: SftpFileAttrs(),
+            ),
+            parentSftpPath(target),
+            previewBuilder: _htmlPreviewBuilder(target, siteRoot: siteRoot),
+          ),
+        ),
+      ),
+    );
+  }
+
+  RemoteEditorPreviewBuilder? _htmlPreviewBuilder(
+    String remotePath, {
+    String? siteRoot,
+    String? fragment,
+  }) {
+    final sftp = _sftp;
+    if (sftp == null || !canPreviewSftpHtml(remotePath)) return null;
+    return (context, text) => RemoteHtmlPreview.editor(
+      key: ObjectKey(text),
+      sftp: sftp,
+      remotePath: remotePath,
+      draft: text,
+      siteRoot: siteRoot,
+      fragment: fragment,
+    );
+  }
+
   Future<void> _previewImageFile(SftpName file, {String? directory}) async {
     if (_sftp == null) {
       return;
@@ -3208,7 +3262,11 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
 
   /// Opens [file] in the editor and returns whether it saved, over the
   /// file or as a copy. [directory] defaults to the browser's folder.
-  Future<bool> _editTextFile(SftpName file, {String? directory}) async {
+  Future<bool> _editTextFile(
+    SftpName file, {
+    String? directory,
+    RemoteEditorPreviewBuilder? previewBuilder,
+  }) async {
     if (_sftp == null) {
       return false;
     }
@@ -3245,6 +3303,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       editSession.accept(snapshot);
 
       return await _openRemoteTextEditor(
+        previewBuilder: previewBuilder,
         fileName: file.filename,
         directory: directory,
         remotePath: remotePath,
@@ -3274,8 +3333,10 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     required int initialByteLength,
     required RemoteFileEditSession editSession,
     required bool isNewFile,
+    RemoteEditorPreviewBuilder? previewBuilder,
   }) async =>
       (await _openRemoteTextEditorWithMessage(
+        previewBuilder: previewBuilder,
         fileName: fileName,
         directory: directory,
         remotePath: remotePath,
@@ -3294,6 +3355,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     required int initialByteLength,
     required RemoteFileEditSession editSession,
     required bool isNewFile,
+    RemoteEditorPreviewBuilder? previewBuilder,
     bool ensureParentDirectoryBeforeSave = false,
     bool showSavedMessage = true,
     bool refreshDirectoryAfterSave = true,
@@ -3370,8 +3432,8 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       // Folder links in the editor's preview check this: leaving the editor
       // to open a folder would skip its unsaved-changes guard.
       _openEditorCount++;
-      final previewBuilder = _markdownPreviewBuilder(remotePath);
-      if (previewBuilder != null) {
+      final markdownPreview = _markdownPreviewBuilder(remotePath);
+      if (markdownPreview != null) {
         _markdownSessionCount++;
       }
       final result = await navigator.push<Object?>(
@@ -3412,12 +3474,15 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
             terminalTheme: editorTheme,
             fontFamily: fontFamily,
             initialFontSize: initialFontSize,
-            previewBuilder: previewBuilder,
+            previewBuilder:
+                previewBuilder ??
+                markdownPreview ??
+                _htmlPreviewBuilder(remotePath),
           ),
         ),
       );
       _openEditorCount--;
-      if (previewBuilder != null) {
+      if (markdownPreview != null) {
         _endMarkdownSession();
       }
       controller.dispose();

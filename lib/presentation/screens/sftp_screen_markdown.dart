@@ -144,7 +144,11 @@ extension _SftpScreenMarkdown on _SftpScreenState {
   }
 
   /// Opens the editor from a rendered document. Returns whether it saved.
-  Future<bool> _editFromDocument(SftpName file, String directory) async {
+  Future<bool> _editFromDocument(
+    SftpName file,
+    String directory, {
+    RemoteEditorPreviewBuilder? previewBuilder,
+  }) async {
     // Saving could collide with a running batch, as in the browser.
     if (_batchProgress case final progress?) {
       _showMessage(
@@ -153,7 +157,11 @@ extension _SftpScreenMarkdown on _SftpScreenState {
       );
       return false;
     }
-    return _editTextFile(file, directory: directory);
+    return _editTextFile(
+      file,
+      directory: directory,
+      previewBuilder: previewBuilder,
+    );
   }
 
   /// Follows a link from [documentPath] to a file or folder on the host.
@@ -232,7 +240,14 @@ extension _SftpScreenMarkdown on _SftpScreenState {
           fromLink: true,
         );
       case SftpFileTapIntent.edit:
-        await _editFromDocument(file, directory);
+        await _editFromDocument(
+          file,
+          directory,
+          previewBuilder: _htmlPreviewBuilder(
+            remotePath,
+            fragment: target.fragment,
+          ),
+        );
     }
   }
 

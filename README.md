@@ -48,6 +48,10 @@ Native Codex chats use the host's `codex` executable so they can use the same mo
 | **Keys and trust** | Generate/import/export Ed25519 and RSA keys, verify SSH host fingerprints, track trusted hosts locally |
 | **Security and portability** | PIN + biometrics, auto-lock, encrypted offline transfer bundles, encrypted full-app migration packages, no required cloud sync, telemetry sharing off by default |
 
+Tap an `.html` or `.htm` file in SFTP to see its source. On Android, iOS, and macOS, choose **Preview** to render the current text, including unsaved edits, or **Preview HTML** from the file menu to open the saved version. Start with the top-level `index.html` to use its folder as the site root.
+
+The preview runs inline and local JavaScript. Follow links within the site or confirm an outside link to open it in your device’s browser. The preview loads web assets over SFTP, skips symlinks, and limits each file to 10 MB. Scripts run in a sandbox without network requests or browser storage.
+
 ## MonkeySSH Pro
 
 MonkeySSH Pro is a monthly or annual subscription. It unlocks:
