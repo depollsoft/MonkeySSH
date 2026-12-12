@@ -61,6 +61,7 @@ class MainActivity : FlutterFragmentActivity() {
         // a fresh launch carries a new link.
         if (savedInstanceState == null) {
             captureAppLink(intent)
+            MonkeySshApplication.from(this).incomingShares.capture(intent)
         }
     }
 
@@ -302,6 +303,7 @@ class MainActivity : FlutterFragmentActivity() {
         super.onNewIntent(intent)
         handleTransferIntent(intent)
         captureAppLink(intent)
+        MonkeySshApplication.from(this).incomingShares.capture(intent)
     }
 
     override fun onDestroy() {

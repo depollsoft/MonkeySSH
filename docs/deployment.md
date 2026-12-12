@@ -85,7 +85,9 @@ project `monkeyssh`:
    ```
 
 3. Generate certificates for every shipped iOS bundle ID, including the Live
-   Activity and notification service extensions. `bundle exec fastlane
+   Activity, notification service and Share extensions. Set up the
+   [share App Groups](incoming-shares.md#signing-follow-up-for-maintainers)
+   before generating profiles. `bundle exec fastlane
    regenerate_profiles` does this for both apps and also registers any
    extension bundle ID the developer portal lacks; by hand:
 
@@ -96,6 +98,8 @@ project `monkeyssh`:
     bundle exec fastlane match appstore --app_identifier xyz.depollsoft.monkeyssh.private.ConnectionStatusLiveActivity
     bundle exec fastlane match appstore --app_identifier xyz.depollsoft.monkeyssh.NotificationService
     bundle exec fastlane match appstore --app_identifier xyz.depollsoft.monkeyssh.private.NotificationService
+    bundle exec fastlane match appstore --app_identifier xyz.depollsoft.monkeyssh.Share
+    bundle exec fastlane match appstore --app_identifier xyz.depollsoft.monkeyssh.private.Share
     ```
 
 ### Android Upload Keystore

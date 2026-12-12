@@ -41,6 +41,7 @@ platform :ios do
   EXTENSION_APP_IDS = {
     'ConnectionStatusLiveActivityExtension' => LIVE_ACTIVITY_APP_IDS,
     'NotificationServiceExtension' => NOTIFICATION_SERVICE_APP_IDS,
+    'ShareExtension' => APP_IDS.transform_values { |id| "#{id}.Share" }.freeze,
   }.freeze
 
   # Extensions that read the keychain item the app shares for push text
@@ -300,8 +301,8 @@ platform :ios do
   end
 
   # match creates profiles but not App IDs, so a new extension's bundle id
-  # has to be registered first. It needs no capabilities: profiles allow
-  # every keychain access group under the team prefix.
+  # has to be registered first. Configure App Groups for Runner and Share
+  # before refreshing their profiles (docs/incoming-shares.md).
   private_lane :ensure_bundle_ids do |options|
     get_api_key
     options[:identifiers].each do |identifier|
@@ -678,6 +679,11 @@ platform :ios do
         profile_path = resolved_profile_path(app_identifier: extension_app_id, type: match_type)
         entitlements_path = File.join(tmpdir, "#{target}-entitlements.plist")
         extract_profile_entitlements(profile_path: profile_path, output_path: entitlements_path)
+        # Profiles can contain a wildcard keychain group. The Share target
+        # needs only its App Group, even on the re-sign path.
+        if target == 'ShareExtension' && plist_value(path: entitlements_path, key: 'keychain-access-groups', format: 'json')
+          sh(['plutil', '-remove', 'keychain-access-groups', entitlements_path].shelljoin)
+        end
         if PUSH_KEYCHAIN_EXTENSIONS.include?(target)
           apply_push_keychain_group(
             bundle_path: appex_path,

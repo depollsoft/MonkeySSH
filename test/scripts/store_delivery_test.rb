@@ -230,6 +230,7 @@ class FastfileDeliveryTest < Minitest::Test
       xyz.depollsoft.monkeyssh.private
       xyz.depollsoft.monkeyssh.private.ConnectionStatusLiveActivity
       xyz.depollsoft.monkeyssh.private.NotificationService
+      xyz.depollsoft.monkeyssh.private.Share
     ]
     assert_equal [expected], registered
     options = @harness.calls.assoc(:match).last
@@ -244,12 +245,14 @@ class FastfileDeliveryTest < Minitest::Test
       xyz.depollsoft.monkeyssh
       xyz.depollsoft.monkeyssh.ConnectionStatusLiveActivity
       xyz.depollsoft.monkeyssh.NotificationService
+      xyz.depollsoft.monkeyssh.Share
     ], @harness.calls.assoc(:match).last[:app_identifier]
     signing = @harness.calls.select { |name, _| name == :update_code_signing_settings }.map(&:last)
     assert_equal(
       {
         'Runner' => 'match AppStore xyz.depollsoft.monkeyssh',
         'ConnectionStatusLiveActivityExtension' => 'match AppStore xyz.depollsoft.monkeyssh.ConnectionStatusLiveActivity',
+        'ShareExtension' => 'match AppStore xyz.depollsoft.monkeyssh.Share',
         'NotificationServiceExtension' => 'match AppStore xyz.depollsoft.monkeyssh.NotificationService',
       },
       signing.to_h { |options| [options[:targets].first, options[:profile_name]] },

@@ -86,6 +86,11 @@
                     android:scheme="content"
                     android:mimeType="application/x-monkeyssh-transfer"/>
             </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <data android:mimeType="*/*"/>
+            </intent-filter>
             <!-- monkeyssh:// links open hosts, windows and chats; ssh:// URLs
                  open a saved host or a prefilled add-host form. -->
             <intent-filter>
