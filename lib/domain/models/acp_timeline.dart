@@ -79,6 +79,10 @@ final class AcpTimelineLimits {
 /// them.
 const _localUserMessageIdPrefix = 'monkeyssh-user-';
 
+/// MonkeyMux's recordPromptTranscriptLocked assigns this prefix until the
+/// provider acknowledges a prompt sent without a message ID.
+const _bridgeInputIdPrefix = 'monkeymux-input-';
+
 /// Text length of [content] plus one for each block that is not text.
 int acpContentSize(List<AcpContentBlock> content) {
   var size = 0;
@@ -3133,17 +3137,76 @@ class AcpTimelineBuilder {
     }
   }
 
+  // When a client joins a workspace chat mid-prompt, it can receive the
+  // bridge's provisional input in replay and the provider's echo live. Only
+  // reconcile adjacent root messages across that boundary. Keep the original
+  // row's order, but take the provider's ID for subsequent edits and cursors.
+  int _reconcileReplayedPrompt(int index, AcpSessionUpdate update) {
+    if (index < 1 ||
+        index != _entries.length - 1 ||
+        (update.kind != 'user_message_chunk' &&
+            update.kind != 'user_message')) {
+      return index;
+    }
+    final replay = _entries[index - 1];
+    if (replay is! AcpMessageEntry ||
+        replay.role != AcpMessageRole.user ||
+        replay.startedAt != null ||
+        replay.parentToolCallId != null ||
+        replay.droppedSize != 0 ||
+        !(replay.messageId?.startsWith(_bridgeInputIdPrefix) ?? false)) {
+      return index;
+    }
+    final echo = _entries[index] as AcpMessageEntry;
+    final id = echo.messageId;
+    if (echo.startedAt == null ||
+        echo.parentToolCallId != null ||
+        echo.isLocalPrompt ||
+        id == null ||
+        id.startsWith(_bridgeInputIdPrefix) ||
+        echo.droppedSize != 0 ||
+        echo.streamedSize != replay.streamedSize ||
+        acpMetaIsSubagentTurn(update.meta)) {
+      return index;
+    }
+    // The provider can split one prompt block over multiple chunks.
+    var match = _PromptEcho(replay.content);
+    for (final block in echo.content) {
+      final next = match.advance(block, id);
+      if (next == null) return index;
+      match = next;
+    }
+    if (!match.complete) return index;
+
+    _totalBytes -= approximateTimelineEntryBytes(_entries.removeLast());
+    _replaceEntry(
+      index - 1,
+      AcpMessageEntry(
+        role: echo.role,
+        order: replay.order,
+        messageId: echo.messageId,
+        startedAt: echo.startedAt,
+        content: echo.content,
+      ),
+    );
+    return index - 1;
+  }
+
   void _rememberOpenTail(
     String? child,
-    int index,
-    AcpContentChunkUpdate update,
+    int messageIndex,
+    AcpSessionUpdate update,
   ) {
+    final index = child == null
+        ? _reconcileReplayedPrompt(messageIndex, update)
+        : messageIndex;
     final order = _entries[index].order;
     _openMessages[child] = (
       index: index,
       order: order,
       plain: update.meta.isEmpty && update.extensions.isEmpty,
     );
+    if (update is! AcpContentChunkUpdate) return;
     // Keep only one full pair of provider-owned metadata maps. Across
     // interleaved streams an uncertain metadata match starts a new block.
     _lastChunkOrder = order;
@@ -3267,11 +3330,7 @@ class AcpTimelineBuilder {
     );
     _totalBytes += approximateTimelineEntryBytes(entry);
     _entries.add(entry);
-    _openMessages[child] = (
-      index: _entries.length - 1,
-      order: entry.order,
-      plain: update.meta.isEmpty && update.extensions.isEmpty,
-    );
+    _rememberOpenTail(child, _entries.length - 1, update);
   }
 
   bool _consumePromptEchoUpsert(
