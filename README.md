@@ -51,7 +51,7 @@ Native Codex chats use the host's `codex` executable so they can use the same mo
 
 On iOS 16.1 or later, turn on **Settings → Notifications → Show agent activity** to add counts to the SSH Live Activity. The Lock Screen and Dynamic Island show running agents and pending requests from native chats and MonkeyMux windows that report their status. The activity keeps host names, prompts and other session content private. Tap to open a single waiting session or, if nothing is waiting, a single running session. When the target is ambiguous or expired, you land on Connections.
 
-The counts reflect the last report. iOS can suspend updates while MonkeySSH is in the background. On iOS 16.2 and later, a clock marks a report that hasn't changed for two minutes. iOS 16.1 always shows a snapshot. Locking MonkeySSH hides agent counts, and closing the last SSH connection ends the activity.
+The counts reflect the last report. iOS can suspend updates while MonkeySSH is in the background. While MonkeySSH is open, it refreshes confirmed counts about once a minute. On iOS 16.2 and later a clock marks reports that haven't been confirmed for two minutes. iOS 16.1 shows a dated snapshot. Locking MonkeySSH hides agent counts. If you use automatic app lock, counts disappear as soon as you leave the app. Closing the last SSH connection ends the activity.
 
 ## Feature overview
 

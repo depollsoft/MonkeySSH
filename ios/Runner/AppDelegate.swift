@@ -472,7 +472,11 @@ import UserNotifications
       {
         ConnectionStatusLiveActivityManager.shared.updateAgents(
           running: running, requests: requests,
-          tapId: (args["tapId"] as? String).flatMap(UUID.init(uuidString:))
+          tapId: (args["tapId"] as? String).flatMap(UUID.init(uuidString:)),
+          protect: args["protect"] as? Bool ?? false,
+          observedAt: (args["observedAtMs"] as? Int).map {
+            Date(timeIntervalSince1970: Double($0) / 1000)
+          } ?? Date()
         )
       }
       result(nil)

@@ -599,6 +599,22 @@ void registerWidgetAppLinkNavigationTests() {
       },
     );
 
+    testWidgets('a tap before resume waits for the auto-lock check', (
+      tester,
+    ) async {
+      final auth = await pumpBridge(tester, authState: AuthState.unlocked);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      await platformPush(tester, 'monkeyssh://activity');
+      expect(router.state.uri.toString(), '/');
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      auth.current = AuthState.locked;
+      await tester.pumpAndSettle();
+      expect(router.state.uri.toString(), '/');
+      auth.current = AuthState.unlocked;
+      await tester.pumpAndSettle();
+      expect(router.state.uri.toString(), buildTmuxAlertHomeLocation());
+    }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
     testWidgets(
       'a current activity opens only its in-memory location above Connections',
       (tester) async {
@@ -629,6 +645,7 @@ void registerWidgetAppLinkNavigationTests() {
         expect(router.state.uri.toString(), buildTmuxAlertHomeLocation());
         expect(sessions.connects, isEmpty);
       },
+      variant: TargetPlatformVariant.only(TargetPlatform.iOS),
     );
 
     testWidgets('a platform deep link reaches the bridge, not the router', (

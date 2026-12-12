@@ -51,16 +51,21 @@ class BackgroundSshService {
     }
   }
 
-  /// Sends only aggregate counts and an optional, ephemeral tap identifier.
+  /// Sends counts, their observation time, a lock flag, and an optional
+  /// ephemeral tap identifier. Private route data stays in Dart.
   static Future<void> updateAgentStatus({
     required int running,
     required int requests,
+    bool protect = false,
+    DateTime? observedAt,
     String? tapId,
   }) async {
     if (defaultTargetPlatform != TargetPlatform.iOS) return;
     await _dispatchStatus('updateAgentStatus', 'update agent counts', {
       'running': running,
       'requests': requests,
+      if (protect) 'protect': true,
+      'observedAtMs': ?observedAt?.millisecondsSinceEpoch,
       'tapId': ?tapId,
     });
   }

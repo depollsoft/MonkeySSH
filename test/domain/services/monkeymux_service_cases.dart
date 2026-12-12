@@ -1507,6 +1507,16 @@ void registerDomainServicesMonkeymuxServiceTests() {
         expect(afterClose!.version, greaterThan(beforeClose.version));
         expect(afterClose.windows.map((w) => w.id), ['@1']);
         expect(afterClose.windows.single.isActive, isTrue);
+
+        // Passive consumers must stop using the last confirmed list when
+        // the observer closes, even if the SSH session stays connected.
+        expect(service.hasLiveControlChannel(session, 'work'), isTrue);
+        final invalidated = MonkeyMuxService.confirmedWindowsChanged.firstWhere(
+          (_) => !service.hasLiveControlChannel(session, 'work'),
+        );
+        await sub.cancel();
+        await invalidated.timeout(const Duration(seconds: 2));
+        expect(service.hasLiveControlChannel(session, 'work'), isFalse);
       });
 
       for (final serverKnowsCommand in [true, false]) {

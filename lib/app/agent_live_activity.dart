@@ -1,3 +1,7 @@
+import 'dart:async';
+
+import 'package:clock/clock.dart';
+import 'package:collection/collection.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:uuid/uuid.dart';
@@ -14,6 +18,7 @@ import '../domain/services/background_ssh_service.dart';
 import '../domain/services/host_notification_prefs_reader.dart';
 import '../domain/services/local_notification_service.dart';
 import '../domain/services/monkeymux_service.dart';
+import '../domain/services/push/push_event.dart';
 import '../domain/services/settings_service.dart';
 import '../domain/services/ssh_service.dart';
 import '../presentation/providers/connection_attention_provider.dart';
@@ -39,21 +44,29 @@ AgentActivitySummary summarizeAgentActivity({
   required HostBridgeMetadata bridges,
   required Map<int, HostNotificationPrefs> connectedHosts,
   required Iterable<ActivityWorkspace> workspaces,
+  void Function(DateTime)? onBridgeObservation,
 }) {
   final waiting = <String?>[];
   final working = <String?>[];
   var requests = 0;
 
-  void add(int hostId, String? location, {int pending = 0}) {
+  void add(
+    int hostId,
+    String? location, {
+    int pending = 0,
+    DateTime? observedAt,
+  }) {
     final prefs = connectedHosts[hostId];
     if (prefs == null) return;
     if (pending > 0) {
       if (!prefs.agentAttention) return;
       waiting.add(location);
       requests += pending;
-    } else if (prefs.agentFinished) {
+    } else {
+      if (!prefs.agentFinished) return;
       working.add(location);
     }
+    if (observedAt != null) onBridgeObservation?.call(observedAt);
   }
 
   final nativeWindows = <(int, String), (ActivityWorkspace, TmuxWindow)>{};
@@ -112,54 +125,120 @@ AgentActivitySummary summarizeAgentActivity({
     );
   }
 
-  final attached = locallyAttachedBridges(sessions);
-  final reported = <(int, String)>{
-    for (final session in sessions)
-      if (session.isLive && acpSessionWaitingReason(session) != null)
-        (session.key.hostId, session.key.bridgeId),
-  };
-  for (final session in sessions) {
-    final key = session.key;
-    if (!connectedHosts.containsKey(key.hostId)) continue;
-    final id = (key.hostId, key.bridgeId);
-    if (!session.isLive && reported.contains(id)) continue;
-    final bridge = bridges.bridge(key.hostId, key.bridgeId);
-    final reason = acpSessionWaitingReason(
-      session,
-      bridge: bridge,
-      attachedHere: attached.contains(id),
-    );
-    if (reason != null) {
-      // A detached fork may retain already answered requests. Count the
-      // host's aggregate at most once, never each fork's retained list.
-      reported.add(id);
-      final count = session.isLive
-          ? session.pendingPermissions.length +
-                session.pendingWrites.length +
-                session.pendingElicitations.length
-          : bridge?.pendingRequestCount ?? 0;
-      add(key.hostId, chat(key), pending: count > 0 ? count : 1);
-    } else if (nativeTurnState(session: session) == NativeTurnState.running) {
-      add(key.hostId, chat(key));
-    }
-  }
-  for (final MapEntry(key: hostId, value: host) in bridges.hosts.entries) {
+  // A bridge can host several forks. The last session set up on the
+  // bridge is not necessarily the one working or awaiting a decision.
+  final byBridge = groupBy(sessions, (s) => (s.key.hostId, s.key.bridgeId));
+  for (final id in {
+    ...byBridge.keys,
+    for (final entry in bridges.hosts.entries)
+      for (final bridgeId in entry.value.byId.keys) (entry.key, bridgeId),
+  }) {
+    final (hostId, bridgeId) = id;
     if (!connectedHosts.containsKey(hostId)) continue;
-    for (final bridge in host.byId.values) {
-      final id = (hostId, bridge.id);
-      if (attached.contains(id) || reported.contains(id)) continue;
-      final waiting = bridgeWaitingReason(bridge) != null;
-      if (!waiting &&
-          nativeTurnState(bridge: bridge) != NativeTurnState.running) {
+    final forks = byBridge[id] ?? const <AcpSessionState>[];
+    final host = bridges.hosts[hostId];
+    final bridge = host?.byId[bridgeId];
+    final attached = forks.any((s) => s.isLive);
+    final local = <String>{};
+    final detached = <String, AcpSessionKey>{};
+    final waitingHere = <String>{};
+    var localDecisions = 0;
+    var localWrites = 0;
+    for (final session in forks) {
+      final key = session.key;
+      final sessionId = key.acpSessionId;
+      final reason = acpSessionWaitingReason(
+        session,
+        bridge: bridge,
+        attachedHere: attached,
+      );
+      if (!session.isLive) {
+        if (session.isOpenMuxWindow ||
+            session.status == AcpConnectionStatus.failed) {
+          detached[sessionId] = key;
+          if (reason != null) waitingHere.add(sessionId);
+        }
+        if (reason == AttentionReason.signIn) {
+          add(hostId, chat(key), pending: 1, observedAt: host?.observedAt);
+          local.add(sessionId);
+        }
         continue;
       }
-      final key = AcpSessionKey.of(
-        hostId: hostId,
-        providerId: bridge.providerId ?? '',
-        bridgeId: bridge.id,
-        acpSessionId: bridge.sessionId ?? '',
+      local.add(sessionId);
+      if (reason != null) {
+        final decisions =
+            session.pendingPermissions.length +
+            session.pendingElicitations.length;
+        localDecisions += decisions;
+        localWrites += session.pendingWrites.length;
+        final count = decisions + session.pendingWrites.length;
+        add(hostId, chat(key), pending: count > 0 ? count : 1);
+      } else if (nativeTurnState(session: session) == NativeTurnState.running) {
+        add(hostId, chat(key));
+      }
+    }
+    if (host == null || bridge == null) continue;
+    final primary = bridge.sessionId?.trim();
+    final provider = bridge.providerId?.trim();
+    final candidates = <String, AcpSessionKey>{
+      if (primary != null &&
+          primary.isNotEmpty &&
+          provider != null &&
+          provider.isNotEmpty &&
+          !local.contains(primary))
+        primary: AcpSessionKey.of(
+          hostId: hostId,
+          providerId: provider,
+          bridgeId: bridgeId,
+          acpSessionId: primary,
+        ),
+      ...detached,
+    };
+    void addRemote(AcpSessionKey? key, {int pending = 0}) {
+      add(
+        hostId,
+        key == null ? null : chat(key),
+        pending: pending,
+        observedAt: host.observedAt,
       );
-      add(hostId, chat(key), pending: waiting ? bridge.pendingRequestCount : 0);
+    }
+
+    if (bridgeWaitingReason(bridge, attachedHere: attached) != null) {
+      // The aggregate includes attached decisions already counted above.
+      // Typed helpers distinguish these from transient protocol requests.
+      final decisions =
+          (bridge.pendingPermissionCount ?? 0) +
+          (bridge.pendingInputCount ?? 0);
+      // A write is a file request in the aggregate, never a typed decision.
+      final missing = decisions > 0
+          ? decisions - localDecisions
+          : bridge.pendingRequestCount - localDecisions - localWrites;
+      if (missing > 0 && (!attached || candidates.isNotEmpty)) {
+        addRemote(candidates.values.singleOrNull, pending: missing);
+        // With no per-request fork ID we cannot safely attribute a busy
+        // turn to a different session than the one waiting.
+        continue;
+      }
+    }
+    if (nativeTurnState(bridge: bridge) != NativeTurnState.running) continue;
+    final busy = bridge.inFlightSessionRefs;
+    if (busy != null && busy.isNotEmpty) {
+      final byRef = {
+        for (final entry in candidates.entries)
+          pushNativeChat(bridgeId, entry.key)?.sessionRef: entry.value,
+      };
+      final excluded = {
+        for (final sessionId in {...local, ...waitingHere})
+          pushNativeChat(bridgeId, sessionId)?.sessionRef,
+      };
+      for (final sessionRef in busy) {
+        if (!excluded.contains(sessionRef)) addRemote(byRef[sessionRef]);
+      }
+    } else if (!attached && local.isEmpty && waitingHere.isEmpty) {
+      // Older helpers only confirm bridge-level work. A setup ID by
+      // itself cannot identify a running fork. Only use a sole tracked
+      // session when there is no competing candidate.
+      addRemote(detached.length == 1 ? candidates.values.singleOrNull : null);
     }
   }
   final targets = waiting.isNotEmpty ? waiting : working;
@@ -180,14 +259,48 @@ final _windowRevisionProvider = StreamProvider.autoDispose<int>((ref) {
   return MonkeyMuxService.confirmedWindowsChanged.map((_) => ++revision);
 });
 
-final _summaryProvider = Provider.autoDispose<AgentActivitySummary>((ref) {
+final _visibilityProvider = NotifierProvider.autoDispose<_Visibility, bool>(
+  _Visibility.new,
+);
+
+class _Visibility extends Notifier<bool> {
+  @override
+  bool build() {
+    final listener = AppLifecycleListener(
+      onStateChange: (lifecycle) =>
+          state = lifecycle == AppLifecycleState.resumed,
+    );
+    ref.onDispose(listener.dispose);
+    final initial = WidgetsBinding.instance.lifecycleState;
+    return initial == null || initial == AppLifecycleState.resumed;
+  }
+}
+
+const _refreshInterval = Duration(minutes: 1);
+const _expiry = Duration(minutes: 2);
+
+// Re-evaluate live local state at a bounded cadence. No network I/O and no
+// timer while backgrounded. Remote observations carry their own deadlines.
+final _heartbeatProvider = StreamProvider.autoDispose<int>(
+  (ref) => Stream.periodic(_refreshInterval, (tick) => tick),
+);
+
+AgentActivityReport _observe(Ref ref, AgentActivityReport? previous) {
   final auth = ref.watch(authStateProvider);
   if (auth == AuthState.unknown ||
       auth == AuthState.locked ||
       !ref.watch(agentLiveActivityEnabledProvider) ||
       ref.watch(liveActivitiesAvailableProvider).value != true) {
-    return _empty;
+    return AgentActivityReport(_empty);
   }
+
+  final visible = ref.watch(_visibilityProvider);
+  final protect =
+      auth == AuthState.unlocked &&
+      ref.watch(autoLockTimeoutNotifierProvider) > 0;
+  // The timeout is evaluated on resume. iOS may suspend us before its
+  // deadline, so clear the report as soon as a protected app leaves focus.
+  if (protect && !visible) return AgentActivityReport(_empty);
 
   final states = ref.watch(activeSessionsProvider);
   final active = ref.read(activeSessionsProvider.notifier);
@@ -203,7 +316,7 @@ final _summaryProvider = Provider.autoDispose<AgentActivitySummary>((ref) {
           case final settings?)
         if (settings.agentAttention || settings.agentFinished) hostId: settings,
   };
-  if (prefs.isEmpty) return _empty;
+  if (prefs.isEmpty) return AgentActivityReport(_empty);
 
   final manager = ref.watch(acpSessionManagerProvider);
   ref.watch(
@@ -215,25 +328,15 @@ final _summaryProvider = Provider.autoDispose<AgentActivitySummary>((ref) {
       ]),
     ),
   );
-  // The foreground list intentionally drops its cache when iOS hides the
-  // app. That is not a report that a request was answered. Leave the last
-  // observation to expire in ActivityKit, without retaining the bridge list
-  // or polling in the background. Other changes (including lock, disconnect
-  // and live client events) still recompute the aggregate immediately.
-  ref.listen(connectionBridgeMetadataProvider, (_, next) {
-    final lifecycle = WidgetsBinding.instance.lifecycleState;
-    if (next.hosts.isEmpty &&
-        (lifecycle == AppLifecycleState.hidden ||
-            lifecycle == AppLifecycleState.paused ||
-            lifecycle == AppLifecycleState.detached)) {
-      return;
-    }
-    ref.invalidateSelf();
-  });
-  final bridges = ref.read(connectionBridgeMetadataProvider);
+  final bridges = ref.watch(activityBridgeReportsProvider);
   ref.watch(_windowRevisionProvider);
   final mux = ref.watch(monkeyMuxServiceProvider);
-  return summarizeAgentActivity(
+  final now = clock.now();
+  var observedAt = now;
+  final summary = summarizeAgentActivity(
+    onBridgeObservation: (date) {
+      if (date.isBefore(observedAt)) observedAt = date;
+    },
     sessions: manager.state.sessions,
     connectedHosts: prefs,
     bridges: HostBridgeMetadata({
@@ -248,40 +351,68 @@ final _summaryProvider = Provider.autoDispose<AgentActivitySummary>((ref) {
     workspaces: [
       for (final session in connections)
         if (MonkeyMuxService.workspaceName(session) case final workspace?)
-          if (mux.confirmedWindowSnapshot(session, workspace)
-              case final snapshot?)
-            (
-              hostId: session.hostId,
-              connectionId: session.connectionId,
-              name: workspace,
-              windows: snapshot.windows,
-            ),
+          if (mux.hasLiveControlChannel(session, workspace))
+            if (mux.confirmedWindowSnapshot(session, workspace)
+                case final snapshot?)
+              (
+                hostId: session.hostId,
+                connectionId: session.connectionId,
+                name: workspace,
+                windows: snapshot.windows,
+              ),
     ],
   );
-});
+  if (summary == _empty) return AgentActivityReport(_empty);
+  if (visible) ref.watch(_heartbeatProvider);
+  if (previous != null &&
+      !observedAt.isBefore(previous.observedAt) &&
+      previous.summary == summary &&
+      previous.protect == protect &&
+      (!visible ||
+          observedAt.difference(previous.observedAt) < _refreshInterval)) {
+    return previous;
+  }
+  return AgentActivityReport(
+    summary,
+    observedAt: observedAt,
+    protect: protect,
+    previous: previous,
+  );
+}
 
 /// A single, short-lived binding. An old URL cannot select new work, even
 /// when the number of requests is unchanged. Never persist this lookup.
 class AgentActivityReport {
   /// Binds [summary] to an opaque URL for the lifetime of this observation.
-  AgentActivityReport(this.summary)
-    : _observedAt = DateTime.now(),
-      tapId = summary.location == null ? null : const Uuid().v4();
+  AgentActivityReport(
+    this.summary, {
+    DateTime? observedAt,
+    this.protect = false,
+    AgentActivityReport? previous,
+  }) : observedAt = observedAt ?? clock.now(),
+       tapId = summary.location == null
+           ? null
+           : previous != null &&
+                 previous.resolve(previous.tapId) == summary.location
+           ? previous.tapId
+           : const Uuid().v4();
 
   /// Local summary, including a possible private destination.
   final AgentActivitySummary summary;
 
   /// The only identifier sent to ActivityKit.
   final String? tapId;
-  final DateTime _observedAt;
+
+  /// Oldest contributing observation, including any retained host report.
+  final DateTime observedAt;
+
+  /// Whether iOS must hide this report before suspending the app.
+  final bool protect;
 
   /// Matches the two-minute freshness window in ConnectionStatusAttributes.
   String? resolve(String? id, {DateTime? now}) {
-    final age = (now ?? DateTime.now()).difference(_observedAt);
-    return id != null &&
-            id == tapId &&
-            !age.isNegative &&
-            age < const Duration(minutes: 2)
+    final age = (now ?? clock.now()).difference(observedAt);
+    return id != null && id == tapId && !age.isNegative && age < _expiry
         ? summary.location
         : null;
   }
@@ -291,11 +422,26 @@ class AgentActivityReport {
     running: summary.running,
     requests: summary.requests,
     tapId: tapId,
+    observedAt: summary == _empty ? null : observedAt,
+    protect: protect,
   );
 }
 
-/// Value comparison on the summary keeps timeline deltas, repeated polls
-/// and foreground changes from extending an old observation's lifetime.
+class _Reports extends Notifier<AgentActivityReport> {
+  AgentActivityReport? _last;
+
+  @override
+  AgentActivityReport build() {
+    final report = _observe(ref, _last);
+    if (report.summary == _empty && _last?.summary == _empty) return _last!;
+    return _last = report;
+  }
+}
+
+final _reportsProvider =
+    NotifierProvider.autoDispose<_Reports, AgentActivityReport>(_Reports.new);
+
+/// Current report, shared by the channel publisher and the tap resolver.
 final agentActivityReportProvider = Provider.autoDispose<AgentActivityReport>(
-  (ref) => AgentActivityReport(ref.watch(_summaryProvider)),
+  (ref) => ref.watch(_reportsProvider),
 );

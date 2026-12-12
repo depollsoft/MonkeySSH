@@ -65,8 +65,7 @@ struct ConnectionStatusLiveActivityWidget: Widget {
 
   private func isStale(_ context: ActivityViewContext<ConnectionStatusAttributes>) -> Bool {
     if #available(iOS 16.2, *) { return context.isStale }
-    // 16.1 cannot schedule a stale transition. Always render a dated snapshot.
-    return context.state.agents != nil
+    return context.state.isExpired(at: Date())
   }
 
   private func signal(_ agents: ConnectionStatusAttributes.Agents, stale: Bool) -> some View {

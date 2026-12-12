@@ -40,8 +40,17 @@ struct ConnectionStatusAttributes: ActivityAttributes {
       "\(connectedCount)/\(connectionCount) SSH connected"
     }
 
+    // On iOS 16.1, which lacks a scheduled stale transition, evaluate
+    // freshness at render time. Dart rechecks it independently at tap time.
+    func isExpired(at date: Date) -> Bool {
+      guard let agents else { return false }
+      return date >= agents.staleDate
+    }
+
     func destination(stale: Bool) -> URL? {
-      guard !stale, let id = agents?.tapId else {
+      // Preserve the former resume-in-place behavior for SSH-only users.
+      guard let agents else { return nil }
+      guard !stale, let id = agents.tapId else {
         return URL(string: "monkeyssh://activity")
       }
       return URL(string: "monkeyssh://activity?id=\(id.uuidString.lowercased())")

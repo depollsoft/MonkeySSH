@@ -10,6 +10,7 @@ library;
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:clock/clock.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -75,9 +76,13 @@ final class HostBridges {
   HostBridges({
     required this.connectionId,
     required Iterable<MonkeyMuxAcpBridgeMetadata> bridges,
-  }) : byId = Map.unmodifiable({
+  }) : observedAt = clock.now(),
+       byId = Map.unmodifiable({
          for (final bridge in bridges) bridge.id: bridge,
        });
+
+  /// Local observation time. Excluded from equality for the visible lists.
+  final DateTime observedAt;
 
   /// Connection the metadata was read over.
   final int connectionId;
@@ -97,6 +102,9 @@ final class HostBridges {
     bridge.pendingPermissionCount,
     bridge.pendingInputCount,
     bridge.inFlightTurnCount,
+    bridge.inFlightSessionRefs == null
+        ? null
+        : (bridge.inFlightSessionRefs!.toList()..sort()).join(),
     bridge.activeSubagentCount,
     bridge.lastActivity,
   );
@@ -164,14 +172,47 @@ final class HostBridgeMetadata {
 /// Polls bridge metadata for connected MonkeyMux hosts while watched.
 ///
 /// Watch it only from visible surfaces (see [attentionSurfaceVisible]).
-/// Polling stops as soon as the last watcher leaves; the snapshot is kept for
+/// An opted-in Live Activity shares the poller at a lower cadence when this
+/// list has no watchers. Otherwise polling pauses and the snapshot is kept for
 /// [connectionAttentionRetainAfterHidden] so a closing dialog does not flash
 /// rows, then dropped.
 final connectionBridgeMetadataProvider =
+    Provider.autoDispose<HostBridgeMetadata>(
+      (ref) => ref.watch(_bridgePollerProvider),
+    );
+
+final _bridgePollerProvider =
     NotifierProvider.autoDispose<
       ConnectionBridgeMetadataNotifier,
       HostBridgeMetadata
     >(ConnectionBridgeMetadataNotifier.new);
+
+/// Last successful observations for the opt-in Live Activity. Unlike the
+/// visible list, these survive a background cache clear until each host's
+/// next poll succeeds or fails. Reuses the same low-priority SSH requests.
+final activityBridgeReportsProvider =
+    NotifierProvider.autoDispose<_ActivityBridgeReports, HostBridgeMetadata>(
+      _ActivityBridgeReports.new,
+    );
+
+class _ActivityBridgeReports extends Notifier<HostBridgeMetadata> {
+  @override
+  HostBridgeMetadata build() {
+    final poller = ref.watch(_bridgePollerProvider.notifier)
+      .._onReport = (hostId, report) {
+        state = state.withHost(hostId, report);
+      };
+    ref.onDispose(() => poller._onReport = null);
+    return ref.read(_bridgePollerProvider);
+  }
+
+  // An identical successful response still confirms the observation date.
+  @override
+  bool updateShouldNotify(
+    HostBridgeMetadata previous,
+    HostBridgeMetadata next,
+  ) => true;
+}
 
 /// How long an unwatched snapshot stays in memory before it is dropped.
 const connectionAttentionRetainAfterHidden = Duration(seconds: 30);
@@ -189,6 +230,9 @@ class ConnectionBridgeMetadataNotifier extends Notifier<HostBridgeMetadata> {
   Timer? _release;
   AppLifecycleListener? _lifecycle;
   bool _backgrounded = false;
+  int _ticks = 0;
+  int _generation = 0;
+  void Function(int, HostBridges?)? _onReport;
 
   /// Connections with a list in flight, and the failure backoff of each.
   /// Keyed by connection, not host, so a request stuck on a dropped
@@ -246,10 +290,17 @@ class ConnectionBridgeMetadataNotifier extends Notifier<HostBridgeMetadata> {
 
   void _startTimer() {
     _timer?.cancel();
-    _timer = Timer.periodic(
-      connectionAttentionPollInterval,
-      (_) => unawaited(poll()),
-    );
+    _timer = Timer.periodic(connectionAttentionPollInterval, (_) {
+      // Only a visible list needs five-second updates. With the Live
+      // Activity alone, check at most twice a minute while foregrounded.
+      if (++_ticks < 6 &&
+          _onReport != null &&
+          !ref.read(connectionBridgeMetadataProvider.exists)) {
+        return;
+      }
+      _ticks = 0;
+      unawaited(poll());
+    });
   }
 
   void _stopTimer() {
@@ -275,12 +326,14 @@ class ConnectionBridgeMetadataNotifier extends Notifier<HostBridgeMetadata> {
   void _onLifecycle(AppLifecycleState lifecycle) {
     if (!ref.mounted) return;
     if (!_appVisible(lifecycle)) {
+      _generation++;
       _backgrounded = true;
       // Counts read before backgrounding are stale by the time anyone looks.
       state = HostBridgeMetadata.empty;
       return;
     }
     if (_backgrounded) {
+      _ticks = 0;
       _backgrounded = false;
       // Only refresh while a visible surface is watching; otherwise the next
       // watcher polls when it arrives.
@@ -323,7 +376,10 @@ class ConnectionBridgeMetadataNotifier extends Notifier<HostBridgeMetadata> {
     final targets = _targets();
     var next = state;
     for (final hostId in state.hosts.keys) {
-      if (!targets.containsKey(hostId)) next = next.withHost(hostId, null);
+      if (!targets.containsKey(hostId)) {
+        next = next.withHost(hostId, null);
+        _onReport?.call(hostId, null);
+      }
     }
     final polled = {for (final session in targets.values) session.connectionId};
     _failures.removeWhere((connectionId, _) => !polled.contains(connectionId));
@@ -354,23 +410,27 @@ class ConnectionBridgeMetadataNotifier extends Notifier<HostBridgeMetadata> {
     SshSession session,
   ) async {
     if (!_inFlight.add(session.connectionId)) return;
+    final generation = _generation;
     try {
       final bridges = await lister(session);
       // The host may have disconnected, or the app gone to the background,
       // while the list was in flight; never resurrect it.
-      if (!_stillTarget(hostId, session)) return;
+      if (generation != _generation || !_stillTarget(hostId, session)) return;
       _failures.remove(session.connectionId);
       _skipPolls.remove(session.connectionId);
-      state = state.withHost(
-        hostId,
-        HostBridges(connectionId: session.connectionId, bridges: bridges),
+      final report = HostBridges(
+        connectionId: session.connectionId,
+        bridges: bridges,
       );
+      state = state.withHost(hostId, report);
+      _onReport?.call(hostId, report);
     } on Object catch (error) {
       // A failure that lands after the host moved to another connection, or
       // after backgrounding, must not drop or back off the newer state.
-      if (!_stillTarget(hostId, session)) return;
+      if (generation != _generation || !_stillTarget(hostId, session)) return;
       // Stale counts would claim an agent is waiting when it may not be.
       state = state.withHost(hostId, null);
+      _onReport?.call(hostId, null);
       final failures = (_failures[session.connectionId] ?? 0) + 1;
       _failures[session.connectionId] = failures;
       // An older helper without these fields fails every time; back off
@@ -393,6 +453,13 @@ class ConnectionBridgeMetadataNotifier extends Notifier<HostBridgeMetadata> {
       }
     } finally {
       _inFlight.remove(session.connectionId);
+      // Resume may have raced an outstanding pre-suspension poll. Its
+      // result is too old, and the in-flight guard skipped the resume poll.
+      if (generation != _generation &&
+          _timer != null &&
+          _stillTarget(hostId, session)) {
+        unawaited(_pollHost(lister, hostId, session));
+      }
     }
   }
 }

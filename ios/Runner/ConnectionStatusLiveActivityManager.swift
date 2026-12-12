@@ -11,6 +11,7 @@ final class ConnectionStatusLiveActivityManager {
 
   private var latestStatus: ConnectionStatusAttributes.ContentState?
   private var agents: ConnectionStatusAttributes.Agents?
+  private var hideWhenBackgrounded = false
   private var isForeground = true
   private var isDirty = false
   private(set) var reconciliationTask: Task<Void, Never>?
@@ -26,7 +27,6 @@ final class ConnectionStatusLiveActivityManager {
     connectionCount: Int,
     connectedCount: Int
   ) {
-    if connectedCount == 0 { agents = nil }
     latestStatus = ConnectionStatusAttributes.ContentState(
       connectionCount: connectionCount,
       connectedCount: connectedCount
@@ -34,9 +34,13 @@ final class ConnectionStatusLiveActivityManager {
     refreshPresentation()
   }
 
-  func updateAgents(running: Int, requests: Int, tapId: UUID?) {
-    agents = running > 0 || requests > 0
-      ? .init(running: running, requests: requests, tapId: tapId, observedAt: Date())
+  func updateAgents(
+    running: Int, requests: Int, tapId: UUID?, protect: Bool = false,
+    observedAt: Date = Date()
+  ) {
+    hideWhenBackgrounded = protect
+    agents = (!protect || isForeground) && (running > 0 || requests > 0)
+      ? .init(running: running, requests: requests, tapId: tapId, observedAt: observedAt)
       : nil
     // SSH status and agent snapshots arrive independently. Only the SSH
     // owner can start an activity, including when a snapshot arrives first.
@@ -45,6 +49,9 @@ final class ConnectionStatusLiveActivityManager {
 
   func setForegroundState(isForeground: Bool) {
     self.isForeground = isForeground
+    // Do not restore a protected report on sceneWillEnterForeground.
+    // Dart must first evaluate auto-lock and publish a new observation.
+    if !isForeground && hideWhenBackgrounded { agents = nil }
     refreshPresentation()
   }
 
@@ -64,6 +71,9 @@ final class ConnectionStatusLiveActivityManager {
       while isDirty {
         isDirty = false
         var status = latestStatus.flatMap { $0.connectionCount > 0 ? $0 : nil }
+        // An older queued SSH sample can arrive after a newer agent
+        // observation. Suppress it while disconnected without discarding
+        // the observation. A real stop or a zero agent report clears it.
         if let connected = status?.connectedCount, connected > 0 {
           status?.agents = agents
         }

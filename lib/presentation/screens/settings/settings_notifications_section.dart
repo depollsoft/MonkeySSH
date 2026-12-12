@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../../app/agent_live_activity.dart';
+import '../../../domain/services/auth_service.dart';
 import '../../../domain/services/push/push_notification_service.dart';
 import '../../../domain/services/settings_service.dart';
 import '../../widgets/push_notification_settings_section.dart';
@@ -65,8 +66,12 @@ class NotificationsSettingsBody extends ConsumerWidget {
                   icon: Icons.dynamic_feed_outlined,
                   title: 'Show agent activity',
                   subtitle:
-                      'Add running agent and request counts to the Lock Screen '
-                      'and Dynamic Island. Updates may pause in the background.',
+                      ref.watch(authStateProvider) == AuthState.unlocked &&
+                          ref.watch(autoLockTimeoutNotifierProvider) > 0
+                      ? 'Show running agent and request counts in the Dynamic Island. '
+                            'Auto-lock hides counts when you leave MonkeySSH.'
+                      : 'Add running agent and request counts to the Lock Screen '
+                            'and Dynamic Island. Updates may pause in the background.',
                   setEnabled: (notifier, {required enabled}) =>
                       notifier.setEnabled(enabled: enabled),
                 ),

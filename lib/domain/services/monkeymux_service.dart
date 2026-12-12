@@ -631,6 +631,7 @@ class MonkeyMuxService
       states.add(state);
       return true;
     });
+    if (states.isNotEmpty) _windowChanges.add(null);
     for (final state in states) {
       await state.dispose();
     }
@@ -4457,6 +4458,7 @@ class _MonkeyMuxWindowChangeObserver {
     _stdoutSubscription = null;
     _doneSubscription = null;
     _controlSession = null;
+    if (controlSession != null) MonkeyMuxService._windowChanges.add(null);
     await Future.wait([
       if (stdoutSubscription != null) stdoutSubscription.cancel(),
       if (doneSubscription != null) doneSubscription.cancel(),

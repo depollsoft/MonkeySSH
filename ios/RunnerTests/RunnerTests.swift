@@ -28,11 +28,14 @@ final class RunnerTests: XCTestCase {
     XCTAssertEqual(statuses.last.flatMap { $0?.connectedCount }, 2)
     XCTAssertNil(statuses.last.flatMap { $0?.agents })
 
-    manager.updateAgents(running: 1, requests: 0, tapId: id)
+    let observed = Date(timeIntervalSinceNow: -45)
+    manager.updateAgents(running: 1, requests: 0, tapId: id, observedAt: observed)
     manager.updateStatus(connectionCount: 1, connectedCount: 0)
-    manager.updateStatus(connectionCount: 1, connectedCount: 1)
     await manager.reconciliationTask?.value
     XCTAssertNil(statuses.last.flatMap { $0?.agents })
+    manager.updateStatus(connectionCount: 1, connectedCount: 1)
+    await manager.reconciliationTask?.value
+    XCTAssertEqual(statuses.last.flatMap { $0?.agents?.observedAt }, observed)
     manager.updateAgents(running: 1, requests: 0, tapId: id)
     manager.stop()
     await manager.reconciliationTask?.value
@@ -40,6 +43,21 @@ final class RunnerTests: XCTestCase {
     manager.updateStatus(connectionCount: 1, connectedCount: 1)
     await manager.reconciliationTask?.value
     XCTAssertNil(statuses.last.flatMap { $0?.agents })
+  }
+
+  func testProtectedReportCannotReappearBeforeUnlock() async {
+    var latest: ConnectionStatusAttributes.ContentState?
+    let manager = ConnectionStatusLiveActivityManager { status, _ in latest = status }
+    manager.updateStatus(connectionCount: 1, connectedCount: 1)
+    manager.updateAgents(running: 1, requests: 1, tapId: UUID(), protect: true)
+    await manager.reconciliationTask?.value
+    XCTAssertNotNil(latest?.agents)
+    manager.setForegroundState(isForeground: false)
+    manager.updateAgents(running: 1, requests: 1, tapId: UUID(), protect: true)
+    manager.setForegroundState(isForeground: true)
+    await manager.reconciliationTask?.value
+    XCTAssertEqual(latest?.connectedCount, 1)
+    XCTAssertNil(latest?.agents)
   }
 
   func testAgentStatusDuringUpdateReconcilesOnlyLatestObservation() async {
@@ -64,9 +82,13 @@ final class RunnerTests: XCTestCase {
     )
     XCTAssertNil(state.agents)
     XCTAssertEqual(state.sshSummary, "1/2 SSH connected")
-    XCTAssertEqual(state.destination(stale: false)?.absoluteString, "monkeyssh://activity")
+    XCTAssertNil(state.destination(stale: false))
+    XCTAssertNil(state.destination(stale: true))
     let id = UUID()
     state.agents = .init(running: 2, requests: 1, tapId: id, observedAt: Date())
+    let observed = try XCTUnwrap(state.agents?.observedAt)
+    XCTAssertFalse(state.isExpired(at: observed))
+    XCTAssertTrue(state.isExpired(at: observed.addingTimeInterval(120)))
     XCTAssertEqual(state.agents?.headline, "1 request waiting")
     XCTAssertEqual(state.agents?.compactCount, "1")
     XCTAssertEqual(
