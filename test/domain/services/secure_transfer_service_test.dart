@@ -2152,7 +2152,14 @@ void main() {
           ),
         );
         await sourceStore.markDone(sourceHostId, {HostSetupStep.monkeyMux});
+        await sourceStore.dismiss(sourceHostId);
+        await SettingsService(db)
+            .setBool(SettingKeys.agentAlertOfferDismissed, value: true);
         final migrationData = await transferService.createMigrationData();
+        expect(
+          migrationData['settings'] as Map,
+          isNot(contains(SettingKeys.agentAlertOfferDismissed)),
+        );
 
         final importedDb = AppDatabase.forTesting(NativeDatabase.memory());
         addTearDown(importedDb.close);
@@ -2191,6 +2198,8 @@ void main() {
         expect(importedHost.id, isNot(localHostId));
         expect(states[localHostId]?.done, {HostSetupStep.agents});
         expect(states[importedHost.id]?.done, {HostSetupStep.monkeyMux});
+        expect(states[importedHost.id]?.dismissed, isTrue);
+        expect(states[localHostId]?.dismissed, isFalse);
         expect(states.keys, {localHostId, importedHost.id});
       },
     );

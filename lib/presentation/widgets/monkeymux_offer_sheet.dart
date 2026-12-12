@@ -71,15 +71,15 @@ class MonkeyMuxOfferSheet extends StatelessWidget {
           const SizedBox(height: 16),
           const _Benefit(
             icon: Icons.sync_outlined,
-            text: 'Windows survive reconnects and dropped networks',
+            text: 'Reconnect to the same windows after SSH disconnects',
           ),
           const _Benefit(
             icon: Icons.view_carousel_outlined,
-            text: 'A window switcher and native agent chats',
+            text: 'Switch windows or open one native agent chat for free',
           ),
           const _Benefit(
-            icon: Icons.notifications_active_outlined,
-            text: 'Alerts when an agent needs you, even with MonkeySSH closed',
+            icon: Icons.smart_toy_outlined,
+            text: 'Agents keep working on the host when you close MonkeySSH',
           ),
           const SizedBox(height: 8),
           Text.rich(

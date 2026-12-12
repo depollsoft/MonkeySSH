@@ -412,6 +412,7 @@ void registerDomainServicesPushPushNotificationServiceTests() {
 
       expect(h.state.loaded, isTrue);
       expect(h.state.enabled, isFalse);
+      expect(await hasPushNotificationChoice(h.settings), isFalse);
       expect(h.gateway.calls, isEmpty);
       expect(link.commands, isEmpty);
       expect(h.secrets.values, isEmpty);
@@ -484,6 +485,7 @@ void registerDomainServicesPushPushNotificationServiceTests() {
 
         expect(h.state.enabled, isFalse);
         expect(h.state.failure, PushSetupFailure.permissionDenied);
+        expect(await hasPushNotificationChoice(h.settings), isTrue);
         expect(h.gateway.calls, isNot(contains('registerInstallation')));
         expect(h.secrets.values, isEmpty);
         expect(await h.settings.getBool('push_notifications_enabled'), isFalse);
@@ -639,6 +641,7 @@ void registerDomainServicesPushPushNotificationServiceTests() {
       // After a restart the unreachable host is cleaned up on its next attach,
       // even though push is now off.
       await h.restart();
+      expect(await hasPushNotificationChoice(h.settings), isTrue);
       offline.commands.clear();
       h.links.add(offline);
       await h.controller.syncNow();

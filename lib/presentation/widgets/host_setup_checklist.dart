@@ -1,6 +1,5 @@
-/// The host setup checklist: a sheet, opened from a host's actions menu, that
-/// lists every step and runs the next one through the flow that already
-/// exists for it.
+/// The host setup checklist, opened from host actions or a live workspace.
+/// Each step uses its existing setup flow.
 library;
 
 import 'dart:async';
@@ -49,10 +48,10 @@ String hostSetupStepHint(HostSetupStep step) => switch (step) {
   HostSetupStep.monkeyMux =>
     'MonkeyMux keeps agent sessions and windows alive across reconnects.',
   HostSetupStep.agents =>
-    'No coding-agent CLI was found. Install one from Agent Management, or '
-        'in the terminal yourself.',
+    'No coding agent found. Install a supported CLI in the terminal, '
+        'then check again. Agent Management can also install it.',
   HostSetupStep.agentSignIn =>
-    'Start a native agent chat. It walks you through the agent’s sign-in.',
+    'Choose an agent and sign in if needed. One connected native chat is free.',
 };
 
 /// Label of the button that runs a step. Agent Management says "(Pro)" only
@@ -83,19 +82,30 @@ void _probeWhenConnected(WidgetRef ref, HostSetupChecklist checklist) {
 }
 
 /// Opens the checklist sheet for [hostId].
-Future<void> showHostSetupChecklistSheet(BuildContext context, int hostId) =>
-    showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      useSafeArea: true,
-      showDragHandle: true,
-      builder: (context) => HostSetupChecklistSheet(hostId: hostId),
-    );
+Future<void> showHostSetupChecklistSheet(
+  BuildContext context,
+  int hostId, {
+  bool forAgentChat = false,
+}) => showModalBottomSheet<void>(
+  context: context,
+  isScrollControlled: true,
+  useSafeArea: true,
+  showDragHandle: true,
+  builder: (context) =>
+      HostSetupChecklistSheet(hostId: hostId, forAgentChat: forAgentChat),
+);
 
 /// Lists every step for one host and runs the next missing one.
 class HostSetupChecklistSheet extends ConsumerStatefulWidget {
   /// Creates the sheet for [hostId].
-  const HostSetupChecklistSheet({required this.hostId, super.key});
+  const HostSetupChecklistSheet({
+    required this.hostId,
+    this.forAgentChat = false,
+    super.key,
+  });
+
+  /// Prioritize starting a chat over optional SSH key setup.
+  final bool forAgentChat;
 
   /// Saved host ID.
   final int hostId;
@@ -134,9 +144,20 @@ class _HostSetupChecklistSheetState
       return const SizedBox(height: 120);
     }
     _probeWhenConnected(ref, checklist);
-    final next = checklist.nextStep;
-    final connected =
-        ref.watch(hostConnectedConnectionIdProvider(widget.hostId)) != null;
+    final next = widget.forAgentChat
+        ? checklist.nextAgentStep
+        : checklist.nextStep;
+    final connectionId = ref.watch(
+      hostConnectedConnectionIdProvider(widget.hostId),
+    );
+    final connected = connectionId != null;
+    final checked =
+        connected &&
+        ref.watch(
+          hostSetupProbeResultsProvider.select(
+            (results) => results[widget.hostId]?.connectionId == connectionId,
+          ),
+        );
     final hasAgentManagement = ref.watch(
       monetizationStateProvider.select(
         (state) =>
@@ -175,20 +196,33 @@ class _HostSetupChecklistSheetState
               step: step,
               status: checklist.statusOf(step),
               isNext: step == next,
+              optional: widget.forAgentChat && step == HostSetupStep.keyLogin,
               connected: connected,
+              checked: checked,
             ),
           const SizedBox(height: FluttyTheme.spacingMd),
+          if (checked &&
+              (next == HostSetupStep.agents ||
+                  (next == null && checklist.needsProbe)))
+            OutlinedButton(
+              onPressed: _running
+                  ? null
+                  : () {
+                      ref
+                          .read(tmuxServiceProvider)
+                          .invalidateInstalledAgentTools(connectionId);
+                      ref
+                          .read(hostSetupProbeResultsProvider.notifier)
+                          .forget(host.id);
+                    },
+              child: const Text('Check again'),
+            ),
           if (next != null)
-            FilledButton(
-              onPressed: _running ? null : () => _run(host, next),
-              child: Text(
-                hostSetupStepActionLabel(
-                  next,
-                  hasAgentManagement: hasAgentManagement,
-                ),
-              ),
-            )
-          else if (checklist.isComplete)
+            _stepButton(host, next, hasAgentManagement: hasAgentManagement)
+          else if (checklist.isComplete ||
+              (widget.forAgentChat &&
+                  checklist.statusOf(HostSetupStep.agentSignIn) ==
+                      HostSetupStepStatus.done))
             Text(
               'All set. This host is ready for agents.',
               textAlign: TextAlign.center,
@@ -196,7 +230,11 @@ class _HostSetupChecklistSheetState
             )
           else
             Text(
-              'Connect to this host to check the remaining steps.',
+              !connected
+                  ? 'Connect to this host to check the remaining steps.'
+                  : checked
+                  ? 'Couldn’t verify the remaining steps.'
+                  : 'Checking this host…',
               textAlign: TextAlign.center,
               style: theme.textTheme.bodyMedium?.copyWith(
                 color: colorScheme.onSurfaceVariant,
@@ -205,6 +243,21 @@ class _HostSetupChecklistSheetState
         ],
       ),
     );
+  }
+
+  Widget _stepButton(
+    Host host,
+    HostSetupStep step, {
+    required bool hasAgentManagement,
+  }) {
+    final label = Text(
+      hostSetupStepActionLabel(step, hasAgentManagement: hasAgentManagement),
+    );
+    final onPressed = _running ? null : () => _run(host, step);
+    if (step == HostSetupStep.agents && !hasAgentManagement) {
+      return TextButton(onPressed: onPressed, child: label);
+    }
+    return FilledButton(onPressed: onPressed, child: label);
   }
 
   Future<void> _run(Host host, HostSetupStep step) async {
@@ -248,13 +301,17 @@ class _StepTile extends StatelessWidget {
     required this.step,
     required this.status,
     required this.isNext,
+    required this.optional,
     required this.connected,
+    required this.checked,
   });
 
   final HostSetupStep step;
   final HostSetupStepStatus status;
   final bool isNext;
+  final bool optional;
   final bool connected;
+  final bool checked;
 
   @override
   Widget build(BuildContext context) {
@@ -271,12 +328,20 @@ class _StepTile extends StatelessWidget {
             ? Icons.arrow_circle_right_outlined
             : Icons.radio_button_unchecked,
         colorScheme.onSurface,
-        isNext ? 'next' : 'to do',
+        isNext
+            ? 'next'
+            : optional
+            ? 'optional'
+            : 'to do',
       ),
       HostSetupStepStatus.unknown => (
         Icons.help_outline,
         colorScheme.onSurfaceVariant,
-        connected ? 'checking' : 'connect to check',
+        !connected
+            ? 'connect to check'
+            : checked
+            ? 'unknown'
+            : 'checking',
       ),
     };
     return Semantics(

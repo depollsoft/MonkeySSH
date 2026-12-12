@@ -1,0 +1,477 @@
+import 'package:drift/native.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:go_router/go_router.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:mocktail/mocktail.dart';
+import 'package:monkeyssh/data/database/database.dart';
+import 'package:monkeyssh/domain/models/acp_provider.dart';
+import 'package:monkeyssh/domain/models/acp_session_state.dart';
+import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
+import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
+import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
+import 'package:monkeyssh/domain/models/terminal_backend.dart';
+import 'package:monkeyssh/domain/models/terminal_program_status.dart';
+import 'package:monkeyssh/domain/models/tmux_state.dart';
+import 'package:monkeyssh/domain/services/acp_provider_service.dart';
+import 'package:monkeyssh/domain/services/acp_session_manager.dart';
+import 'package:monkeyssh/domain/services/app_review_demo_service.dart';
+import 'package:monkeyssh/domain/services/host_setup_checklist_service.dart';
+import 'package:monkeyssh/domain/services/monetization_service.dart';
+import 'package:monkeyssh/domain/services/monkeymux_service.dart';
+import 'package:monkeyssh/domain/services/push/push_messaging_gateway.dart';
+import 'package:monkeyssh/domain/services/push/push_notification_service.dart';
+import 'package:monkeyssh/domain/services/settings_service.dart';
+import 'package:monkeyssh/domain/services/ssh_exec_queue.dart';
+import 'package:monkeyssh/domain/services/ssh_service.dart';
+import 'package:monkeyssh/domain/services/tmux_service.dart';
+import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
+import 'package:monkeyssh/presentation/providers/host_row_providers.dart';
+import 'package:monkeyssh/presentation/widgets/connection_agent_onboarding.dart';
+import 'package:monkeyssh/presentation/widgets/connection_window_status.dart';
+
+import '../helpers/mocks.dart';
+import '../helpers/test_fixtures.dart';
+import '../helpers/tooltip_finder.dart';
+import '../support/fake_acp_session_manager.dart';
+
+const _shell = TmuxWindow(index: 0, name: 'shell', isActive: true);
+const _native = TmuxWindow(
+  index: 1,
+  name: 'chat',
+  isActive: true,
+  nativeAcpProviderId: 'builtin:copilot-cli',
+  nativeAcpBridgeId: 'bridge-1',
+);
+const _working = TmuxWindow(
+  index: 2,
+  name: 'work',
+  isActive: true,
+  agentTool: AgentLaunchTool.claudeCode,
+  programStatus: TerminalProgramStatus(state: TerminalProgramState.working),
+);
+const _available = PushNotificationState(available: true, loaded: true);
+
+class _Push extends PushNotificationController {
+  int calls = 0;
+
+  @override
+  PushNotificationState build() => _available;
+
+  PushNotificationState get snapshot => state;
+  set snapshot(PushNotificationState next) => state = next;
+
+  @override
+  Future<PushSetupFailure?> enable() async {
+    calls++;
+    state = state.copyWith(enabled: true);
+    return null;
+  }
+}
+
+class _Sessions extends ActiveSessionsNotifier {
+  @override
+  Map<int, SshConnectionState> build() => {7: SshConnectionState.connected};
+
+  @override
+  List<int> getConnectionsForHost(int hostId) => _ids;
+
+  List<int> _ids = [7];
+
+  void addSecondConnection() {
+    _ids = [7, 8];
+    state = {...state, 8: SshConnectionState.connected};
+  }
+
+  void change(SshConnectionState next) => state = {7: next};
+}
+
+void main() {
+  final setup = find.text('Set up agent chat');
+  final alerts = find.text('Background alert settings');
+  late AppDatabase db;
+  late SettingsService settings;
+  late SshSession session;
+  late _Sessions sessions;
+  late _Push push;
+  late FakeAcpSessionManager manager;
+  late ValueNotifier<List<ConnectionWindowEntry>> entries;
+  late Host host;
+  var probes = 0;
+  var installed = false;
+
+  void show(TmuxWindow window, [AcpSessionState? chat]) {
+    entries.value = buildConnectionWindowEntries(
+      windows: [window],
+      sessions: [?chat],
+    );
+  }
+
+  setUp(() {
+    probes = 0;
+    installed = false;
+    db = AppDatabase.forTesting(NativeDatabase.memory());
+    settings = SettingsService(db);
+    entries = ValueNotifier([]);
+    show(_shell);
+    host = testHost(password: 'password', lastConnectedAt: DateTime(2026));
+    session =
+        SshSession(
+            connectionId: 7,
+            hostId: host.id,
+            client: MockSshClient(),
+            config: SshConnectionConfig.fromHost(host),
+          )
+          ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+          ..remoteMuxSessionName = 'work';
+    manager = FakeAcpSessionManager()
+      ..startNewSessionResult = AcpSessionLaunchStarted(fakeAcpKey());
+    addTearDown(manager.dispose);
+    addTearDown(entries.dispose);
+    addTearDown(db.close);
+  });
+
+  Future<void> pump(
+    WidgetTester tester, {
+    bool available = true,
+    bool preset = false,
+  }) async {
+    final ssh = MockSshService();
+    when(() => ssh.getSession(7)).thenReturn(session);
+    when(() => ssh.getSessionsForHost(1)).thenReturn([session]);
+    when(() => ssh.allSessions).thenReturn([session]);
+    final mux = MockMonkeyMuxService();
+    when(
+      () => mux.runClientCommand(
+        session,
+        'work',
+        any(),
+        priority: SshExecPriority.low,
+      ),
+    ).thenAnswer(
+      (_) async => const TerminalClientCommandResult(
+        output: 'copilot\u001f/usr/bin/copilot\n',
+        exitCode: 0,
+      ),
+    );
+    sessions = _Sessions();
+    push = _Push();
+    final router = GoRouter(
+      routes: [
+        GoRoute(
+          path: '/',
+          builder: (_, _) => Scaffold(
+            body: ListView(
+              children: [
+                ValueListenableBuilder(
+                  valueListenable: entries,
+                  builder: (_, value, _) => ConnectionAgentOnboarding(
+                    session: session,
+                    workspace: 'work',
+                    entries: value,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        GoRoute(
+          path: '/terminal/:id',
+          builder: (_, state) => Scaffold(
+            body: Text(
+              'chat ${state.pathParameters['id']} ${state.uri.queryParameters['b']}',
+            ),
+          ),
+        ),
+      ],
+    );
+    addTearDown(router.dispose);
+    await tester.pumpWidget(
+      ProviderScope(
+        key: UniqueKey(),
+        overrides: [
+          databaseProvider.overrideWithValue(db),
+          settingsServiceProvider.overrideWithValue(settings),
+          allHostsProvider.overrideWith((ref) => Stream.value([host])),
+          activeSessionsProvider.overrideWith(() => sessions),
+          agentLaunchPresetMapProvider.overrideWith(
+            (ref) => Stream.value({
+              if (preset)
+                '1': const AgentLaunchPreset(tool: AgentLaunchTool.claudeCode),
+            }),
+          ),
+          sshServiceProvider.overrideWithValue(ssh),
+          tmuxServiceProvider.overrideWithValue(MockTmuxService()),
+          monkeyMuxServiceProvider.overrideWithValue(mux),
+          acpSessionManagerProvider.overrideWithValue(manager),
+          acpProvidersProvider.overrideWith(
+            (ref) => Stream.value([acpCopilotCliProvider]),
+          ),
+          monetizationStateProvider.overrideWith(
+            (ref) => Stream.value(freeMonetizationState),
+          ),
+          pushNotificationsAvailableProvider.overrideWithValue(available),
+          pushNotificationControllerProvider.overrideWith(() => push),
+          hostSetupProberProvider.overrideWithValue(
+            HostSetupProber(
+              probeMonkeyMux: (_) async {
+                probes++;
+                return true;
+              },
+              probeAgents: (_) async => installed,
+            ),
+          ),
+        ],
+        child: MaterialApp.router(routerConfig: router),
+      ),
+    );
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets(
+    'free chat from a password host probes only on tap and follows the launch',
+    (tester) async {
+      await pump(tester);
+      expect(setup, findsOneWidget);
+      expect(probes, 0);
+      await tester.tap(setup);
+      await tester.pumpAndSettle();
+      expect(probes, 1);
+      expect(find.bySemanticsLabel('Key login: optional'), findsOneWidget);
+      expect(find.text('Open Agent Management (Pro)'), findsOneWidget);
+      installed = true;
+      await tester.tap(find.text('Check again'));
+      await tester.pumpAndSettle();
+      expect(probes, 2);
+      await tester.tap(find.text('Start Agent Chat'));
+      await tester.pumpAndSettle();
+      expect(find.text('new agent session'), findsOneWidget);
+      expect(find.text(host.label), findsOneWidget);
+      expect(manager.starts, isEmpty);
+      final start = find.widgetWithText(FilledButton, 'Start session');
+      await tester.ensureVisible(start);
+      await tester.pumpAndSettle();
+      await tester.tap(start);
+      await tester.pumpAndSettle();
+      expect(manager.starts.single.hostId, host.id);
+      expect(find.text('chat 1 bridge-1'), findsOneWidget);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(find.text('Host Setup'), findsNothing);
+      expect(setup, findsNothing);
+      await pump(tester);
+      expect(setup, findsNothing);
+      expect(push.calls, 0);
+    },
+  );
+
+  testWidgets(
+    'hides setup across reconnection, rebuild and a fresh provider scope',
+    (tester) async {
+      await pump(tester);
+      sessions.change(SshConnectionState.reconnecting);
+      await tester.pumpAndSettle();
+      expect(setup, findsNothing);
+      sessions.change(SshConnectionState.connected);
+      await tester.pumpAndSettle();
+      await tester.tap(findTooltip('Hide agent setup for this host'));
+      await tester.pumpAndSettle();
+      expect(setup, findsNothing);
+      await pump(tester);
+      expect(setup, findsNothing);
+      expect(probes, 0);
+    },
+  );
+
+  testWidgets(
+    'never overrides terminal mode, a launch preset, or an older dismissal',
+    (tester) async {
+      await pump(tester, preset: true);
+      expect(setup, findsNothing);
+      await tester.runAsync(
+        () => settings.setString(
+          SettingKeys.agentWindowModePreference,
+          AgentWindowModePreference.preferTerminal.storageValue,
+        ),
+      );
+      await pump(tester);
+      expect(setup, findsNothing);
+      await tester.runAsync(() async {
+        await settings.delete(SettingKeys.agentWindowModePreference);
+        await settings.setString(
+          SettingKeys.hostSetupChecklist,
+          '{"1":{"dismissed":true}}',
+        );
+      });
+      await pump(tester);
+      expect(setup, findsNothing);
+      expect(probes, 0);
+    },
+  );
+
+  testWidgets('plain SSH, tmux, another workspace and demo hosts stay quiet', (
+    tester,
+  ) async {
+    for (final backend in [null, RemoteMuxBackend.tmux]) {
+      session.remoteMuxBackend = backend;
+      show(_shell);
+      await pump(tester);
+      expect(setup, findsNothing);
+      show(_working);
+      await tester.pumpAndSettle();
+      expect(alerts, findsNothing);
+    }
+    session
+      ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+      ..remoteMuxSessionName = 'other';
+    await pump(tester);
+    expect(alerts, findsNothing);
+    session.remoteMuxSessionName = 'work';
+    host = testHost(
+      label: '${AppReviewDemoService.demoHostLabelPrefix} Host',
+      tags: 'app-review,demo',
+    );
+    await pump(tester);
+    expect(alerts, findsNothing);
+    show(_shell);
+    await tester.pumpAndSettle();
+    expect(setup, findsNothing);
+  });
+
+  testWidgets('no suggestions with competing connections for one host', (
+    tester,
+  ) async {
+    await pump(tester);
+    sessions.addSecondConnection();
+    await tester.pumpAndSettle();
+    expect(setup, findsNothing);
+    show(_working);
+    await tester.pumpAndSettle();
+    expect(alerts, findsNothing);
+  });
+
+  testWidgets('cancelling the launch leaves the checklist available', (
+    tester,
+  ) async {
+    installed = true;
+    await pump(tester);
+    await tester.tap(setup);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Start Agent Chat'));
+    await tester.pumpAndSettle();
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.text('Start Agent Chat'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(setup, findsOneWidget);
+    expect(manager.starts, isEmpty);
+    expect(push.calls, 0);
+  });
+
+  testWidgets('a real native turn offers settings until idle or detached', (
+    tester,
+  ) async {
+    await pump(tester);
+    final agent = fakeAcpSession(promptStatus: AcpPromptStatus.streaming);
+    show(_shell, agent);
+    await tester.pumpAndSettle();
+    expect(alerts, findsNothing);
+    expect(setup, findsNothing);
+    show(_native, agent);
+    await tester.pumpAndSettle();
+    expect(alerts, findsOneWidget);
+    for (final next in [
+      agent.copyWith(promptStatus: AcpPromptStatus.idle),
+      agent.copyWith(promptStatus: AcpPromptStatus.cancelling),
+      agent.copyWith(attached: false),
+      agent.copyWith(status: AcpConnectionStatus.reconnecting),
+    ]) {
+      show(_native, next);
+      await tester.pumpAndSettle();
+      expect(alerts, findsNothing);
+      expect(setup, findsNothing);
+    }
+    expect(push.calls, 0);
+  });
+
+  testWidgets(
+    'a reporting terminal agent offers the existing opt-in, never enables on open',
+    (tester) async {
+      host = testHost(notifyAgentFinished: false);
+      show(_working);
+      await pump(tester);
+      expect(find.textContaining('needs you.'), findsOneWidget);
+      await tester.tap(alerts);
+      await tester.pumpAndSettle();
+      final toggle = find.byKey(const ValueKey('push-settings-enabled'));
+      expect(find.textContaining('all eligible hosts'), findsOneWidget);
+      expect(tester.widget<SwitchListTile>(toggle).value, isFalse);
+      expect(push.calls, 0);
+      await tester.tap(toggle);
+      await tester.pumpAndSettle();
+      expect(push.calls, 1);
+      expect(push.snapshot.enabled, isTrue);
+      expect(find.byKey(const ValueKey('push-settings-test')), findsOneWidget);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      await pump(tester);
+      expect(alerts, findsNothing);
+    },
+  );
+
+  testWidgets(
+    'dismissal lasts across runs without changing notification preferences',
+    (tester) async {
+      show(_working);
+      await pump(tester);
+      await tester.tap(findTooltip('Hide background alert suggestion'));
+      await tester.pumpAndSettle();
+      expect(alerts, findsNothing);
+      expect(push.calls, 0);
+      expect(
+        await tester.runAsync(() => hasPushNotificationChoice(settings)),
+        isFalse,
+      );
+      await pump(tester);
+      expect(alerts, findsNothing);
+    },
+  );
+
+  testWidgets('respects host, device, registration and permission choices', (
+    tester,
+  ) async {
+    show(_working);
+    await pump(tester, available: false);
+    expect(alerts, findsNothing);
+    for (final disabled in [
+      testHost(pushWhenClosed: false),
+      testHost(notifyAgentAttention: false, notifyAgentFinished: false),
+    ]) {
+      host = disabled;
+      await pump(tester);
+      expect(alerts, findsNothing);
+    }
+    host = testHost(notifyAgentAttention: false);
+    await pump(tester);
+    expect(find.textContaining('finishes a turn.'), findsOneWidget);
+    for (final state in [
+      _available.copyWith(loaded: false),
+      _available.copyWith(enabled: true),
+      _available.copyWith(busy: true),
+      _available.copyWith(failure: PushSetupFailure.permissionDenied),
+      _available.copyWith(registeredHostIds: {1}),
+      _available.copyWith(disabledHostIds: {1}),
+    ]) {
+      push.snapshot = state;
+      await tester.pumpAndSettle();
+      expect(alerts, findsNothing);
+    }
+    await tester.runAsync(
+      () => settings.setBool('push_notifications_enabled', value: false),
+    );
+    await pump(tester);
+    expect(alerts, findsNothing);
+    expect(push.calls, 0);
+  });
+}

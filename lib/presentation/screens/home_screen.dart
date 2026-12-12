@@ -61,6 +61,7 @@ import '../widgets/attention_presentation.dart';
 import '../widgets/brand_empty_state.dart';
 import '../widgets/brand_error_state.dart';
 import '../widgets/brand_list_skeleton.dart';
+import '../widgets/connection_agent_onboarding.dart';
 import '../widgets/connection_attempt_dialog.dart';
 import '../widgets/connection_preview_snippet.dart';
 import '../widgets/connection_status_dot.dart';
@@ -3656,6 +3657,15 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
               ),
             ),
           ),
+
+          if (_badge.muxBackend == RemoteMuxBackend.monkeyMux &&
+              activeSession != null &&
+              _badge.sessionName != null)
+            ConnectionAgentOnboarding(
+              session: activeSession,
+              workspace: _badge.sessionName!,
+              entries: entries,
+            ),
 
           // Expanded window list.
           if (_expanded) ...[

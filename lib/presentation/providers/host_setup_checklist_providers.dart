@@ -33,7 +33,13 @@ class HostSetupPersistedStateNotifier
     if (steps.isEmpty) return;
     final store = ref.read(hostSetupChecklistStoreProvider);
     await store.markDone(hostId, steps);
-    if (ref.mounted) state = AsyncData(await store.load());
+    if (ref.mounted) ref.invalidateSelf();
+  }
+
+  /// Dismisses the invitation for this host, including on future connections.
+  Future<void> dismiss(int hostId) async {
+    await ref.read(hostSetupChecklistStoreProvider).dismiss(hostId);
+    if (ref.mounted) ref.invalidateSelf();
   }
 }
 
