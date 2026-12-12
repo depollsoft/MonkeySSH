@@ -78,7 +78,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.309"
+	monkeyMuxVersion                  = "0.1.310"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -985,12 +985,11 @@ type muxServer struct {
 	// keyboardModesUsed records that a window switched the terminal's
 	// keyboard encoding, so replays restore each window's own encoding.
 	keyboardModesUsed bool
-	// orchestratorMcpOverride is an in-memory fallback used only when the
-	// server has no bound socketPath (unit tests). On real servers the policy
-	// file beside socketPath is the single source of truth; orchestratorMcpForceDeny
-	// ensures a failed policy-file write on deny still fails closed in memory.
+	// A non-nil override marks an explicitly configured server. A server
+	// with a socket reads the shared policy and fails closed if it disappears.
+	// A failed revoke also blocks the old grant still on disk.
 	orchestratorMcpOverride  *bool
-	orchestratorMcpForceDeny bool
+	orchestratorMcpForceDeny *orchestratorMcpDeny
 	// pendingResizeSyntheticRedraw preserves, across a viewport-transition
 	// deferral, whether a deferred forced redraw needs the synthetic one-cell
 	// resize dance (e.g. a theme change, whose SIGWINCH at an unchanged size
@@ -5137,20 +5136,15 @@ func (s *muxServer) isOrchestratorMcpEnabled() bool {
 	override := s.orchestratorMcpOverride
 	forceDeny := s.orchestratorMcpForceDeny
 	s.mu.Unlock()
-	if forceDeny {
-		return false
-	}
+	// Only unconfigured command-line sessions have an environment default.
+	fallback := override == nil && orchestratorMcpEnabled(osEnvironSlice())
 	if sock != "" {
-		if dir, err := orchestratorPolicyDirForSocket(sock); err == nil {
-			if enabled, exists := readOrchestratorMcpPolicy(dir); exists {
-				return enabled
-			}
-		}
+		return orchestratorPolicyAllows(sock, forceDeny, fallback)
 	}
 	if override != nil {
 		return *override
 	}
-	return orchestratorMcpEnabled(osEnvironSlice())
+	return fallback
 }
 
 func (s *muxServer) setOrchestratorMcpEnabled(enabled bool) error {
@@ -5165,8 +5159,9 @@ func (s *muxServer) setOrchestratorMcpEnabled(enabled bool) error {
 		if err != nil {
 			if !enabled {
 				v := false
+				deny := denyOrchestratorMcp(dir)
 				s.mu.Lock()
-				s.orchestratorMcpForceDeny = true
+				s.orchestratorMcpForceDeny = deny
 				s.orchestratorMcpOverride = &v
 				s.mu.Unlock()
 			}
@@ -5175,7 +5170,7 @@ func (s *muxServer) setOrchestratorMcpEnabled(enabled bool) error {
 	}
 	v := enabled
 	s.mu.Lock()
-	s.orchestratorMcpForceDeny = false
+	s.orchestratorMcpForceDeny = nil
 	s.orchestratorMcpOverride = &v
 	s.mu.Unlock()
 	return nil
@@ -9592,7 +9587,20 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 	switch request.Type {
 	case "ping":
 		client.send(controlResponse{ID: request.ID, Type: "pong", Status: "ok"})
-	case "set_orchestrator_mcp":
+	case orchestratorReloadPolicyCommand:
+		// Real servers consult the file on every request. Drop any cached
+		// fallback grant without reading the file under the server lock.
+		disabled := false
+		s.mu.Lock()
+		s.orchestratorMcpOverride = &disabled
+		s.mu.Unlock()
+		client.send(controlResponse{
+			ID:      request.ID,
+			Type:    "orchestrator_mcp_updated",
+			Status:  "ok",
+			Session: s.session,
+		})
+	case orchestratorSetPolicyCommand:
 		if request.OrchestratorMcp == nil {
 			client.sendError(request, errors.New("missing orchestratorMcp flag"))
 			return

@@ -6,6 +6,7 @@ import 'dart:typed_data';
 // ignore_for_file: public_member_api_docs
 
 import 'package:dartssh2/dartssh2.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart' show AsyncData;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/domain/models/acp_authentication.dart';
@@ -14,14 +15,17 @@ import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
+import 'package:monkeyssh/domain/models/host_agent_features.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/models/terminal_backend.dart';
 import 'package:monkeyssh/domain/models/terminal_chat_bridge.dart';
+import 'package:monkeyssh/domain/services/acp_bridge_connector.dart';
 import 'package:monkeyssh/domain/services/acp_client.dart';
 import 'package:monkeyssh/domain/services/acp_executable_probe.dart';
 import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
 import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
+import 'package:monkeyssh/domain/services/host_agent_features_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_acp_bridge_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_service.dart';
@@ -6699,18 +6703,46 @@ touch "$HOME/installed"
           List<Map<String, Object?>> requests,
         )
         verifyOutcome,
+        bool enabledAtPing = false,
       }) async {
         final client = MockSshClient();
         final session = _sshSession(client, connectionId: connectionId)
           ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
           ..remoteMuxSessionName = 'work';
         final requests = <Map<String, Object?>>[];
+        var enabled = !enabledAtPing;
+        HostAgentFeatures features() =>
+            HostAgentFeatures(agentOrchestrator: enabled);
+        final ssh = MockSshService();
+        when(() => ssh.getSessionsForHost(session.hostId))
+            .thenReturn([session]);
+        final coordinator = HostOrchestratorPolicyCoordinator(
+          sshService: ssh,
+          monkeyMux: mux,
+          readHostFeatures: (_) async => features(),
+          initialFeatures: {session.hostId: features()},
+        );
+        addTearDown(coordinator.dispose);
+        final connector = MonkeyMuxAcpBridgeConnector(
+          sessionResolver: (_) async => session,
+          monkeyMux: mux,
+          bridgeService: bridge,
+          orchestratorPolicyCoordinator: coordinator,
+        );
         late final _TestChannel control;
         control = _TestChannel(
           onWrite: (line) {
             final request = jsonDecode(line) as Map<String, Object?>;
             requests.add(request);
             if (request['type'] == 'ping') {
+              // The setting changes while the control channel is opening.
+              if (capabilities.contains(monkeyMuxOrchestratorMcpCapability)) {
+                enabled = enabledAtPing;
+                coordinator.handleFeaturesUpdate(
+                  null,
+                  AsyncData({session.hostId: features()}),
+                );
+              }
               if (detachDuringPing) {
                 session.remoteMuxSessionName = null;
               }
@@ -6726,6 +6758,16 @@ touch "$HOME/installed"
                 ..addText(
                   _frame({'id': request['id'], 'type': 'pong', 'status': 'ok'}),
                 );
+              return;
+            }
+            if (request['type'] == 'set_orchestrator_mcp') {
+              control.addText(
+                _frame({
+                  'id': request['id'],
+                  'type': 'orchestrator_mcp_updated',
+                  'status': 'ok',
+                }),
+              );
               return;
             }
             if (request['type'] == 'start_acp_bridge') {
@@ -6750,12 +6792,13 @@ touch "$HOME/installed"
         addTearDown(() => mux.clearCache(connectionId));
 
         await verifyOutcome(
-          bridge.start(
-            session: session,
-            providerId: 'builtin:opencode',
-            providerLabel: 'OpenCode',
-            launchArgv: const ['/bin/opencode', 'acp'],
+          connector.replaceBridge(
+            hostId: session.hostId,
+            providerId: AcpBuiltinProviderIds.codex,
+            providerLabel: 'Codex',
+            launchArgv: const ['codex-acp'],
             cwd: '/home/demo/project',
+            refreshExecutable: false,
             replaceBridgeId: _bridgeId,
             resumeSessionId: 'session-1',
           ),
@@ -6808,21 +6851,34 @@ touch "$HOME/installed"
         },
       );
 
-      await runScenario(
-        connectionId: 1713,
-        capabilities: const [monkeyMuxWindowRestartCapability],
-        detachDuringPing: false,
-        verifyOutcome: (call, requests) async {
-          final result = await call;
-          expect(result.bridgeId, _otherBridgeId);
-          expect(result.windowId, '@7');
-          final startRequest = requests.singleWhere(
-            (r) => r['type'] == 'start_acp_bridge',
-          );
-          expect(startRequest['replaceBridgeId'], _bridgeId);
-          expect(startRequest['resumeSessionId'], 'session-1');
-        },
-      );
+      for (final enabled in [false, true]) {
+        await runScenario(
+          connectionId: enabled ? 1715 : 1713,
+          enabledAtPing: enabled,
+          capabilities: const [
+            monkeyMuxWindowRestartCapability,
+            monkeyMuxOrchestratorMcpCapability,
+          ],
+          detachDuringPing: false,
+          verifyOutcome: (call, requests) async {
+            final result = await call;
+            expect(result.bridgeId, _otherBridgeId);
+            expect(result.windowId, '@7');
+            final startRequest = requests.singleWhere(
+              (r) => r['type'] == 'start_acp_bridge',
+            );
+            expect(startRequest['replaceBridgeId'], _bridgeId);
+            expect(startRequest['resumeSessionId'], 'session-1');
+            expect(requests.map((request) => request['type']), [
+              'ping',
+              'set_orchestrator_mcp',
+              'start_acp_bridge',
+            ]);
+            expect(requests[1]['orchestratorMcp'], enabled);
+            expect(startRequest['orchestratorMcp'], enabled);
+          },
+        );
+      }
     });
 
     test(
