@@ -674,22 +674,22 @@ class MonkeyMuxInstallerService {
         reportsUploadProgress = false;
         _setUploadProgress(session.connectionId, null);
       }
-      await _ensureDirectCommandLauncherBestEffort(
-        session,
-        homeDirectory: homeDirectory,
-        executablePath: executablePath,
-        version: manifest.version,
-        platform: platform,
-        isWindows: isWindows,
-        priority: priority,
-      );
-      return selected ??
+      final installation =
+          selected ??
           MonkeyMuxInstallation(
             executablePath: executablePath,
             platform: platform,
             version: manifest.version,
             installedDuringCall: !reused,
           );
+      await _ensureDirectCommandLauncherBestEffort(
+        session,
+        homeDirectory: homeDirectory,
+        executablePath: executablePath,
+        installation: installation,
+        priority: priority,
+      );
+      return installation;
     } finally {
       // A probe-only call on the same connection can finish while an approved
       // install is still uploading; only the uploading call clears the entry.
@@ -749,48 +749,84 @@ class MonkeyMuxInstallerService {
     SshSession session, {
     required String homeDirectory,
     required String executablePath,
-    required String version,
-    required String platform,
-    required bool isWindows,
+    required MonkeyMuxInstallation installation,
     required SshExecPriority priority,
   }) async {
     try {
-      await _ensureDirectCommandLauncher(
+      final cleanup = await _ensureDirectCommandLauncher(
         session,
         homeDirectory: homeDirectory,
         executablePath: executablePath,
-        version: version,
-        platform: platform,
-        isWindows: isWindows,
+        installation: installation,
         priority: priority,
       );
+      if (cleanup != null) {
+        // Run once per verified install/reuse, outside the critical attach path.
+        // The queue reserves a slot for user actions even during a slow scan.
+        unawaited(_cleanupBuilds(session, cleanup));
+      }
     } on Object catch (error) {
       DiagnosticsLogService.instance.warning(
         'monkeymux.install',
         'launcher_unavailable',
         fields: {
           'connectionId': session.connectionId,
-          'platform': platform,
+          'platform': installation.platform,
           'errorType': error.runtimeType.toString(),
         },
       );
     }
   }
 
-  Future<void> _ensureDirectCommandLauncher(
+  Future<void> _cleanupBuilds(SshSession session, String command) async {
+    try {
+      final output = await _runRawRemoteCommand(
+        session,
+        command,
+        priority: SshExecPriority.low,
+      );
+      final cleanup = RegExp(r'MONKEYMUX_CLEANUP:(\d+):(\d+)')
+          .firstMatch(output);
+      if (cleanup != null) {
+        DiagnosticsLogService.instance.info(
+          'monkeymux.install',
+          'old_builds_cleanup',
+          fields: {
+            'connectionId': session.connectionId,
+            'removedCount': int.tryParse(cleanup[1]!),
+            'retainedCount': int.tryParse(cleanup[2]!),
+          },
+        );
+      }
+    } on Object catch (error) {
+      DiagnosticsLogService.instance.debug(
+        'monkeymux.install',
+        'cleanup_unavailable',
+        fields: {
+          'connectionId': session.connectionId,
+          'errorType': error.runtimeType.toString(),
+        },
+      );
+    }
+  }
+
+  // Return the background command only after a successful launcher update.
+  Future<String?> _ensureDirectCommandLauncher(
     SshSession session, {
     required String homeDirectory,
     required String executablePath,
-    required String version,
-    required String platform,
-    required bool isWindows,
+    required MonkeyMuxInstallation installation,
     required SshExecPriority priority,
   }) async {
+    final platform = installation.platform;
+    final version = installation.version;
+    final isWindows = installation.isWindows;
     final launcherDirectory = joinRemotePath(homeDirectory, '.local/bin');
     final launcherSftpPath = joinRemotePath(
       launcherDirectory,
       isWindows ? 'monkeymux.cmd' : 'monkeymux',
     );
+    String? windowsCleanup;
     if (isWindows) {
       final launcherPath = sftpPathToWindowsShellPath(launcherSftpPath);
       final pointerSftpPath = joinRemotePath(
@@ -844,13 +880,6 @@ class MonkeyMuxInstallerService {
         r'''  '"%~dp0..\..\.monkeyssh\bin\monkeymux\%MONKEYMUX_TARGET%" %*',''',
         "  'exit /b %errorlevel%'",
         ')',
-        buildMonkeyMuxWindowsCleanupScript(
-          installRoot: sftpPathToWindowsShellPath(
-            joinRemotePath(homeDirectory, '.monkeyssh/bin/monkeymux'),
-          ),
-          executablePath: executablePath,
-          platform: platform,
-        ),
         "Write-Output 'MONKEYMUX_LAUNCHER_MANAGED'",
       ].join('\n');
       final output = await _runRawRemoteCommand(
@@ -864,19 +893,18 @@ class MonkeyMuxInstallerService {
           'Could not install the MonkeyMux command launcher.',
         );
       }
-      final cleanup = RegExp(r'MONKEYMUX_CLEANUP:(\d+):(\d+)')
-          .firstMatch(output);
-      if (cleanup != null) {
-        DiagnosticsLogService.instance.info(
-          'monkeymux.install',
-          'old_builds_cleanup',
-          fields: {
-            'connectionId': session.connectionId,
-            'removedCount': int.tryParse(cleanup[1]!),
-            'retainedCount': int.tryParse(cleanup[2]!),
-          },
-        );
-      }
+      if (output.contains('MONKEYMUX_LAUNCHER_PRESERVED')) return null;
+      windowsCleanup = buildCompactWindowsPowerShellCommand(
+        buildMonkeyMuxWindowsCleanupScript(
+          installRoot: sftpPathToWindowsShellPath(
+            joinRemotePath(homeDirectory, '.monkeyssh/bin/monkeymux'),
+          ),
+          executablePath: executablePath,
+          platform: platform,
+          pointerPath: pointerPath,
+          relativeTarget: relativeTarget,
+        ),
+      );
     } else {
       final managedPrefix = joinRemotePath(
         homeDirectory,
@@ -920,6 +948,8 @@ class MonkeyMuxInstallerService {
         'platform': isWindows ? 'windows' : 'posix',
       },
     );
+    return windowsCleanup ??
+        '${shellEscapePosixArg(installation.executablePath)} prune-builds';
   }
 
   /// Probes the remote host and returns a manifest platform key.

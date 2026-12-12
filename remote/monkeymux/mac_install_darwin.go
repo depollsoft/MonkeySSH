@@ -9,12 +9,12 @@ import (
 	"strings"
 )
 
-func managedMacStore() (macStore, error) {
+func managedMacStore() (buildStore, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return macStore{}, err
+		return buildStore{}, err
 	}
-	return macStore{filepath.Join(home, ".monkeyssh", "bin", "monkeymux"), "darwin-" + runtime.GOARCH, inspectMacBinary}, nil
+	return buildStore{filepath.Join(home, ".monkeyssh", "bin", "monkeymux"), "darwin-" + runtime.GOARCH, inspectMacBinary}, nil
 }
 
 func macManagementCommand(args []string) error {

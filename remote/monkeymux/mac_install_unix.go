@@ -26,26 +26,29 @@ import (
 const macClientProtocol = "1"
 const macSigningRequirement = `identifier "xyz.depollsoft.monkeyssh.monkeymux" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "43AWMS3YJX"`
 
+var errInvalidMacSignature = errors.New("invalid MonkeyMux Developer ID signature")
+var errMacNotExecutable = errors.New("expected a regular executable")
+
 var macBuildName = regexp.MustCompile(`^signed-([0-9]+\.[0-9]+\.[0-9]+)-([a-f0-9]{64})$`)
 
 type macBuild struct{ version, digest string }
 
-type macStore struct {
+type buildStore struct {
 	root, platform string
 	inspect        func(string) (string, string, error)
 }
 
-func (s macStore) path(slot string) string {
+func (s buildStore) path(slot string) string {
 	return filepath.Join(s.root, slot, s.platform, "monkeymux")
 }
 
-func (s macStore) archive(b macBuild) string {
+func (s buildStore) archive(b macBuild) string {
 	return s.path("signed-" + b.version + "-" + b.digest)
 }
 
 // The platform directory is never replaced. The kernel releases the lock
 // when the installer exits, including after a crash or lost connection.
-func (s macStore) lock(mode int) (func(), error) {
+func (s buildStore) lock(mode int) (func(), error) {
 	dir, err := os.Open(filepath.Dir(s.path("current")))
 	if err != nil {
 		return nil, err
@@ -63,7 +66,7 @@ func macDigest(path string) (string, error) {
 		return "", err
 	}
 	if !info.Mode().IsRegular() || info.Mode()&0111 == 0 {
-		return "", errors.New("expected a regular executable")
+		return "", errMacNotExecutable
 	}
 	file, err := os.Open(path)
 	if err != nil {
@@ -83,7 +86,12 @@ func inspectMacBinary(path string) (string, string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := exec.CommandContext(ctx, "/usr/bin/codesign", "--verify", "--strict", "-R="+macSigningRequirement, path).Run(); err != nil {
-		return "", "", errors.New("invalid MonkeyMux Developer ID signature")
+		// A timeout or a missing verifier is not proof of damaged code.
+		var exit *exec.ExitError
+		if ctx.Err() != nil || !errors.As(err, &exit) || exit.ExitCode() != 3 && exit.ExitCode() != 1 {
+			return "", "", err
+		}
+		return "", "", errInvalidMacSignature
 	}
 	data, err := exec.CommandContext(ctx, path, "mac-info").Output()
 	fields := strings.Fields(string(data))
@@ -93,7 +101,7 @@ func inspectMacBinary(path string) (string, string, error) {
 	return fields[0], fields[1], nil
 }
 
-func (s macStore) identify(path string) (macBuild, string, error) {
+func (s buildStore) identify(path string) (macBuild, string, error) {
 	digest, err := macDigest(path)
 	if err != nil {
 		return macBuild{}, "", err
@@ -103,8 +111,9 @@ func (s macStore) identify(path string) (macBuild, string, error) {
 }
 
 // Publish immutable entries only via link(2). A concurrent or repeated
-// installation of the same bytes is harmless. Never overwrite an archive.
-func (s macStore) retain(path string, b macBuild) error {
+// installation of the same bytes is harmless. Only a verified upload of
+// exactly the expected digest can repair a damaged archive.
+func (s buildStore) retain(path string, b macBuild) error {
 	dest := s.archive(b)
 	if err := os.MkdirAll(filepath.Dir(dest), 0700); err != nil {
 		return err
@@ -114,23 +123,32 @@ func (s macStore) retain(path string, b macBuild) error {
 			return err
 		}
 		digest, err := macDigest(dest)
-		if err != nil || digest != b.digest {
-			return errors.New("invalid retained MonkeyMux executable")
+		if err != nil && !errors.Is(err, errMacNotExecutable) {
+			return err
+		}
+		if digest != b.digest {
+			if info, e := os.Lstat(dest); e != nil || !info.Mode().IsRegular() {
+				return errors.New("invalid retained MonkeyMux executable")
+			}
+			return replaceBuildLink(path, dest)
 		}
 	}
 	return nil
 }
 
 // Called under the exclusive lock for both upgrades and confirmed rollbacks.
-func (s macStore) promote(b macBuild) error {
-	current := s.path("current")
+func (s buildStore) promote(b macBuild) error {
+	return replaceBuildLink(s.archive(b), s.path("current"))
+}
+
+func replaceBuildLink(source, current string) error {
 	staged, err := os.MkdirTemp(filepath.Dir(current), ".promote-")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(staged)
 	link := filepath.Join(staged, "monkeymux")
-	if err = os.Link(s.archive(b), link); err != nil {
+	if err = os.Link(source, link); err != nil {
 		return err
 	}
 	defer os.Remove(link)
@@ -139,7 +157,7 @@ func (s macStore) promote(b macBuild) error {
 
 // resolve returns an immutable executable for this client. Only the
 // installer can promote anything. A probe must not undo a manual rollback.
-func (s macStore) resolve(want macBuild, protocol, upload string) (macBuild, error) {
+func (s buildStore) resolve(want macBuild, protocol, upload string) (selected macBuild, err error) {
 	mode := unix.LOCK_SH
 	if upload != "" {
 		mode = unix.LOCK_EX
@@ -149,16 +167,28 @@ func (s macStore) resolve(want macBuild, protocol, upload string) (macBuild, err
 		return macBuild{}, err
 	}
 	defer unlock()
+	// Refresh a deferred selection before releasing the lock to a concurrent
+	// cleanup. A missing or unsafe marker never causes the selection to fail.
+	defer func() {
+		if err == nil && selected.version != "" {
+			markBuildUsed(s.archive(selected))
+		}
+	}()
 	current := s.path("current")
 	var active macBuild
 	var abi string
-	if _, err = os.Lstat(current); err == nil {
+	if info, statErr := os.Lstat(current); statErr == nil {
 		active, abi, err = s.identify(current)
 		if err != nil {
-			return macBuild{}, err
+			// A probe must fail closed. Only an approved, separately verified
+			// upload may replace a corrupt regular file (and its hard link).
+			if upload == "" || !info.Mode().IsRegular() || (!errors.Is(err, errMacNotExecutable) && !errors.Is(err, errInvalidMacSignature)) {
+				return macBuild{}, err
+			}
+			active = macBuild{}
 		}
-	} else if !os.IsNotExist(err) {
-		return macBuild{}, err
+	} else if !os.IsNotExist(statErr) {
+		return macBuild{}, statErr
 	}
 	if upload != "" {
 		staged, _, err := s.identify(upload)
@@ -195,7 +225,7 @@ func (s macStore) resolve(want macBuild, protocol, upload string) (macBuild, err
 
 // Never hold the install lock while waiting for a person. Revalidate both
 // builds after confirmation so the answer applies to this exact transition.
-func (s macStore) downgrade(args []string, in io.Reader, out io.Writer) error {
+func (s buildStore) downgrade(args []string, in io.Reader, out io.Writer) error {
 	list := len(args) == 1 && args[0] == "--list"
 	if !list && (len(args) < 1 || len(args) > 2 || !validHelperVersion(args[0])) {
 		return errors.New("usage: monkeymux downgrade --list | VERSION [SHA256]")
@@ -274,7 +304,7 @@ func (s macStore) downgrade(args []string, in io.Reader, out io.Writer) error {
 	return nil
 }
 
-func (s macStore) verifyRetained(target macBuild) error {
+func (s buildStore) verifyRetained(target macBuild) error {
 	b, _, err := s.identify(s.archive(target))
 	if err != nil {
 		return err
@@ -285,7 +315,7 @@ func (s macStore) verifyRetained(target macBuild) error {
 	return nil
 }
 
-func (s macStore) pinCurrent(version string) (string, error) {
+func (s buildStore) pinCurrent(version string) (string, error) {
 	current := s.path("current")
 	digest, err := macDigest(current)
 	if err != nil {
@@ -298,7 +328,7 @@ func (s macStore) pinCurrent(version string) (string, error) {
 	return archive, nil
 }
 
-func (s macStore) daemonPath(exe string) (string, func(), error) {
+func (s buildStore) daemonPath(exe string) (string, func(), error) {
 	unlock, err := s.lock(unix.LOCK_SH)
 	if err != nil {
 		return "", nil, err

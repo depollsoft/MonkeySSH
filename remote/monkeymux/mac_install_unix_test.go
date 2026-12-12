@@ -4,7 +4,6 @@ package main
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -15,15 +14,15 @@ import (
 	"time"
 )
 
-func testMacStore(t *testing.T) macStore {
+func testMacStore(t *testing.T) buildStore {
 	t.Helper()
 	// Replace only Developer ID verification and the resulting mac-info call.
 	// Use the real kernel locks, hard links, checksums and atomic rename.
-	s := macStore{root: t.TempDir(), platform: "darwin-arm64", inspect: func(path string) (string, string, error) {
+	s := buildStore{root: t.TempDir(), platform: "darwin-arm64", inspect: func(path string) (string, string, error) {
 		raw, err := os.ReadFile(path)
 		parts := strings.Fields(string(raw))
 		if err != nil || len(parts) != 4 || parts[0] != "trusted" {
-			return "", "", errors.New("untrusted binary")
+			return "", "", errInvalidMacSignature
 		}
 		return parts[1], parts[2], nil
 	}}
@@ -33,7 +32,7 @@ func testMacStore(t *testing.T) macStore {
 	return s
 }
 
-func stageMacBuild(t *testing.T, s macStore, v, protocol, label string) (macBuild, string) {
+func stageMacBuild(t *testing.T, s buildStore, v, protocol, label string) (macBuild, string) {
 	t.Helper()
 	path := filepath.Join(s.root, label)
 	if err := os.WriteFile(path, []byte("trusted "+v+" "+protocol+" "+label), 0700); err != nil {
@@ -46,7 +45,7 @@ func stageMacBuild(t *testing.T, s macStore, v, protocol, label string) (macBuil
 	return macBuild{v, digest}, path
 }
 
-func installMacBuild(t *testing.T, s macStore, v, protocol, label string) macBuild {
+func installMacBuild(t *testing.T, s buildStore, v, protocol, label string) macBuild {
 	t.Helper()
 	b, path := stageMacBuild(t, s, v, protocol, label)
 	if _, err := s.resolve(b, protocol, path); err != nil {
@@ -55,7 +54,7 @@ func installMacBuild(t *testing.T, s macStore, v, protocol, label string) macBui
 	return b
 }
 
-func requireMacDefault(t *testing.T, s macStore, b macBuild) {
+func requireMacDefault(t *testing.T, s buildStore, b macBuild) {
 	t.Helper()
 	got, _, err := s.identify(s.path("current"))
 	if err != nil || got != b {
@@ -238,5 +237,40 @@ func TestNewerRunningServerCannotBeDowngraded(t *testing.T) {
 		if keep, err := keepRespondingServerBeforeReplacement(status, pidRecord{}, &ensureServerReplacement{legacyHandoff: true}, policy); !keep || err != nil {
 			t.Fatal(policy, keep, err)
 		}
+	}
+}
+
+func TestMacRepairRequiresVerifiedUpload(t *testing.T) {
+	for _, damage := range []string{"mode", "signature"} {
+		t.Run(damage, func(t *testing.T) {
+			s := testMacStore(t)
+			old := installMacBuild(t, s, "0.1.310", "1", "original")
+			current := s.path("current")
+			if damage == "mode" {
+				if err := os.Chmod(current, 0600); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.WriteFile(current, []byte("damaged"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.resolve(old, "1", ""); err == nil {
+				t.Fatal("untrusted probe succeeded")
+			}
+			_, wrong := stageMacBuild(t, s, "0.1.9", "1", "wrong")
+			if _, err := s.resolve(old, "1", wrong); err == nil {
+				t.Fatal("mismatched repair succeeded")
+			}
+			upload := filepath.Join(s.root, "replacement")
+			if err := os.WriteFile(upload, []byte("trusted 0.1.310 1 original"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := s.resolve(old, "1", upload); err != nil || got != old {
+				t.Fatal(got, err)
+			}
+			requireMacDefault(t, s, old)
+			if err := s.verifyRetained(old); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }

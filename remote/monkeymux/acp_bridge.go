@@ -1302,6 +1302,7 @@ func acpGCCommand() {
 }
 
 func acpServeCommand(args []string) {
+	defer holdRunningBuild()()
 	fs := flag.NewFlagSet("acp serve", flag.ExitOnError)
 	id := fs.String("id", "", "bridge ID")
 	_ = fs.Parse(args)

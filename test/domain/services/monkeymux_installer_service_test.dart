@@ -316,6 +316,51 @@ void main() {
     });
   }
 
+  for (final reused in [true, false]) {
+    test(
+      'cleanup cannot block or fail a verified helper, reuse=$reused',
+      () async {
+        final harness = _InstallHarness();
+        harness.remote.uploaded = reused;
+        final started = Completer<void>();
+        final cleanup = Completer<SSHSession>();
+        when(() => harness.client.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((invocation) async {
+              final command = invocation.positionalArguments.single as String;
+              harness.commands.add(command);
+              if (command.endsWith(' prune-builds')) {
+                started.complete();
+                return cleanup.future;
+              }
+              return _execSession(
+                _outputForCommand(
+                  command,
+                  expectedSha: harness.digest,
+                  remoteFileService: harness.remote,
+                ),
+              );
+            });
+        final install = harness.installer.ensureInstalled(
+          harness.session,
+          confirmInstall: (_) async => true,
+        );
+        await started.future.timeout(const Duration(seconds: 3));
+        final result = await install.timeout(const Duration(seconds: 1));
+        expect(result.installedDuringCall, !reused);
+        cleanup.completeError(const SocketException('disconnected'));
+        await Future<void>.delayed(Duration.zero);
+        expect(
+          await harness.installer.ensureInstalled(harness.session),
+          same(result),
+        );
+        expect(
+          harness.commands.where((c) => c.endsWith(' prune-builds')),
+          hasLength(1),
+        );
+      },
+    );
+  }
+
   for (final confirmation in ['missing', 'declined', 'accepted']) {
     test('loads the bundle only after confirmation is $confirmation', () async {
       final harness = _InstallHarness();
@@ -332,8 +377,10 @@ void main() {
         await install;
         expect(harness.bundle.loads, hasLength(1));
         expect(harness.remote.uploadedBytes, harness.binary);
-        // Probe, existing-file checksum, one finalization, launcher.
-        expect(harness.commands, hasLength(4));
+        // Probe, checksum, finalization, launcher and one background cleanup.
+        await _waitUntil(() => harness.commands.length >= 5);
+        expect(harness.commands, hasLength(5));
+        expect(harness.commands.last, endsWith(' prune-builds'));
         expect(
           harness.commands.where((command) => command.contains('mv -f')),
           hasLength(1),
@@ -766,6 +813,11 @@ void main() {
       );
       await current.parent.create(recursive: true);
       await current.writeAsBytes(harness.binary);
+      for (final version in ['0.1.1', '0.1.2']) {
+        final retained = File('$root/$version/windows-amd64/monkeymux.exe');
+        await retained.parent.create(recursive: true);
+        await retained.writeAsBytes(harness.binary);
+      }
       final previous = File('$root/0.1.0/windows-amd64/monkeymux.exe');
       await previous.parent.create(recursive: true);
       await previous.writeAsBytes(harness.binary);
@@ -773,9 +825,17 @@ void main() {
         DateTime.now().subtract(const Duration(days: 30)),
       );
       await harness.installer.ensureInstalled(harness.session);
-      final command = harness.commands.singleWhere(
-        (command) => command.startsWith('powershell '),
+      await _waitUntil(
+        () =>
+            harness.commands.where((c) => c.startsWith('powershell ')).length ==
+            2,
       );
+      final commands = harness.commands.where(
+        (c) => c.startsWith('powershell '),
+      );
+      final command = commands.first;
+      final cleanup = commands.last;
+      expect(cleanup.length, lessThan(7500));
       expect(command.length, lessThan(7500));
       final batch = File('${directory.path}/install.cmd');
       await batch.writeAsString('@echo off\r\n$command\r\n');
@@ -786,7 +846,20 @@ void main() {
       ]).timeout(const Duration(seconds: 20));
       expect(result.exitCode, 0, reason: '${result.stdout}\n${result.stderr}');
       expect(result.stdout, contains('MONKEYMUX_LAUNCHER_MANAGED'));
-      expect(result.stdout, contains('MONKEYMUX_CLEANUP:1:0'));
+      expect(previous.existsSync(), isTrue);
+      final cleanupBatch = File('${directory.path}/cleanup.cmd');
+      await cleanupBatch.writeAsString('@echo off\r\n$cleanup\r\n');
+      final cleaned = await Process.run('cmd.exe', [
+        '/d',
+        '/c',
+        cleanupBatch.path,
+      ]).timeout(const Duration(seconds: 20));
+      expect(
+        cleaned.exitCode,
+        0,
+        reason: '${cleaned.stdout}\n${cleaned.stderr}',
+      );
+      expect(cleaned.stdout, contains('MONKEYMUX_CLEANUP:1:0'));
       expect(previous.existsSync(), isFalse);
       expect(current.existsSync(), isTrue);
       final pointer = File('$home/.local/bin/.monkeymux-current');
@@ -881,7 +954,10 @@ void main() {
       expect(reused.executablePath, installed.executablePath);
       expect(reused.installedDuringCall, isFalse);
       expect(harness.remote.uploadCount, 1);
-      final launcher = decodeEncodedPowerShell(harness.commands.last);
+      final launcher = harness.commands
+          .where((command) => command.startsWith('powershell '))
+          .map(decodeEncodedPowerShell)
+          .lastWhere((script) => script.contains('MONKEYMUX_LAUNCHER_MANAGED'));
       expect(
         launcher,
         contains('9.9.9\\windows-amd64\\${harness.digest}\\monkeymux.exe'),
@@ -1080,7 +1156,7 @@ void main() {
           '/C:/Users/proof’s/.monkeyssh/bin/monkeymux/9.9.9/windows-amd64/'
           '$expectedSha/monkeymux.exe',
         );
-        final launcherCommand = commands.singleWhere(
+        final launcherCommand = commands.firstWhere(
           (command) =>
               command.contains('powershell -NoProfile -NonInteractive'),
         );

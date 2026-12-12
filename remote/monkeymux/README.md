@@ -61,6 +61,8 @@ different device changed the default, run the command again to review it.
 Only retained signed builds qualify. Old ad hoc helpers and PR previews
 cannot be selected.
 
+[Background cleanup](../../docs/monkeymux-assets.md#cleanup-on-ssh-hosts)
+keeps two previous releases, recently used builds and live workspaces' helpers.
 Running workspaces and connected clients keep their selected builds.
 Reconnect to use the new default. A newer app can still ask to install an
 upgrade. Approving it advances the default again.

@@ -1621,6 +1621,8 @@ func main() {
 		controlCommand(os.Args[2:])
 	case "serve":
 		serveCommand(os.Args[2:])
+	case "prune-builds":
+		pruneInstalledBuilds()
 	case "gc":
 		gcCommand()
 	case "acp":
@@ -2290,6 +2292,7 @@ func controlCommand(args []string) {
 }
 
 func serveCommand(args []string) {
+	defer holdRunningBuild()()
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	session := fs.String("session", "", "session name")
 	// Accepted so the flag set does not reject it; the session name itself

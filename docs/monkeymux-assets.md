@@ -50,7 +50,8 @@ points there. Local builds and PR previews use separate versioned paths.
 An approved install verifies the upload and keeps an immutable hard link
 under `signed-<version>-<sha256>/<platform>/`. The installer locks the
 platform directory, checks the active helper's signature and version, and
-atomically promotes a newer release. Equal-version rebuilds coexist by hash.
+atomically promotes a newer release. A verified upload can also repair a
+damaged default after approval. Equal-version rebuilds coexist by hash.
 A newer signed helper can serve an older client when both support the same
 CLI, control and ACP protocol generation. Otherwise the client uses its exact
 archive. Keep `mac-info` and `mac-select` compatible across releases and bump
@@ -116,21 +117,38 @@ and the [designated requirement](https://developer.apple.com/documentation/techn
 stays compatible. Test the same protected operation in a new session for
 each version.
 
-## Windows host cleanup
+## Cleanup on SSH hosts
 
-Windows helpers install under
-`~/.monkeyssh/bin/monkeymux/<version>/<platform>/<sha256>/monkeymux.exe`, so
-updating does not require deleting an executable used by a running helper.
-After a verified install or reuse updates the managed command launcher, the
-installer records the build's use in `.last-used` and prunes older builds for
-that Windows platform, including the legacy layout without a checksum folder.
+After verifying an install or reuse and updating the managed launcher,
+MonkeySSH queues cleanup as a low-priority SSH command. Attaching does
+not wait for cleanup. A failed or interrupted pass can retry on a later
+connection. Custom launchers skip cleanup.
 
-Cleanup keeps the current build, builds installed or used within seven days,
-and executables Windows refuses to delete because they are running or locked.
-Locked copies are retried on a later connection. It skips linked paths and
-unrecognized files, removes only empty directories, and never blocks a
-connection if cleanup fails. Custom launchers are preserved and skip cleanup.
-This policy applies to Windows hosts; POSIX version directories are retained.
+For each platform and architecture the installer keeps the current build,
+the two previous distinct versions, and any build installed or used in the
+last seven days. It also protects the build selected for this connection
+and versions newer than the default, so reconnecting an older device or
+rolling back does not remove a newer release. Rebuilds of a retained
+previous version share a rollback slot. These exceptions can leave more
+than three files on disk.
+
+On macOS and Linux the helper checks executable metadata before unlinking
+anything. It skips linked paths, other platforms and unrecognized files.
+Workspace servers and ACP bridges hold a shared lock on their build for
+their lifetime. The helper checks running executables by device and inode
+for older processes that predate the lock. If it cannot determine what is
+running, it leaves the files alone. A Mac with a signed default gives
+signed rollback targets priority over previews. Cleanup rechecks the
+launcher and default under the same lock used for Mac upgrades and downgrades.
+
+Windows installs builds side by side under
+`~/.monkeyssh/bin/monkeymux/<version>/<platform>/<sha256>/monkeymux.exe`.
+The cleanup command also recognizes the legacy layout without the hash.
+It checks the managed launcher pointer again before deleting, skips reparse
+points and leaves locked or running executables for a later connection.
+
+All platforms record reuse in `.last-used` files. Only managed executables,
+their markers and empty directories are removed.
 
 ## One-time Git history cleanup
 
