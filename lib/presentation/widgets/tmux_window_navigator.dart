@@ -35,6 +35,7 @@ import '../../domain/services/ssh_error_policy.dart';
 import '../../domain/services/ssh_service.dart';
 import '../../domain/services/telemetry_service.dart';
 import '../../domain/services/tmux_service.dart';
+import '../models/acp_resumable_sessions.dart';
 import '../shortcuts/app_shortcuts.dart';
 import 'acp_mux_window_status_badge.dart';
 import 'acp_native_badge.dart';
@@ -972,6 +973,7 @@ class TmuxResumeAcpSessionAction extends TmuxNavigatorAction {
     required this.acpSessionId,
     this.workingDirectory,
     this.additionalDirectories = const <String>[],
+    this.unarchiveFirst = false,
   });
 
   /// Stable built-in ACP provider identifier.
@@ -985,6 +987,9 @@ class TmuxResumeAcpSessionAction extends TmuxNavigatorAction {
 
   /// Additional workspace roots the agent reported for the session.
   final List<String> additionalDirectories;
+
+  /// Whether to unarchive the session on the agent before loading it.
+  final bool unarchiveFirst;
 }
 
 /// Resume an AI tool session in a new tmux window.
@@ -2095,57 +2100,68 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
     ),
   );
 
-  Widget _buildRecentSessionsSection(ThemeData theme) =>
-      MuxRecentSessionsSection(
-        session: widget.session,
-        tmuxSessionName: widget.tmuxSessionName,
-        remoteMuxBackend: widget.remoteMuxBackend,
-        scopeWorkingDirectory:
-            widget.scopeWorkingDirectory ??
-            resolveAgentSessionScopeWorkingDirectory(
-              activeWorkingDirectory: activeTmuxWindow(_windows ?? const [])
-                  ?.currentPath,
-              sessionWorkingDirectory: widget.session.workingDirectory,
-            ),
-        liveWindows: _windows ?? const [],
-        isProUser: widget.isProUser,
-        startClisInYoloMode: widget.startClisInYoloMode,
-        preferredTool: _preferredLaunchTool,
-        loadModePreference: () async => widget.agentWindowModePreference,
-        logTelemetry: true,
-        onAction: (action) => Navigator.pop(context, action),
-        headerBuilder: (context, toggle, {required expanded}) => ListTile(
-          dense: true,
-          visualDensity: _tmuxNavigatorDenseVisualDensity,
-          minTileHeight: 42,
-          contentPadding: _tmuxNavigatorTilePadding,
-          horizontalTitleGap: 12,
-          minLeadingWidth: 18,
-          leading: Icon(
-            Icons.smart_toy_outlined,
-            size: 18,
-            color: theme.colorScheme.onSurfaceVariant,
+  Widget _buildRecentSessionsSection(ThemeData theme) {
+    final acpManager = widget.remoteMuxBackend == RemoteMuxBackend.monkeyMux
+        ? ref.read(acpSessionManagerProvider)
+        : null;
+    final activeNativeKey = widget.activeNativeAcpSessionKey;
+    final activeNativeCwd = activeNativeKey == null || acpManager == null
+        ? null
+        : acpManager.state.byKeyValue(activeNativeKey.value)?.cwd;
+    return MuxRecentSessionsSection(
+      session: widget.session,
+      tmuxSessionName: widget.tmuxSessionName,
+      remoteMuxBackend: widget.remoteMuxBackend,
+      scopeWorkingDirectory:
+          widget.scopeWorkingDirectory ??
+          resolveTmuxAiSessionScopeWorkingDirectory(
+            activeNativeWorkingDirectory: activeNativeCwd,
+            liveTerminalWorkingDirectory: activeTmuxWindow(_windows ?? const [])
+                ?.currentPath,
+            sessionWorkingDirectory: widget.session.workingDirectory,
           ),
-          title: const Row(
-            children: [
-              Expanded(
-                child: Text(
-                  'Recent terminal sessions',
-                  overflow: TextOverflow.ellipsis,
-                ),
-              ),
-              SizedBox(width: 8),
-              PremiumBadge(),
-            ],
-          ),
-          trailing: Icon(
-            expanded ? Icons.expand_less : Icons.expand_more,
-            size: 18,
-            color: theme.colorScheme.onSurfaceVariant,
-          ),
-          onTap: toggle,
+      liveWindows: _windows ?? const [],
+      isProUser: widget.isProUser,
+      startClisInYoloMode: widget.startClisInYoloMode,
+      preferredTool: _preferredLaunchTool,
+      activeNativeAcpSessionKey: activeNativeKey,
+      acpSessionManager: acpManager,
+      loadModePreference: () async => widget.agentWindowModePreference,
+      logTelemetry: true,
+      onAction: (action) => Navigator.pop(context, action),
+      headerBuilder: (context, toggle, {required expanded}) => ListTile(
+        dense: true,
+        visualDensity: _tmuxNavigatorDenseVisualDensity,
+        minTileHeight: 42,
+        contentPadding: _tmuxNavigatorTilePadding,
+        horizontalTitleGap: 12,
+        minLeadingWidth: 18,
+        leading: Icon(
+          Icons.smart_toy_outlined,
+          size: 18,
+          color: theme.colorScheme.onSurfaceVariant,
         ),
-      );
+        title: const Row(
+          children: [
+            Expanded(
+              child: Text(
+                'Recent terminal sessions',
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+            SizedBox(width: 8),
+            PremiumBadge(),
+          ],
+        ),
+        trailing: Icon(
+          expanded ? Icons.expand_less : Icons.expand_more,
+          size: 18,
+          color: theme.colorScheme.onSurfaceVariant,
+        ),
+        onTap: toggle,
+      ),
+    );
+  }
 }
 
 /// Bottom sheet for picking an AI coding tool to launch in a new tmux window.
@@ -3233,6 +3249,8 @@ class MuxRecentSessionsSection extends ConsumerStatefulWidget {
     required this.onAction,
     required this.headerBuilder,
     this.preferredTool,
+    this.activeNativeAcpSessionKey,
+    this.acpSessionManager,
     this.inBar = false,
     this.logTelemetry = false,
     super.key,
@@ -3276,6 +3294,13 @@ class MuxRecentSessionsSection extends ConsumerStatefulWidget {
   /// Preferred tool appears first in the provider list.
   final AgentLaunchTool? preferredTool;
 
+  /// Currently focused native ACP session, if one fills the viewport.
+  final AcpSessionKey? activeNativeAcpSessionKey;
+
+  /// Session manager used to query live ACP session lists, archive controls,
+  /// and open-session status indicators on MonkeyMux connections.
+  final AcpSessionManager? acpSessionManager;
+
   /// Uses the persistent bar's provider spacing.
   final bool inBar;
 
@@ -3304,37 +3329,59 @@ class _MuxRecentSessionsSectionState
     }
   }
 
-  List<ToolSessionInfo> _liveMonkeyMuxAgentSessions({String? toolName}) {
+  List<ToolSessionInfo> _liveMonkeyMuxAgentSessions({
+    String? toolName,
+    String? acpBridgeId,
+    bool includeTerminalWindows = true,
+    Set<String> excludedSessionIds = const <String>{},
+  }) {
     if (widget.remoteMuxBackend != RemoteMuxBackend.monkeyMux) {
       return const <ToolSessionInfo>[];
     }
 
     final sessions = <ToolSessionInfo>[];
-    for (final window in widget.liveWindows) {
-      final tool = window.foregroundAgentTool;
-      final discoveredToolName = tool?.discoveredSessionToolName;
-      final sessionId = window.activeAgentSessionId?.trim();
-      if (tool == null ||
-          discoveredToolName == null ||
-          window.activeAgentSessionConfidence != AgentSessionConfidence.high ||
-          sessionId == null ||
-          sessionId.isEmpty ||
-          (toolName != null && discoveredToolName != toolName)) {
-        continue;
+    if (includeTerminalWindows) {
+      for (final window in widget.liveWindows) {
+        final tool = window.foregroundAgentTool;
+        final discoveredToolName = tool?.discoveredSessionToolName;
+        final sessionId = window.activeAgentSessionId?.trim();
+        if (tool == null ||
+            discoveredToolName == null ||
+            window.activeAgentSessionConfidence !=
+                AgentSessionConfidence.high ||
+            sessionId == null ||
+            sessionId.isEmpty ||
+            excludedSessionIds.contains(sessionId) ||
+            (toolName != null && discoveredToolName != toolName)) {
+          continue;
+        }
+        final lastActivityEpochSeconds = window.lastActivityEpochSeconds;
+        sessions.add(
+          ToolSessionInfo(
+            toolName: discoveredToolName,
+            sessionId: sessionId,
+            workingDirectory: window.currentPath,
+            lastActive: lastActivityEpochSeconds == null
+                ? null
+                : DateTime.fromMillisecondsSinceEpoch(
+                    lastActivityEpochSeconds * 1000,
+                  ),
+            summary:
+                window.agentSessionDisplayTitle ??
+                'Active ${tool.label} session',
+          ),
+        );
       }
-      final lastActivityEpochSeconds = window.lastActivityEpochSeconds;
-      sessions.add(
-        ToolSessionInfo(
-          toolName: discoveredToolName,
-          sessionId: sessionId,
-          workingDirectory: window.currentPath,
-          lastActive: lastActivityEpochSeconds == null
-              ? null
-              : DateTime.fromMillisecondsSinceEpoch(
-                  lastActivityEpochSeconds * 1000,
-                ),
-          summary:
-              window.agentSessionDisplayTitle ?? 'Active ${tool.label} session',
+    }
+    final acpManager = widget.acpSessionManager;
+    if (acpManager != null) {
+      sessions.addAll(
+        liveAcpToolSessionsForHost(
+          acpManager.state,
+          hostId: widget.session.hostId,
+          toolName: toolName,
+          acpBridgeId: acpBridgeId,
+          excludedSessionIds: excludedSessionIds,
         ),
       );
     }
@@ -3344,6 +3391,9 @@ class _MuxRecentSessionsSectionState
   DiscoveredSessionsResult _includeLiveMonkeyMuxAgentSessions(
     DiscoveredSessionsResult result, {
     String? toolName,
+    String? acpBridgeId,
+    bool includeTerminalWindows = true,
+    Set<String> excludedSessionIds = const <String>{},
   }) {
     final filteredResult = toolName == null
         ? result
@@ -3355,20 +3405,30 @@ class _MuxRecentSessionsSectionState
             attemptedTools: result.attemptedTools.where(
               (tool) => tool == toolName,
             ),
+            incompleteTools: result.incompleteTools.where(
+              (tool) => tool == toolName,
+            ),
           );
-    final liveSessions = _liveMonkeyMuxAgentSessions(toolName: toolName);
+    final liveSessions = _liveMonkeyMuxAgentSessions(
+      toolName: toolName,
+      acpBridgeId: acpBridgeId,
+      includeTerminalWindows: includeTerminalWindows,
+      excludedSessionIds: excludedSessionIds,
+    );
     if (liveSessions.isEmpty) return filteredResult;
 
+    // Prefer agent-listed or file-discovered metadata and ordering when it
+    // exists. Live MonkeyMux identity fills the gap when history scanning is
+    // empty or still in flight.
     final sessionsByIdentity = <String, ToolSessionInfo>{
-      for (final session in liveSessions)
+      for (final session in filteredResult.sessions)
         '${session.toolName}\u001f${session.sessionId}': session,
     };
-    // Prefer file-discovered metadata when it exists because it usually has a
-    // richer title. Live MonkeyMux identity fills the gap when history scanning
-    // is empty or still in flight.
-    for (final session in filteredResult.sessions) {
-      sessionsByIdentity['${session.toolName}\u001f${session.sessionId}'] =
-          session;
+    for (final session in liveSessions) {
+      sessionsByIdentity.putIfAbsent(
+        '${session.toolName}\u001f${session.sessionId}',
+        () => session,
+      );
     }
     final sessions = sessionsByIdentity.values.toList(growable: false);
     final liveTools = liveSessions.map((session) => session.toolName).toSet();
@@ -3378,12 +3438,16 @@ class _MuxRecentSessionsSectionState
         (tool) => !liveTools.contains(tool),
       ),
       attemptedTools: <String>{...filteredResult.attemptedTools, ...liveTools},
+      incompleteTools: filteredResult.incompleteTools,
     );
   }
 
   Future<void> _resumeSession(
     ToolSessionInfo info, {
     bool forceModePicker = false,
+    String? launchProfile,
+    Future<AcpSessionError?> Function(ToolSessionInfo session)?
+    unarchiveSession,
   }) async {
     final tool = info.tool ?? agentDescriptorForLabel(info.toolName)?.tool;
     final providerId = tool == null
@@ -3411,8 +3475,18 @@ class _MuxRecentSessionsSectionState
             acpSessionId: info.sessionId,
             workingDirectory: info.workingDirectory,
             additionalDirectories: info.additionalDirectories,
+            unarchiveFirst: info.archived,
           ),
         );
+        return;
+      }
+    }
+    if (info.archived && unarchiveSession != null) {
+      final error = await unarchiveSession(info);
+      if (!mounted) return;
+      if (error != null) {
+        ScaffoldMessenger.maybeOf(context)
+            ?.showSnackBar(SnackBar(content: Text(error.message)));
         return;
       }
     }
@@ -3433,6 +3507,7 @@ class _MuxRecentSessionsSectionState
     final command = _discovery.buildResumeCommand(
       info,
       startInYoloMode: widget.startClisInYoloMode,
+      launchProfile: launchProfile,
       windows: widget.session.remoteIsWindows,
       executable: executable,
     );
@@ -3460,38 +3535,89 @@ class _MuxRecentSessionsSectionState
     }
     ToolSessionInfo? heldSession;
     final tool = provider.resolvedTool;
+    final providerId = tool == null
+        ? null
+        : builtinNativeAcpProvidersByTool()[tool];
     // Holding a row only offers a choice where a native window can open.
     final canChooseMode =
-        tool != null &&
-        builtinNativeAcpProvidersByTool()[tool] != null &&
+        providerId != null &&
         widget.remoteMuxBackend == RemoteMuxBackend.monkeyMux;
+    final acpManager = widget.remoteMuxBackend == RemoteMuxBackend.monkeyMux
+        ? widget.acpSessionManager
+        : null;
+    final acpSession = acpManager != null && providerId != null
+        ? findLiveAcpSessionForProvider(
+            acpManager.state,
+            hostId: widget.session.hostId,
+            providerId: providerId,
+            preferredKey: widget.activeNativeAcpSessionKey,
+            workingDirectory: widget.scopeWorkingDirectory,
+          )
+        : null;
+    final activeNativeKey = widget.activeNativeAcpSessionKey;
+    final currentSessionId =
+        activeNativeKey != null &&
+            providerId != null &&
+            activeNativeKey.hostId == widget.session.hostId &&
+            activeNativeKey.providerId == providerId &&
+            activeNativeKey.acpSessionId.isNotEmpty
+        ? activeNativeKey.acpSessionId
+        : null;
+    final pickerConfig = AcpResumableSessionPickerConfig.resolve(
+      toolName: provider.toolName,
+      manager: acpManager,
+      acpSession: acpSession,
+      workingDirectory: widget.scopeWorkingDirectory,
+      discoverFallback: (maxSessions) => _discovery.discoverSessionsStream(
+        widget.session,
+        workingDirectory: widget.scopeWorkingDirectory,
+        maxPerTool: maxSessions,
+        toolName: provider.toolName,
+      ),
+      enrichResult:
+          (
+            result, {
+            required archivedOnly,
+            required authoritativeArchiveFilter,
+            required archivedSessionIds,
+            required acpBridgeId,
+          }) => archivedOnly
+          ? result
+          : _includeLiveMonkeyMuxAgentSessions(
+              result,
+              toolName: provider.toolName,
+              acpBridgeId: acpBridgeId,
+              includeTerminalWindows: !authoritativeArchiveFilter,
+              excludedSessionIds: archivedSessionIds,
+            ),
+    );
     final selected = await showAiSessionPickerDialog(
       context: context,
       toolName: provider.toolName,
       tool: tool,
+      currentSessionId: currentSessionId,
       longPressHint: canChooseMode
           ? 'Hold a session to choose terminal or native chat.'
           : null,
       initialMaxSessions: widget.inBar ? 12 : 16,
       sessionFetchStep: widget.inBar ? 12 : 16,
-      loadSessions: (maxSessions) => _discovery
-          .discoverSessionsStream(
-            widget.session,
-            workingDirectory: widget.scopeWorkingDirectory,
-            maxPerTool: maxSessions,
-            toolName: provider.toolName,
-          )
-          .map(
-            (result) => _includeLiveMonkeyMuxAgentSessions(
-              result,
-              toolName: provider.toolName,
-            ),
-          ),
+      supportsArchive: pickerConfig.supportsArchive,
+      querySessionStatus: pickerConfig.querySessionStatus,
+      loadSessions: pickerConfig.loadSessions,
+      loadSessionsWithArchiveFilter: pickerConfig.loadSessionsWithArchiveFilter,
+      onArchiveSession: pickerConfig.onArchiveSession,
+      onUnarchiveSession: pickerConfig.onUnarchiveSession,
+      canArchiveSession: pickerConfig.canArchiveSession,
       onSessionLongPress: (session) => heldSession = session,
     );
     final session = heldSession ?? selected;
     if (!mounted || session == null) return;
-    await _resumeSession(session, forceModePicker: heldSession != null);
+    await _resumeSession(
+      session,
+      forceModePicker: heldSession != null,
+      launchProfile: pickerConfig.launchProfileForSession?.call(session),
+      unarchiveSession: pickerConfig.onUnarchiveSession,
+    );
   }
 
   Stream<DiscoveredSessionsResult> _loadSessions(int maxSessions) {

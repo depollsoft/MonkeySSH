@@ -3183,6 +3183,35 @@ class AcpSessionManager {
     message: 'The agent can no longer fork from this point.',
   );
 
+  /// Returns the explicit launch profile argument (for example `work`) for
+  /// [key] when its provider uses launch profiles and the running bridge was
+  /// launched with one; returns `null` when using the default profile or when
+  /// unknown.
+  String? launchProfileForSession(AcpSessionKey key) {
+    final provider = acpBuiltinProviderForId(key.providerId);
+    final support = provider?.launchProfileSupport;
+    if (support == null) return null;
+    final controller = _controllerFor(key);
+    final argv = controller?._launchArgv;
+    if (argv != null &&
+        argv.length >= 3 &&
+        (argv[1] == support.profileOption ||
+            argv[1] == support.shortProfileOption) &&
+        isValidAcpLaunchProfileName(argv[2])) {
+      return argv[2];
+    }
+    final label = (controller?.state ?? state.byKeyValue(key.value))
+        ?.providerLabel
+        .trim();
+    if (label == null || label.isEmpty) return null;
+    final prefix = '${provider!.label} · ';
+    if (!label.startsWith(prefix)) return null;
+    final suffix = label.substring(prefix.length).trim();
+    if (suffix == 'Default') return support.defaultProfileArgument;
+    if (isValidAcpLaunchProfileName(suffix)) return suffix;
+    return null;
+  }
+
   /// Lists one bounded page of stored sessions from [key]'s running agent,
   /// slicing oversized agent responses through [AcpSessionPageCache].
   Future<AcpSessionListResult> listStoredSessionsPage(

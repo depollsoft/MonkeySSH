@@ -599,6 +599,40 @@ branch refs/heads/fix/session-resumption
         '/Users/depoll/Code/flutty',
       );
     });
+
+    test('prefers the focused native chat cwd over stale terminal paths', () {
+      expect(
+        resolveTmuxAiSessionScopeWorkingDirectory(
+          activeNativeWorkingDirectory: '/Users/depoll/Code/native-project',
+          liveTerminalWorkingDirectory: '/Users/depoll/Code/terminal-project',
+          tmuxWorkingDirectory: '/Users/depoll/Code/other-project',
+          sessionWorkingDirectory: Uri.parse(
+            'file:///Users/depoll/Code/terminal-project',
+          ),
+        ),
+        '/Users/depoll/Code/native-project',
+      );
+    });
+
+    test('falls back to terminal cwd when native cwd is empty', () {
+      expect(
+        resolveTmuxAiSessionScopeWorkingDirectory(
+          activeNativeWorkingDirectory: '   ',
+          liveTerminalWorkingDirectory: '/Users/depoll/Code/terminal-project',
+        ),
+        '/Users/depoll/Code/terminal-project',
+      );
+    });
+
+    test('trusts an explicit native workspace under a temporary directory', () {
+      expect(
+        resolveTmuxAiSessionScopeWorkingDirectory(
+          activeNativeWorkingDirectory: '/tmp/scratch-project',
+          liveTerminalWorkingDirectory: '/Users/depoll/Code/terminal-project',
+        ),
+        '/tmp/scratch-project',
+      );
+    });
   });
 
   group('readClaudeHistoryWorkingDirectory', () {
@@ -937,6 +971,23 @@ branch refs/heads/fix/session-resumption
         ),
         "cd '/Users/depoll/Code/flutty' && "
         "codex --yolo resume '019dcbf6-c80e-7c30-b7fa-3d352bda8c4d'",
+      );
+    });
+
+    test('forwards launchProfile when resuming a profiled tool', () {
+      const info = ToolSessionInfo(
+        toolName: 'Hermes',
+        sessionId: 'hermes-work-1',
+        workingDirectory: '/Users/depoll/Code/flutty',
+      );
+
+      expect(
+        AgentSessionDiscoveryService().buildResumeCommand(
+          info,
+          launchProfile: 'work',
+        ),
+        "cd '/Users/depoll/Code/flutty' && "
+        "hermes --profile 'work' --resume 'hermes-work-1'",
       );
     });
 

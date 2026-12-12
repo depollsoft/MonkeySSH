@@ -644,13 +644,21 @@ String? resolveAgentSessionScopeWorkingDirectory({
   return trimmedActive;
 }
 
-/// Chooses the best tmux AI-session scope, preferring the live terminal cwd and
-/// using tmux metadata only as a last resort when no live cwd is available.
+/// Chooses the best tmux AI-session scope, preferring the focused native chat
+/// cwd when a native window is active, then the live terminal cwd, and using
+/// tmux metadata only as a last resort when no live cwd is available.
 String? resolveTmuxAiSessionScopeWorkingDirectory({
+  String? activeNativeWorkingDirectory,
   String? liveTerminalWorkingDirectory,
   String? tmuxWorkingDirectory,
   Uri? sessionWorkingDirectory,
 }) {
+  // Focused native chats report their explicit workspace directory rather than
+  // a transient shell pane path, so trust non-empty paths directly (including
+  // workspaces under /tmp).
+  final nativeScope = _trimWorkingDirectory(activeNativeWorkingDirectory);
+  if (nativeScope != null) return nativeScope;
+
   final liveScope = resolveAgentSessionScopeWorkingDirectory(
     activeWorkingDirectory: liveTerminalWorkingDirectory,
     sessionWorkingDirectory: sessionWorkingDirectory,
@@ -885,7 +893,6 @@ String _normalizeWindowsWorkingDirectory(String value) {
 /// sessions from sibling checkouts can still match the active project scope.
 /// Windows paths are canonicalized (forward slashes, lower-cased, `/C:/`→`C:/`)
 /// so backslash/drive-case/URI variants of the same directory still match.
-@visibleForTesting
 String normalizeWorkingDirectoryForComparison(String value) {
   final windowsNormalized = _normalizeWindowsWorkingDirectory(value);
   final trimmed = _trimWorkingDirectory(windowsNormalized);
@@ -1710,6 +1717,7 @@ class AgentSessionDiscoveryService {
   String buildResumeCommand(
     ToolSessionInfo info, {
     bool startInYoloMode = false,
+    String? launchProfile,
     bool windows = false,
     String? executable,
   }) {
@@ -1720,6 +1728,7 @@ class AgentSessionDiscoveryService {
             tool,
             info.sessionId,
             startInYoloMode: startInYoloMode,
+            launchProfile: launchProfile,
             windows: windows,
             executable: executable,
           );
