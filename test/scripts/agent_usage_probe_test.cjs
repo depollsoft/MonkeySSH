@@ -328,6 +328,21 @@ test('Claude reset grants keep their real scopes, filter unavailable entries and
     ({...sample,cedar_ember:null}))).claudeResets, undefined);
 });
 
+test('an earlier exhaustion-only grant cannot hide a usable early reset', async () => {
+  const {fetchAnthropicOAuthUsage} = require('../../assets/scripts/agent_usage_probe.cjs');
+  const grant = {type:'weekly', usable_now:true, resets_left:1};
+  const read = percent => fetchAnthropicOAuthUsage('fixture', async () => ({
+    five_hour:{utilization:100}, seven_day:{utilization:percent},
+    cedar_ember:{eligible:true, grants:[
+      {...grant, id:'blocked', use_requires_limit:true, ends_at:'2098-01-01T00:00:00Z'},
+      {...grant, id:'ready', ends_at:'2099-01-01T00:00:00Z'},
+    ]},
+  }));
+  const early = await read(35);
+  assert.deepEqual(early.claudeResets.map(g => g.expiresAt), ['2099-01-01T00:00:00.000Z']);
+  assert.equal((await read(100)).claudeResets.length,2);
+});
+
 test('Claude retains quota data if reset inventory is unsupported and never retries throttling', async () => {
   const {fetchAnthropicOAuthUsage} = require('../../assets/scripts/agent_usage_probe.cjs');
   const calls = [];

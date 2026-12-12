@@ -152,8 +152,9 @@ ran out. No check, notification or retry spends a credit.
   without clearing the general weekly meter. See
   [Anthropic's reset guide](https://support.claude.com/en/articles/17007452-what-is-a-limit-reset)
   and [T3 Code's implementation](https://github.com/pingdotgg/t3code/blob/main/apps/server/src/provider/claudeResetCredits.ts).
-- **Claude redemption** uses the earliest expiring grant of the selected
-  type and coverage. A separate confirmation shows its effect and refill.
+- **Claude redemption** uses the earliest expiring eligible grant of the
+  selected type and coverage. A grant that requires exhaustion becomes
+  available only once a covered limit is reached. A separate confirmation shows its effect and refill.
   The host rechecks the same login, organization, credit and limits before
   one claim. It sends a stable request ID for the same unit of a grant. The
   account and grant identifiers stay on the host. These are undocumented

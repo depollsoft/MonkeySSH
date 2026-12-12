@@ -443,8 +443,10 @@ function claudeGrants(block, windows, token, organization, now = Date.now()) {
     const option = {...scope, count: item.resets_left, expiresAt: date(item.ends_at)};
     const affected = windows.filter(w => scope.clears.includes(claudeWindow(w.label)) &&
       w.usedPercent > 0 && (!w.resetsAt || Date.parse(w.resetsAt) > now));
-    if (organization && affected.length &&
-        (!item.use_requires_limit || affected.some(w => w.usedPercent >= 100))) {
+    // An exhaustion-only grant cannot count towards an early reset, even
+    // when the program marks the grant itself usable.
+    if (item.use_requires_limit && !affected.some(w => w.usedPercent >= 100)) continue;
+    if (organization && affected.length) {
       option.key = crypto.createHmac('sha256', token).update(JSON.stringify([
         organization, item.id, option, affected.map(w => [w.label, w.resetsAt, w.usedPercent >= 100]),
         windows.filter(w => ['session', 'weekly'].includes(claudeWindow(w.label)) && w.usedPercent >= 100)

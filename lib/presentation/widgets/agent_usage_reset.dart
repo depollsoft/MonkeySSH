@@ -198,7 +198,7 @@ Future<void> reviewUsageReset(
           ? 'your last ${type}reset'
           : '1 of your ${reset.credits} ${type}resets';
       final refill = reset.exhausted?.resetsAt ?? reset.nextRefill;
-      final expiry = reset.expiresAt;
+      final expiry = grant == null ? reset.expiresAt : grant.expiresAt;
       return AlertDialog(
         scrollable: true,
         title: Text(

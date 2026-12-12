@@ -244,6 +244,43 @@ void registerDomainServicesAgentUsageParserTests() {
         expect(handoff.key, isNull);
       });
 
+      test('a settings-only grant does not hide a later direct reset', () {
+        final soon = now.add(const Duration(hours: 1));
+        final later = now.add(const Duration(days: 1));
+        final usage = AgentUsage(
+          status: AgentUsageStatus.available,
+          windows: const [AgentUsageWindow(label: 'Weekly', usedPercent: 42)],
+          claudeResetsByAccount: {
+            'Claude': [
+              ClaudeResetGrant(
+                kind: ClaudeResetKind.weekly,
+                count: 1,
+                clears: const {'weekly'},
+                expiresAt: soon,
+              ),
+              ClaudeResetGrant(
+                kind: ClaudeResetKind.weekly,
+                count: 1,
+                clears: const {'weekly'},
+                expiresAt: later,
+                key: 'ready',
+              ),
+              const ClaudeResetGrant(
+                kind: ClaudeResetKind.weekly,
+                count: 1,
+                clears: {'weekly'},
+                key: 'last',
+              ),
+            ],
+          },
+        );
+        final option = agentUsageResets('claude', usage, now).single;
+        expect(option.expiresAt, soon);
+        expect(option.key, 'ready');
+        expect(option.grant!.expiresAt, later);
+        expect(option.credits, 3);
+      });
+
       test('Claude failures require a usable reset that clears all blocking main limits', () {
         final target = match(
           AcpBuiltinProviderIds.claudeAgent,

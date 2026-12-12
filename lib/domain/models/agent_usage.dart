@@ -280,7 +280,7 @@ class AgentUsageReset {
   /// Whether this account uses Claude's usage settings.
   bool get claude => account == 'Claude' || account.startsWith('Anthropic');
 
-  /// The earliest-expiring grant for this kind and scope.
+  /// The earliest directly redeemable grant, or the first settings-only grant.
   final ClaudeResetGrant? grant;
 
   /// Available banked credits, never a purchased balance.
@@ -295,7 +295,7 @@ class AgentUsageReset {
   /// Non-null only when a particular host-side credit can be redeemed.
   final String? key;
 
-  /// Expiration of the selected credit.
+  /// Next expiration in this group. The confirmation uses the selected grant.
   final DateTime? expiresAt;
 
   /// Automatically offer only a verified balance.
@@ -404,7 +404,10 @@ List<AgentUsageReset> agentUsageResets(
         (a, b) => (a.expiresAt?.millisecondsSinceEpoch ?? 9007199254740991)
             .compareTo(b.expiresAt?.millisecondsSinceEpoch ?? 9007199254740991),
       );
-      final selected = grants.first;
+      // A settings-only grant can expire first. Keep the inventory's next
+      // expiry distinct from the specific credit offered for direct use.
+      final selected =
+          grants.where((g) => g.key != null).firstOrNull ?? grants.first;
       final affected = windows.where((w) {
         final label = direct ? w.label : w.label.substring(account.length + 3);
         return current(w) && selected.covers(label) && w.usedPercent! > 0;
@@ -417,7 +420,7 @@ List<AgentUsageReset> agentUsageResets(
           account: account,
           grant: selected,
           credits: grants.fold<int>(0, (total, g) => total + g.count),
-          expiresAt: selected.expiresAt,
+          expiresAt: grants.first.expiresAt,
           key: usageId == 'claude' && affected.isNotEmpty ? selected.key : null,
           exhausted: affected.where((w) => w.usedPercent! >= 100).firstOrNull,
           nextRefill: dates.firstOrNull,
