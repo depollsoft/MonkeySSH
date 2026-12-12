@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageChops, ImageDraw, ImageOps
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'scripts'))
@@ -519,27 +519,41 @@ class LiveAgentCaptureTest(unittest.TestCase):
         self.assertEqual(set(re.findall(r"'([^']+)'", block)), set(store_media.REQUIRED_AGENT_NAMES))
 
 
-class ProCaptionTest(unittest.TestCase):
+class SceneCaptionTest(unittest.TestCase):
     def test_every_target_preserves_complete_app_and_dimensions(self):
         for target in capture.TARGETS.values():
-            for scene in capture.PRO_SCENE_CAPTIONS:
+            for scene in ('native_copilot', 'agent_management', 'duo_closed_agent_management'):
                 with self.subTest(target=target.name, scene=scene):
                     source = Image.new('RGB', target.size, '#123456')
                     before = source.copy()
-                    result = capture._add_pro_caption(source, scene)
+                    result = capture._add_scene_headline(source, scene)
                     self.assertEqual(result.size, target.size)
                     self.assertIsNone(ImageChops.difference(source, before).getbbox())
                     width, height = source.size
-                    band_height = round(width * 0.16)
+                    band_height = round(width * 0.15)
                     app = ImageOps.contain(
                         source, (width, height - band_height),
                         Image.Resampling.LANCZOS,
                     )
                     x = (width - app.width) // 2
-                    actual = result.crop((x, 0, x + app.width, app.height))
+                    actual = result.crop((x, band_height, x + app.width, band_height + app.height))
                     self.assertIsNone(ImageChops.difference(actual, app).getbbox())
-                    badge = (round(width * 0.88), height - band_height + round(width * 0.04))
-                    self.assertEqual(result.getpixel(badge), (88, 163, 140))
+                    # Sample the top edge inside the badge, above the letters.
+                    mint = (172, 243, 217)
+                    y = round(band_height * 0.3)
+                    row = result.crop((0, y, width, y + 1))
+                    colors = {color: n for n, color in row.getcolors(width)}
+                    has_badge = colors.get(mint, 0) > width * 0.1
+                    self.assertEqual(has_badge, scene in capture.PRO_SCENE_CAPTIONS)
+
+    def test_copilot_startup_errors_disqualify_a_capture(self):
+        path = ROOT / 'ios/fastlane/screenshots/en-US/01_iphone_6_9.png'
+        validate._reject_bad_ocr_content({path: 'MCP servers reloaded: 3 servers connected'})
+        for notice in ('MCP servers: 1 failed', 'MCP servers reloaded: 3 connected, 1 failed',
+                       'Connected Connectors could not be loaded'):
+            with self.subTest(notice=notice):
+                with self.assertRaisesRegex(ValueError, 'Copilot connector failure'):
+                    validate._reject_bad_ocr_content({path: notice})
 
     def test_android_capture_rejects_another_foreground_app(self):
         states = [
@@ -599,11 +613,10 @@ class ProCaptionTest(unittest.TestCase):
     def test_caption_text_fits_every_target(self):
         for target in capture.TARGETS.values():
             width = target.size[0]
-            title_font = ImageFont.load_default(size=round(width * 0.035))
-            subtitle_font = ImageFont.load_default(size=round(width * 0.023))
-            for title, subtitle in capture.PRO_SCENE_CAPTIONS.values():
-                self.assertLess(title_font.getlength(title), width * 0.8)
-                self.assertLess(subtitle_font.getlength(subtitle), width * 0.93)
+            font = capture._caption_font(round(width * 0.059))
+            for scene, title in capture.SCENE_HEADLINES.items():
+                extra = width * 0.16 if scene in capture.PRO_SCENE_CAPTIONS else 0
+                self.assertLess(font.getlength(title) + extra, width * 0.94)
 
     def test_eight_scenes_registered_in_capture_and_validator(self):
         source = (ROOT / 'tool/store_screenshot_app.dart').read_text()
@@ -611,6 +624,7 @@ class ProCaptionTest(unittest.TestCase):
         scenes = re.findall(r"'([^']+)'", scene_block)
         self.assertEqual(len(scenes), validate.SCREENSHOT_COUNT)
         self.assertEqual(scenes[-2:], ['native_copilot', 'agent_management'])
+        self.assertEqual(set(capture.SCENE_HEADLINES), {*scenes, 'duo_closed_agent_management'})
         announced = re.findall(r'await _announceScene\((\d+)\)', source)
         self.assertEqual([int(index) for index in announced], list(range(8)))
 

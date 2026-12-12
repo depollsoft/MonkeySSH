@@ -1,29 +1,43 @@
 # MonkeySSH
 
-**MonkeySSH is the SSH workspace for agentic coding.** It combines native chat windows for coding agents, a full mobile terminal, MonkeyMux/tmux remote windows, and an SFTP workspace in one app.
+**Run coding agents on your own servers from iPhone, iPad, or Android.** Start a task at your desk, check the diff from your phone, and answer a permission request without opening your laptop. MonkeySSH brings native chat, an SSH terminal, and SFTP into the same workspace.
+
+[App Store](https://apps.apple.com/app/monkeyssh/id6758901191) · [Google Play](https://play.google.com/store/apps/details?id=xyz.depollsoft.monkeyssh) · [Releases](https://github.com/depollsoft/MonkeySSH/releases/latest) · [Privacy](docs/privacy-policy.md)
 
 [![CI](https://github.com/depollsoft/MonkeySSH/actions/workflows/ci.yml/badge.svg)](https://github.com/depollsoft/MonkeySSH/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-MonkeySSH is built for the way people work with remote development environments now: connect to a box, attach to a persistent agent workspace, open the right agent as a native chat or a terminal, switch remote windows, browse files, edit config, forward a port, paste commands safely, and keep moving without a laptop.
+## From the terminal to your phone
 
-## Why MonkeySSH
+1. **Connect to your host.** Use a password or SSH key. If you already have a server list, import it from `ssh_config`.
+2. **Open a project.** Launch a coding agent in a MonkeyMux window. Choose native chat to read tool calls and review changes, or use the terminal for the full CLI.
+3. **Keep working across devices.** Leave the agent running on the host. Reconnect to the same window, follow the conversation from another device, or browse the project's files over SFTP.
 
-- **Native chat for coding agents.** Supported agents open in a readable conversation with streamed tool progress, permission prompts, images, attachments, slash commands, and session history. The full terminal is one tap away.
-- **Built for agent workflows.** Launch presets per host, project-scoped recent-session discovery, and Agent Management to install, repair, and update agents on the host you are connected to.
-- **MonkeyMux and tmux aware.** Long-running coding sessions survive reconnects and stay easy to resume. MonkeyMux sessions can be shared with a desktop terminal.
-- **A real SSH workspace.** Terminal, SFTP, remote editing, snippets, key management, jump hosts, and port forwarding.
-- **Mobile-first terminal UX.** Modifier keys, gestures, IME-friendly text input, paste review, shared clipboard, clickable file paths, and a window switcher that works one-handed.
-- **Private by default.** Local auth, host-key verification, encrypted offline transfers, no required cloud sync, and analytics/crash reporting that stays off until you opt in.
+[![A native Copilot conversation and the Pro Agent Management screen on iPhone](https://github.com/depollsoft/MonkeySSH/releases/download/store-assets/monkeyssh-agent-workspace.png)](https://github.com/depollsoft/MonkeySSH/releases/tag/store-assets)
 
-## Built for agentic coding
+One connected native chat is free. Agent Management is part of [MonkeySSH Pro](#monkeyssh-pro). [See screenshots and videos for iPhone, iPhone Duo, iPad, and Android](https://github.com/depollsoft/MonkeySSH/releases/tag/store-assets).
+
+## Give agents project instructions
+
+Open the terminal menu and choose **Custom instructions**. Select **Project** to edit `.agents/monkeymux.md` in the current folder or **User** to edit `~/.agents/monkeymux.md` on the host. The SFTP editor can create either file.
+
+For example, put the test command in your project's file so you don't have to repeat it in every chat.
+
+```markdown
+Run `flutter test test/presentation/widgets` after changing a widget.
+If a test fails, include its name and the first failing assertion.
+```
+
+MonkeyMux reads user instructions first, then project files from the Git root down to the launch folder. Supported agents receive them in new terminal and native chat windows. [How each agent loads instructions](remote/monkeymux/README.md#custom-instructions)
+
+## Coding agents
 
 MonkeySSH supports Claude Code, Copilot CLI, Codex, OpenCode, Antigravity, Pi, Hermes, OpenClaw, Grok Build, and Muse Code (with deprecated legacy support for Cursor Agent, which is now Grok Build). Each one can open as a terminal window or as a native chat. Available chat controls depend on the agent's ACP adapter. [Muse Code setup and support](docs/muse-code.md).
 
 - **Native agent windows** run the agent through the Agent Client Protocol (ACP) over SSH and a persistent MonkeyMux bridge, so a conversation keeps running while the phone sleeps or the connection drops. Prompts, tool calls, plans, diffs, permission requests, images, and attachments from your photos, files, or the remote host over SFTP all render natively. Sessions can be resumed, forked, stopped, or deleted, and background completions and permission requests raise notifications.
   While an agent is responding, tap the queue button to send a follow-up later. If the agent supports steering, hold or swipe up from the queue button and slide to **Steer now** or **Queue message**.
 - **Agent window mode** decides whether a launch opens native chat, a terminal window, or asks each time.
-- **Recent agent session discovery** for supported CLIs, scoped to the active project so you can jump back into the right conversation.
+- **Recent sessions** use the same picker in chat and the terminal. Find live MonkeyMux windows for the current project alongside sessions from installed agents that support resuming.
 - **Saved launch presets** with working-directory changes, MonkeyMux/tmux session names, extra arguments, YOLO mode where the agent supports it, and optional one-tap automation.
 - **Agent Management** installs, repairs, and updates agent CLIs and ACP adapters on the connected host through npm, pipx, Homebrew, or the agent's own updater. It shows installed and latest versions, updates supported installations together, and flags available updates with a dot on the terminal menu. Tools that need a manual install or update are labeled.
 - **Remote window navigation** for discovering sessions and windows, tracking the active pane path, launching agents into persistent workspaces, and switching windows from a bottom sheet or wide-screen sidebar.
@@ -58,21 +72,14 @@ MonkeySSH Pro is a monthly or annual subscription. It unlocks:
 
 - parallel native chats with instant switching and session forks
 - agent launch presets and recent terminal-session discovery
-- Agent Management, including automatic update checks
+- Agent Management, automatic update checks, and usage rings for supported agents
+- SSH agent forwarding
 - auto-connect automation
 - encrypted host and key transfers
 - full migration import/export
 - host-specific terminal themes
 
 Core SSH, terminal, SFTP, the agent window mode choice, and one connected native chat with supported chat and tool controls stay available without Pro.
-
-## Screenshots
-
-Native chat and Agent Management on iPhone. Only Agent Management is badged Pro; native chat is available free.
-
-![Native chat and Pro Agent Management](https://github.com/depollsoft/MonkeySSH/releases/download/store-assets/monkeyssh-agent-workspace.png)
-
-[Download the full iPhone, iPad, and Android screenshot sets and demo videos](https://github.com/depollsoft/MonkeySSH/releases/tag/store-assets).
 
 ## Privacy and telemetry
 
@@ -82,7 +89,7 @@ Firebase Analytics and Crashlytics are compiled only into telemetry-enabled buil
 
 ## Platforms
 
-Store releases target iPhone, iPad, and Android. The app is built with Flutter and the repository carries desktop and web targets, but the release pipeline and store metadata cover only the mobile apps.
+Store releases target iPhone, iPhone Duo, iPad, and Android. The app is built with Flutter and the repository carries desktop and web targets, but the release pipeline and store metadata cover only the mobile apps.
 
 ## Development
 

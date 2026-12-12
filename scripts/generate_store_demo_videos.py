@@ -1233,42 +1233,38 @@ def _lighten(accent: tuple[int, int, int]) -> tuple[int, int, int]:
 def _promo_segments() -> list[PromoSegment]:
     return [
         PromoSegment(
-            eyebrow='From anywhere',
-            headline='Run coding agents from your phone.',
-            body='Open a session on your own server and prompt it straight '
-            'from the keyboard.',
-            label='Anywhere',
+            eyebrow='Native chat',
+            headline='Review code in chat.',
+            body='Read replies and code blocks from an agent running on your server.',
+            label='Chat',
             accent=(0, 201, 255),
         ),
         PromoSegment(
-            eyebrow='Always on',
-            headline='Sessions stay live when you disconnect.',
-            body='Reconnect to running agents from any device or network, '
-            'right where you left off.',
-            label='Always on',
+            eyebrow='SSH terminal',
+            headline='Work in Claude Code.',
+            body='Type a follow-up directly in the terminal with the mobile keyboard.',
+            label='Terminal',
             accent=(244, 114, 182),
         ),
         PromoSegment(
-            eyebrow='Touch native',
-            headline='Tap, scroll and select in the terminal.',
-            body='Full mouse and touch, no laptop required.',
-            label='Touch',
+            eyebrow='MonkeyMux',
+            headline='Switch between agents.',
+            body='Move from Claude Code to OpenCode while both keep running on the host.',
+            label='Windows',
             accent=(129, 140, 248),
         ),
         PromoSegment(
-            eyebrow='Real context',
-            headline='Paste a screenshot for instant context.',
-            body='Upload an image from your phone and the agent reads it '
-            'in seconds.',
-            label='Context',
+            eyebrow='Inline images',
+            headline='Paste a screenshot.',
+            body='See the image in Copilot CLI alongside your conversation.',
+            label='Images',
             accent=(45, 212, 191),
         ),
         PromoSegment(
-            eyebrow='Any agent',
-            headline='Switch agents, keep your workspace.',
-            body='Move between agents in one session. Your files and context '
-            'stay put.',
-            label='Any agent',
+            eyebrow='Copilot CLI',
+            headline='Ask about the image.',
+            body='Send a question about the screen you just shared.',
+            label='Prompt',
             accent=(34, 211, 238),
         ),
     ]
