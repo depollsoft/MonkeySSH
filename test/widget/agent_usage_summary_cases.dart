@@ -12,6 +12,7 @@ void registerWidgetAgentUsageSummaryTests() {
       AgentUsage usage, {
       double scale = 1,
       bool expanded = true,
+      String? usageId,
     }) async {
       await tester.pumpWidget(
         MaterialApp(
@@ -23,6 +24,7 @@ void registerWidgetAgentUsageSummaryTests() {
                   width: 280,
                   child: AgentUsageSummary(
                     usage: usage,
+                    usageId: usageId,
                     now: now,
                     expanded: expanded,
                   ),
@@ -33,6 +35,93 @@ void registerWidgetAgentUsageSummaryTests() {
         ),
       );
     }
+
+    testWidgets(
+      'a partial usage reset shows the earliest scheduled refill before confirmation',
+      (tester) async {
+        final first = DateTime(2030, 10, 23, 12, 30);
+        final usage = AgentUsage(
+          status: AgentUsageStatus.available,
+          resetCredits: 1,
+          resetKey: 'preview',
+          windows: [
+            AgentUsageWindow(
+              label: 'Weekly',
+              usedPercent: 55,
+              resetsAt: first.add(const Duration(days: 1)),
+            ),
+            AgentUsageWindow(
+              label: '5 hours',
+              usedPercent: 30,
+              resetsAt: first,
+            ),
+          ],
+        );
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: AgentUsageSummary(
+                usageId: 'codex',
+                usage: usage,
+                expanded: true,
+                now: now,
+                onRedeem: (_) async => throw StateError('No reset approved'),
+              ),
+            ),
+          ),
+        );
+        await tester.tap(find.text('Use reset'));
+        await tester.pumpAndSettle();
+        expect(find.textContaining('Scheduled refill'), findsOneWidget);
+        expect(
+          find.textContaining('Scheduled refill\nOct 23, 2030, 12:30'),
+          findsOneWidget,
+        );
+        await tester.tap(find.text('Cancel'));
+        await tester.pumpAndSettle();
+      },
+    );
+
+    testWidgets(
+      'provider handoffs and direct resets fit large text without assuming credits',
+      (tester) async {
+        const spent = AgentUsage(
+          status: AgentUsageStatus.available,
+          windows: [AgentUsageWindow(label: 'Weekly', usedPercent: 100)],
+        );
+        await pump(tester, spent, usageId: 'claude', expanded: false, scale: 2);
+        expect(find.text('Check for resets'), findsOneWidget);
+        expect(find.text('Claude usage'), findsOneWidget);
+        expect(find.text('Use reset'), findsNothing);
+        expect(tester.takeException(), isNull);
+        await pump(tester, spent, usageId: 'copilot', scale: 2);
+        expect(find.text('Check for resets'), findsNothing);
+        const saved = AgentUsage(
+          status: AgentUsageStatus.available,
+          resetCreditsByAccount: {'OpenAI Codex': 2},
+          windows: [
+            AgentUsageWindow(label: 'OpenAI Codex · Weekly', usedPercent: 100),
+          ],
+        );
+        await pump(tester, saved, usageId: 'pi', expanded: false, scale: 2);
+        expect(find.text('OpenAI Codex · 2 resets available'), findsOneWidget);
+        expect(find.text('ChatGPT usage'), findsOneWidget);
+        expect(find.text('Use reset'), findsNothing);
+        expect(tester.takeException(), isNull);
+        const partial = AgentUsage(
+          status: AgentUsageStatus.available,
+          resetCredits: 2,
+          resetKey: 'sample',
+          windows: [AgentUsageWindow(label: 'Weekly', usedPercent: 24)],
+        );
+        await pump(tester, partial, usageId: 'codex', expanded: false);
+        expect(find.text('2 resets available'), findsOneWidget);
+        expect(find.text('Use reset'), findsNothing);
+        await pump(tester, partial, usageId: 'codex', scale: 2);
+        expect(find.text('Use reset'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+    );
 
     testWidgets(
       'throttled usage shows the next allowed check without a countdown timer',
