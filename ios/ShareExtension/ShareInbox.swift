@@ -48,6 +48,8 @@ enum ShareError: Error {
 
 struct ShareInbox {
   static let lifetime: TimeInterval = 3600
+  // A small backwards clock adjustment can put a fresh record ahead of us.
+  private static let futureTolerance: TimeInterval = 60
   let directory: URL
 
   static func shared() throws -> ShareInbox {
@@ -72,7 +74,7 @@ struct ShareInbox {
           guard files.fileExists(atPath: url.path) else { continue }
           let values = try url.resourceValues(forKeys: [.contentModificationDateKey, .isRegularFileKey])
           guard values.isRegularFile == true, let date = values.contentModificationDate,
-            date <= now, now.timeIntervalSince(date) < Self.lifetime else {
+            (-Self.futureTolerance..<Self.lifetime).contains(now.timeIntervalSince(date)) else {
             if values.isRegularFile == true { try files.removeItem(at: url) }
             continue
           }

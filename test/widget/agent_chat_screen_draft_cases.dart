@@ -21,6 +21,7 @@ import 'package:monkeyssh/domain/services/host_agent_features_service.dart';
 import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
+import 'package:monkeyssh/presentation/models/incoming_share.dart';
 import 'package:monkeyssh/presentation/providers/connection_attention_provider.dart';
 import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
 import 'package:monkeyssh/presentation/screens/agent_chat_screen.dart';
@@ -224,6 +225,111 @@ void registerWidgetAgentChatScreenDraftTests() {
         await tester.tap(find.bySemanticsLabel('Send'));
         await tester.pumpAndSettle();
         expect(manager.prompts.single.last, isA<AcpImageContent>());
+      },
+    );
+
+    testWidgets(
+      'locking removes only the share picker and unlock starts a fresh choice',
+      (tester) async {
+        final auth = _ShareAuth();
+        final manager = _PromptRecordingManager();
+        addTearDown(manager.dispose);
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+        const channel = MethodChannel(
+          'xyz.depollsoft.monkeyssh/incoming_share',
+        );
+        final messenger = tester.binding.defaultBinaryMessenger;
+        var pulls = 0;
+        messenger.setMockMethodCallHandler(
+          channel,
+          (_) async => switch (++pulls) {
+            1 => {'text': 'pending link'},
+            2 => {'text': 'next item'},
+            _ => null,
+          },
+        );
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+        // Deliberately keep the root navigator alive across auth changes.
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: _container(MemorySettingsService(), manager, auth: auth),
+            child: MaterialApp(
+              navigatorKey: appNavigatorKey,
+              builder: (_, child) => IncomingShareBridge(child: child!),
+              home: Scaffold(
+                body: Center(
+                  child: FilledButton(
+                    onPressed: auth.unlock,
+                    child: const Text('Unlock'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.tap(find.text('Unlock'));
+        await tester.pumpAndSettle();
+        expect(find.text('pending link'), findsOneWidget);
+        await tester.tap(find.text('Review in terminal…'));
+        await tester.pumpAndSettle();
+        expect(find.text('Choose a terminal host'), findsOneWidget);
+
+        // A route above the share sheet must survive its removal.
+        unawaited(
+          showDialog<void>(
+            context: appNavigatorKey.currentContext!,
+            builder: (context) => AlertDialog(
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(context),
+                  child: const Text('Dismiss other dialog'),
+                ),
+              ],
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        auth.lockForAutoLock();
+        await tester.pumpAndSettle();
+        expect(find.text('pending link'), findsNothing);
+        expect(find.byType(BottomSheet, skipOffstage: false), findsNothing);
+        await tester.tap(find.text('Dismiss other dialog'));
+        await tester.pumpAndSettle();
+        expect(appNavigatorKey.currentState!.canPop(), isFalse);
+        expect(find.text('Unlock').hitTestable(), findsOneWidget);
+
+        await tester.tap(find.text('Unlock'));
+        await tester.pumpAndSettle();
+        expect(pulls, 1);
+        expect(find.text('pending link'), findsOneWidget);
+        expect(find.text('Add to an agent draft'), findsOneWidget);
+        expect(find.text('Choose a terminal host'), findsNothing);
+
+        // The selection may already be returning as auth changes. Unlock
+        // before the push future resumes to exercise the stale result guard.
+        appNavigatorKey.currentState!.pop(ShareDestination.agent(fakeAcpKey()));
+        auth
+          ..lockForAutoLock()
+          ..unlock();
+        await tester.pumpAndSettle();
+        expect(pulls, 1);
+        expect(find.text('pending link'), findsOneWidget);
+        expect(find.byType(BottomSheet, skipOffstage: false), findsOneWidget);
+        await tester.tap(find.text('Cancel'));
+        await tester.pumpAndSettle();
+        expect(find.text('next item'), findsOneWidget);
+        expect(find.text('pending link'), findsNothing);
+        await tester.tap(find.text('Cancel'));
+        await tester.pumpAndSettle();
+        auth.lockForAutoLock();
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Unlock'));
+        await tester.pumpAndSettle();
+        expect(appNavigatorKey.currentState!.canPop(), isFalse);
+        expect(manager.prompts, isEmpty);
       },
     );
 

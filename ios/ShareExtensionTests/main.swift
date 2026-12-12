@@ -23,6 +23,25 @@ try inbox.stage(SharedItem(text: "https://example.org"))
 try check(relaunched.take()?.text == "https://example.org")
 try check(inbox.take() == nil)
 
+// A small backwards clock correction can put a newly staged item in the future.
+let now = Date()
+let record = directory.appendingPathComponent("share-0")
+func setRecordAge(_ age: TimeInterval) throws {
+  try FileManager.default.setAttributes(
+    [.modificationDate: now.addingTimeInterval(-age)], ofItemAtPath: record.path
+  )
+  try inbox.prune(now: now)
+}
+try inbox.stage(SharedItem(text: "recent"))
+try setRecordAge(-10)
+try check(relaunched.take()?.text == "recent")
+try check(inbox.take() == nil)
+for age in [-61.0, ShareInbox.lifetime + 1] {
+  try inbox.stage(SharedItem(text: "invalid age"))
+  try setRecordAge(age)
+  check(!FileManager.default.fileExists(atPath: record.path))
+}
+
 try Data(count: SharedItem.maxBytes + 1).write(to: source)
 do {
   _ = try SharedItem(file: source, suggestedName: nil, mimeType: nil)

@@ -37,7 +37,7 @@ class _IncomingShareBridgeState extends ConsumerState<IncomingShareBridge> {
   );
   IncomingShare? _item;
   ShareDestination? _destination;
-  ModalRoute<Object?>? _picker;
+  ModalBottomSheetRoute<ShareDestination>? _picker;
   bool _busy = false;
   bool _requested = false;
   Timer? _expiry;
@@ -56,8 +56,10 @@ class _IncomingShareBridgeState extends ConsumerState<IncomingShareBridge> {
     });
     ref.listenManual(authStateProvider, (_, state) {
       if (!appLinkNavigationAllowed(state)) {
-        // The router tears down protected pages. Never replay a confirmation.
+        // A root sheet can outlive the protected page. Keep the item for a
+        // fresh choice after unlock, but revoke both the picker and its result.
         _destination = null;
+        _dismissPicker();
       }
       _schedule();
     });
@@ -79,12 +81,23 @@ class _IncomingShareBridgeState extends ConsumerState<IncomingShareBridge> {
     WidgetsBinding.instance.ensureVisualUpdate();
   }
 
+  void _dismissPicker() {
+    final picker = _picker;
+    if (picker == null) return;
+    _picker = null;
+    // Auth changes can rebuild the navigator in this frame. Remove only
+    // our route if it survived, even if another dialog is now above it.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final navigator = picker.navigator;
+      if (navigator != null && navigator.mounted && picker.isActive) {
+        navigator.removeRoute(picker);
+      }
+    });
+  }
+
   void _clear() {
     _expiry?.cancel();
-    final picker = _picker;
-    if (picker != null && picker.isActive) {
-      picker.navigator?.removeRoute(picker);
-    }
+    _dismissPicker();
     setState(() {
       _item = null;
       _destination = null;
@@ -93,7 +106,13 @@ class _IncomingShareBridgeState extends ConsumerState<IncomingShareBridge> {
   }
 
   Future<void> _check() async {
-    if (!_allowed || _busy || _destination != null || !_requested) return;
+    if (!_allowed ||
+        _busy ||
+        _picker != null ||
+        _destination != null ||
+        !_requested) {
+      return;
+    }
     _busy = true;
     _requested = false;
     try {
@@ -106,53 +125,14 @@ class _IncomingShareBridgeState extends ConsumerState<IncomingShareBridge> {
         _expiry = Timer(const Duration(hours: 1), _clear);
       }
       if (!_allowed) return;
-      final navigator = appNavigatorKey.currentContext;
+      final navigator = appNavigatorKey.currentState;
       if (navigator == null || !navigator.mounted) {
         _schedule();
         return;
       }
-      final item = _item!;
-      final target = await showModalBottomSheet<ShareDestination>(
-        context: navigator,
-        useSafeArea: true,
-        isScrollControlled: true,
-        showDragHandle: true,
-        builder: (context) {
-          _picker = ModalRoute.of(context);
-          return _SharePicker(item: item);
-        },
-      );
-      _picker = null;
-      if (!_allowed || _item != item) return;
-      if (target == null) {
-        _clear();
-        return;
-      }
-      setState(() => _destination = target);
-      final session = target.session;
-      if (session != null && ref.read(acpOpenChatsProvider).contains(session)) {
-        return;
-      }
-      final router = ref.read(routerProvider);
-      final location = session == null
-          ? router.namedLocation(
-              target.upload ? Routes.sftp : Routes.terminal,
-              pathParameters: {'hostId': target.hostId.toString()},
-            )
-          : buildAgentChatLocation(
-              hostId: session.hostId,
-              providerId: session.providerId,
-              bridgeId: session.bridgeId,
-              acpSessionId: session.acpSessionId,
-            );
-      // Match notification navigation. In particular, don't leave another
-      // live composer for the same draft underneath a new route.
-      if (session != null) router.go(buildTmuxAlertHomeLocation());
-      unawaited(
-        router.push<Object?>(location).then((_) {
-          if (mounted && _destination == target) _clear();
-        }),
-      );
+      // The picker owns its own lifetime. A disposed navigator may never
+      // complete its push future, so it must not hold the native read lock.
+      unawaited(_pickDestination(navigator, _item!));
     } on MissingPluginException {
       // Desktop and web have no native share target.
     } on FormatException {
@@ -166,6 +146,62 @@ class _IncomingShareBridgeState extends ConsumerState<IncomingShareBridge> {
       _busy = false;
       if (_requested) _schedule();
     }
+  }
+
+  Future<void> _pickDestination(
+    NavigatorState navigator,
+    IncomingShare item,
+  ) async {
+    final localizations = MaterialLocalizations.of(navigator.context);
+    // Own the route before its first build so even a lock between frames
+    // can dismiss it without popping an unrelated route.
+    final picker = ModalBottomSheetRoute<ShareDestination>(
+      useSafeArea: true,
+      isScrollControlled: true,
+      showDragHandle: true,
+      barrierLabel: localizations.scrimLabel,
+      barrierOnTapHint: localizations.scrimOnTapHint(
+        localizations.bottomSheetLabel,
+      ),
+      modalBarrierColor: Theme.of(navigator.context)
+          .bottomSheetTheme
+          .modalBarrierColor,
+      builder: (_) => _SharePicker(item: item),
+    );
+    _picker = picker;
+    final target = await navigator.push(picker);
+    if (!mounted || _picker != picker) return;
+    _picker = null;
+    if (!_allowed || _item != item) return;
+    if (target == null) {
+      _clear();
+      return;
+    }
+    setState(() => _destination = target);
+    final session = target.session;
+    if (session != null && ref.read(acpOpenChatsProvider).contains(session)) {
+      return;
+    }
+    final router = ref.read(routerProvider);
+    final location = session == null
+        ? router.namedLocation(
+            target.upload ? Routes.sftp : Routes.terminal,
+            pathParameters: {'hostId': target.hostId.toString()},
+          )
+        : buildAgentChatLocation(
+            hostId: session.hostId,
+            providerId: session.providerId,
+            bridgeId: session.bridgeId,
+            acpSessionId: session.acpSessionId,
+          );
+    // Match notification navigation. In particular, don't leave another
+    // live composer for the same draft underneath a new route.
+    if (session != null) router.go(buildTmuxAlertHomeLocation());
+    unawaited(
+      router.push<Object?>(location).then((_) {
+        if (mounted && _destination == target) _clear();
+      }),
+    );
   }
 
   void _showReadFailure() {
