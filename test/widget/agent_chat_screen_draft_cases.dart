@@ -1,5 +1,7 @@
 // ignore_for_file: public_member_api_docs
 
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -222,6 +224,67 @@ void registerWidgetAgentChatScreenDraftTests() {
         await tester.tap(find.bySemanticsLabel('Send'));
         await tester.pumpAndSettle();
         expect(manager.prompts.single.last, isA<AcpImageContent>());
+      },
+    );
+
+    testWidgets(
+      'Back in an already open chat discards the share and releases the next one',
+      (tester) async {
+        final auth = _ShareAuth();
+        final manager = _PromptRecordingManager(
+          sessions: [fakeAcpSession(title: 'Current agent')],
+        );
+        addTearDown(manager.dispose);
+        const channel = MethodChannel(
+          'xyz.depollsoft.monkeyssh/incoming_share',
+        );
+        final messenger = tester.binding.defaultBinaryMessenger;
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+        final shares = ['discard this', 'next share'];
+        messenger.setMockMethodCallHandler(
+          channel,
+          (_) async => shares.isEmpty ? null : {'text': shares.removeAt(0)},
+        );
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+        await tester.pumpWidget(
+          _app(
+            _container(MemorySettingsService(), manager, auth: auth),
+            shares: true,
+            showChat: false,
+          ),
+        );
+        final key = fakeAcpKey();
+        unawaited(
+          appNavigatorKey.currentState!.push<void>(
+            MaterialPageRoute(
+              builder: (_) => AgentChatScreen(
+                hostId: key.hostId,
+                providerId: key.providerId,
+                bridgeId: key.bridgeId,
+                acpSessionId: key.acpSessionId,
+                connectOnMount: false,
+                attachmentActionsBuilder: (_, _) =>
+                    const AcpComposerAttachmentActions(),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        auth.unlock();
+        await tester.pumpAndSettle();
+        expect(find.text('discard this'), findsOneWidget);
+        await tester.tap(find.text('Current agent').last);
+        await tester.pumpAndSettle();
+        expect(find.text('Add to draft'), findsOneWidget);
+        await tester.binding.handlePopRoute();
+        await tester.pumpAndSettle();
+        expect(find.text('discard this'), findsNothing);
+        expect(find.text('next share'), findsOneWidget);
+        expect(manager.prompts, isEmpty);
+        await tester.tap(find.text('Cancel'));
+        await tester.pumpAndSettle();
       },
     );
 

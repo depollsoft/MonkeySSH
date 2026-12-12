@@ -2339,12 +2339,20 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
             isWide: false,
             contentWrapper: wrapContent,
           );
+    // An already visible chat receives the share without pushing a route,
+    // so the bridge has no navigation future to discard it on Back.
+    final share = IncomingShareScope.maybeOf(context);
     // Android's back closes the find bar first, as find in page does. Apple
     // platforms keep their back swipe; the bar has its own close button.
     return PopScope(
       canPop:
           !(_search.isOpen && defaultTargetPlatform == TargetPlatform.android),
       onPopInvokedWithResult: (didPop, _) {
+        if (didPop &&
+            share != null &&
+            share.destination?.matches(_key) == true) {
+          share.finish();
+        }
         if (!didPop && _search.isOpen) _search.close();
       },
       child: conversation,

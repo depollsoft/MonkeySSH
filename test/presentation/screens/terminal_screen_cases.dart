@@ -80,6 +80,7 @@ import 'package:monkeyssh/domain/services/terminal_notification.dart';
 import 'package:monkeyssh/domain/services/terminal_theme_service.dart';
 import 'package:monkeyssh/domain/services/tmux_service.dart';
 import 'package:monkeyssh/presentation/controllers/system_keyboard_visibility_controller.dart';
+import 'package:monkeyssh/presentation/models/incoming_share.dart';
 import 'package:monkeyssh/presentation/providers/push_page_focus.dart';
 import 'package:monkeyssh/presentation/screens/agent_chat_screen.dart';
 import 'package:monkeyssh/presentation/screens/port_forward_browser_screen.dart';
@@ -93,6 +94,7 @@ import 'package:monkeyssh/presentation/widgets/agent_usage_rings.dart';
 import 'package:monkeyssh/presentation/widgets/agent_worktree_removal.dart';
 import 'package:monkeyssh/presentation/widgets/display_fold.dart'
     show displayFoldContentGutter;
+import 'package:monkeyssh/presentation/widgets/incoming_share.dart';
 import 'package:monkeyssh/presentation/widgets/keyboard_toolbar.dart';
 import 'package:monkeyssh/presentation/widgets/monkey_terminal_view.dart';
 import 'package:monkeyssh/presentation/widgets/snippet_key_sender.dart';
@@ -9944,6 +9946,51 @@ void registerTerminalScreenTests({required int partIndex}) {
         utf8.decode(shellWrites.expand((write) => write).toList());
 
     if (partIndex == 1) {
+      testWidgets(
+        'incoming share reviews even plain terminal text and respects Cancel',
+        (tester) async {
+          var confirmations = 0;
+          await tester.pumpWidget(
+            buildScreen(
+              child: MaterialApp(
+                home: IncomingShareScope(
+                  item: IncomingShare.decode({'text': 'ordinary text'}),
+                  destination: ShareDestination.host(host.id, upload: false),
+                  chooseAgain: () {},
+                  finish: () {
+                    confirmations++;
+                    return true;
+                  },
+                  child: TerminalScreen(
+                    hostId: host.id,
+                    connectionId: session.connectionId,
+                  ),
+                ),
+              ),
+            ),
+          );
+          await _settle(tester);
+          shellWrites.clear();
+          for (final choice in ['Cancel', 'Paste']) {
+            await tester.tap(find.text('Review paste'));
+            await _settle(tester);
+            expect(find.text('Review shared text'), findsOneWidget);
+            expect(confirmations, 0);
+            expect(shellWrites, isEmpty);
+            await tester.tap(
+              find.descendant(
+                of: find.byType(AlertDialog),
+                matching: find.text(choice),
+              ),
+            );
+            await _settle(tester);
+          }
+          expect(confirmations, 1);
+          expect(pastedText(), 'ordinary text');
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.android),
+      );
+
       testWidgets(
         'the overflow menu opens working tree changes and pastes a hunk',
         (tester) async {
