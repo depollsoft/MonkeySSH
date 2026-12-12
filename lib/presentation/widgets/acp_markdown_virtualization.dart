@@ -1,6 +1,7 @@
-import 'package:flutter/foundation.dart';
+import 'package:markdown/markdown.dart' as md;
 
 import 'acp_markdown_data_images.dart';
+import 'acp_markdown_source.dart';
 
 /// Target source size for one lazily rendered Markdown segment.
 ///
@@ -9,7 +10,7 @@ import 'acp_markdown_data_images.dart';
 /// response instead of blocking the UI isolate on the whole document.
 const int kAcpMarkdownVirtualChunkChars = 8 * 1024;
 
-/// Smaller bound for literal user text, whose long wrapped lines are costly.
+/// Smaller bound for user prompts, whose long wrapped lines are costly.
 const int kAcpTextVirtualChunkChars = 2 * 1024;
 
 /// Minimum character count that collapses a large pasted or user text block.
@@ -61,8 +62,20 @@ int acpTextUtf8ByteLength(String text) {
   return bytes;
 }
 
-/// Extracts a bounded leading preview of [text] without scanning past the
-/// first [maxLines] lines or [maxChars] UTF-16 code units.
+// A cheap filter for plain prompts and diagnostics. Let the Markdown parser
+// decide what any possible delimiter, block marker or autolink actually means.
+final _promptMarkdownMarker = RegExp(
+  r'[`*_~\[<\\&|@]|://|www\.|^(?: {0,3}(?:[\t#>+=-]|\d{1,9}[.)])| {4})',
+  multiLine: true,
+  caseSensitive: false,
+);
+
+/// Whether a prompt or bounded preview may need Markdown parsing.
+bool mayContainAcpPromptMarkdown(String text) =>
+    _promptMarkdownMarker.hasMatch(text);
+
+/// Extracts a plain preview from the first [maxLines] lines of prompt Markdown.
+/// Only the bounded sample is parsed, even for a multi-megabyte paste.
 String acpUserTextPreview(String text, {int maxLines = 4, int maxChars = 480}) {
   if (text.isEmpty || maxLines <= 0 || maxChars <= 0) return '';
   final scanLimit = text.length < maxChars * 4 ? text.length : maxChars * 4;
@@ -113,10 +126,43 @@ String acpUserTextPreview(String text, {int maxLines = 4, int maxChars = 480}) {
       _isHighSurrogate(text.codeUnitAt(end - 1))) {
     end--;
   }
-  return text.substring(start, end).trimRight();
+  final sample = text.substring(start, end).trimRight();
+  if (!mayContainAcpPromptMarkdown(sample)) return sample;
+  final document = md.Document(
+    extensionSet: md.ExtensionSet.gitHubFlavored,
+    encodeHtml: false,
+    blockSyntaxes: const [md.HorizontalRuleSyntax()],
+  );
+  // A preview may end in the middle of an image. Close its destination
+  // before parsing so only the label appears, never a screen of base64.
+  final dataImage = sample.lastIndexOf('](data:image/');
+  final clippedImage =
+      end < text.length &&
+      dataImage >= 0 &&
+      !sample.contains(')', dataImage + 2);
+  final blocks = document.parse(
+    clippedImage ? '${sample.substring(0, dataImage + 2)})' : sample,
+  );
+  final preview = blocks.map(_promptPreviewText).join('\n').trimRight();
+  return preview.isEmpty ? sample : preview;
 }
 
-final _fenceOpenPattern = RegExp('^(`{3,}|~{3,})');
+// Keep labels and block boundaries in non-interactive previews. A node's
+// textContent alone drops image alt text and runs adjacent list items together.
+String _promptPreviewText(md.Node node) {
+  if (node is! md.Element) return node.textContent;
+  if (node.tag == 'img') {
+    final alt = node.attributes['alt'];
+    return alt == null || alt.isEmpty ? 'Image' : alt;
+  }
+  if (node.tag == 'br') return '\n';
+  final separator = switch (node.tag) {
+    'ul' || 'ol' || 'blockquote' || 'table' || 'thead' || 'tbody' => '\n',
+    'tr' => ' ',
+    _ => '',
+  };
+  return node.children?.map(_promptPreviewText).join(separator) ?? '';
+}
 
 /// Cached segmentation result that supports O(tail) incremental updates when
 /// text is appended to a streaming Markdown message.
@@ -331,13 +377,12 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
         ..write(fenceOpening)
         ..write('\n');
     }
-    // A flush right after a newline boundary is guaranteed immune to future
-    // suffix appends (provided there are no wrapped data URIs), so streaming
-    // updates can resume directly from here without rescanning earlier text.
+    // Keep the last budget of lookahead mutable. Appended text can still
+    // complete a link across one of those newline boundaries.
     if (recordCheckpoint &&
         !hasDataImage &&
         consumed > 0 &&
-        consumed <= normalizedSource.length &&
+        consumed + targetChars <= normalizedSource.length &&
         normalizedSource.codeUnitAt(consumed - 1) == 0x0A) {
       safeChunkCount = chunks.length;
       safeResumeOffset = consumed;
@@ -349,7 +394,9 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
 
   var pos = startOffset;
   while (pos < normalizedSource.length) {
-    final newline = normalizedSource.indexOf('\n', pos);
+    final newline = fenceMarker == null
+        ? _lineBreakOutsideLinks(normalizedSource, pos, targetChars)
+        : normalizedSource.indexOf('\n', pos);
     final String originalLine;
     if (newline < 0) {
       originalLine = normalizedSource.substring(pos);
@@ -359,23 +406,14 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
       pos = newline + 1;
     }
 
-    var isFenceLine = false;
-    _updateFenceState(
-      originalLine,
-      currentFence: fenceMarker,
-      onOpen: (marker, opening) {
-        if (current.length + originalLine.length > targetChars) flush();
-        fenceMarker = marker;
-        fenceOpening = opening;
-        isFenceLine = true;
-      },
-      onClose: () {
-        fenceMarker = null;
-        fenceOpening = null;
-        isFenceLine = true;
-      },
-    );
-    if (isFenceLine) {
+    final nextFence = acpMarkdownFenceAfterLine(originalLine, fenceMarker);
+    if (nextFence != fenceMarker) {
+      if (nextFence != null &&
+          current.length + originalLine.length > targetChars) {
+        flush();
+      }
+      fenceMarker = nextFence;
+      fenceOpening = nextFence == null ? null : originalLine.trimRight();
       // Fence delimiters stay atomic even when the requested budget is tiny.
       writeSource(originalLine);
       if (fenceMarker == null && current.length >= targetChars) flush();
@@ -405,7 +443,9 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
         }
         // A fence can exhaust a tiny budget. Still consume at least one
         // complete code point so every overflow iteration makes progress.
-        final splitAt = _safeLineSplit(line, remaining);
+        final splitAt = fenceMarker == null
+            ? _inlineSafeSplit(line, remaining)
+            : _safeLineSplit(line, remaining);
         writeSource(line.substring(0, splitAt));
         hasPayload = true;
         line = line.substring(splitAt);
@@ -441,66 +481,98 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
   );
 }
 
-/// Splits large literal user text into bounded, lossless render segments.
-///
-/// Unlike Markdown segmentation this never inserts formatting delimiters: a
-/// pasted diagnostics payload must copy back byte-for-byte in the same order.
-List<String> splitAcpTextForVirtualization(
+/// Splits expanded prompts at the smaller user-text budget. Fences added
+/// for display are excluded from the source offsets used by transcript search.
+AcpMarkdownVirtualSplitState splitAcpPromptForVirtualization(
   String source, {
   int targetChars = kAcpTextVirtualChunkChars,
-}) {
-  assert(targetChars > 0);
-  if (source.length <= targetChars) return <String>[source];
+}) => splitAcpMarkdownForVirtualizationIncremental(
+  source,
+  targetChars: targetChars,
+);
 
-  final chunks = <String>[];
-  var current = StringBuffer();
-
-  void flush() {
-    if (current.isEmpty) return;
-    chunks.add(current.toString());
-    current = StringBuffer();
-  }
-
-  for (final originalLine in _markdownLines(source)) {
-    var line = originalLine;
-    while (line.isNotEmpty) {
-      final remaining = targetChars - current.length;
-      if (remaining <= 0) {
-        flush();
-        continue;
-      }
-      if (line.length <= remaining) {
-        current.write(line);
-        line = '';
-        continue;
-      }
-      if (current.isNotEmpty) {
-        flush();
-        continue;
-      }
-      final splitAt = _safeLineSplit(line, targetChars);
-      current.write(line.substring(0, splitAt));
-      line = line.substring(splitAt);
-      flush();
-    }
-  }
-  flush();
-  return List<String>.unmodifiable(chunks);
-}
-
-List<String> _markdownLines(String source) {
-  final lines = <String>[];
-  var start = 0;
-  while (start < source.length) {
-    final newline = source.indexOf('\n', start);
-    if (newline < 0) {
-      lines.add(source.substring(start));
+// Treat a soft line break inside a link as part of the same logical line.
+// The ordinary bounded split below can then move the entire link together.
+int _lineBreakOutsideLinks(String source, int start, int budget) {
+  var scan = start;
+  var newline = source.indexOf('\n', scan);
+  while (newline >= 0 && newline + 1 < source.length) {
+    final from = (newline - budget).clamp(scan, newline);
+    final prefix = source.substring(from, newline);
+    final bracket = prefix.lastIndexOf('[');
+    if (bracket < 0 || acpMarkdownFenceAfterLine(prefix, null) != null) {
       break;
     }
-    lines.add(source.substring(start, newline + 1));
-    start = newline + 1;
+    final close = prefix.lastIndexOf(']');
+    if (close > bracket &&
+        (!prefix.startsWith('](', close) || prefix.contains(')', close))) {
+      break;
+    }
+    final probe = source.substring(
+      from,
+      (newline + budget).clamp(0, source.length),
+    );
+    if (!probe.contains('](')) break;
+    final span = _inlineAt(probe, newline - from, budget);
+    if (span == null) break;
+    final continuation = probe.substring(newline - from + 1, span.end);
+    if (continuation
+        .split('\n')
+        .any(
+          (line) =>
+              line.trim().isEmpty ||
+              acpMarkdownFenceAfterLine(line, null) != null,
+        )) {
+      break;
+    }
+    scan = from + span.end;
+    newline = source.indexOf('\n', scan);
   }
-  return lines;
+  return newline;
+}
+
+final _inlineMarkers = RegExp(r'[`*_~!\[]');
+
+// A whitespace break may be inside a link label, emphasis or code span.
+// Look ahead by at most one more chunk: a longer span cannot fit in a
+// segment anyway. Never add markup or change offsets in the source.
+int _inlineSafeSplit(String line, int budget) {
+  final split = _safeLineSplit(line, budget);
+  if (!_inlineMarkers.hasMatch(line.substring(0, split))) return split;
+
+  final probe = line.substring(0, (split + budget).clamp(0, line.length));
+  final span = _inlineAt(probe, split, budget);
+  if (span == null) return split;
+  return span.end <= budget ? span.end : span.start;
+}
+
+({int start, int end})? _inlineAt(String probe, int split, int budget) {
+  var offset = 0;
+  ({int start, int end})? result;
+  // Prefer the outermost complete span that fits. A longer passage of
+  // emphasis can still contain a short link or code span worth preserving.
+  void visit(md.Node node) {
+    if (node is! md.Element) {
+      offset += node.textContent.length;
+      return;
+    }
+    final start = offset;
+    for (final child in node.children!) {
+      visit(child);
+    }
+    if (start < split &&
+        split < offset &&
+        offset - start <= budget &&
+        (node.tag == 'span' || node.tag == 'link' || node.tag == 'code')) {
+      result = (start: start, end: offset);
+    }
+  }
+
+  for (final node in parseAcpMarkdownSourceInlines(probe)) {
+    visit(node);
+    if (offset >= split) break;
+  }
+  return result;
 }
 
 int _safeLineSplit(String line, int preferred) {
@@ -523,24 +595,3 @@ bool _isWhitespace(int codeUnit) =>
     codeUnit == 0x0D;
 
 bool _isHighSurrogate(int codeUnit) => codeUnit >= 0xD800 && codeUnit <= 0xDBFF;
-
-void _updateFenceState(
-  String line, {
-  required String? currentFence,
-  required void Function(String marker, String opening) onOpen,
-  required VoidCallback onClose,
-}) {
-  final trimmed = line.trimLeft().trimRight();
-  if (trimmed.isEmpty) return;
-  if (currentFence != null) {
-    if (trimmed.startsWith(currentFence) &&
-        trimmed.substring(currentFence.length).trim().isEmpty) {
-      onClose();
-    }
-    return;
-  }
-  final match = _fenceOpenPattern.firstMatch(trimmed);
-  if (match == null) return;
-  final marker = match.group(1)!;
-  onOpen(marker, trimmed);
-}

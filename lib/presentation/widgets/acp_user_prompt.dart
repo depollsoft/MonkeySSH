@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
+import 'package:flutter_markdown_plus/flutter_markdown_plus.dart'
+    show MarkdownTapLinkCallback;
 import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
@@ -10,6 +12,8 @@ import '../models/acp_timeline.dart';
 import 'acp_audio_player.dart';
 import 'acp_chat_typography.dart';
 import 'acp_inline_image.dart';
+import 'acp_markdown.dart';
+import 'acp_markdown_paths.dart';
 import 'acp_markdown_virtualization.dart';
 import 'acp_path_text.dart';
 import 'acp_resource_chip.dart';
@@ -228,7 +232,7 @@ ValueKey<String> acpUserPromptPartAnchorKey(
 
 /// Renders the ordered content parts of an [AcpUserPromptEntry].
 ///
-/// Text parts render as selectable text (collapsing large pasted/long text
+/// Text parts render as selectable Markdown (collapsing large pasted/long text
 /// parts behind an expandable preview when [onTogglePartExpanded] is
 /// supplied), image parts render inline via [AcpInlineImage], audio parts
 /// render as an [AcpAudioPlayer], and file/resource parts render as
@@ -253,7 +257,8 @@ class AcpUserPromptParts extends StatelessWidget {
     this.onOpenResource,
     this.onCopyResource,
     this.onCopyText,
-    this.onTapPath,
+    this.onTapLink,
+    this.onCopyCode,
   });
 
   /// The prompt entry owning [parts].
@@ -311,8 +316,11 @@ class AcpUserPromptParts extends StatelessWidget {
   /// Copies full text from a collapsible block and announces [label].
   final void Function(String text, String label)? onCopyText;
 
-  /// Opens detected remote paths in literal prompt text.
-  final ValueChanged<String>? onTapPath;
+  /// Opens Markdown links and detected remote paths in the prompt.
+  final MarkdownTapLinkCallback? onTapLink;
+
+  /// Called after copying a code block from the prompt.
+  final ValueChanged<String>? onCopyCode;
 
   void _copyFullText(String text) {
     final handler = onCopyText;
@@ -343,16 +351,29 @@ class AcpUserPromptParts extends StatelessWidget {
     final toggle = onTogglePartExpanded;
     final collapsible =
         toggle != null && shouldCollapseAcpUserText(original.text);
-    if (!collapsible) {
-      return AcpPathText(
-        text: _displaySegmentText(
-          part.text,
-          stripSingleTrailingNewline: continuesIntoNextText,
-        ),
-        onTapPath: onTapPath,
-        style: textStyle,
+    Widget buildBody() {
+      final text = _displaySegmentText(
+        part.text,
+        stripSingleTrailingNewline: continuesIntoNextText,
+      );
+      if (!mayContainAcpPromptMarkdown(text)) {
+        return AcpPathText(
+          text: text,
+          onTapPath: acpPathTapHandler(onTapLink),
+          style: textStyle,
+        );
+      }
+      return AcpMarkdown(
+        data: text,
+        proseStyle: textStyle,
+        onTapLink: onTapLink,
+        imageResolver: imageResolver,
+        onTapImage: onTapImage,
+        onCopyCode: onCopyCode,
       );
     }
+
+    if (!collapsible) return buildBody();
 
     final isExpanded =
         textChunkCount != null || expandedPartIndices.contains(sourceIndex);
@@ -377,14 +398,7 @@ class AcpUserPromptParts extends StatelessWidget {
         textChunkIndex == null ||
         textChunkCount == null ||
         textChunkIndex == textChunkCount! - 1;
-    final body = AcpPathText(
-      text: _displaySegmentText(
-        part.text,
-        stripSingleTrailingNewline: continuesIntoNextText,
-      ),
-      onTapPath: onTapPath,
-      style: textStyle,
-    );
+    final body = buildBody();
     if (!isFirstChunk && !isLastChunk) {
       return body;
     }
@@ -635,7 +649,7 @@ class _CompactResourceChip extends StatelessWidget {
 
 /// Renders a user prompt, preserving the order of its content parts.
 ///
-/// Text parts render as selectable text (collapsing large pasted/long text
+/// Text parts render as selectable Markdown (collapsing large pasted/long text
 /// parts behind an expandable preview when [onTogglePartExpanded] is
 /// supplied), image parts render inline via [AcpInlineImage], audio parts
 /// render as an [AcpAudioPlayer], and file/resource parts render as
@@ -650,7 +664,8 @@ class AcpUserPromptView extends StatelessWidget {
     this.onOpenResource,
     this.onCopyResource,
     this.onCopyText,
-    this.onTapPath,
+    this.onTapLink,
+    this.onCopyCode,
     this.onSteer,
     this.steerEnabled = true,
     this.steering = false,
@@ -690,8 +705,11 @@ class AcpUserPromptView extends StatelessWidget {
   /// Copies full text from a collapsible block and announces [label].
   final void Function(String text, String label)? onCopyText;
 
-  /// Opens detected remote paths in literal prompt text.
-  final ValueChanged<String>? onTapPath;
+  /// Opens Markdown links and detected remote paths in the prompt.
+  final MarkdownTapLinkCallback? onTapLink;
+
+  /// Called after copying a code block from the prompt.
+  final ValueChanged<String>? onCopyCode;
 
   /// Offers this prompt to the running turn. Null when the agent cannot
   /// steer, which leaves the header without a Steer button.
@@ -1040,7 +1058,8 @@ class AcpUserPromptView extends StatelessWidget {
                   onOpenResource: onOpenResource,
                   onCopyResource: onCopyResource,
                   onCopyText: onCopyText,
-                  onTapPath: onTapPath,
+                  onTapLink: onTapLink,
+                  onCopyCode: onCopyCode,
                 ),
               ),
             ),

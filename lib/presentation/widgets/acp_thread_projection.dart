@@ -27,7 +27,8 @@ String _buildAcpUserPromptSummary(AcpUserPromptEntry entry) {
   var truncated = false;
   outer:
   for (final part in entry.parts.whereType<AcpTextPart>()) {
-    for (final rune in part.text.runes) {
+    final preview = acpUserTextPreview(part.text, maxLines: maxLength);
+    for (final rune in preview.runes) {
       if (_isPromptSummaryWhitespace(rune)) {
         pendingSpace = text.isNotEmpty;
         continue;
@@ -138,12 +139,13 @@ List<String> _resolveAssistantMarkdownChunks(
   return next.chunks;
 }
 
-final Expando<List<String>> _userTextPartChunks = Expando<List<String>>(
-  'ACP virtual user text chunks',
+final _userTextPartSplits = Expando<AcpMarkdownVirtualSplitState>(
+  'ACP virtual prompt segments',
 );
 
-List<String> _resolveUserTextPartChunks(AcpTextPart part) =>
-    _userTextPartChunks[part] ??= splitAcpTextForVirtualization(part.text);
+/// Shares the display chunks and their source offsets with transcript search.
+AcpMarkdownVirtualSplitState acpUserTextPartSplit(AcpTextPart part) =>
+    _userTextPartSplits[part] ??= splitAcpPromptForVirtualization(part.text);
 
 /// Expansion key for a collapsible text part at [partIndex] inside [entryId].
 String acpUserPromptPartExpansionKey(String entryId, int partIndex) =>
@@ -775,7 +777,7 @@ void _addEntryChildren(
                 sourceIndex,
                 expandedActivities,
               )) {
-        final chunks = _resolveUserTextPartChunks(part);
+        final chunks = acpUserTextPartSplit(part).chunks;
         for (var chunkIndex = 0; chunkIndex < chunks.length; chunkIndex++) {
           built.add(
             AcpThreadChild(
