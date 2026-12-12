@@ -60,6 +60,10 @@ abstract interface class AcpDecodedOutputTransport implements AcpTransport {
   Future<void> writePreparedMessage(Object prepared);
 }
 
+/// An exact live request. The connection checks the channel generation and
+/// the bridge checks the original output sequence, even when an id is reused.
+typedef AcpLiveRequest = ({int generation, int sequence});
+
 /// A writer that can submit an answer on the current channel synchronously.
 /// A failed write must never queue the answer for a future connection.
 abstract interface class AcpLiveResponseTransport implements AcpTransport {
@@ -67,7 +71,11 @@ abstract interface class AcpLiveResponseTransport implements AcpTransport {
   int? get responseGeneration;
 
   /// Returns false if this response cannot be sent immediately.
-  bool tryWriteResponse(AcpJsonMap response, {required int maxPayloadBytes});
+  bool tryWriteResponse(
+    AcpJsonMap response, {
+    required AcpLiveRequest request,
+    required int maxPayloadBytes,
+  });
 }
 
 /// Optional stream of remote browser-open URLs intercepted during an active
@@ -86,7 +94,11 @@ final class AcpDecodedFrame {
     required this.message,
     required this.byteLength,
     this.isReplay = false,
+    this.liveRequest,
   });
+
+  /// Present only on sequenced live requests from capable transports.
+  final AcpLiveRequest? liveRequest;
 
   /// Whether this frame was replayed from a previous connection.
   final bool isReplay;

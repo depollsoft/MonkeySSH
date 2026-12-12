@@ -2318,6 +2318,7 @@ final class MonkeyMuxAcpTransport
   /// Whether the bridge's last hello advertised the agent handoff tools.
   bool get supportsAgentHandoff => _supportsAgentHandoff;
   var _supportsAgentHandoff = false;
+  var _supportsSequencedAnswers = false;
 
   /// Whether the bridge's last hello advertised `shared_attach`, so other
   /// devices may be attached to it at the same time.
@@ -2492,7 +2493,8 @@ final class MonkeyMuxAcpTransport
 
   @override
   int? get responseGeneration =>
-      _connected &&
+      _supportsSequencedAnswers &&
+          _connected &&
           !_closed &&
           !_terminalFailure &&
           _channel != null &&
@@ -2503,19 +2505,33 @@ final class MonkeyMuxAcpTransport
       : null;
 
   @override
-  bool tryWriteResponse(AcpJsonMap response, {required int maxPayloadBytes}) {
+  bool tryWriteResponse(
+    AcpJsonMap response, {
+    required AcpLiveRequest request,
+    required int maxPayloadBytes,
+  }) {
     final generation = responseGeneration;
-    if (generation == null || _pendingInputFrames.isNotEmpty) return false;
-    final frame = _prepareAcpInputMessage(
-      response,
-      maxPayloadBytes: maxPayloadBytes,
-      maxBytes: _maxFrameBytes,
-    );
-    if (frame == null) return false;
+    if (generation == null ||
+        request.generation != generation ||
+        request.sequence <= 0 ||
+        _pendingInputFrames.isNotEmpty) {
+      return false;
+    }
+    if (_utf8EncodedByteLength(jsonEncode(response)) > maxPayloadBytes) {
+      return false;
+    }
+    // A distinct frame type prevents a bridge that doesn't understand the
+    // sequence check from ever interpreting this as ordinary input.
+    final frame = _encodeWire({
+      'version': monkeyMuxAcpBridgeProtocolVersion,
+      'type': 'answer',
+      'sequence': request.sequence,
+      'data': response,
+    }, maxBytes: _maxFrameBytes);
     // Unlike ordinary input, this decision cannot follow an id to a new
     // attachment. A throw is ambiguous, so never put it on the retry queue.
     try {
-      _channel!.writeText(frame.text!);
+      _channel!.write(frame);
       _channelInputCount++;
       return true;
     } on Object catch (error) {
@@ -3486,6 +3502,9 @@ final class MonkeyMuxAcpTransport
     }
     final leaseAware = _advertisesWriterLease(message['capabilities']);
     final capabilities = message['capabilities'];
+    _supportsSequencedAnswers =
+        capabilities is List &&
+        capabilities.contains(monkeyMuxAcpSequencedAnswerCapability);
     _supportsAgentHandoff =
         capabilities is List &&
         capabilities.contains(kAcpAgentHandoffCapability);
@@ -3814,6 +3833,18 @@ final class MonkeyMuxAcpTransport
             message: output!.message,
             byteLength: output.byteLength,
             isReplay: true,
+          ),
+        );
+      } else if (_supportsSequencedAnswers &&
+          data['id'] != null &&
+          data['method'] != null) {
+        // The exact sequence comes from the outer bridge frame. A provider
+        // cannot supply it in params, and a later event cannot replace it.
+        _deliverOutput(
+          AcpDecodedFrame(
+            message: output!.message,
+            byteLength: output.byteLength,
+            liveRequest: (generation: _generation, sequence: sequence),
           ),
         );
       } else {

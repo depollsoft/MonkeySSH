@@ -168,7 +168,7 @@ final class AcpJsonRpcNotification {
 /// A received JSON-RPC request that must be answered by the client.
 final class AcpJsonRpcServerRequest {
   AcpJsonRpcServerRequest._({
-    required int? responseGeneration,
+    required AcpLiveRequest? liveRequest,
     required this.byteLength,
     required this.id,
     required this.method,
@@ -178,7 +178,7 @@ final class AcpJsonRpcServerRequest {
     required Future<void> Function(int code, String message, Object? data)
     respondError,
     void Function(AcpJsonRpcServerRequest request)? onAnswered,
-  }) : _responseGeneration = responseGeneration,
+  }) : _liveRequest = liveRequest,
        _respond = respond,
        _respondError = respondError,
        _onAnswered = onAnswered;
@@ -198,7 +198,7 @@ final class AcpJsonRpcServerRequest {
   /// Complete request object.
   final AcpJsonMap raw;
 
-  final int? _responseGeneration;
+  final AcpLiveRequest? _liveRequest;
   final Future<void> Function(Object? result) _respond;
   final Future<void> Function(int code, String message, Object? data)
   _respondError;
@@ -563,6 +563,7 @@ final class AcpJsonRpcConnection {
       frame.byteLength,
       immutable: true,
       isReplay: frame.isReplay,
+      liveRequest: frame.liveRequest,
     );
   }
 
@@ -581,6 +582,7 @@ final class AcpJsonRpcConnection {
     int byteLength, {
     bool immutable = false,
     bool isReplay = false,
+    AcpLiveRequest? liveRequest,
   }) {
     if (message == null || message['jsonrpc'] != '2.0') {
       _protocolFailure(
@@ -614,9 +616,7 @@ final class AcpJsonRpcConnection {
         return;
       }
       final request = AcpJsonRpcServerRequest._(
-        responseGeneration: !isReplay && _transport is AcpLiveResponseTransport
-            ? _transport.responseGeneration
-            : null,
+        liveRequest: isReplay ? null : liveRequest,
         byteLength: byteLength,
         id: id,
         method: method,
@@ -743,19 +743,19 @@ final class AcpJsonRpcConnection {
       !_closed &&
       !request.isAnswered &&
       identical(_inboundRequests[request.id], request) &&
-      request._responseGeneration != null &&
+      request._liveRequest != null &&
       _transport is AcpLiveResponseTransport &&
-      _transport.responseGeneration == request._responseGeneration;
+      _transport.responseGeneration == request._liveRequest.generation;
 
   /// Answer without waiting behind another write or entering a reconnect
   /// queue. On refusal the request remains available for in-app review.
   bool tryRespondImmediately(AcpJsonRpcServerRequest request, Object result) {
     if (_writesPending != 0 || !canRespondImmediately(request)) return false;
-    final sent = (_transport as AcpLiveResponseTransport).tryWriteResponse({
-      'jsonrpc': '2.0',
-      'id': request.id,
-      'result': result,
-    }, maxPayloadBytes: maxFrameSize);
+    final sent = (_transport as AcpLiveResponseTransport).tryWriteResponse(
+      {'jsonrpc': '2.0', 'id': request.id, 'result': result},
+      request: request._liveRequest!,
+      maxPayloadBytes: maxFrameSize,
+    );
     if (sent) request._markAnswered();
     return sent;
   }

@@ -4766,6 +4766,33 @@ touch "$HOME/installed"
     expect(events, ['acquire', 'start:false', 'complete']);
   });
 
+  test(
+    'an older bridge cannot send notification answers as ordinary input',
+    () async {
+      final (:transport, :channel) = await _openHistoryTransport(
+        _DecodeDiagnostics(),
+      );
+      final connection = AcpJsonRpcConnection(transport: transport);
+      addTearDown(connection.close);
+      final pending = connection.serverRequests.first;
+      channel.addText(
+        _historyOutput(1, {
+          'jsonrpc': '2.0',
+          'method': 'session/request_permission',
+          'id': 1,
+        }),
+      );
+      final request = await pending;
+      expect(connection.canRespondImmediately(request), isFalse);
+      expect(connection.tryRespondImmediately(request, const {}), isFalse);
+      expect(request.isAnswered, isFalse);
+      expect(
+        channel.writes.map(_decodeFrame).map((m) => m['type']),
+        isNot(contains(anyOf('input', 'answer'))),
+      );
+    },
+  );
+
   for (final (method, result) in [
     (
       'session/request_permission',
@@ -4792,7 +4819,7 @@ touch "$HOME/installed"
               channel = _TestChannel(
                 onWrite: (text) {
                   final message = _decodeFrame(utf8.encode(text));
-                  if (message['type'] == 'input' && channels.length == 1) {
+                  if (message['type'] == 'answer' && channels.length == 1) {
                     throw StateError('write failed');
                   }
                   if (message['type'] != 'hello') return;
@@ -4803,6 +4830,7 @@ touch "$HOME/installed"
                       'bridgeId': _bridgeId,
                       'clientId': _otherBridgeId,
                       'canSend': true,
+                      'capabilities': ['sequenced_answer'],
                       'bridge': _metadata(nextSequence: channels.length - 1),
                     }),
                   );
@@ -4830,16 +4858,25 @@ touch "$HOME/installed"
         expect(connection.canRespondImmediately(original), isTrue);
         expect(connection.tryRespondImmediately(original, result), isFalse);
         expect(original.isAnswered, isFalse);
+        final attempted = channels.first.writes
+            .map(_decodeFrame)
+            .singleWhere((m) => m['type'] == 'answer');
+        expect(attempted['sequence'], 1);
         await _waitUntil(() => channels.length == 2 && transport.isConnected);
         expect(connection.canRespondImmediately(original), isFalse);
         // A peer took the original request while we were offline.
         expect(connection.withdrawInboundRequest(1), isTrue);
-        channels.last.addText(_historyOutput(2, request));
+        channels.last.addText(
+          _historyOutput(2, {
+            ...request,
+            'params': {'sessionId': 'replacement'},
+          }),
+        );
         await _waitUntil(() => received.length == 2);
         expect(connection.tryRespondImmediately(original, result), isFalse);
         final inputs = channels.last.writes
             .map(_decodeFrame)
-            .where((m) => m['type'] == 'input');
+            .where((m) => m['type'] == 'input' || m['type'] == 'answer');
         expect(inputs, isEmpty);
         // Don't jump a queued write or wait for it while authorization ages.
         final busy = connection.notify('session/test');
@@ -4851,6 +4888,8 @@ touch "$HOME/installed"
         expect(inputs, hasLength(1));
         expect(received.last.isAnswered, isFalse);
         expect(connection.tryRespondImmediately(received.last, result), isTrue);
+        expect(inputs.last['type'], 'answer');
+        expect(inputs.last['sequence'], 2);
         expect(inputs.last['data'], containsPair('result', result));
       },
     );

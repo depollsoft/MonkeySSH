@@ -2599,13 +2599,14 @@ const (
 // again. Any other response claims its request before the write, so a racing
 // provider cancellation cannot also answer it.
 func (b *acpBridge) claimClientResponse(envelope acpEnvelope) acpResponseClaim {
-	return b.claimClientResponseFrom(nil, envelope)
+	return b.claimClientResponseFrom(nil, envelope, 0)
 }
 
 // claimClientResponseFrom is claimClientResponse for an answer client sent.
 func (b *acpBridge) claimClientResponseFrom(
 	client *acpBridgeClient,
 	envelope acpEnvelope,
+	requestSequence uint64,
 ) acpResponseClaim {
 	if len(envelope.ID) == 0 || len(envelope.Method) > 0 {
 		return acpClaimForward
@@ -2613,6 +2614,21 @@ func (b *acpBridge) claimClientResponseFrom(
 	key := acpRequestKey(envelope.ID)
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	// Check the latest pinned request while holding the same lock that
+	// claims it. Another device may have answered and the provider reused
+	// this id while the response was in flight, even on a live channel.
+	if requestSequence != 0 {
+		var latest uint64
+		for i := len(b.replay) - 1; i >= 0; i-- {
+			if b.replay[i].pendingID == key {
+				latest = b.replay[i].message.Sequence
+				break
+			}
+		}
+		if latest != requestSequence {
+			return acpClaimDuplicate
+		}
+	}
 	if _, cancelled := b.cancelledRequests[key]; cancelled {
 		return acpClaimCancelled
 	}
@@ -3975,7 +3991,7 @@ func (b *acpBridge) handleAttach(
 		switch message.Type {
 		case "ack":
 			b.recordAck(clientID, message.Ack)
-		case "input":
+		case "input", "answer":
 			if b.clientInputRefused(clientID) {
 				b.enqueue(client, acpWireMessage{
 					Version: acpBridgeProtocolVersion,
@@ -4006,11 +4022,18 @@ func (b *acpBridge) handleAttach(
 				})
 				continue
 			}
-			if b.handleHandoffClientMessage(client, message.Data) ||
+			envelope := parseAcpEnvelope(message.Data)
+			var requestSequence uint64
+			if message.Type == "answer" {
+				// Never let an incomplete guarded answer become ordinary input.
+				if message.Sequence == 0 || len(envelope.ID) == 0 || len(envelope.Method) != 0 || len(envelope.Result) == 0 {
+					continue
+				}
+				requestSequence = message.Sequence
+			} else if b.handleHandoffClientMessage(client, message.Data) ||
 				b.handleHandoffChildInput(message.Data) {
 				continue
 			}
-			envelope := parseAcpEnvelope(message.Data)
 			if b.handleMcpUiClientRequest(client, message.Data, envelope) {
 				continue
 			}
@@ -4019,7 +4042,7 @@ func (b *acpBridge) handleAttach(
 				b.publish("output", response, "", nil)
 				continue
 			}
-			switch b.claimClientResponseFrom(client, envelope) {
+			switch b.claimClientResponseFrom(client, envelope, requestSequence) {
 			case acpClaimCancelled:
 				// The provider already received -32800 for this request.
 				b.observeClientMessage(envelope)

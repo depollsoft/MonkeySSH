@@ -43,8 +43,21 @@ const _always = {
 };
 const _text = {'type': 'string', 'minLength': 2, 'maxLength': 12};
 
-class _Agent extends FakeAcpTransport implements AcpLiveResponseTransport {
+class _Agent extends FakeAcpTransport
+    implements AcpLiveResponseTransport, AcpDecodedTransport {
   int replyCount = 0;
+  int sequence = 0;
+
+  @override
+  Stream<AcpDecodedFrame> get incomingFrames => incoming.map(
+    (bytes) => AcpDecodedFrame(
+      message: jsonDecode(utf8.decode(bytes)) as Map<String, Object?>,
+      byteLength: bytes.length,
+      liveRequest: responseGeneration == null
+          ? null
+          : (generation: responseGeneration!, sequence: ++sequence),
+    ),
+  );
 
   @override
   int? responseGeneration = 1;
@@ -52,6 +65,7 @@ class _Agent extends FakeAcpTransport implements AcpLiveResponseTransport {
   @override
   bool tryWriteResponse(
     Map<String, Object?> response, {
+    required AcpLiveRequest request,
     required int maxPayloadBytes,
   }) {
     unawaited(write(utf8.encode(jsonEncode(response))));
@@ -689,6 +703,21 @@ void main() {
           ]);
           expect(agent.replyCount, 1);
           expect(agent.responses.keys, ['1']);
+        },
+      );
+
+      test(
+        'an unsequenced bridge permits only Open for approvals and replies',
+        () async {
+          agent.responseGeneration = null;
+          await permission();
+          final approval = latest();
+          expectButtons(AcpNotificationButtons.review);
+          await question();
+          expectButtons(AcpNotificationButtons.review);
+          await tap('acp.allow', target: approval);
+          await tap('acp.reply', input: 'yes');
+          expect(agent.responses, isEmpty);
         },
       );
 

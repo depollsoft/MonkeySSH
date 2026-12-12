@@ -28,6 +28,10 @@ const monkeyMuxAcpSharedAttachCapability = 'shared_attach';
 /// prompts and sends from it, and a client when it queues prompts there.
 const monkeyMuxAcpSharedQueueCapability = 'shared_queue';
 
+/// The bridge will check an answer's original output sequence atomically
+/// with its JSON-RPC id before letting it through to the provider.
+const monkeyMuxAcpSequencedAnswerCapability = 'sequenced_answer';
+
 /// Helper failure message for a locked Cursor Agent login keychain.
 ///
 /// Mirrors `errCursorAgentKeychainLocked` in `remote/monkeymux/acp_bridge.go`;
