@@ -701,6 +701,52 @@ void registerDomainServicesAcpSessionManagerSuggestionsCursorsTests() {
       expect(message.startedAt, time);
     });
 
+    test('joining a workspace chat before Codex echoes its initial prompt '
+        'shows the prompt once', () async {
+      connector
+        ..bridges.add('busy-bridge')
+        ..inFlightTurns = 1;
+      final launched = await manager.reconnectSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.codex,
+        bridgeId: 'busy-bridge',
+        acpSessionId: 'running',
+        cwd: '/repo',
+      );
+      final key = (launched as AcpSessionLaunchStarted).key;
+      final agent = connector.agents[key.bridgeId]!;
+      const prompt = {
+        'sessionUpdate': 'user_message_chunk',
+        'content': {'type': 'text', 'text': 'Review this change'},
+      };
+      // The bridge already forwarded the prompt. Its replay precedes the
+      // provider's live echo and session/prompt acknowledgement.
+      agent
+        ..push(key.acpSessionId, {
+          ...prompt,
+          'messageId': 'monkeymux-input-busy-bridge-1',
+        }, replayed: true)
+        ..push(key.acpSessionId, {...prompt, 'messageId': 'codex-1'})
+        ..push(key.acpSessionId, {
+          'sessionUpdate': 'agent_message_chunk',
+          'messageId': 'reply',
+          'content': {'type': 'text', 'text': 'Looking now'},
+        });
+      await _pump();
+
+      final messages = manager.state
+          .byKeyValue(key.value)!
+          .timeline
+          .entries
+          .whereType<AcpMessageEntry>();
+      expect(messages.map((entry) => entry.messageId), ['codex-1', 'reply']);
+      expect(
+        (messages.first.content.single as AcpTextContent).text,
+        'Review this change',
+      );
+      expect(messages.first.startedAt, isNotNull);
+    });
+
     test('leaves a bridge-replayed message untimed', () async {
       final time = DateTime(2026, 11, 29, 21, 42);
       final timed = build(connector, clock: () => time);
