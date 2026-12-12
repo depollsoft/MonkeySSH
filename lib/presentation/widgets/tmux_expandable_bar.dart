@@ -1575,6 +1575,9 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
     if (_isSidebar) {
       return;
     }
+    if (!_expanded && _dragOffset == 0 && details.delta.dy < 0) {
+      widget.onOverlayOpening?.call();
+    }
     setState(() {
       _dragOffset += _expanded ? details.delta.dy : -details.delta.dy;
       _dragOffset = _dragOffset.clamp(0.0, 300.0);
@@ -1588,6 +1591,10 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
     final velocity = details.primaryVelocity ?? 0;
     final shouldExpand = !_expanded && (velocity < -200 || _dragOffset > 60);
     final shouldCollapse = _expanded && (velocity > 200 || _dragOffset > 60);
+    // A quick fling can open the panel without a drag update.
+    if (shouldExpand && _dragOffset == 0) {
+      widget.onOverlayOpening?.call();
+    }
     final wasArranging = _arranging;
     if (shouldCollapse) {
       _reorderCoordinator.reset();
@@ -2001,9 +2008,6 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
         child: child,
       ),
       child: GestureDetector(
-        onVerticalDragStart: _expanded
-            ? null
-            : (_) => widget.onOverlayOpening?.call(),
         onVerticalDragUpdate: _arranging ? null : _onVerticalDragUpdate,
         onVerticalDragEnd: _arranging ? null : _onVerticalDragEnd,
         child: Material(

@@ -15789,26 +15789,76 @@ void registerTerminalScreenTests({required int partIndex}) {
         expect(find.byType(AgentChatScreen), findsNothing);
       }
 
+      Future<EditableTextState> selectComposerDraft(WidgetTester tester) async {
+        await pumpNativeChatOverShell(tester);
+        final field = find.byKey(const ValueKey('acp-composer-field'));
+        await tester.enterText(field, 'Hello');
+        await _settle(tester);
+        final editable = tester.state<EditableTextState>(
+          find.descendant(of: field, matching: find.byType(EditableText)),
+        );
+        await tester.longPressAt(
+          tester.getTopLeft(field) + const Offset(10, 10),
+        );
+        await _settle(tester);
+        final draft = editable.textEditingValue;
+        expect(draft.selection.textInside(draft.text), 'Hello');
+        expect(editable.selectionOverlay!.toolbarIsVisible, isTrue);
+        expect(editable.selectionOverlay!.handlesAreVisible, isTrue);
+        return editable;
+      }
+
+      testWidgets(
+        'swiping down on closed MonkeyMux keeps composer selection controls',
+        (tester) async {
+          final editable = await selectComposerDraft(tester);
+          final handle = find.byKey(const ValueKey('tmux-handle-bar'));
+          await tester.drag(handle, const Offset(0, 100));
+          await _settle(tester);
+
+          expect(
+            find.byKey(const ValueKey('tmux-terminal-dismiss-region')),
+            findsNothing,
+          );
+          expect(editable.selectionOverlay!.toolbarIsVisible, isTrue);
+          expect(editable.selectionOverlay!.handlesAreVisible, isTrue);
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.android),
+      );
+
+      testWidgets('flinging open MonkeyMux hides composer selection controls', (
+        tester,
+      ) async {
+        final editable = await selectComposerDraft(tester);
+        final handle = find.byKey(const ValueKey('tmux-handle-bar'));
+        final gesture = await tester.startGesture(tester.getCenter(handle));
+        // Lift as soon as the drag is recognized, before any drag update.
+        await gesture.moveBy(
+          const Offset(0, -10),
+          timeStamp: const Duration(milliseconds: 5),
+        );
+        await gesture.moveBy(
+          const Offset(0, -25),
+          timeStamp: const Duration(milliseconds: 10),
+        );
+        await gesture.up(timeStamp: const Duration(milliseconds: 15));
+        await _settle(tester);
+
+        expect(
+          find.byKey(const ValueKey('tmux-terminal-dismiss-region')),
+          findsOneWidget,
+        );
+        expect(editable.selectionOverlay!.toolbarIsVisible, isFalse);
+        expect(editable.selectionOverlay!.handlesAreVisible, isFalse);
+      }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
       for (final drag in [false, true]) {
         testWidgets(
           '${drag ? 'Dragging' : 'Tapping'} open MonkeyMux hides the composer '
           'selection controls but keeps focus',
           (tester) async {
-            await pumpNativeChatOverShell(tester);
-            final field = find.byKey(const ValueKey('acp-composer-field'));
-            await tester.enterText(field, 'Hello');
-            await _settle(tester);
-            final editable = tester.state<EditableTextState>(
-              find.descendant(of: field, matching: find.byType(EditableText)),
-            );
-            await tester.longPressAt(
-              tester.getTopLeft(field) + const Offset(10, 10),
-            );
-            await _settle(tester);
+            final editable = await selectComposerDraft(tester);
             final draft = editable.textEditingValue;
-            expect(draft.selection.textInside(draft.text), 'Hello');
-            expect(editable.selectionOverlay!.toolbarIsVisible, isTrue);
-            expect(editable.selectionOverlay!.handlesAreVisible, isTrue);
 
             final handle = find.byKey(const ValueKey('tmux-handle-bar'));
             if (drag) {
