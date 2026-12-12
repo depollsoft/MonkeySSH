@@ -1,4 +1,22 @@
 import Foundation
+import UniformTypeIdentifiers
+
+/// Select one representation without treating a file URL as the file's bytes.
+enum ShareSource: Equatable {
+  case file(UTType), fileURL, link, text
+
+  static func choose(_ types: [UTType], name: String?) -> ShareSource? {
+    let isFile = types.contains { $0.conforms(to: .fileURL) }
+    let hasExtension = !(name.map { ($0 as NSString).pathExtension } ?? "").isEmpty
+    if let image = types.first(where: { $0.conforms(to: .image) }) { return .file(image) }
+    let data = types.first { $0.conforms(to: .data) && !$0.conforms(to: .url) }
+    if isFile { return data.map(Self.file) ?? .fileURL }
+    if let data, hasExtension && !data.conforms(to: .html) { return .file(data) }
+    if types.contains(where: { $0.conforms(to: .url) }) { return .link }
+    if types.contains(where: { $0.conforms(to: .plainText) }) { return .text }
+    return data.map(Self.file)
+  }
+}
 
 /// One atomic record per share. No provider-supplied path is used for storage or deletion.
 struct SharedItem: Codable {
@@ -9,18 +27,27 @@ struct SharedItem: Codable {
   let bytes: Data?
 
   init(text: String) throws {
-    guard !text.isEmpty, text.utf8.count <= 64 * 1024 else { throw ShareError.invalid }
+    guard text.utf8.count <= 64 * 1024,
+      !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw ShareError.invalid }
     self.text = text
     name = nil
     mime = nil
     bytes = nil
   }
 
-  init(file: URL, suggestedName: String?, mimeType: String?) throws {
-    text = nil
-    name = (suggestedName?.isEmpty == false ? suggestedName : nil) ?? file.lastPathComponent
+  init(file: URL, suggestedName: String?, mimeType: String?, caption: String? = nil) throws {
+    text = try caption.map { try SharedItem(text: $0) }.flatMap { $0.text }
+    let original = (suggestedName?.isEmpty == false ? suggestedName : nil) ?? file.lastPathComponent
+    let trimmed = original.trimmingCharacters(in: .whitespaces)
+    let unsafe = CharacterSet.controlCharacters
+      .union(CharacterSet(charactersIn: "/\\"))
+      .union(CharacterSet(charactersIn: "\u{202A}"..."\u{202E}"))
+      .union(CharacterSet(charactersIn: "\u{2066}"..."\u{2069}"))
+    guard trimmed != ".", trimmed != "..",
+      trimmed.rangeOfCharacter(from: unsafe) == nil else { throw ShareError.invalid }
+    name = trimmed.isEmpty || trimmed.utf8.count > 255
+      ? "attachment" : trimmed.replacingOccurrences(of: ":", with: "_")
     mime = mimeType
-    guard (name?.utf8.count ?? 0) <= 255 else { throw ShareError.invalid }
     bytes = try Self.read(file, limit: Self.maxBytes)
   }
 
@@ -60,7 +87,7 @@ struct ShareInbox {
   }
 
   // Coordinate the read/remove pair with concurrent extension invocations.
-  private func access<T>(now: Date? = nil, _ action: ([URL]) throws -> T) throws -> T {
+  private func access<T>(now: Date? = nil, _ action: ([(URL, Date)]) throws -> T) throws -> T {
     let files = FileManager.default
     try files.createDirectory(at: directory, withIntermediateDirectories: true)
     var error: NSError?
@@ -80,7 +107,7 @@ struct ShareInbox {
           }
           records.append((url, date))
         }
-        return try action(records.sorted { $0.1 < $1.1 }.map { $0.0 })
+        return try action(records.sorted { $0.1 < $1.1 })
       }
     }
     if let error { throw error }
@@ -107,18 +134,26 @@ struct ShareInbox {
     try access(now: now) { _ in }
   }
 
-  func take() throws -> SharedItem? {
-    try access() { records in
-      guard let url = records.first else { return nil }
-      let data: Data
-      do {
-        data = try SharedItem.read(url, limit: SharedItem.maxBytes + 256 * 1024)
-      } catch ShareError.invalid {
+  func take() throws -> (item: SharedItem, remainingMs: Int)? {
+    try access { records in
+      for (url, date) in records {
+        let data: Data
+        do {
+          data = try SharedItem.read(url, limit: SharedItem.maxBytes + 256 * 1024)
+        } catch ShareError.invalid {
+          try FileManager.default.removeItem(at: url)
+          continue
+        }
         try FileManager.default.removeItem(at: url)
-        throw ShareError.invalid
+        // A consumed, malformed record must not strand later records. Real
+        // I/O failures above still propagate, without spinning on retries.
+        guard let item = try? PropertyListDecoder().decode(SharedItem.self, from: data) else {
+          continue
+        }
+        let remaining = Self.lifetime - max(0, Date().timeIntervalSince(date))
+        if remaining > 0 { return (item, Int(remaining * 1000)) }
       }
-      try FileManager.default.removeItem(at: url)
-      return try PropertyListDecoder().decode(SharedItem.self, from: data)
+      return nil
     }
   }
 }

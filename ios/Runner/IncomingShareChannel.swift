@@ -5,7 +5,7 @@ import Foundation
 final class IncomingShareChannel {
   private let channel: FlutterMethodChannel
   private let worker = DispatchQueue(label: "xyz.depollsoft.monkeyssh.incoming-share")
-  private var token: Int32 = 0
+  private var token = NOTIFY_TOKEN_INVALID
 
   init(_ registrar: FlutterPluginRegistrar) {
     channel = FlutterMethodChannel(
@@ -26,11 +26,11 @@ final class IncomingShareChannel {
       }
       self?.worker.async {
         do {
-          guard let item = try ShareInbox.shared().take() else {
+          guard let (item, remainingMs) = try ShareInbox.shared().take() else {
             DispatchQueue.main.async { result(nil) }
             return
           }
-          var payload: [String: Any] = [:]
+          var payload: [String: Any] = ["remainingMs": remainingMs]
           payload["text"] = item.text
           payload["name"] = item.name
           payload["mime"] = item.mime
@@ -49,5 +49,7 @@ final class IncomingShareChannel {
     worker.async { try? ShareInbox.shared().prune() }
   }
 
-  deinit { notify_cancel(token) }
+  deinit {
+    if notify_is_valid_token(token) { notify_cancel(token) }
+  }
 }

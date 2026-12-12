@@ -15,12 +15,13 @@ final class ShareViewController: UIViewController {
     view.backgroundColor = .systemBackground
     let title = UILabel()
     title.font = .preferredFont(forTextStyle: .headline)
-    title.text = "Share with MonkeySSH"
-    message.text = "Save on this device, then open MonkeySSH within an hour to choose a destination. Nothing is sent automatically."
+    let app = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "MonkeySSH"
+    title.text = "Share with \(app)"
+    message.text = "Save on this device, then open \(app) within an hour to choose a destination. Nothing is sent automatically."
     message.numberOfLines = 0
     message.textAlignment = .center
     save.configuration = .filled()
-    save.setTitle("Save for MonkeySSH", for: .normal)
+    save.setTitle("Save for \(app)", for: .normal)
     save.addTarget(self, action: #selector(saveShare), for: .touchUpInside)
     cancel.setTitle("Cancel", for: .normal)
     cancel.addTarget(self, action: #selector(cancelShare), for: .touchUpInside)
@@ -44,26 +45,62 @@ final class ShareViewController: UIViewController {
   }
 
   @objc private func saveShare() {
-    save.isEnabled = false
     let items = extensionContext?.inputItems as? [NSExtensionItem] ?? []
     let providers = items.flatMap { $0.attachments ?? [] }
-    guard providers.count == 1, let provider = providers.first else {
+    guard (1...2).contains(providers.count) else {
       message.text = "Share one item at a time."
       return
     }
-    let types = provider.registeredTypeIdentifiers.compactMap { UTType($0) }
-    let file = types.contains { $0.conforms(to: .fileURL) }
-    if !file && types.contains(where: { $0.conforms(to: .url) }) {
-      loading = provider.loadObject(ofClass: NSURL.self) { [weak self] value, _ in
-        let url = value as? URL
-        self?.finish(url.flatMap { $0.isFileURL ? nil : try? SharedItem(text: $0.absoluteString) })
+    let sources = providers.map { provider in
+      ShareSource.choose(provider.registeredTypeIdentifiers.compactMap { UTType($0) },
+                         name: provider.suggestedName)
+    }
+    let caption = providers.count == 2 ? sources.firstIndex(of: .text) : nil
+    let index = caption == 0 ? 1 : 0
+    guard let source = sources[index], providers.count == 1 || (caption != nil && source != .text) else {
+      message.text = "Share one file or link, optionally with text."
+      return
+    }
+    save.isEnabled = false
+    isModalInPresentation = true
+    let provider = providers[index]
+    if let caption {
+      loading = providers[caption].loadObject(ofClass: NSString.self) { [weak self] value, _ in
+        let text = value as? String
+        DispatchQueue.main.async {
+          guard let self, !self.cancelled else { return }
+          guard let text else { self.finish(nil); return }
+          self.load(source, from: provider, caption: text)
+        }
       }
-    } else if !file && types.contains(where: { $0.conforms(to: .plainText) }) {
+    } else {
+      load(source, from: provider, caption: nil)
+    }
+  }
+
+  private func load(_ source: ShareSource, from provider: NSItemProvider, caption: String?) {
+    switch source {
+    case .link:
+      loading = provider.loadObject(ofClass: NSURL.self) { [weak self] value, _ in
+        guard let url = value as? URL, !url.isFileURL else { self?.finish(nil); return }
+        let text = [caption, url.absoluteString].compactMap { $0 }.joined(separator: "\n")
+        self?.finish(try? SharedItem(text: text))
+      }
+    case .text:
       loading = provider.loadObject(ofClass: NSString.self) { [weak self] value, _ in
         self?.finish((value as? String).flatMap { try? SharedItem(text: $0) })
       }
-    } else if let type = types.first(where: { $0.conforms(to: .data) && !$0.conforms(to: .url) })
-      ?? (file ? .fileURL : nil) {
+    case .fileURL:
+      // Only follow a file reference with an explicit sandbox extension.
+      // Never dereference a sender-provided path using our own privileges.
+      provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier) { [weak self] value, _ in
+        guard let url = value as? URL, url.isFileURL, url.startAccessingSecurityScopedResource()
+        else { self?.finish(nil); return }
+        defer { url.stopAccessingSecurityScopedResource() }
+        let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType
+        self?.finish(try? SharedItem(file: url, suggestedName: nil, mimeType: mime, caption: caption))
+      }
+    case .file(let type):
       var suggested = provider.suggestedName
       if let original = suggested, !original.isEmpty, !original.contains("."),
         let suffix = type.preferredFilenameExtension {
@@ -73,11 +110,9 @@ final class ShareViewController: UIViewController {
       loading = provider.loadFileRepresentation(forTypeIdentifier: type.identifier) { [weak self] url, _ in
         // The provider revokes this temporary file when this callback returns.
         self?.finish(url.flatMap {
-          try? SharedItem(file: $0, suggestedName: name, mimeType: type.preferredMIMEType)
+          try? SharedItem(file: $0, suggestedName: name, mimeType: type.preferredMIMEType, caption: caption)
         })
       }
-    } else {
-      finish(nil)
     }
   }
 
@@ -85,6 +120,8 @@ final class ShareViewController: UIViewController {
     DispatchQueue.main.async { [weak self] in
       guard let self, !self.cancelled else { return }
       guard let item else {
+        self.save.isEnabled = true
+        self.isModalInPresentation = false
         self.message.text = "Couldn’t read this item. Share one file up to 10 MB or text up to 64 KB."
         return
       }
@@ -102,6 +139,8 @@ final class ShareViewController: UIViewController {
           case .failure:
             self.message.text = "Couldn’t save this item. Open MonkeySSH to review pending shares and try again."
             self.cancel.isEnabled = true
+            self.save.isEnabled = true
+            self.isModalInPresentation = false
           }
         }
       }
