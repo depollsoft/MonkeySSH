@@ -60,6 +60,16 @@ abstract interface class AcpDecodedOutputTransport implements AcpTransport {
   Future<void> writePreparedMessage(Object prepared);
 }
 
+/// A writer that can submit an answer on the current channel synchronously.
+/// A failed write must never queue the answer for a future connection.
+abstract interface class AcpLiveResponseTransport implements AcpTransport {
+  /// Changes on every reattachment. Null while detached or replaying.
+  int? get responseGeneration;
+
+  /// Returns false if this response cannot be sent immediately.
+  bool tryWriteResponse(AcpJsonMap response, {required int maxPayloadBytes});
+}
+
 /// Optional stream of remote browser-open URLs intercepted during an active
 /// authentication request (for example via MonkeyMux's `$BROWSER`/`open`
 /// shims).

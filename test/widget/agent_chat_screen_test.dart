@@ -40,10 +40,12 @@ import 'package:monkeyssh/domain/models/terminal_theme.dart';
 import 'package:monkeyssh/domain/models/terminal_themes.dart';
 import 'package:monkeyssh/domain/services/acp_concurrency_policy.dart';
 import 'package:monkeyssh/domain/services/acp_handoff_service.dart';
+import 'package:monkeyssh/domain/services/acp_lifecycle_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/git_working_tree_service.dart';
 import 'package:monkeyssh/domain/services/host_agent_features_service.dart';
 import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
+import 'package:monkeyssh/domain/services/local_notification_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
@@ -203,8 +205,11 @@ class _SteeringChatManager extends FakeAcpSessionManager {
   }
 }
 
+class _NotificationLifecycle extends Mock implements AcpLifecycleService {}
+
 Widget _wrap(
   FakeAcpSessionManager manager, {
+  Map<String, String>? routeArguments,
   Size size = const Size(390, 800),
   AcpSessionKey? routeKey,
   bool hasActiveSshSession = false,
@@ -307,7 +312,15 @@ Widget _wrap(
     child: MaterialApp(
       navigatorKey: navigatorKey,
       theme: theme,
-      home: keyboardInset == null
+      onGenerateRoute: routeArguments == null
+          ? null
+          : (_) => MaterialPageRoute<void>(
+              settings: RouteSettings(arguments: routeArguments),
+              builder: (_) => media(mediaViewInsets),
+            ),
+      home: routeArguments != null
+          ? null
+          : keyboardInset == null
           ? media(mediaViewInsets)
           : ValueListenableBuilder<double>(
               valueListenable: keyboardInset,
@@ -992,6 +1005,64 @@ void main() {
       lessThan(tester.getTopLeft(copilotReply).dy),
     );
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a notification scrolls to the matching pending card', (
+    tester,
+  ) async {
+    final key = fakeAcpKey();
+    final manager = FakeAcpSessionManager(
+      sessions: [
+        fakeAcpSession(
+          key: key,
+          pendingPermissions: [
+            for (var index = 0; index < 8; index++)
+              AcpPendingPermission(
+                requestKey: 'request-$index',
+                sessionId: key.acpSessionId,
+                toolCallId: 'tool-$index',
+                title: 'Task $index',
+                options: const [
+                  AcpPermissionOption(
+                    id: 'once',
+                    name: 'Allow once',
+                    kind: AcpPermissionOptionKind.allowOnce,
+                  ),
+                ],
+                requestedAt: DateTime(2026),
+              ),
+          ],
+        ),
+      ],
+    );
+    addTearDown(manager.dispose);
+    const reference = '11111111-2222-3333-4444-555555555555';
+    final location = buildAcpNotificationLocation(
+      AcpNotificationPayload(
+        hostId: key.hostId,
+        providerId: key.providerId,
+        bridgeId: key.bridgeId,
+        acpSessionId: key.acpSessionId,
+        kind: AcpNotificationKind.permission,
+        requestRef: reference,
+      ),
+    );
+    final lifecycle = _NotificationLifecycle();
+    when(() => lifecycle.takeNotificationCard(key, reference))
+        .thenReturn('session:${key.acpSessionId}:request-5');
+    await tester.pumpWidget(
+      _wrap(
+        manager,
+        embedded: true,
+        connectOnMount: false,
+        routeArguments: Uri.parse(location).queryParameters,
+        overrides: [acpLifecycleServiceProvider.overrideWithValue(lifecycle)],
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Allow Task 5?').hitTestable(), findsOneWidget);
+    expect(find.text('Allow Task 0?').hitTestable(), findsNothing);
+    verify(() => lifecycle.takeNotificationCard(key, reference)).called(1);
   });
 
   testWidgets('a subagent request names it by its title, else its '

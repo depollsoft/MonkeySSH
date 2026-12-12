@@ -1722,6 +1722,23 @@ class AcpSessionManager {
   Future<void> setModel(AcpSessionKey key, String modelId) =>
       _requireController(key).setModel(modelId);
 
+  /// A transient gap in published chat state is not proof of withdrawal.
+  /// Only a live registry for that exact session can confirm the decision left.
+  bool notificationDecisionEnded(AcpSessionKey key, String decisionKey) {
+    final controller = _controllers[key.value];
+    if (controller == null ||
+        controller.state.key != key ||
+        !controller._holdsAttachment ||
+        controller.attachment.isTerminated ||
+        !controller.attachment.isTransportConnected) {
+      return false;
+    }
+    final service = controller.attachment.capabilityService;
+    return service != null &&
+        !service.isClosed &&
+        service.registry.forDecision(decisionKey) == null;
+  }
+
   /// The exact, unanswered request on this session's live writer. Unlike a
   /// chat reopening after a handoff, a notification must never follow a
   /// successor, borrow a replacement's requests, or acquire an input lease.
@@ -1747,7 +1764,9 @@ class AcpSessionManager {
     if (service == null || service.isClosed) return null;
     final pending = service.registry.forDecision(decisionKey);
     if (pending == null ||
-        pending.request.isAnswered ||
+        !controller.attachment.client.connection.canRespondImmediately(
+          pending.request,
+        ) ||
         pending.sessionId != key.acpSessionId ||
         key.acpSessionId.isEmpty ||
         (pending is cap.AcpPendingElicitation &&
@@ -1755,6 +1774,58 @@ class AcpSessionManager {
       return null;
     }
     return pending;
+  }
+
+  /// Synchronously answers just this decision. A transport that can only
+  /// queue writes may be used from the chat, never from a notification.
+  bool tryAnswerNotification(
+    AcpSessionKey key,
+    cap.AcpPendingClientRequest pending, {
+    AcpPermissionOption? option,
+    Map<String, String>? content,
+  }) {
+    if (!identical(
+      liveNotificationRequest(key, pending.decisionKey),
+      pending,
+    )) {
+      return false;
+    }
+    final attachment = _controllers[key.value]!.attachment;
+    final AcpJsonMap result;
+    switch (pending) {
+      case cap.AcpPendingPermission(:final permission):
+        if (option == null ||
+            !permission.options.contains(option) ||
+            (option.kind != AcpPermissionOptionKind.allowOnce &&
+                option.kind != AcpPermissionOptionKind.rejectOnce)) {
+          return false;
+        }
+        result = {'outcome': AcpSelectedPermissionOutcome(option.id).toJson()};
+      case cap.AcpPendingElicitation(:final elicitation):
+        if (content == null ||
+            elicitation is! AcpFormElicitation ||
+            !elicitation.canSubmit ||
+            elicitation.validateContent(content).isNotEmpty) {
+          return false;
+        }
+        result = {'action': 'accept', 'content': content};
+      case cap.AcpPendingFileWrite():
+        return false;
+    }
+    if (!attachment.client.connection.tryRespondImmediately(
+      pending.request,
+      result,
+    )) {
+      return false;
+    }
+    final registry = attachment.capabilityService!.registry;
+    if (identical(registry.forDecision(pending.decisionKey), pending)) {
+      registry.remove(pending.id);
+    }
+    if (pending is cap.AcpPendingPermission) {
+      _telemetry.permissionOutcome(outcome: 'selected');
+    }
+    return true;
   }
 
   /// Answers a pending permission request with [optionId].

@@ -44,7 +44,7 @@ class _RecordingAcpNotificationService extends LocalNotificationService {
       >[];
 
   @override
-  Future<void> showAcpNotification({
+  Future<bool> showAcpNotification({
     required int notificationId,
     required String title,
     required String body,
@@ -59,6 +59,7 @@ class _RecordingAcpNotificationService extends LocalNotificationService {
       body: body,
       payload: payload,
     ));
+    return true;
   }
 }
 

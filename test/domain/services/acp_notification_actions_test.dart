@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:clock/clock.dart' as time;
 import 'package:drift/native.dart';
@@ -16,8 +17,10 @@ import 'package:monkeyssh/domain/services/acp_lifecycle_service.dart';
 import 'package:monkeyssh/domain/services/acp_notification_buttons.dart';
 import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
+import 'package:monkeyssh/domain/services/acp_transport.dart';
 import 'package:monkeyssh/domain/services/app_permission_service.dart';
 import 'package:monkeyssh/domain/services/local_notification_service.dart';
+import 'package:monkeyssh/domain/services/monkeymux_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 
 import '../../helpers/acp_test_fakes.dart';
@@ -40,8 +43,20 @@ const _always = {
 };
 const _text = {'type': 'string', 'minLength': 2, 'maxLength': 12};
 
-class _Agent extends FakeAcpTransport {
+class _Agent extends FakeAcpTransport implements AcpLiveResponseTransport {
   int replyCount = 0;
+
+  @override
+  int? responseGeneration = 1;
+
+  @override
+  bool tryWriteResponse(
+    Map<String, Object?> response, {
+    required int maxPayloadBytes,
+  }) {
+    unawaited(write(utf8.encode(jsonEncode(response))));
+    return true;
+  }
 
   @override
   Future<void> write(List<int> bytes) {
@@ -56,6 +71,40 @@ void main() {
   final messenger =
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
 
+  // Pin the native boundaries the mocked Flutter channels cannot exercise.
+  test(
+    'Android keeps the receiver private and routing out of listener extras',
+    () {
+      final manifest = File('android/app/src/main/AndroidManifest.xml')
+          .readAsStringSync();
+      expect(
+        manifest,
+        matches(
+          RegExp(
+            r'<receiver\s+android:name="\.AcpNotificationReceiver"\s+android:exported="false"',
+          ),
+        ),
+      );
+      final source = File(
+        'android/app/src/main/kotlin/xyz/depollsoft/monkeyssh/AcpNotificationReceiver.kt',
+      ).readAsStringSync();
+      expect(source, contains('setAuthenticationRequired(true)'));
+      expect(
+        source,
+        contains('!lock.isKeyguardLocked && !lock.isDeviceLocked'),
+      );
+      expect(source, contains('PendingIntent.FLAG_ONE_SHOT'));
+      expect(source, isNot(contains('PendingIntent.FLAG_UPDATE_CURRENT')));
+      expect(source, isNot(contains('.extras.putString("payload"')));
+    },
+  );
+
+  test('iOS rechecks data availability on the live application engine', () {
+    final source = File('ios/Runner/AppDelegate.swift').readAsStringSync();
+    expect(source, contains(_actions.name));
+    expect(source, contains('UIApplication.shared.isProtectedDataAvailable'));
+  });
+
   for (final platform in [TargetPlatform.android, TargetPlatform.iOS]) {
     group(platform.name, () {
       final android = platform == TargetPlatform.android;
@@ -67,6 +116,8 @@ void main() {
       late _Agent agent;
       late List<Map<Object?, Object?>> shown;
       late List<AcpNotificationPayload> opened;
+      late List<MethodCall> updates;
+      late StreamController<MonkeyMuxSessionWindowState> windows;
       late bool authEnabled;
       late bool authKnownOff;
       late bool unlocked;
@@ -86,18 +137,29 @@ void main() {
         authKnownOff = unlocked = connected = allowed = nativeActions = true;
         shown = [];
         opened = [];
+        updates = [];
+        windows = StreamController<MonkeyMuxSessionWindowState>.broadcast();
+        addTearDown(windows.close);
         launch = null;
         unlockCheck = null;
         answerPermissionChannel((_) async => AppPermissionStatus.granted.name);
         messenger
           ..setMockMethodCallHandler(_plugin, (call) async {
             if (call.method == 'getNotificationAppLaunchDetails') return launch;
+            if (call.method == 'getActiveNotifications') {
+              return shown.isEmpty ? [] : [shown.last];
+            }
+            if (call.method == 'cancel') updates.add(call);
             if (call.method == 'show') shown.add(call.arguments as Map);
             return true;
           })
           ..setMockMethodCallHandler(_actions, (call) async {
             if (call.method == 'isDeviceUnlocked') {
               return unlockCheck == null ? unlocked : await unlockCheck!.future;
+            }
+            if (call.method == 'remove' || call.method == 'review') {
+              updates.add(call);
+              return null;
             }
             expect(call.method, 'show');
             if (nativeActions) shown.add(call.arguments as Map);
@@ -119,6 +181,7 @@ void main() {
           sessionManager: manager,
           hasActiveSshSession: (_) => connected,
           notificationService: service,
+          windowStates: windows.stream,
           isAuthEnabled: () async => authEnabled,
           isAuthUnconfigured: () => authKnownOff,
           resolveNotificationPrefs: (_) async =>
@@ -151,13 +214,14 @@ void main() {
       Future<void> permission({
         Object id = 'private-wire-id',
         String tool = 'tool',
+        String? kind = 'execute',
         List<Map<String, Object?>> options = const [_always, _allow, _deny],
       }) async {
         agent.request(id, 'session/request_permission', {
           'sessionId': key.acpSessionId,
           'toolCall': {
             'toolCallId': tool,
-            'kind': 'execute',
+            'kind': ?kind,
             'title': 'Private title',
             'rawInput': {'command': 'Private command'},
           },
@@ -169,6 +233,7 @@ void main() {
       Future<void> question({
         Object id = 'question',
         Map<String, Object?> fields = const {'note': _text},
+        Map<String, Object?> schema = const {},
       }) async {
         agent.request(id, 'elicitation/create', {
           'sessionId': key.acpSessionId,
@@ -178,6 +243,7 @@ void main() {
             'type': 'object',
             'properties': fields,
             'required': fields.keys.toList(),
+            ...schema,
           },
         });
         await pumpAcpEventLoop();
@@ -221,7 +287,7 @@ void main() {
       // Inject the actual native callbacks, including the Android distinction
       // between a private receiver and the externally launchable activity.
       Future<void> tap(
-        String action, {
+        String? action, {
         AcpNotificationPayload? target,
         String? input,
         bool foreground = false,
@@ -239,7 +305,7 @@ void main() {
             if (receiver) 'action': action else 'actionId': action,
             'input': input,
             'payload': payload.encode(),
-            'notificationResponseType': 1,
+            'notificationResponseType': action == null ? 0 : 1,
           },
         );
         await messenger.handlePlatformMessage(
@@ -283,7 +349,7 @@ void main() {
         await tap('acp.allow', target: old);
         expect(agent.responses, isEmpty);
         expect(
-          lifecycle.notificationCard(key, old.requestRef!),
+          lifecycle.takeNotificationCard(key, old.requestRef!),
           contains('n:1#'),
         );
         opened.clear();
@@ -297,11 +363,122 @@ void main() {
             .pendingPermissions
             .last;
         expect(
-          lifecycle.notificationCard(key, reference),
+          lifecycle.takeNotificationCard(key, reference),
           'session:${key.acpSessionId}:${pending.requestKey}',
         );
+        expect(lifecycle.takeNotificationCard(key, reference), isNull);
         expect(agent.responses, isEmpty);
       });
+
+      test(
+        'a resolved request cannot navigate to another pending card',
+        () async {
+          await permission(id: 1);
+          final older = latest();
+          await permission(id: 2);
+          final newer = latest();
+          agent.notify(kAcpPeerRequestResolvedMethod, {'requestId': 2});
+          await pumpAcpEventLoop();
+          expect(updates.single.method, android ? 'remove' : 'cancel');
+          if (android) {
+            expect(
+              updates.single.arguments,
+              containsPair('reference', newer.requestRef),
+            );
+          }
+          final remaining = latest();
+          expect(
+            remaining.requestRef,
+            isNot(anyOf(older.requestRef, newer.requestRef)),
+          );
+          await tap('acp.open', target: newer, foreground: true);
+          await tap(null, target: newer, foreground: true);
+          expect(opened, isEmpty);
+          await tap('acp.deny', target: remaining);
+          expect(agent.responses.keys, [1]);
+        },
+      );
+
+      test('removing an older card cannot remove its replacement', () async {
+        await permission(id: 1);
+        final older = latest();
+        await permission(id: 2);
+        final newer = latest();
+        agent.notify(kAcpPeerRequestResolvedMethod, {'requestId': 1});
+        await pumpAcpEventLoop();
+        if (android) {
+          expect(
+            updates.single.arguments,
+            containsPair('reference', older.requestRef),
+          );
+        } else {
+          expect(updates, isEmpty);
+        }
+        await tap('acp.allow', target: newer);
+        expect(agent.responses.keys, [2]);
+      });
+
+      test('app lock removes buttons and forbids a pending reply', () async {
+        await question();
+        final original = latest();
+        await lifecycle.handleAuthLocked();
+        await pumpAcpEventLoop();
+        if (android) {
+          expect(updates.first.method, 'review');
+          expect(
+            updates.first.arguments,
+            containsPair('reference', original.requestRef),
+          );
+        } else {
+          expectButtons(AcpNotificationButtons.review);
+        }
+        await tap('acp.reply', target: original, input: 'yes');
+        expect(agent.replyCount, 0);
+      });
+
+      test('closure of the originating window retires the alert', () async {
+        await permission();
+        windows.add(
+          MonkeyMuxSessionWindowState(
+            hostId: key.hostId,
+            sessionName: 'work',
+            closedWindowIds: const {'@7'},
+            closedBridgeIds: {key.bridgeId},
+          ),
+        );
+        await pumpAcpEventLoop();
+        await tap('acp.allow');
+        await tap('acp.open', foreground: true);
+        expect(updates.single.method, android ? 'remove' : 'cancel');
+        expect(opened, isEmpty);
+        expect(agent.responses, isEmpty);
+      });
+
+      test(
+        'only known tool kinds and permission options offer answers',
+        () async {
+          for (final kind in [
+            null,
+            'other',
+            'think',
+            'switch_mode',
+            'Private kind',
+          ]) {
+            await permission(id: 'kind-$kind', kind: kind);
+            expectButtons(AcpNotificationButtons.review);
+            expect(shown.last['body'], isNot(contains('Private')));
+          }
+          await permission(
+            options: const [
+              _allow,
+              {'kind': 'allow_session', 'optionId': 'session', 'name': 'Deny'},
+            ],
+          );
+          expectButtons(AcpNotificationButtons.review);
+          await tap('acp.deny');
+          expect(agent.responses, isEmpty);
+        },
+      );
 
       test('Reply submits only the expected, validated text field', () async {
         await question();
@@ -316,6 +493,46 @@ void main() {
         expect(jsonEncode(shown.single), isNot(contains('Private')));
         expect(jsonEncode(shown.single), isNot(contains('yes')));
       });
+
+      test(
+        'unknown root constraints and invalid bounds require review',
+        () async {
+          await question(
+            schema: {
+              'not': {
+                'const': {'note': 'yes'},
+              },
+            },
+          );
+          expectButtons(AcpNotificationButtons.review);
+          await tap('acp.reply', input: 'yes');
+          for (final bound in [-1, 1.5, null, '12', 0]) {
+            await question(
+              id: 'bound-$bound',
+              fields: {
+                'note': {'type': 'string', 'maxLength': bound},
+              },
+            );
+            expectButtons(AcpNotificationButtons.review);
+            await tap('acp.reply', input: 'yes');
+          }
+          expect(agent.responses, isEmpty);
+        },
+      );
+
+      test(
+        'a new channel generation cannot take the previous answer',
+        () async {
+          await permission();
+          final approval = latest();
+          await question();
+          agent.responseGeneration = 2;
+          await tap('acp.allow', target: approval);
+          await tap('acp.reply', input: 'yes');
+          expect(agent.responses, isEmpty);
+          if (!android) expect(opened, [approval, latest()]);
+        },
+      );
 
       test('invalid text and complex questions cannot send', () async {
         for (final value in [null, '', '  ', 'a', 'more than twelve']) {
@@ -456,7 +673,7 @@ void main() {
         expect(sent, isFalse);
         expect(agent.responses, isEmpty);
         expect(
-          lifecycle.notificationCard(key, latest().requestRef!),
+          lifecycle.takeNotificationCard(key, latest().requestRef!),
           isNotNull,
         );
       });
@@ -551,9 +768,23 @@ void main() {
               },
             };
             await service.checkForAcpActivityTap();
+            await pumpAcpEventLoop();
+            expect(updates.single.method, 'remove');
+            expect(
+              updates.single.arguments,
+              containsPair('reference', payload.requestRef),
+            );
+            final completion = AcpNotificationPayload(
+              hostId: key.hostId,
+              providerId: key.providerId,
+              bridgeId: key.bridgeId,
+              acpSessionId: key.acpSessionId,
+              kind: AcpNotificationKind.completion,
+            );
+            await tap(null, target: completion, foreground: true);
             await service.checkForAcpActivityTap();
             await pumpAcpEventLoop();
-            expect(opened, [payload]);
+            expect(opened, [payload, completion]);
             expect(agent.responses, isEmpty);
           },
         );

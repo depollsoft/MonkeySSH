@@ -37,6 +37,17 @@ class AcpNotificationReceiver : BroadcastReceiver() {
                         "isDeviceUnlocked" -> result.success(
                             call.arguments in inFlight && unlocked(context),
                         )
+                        "remove", "review" -> {
+                            val id = call.argument<Int>("id")
+                            val reference = call.argument<String>("reference")
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                                id != null && reference != null
+                            ) {
+                                val manager = context.getSystemService(NotificationManager::class.java)
+                                update(context, manager, id, reference, remove = call.method == "remove")
+                            }
+                            result.success(null)
+                        }
                         else -> result.notImplemented()
                     }
                 }
@@ -46,6 +57,41 @@ class AcpNotificationReceiver : BroadcastReceiver() {
         private fun unlocked(context: Context): Boolean {
             val lock = context.getSystemService(KeyguardManager::class.java) ?: return false
             return !lock.isKeyguardLocked && !lock.isDeviceLocked
+        }
+
+        private fun current(manager: NotificationManager, id: Int, reference: String) =
+            manager.activeNotifications.firstOrNull {
+                it.id == id && it.tag == null && it.notification.extras.getString(REFERENCE) == reference
+            }?.notification
+
+        @RequiresApi(Build.VERSION_CODES.S)
+        private fun update(
+            context: Context,
+            manager: NotificationManager,
+            id: Int,
+            reference: String,
+            remove: Boolean,
+        ) {
+            val notification = current(manager, id, reference) ?: return
+            if (remove) {
+                manager.cancel(id)
+                return
+            }
+            // A receiver can't launch an activity. Preserve the exact Open
+            // intent without copying reply history back into the shade.
+            val open = notification.contentIntent ?: return
+            val review = Notification.Builder(context, notification.channelId)
+                .setSmallIcon(R.drawable.ic_notification_monkey)
+                .setContentTitle(notification.extras.getCharSequence(Notification.EXTRA_TITLE))
+                .setContentText("Open the app to review and respond.")
+                .setContentIntent(open)
+                .setAutoCancel(true)
+                .setOnlyAlertOnce(true)
+                .setLocalOnly(true)
+                .setAllowSystemGeneratedContextualActions(false)
+                .addAction(openAction(open))
+            review.extras.putString(REFERENCE, reference)
+            manager.notify(id, review.build())
         }
 
         @RequiresApi(Build.VERSION_CODES.S)
@@ -72,14 +118,18 @@ class AcpNotificationReceiver : BroadcastReceiver() {
                 .setLocalOnly(true)
                 .setAllowSystemGeneratedContextualActions(false)
             builder.extras.putString(REFERENCE, reference)
-            builder.extras.putString("payload", payload)
-            for ((action, label) in call.argument<Map<String, String>>("answers").orEmpty()) {
+            // Notification listeners can read extras. Keep the route inside
+            // the explicit intents, and impose a stable order on codec maps.
+            val answers = call.argument<Map<String, String>>("answers").orEmpty()
+            for (action in listOf("acp.allow", "acp.deny", REPLY)) {
+                val label = answers[action] ?: continue
                 // Extras are NOT part of PendingIntent identity. A new request
                 // in this slot must never retarget an old button to itself.
                 val intent = Intent(context, AcpNotificationReceiver::class.java)
                     .setAction(action)
                     .setIdentifier(reference)
                     .putExtra("notificationId", id)
+                    .putExtra("payload", payload)
                 val mutability = if (action == REPLY) PendingIntent.FLAG_MUTABLE else PendingIntent.FLAG_IMMUTABLE
                 val send = PendingIntent.getBroadcast(context, id, intent, mutability or PendingIntent.FLAG_ONE_SHOT)
                 val button = Notification.Action.Builder(null, label, send)
@@ -105,10 +155,8 @@ class AcpNotificationReceiver : BroadcastReceiver() {
         val reference = intent.identifier ?: return
         val id = intent.getIntExtra("notificationId", -1)
         val manager = context.getSystemService(NotificationManager::class.java)
-        fun current() = manager.activeNotifications.firstOrNull {
-            it.id == id && it.tag == null && it.notification.extras.getString(REFERENCE) == reference
-        }?.notification
-        val payload = current()?.extras?.getString("payload") ?: return
+        if (current(manager, id, reference) == null) return
+        val payload = intent.getStringExtra("payload") ?: return
         if (!inFlight.add(reference)) return
 
         val broadcast = goAsync()
@@ -117,18 +165,7 @@ class AcpNotificationReceiver : BroadcastReceiver() {
             if (!inFlight.remove(reference)) return
             handler.removeCallbacksAndMessages(null)
             try {
-                val notification = current() ?: return
-                if (answered) {
-                    manager.cancel(id)
-                } else {
-                    // Android forbids launching an activity from a notification
-                    // receiver. Leave the precise foreground Open action instead.
-                    val review = Notification.Builder.recoverBuilder(context, notification)
-                        .setActions(openAction(notification.contentIntent))
-                        .setContentText("Open the app to review and respond.")
-                        .build()
-                    manager.notify(id, review)
-                }
+                update(context, manager, id, reference, remove = answered)
             } finally {
                 broadcast.finish()
             }

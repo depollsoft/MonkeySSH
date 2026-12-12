@@ -2490,17 +2490,14 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       if (ModalRoute.settingsOf(context)?.arguments
           case {acpNotificationRequestQueryKey: final String reference}
           when reference != _focusedNotification) {
-        final card = ref
-            .read(acpLifecycleServiceProvider)
-            .notificationCard(session.key, reference);
-        if (card != null) {
-          _focusedNotification = reference;
-          WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (mounted && session.key == _key) {
-              _selectActivity(AcpActivityRequestTarget(card));
-            }
-          });
-        }
+        _focusedNotification = reference;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted || session.key != _key) return;
+          final card = ref
+              .read(acpLifecycleServiceProvider)
+              .takeNotificationCard(session.key, reference);
+          if (card != null) _selectActivity(AcpActivityRequestTarget(card));
+        });
       }
     }
     final isMobile =

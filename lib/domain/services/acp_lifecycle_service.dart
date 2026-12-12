@@ -9,7 +9,6 @@ import '../models/acp_provider.dart';
 import '../models/acp_session_activity.dart';
 import '../models/acp_session_keys.dart';
 import '../models/acp_session_state.dart';
-import '../models/acp_updates.dart';
 import '../models/host_notifications.dart';
 import 'acp_notification_actions.dart';
 import 'acp_notification_buttons.dart';
@@ -98,14 +97,17 @@ class AcpLifecycleService {
   final Future<bool> Function()? _isAuthEnabled;
   final bool Function()? _isAuthUnconfigured;
   final _decisions = <String, AcpNotificationDecision>{};
-  // Suppress late duplicate callbacks without retaining any request data.
-  final _resolved = <String>{};
 
   /// Resolve a tap to the exact card, even among multiple pending requests.
   /// After process death only the stable session/window route survives.
-  String? notificationCard(AcpSessionKey key, String reference) {
+  String? takeNotificationCard(AcpSessionKey key, String reference) {
     final decision = _decisions[reference];
-    return decision?.key == key ? decision?.cardKey : null;
+    if (decision == null ||
+        decision.key != key ||
+        _notificationService.isAcpRequestResolved(decision.payload)) {
+      return null;
+    }
+    return decision.takeCard();
   }
 
   Future<bool> _canAnswer() async {
@@ -125,7 +127,7 @@ class AcpLifecycleService {
   ) async {
     final reference = payload.requestRef;
     if (reference == null) return false;
-    if (_resolved.contains(reference)) return true;
+    if (_notificationService.isAcpRequestResolved(payload)) return true;
     final decision = _decisions[reference];
     if (decision == null || decision.payload != payload) return false;
     try {
@@ -138,9 +140,9 @@ class AcpLifecycleService {
         decision.disarm();
         return false;
       }
-      if (_resolved.contains(reference)) return true;
+      if (_notificationService.isAcpRequestResolved(payload)) return true;
       if (!identical(_decisions[reference], decision)) return false;
-      return await decision.answer(_sessionManager, action, input);
+      return decision.answer(_sessionManager, action, input);
     } on Object {
       // Never retry a response after an ambiguous write or log user input.
       decision.disarm();
@@ -181,12 +183,17 @@ class AcpLifecycleService {
       _notificationService.onAcpAction = null;
     }
     _decisions.clear();
-    _resolved.clear();
     await _stateSubscription?.cancel();
     _stateSubscription = null;
     await _windowStateSubscription?.cancel();
     _windowStateSubscription = null;
     _pendingNotifications.clear();
+  }
+
+  void _requireReview(AcpNotificationDecision decision) {
+    if (decision.disarm()) {
+      unawaited(_notificationService.requireAcpReview(decision.payload));
+    }
   }
 
   void _onWindowStateChanged(MonkeyMuxSessionWindowState state) {
@@ -198,6 +205,7 @@ class AcpLifecycleService {
                   payload.tmuxWindowId != null &&
                   state.isWindowClosed(payload.tmuxWindowId!)))) {
         decision.disarm();
+        unawaited(_notificationService.retireAcpRequest(payload));
       }
     }
     for (final pending in _pendingNotifications) {
@@ -246,7 +254,7 @@ class AcpLifecycleService {
     // Also covers a background attach the list below misses because it
     // isn't live yet.
     for (final decision in _decisions.values) {
-      decision.disarm();
+      _requireReview(decision);
     }
     _sessionManager.setAppLocked(locked: true);
     final live = _sessionManager.state.sessions
@@ -323,17 +331,23 @@ class AcpLifecycleService {
   };
 
   void _onManagerStateChanged(AcpSessionManagerState state) {
-    _decisions.removeWhere((reference, decision) {
+    _decisions.removeWhere((_, decision) {
       final session = state.byKeyValue(decision.key.value);
-      if (session == null) return true;
+      if (session == null) {
+        _requireReview(decision);
+        return true;
+      }
       final pending = _containsRequest(session, decision.requestKey);
       if (!session.attached || session.status != AcpConnectionStatus.ready) {
-        decision.disarm();
+        _requireReview(decision);
+      } else if (!pending &&
+          _sessionManager.notificationDecisionEnded(
+            decision.key,
+            decision.requestKey,
+          )) {
+        unawaited(_notificationService.retireAcpRequest(decision.payload));
       } else if (!pending) {
-        // A live session saw this decision go away. A late tap should
-        // dismiss it without navigating to a different pending request.
-        _resolved.add(reference);
-        if (_resolved.length > 128) _resolved.remove(_resolved.first);
+        _requireReview(decision);
       }
       return !pending;
     });
@@ -363,19 +377,10 @@ class AcpLifecycleService {
   ) {
     final permission = session.pendingPermissions.lastOrNull;
     if (permission == null ||
-        (previous?.requestKeys.contains(permission.requestKey) ?? false)) {
+        previous?.permissionKey == permission.requestKey) {
       return;
     }
-    final kind = switch (permission.toolKind) {
-      AcpToolKind.read => 'Read',
-      AcpToolKind.edit => 'Edit',
-      AcpToolKind.delete => 'Delete',
-      AcpToolKind.move => 'Move',
-      AcpToolKind.search => 'Search',
-      AcpToolKind.execute => 'Execute',
-      AcpToolKind.fetch => 'Fetch',
-      _ => null,
-    };
+    final kind = acpNotificationToolLabel(permission.toolKind);
     if (!_canNotify(session.key.hostId)) return;
     unawaited(
       _notify(
@@ -411,8 +416,7 @@ class AcpLifecycleService {
     _AcpNotificationSnapshot? previous,
   ) {
     final question = session.pendingElicitations.lastOrNull;
-    if (question == null ||
-        (previous?.requestKeys.contains(question.requestKey) ?? false)) {
+    if (question == null || previous?.questionKey == question.requestKey) {
       return;
     }
     if (!_canNotify(session.key.hostId)) return;
@@ -508,7 +512,7 @@ class AcpLifecycleService {
         requestRef: requestKey == null ? null : const Uuid().v4(),
       );
       final id = acpNotificationIdFor(payload);
-      AcpNotificationButtons? buttons;
+      AcpNotificationDecision? decision;
       if (requestKey != null && cardKey != null) {
         final current = _sessionManager.state.byKeyValue(session.key.value);
         if (current == null ||
@@ -518,7 +522,7 @@ class AcpLifecycleService {
                 requestKey) {
           return;
         }
-        final decision = AcpNotificationDecision(
+        decision = AcpNotificationDecision(
           payload: payload,
           key: session.key,
           requestKey: requestKey,
@@ -527,15 +531,9 @@ class AcpLifecycleService {
               ? _sessionManager.liveNotificationRequest(session.key, requestKey)
               : null,
         );
-        // A replaced button is inert, but an Open tap already in flight
-        // still scrolls to its original card while that card exists.
-        for (final previous in _decisions.values) {
-          if (acpNotificationIdFor(previous.payload) == id) previous.disarm();
-        }
-        _decisions[payload.requestRef!] = decision;
-        buttons = decision.buttons;
       }
-      await _notificationService.showAcpNotification(
+      final buttons = decision?.buttons;
+      final shown = await _notificationService.showAcpNotification(
         notificationId: id,
         buttons: buttons,
         title: title,
@@ -545,9 +543,42 @@ class AcpLifecycleService {
                 hostLabel,
                 session.title,
               ], title: title),
-        body: body,
+        body: buttons == AcpNotificationButtons.input
+            ? 'Open to read the question. Never reply with secrets.'
+            : body,
         payload: payload,
       );
+      if (!shown || decision == null || _disposed) return;
+      // Retire the previous buttons only after a successful replacement.
+      // An Open tap in flight can still focus its original pending card.
+      _decisions.removeWhere((_, previous) {
+        if (acpNotificationIdFor(previous.payload) != id) return false;
+        previous.disarm();
+        return previous.requestKey == requestKey;
+      });
+      final current = _sessionManager.state.byKeyValue(session.key.value);
+      if (pending.invalidated) {
+        await _notificationService.retireAcpRequest(payload);
+        return;
+      }
+      if (current == null || !_containsRequest(current, decision.requestKey)) {
+        if (_sessionManager.notificationDecisionEnded(
+          session.key,
+          decision.requestKey,
+        )) {
+          await _notificationService.retireAcpRequest(payload);
+        } else {
+          _requireReview(decision);
+        }
+        return;
+      }
+      if (!current.attached ||
+          current.status != AcpConnectionStatus.ready ||
+          !_canNotify(session.key.hostId) ||
+          _isAuthUnconfigured?.call() != true) {
+        _requireReview(decision);
+      }
+      _decisions[payload.requestRef!] = decision;
     } finally {
       _pendingNotifications.remove(pending);
     }
@@ -629,7 +660,8 @@ final class _PendingAcpNotification {
 
 final class _AcpNotificationSnapshot {
   const _AcpNotificationSnapshot({
-    required this.requestKeys,
+    required this.permissionKey,
+    required this.questionKey,
     required this.pendingWriteCount,
     required this.promptStatus,
     required this.activeWork,
@@ -637,16 +669,16 @@ final class _AcpNotificationSnapshot {
 
   factory _AcpNotificationSnapshot.fromSession(AcpSessionState session) =>
       _AcpNotificationSnapshot(
-        requestKeys: {
-          for (final p in session.pendingPermissions) p.requestKey,
-          for (final e in session.pendingElicitations) e.requestKey,
-        },
+        permissionKey: session.pendingPermissions.lastOrNull?.requestKey,
+        questionKey: session.pendingElicitations.lastOrNull?.requestKey,
         pendingWriteCount: session.pendingWrites.length,
         promptStatus: session.promptStatus,
         activeWork: session.hasActiveWork,
       );
 
-  final Set<String> requestKeys;
+  // When the top request goes away, notify for the next one still waiting.
+  final String? permissionKey;
+  final String? questionKey;
   final int pendingWriteCount;
   final AcpPromptStatus promptStatus;
   final bool activeWork;
@@ -661,9 +693,8 @@ final acpLifecycleServiceProvider = Provider<AcpLifecycleService>((ref) {
     isAuthEnabled: ref.watch(authServiceProvider).isAuthEnabled,
     isAuthUnconfigured: () =>
         ref.read(authStateProvider) == AuthState.notConfigured,
-    hasActiveSshSession: (hostId) => sshService
-        .getSessionsForHost(hostId)
-        .any((session) => !session.isClosing),
+    hasActiveSshSession: (hostId) =>
+        sshService.getSessionsForHost(hostId).isNotEmpty,
     notificationService: ref.watch(localNotificationServiceProvider),
     resolveHostLabel: (hostId) async =>
         (await hostRepository.getById(hostId))?.label,

@@ -2060,6 +2060,7 @@ final class MonkeyMuxAcpTransport
     implements
         AcpDecodedTransport,
         AcpDecodedOutputTransport,
+        AcpLiveResponseTransport,
         AcpAuthBrowserTransport {
   MonkeyMuxAcpTransport._({
     required MonkeyMuxInstallerService installer,
@@ -2487,6 +2488,40 @@ final class MonkeyMuxAcpTransport
       maxPayloadBytes: maxPayloadBytes,
       maxBytes: _maxFrameBytes,
     );
+  }
+
+  @override
+  int? get responseGeneration =>
+      _connected &&
+          !_closed &&
+          !_terminalFailure &&
+          _channel != null &&
+          !_acceptsPendingFrames &&
+          !_directReplayInProgress &&
+          _lastDeliveredSequence >= (_handshakeHighWaterSequence ?? 0)
+      ? _generation
+      : null;
+
+  @override
+  bool tryWriteResponse(AcpJsonMap response, {required int maxPayloadBytes}) {
+    final generation = responseGeneration;
+    if (generation == null || _pendingInputFrames.isNotEmpty) return false;
+    final frame = _prepareAcpInputMessage(
+      response,
+      maxPayloadBytes: maxPayloadBytes,
+      maxBytes: _maxFrameBytes,
+    );
+    if (frame == null) return false;
+    // Unlike ordinary input, this decision cannot follow an id to a new
+    // attachment. A throw is ambiguous, so never put it on the retry queue.
+    try {
+      _channel!.writeText(frame.text!);
+      _channelInputCount++;
+      return true;
+    } on Object catch (error) {
+      _handleChannelLoss(generation, error);
+      return false;
+    }
   }
 
   @override
