@@ -2543,7 +2543,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     ({SftpClient sftp, String remotePath})? target,
   }) async {
     final sftp = target?.sftp ?? _sftp;
-    if (sftp == null) {
+    if (!mounted || sftp == null) {
       return;
     }
 
@@ -2832,16 +2832,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       SnackBar(
         content: Text(message),
         action: report.results.length > 1
-            ? SnackBarAction(
-                label: 'Details',
-                onPressed: () => unawaited(
-                  showSftpBatchResults(
-                    context,
-                    title: 'Upload results',
-                    report: report,
-                  ),
-                ),
-              )
+            ? _batchDetailsAction('Upload results', report)
             : null,
       ),
     );

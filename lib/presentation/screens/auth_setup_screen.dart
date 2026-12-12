@@ -92,6 +92,8 @@ class _AuthSetupScreenState extends ConsumerState<AuthSetupScreen> {
     });
 
     final authService = ref.read(authServiceProvider);
+    // Saving can finish after this route closes. The app still needs to lock.
+    final authState = ref.read(authStateProvider.notifier);
     try {
       await authService.setupPin(_pinController.text);
 
@@ -99,7 +101,7 @@ class _AuthSetupScreenState extends ConsumerState<AuthSetupScreen> {
         await authService.setBiometricEnabled(enabled: true);
       }
 
-      await ref.read(authStateProvider.notifier).refresh();
+      await authState.refresh();
     } finally {
       if (mounted) {
         setState(() => _isLoading = false);

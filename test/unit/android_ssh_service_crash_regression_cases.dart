@@ -62,10 +62,20 @@ void registerAndroidSshServiceCrashRegressionTests() {
 
     test('bf0aa132/0055b556: late Dart updates cannot start a new background service', () {
       final sync = _body(service, 'syncServiceState');
+      expect(sync, contains('Build.VERSION_CODES.S && !isActivityVisible'));
+      expect(
+        sync,
+        matches(
+          RegExp(
+            r'if \(isActivityVisible\)\s*\{\s*context.startService\(intent\)',
+          ),
+        ),
+      );
       expect(
         sync.indexOf('!isActivityVisible'),
-        lessThan(sync.indexOf('ContextCompat.startForegroundService')),
+        lessThan(sync.indexOf('context.startService(intent)')),
       );
+      expect(sync, contains('startRequested = started != null'));
       expect(sync, contains('catch (error: IllegalStateException)'));
       expect(sync, contains('if (startRequested) return'));
       expect(
@@ -96,6 +106,21 @@ void registerAndroidSshServiceCrashRegressionTests() {
       );
     });
 
+    test('b9baeaed: data sync deadline belongs to one service lifetime', () {
+      final create = _body(service, 'onCreate');
+      expect(create, contains('Build.VERSION_CODES.VANILLA_ICE_CREAM'));
+      expect(create, contains('postDelayed(stopBeforeTimeout'));
+      expect(_body(service, 'onStartCommand'), isNot(contains('postDelayed')));
+      expect(
+        _body(service, 'onDestroy'),
+        contains('removeCallbacks(stopBeforeTimeout)'),
+      );
+      expect(
+        service,
+        contains('if (instance === this) stopAfterForegroundServiceTimeout()'),
+      );
+    });
+
     test('320a5e10: live service stops directly before cleanup', () {
       final stop = _body(service, 'stopServiceUnlessStarting');
       expect(
@@ -115,12 +140,16 @@ void registerAndroidSshServiceCrashRegressionTests() {
         _body(service, 'stopAfterForegroundServiceTimeout'),
         contains('stopImmediately()'),
       );
-      expect(
-        RegExp(r'stopAfterForegroundServiceTimeout\(\)')
-            .allMatches(service)
-            .length,
-        3,
-      );
+      final callbacks = RegExp(
+        r'override fun onTimeout\([^{}]*\)\s*\{([^{}]*)\}',
+      ).allMatches(service);
+      expect(callbacks, hasLength(2));
+      for (final callback in callbacks) {
+        expect(
+          callback.group(1),
+          contains('stopAfterForegroundServiceTimeout()'),
+        );
+      }
       expect(
         _body(service, 'onMain'),
         contains('Looper.myLooper() == Looper.getMainLooper()'),

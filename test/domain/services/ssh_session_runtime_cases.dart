@@ -286,7 +286,9 @@ void registerDomainServicesSshSessionRuntimeTests() {
         });
         addTearDown(doneSub.cancel);
 
-        // Exceed the 256 KiB backpressure high watermark so stdout pauses.
+        // Hold the burst until shell exit. An immediate flush can parse it
+        // below the low watermark before the test observes the pause.
+        session.debugTerminalOutputFlushInterval = const Duration(minutes: 5);
         stdoutController.add(
           Uint8List.fromList(utf8.encode('a' * (512 * 1024))),
         );
@@ -362,7 +364,8 @@ void registerDomainServicesSshSessionRuntimeTests() {
       });
       addTearDown(completedSub.cancel);
 
-      // Trigger backpressure pause.
+      // Keep stdout paused until command exit regardless of parser speed.
+      session.debugTerminalOutputFlushInterval = const Duration(minutes: 5);
       stdoutController.add(Uint8List.fromList(utf8.encode('b' * (512 * 1024))));
       await Future<void>.delayed(Duration.zero);
       expect(stdoutController.isPaused, isTrue);

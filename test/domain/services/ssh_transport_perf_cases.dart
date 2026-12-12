@@ -498,6 +498,65 @@ void registerDomainServicesSshTransportPerfTests() {
     });
 
     group('SftpClient lifecycle and SSHClient helpers', () {
+      test(
+        'a failed channel open write reports only to the SFTP caller',
+        () async {
+          final socket = _SilentSshSocket();
+          final client = SSHClient(
+            socket,
+            username: 'tester',
+            keepAliveInterval: null,
+            disableHostkeyVerification: true,
+          );
+          client.done.ignore();
+          addTearDown(() => SSHClient.destroySocket(client));
+          final hooks = clientTestHooks(client);
+          transportTestHooks(hooks.transport)
+            ..remoteVersion = 'SSH-2.0-OpenSSH_9.5'
+            ..kexInProgress = false;
+          hooks.handleTransportReady();
+          hooks.transport.onMessage!(
+            Uint8List.fromList([52]),
+          ); // USERAUTH_SUCCESS
+          await client.authenticated;
+
+          // The socket can reject a write before the transport sees it close.
+          await socket.sink.close();
+          await expectLater(client.sftp(), throwsStateError);
+          expect(hooks.pendingChannelOpens, isEmpty);
+        },
+      );
+
+      test(
+        'a failed channel request write settles both pending replies once',
+        () async {
+          final failure = SSHStateError('Transport is closed');
+          var sent = 0;
+          final controller = SSHChannelController(
+            localId: 1,
+            localMaximumPacketSize: 32768,
+            localInitialWindowSize: 1 << 20,
+            remoteId: 2,
+            remoteInitialWindowSize: 1 << 20,
+            remoteMaximumPacketSize: 32768,
+            sendMessage: (_) {
+              if (++sent == 2) {
+                // ignore: only_throw_errors, matches the transport.
+                throw failure;
+              }
+            },
+          );
+          addTearDown(controller.destroy);
+          final first = expectLater(
+            controller.sendPtyReq(),
+            throwsA(same(failure)),
+          );
+          await expectLater(controller.sendShell(), throwsA(same(failure)));
+          await first;
+          expect(controller.requestReplyQueue.hasWaiters, isFalse);
+        },
+      );
+
       test('SftpClient.isClosed tracks close and failWithError', () async {
         final controller = SSHChannelController(
           localId: 1,

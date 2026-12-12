@@ -2030,9 +2030,14 @@ class SSHClient {
 
     try {
       _sendMessage(request);
-    } catch (error, stackTrace) {
-      if (_pendingChannelOpens.fail(localChannelId, error, stackTrace)) {
+    } catch (_) {
+      // MonkeySSH: rethrowing abandons this private waiter. Cancel it instead
+      // of delivering a second error with no listener.
+      if (_pendingChannelOpens.cancel(localChannelId)) {
         _channelIdAllocator.release(localChannelId);
+      } else {
+        // A synchronous transport callback already settled the waiter.
+        reply.ignore();
       }
       rethrow;
     }

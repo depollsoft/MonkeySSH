@@ -389,7 +389,9 @@ class _AppReviewDemoSftpClient implements SftpClient {
     if (content != null) {
       return _demoFileAttrs(content.length);
     }
-    throw StateError('No such file: $path');
+    // Match the status RemoteFileService.exists expects for a new file.
+    // ignore: only_throw_errors, dartssh2 models protocol errors this way.
+    throw SftpStatusError(SftpStatusCode.noSuchFile, 'No such file');
   }
 
   @override

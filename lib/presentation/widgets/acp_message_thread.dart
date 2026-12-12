@@ -1331,6 +1331,20 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     }
   }
 
+  // Search can locate a group by any member's ID. Flutter must only move
+  // the row with the actual key, or multiple old rows can claim one slot.
+  int? _sliverChildIndex(
+    Key key,
+    List<AcpThreadChild> children,
+    Map<String, int> indexByKey,
+  ) {
+    if (key is! ValueKey<String>) return null;
+    final index = indexByKey[key.value];
+    return index != null && children[index].keyValue == key.value
+        ? index
+        : null;
+  }
+
   void _rebuildForwardIndexes() {
     final firstChildIndexByEntry = <int, int>{};
     final childIndexByKey = <String, int>{};
@@ -3165,9 +3179,11 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
                                 estimateChildCount: () =>
                                     _estimatedEarlierChildCount,
                                 findChildIndexCallback: (key) =>
-                                    key is ValueKey<String>
-                                    ? _earlierChildIndexByKey[key.value]
-                                    : null,
+                                    _sliverChildIndex(
+                                      key,
+                                      _earlierChildren,
+                                      _earlierChildIndexByKey,
+                                    ),
                                 semanticIndexCallback: (_, localIndex) {
                                   final chronological =
                                       _estimatedEarlierChildCount -
@@ -3207,8 +3223,11 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
                                       ? forwardChildCount - 1
                                       : null;
                                 }
-                                if (key is! ValueKey<String>) return null;
-                                return _forwardChildIndexByKey[key.value];
+                                return _sliverChildIndex(
+                                  key,
+                                  _forwardChildren,
+                                  _forwardChildIndexByKey,
+                                );
                               },
                             ),
                           ),

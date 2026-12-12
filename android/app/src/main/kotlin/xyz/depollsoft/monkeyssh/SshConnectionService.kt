@@ -33,6 +33,9 @@ class SshConnectionService : Service() {
 
     companion object {
         private const val TAG = "SshConnectionService"
+        // Leave five minutes for scheduling delays before Android 15's six-hour
+        // dataSync limit. The platform timeout still covers a shorter budget.
+        private const val DATA_SYNC_STOP_DELAY_MS = (6 * 60 - 5) * 60 * 1000L
         const val CHANNEL_ID = "ssh_connection"
         const val NOTIFICATION_ID = 1
 
@@ -120,9 +123,17 @@ class SshConnectionService : Service() {
             val intent = Intent(context, SshConnectionService::class.java).apply {
                 action = ACTION_SYNC
             }
-            startRequested = true
             try {
-                ContextCompat.startForegroundService(context, intent)
+                // A visible activity can start an ordinary service. Promote it
+                // immediately on delivery, without starting a foreground-service
+                // deadline while the activity is still pausing on the same looper.
+                val started = if (isActivityVisible) {
+                    context.startService(intent)
+                } else {
+                    // Only pre-Android 12 devices can reach this background path.
+                    ContextCompat.startForegroundService(context, intent)
+                }
+                startRequested = started != null
             } catch (error: IllegalStateException) {
                 // ForegroundServiceStartNotAllowedException is an IllegalStateException.
                 // Android is authoritative if visibility changes during the request.
@@ -162,6 +173,9 @@ class SshConnectionService : Service() {
     private lateinit var startupNotification: Notification
     private var lastPresentedStatus: ConnectionStatus? = null
     private var presentationGeneration = 0
+    private val stopBeforeTimeout = Runnable {
+        if (instance === this) stopAfterForegroundServiceTimeout()
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -175,7 +189,13 @@ class SshConnectionService : Service() {
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .build()
-        if (promoteImmediately()) Companion.instance = this
+        if (promoteImmediately()) {
+            Companion.instance = this
+            // Notification refreshes must not restart the dataSync budget.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+                mainHandler.postDelayed(stopBeforeTimeout, DATA_SYNC_STOP_DELAY_MS)
+            }
+        }
     }
 
     private fun promoteImmediately(): Boolean {
@@ -216,12 +236,13 @@ class SshConnectionService : Service() {
         }
 
         // Companion state is newer than the queued intent. A connection can
-        // close while startForegroundService is still delivering ACTION_SYNC.
+        // close while Android is still delivering ACTION_SYNC.
         refreshPresentation()
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacks(stopBeforeTimeout)
         if (Companion.instance === this) Companion.instance = null
         hidePresentation()
         super.onDestroy()
