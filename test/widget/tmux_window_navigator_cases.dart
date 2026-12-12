@@ -4844,11 +4844,13 @@ void registerTmuxWindowNavigatorTests() {
         expect((selected! as TmuxOpenAcpSessionAction).key, key);
       });
 
+      final locallySelected = ValueVariant<bool>({false, true});
       testWidgets(
         'durable native window keeps panel title badges and progress live',
         (tester) async {
           const tmuxSessionName = 'main';
           final key = fakeAcpKey();
+          final showsChat = locallySelected.currentValue!;
           final manager = FakeAcpSessionManager(
             sessions: [
               fakeAcpSession(
@@ -4900,6 +4902,7 @@ void registerTmuxWindowNavigatorTests() {
             tmuxSessionName: tmuxSessionName,
             remoteMuxBackend: RemoteMuxBackend.monkeyMux,
             acpManager: manager,
+            activeNativeAcpSessionKey: showsChat ? key : null,
             onActionSelected: (action) => selected = action,
           );
           await tester.tap(find.text('Open'));
@@ -4928,14 +4931,32 @@ void registerTmuxWindowNavigatorTests() {
             findsOneWidget,
           );
           final scheme = Theme.of(tester.element(nativeRow)).colorScheme;
-          final nativeIcon = tester.widget<AgentToolIcon>(
-            find.byKey(const ValueKey('tmux-window-agent-icon-3')),
-          );
+          final expectedColor = showsChat
+              ? scheme.primary
+              : scheme.onSurfaceVariant;
+          void expectNativeSelection({required bool serverActive}) {
+            final row = tester.widget<MuxWindowRow>(
+              find.byKey(muxWindowRowKey(windows.first)),
+            );
+            // Prove the remote update reached the row even when its tint
+            // stays unchanged. This device alone chooses the visible chat.
+            expect(row.presentation.window!.isActive, serverActive);
+            expect(row.presentation.isActive, showsChat);
+            final icon = tester.widget<AgentToolIcon>(
+              find.byKey(const ValueKey('tmux-window-agent-icon-3')),
+            );
+            expect(icon.color, expectedColor);
+            expect(
+              tester.widget<AcpNativeBadge>(nativeBadge).color,
+              expectedColor,
+            );
+          }
+
+          expectNativeSelection(serverActive: false);
           final terminalIcon = tester.widget<AgentToolIcon>(
             find.byKey(const ValueKey('tmux-window-agent-icon-4')),
           );
-          expect(nativeIcon.color, scheme.onSurfaceVariant);
-          expect(terminalIcon.color, nativeIcon.color);
+          expect(terminalIcon.color, scheme.onSurfaceVariant);
 
           List<TmuxWindow> activityWindows({required bool active}) => [
             windows.first.copyWith(isActive: active),
@@ -4952,27 +4973,13 @@ void registerTmuxWindowNavigatorTests() {
           windowEvents.add(TmuxWindowListEvent(windows));
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 100));
-          expect(
-            tester
-                .widget<AgentToolIcon>(
-                  find.byKey(const ValueKey('tmux-window-agent-icon-3')),
-                )
-                .color,
-            scheme.primary,
-          );
+          expectNativeSelection(serverActive: true);
 
           windows = activityWindows(active: false);
           windowEvents.add(TmuxWindowListEvent(windows));
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 100));
-          expect(
-            tester
-                .widget<AgentToolIcon>(
-                  find.byKey(const ValueKey('tmux-window-agent-icon-3')),
-                )
-                .color,
-            scheme.onSurfaceVariant,
-          );
+          expectNativeSelection(serverActive: false);
           expect(
             find.byKey(const ValueKey('native-acp-window-progress-3')),
             findsOneWidget,
@@ -4991,22 +4998,11 @@ void registerTmuxWindowNavigatorTests() {
           );
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 100));
-          final reconnectingNativeIcon = tester.widget<AgentToolIcon>(
-            find.byKey(const ValueKey('tmux-window-agent-icon-3')),
-          );
+          expectNativeSelection(serverActive: false);
           final nativeSubtitle = tester.widget<Text>(
             find.byKey(const ValueKey('tmux-window-subtitle-3')),
           );
-          expect(reconnectingNativeIcon.color, scheme.onSurfaceVariant);
           expect(nativeSubtitle.style?.color, scheme.onSurfaceVariant);
-          expect(
-            tester
-                .widget<AcpNativeBadge>(
-                  find.byKey(const ValueKey('native-acp-window-indicator-3')),
-                )
-                .color,
-            scheme.onSurfaceVariant,
-          );
           expect(find.text('reconnecting'), findsOneWidget);
           expect(
             find.byKey(const ValueKey('native-acp-window-progress-3')),
@@ -5039,6 +5035,7 @@ void registerTmuxWindowNavigatorTests() {
           expect(action.bridgeId, key.bridgeId);
           expect(action.providerId, key.providerId);
         },
+        variant: locallySelected,
       );
     });
   });
