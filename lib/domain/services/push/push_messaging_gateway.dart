@@ -127,13 +127,16 @@ class FirebasePushMessagingGateway implements PushMessagingGateway {
   /// Creates the gateway. Nothing touches Firebase until a method is called.
   FirebasePushMessagingGateway({
     http.Client? httpClient,
+    FirebaseAppCheck? appCheck,
     DiagnosticsLogger? diagnosticsLog,
     AppPermissionService permissions = const AppPermissionService(),
   }) : _httpClient = httpClient ?? http.Client(),
+       _appCheck = appCheck,
        _log = diagnosticsLog ?? DiagnosticsLogService.instance,
        _permissions = permissions;
 
   final http.Client _httpClient;
+  final FirebaseAppCheck? _appCheck;
   final DiagnosticsLogger _log;
   final AppPermissionService _permissions;
   bool _appCheckActivated = false;
@@ -222,8 +225,9 @@ class FirebasePushMessagingGateway implements PushMessagingGateway {
 
   Future<String> _appCheckToken() async {
     try {
+      final appCheck = _appCheck ?? FirebaseAppCheck.instance;
       if (!_appCheckActivated) {
-        await FirebaseAppCheck.instance.activate(
+        await appCheck.activate(
           providerAndroid: kDebugMode
               ? const AndroidDebugProvider()
               : const AndroidPlayIntegrityProvider(),
@@ -232,12 +236,12 @@ class FirebasePushMessagingGateway implements PushMessagingGateway {
               : const AppleAppAttestWithDeviceCheckFallbackProvider(),
         );
         // Only fetch tokens when registering, never in the background.
-        await FirebaseAppCheck.instance.setTokenAutoRefreshEnabled(false);
+        await appCheck.setTokenAutoRefreshEnabled(false);
         _appCheckActivated = true;
       }
       // A limited-use token is consumed by the function, so a captured one
       // cannot be replayed to mint more tickets.
-      final token = await FirebaseAppCheck.instance.getLimitedUseToken();
+      final token = await appCheck.getLimitedUseToken();
       if (token.isEmpty) {
         throw const PushSetupException(PushSetupFailure.appCheckFailed);
       }
@@ -260,7 +264,7 @@ class FirebasePushMessagingGateway implements PushMessagingGateway {
     bool appNotifications = false,
   }) async {
     final appCheckToken = await _appCheckToken();
-    final projectId = Firebase.app().options.projectId;
+    final projectId = (_appCheck?.app ?? Firebase.app()).options.projectId;
     final uri = Uri.https(
       '$pushFunctionsRegion-$projectId.cloudfunctions.net',
       '/registerPushDevice',
@@ -334,12 +338,19 @@ Map<String, Object> appCheckFailureFields(FirebaseException error) {
   final integrityError = RegExp(r'Integrity API error \((-[0-9]{1,3})\)')
       .firstMatch(message)
       ?.group(1);
-  final httpStatus = RegExp(r'Error returned from API\. code: ([45][0-9]{2})\b')
-      .firstMatch(message)
-      ?.group(1);
+  final httpStatus = RegExp(
+    r'(?:Error returned from API\. code|HTTP status code): ([45][0-9]{2})\b',
+  ).firstMatch(message)?.group(1);
   return {
     'code': switch (error.code) {
-      'firebase_app_check' || 'network-request-failed' => error.code,
+      'firebase_app_check' ||
+      'network-request-failed' ||
+      // Preserve the closed set emitted by the Apple FlutterFire plugin.
+      'server-unreachable' ||
+      'invalid-configuration' ||
+      'code-keychain' ||
+      'code-unsupported' ||
+      'no-messenger' => error.code,
       _ => 'unknown',
     },
     if (int.tryParse(integrityError ?? '') case final int code
@@ -349,7 +360,7 @@ Map<String, Object> appCheckFailureFields(FirebaseException error) {
     if (httpStatus == '403' &&
         message.contains('body: App attestation failed.'))
       'attestationFailed': true,
-    if (message.contains('Too many attempts.')) 'throttled': true,
+    if (message.contains('Too many attempts.')) 'sdkBackoff': true,
   };
 }
 
@@ -361,11 +372,13 @@ PushRegistrationOutcome appCheckRegistrationOutcome(
 ) => switch (fields) {
   {'attestationFailed': true} => PushRegistrationOutcome.appCheckAttestation403,
   {'httpStatus': 403} => PushRegistrationOutcome.appCheckForbidden,
+  {'sdkBackoff': true} => PushRegistrationOutcome.sdkBackoff,
+  {'code': 'network-request-failed'} => PushRegistrationOutcome.appCheckNetwork,
   {'httpStatus': 429} ||
-  {'throttled': true} ||
   {'integrityError': -8} => PushRegistrationOutcome.throttled,
   {'integrityError': -16} => PushRegistrationOutcome.playProject,
-  {'integrityError': -2 || -6 || -14 || -15} =>
+  {'integrityError': -4} => PushRegistrationOutcome.playAccount,
+  {'integrityError': -1 || -2 || -6 || -14 || -15} =>
     PushRegistrationOutcome.playUnavailable,
   {'integrityError': -3} => PushRegistrationOutcome.playNetwork,
   {'integrityError': _} => PushRegistrationOutcome.playIntegrity,
@@ -380,6 +393,7 @@ PushRegistration parsePushRegistrationResponse(int statusCode, String body) {
       PushSetupFailure.registrationFailed,
       outcome: switch (statusCode) {
         401 || 403 => PushRegistrationOutcome.callableAuth,
+        429 => PushRegistrationOutcome.callableThrottled,
         >= 500 && < 600 => PushRegistrationOutcome.callableServer,
         _ => PushRegistrationOutcome.callableRejected,
       },

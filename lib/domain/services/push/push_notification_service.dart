@@ -384,6 +384,10 @@ typedef _LinkKey = ({int connectionId, String sessionName});
 /// What a link last told its host about this device.
 enum _Presence { idle, viewing, local }
 
+/// FCM repair for the current ticket. Further refusals of that ticket must
+/// not unregister the same installation again while issuance is pending.
+enum _FcmRepair { none, needed, unregistered }
+
 /// Owns opt-in, registration with hosts, presence and message decoding.
 class PushNotificationController extends Notifier<PushNotificationState> {
   late SettingsService _settings;
@@ -432,8 +436,11 @@ class PushNotificationController extends Notifier<PushNotificationState> {
   bool _refreshNeeded = false;
   // A ticket a host reported as refused; it is not offered again.
   String? _refusedTicket;
-  bool _refreshNeedsReregistration = false;
+  _FcmRepair _repair = _FcmRepair.none;
   bool _refreshRunning = false;
+  bool _resumedDuringRefresh = false;
+  String? _reportedDuringRefresh;
+  bool _failedBeforeTicket = false;
   DateTime? _lastRefreshFailure;
   int _refreshFailures = 0;
   bool _unregisterPending = false;
@@ -638,7 +645,10 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       if (_unregisterPending) {
         await _retireRegistration();
         if (_unregisterPending) {
-          throw const PushSetupException(PushSetupFailure.tokenUnavailable);
+          throw const PushSetupException(
+            PushSetupFailure.tokenUnavailable,
+            outcome: PushRegistrationOutcome.cleanupPending,
+          );
         }
       }
       if (!await _gateway.requestPermission()) {
@@ -715,6 +725,11 @@ class PushNotificationController extends Notifier<PushNotificationState> {
     } on PushSetupException {
       rethrow;
     } on TimeoutException {
+      // On Android register() can succeed without a timely onRegistered
+      // callback. Undo that registration when rolling back an opt-in.
+      if (defaultTargetPlatform == TargetPlatform.android) {
+        _fcmRegistered = true;
+      }
       throw const PushSetupException(
         PushSetupFailure.tokenUnavailable,
         outcome: PushRegistrationOutcome.fcmTimeout,
@@ -889,7 +904,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       }
       _secrets = null;
       _refreshNeeded = false;
-      _refreshNeedsReregistration = false;
+      _repair = _FcmRepair.none;
       _lastRefreshFailure = null;
       _refreshFailures = 0;
       _refusedTicket = null;
@@ -1066,6 +1081,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
     if (_unsupported.containsKey(_keyOf(link))) {
       return PushTestOutcome.hostNeedsUpdate;
     }
+    final testedTicket = secrets.ticket;
     try {
       final command = <String, Object?>{
         'type': 'push_test',
@@ -1092,8 +1108,12 @@ class PushNotificationController extends Notifier<PushNotificationState> {
         'test_sent',
         fields: {'connectionId': link.connectionId, 'outcome': outcome.name},
       );
-      if (outcome == PushTestOutcome.registrationRejected) {
-        // The host dropped the ticket; fetch a new one and register again.
+      if (outcome == PushTestOutcome.registrationRejected &&
+          testedTicket != null &&
+          testedTicket == _secrets?.ticket &&
+          !_optingOut) {
+        // A delayed refusal of an old ticket cannot invalidate a newer one.
+        _refusedTicket = testedTicket;
         _registered.remove(_keyOf(link));
         _requestRefresh(reregister: result.result == 'unregistered');
       }
@@ -1171,8 +1191,14 @@ class PushNotificationController extends Notifier<PushNotificationState> {
   void _listenForRegistrations() {
     unawaited(_registrations?.cancel());
     _registrations = _gateway.onRegistered.listen((fid) {
-      if (_secrets?.tokenFingerprint == _fingerprint(fid)) return;
-      _requestRefresh();
+      final fingerprint = _fingerprint(fid);
+      if (_refreshRunning) {
+        // register() itself emits a callback, but the FID may rotate again
+        // while the limited-use token or the new ticket is in flight.
+        _reportedDuringRefresh = fingerprint;
+        return;
+      }
+      if (_secrets?.tokenFingerprint != fingerprint) _requestRefresh();
     });
   }
 
@@ -1181,9 +1207,13 @@ class PushNotificationController extends Notifier<PushNotificationState> {
   Future<void> _reconcileRegistration() async {
     final secrets = _secrets;
     if (!state.enabled || secrets == null || !secrets.isRegistered) return;
-    // The pending renewal already checks the current FID. A resume must
-    // respect its delay, including when the ticket is overdue.
-    if (_refreshNeeded) return _maybeRefresh();
+    if (_refreshRunning) {
+      // A rotation while suspended may have no callback. Recheck after
+      // success instead of racing a second registration against this one.
+      _resumedDuringRefresh = true;
+      return;
+    }
+    if (_refreshNeeded) return _maybeRefresh(resumed: true);
     final issuedAt = secrets.ticketIssuedAt;
     // A ticket from a build that could not show data-only messages keeps
     // Android on the generic alert until it is renewed, so renew it now.
@@ -1214,28 +1244,39 @@ class PushNotificationController extends Notifier<PushNotificationState> {
     }
   }
 
-  /// Marks the registration for renewal and tries now. A failure is retried
-  /// from later syncs, at most once per [pushRegistrationRetryInterval].
+  /// Requests renewal subject to the same backoff for host refusals,
+  /// notification tests and automatic FCM callbacks.
   void _requestRefresh({bool reregister = false}) {
     _refreshNeeded = true;
-    _refreshNeedsReregistration |= reregister;
+    if (reregister && _repair == _FcmRepair.none) _repair = _FcmRepair.needed;
     unawaited(_maybeRefresh());
   }
 
-  Future<void> _maybeRefresh() async {
+  Future<void> _maybeRefresh({bool resumed = false}) async {
     if (!_refreshNeeded || _refreshRunning || _disposed) return;
     // FCM can report the same changed FID on every register() until a
-    // ticket succeeds. All triggers share one delay measured from failure.
+    // ticket succeeds. Measure the retry delay from the failure.
     final last = _lastRefreshFailure;
-    if (last != null && _now().difference(last) < _refreshDelay()) return;
+    final now = _now();
+    // A resume can recover sooner from an offline FCM check that never
+    // reached App Check. A clock correction must not extend either delay.
+    final delay = resumed && _failedBeforeTicket
+        ? pushRegistrationRetryInterval
+        : _refreshDelay();
+    if (last != null && !now.isBefore(last) && now.difference(last) < delay) {
+      return;
+    }
     _refreshRunning = true;
+    _reportedDuringRefresh = null;
+    _resumedDuringRefresh = false;
+    var requestingTicket = false;
     final phase = _refreshFailures == 0
         ? PushRegistrationPhase.renewal
         : PushRegistrationPhase.retry;
     try {
       await _operations.run(() async {
         if (!state.enabled || _optingOut) return;
-        final reregister = _refreshNeedsReregistration;
+        final reregister = _repair == _FcmRepair.needed;
         if (reregister) {
           // FCM says the FID is not registered. Unregister first so register()
           // contacts FCM instead of reporting the cached registration; if that
@@ -1243,10 +1284,14 @@ class PushNotificationController extends Notifier<PushNotificationState> {
           await _gateway.unregisterInstallation();
           // A subsequent App Check failure must not tear down the repaired
           // FCM registration again on every ticket retry.
-          _refreshNeedsReregistration = false;
+          _repair = _FcmRepair.unregistered;
         }
-        await _registerFid(await _currentFid());
-        _refreshNeeded = _refreshNeedsReregistration;
+        final fid = await _currentFid();
+        requestingTicket = true;
+        await _registerFid(fid);
+        // A new refusal during a normal renewal can still require repair.
+        _refreshNeeded = _repair == _FcmRepair.needed;
+        if (!_refreshNeeded) _repair = _FcmRepair.none;
         _lastRefreshFailure = null;
         _refreshFailures = 0;
         _recordAndroidRegistration(phase);
@@ -1256,8 +1301,8 @@ class PushNotificationController extends Notifier<PushNotificationState> {
           fields: {'reregistered': reregister},
         );
       });
-      if (!_refreshNeeded) scheduleSync();
     } on Object catch (error) {
+      _failedBeforeTicket = !requestingTicket;
       _lastRefreshFailure = _now();
       _refreshFailures++;
       _recordAndroidRegistration(phase, error);
@@ -1269,6 +1314,19 @@ class PushNotificationController extends Notifier<PushNotificationState> {
     } finally {
       _refreshRunning = false;
     }
+    final reported = _reportedDuringRefresh;
+    _reportedDuringRefresh = null;
+    if (_disposed || !state.enabled) return;
+    if (_refreshNeeded) {
+      // A refusal that first arrived mid-renewal still needs FCM repair.
+      if (_lastRefreshFailure == null) unawaited(_maybeRefresh());
+      return;
+    }
+    if (_resumedDuringRefresh ||
+        (reported != null && reported != _secrets?.tokenFingerprint)) {
+      unawaited(_reconcileRegistration());
+    }
+    scheduleSync();
   }
 
   /// Delay before the next renewal attempt: doubles per failure, capped.
@@ -1339,6 +1397,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
         !state.busy) {
       final last = _lastUnregisterAttempt;
       if (last == null ||
+          now.isBefore(last) ||
           now.difference(last) >= pushRegistrationRetryInterval) {
         // Serialized with enable(), so it can never undo the registration an
         // opt-in in progress is making.
@@ -1602,6 +1661,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
         },
       );
       if (stale) {
+        if (secrets.ticket != _secrets?.ticket || _optingOut) return false;
         // The host remembers that the function refused this ticket.
         _refusedTicket = secrets.ticket;
         _requestRefresh(reregister: result.result == 'token_unregistered');

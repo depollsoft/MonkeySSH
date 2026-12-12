@@ -16,6 +16,9 @@ enum PushRegistrationOutcome {
   /// An attested ticket was saved.
   success,
 
+  /// Opt-in could not retire a previous installation.
+  cleanupPending,
+
   /// FCM did not supply a registration.
   fcmUnavailable,
 
@@ -25,7 +28,10 @@ enum PushRegistrationOutcome {
   /// Play Integrity rejected the Cloud project number.
   playProject,
 
-  /// The Play Store or Play services are missing or outdated.
+  /// Play Integrity could not find a Play Store account.
+  playAccount,
+
+  /// The Play API, Play Store or Play services are unavailable or outdated.
   playUnavailable,
 
   /// Play Integrity reported a network failure.
@@ -40,6 +46,12 @@ enum PushRegistrationOutcome {
   /// App Check reported HTTP 403 without a specific attestation failure.
   appCheckForbidden,
 
+  /// The SDK locally deferred the request after an earlier failure.
+  sdkBackoff,
+
+  /// App Check reported a network error.
+  appCheckNetwork,
+
   /// App Check or Play Integrity throttled the request.
   throttled,
 
@@ -48,6 +60,9 @@ enum PushRegistrationOutcome {
 
   /// The registration function rejected the request as unauthorized.
   callableAuth,
+
+  /// The registration endpoint reported HTTP 429.
+  callableThrottled,
 
   /// The registration function returned a server error.
   callableServer,
