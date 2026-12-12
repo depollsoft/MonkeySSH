@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:clock/clock.dart';
 import 'package:dartssh2/dartssh2.dart';
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -646,6 +647,94 @@ void main() {
       container.dispose();
     },
   );
+
+  for (final retained in [false, true]) {
+    test('activity-only polling starts, slows and stops on opt-out '
+        '(retained Connections poller: $retained)', () {
+      fakeAsync((time) {
+        final auth = _Auth();
+        final enabled = _Enabled();
+        final manager = FakeAcpSessionManager(sessions: [fakeAcpSession()]);
+        final calls = <Duration>[];
+        final container =
+            ProviderContainer(
+                overrides: [
+                  authStateProvider.overrideWith(() => auth),
+                  agentLiveActivityEnabledProvider.overrideWith(() => enabled),
+                  liveActivitiesAvailableProvider.overrideWith(
+                    (_) async => true,
+                  ),
+                  activeSessionsProvider.overrideWith(_Connections.new),
+                  acpSessionManagerProvider.overrideWithValue(manager),
+                  hostNotificationPrefsProvider(1).overrideWith(
+                    (_) => Stream.value(const HostNotificationPrefs()),
+                  ),
+                  connectionBridgeListerProvider.overrideWithValue((_) async {
+                    calls.add(time.elapsed);
+                    return [_bridge('other', pending: enabled.current ? 1 : 0)];
+                  }),
+                ],
+              )
+              ..read(authStateProvider)
+              ..read(agentLiveActivityEnabledProvider);
+        // A fresh startup has consent already set. The retained case
+        // starts opted out and enables it after Connections is covered.
+        auth.current = AuthState.notConfigured;
+        enabled.current = !retained;
+        expect(
+          container.read(connectionBridgeMetadataProvider.exists),
+          isFalse,
+        );
+        final activity = container.listen(
+          agentActivityReportProvider,
+          (_, _) {},
+        );
+        time.elapse(Duration.zero);
+        if (retained) {
+          final screen = container.listen(
+            connectionBridgeMetadataProvider,
+            (_, _) {},
+          );
+          time.elapse(Duration.zero);
+          screen.close();
+          // Past the 100 ms pause and two visible ticks, inside the 30 s retention.
+          time.elapse(const Duration(seconds: 10));
+          expect(calls, [Duration.zero]);
+          // Reading the poller itself would create a transient listener.
+          expect(
+            container.read(connectionBridgeMetadataProvider.exists),
+            isTrue,
+          );
+          enabled.current = true;
+          time.elapse(Duration.zero);
+        }
+        final start = time.elapsed;
+        expect(activity.read().summary.requests, 1);
+        time.elapse(const Duration(seconds: 65));
+        final expected = [
+          if (retained) Duration.zero,
+          start,
+          start + const Duration(seconds: 30),
+          start + const Duration(seconds: 60),
+        ];
+        expect(calls, expected);
+        // Keep the app's listener and container alive after opt-out.
+        enabled.current = false;
+        time.elapse(const Duration(seconds: 1));
+        expect(activity.read().summary.requests, 0);
+        expect(container.read(activityBridgeReportsProvider.exists), isFalse);
+        time.elapse(const Duration(minutes: 2));
+        expect(
+          calls,
+          expected,
+          reason: 'Opt-out stops SSH reads before disposal.',
+        );
+        activity.close();
+        container.dispose();
+        unawaited(manager.dispose());
+      });
+    });
+  }
 
   testWidgets(
     'fresh foreground reports refresh at a bounded cadence and expire while hidden',
