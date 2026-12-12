@@ -78,6 +78,17 @@ class DelayedPreference extends Preference {
 
 class Reader extends Fake implements AgentManagementService {
   int calls = 0;
+  int? resetCredits;
+  int redemptions = 0;
+  @override
+  Future<AgentResetOutcome> consumeCodexReset(
+    SshSession session,
+    String key,
+  ) async {
+    redemptions++;
+    return AgentResetOutcome.reset;
+  }
+
   final requestedTools = <AgentLaunchTool>[];
   DateTime now = DateTime.utc(2026, 9, 8);
   Completer<AgentUsage?>? pending;
@@ -98,6 +109,8 @@ class Reader extends Fake implements AgentManagementService {
     if (pending != null) return pending!.future;
     return AgentUsage(
       status: status,
+      resetCredits: resetCredits,
+      resetKey: resetCredits == null ? null : 'preview',
       checkedAt: now,
       retryAt: retryAt,
       windows:
@@ -376,6 +389,48 @@ void registerWidgetAgentUsageRingsTests() {
       await tester.pumpAndSettle();
       return ProviderScope.containerOf(tester.element(find.byType(Scaffold)));
     }
+
+    testWidgets(
+      'the active session offers once, and Review never spends without confirmation',
+      (tester) async {
+        tester.view.physicalSize = const Size(400, 850);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+        final reader = Reader()
+          ..resetCredits = 1
+          ..reportedWindows = const [
+            AgentUsageWindow(label: 'Weekly', usedPercent: 100),
+          ];
+        await pumpIcon(
+          tester,
+          reader,
+          Billing(true),
+          Preference(true),
+          body: AgentUsageRingIcon(
+            session: Session(),
+            tool: AgentLaunchTool.codex,
+            child: const Icon(Icons.code),
+          ),
+        );
+        expect(
+          find.text('Codex limit reached. 1 reset available.'),
+          findsOneWidget,
+        );
+        expect(
+          tester.getBottomLeft(find.text('Review')).dy,
+          lessThan(850 - 44),
+        );
+        await tester.tap(find.text('Review'));
+        await tester.pumpAndSettle();
+        expect(find.text('Reset Codex usage?'), findsOneWidget);
+        await tester.tap(find.text('Cancel'));
+        await tester.pumpAndSettle();
+        expect(reader.redemptions, 0);
+        await tester.pump(const Duration(minutes: 5));
+        await tester.pumpAndSettle();
+        expect(find.text('Review'), findsNothing);
+      },
+    );
 
     testWidgets('Pi rings follow provider changes and hide while unknown', (
       tester,

@@ -19,7 +19,14 @@ import 'package:monkeyssh/presentation/widgets/agent_usage_rings.dart';
 import 'package:monkeyssh/presentation/widgets/agent_usage_rings_menu_item.dart';
 import 'package:monkeyssh/presentation/widgets/terminal_menu_style.dart';
 
-void main() => runApp(const UsageRingsFeaturePreview());
+void main() => runApp(
+  const bool.fromEnvironment('PREVIEW_CODEX_RESET')
+      ? const UsageRingsFeaturePreview(
+          tool: AgentLaunchTool.codex,
+          codexUsedPercent: 100,
+        )
+      : const UsageRingsFeaturePreview(),
+);
 
 class UsageRingsFeaturePreview extends StatefulWidget {
   const UsageRingsFeaturePreview({
@@ -174,6 +181,7 @@ class _UsageRingsFeaturePreviewState extends State<UsageRingsFeaturePreview> {
                   child: Text(billing.pro ? 'Preview: Pro' : 'Preview: Free'),
                 ),
                 MenuAnchor(
+                  childFocusNode: TerminalMenuStyles.anchorFocusNode,
                   controller: menu,
                   style: TerminalMenuStyles.menuStyle(context),
                   menuChildren: [
@@ -273,7 +281,16 @@ class _Preference extends ShowUsageRingsNotifier {
 
 class _Reader extends Fake implements AgentManagementService {
   _Reader(this.codexUsedPercent);
-  final double codexUsedPercent;
+  double codexUsedPercent;
+
+  @override
+  Future<AgentResetOutcome> consumeCodexReset(
+    SshSession session,
+    String key,
+  ) async {
+    codexUsedPercent = 0;
+    return AgentResetOutcome.reset;
+  }
 
   @override
   Future<AgentUsage?> readUsageForTool(
@@ -283,6 +300,12 @@ class _Reader extends Fake implements AgentManagementService {
   }) async => AgentUsage(
     status: AgentUsageStatus.available,
     checkedAt: DateTime.now(),
+    resetCredits: tool == AgentLaunchTool.codex && codexUsedPercent >= 100
+        ? 2
+        : null,
+    resetKey: tool == AgentLaunchTool.codex && codexUsedPercent >= 100
+        ? 'preview'
+        : null,
     windows: switch (tool) {
       AgentLaunchTool.codex => [
         AgentUsageWindow(label: 'Weekly', usedPercent: codexUsedPercent),

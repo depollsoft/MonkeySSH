@@ -8,11 +8,13 @@ import 'windows_remote_powershell.dart';
 String buildWindowsAgentUsageCommand(
   Map<String, String> executables, {
   Map<String, String> versions = const {},
+  String? resetKey,
 }) {
   final input = base64.encode(utf8.encode(jsonEncode(executables)));
   final versionEnv = versions.isEmpty
       ? ''
       : '\$env:MONKEYSSH_USAGE_VERSIONS=${powerShellSingleQuote(base64.encode(utf8.encode(jsonEncode(versions))))}; ';
+  final action = resetKey == null ? '' : ' ${powerShellSingleQuote(resetKey)}';
   final missingNode = base64.encode(
     utf8.encode(
       [
@@ -41,6 +43,6 @@ String buildWindowsAgentUsageCommand(
     r'[Console]::OpenStandardOutput().Write($__flBytes,0,$__flBytes.Length); exit 1 }; '
     r'try { [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false) } catch {}; '
     '$versionEnv'
-    '& \$__flNode -e ${powerShellSingleQuote(bootstrap)} $input 2>\$null',
+    '& \$__flNode -e ${powerShellSingleQuote(bootstrap)} $input$action 2>\$null',
   );
 }

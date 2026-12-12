@@ -2321,6 +2321,81 @@ class AgentManagementService {
     return runtimeCurrent() ? usage[definition.id] : null;
   }
 
+  // Serialize against reads (including rings) so a pre-reset response cannot
+  // repopulate the cache after a credit has been redeemed.
+  final _usageResets = <int, Completer<void>>{};
+
+  /// Redeems the confirmed credit only on the connection and executable
+  /// which produced the offer. The host independently checks the credit again.
+  Future<AgentResetOutcome> consumeCodexReset(
+    SshSession session,
+    String key,
+  ) async {
+    final id = session.connectionId;
+    if (_usageResets.containsKey(id)) return AgentResetOutcome.changed;
+    final done = _usageResets[id] = Completer<void>();
+    try {
+      await _inFlightUsageChecks[id]?.future;
+      final cached = _usageCache[id];
+      final executable = cached?.paths['codex'];
+      final usage = cached?.values['codex'];
+      if (cached == null ||
+          !identical(cached.session, session) ||
+          executable == null ||
+          usage == null ||
+          !RegExp(r'^[a-f0-9]{64}$').hasMatch(key) ||
+          !agentUsageResets(
+            'codex',
+            usage,
+            _now(),
+          ).any((reset) => reset.key == key) ||
+          _activeUsageCooldown(session, 'codex') != null ||
+          !await _canManageAgents()) {
+        return AgentResetOutcome.changed;
+      }
+      final probe = await _loadUsageProbeBundle();
+      final agents = {'codex': executable};
+      // Never use the cached-probe retry path for a write.
+      final command = session.remoteIsWindows
+          ? buildWindowsAgentUsageCommand(agents, resetKey: key)
+          : _posixPathPrefix(_cachedResolvedPath(session)) +
+                buildPosixAgentUsageCommand(
+                  "process.env.MONKEYSSH_USAGE_PROBE='1';eval(Buffer.from('${probe.source}','base64').toString())",
+                  agents,
+                  resetKey: key,
+                );
+      final result = await _run(
+        session,
+        command,
+        input: session.remoteIsWindows
+            ? Uint8List.fromList(utf8.encode('${probe.source}\n'))
+            : null,
+        timeout: _timeouts.usageProbe,
+        stdoutOnlyOutput: true,
+        shouldContinue: () => identical(_usageCache[id], cached),
+      );
+      return AgentResetOutcome.values
+              .where(
+                (outcome) =>
+                    result.output.trim() ==
+                    '__monkeyssh_reset__=${outcome.name}',
+              )
+              .firstOrNull ??
+          AgentResetOutcome.unknown;
+    } on Object {
+      return AgentResetOutcome.unknown;
+    } finally {
+      // A lost response can still mean success. Re-read rather than assuming
+      // that the old balance is safe to use or subtracting a credit locally.
+      final cached = _usageCache[id];
+      if (cached != null && identical(cached.session, session)) {
+        cached.values.remove('codex');
+      }
+      _usageResets.remove(id);
+      done.complete();
+    }
+  }
+
   /// Reads quotas requested by the manager or a visible Pro usage-ring icon.
   /// Never runs as part of version checks. Credentials remain on the host.
   ///
@@ -2386,6 +2461,10 @@ class AgentManagementService {
     while (true) {
       if (!current() || !await _canManageAgents() || !current()) {
         return const {};
+      }
+      if (_usageResets[session.connectionId] case final reset?) {
+        await reset.future;
+        continue;
       }
       final existing = _inFlightUsageChecks[session.connectionId];
       if (existing == null) break;

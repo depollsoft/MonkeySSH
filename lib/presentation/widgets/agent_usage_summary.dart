@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
 import '../../domain/models/agent_usage.dart';
+import 'agent_usage_reset.dart';
 
 /// Compact account quotas under an installed runtime's version information.
 class AgentUsageSummary extends StatelessWidget {
@@ -12,6 +13,9 @@ class AgentUsageSummary extends StatelessWidget {
     this.checking = false,
     this.expanded = false,
     this.now,
+    this.usageId,
+    this.onRedeem,
+    this.resetting = false,
     super.key,
   });
 
@@ -23,6 +27,15 @@ class AgentUsageSummary extends StatelessWidget {
 
   /// Whether to include counts, snapshot age, and reset credits.
   final bool expanded;
+
+  /// Installed CLI whose account is shown.
+  final String? usageId;
+
+  /// Redeems an explicitly confirmed reset.
+  final Future<AgentResetOutcome> Function(String)? onRedeem;
+
+  /// A reset request is pending.
+  final bool resetting;
 
   /// Test clock, otherwise the current local time.
   final DateTime? now;
@@ -122,6 +135,9 @@ class AgentUsageSummary extends StatelessWidget {
         ],
       );
     }
+    final resets = usageId == null
+        ? const <AgentUsageReset>[]
+        : agentUsageResets(usageId!, snapshot, clock);
     final windows = expanded ? snapshot.windows : snapshot.windows.take(3);
     final notices = expanded ? snapshot.notices : snapshot.notices.take(1);
     final hidden =
@@ -231,7 +247,14 @@ class AgentUsageSummary extends StatelessWidget {
           ),
         if (hidden > 0) Text(_moreDetailsLabel(hidden), style: style),
         if (retryLabel != null) Text(retryLabel, style: style),
-        if (expanded && snapshot.resetCredits != null)
+        for (final reset in resets)
+          AgentUsageResetRow(
+            reset: reset,
+            expanded: expanded,
+            onRedeem: checking || resetting ? null : onRedeem,
+            busy: resetting,
+          ),
+        if (resets.isEmpty && expanded && snapshot.resetCredits != null)
           Text(
             '${snapshot.resetCredits} ${snapshot.resetCredits == 1 ? 'reset' : 'resets'} available',
             style: style,

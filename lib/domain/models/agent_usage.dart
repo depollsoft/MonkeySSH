@@ -107,6 +107,9 @@ class AgentUsage {
     this.windows = const [],
     this.checkedAt,
     this.resetCredits,
+    this.resetCreditsByAccount = const {},
+    this.resetKey,
+    this.resetExpiresAt,
     this.notices = const [],
     this.retryAt,
   });
@@ -122,6 +125,15 @@ class AgentUsage {
 
   /// Available earned resets, when the provider reports them.
   final int? resetCredits;
+
+  /// Banked resets keyed by the same anonymous provider labels as the meters.
+  final Map<String, int> resetCreditsByAccount;
+
+  /// Digest binding confirmation to a specific host-side credit and window.
+  final String? resetKey;
+
+  /// Expiration of the credit selected by the host, if reported.
+  final DateTime? resetExpiresAt;
 
   /// Accounts whose quota is missing, including partial check failures.
   final List<AgentUsageNotice> notices;
@@ -140,6 +152,9 @@ class AgentUsage {
     windows: windows,
     checkedAt: checkedAt,
     resetCredits: resetCredits,
+    resetCreditsByAccount: resetCreditsByAccount,
+    resetKey: resetKey,
+    resetExpiresAt: resetExpiresAt,
     notices: notices,
     retryAt: retryAt,
   );
@@ -155,4 +170,129 @@ class AgentUsageNotice {
 
   /// Reason this account has no quota figures.
   final AgentUsageStatus status;
+}
+
+/// Sanitized result of redeeming a banked reset.
+enum AgentResetOutcome {
+  /// A banked credit was redeemed.
+  reset,
+
+  /// The account no longer needs a reset.
+  nothingToReset,
+
+  /// No banked credit is available.
+  noCredit,
+
+  /// The chosen credit was already used.
+  alreadyRedeemed,
+
+  /// The account, usage window or credit changed before the write.
+  changed,
+
+  /// No definitive response. Never retry a write automatically.
+  unknown,
+}
+
+/// One account's reset options. A null count means only the provider can tell.
+class AgentUsageReset {
+  /// Creates the details of one host account's reset.
+  const AgentUsageReset({
+    required this.account,
+    required this.credits,
+    required this.exhausted,
+    this.key,
+    this.expiresAt,
+  });
+
+  /// Built-in label, including an anonymous account number where necessary.
+  final String account;
+
+  /// Whether this account uses Claude's usage settings.
+  bool get claude => account == 'Claude' || account.startsWith('Anthropic');
+
+  /// Available banked credits, never a purchased balance.
+  final int? credits;
+
+  /// A current, exhausted account window, if any.
+  final AgentUsageWindow? exhausted;
+
+  /// Non-null only when a particular host-side credit can be redeemed.
+  final String? key;
+
+  /// Expiration of the selected credit.
+  final DateTime? expiresAt;
+
+  /// Automatically offer only a verified balance.
+  bool get offerNow => exhausted != null && (credits ?? 0) > 0;
+
+  /// The provider's own account picker and redemption flow.
+  Uri get settings => Uri.parse(
+    claude
+        ? 'https://claude.ai/settings/usage'
+        : 'https://chatgpt.com/settings/usage',
+  );
+
+  /// Count for compact and expanded rows.
+  String get countLabel =>
+      '$credits ${credits == 1 ? 'reset' : 'resets'} available';
+}
+
+final _savedResetAccount = RegExp(
+  '^((?:Anthropic|OpenAI Codex|OpenAI)(?: · Account [1-9][0-9]*)?) · ',
+);
+
+/// Projects account allowances onto reset actions. Other providers retain
+/// their scheduled reset times without a redemption affordance.
+List<AgentUsageReset> agentUsageResets(
+  String usageId,
+  AgentUsage usage,
+  DateTime now,
+) {
+  if (usage.status != AgentUsageStatus.available) return const [];
+  final direct = usageId == 'codex' || usageId == 'claude';
+  if (!direct &&
+      !const {'pi', 'opencode', 'hermes', 'openclaw'}.contains(usageId)) {
+    return const [];
+  }
+  final groups = <String, List<AgentUsageWindow>>{};
+  for (final window in usage.windows) {
+    if (window.unlimited || window.unit != null || window.usedPercent == null) {
+      continue;
+    }
+    final prefix = direct ? null : _savedResetAccount.firstMatch(window.label);
+    if (!direct && prefix == null) continue;
+    final account = direct
+        ? (usageId == 'codex' ? 'Codex' : 'Claude')
+        : prefix!.group(1)!;
+    final label = window.label.substring(prefix?.end ?? 0);
+    if (label.contains(' · ') &&
+        !account.startsWith('Anthropic') &&
+        account != 'Claude') {
+      continue;
+    }
+    (groups[account] ??= []).add(window);
+  }
+  final active =
+      !usage.isRateLimited && (usage.resetExpiresAt?.isAfter(now) ?? true);
+  bool current(AgentUsageWindow w) =>
+      active && !w.overageAllowed && (w.resetsAt?.isAfter(now) ?? true);
+  return [
+    for (final entry in groups.entries)
+      AgentUsageReset(
+        account: entry.key,
+        credits: direct
+            ? usage.resetCredits
+            : usage.resetCreditsByAccount[entry.key],
+        exhausted: entry.value
+            .where((w) => current(w) && w.usedPercent! >= 100)
+            .firstOrNull,
+        key:
+            usageId == 'codex' &&
+                (usage.resetCredits ?? 0) > 0 &&
+                entry.value.any((w) => current(w) && w.usedPercent! > 20)
+            ? usage.resetKey
+            : null,
+        expiresAt: usage.resetExpiresAt,
+      ),
+  ];
 }

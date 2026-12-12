@@ -207,6 +207,66 @@ test('Codex uses all buckets without duplicating the legacy bucket', () => {
   assert.equal(result.resetCredits, 2);
 });
 
+const {consumeCodexReset} = require('../../assets/scripts/agent_usage_probe.cjs');
+const bank = {
+  rateLimits: {primary: {usedPercent: 100, windowDurationMins: 300}},
+  rateLimitResetCredits: {availableCount: 2, credits: [
+    {id: 'SECRET-later', resetType: 'codexRateLimits', status: 'available', expiresAt: null},
+    {id: 'SECRET-first', resetType: 'codexRateLimits', status: 'available', expiresAt: 4102444800},
+  ]},
+};
+test('Codex only binds a live, available banked reset for a partially spent main limit', () => {
+  const result = codexUsage(bank);
+  assert.match(result.resetKey, /^[a-f0-9]{64}$/);
+  assert.equal(result.resetExpiresAt, '2100-01-01T00:00:00.000Z');
+  assert.ok(!JSON.stringify(result).includes('SECRET'));
+  const credit = bank.rateLimitResetCredits.credits[0];
+  for (const override of [{availableCount: 0}, {credits: null}, {credits: []},
+    {credits: [{...credit, expiresAt: 1}]}, {credits: [{...credit, status: 'redeemed'}]},
+    {credits: [{...credit, resetType: 'unknown'}]}]) {
+    assert.equal(codexUsage({...bank, rateLimitResetCredits: {...bank.rateLimitResetCredits, ...override}}).resetKey, undefined);
+  }
+  assert.equal(codexUsage({...bank, rateLimitsByLimitId: {review: bank.rateLimits}}).resetKey, undefined);
+  assert.equal(codexUsage({...bank, rateLimits: {primary: {usedPercent: 20}}}).resetKey, undefined);
+  assert.equal(codexUsage({...bank, rateLimits: {primary: {usedPercent: 100, resetsAt: 1}}}).resetKey, undefined);
+});
+
+test('Codex checks the same credit before spending once and only returns a known outcome', async () => {
+  const key = codexUsage(bank).resetKey;
+  const run = (data, outcome) => consumeCodexReset(process.execPath, key, ['-e', `
+    const reply = (id, result) => process.stdout.write(JSON.stringify({id,result})+'\\n');
+    require('readline').createInterface({input:process.stdin}).on('line', line => {
+      const {id,method,params} = JSON.parse(line);
+      if (method === 'initialize') reply(id,{});
+      if (method === 'account/rateLimits/read') {
+        reply(id, ${JSON.stringify(data)});
+        reply(id, ${JSON.stringify(data)});
+      }
+      if (method === 'account/rateLimitResetCredit/consume' &&
+          params.creditId === 'SECRET-first' && /^[0-9a-f-]{36}$/.test(params.idempotencyKey)) {
+        reply(id,{outcome:${JSON.stringify(outcome)}, secret:'SECRET'});
+      }
+    });
+  `]);
+  for (const outcome of ['reset', 'noCredit', 'alreadyRedeemed', 'nothingToReset']) {
+    assert.equal(await run(bank, outcome), outcome);
+  }
+  assert.equal(await run(bank, 'SECRET'), 'unknown');
+  assert.equal(await run({...bank, rateLimits: {primary: {usedPercent: 25}}}, 'reset'), 'changed');
+  assert.equal(await run({...bank, rateLimitResetCredits: {availableCount: 0}}, 'reset'), 'changed');
+  assert.equal(await run({...bank, rateLimitResetCredits: {...bank.rateLimitResetCredits, availableCount: 1}}, 'reset'), 'changed');
+});
+
+test('saved reset balances stay scoped to the matching anonymous account', async () => {
+  const {multiProvider} = require('../../assets/scripts/agent_usage_probe.cjs');
+  for (const id of ['opencode', 'hermes', 'pi']) {
+    const result = await multiProvider(id, [['openai', {n: 0}], ['openai', {n: 2}]],
+      async (_, c) => ({windows: [{label: 'Weekly', usedPercent: 100}], resetCredits: c.n, resetKey: 'SECRET'}));
+    assert.deepEqual(result.resetCreditsByAccount, {'OpenAI · Account 1': 0, 'OpenAI · Account 2': 2});
+    assert.ok(!JSON.stringify(result).includes('SECRET'));
+  }
+});
+
 test('Copilot distinguishes exhausted, unlimited, missing, and paid overage', () => {
   const result = copilotUsage({quotaSnapshots: {
     premium_interactions: {remainingPercentage: 0, usedRequests: 300,

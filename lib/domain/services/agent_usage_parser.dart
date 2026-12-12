@@ -86,7 +86,13 @@ Map<String, AgentUsage> parseAgentUsageOutput(
           );
         }
       }
-      final credits = _number(data['resetCredits']);
+      final credits = _count(data['resetCredits']);
+      final saved = data['resetCreditsByAccount'];
+      final resetKey = data['resetKey'];
+      final expires = data['resetExpiresAt'];
+      final expiry = expires is String
+          ? DateTime.tryParse(expires)?.toUtc()
+          : null;
       final retryAfter = _number(data['retryAfterSeconds']);
       final throttled =
           status == AgentUsageStatus.rateLimited ||
@@ -105,7 +111,23 @@ Map<String, AgentUsage> parseAgentUsageOutput(
                 Duration(seconds: retryAfter.clamp(1, 604800).ceil()),
               )
             : null,
-        resetCredits: credits != null && credits >= 0 ? credits.toInt() : null,
+        resetCredits: id == 'codex' ? credits : null,
+        resetKey:
+            id == 'codex' &&
+                (credits ?? 0) > 0 &&
+                resetKey is String &&
+                RegExp(r'^[a-f0-9]{64}$').hasMatch(resetKey) &&
+                (expires == null || expiry != null)
+            ? resetKey
+            : null,
+        resetExpiresAt: id == 'codex' ? expiry : null,
+        resetCreditsByAccount: {
+          if (saved is Map<String, dynamic>)
+            for (final entry in saved.entries)
+              if (RegExp(r'^OpenAI( Codex)?( · Account [1-9][0-9]*)?$')
+                  .hasMatch(entry.key))
+                entry.key: ?_count(entry.value),
+        },
       );
     } on Object {
       // Malformed records must not hide results from other providers.
@@ -116,3 +138,6 @@ Map<String, AgentUsage> parseAgentUsageOutput(
 
 double? _number(Object? value) =>
     value is num && value.isFinite ? value.toDouble() : null;
+
+int? _count(Object? value) =>
+    value is int && value >= 0 && value <= 9007199254740991 ? value : null;

@@ -93,6 +93,62 @@ void registerDomainServicesAgentUsageParserTests() {
       },
     );
 
+    test(
+      'reset offers require the right account, valid counts and current limits',
+      () {
+        final key = 'a' * 64;
+        AgentUsage parse(String id, Object count, {String? expires}) =>
+            parseAgentUsageOutput(
+              record({
+                'id': id,
+                'status': 'available',
+                'resetKey': key,
+                'resetExpiresAt': expires,
+                'resetCredits': count,
+                'resetCreditsByAccount': {
+                  'OpenAI · Account 1': 1,
+                  'OpenAI · Account 2': 0,
+                  'untrusted': 3,
+                },
+                'windows': [
+                  {'label': 'Weekly', 'usedPercent': 100},
+                  {'label': 'OpenAI · Account 1 · Weekly', 'usedPercent': 60},
+                  {'label': 'OpenAI · Account 2 · Weekly', 'usedPercent': 100},
+                ],
+              }),
+              checkedAt: now,
+            )[id]!;
+        final usage = parse('codex', 2);
+        expect(agentUsageResets('codex', usage, now).single.key, key);
+        expect(agentUsageResets('codex', usage, now).single.offerNow, isTrue);
+        for (final value in [-1, 1.5, '2', 0]) {
+          final invalid = agentUsageResets(
+            'codex',
+            parse('codex', value),
+            now,
+          ).single;
+          expect(invalid.key, isNull);
+          expect(invalid.offerNow, isFalse);
+        }
+        for (final expires in ['bad', '2026-09-09T00:00:00Z']) {
+          final expired = parse('codex', 2, expires: expires);
+          expect(agentUsageResets('codex', expired, now).single.key, isNull);
+        }
+        final pi = parse('pi', 2);
+        expect(pi.resetKey, isNull);
+        expect(pi.resetCreditsByAccount, hasLength(2));
+        final saved = agentUsageResets('pi', pi, now);
+        expect(saved.first.countLabel, '1 reset available');
+        expect(saved.last.credits, 0);
+        expect(saved.any((item) => item.offerNow), isFalse);
+        expect(agentUsageResets('copilot', usage, now), isEmpty);
+        expect(
+          agentUsageResets('claude', parse('claude', 2), now).single.key,
+          isNull,
+        );
+      },
+    );
+
     test('malformed records and unknown fields do not leak into usage', () {
       final result = parseAgentUsageOutput(
         [

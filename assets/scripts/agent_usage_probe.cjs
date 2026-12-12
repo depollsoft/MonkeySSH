@@ -20,6 +20,29 @@ function formatWindowDuration(minutes, fallback) {
   if (m === 300) return '5 hours';
   return m > 0 ? `${m} minutes` : fallback;
 }
+// Only a detailed, available credit lets us bind confirmation to one credit
+// on one account. Keep its opaque ID on the host, including during redemption.
+function codexReset(data) {
+  const summary = data.rateLimitResetCredits;
+  if (!Number.isSafeInteger(summary?.availableCount) || summary.availableCount < 1 ||
+      !Array.isArray(summary.credits)) return null;
+  const now = Date.now();
+  const credit = summary.credits.filter(c => c?.status === 'available' &&
+    c.resetType === 'codexRateLimits' && typeof c.id === 'string' && c.id &&
+    (c.expiresAt === null || (number(c.expiresAt) * 1000 > now && date(c.expiresAt))))
+    .sort((a, b) => (a.expiresAt ?? Infinity) - (b.expiresAt ?? Infinity))[0];
+  if (!credit) return null;
+  const main = data.rateLimitsByLimitId ? data.rateLimitsByLimitId.codex : data.rateLimits;
+  const windows = [main?.primary, main?.secondary].filter(w =>
+    number(w?.usedPercent) > 20 && (w.resetsAt == null || number(w.resetsAt) * 1000 > now));
+  if (!windows.length) return null;
+  // A scheduled refill while the user is deciding invalidates the offer.
+  const key = crypto.createHash('sha256').update(JSON.stringify([
+    credit.id, credit.expiresAt, summary.availableCount,
+    windows.map(w => [w.resetsAt, w.usedPercent >= 100]),
+  ])).digest('hex');
+  return {credit, key};
+}
 function codexUsage(data) {
   const buckets = data.rateLimitsByLimitId || (data.rateLimits ? {codex: data.rateLimits} : {});
   const windows = [];
@@ -35,7 +58,10 @@ function codexUsage(data) {
         usedPercent: w.usedPercent, resetsAt: date(w.resetsAt)});
     }
   }
-  return {windows, resetCredits: number(data.rateLimitResetCredits?.availableCount)};
+  const reset = codexReset(data);
+  const count = data.rateLimitResetCredits?.availableCount;
+  return {windows, resetCredits: Number.isSafeInteger(count) && count >= 0 ? count : null,
+    ...(reset && {resetKey: reset.key, resetExpiresAt: date(reset.credit.expiresAt)})};
 }
 function copilotUsage(data) {
   const names = {premium_interactions: 'Premium requests', chat: 'Chat', completions: 'Completions'};
@@ -104,7 +130,7 @@ function spawnAgent(executable, args, stdio = ['pipe', 'pipe', 'ignore'], extraE
     detached: process.platform !== 'win32', windowsHide: true,
     stdio, env: {...process.env, NO_COLOR: '1', OTEL_SDK_DISABLED: 'true', ...extraEnv}});
 }
-function rpc(executable, args, method, framed, initialize, env) {
+function rpc(executable, args, method, framed, initialize, env, followUp) {
   return new Promise((resolve, reject) => {
     const child = spawnAgent(executable, args, undefined, env);
     let buffer = Buffer.alloc(0), done = false;
@@ -122,14 +148,24 @@ function rpc(executable, args, method, framed, initialize, env) {
       const body = JSON.stringify({jsonrpc: '2.0', ...message});
       child.stdin.write(framed ? `Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}` : body + '\n');
     };
+    let expected = initialize ? 1 : 2;
     const receive = message => {
+      if (message.id !== expected) return;
       if (message.id === 1 && initialize) {
         if (message.error) return finish(new Error('unavailable'));
+        expected = 2;
         send({method: 'initialized', params: {}});
         send({id: 2, method, params: {}});
-      } else if (message.id === 2) {
+      } else {
         if (message.error) return finish(new Error('unavailable'));
-        finish(null, message.result || {});
+        if (expected === 2 && followUp) {
+          const next = followUp(message.result || {});
+          if (!next) return finish(null, {outcome: 'changed'});
+          expected = 3;
+          send({id: expected, ...next});
+        } else {
+          finish(null, message.result || {});
+        }
       }
     };
     child.stdout.on('data', chunk => {
@@ -159,6 +195,22 @@ function rpc(executable, args, method, framed, initialize, env) {
       clientInfo: {name: 'monkeyssh_usage', version: '1.0.0'}, capabilities: {}}});
     else send({id: 2, method, params: {}});
   });
+}
+// Only an explicit reset invocation can issue a write. Recheck in the same
+// app-server process and never fall back to an unspecified or second credit.
+async function consumeCodexReset(executable, key, args = ['app-server']) {
+  try {
+    const result = await rpc(executable, args, 'account/rateLimits/read', false, true, undefined, data => {
+      const reset = codexReset(data);
+      if (!reset || reset.key !== key) return null;
+      return {method: 'account/rateLimitResetCredit/consume',
+        params: {creditId: reset.credit.id, idempotencyKey: crypto.randomUUID()}};
+    });
+    if (['reset', 'nothingToReset', 'noCredit', 'alreadyRedeemed', 'changed'].includes(result.outcome)) {
+      return result.outcome;
+    }
+  } catch {}
+  return 'unknown';
 }
 function parseCredentials(text) {
   const value = JSON.parse(text.replace(/^\uFEFF/, ''));
@@ -1042,13 +1094,17 @@ async function multiProvider(id, accounts = configuredAccounts(id), reader = pro
     const name = (providerNames[provider] || 'Custom provider') + (totals.get(provider) > 1 ? ` · Account ${index}` : '');
     try {
       const result = await reader(provider, credential, requestJson, accounts);
-      return {windows: result.windows.map(w => ({...w, label: `${name} · ${w.label}`.slice(0, 100)})),
+      const count = result.resetCredits;
+      const resets = result.windows.length && Number.isSafeInteger(count) && count >= 0 ? {[name]: count} : {};
+      return {resets, windows: result.windows.map(w => ({...w, label: `${name} · ${w.label}`.slice(0, 100)})),
         notices: result.windows.length ? [] : [{provider: name, status: result.status || 'unavailable'}]};
     } catch (error) { return {windows: [], notices: [{provider: name, status: statusOf(error)}], ...retryFields(error)}; }
   }));
   const windows = results.flatMap(r => r.windows), notices = results.flatMap(r => r.notices);
   const retry = results.reduce((max, result) => Math.max(max, result.retryAfterSeconds || 0), 0);
+  const resetCreditsByAccount = Object.assign({}, ...results.map(r => r.resets));
   return {windows, notices, status: windows.length ? 'available' : 'notReported',
+    ...(Object.keys(resetCreditsByAccount).length && {resetCreditsByAccount}),
     ...(retry > 0 ? {retryAfterSeconds: retry} : {})};
 }
 
@@ -1110,7 +1166,7 @@ async function probe(id, executable, versionHint = null) {
     return {status: statusOf(error), ...retryFields(error)};
   }
 }
-module.exports = {AGENT_PROBES, ACCOUNT_READERS, providerNames, formatWindowDuration, fetchAnthropicOAuthUsage, fetchChatGPTPlanUsage,
+module.exports = {consumeCodexReset, AGENT_PROBES, ACCOUNT_READERS, providerNames, formatWindowDuration, fetchAnthropicOAuthUsage, fetchChatGPTPlanUsage,
   hermesHome, requestJson, retryAfterSeconds, claude, cursor, grok, providerUsage, codexUsage, copilotUsage, claudeUsage, grokUsage, cursorUsage, antigravityUsage,
   antigravitySupportsHeadlessUsage, antigravityCli, extractAntigravityCsrf, parseAntigravityLsof, parseAntigravityProcNet, parseAntigravityWindowsListeners, openclawUsage, museUsage, openCodeLimitsUsage, openCodeReader, codexOAuthUsage, copilotOAuthUsage, openrouterUsage, nousUsage, configuredAccounts, openCodeAccounts, multiProvider, antigravity, rpc, probe};
 if (require.main === module || process.env.MONKEYSSH_USAGE_PROBE === '1') {
@@ -1122,7 +1178,12 @@ if (require.main === module || process.env.MONKEYSSH_USAGE_PROBE === '1') {
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) versionHints = parsed;
     } catch {}
   }
-  Promise.all(Object.entries(input).map(async ([id, executable]) => {
+  const resetKey = process.env.MONKEYSSH_USAGE_PROBE === '1' && process.argv[2];
+  if (resetKey && /^[0-9a-f]{64}$/.test(resetKey) && Object.keys(input).length === 1 &&
+      typeof input.codex === 'string') {
+    consumeCodexReset(input.codex, resetKey).then(outcome =>
+      process.stdout.write('__monkeyssh_reset__=' + outcome + '\n'));
+  } else Promise.all(Object.entries(input).map(async ([id, executable]) => {
     const versionHint = typeof versionHints[id] === 'string' ? versionHints[id] : null;
     const result = await probe(id, executable, versionHint);
     process.stdout.write('__monkeyssh_usage__=' + JSON.stringify({id, ...result}) + '\n');

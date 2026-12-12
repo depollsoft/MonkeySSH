@@ -11,18 +11,20 @@ String buildPosixAgentUsageCommand(
   String bootstrap,
   Map<String, String> agents, {
   Map<String, String> versions = const {},
+  String? resetKey,
 }) {
   final input = base64.encode(utf8.encode(jsonEncode(agents)));
   final versionEnv = versions.isEmpty
       ? ''
       : 'MONKEYSSH_USAGE_VERSIONS=${shellEscapePosix(base64.encode(utf8.encode(jsonEncode(versions))))} ';
+  final action = resetKey == null ? '' : ' ${shellEscapePosix(resetKey)}';
   final missing = agents.keys.map(
     (id) => shellEscapePosix(
       '__monkeyssh_usage__=${jsonEncode({'id': id, 'status': 'runtimeUnavailable'})}',
     ),
   );
   return 'if command -v node >/dev/null 2>&1; then '
-      '${versionEnv}node -e ${shellEscapePosix(bootstrap)} ${shellEscapePosix(input)} 2>/dev/null; '
+      '${versionEnv}node -e ${shellEscapePosix(bootstrap)} ${shellEscapePosix(input)}$action 2>/dev/null; '
       "else printf '%s\\n' ${missing.join(' ')}; fi";
 }
 

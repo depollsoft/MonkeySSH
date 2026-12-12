@@ -18,7 +18,7 @@ Every supported agent has a reader:
 | Agent | Source and reported information |
 | --- | --- |
 | Claude Code | Existing host OAuth credentials and the account usage endpoint. Reports the plan's five-hour session limit when it has one, weekly, and model-specific windows, including Fable weekly allowances when returned. |
-| Codex | Installed CLI's `account/rateLimits/read` app-server method. Reports every returned bucket and earned resets available. Never redeems a reset. |
+| Codex | Installed CLI's `account/rateLimits/read` app-server method. Reports every returned bucket and the banked reset balance. Redemption requires a separate, confirmed action. |
 | Copilot CLI | Installed CLI's `account.getQuota` stdio method. Reports allowances, unlimited categories, resets, and paid overage availability. |
 | OpenCode | Its saved provider accounts (OpenCode 2 through `opencode auth export`). Reads the applicable provider quota endpoint for each account. For an OpenCode 2 Console sign-in, OpenCode's own `experimental.usage.limits` operation (OpenCode 2.2+) reports the Go plan's five-hour, weekly, and monthly meters and the workspace's spending budgets. |
 | Antigravity | Installed CLI's `agy -p /usage --output-format json` (1.1.11+, run with `AGY_CLI_DISABLE_AUTO_UPDATE=1`), with fallback to a running local `LanguageServerService` on older CLIs. Reports all enabled quota groups and reset times without starting an agent turn or reading tokens directly. |
@@ -120,6 +120,40 @@ status counts, platform, connection ID, and exit status, never quota figures or
 credentials. Provider endpoints that are not
 public API contracts can change independently of MonkeySSH; failures remain
 visible and can be retried.
+
+## Using a banked reset
+
+A scheduled refill and a one-time reset are separate. Agent Management shows
+positive reset counts next to the affected account. Expand the row to review
+options before reaching the limit. When an allowance runs out, the row shows
+its action automatically. A throttled usage check does not mean the allowance
+ran out. No check, notification or retry spends a credit.
+
+- **Codex** offers **Use reset** when the CLI reports an available, unexpired
+  `codexRateLimits` credit and a main allowance has less than 80% remaining.
+  Confirm the one-credit cost after reviewing any scheduled refill and expiry.
+  The host chooses the earliest expiring eligible credit, reads the account
+  again, and checks a digest of the selected credit, count and window state.
+  If they still match, that same app-server process sends one
+  `account/rateLimitResetCredit/consume` request with the specific credit ID
+  and an idempotency key. The ID stays on the host. The app refreshes usage
+  after the attempt, including an uncertain result, without retrying the write.
+  See [How resets work in Codex](https://help.openai.com/en/articles/20001498-how-resets-work-in-codex).
+- **Count-only and saved ChatGPT accounts** open [ChatGPT Usage](https://chatgpt.com/settings/usage).
+  OpenCode, Pi and Hermes keep each saved account's reported balance separate.
+  Check that the browser has the right account selected. These rows never
+  redeem against the host's default Codex sign-in.
+- **Claude Code and saved Anthropic accounts** link to [Claude Usage](https://claude.ai/settings/usage)
+  to check for and use [eligible resets](https://support.claude.com/en/articles/17007452-what-is-a-limit-reset).
+  Claude's usage reader does not report a reset balance. Refresh Agent Management
+  after using a reset on the provider's site. Other providers keep their
+  scheduled refill information. MonkeySSH never buys a reset or enables overage.
+
+With usage rings enabled, a visible MonkeyMux session can offer a reset when
+its next quota check reports an exhausted main allowance and a positive reset
+count. The prompt appears once per exhausted window on that connection.
+**Review** opens the same confirmation. **Open usage** opens provider settings.
+Pi uses only its active provider. This adds no polling or terminal text parsing.
 
 ## MonkeyMux usage rings · Pro
 

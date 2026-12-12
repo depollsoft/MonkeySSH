@@ -14,9 +14,13 @@ class AgentUsageRings {
   /// Creates the familiar five-hour/weekly pair or a provider's labeled groups.
   const AgentUsageRings({
     this.shortTerm,
+    this.resetOffer,
     this.weekly,
     List<AgentUsageRingSegment> segments = const [],
   }) : _segments = segments;
+
+  /// An exhausted allowance with a confirmed balance for this provider.
+  final AgentUsageReset? resetOffer;
 
   /// Reported five-hour percentage remaining, when applicable.
   final double? shortTerm;
@@ -217,9 +221,24 @@ AgentUsageRings? resolveAgentUsageRings(
 
   final AgentUsageRings rings;
   if (_usesAccountWindows(strategy, modelProvider)) {
+    final shortTerm = named('5 hours');
+    final weekly = named('Weekly');
+    final exhausted = shortTerm == 0 || weekly == 0;
+    final offer = exhausted && !usage.isRateLimited
+        ? agentUsageResets(
+                agentDescriptorFor(tool).identity.usageId,
+                usage,
+                now,
+              )
+              .where(
+                (reset) => reset.offerNow && eligible.contains(reset.exhausted),
+              )
+              .firstOrNull
+        : null;
     rings = AgentUsageRings(
-      shortTerm: named('5 hours'),
-      weekly: named('Weekly'),
+      shortTerm: shortTerm,
+      weekly: weekly,
+      resetOffer: offer,
     );
   } else {
     final segments = <AgentUsageRingSegment>[];

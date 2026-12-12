@@ -119,6 +119,18 @@ class _PreviewManagement extends Fake implements AgentManagementService {
       runtime.definition.id: _sampleUsage(runtime.definition.id),
   };
 
+  bool _redeemed = false;
+
+  @override
+  Future<AgentResetOutcome> consumeCodexReset(
+    SshSession session,
+    String key,
+  ) async {
+    await Future<void>.delayed(const Duration(milliseconds: 500));
+    _redeemed = true;
+    return AgentResetOutcome.reset;
+  }
+
   AgentUsage _sampleUsage(String id) {
     final now = DateTime.now();
     final reset = now.add(const Duration(hours: 2));
@@ -135,7 +147,14 @@ class _PreviewManagement extends Fake implements AgentManagementService {
     return AgentUsage(
       status: AgentUsageStatus.available,
       checkedAt: now,
-      resetCredits: id == 'cli:codex' ? 2 : null,
+      resetCredits: id == 'cli:codex' ? (_redeemed ? 1 : 2) : null,
+      resetKey: id == 'cli:codex' && !_redeemed ? 'preview' : null,
+      resetExpiresAt: id == 'cli:codex' && !_redeemed
+          ? now.add(const Duration(days: 6))
+          : null,
+      resetCreditsByAccount: id == 'cli:opencode'
+          ? const {'OpenAI': 1}
+          : const {},
       notices: id == 'cli:opencode'
           ? const [
               AgentUsageNotice(
@@ -176,12 +195,12 @@ class _PreviewManagement extends Fake implements AgentManagementService {
         _ => [
           AgentUsageWindow(
             label: id == 'cli:opencode' ? 'OpenAI · 5 hours' : '5 hours',
-            usedPercent: id == 'cli:codex' ? 100 : 42,
+            usedPercent: id == 'cli:codex' ? (_redeemed ? 0 : 100) : 42,
             resetsAt: reset,
           ),
           AgentUsageWindow(
-            label: 'Weekly',
-            usedPercent: 28,
+            label: id == 'cli:opencode' ? 'OpenAI · Weekly' : 'Weekly',
+            usedPercent: id == 'cli:codex' && _redeemed ? 0 : 28,
             resetsAt: now.add(const Duration(days: 3)),
           ),
           if (id == 'cli:claude')

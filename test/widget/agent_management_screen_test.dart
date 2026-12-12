@@ -242,6 +242,68 @@ void main() {
     ).called(1);
   });
 
+  testWidgets(
+    'an exhausted account offers a reset, waits for confirmation and re-reads usage',
+    (tester) async {
+      runtimes = [
+        AgentRuntimeInfo(
+          definition: agentCliRuntimeDefinitions.firstWhere(
+            (d) => d.id == 'cli:codex',
+          ),
+          status: AgentRuntimeStatus.installed,
+          executablePath: '/bin/codex',
+        ),
+      ];
+      final pending = Completer<AgentResetOutcome>();
+      when(() => service.consumeCodexReset(session, 'chosen'))
+          .thenAnswer((_) => pending.future);
+      when(
+        () => service.readUsage(
+          session,
+          any(),
+          forceRefresh: any(named: 'forceRefresh'),
+          shouldContinue: any(named: 'shouldContinue'),
+          onUpdate: any(named: 'onUpdate'),
+        ),
+      ).thenAnswer(
+        (_) async => {
+          'cli:codex': AgentUsage(
+            status: AgentUsageStatus.available,
+            resetCredits: pending.isCompleted ? 1 : 2,
+            resetKey: pending.isCompleted ? null : 'chosen',
+            windows: [
+              AgentUsageWindow(
+                label: 'Weekly',
+                usedPercent: pending.isCompleted ? 0 : 100,
+                resetsAt: DateTime.now().add(const Duration(days: 1)),
+              ),
+            ],
+          ),
+        },
+      );
+      await pumpScreen(tester);
+      expect(find.text('2 resets available'), findsOneWidget);
+      await tester.tap(find.text('Use reset'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Scheduled refill'), findsOneWidget);
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
+      verifyNever(() => service.consumeCodexReset(session, any()));
+      await tester.tap(find.text('Use reset'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Use 1 reset'));
+      await pumpFrames(tester);
+      expect(find.text('Resetting…'), findsOneWidget);
+      expect(refreshHandler(tester), isNull);
+      pending.complete(AgentResetOutcome.reset);
+      await tester.pumpAndSettle();
+      verify(() => service.consumeCodexReset(session, 'chosen')).called(1);
+      expect(find.text('1 reset available'), findsOneWidget);
+      expect(find.text('Use reset'), findsNothing);
+      expect(find.textContaining('100% remaining'), findsOneWidget);
+    },
+  );
+
   testWidgets('usage loads independently and refreshes with runtime checks', (
     tester,
   ) async {
