@@ -31,6 +31,8 @@ MonkeySSH supports Claude Code, Copilot CLI, Codex, OpenCode, Antigravity, Pi, H
 - **Safer command handling** with review prompts for suspicious pasted or auto-run shell text before it is inserted or executed.
 - **Remote clipboard sync** so it is easier to move code and commands between your device and the remote machine.
 
+Native Codex chats use the host's `codex` executable so they can use the same models as the terminal. Set `CODEX_PATH` in your host's shell profile to select a specific executable. If the variable is unset and MonkeySSH can't find `codex`, the `codex-acp` adapter uses its bundled copy. Open a new native window to pick up a change.
+
 ## Feature overview
 
 | Area | What you get |

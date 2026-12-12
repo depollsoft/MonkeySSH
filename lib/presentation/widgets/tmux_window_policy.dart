@@ -78,6 +78,8 @@ List<ToolSessionInfo> liveMonkeyMuxAgentSessions(
   RemoteMuxBackend backend,
   Iterable<TmuxWindow> windows, {
   String? toolName,
+  bool includeTerminalWindows = true,
+  Set<String> excludedSessionIds = const <String>{},
 }) {
   if (backend != RemoteMuxBackend.monkeyMux) {
     return const <ToolSessionInfo>[];
@@ -91,6 +93,7 @@ List<ToolSessionInfo> liveMonkeyMuxAgentSessions(
       tool = window.displayAgentTool;
       sessionId = window.nativeAcpSessionId?.trim();
     } else {
+      if (!includeTerminalWindows) continue;
       if (window.agentResumable == false) continue;
       if (window.activeAgentSessionConfidence != AgentSessionConfidence.high) {
         continue;
@@ -103,6 +106,7 @@ List<ToolSessionInfo> liveMonkeyMuxAgentSessions(
         discoveredToolName == null ||
         sessionId == null ||
         sessionId.isEmpty ||
+        excludedSessionIds.contains(sessionId) ||
         (toolName != null && discoveredToolName != toolName)) {
       continue;
     }
@@ -148,6 +152,9 @@ DiscoveredSessionsResult mergeLiveMonkeyMuxAgentSessions(
   String? toolName,
   Set<String>? allowedToolNames,
   String? workingDirectory,
+  bool includeTerminalWindows = true,
+  Set<String> excludedSessionIds = const <String>{},
+  Iterable<ToolSessionInfo> extraLiveSessions = const <ToolSessionInfo>[],
 }) {
   bool isAllowed(String candidate) {
     if (toolName != null && candidate != toolName) return false;
@@ -169,8 +176,18 @@ DiscoveredSessionsResult mergeLiveMonkeyMuxAgentSessions(
         );
   final trimmedScope = workingDirectory?.trim();
   final liveSessions =
-      liveMonkeyMuxAgentSessions(backend, windows, toolName: toolName)
+      <ToolSessionInfo>[
+            ...liveMonkeyMuxAgentSessions(
+              backend,
+              windows,
+              toolName: toolName,
+              includeTerminalWindows: includeTerminalWindows,
+              excludedSessionIds: excludedSessionIds,
+            ),
+            ...extraLiveSessions,
+          ]
           .where((session) {
+            if (excludedSessionIds.contains(session.sessionId)) return false;
             if (!isAllowed(session.toolName)) return false;
             if (trimmedScope == null || trimmedScope.isEmpty) return true;
             final sessionDir = session.workingDirectory?.trim();
@@ -180,16 +197,18 @@ DiscoveredSessionsResult mergeLiveMonkeyMuxAgentSessions(
           .toList(growable: false);
   if (liveSessions.isEmpty) return filteredResult;
 
+  // Prefer agent-listed or file-discovered metadata and ordering when it
+  // exists. Live MonkeyMux identity fills the gap when history scanning is
+  // empty or still in flight.
   final sessionsByIdentity = <String, ToolSessionInfo>{
-    for (final session in liveSessions)
+    for (final session in filteredResult.sessions)
       '${session.toolName}\u001f${session.sessionId}': session,
   };
-  // Prefer file-discovered metadata when it exists because it usually has a
-  // richer title. Live MonkeyMux identity fills the gap when history scanning
-  // is empty or still in flight.
-  for (final session in filteredResult.sessions) {
-    sessionsByIdentity['${session.toolName}\u001f${session.sessionId}'] =
-        session;
+  for (final session in liveSessions) {
+    sessionsByIdentity.putIfAbsent(
+      '${session.toolName}\u001f${session.sessionId}',
+      () => session,
+    );
   }
   final sessions = sessionsByIdentity.values.toList(growable: false);
   final liveTools = liveSessions.map((session) => session.toolName).toSet();

@@ -394,6 +394,7 @@ class AcpBuiltinProvider implements AcpProvider {
     this.keychainUnlockCommand,
     this.adapterFallbackCommand,
     this.launchProfileSupport,
+    this.posixLaunchPreamble,
     this.windowsLaunchPreamble,
     this.supportCheck,
     this.defaultLaunchEnvironment = const <String, String>{},
@@ -444,6 +445,9 @@ class AcpBuiltinProvider implements AcpProvider {
 
   /// Optional capability for discovering and selecting isolated CLI profiles.
   final AcpLaunchProfileSupport? launchProfileSupport;
+
+  /// Optional shell statements run before this provider's argv on a POSIX host.
+  final String? posixLaunchPreamble;
 
   /// Optional PowerShell statements run before this provider's argv on a
   /// Windows host.
@@ -500,6 +504,7 @@ class AcpBuiltinProvider implements AcpProvider {
           keychainUnlockCommand == other.keychainUnlockCommand &&
           adapterFallbackCommand == other.adapterFallbackCommand &&
           launchProfileSupport == other.launchProfileSupport &&
+          posixLaunchPreamble == other.posixLaunchPreamble &&
           windowsLaunchPreamble == other.windowsLaunchPreamble &&
           supportCheck == other.supportCheck &&
           _mapEquality.equals(
@@ -520,6 +525,7 @@ class AcpBuiltinProvider implements AcpProvider {
     keychainUnlockCommand,
     adapterFallbackCommand,
     launchProfileSupport,
+    posixLaunchPreamble,
     windowsLaunchPreamble,
     supportCheck,
     _mapEquality.hash(defaultLaunchEnvironment),
@@ -645,6 +651,7 @@ AcpBuiltinProvider _builtinProvider({
   AcpLaunchCommand? terminalAuthCommand,
   AcpLaunchCommand? keychainUnlockCommand,
   AcpLaunchCommand? adapterFallbackCommand,
+  String? posixLaunchPreamble,
   String? windowsLaunchPreamble,
   AcpSupportCheck? supportCheck,
   Map<String, String> defaultLaunchEnvironment = const <String, String>{},
@@ -668,6 +675,7 @@ AcpBuiltinProvider _builtinProvider({
     keychainUnlockCommand: keychainUnlockCommand,
     adapterFallbackCommand: adapterFallbackCommand,
     launchProfileSupport: descriptor.launchProfile,
+    posixLaunchPreamble: posixLaunchPreamble,
     windowsLaunchPreamble: windowsLaunchPreamble,
     supportCheck: supportCheck,
     defaultLaunchEnvironment: defaultLaunchEnvironment,
@@ -755,11 +763,34 @@ final acpCodexProvider = _builtinProvider(
     executable: 'npx',
     arguments: const ['--yes', '@agentclientprotocol/codex-acp@2.5.0'],
   ),
+  posixLaunchPreamble: _codexPosixExecutablePreamble,
+  windowsLaunchPreamble: _codexWindowsExecutablePreamble,
   // codex-acp's "ChatGPT" method opens a browser on the remote host, which a
   // phone over SSH can never finish. NO_BROWSER drops it; the device-code
   // and API-key methods stay.
   defaultLaunchEnvironment: const {'NO_BROWSER': '1'},
 );
+
+// codex-acp bundles its own Codex, which can lag the host CLI's model catalog.
+// Resolve the host CLI before npm changes PATH. Keep explicit overrides and
+// leave CODEX_PATH unset on adapter-only hosts so the bundled CLI still works.
+// The MonkeyMux orchestrator mirrors these in orchestrator_acp_control.go.
+const _codexPosixExecutablePreamble =
+    r'if [ -n "${CODEX_PATH+x}" ]; then export CODEX_PATH; else '
+    // Ignore shell functions, aliases and relative entries such as the project.
+    r'__flDirs="${PATH-}:"; while [ -n "$__flDirs" ]; do '
+    r'__flDir=${__flDirs%%:*}; __flDirs=${__flDirs#*:}; '
+    r'case "$__flDir" in /*) ;; *) continue;; esac; '
+    r'__flCodex="${__flDir%/}/codex"; '
+    r'[ -f "$__flCodex" ] && [ -x "$__flCodex" ] || continue; '
+    r'export CODEX_PATH="$__flCodex"; break; '
+    'done; unset __flDirs __flDir __flCodex; fi; ';
+
+// Node can run the npm .cmd shim via cross-spawn, but not its .ps1 sibling.
+const _codexWindowsExecutablePreamble =
+    r'if($null -eq $env:CODEX_PATH){ '
+    r'$__flCodex=Get-Command codex -CommandType Application -ErrorAction SilentlyContinue|Select-Object -First 1; '
+    r'if($null -ne $__flCodex){ $env:CODEX_PATH=$__flCodex.Path } };';
 
 /// Built-in OpenCode ACP provider.
 final acpOpenCodeProvider = _builtinProvider(

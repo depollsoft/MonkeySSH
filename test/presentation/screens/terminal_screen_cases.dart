@@ -2842,7 +2842,10 @@ void registerTerminalScreenTests({required int partIndex}) {
       String label,
     ) async {
       await openTerminalOverflowMenu(tester);
-      await tester.tap(terminalSubmenuButton(label));
+      final submenu = terminalSubmenuButton(label);
+      await tester.ensureVisible(submenu);
+      await tester.pump();
+      await tester.tap(submenu);
       // A submenu measures itself for one frame before it shows.
       await tester.pump();
       await tester.pump();
@@ -4655,6 +4658,95 @@ void registerTerminalScreenTests({required int partIndex}) {
         expect(terminalMenuItemButton('Agent management'), findsOneWidget);
       });
 
+      testWidgets(
+        'terminal overflow custom instructions asks project vs user and opens '
+        'the chosen file in the SFTP editor',
+        (tester) async {
+          final openedQueries = <Map<String, String>>[];
+          final router = GoRouter(
+            initialLocation:
+                '/terminal/${host.id}?connectionId=${session.connectionId}',
+            routes: [
+              GoRoute(
+                path: '/terminal/:hostId',
+                name: Routes.terminal,
+                builder: (context, state) => TerminalScreen(
+                  hostId: host.id,
+                  connectionId: session.connectionId,
+                ),
+              ),
+              GoRoute(
+                path: '/sftp/:hostId',
+                name: Routes.sftp,
+                builder: (context, state) {
+                  openedQueries.add(
+                    Map<String, String>.from(state.uri.queryParameters),
+                  );
+                  return const Scaffold(body: Text('SFTP editor route'));
+                },
+              ),
+            ],
+          );
+          addTearDown(router.dispose);
+
+          await tester.pumpWidget(
+            buildScreen(child: MaterialApp.router(routerConfig: router)),
+          );
+          await _settle(tester);
+
+          // Simulate OSC 7 reporting the connection's current directory.
+          session.terminal!.write('\u001b]7;file://demo/workspace/app\u0007');
+          await _settle(tester);
+
+          await openTerminalOverflowMenu(tester);
+          expect(terminalMenuItemButton('Custom instructions'), findsOneWidget);
+
+          await tester.tap(terminalMenuItemButton('Custom instructions'));
+          await _settle(tester);
+
+          expect(
+            find.byKey(const ValueKey('custom-instructions-scope-project')),
+            findsOneWidget,
+          );
+          expect(
+            find.text('/workspace/app/.agents/monkeymux.md'),
+            findsOneWidget,
+          );
+          expect(find.text('~/.agents/monkeymux.md'), findsOneWidget);
+
+          await tester.tap(
+            find.byKey(const ValueKey('custom-instructions-scope-project')),
+          );
+          await _settle(tester);
+
+          expect(find.text('SFTP editor route'), findsOneWidget);
+          expect(openedQueries, hasLength(1));
+          expect(
+            openedQueries.last['path'],
+            '/workspace/app/.agents/monkeymux.md',
+          );
+          expect(openedQueries.last['edit'], '1');
+          expect(openedQueries.last['create'], '1');
+
+          router.pop('Saved "monkeymux.md"');
+          await _settle(tester);
+          expect(find.text('Saved "monkeymux.md"'), findsOneWidget);
+
+          await openTerminalOverflowMenu(tester);
+          await tester.tap(terminalMenuItemButton('Custom instructions'));
+          await _settle(tester);
+          await tester.tap(
+            find.byKey(const ValueKey('custom-instructions-scope-user')),
+          );
+          await _settle(tester);
+
+          expect(openedQueries, hasLength(2));
+          expect(openedQueries.last['path'], '~/.agents/monkeymux.md');
+          expect(openedQueries.last['edit'], '1');
+          expect(openedQueries.last['create'], '1');
+        },
+      );
+
       for (final keyboardInset in [0.0, 336.0]) {
         testWidgets(
           'chat overflow submenus attach to the row that opens them on a '
@@ -5355,7 +5447,10 @@ void registerTerminalScreenTests({required int partIndex}) {
         );
 
         await openTerminalOverflowMenu(tester);
-        await tester.tap(find.text('Disconnect'));
+        final disconnect = find.text('Disconnect');
+        await tester.ensureVisible(disconnect);
+        await tester.pump();
+        await tester.tap(disconnect);
         await _settle(tester);
         await tester.pump(const Duration(seconds: 1));
 

@@ -63,13 +63,10 @@ const piIdentityExtensionSource = `export default function (pi) {
 `
 
 func piAgentCommand(args []string) {
-	extensionPath, err := ensurePiIdentityExtension()
+	commandArgs, err := preparePiAgentArgs(args, os.Environ(), "")
 	if err != nil {
 		fatal(fmt.Errorf("prepare Pi session integration: %w", err))
 	}
-	commandArgs := make([]string, 0, len(args)+2)
-	commandArgs = append(commandArgs, "--extension", extensionPath)
-	commandArgs = append(commandArgs, args...)
 	command := exec.Command("pi", commandArgs...)
 	command.Stdin = os.Stdin
 	command.Stdout = os.Stdout
@@ -81,6 +78,24 @@ func piAgentCommand(args []string) {
 		}
 		fatal(err)
 	}
+}
+
+func preparePiAgentArgs(args, env []string, cwd string) ([]string, error) {
+	extensionPath, err := ensurePiIdentityExtension()
+	if err != nil {
+		return nil, err
+	}
+	commandArgs := make([]string, 0, len(args)+4)
+	commandArgs = append(commandArgs, "--extension", extensionPath)
+	if bundle := resolveCustomInstructions(effectiveAgentLaunchCwd("pi", args, cwd), env); bundle.HasInstructions() {
+		if directory, dirErr := runtimeDirectory(); dirErr == nil {
+			if instArgs, instErr := piCustomInstructionsArgs(directory, bundle, args); instErr == nil {
+				commandArgs = append(commandArgs, instArgs...)
+			}
+		}
+	}
+	commandArgs = append(commandArgs, args...)
+	return commandArgs, nil
 }
 
 func ensurePiIdentityExtension() (string, error) {

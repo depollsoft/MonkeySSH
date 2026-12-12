@@ -531,6 +531,12 @@ launch coding agents, watch their live progress, read their output or
 transcripts, send prompts or keystrokes, switch windows, and close windows when
 done.
 
+Unless the user specifies otherwise, agents should delegate to their own
+subagents first. Next, they should use MonkeySSH Agent Handoff in the current
+chat with an agent that matches the model provider, such as Antigravity
+(`agy`) for Gemini, Claude Code for Claude, or Codex for GPT. Opening a separate
+MonkeyMux window or session is the last resort.
+
 MonkeyMux injects this MCP server automatically into both native ACP chats and
 wrapped terminal agent launches:
 
@@ -596,6 +602,39 @@ Tools exposed by `monkeymux mcp`:
   prompt when matched or timed out), and `notify_user` (explicit E2EE push
   notification to registered MonkeySSH devices, respecting per-device
   preferences, attendance suppression, and rate budgets).
+
+### Custom instructions
+
+MonkeyMux loads optional Markdown instructions from `.agents/monkeymux.md` for
+both terminal agent launches and native ACP windows, without modifying `AGENTS.md`
+or other repository files:
+
+- **Scopes and order.** MonkeyMux reads `~/.agents/monkeymux.md` first, then
+  project-level `.agents/monkeymux.md` files. Inside a Git repository or
+  worktree it walks from the repository root down to the launch working
+  directory; outside Git it reads only the working directory. Duplicate paths
+  (such as when the working directory is `$HOME` or symlinked to it), empty
+  files, and binary files are skipped. Files are capped at 64 KiB each (128 KiB
+  total). Set `MONKEYMUX_CUSTOM_INSTRUCTIONS=0` to disable loading for a run.
+- **Terminal agent launches.** `monkeymux agent-launch` and `monkeymux pi-agent`
+  inject the combined instructions using each CLI's own mechanism on both POSIX
+  and Windows: Claude Code (`--append-system-prompt`, bounded for OS CLI arg
+  limits), Codex (`-c developer_instructions=...`, appending to any existing
+  user or trusted-project `config.toml` value and bounded for OS CLI arg
+  limits), Copilot CLI (`COPILOT_CUSTOM_INSTRUCTIONS_DIRS` with a staged
+  `.claude/rules/monkeymux.md`), OpenCode (`OPENCODE_CONFIG_CONTENT`
+  `instructions` pointing to a staged, size-capped file), Cursor Agent
+  (`rules/monkeymux.mdc` with `alwaysApply: true` inside `--plugin-dir`), and
+  Pi (`--append-system-prompt`).
+- **Native ACP windows.** ACP bridges deliver instructions in three tiers:
+  native ACP `systemPrompt` (mode `append`) for providers that advertise
+  `systemPrompt` capability (including `claude-agent-acp`, `codex-acp`, and
+  `builtin:any-agent`, which fans out to each backend using that backend's
+  capability) and `_meta.antigravity.systemPrompt.append` for Antigravity;
+  subprocess environment injection for `copilot --acp` and `opencode acp`; and
+  a one-shot prepended prompt block on the first non-slash `session/prompt` for
+  any other provider, stripped from echoed or replayed `user_message_chunk`
+  updates so the chat transcript stays clean.
 
 ### Any-agent chat
 

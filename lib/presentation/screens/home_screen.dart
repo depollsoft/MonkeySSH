@@ -45,6 +45,7 @@ import '../../domain/services/telemetry_service.dart';
 import '../../domain/services/terminal_theme_service.dart';
 import '../../domain/services/tmux_service.dart';
 import '../../domain/services/transfer_intent_service.dart';
+import '../models/acp_resumable_sessions.dart';
 import '../providers/connection_actions.dart';
 import '../providers/connection_attention_provider.dart';
 import '../providers/entity_list_providers.dart';
@@ -79,7 +80,8 @@ import '../widgets/premium_access.dart';
 import '../widgets/reorder_helpers.dart';
 import '../widgets/snippet_folder_dialog.dart';
 import '../widgets/system_vertical_bar.dart';
-import '../widgets/tmux_window_navigator.dart' show confirmMuxWindowClose;
+import '../widgets/tmux_window_navigator.dart'
+    show builtinNativeAcpProvidersByTool, confirmMuxWindowClose;
 import '../widgets/tmux_window_policy.dart'
     show
         liveMonkeyMuxResumableAgentTools,
@@ -3355,15 +3357,28 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
     }());
   }
 
-  List<AgentLaunchTool> _resolvedSessionTools() =>
-      resolveResumableInstalledAgentTools(
-        _installedTools ?? const <AgentLaunchTool>{},
-        liveTools: liveMonkeyMuxResumableAgentTools(
-          _badge.muxBackend,
-          _badge.windows ?? const <TmuxWindow>[],
-        ),
-        preferredTool: agentDescriptorForLabel(_preferredSessionToolName)?.tool,
-      );
+  List<AgentLaunchTool> _resolvedSessionTools() {
+    final session = ref
+        .read(activeSessionsProvider.notifier)
+        .getSession(widget.connectionId);
+    final liveTools = <AgentLaunchTool>[
+      ...liveMonkeyMuxResumableAgentTools(
+        _badge.muxBackend,
+        _badge.windows ?? const <TmuxWindow>[],
+      ),
+      if (_badge.muxBackend == RemoteMuxBackend.monkeyMux && session != null)
+        for (final acpSession in liveAcpToolSessionsForHost(
+          ref.read(acpSessionManagerProvider).state,
+          hostId: session.hostId,
+        ))
+          ?acpSession.tool,
+    ];
+    return resolveResumableInstalledAgentTools(
+      _installedTools ?? const <AgentLaunchTool>{},
+      liveTools: liveTools,
+      preferredTool: agentDescriptorForLabel(_preferredSessionToolName)?.tool,
+    );
+  }
 
   String get _pageStorageIdentifier =>
       'tmux-badge-state-${widget.connectionId}-${widget.configuredMuxBackend.storageValue}';
@@ -3443,8 +3458,19 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
 
   String? _resolveRecentSessionScopeWorkingDirectory(SshSession session) {
     final activeWindow = _badge.windows?.where((w) => w.isActive).firstOrNull;
-    return resolveAgentSessionScopeWorkingDirectory(
-      activeWorkingDirectory: activeWindow?.currentPath,
+    final activeNativeKey = _badge.muxBackend == RemoteMuxBackend.monkeyMux
+        ? session.activeNativeAcpSessionKey
+        : null;
+    final activeNativeCwd = activeNativeKey == null
+        ? null
+        : ref
+              .read(acpSessionManagerProvider)
+              .state
+              .byKeyValue(activeNativeKey.value)
+              ?.cwd;
+    return resolveTmuxAiSessionScopeWorkingDirectory(
+      activeNativeWorkingDirectory: activeNativeCwd,
+      liveTerminalWorkingDirectory: activeWindow?.currentPath,
       sessionWorkingDirectory: session.workingDirectory,
     );
   }
@@ -3808,6 +3834,16 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
                                 windows: _badge.windows ?? const <TmuxWindow>[],
                                 allowedToolNames: allowedToolNames,
                                 workingDirectory: scopeWorkingDirectory,
+                                extraLiveSessions:
+                                    _badge.muxBackend ==
+                                        RemoteMuxBackend.monkeyMux
+                                    ? liveAcpToolSessionsForHost(
+                                        ref
+                                            .read(acpSessionManagerProvider)
+                                            .state,
+                                        hostId: session.hostId,
+                                      )
+                                    : const <ToolSessionInfo>[],
                               ),
                             ),
                         itemBuilder: (context, provider) =>
@@ -4021,7 +4057,12 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
     );
   }
 
-  Future<void> _resumeSession(ToolSessionInfo info) async {
+  Future<void> _resumeSession(
+    ToolSessionInfo info, {
+    String? launchProfile,
+    Future<AcpSessionError?> Function(ToolSessionInfo session)?
+    unarchiveSession,
+  }) async {
     if (!_hasAgentSessionAccess) {
       await _handleLockedAiSessionsTap();
       return;
@@ -4030,6 +4071,16 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
         .read(activeSessionsProvider.notifier)
         .getSession(widget.connectionId);
     if (session == null || _badge.sessionName == null) return;
+
+    if (info.archived && unarchiveSession != null) {
+      final error = await unarchiveSession(info);
+      if (!mounted) return;
+      if (error != null) {
+        ScaffoldMessenger.maybeOf(context)
+            ?.showSnackBar(SnackBar(content: Text(error.message)));
+        return;
+      }
+    }
 
     final cliLaunchPreferences = await ref
         .read(hostCliLaunchPreferencesServiceProvider)
@@ -4055,6 +4106,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
     final command = discovery.buildResumeCommand(
       info,
       startInYoloMode: cliLaunchPreferences.startInYoloMode,
+      launchProfile: launchProfile,
       windows: session.remoteIsWindows,
       executable: executable,
     );
@@ -4084,31 +4136,97 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
     final scopeWorkingDirectory = _resolveRecentSessionScopeWorkingDirectory(
       session,
     );
-    final selected = await showAiSessionPickerDialog(
-      context: context,
+    final tool = provider.resolvedTool;
+    final providerId = tool == null
+        ? null
+        : builtinNativeAcpProvidersByTool()[tool];
+    final acpManager = _badge.muxBackend == RemoteMuxBackend.monkeyMux
+        ? ref.read(acpSessionManagerProvider)
+        : null;
+    final activeNativeKey = _badge.muxBackend == RemoteMuxBackend.monkeyMux
+        ? session.activeNativeAcpSessionKey
+        : null;
+    final acpSession = acpManager != null && providerId != null
+        ? findLiveAcpSessionForProvider(
+            acpManager.state,
+            hostId: session.hostId,
+            providerId: providerId,
+            preferredKey: activeNativeKey,
+            workingDirectory: scopeWorkingDirectory,
+          )
+        : null;
+    final currentSessionId =
+        activeNativeKey != null &&
+            providerId != null &&
+            activeNativeKey.hostId == session.hostId &&
+            activeNativeKey.providerId == providerId &&
+            activeNativeKey.acpSessionId.isNotEmpty
+        ? activeNativeKey.acpSessionId
+        : null;
+    final pickerConfig = AcpResumableSessionPickerConfig.resolve(
       toolName: provider.toolName,
-      tool: provider.resolvedTool,
-      initialMaxSessions: _initialSessionFetchLimit,
-      loadSessions: (maxSessions) => ref
+      manager: acpManager,
+      acpSession: acpSession,
+      workingDirectory: scopeWorkingDirectory,
+      discoverFallback: (maxSessions) => ref
           .read(agentSessionDiscoveryServiceProvider)
           .discoverSessionsStream(
             session,
             workingDirectory: scopeWorkingDirectory,
             maxPerTool: maxSessions,
             toolName: provider.toolName,
-          )
-          .map(
-            (result) => mergeLiveMonkeyMuxAgentSessions(
+          ),
+      enrichResult:
+          (
+            result, {
+            required archivedOnly,
+            required authoritativeArchiveFilter,
+            required archivedSessionIds,
+            required acpBridgeId,
+          }) => archivedOnly
+          ? result
+          : mergeLiveMonkeyMuxAgentSessions(
               result,
               backend: _badge.muxBackend,
               windows: _badge.windows ?? const <TmuxWindow>[],
               toolName: provider.toolName,
               workingDirectory: scopeWorkingDirectory,
+              includeTerminalWindows: !authoritativeArchiveFilter,
+              excludedSessionIds: archivedSessionIds,
+              extraLiveSessions: acpManager == null
+                  ? const <ToolSessionInfo>[]
+                  : liveAcpToolSessionsForHost(
+                      acpManager.state,
+                      hostId: session.hostId,
+                      toolName: provider.toolName,
+                      acpBridgeId: acpBridgeId,
+                      excludedSessionIds: archivedSessionIds,
+                    ),
             ),
-          ),
+    );
+
+    final selected = await showAiSessionPickerDialog(
+      context: context,
+      toolName: provider.toolName,
+      tool: tool,
+      currentSessionId: currentSessionId,
+      initialMaxSessions: _initialSessionFetchLimit,
+      supportsArchive: pickerConfig.supportsArchive,
+      querySessionStatus: pickerConfig.querySessionStatus,
+      loadSessions: pickerConfig.loadSessions,
+      loadSessionsWithArchiveFilter: pickerConfig.loadSessionsWithArchiveFilter,
+      onArchiveSession: pickerConfig.onArchiveSession,
+      onUnarchiveSession: pickerConfig.onUnarchiveSession,
+      canArchiveSession: pickerConfig.canArchiveSession,
     );
     if (!mounted || selected == null) return;
-    _runTmuxPreviewAction(_resumeSession(selected));
+    _runTmuxPreviewAction(
+      _resumeSession(
+        selected,
+        launchProfile: pickerConfig.launchProfileForSession?.call(selected),
+        unarchiveSession: pickerConfig.onUnarchiveSession,
+      ),
+    );
   }
 
   Widget _buildSessionActionNotice(

@@ -175,6 +175,7 @@ import 'agent_management_screen.dart';
 import 'port_forward_browser_screen.dart';
 import 'sftp_screen.dart';
 import 'snippet_edit_screen.dart';
+import 'terminal/monkeymux_custom_instructions.dart';
 import 'terminal/terminal_agent_worktree_launch.dart';
 import 'terminal/terminal_path_verifier.dart';
 import 'terminal/terminal_screen_policy.dart';
@@ -9475,11 +9476,21 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       activeNativeAcpSessionKey: _activeNativeAcpSessionKey,
       nativeChatActions: _nativeChatActions,
       scopeWorkingDirectory: resolveTmuxAiSessionScopeWorkingDirectory(
+        activeNativeWorkingDirectory: _activeNativeAcpWorkingDirectoryPath,
         liveTerminalWorkingDirectory: _liveWorkingDirectoryPath,
         tmuxWorkingDirectory: _tmuxWorkingDirectory,
         sessionWorkingDirectory: session.workingDirectory,
       ),
     );
+  }
+
+  String? get _activeNativeAcpWorkingDirectoryPath {
+    if (_activeNativeAcpSessionKey == null) return null;
+    final stateCwd = _activeNativeAcpSessionState?.cwd.trim();
+    if (stateCwd != null && stateCwd.isNotEmpty) return stateCwd;
+    final windowCwd = _activeNativeAcpMuxWindow?.currentPath?.trim();
+    if (windowCwd != null && windowCwd.isNotEmpty) return windowCwd;
+    return null;
   }
 
   /// Publishes this screen's foreground mux window for notification routing.
@@ -9807,6 +9818,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         startClisInYoloMode: _startClisInYoloMode,
         agentWindowModePreference: agentWindowModePreference,
         scopeWorkingDirectory: resolveTmuxAiSessionScopeWorkingDirectory(
+          activeNativeWorkingDirectory: _activeNativeAcpWorkingDirectoryPath,
           liveTerminalWorkingDirectory: _liveWorkingDirectoryPath,
           tmuxWorkingDirectory: _tmuxWorkingDirectory,
           sessionWorkingDirectory: session.workingDirectory,
@@ -9984,6 +9996,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           :final acpSessionId,
           :final workingDirectory,
           :final additionalDirectories,
+          :final unarchiveFirst,
         ):
           await _startNativeAcpSession(
             session,
@@ -9991,6 +10004,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             workingDirectory: workingDirectory,
             resumeSessionId: acpSessionId,
             additionalDirectories: additionalDirectories,
+            unarchiveFirst: unarchiveFirst,
           );
         case TmuxResumeSessionAction(
           :final resumeCommand,
@@ -10293,6 +10307,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     String? workingDirectory,
     String? resumeSessionId,
     List<String> additionalDirectories = const <String>[],
+    bool unarchiveFirst = false,
   }) async {
     if (_activeMuxBackend != RemoteMuxBackend.monkeyMux) {
       return _performNativeAcpSessionStart(
@@ -10301,6 +10316,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         workingDirectory: workingDirectory,
         resumeSessionId: resumeSessionId,
         additionalDirectories: additionalDirectories,
+        unarchiveFirst: unarchiveFirst,
       );
     }
     if (_nativeAcpLaunchState != null) return;
@@ -10314,6 +10330,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           workingDirectory: workingDirectory,
           resumeSessionId: resumeSessionId,
           additionalDirectories: additionalDirectories,
+          unarchiveFirst: unarchiveFirst,
         );
       } finally {
         _nativeAcpPendingNavigationGenerations.remove(navigationGeneration);
@@ -10342,6 +10359,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         workingDirectory: workingDirectory,
         resumeSessionId: resumeSessionId,
         additionalDirectories: additionalDirectories,
+        unarchiveFirst: unarchiveFirst,
         launchGeneration: generation,
       );
     } finally {
@@ -10355,6 +10373,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     String? workingDirectory,
     String? resumeSessionId,
     List<String> additionalDirectories = const <String>[],
+    bool unarchiveFirst = false,
     int? launchGeneration,
   }) async {
     if (_activeMuxBackend != RemoteMuxBackend.monkeyMux) {
@@ -10499,6 +10518,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
                   : AcpSessionWorkspaceOptions(
                       additionalDirectories: additionalDirectories,
                     ),
+              unarchiveFirst: unarchiveFirst,
               onSessionPublished: handOff,
             );
     }
@@ -14001,6 +14021,15 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       ),
       _terminalOverflowMenuItem(
         context: context,
+        icon: Icons.edit_note_rounded,
+        label: 'Custom instructions',
+        action: 'custom_instructions',
+        enabled:
+            _connectionId != null &&
+            connectionState == SshConnectionState.connected,
+      ),
+      _terminalOverflowMenuItem(
+        context: context,
         icon: Icons.alt_route_rounded,
         label: 'Port forwards',
         action: 'port_forwards',
@@ -16180,6 +16209,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     String? initialPath,
     String? workingDirectory,
     String? tmuxPaneDirectory,
+    bool openInEditor = false,
+    bool createIfMissing = false,
   }) {
     final queryParameters = <String, String>{};
 
@@ -16195,6 +16226,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     addParameter('cwd', workingDirectory);
     addParameter('connectionCwd', _connectionOpenedWorkingDirectory);
     addParameter('tmuxCwd', tmuxPaneDirectory);
+    if (openInEditor) {
+      queryParameters['edit'] = '1';
+    }
+    if (createIfMissing) {
+      queryParameters['create'] = '1';
+    }
 
     return queryParameters;
   }
@@ -17320,6 +17357,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         break;
       case 'agent_management':
         await _openAgentManagement();
+        break;
+      case 'custom_instructions':
+        await _openCustomInstructions();
         break;
       case 'open_port_forward_browser':
         await _openPortForwardBrowserFromTerminal();

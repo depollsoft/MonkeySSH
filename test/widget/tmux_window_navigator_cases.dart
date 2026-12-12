@@ -11,6 +11,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/data/database/database.dart';
+import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_recent_session.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
@@ -784,6 +785,8 @@ void registerTmuxWindowNavigatorTests() {
         bool yolo = false,
         AgentLaunchTool? tool,
         TmuxService? tmuxService,
+        AcpSessionKey? activeNativeAcpSessionKey,
+        FakeAcpSessionManager? acpSessionManager,
         ValueChanged<TmuxNavigatorAction>? onAction,
       }) => ProviderScope(
         overrides: [
@@ -802,6 +805,8 @@ void registerTmuxWindowNavigatorTests() {
                 isProUser: true,
                 startClisInYoloMode: yolo,
                 preferredTool: tool,
+                activeNativeAcpSessionKey: activeNativeAcpSessionKey,
+                acpSessionManager: acpSessionManager,
                 inBar: inBar,
                 loadModePreference: () async => mode,
                 onAction: onAction ?? (_) {},
@@ -1427,6 +1432,510 @@ void registerTmuxWindowNavigatorTests() {
             expect(
               find.text('Could not detect other installed CLIs'),
               findsNothing,
+            );
+          },
+        );
+
+        testWidgets(
+          'uses live ACP listing, archive controls, status, and unarchiveFirst '
+          'even when a terminal window is focused inBar=$inBar',
+          (tester) async {
+            final acpKey = fakeAcpKey(
+              hostId: session.hostId,
+              providerId: AcpBuiltinProviderIds.codex,
+              bridgeId: 'bridge-codex',
+              acpSessionId: 'ses-live-acp',
+            );
+            final liveAcp = fakeAcpSession(
+              key: acpKey,
+              cwd: '/explicit',
+              title: 'Live Codex chat',
+              capabilities: const AcpAgentCapabilities(
+                session: AcpSessionCapabilities(
+                  list: true,
+                  archive: true,
+                  status: true,
+                ),
+              ),
+            );
+            final acpManager = FakeAcpSessionManager(sessions: [liveAcp])
+              ..storedSessions = const [
+                AcpSessionInfo(
+                  sessionId: 'ses-open',
+                  cwd: '/explicit',
+                  title: 'Open ACP session',
+                  archived: false,
+                ),
+                AcpSessionInfo(
+                  sessionId: 'ses-archived',
+                  cwd: '/explicit',
+                  title: 'Archived ACP session',
+                  archived: true,
+                ),
+              ]
+              ..sessionStatuses = {'ses-open': AcpSessionStatus.open};
+            addTearDown(acpManager.dispose);
+
+            when(
+              () => discovery.discoverSessionsStream(
+                session,
+                workingDirectory: '/explicit',
+                maxPerTool: any(named: 'maxPerTool'),
+                toolName: any(named: 'toolName'),
+                tools: any(named: 'tools'),
+              ),
+            ).thenAnswer(
+              (_) => Stream.value(DiscoveredSessionsResult(sessions: const [])),
+            );
+
+            TmuxNavigatorAction? action;
+            await tester.pumpWidget(
+              recentHost(
+                inBar: inBar,
+                windows: const [
+                  TmuxWindow(
+                    index: 0,
+                    name: 'zsh',
+                    isActive: true,
+                    currentPath: '/explicit',
+                  ),
+                ],
+                mode: AgentWindowModePreference.preferNative,
+                tool: AgentLaunchTool.codex,
+                acpSessionManager: acpManager,
+                onAction: (value) => action = value,
+              ),
+            );
+            await tester.pumpAndSettle();
+
+            await tester.tap(find.text('History'));
+            await tester.pumpAndSettle();
+            await tester.tap(find.text('Codex'));
+            await tester.pumpAndSettle();
+
+            expect(
+              find.byKey(
+                const ValueKey<String>('ai-session-picker-archive-filter'),
+              ),
+              findsOneWidget,
+            );
+            expect(find.text('Open ACP session'), findsOneWidget);
+            expect(
+              acpManager.sessionStatusQueries,
+              contains(('bridge-codex', 'ses-open')),
+            );
+
+            await tester.tap(
+              find.byKey(
+                const ValueKey<String>('ai-session-archive-action-ses-open'),
+              ),
+            );
+            await tester.pumpAndSettle();
+            expect(acpManager.archivedRemote, [(acpKey.value, 'ses-open')]);
+
+            await tester.tap(
+              find.descendant(
+                of: find.byKey(
+                  const ValueKey<String>('ai-session-picker-archive-filter'),
+                ),
+                matching: find.text('Archived'),
+              ),
+            );
+            await tester.pumpAndSettle();
+            expect(
+              acpManager.storedSessionArchiveFilters.last,
+              AcpSessionArchiveFilter.only,
+            );
+            expect(find.text('Live Codex chat'), findsNothing);
+            await tester.tap(find.text('Archived ACP session'));
+            await tester.pumpAndSettle();
+
+            expect(action, isA<TmuxResumeAcpSessionAction>());
+            final resumed = action! as TmuxResumeAcpSessionAction;
+            expect(resumed.providerId, AcpBuiltinProviderIds.codex);
+            expect(resumed.acpSessionId, 'ses-archived');
+            expect(resumed.unarchiveFirst, isTrue);
+          },
+        );
+
+        testWidgets(
+          'marks the focused native session as current and unarchives before '
+          'terminal resume inBar=$inBar',
+          (tester) async {
+            final acpKey = fakeAcpKey(
+              hostId: session.hostId,
+              providerId: AcpBuiltinProviderIds.codex,
+              bridgeId: 'bridge-codex',
+              acpSessionId: 'ses-current',
+            );
+            final liveAcp = fakeAcpSession(
+              key: acpKey,
+              cwd: '/explicit',
+              title: 'Current Codex chat',
+              capabilities: const AcpAgentCapabilities(
+                session: AcpSessionCapabilities(
+                  list: true,
+                  archive: true,
+                  status: true,
+                ),
+              ),
+            );
+            final acpManager = FakeAcpSessionManager(sessions: [liveAcp])
+              ..storedSessions = const [
+                AcpSessionInfo(
+                  sessionId: 'ses-current',
+                  cwd: '/explicit',
+                  title: 'Current Codex chat',
+                  archived: false,
+                ),
+                AcpSessionInfo(
+                  sessionId: 'ses-old-archived',
+                  cwd: '/explicit',
+                  title: 'Old archived work',
+                  archived: true,
+                ),
+              ];
+            addTearDown(acpManager.dispose);
+
+            when(
+              () => discovery.discoverSessionsStream(
+                session,
+                workingDirectory: '/explicit',
+                maxPerTool: any(named: 'maxPerTool'),
+                toolName: any(named: 'toolName'),
+                tools: any(named: 'tools'),
+              ),
+            ).thenAnswer(
+              (_) => Stream.value(DiscoveredSessionsResult(sessions: const [])),
+            );
+            const archivedInfo = ToolSessionInfo(
+              toolName: 'Codex',
+              sessionId: 'ses-old-archived',
+              workingDirectory: '/explicit',
+              summary: 'Old archived work',
+              archived: true,
+            );
+            when(
+              () => discovery.buildResumeCommand(
+                archivedInfo,
+                startInYoloMode: any(named: 'startInYoloMode'),
+                windows: any(named: 'windows'),
+                executable: any(named: 'executable'),
+              ),
+            ).thenReturn('codex resume ses-old-archived');
+
+            TmuxNavigatorAction? action;
+            await tester.pumpWidget(
+              recentHost(
+                inBar: inBar,
+                windows: const [],
+                tool: AgentLaunchTool.codex,
+                activeNativeAcpSessionKey: acpKey,
+                acpSessionManager: acpManager,
+                onAction: (value) => action = value,
+              ),
+            );
+            await tester.pumpAndSettle();
+
+            await tester.tap(find.text('History'));
+            await tester.pumpAndSettle();
+            await tester.tap(find.text('Codex'));
+            await tester.pumpAndSettle();
+
+            expect(find.text('current'), findsOneWidget);
+            await tester.tap(find.text('Current Codex chat'));
+            await tester.pumpAndSettle();
+            expect(action, isNull);
+
+            await tester.tap(
+              find.descendant(
+                of: find.byKey(
+                  const ValueKey<String>('ai-session-picker-archive-filter'),
+                ),
+                matching: find.text('Archived'),
+              ),
+            );
+            await tester.pumpAndSettle();
+            await tester.tap(find.text('Old archived work'));
+            await tester.pumpAndSettle();
+
+            expect(acpManager.unarchivedRemote, [
+              (acpKey.value, 'ses-old-archived'),
+            ]);
+            expect(action, isA<TmuxResumeSessionAction>());
+            expect(
+              (action! as TmuxResumeSessionAction).resumeCommand,
+              'codex resume ses-old-archived',
+            );
+          },
+        );
+
+        testWidgets(
+          'protects backing session from archiving, keeps archived terminal '
+          'sessions out of Active, scopes live ACP rows to the backing bridge, '
+          'and aborts terminal resume on unarchive error inBar=$inBar',
+          (tester) async {
+            final backingKey = fakeAcpKey(
+              hostId: session.hostId,
+              providerId: AcpBuiltinProviderIds.codex,
+              bridgeId: 'bridge-primary',
+              acpSessionId: 'ses-backing',
+            );
+            final otherBridgeKey = fakeAcpKey(
+              hostId: session.hostId,
+              providerId: AcpBuiltinProviderIds.codex,
+              bridgeId: 'bridge-other',
+              acpSessionId: 'ses-other-profile',
+            );
+            final backingSession = fakeAcpSession(
+              key: backingKey,
+              cwd: '/explicit',
+              title: 'Backing Codex chat',
+              capabilities: const AcpAgentCapabilities(
+                session: AcpSessionCapabilities(
+                  list: true,
+                  archive: true,
+                  status: true,
+                ),
+              ),
+              lastActivityAt: DateTime.utc(2026, 12, 11, 12),
+            );
+            final otherBridgeSession = fakeAcpSession(
+              key: otherBridgeKey,
+              cwd: '/explicit',
+              title: 'Other profile chat',
+              lastActivityAt: DateTime.utc(2026, 12, 11, 10),
+            );
+            final acpManager =
+                FakeAcpSessionManager(
+                    sessions: [backingSession, otherBridgeSession],
+                  )
+                  ..storedSessions = const [
+                    AcpSessionInfo(
+                      sessionId: 'ses-backing',
+                      cwd: '/explicit',
+                      title: 'Backing Codex chat',
+                      archived: false,
+                    ),
+                    AcpSessionInfo(
+                      sessionId: 'ses-term-live',
+                      cwd: '/explicit',
+                      title: 'Terminal Codex work',
+                      archived: false,
+                    ),
+                    AcpSessionInfo(
+                      sessionId: 'ses-archived-fail',
+                      cwd: '/explicit',
+                      title: 'Broken archived work',
+                      archived: true,
+                    ),
+                  ]
+                  ..unarchiveRemoteError = const AcpSessionError(
+                    kind: AcpSessionErrorKind.protocol,
+                    message: 'Could not unarchive session.',
+                  );
+            addTearDown(acpManager.dispose);
+
+            when(
+              () => discovery.discoverSessionsStream(
+                session,
+                workingDirectory: '/explicit',
+                maxPerTool: any(named: 'maxPerTool'),
+                toolName: any(named: 'toolName'),
+                tools: any(named: 'tools'),
+              ),
+            ).thenAnswer(
+              (_) => Stream.value(DiscoveredSessionsResult(sessions: const [])),
+            );
+
+            TmuxNavigatorAction? action;
+            await tester.pumpWidget(
+              recentHost(
+                inBar: inBar,
+                windows: const [
+                  TmuxWindow(
+                    index: 0,
+                    name: 'codex',
+                    isActive: true,
+                    currentPath: '/explicit',
+                    agentTool: AgentLaunchTool.codex,
+                    activeAgentSessionId: 'ses-term-live',
+                    activeAgentSessionConfidence: AgentSessionConfidence.high,
+                    agentSessionTitle: 'Terminal Codex work',
+                  ),
+                ],
+                tool: AgentLaunchTool.codex,
+                acpSessionManager: acpManager,
+                onAction: (value) => action = value,
+              ),
+            );
+            await tester.pumpAndSettle();
+
+            await tester.tap(find.text('History'));
+            await tester.pumpAndSettle();
+            await tester.tap(find.text('Codex'));
+            await tester.pumpAndSettle();
+
+            // Backing session hides its archive button, and the unrelated
+            // bridge's session is not merged into this bridge's picker.
+            expect(
+              find.byKey(
+                const ValueKey<String>('ai-session-archive-action-ses-backing'),
+              ),
+              findsNothing,
+            );
+            expect(find.text('Other profile chat'), findsNothing);
+
+            // Archiving a session whose terminal window stays open removes it
+            // from the Active list and keeps it out after refresh.
+            acpManager.storedSessions = const [
+              AcpSessionInfo(
+                sessionId: 'ses-backing',
+                cwd: '/explicit',
+                title: 'Backing Codex chat',
+                archived: false,
+              ),
+              AcpSessionInfo(
+                sessionId: 'ses-archived-fail',
+                cwd: '/explicit',
+                title: 'Broken archived work',
+                archived: true,
+              ),
+            ];
+            await tester.tap(
+              find.byKey(
+                const ValueKey<String>(
+                  'ai-session-archive-action-ses-term-live',
+                ),
+              ),
+            );
+            await tester.pumpAndSettle();
+            expect(find.text('Terminal Codex work'), findsNothing);
+
+            // Picking an archived session when unarchive fails shows the error
+            // and aborts terminal resume.
+            await tester.tap(
+              find.descendant(
+                of: find.byKey(
+                  const ValueKey<String>('ai-session-picker-archive-filter'),
+                ),
+                matching: find.text('Archived'),
+              ),
+            );
+            await tester.pumpAndSettle();
+            await tester.tap(find.text('Broken archived work'));
+            await tester.pumpAndSettle();
+
+            expect(find.text('Could not unarchive session.'), findsOneWidget);
+            expect(action, isNull);
+          },
+        );
+
+        testWidgets(
+          'keeps archived terminal sessions out of a reopened Active picker '
+          'and preserves the listing profile on terminal resume inBar=$inBar',
+          (tester) async {
+            final hermesKey = fakeAcpKey(
+              hostId: session.hostId,
+              providerId: AcpBuiltinProviderIds.hermes,
+              bridgeId: 'bridge-hermes-work',
+              acpSessionId: 'ses-hermes-backing',
+            );
+            final hermesSession = fakeAcpSession(
+              key: hermesKey,
+              providerLabel: 'Hermes · work',
+              cwd: '/explicit',
+              title: 'Backing Hermes work chat',
+              capabilities: const AcpAgentCapabilities(
+                session: AcpSessionCapabilities(
+                  list: true,
+                  archive: true,
+                  status: true,
+                ),
+              ),
+              lastActivityAt: DateTime.utc(2026, 12, 11, 12),
+            );
+            final acpManager = FakeAcpSessionManager(sessions: [hermesSession])
+              // Agent's Active list omits the still-open archived terminal row.
+              ..storedSessions = const [
+                AcpSessionInfo(
+                  sessionId: 'ses-hermes-active',
+                  cwd: '/explicit',
+                  title: 'Active Hermes work task',
+                  archived: false,
+                ),
+              ];
+            addTearDown(acpManager.dispose);
+
+            when(
+              () => discovery.discoverSessionsStream(
+                session,
+                workingDirectory: '/explicit',
+                maxPerTool: any(named: 'maxPerTool'),
+                toolName: any(named: 'toolName'),
+                tools: any(named: 'tools'),
+              ),
+            ).thenAnswer(
+              (_) => Stream.value(DiscoveredSessionsResult(sessions: const [])),
+            );
+            const activeHermesInfo = ToolSessionInfo(
+              toolName: 'Hermes',
+              sessionId: 'ses-hermes-active',
+              workingDirectory: '/explicit',
+              summary: 'Active Hermes work task',
+            );
+            when(
+              () => discovery.buildResumeCommand(
+                activeHermesInfo,
+                startInYoloMode: any(named: 'startInYoloMode'),
+                launchProfile: 'work',
+                windows: any(named: 'windows'),
+                executable: any(named: 'executable'),
+              ),
+            ).thenReturn(
+              "hermes --profile 'work' --resume 'ses-hermes-active'",
+            );
+
+            TmuxNavigatorAction? action;
+            await tester.pumpWidget(
+              recentHost(
+                inBar: inBar,
+                windows: const [
+                  TmuxWindow(
+                    index: 0,
+                    name: 'hermes',
+                    isActive: true,
+                    currentPath: '/explicit',
+                    agentTool: AgentLaunchTool.hermes,
+                    activeAgentSessionId: 'ses-archived-still-open',
+                    activeAgentSessionConfidence: AgentSessionConfidence.high,
+                    agentSessionTitle: 'Archived still-open terminal',
+                  ),
+                ],
+                tool: AgentLaunchTool.hermes,
+                acpSessionManager: acpManager,
+                onAction: (value) => action = value,
+              ),
+            );
+            await tester.pumpAndSettle();
+
+            await tester.tap(find.text('History'));
+            await tester.pumpAndSettle();
+            await tester.tap(find.text('Hermes'));
+            await tester.pumpAndSettle();
+
+            // Still-open terminal window is NOT re-injected into an
+            // authoritative archive-filtered Active listing on reopen.
+            expect(find.text('Archived still-open terminal'), findsNothing);
+            expect(find.text('Active Hermes work task'), findsOneWidget);
+
+            await tester.tap(find.text('Active Hermes work task'));
+            await tester.pumpAndSettle();
+
+            expect(action, isA<TmuxResumeSessionAction>());
+            expect(
+              (action! as TmuxResumeSessionAction).resumeCommand,
+              "hermes --profile 'work' --resume 'ses-hermes-active'",
             );
           },
         );

@@ -104,8 +104,7 @@ func TestOrchestratorMcpServerProtocol(t *testing.T) {
 	}
 	if initResult.ProtocolVersion != "2025-06-18" ||
 		initResult.ServerInfo.Name != orchestratorMcpServerName ||
-		initResult.ServerInfo.Version != monkeyMuxVersion ||
-		initResult.Instructions == "" {
+		initResult.ServerInfo.Version != monkeyMuxVersion {
 		t.Fatalf("unexpected initialize result: %+v", initResult)
 	}
 
@@ -126,14 +125,29 @@ func TestOrchestratorMcpServerProtocol(t *testing.T) {
 	if len(listResult.Tools) != len(orchestratorMcpTools) || len(listResult.Tools) < 12 {
 		t.Fatalf("unexpected tool count: %d", len(listResult.Tools))
 	}
-	names := map[string]bool{}
+	descriptions := map[string]string{}
 	for _, tool := range listResult.Tools {
-		if names[tool.Name] {
+		if _, exists := descriptions[tool.Name]; exists {
 			t.Fatalf("duplicate tool name %q", tool.Name)
 		}
-		names[tool.Name] = true
+		descriptions[tool.Name] = tool.Description
 		if tool.InputSchema["type"] != "object" {
 			t.Fatalf("tool %q missing object inputSchema", tool.Name)
+		}
+	}
+	for source, guidance := range map[string]string{
+		"initialize":     initResult.Instructions,
+		"create_window":  descriptions["create_window"],
+		"create_session": descriptions["create_session"],
+	} {
+		first, rest, _ := strings.Cut(guidance, "MonkeySSH Agent Handoff")
+		handoff, last, _ := strings.Cut(rest, "separate MonkeyMux window or session")
+		if !strings.Contains(first, "prefer your own subagents") ||
+			!strings.Contains(handoff, "Antigravity (`agy`) for Gemini") ||
+			!strings.Contains(handoff, "Claude Code for Claude") ||
+			!strings.Contains(handoff, "Codex for GPT") ||
+			!strings.Contains(last, "last resort") || !strings.Contains(last, "explicitly requests") {
+			t.Errorf("%s missing or misordered delegation guidance: %q", source, guidance)
 		}
 	}
 
@@ -988,12 +1002,12 @@ func TestBuildOrchestratorAcpShellCommandForOSAndEnvValidation(t *testing.T) {
 	t.Parallel()
 	// Reject invalid env keys (shell injection protection).
 	for _, badKey := range []string{"", "1BAD", "FOO;id", "FOO BAR", "A-B"} {
-		if _, err := buildOrchestratorAcpShellCommandForOS("linux", []string{"/bin/agent"}, map[string]string{badKey: "1"}); err == nil {
+		if _, err := (orchestratorBuiltinAcpSpec{}).shellCommandForOS("linux", []string{"/bin/agent"}, map[string]string{badKey: "1"}); err == nil {
 			t.Fatalf("expected error for invalid env key %q", badKey)
 		}
 	}
 
-	posixCmd, err := buildOrchestratorAcpShellCommandForOS(
+	posixCmd, err := (orchestratorBuiltinAcpSpec{}).shellCommandForOS(
 		"linux",
 		[]string{"/usr/bin/opencode", "acp", "--note", "it's ok"},
 		map[string]string{"OPENCODE_PERMISSION": `{"*":"allow"}`},
@@ -1006,7 +1020,7 @@ func TestBuildOrchestratorAcpShellCommandForOSAndEnvValidation(t *testing.T) {
 		t.Fatalf("unexpected posix command: %q", posixCmd)
 	}
 
-	winCmd, err := buildOrchestratorAcpShellCommandForOS(
+	winCmd, err := (orchestratorBuiltinAcpSpec{}).shellCommandForOS(
 		"windows",
 		[]string{`C:\Program Files\Agent\agent.exe`, "--flag", "a&b | c'd"},
 		map[string]string{"NO_BROWSER": "1"},

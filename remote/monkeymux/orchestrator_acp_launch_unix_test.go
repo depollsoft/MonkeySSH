@@ -32,7 +32,7 @@ func TestOrchestratorAcpPosixLaunchPrefixMatchesApp(t *testing.T) {
 		t.Fatalf("orchestrator launch prefix differs from the app's\n got: %s\nwant: %s",
 			orchestratorPosixLaunchPrefix, fixture.PosixLaunchPrefix)
 	}
-	command, err := buildOrchestratorAcpShellCommandForOS("linux", []string{"/bin/agent"}, nil)
+	command, err := (orchestratorBuiltinAcpSpec{}).shellCommandForOS("linux", []string{"/bin/agent"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,6 +41,42 @@ func TestOrchestratorAcpPosixLaunchPrefixMatchesApp(t *testing.T) {
 	if command != want {
 		t.Fatalf("command = %q, want %q", command, want)
 	}
+}
+
+func TestOrchestratorCodexAcpUsesHostCLI(t *testing.T) {
+	home := t.TempDir()
+	bin := filepath.Join(home, ".local", "bin")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cli := filepath.Join(bin, "codex")
+	adapter := filepath.Join(bin, "codex-acp")
+	if err := os.WriteFile(cli, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(adapter, []byte("#!/bin/sh\nprintf %s \"${CODEX_PATH-unset}\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	run := func(env map[string]string, want string) {
+		t.Helper()
+		_, _, _, command, _, err := resolveOrchestratorBuiltinAcpLaunch("codex", false, nil, env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("/bin/sh", "-c", command) // nosemgrep
+		cmd.Env = []string{"HOME=" + home, "PATH=/usr/bin:/bin", "SHELL=/bin/sh"}
+		if out, err := cmd.CombinedOutput(); err != nil || string(out) != want {
+			t.Fatalf("CODEX_PATH = %q, err %v, want %q", out, err, want)
+		}
+	}
+	run(nil, cli)
+	run(map[string]string{"PATH": home}, "unset")
+	if err := os.WriteFile(filepath.Join(home, ".profile"), []byte("CODEX_PATH='profile override'\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run(nil, "profile override")
+	run(map[string]string{"CODEX_PATH": "explicit override"}, "explicit override")
 }
 
 // orchestratorTestInterpreter stands in for node: a name no real host has, so
@@ -98,7 +134,7 @@ func TestOrchestratorAcpPosixLaunchFindsInterpreterFromStartupFiles(t *testing.T
 			if err := os.WriteFile(filepath.Join(home, tc.startupFile), []byte(startup), 0o644); err != nil {
 				t.Fatal(err)
 			}
-			command, err := buildOrchestratorAcpShellCommandForOS("darwin", []string{adapter}, nil)
+			command, err := (orchestratorBuiltinAcpSpec{}).shellCommandForOS("darwin", []string{adapter}, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -148,7 +184,7 @@ func TestOrchestratorAcpPosixLaunchKeepsWorkingDirectory(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(home, tc.startupFile), []byte("cd \"$HOME\"\n"), 0o644); err != nil {
 				t.Fatal(err)
 			}
-			command, err := buildOrchestratorAcpShellCommandForOS("linux", []string{"/bin/pwd", "-P"}, nil)
+			command, err := (orchestratorBuiltinAcpSpec{}).shellCommandForOS("linux", []string{"/bin/pwd", "-P"}, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -253,7 +289,7 @@ func TestOrchestratorAcpPosixLaunchSilencesDirectoryChangeHooks(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(home, tc.startupFile), []byte(tc.startup), 0o644); err != nil {
 				t.Fatal(err)
 			}
-			command, err := buildOrchestratorAcpShellCommandForOS("linux", []string{"/bin/pwd", "-P"}, nil)
+			command, err := (orchestratorBuiltinAcpSpec{}).shellCommandForOS("linux", []string{"/bin/pwd", "-P"}, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -292,7 +328,7 @@ func TestOrchestratorAcpPosixLaunchKeepsBrowserShimAndTerminalProgram(t *testing
 	if err := os.WriteFile(filepath.Join(home, ".profile"), []byte(startup), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	command, err := buildOrchestratorAcpShellCommandForOS(
+	command, err := (orchestratorBuiltinAcpSpec{}).shellCommandForOS(
 		"linux",
 		[]string{"/bin/sh", "-c", `printf '%s\n%s\n%s\n' "$PATH" "$BROWSER" "$TERM_PROGRAM"`},
 		nil,

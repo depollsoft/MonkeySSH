@@ -1528,6 +1528,96 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
     },
   );
 
+  Future<void> _openCustomInstructions() => _runExclusiveTerminalAction(
+    _TerminalExclusiveAction.sftpBrowser,
+    () async {
+      final connectionId = _connectionId;
+      if (connectionId == null) {
+        return;
+      }
+      final nativeKey = _activeNativeAcpSessionKey;
+      final nativeCwd = nativeKey == null
+          ? null
+          : ref
+                .read(acpSessionManagerProvider)
+                .state
+                .byKeyValue(nativeKey.value)
+                ?.cwd;
+      String? tmuxPaneDirectory;
+      if (_isTmuxActive) {
+        try {
+          tmuxPaneDirectory = await _resolveCurrentTmuxPaneDirectory();
+        } on Object catch (error) {
+          if (error is! Exception && !isExpectedSshOperationError(error)) {
+            rethrow;
+          }
+        }
+        if (!mounted) {
+          return;
+        }
+      }
+      String? nonEmptyDir(String? candidate) {
+        final trimmed = candidate?.trim();
+        return trimmed == null || trimmed.isEmpty ? null : trimmed;
+      }
+
+      final projectDirectory =
+          nonEmptyDir(nativeCwd) ??
+          nonEmptyDir(tmuxPaneDirectory) ??
+          nonEmptyDir(_workingDirectoryPath) ??
+          nonEmptyDir(_connectionOpenedWorkingDirectory) ??
+          nonEmptyDir(_host?.tmuxWorkingDirectory);
+
+      final scope = await showMonkeyMuxCustomInstructionsScopeDialog(
+        context: context,
+        projectDirectory: projectDirectory,
+      );
+      if (!mounted || scope == null) {
+        return;
+      }
+      final targetPath = switch (scope) {
+        MonkeyMuxCustomInstructionsScope.project =>
+          resolveProjectCustomInstructionsPath(projectDirectory),
+        MonkeyMuxCustomInstructionsScope.user =>
+          monkeyMuxUserCustomInstructionsPath,
+      };
+      if (targetPath == null) {
+        _showTerminalLinkMessage(
+          'Could not determine the current folder for project instructions',
+        );
+        return;
+      }
+
+      final shouldRestoreKeyboard = _temporarilyDismissTerminalKeyboard();
+      String? result;
+      try {
+        _pathVerifier.disposeTerminalPathVerificationSftp();
+        result = await context.pushNamed<String>(
+          Routes.sftp,
+          pathParameters: {'hostId': widget.hostId.toString()},
+          queryParameters: _buildSftpBrowserQueryParameters(
+            connectionId: connectionId,
+            initialPath: targetPath,
+            workingDirectory: projectDirectory ?? _workingDirectoryPath,
+            tmuxPaneDirectory: tmuxPaneDirectory,
+            openInEditor: true,
+            createIfMissing: true,
+          ),
+        );
+      } finally {
+        _restoreTemporarilyDismissedTerminalKeyboard(shouldRestoreKeyboard);
+        _resetTerminalScrollAfterSftpBrowserClosed(
+          forceFullRepaint: true,
+          focusAlreadyRestored: shouldRestoreKeyboard,
+        );
+      }
+
+      if (mounted && result != null) {
+        _showTerminalLinkMessage(result);
+      }
+    },
+  );
+
   void _resetTerminalScrollAfterSftpBrowserClosed({
     bool forceFullRepaint = false,
     bool focusAlreadyRestored = false,
