@@ -12,6 +12,7 @@ import '../domain/services/local_notification_service.dart';
 import '../domain/services/port_forward_browser_service.dart';
 import '../domain/services/push/push_event.dart';
 import '../domain/services/telemetry_service.dart';
+import '../presentation/models/acp_request_focus.dart';
 import '../presentation/screens/app_review_demo_screen.dart';
 import '../presentation/screens/auth_setup_screen.dart';
 import '../presentation/screens/home_screen.dart';
@@ -436,6 +437,10 @@ _LiveMaterialPage<void> _buildTerminalRoutePage({
       hostId: hostId,
       connectionId: connectionId,
       initialNativeAcpSessionKey: initialNativeAcpSessionKey,
+      initialRequest: switch (state.extra) {
+        final AcpRequestFocus request => request,
+        _ => null,
+      },
       initialNativeAcpBridgeId: initialNativeAcpBridgeId,
       initialNativeAcpSessionRef: initialNativeAcpSessionRef,
       initialTmuxSessionName: initialTmuxSessionName,

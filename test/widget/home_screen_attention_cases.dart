@@ -14,6 +14,7 @@ import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
+import 'package:monkeyssh/domain/models/terminal_program_status.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/home_screen_shortcut_service.dart';
@@ -21,10 +22,12 @@ import 'package:monkeyssh/domain/services/monkeymux_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/domain/services/tmux_service.dart';
 import 'package:monkeyssh/domain/services/transfer_intent_service.dart';
+import 'package:monkeyssh/presentation/models/acp_request_focus.dart';
 import 'package:monkeyssh/presentation/providers/connection_attention_provider.dart';
 import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
 import 'package:monkeyssh/presentation/providers/host_row_providers.dart';
 import 'package:monkeyssh/presentation/screens/home_screen.dart';
+import 'package:monkeyssh/presentation/widgets/connections_waiting_section.dart';
 
 import '../helpers/mocks.dart';
 import '../helpers/test_fixtures.dart';
@@ -154,6 +157,7 @@ void registerWidgetHomeScreenAttentionTests() {
     late MockMonkeyMuxService monkeyMux;
     late FakeAcpSessionManager manager;
     late List<String> opened;
+    late List<Object?> extras;
     late GoRouter router;
     late Map<int, List<TmuxWindow>> windows;
     var hostBPending = 0;
@@ -171,6 +175,7 @@ void registerWidgetHomeScreenAttentionTests() {
       monkeyMux = MockMonkeyMuxService();
       manager = FakeAcpSessionManager();
       opened = [];
+      extras = [];
       hostBPending = 0;
       listCalls = 0;
       windows = {
@@ -212,6 +217,7 @@ void registerWidgetHomeScreenAttentionTests() {
       }
       Widget record(GoRouterState state) {
         opened.add(state.uri.toString());
+        extras.add(state.extra);
         return const Scaffold(body: Text('opened'));
       }
 
@@ -378,6 +384,226 @@ void registerWidgetHomeScreenAttentionTests() {
       },
     );
 
+    AcpSessionState decisions(List<String> keys) => fakeAcpSession(
+      key: fakeAcpKey(
+        hostId: 2,
+        providerId: 'builtin:claude-code',
+        bridgeId: 'bridge-b',
+      ),
+      title: 'Fix build',
+      pendingPermissions: [
+        for (final key in keys)
+          AcpPendingPermission(
+            requestKey: key,
+            sessionId: 'session-1',
+            toolCallId: 'tool-$key',
+            title: 'Private command',
+            options: const [],
+            requestedAt: DateTime(2026),
+          ),
+      ],
+    );
+
+    testWidgets('shows all decisions, opens the selected one privately and '
+        'drops resolved work on return', (tester) async {
+      final waiting = decisions(['r-a', 'r-b', 'r-c', 'r-d']);
+      manager.emit(AcpSessionManagerState(sessions: [waiting]));
+      await pumpHome(tester);
+      expect(find.byType(WaitingOnYouRow), findsNWidgets(3));
+      await tester.tap(find.text('Show all 4'));
+      await tester.pump();
+      expect(find.byType(WaitingOnYouRow), findsNWidgets(4));
+      expect(find.textContaining('Private command'), findsNothing);
+      await tester.tap(find.text('permission 4 of 4'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(
+        extras.single,
+        AcpRequestFocus.permission(waiting.pendingPermissions.last),
+      );
+      expect(opened.single, isNot(contains('r-d')));
+      expect(Uri.parse(opened.single).queryParameters['connectionId'], '9');
+
+      manager.emit(
+        AcpSessionManagerState(
+          sessions: [
+            decisions(['r-a']),
+          ],
+        ),
+      );
+      router.pop();
+      await tester.pump();
+      await tester.pump();
+      expect(find.byType(WaitingOnYouRow), findsOneWidget);
+      expect(find.text('Show all 4'), findsNothing);
+      manager.emit(AcpSessionManagerState(sessions: [decisions([])]));
+      await tester.pump();
+      await tester.pump();
+      expect(find.text('waiting on you'), findsNothing);
+    });
+
+    testWidgets('a replacement during workspace lookup cancels the tap', (
+      tester,
+    ) async {
+      manager.emit(
+        AcpSessionManagerState(
+          sessions: [
+            decisions(['a', 'b']),
+          ],
+        ),
+      );
+      await pumpHome(tester);
+      final gate = Completer<List<TmuxWindow>>();
+      when(() => monkeyMux.listWindows(sessions.last, 'side'))
+          .thenAnswer((_) => gate.future);
+      await tester.tap(find.text('permission 2 of 2'));
+      await tester.pump();
+      expect(
+        find.byKey(const ValueKey('waiting-on-you-opening')),
+        findsOneWidget,
+      );
+      manager.emit(
+        AcpSessionManagerState(
+          sessions: [
+            decisions(['a', 'c']),
+          ],
+        ),
+      );
+      await tester.pump();
+      gate.complete(windows[9]!);
+      await tester.pump();
+      await tester.pump();
+      expect(opened, isEmpty);
+      expect(
+        find.byKey(const ValueKey('waiting-on-you-opening')),
+        findsNothing,
+      );
+      expect(find.byType(WaitingOnYouRow), findsNWidgets(2));
+    });
+
+    testWidgets(
+      'disconnected requests have no action, count or private details',
+      (tester) async {
+        final offline = decisions(['a']).copyWith(key: fakeAcpKey(hostId: 3));
+        manager.emit(AcpSessionManagerState(sessions: [offline]));
+        await pumpHome(tester);
+        expect(find.text('Host 3 · disconnected'), findsOneWidget);
+        expect(find.text('Fix build'), findsNothing);
+        expect(find.byType(WaitingOnYouRow), findsNothing);
+        expect(
+          find.byKey(const ValueKey('waiting-on-you-count')),
+          findsNothing,
+        );
+        manager.emit(
+          AcpSessionManagerState(
+            sessions: [
+              offline,
+              decisions(['b']),
+            ],
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+        expect(find.byType(WaitingOnYouRow), findsOneWidget);
+        expect(find.text('Host 3 · disconnected'), findsOneWidget);
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('waiting-on-you-count')),
+            matching: find.text('1'),
+          ),
+          findsOneWidget,
+        );
+      },
+    );
+
+    testWidgets(
+      'blocked terminal windows follow events and keep their stable target',
+      (tester) async {
+        final changes = StreamController<TmuxWindowChangeEvent>.broadcast();
+        addTearDown(changes.close);
+        when(() => monkeyMux.watchWindowChanges(sessions.last, 'side'))
+            .thenAnswer((_) => changes.stream);
+        const blocked = TmuxWindow(
+          index: 3,
+          id: '@42',
+          name: 'private window',
+          isActive: false,
+          agentTool: AgentLaunchTool.codex,
+          programStatus: TerminalProgramStatus(
+            state: TerminalProgramState.blocked,
+            kind: TerminalProgramBlockedKind.question,
+            message: 'private question',
+          ),
+        );
+        await pumpHome(tester);
+        final calls = listCalls;
+        changes.add(
+          const TmuxWindowListEvent([
+            _shell,
+            blocked,
+            TmuxWindow(
+              index: 4,
+              id: '@49',
+              name: 'alert',
+              isActive: false,
+              flags: '!',
+            ),
+            TmuxWindow(
+              index: 5,
+              name: 'native',
+              isActive: false,
+              nativeAcpBridgeId: 'bridge-b',
+              nativeAcpProviderId: 'builtin:claude-code',
+              programStatus: TerminalProgramStatus(
+                state: TerminalProgramState.blocked,
+              ),
+            ),
+          ]),
+        );
+        await tester.pump();
+        await tester.pump();
+        expect(find.byType(WaitingOnYouRow), findsOneWidget);
+        expect(
+          find.descendant(
+            of: find.byType(WaitingOnYouRow),
+            matching: find.textContaining('private'),
+          ),
+          findsNothing,
+        );
+        changes.add(
+          const TmuxWindowSnapshotEvent(
+            TmuxWindow(
+              index: 3,
+              id: '@42',
+              name: 'private window',
+              isActive: false,
+              programStatus: TerminalProgramStatus(
+                state: TerminalProgramState.working,
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+        expect(find.byType(WaitingOnYouRow), findsNothing);
+        changes.add(const TmuxWindowSnapshotEvent(blocked));
+        await tester.pump();
+        await tester.pump();
+        expect(listCalls, calls);
+        await tester.tap(find.byType(WaitingOnYouRow));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        final uri = Uri.parse(opened.single);
+        expect(uri.path, '/terminal/2');
+        expect(uri.queryParameters, {
+          'connectionId': '9',
+          'tmuxSession': 'side',
+          'tmuxWindow': '3',
+          'tmuxWindowId': '@42',
+        });
+      },
+    );
+
     testWidgets(
       'arrows reach a waiting session and Return opens its terminal window',
       (tester) async {
@@ -407,7 +633,7 @@ void registerWidgetHomeScreenAttentionTests() {
         // The list holds focus on open, and the section is its first row.
         await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
         await tester.pump();
-        final row = find.byKey(ValueKey('waiting-on-you-${waiting.key.value}'));
+        final row = find.byType(WaitingOnYouRow);
         final focused = FocusManager.instance.primaryFocus?.context;
         expect(
           focused != null &&

@@ -111,6 +111,7 @@ import '../controllers/native_acp_window_preloader.dart';
 import '../controllers/system_keyboard_visibility_controller.dart';
 import '../controllers/terminal_session_controller.dart';
 import '../controllers/terminal_visibility_controller.dart';
+import '../models/acp_request_focus.dart';
 import '../models/acp_resumable_sessions.dart';
 import '../models/app_platform_file.dart';
 import '../providers/connection_actions.dart';
@@ -787,6 +788,7 @@ class TerminalScreen extends ConsumerStatefulWidget {
     this.connectionId,
     this.initialTmuxSessionName,
     this.initialNativeAcpSessionKey,
+    this.initialRequest,
     this.initialNativeAcpBridgeId,
     this.initialNativeAcpSessionRef,
     this.initialTmuxWindowIndex,
@@ -809,6 +811,9 @@ class TerminalScreen extends ConsumerStatefulWidget {
 
   /// Native session to select inside the owning MonkeyMux window.
   final AcpSessionKey? initialNativeAcpSessionKey;
+
+  /// Pending decision to reveal only in the requested native session.
+  final AcpRequestFocus? initialRequest;
 
   /// Opaque MonkeyMux ACP bridge ID from a push notification tap.
   final String? initialNativeAcpBridgeId;
@@ -11857,6 +11862,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       providerId: key.providerId,
       bridgeId: key.bridgeId,
       acpSessionId: key.acpSessionId,
+      initialRequest: key == widget.initialNativeAcpSessionKey
+          ? widget.initialRequest
+          : null,
       embedded: true,
       // A new session still being set up belongs to its launch.
       connectOnMount:

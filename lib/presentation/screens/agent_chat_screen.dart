@@ -76,6 +76,7 @@ import '../models/acp_attachment_picker_adapters.dart';
 import '../models/acp_fork_points.dart';
 import '../models/acp_ongoing_activity.dart';
 import '../models/acp_provider_chat_adapter.dart';
+import '../models/acp_request_focus.dart';
 import '../models/acp_resumable_sessions.dart';
 import '../models/acp_subagent_presentation.dart';
 import '../models/acp_task_board.dart';
@@ -295,6 +296,7 @@ class AgentChatScreen extends ConsumerStatefulWidget {
     this.onPreviewChanged,
     this.onNativePreviewChanged,
     this.initialScrollState,
+    this.initialRequest,
     this.onScrollChanged,
     this.chatActions,
     this.hostsActivityInBottomBar = false,
@@ -313,6 +315,9 @@ class AgentChatScreen extends ConsumerStatefulWidget {
 
   /// Remote ACP session identifier.
   final String acpSessionId;
+
+  /// Pending card selected in Connections, if it still exists.
+  final AcpRequestFocus? initialRequest;
 
   /// Optional attachment picker override for tests.
   final AcpChatAttachmentActionsBuilder? attachmentActionsBuilder;
@@ -2471,6 +2476,16 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       connectionId: _currentConnectionId(),
       ensureSftpClient: _ensureSftpClient,
     );
+    // The first frame can precede the session stream. Check exactly once,
+    // when the panel can actually mount, including the request timestamp so
+    // a reused ID never scrolls to a replacement.
+    final request = widget.initialRequest;
+    if (_lastSession == null &&
+        request != null &&
+        session.key == _key &&
+        AcpRequestFocus.pending(session).contains(request)) {
+      _revealRequest(request.anchor);
+    }
     _lastSession = session;
     final baseEntries = _lastBaseEntries = _timelineMapperCache.map(session);
     final inlineTerminals = _inlineTerminals.sessionsFor(_key);
@@ -3687,6 +3702,16 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     return fallbackIndex;
   }
 
+  void _revealRequest(String key) {
+    _selectedRequest = key;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final anchor = _requestAnchor.currentContext;
+      if (_isOnScreen() && anchor != null && _selectedRequest == key) {
+        unawaited(Scrollable.ensureVisible(anchor));
+      }
+    });
+  }
+
   void _selectActivity(AcpActivityTarget target) {
     if (!mounted) return;
     switch (target) {
@@ -3733,13 +3758,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
           ),
         );
       case AcpActivityRequestTarget(:final key):
-        setState(() => _selectedRequest = key);
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          final anchor = _requestAnchor.currentContext;
-          if (mounted && anchor != null) {
-            unawaited(Scrollable.ensureVisible(anchor));
-          }
-        });
+        setState(() => _revealRequest(key));
       case AcpActivityTerminalTarget(:final terminal):
         final display = ref
             .read(acpSessionManagerProvider)

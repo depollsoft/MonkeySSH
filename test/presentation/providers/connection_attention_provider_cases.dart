@@ -8,6 +8,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
+import 'package:monkeyssh/domain/models/acp_elicitation.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/connection_attention.dart';
@@ -16,6 +17,7 @@ import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
+import 'package:monkeyssh/presentation/models/acp_request_focus.dart';
 import 'package:monkeyssh/presentation/providers/connection_attention_provider.dart';
 import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
 
@@ -111,6 +113,8 @@ MonkeyMuxAcpBridgeMetadata _bridge({
   String? sessionTitle,
   String provider = 'Copilot CLI',
   int pending = 0,
+  int? permissions,
+  int? inputs,
   int inFlight = 0,
   int activeSubagents = 0,
   int clients = 0,
@@ -126,6 +130,8 @@ MonkeyMuxAcpBridgeMetadata _bridge({
   state: MonkeyMuxAcpProviderState.running,
   clientCount: clients,
   pendingRequestCount: pending,
+  pendingPermissionCount: permissions,
+  pendingInputCount: inputs,
   inFlightTurnCount: inFlight,
   activeSubagentCount: activeSubagents,
   lastActivity: lastActivity ?? DateTime(2026, 1, 1, 12),
@@ -133,8 +139,13 @@ MonkeyMuxAcpBridgeMetadata _bridge({
   nextSequence: 1,
 );
 
-AcpPendingPermission _permission(DateTime at) => AcpPendingPermission(
-  requestKey: 'r1',
+AcpPendingPermission _permission(
+  DateTime at, {
+  String key = 'r1',
+  bool interaction = false,
+}) => AcpPendingPermission(
+  requestKey: key,
+  isInteraction: interaction,
   sessionId: 'session-1',
   toolCallId: 't1',
   options: const [],
@@ -147,6 +158,159 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
     TestWidgetsFlutterBinding.ensureInitialized();
 
     group('buildWaitingOnYouItems', () {
+      test(
+        'lists each live decision once across forks, providers and hosts',
+        () {
+          final now = DateTime(2026);
+          final shared = AcpSessionElicitation(
+            requestKey: 'shared',
+            requestedAt: now,
+            request: AcpElicitationRequest.parse(
+              const {
+                'requestId': 1,
+                'mode': 'form',
+                'message': 'Private question',
+                'requestedSchema': {
+                  'type': 'object',
+                  'properties': <String, Object?>{},
+                },
+              },
+              formSupported: true,
+              urlSupported: true,
+            ),
+          );
+          final first = fakeAcpSession(
+            pendingPermissions: [
+              _permission(now),
+              _permission(now, key: 'choice', interaction: true),
+            ],
+            pendingWrites: [
+              AcpPendingWrite(
+                requestKey: 'file',
+                sessionId: 'session-1',
+                path: '/private.txt',
+                contentByteLength: 21,
+                requestedAt: now,
+              ),
+            ],
+            pendingElicitations: [shared],
+          );
+          final fork = fakeAcpSession(
+            key: fakeAcpKey(acpSessionId: 'fork'),
+            pendingElicitations: [shared],
+          );
+          final second = fakeAcpSession(
+            key: fakeAcpKey(hostId: 2, providerId: 'builtin:codex'),
+            pendingPermissions: [_permission(now)],
+            awaitingElicitations: [
+              AcpAwaitingElicitation(
+                elicitationId: 'browser',
+                url: 'https://example.test/private',
+                acceptedAt: now,
+              ),
+            ],
+          );
+          final items = buildWaitingOnYouItems(
+            sessions: [first, fork, second, second],
+            bridges: HostBridgeMetadata({
+              1: HostBridges(connectionId: 10, bridges: [_bridge(pending: 4)]),
+            }),
+            connectedHosts: const {1, 2},
+            hostLabels: const {1: 'Alpha', 2: 'Beta'},
+          );
+          expect(
+            items.map((item) => item.request?.kind),
+            unorderedEquals([
+              AcpDecisionKind.permission,
+              AcpDecisionKind.permission,
+              AcpDecisionKind.write,
+              AcpDecisionKind.question,
+              AcpDecisionKind.question,
+              AcpDecisionKind.browser,
+            ]),
+          );
+          expect(items.where((item) => item.hostLabel == 'Beta'), hasLength(2));
+          expect(items.map((item) => item.identity).toSet(), hasLength(6));
+          expect(items.map((item) => item.reason), [
+            ...List.filled(3, AttentionReason.permission),
+            ...List.filled(3, AttentionReason.input),
+          ]);
+          for (final item in items) {
+            expect(item.chatLocation, isNot(contains('private')));
+            expect(item.chatLocation, isNot(contains(item.request!.anchor)));
+          }
+        },
+      );
+
+      test(
+        'host counts never resurrect closed sessions or multiply across forks',
+        () {
+          final retained = fakeAcpSession(
+            key: fakeAcpKey(acpSessionId: 'fork'),
+            status: AcpConnectionStatus.detached,
+            pendingPermissions: [_permission(DateTime(2026))],
+          );
+          List<WaitingOnYouItem> items(List<AcpSessionState> sessions) =>
+              buildWaitingOnYouItems(
+                sessions: sessions,
+                bridges: HostBridgeMetadata({
+                  1: HostBridges(
+                    connectionId: 10,
+                    bridges: [_bridge(pending: 2, permissions: 1, inputs: 1)],
+                  ),
+                }),
+                connectedHosts: const {1},
+                hostLabels: const {},
+              );
+          final row = items([
+            fakeAcpSession(status: AcpConnectionStatus.detached),
+            retained,
+          ]).single;
+          expect(row.key, retained.key);
+          expect(row.reported, isTrue);
+          expect(row.alsoNeedsInput, isTrue);
+          expect(row.request, isNull);
+          for (final status in [
+            AcpConnectionStatus.closed,
+            AcpConnectionStatus.bridgeExpired,
+            AcpConnectionStatus.providerExited,
+            AcpConnectionStatus.reconnecting,
+          ]) {
+            expect(items([fakeAcpSession(status: status)]), isEmpty);
+          }
+        },
+      );
+
+      test('a retained write cannot claim a different fork’s question', () {
+        final stale = fakeAcpSession(
+          key: fakeAcpKey(acpSessionId: 'old'),
+          status: AcpConnectionStatus.detached,
+          pendingWrites: [
+            AcpPendingWrite(
+              requestKey: 'stale',
+              sessionId: 'old',
+              path: 'private',
+              contentByteLength: 1,
+              requestedAt: DateTime(2026),
+            ),
+          ],
+        );
+        final items = buildWaitingOnYouItems(
+          sessions: [stale],
+          connectedHosts: const {1},
+          hostLabels: const {},
+          bridges: HostBridgeMetadata({
+            1: HostBridges(
+              connectionId: 10,
+              bridges: [_bridge(pending: 1, permissions: 0, inputs: 1)],
+            ),
+          }),
+        );
+        expect(items.single.key.acpSessionId, 'session-1');
+        expect(items.single.reason, AttentionReason.input);
+        expect(items.single.reported, isTrue);
+      });
+
       test('lists blocked sessions on connected hosts only', () {
         final onB = fakeAcpSession(
           key: fakeAcpKey(hostId: 2, bridgeId: 'b2'),
@@ -551,6 +715,25 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
         AcpSessionsDigest.forWaitingOnYou([session('running')]),
         isNot(AcpSessionsDigest.forWaitingOnYou([session('idle')])),
       );
+      final blocked = session('requires_action');
+      expect(
+        AcpSessionsDigest.forWaitingOnYou([session('running')]),
+        isNot(AcpSessionsDigest.forWaitingOnYou([blocked])),
+      );
+      List<WaitingOnYouItem> items(AcpSessionState s) => buildWaitingOnYouItems(
+        sessions: [s],
+        bridges: HostBridgeMetadata.empty,
+        connectedHosts: const {1},
+        hostLabels: const {},
+      );
+      expect(items(blocked).single.reason, AttentionReason.blocked);
+      expect(items(session('running')), isEmpty);
+      expect(
+        items(
+          blocked.copyWith(pendingPermissions: [_permission(DateTime(2026))]),
+        ).single.reason,
+        AttentionReason.permission,
+      );
     });
 
     group('connectionBridgeMetadataProvider', () {
@@ -697,6 +880,45 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
           unawaited(manager.dispose());
         });
       });
+
+      test(
+        'a poll started before opening chat cannot restore resolved work',
+        () {
+          fakeAsync((async) {
+            final sessions = _Sessions([_session(connectionId: 10, hostId: 1)]);
+            final manager = FakeAcpSessionManager();
+            final old = Completer<List<MonkeyMuxAcpBridgeMetadata>>();
+            var calls = 0;
+            final container = _container(
+              sessions: sessions,
+              manager: manager,
+              lister: (_) async {
+                calls++;
+                if (calls == 2) return old.future;
+                return [_bridge(pending: calls == 1 ? 1 : 0)];
+              },
+            );
+            var watcher = container.listen(waitingOnYouProvider, (_, _) {});
+            async.flushMicrotasks();
+            expect(watcher.read().items, hasLength(1));
+            async.elapse(connectionAttentionPollInterval);
+            watcher.close();
+            async.elapse(const Duration(seconds: 2));
+            watcher = container.listen(waitingOnYouProvider, (_, _) {});
+            async.flushMicrotasks();
+            expect(watcher.read().items, isEmpty);
+            old.complete([_bridge(pending: 1)]);
+            async.flushMicrotasks();
+            expect(watcher.read().items, isEmpty);
+            async.elapse(connectionAttentionPollInterval);
+            expect(watcher.read().items, isEmpty);
+            expect(calls, 3);
+            watcher.close();
+            container.dispose();
+            unawaited(manager.dispose());
+          });
+        },
+      );
 
       test('drops a failing host and backs off its retries', () {
         fakeAsync((async) {
@@ -933,6 +1155,135 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
       await manager.dispose();
     });
 
+    test('non-leading replacements and resolutions update without a poll', () {
+      fakeAsync((async) {
+        final now = DateTime(2026);
+        AcpSessionState waiting(DateTime time) => fakeAcpSession(
+          pendingPermissions: [
+            _permission(now),
+            _permission(time, key: 'other'),
+          ],
+        );
+        final manager = FakeAcpSessionManager(sessions: [waiting(now)]);
+        final sessions = _Sessions([_session(connectionId: 10, hostId: 1)]);
+        var calls = 0;
+        final container = _container(
+          sessions: sessions,
+          manager: manager,
+          lister: (_) async {
+            calls++;
+            return [_bridge(pending: 2)];
+          },
+        );
+        final subscription = container.listen(waitingOnYouProvider, (_, _) {});
+        async.flushMicrotasks();
+        final original = subscription.read().items;
+        expect(original, hasLength(2));
+        manager.emit(
+          AcpSessionManagerState(sessions: [waiting(DateTime(2027))]),
+        );
+        async.flushMicrotasks();
+        expect(subscription.read().items.first.since, DateTime(2027));
+        expect(
+          subscription.read().items.first.identity,
+          isNot(isIn(original.map((item) => item.identity))),
+        );
+        manager.emit(AcpSessionManagerState(sessions: [fakeAcpSession()]));
+        async.flushMicrotasks();
+        expect(subscription.read().items, isEmpty);
+        expect(calls, 1);
+        subscription.close();
+        container.dispose();
+        unawaited(manager.dispose());
+      });
+    });
+
+    test(
+      'a disconnected or replaced connection cannot lend stale requests',
+      () {
+        fakeAsync((async) {
+          final sessions = _Sessions([_session(connectionId: 10, hostId: 1)]);
+          final manager = FakeAcpSessionManager(
+            sessions: [
+              fakeAcpSession(
+                status: AcpConnectionStatus.detached,
+                pendingPermissions: [_permission(DateTime(2026))],
+              ),
+            ],
+          );
+          final container = _container(
+            sessions: sessions,
+            manager: manager,
+            lister: (s) async => [
+              _bridge(pending: s.connectionId == 10 ? 1 : 0),
+            ],
+          );
+          final subscription = container.listen(
+            waitingOnYouProvider,
+            (_, _) {},
+          );
+          async.flushMicrotasks();
+          expect(subscription.read().items, hasLength(1));
+          sessions.dropAll();
+          expect(subscription.read().items, isEmpty);
+          expect(
+            subscription.read().unavailable.single,
+            contains('disconnected'),
+          );
+          sessions.replace([_session(connectionId: 11, hostId: 1)]);
+          expect(subscription.read().items, isEmpty);
+          expect(
+            subscription.read().unavailable.single,
+            contains('unverified'),
+          );
+          async.elapse(connectionAttentionPollInterval);
+          expect(subscription.read().items, isEmpty);
+          expect(subscription.read().unavailable, isEmpty);
+          subscription.close();
+          container.dispose();
+          unawaited(manager.dispose());
+        });
+      },
+    );
+
+    test(
+      'a plain terminal reports and clears blocked work without SSH probes',
+      () {
+        fakeAsync((async) {
+          final shell = _session(connectionId: 10, hostId: 1, backend: null);
+          final manager = FakeAcpSessionManager();
+          var calls = 0;
+          final container = _container(
+            sessions: _Sessions([shell]),
+            manager: manager,
+            lister: (_) async {
+              calls++;
+              return [];
+            },
+          );
+          final subscription = container.listen(
+            waitingOnYouProvider,
+            (_, _) {},
+          );
+          async.flushMicrotasks();
+          shell.debugHandlePrivateOsc('7501', const [
+            'state=blocked:kind=question',
+          ]);
+          async.flushMicrotasks();
+          final item = subscription.read().items.single as WaitingTerminal;
+          expect(item.reason, AttentionReason.input);
+          expect(item.target.connectionId, 10);
+          shell.debugHandlePrivateOsc('7501', const ['state=working']);
+          async.elapse(connectionAttentionPollInterval);
+          expect(subscription.read().items, isEmpty);
+          expect(calls, 0);
+          subscription.close();
+          container.dispose();
+          unawaited(manager.dispose());
+        });
+      },
+    );
+
     test('waitingOnYouProvider surfaces a request within one poll', () {
       fakeAsync((async) {
         final sessions = _Sessions([_session(connectionId: 10, hostId: 1)]);
@@ -952,7 +1303,7 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
         final items = container.read(waitingOnYouProvider).items;
         expect(items, hasLength(1));
         expect(
-          items.single.key,
+          (items.single as WaitingOnYouItem).key,
           AcpSessionKey.of(
             hostId: 1,
             providerId: 'builtin:copilot-cli',

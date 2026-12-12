@@ -52,6 +52,7 @@ import 'package:monkeyssh/presentation/controllers/acp_open_chats.dart';
 import 'package:monkeyssh/presentation/controllers/acp_unread_tracker.dart';
 import 'package:monkeyssh/presentation/controllers/system_keyboard_visibility_controller.dart';
 import 'package:monkeyssh/presentation/models/acp_ongoing_activity.dart';
+import 'package:monkeyssh/presentation/models/acp_request_focus.dart';
 import 'package:monkeyssh/presentation/models/acp_timeline_mapper.dart';
 import 'package:monkeyssh/presentation/screens/agent_chat_screen.dart';
 import 'package:monkeyssh/presentation/widgets/acp_auth_method_sheet.dart';
@@ -217,6 +218,7 @@ Widget _wrap(
   AcpChatPreviewChanged? onPreviewChanged,
   AcpChatNativePreviewChanged? onNativePreviewChanged,
   AcpChatScrollState? initialScrollState,
+  AcpRequestFocus? initialRequest,
   AcpChatScrollChanged? onScrollChanged,
   ValueChanged<AcpSessionKey>? onSessionChanged,
   void Function(AcpSessionKey from, AcpSessionKey to)? onSessionRekeyed,
@@ -264,6 +266,7 @@ Widget _wrap(
     onPreviewChanged: onPreviewChanged,
     onNativePreviewChanged: onNativePreviewChanged,
     initialScrollState: initialScrollState,
+    initialRequest: initialRequest,
     onScrollChanged: onScrollChanged,
     onSessionChanged: onSessionChanged,
     onSessionRekeyed: onSessionRekeyed,
@@ -3879,6 +3882,45 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(seconds: 1));
   });
+
+  for (final replaced in [false, true]) {
+    testWidgets('inbox reveals the exact pending card unless replaced '
+        '(replaced: $replaced)', (tester) async {
+      AcpPendingWrite write(int i, DateTime at) => AcpPendingWrite(
+        requestKey: 'w-$i',
+        sessionId: 'session-1',
+        path: '/repo/file-$i',
+        contentByteLength: 42,
+        requestedAt: at,
+      );
+      final writes = [for (var i = 0; i < 6; i++) write(i, DateTime(2026))];
+      final manager = FakeAcpSessionManager(
+        sessions: [fakeAcpSession(pendingWrites: writes)],
+      );
+      addTearDown(manager.dispose);
+      await tester.pumpWidget(
+        _wrap(
+          manager,
+          embedded: true,
+          initialRequest: AcpRequestFocus.write(
+            replaced ? write(5, DateTime(2025)) : writes.last,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final target = find.text('Write to file-5');
+      final panel = find
+          .ancestor(
+            of: find.byType(AcpPermissionSurface),
+            matching: find.byType(SingleChildScrollView),
+          )
+          .first;
+      expect(
+        tester.getRect(panel).contains(tester.getCenter(target)),
+        !replaced,
+      );
+    });
+  }
 
   testWidgets('surfaces a pending permission and resolves with the exact '
       'option id', (tester) async {
