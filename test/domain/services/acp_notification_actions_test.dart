@@ -138,6 +138,7 @@ void main() {
       late bool connected;
       late bool allowed;
       late bool nativeActions;
+      late bool allowSecondChat;
       Map<String, Object?>? launch;
       Completer<bool>? unlockCheck;
 
@@ -148,6 +149,7 @@ void main() {
             ? AndroidFlutterLocalNotificationsPlugin()
             : IOSFlutterLocalNotificationsPlugin();
         authEnabled = false;
+        allowSecondChat = false;
         authKnownOff = unlocked = connected = allowed = nativeActions = true;
         shown = [];
         opened = [];
@@ -182,12 +184,13 @@ void main() {
         final database = AppDatabase.forTesting(NativeDatabase.memory());
         agent = _Agent();
         connector = FakeAcpBridgeConnector(
-          transportFactory: (_, _, _, {required takeOver}) => agent,
+          transportFactory: (host, _, _, {required takeOver}) =>
+              host == 7 ? agent : _Agent(),
         );
         manager = AcpSessionManager(
           connector: connector,
           recentSessions: AcpRecentSessionsService(SettingsService(database)),
-          isProUnlocked: () => false,
+          isProUnlocked: () => allowSecondChat,
         );
         service = LocalNotificationService();
         final subscription = service.acpNotificationTaps.listen(opened.add);
@@ -225,10 +228,24 @@ void main() {
         await lifecycle.handleBackground();
       });
 
+      Future<(_Agent, AcpSessionKey)> startSecondChat(String provider) async {
+        allowSecondChat = true;
+        final started = await manager.startNewSession(
+          hostId: 8,
+          providerId: provider,
+          cwd: '/other-private',
+        ) as AcpSessionLaunchStarted;
+        final second = started.key;
+        connector.isTransportConnectedByBridge[second.bridgeId] = true;
+        await pumpAcpEventLoop();
+        return (connector.transports[second.bridgeId]! as _Agent, second);
+      }
+
       Future<void> permission({
         Object id = 'private-wire-id',
         String tool = 'tool',
-        String? kind = 'execute',
+        String? kind = 'read',
+        Map<String, Object?> rawInput = const {'path': '/Private/file.txt'},
         List<Map<String, Object?>> options = const [_always, _allow, _deny],
       }) async {
         agent.request(id, 'session/request_permission', {
@@ -237,7 +254,7 @@ void main() {
             'toolCallId': tool,
             'kind': ?kind,
             'title': 'Private title',
-            'rawInput': {'command': 'Private command'},
+            'rawInput': rawInput,
           },
           'options': options,
         });
@@ -339,7 +356,7 @@ void main() {
           () async {
             await permission();
             expectButtons(AcpNotificationButtons.permission);
-            expect(shown.single['body'], 'Execute');
+            expect(shown.single['body'], 'Read');
             expect(jsonEncode(shown.single), isNot(contains('Private')));
             expect(latest().encode(), isNot(contains('private-wire-id')));
             await tap(button);
@@ -356,10 +373,127 @@ void main() {
         );
       }
 
+      test(
+        'destructive and external operations require exact in-app review',
+        () async {
+          for (final kind in ['execute', 'delete', 'move', 'edit', 'fetch']) {
+            await permission(id: kind, kind: kind);
+            expectButtons(AcpNotificationButtons.review);
+            final payload = latest();
+            expect(jsonEncode(shown.last), isNot(contains('Private')));
+            await tap('acp.allow');
+            if (android) await tap('acp.open', foreground: true);
+            expect(opened.last, payload);
+            expect(
+              lifecycle.takeNotificationCard(key, payload.requestRef!),
+              contains('s:$kind#'),
+            );
+          }
+          await permission(rawInput: const {'command': 'Private command'});
+          expectButtons(AcpNotificationButtons.review);
+          expect(jsonEncode(shown.last), isNot(contains('Private')));
+          expect(agent.responses, isEmpty);
+        },
+      );
+
+      test(
+        'same agent on another host disarms an approval during unlock',
+        () async {
+          await permission();
+          final first = latest();
+          expectButtons(AcpNotificationButtons.permission);
+          unlockCheck = Completer<bool>();
+          final answering = tap('acp.allow', target: first);
+          await pumpAcpEventLoop();
+          final (other, otherKey) = await startSecondChat(key.providerId);
+          if (android) {
+            expect(updates.single.method, 'review');
+            expect(
+              updates.single.arguments,
+              containsPair('reference', first.requestRef),
+            );
+          } else {
+            expectButtons(AcpNotificationButtons.review);
+          }
+          other.request('second', 'session/request_permission', {
+            'sessionId': otherKey.acpSessionId,
+            'toolCall': {
+              'toolCallId': 'other',
+              'kind': 'read',
+              'title': 'Private second task',
+              'rawInput': {'path': '/Private/second.txt'},
+            },
+            'options': [_allow, _deny],
+          });
+          await pumpAcpEventLoop();
+          final second = latest();
+          expectButtons(AcpNotificationButtons.review);
+          expect(second.hostId, otherKey.hostId);
+          expect(shown.last['title'], shown.first['title']);
+          expect(shown.last['body'], shown.first['body']);
+          expect(jsonEncode(shown), isNot(contains('Private')));
+          unlockCheck!.complete(true);
+          await answering;
+          await tap('acp.deny', target: second);
+          if (android) {
+            await tap('acp.open', target: first, foreground: true);
+            await tap('acp.open', target: second, foreground: true);
+          }
+          expect(opened, [first, second]);
+          expect(
+            lifecycle.takeNotificationCard(key, first.requestRef!),
+            contains('s:private-wire-id#'),
+          );
+          expect(
+            lifecycle.takeNotificationCard(otherKey, second.requestRef!),
+            contains('s:second#'),
+          );
+          expect(agent.responses, isEmpty);
+          expect(other.responses, isEmpty);
+        },
+      );
+
+      test('ambiguous questions do not accept a private reply', () async {
+        await startSecondChat(key.providerId);
+        await question();
+        expectButtons(AcpNotificationButtons.review);
+        await tap('acp.reply', input: 'Private text');
+        expect(jsonEncode(shown), isNot(contains('Private')));
+        expect(agent.responses, isEmpty);
+      });
+
+      test(
+        'two questions in one chat require opening the intended card',
+        () async {
+          await question(id: 1);
+          final first = latest();
+          await question(id: 2);
+          expectButtons(AcpNotificationButtons.review);
+          final second = latest();
+          await tap('acp.reply', target: first, input: 'first');
+          await tap('acp.reply', target: second, input: 'second');
+          expect(agent.responses, isEmpty);
+          expect(
+            lifecycle.takeNotificationCard(key, second.requestRef!),
+            contains('n:2#'),
+          );
+        },
+      );
+
+      test('different agent labels keep a single search actionable', () async {
+        await startSecondChat(AcpBuiltinProviderIds.openCode);
+        await permission(kind: 'search');
+        expectButtons(AcpNotificationButtons.permission);
+        await tap('acp.allow');
+        expect(agent.replyCount, 1);
+        expect(opened, isEmpty);
+      });
+
       test('Open focuses the exact card among simultaneous requests', () async {
         await permission(id: 1);
         final old = latest();
         await permission(id: '1');
+        expectButtons(AcpNotificationButtons.review);
         await tap('acp.allow', target: old);
         expect(agent.responses, isEmpty);
         expect(
@@ -389,7 +523,7 @@ void main() {
         () async {
           await permission(id: 1);
           final older = latest();
-          await permission(id: 2);
+          await permission(id: 2, kind: 'search');
           final newer = latest();
           agent.notify(kAcpPeerRequestResolvedMethod, {'requestId': 2});
           await pumpAcpEventLoop();
@@ -416,7 +550,7 @@ void main() {
       test('removing an older card cannot remove its replacement', () async {
         await permission(id: 1);
         final older = latest();
-        await permission(id: 2);
+        await permission(id: 2, kind: 'search');
         final newer = latest();
         agent.notify(kAcpPeerRequestResolvedMethod, {'requestId': 1});
         await pumpAcpEventLoop();
@@ -696,7 +830,7 @@ void main() {
         'concurrent decisions claim only the exact pending request',
         () async {
           await permission(id: 1);
-          await permission(id: '1');
+          await permission(id: '1', kind: 'search');
           await Future.wait([
             service.onAcpAction!(latest(), AcpNotificationAction.allow, null),
             service.onAcpAction!(latest(), AcpNotificationAction.deny, null),

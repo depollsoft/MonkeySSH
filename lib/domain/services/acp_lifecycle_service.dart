@@ -120,6 +120,37 @@ class AcpLifecycleService {
     }
   }
 
+  // Only the safe agent label and tool kind distinguish these alerts.
+  // Hosts, chat titles, subjects and questions are deliberately hidden.
+  static bool _distinguishable(
+    AcpSessionManagerState state,
+    AcpNotificationDecision decision,
+  ) {
+    final session = state.byKeyValue(decision.key.value);
+    if (session == null) return false;
+    final label = acpSafeAgentDisplayLabel(session);
+    if (state.sessions.any(
+      (other) =>
+          other.key != session.key &&
+          other.isOpenMuxWindow &&
+          acpSafeAgentDisplayLabel(other) == label,
+    )) {
+      return false;
+    }
+    final requestKey = decision.requestKey;
+    if (decision.payload.kind == AcpNotificationKind.input) {
+      return session.pendingElicitations.singleOrNull?.requestKey == requestKey;
+    }
+    final permission = session.pendingPermissions
+        .where((p) => p.requestKey == requestKey)
+        .firstOrNull;
+    return permission != null &&
+        !session.pendingPermissions.any(
+          (p) =>
+              p.requestKey != requestKey && p.toolKind == permission.toolKind,
+        );
+  }
+
   Future<bool> _answer(
     AcpNotificationPayload payload,
     AcpNotificationAction action,
@@ -142,6 +173,10 @@ class AcpLifecycleService {
       }
       if (_notificationService.isAcpRequestResolved(payload)) return true;
       if (!identical(_decisions[reference], decision)) return false;
+      if (!_distinguishable(_sessionManager.state, decision)) {
+        decision.disarm();
+        return false;
+      }
       return decision.answer(_sessionManager, action, input);
     } on Object {
       // Never retry a response after an ambiguous write or log user input.
@@ -346,7 +381,8 @@ class AcpLifecycleService {
             decision.requestKey,
           )) {
         unawaited(_notificationService.retireAcpRequest(decision.payload));
-      } else if (!pending) {
+      } else if (!pending ||
+          (decision.isActionable && !_distinguishable(state, decision))) {
         _requireReview(decision);
       }
       return !pending;
@@ -532,7 +568,12 @@ class AcpLifecycleService {
               : null,
         );
       }
-      final buttons = decision?.buttons;
+      var buttons = decision?.buttons;
+      if (decision != null &&
+          !_distinguishable(_sessionManager.state, decision)) {
+        decision.disarm();
+        buttons = AcpNotificationButtons.review;
+      }
       final shown = await _notificationService.showAcpNotification(
         notificationId: id,
         buttons: buttons,
@@ -575,7 +616,8 @@ class AcpLifecycleService {
       if (!current.attached ||
           current.status != AcpConnectionStatus.ready ||
           !_canNotify(session.key.hostId) ||
-          _isAuthUnconfigured?.call() != true) {
+          _isAuthUnconfigured?.call() != true ||
+          !_distinguishable(_sessionManager.state, decision)) {
         _requireReview(decision);
       }
       _decisions[payload.requestRef!] = decision;

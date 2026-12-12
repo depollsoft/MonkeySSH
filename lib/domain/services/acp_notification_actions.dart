@@ -62,9 +62,12 @@ final class AcpNotificationDecision {
     return cardKey;
   }
 
+  /// Whether the OS alert can still offer a direct answer.
+  bool get isActionable => !_consumed && buttons.answers.isNotEmpty;
+
   /// Permanently disarm an old notification after lock or transport loss.
   bool disarm() {
-    final wasActionable = !_consumed && buttons.answers.isNotEmpty;
+    final wasActionable = isActionable;
     _consumed = true;
     return wasActionable;
   }
@@ -115,11 +118,28 @@ final class AcpNotificationDecision {
     final params = AcpJson.object(pending.request.params);
     switch (pending) {
       case AcpPendingPermission(:final permission):
+        // The alert can name a read or search. A command, mutation or
+        // external transfer needs its private details reviewed in the app.
+        final tool = permission.toolCall;
+        final input = tool.rawInput;
+        if ((tool.toolKind != AcpToolKind.read &&
+                tool.toolKind != AcpToolKind.search) ||
+            permission.subject is AcpCommandPermissionSubject ||
+            (input != null &&
+                (input is! Map ||
+                    input.containsKey('command') ||
+                    input.containsKey('cmd') ||
+                    input.containsKey('url'))) ||
+            (tool.content?.any(
+                  (item) => item is AcpToolDiff || item is AcpToolTerminal,
+                ) ??
+                false)) {
+          return AcpNotificationButtons.review;
+        }
         // Missing kinds default to reject_once in the permissive UI parser.
         // A button must have an explicit, unambiguous wire meaning.
         final raw = params?['options'];
-        if (isAcpInteractionToolCallId(permission.toolCall.toolCallId) ||
-            acpNotificationToolLabel(permission.toolCall.toolKind) == null ||
+        if (isAcpInteractionToolCallId(tool.toolCallId) ||
             permission.subject is AcpOtherPermissionSubject ||
             raw is! List ||
             raw.length != permission.options.length ||
