@@ -1170,6 +1170,49 @@ void registerDomainServicesMonkeymuxServiceTests() {
     group('MonkeyMux input injection', () {
       setUpAll(() => registerFallbackValue(Uint8List(0)));
 
+      for (final missing in [true, false]) {
+        test(
+          'a one-shot EOF only identifies a missing workspace on explicit confirmation ($missing)',
+          () async {
+            final client = MockSshClient();
+            final installer = _MockMonkeyMuxInstaller();
+            final session = _buildSession(client, connectionId: 891);
+            final control = _buildOutputSession('', exitCode: 1);
+            when(
+              () => installer.ensureInstalled(
+                session,
+                priority: SshExecPriority.normal,
+              ),
+            ).thenAnswer((_) async => _fakeInstallation);
+            when(() => client.execute(any(), pty: any(named: 'pty')))
+                .thenAnswer((_) async => control);
+            when(() => control.stderr).thenAnswer(
+              (_) => Stream.value(
+                utf8.encode(
+                  missing
+                      ? 'monkeymux: monkeymux session "work" is not running; attach before opening control'
+                      : 'transport dropped',
+                ),
+              ),
+            );
+            final service = MonkeyMuxService(installer: installer);
+            addTearDown(() => service.clearCache(session.connectionId));
+            await expectLater(
+              service.refreshWindows(session, 'work'),
+              throwsA(
+                missing
+                    ? isA<MonkeyMuxSessionMissingException>()
+                    : isA<MonkeyMuxInstallException>().having(
+                        (error) => error is MonkeyMuxSessionMissingException,
+                        'missing',
+                        isFalse,
+                      ),
+              ),
+            );
+          },
+        );
+      }
+
       test('caches bracketed input support from a one-shot hello', () async {
         final client = MockSshClient();
         final installer = _MockMonkeyMuxInstaller();
@@ -1191,6 +1234,7 @@ void registerDomainServicesMonkeymuxServiceTests() {
           final hello = jsonEncode({
             'type': 'hello',
             'status': 'ok',
+            'serverId': 'cold-daemon',
             'version': '0.1.151',
             'capabilities': ['inject-input-bracketed-paste'],
           });
@@ -1216,7 +1260,8 @@ void registerDomainServicesMonkeymuxServiceTests() {
           isFalse,
         );
 
-        expect(await service.listWindows(session, 'work'), isEmpty);
+        expect(await service.refreshWindows(session, 'work'), isEmpty);
+        expect(service.windowServerId(session, 'work'), 'cold-daemon');
         expect(
           service.supportsBracketedPasteControlInput(session, 'work'),
           isTrue,

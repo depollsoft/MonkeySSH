@@ -12,6 +12,7 @@ import '../domain/services/local_notification_service.dart';
 import '../domain/services/port_forward_browser_service.dart';
 import '../domain/services/push/push_event.dart';
 import '../domain/services/telemetry_service.dart';
+import '../presentation/providers/continue_session.dart';
 import '../presentation/screens/app_review_demo_screen.dart';
 import '../presentation/screens/auth_setup_screen.dart';
 import '../presentation/screens/home_screen.dart';
@@ -360,6 +361,35 @@ _LiveMaterialPage<void> _buildTerminalRoutePage({
   required GoRouterState state,
   required int? hostId,
 }) {
+  // Continue is a local action. A URL alone (including after a route
+  // restoration) must never degrade into a normal auto-connect.
+  if (state.uri.queryParameters.containsKey('continue')) {
+    final target = state.extra;
+    return _buildTerminalPage(
+      state: state,
+      child: target is ContinueTarget && target.hostId == hostId
+          ? TerminalScreen(
+              hostId: target.hostId,
+              continueTarget: target,
+              connectionId: target.connection?.id,
+              initialNativeAcpSessionKey: target.chat,
+              initialTmuxSessionName: target.window?.workspace,
+            )
+          : Scaffold(
+              body: SafeArea(
+                child: Center(
+                  child: Builder(
+                    builder: (context) => TextButton(
+                      onPressed: () =>
+                          context.canPop() ? context.pop() : context.go('/'),
+                      child: const Text('Session unavailable. Return to Home'),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+    );
+  }
   final connectionId = int.tryParse(
     state.uri.queryParameters['connectionId'] ?? '',
   );

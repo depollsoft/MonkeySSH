@@ -250,6 +250,7 @@ class SecureTransferService {
     SettingKeys.hostAgentForwarding,
     SettingKeys.socksBrowserStores,
     SettingKeys.agentRuntimeSnapshots,
+    SettingKeys.lastSession,
   };
 
   /// Whether [key] is a setting that stays on this device: onboarding state

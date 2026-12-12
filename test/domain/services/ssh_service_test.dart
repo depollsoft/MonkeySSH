@@ -3552,10 +3552,12 @@ if(-not \$watcher.HasExited){& taskkill.exe /PID \$watcher.Id /T /F *> \$null}
           command: 'monkeymux attach work',
         );
         final emittedShellDone = session.shellDoneStream.first;
+        expect(session.resumableShell?.channel, same(shell));
 
         shellDone.complete();
 
         await emittedShellDone;
+        expect(session.resumableShell, isNull);
         verify(
           () => client.execute(
             _expectedMarkedCommand(session, 'monkeymux attach work'),

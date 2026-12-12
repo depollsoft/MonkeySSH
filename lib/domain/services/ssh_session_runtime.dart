@@ -185,6 +185,17 @@ if(!$__flResolved){$__flResolved='cmd'}
 
   bool get hasShell => _shell != null;
 
+  // _shell is retained while output drains, including when the screen that
+  // listened for its completion has already gone away.
+  Object? _openShellId;
+
+  ({Object id, SSHSession channel})? get resumableShell {
+    final id = _openShellId;
+    final channel = _shell;
+    if (id == null || channel == null || _isReplacingShell) return null;
+    return (id: id, channel: channel);
+  }
+
   Terminal? get terminal => _terminal;
 
   bool get terminalColorSchemeUpdatesMode => _terminalColorSchemeUpdatesMode;
@@ -633,6 +644,7 @@ if(!$__flResolved){$__flResolved='cmd'}
           });
 
   Future<void> _closeShell({required bool waitForStreams}) async {
+    _openShellId = null;
     _shellGeneration += 1;
     _shellOpening = null;
     _returnToLoginShell = false;
@@ -768,6 +780,7 @@ if(!$__flResolved){$__flResolved='cmd'}
   }
 
   void _attachShellStreamPipes(SSHSession shell, Terminal terminal) {
+    _openShellId = Object();
     _shellHadBackpressurePause = false;
     _drainingCompletedShell = false;
     final stdoutDone = Completer<void>();
@@ -854,6 +867,7 @@ if(!$__flResolved){$__flResolved='cmd'}
     _shellDoneSubscription = shell.done.asStream().listen(
       (_) {
         final isCurrentShell = identical(_shell, shell);
+        if (isCurrentShell) _openShellId = null;
         final returnToLoginShell = isCurrentShell && _returnToLoginShell;
         if (isCurrentShell) {
           _drainingCompletedShell = true;
@@ -910,6 +924,7 @@ if(!$__flResolved){$__flResolved='cmd'}
           error,
           operation: 'shell_done',
         );
+        if (identical(_shell, shell)) _openShellId = null;
         final doneController = _shellDoneController;
         if (identical(_shell, shell) &&
             doneController != null &&

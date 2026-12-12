@@ -145,6 +145,9 @@ abstract final class SettingKeys {
   /// content is never stored.
   static const acpRecentSessions = 'acp_recent_sessions';
 
+  /// Device-local reference to the last foreground terminal or native chat.
+  static const lastSession = 'last_session';
+
   /// Canonical key of the last selected ACP session (JSON string).
   static const acpLastSelectedSession = 'acp_last_selected_session';
 

@@ -4891,6 +4891,16 @@ class SshSession {
     returnToLoginShell: returnToLoginShell,
   );
 
+  /// The current live channel and an opaque identity unique to that channel.
+  /// Reading it never waits for or creates a replacement shell.
+  ({Object id, SSHSession channel})? get resumableShell =>
+      isClosing ? null : _runtime.resumableShell;
+
+  /// True when a transport failure, rather than a user action, removed this
+  /// connection. Persistent remote work may still be running.
+  bool get transportLost => _transportLost;
+  bool _transportLost = false;
+
   /// Shell stdout as a broadcast stream for screen re-attachment.
   Stream<String> get shellStdoutStream => _runtime.shellStdoutStream;
 
@@ -7996,12 +8006,38 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
     }
   }
 
+  /// Reserves the host before the first async lookup and scopes cancellation
+  /// to the resume attempt. Do not start automatic forwarding until the
+  /// caller has verified and selected the destination.
+  Future<SshConnectionResult> connectForContinuation(
+    int hostId, {
+    required SshConnectionCancellationToken cancellationToken,
+    required bool useHostThemeOverrides,
+  }) async {
+    if (_connectionCancellationTokens.containsKey(hostId) ||
+        getConnectionsForHost(hostId).isNotEmpty) {
+      return const SshConnectionResult(success: false);
+    }
+    holdAutomaticForwardingUntilStarted(hostId);
+    try {
+      return await _connectHost(
+        hostId,
+        forceNew: false,
+        useHostThemeOverrides: useHostThemeOverrides,
+        token: cancellationToken,
+      );
+    } finally {
+      _dropUnclaimedAutomaticForwardingHold(hostId);
+    }
+  }
+
   Future<SshConnectionResult> _connectHost(
     int hostId, {
     required bool forceNew,
     required bool useHostThemeOverrides,
+    SshConnectionCancellationToken? token,
   }) async {
-    final cancellationToken = SshConnectionCancellationToken();
+    final cancellationToken = token ?? SshConnectionCancellationToken();
     _connectionCancellationTokens
         .putIfAbsent(hostId, () => <SshConnectionCancellationToken>{})
         .add(cancellationToken);
@@ -8235,6 +8271,7 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
         fields: {'connectionId': connectionId, 'hostId': hostId},
       );
     }
+    if (message != null) session?._transportLost = true;
     _detachConnection(
       connectionId,
       session,

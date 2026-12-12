@@ -653,6 +653,13 @@ class MonkeyMuxService
     return _startWindowListRequest(session, sessionName, key);
   }
 
+  /// The daemon that supplied the current window list. Window ids can be
+  /// reused when a workspace is recreated under the same name.
+  String? windowServerId(SshSession session, String sessionName) =>
+      _states[_MonkeyMuxWatchKey(session.connectionId, sessionName)]
+          ?.layoutController
+          .activeServerId;
+
   /// Returns the latest server-confirmed window list and its monotonic update
   /// version for [sessionName], or `null` before any confirmed list arrives.
   ({int version, List<TmuxWindow> windows})? confirmedWindowSnapshot(
@@ -3505,6 +3512,30 @@ class _MonkeyMuxSessionState {
   return (windows: changed ? enriched : windows, changed: changed);
 }
 
+/// The installed helper could not dial the named workspace.
+class MonkeyMuxSessionMissingException extends MonkeyMuxInstallException {
+  /// No remote text is included in this error.
+  const MonkeyMuxSessionMissingException()
+    : super('MonkeyMux session is not running.');
+}
+
+// The helper exits before its JSON handshake when no workspace is listening.
+// Drain all stderr, keeping only a bounded prefix for this one diagnostic.
+// A bare EOF or an SSH failure is inconclusive and must remain retryable.
+Future<bool> _reportsMissingWorkspace(SSHSession exec) async {
+  try {
+    final prefix = <int>[];
+    await for (final chunk in exec.stderr) {
+      prefix.addAll(chunk.take(1024 - prefix.length));
+    }
+    final message = utf8.decode(prefix, allowMalformed: true).trim();
+    return message.startsWith('monkeymux: monkeymux session "') &&
+        message.endsWith('" is not running; attach before opening control');
+  } on Object {
+    return false;
+  }
+}
+
 Future<_MonkeyMuxControlResponse> _runOneShotControlCommand(
   SshSession session,
   String command,
@@ -3524,7 +3555,10 @@ Future<_MonkeyMuxControlResponse> _runOneShotControlCommand(
         .transform(const LineSplitter()),
   );
   try {
-    execSession.stderr.drain<void>().ignore();
+    final missingWorkspace = request['type'] == 'list_windows'
+        ? _reportsMissingWorkspace(execSession)
+        : null;
+    if (missingWorkspace == null) execSession.stderr.drain<void>().ignore();
     final requestId = request['id'] as String?;
     String? helloServerId;
     execSession.write(utf8.encode('${jsonEncode(request)}\n'));
@@ -3562,6 +3596,11 @@ Future<_MonkeyMuxControlResponse> _runOneShotControlCommand(
           serverId: response.serverId ?? helloServerId,
           connectionEpoch: connectionEpoch,
         );
+      }
+      if (helloServerId == null &&
+          missingWorkspace != null &&
+          await missingWorkspace) {
+        throw const MonkeyMuxSessionMissingException();
       }
       throw const MonkeyMuxInstallException(
         'MonkeyMux control command closed without a response.',

@@ -48,6 +48,7 @@ import '../../domain/services/transfer_intent_service.dart';
 import '../models/acp_resumable_sessions.dart';
 import '../providers/connection_actions.dart';
 import '../providers/connection_attention_provider.dart';
+import '../providers/continue_session.dart';
 import '../providers/entity_list_providers.dart';
 import '../providers/host_row_providers.dart';
 import '../view_models/mux_badge_controller.dart';
@@ -66,6 +67,7 @@ import '../widgets/connection_preview_snippet.dart';
 import '../widgets/connection_status_dot.dart';
 import '../widgets/connection_window_status.dart';
 import '../widgets/connections_waiting_section.dart';
+import '../widgets/continue_session_tile.dart';
 import '../widgets/cursor_block.dart';
 import '../widgets/delete_confirmation_dialog.dart';
 import '../widgets/display_fold.dart';
@@ -144,7 +146,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
     if (_selectedIndex != 0) setState(() => _selectedIndex = 0);
   }
 
-  Future<void> _openTerminalRoute(String route) async {
+  Future<void> _openTerminalRoute(
+    String route, {
+    ContinueTarget? resume,
+  }) async {
     if (_isOpeningTerminalRoute) {
       return;
     }
@@ -163,7 +168,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
       (_) => _releaseTerminalRouteGuard(),
     );
     try {
-      await router.push(route);
+      await router.push(route, extra: resume);
     } finally {
       // Belt-and-suspenders: also release here, before the theme clear (which
       // can throw if the provider is gone) so a throw can never strand the guard.
@@ -955,15 +960,19 @@ DisplayFold? _resolveSpreadFold(MediaQueryData mediaQuery) {
   return fold != null && fold.isVertical ? fold : null;
 }
 
-void _openTerminalRoute(BuildContext context, String route) {
+void _openTerminalRoute(
+  BuildContext context,
+  String route, {
+  ContinueTarget? resume,
+}) {
   final homeState = context.findAncestorStateOfType<_HomeScreenState>();
   if (homeState != null) {
-    unawaited(homeState._openTerminalRoute(route));
+    unawaited(homeState._openTerminalRoute(route, resume: resume));
     return;
   }
   final router = GoRouter.maybeOf(context);
   if (router != null) {
-    unawaited(router.push(route));
+    unawaited(router.push(route, extra: resume));
   }
 }
 
@@ -1280,6 +1289,13 @@ class HostsPanel extends ConsumerWidget {
   ) => ReorderableListView.builder(
     // Keeps its place when home changes layout or tab and builds it anew.
     key: const PageStorageKey('home-hosts'),
+    header: ContinueSessionTile(
+      onOpen: (target) => _openTerminalRoute(
+        context,
+        '/terminal/${target.hostId}?continue=1',
+        resume: target,
+      ),
+    ),
     padding: const EdgeInsets.symmetric(vertical: 4),
     buildDefaultDragHandles: false,
     itemCount: hosts.length,

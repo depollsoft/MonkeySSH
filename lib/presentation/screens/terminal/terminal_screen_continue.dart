@@ -1,0 +1,411 @@
+part of '../terminal_screen.dart';
+
+extension _TerminalContinuation on _TerminalScreenState {
+  // As with push focus, a newer window snapshot can arrive during a build.
+  // Read the final selection after the frame, and ignore covered routes.
+  void _rememberVisibleSession(SshSession? session) {
+    if (session == null || _shell == null || _isConnecting) return;
+    scheduleMicrotask(() {
+      if (!mounted ||
+          _continuationTarget != null ||
+          _wasBackgrounded ||
+          _shell == null ||
+          _isConnecting ||
+          _error != null ||
+          _nativeAcpLaunchState != null ||
+          _pendingInitialNativeAcpSessionKey != null ||
+          _pendingInitialNativeAcpBridgeId != null ||
+          _pendingInitialTmuxWindowTarget != null ||
+          (_openingNativeAcpWindow != null &&
+              _activeNativeAcpSessionKey == null) ||
+          !identical(session, _activeSession()) ||
+          !(ModalRoute.of(context)?.isCurrent ?? false) ||
+          !ref.read(authStateProvider.exists) ||
+          !canContinue(ref.read(authStateProvider)) ||
+          ref.read(activeSessionsProvider)[session.connectionId] !=
+              SshConnectionState.connected) {
+        return;
+      }
+      final host = _host;
+      if (host == null) return;
+      final chat = _activeNativeAcpSessionKey;
+      final chatState = _activeNativeAcpSessionState;
+      if (chat != null &&
+          (chatState?.status != AcpConnectionStatus.ready ||
+              chatState?.isLive != true)) {
+        return;
+      }
+      final workspace = session.remoteMuxSessionName;
+      if (chat != null &&
+          workspace != null &&
+          (!_tmuxOwnershipConfirmed || _tmuxSessionName != workspace)) {
+        return;
+      }
+      if (chat == null && workspace != null) {
+        final active = activeTmuxWindow(
+          _currentTmuxWindowsSnapshot ?? const [],
+        );
+        if (active == null ||
+            active.id != session.activeMuxWindowId ||
+            active.nativeAcpBridgeId != null) {
+          return;
+        }
+      }
+      ref
+          .read(lastSessionProvider.notifier)
+          .remember(
+            host,
+            session,
+            chat: chat,
+            presetWorkspace:
+                (_autoConnectAgentPreset?.usesMonkeyMuxSession ?? false)
+                ? _autoConnectAgentPreset?.tmuxSessionName
+                : null,
+            serverId:
+                workspace != null &&
+                    session.remoteMuxBackend == RemoteMuxBackend.monkeyMux
+                ? _monkeyMuxService.windowServerId(session, workspace)
+                : null,
+          );
+    });
+  }
+
+  bool get _continuationCurrent =>
+      mounted &&
+      !_connectionCancelled &&
+      !_wasBackgrounded &&
+      canContinue(ref.read(authStateProvider)) &&
+      ModalRoute.of(context)?.isCurrent == true;
+
+  void _leaveContinuation() {
+    if (!mounted || _connectionCancelled) return;
+    if (!_continuationCurrent) {
+      // Do not pop an unrelated route covering the terminal. Finish leaving
+      // when it is visible again. The router itself clears locked history.
+      _leaveContinueWhenVisible = true;
+      return;
+    }
+    _leaveContinueWhenVisible = false;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          ref.read(lastSessionProvider) == null
+              ? 'That session is no longer available.'
+              : 'Couldn’t reach this session. Try again from Home.',
+        ),
+      ),
+    );
+    Navigator.of(context).pop();
+  }
+
+  void _resumePendingLeave() {
+    if (!_leaveContinueWhenVisible) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_leaveContinueWhenVisible) _leaveContinuation();
+    });
+  }
+
+  Future<TmuxWindow?> _findContinueWindow(
+    ContinueTarget target,
+    SshSession session,
+  ) async {
+    final mux = target.window!;
+    final monkey = mux.backend == RemoteMuxBackend.monkeyMux;
+    final List<TmuxWindow> windows;
+    try {
+      if (monkey) {
+        final refreshed = await _monkeyMuxService.refreshWindows(
+          session,
+          mux.workspace,
+        );
+        if (target.chat == null) {
+          windows = refreshed;
+        } else {
+          // refreshWindows may return the displayed projection. Only the
+          // server-confirmed snapshot can establish that a chat still exists.
+          final confirmed = _monkeyMuxService.confirmedWindowSnapshot(
+            session,
+            mux.workspace,
+          );
+          if (confirmed == null) return null;
+          windows = confirmed.windows;
+        }
+      } else {
+        windows = await _tmuxService.listWindows(
+          session,
+          mux.workspace,
+          extraFlags: _host?.tmuxExtraFlags,
+        );
+      }
+    } on MonkeyMuxSessionMissingException {
+      if (_continuationCurrent) {
+        ref.read(lastSessionProvider.notifier).forget(target);
+      }
+      return null;
+    }
+    if (!_continuationCurrent) return null;
+    final server = monkey
+        ? _monkeyMuxService.windowServerId(session, mux.workspace)
+        : null;
+    final match = windows
+        .where((w) => target.matchesWindow(w, server))
+        .firstOrNull;
+    if (match == null && (!monkey || server != null)) {
+      ref.read(lastSessionProvider.notifier).forget(target);
+    }
+    return match;
+  }
+
+  // A normal foreground chat reconnect may recreate an expired bridge.
+  // Continue only adopts a live session or attaches to its existing bridge.
+  Future<bool> _continueChat(
+    ContinueTarget target,
+    AcpSessionKey key,
+    SshSession session,
+  ) async {
+    final manager = ref.read(acpSessionManagerProvider);
+    final recent = (await manager.loadRecentSessions())
+        .where((entry) => entry.key == key)
+        .firstOrNull;
+    if (!_continuationCurrent) return false;
+    final tracked = manager.state.byKeyValue(key.value);
+    if (recent == null || tracked?.isOpenMuxWindow == false) {
+      ref.read(lastSessionProvider.notifier).forget(target);
+      return false;
+    }
+    if (tracked?.isLive != true) {
+      if (!isAcpAppDefinedProviderId(key.providerId)) return false;
+      // Detached bridge discovery resolves a host-wide SSH client. Don't
+      // probe through a sibling login when there is more than one choice.
+      final connections = ref
+          .read(activeSessionsProvider.notifier)
+          .getConnectionsForHost(key.hostId);
+      if (connections.length != 1 || connections.single != _connectionId) {
+        return false;
+      }
+      final bridges = await manager.listRemoteBridges(key.hostId);
+      if (!_continuationCurrent) return false;
+      final bridge = bridges
+          .where(
+            (candidate) =>
+                candidate.id == key.bridgeId &&
+                candidate.providerId == key.providerId &&
+                candidate.sessionId == key.acpSessionId &&
+                candidate.state == MonkeyMuxAcpProviderState.running,
+          )
+          .firstOrNull;
+      if (bridge == null) {
+        ref.read(lastSessionProvider.notifier).forget(target);
+        return false;
+      }
+      if (!mounted) return false;
+      final result = await runAcpLaunchWithConcurrencyResolution(
+        context,
+        ref,
+        launch: (replace) => manager.reconnectSession(
+          hostId: key.hostId,
+          providerId: key.providerId,
+          bridgeId: key.bridgeId,
+          acpSessionId: key.acpSessionId,
+          cwd: tracked?.cwd ?? recent.cwd ?? '~',
+          workspace: recent.workspace,
+          permissionPolicy: tracked?.permissionPolicy,
+          knownRemoteBridge: bridge,
+          selectOnSuccess: false,
+          stillWanted: () =>
+              _continuationCurrent && ref.read(lastSessionProvider) == target,
+          replace: replace,
+        ),
+        isCurrent: () => _continuationCurrent,
+      );
+      if (!_continuationCurrent ||
+          result is! AcpSessionLaunchStarted ||
+          result.key != key) {
+        return false;
+      }
+    }
+    // A bridge can close or move while its history loads. Recheck the
+    // original id, daemon and chat key without selecting the placeholder.
+    if (target.window != null &&
+        await _findContinueWindow(target, session) == null) {
+      return false;
+    }
+    if (!_continuationCurrent ||
+        ref.read(lastSessionProvider) != target ||
+        manager.state.byKeyValue(key.value)?.isLive != true) {
+      return false;
+    }
+    _pendingInitialNativeAcpSessionKey = null;
+    _openNativeAcpSession(key, allowWithoutMux: target.window == null);
+    return _activeNativeAcpSessionKey == key;
+  }
+
+  // Keep the connecting screen up through the actual window switch and
+  // native handoff. Only a successful selection may enable input, clipboard
+  // sync or forwarding. This also keeps the new socket owned by the attempt.
+  Future<bool> _selectContinuation(SshSession session) async {
+    final target = _continuationTarget!;
+    if (!_continuationCurrent || ref.read(lastSessionProvider) != target) {
+      return false;
+    }
+    final window = target.window;
+    if (window != null) {
+      if (!await _detectTmux(
+            session,
+            isReopeningExistingTerminal: target.connection != null,
+          ) ||
+          !_continuationCurrent ||
+          _activeMuxBackend != window.backend ||
+          _tmuxSessionName != window.workspace) {
+        return false;
+      }
+      final match = await _findContinueWindow(target, session);
+      if (match == null || !_continuationCurrent) return false;
+      if (target.chat == null) {
+        await _switchTmuxWindow(session, match.index, windowId: window.id);
+        if (!_continuationCurrent ||
+            (await _findContinueWindow(target, session))?.isActive != true) {
+          return false;
+        }
+        ref
+            .read(activeSessionsProvider.notifier)
+            .updateSessionNativeAcpFocus(session.connectionId, key: null);
+      }
+    } else if (target.chat == null && !session.remoteIsWindows) {
+      // A mux started by hand since the last visit is a different target.
+      final foreground = await _tmuxService.foregroundSessionNameOrThrow(
+        session,
+        extraFlags: _host?.tmuxExtraFlags,
+      );
+      if (!_continuationCurrent) return false;
+      if (foreground != null) {
+        ref.read(lastSessionProvider.notifier).forget(target);
+        return false;
+      }
+    }
+    if (target.chat case final key?) {
+      if (!await _continueChat(target, key, session)) return false;
+    }
+    return _continuationCurrent &&
+        ref.read(lastSessionProvider) == target &&
+        identical(_shell, session.resumableShell?.channel);
+  }
+
+  Future<void> _continueSession(
+    ContinueTarget requested,
+    ActiveSessionsNotifier sessions,
+  ) async {
+    _sessionsNotifier = sessions;
+    final host = _host;
+    int? created;
+    var opened = false;
+    try {
+      if (!_continuationCurrent) return;
+      // A failed resume probe can discard just the transport. Revalidate the
+      // same durable target without substituting an unrelated live shell.
+      final target = ref.read(lastSessionProvider);
+      if (target == null ||
+          (target != requested && target != requested.detached)) {
+        return;
+      }
+      _continuationTarget = target;
+      if (host == null || !target.matchesHost(host)) {
+        ref.read(lastSessionProvider.notifier).forget(target);
+        return;
+      }
+      if (target.chat case final key?) {
+        // The tile can retain its layout during a recent-list refresh. Check
+        // the authoritative key again before opening any transport.
+        final recents = await ref
+            .read(acpSessionManagerProvider)
+            .loadRecentSessions();
+        if (!_continuationCurrent || ref.read(lastSessionProvider) != target) {
+          return;
+        }
+        if (!recents.any((entry) => entry.key == key)) {
+          ref.read(lastSessionProvider.notifier).forget(target);
+          return;
+        }
+      }
+      final candidates = [
+        for (final id in ref.read(activeSessionsProvider).keys)
+          if (sessions.getSession(id) case final session?
+              when session.hostId == host.id)
+            session,
+      ];
+      var session = candidates
+          .where(
+            (s) =>
+                sessions.getState(s.connectionId) ==
+                    SshConnectionState.connected &&
+                target.matchesConnection(host, s),
+          )
+          .firstOrNull;
+      if (session == null) {
+        if (target.connection != null ||
+            candidates.isNotEmpty ||
+            sessions.getConnectionAttempt(host.id)?.isInProgress == true) {
+          return;
+        }
+        final result = await sessions.connectForContinuation(
+          host.id,
+          cancellationToken: _continuationToken,
+          useHostThemeOverrides: ref
+              .read(monetizationServiceProvider)
+              .currentState
+              .allowsFeature(MonetizationFeature.hostSpecificThemes),
+        );
+        final id = result.connectionId;
+        if (!result.success || id == null) return;
+        if (!result.reusedConnection) created = id;
+        session = sessions.getSession(id);
+        if (!_continuationCurrent ||
+            session == null ||
+            !matchesContinueHost(host, session) ||
+            (result.reusedConnection &&
+                !target.matchesConnection(host, session))) {
+          return;
+        }
+      }
+
+      if (target.window != null && created != null) {
+        if (await _findContinueWindow(target, session) == null) return;
+        _monkeyMuxReconnectSessionName = target.window!.workspace;
+      }
+      final saved = await ref.read(hostRepositoryProvider).getById(host.id);
+      if (!_continuationCurrent ||
+          !target.matchesHost(saved) ||
+          ref.read(lastSessionProvider) != target ||
+          sessions.getState(session.connectionId) !=
+              SshConnectionState.connected ||
+          !identical(session, sessions.getSession(session.connectionId)) ||
+          session.isClosing ||
+          (created == null && !target.matchesConnection(host, session))) {
+        return;
+      }
+      _connectionId = session.connectionId;
+      if (!await _openShell(session) ||
+          !_continuationCurrent ||
+          _error != null) {
+        return;
+      }
+      opened = true;
+      _updateState(() => _continuationTarget = null);
+      if (created != null) {
+        unawaited(sessions.releaseAutomaticForwardingHold(host.id));
+        unawaited(_startPortForwards(session));
+      }
+    } on Object catch (error) {
+      if (error is! Exception &&
+          error is! StateError &&
+          !isExpectedSshOperationError(error)) {
+        rethrow;
+      }
+    } finally {
+      if (!opened) {
+        _leaveContinuation();
+        if (created != null) await _disconnectConnection(created);
+      }
+    }
+  }
+}
