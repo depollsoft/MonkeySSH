@@ -124,12 +124,15 @@ type anyBackend struct {
 	replay anyReplay
 	// discard marks an agent stopped because the conversation started
 	// afresh: its own session is not gone back to.
-	discard  bool
-	started  bool
-	stopped  bool
-	turns    int
-	used     bool
-	lastUsed time.Time
+	discard                        bool
+	started                        bool
+	stopped                        bool
+	turns                          int
+	used                           bool
+	lastUsed                       time.Time
+	customInstructionsPending      string
+	customInstructionsFallback     string
+	replayCustomInstructionsFilter *acpCustomInstructionsOutputFilter
 }
 
 // anyReplay is what happens to the conversation an agent replays while it
@@ -365,6 +368,9 @@ func (a *anyAgentRouter) clientRequest(frame anyFrame, _ []byte) {
 					"image": true, "audio": false, "embeddedContext": true,
 				},
 				"mcpCapabilities": map[string]any{"http": true, "sse": true},
+				"sessionCapabilities": map[string]any{
+					"systemPrompt": map[string]any{},
+				},
 			},
 			"agentInfo": map[string]any{
 				"name": "monkeymux-any-agent", "title": "Any agent", "version": monkeyMuxVersion,
@@ -927,6 +933,17 @@ func (a *anyAgentRouter) startBackend(session *anySession, backend *anyBackend) 
 		setup[key] = value
 	}
 	setup["mcpServers"] = anyUsableMcpServers(setup["mcpServers"], backend.mcpHTTP, backend.mcpSSE)
+	pendingCustomInstructions := ""
+	if customText := acpSystemPromptText(setup["systemPrompt"]); customText != "" {
+		if !acpInitializeSupportsSystemPrompt(result) {
+			delete(setup, "systemPrompt")
+			if acpInitializeSupportsAntigravitySystemPrompt(result) {
+				setup["_meta"] = injectAntigravitySystemPromptMeta(setup["_meta"], customText)
+			} else {
+				pendingCustomInstructions = customText
+			}
+		}
+	}
 	canLoad := initialized.Capabilities.LoadSession
 	canResume := anySupports(initialized.Capabilities.Session["resume"])
 
@@ -936,6 +953,8 @@ func (a *anyAgentRouter) startBackend(session *anySession, backend *anyBackend) 
 		fail(retiredError())
 		return
 	}
+	backend.customInstructionsPending = pendingCustomInstructions
+	backend.customInstructionsFallback = pendingCustomInstructions
 	adopt := session.adopt
 	if adopt != nil && adopt.agent == backend.agent.ID {
 		session.adopt = nil
@@ -1093,12 +1112,25 @@ func (a *anyAgentRouter) openStored(
 ) (json.RawMessage, *anyRPCError) {
 	params := maps.Clone(setup)
 	params["sessionId"], _ = json.Marshal(native)
+	var replayFilter *acpCustomInstructionsOutputFilter
+	if replay == anyReplayShow {
+		replayFilter = newAcpCustomInstructionsOutputFilter()
+	}
 	a.mu.Lock()
-	backend.sessionID, backend.replay = native, replay
+	backend.sessionID, backend.replay, backend.replayCustomInstructionsFilter = native, replay, replayFilter
 	a.mu.Unlock()
 	// What the agent sends after its answer is new, not a replay.
-	return backend.conn.callFirst(ctx, method, params, func(result json.RawMessage) {
+	res, err := backend.conn.callFirst(ctx, method, params, func(result json.RawMessage) {
 		session.emit.Lock()
+		a.mu.Lock()
+		filter := backend.replayCustomInstructionsFilter
+		backend.replayCustomInstructionsFilter = nil
+		a.mu.Unlock()
+		if filter != nil {
+			if flushed := filter.flushAll(); len(flushed) > 0 {
+				a.publishBatchLocked(session, rawMessagesToBytes(flushed), backend, true)
+			}
+		}
 		a.mu.Lock()
 		backend.replay = anyReplayNone
 		if a.backendActiveLocked(session, backend) {
@@ -1107,6 +1139,12 @@ func (a *anyAgentRouter) openStored(
 		a.mu.Unlock()
 		session.emit.Unlock()
 	})
+	if err != nil {
+		a.mu.Lock()
+		backend.replayCustomInstructionsFilter = nil
+		a.mu.Unlock()
+	}
+	return res, err
 }
 
 // anySupports reports whether a capability is advertised: present and
@@ -2690,6 +2728,11 @@ func (a *anyAgentRouter) prompt(frame anyFrame) {
 	if note != "" {
 		sent = append([]json.RawMessage{anyTextBlock(note)}, sent...)
 	}
+	pendingInstructions := ""
+	if !command && backend.customInstructionsPending != "" {
+		pendingInstructions = backend.customInstructionsPending
+		sent = append([]json.RawMessage{anyTextBlock(formatCustomInstructionsPromptBlock(pendingInstructions))}, sent...)
+	}
 	a.mu.Unlock()
 	params["prompt"], _ = json.Marshal(sent)
 	params["sessionId"], _ = json.Marshal(backend.sessionID)
@@ -2717,6 +2760,9 @@ func (a *anyAgentRouter) prompt(frame anyFrame) {
 	a.mu.Lock()
 	if failure == nil || session.items.wroteSince(backend, sentAt) {
 		backend.joined = true
+		if pendingInstructions != "" {
+			backend.customInstructionsPending = ""
+		}
 		if !command && !undeliveredContext {
 			// Advance only through delivered handoff context and this agent's
 			// own items so a late steer from another agent is never skipped.
@@ -2764,6 +2810,9 @@ func (a *anyAgentRouter) startAfresh(session *anySession, keep *anyBackend) {
 			delete(session.backends, id)
 			stale = append(stale, backend)
 		}
+	}
+	if keep != nil && keep.customInstructionsFallback != "" {
+		keep.customInstructionsPending = keep.customInstructionsFallback
 	}
 	clear(session.resume)
 	a.mu.Unlock()
@@ -2823,7 +2872,7 @@ func (a *anyAgentRouter) backendRequest(session *anySession, backend *anyBackend
 
 func (a *anyAgentRouter) backendNotify(session *anySession, backend *anyBackend, frame anyFrame, raw []byte) {
 	a.mu.Lock()
-	own, replay := backend.sessionID, backend.replay
+	own, replay, replayFilter := backend.sessionID, backend.replay, backend.replayCustomInstructionsFilter
 	a.mu.Unlock()
 	if frame.Method == "$/cancel_request" {
 		var params struct {
@@ -2946,15 +2995,31 @@ func (a *anyAgentRouter) backendNotify(session *anySession, backend *anyBackend,
 		if save {
 			go a.saveMeta(session)
 		}
-	case "user_message_chunk":
+	case "user_message_chunk", "user_message":
 		// An agent's echo of a prompt. The client shows what it sent, and
 		// the echo may carry the router's note. In a conversation the chat
 		// takes over, it is what the user said.
 		if replay == anyReplayShow {
+			env, _ := parseAcpProviderOutput(shown)
+			flushed, rewritten, drop := replayFilter.filter(env, shown)
+			if len(flushed) > 0 {
+				a.publishBatch(session, rawMessagesToBytes(flushed), backend, true)
+			}
+			if drop {
+				return
+			}
+			if rewritten != nil {
+				shown = rewritten
+			}
 			a.publish(session, shown, backend, true)
 		}
 	default:
 		if replay != anyReplayDrop {
+			if replay == anyReplayShow && replayFilter != nil && acpUpdateEndsUserMessageStream(params.Update.Kind) {
+				if flushed := replayFilter.flushAll(); len(flushed) > 0 {
+					a.publishBatch(session, rawMessagesToBytes(flushed), backend, true)
+				}
+			}
 			if params.Update.Kind == "subagent_update" {
 				shown = a.stampSubagentRuntime(session, shown, backend)
 			}

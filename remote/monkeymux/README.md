@@ -603,6 +603,39 @@ Tools exposed by `monkeymux mcp`:
   notification to registered MonkeySSH devices, respecting per-device
   preferences, attendance suppression, and rate budgets).
 
+### Custom instructions
+
+MonkeyMux loads optional Markdown instructions from `.agents/monkeymux.md` for
+both terminal agent launches and native ACP windows, without modifying `AGENTS.md`
+or other repository files:
+
+- **Scopes and order.** MonkeyMux reads `~/.agents/monkeymux.md` first, then
+  project-level `.agents/monkeymux.md` files. Inside a Git repository or
+  worktree it walks from the repository root down to the launch working
+  directory; outside Git it reads only the working directory. Duplicate paths
+  (such as when the working directory is `$HOME` or symlinked to it), empty
+  files, and binary files are skipped. Files are capped at 64 KiB each (128 KiB
+  total). Set `MONKEYMUX_CUSTOM_INSTRUCTIONS=0` to disable loading for a run.
+- **Terminal agent launches.** `monkeymux agent-launch` and `monkeymux pi-agent`
+  inject the combined instructions using each CLI's own mechanism on both POSIX
+  and Windows: Claude Code (`--append-system-prompt`, bounded for OS CLI arg
+  limits), Codex (`-c developer_instructions=...`, appending to any existing
+  user or trusted-project `config.toml` value and bounded for OS CLI arg
+  limits), Copilot CLI (`COPILOT_CUSTOM_INSTRUCTIONS_DIRS` with a staged
+  `.claude/rules/monkeymux.md`), OpenCode (`OPENCODE_CONFIG_CONTENT`
+  `instructions` pointing to a staged, size-capped file), Cursor Agent
+  (`rules/monkeymux.mdc` with `alwaysApply: true` inside `--plugin-dir`), and
+  Pi (`--append-system-prompt`).
+- **Native ACP windows.** ACP bridges deliver instructions in three tiers:
+  native ACP `systemPrompt` (mode `append`) for providers that advertise
+  `systemPrompt` capability (including `claude-agent-acp`, `codex-acp`, and
+  `builtin:any-agent`, which fans out to each backend using that backend's
+  capability) and `_meta.antigravity.systemPrompt.append` for Antigravity;
+  subprocess environment injection for `copilot --acp` and `opencode acp`; and
+  a one-shot prepended prompt block on the first non-slash `session/prompt` for
+  any other provider, stripped from echoed or replayed `user_message_chunk`
+  updates so the chat transcript stays clean.
+
 ### Any-agent chat
 
 A bridge started with provider id `builtin:any-agent` runs `monkeymux acp-any`

@@ -20,9 +20,19 @@ type agentLaunchContext struct {
 	tool        string
 	executable  string
 	hookCommand string
+	args        []string
+	cwd         string
 	env         []string
 	warnings    *[]string
 	directory   string
+}
+
+func (ctx *agentLaunchContext) effectiveCwd() string {
+	return effectiveAgentLaunchCwd(ctx.tool, ctx.args, ctx.cwd)
+}
+
+func (ctx *agentLaunchContext) customInstructions() customInstructionsBundle {
+	return resolveCustomInstructions(ctx.effectiveCwd(), ctx.env)
 }
 
 func (ctx *agentLaunchContext) addWarning(message string) {
@@ -127,7 +137,7 @@ func runAgentLaunchWrapper(args []string) {
 		launchArgs := original
 		launchEnv := os.Environ()
 		if self, err := os.Executable(); err == nil {
-			if winArgs, winEnv, ok := prepareWindowsOrchestratorMcpLaunch(tool, original, launchEnv, self); ok {
+			if winArgs, winEnv, ok := prepareWindowsAgentLaunch(tool, original, launchEnv, self, ""); ok {
 				launchArgs, launchEnv = winArgs, winEnv
 			}
 		}
@@ -174,6 +184,10 @@ type preparedAgentLaunch struct {
 }
 
 func prepareAgentLaunch(tool string, args, env []string, executable string) (preparedAgentLaunch, error) {
+	return prepareAgentLaunchInDir(tool, args, env, executable, "")
+}
+
+func prepareAgentLaunchInDir(tool string, args, env []string, executable, cwd string) (preparedAgentLaunch, error) {
 	launch := preparedAgentLaunch{args: append([]string(nil), args...), env: append([]string(nil), env...)}
 	spec := agentRegistry[tool].launch
 	if !spec.wrappedLaunch {
@@ -186,6 +200,8 @@ func prepareAgentLaunch(tool string, args, env []string, executable string) (pre
 			tool:        tool,
 			executable:  executable,
 			hookCommand: hookCommand,
+			args:        args,
+			cwd:         cwd,
 			env:         launch.env,
 			warnings:    &launch.warnings,
 		}

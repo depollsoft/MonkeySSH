@@ -70,6 +70,9 @@ func codexPrepareLaunch(ctx *agentLaunchContext) ([]string, []string, error) {
 	if mcpArgs, ok := ctx.codexOrchestratorMcpArgs(); ok {
 		prefix = append(prefix, mcpArgs...)
 	}
+	if instArgs := codexCustomInstructionsArgs(ctx.customInstructions(), ctx.args, ctx.env, ctx.effectiveCwd()); len(instArgs) > 0 {
+		prefix = append(prefix, instArgs...)
+	}
 	return prefix, ctx.env, nil
 }
 

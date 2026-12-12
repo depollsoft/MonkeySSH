@@ -175,6 +175,7 @@ import 'agent_management_screen.dart';
 import 'port_forward_browser_screen.dart';
 import 'sftp_screen.dart';
 import 'snippet_edit_screen.dart';
+import 'terminal/monkeymux_custom_instructions.dart';
 import 'terminal/terminal_agent_worktree_launch.dart';
 import 'terminal/terminal_path_verifier.dart';
 import 'terminal/terminal_screen_policy.dart';
@@ -14001,6 +14002,15 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       ),
       _terminalOverflowMenuItem(
         context: context,
+        icon: Icons.edit_note_rounded,
+        label: 'Custom instructions',
+        action: 'custom_instructions',
+        enabled:
+            _connectionId != null &&
+            connectionState == SshConnectionState.connected,
+      ),
+      _terminalOverflowMenuItem(
+        context: context,
         icon: Icons.alt_route_rounded,
         label: 'Port forwards',
         action: 'port_forwards',
@@ -16180,6 +16190,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     String? initialPath,
     String? workingDirectory,
     String? tmuxPaneDirectory,
+    bool openInEditor = false,
+    bool createIfMissing = false,
   }) {
     final queryParameters = <String, String>{};
 
@@ -16195,6 +16207,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     addParameter('cwd', workingDirectory);
     addParameter('connectionCwd', _connectionOpenedWorkingDirectory);
     addParameter('tmuxCwd', tmuxPaneDirectory);
+    if (openInEditor) {
+      queryParameters['edit'] = '1';
+    }
+    if (createIfMissing) {
+      queryParameters['create'] = '1';
+    }
 
     return queryParameters;
   }
@@ -17320,6 +17338,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         break;
       case 'agent_management':
         await _openAgentManagement();
+        break;
+      case 'custom_instructions':
+        await _openCustomInstructions();
         break;
       case 'open_port_forward_browser':
         await _openPortForwardBrowserFromTerminal();

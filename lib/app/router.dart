@@ -138,6 +138,8 @@ final routerProvider = Provider<GoRouter>((ref) {
           final connectionStartDirectory =
               state.uri.queryParameters['connectionCwd'];
           final tmuxPaneDirectory = state.uri.queryParameters['tmuxCwd'];
+          final openInEditor = state.uri.queryParameters['edit'] == '1';
+          final createIfMissing = state.uri.queryParameters['create'] == '1';
           if (hostId == null) {
             return _buildSlideUpPage<String>(
               state: state,
@@ -155,6 +157,8 @@ final routerProvider = Provider<GoRouter>((ref) {
               initialWorkingDirectory: initialWorkingDirectory,
               connectionStartDirectory: connectionStartDirectory,
               tmuxPaneDirectory: tmuxPaneDirectory,
+              openInEditor: openInEditor,
+              createIfMissing: createIfMissing,
               showCloseButton: true,
             ),
           );
