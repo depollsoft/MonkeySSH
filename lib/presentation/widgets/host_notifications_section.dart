@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
 import '../../domain/models/host_notifications.dart';
+import '../../domain/services/push/push_messaging_gateway.dart';
 import '../../domain/services/push/push_notification_service.dart';
 import '../../domain/services/settings_service.dart';
 import 'push_notification_settings_section.dart';
@@ -44,8 +45,10 @@ class HostNotificationsSection extends ConsumerWidget {
     final theme = Theme.of(context);
     final push = ref.watch(pushNotificationControllerProvider);
     final offersPush = push.available && sessionKind.canPushWhenClosed;
+    final blocked =
+        push.enabled && push.failure == PushSetupFailure.permissionDenied;
     final reachesWhenClosed =
-        offersPush && push.enabled && prefs.pushWhenClosed;
+        offersPush && push.enabled && !blocked && prefs.pushWhenClosed;
     final animate = !MediaQuery.disableAnimationsOf(context);
 
     return Column(
@@ -88,6 +91,11 @@ class HostNotificationsSection extends ConsumerWidget {
                   onChanged: (enabled) =>
                       onChanged(prefs.withPushWhenClosed(enabled: enabled)),
                 ),
+                if (blocked)
+                  const PushSetupFailureText(
+                    PushSetupFailure.permissionDenied,
+                    enabled: true,
+                  ),
               ],
               if (sessionKind != HostSessionKind.monkeyMux) ...[
                 const SizedBox(height: 12),
@@ -314,13 +322,11 @@ class _WhenClosedRow extends ConsumerWidget {
       contentPadding: EdgeInsets.zero,
       leading: icon,
       title: title,
-      subtitle: Text(
-        push.busy
-            ? 'Turning on…'
-            : failure != null
-            ? pushSetupFailureMessage(failure)
-            : 'Push is off on this device',
-      ),
+      subtitle: push.busy
+          ? const Text('Turning on…')
+          : failure != null
+          ? PushSetupFailureText(failure)
+          : const Text('Push is off on this device'),
       trailing: TextButton(
         onPressed: !push.loaded || push.busy
             ? null

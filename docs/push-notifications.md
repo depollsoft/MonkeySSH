@@ -666,11 +666,11 @@ The endpoint is `https://us-central1-monkeyssh.cloudfunctions.net/pushNotify`.
   (`FirebaseMessagingInstallationIdEnabled` in `Info.plist`,
   `firebase_messaging_installation_id_enabled` in `AndroidManifest.xml`), so
   FCM registers the Firebase Installation ID and the token APIs are disabled.
-  `test/app/push_native_config_test.dart` pins these keys.
-- **Opt in:** request notification permission, activate App Check, register
-  with FCM (`register()` reports the FID through `onRegistered`), create the
-  X25519 key pair and the host reference key in secure
-  storage, call `registerPushDevice` with a limited-use App Check token, and
+  `test/app/push_native_config_cases.dart` pins these keys.
+- **Opt in:** request notification permission, enable FCM auto-init, wait
+  for APNs on iOS, register with FCM (`register()` reports the FID through
+  `onRegistered`), create the X25519 key pair and the host reference key in secure
+  storage, activate App Check, call `registerPushDevice` with a limited-use token, and
   store the device id, the ticket and when it was issued. If push is still on
   from a run whose keys the app could not read at start (a keychain error, say),
   hosts may hold tickets for that FID, so the opt-in first deletes the Firebase
@@ -694,13 +694,14 @@ The endpoint is `https://us-central1-monkeyssh.cloudfunctions.net/pushNotify`.
   app was not running is never redelivered) and renews the ticket when it
   changed, when it is a week old, or when a host reports it refused. A ticket
   from a build before FID registration sealed a token, which never matches, so
-  it is renewed at the first start after the update. Each renewal spends
-  an App Check attestation, so a failed renewal is retried from later syncs
-  after 1 minute, then 2, 4 and so on up to an hour. A ticket a host refused is
-  not offered again. After `token_unregistered` the app must unregister from
-  FCM before registering again, because `register()` otherwise reports the
-  cached registration; until that succeeds it keeps retrying rather than
-  sealing the dead FID again.
+  it is renewed at the first start after the update. To conserve App Check
+  quota, a failed renewal retries from later syncs after 1 minute, then 2,
+  4 and so on up to an hour. Test notifications respect this delay. When
+  FCM failed before attestation, resuming can retry after a minute.
+  A ticket a host refused is never offered again. After `token_unregistered`
+  the app must unregister from FCM before registering again, because
+  `register()` otherwise reports the cached registration. Once FCM accepts
+  the unregister, later ticket retries keep the new registration.
 - **Opt out:** wait for any sync in flight, send `push_unregister` to reachable
   hosts and remember the rest for their next attach (deleted saved hosts are
   dropped from that list), turn auto-init off, unregister from FCM and delete
@@ -717,8 +718,10 @@ The endpoint is `https://us-central1-monkeyssh.cloudfunctions.net/pushNotify`.
   sealing one expires within 90 days either way. Turning auto-init off and
   deleting the installation are retried separately from later syncs and across
   restarts until each succeeds, serialized with opt-in, and so is the check at
-  every start and resume. A deletion is only scheduled once FCM has registered
-  the app (iOS cannot unregister before its first check-in). A new opt-in
+  every start and resume. A failed opt-in only schedules cleanup for a
+  confirmed FCM registration. If native registration succeeds after the iOS
+  timeout, cleanup runs in the same queue and checks for a newer opt-in first.
+  A new opt-in
   cancels a pending auto-init change but finishes a pending deletion before it
   registers, and fails (to be retried) if the deletion fails again, so the old
   FID never comes back with a new device key.
@@ -877,6 +880,40 @@ The endpoint is `https://us-central1-monkeyssh.cloudfunctions.net/pushNotify`.
   never raises an existing channel's importance, so the app deletes it and
   creates the new id. A message naming a channel the app has not created shows
   on the manifest default, `agent-attention`.
+
+### Diagnosing iOS registration
+
+An installation can exist before anyone asks for push. The user turns it on
+in Settings → Notifications or in a MonkeyMux host's notification settings.
+Local alerts use the same system permission, so a previous denial can block
+push without another prompt. Opening iOS Settings does not opt the user in.
+After allowing notifications, retry the switch if it was off. For an existing
+opt-in, returning to MonkeySSH checks permission without prompting, even
+during renewal backoff. Use **Check again** if Settings is open beside
+MonkeySSH and the app never went into the background.
+
+In a diagnostics-enabled build, look for these `push` events in Settings →
+Diagnostics. Use the stage and status fields only. Never collect tokens, IDs,
+tickets, notification contents or raw errors.
+
+| Event | What to check |
+| --- | --- |
+| `permission_result`, `opt_in_failed` | OS decision and the step that stopped setup. A build without Firebase initialization hides the switch. Check `firebase_initialization_failed` if it is missing. |
+| `installation_failed` | `permission_check` reads current authorization. `apns` means the Apple token was unavailable. FlutterFire requests APNs when auto-init turns on and once per launch while enabled. If the token is missing the app reissues the request once after five seconds of polling and stops after ten seconds of polling. |
+| `installation_failed` at `fcm_register` or `fcm_callback` | The native call and its FID event must both finish within 30 seconds. A cached FID alone cannot establish APNs readiness. |
+| `app_check_failed` | Distinguish provider activation from limited-use attestation. Debug uses the debug provider. Distribution uses App Attest with DeviceCheck fallback on unsupported devices. |
+| `callable_failed` | Check transport, HTTP rejection (including App Check rejection), or a malformed success response. |
+| `fcm_check_failed`, `ticket_refresh_failed`, `ticket_refreshed` | A failed check of a current ticket retries on foreground syncs. Checks and ticket renewals back off independently from one minute to one hour. Failed renewals keep the keys. After permission denial the app checks again when it returns to the foreground. |
+| `opt_in`, `host_register` | Device setup succeeded. Check that the intended MonkeyMux session attached, the event kind is enabled and presence allows a push. |
+
+For a release check, compare the signed app's bundle ID, team, Firebase plist,
+production `aps-environment` and production App Attest entitlement for each
+flavor. Private IPAs can be re-signed with profile entitlements. Verify on a
+physical device with a fresh opt-in, a return after revoking and restoring
+permission, a restart, and an alert while the app is closed. Simulator tests
+and accepted sends cannot verify APNs credentials, attestation on a particular
+device, notification display or user uptake. Installation, registration and
+send totals include repeats and measure different operations.
 
 ### iOS notification service extension
 

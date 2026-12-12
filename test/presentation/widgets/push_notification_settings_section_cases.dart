@@ -9,6 +9,8 @@ import 'package:monkeyssh/domain/services/push/push_notification_service.dart';
 import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
 import 'package:monkeyssh/presentation/widgets/push_notification_settings_section.dart';
 
+import '../../helpers/permission_channel_test_helper.dart';
+
 class _FakeController extends PushNotificationController {
   _FakeController(this.initial);
 
@@ -25,6 +27,12 @@ class _FakeController extends PushNotificationController {
     calls.add('enable');
     state = state.copyWith(enabled: true);
     return null;
+  }
+
+  @override
+  Future<void> recheckPermission() async {
+    calls.add('recheckPermission');
+    state = state.copyWith(clearFailure: true);
   }
 
   @override
@@ -171,6 +179,65 @@ void registerPresentationWidgetsPushNotificationSettingsSectionTests() {
       final icon = tester.widget<Icon>(find.byIcon(Icons.error_outline));
       expect(icon.semanticLabel, 'Error');
     });
+
+    for (final enabled in [false, true]) {
+      testWidgets(
+        'iOS permission recovery preserves opt-in (enabled=$enabled)',
+        (tester) async {
+          final calls = answerPermissionChannel((_) async => true);
+          final controller = await _pump(
+            tester,
+            available: true,
+            state: PushNotificationState(
+              available: true,
+              loaded: true,
+              enabled: enabled,
+              failure: PushSetupFailure.permissionDenied,
+            ),
+          );
+          expect(calls, isEmpty);
+          if (enabled) {
+            final testTile = find.byKey(const ValueKey('push-settings-test'));
+            expect(tester.widget<ListTile>(testTile).enabled, isFalse);
+          }
+          await tester.tap(find.text('Open Settings'));
+          await tester.pumpAndSettle();
+          expect(calls.map((call) => call.method), ['openAppSettings']);
+          expect(controller.calls, isEmpty);
+          final tile = find.byKey(const ValueKey('push-settings-enabled'));
+          expect(tester.widget<SwitchListTile>(tile).value, enabled);
+          if (enabled) {
+            await tester.tap(find.text('Check again'));
+            await tester.pumpAndSettle();
+            expect(controller.calls, ['recheckPermission']);
+            expect(find.text('Open Settings'), findsNothing);
+            final testTile = find.byKey(const ValueKey('push-settings-test'));
+            expect(tester.widget<ListTile>(testTile).enabled, isTrue);
+          } else {
+            expect(find.text('Check again'), findsNothing);
+          }
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+      );
+    }
+
+    testWidgets('an enabled device explains which step is retrying', (
+      tester,
+    ) async {
+      await _pump(
+        tester,
+        available: true,
+        state: const PushNotificationState(
+          available: true,
+          enabled: true,
+          loaded: true,
+          failure: PushSetupFailure.appCheckFailed,
+        ),
+      );
+      expect(find.textContaining('could not verify'), findsOneWidget);
+      expect(find.textContaining('retry automatically'), findsOneWidget);
+      expect(find.text('Open Settings'), findsNothing);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
     testWidgets('hosts can be turned off one by one', (tester) async {
       final controller = await _pump(
