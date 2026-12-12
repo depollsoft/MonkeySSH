@@ -44,6 +44,7 @@ import '../widgets/syntax_highlight_controller.dart';
 import '../widgets/syntax_highlight_language.dart';
 import '../widgets/syntax_highlight_theme.dart';
 import '../widgets/system_vertical_bar.dart';
+import 'remote_html_preview.dart';
 import 'remote_markdown_targets.dart';
 import 'remote_markdown_viewer_screen.dart';
 import 'remote_text_editor_conflict.dart';
@@ -1325,6 +1326,8 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         await _previewImageFile(file);
       case SftpFileTapIntent.previewVideo:
         await _previewVideoFile(file);
+      case SftpFileTapIntent.previewHtml:
+        await _openHtmlFile(file);
       case SftpFileTapIntent.readMarkdown:
         await _openMarkdownFile(file);
       case SftpFileTapIntent.edit:
@@ -2158,6 +2161,8 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         unawaited(_previewImageFile(file, directory: targetDirectory));
       case SftpFileTapIntent.previewVideo:
         unawaited(_previewVideoFile(file, directory: targetDirectory));
+      case SftpFileTapIntent.previewHtml:
+        unawaited(_openHtmlFile(file, directory: targetDirectory));
       case SftpFileTapIntent.readMarkdown:
         unawaited(_openMarkdownFile(file, directory: targetDirectory));
       case SftpFileTapIntent.edit:
@@ -2228,6 +2233,15 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
                       case SftpPreviewKind.video:
                         unawaited(_previewVideoFile(file));
                     }
+                  },
+                ),
+              if (!file.attr.isDirectory && canPreviewSftpHtml(file.filename))
+                ListTile(
+                  leading: const Icon(Icons.language),
+                  title: const Text('Preview HTML'),
+                  onTap: () {
+                    Navigator.pop(context);
+                    unawaited(_openHtmlFile(file));
                   },
                 ),
               if (!file.attr.isDirectory && isMarkdownFileName(file.filename))
@@ -2898,6 +2912,45 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     }
   }
 
+  Future<void> _openHtmlFile(
+    SftpName file, {
+    String? directory,
+    String? fragment,
+  }) async {
+    final sftp = _sftp;
+    if (sftp == null) return;
+    final remotePath = joinRemotePath(directory ?? _currentPath, file.filename);
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        fullscreenDialog: true,
+        builder: (context) => RemoteHtmlPreview(
+          sftp: sftp,
+          remotePath: remotePath,
+          fragment: fragment,
+          edit: (target) => _editFromDocument(
+            SftpName(
+              filename: path.posix.basename(target),
+              longname: '',
+              attr: SftpFileAttrs(),
+            ),
+            parentSftpPath(target),
+          ),
+        ),
+      ),
+    );
+  }
+
+  RemoteEditorPreviewBuilder? _htmlPreviewBuilder(String remotePath) {
+    final sftp = _sftp;
+    if (sftp == null || !canPreviewSftpHtml(remotePath)) return null;
+    return (context, text) => RemoteHtmlPreview.editor(
+      key: ObjectKey(text),
+      sftp: sftp,
+      remotePath: remotePath,
+      draft: text,
+    );
+  }
+
   Future<void> _previewImageFile(SftpName file, {String? directory}) async {
     if (_sftp == null) {
       return;
@@ -3379,8 +3432,8 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       // Folder links in the editor's preview check this: leaving the editor
       // to open a folder would skip its unsaved-changes guard.
       _openEditorCount++;
-      final previewBuilder = _markdownPreviewBuilder(remotePath);
-      if (previewBuilder != null) {
+      final markdownPreview = _markdownPreviewBuilder(remotePath);
+      if (markdownPreview != null) {
         _markdownSessionCount++;
       }
       final result = await navigator.push<Object?>(
@@ -3421,12 +3474,12 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
             terminalTheme: editorTheme,
             fontFamily: fontFamily,
             initialFontSize: initialFontSize,
-            previewBuilder: previewBuilder,
+            previewBuilder: markdownPreview ?? _htmlPreviewBuilder(remotePath),
           ),
         ),
       );
       _openEditorCount--;
-      if (previewBuilder != null) {
+      if (markdownPreview != null) {
         _endMarkdownSession();
       }
       controller.dispose();

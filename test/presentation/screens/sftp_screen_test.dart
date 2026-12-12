@@ -16,14 +16,17 @@ import 'package:monkeyssh/domain/services/monetization_service.dart';
 import 'package:monkeyssh/domain/services/remote_file_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/models/app_platform_file.dart';
+import 'package:monkeyssh/presentation/screens/remote_html_preview.dart';
 import 'package:monkeyssh/presentation/screens/remote_markdown_viewer_screen.dart';
 import 'package:monkeyssh/presentation/screens/remote_text_editor_screen.dart';
 import 'package:monkeyssh/presentation/screens/sftp_browser_view.dart';
 import 'package:monkeyssh/presentation/screens/sftp_screen.dart';
 import 'package:monkeyssh/presentation/widgets/brand_list_skeleton.dart';
 import 'package:monkeyssh/presentation/widgets/zoomable_image_viewer.dart';
+import 'package:webview_flutter_platform_interface/webview_flutter_platform_interface.dart';
 
 import '../../helpers/mocks.dart';
+import '../../helpers/preview_webview.dart';
 import '../../helpers/test_fixtures.dart';
 import '../../helpers/tooltip_finder.dart';
 
@@ -355,6 +358,7 @@ class _MarkdownHost {
 Future<_MarkdownHost> _pumpMarkdownBrowser(
   WidgetTester tester, {
   String readme = _markdownReadme,
+  bool includeHtml = false,
 }) async {
   final sshClient = ClosableMockSshClient();
   final host = _MarkdownHost(_MockSftpClient());
@@ -370,9 +374,11 @@ Future<_MarkdownHost> _pumpMarkdownBrowser(
     ..directory('/home/demo', [
       _directoryEntry('docs'),
       _fileEntry('README.md', size: readmeBytes.length),
+      if (includeHtml) _fileEntry('index.html', size: 12),
       _fileEntry('notes.txt', size: 5),
     ])
     ..file('/home/demo/README.md', readmeBytes)
+    ..file('/home/demo/index.html', utf8.encode('<p>Hello</p>'))
     ..file('/home/demo/notes.txt', utf8.encode('notes'))
     ..directory('/home/demo/docs', [
       _fileEntry('guide.md', size: 30),
@@ -2017,6 +2023,107 @@ void main() {
         }
       });
     }
+  });
+
+  group('SFTP HTML documents', () {
+    testWidgets(
+      'file taps preview HTML, keep navigation local and edit the current page',
+      (tester) async {
+        final platform = PreviewWebView();
+        await platform.run(() async {
+          final host = await _pumpMarkdownBrowser(tester, includeHtml: true);
+          host.file('/home/demo/docs/page.htm', utf8.encode('<p>Page</p>'));
+          await tester.tap(find.text('index.html'));
+          await tester.pumpAndSettle();
+          expect(find.byType(RemoteHtmlPreview), findsOneWidget);
+          final browser = platform.controllers.single;
+          final entry = browser.requests.single;
+          expect(entry.pathSegments.last, 'index.html');
+          expect(browser.mode, JavaScriptMode.disabled);
+          final next = entry.resolve('docs/page.htm#one');
+          for (final url in [
+            'file:///tmp/file',
+            'https://example.com/',
+            next.toString(),
+          ]) {
+            final decision = await browser.delegate.navigate(
+              NavigationRequest(url: url, isMainFrame: true),
+            );
+            expect(
+              decision,
+              url == next.toString()
+                  ? NavigationDecision.navigate
+                  : NavigationDecision.prevent,
+            );
+          }
+          await browser.loadRequest(LoadRequestParams(uri: next));
+          await tester.pumpAndSettle();
+          expect(find.text('page.htm'), findsOneWidget);
+          await tester.tap(findTooltip('Edit source'));
+          await tester.pumpAndSettle();
+          expect(find.text('Edit /home/demo/docs/page.htm'), findsOneWidget);
+          await tester.tap(findTooltip('Close editor'));
+          await tester.pumpAndSettle();
+          await tester.tap(findTooltip('Back'));
+          await tester.pumpAndSettle();
+          expect(browser.requests.single, entry);
+          await tester.tap(findTooltip('Reload'));
+          await tester.pumpAndSettle();
+          expect(browser.reloads, 1);
+          await tester.tap(findTooltip('Close'));
+          await tester.pumpAndSettle();
+          expect(browser.requests.last.toString(), 'about:blank');
+          await _tearDownMarkdownBrowser(tester);
+        });
+      },
+    );
+
+    testWidgets('the HTML menu keeps Edit and can preview an unsaved draft', (
+      tester,
+    ) async {
+      await PreviewWebView().run(() async {
+        await _pumpMarkdownBrowser(tester, includeHtml: true);
+        await tester.tap(findTooltip('More actions for index.html'));
+        await tester.pumpAndSettle();
+        expect(find.text('Preview HTML'), findsOneWidget);
+        await tester.tap(find.text('Edit'));
+        await tester.pumpAndSettle();
+        final editor = tester.widget<RemoteTextEditorScreen>(
+          find.byType(RemoteTextEditorScreen),
+        );
+        editor.controller.text = '<h1>Draft</h1>';
+        await tester.pump();
+        await tester.tap(findTooltip('Preview'));
+        await tester.pumpAndSettle();
+        expect(
+          tester
+              .widget<RemoteHtmlPreview>(find.byType(RemoteHtmlPreview))
+              .draft,
+          editor.controller.text,
+        );
+        await tester.tap(findTooltip('Show source'));
+        await tester.pumpAndSettle();
+        expect(editor.controller.text, '<h1>Draft</h1>');
+        await _tearDownMarkdownBrowser(tester);
+      });
+    });
+
+    testWidgets('Markdown links preserve anchors in the HTML browser', (
+      tester,
+    ) async {
+      final platform = PreviewWebView();
+      await platform.run(() async {
+        await _pumpMarkdownBrowser(
+          tester,
+          readme: '[Open page](index.html#intro)',
+          includeHtml: true,
+        );
+        await _openReadme(tester);
+        await _tapLink(tester, 'Open page');
+        expect(platform.controllers.single.requests.single.fragment, 'intro');
+        await _tearDownMarkdownBrowser(tester);
+      });
+    });
   });
 
   group('SFTP Markdown documents', () {

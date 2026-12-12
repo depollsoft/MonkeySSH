@@ -7,6 +7,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as path;
 
+import '../../domain/services/port_forward_browser_service.dart';
 import '../../domain/services/remote_file_service.dart';
 import '../widgets/syntax_highlight_language.dart';
 import 'remote_markdown_targets.dart';
@@ -172,6 +173,16 @@ List<String> resolveSftpLocationShortcuts({
   return shortcuts;
 }
 
+/// HTML documents supported by the embedded browser.
+bool isHtmlFileName(String filename) => const {
+  '.html',
+  '.htm',
+}.contains(path.posix.extension(filename).toLowerCase());
+
+/// Whether a file can be rendered on this device.
+bool canPreviewSftpHtml(String filename) =>
+    isHtmlFileName(filename) && isPortForwardBrowserSupported();
+
 /// Whether the file name should be previewable as an image.
 bool isPreviewableImageFileName(String filename) {
   final extension = path.extension(filename).toLowerCase();
@@ -293,6 +304,7 @@ IconData resolveSftpFileIcon({
   final ext = filename.split('.').last.toLowerCase();
   return switch (ext) {
     'txt' || 'md' || 'log' => Icons.description,
+    'html' || 'htm' => Icons.language,
     'pdf' => Icons.picture_as_pdf,
     'mp3' || 'wav' || 'flac' => Icons.audio_file,
     'zip' || 'tar' || 'gz' || 'rar' => Icons.archive,
@@ -580,7 +592,10 @@ enum SftpFileTapIntent {
   /// Open a tapped Markdown file rendered, with Edit one tap away.
   readMarkdown,
 
-  /// Open a tapped non-image file in the editor.
+  /// Render a static HTML site over the current SFTP connection.
+  previewHtml,
+
+  /// Open a tapped file in the editor.
   edit,
 }
 
@@ -598,6 +613,7 @@ SftpFileTapIntent resolveSftpFileTapIntent({
     case SftpPreviewKind.video:
       return SftpFileTapIntent.previewVideo;
     case null:
+      if (canPreviewSftpHtml(filename)) return SftpFileTapIntent.previewHtml;
       return isMarkdownFileName(filename)
           ? SftpFileTapIntent.readMarkdown
           : SftpFileTapIntent.edit;

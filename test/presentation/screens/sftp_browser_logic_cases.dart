@@ -1,9 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:cross_file/cross_file.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
@@ -643,6 +643,28 @@ void registerPresentationScreensSftpBrowserLogicTests() {
         resolveSftpPreviewKind(isDirectory: false, filename: 'notes.txt'),
         isNull,
       );
+    });
+
+    test('HTML preview follows embedded browser platform support', () {
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      for (final platform in TargetPlatform.values) {
+        debugDefaultTargetPlatformOverride = platform;
+        final supported = const {
+          TargetPlatform.android,
+          TargetPlatform.iOS,
+          TargetPlatform.macOS,
+        }.contains(platform);
+        for (final name in ['page.HTML', 'report.htm']) {
+          expect(
+            resolveSftpFileTapIntent(isDirectory: false, filename: name),
+            supported ? SftpFileTapIntent.previewHtml : SftpFileTapIntent.edit,
+          );
+          expect(
+            resolveSftpFileTapIntent(isDirectory: true, filename: name),
+            SftpFileTapIntent.navigate,
+          );
+        }
+      }
     });
 
     test('resolves other file taps as edit', () {

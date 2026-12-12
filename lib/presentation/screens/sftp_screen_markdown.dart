@@ -224,6 +224,12 @@ extension _SftpScreenMarkdown on _SftpScreenState {
         await _previewImageFile(file, directory: directory);
       case SftpFileTapIntent.previewVideo:
         await _previewVideoFile(file, directory: directory);
+      case SftpFileTapIntent.previewHtml:
+        await _openHtmlFile(
+          file,
+          directory: directory,
+          fragment: target.fragment,
+        );
       case SftpFileTapIntent.readMarkdown:
         await _openMarkdownFile(
           file,
