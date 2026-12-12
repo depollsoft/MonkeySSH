@@ -1,21 +1,12 @@
 What's new in this beta
 
-- Updated native chat layout with a floating composer, active model and context usage indicator, compact live tool cards, thinking summaries, agent question sheets, task lists, background monitors, and continuous history scrolling.
-- Queue, edit, cancel, or steer follow-up messages mid-turn while an agent is working, and run interactive ! shell commands inside native chat.
-- Attach to the same native chat from multiple devices at once, and switch a session between terminal and native chat with OSC 133 command blocks.
-- Native subagent windows with nested subtasks, Antigravity swarm and workflow tracking, and experimental cross-agent handoff.
-- Interactive MCP Apps inside native chat, ACP v2 support, and a MonkeyMux orchestrator MCP server for cross-window agent control.
-- Pin and reorder MonkeyMux windows, and resume running terminal programs across MonkeyMux upgrades.
-- Grok Build 2.0 support, with Cursor Agent deprecated in favor of Grok Build, faster streaming Agent Management, and restarts for outdated idle agents or via /restart.
-- Reorganized Settings hub with categories, search, and live preview, plus a cleaner terminal overflow menu.
-- Preview Markdown files and create new text files in the SFTP browser.
-- Faster SSH encryption, native chat streaming, history loading, and app startup.
+- Set instructions once for a project or your remote account. Open Custom instructions from the terminal menu to edit .agents/monkeymux.md over SFTP. MonkeyMux shares those instructions with supported agents in native chat and terminal windows.
+- Find recent sessions in the same picker from chat or the terminal. The list now focuses on agents installed on the host and live windows for the current project.
 
 What's fixed
 
-- Fixed native chat scroll flicker, stuck reconnects, broken image previews, large paste rendering, and window selection after closing a chat.
-- Push notifications now open the matching native chat directly and clear when a MonkeyMux window closes.
-- Agent sign-in now opens auth URLs on device and runs CLI login with normal terminal input.
-- Reused MonkeyMux for Windows agent checks and cleared stale agent update badges after updates finish.
+- Native Codex chats use the host's Codex installation when available, so chat can use the same models as the terminal.
+- Native chats have more time to start on slower hosts. The chat footer stays aligned as usage details load.
+- Browse files stays available when MonkeyMux can't report the current folder.
 
-Please report rough edges through the support link.
+Please report issues through the support link.

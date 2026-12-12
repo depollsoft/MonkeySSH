@@ -471,6 +471,31 @@ Future<int> _seedDatabase(
     ),
   );
 
+  // Keep the first three hosts in the image shared with Copilot. Show a
+  // fuller project list in the dedicated Hosts and Duo workspace captures.
+  if (!_lightDemoImageMode) {
+    const projects = [
+      ('API staging', 'api', 'deploy'),
+      ('Docs preview', 'docs', 'web'),
+      ('Metrics', 'metrics', 'ops'),
+      ('Design system', 'design', 'web'),
+      ('Test database', 'db', 'dev'),
+      ('Log archive', 'logs', 'ops'),
+      ('Personal server', 'home', 'dev'),
+    ];
+    for (final (index, (label, host, user)) in projects.indexed) {
+      await hostRepository.insert(
+        HostsCompanion.insert(
+          label: label,
+          hostname: '$host.internal',
+          username: user,
+          keyId: Value(keyId),
+          sortOrder: Value(3 + index),
+        ),
+      );
+    }
+  }
+
   await database
       .into(database.portForwards)
       .insert(
@@ -525,7 +550,7 @@ Future<int> _seedDatabase(
   final snippets = [
     (
       name: 'Resume Copilot',
-      command: 'copilot --no-remote --log-level default',
+      command: 'copilot --continue',
       description: 'Resume a Copilot CLI session in this MonkeyMux workspace.',
       autoExecute: false,
       usageCount: 18,
@@ -553,10 +578,24 @@ Future<int> _seedDatabase(
     ),
     (
       name: 'Open Antigravity review',
-      command: 'agy --dangerously-skip-permissions',
+      command: 'agy',
       description: 'Start Antigravity in a new remote agent window.',
       autoExecute: false,
       usageCount: 6,
+    ),
+    (
+      name: 'Review project instructions',
+      command: 'cat .agents/monkeymux.md',
+      description: 'Check the instructions shared by agents in this folder.',
+      autoExecute: false,
+      usageCount: 5,
+    ),
+    (
+      name: 'Check working changes',
+      command: 'git diff --stat',
+      description: 'See which files changed during the last task.',
+      autoExecute: false,
+      usageCount: 5,
     ),
     (
       name: 'Follow deploy logs',

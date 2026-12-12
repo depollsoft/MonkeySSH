@@ -80,6 +80,10 @@ BAD_OCR_PATTERNS = {
         r'administrator-managed setting replaced model',
         re.IGNORECASE,
     ),
+    'Copilot connector failure': re.compile(
+        r'MCP servers?[^\n]{0,35}\b\d+\s+failed\b|Connected Connectors could not be loaded',
+        re.IGNORECASE,
+    ),
     'disabled streamer mode': re.compile(r'Streamer mode disabled', re.IGNORECASE),
     'enabled streamer mode': re.compile(r'Streamer mode enabled', re.IGNORECASE),
     'visible API key': re.compile(r'ANTHROPIC_API_KEY|sk-ant-', re.IGNORECASE),

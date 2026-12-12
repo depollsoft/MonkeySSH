@@ -704,12 +704,20 @@ class StoreDemoEnvironment:
     def _setup_monkeymux(self) -> None:
         self._prepare_demo_dir()
         self._teardown_monkeymux()
+        # Connected accounts can add MCP servers that require a separate
+        # sign-in. Exclude them only in the disposable image-review pane.
+        excluded_servers = os.environ.get('STORE_SCREENSHOT_COPILOT_EXCLUDE_MCPS', '')
+        copilot_flags = ' '.join(
+            f'--disable-mcp-server {self._shell_quote(name.strip())}'
+            for name in excluded_servers.split(',') if name.strip()
+        )
         self._write_pane_script(
             'copilot',
             f"""
             exec env COPILOT_ALLOW_ALL=false TERM=xterm-kitty \\
               {self._shell_quote(self._copilot)} \\
               --model auto \\
+              --disable-builtin-mcps {copilot_flags} \\
               --log-level default \\
               --add-dir {self._shell_quote(str(self.demo_dir))} \\
               --secret-env-vars=USER,EMAIL,GITHUB_TOKEN,GH_TOKEN,ANTHROPIC_API_KEY \\
@@ -845,7 +853,7 @@ class StoreDemoEnvironment:
                     '',
                     '| Platform | Form factors | Scenes |',
                     '| --- | --- | --- |',
-                    '| App Store | iPhone 6.9, iPad 13 | Copilot terminal, hosts, snippets, MonkeyMux selector, SFTP, Claude Code, native chat (Pro caption), Agent Management (Pro) |',
+                    '| App Store | iPhone 6.9, iPad 13 | Copilot terminal, hosts, snippets, MonkeyMux selector, SFTP, Claude Code, native chat, Agent Management (Pro) |',
                     '| Google Play | Phone, 7-inch tablet, 10-inch tablet | Same scene order for production and private tracks |',
                     '',
                     'Validation checklist:',
@@ -1034,9 +1042,6 @@ class StoreDemoEnvironment:
         self._monkeymux_send_keys('copilot', 'Enter')
         time.sleep(8)
         self._wait_for_copilot_ready()
-        # Leave streamer mode alone (and force it off around the run). Store
-        # captures should show a normal named session with the checklist image
-        # rendered inside Copilot CLI, not a redacted placeholder session.
         self._drive_copilot_image_review()
         self._assert_pane_privacy_safe('copilot')
 
@@ -1069,10 +1074,9 @@ class StoreDemoEnvironment:
         )
         time.sleep(2)
         prompt = (
-            'Describe only this light-mode MonkeySSH screenshot in two bullets '
-            'and no more than 35 words total. Mention Hosts, Add Host, and Build '
-            'runner. Do not run tools, read files, load skills, or access paths '
-            'outside this workspace.'
+            'Which servers are saved here? How do I add another one? '
+            'Use only the screenshot. Reply in two short bullets, under '
+            '35 words. Do not run tools or read files.'
         )
         self._monkeymux_send_literal('copilot', prompt)
         # Let the CLI finish processing the text event before submitting it.
@@ -2073,47 +2077,57 @@ def _free_local_port() -> int:
 
 # Only entirely Pro-only features get store badges. Features with any free
 # access, including native chat, use the unbadged app capture.
-AGENT_MANAGEMENT_CAPTION = (
-    'Agent Management',
-    'Check versions. Install, update & repair remote agents.',
-)
+# Use short labels outside the app so the UI stays readable at store size.
+# Leave Duo poses at native scale except for the required Pro caption.
 PRO_SCENE_CAPTIONS = {
-    'agent_management': AGENT_MANAGEMENT_CAPTION,
-    'duo_closed_agent_management': AGENT_MANAGEMENT_CAPTION,
+    'agent_management': 'Manage remote agents',
+    'duo_closed_agent_management': 'Manage remote agents',
+}
+SCENE_HEADLINES = {
+    'terminal_copilot': 'Share images in the terminal',
+    'hosts': 'Your servers in one place',
+    'snippets': 'Save commands for later',
+    'monkeymux_windows': 'Switch between live agents',
+    'sftp': 'Browse remote files',
+    'terminal_claude': 'Keep working over SSH',
+    'native_copilot': 'Read code in native chat',
+    **PRO_SCENE_CAPTIONS,
 }
 
 
-def _add_pro_caption(screenshot: Image.Image, scene: str) -> Image.Image:
-    title, subtitle = PRO_SCENE_CAPTIONS[scene]
+def _caption_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    bold = Path('/System/Library/Fonts/Supplemental/Arial Bold.ttf')
+    if bold.exists():
+        return ImageFont.truetype(str(bold), size)
+    return ImageFont.load_default(size=size)
+
+
+def _add_scene_headline(screenshot: Image.Image, scene: str) -> Image.Image:
     width, height = screenshot.size
-    band_height = round(width * 0.16)
-    canvas = Image.new('RGB', screenshot.size, '#0D0D12')
+    band = round(width * 0.15)
+    background, mint = '#0B2326', '#ACF3D9'
+    canvas = Image.new('RGB', screenshot.size, background)
     app = ImageOps.contain(
-        screenshot, (width, height - band_height), Image.Resampling.LANCZOS,
+        screenshot, (width, height - band), Image.Resampling.LANCZOS,
     )
-    canvas.paste(app, ((width - app.width) // 2, 0))
+    canvas.paste(app, ((width - app.width) // 2, band))
     draw = ImageDraw.Draw(canvas)
-    margin = round(width * 0.035)
-    top = height - band_height
-    draw.line((margin, top, width - margin, top), fill='#2A2A3A', width=2)
-    title_font = ImageFont.load_default(size=round(width * 0.035))
-    subtitle_font = ImageFont.load_default(size=round(width * 0.023))
-    badge_font = ImageFont.load_default(size=round(width * 0.026))
-    badge_width, badge_height = round(width * 0.105), round(width * 0.05)
-    badge_x, badge_y = width - margin - badge_width, top + margin
-    draw.rounded_rectangle(
-        (badge_x, badge_y, badge_x + badge_width, badge_y + badge_height),
-        radius=round(width * 0.009), fill='#58A38C',
-    )
-    draw.text(
-        (badge_x + badge_width / 2, badge_y + badge_height / 2),
-        'PRO', font=badge_font, fill='#0D0D12', anchor='mm',
-    )
-    draw.text((margin, badge_y), title, font=title_font, fill='#F0F0F5')
-    draw.text(
-        (margin, top + round(width * 0.103)), subtitle,
-        font=subtitle_font, fill='#B8BDC8',
-    )
+    title = SCENE_HEADLINES[scene]
+    font = _caption_font(round(width * 0.059))
+    center = width // 2
+    if scene in PRO_SCENE_CAPTIONS:
+        badge_width, gap = round(width * 0.13), round(width * 0.03)
+        center -= (badge_width + gap) // 2
+        left = round(center + font.getlength(title) / 2 + gap)
+        draw.rounded_rectangle(
+            (left, round(band * 0.28), left + badge_width, round(band * 0.72)),
+            radius=round(width * 0.012), fill=mint,
+        )
+        draw.text(
+            (left + badge_width // 2, band // 2), 'PRO',
+            font=_caption_font(round(width * 0.037)), fill=background, anchor='mm',
+        )
+    draw.text((center, band // 2), title, font=font, fill=mint, anchor='mm')
     return canvas
 
 
@@ -2201,13 +2215,13 @@ def _capture_native_screenshot(
                     expected_size,
                     method=Image.Resampling.LANCZOS,
                 )
-            if scene in PRO_SCENE_CAPTIONS:
+            if scene in SCENE_HEADLINES:
                 raw_path = (
                     ROOT / 'build/store-screenshots/raw' / target.name / f'{scene}.png'
                 )
                 raw_path.parent.mkdir(parents=True, exist_ok=True)
                 screenshot.save(raw_path)
-                screenshot = _add_pro_caption(screenshot, scene)
+                screenshot = _add_scene_headline(screenshot, scene)
             for path in paths:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 screenshot.save(path, optimize=True)

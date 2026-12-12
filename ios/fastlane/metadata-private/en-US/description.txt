@@ -1,18 +1,24 @@
-Test the latest MonkeySSH agent workflows on iPhone, iPhone Duo, or iPad. MonkeySSH beta puts native agent conversations, a full SSH terminal, MonkeyMux or tmux windows, and SFTP in one remote workspace.
+Test new MonkeySSH features on iPhone, iPhone Duo, or iPad before they reach the public app. MonkeySSH beta keeps your SSH terminal, agent conversations, and remote files together. Start a task at your desk, check a diff on your phone, and answer a permission request while you're away.
 
-Choose the right view for each task:
+Work with coding agents
 
-- Chat with supported agents in native windows with streaming replies, tool cards, plans, diffs, subagents, permission prompts, interactive MCP apps, images, audio, attachments, slash commands, and session history. Queue or steer follow-ups mid-turn, run ! commands inline, switch between terminal and native chat, and attach from several devices at once. Sign in, answer forms, and pick MCP servers or extra directories when supported; model and mode controls depend on the agent. Search or export chats, catch up on missed changes, and add your own ACP agents.
-- Get notified when an agent finishes a turn or needs you, even while the app is closed. Choose notifications per host. Connections shows what is waiting on you first.
-- Switch to the full terminal whenever you need direct CLI control, xterm-256color, inline images, gestures, modifier keys, function keys, macros, or IME-friendly typing. Swipe up on toolbar keys for shortcuts and symbols. Find text in the scrollback and export it.
-- Keep agent and shell work running in persistent MonkeyMux windows. Pin and reorder windows, reconnect anytime, and share the same session with your desktop.
-- Launch Claude Code, Copilot CLI, Codex, OpenCode, Antigravity, Pi, Hermes, OpenClaw, Grok Build, and Muse Code, find recent project-scoped sessions, and save launch presets per host. A preset can start the agent in a new git worktree with an initial prompt.
-- Review a host's working tree changes and diffs, and ask the agent about any hunk.
-- Manage agent CLIs and ACP adapters on a host with Agent Management. Check versions, install or repair supported packages, and update supported installations together. See account usage, remaining allowances, and reset times when available. A dot on the terminal menu flags available updates.
-- Browse, sort, filter, preview Markdown, upload, download, create, and edit remote files over SFTP, act on many files at once, and extract zip and tar archives on the host.
-- Generate or import Ed25519 and RSA keys, install a key on a host and confirm key-only login, and share a public key as a QR code. Import hosts from an ssh_config, verify host keys, use jump hosts, forward your SSH agent, and cancel slow connection attempts.
-- Forward remote ports and SOCKS proxies, manage live tunnels, and browse through them in the in-app browser.
-- Save snippets that type text and press keys, macros, home-screen shortcuts, and per-host startup settings for repeat work. Open hosts, windows, and chats from monkeyssh:// and ssh:// links, and use keyboard shortcuts with a hardware keyboard.
+- Open Claude Code, Copilot CLI, Codex, OpenCode, Antigravity, Pi, Hermes, OpenClaw, Grok Build, or Muse Code. Choose native chat or a terminal. You can also add your own ACP agents.
+- Watch replies stream in, follow tool calls and subtasks, review plans and diffs, and approve changes. Attach a photo or a file from your device or server. Available controls depend on the agent.
+- Queue a follow-up or steer a running task. Run shell commands with ! in chat, use slash commands, and search or export conversations.
+- Give supported agents the same project conventions in chat and the terminal. Open Custom instructions in MonkeyMux to edit a Markdown file for the project or your remote account.
+- Get notified when an agent finishes or needs a decision, even with the app closed. Choose which hosts can send alerts.
+
+Pick up where you left off
+
+- Keep work running in MonkeyMux or tmux. Pin and reorder MonkeyMux windows, share a session with your desktop, and connect to the same native chat from several devices.
+- Find recent conversations for the current project. Save launch presets per host, including an initial prompt and a separate Git worktree.
+- Check installed versions and available updates in Agent Management. Install, repair, or update supported agents and adapters on the host. See usage and reset times where available.
+
+Use the terminal and edit files
+
+- Type with modifier keys, gestures, macros, or keyboard dictation. View inline images, search terminal history, and save commands as snippets.
+- Browse and transfer files over SFTP. Create and edit text files, preview Markdown, and extract archives on the host. Review Git changes and ask an agent about a specific hunk.
+- Import hosts from ssh_config, generate or import Ed25519 and RSA keys, verify host fingerprints, and connect through jump hosts. Forward ports, use SOCKS proxies, and open remote previews in the built-in browser.
 
 Your hosts, keys, snippets, and settings stay on your device. PIN and biometric lock are available, and MonkeySSH does not require cloud sync. Optional analytics and crash reports are off by default and exclude commands, terminal output, paths, hostnames, usernames, clipboard contents, and credentials. Push notifications are also off by default, and their details are encrypted so only your device can read them.
 

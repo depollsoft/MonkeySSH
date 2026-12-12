@@ -1,9 +1,9 @@
 What's new
 
-- Floating native chat composer, live tool cards, task lists, subagents, MCP Apps, and multi-device attach.
-- Steer or edit queued messages mid-turn, run ! commands inline, and switch between terminal and native chat.
-- Pin and reorder MonkeyMux windows, Grok Build 2.0, redesigned Settings with search, and SFTP Markdown preview.
+- Set project or user instructions in MonkeyMux. Edit .agents/monkeymux.md over SFTP and use it with supported agents in chat and terminal windows.
+- Find recent sessions for installed agents and live project windows in one picker.
 
 What's fixed
 
-- Fixed chat flicker, reconnect stalls, image previews, sign-in flows, and clearing notifications on window close.
+- Native Codex chats now use the host's Codex installation when available.
+- Improved chat startup on slower hosts and kept Browse files available when a folder lookup fails.
