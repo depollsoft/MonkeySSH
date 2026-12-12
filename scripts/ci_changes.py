@@ -211,6 +211,7 @@ def classify(paths):
             or path in {
                 'analysis_options.yaml',
                 'scripts/ci_test_shard.py',
+                'scripts/ci_test_timings.json',
                 '.github/actions/fetch-monkeymux-assets/action.yml',
             }
             or path.startswith('web/')
