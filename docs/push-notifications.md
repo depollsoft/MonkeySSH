@@ -512,8 +512,12 @@ connection's attach client id, and one of three states.
 - **Idle**: neither. Sent once.
 
 A report counts while it is under 45 seconds old and the attach client is still
-attached. A device **attends** window W when it is viewing and W is the active
-window, or when a report in the last 30 seconds saw it viewing W. A device is
+attached. A device **attends** the shared active terminal when it shows the
+terminal. From 0.1.310, a device showing a native chat attends only the
+reported bridge and session, independently of the shared terminal. A fresh
+foreground report takes precedence when switching into or out of a chat.
+A 30-second grace period covers recently viewed targets after leaving the
+foreground and recently viewed terminals after switching terminals. A device is
 **covered locally** for an alert when its last local report covered every
 category of that alert the device wants (`alerts` for a bell, `notices` for a
 desktop notification), and for a native agent event when that report listed

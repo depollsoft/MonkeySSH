@@ -29,6 +29,9 @@ func TestStartAcpBridgeForASessionThatIsRunningReturnsItsBridge(t *testing.T) {
 	t.Cleanup(func() { nativeAcpWindowArguments = originalWindowArguments })
 
 	server := newMuxServer("test")
+	server.windows = []*muxWindow{{id: "@1"}}
+	server.nextID = 1
+	server.activeID = "@1"
 	t.Cleanup(server.close)
 	serverConn, clientConn := net.Pipe()
 	t.Cleanup(func() { _ = clientConn.Close(); _ = serverConn.Close() })
@@ -84,6 +87,7 @@ func TestStartAcpBridgeForASessionThatIsRunningReturnsItsBridge(t *testing.T) {
 		data, err := json.Marshal(controlMessage{
 			ID:              id,
 			Type:            "start_acp_bridge",
+			Background:      true,
 			ProviderID:      "test:agent",
 			Provider:        "Test Agent",
 			Command:         "exec sleep 60",
@@ -144,6 +148,10 @@ func TestStartAcpBridgeForASessionThatIsRunningReturnsItsBridge(t *testing.T) {
 		t.Fatalf("other starts = %#v and %#v, want two new bridges", other, fresh)
 	}
 
+	if got := server.activeWindowID(); got != "@1" {
+		t.Fatalf("opening chats moved the shared terminal to %s", got)
+	}
+
 	// One device restarts the agent. The restart is held where the old
 	// agent is being stopped.
 	originalStop := stopNativeAcpBridgeForWindow
@@ -188,6 +196,10 @@ func TestStartAcpBridgeForASessionThatIsRunningReturnsItsBridge(t *testing.T) {
 	if !ok || !recreated.Existing || recreated.BridgeID != restarted.BridgeID ||
 		recreated.WindowID != restarted.WindowID {
 		t.Fatalf("recreate = %#v, want the restart's bridge %s", recreated, restarted.BridgeID)
+	}
+
+	if got := server.activeWindowID(); got != "@1" {
+		t.Fatalf("restarting the chat moved the shared terminal to %s", got)
 	}
 
 	// One agent runs the session, in one window.

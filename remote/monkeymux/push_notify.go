@@ -978,22 +978,24 @@ func (n *pushNotifier) recordPresence(
 		presence = &pushPresence{viewed: map[pushViewedTarget]time.Time{}}
 		n.presence[deviceID] = presence
 	}
-	// A device in the foreground with its attach client attached is viewing
-	// the active window; one that just left was viewing it until now.
-	wasViewing := presence.foreground && n.presentLocked(presence, view, now)
-	isViewing := foreground && clientID != "" && view.attached[clientID]
-	if view.activeID != "" && (wasViewing || isViewing) {
-		presence.viewed[pushViewedTarget{windowID: view.activeID}] = now
-		if wasViewing && presence.chat.SessionRef != "" {
-			presence.viewed[pushViewedTarget{view.activeID, presence.chat}] = now
-		}
-		if isViewing && chat.SessionRef != "" {
-			presence.viewed[pushViewedTarget{view.activeID, chat}] = now
+	// A native chat covers the shared terminal. Record just the conversation
+	// the device saw, including when it leaves for the background.
+	record := func(chat pushNativeChat) {
+		if chat.BridgeID != "" {
+			presence.viewed[pushViewedTarget{chat: chat}] = now
+		} else if view.activeID != "" {
+			presence.viewed[pushViewedTarget{windowID: view.activeID}] = now
 		}
 	}
-	for windowID, at := range presence.viewed {
+	if presence.foreground && n.presentLocked(presence, view, now) {
+		record(presence.chat)
+	}
+	if foreground && clientID != "" && view.attached[clientID] {
+		record(chat)
+	}
+	for target, at := range presence.viewed {
 		if now.Sub(at) > pushViewGrace {
-			delete(presence.viewed, windowID)
+			delete(presence.viewed, target)
 		}
 	}
 	presence.chat = chat
@@ -1034,8 +1036,18 @@ func (n *pushNotifier) attendingLocked(
 	if presence == nil || (chat.BridgeID != "" && chat.SessionRef == "") {
 		return false
 	}
-	if presence.foreground && n.presentLocked(presence, view, now) && view.activeID == windowID {
-		return chat.BridgeID == "" || presence.chat == chat
+	if presence.foreground && n.presentLocked(presence, view, now) {
+		if chat.BridgeID != "" || presence.chat.BridgeID != "" {
+			// A foreground report identifies the exact chat, even when two
+			// conversations share one bridge. Never mask a different chat.
+			return presence.chat == chat
+		}
+		if view.activeID == windowID {
+			return true
+		}
+	}
+	if chat.BridgeID != "" {
+		windowID = ""
 	}
 	at, ok := presence.viewed[pushViewedTarget{windowID, chat}]
 	return ok && now.Sub(at) <= pushViewGrace

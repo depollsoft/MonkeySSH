@@ -1782,6 +1782,9 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
     if (window != null &&
         window.isNativeAcp &&
         window.nativeAcpBridgeId == key.bridgeId) {
+      // The local viewport confirms a native choice. No active-window
+      // broadcast will follow it.
+      _clearPendingSelectedWindow(notify: false);
       return;
     }
     _queuedKeyboardWindow = null;

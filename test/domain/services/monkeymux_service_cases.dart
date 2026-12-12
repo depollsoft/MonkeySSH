@@ -1736,6 +1736,21 @@ void registerDomainServicesMonkeymuxServiceTests() {
         return (service: service, session: session, server: server);
       }
 
+      for (final supported in [false, true]) {
+        test(
+          'viewing a native chat preserves terminal focus (view-acp-window: $supported)',
+          () async {
+            final (:service, :session, :server) = await start(
+              capabilities: [if (supported) 'view-acp-window'],
+              connectionId: 944,
+            );
+            const bridge = '0123456789abcdef0123456789abcdef';
+            await service.viewAcpWindow(session, 'work', bridge);
+            expect(server.views, supported ? [bridge] : isEmpty);
+          },
+        );
+      }
+
       test('sends the state on connect, then each change once', () async {
         final (:service, :session, :server) = await start(
           capabilities: ['client-visibility'],
@@ -3912,6 +3927,8 @@ void _respondToControlError(
 class _FakeVisibilityServer {
   _FakeVisibilityServer({required this.capabilities});
 
+  final views = <String>[];
+
   final List<String> capabilities;
   final requests = <(int, bool)>[];
   final connections = <Completer<void>>[];
@@ -3943,6 +3960,10 @@ class _FakeVisibilityServer {
     when(() => control.write(any())).thenAnswer((invocation) {
       final data = invocation.positionalArguments.single as List<int>;
       final request = jsonDecode(utf8.decode(data)) as Map<String, Object?>;
+      expect(request['type'], isNot('select_window'));
+      if (request['type'] == 'view_acp_window') {
+        views.add(request['bridgeId']! as String);
+      }
       final visibility = request['type'] == 'client_visibility';
       final fails = visibility && (failVisibility || failNextVisibility > 0);
       if (visibility) {

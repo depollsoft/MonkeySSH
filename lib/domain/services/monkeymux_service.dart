@@ -1175,6 +1175,25 @@ class MonkeyMuxService
     });
   }
 
+  /// Clears a native window's alert without changing terminal focus. Older
+  /// servers have no independent acknowledgement, so leave their alert alone.
+  Future<void> viewAcpWindow(
+    SshSession session,
+    String sessionName,
+    String bridgeId,
+  ) async {
+    final status =
+        _states[_MonkeyMuxWatchKey(session.connectionId, sessionName)]
+            ?.serverStatus;
+    if (status == null || !status.capabilities.contains('view-acp-window')) {
+      return;
+    }
+    await _runControlCommand(session, sessionName, {
+      'type': 'view_acp_window',
+      'bridgeId': bridgeId,
+    });
+  }
+
   /// Asks the server to replay whichever window is active, as selecting it
   /// would, without naming it.
   ///
@@ -2363,6 +2382,9 @@ class MonkeyMuxService
       try {
         response = await observer.runCommand({
           'type': 'start_acp_bridge',
+          // This device shows the bridge directly. Leave the shared terminal
+          // selected for the other attached clients.
+          'background': true,
           'providerId': providerId,
           'provider': provider,
           'command': command,
@@ -2388,6 +2410,9 @@ class MonkeyMuxService
         sessionName,
         {
           'type': 'start_acp_bridge',
+          // This device shows the bridge directly. Leave the shared terminal
+          // selected for the other attached clients.
+          'background': true,
           'providerId': providerId,
           'provider': provider,
           'command': command,

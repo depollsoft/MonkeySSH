@@ -78,7 +78,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.309"
+	monkeyMuxVersion                  = "0.1.310"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -384,6 +384,7 @@ var capabilities = []string{
 	"acp-bridge-replay-v1",
 	"acp-bridge-control-start-v1",
 	"acp-window-v1",
+	"view-acp-window",
 	"native-acp-upgrade-handoff-v1",
 	"push-v1",
 	"client-visibility",
@@ -7221,34 +7222,31 @@ func (s *muxServer) markWindowClosedForWindow(target *muxWindow, windowID string
 				(s.pendingResizeWidth > 0 && s.pendingResizeHeight > 0)
 		s.activeID = ""
 		s.pendingFocusRefreshConn = nil
-		for _, candidate := range s.windows {
-			if !candidate.closed {
-				s.activeID = candidate.id
-				candidate.alert = false
-				candidate.notificationOscs = nil
-				s.pendingResizeWidth = 0
-				s.pendingResizeHeight = 0
-				s.pendingResizeRedraw = false
-				s.pendingResizeSyntheticRedraw = false
-				s.pendingResizeThemeWindowID = ""
-				if resetViewportParser {
-					s.enqueueAttachViewportResizeAfterResetLocked(
-						s.width,
-						s.height,
-					)
-				} else {
-					s.enqueueAttachViewportResizeLocked(s.width, s.height)
-				}
-				s.publishedWidth = s.width
-				s.publishedHeight = s.height
-				s.resizeActiveLocked(s.width, s.height)
-				replay, imageFollowUp =
-					s.replayBytesWithImageFollowUpLocked(candidate, nil)
-				foregroundProcessGroup = candidate.foregroundProcessGroupLocked()
-				redrawWindow = candidate
-				activeChanged = true
-				break
+		if candidate := s.replacementWindowForClosedLocked(nil); candidate != nil {
+			s.activeID = candidate.id
+			candidate.alert = false
+			candidate.notificationOscs = nil
+			s.pendingResizeWidth = 0
+			s.pendingResizeHeight = 0
+			s.pendingResizeRedraw = false
+			s.pendingResizeSyntheticRedraw = false
+			s.pendingResizeThemeWindowID = ""
+			if resetViewportParser {
+				s.enqueueAttachViewportResizeAfterResetLocked(
+					s.width,
+					s.height,
+				)
+			} else {
+				s.enqueueAttachViewportResizeLocked(s.width, s.height)
 			}
+			s.publishedWidth = s.width
+			s.publishedHeight = s.height
+			s.resizeActiveLocked(s.width, s.height)
+			replay, imageFollowUp =
+				s.replayBytesWithImageFollowUpLocked(candidate, nil)
+			foregroundProcessGroup = candidate.foregroundProcessGroupLocked()
+			redrawWindow = candidate
+			activeChanged = true
 		}
 	}
 	s.refreshWindowVisibilityLocked()
@@ -9745,6 +9743,12 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 		s.handlePinWindowRequest(client, request)
 	case "move_window":
 		s.handleMoveWindowRequest(client, request)
+	case "view_acp_window":
+		if !s.viewAcpWindow(request.BridgeID) {
+			client.sendError(request, errors.New("native agent window not found"))
+			return
+		}
+		client.send(controlResponse{ID: request.ID, Type: "acp_window_viewed", Status: "ok"})
 	case "select_window":
 		s.focusAttachClientByID(request.ClientID, 0, 0, false)
 		id := request.WindowID
@@ -11139,6 +11143,37 @@ func (o *boundedCommandOutput) exceeded() bool {
 	return o.overLimit
 }
 
+// viewAcpWindow acknowledges a native chat without selecting its terminal
+// placeholder. Match the bridge under the lock so a close or a reindex cannot
+// clear another window's alerts.
+func (s *muxServer) viewAcpWindow(bridgeID string) bool {
+	if !validAcpBridgeID(bridgeID) {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, window := range s.windows {
+		if window.closed || window.nativeAcpBridgeID != bridgeID {
+			continue
+		}
+		if window.alert || len(window.notificationOscs) != 0 {
+			window.alert = false
+			window.notificationOscs = nil
+			snapshot := s.snapshotLocked(window)
+			s.broadcastLocked(controlResponse{
+				Type:          "window_updated",
+				Session:       s.session,
+				ServerID:      s.serverIDLocked(),
+				OrderRevision: s.orderRevisionLocked(),
+				StateRevision: s.bumpStateRevisionLocked(),
+				Window:        &snapshot,
+			})
+		}
+		return true
+	}
+	return false
+}
+
 func (s *muxServer) selectWindow(windowID string) error {
 	return s.selectWindowWithSkip(windowID, nil)
 }
@@ -11532,21 +11567,28 @@ func (s *muxServer) closeWindow(windowID string) (bool, error) {
 	return shouldShutdown, nil
 }
 
+// Keep a shared terminal on screen whenever one remains. For an explicit
+// close, start at the next window and wrap. After a process exit or failed
+// replacement the old window is already gone, so start at the first.
 func (s *muxServer) replacementWindowForClosedLocked(closing *muxWindow) *muxWindow {
-	for _, candidate := range s.windows {
-		if candidate.closed || candidate.id == closing.id {
+	start := 0
+	if closing != nil {
+		start = slices.Index(s.windows, closing) + 1
+	}
+	var placeholder *muxWindow
+	for i := range s.windows {
+		candidate := s.windows[(start+i)%len(s.windows)]
+		if candidate.closed || candidate == closing {
 			continue
 		}
-		if candidate.index > closing.index {
+		if candidate.nativeAcpBridgeID == "" {
 			return candidate
 		}
-	}
-	for _, candidate := range s.windows {
-		if !candidate.closed && candidate.id != closing.id {
-			return candidate
+		if placeholder == nil {
+			placeholder = candidate
 		}
 	}
-	return nil
+	return placeholder
 }
 
 func (s *muxServer) resizeForClient(

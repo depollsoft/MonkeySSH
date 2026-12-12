@@ -150,9 +150,11 @@ class _Controller extends PushNotificationController {
   }) {
     visibility.add((foreground, viewedHostId));
     connections.add(viewedConnectionId);
+    chats.add(viewedChat);
   }
 
   final connections = <int?>[];
+  final chats = <PushNativeChat?>[];
 }
 
 const _message = PushRemoteMessage(data: {'v': '1', 'p': 'sealed'});
@@ -546,6 +548,51 @@ void registerAppPushNotificationBridgeTests() {
       await tester.pumpAndSettle();
       expect(find.byType(SnackBar), findsNothing);
     });
+
+    testWidgets(
+      'an embedded chat reports its own presence and leaves the shared terminal alert visible',
+      (tester) async {
+        const alert = PushNavigationTarget(
+          hostId: 4,
+          kind: PushEventKind.alert,
+          sessionName: 'main',
+          windowId: '@3',
+        );
+        final (gateway, controller, router) = await _pump(
+          tester,
+          target: alert,
+        );
+        unawaited(router.push<void>('/terminal/4?connectionId=21'));
+        await tester.pumpAndSettle();
+        final focus = ProviderScope.containerOf(
+          tester.element(find.byType(PushNotificationBridge)),
+        ).read(pushPageFocusProvider(router.state.pageKey).notifier);
+        const bridge = '0123456789abcdef0123456789abcdef';
+        PushPageFocus viewing(String? id) => (
+          hostId: 4,
+          connectionId: 21,
+          sessionName: 'main',
+          windowId: '@3',
+          bridgeId: id == null ? null : bridge,
+          acpSessionId: id,
+        );
+        focus.report(viewing(''));
+        await tester.pump();
+        expect(controller.connections.last, isNull);
+        expect(controller.visibility.last, (true, null));
+        focus.report(viewing('chat-a'));
+        await tester.pump();
+        expect(controller.chats.last, pushNativeChat(bridge, 'chat-a'));
+        expect(controller.connections.last, 21);
+        gateway.messages.add(_message);
+        await tester.pumpAndSettle();
+        expect(find.byType(SnackBar), findsOneWidget);
+        focus.report(viewing(null));
+        await tester.pumpAndSettle();
+        expect(controller.chats.last, isNull);
+        expect(find.byType(SnackBar), findsNothing);
+      },
+    );
 
     testWidgets('only the native agent open in chat consumes its turn', (
       tester,

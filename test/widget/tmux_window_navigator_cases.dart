@@ -3553,6 +3553,33 @@ void registerTmuxWindowNavigatorTests() {
           expect((selected! as TmuxOpenAcpSessionAction).key, key);
         });
 
+        testWidgets('the shared terminal is selectable behind a chat', (
+          tester,
+        ) async {
+          final key = fakeAcpKey(hostId: session.hostId);
+          final manager = FakeAcpSessionManager(
+            sessions: [fakeAcpSession(key: key)],
+          );
+          addTearDown(manager.dispose);
+          when(() => tmuxService.listWindows(session, 'main'))
+              .thenAnswer((_) async => windows);
+          TmuxNavigatorAction? selected;
+          await pumpNavigatorHost(
+            tester,
+            tmuxSessionName: 'main',
+            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+            acpManager: manager,
+            activeNativeAcpSessionKey: key,
+            onActionSelected: (action) => selected = action,
+          );
+          await tester.tap(find.text('Open'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('vim'));
+          await tester.pumpAndSettle();
+          expect(selected, isA<TmuxSwitchWindowAction>());
+          expect((selected! as TmuxSwitchWindowAction).windowIndex, 0);
+        });
+
         testWidgets('Esc closes the sheet', (tester) async {
           when(() => tmuxService.listWindows(session, 'main'))
               .thenAnswer((_) async => windows);

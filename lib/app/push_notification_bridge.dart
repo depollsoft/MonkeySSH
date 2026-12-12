@@ -397,14 +397,21 @@ class _PushNotificationBridgeState
     final connectionId =
         (focus?.hostId == hostId ? focus?.connectionId : null) ??
         int.tryParse(route?.uri.queryParameters['connectionId'] ?? '');
+    final chat = focus != null && focus.hostId == hostId
+        ? pushNativeChat(focus.bridgeId, focus.acpSessionId)
+        : null;
+    // A chat still starting has no session reference. Reporting a foreground
+    // connection without one would claim the terminal underneath it.
+    final viewing =
+        _foreground &&
+        hostId != null &&
+        (focus?.bridgeId == null || chat != null);
     final controller = ref.read(pushNotificationControllerProvider.notifier)
       ..reportVisibility(
         foreground: _foreground,
-        viewedHostId: _foreground ? hostId : null,
-        viewedChat: _foreground && focus != null && focus.hostId == hostId
-            ? pushNativeChat(focus.bridgeId, focus.acpSessionId)
-            : null,
-        viewedConnectionId: _foreground && hostId != null ? connectionId : null,
+        viewedHostId: viewing ? hostId : null,
+        viewedChat: viewing ? chat : null,
+        viewedConnectionId: viewing ? connectionId : null,
       );
     for (final notice in _notices) {
       if (_shouldSuppress(controller, notice.target)) {
@@ -615,11 +622,12 @@ class _PushNotificationBridgeState
       if (target.hasWindow &&
           focus.sessionName != null &&
           focus.windowId != null) {
-        // The window bar raises its own alert for another window of the
-        // session on screen.
+        // The bar handles alerts from background windows. The shared
+        // terminal's own alerts arrive on its stream, which a chat pauses.
         return focus.sessionName == target.sessionName &&
-            (focus.windowId == target.windowId ||
-                target.kind == PushEventKind.alert);
+            (focus.windowId == target.windowId
+                ? focus.bridgeId == null
+                : target.kind == PushEventKind.alert);
       }
     }
     return target.bridgeId == null &&

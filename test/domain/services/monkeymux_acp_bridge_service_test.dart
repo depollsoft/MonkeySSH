@@ -1645,6 +1645,7 @@ void main() {
     // A start that named no session started what it is answered with.
     expect((await start(viaServer, session, null)).existing, isFalse);
     expect(requests.last, isNot(contains('resumeSessionId')));
+    expect(requests.map((r) => r['background']), [true, true]);
     await control.remoteClose();
 
     // With no workspace, through the helper's command line.

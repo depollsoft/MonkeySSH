@@ -391,6 +391,52 @@ func TestPushAttendanceSkipsTheWatchingDeviceOnly(t *testing.T) {
 	}
 }
 
+func TestPushAttendanceFollowsEachDevicesChat(t *testing.T) {
+	h := newPushTestHarness(t)
+	phone, tablet := newPushTestDevice(t, 1), newPushTestDevice(t, 2)
+	a := pushNativeChat{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", acpPushSessionIDRef("one")}
+	b := pushNativeChat{"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", acpPushSessionIDRef("two")}
+	view := func(d pushTestDevice, chat pushNativeChat) {
+		h.control(t, controlMessage{Type: "push_presence", ClientID: d.id, Push: &pushControlRequest{
+			DeviceID: d.id, Foreground: true, pushNativeChat: chat,
+		}})
+	}
+	for _, d := range []pushTestDevice{phone, tablet} {
+		h.register(t, d)
+		registerTestAttachClient(t, h.server, &recordingConn{}, d.id, 80, 24)
+	}
+	view(phone, a)
+	view(tablet, b)
+	check := func(windowID string, chat pushNativeChat, want ...pushTestDevice) {
+		t.Helper()
+		before := len(h.endpoint.received())
+		h.server.raisePush(windowID, pushKindFinished, chat, 0)
+		h.notifier.inflight.Wait()
+		got := h.endpoint.received()[before:]
+		if len(got) != len(want) {
+			t.Fatalf("window %s reached %d devices, want %d", windowID, len(got), len(want))
+		}
+		if len(want) == 1 && got[0].Ticket != want[0].record.Ticket {
+			t.Fatalf("window %s reached the wrong device", windowID)
+		}
+	}
+	check("@2", a, tablet)
+	check("@3", b, phone)
+	check("@1", pushNativeChat{}, phone, tablet)
+	h.clock.Advance(pushCoalesceWindow)
+	view(tablet, a)
+	check("@2", a)
+	view(tablet, pushNativeChat{})
+	h.server.mu.Lock()
+	h.server.activeID = "@4"
+	h.server.mu.Unlock()
+	check("@4", pushNativeChat{}, phone)
+	h.presence(t, phone, phone.id, false)
+	check("@2", a, tablet)
+	h.clock.Advance(pushViewGrace + time.Second)
+	check("@2", a, phone, tablet)
+}
+
 func TestPushAttendanceGraceAndPresenceExpiry(t *testing.T) {
 	h := newPushTestHarness(t)
 	phone := newPushTestDevice(t, 1)

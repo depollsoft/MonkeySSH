@@ -4438,6 +4438,38 @@ func TestWindowSelectionPromotesRequestingClient(t *testing.T) {
 	}
 }
 
+func TestViewAcpWindowLeavesSharedTerminalAlone(t *testing.T) {
+	t.Parallel()
+	server := newMuxServerWithSize("work", 120, 40)
+	const bridgeID = "0123456789abcdef0123456789abcdef"
+	chat := &muxWindow{id: "@2", index: 1, nativeAcpBridgeID: bridgeID, alert: true,
+		notificationOscs: []pendingWindowOscNotification{{}}}
+	shell := &muxWindow{id: "@1", alert: true}
+	server.windows = []*muxWindow{shell, chat}
+	server.activeID, server.lastActiveID = shell.id, "@3"
+	terminal, phone := &recordingConn{}, &recordingConn{}
+	registerTestAttachClient(t, server, terminal, "terminal", 120, 40)
+	registerTestAttachClient(t, server, phone, "phone", 80, 24)
+	waitForTestAttachWrites(t, server)
+	terminal.Reset()
+	phone.Reset()
+	primary := server.attachConn
+	for _, id := range []string{"", "ffffffffffffffffffffffffffffffff", bridgeID} {
+		server.handleControlRequest(newControlClient(nil), controlMessage{
+			Type: "view_acp_window", ClientID: "phone", BridgeID: id,
+		})
+		if chat.alert != (id != bridgeID) || !shell.alert {
+			t.Fatalf("unexpected alert change for bridge %q", id)
+		}
+	}
+	waitForTestAttachWrites(t, server)
+	if len(chat.notificationOscs) != 0 || server.activeID != shell.id ||
+		server.lastActiveID != "@3" || server.attachConn != primary ||
+		terminal.String() != "" || phone.String() != "" {
+		t.Fatal("view did not clear native notices or disturbed the shared terminal")
+	}
+}
+
 func TestNativeWindowSelectionSuppressesTerminalReplay(t *testing.T) {
 	t.Parallel()
 	server := newMuxServerWithSize("test", 120, 40)
@@ -11294,6 +11326,28 @@ func TestCloseActiveWindowSelectsNextWindowImmediately(t *testing.T) {
 	want := replayPrefixForTest(replacement) + "three" +
 		replayPostHistorySuffixForTest(true)
 	waitForRecordedOutput(t, attach, want)
+}
+
+func TestClosingSharedTerminalSkipsNativePlaceholders(t *testing.T) {
+	t.Parallel()
+	for _, exit := range []bool{false, true} {
+		s := newMuxServer("test")
+		s.windows = []*muxWindow{
+			{id: "@1", index: 0, nativeAcpBridgeID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", alert: true},
+			{id: "@2", index: 1},
+			{id: "@3", index: 2, nativeAcpBridgeID: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", alert: true},
+			{id: "@4", index: 3},
+		}
+		s.activeID = "@2"
+		if exit {
+			s.markWindowClosed("@2")
+		} else if _, err := s.closeWindow("@2"); err != nil {
+			t.Fatal(err)
+		}
+		if got := s.activeWindowID(); got != "@4" || !s.windows[0].alert || !s.windows[1].alert {
+			t.Fatalf("exit %t selected %q or acknowledged a hidden native chat", exit, got)
+		}
+	}
 }
 
 func TestCloseLastIndexedActiveWindowWrapsToFirstWindow(t *testing.T) {

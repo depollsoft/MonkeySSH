@@ -148,10 +148,7 @@ func (s *muxServer) activateFallbackAfterFailedReplace(removedWindowID string, w
 	s.reindexWindowsLocked()
 	if wasActive && (s.activeID == "" || s.activeID == removedWindowID) {
 		s.activeID = ""
-		for _, candidate := range s.windows {
-			if candidate.closed {
-				continue
-			}
+		if candidate := s.replacementWindowForClosedLocked(nil); candidate != nil {
 			s.activeID = candidate.id
 			candidate.alert = false
 			candidate.notificationOscs = nil
@@ -160,7 +157,6 @@ func (s *muxServer) activateFallbackAfterFailedReplace(removedWindowID string, w
 			foregroundProcessGroup = candidate.foregroundProcessGroupLocked()
 			redrawWindow = candidate
 			activeChanged = true
-			break
 		}
 	}
 	s.refreshWindowVisibilityLocked()
@@ -588,6 +584,7 @@ func (c *controlClient) replaceAcpBridgeWindow(
 	}
 	options := createWindowOptions{
 		name:                firstNonEmptyString(oldWindowName, request.Provider),
+		background:          request.Background,
 		pinned:              oldPinned,
 		cwd:                 request.Cwd,
 		args:                windowArgs,

@@ -381,10 +381,6 @@ class AcpSessionManager {
     yield* _stateController.stream;
   }
 
-  /// Whether a launch has checked the concurrency limit but not yet tracked
-  /// its session, so a bridge it started may not belong to a session yet.
-  bool get hasPendingLaunches => _reservedSlots.isNotEmpty;
-
   /// Says how agents are started for the sessions whose agents can hand
   /// tasks to them. While it is `null`, or does not offer handoff, no session
   /// is given the handoff tools.
