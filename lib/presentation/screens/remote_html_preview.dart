@@ -7,6 +7,7 @@ import 'package:path/path.dart' as path;
 import 'package:url_launcher/url_launcher.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
+import '../../domain/services/settings_service.dart';
 import '../../domain/services/sftp_html_preview_server.dart';
 import '../../domain/services/socks_browser_proxy_service.dart';
 import '../widgets/brand_error_state.dart';
@@ -20,10 +21,10 @@ class RemoteHtmlPreview extends ConsumerStatefulWidget {
     required this.sftp,
     required this.remotePath,
     required this.edit,
+    this.fragment,
     super.key,
   }) : draft = null,
-       siteRoot = null,
-       fragment = null;
+       siteRoot = null;
 
   /// Previews unsaved HTML without opening another editor.
   const RemoteHtmlPreview.editor({
@@ -68,6 +69,7 @@ class _RemoteHtmlPreviewState extends ConsumerState<RemoteHtmlPreview> {
   bool _loading = true;
   bool _editing = false;
   bool _confirmingLink = false;
+  bool _offerDismissed = false;
 
   @override
   void initState() {
@@ -247,6 +249,62 @@ class _RemoteHtmlPreviewState extends ConsumerState<RemoteHtmlPreview> {
     }
   }
 
+  Widget _buildDefaultOffer(BuildContext context) => Material(
+    color: Theme.of(context).colorScheme.surfaceContainerHigh,
+    child: Padding(
+      padding: const EdgeInsetsDirectional.only(
+        start: 16,
+        end: 4,
+        top: 6,
+        bottom: 6,
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  'Preview HTML by default?',
+                  style: Theme.of(context).textTheme.titleSmall,
+                ),
+                Text(
+                  'Includes local JavaScript on all SFTP hosts.',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ],
+            ),
+          ),
+          TextButton(
+            onPressed: _enableDefaultPreview,
+            child: const Text('Enable'),
+          ),
+          IconButton(
+            tooltip: 'Dismiss offer',
+            onPressed: () => setState(() => _offerDismissed = true),
+            icon: const Icon(Icons.close),
+          ),
+        ],
+      ),
+    ),
+  );
+
+  Future<void> _enableDefaultPreview() async {
+    try {
+      await ref
+          .read(sftpPreviewHtmlByDefaultNotifierProvider.notifier)
+          .setEnabled(enabled: true);
+    } on Exception {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Could not save the HTML preview setting.'),
+        ),
+      );
+    }
+  }
+
   Future<void> _edit() async {
     setState(() => _editing = true);
     try {
@@ -260,6 +318,9 @@ class _RemoteHtmlPreviewState extends ConsumerState<RemoteHtmlPreview> {
   @override
   Widget build(BuildContext context) {
     final controller = _controller;
+    final previewByDefault = ref.watch(
+      sftpPreviewHtmlByDefaultNotifierProvider,
+    );
     final title = Text(
       path.posix.basename(_path),
       overflow: TextOverflow.ellipsis,
@@ -321,6 +382,11 @@ class _RemoteHtmlPreviewState extends ConsumerState<RemoteHtmlPreview> {
               ],
             ),
           ),
+          if (controller != null &&
+              _error == null &&
+              !previewByDefault &&
+              !_offerDismissed)
+            _buildDefaultOffer(context),
         ],
       ),
     );

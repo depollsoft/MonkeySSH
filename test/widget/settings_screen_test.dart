@@ -974,6 +974,58 @@ void main() {
       );
     });
 
+    testWidgets('HTML preview is searchable and can be enabled and disabled', (
+      tester,
+    ) async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      final settings = SettingsService(db);
+      final entry = buildSettingsSearchIndex(pushAvailable: false)
+          .singleWhere((entry) => entry.matches('sftp html preview'));
+      expect(entry.category, SettingsCategory.terminal);
+      await _pumpSettingsScreen(tester, db: db, pro: false);
+      await _openCategory(tester, entry.category);
+      final tile = find.widgetWithText(SwitchListTile, entry.title);
+      await tester.scrollUntilVisible(
+        tile,
+        200,
+        scrollable: find.byType(Scrollable).last,
+      );
+      await tester.pumpAndSettle();
+      expect(tester.widget<SwitchListTile>(tile).value, isFalse);
+      for (final enabled in [true, false]) {
+        await tester.tap(tile);
+        await tester.pumpAndSettle();
+        expect(tester.widget<SwitchListTile>(tile).value, enabled);
+        expect(
+          await settings.getBool(SettingKeys.sftpPreviewHtmlByDefault),
+          enabled,
+        );
+      }
+    });
+
+    testWidgets('HTML preview setting is hidden without a WebView', (
+      tester,
+    ) async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      expect(
+        buildSettingsSearchIndex(pushAvailable: false)
+            .where((entry) => entry.matches('sftp html preview')),
+        isEmpty,
+      );
+      await _pumpSettingsScreen(tester, db: db, pro: false);
+      await _openCategory(tester, SettingsCategory.terminal);
+      await tester.scrollUntilVisible(
+        find.text('Open forwarded links in app'),
+        200,
+        scrollable: find.byType(Scrollable).last,
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Path link underlines'), findsOneWidget);
+      expect(find.text('Preview HTML by default'), findsNothing);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+
     testWidgets('toggles forwarded link browser from terminal settings', (
       tester,
     ) async {
