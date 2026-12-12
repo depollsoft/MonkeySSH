@@ -377,6 +377,7 @@ Future<_MarkdownHost> _pumpMarkdownBrowser(
   WidgetTester tester, {
   String readme = _markdownReadme,
   bool includeHtml = false,
+  String html = '<p>Hello</p>',
   bool previewHtmlByDefault = false,
   bool openInEditor = false,
   String? initialPath,
@@ -395,15 +396,16 @@ Future<_MarkdownHost> _pumpMarkdownBrowser(
   when(sshClient.sftp).thenAnswer((_) async => host.sftp);
   when(() => host.sftp.absolute('.')).thenAnswer((_) async => '/home/demo');
   final readmeBytes = utf8.encode(readme);
+  final htmlBytes = utf8.encode(html);
   host
     ..directory('/home/demo', [
       _directoryEntry('docs'),
       _fileEntry('README.md', size: readmeBytes.length),
-      if (includeHtml) _fileEntry('index.html', size: 12),
+      if (includeHtml) _fileEntry('index.html', size: htmlBytes.length),
       _fileEntry('notes.txt', size: 5),
     ])
     ..file('/home/demo/README.md', readmeBytes)
-    ..file('/home/demo/index.html', utf8.encode('<p>Hello</p>'))
+    ..file('/home/demo/index.html', htmlBytes)
     ..file('/home/demo/notes.txt', utf8.encode('notes'))
     ..directory('/home/demo/docs', [
       _fileEntry('guide.md', size: 30),
@@ -2260,6 +2262,64 @@ void main() {
           await tester.tap(findTooltip('Close'));
           await tester.pumpAndSettle();
           expect(browser.requests.last.toString(), 'about:blank');
+          await _tearDownMarkdownBrowser(tester);
+        });
+      },
+    );
+
+    testWidgets(
+      'paged HTML previews the full draft and restores the current page',
+      (tester) async {
+        final platform = PreviewWebView();
+        await platform.run(() async {
+          final original =
+              '<html>\r\n${'<p>Large document</p>\r\n' * 50000}</html>';
+          final host = await _pumpMarkdownBrowser(
+            tester,
+            includeHtml: true,
+            html: original,
+          );
+
+          await tester.tap(find.text('index.html'));
+          await tester.pumpAndSettle();
+          expect(findTooltip('Next page'), findsOneWidget);
+          expect(findTooltip('Preview'), findsOneWidget);
+          expect(platform.controllers, isEmpty);
+
+          final editor = tester.widget<RemoteTextEditorScreen>(
+            find.byType(RemoteTextEditorScreen),
+          );
+          final first = editor.controller.text;
+          editor.controller.text = '<!-- first -->$first';
+          await tester.tap(findTooltip('Next page'));
+          await tester.pumpAndSettle();
+          final second = editor.controller.text;
+          editor.controller.text = '<!-- second -->$second';
+          await tester.pump();
+          await tester.tap(findTooltip('Preview'));
+          await tester.pumpAndSettle();
+
+          final preview = tester.widget<RemoteHtmlPreview>(
+            find.byType(RemoteHtmlPreview),
+          );
+          expect(
+            preview.draft,
+            '<!-- first -->$first<!-- second -->${original.substring(first.length)}',
+          );
+          expect(host.opened, ['/home/demo/index.html']);
+
+          // A selection-only rebuild must not remount the keyed browser.
+          editor.controller.selection = const TextSelection.collapsed(
+            offset: 3,
+          );
+          await tester.pumpAndSettle();
+          expect(platform.controllers, hasLength(1));
+          await tester.tap(findTooltip('Show source'));
+          await tester.pumpAndSettle();
+          expect(find.textContaining('Page 2 of'), findsOneWidget);
+          expect(editor.controller.text, '<!-- second -->$second');
+          expect(editor.controller.selection.extentOffset, 3);
+
           await _tearDownMarkdownBrowser(tester);
         });
       },
