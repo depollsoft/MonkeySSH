@@ -9,6 +9,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/domain/models/acp_elicitation.dart';
+import 'package:monkeyssh/domain/models/acp_recent_session.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/connection_attention.dart';
@@ -497,6 +498,92 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
               both.every((item) => item.reported && !item.alsoNeedsInput),
               isTrue,
             );
+          },
+        );
+
+        for (final question in [false, true]) {
+          test('a live ${question ? 'question' : 'permission'} only consumes '
+              'one of two requests of the same kind', () {
+            AcpSessionState fork(String id, AcpConnectionStatus status) =>
+                fakeAcpSession(
+                  key: fakeAcpKey(acpSessionId: id),
+                  status: status,
+                  pendingPermissions: [
+                    if (!question) _permission(DateTime(2026), key: id),
+                  ],
+                  pendingElicitations: [
+                    if (question)
+                      AcpSessionElicitation(
+                        requestKey: id,
+                        requestedAt: DateTime(2026),
+                        request: AcpElicitationRequest.parse(
+                          {
+                            'sessionId': id,
+                            'mode': 'form',
+                            'message': 'Choose',
+                            'requestedSchema': const {
+                              'type': 'object',
+                              'properties': <String, Object?>{},
+                            },
+                          },
+                          formSupported: true,
+                          urlSupported: true,
+                        ),
+                      ),
+                  ],
+                );
+            final live = fork('live', AcpConnectionStatus.ready);
+            final detached = fork('detached', AcpConnectionStatus.detached);
+            final ref = MonkeyMuxAcpBridgeMetadata.sessionRef('live');
+            MonkeyMuxAcpBridgeMetadata report(int count) => _bridge(
+              sessionId: 'live',
+              clients: 1,
+              pending: count,
+              permissions: question ? 0 : count,
+              inputs: question ? count : 0,
+              permissionRef: question ? null : ref,
+              inputRef: question ? ref : null,
+            );
+            final both = items([live, detached], report(2));
+            expect(
+              both.map((item) => item.key),
+              unorderedEquals([live.key, detached.key]),
+            );
+            expect(both.singleWhere((item) => item.reported).key, detached.key);
+            expect(items([live, detached], report(1)).single.key, live.key);
+          });
+        }
+
+        test(
+          'a typed host permission leaves room for a detached file write',
+          () {
+            final a = fakeAcpSession(status: AcpConnectionStatus.detached);
+            final b = fakeAcpSession(
+              key: fakeAcpKey(acpSessionId: 'writer'),
+              status: AcpConnectionStatus.detached,
+              pendingWrites: [
+                AcpPendingWrite(
+                  requestKey: 'write',
+                  sessionId: 'writer',
+                  path: 'private',
+                  contentByteLength: 1,
+                  requestedAt: DateTime(2026),
+                ),
+              ],
+            );
+            MonkeyMuxAcpBridgeMetadata report(int count) => _bridge(
+              pending: count,
+              permissions: 1,
+              inputs: 0,
+              permissionRef: MonkeyMuxAcpBridgeMetadata.sessionRef(
+                a.key.acpSessionId,
+              ),
+            );
+            expect(
+              items([a, b], report(2)).map((item) => item.key),
+              unorderedEquals([a.key, b.key]),
+            );
+            expect(items([a, b], report(1)).single.key, a.key);
           },
         );
 
@@ -1506,6 +1593,55 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
         });
       },
     );
+
+    test('saved fork keys resolve explicit owner references only within their bridge', () {
+      fakeAsync((async) {
+        AcpRecentSessionRef recent(int host, String bridge, String id) =>
+            AcpRecentSessionRef(
+              hostId: host,
+              providerId: 'builtin:copilot-cli',
+              bridgeId: bridge,
+              acpSessionId: id,
+              createdAt: DateTime(2026),
+              lastActivityAt: DateTime(2026),
+            );
+        final saved = recent(1, 'bridge-1', 'saved-fork');
+        final manager = FakeAcpSessionManager(
+          recents: [
+            recent(2, 'bridge-1', 'elsewhere'),
+            recent(1, 'another', 'elsewhere'),
+            saved,
+          ],
+        );
+        var owner = 'elsewhere';
+        final container = _container(
+          manager: manager,
+          sessions: _Sessions([_session(connectionId: 10, hostId: 1)]),
+          lister: (_) async => [
+            _bridge(
+              pending: 1,
+              permissions: 1,
+              inputs: 0,
+              permissionRef: MonkeyMuxAcpBridgeMetadata.sessionRef(owner),
+            ),
+          ],
+        );
+        final inbox = container.listen(waitingOnYouProvider, (_, _) {});
+        async.flushMicrotasks();
+        expect(inbox.read().items, isEmpty);
+        expect(inbox.read().unavailable.single, contains('unverified'));
+        owner = 'saved-fork';
+        async.elapse(connectionAttentionPollInterval);
+        final item = inbox.read().items.single as WaitingOnYouItem;
+        expect(item.key, saved.key);
+        expect(item.tracked, isFalse);
+        expect(Uri.parse(item.chatLocation).queryParameters['s'], 'saved-fork');
+        expect(inbox.read().unavailable, isEmpty);
+        inbox.close();
+        container.dispose();
+        unawaited(manager.dispose());
+      });
+    });
 
     test('waitingOnYouProvider surfaces a request within one poll', () {
       fakeAsync((async) {

@@ -630,6 +630,8 @@ List<WaitingOnYouItem> buildWaitingOnYouItems({
   required HostBridgeMetadata bridges,
   required Set<int> connectedHosts,
   required Map<int, String> hostLabels,
+  Iterable<AcpSessionKey> Function()? recentKeys,
+  void Function(int hostId)? onUnknownOwner,
 }) {
   String hostLabel(int hostId) => hostLabels[hostId] ?? 'Host $hostId';
   final items = <WaitingOnYouItem>[];
@@ -699,6 +701,8 @@ List<WaitingOnYouItem> buildWaitingOnYouItems({
         bridge,
         forks[bridgeKey] ?? const [],
         reason,
+        recentKeys: recentKeys,
+        onUnknownOwner: () => onUnknownOwner?.call(hostId),
       );
       for (final MapEntry(key: key, value: reasons) in reports.entries) {
         final session = tracked[key];
@@ -711,11 +715,12 @@ List<WaitingOnYouItem> buildWaitingOnYouItems({
                     session.status == AcpConnectionStatus.failed))) {
           continue;
         }
-        final bridgeTitle = bridge.sessionTitle?.trim();
+        final primary = key.acpSessionId == bridge.sessionId?.trim();
+        final bridgeTitle = primary ? bridge.sessionTitle?.trim() : null;
         final label = bridge.provider.trim().isEmpty
             ? 'Native agent'
             : bridge.provider.trim();
-        final cwd = session?.cwd ?? bridge.cwd;
+        final cwd = session?.cwd ?? (primary ? bridge.cwd : null);
         items.add(
           WaitingOnYouItem(
             reason: reasons.first,
@@ -763,8 +768,10 @@ Map<AcpSessionKey, Set<AttentionReason>> _hostRequests(
   int hostId,
   MonkeyMuxAcpBridgeMetadata bridge,
   List<AcpSessionState> forks,
-  AttentionReason reason,
-) {
+  AttentionReason reason, {
+  required Iterable<AcpSessionKey> Function()? recentKeys,
+  required VoidCallback onUnknownOwner,
+}) {
   final provider = bridge.providerId?.trim();
   final id = bridge.sessionId?.trim();
   final fallback =
@@ -816,53 +823,115 @@ Map<AcpSessionKey, Set<AttentionReason>> _hostRequests(
     return reports;
   }
 
-  AcpSessionKey? owner(String? ref, bool Function(AcpSessionState) holds) {
-    if (ref != null) {
-      for (final session in candidates) {
-        if (MonkeyMuxAcpBridgeMetadata.sessionRef(session.key.acpSessionId) ==
-            ref) {
-          return session.key;
-        }
-      }
-      return fallback != null &&
-              MonkeyMuxAcpBridgeMetadata.sessionRef(fallback.acpSessionId) ==
-                  ref
-          ? fallback
-          : null;
+  // Only the oldest request of each kind carries an owner reference.
+  // Consult saved navigation keys only when the live registry and default
+  // session cannot resolve that reference. Recency never implies a request.
+  AcpSessionKey? resolve(String ref) {
+    bool matches(AcpSessionKey key) =>
+        MonkeyMuxAcpBridgeMetadata.sessionRef(key.acpSessionId) == ref;
+    for (final session in candidates) {
+      if (matches(session.key)) return session.key;
     }
-    return candidates.where(holds).firstOrNull?.key;
+    if (fallback != null && matches(fallback)) return fallback;
+    return recentKeys
+        ?.call()
+        .where(
+          (key) =>
+              key.hostId == hostId &&
+              key.bridgeId == bridge.id &&
+              key.providerId == provider &&
+              matches(key),
+        )
+        .firstOrNull;
   }
 
-  AcpSessionKey? permission;
-  if ((bridge.pendingPermissionCount ?? 0) > 0) {
-    permission = owner(
-      bridge.permissionSessionRef,
-      (s) => s.pendingPermissions.isNotEmpty,
-    );
-    if (bridge.permissionSessionRef == null) permission ??= fallback;
-    final retained = candidates
-        .where((s) => s.key == permission)
-        .firstOrNull
-        ?.pendingPermissions;
-    report(
-      permission,
-      retained != null &&
-              retained.isNotEmpty &&
-              retained.every((p) => p.isInteraction)
-          ? AttentionReason.input
-          : AttentionReason.permission,
-    );
+  void allocate({
+    required int count,
+    required AttentionReason kind,
+    required Iterable<String> Function(AcpSessionState) keys,
+    String? ownerRef,
+    AcpSessionKey? defaultOwner,
+    bool writes = false,
+  }) {
+    if (count <= 0) return;
+    final owner = ownerRef == null ? null : resolve(ownerRef);
+    final seen = <String>{};
+    final retained = <AcpSessionKey, int>{};
+    var remaining = count;
+    // Live cards already have rows. Count mirrored questions only once.
+    for (final session in candidates) {
+      final requests = keys(session);
+      final held = requests.where(seen.add).length;
+      if (session.isLive) {
+        remaining -= held;
+        // A missing live card is already resolved locally. A shared card
+        // mirrored by this fork was already counted under its sibling.
+        if (session.key == owner && requests.isEmpty) remaining--;
+      } else if (held > 0) {
+        retained[session.key] = held;
+      }
+    }
+
+    void assign(AcpSessionKey key) {
+      final session = candidates.where((s) => s.key == key).firstOrNull;
+      final interactions =
+          !writes &&
+          kind == AttentionReason.permission &&
+          session != null &&
+          session.pendingPermissions.isNotEmpty &&
+          session.pendingPermissions.every((p) => p.isInteraction);
+      report(key, interactions ? AttentionReason.input : kind);
+    }
+
+    if (ownerRef != null && owner == null) {
+      onUnknownOwner();
+      remaining--;
+    } else if (owner != null &&
+        !candidates.any((s) => s.isLive && s.key == owner)) {
+      assign(owner);
+      remaining -= retained.remove(owner) ?? 1;
+    }
+    if (remaining <= 0) return;
+    if (retained.length > remaining) {
+      onUnknownOwner();
+      return;
+    }
+    for (final entry in retained.entries) {
+      assign(entry.key);
+      remaining -= entry.value;
+    }
+    // File reads and terminal calls share the untyped count with writes.
+    // Only a retained write can turn that count into a second approval.
+    if (remaining <= 0 || writes) return;
+    if (ownerRef == null && remaining == count && defaultOwner != null) {
+      assign(defaultOwner);
+    } else {
+      onUnknownOwner();
+    }
   }
-  if ((bridge.pendingInputCount ?? 0) > 0) {
-    final input = owner(
-      bridge.inputSessionRef,
-      (s) => s.pendingElicitations.isNotEmpty,
-    );
-    report(
-      bridge.inputSessionRef == null ? input ?? permission ?? fallback : input,
-      AttentionReason.input,
-    );
-  }
+
+  final permissions = bridge.pendingPermissionCount ?? 0;
+  final questions = bridge.pendingInputCount ?? 0;
+  allocate(
+    count: permissions,
+    kind: AttentionReason.permission,
+    keys: (s) => s.pendingPermissions.map((p) => p.requestKey),
+    ownerRef: bridge.permissionSessionRef,
+    defaultOwner: fallback,
+  );
+  allocate(
+    count: questions,
+    kind: AttentionReason.input,
+    keys: (s) => s.pendingElicitations.map((e) => e.requestKey),
+    ownerRef: bridge.inputSessionRef,
+    defaultOwner: reports.keys.firstOrNull ?? fallback,
+  );
+  allocate(
+    count: bridge.pendingRequestCount - permissions - questions,
+    kind: AttentionReason.permission,
+    keys: (s) => s.pendingWrites.map((w) => w.requestKey),
+    writes: true,
+  );
   return reports;
 }
 
@@ -1082,6 +1151,17 @@ HostBridgeMetadata _inboxBridges(Ref ref, Map<int, SshSession> connections) {
   });
 }
 
+// Read the existing local index once per visit that needs it. Neither
+// timeline content nor display metadata participates in owner resolution.
+final _recentInboxKeys = FutureProvider.autoDispose<List<AcpSessionKey>>((
+  ref,
+) async {
+  final recent = await ref
+      .watch(acpSessionManagerProvider)
+      .loadRecentSessions();
+  return [for (final session in recent) session.key];
+});
+
 /// Native decisions and explicitly blocked terminals across connected hosts.
 ///
 /// Watching this starts [connectionBridgeMetadataProvider] polling.
@@ -1112,18 +1192,25 @@ final waitingOnYouProvider = Provider.autoDispose<WaitingOnYouSnapshot>((ref) {
   final bridges = _inboxBridges(ref, connections);
   final hosts = ref.watch(allHostsProvider).asData?.value ?? const <Host>[];
   final hostLabels = {for (final host in hosts) host.id: host.label};
+  final unavailable = <int, String>{};
+  late final recentKeys =
+      ref.watch(_recentInboxKeys).asData?.value ?? const <AcpSessionKey>[];
   final native = buildWaitingOnYouItems(
     sessions: sessions,
     bridges: bridges,
     connectedHosts: connectedHosts,
     hostLabels: hostLabels,
+    recentKeys: () => recentKeys,
+    onUnknownOwner: (id) {
+      final label = hostLabels[id] ?? 'Host $id';
+      unavailable[id] = '$label · requests unverified';
+    },
   );
   final terminals = _terminalItems(
     ref,
     connections.values,
     hostLabels,
   ).toList();
-  final unavailable = <int, String>{};
   for (final session in sessions) {
     final hostId = session.key.hostId;
     final reconnecting = session.status == AcpConnectionStatus.reconnecting;
