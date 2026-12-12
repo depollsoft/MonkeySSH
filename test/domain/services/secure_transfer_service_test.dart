@@ -142,6 +142,14 @@ void main() {
           encodedPayload: encoded,
           transferPassphrase: 'test',
         );
+        final transferred =
+            (migration
+                    ? (payload.data['hosts'] as List).single
+                    : payload.data['host'])
+                as Map<String, dynamic>;
+        expect(transferred.containsKey('notificationsMutedUntilMs'), isFalse);
+        // A payload from another producer cannot install a mute here.
+        transferred['notificationsMutedUntilMs'] = 9999999999999;
         final Host imported;
         if (migration) {
           await transferService.importFullMigrationPayload(

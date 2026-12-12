@@ -420,13 +420,15 @@ The helper advertises the `push-v1` capability. Push fields travel in a nested
   hosts, see Storage), an event goes once, through the newest registration
   that wants it.
 - For a temporary mute the app sends an empty `events` list along with
-  `mutedUntilMs` (Unix milliseconds) and `resumeEvents` (the saved categories
-  after applying the global shell switch). From 0.1.311 MonkeyMux stores and
-  echoes the resume list and filters the registration before picking one per
-  device. It resumes at the deadline even if the app stays closed. An ordinary
-  registration clears the deadline. Older helpers that support category
-  filtering see only the empty list and resume on the first sync after expiry
-  or unmute.
+  `muteForMs` (remaining milliseconds) and `resumeEvents` (the saved categories
+  after applying the global shell switch). MonkeyMux 0.1.311 uses its own
+  clock to set the deadline, capped at 24 hours. The app also sends the device
+  deadline `mutedUntilMs` in Unix milliseconds for the initial 0.1.311 preview.
+  MonkeyMux stores and echoes the resume list and filters the registration
+  before picking one per device. It resumes at the deadline even if the app
+  stays closed. An ordinary registration clears the deadline. Older helpers
+  that support category filtering see only the empty list and resume on the
+  first sync after expiry or unmute.
 - `push_registered` echoes the categories the registration will receive in
   `push.events`. Helpers before 0.1.233 ignore `events` and echo nothing, so
   they would push everything. When a saved host has any kind turned off and
@@ -481,12 +483,14 @@ two servers could both read, change and rename, and one change would be lost.
   `sessionKey`. A helper treats a file with a higher version
   than its own as written by a newer MonkeyMux: it neither sends from it nor
   writes it, and its `push_register` fails, so a session still running an
-  older helper cannot strip session keys, event lists or mutes. It sends
-  nothing until the app updates it on the next attach.
+  older helper cannot strip session keys, event lists or mutes. A write uses
+  version 4 only if at least one registration is still muted. The next write
+  after all deadlines expire or are cleared returns the file to version 3.
+  Until then, older servers need an update to send pushes.
 - A version 2 file is read as it is: its registrations are already scoped to a
   session and, having no `events`, want everything until the app registers
-  them again. Version 3 keeps its event lists. Both start unmuted and the
-  next write stamps version 4. A version 1 file reads as
+  them again. Version 3 keeps its event lists. Both start unmuted.
+  A version 1 file reads as
   having no registrations: its records named no session and are replaced by
   the next `push_register`. Its salt and refused tickets are kept.
 - Each server rereads the file when its size, modification time or identity
@@ -516,7 +520,11 @@ connection's attach client id, and one of three states.
   raises its bell alerts; `notices` says it raises desktop notifications
   itself. Without `notices` (an app from before the field), `alerts`
   covers desktop notifications too. `bridges` lists the native agent bridges
-  whose events it is receiving.
+  whose events it is receiving. A local report includes `hostRef`. While that
+  registration is muted, its listener cannot cover another saved host for
+  the same session. The claim applies again at expiry, even before the next
+  heartbeat. A background bell sequence (`bellSeq`) distinguishes a new bell
+  from a muted bell whose window still has an alert flag.
   Repeated every 20 seconds. iOS suspends a backgrounded app, so iOS reports
   idle instead.
 - **Idle**: neither. Sent once.
@@ -751,7 +759,8 @@ The endpoint is `https://us-central1-monkeyssh.cloudfunctions.net/pushNotify`.
 - **Presets and temporary mute** are available in Settings → Notifications.
   Expand a saved host to change its alerts immediately. The host editor also
   offers these settings for the selected startup mode and applies them on
-  save. Presets replace the four switches without changing push opt-in or the
+  save. Shell and tmux hosts show only their applicable alert switches.
+  MonkeyMux presets replace the four switches without changing push opt-in or the
   app-wide Desktop notifications switch. **Only when you need me** allows
   approvals and questions. **All completions** adds finished turns.
   **All activity** includes window and shell alerts too. **Off** disables all
@@ -761,8 +770,10 @@ The endpoint is `https://us-central1-monkeyssh.cloudfunctions.net/pushNotify`.
   8 hours or 24 hours. It silences all four kinds, including urgent approvals.
   Explicit test pushes and silent clears still work. The deadline survives app
   restarts and stays out of transfers and duplicate hosts. The switches remain
-  editable. Unmute or expiry restores the latest choices. Changes reach a
-  disconnected host on its next connection.
+  editable. Unmute or expiry restores the latest choices. A native chat still
+  waiting on an enabled approval or question can alert again at expiry.
+  Resolved requests, completions and old window alerts are not replayed.
+  Changes reach a disconnected host on its next connection.
 - **Tap:** decrypt `p`, map `hostRef` back to a host by recomputing the HMAC for
   each saved host, and open `/terminal/<hostId>` at that MonkeyMux session and
   window. A live connection is reused only when it is attached to that
@@ -791,8 +802,8 @@ The endpoint is `https://us-central1-monkeyssh.cloudfunctions.net/pushNotify`.
   the host's kinds, without `notice` when Desktop notifications are off in
   Settings, and none when the host's push is off). The optional
   `mutedUntilMs` map stores absolute deadlines by host reference alongside
-  those categories. It is written after opt-in
-  and whenever a sync follows a change to the saved hosts or that switch, and
+  those categories. The app refreshes the context after opt-in and on changes
+  to saved hosts or the shell switch, independently of SSH sync. It is
   deleted on opt-out and at any start without a registration (an opt-out the
   app was killed in, or a delete that failed). Android keeps it in secure storage
   (`monkeyssh_push_notify_v1`); iOS keeps it in the keychain group

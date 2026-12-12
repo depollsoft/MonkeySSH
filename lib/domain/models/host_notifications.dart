@@ -77,6 +77,9 @@ enum HostNotificationPreset {
 /// How many push event categories exist: attention, finished, bell, notice.
 const pushEventCategoryCount = 4;
 
+/// Applies a choice to the latest settings, even if a dialog opened earlier.
+typedef HostAlertEdit = HostNotificationPrefs Function(HostNotificationPrefs);
+
 /// A saved host's notification preferences. Each kind applies to every
 /// notification from the host, shown by the app or pushed while it is closed.
 @immutable

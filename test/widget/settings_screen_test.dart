@@ -1007,6 +1007,48 @@ void main() {
       );
     });
 
+    testWidgets('plain shell and tmux hosts show only applicable alerts', (
+      tester,
+    ) async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      for (final tmux in [false, true]) {
+        await db
+            .into(db.hosts)
+            .insert(
+              HostsCompanion.insert(
+                label: tmux ? 'Tmux box' : 'Shell box',
+                hostname: 'dev.example',
+                username: 'dev',
+                remoteMuxBackend: Value(tmux ? 'tmux' : null),
+                tmuxSessionName: Value(tmux ? 'main' : null),
+                notifyWindowAlerts: const Value(false),
+                notifyShellNotifications: const Value(false),
+              ),
+            );
+      }
+      await _pumpSettingsScreen(tester, db: db);
+      await _openCategory(tester, SettingsCategory.notifications);
+      expect(find.text('Off'), findsNWidgets(2));
+      expect(find.text('All completions'), findsNothing);
+      for (final label in ['Shell box', 'Tmux box']) {
+        final host = find.text(label);
+        await tester.ensureVisible(host);
+        await tester.tap(host);
+        await tester.pumpAndSettle();
+        expect(find.text('Notification preset'), findsNothing);
+        expect(find.text('Mute this host'), findsOneWidget);
+        expect(
+          find.text('Window alerts'),
+          label == 'Tmux box' ? findsOneWidget : findsNothing,
+        );
+        expect(find.text('Shell notifications'), findsOneWidget);
+        await tester.ensureVisible(host);
+        await tester.tap(host);
+        await tester.pumpAndSettle();
+      }
+    });
+
     testWidgets('host presets and mute work without enabling push', (
       tester,
     ) async {
@@ -1038,6 +1080,12 @@ void main() {
 
       await choose('Dev box');
       await choose('Notification preset');
+      // A concurrent change while the dialog is open must not leave the
+      // chosen preset partially applied.
+      await db
+          .update(db.hosts)
+          .write(const HostsCompanion(notifyAgentAttention: Value(false)));
+      await tester.pumpAndSettle();
       await choose('Only when you need me');
       Future<Host> saved() => db.select(db.hosts).getSingle();
       final attention = await saved();

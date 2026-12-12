@@ -6,8 +6,10 @@ import 'package:material_ui/material_ui.dart';
 import '../../../data/database/database.dart';
 import '../../../data/repositories/host_repository.dart';
 import '../../../domain/models/host_notifications.dart';
+import '../../../domain/models/remote_multiplexer.dart';
 import '../../../domain/services/push/push_notification_service.dart';
 import '../../../domain/services/settings_service.dart';
+import '../../providers/host_row_providers.dart';
 import '../../widgets/host_notifications_section.dart';
 import '../../widgets/push_notification_settings_section.dart';
 import 'settings_components.dart';
@@ -82,27 +84,51 @@ class _HostAlertTile extends ConsumerWidget {
 
   final Host host;
 
+  // Agent launch presets override the host's ordinary startup session.
+  HostSessionKind _sessionKind(HostAgentBadgePreferences? agent) {
+    final RemoteMuxBackend backend;
+    if (agent != null && agent.toolName != null) {
+      final presetBackend = agent.muxBackend;
+      if (presetBackend == null) return HostSessionKind.shell;
+      backend = presetBackend;
+    } else {
+      if (host.tmuxSessionName?.trim().isNotEmpty != true) {
+        return HostSessionKind.shell;
+      }
+      backend = resolveRemoteMuxBackendForStartup(
+        storedBackend: host.remoteMuxBackend,
+        tmuxExtraFlags: host.tmuxExtraFlags,
+      );
+    }
+    return backend == RemoteMuxBackend.tmux
+        ? HostSessionKind.tmux
+        : HostSessionKind.monkeyMux;
+  }
+
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    final agent = ref.watch(hostAgentBadgePreferencesProvider(host.id));
+    final sessionKind = _sessionKind(agent.value);
     final prefs = HostNotificationPrefs.fromHost(host);
+    final summary = switch (sessionKind) {
+      HostSessionKind.monkeyMux => prefs.presetLabel,
+      HostSessionKind.tmux when prefs.windowAlerts =>
+        prefs.shellNotifications ? 'Window and shell alerts' : 'Window alerts',
+      _ => prefs.shellNotifications ? 'Shell notifications' : 'Off',
+    };
     final until = ref.watch(activeHostMuteProvider(prefs.mutedUntilMs));
     return ExpansionTile(
       leading: Icon(
         until == null ? Icons.tune : Icons.notifications_paused_outlined,
       ),
       title: Text(host.label, maxLines: 1, overflow: TextOverflow.ellipsis),
-      subtitle: Text(
-        until == null ? prefs.presetLabel : hostMuteLabel(context, until),
-      ),
+      subtitle: Text(until == null ? summary : hostMuteLabel(context, until)),
       childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
       children: [
-        Text(
-          'Applies to this host on this device. Agent alerts require MonkeyMux.',
-          style: Theme.of(context).textTheme.bodySmall,
-        ),
         HostAlertControls(
           prefs: prefs,
-          onChanged: (next) => unawaited(_save(context, ref, prefs, next)),
+          sessionKind: sessionKind,
+          onChanged: (edit) => unawaited(_save(context, ref, edit)),
         ),
       ],
     );
@@ -111,14 +137,12 @@ class _HostAlertTile extends ConsumerWidget {
   Future<void> _save(
     BuildContext context,
     WidgetRef ref,
-    HostNotificationPrefs previous,
-    HostNotificationPrefs next,
+    HostAlertEdit edit,
   ) async {
-    if (previous == next) return;
     try {
       if (await ref
           .read(hostRepositoryProvider)
-          .updateAlertPreferences(host.id, previous, next)) {
+          .updateAlertPreferences(host.id, edit)) {
         return;
       }
     } on Object {

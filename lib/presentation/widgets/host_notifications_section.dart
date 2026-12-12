@@ -75,7 +75,8 @@ class HostNotificationsSection extends ConsumerWidget {
               HostAlertControls(
                 sessionKind: sessionKind,
                 prefs: prefs,
-                onChanged: onChanged,
+                applyOnSave: true,
+                onChanged: (edit) => onChanged(edit(prefs)),
               ),
               if (offersPush) ...[
                 const Divider(height: 17),
@@ -202,14 +203,14 @@ String hostMuteLabel(BuildContext context, DateTime until) {
   return 'Muted until $date, $time';
 }
 
-/// Shared by the host form and Settings. Settings covers every session a
-/// saved host can open, while the form previews the selected startup mode.
+/// Shared by the host form and Settings for the selected startup mode.
 class HostAlertControls extends ConsumerWidget {
   /// Creates the preset, mute and individual switches.
   const HostAlertControls({
     required this.prefs,
     required this.onChanged,
-    this.sessionKind,
+    required this.sessionKind,
+    this.applyOnSave = false,
     super.key,
   });
 
@@ -217,18 +218,20 @@ class HostAlertControls extends ConsumerWidget {
   final HostNotificationPrefs prefs;
 
   /// Applies a change to the draft or saves it from Settings.
-  final ValueChanged<HostNotificationPrefs> onChanged;
+  final ValueChanged<HostAlertEdit> onChanged;
 
-  /// Startup mode being edited, or null in Settings.
-  final HostSessionKind? sessionKind;
+  /// Startup mode being edited or currently saved.
+  final HostSessionKind sessionKind;
+
+  /// Whether a form save is needed to apply changes.
+  final bool applyOnSave;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final kind = sessionKind ?? HostSessionKind.monkeyMux;
     final until = ref.watch(activeHostMuteProvider(prefs.mutedUntilMs));
     return Column(
       children: [
-        if (kind == HostSessionKind.monkeyMux)
+        if (sessionKind == HostSessionKind.monkeyMux)
           ListTile(
             contentPadding: EdgeInsets.zero,
             leading: const Icon(Icons.tune),
@@ -249,18 +252,20 @@ class HostAlertControls extends ConsumerWidget {
           trailing: until == null
               ? const Icon(Icons.chevron_right)
               : TextButton(
-                  onPressed: () => onChanged(prefs.withMuteUntil(null)),
+                  onPressed: () =>
+                      onChanged((current) => current.withMuteUntil(null)),
                   child: const Text('Unmute'),
                 ),
           onTap: () => unawaited(_pickMute(context, ref)),
         ),
-        for (final notification in kind.notificationKinds)
+        for (final notification in sessionKind.notificationKinds)
           _KindRow(
             kind: notification,
-            sessionKind: kind,
+            sessionKind: sessionKind,
             value: prefs.configured(notification),
-            onChanged: (enabled) =>
-                onChanged(prefs.withKind(notification, enabled: enabled)),
+            onChanged: (enabled) => onChanged(
+              (current) => current.withKind(notification, enabled: enabled),
+            ),
           ),
       ],
     );
@@ -289,8 +294,8 @@ class HostAlertControls extends ConsumerWidget {
         ],
       ),
     );
-    if (context.mounted && preset != null && preset != prefs.preset) {
-      onChanged(prefs.withPreset(preset));
+    if (context.mounted && preset != null) {
+      onChanged((current) => current.withPreset(preset));
     }
   }
 
@@ -303,10 +308,11 @@ class HostAlertControls extends ConsumerWidget {
           Padding(
             padding: const EdgeInsets.fromLTRB(24, 4, 24, 12),
             child: Text(
-              'Pause all alerts from this host on this device, including urgent approvals. '
-              'Your current choices resume automatically. '
-              'Offline hosts get changes when you reconnect.'
-              "${sessionKind == null ? '' : ' Save the host to apply.'}",
+              'Pause alerts for this saved host on this device, including urgent approvals. '
+              'If enabled, pending requests can alert you when the mute ends. '
+              'Older or offline hosts may need to reconnect for push to resume.'
+              "${Theme.of(context).platform == TargetPlatform.iOS ? ' Alerts already sent may appear silently in Notification Center.' : ''}"
+              "${applyOnSave ? ' The timer starts now. Save to apply.' : ''}",
             ),
           ),
           for (final (label, value) in const [
@@ -324,9 +330,8 @@ class HostAlertControls extends ConsumerWidget {
       ),
     );
     if (context.mounted && duration != null) {
-      onChanged(
-        prefs.withMuteUntil(ref.read(pushClockProvider)().add(duration)),
-      );
+      final until = ref.read(pushClockProvider)().add(duration);
+      onChanged((current) => current.withMuteUntil(until));
     }
   }
 }

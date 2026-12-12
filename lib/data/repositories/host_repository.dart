@@ -135,38 +135,25 @@ class HostRepository {
           )
           .distinct();
 
-  /// Applies edits from Notifications settings without overwriting a
-  /// concurrent change to another switch, the mute or background push.
-  Future<bool> updateAlertPreferences(
-    int hostId,
-    HostNotificationPrefs previous,
-    HostNotificationPrefs next,
-  ) => updateFields(
-    hostId,
-    HostsCompanion(
-      notifyAgentAttention: Value.absentIfNull(
-        previous.agentAttention == next.agentAttention
-            ? null
-            : next.agentAttention,
-      ),
-      notifyAgentFinished: Value.absentIfNull(
-        previous.agentFinished == next.agentFinished
-            ? null
-            : next.agentFinished,
-      ),
-      notifyWindowAlerts: Value.absentIfNull(
-        previous.windowAlerts == next.windowAlerts ? null : next.windowAlerts,
-      ),
-      notifyShellNotifications: Value.absentIfNull(
-        previous.shellNotifications == next.shellNotifications
-            ? null
-            : next.shellNotifications,
-      ),
-      notificationsMutedUntilMs: previous.mutedUntilMs == next.mutedUntilMs
-          ? const Value.absent()
-          : Value(next.mutedUntilMs),
-    ),
-  );
+  /// Apply the user's choice to the latest row. A preset sets all four kinds
+  /// together, while a single switch or mute retains any intervening edits.
+  Future<bool> updateAlertPreferences(int hostId, HostAlertEdit edit) =>
+      _db.transaction(() async {
+        final previous = await getNotificationPrefs(hostId);
+        if (previous == null) return false;
+        final next = edit(previous);
+        if (next == previous) return true;
+        return updateFields(
+          hostId,
+          HostsCompanion(
+            notifyAgentAttention: Value(next.agentAttention),
+            notifyAgentFinished: Value(next.agentFinished),
+            notifyWindowAlerts: Value(next.windowAlerts),
+            notifyShellNotifications: Value(next.shellNotifications),
+            notificationsMutedUntilMs: Value(next.mutedUntilMs),
+          ),
+        );
+      });
 
   /// Reads a single host's agent feature flags without decrypting secrets, or
   /// `null` when no saved host has [hostId].
