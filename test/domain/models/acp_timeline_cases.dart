@@ -560,6 +560,39 @@ void registerDomainModelsAcpTimelineTests() {
           expect(builder.snapshot().entries, hasLength(4));
         });
 
+        test('only a root idle ends replay matching', () {
+          const idle = AcpStateUpdate(state: AcpSessionExecutionState.idle);
+          final ended = replay()
+            ..apply(idle)
+            ..apply(prompt('next'));
+          expect(ended.snapshot().entries, hasLength(2));
+          final active = replay()
+            ..apply(idle, childSessionId: 'other')
+            ..apply(prompt('provider'));
+          expect(active.snapshot().entries, hasLength(1));
+        });
+
+        test('interleaved child output keeps its own stream open', () {
+          final builder = replay()
+            ..apply(prompt('child'), childSessionId: 'other')
+            ..apply(prompt('provider', 'do'))
+            ..apply(
+              _chunk('agent_message_chunk', 'still'),
+              childSessionId: 'other',
+            )
+            ..apply(prompt('provider', ' it'))
+            ..apply(
+              _chunk('agent_message_chunk', ' here'),
+              childSessionId: 'other',
+            );
+          final messages = builder.snapshot().entries.cast<AcpMessageEntry>();
+          expect(messages.map((m) => m.messageId), ['provider', 'child', null]);
+          expect(
+            (messages.last.content.single as AcpTextContent).text,
+            'still here',
+          );
+        });
+
         test('keeps child prompts and repeats after a reply', () {
           final builder = replay()
             ..apply(prompt('child'), childSessionId: 'other')
