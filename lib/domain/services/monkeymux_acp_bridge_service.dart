@@ -4791,6 +4791,8 @@ MonkeyMuxAcpBridgeMetadata _parseBridgeMetadata(Object? value) {
     cwd: cwd,
     pendingPermissionCount: reportsKinds ? pendingPermissions : null,
     pendingInputCount: reportsKinds ? pendingInputs : null,
+    permissionSessionRef: _readSessionRef(map['permissionSessionRef']),
+    inputSessionRef: _readSessionRef(map['inputSessionRef']),
     provider: provider,
     commandHash: commandHash,
     state: _parseProviderState(stateValue),
@@ -4813,6 +4815,9 @@ MonkeyMuxAcpBridgeMetadata _parseBridgeMetadata(Object? value) {
 }
 
 final _sessionRefPattern = RegExp(r'^[a-f0-9]{64}$');
+
+String? _readSessionRef(Object? value) =>
+    value is String && _sessionRefPattern.hasMatch(value) ? value : null;
 
 /// Reads the busy sessions a status lists, or `null` when it lists none it
 /// can be trusted on.

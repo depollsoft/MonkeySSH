@@ -793,6 +793,19 @@ class MonkeyMuxService
     return observer.stream;
   }
 
+  /// Observes confirmed program status on the shared control channel without
+  /// requesting process discovery. The channel sends a list when it connects.
+  Stream<TmuxWindowChangeEvent> watchWindowStatusChanges(
+    SshSession session,
+    String sessionName,
+  ) {
+    if (isAppReviewDemoSession(session)) {
+      return watchWindowChanges(session, sessionName);
+    }
+    final key = _MonkeyMuxWatchKey(session.connectionId, sessionName);
+    return _resolveObserver(session, sessionName, key).statusChanges;
+  }
+
   /// Returns the live observer for [key], replacing a disposed one.
   ///
   /// Disposal finishes asynchronously, so a disposed observer keeps its map
@@ -834,6 +847,9 @@ class MonkeyMuxService
               appliedRequestId: appliedRequestId,
             );
             if (!result.accepted) return null;
+            observer.confirmStatusWindows(
+              state.layoutController.confirmedWindows ?? windows,
+            );
             _scheduleAgentMetadataRefresh(
               session,
               sessionName,
@@ -862,6 +878,9 @@ class MonkeyMuxService
               appliedRequestId: appliedRequestId,
             );
             if (!result.accepted) return null;
+            observer.confirmStatusWindows(
+              state.layoutController.confirmedWindows ?? windows,
+            );
             _scheduleAgentMetadataRefresh(
               session,
               sessionName,
@@ -870,6 +889,13 @@ class MonkeyMuxService
             );
             return result.changed ? result.displayed : null;
           },
+      onMetadataWatchChanged: () {
+        if (observer.statusOnly) {
+          state.cancelAgentMetadataPeriodicRefresh();
+        } else if (state.windows case final windows?) {
+          _scheduleAgentMetadataRefresh(session, sessionName, key, windows);
+        }
+      },
       onWindowRemoved: (windowId) {
         String? bridgeId;
         final cached = state.windows;
@@ -954,6 +980,7 @@ class MonkeyMuxService
             }
             final windows = state.layoutController.confirmedWindows;
             if (windows != null) {
+              observer.updateStatusWindows(windows);
               final panePids = _monkeyMuxAgentPanePids(windows);
               final alreadyProbedSamePanes =
                   !forceAgentMetadataRefresh &&
@@ -3047,6 +3074,7 @@ class MonkeyMuxService
     bool bypassFreshTtl = false,
   }) {
     final observer = _states[key]?.observer;
+    if (observer?.statusOnly ?? false) return;
     final panePids = _monkeyMuxAgentPanePids(windows);
     // The probe is a POSIX shell script; a Windows helper runs `run_command`
     // through cmd or PowerShell, where it can only fail.
@@ -3183,6 +3211,7 @@ class MonkeyMuxService
       }
       final windows = state.windows;
       if (state.observer == null ||
+          state.observer!.statusOnly ||
           windows == null ||
           _monkeyMuxAgentPanePids(windows).isEmpty) {
         state.agentMetadataPeriodicContext = null;
@@ -3804,6 +3833,7 @@ class _MonkeyMuxWindowChangeObserver {
     required this.onWindowList,
     required this.onSolicitedWindowList,
     required this.onWindowRemoved,
+    required this.onMetadataWatchChanged,
     required this.onServerStatus,
     required this.onWindowSnapshot,
     required this.onDispose,
@@ -3812,18 +3842,65 @@ class _MonkeyMuxWindowChangeObserver {
   }) : _controller = StreamController<TmuxWindowChangeEvent>.broadcast() {
     _controller
       ..onListen = () {
-        _disposeWhenAcpStreamsEnd = false;
-        unawaited(_ensureStarted());
+        _startWatching();
+        if (_statusListeners.isNotEmpty) onMetadataWatchChanged();
       }
       ..onCancel = () {
-        // Native chats keep using the channel after the window list's last
-        // listener leaves; the last of them to close disposes it.
-        if (_acpStreams.isEmpty) {
-          unawaited(dispose());
-        } else {
-          _disposeWhenAcpStreamsEnd = true;
-        }
+        if (statusOnly) onMetadataWatchChanged();
+        _stopWatchingIfIdle();
       };
+  }
+
+  // Status-only clients share the control channel but never trigger SSH
+  // metadata probes. An old observer's cache is not evidence of a live block.
+  final _statusListeners = <MultiStreamController<TmuxWindowChangeEvent>>{};
+  List<TmuxWindow>? _statusWindows;
+  bool get statusOnly =>
+      _statusListeners.isNotEmpty && !_controller.hasListener;
+  bool get _hasListeners =>
+      _controller.hasListener || _statusListeners.isNotEmpty;
+
+  Stream<TmuxWindowChangeEvent> get statusChanges => Stream.multi((listener) {
+    if (_disposed) {
+      listener.close();
+      return;
+    }
+    _statusListeners.add(listener);
+    listener.onCancel = () {
+      _statusListeners.remove(listener);
+      _stopWatchingIfIdle();
+    };
+    if (_statusWindows case final windows?) {
+      listener.add(TmuxWindowListEvent(windows));
+    }
+    _startWatching();
+  });
+
+  void _startWatching() {
+    _disposeWhenAcpStreamsEnd = false;
+    unawaited(_ensureStarted());
+  }
+
+  void _stopWatchingIfIdle() {
+    if (_hasListeners || _disposed) return;
+    // Native chats still using the channel release it when the last closes.
+    if (_acpStreams.isEmpty) {
+      unawaited(dispose());
+    } else {
+      _disposeWhenAcpStreamsEnd = true;
+    }
+  }
+
+  void confirmStatusWindows(List<TmuxWindow>? windows) {
+    _statusWindows = windows;
+    for (final listener in _statusListeners) {
+      listener.add(TmuxWindowListEvent(windows ?? const []));
+    }
+  }
+
+  void updateStatusWindows(List<TmuxWindow> windows) {
+    // A single snapshot cannot vouch for windows left from an earlier channel.
+    if (_statusWindows != null) confirmStatusWindows(windows);
   }
 
   final SshSession session;
@@ -3849,6 +3926,7 @@ class _MonkeyMuxWindowChangeObserver {
   })
   onSolicitedWindowList;
   final ValueChanged<String> onWindowRemoved;
+  final VoidCallback onMetadataWatchChanged;
   final void Function(MonkeyMuxServerStatus status, {int? connectionEpoch})
   onServerStatus;
   final ({
@@ -3943,7 +4021,7 @@ class _MonkeyMuxWindowChangeObserver {
     afterCleanup();
     if (_disposed) return;
     _reconnectAttempts = 0;
-    if (_controller.hasListener) {
+    if (_hasListeners) {
       await _ensureStarted();
     }
   }
@@ -4152,7 +4230,7 @@ class _MonkeyMuxWindowChangeObserver {
         // observer created just to run commands.
         if (_acpStreams.isEmpty &&
             _disposeWhenAcpStreamsEnd &&
-            !_controller.hasListener &&
+            !_hasListeners &&
             _pendingCommands.isEmpty &&
             _normalCommandQueue.isEmpty &&
             _lowCommandQueue.isEmpty) {
@@ -4385,6 +4463,15 @@ class _MonkeyMuxWindowChangeObserver {
         final removedId = response.window?.id?.trim();
         if (removedId != null && removedId.isNotEmpty) {
           onWindowRemoved(removedId);
+          // A delayed removal's companion list can be rejected as older
+          // than the confirmed layout. Never discard unrelated windows.
+          final windows = _statusWindows;
+          if (windows != null && windows.any((w) => w.id == removedId)) {
+            confirmStatusWindows([
+              for (final w in windows)
+                if (w.id != removedId) w,
+            ]);
+          }
         }
         if (!_controller.isClosed) {
           _controller.add(const TmuxWindowReloadEvent());
@@ -4440,6 +4527,7 @@ class _MonkeyMuxWindowChangeObserver {
   }
 
   Future<void> _cleanup() async {
+    confirmStatusWindows(null);
     _endAcpStreams();
     _connectionStatus = null;
     _connectionEpoch = null;
@@ -4480,7 +4568,7 @@ class _MonkeyMuxWindowChangeObserver {
     if (_disposed ||
         _isSessionClientClosed ||
         _controller.isClosed ||
-        !_controller.hasListener ||
+        !_hasListeners ||
         _controlSession != null ||
         _startFuture != null ||
         _reconnectTimer != null) {
@@ -4493,7 +4581,7 @@ class _MonkeyMuxWindowChangeObserver {
       if (_disposed ||
           _isSessionClientClosed ||
           _controller.isClosed ||
-          !_controller.hasListener) {
+          !_hasListeners) {
         return;
       }
       unawaited(_ensureStarted());
@@ -4520,6 +4608,10 @@ class _MonkeyMuxWindowChangeObserver {
       StackTrace.current,
     );
     await _cleanup();
+    for (final listener in _statusListeners.toList()) {
+      unawaited(listener.close());
+    }
+    _statusListeners.clear();
     if (!_controller.isClosed) {
       await _controller.close();
     }

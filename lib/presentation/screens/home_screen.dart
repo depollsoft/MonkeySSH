@@ -2117,6 +2117,7 @@ class _ConnectionsPanel extends ConsumerWidget {
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
+                        ConnectionsWaitingSection(),
                         BrandEmptyState(
                           title: 'no active sessions',
                           message:

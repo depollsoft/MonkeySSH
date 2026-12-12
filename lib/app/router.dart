@@ -12,6 +12,7 @@ import '../domain/services/local_notification_service.dart';
 import '../domain/services/port_forward_browser_service.dart';
 import '../domain/services/push/push_event.dart';
 import '../domain/services/telemetry_service.dart';
+import '../presentation/models/acp_request_focus.dart';
 import '../presentation/screens/app_review_demo_screen.dart';
 import '../presentation/screens/auth_setup_screen.dart';
 import '../presentation/screens/home_screen.dart';
@@ -412,6 +413,13 @@ _LiveMaterialPage<void> _buildTerminalRoutePage({
           isValidPushSessionRef(rawSessionRef)
       ? rawSessionRef
       : null;
+  final extra = state.extra;
+  final initiallyShowShell =
+      extra is TerminalNotificationPayload &&
+      extra.hostId == hostId &&
+      extra.connectionId == connectionId &&
+      extra.tmuxWindowIndex == null;
+  final initialRequest = extra is AcpRequestFocus ? extra : null;
   return _buildTerminalPage(
     state: state,
     child: TerminalScreen(
@@ -425,6 +433,8 @@ _LiveMaterialPage<void> _buildTerminalRoutePage({
           initialNativeAcpSessionKey,
           initialNativeAcpBridgeId,
           initialNativeAcpSessionRef,
+          initiallyShowShell,
+          initialRequest,
           state.uri.queryParameters['notificationTap'],
           linkTap,
           startPresetAgent,
@@ -436,6 +446,8 @@ _LiveMaterialPage<void> _buildTerminalRoutePage({
       hostId: hostId,
       connectionId: connectionId,
       initialNativeAcpSessionKey: initialNativeAcpSessionKey,
+      initiallyShowShell: initiallyShowShell,
+      initialRequest: initialRequest,
       initialNativeAcpBridgeId: initialNativeAcpBridgeId,
       initialNativeAcpSessionRef: initialNativeAcpSessionRef,
       initialTmuxSessionName: initialTmuxSessionName,

@@ -34,12 +34,15 @@ final _workspaceSession =
       ..remoteMuxSessionName = 'mmux';
 
 class _Sessions extends ActiveSessionsNotifier {
+  _Sessions(this.session);
+  final SshSession session;
+
   @override
   Map<int, SshConnectionState> build() => {20: SshConnectionState.connected};
 
   @override
   SshSession? getSession(int connectionId) =>
-      connectionId == 20 ? _workspaceSession : null;
+      connectionId == 20 ? session : null;
 }
 
 WaitingOnYouItem _item({
@@ -71,10 +74,20 @@ Widget _harness({
 }) => ProviderScope(
   overrides: [
     waitingOnYouProvider.overrideWithValue(WaitingOnYouSnapshot(items)),
-    if (monkeyMux != null) ...[
+    activeSessionsProvider.overrideWith(
+      () => _Sessions(
+        monkeyMux != null
+            ? _workspaceSession
+            : SshSession(
+                connectionId: 20,
+                hostId: 2,
+                client: MockSshClient(),
+                config: _workspaceSession.config,
+              ),
+      ),
+    ),
+    if (monkeyMux != null)
       monkeyMuxServiceProvider.overrideWithValue(monkeyMux),
-      activeSessionsProvider.overrideWith(_Sessions.new),
-    ],
   ],
   child: MaterialApp(
     theme: theme ?? FluttyTheme.dark,
@@ -144,7 +157,7 @@ void registerWidgetConnectionsWaitingSectionTests() {
       final semantics = tester.ensureSemantics();
       await tester.pumpWidget(_harness(items: [_item()], opened: []));
 
-      final row = find.byKey(ValueKey('waiting-on-you-${_item().key.value}'));
+      final row = find.byType(WaitingOnYouRow);
       expect(tester.getSize(row).height, greaterThanOrEqualTo(44));
       expect(
         tester.getSemantics(row),
