@@ -377,13 +377,12 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
         ..write(fenceOpening)
         ..write('\n');
     }
-    // A flush right after a newline boundary is guaranteed immune to future
-    // suffix appends (provided there are no wrapped data URIs), so streaming
-    // updates can resume directly from here without rescanning earlier text.
+    // Keep the last budget of lookahead mutable. Appended text can still
+    // complete a link across one of those newline boundaries.
     if (recordCheckpoint &&
         !hasDataImage &&
         consumed > 0 &&
-        consumed <= normalizedSource.length &&
+        consumed + targetChars <= normalizedSource.length &&
         normalizedSource.codeUnitAt(consumed - 1) == 0x0A) {
       safeChunkCount = chunks.length;
       safeResumeOffset = consumed;
@@ -395,7 +394,9 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
 
   var pos = startOffset;
   while (pos < normalizedSource.length) {
-    final newline = normalizedSource.indexOf('\n', pos);
+    final newline = fenceMarker == null
+        ? _lineBreakOutsideLinks(normalizedSource, pos, targetChars)
+        : normalizedSource.indexOf('\n', pos);
     final String originalLine;
     if (newline < 0) {
       originalLine = normalizedSource.substring(pos);
@@ -490,6 +491,46 @@ AcpMarkdownVirtualSplitState splitAcpPromptForVirtualization(
   targetChars: targetChars,
 );
 
+// Treat a soft line break inside a link as part of the same logical line.
+// The ordinary bounded split below can then move the entire link together.
+int _lineBreakOutsideLinks(String source, int start, int budget) {
+  var scan = start;
+  var newline = source.indexOf('\n', scan);
+  while (newline >= 0 && newline + 1 < source.length) {
+    final from = (newline - budget).clamp(scan, newline);
+    final prefix = source.substring(from, newline);
+    final bracket = prefix.lastIndexOf('[');
+    if (bracket < 0 || acpMarkdownFenceAfterLine(prefix, null) != null) {
+      break;
+    }
+    final close = prefix.lastIndexOf(']');
+    if (close > bracket &&
+        (!prefix.startsWith('](', close) || prefix.contains(')', close))) {
+      break;
+    }
+    final probe = source.substring(
+      from,
+      (newline + budget).clamp(0, source.length),
+    );
+    if (!probe.contains('](')) break;
+    final span = _inlineAt(probe, newline - from, budget);
+    if (span == null) break;
+    final continuation = probe.substring(newline - from + 1, span.end);
+    if (continuation
+        .split('\n')
+        .any(
+          (line) =>
+              line.trim().isEmpty ||
+              acpMarkdownFenceAfterLine(line, null) != null,
+        )) {
+      break;
+    }
+    scan = from + span.end;
+    newline = source.indexOf('\n', scan);
+  }
+  return newline;
+}
+
 final _inlineMarkers = RegExp(r'[`*_~!\[]');
 
 // A whitespace break may be inside a link label, emphasis or code span.
@@ -500,18 +541,24 @@ int _inlineSafeSplit(String line, int budget) {
   if (!_inlineMarkers.hasMatch(line.substring(0, split))) return split;
 
   final probe = line.substring(0, (split + budget).clamp(0, line.length));
+  final span = _inlineAt(probe, split, budget);
+  if (span == null) return split;
+  return span.end <= budget ? span.end : span.start;
+}
+
+({int start, int end})? _inlineAt(String probe, int split, int budget) {
   var start = 0;
   for (final node in parseAcpMarkdownSourceInlines(probe)) {
     final end = start + node.textContent.length;
     if (end > split) {
       if (node is md.Element && start < split && end - start <= budget) {
-        return end <= budget ? end : start;
+        return (start: start, end: end);
       }
       break;
     }
     start = end;
   }
-  return split;
+  return null;
 }
 
 int _safeLineSplit(String line, int preferred) {

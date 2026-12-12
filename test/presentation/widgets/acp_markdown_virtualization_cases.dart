@@ -92,6 +92,8 @@ void registerPresentationWidgetsAcpMarkdownVirtualizationTests() {
 
     for (final inline in [
       '[the docs](a.md)',
+      '[the\ndocs](a.md)',
+      '[the\ndocs](path/guide(a).md "Guide")',
       '**very important**',
       '_more detail_',
       '`one command`',
@@ -99,7 +101,8 @@ void registerPresentationWidgetsAcpMarkdownVirtualizationTests() {
       '![a diagram](diagram.png)',
       '**see [the docs](a.md)**',
     ]) {
-      test('inline prompt boundary keeps $inline intact', () {
+      final label = inline.replaceAll('\n', r'\n');
+      test('inline prompt boundary keeps $label intact', () {
         final prefix = '${'x' * 2040} ';
         final source = '$prefix$inline';
         final split = splitAcpPromptForVirtualization(source);
@@ -107,6 +110,26 @@ void registerPresentationWidgetsAcpMarkdownVirtualizationTests() {
         expect(split.sourceStarts, [0, prefix.length]);
       });
     }
+
+    test('a streamed link can finish beyond a previous newline break', () {
+      final prefix = '${'paragraph\n' * 10}${'x' * 26} [the\ndoc';
+      final first = splitAcpMarkdownForVirtualizationIncremental(
+        prefix,
+        targetChars: 32,
+      );
+      final source = '${prefix}s](a.md)';
+      final next = splitAcpMarkdownForVirtualizationIncremental(
+        source,
+        previous: first,
+        targetChars: 32,
+      );
+      expect(
+        next.chunks,
+        splitAcpMarkdownForVirtualization(source, targetChars: 32),
+      );
+      expect(next.chunks.last, '[the\ndocs](a.md)');
+      expect(next.sourceStarts.last, source.indexOf('[the'));
+    });
 
     test('bounded oversized inline spans always make progress', () {
       final source = '**${'long ' * 2000}**';
