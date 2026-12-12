@@ -32,6 +32,61 @@ inputs:
 runs:
   using: composite
   steps:
+    # Git for Windows stopped shipping `unzip` on windows-2025 image
+    # 20261207.335 (actions/runner-images#15504), which breaks
+    # subosito/flutter-action@v2.23.0 on cold Windows SDK downloads.
+    # Provide a minimal `unzip` shim backed by Windows' built-in tar.exe
+    # until an upstream flutter-action release removes the unzip dependency.
+    - name: Provide unzip shim on Windows runners missing unzip
+      if: runner.os == 'Windows'
+      shell: bash
+      run: |
+        if ! command -v unzip >/dev/null 2>&1; then
+          shim_dir="${RUNNER_TEMP}/unzip-shim"
+          mkdir -p "$shim_dir"
+          cat <<'EOF' > "$shim_dir/unzip"
+        #!/bin/bash
+        set -euo pipefail
+        dest="."
+        archive=""
+        while [ $# -gt 0 ]; do
+          case "$1" in
+            -q|-o|-qo|-oq)
+              ;;
+            -d)
+              shift
+              if [ $# -eq 0 ]; then
+                echo "unzip shim: missing directory after -d" >&2
+                exit 2
+              fi
+              dest="$1"
+              ;;
+            -*)
+              echo "unzip shim: unsupported flag $1" >&2
+              exit 2
+              ;;
+            *)
+              if [ -z "$archive" ]; then
+                archive="$1"
+              else
+                echo "unzip shim: unexpected argument $1" >&2
+                exit 2
+              fi
+              ;;
+          esac
+          shift
+        done
+        if [ -z "$archive" ]; then
+          echo "unzip shim: missing archive path" >&2
+          exit 2
+        fi
+        mkdir -p "$dest"
+        exec "$(cygpath --sysdir)/tar.exe" -xf "$(cygpath -w "$archive")" -C "$(cygpath -w "$dest")"
+        EOF
+          chmod +x "$shim_dir/unzip"
+          cygpath -w "$shim_dir" >> "$GITHUB_PATH"
+        fi
+
     - uses: subosito/flutter-action@v2.23.0
       with:
         flutter-version: ${{ inputs.flutter-version }}

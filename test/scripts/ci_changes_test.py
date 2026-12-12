@@ -945,16 +945,19 @@ class WorkflowContractsTest(unittest.TestCase):
             ['ruby', '-ryaml', '-rjson', '-e', 'puts JSON.generate(YAML.load_file(ARGV[0]))',
              str(ROOT / '.github/actions/flutter-setup/action.yml')], text=True))
         steps = action['runs']['steps']
+        self.assertEqual(steps[0]['if'], "runner.os == 'Windows'")
+        self.assertIn('tar.exe', steps[0]['run'])
+        self.assertIn('GITHUB_PATH', steps[0]['run'])
         # The workflow names a release tag; actions.lock pins it to a commit.
-        flutter_action = steps[0]['uses']
+        flutter_action = steps[1]['uses']
         self.assertRegex(flutter_action, r'^subosito/flutter-action@v\d+\.\d+\.\d+$')
         lock = json.loads(subprocess.check_output(
             ['ruby', '-ryaml', '-rjson', '-e', 'puts JSON.generate(YAML.load_file(ARGV[0]))',
              str(ROOT / '.github/workflows/actions.lock')], text=True))
         self.assertRegex(lock['dependencies'][flutter_action]['commit'], r'^sha1-[0-9a-f]{40}$')
-        self.assertEqual(steps[1]['if'], "inputs.run-pub-get == 'true'")
-        self.assertEqual(steps[1]['run'], 'flutter pub get')
-        self.assertEqual(steps[2]['if'], "inputs.run-pub-get == 'true' && inputs.sqlite-targets != ''")
+        self.assertEqual(steps[2]['if'], "inputs.run-pub-get == 'true'")
+        self.assertEqual(steps[2]['run'], 'flutter pub get')
+        self.assertEqual(steps[3]['if'], "inputs.run-pub-get == 'true' && inputs.sqlite-targets != ''")
         self.assertEqual(action['inputs']['cache']['default'], 'true')
         self.assertEqual(action['inputs']['pub-cache']['default'], 'true')
         self.assertEqual(action['inputs']['run-pub-get']['default'], 'true')
