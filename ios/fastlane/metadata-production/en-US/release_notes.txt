@@ -1,6 +1,7 @@
 What's new
 
 - Set instructions once for a project or your remote account. Open Custom instructions from the terminal menu to edit .agents/monkeymux.md over SFTP. MonkeyMux shares those instructions with supported agents in native chat and terminal windows.
+- Preview a site over SFTP. Open an HTML file to read the source, then tap Preview to see your edits before saving.
 - Find recent sessions in the same picker from chat or the terminal. The list now focuses on agents installed on the host and live windows for the current project.
 
 What's fixed

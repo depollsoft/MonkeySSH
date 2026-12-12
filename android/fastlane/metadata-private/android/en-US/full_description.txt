@@ -17,7 +17,7 @@ Pick up where you left off
 Use the terminal and edit files
 
 - Type with modifier keys, gestures, macros, or keyboard dictation. View inline images, search terminal history, and save commands as snippets.
-- Browse and transfer files over SFTP. Create and edit text files, preview Markdown, and extract archives on the host. Review Git changes and ask an agent about a specific hunk.
+- Browse and transfer files over SFTP. Create and edit text files, preview Markdown and HTML, and extract archives on the host. Review Git changes and ask an agent about a specific hunk.
 - Import hosts from ssh_config, generate or import Ed25519 and RSA keys, verify host fingerprints, and connect through jump hosts. Forward ports, use SOCKS proxies, and open remote previews in the built-in browser.
 - Debug an attached Android device by connecting the remote host's ADB client through the current SSH session.
 

@@ -1,9 +1,10 @@
 What's new in this beta
 
-- Set project or user instructions in MonkeyMux. Edit .agents/monkeymux.md over SFTP and use it with supported agents in chat and terminal windows.
-- Find recent sessions for installed agents and live project windows in one picker.
+- Set instructions for a project or your remote account. MonkeyMux shares them with supported agents in chat and terminal windows.
+- Preview HTML over SFTP, including unsaved edits.
+- Find recent sessions and live project windows in one picker.
 
 What's fixed
 
-- Native Codex chats now use the host's Codex installation when available.
-- Improved chat startup on slower hosts and kept Browse files available when a folder lookup fails.
+- Native Codex chats use the host's Codex installation when available.
+- Chats have more time to start on slower hosts. Browse files stays available if a folder lookup fails.
