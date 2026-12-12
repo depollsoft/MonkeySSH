@@ -78,14 +78,14 @@ final class HostBridges {
   HostBridges({
     required this.connectionId,
     required Iterable<MonkeyMuxAcpBridgeMetadata> bridges,
-    this.verified = true,
+    this.generation = 0,
   }) : byId = Map.unmodifiable({
          for (final bridge in bridges) bridge.id: bridge,
        });
 
-  /// Retained metadata keeps badge layouts stable but cannot authorize an
-  /// inbox target until the next successful poll of this host.
-  final bool verified;
+  /// Poll generation that confirmed this host. The inbox requires a fresh
+  /// read on return even if another consumer kept the shared cache alive.
+  final int generation;
 
   /// Connection the metadata was read over.
   final int connectionId;
@@ -116,7 +116,7 @@ final class HostBridges {
   bool operator ==(Object other) =>
       identical(this, other) ||
       other is HostBridges &&
-          verified == other.verified &&
+          generation == other.generation &&
           connectionId == other.connectionId &&
           setEquals(
             byId.values.map(_signature).toSet(),
@@ -126,7 +126,7 @@ final class HostBridges {
   @override
   int get hashCode => Object.hash(
     connectionId,
-    verified,
+    generation,
     Object.hashAllUnordered(byId.values.map(_signature)),
   );
 }
@@ -180,7 +180,11 @@ final class HostBridgeMetadata {
 /// Polling stops as soon as the last watcher leaves; the snapshot is kept for
 /// [connectionAttentionRetainAfterHidden] so a closing dialog does not flash
 /// rows, then dropped.
-final connectionBridgeMetadataProvider =
+final connectionBridgeMetadataProvider = _bridgePollerProvider;
+
+// Keep the poller's lifecycle API private to this file. Consumers can share
+// or wrap the public snapshot without adding a second poller.
+final _bridgePollerProvider =
     NotifierProvider.autoDispose<
       ConnectionBridgeMetadataNotifier,
       HostBridgeMetadata
@@ -203,6 +207,7 @@ class ConnectionBridgeMetadataNotifier extends Notifier<HostBridgeMetadata> {
   AppLifecycleListener? _lifecycle;
   bool _backgrounded = false;
   int _generation = 0;
+  bool _pollScheduled = false;
 
   /// Connections with a list in flight, and the failure backoff of each.
   /// Keyed by connection, not host, so a request stuck on a dropped
@@ -226,14 +231,6 @@ class ConnectionBridgeMetadataNotifier extends Notifier<HostBridgeMetadata> {
           _pause = null;
           _stopTimer();
           _generation++;
-          state = HostBridgeMetadata({
-            for (final entry in state.hosts.entries)
-              entry.key: HostBridges(
-                connectionId: entry.value.connectionId,
-                bridges: entry.value.byId.values,
-                verified: false,
-              ),
-          });
           _release?.cancel();
           _release = Timer(connectionAttentionRetainAfterHidden, link.close);
         });
@@ -263,9 +260,25 @@ class ConnectionBridgeMetadataNotifier extends Notifier<HostBridgeMetadata> {
     return HostBridgeMetadata.empty;
   }
 
-  void _scheduleImmediatePoll() => scheduleMicrotask(() {
-    if (ref.mounted) unawaited(poll());
-  });
+  // The shared poller might never have paused while Connections was covered.
+  // Invalidate only the inbox's view of old results. The other consumers
+  // continue reading the same snapshot until each host answers.
+  void _beginInboxVisit() {
+    if (_backgrounded || _pollScheduled || _timer == null) return;
+    if (state.hosts.isEmpty && _inFlight.isEmpty) return;
+    _generation++;
+    _startTimer();
+    _scheduleImmediatePoll();
+  }
+
+  void _scheduleImmediatePoll() {
+    if (_pollScheduled) return;
+    _pollScheduled = true;
+    scheduleMicrotask(() {
+      _pollScheduled = false;
+      if (ref.mounted) unawaited(poll());
+    });
+  }
 
   void _startTimer() {
     _timer?.cancel();
@@ -388,7 +401,11 @@ class ConnectionBridgeMetadataNotifier extends Notifier<HostBridgeMetadata> {
       _skipPolls.remove(session.connectionId);
       state = state.withHost(
         hostId,
-        HostBridges(connectionId: session.connectionId, bridges: bridges),
+        HostBridges(
+          connectionId: session.connectionId,
+          bridges: bridges,
+          generation: generation,
+        ),
       );
     } on Object catch (error) {
       // A failure that lands after the host moved to another connection, or
@@ -1044,6 +1061,27 @@ Iterable<WaitingTerminal> _terminalItems(
   }
 }
 
+// Connections watches this only while the inbox is visible. Its lifetime
+// spans every metadata, session and window update during that visit. Reading
+// the notifier here adds no second subscription to the shared poller.
+final _inboxVisitProvider = Provider.autoDispose<void>((ref) {
+  ref.read(_bridgePollerProvider.notifier)._beginInboxVisit();
+});
+
+HostBridgeMetadata _inboxBridges(Ref ref, Map<int, SshSession> connections) {
+  if (connections.isEmpty) return HostBridgeMetadata.empty;
+  final metadata = ref.watch(connectionBridgeMetadataProvider);
+  ref.watch(_inboxVisitProvider);
+  final generation = ref.read(_bridgePollerProvider.notifier)._generation;
+  // A replacement connection to the same host must wait for its own poll.
+  return HostBridgeMetadata({
+    for (final entry in metadata.hosts.entries)
+      if (entry.value.generation == generation &&
+          connections[entry.value.connectionId]?.hostId == entry.key)
+        entry.key: entry.value,
+  });
+}
+
 /// Native decisions and explicitly blocked terminals across connected hosts.
 ///
 /// Watching this starts [connectionBridgeMetadataProvider] polling.
@@ -1071,16 +1109,7 @@ final waitingOnYouProvider = Provider.autoDispose<WaitingOnYouSnapshot>((ref) {
   final connectedHosts = {
     for (final session in connections.values) session.hostId,
   };
-  final metadata = connections.isEmpty
-      ? HostBridgeMetadata.empty
-      : ref.watch(connectionBridgeMetadataProvider);
-  // A replacement connection to the same host must wait for its own poll.
-  final bridges = HostBridgeMetadata({
-    for (final entry in metadata.hosts.entries)
-      if (entry.value.verified &&
-          connections[entry.value.connectionId]?.hostId == entry.key)
-        entry.key: entry.value,
-  });
+  final bridges = _inboxBridges(ref, connections);
   final hosts = ref.watch(allHostsProvider).asData?.value ?? const <Host>[];
   final hostLabels = {for (final host in hosts) host.id: host.label};
   final native = buildWaitingOnYouItems(

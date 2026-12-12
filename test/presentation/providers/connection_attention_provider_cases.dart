@@ -961,6 +961,51 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
         });
       });
 
+      test(
+        'an unchanged report becomes actionable again once per inbox visit',
+        () {
+          fakeAsync((async) {
+            final sessions = _Sessions([_session(connectionId: 10, hostId: 1)]);
+            final manager = FakeAcpSessionManager();
+            final pending = _bridge(pending: 1);
+            var calls = 0;
+            final container = _container(
+              sessions: sessions,
+              manager: manager,
+              lister: (_) async {
+                calls++;
+                return [pending];
+              },
+            );
+            final shared = container.listen(
+              connectionBridgeMetadataProvider,
+              (_, _) {},
+            );
+            var inbox = container.listen(waitingOnYouProvider, (_, _) {});
+            async.flushMicrotasks();
+            expect(calls, 1);
+            expect(inbox.read().items, hasLength(1));
+            final cached = shared.read();
+            inbox.close();
+            async.elapse(const Duration(milliseconds: 250));
+
+            inbox = container.listen(waitingOnYouProvider, (_, _) {});
+            expect(inbox.read().items, isEmpty);
+            expect(shared.read(), same(cached));
+            async.flushMicrotasks();
+            expect(inbox.read().items, hasLength(1));
+            expect(calls, 2);
+            async.elapse(connectionAttentionPollInterval * 2);
+            expect(calls, 4);
+
+            inbox.close();
+            shared.close();
+            container.dispose();
+            unawaited(manager.dispose());
+          });
+        },
+      );
+
       test('stops polling without watchers but keeps the snapshot briefly', () {
         fakeAsync((async) {
           final sessions = _Sessions([_session(connectionId: 10, hostId: 1)]);

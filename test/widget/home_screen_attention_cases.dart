@@ -261,6 +261,7 @@ void registerWidgetHomeScreenAttentionTests() {
     Future<void> pumpHome(
       WidgetTester tester, {
       List<SshSession>? connections,
+      ConnectionBridgeLister? listBridges,
       // By default every connection row is built.
       Size size = const Size(1200, 6000),
     }) async {
@@ -295,6 +296,7 @@ void registerWidgetHomeScreenAttentionTests() {
             acpSessionManagerProvider.overrideWithValue(manager),
             connectionBridgeListerProvider.overrideWithValue((session) async {
               listCalls++;
+              if (listBridges != null) return listBridges(session);
               return session.hostId == 2
                   ? [_bridge(pending: hostBPending)]
                   : [];
@@ -848,6 +850,83 @@ void registerWidgetHomeScreenAttentionTests() {
         expect(location.queryParameters['tmuxWindow'], '1');
       },
     );
+
+    for (final inFlight in [false, true]) {
+      testWidgets('a persistent bridge listener cannot keep a resolved request actionable '
+          'on return (in flight: $inFlight)', (tester) async {
+        final detached = decisions(['a'])
+            .copyWith(status: AcpConnectionStatus.detached, attached: false);
+        manager.emit(AcpSessionManagerState(sessions: [detached]));
+        final stale = Completer<List<MonkeyMuxAcpBridgeMetadata>>();
+        final fresh = Completer<List<MonkeyMuxAcpBridgeMetadata>>();
+        var answered = false;
+        await pumpHome(
+          tester,
+          connections: [sessions.last],
+          listBridges: (_) async {
+            if (answered) return fresh.future;
+            if (listCalls > 1) return stale.future;
+            return [_bridge(pending: 1)];
+          },
+        );
+        final row = find.byType(WaitingOnYouRow);
+        final previousTap = tester.widget<WaitingOnYouRow>(row).onOpen;
+        final container = ProviderScope.containerOf(
+          tester.element(row),
+          listen: false,
+        );
+        // A second consumer of the same cache stays mounted behind the
+        // non-opaque terminal route, as a Live Activity can.
+        final shared = container.listen(
+          connectionBridgeMetadataProvider,
+          (_, _) {},
+        );
+        addTearDown(shared.close);
+        expect(listCalls, 1);
+        await tester.tap(row);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 250));
+        expect(opened, hasLength(1));
+        if (inFlight) await tester.pump(connectionAttentionPollInterval);
+        final before = inFlight ? 2 : 1;
+        expect(listCalls, before);
+
+        // Another device answers. The manager still holds its detached
+        // copy, and the next scheduled poll is several seconds away.
+        answered = true;
+        router.pop();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 16));
+        previousTap();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 16));
+        expect(opened, hasLength(1), reason: 'The old tap must be rejected.');
+        expect(row, findsNothing);
+        expect(
+          shared.read().bridge(2, 'bridge-b')?.pendingRequestCount,
+          1,
+          reason: 'Keep the shared cache until its replacement arrives.',
+        );
+        if (inFlight) {
+          expect(listCalls, before, reason: 'Do not overlap reads.');
+          stale.complete([_bridge(pending: 1)]);
+          await tester.pump();
+          await tester.pump();
+          expect(row, findsNothing, reason: 'Ignore the pre-return result.');
+        }
+        expect(listCalls, before + 1);
+        fresh.complete([_bridge(pending: 0)]);
+        await tester.pump();
+        await tester.pump();
+        expect(shared.read().bridge(2, 'bridge-b')?.pendingRequestCount, 0);
+        expect(row, findsNothing);
+        expect(find.textContaining('unverified'), findsNothing);
+        await tester.pump(const Duration(seconds: 1));
+        expect(listCalls, before + 1, reason: 'Rebuilds must not re-poll.');
+        await tester.pump(connectionAttentionPollInterval);
+        expect(listCalls, before + 2, reason: 'Only one periodic timer.');
+      });
+    }
 
     testWidgets('polling stops while a terminal covers Connections', (
       tester,
