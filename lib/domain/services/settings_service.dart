@@ -110,7 +110,7 @@ abstract final class SettingKeys {
   /// Saved host-scoped coding CLI launch preferences.
   static const hostCliLaunchPreferences = 'host_cli_launch_preferences';
 
-  /// Closed or opened the device's background alert suggestion.
+  /// Whether the user dismissed the background alert suggestion on this device.
   static const agentAlertOfferDismissed = 'agent_alert_offer_dismissed';
 
   /// Host-scoped post-connect setup checklist state: completed steps and

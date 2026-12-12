@@ -1,5 +1,3 @@
-import 'dart:async';
-
 import 'package:collection/collection.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
@@ -8,7 +6,9 @@ import '../../data/database/database.dart';
 import '../../domain/models/acp_session_state.dart';
 import '../../domain/models/host_cli_launch_preferences.dart';
 import '../../domain/models/terminal_program_status.dart';
+import '../../domain/services/app_permission_service.dart';
 import '../../domain/services/app_review_demo_service.dart';
+import '../../domain/services/host_cli_launch_preferences_service.dart';
 import '../../domain/services/host_setup_checklist_service.dart';
 import '../../domain/services/monkeymux_service.dart';
 import '../../domain/services/push/push_notification_service.dart';
@@ -20,6 +20,7 @@ import '../providers/host_setup_checklist_providers.dart';
 import 'connection_window_status.dart';
 import 'host_setup_checklist.dart';
 import 'push_notification_settings_section.dart';
+import 'system_vertical_bar.dart';
 
 /// The next optional action when returning to Connections. Uses the window
 /// list already on screen. Only opening the checklist runs setup probes.
@@ -99,6 +100,25 @@ class ConnectionAgentOnboarding extends ConsumerWidget {
   }
 }
 
+// Wait for the actual window preference. The notifier's initial fallback
+// is "ask" while settings are loading, even for terminal-only users.
+final _suggestChatProvider = FutureProvider.autoDispose.family<bool, int>((
+  ref,
+  hostId,
+) async {
+  ref.watch(settingsGenerationProvider);
+  final preferences = ref.watch(hostCliLaunchPreferencesServiceProvider);
+  await ref
+      .watch(agentWindowModePreferenceNotifierProvider.notifier)
+      .initializedValue();
+  if (!ref.mounted ||
+      ref.watch(agentWindowModePreferenceNotifierProvider) ==
+          AgentWindowModePreference.preferTerminal) {
+    return false;
+  }
+  return (await preferences.getPreferencesForHost(hostId)).isEmpty;
+});
+
 class _SetupSuggestion extends ConsumerWidget {
   const _SetupSuggestion({required this.hostId});
 
@@ -112,8 +132,7 @@ class _SetupSuggestion extends ConsumerWidget {
       ),
     );
     if (hasPreset != false ||
-        ref.watch(agentWindowModePreferenceNotifierProvider) ==
-            AgentWindowModePreference.preferTerminal) {
+        ref.watch(_suggestChatProvider(hostId)).asData?.value != true) {
       return const SizedBox.shrink();
     }
     final dismissed = ref.watch(
@@ -143,21 +162,43 @@ class _SetupSuggestion extends ConsumerWidget {
 
 // Unlike checklist progress, this choice is for the whole device. A prior
 // attempt or opt-out still counts when the switch currently reads off.
-final _offerAlertsProvider = FutureProvider.autoDispose<bool>((ref) async {
-  ref.watch(settingsGenerationProvider);
-  final push = ref.watch(pushNotificationControllerProvider);
-  if (!push.available ||
-      !push.loaded ||
-      push.busy ||
-      push.enabled ||
-      push.registeredHostIds.isNotEmpty ||
-      push.failure != null) {
-    return false;
+final _offerAlertsProvider =
+    AsyncNotifierProvider.autoDispose<_AlertOffer, bool>(_AlertOffer.new);
+
+class _AlertOffer extends AsyncNotifier<bool> {
+  @override
+  Future<bool> build() async {
+    ref.watch(settingsGenerationProvider);
+    final push = ref.watch(pushNotificationControllerProvider);
+    if (!push.available ||
+        !push.loaded ||
+        push.busy ||
+        push.enabled ||
+        push.registeredHostIds.isNotEmpty ||
+        push.failure != null) {
+      return false;
+    }
+    final settings = ref.watch(settingsServiceProvider);
+    final permissions = ref.watch(appPermissionServiceProvider);
+    if (await settings.getBool(SettingKeys.agentAlertOfferDismissed) ||
+        await hasPushNotificationChoice(settings) ||
+        !ref.mounted) {
+      return false;
+    }
+    // A local notification uses the same OS permission. It can also change
+    // while the user visits system settings.
+    final lifecycle = AppLifecycleListener(onResume: ref.invalidateSelf);
+    ref.onDispose(lifecycle.dispose);
+    return permissions.canOfferNotifications();
   }
-  final settings = ref.watch(settingsServiceProvider);
-  return !await settings.getBool(SettingKeys.agentAlertOfferDismissed) &&
-      !await hasPushNotificationChoice(settings);
-});
+
+  Future<void> dismiss() async {
+    final settings = ref.read(settingsServiceProvider);
+    // Publish to every host immediately, even if this turn ends during the save.
+    state = const AsyncData(false);
+    await settings.setBool(SettingKeys.agentAlertOfferDismissed, value: true);
+  }
+}
 
 class _AlertSuggestion extends ConsumerWidget {
   const _AlertSuggestion({required this.host});
@@ -184,63 +225,46 @@ class _AlertSuggestion extends ConsumerWidget {
       (true, false) => 'needs you',
       _ => 'finishes a turn',
     };
-    Future<void> dismiss() async {
-      await ref
-          .read(settingsServiceProvider)
-          .setBool(SettingKeys.agentAlertOfferDismissed, value: true);
-      if (context.mounted) ref.invalidate(_offerAlertsProvider);
-    }
-
     return _Suggestion(
       title: 'Background alert settings',
       detail:
           'Your agent keeps working when you close MonkeySSH. '
           'Get notified when it $when.',
       dismissLabel: 'Hide background alert suggestion',
-      onDismiss: dismiss,
-      onOpen: () async {
-        unawaited(dismiss());
-        await showModalBottomSheet<void>(
-          context: context,
-          isScrollControlled: true,
-          useSafeArea: true,
-          showDragHandle: true,
-          builder: (context) => const SafeArea(
-            top: false,
-            child: SingleChildScrollView(child: _AlertSettings()),
-          ),
-        );
-      },
+      onDismiss: ref.read(_offerAlertsProvider.notifier).dismiss,
+      onOpen: () => Navigator.of(context).push<void>(
+        MaterialPageRoute<void>(builder: (_) => const _AlertSettings()),
+      ),
     );
   }
 }
 
+// Give the existing test action a visible Scaffold for its status and result.
+// A modal sheet would obscure the snack bars on the Connections page.
 class _AlertSettings extends StatelessWidget {
   const _AlertSettings();
 
   @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16),
-          child: Text('Background alerts', style: theme.textTheme.titleMedium),
-        ),
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-          child: Text(
-            'Turning this on may ask for notification permission. It applies '
-            'to all eligible hosts on this device. You can turn off individual '
-            'hosts and send a test below.',
-            style: theme.textTheme.bodySmall,
+  Widget build(BuildContext context) => Scaffold(
+    appBar: VerticalBarAppBar(AppBar(title: const Text('Background alerts'))),
+    body: SafeArea(
+      top: false,
+      child: ListView(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+            child: Text(
+              'Turning this on may ask for notification permission. It applies '
+              'to all eligible hosts on this device. You can turn off individual '
+              'hosts and send a test below.',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
           ),
-        ),
-        const PushNotificationSettingsSection(embedded: true),
-      ],
-    );
-  }
+          const PushNotificationSettingsSection(embedded: true),
+        ],
+      ),
+    ),
+  );
 }
 
 class _Suggestion extends StatelessWidget {

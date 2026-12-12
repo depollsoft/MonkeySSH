@@ -87,6 +87,11 @@ class AppPermissionService {
         AppPermissionStatus.denied;
   }
 
+  /// Whether notifications are allowed or the user has yet to decide.
+  /// This only reads permission state. It never asks for authorization.
+  Future<bool> canOfferNotifications() async =>
+      await _channel.invokeMethod<Object?>('canOfferNotifications') == true;
+
   /// Opens this app's page in the system settings, returning whether the OS
   /// accepted the request.
   Future<bool> openAppSettings() async =>

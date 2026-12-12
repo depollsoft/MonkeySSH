@@ -3658,15 +3658,6 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
             ),
           ),
 
-          if (_badge.muxBackend == RemoteMuxBackend.monkeyMux &&
-              activeSession != null &&
-              _badge.sessionName != null)
-            ConnectionAgentOnboarding(
-              session: activeSession,
-              workspace: _badge.sessionName!,
-              entries: entries,
-            ),
-
           // Expanded window list.
           if (_expanded) ...[
             const SizedBox(height: 4),
@@ -3919,6 +3910,15 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
                 ),
               ),
           ],
+          // Changing agent activity must not move the window tap targets.
+          if (_badge.muxBackend == RemoteMuxBackend.monkeyMux &&
+              activeSession != null &&
+              _badge.sessionName != null)
+            ConnectionAgentOnboarding(
+              session: activeSession,
+              workspace: _badge.sessionName!,
+              entries: entries,
+            ),
         ],
       ),
     );

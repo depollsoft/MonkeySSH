@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../models/acp_json.dart';
 import '../models/acp_recent_session.dart';
 import '../models/acp_session_keys.dart';
+import 'host_setup_checklist_service.dart';
 import 'serial_task_queue.dart';
 import 'settings_json_list.dart';
 import 'settings_service.dart';
@@ -22,14 +23,19 @@ import 'settings_service.dart';
 /// serialized so overlapping writes cannot drop one another's changes.
 class AcpRecentSessionsService {
   /// Creates a recent-sessions service.
-  AcpRecentSessionsService(this._settings, {int maxEntries = defaultMaxEntries})
-    : _maxEntries = maxEntries;
+  AcpRecentSessionsService(
+    this._settings, {
+    int maxEntries = defaultMaxEntries,
+    Future<void> Function(int hostId)? onFirstSession,
+  }) : _maxEntries = maxEntries,
+       _onFirstSession = onFirstSession;
 
   /// Default maximum number of retained recent-session references.
   static const defaultMaxEntries = 50;
 
   final SettingsService _settings;
   final int _maxEntries;
+  final Future<void> Function(int hostId)? _onFirstSession;
 
   final _mutations = SerialTaskQueue();
   final _revision = ValueNotifier<int>(0);
@@ -79,6 +85,11 @@ class AcpRecentSessionsService {
         ? updated.sublist(0, _maxEntries)
         : updated;
     await _write(bounded);
+    // A host's first chat can be launched and deleted without ever visiting
+    // Connections. Remember the milestone independently of the bounded list.
+    if (!existing.any((entry) => entry.hostId == ref.hostId)) {
+      await _onFirstSession?.call(ref.hostId);
+    }
   });
 
   /// Removes the reference identified by [key], if present.
@@ -179,7 +190,16 @@ class AcpRecentSessionsService {
 final acpRecentSessionsServiceProvider = Provider<AcpRecentSessionsService>((
   ref,
 ) {
-  final service = AcpRecentSessionsService(ref.watch(settingsServiceProvider));
+  final service = AcpRecentSessionsService(
+    ref.watch(settingsServiceProvider),
+    onFirstSession: (hostId) async {
+      if (!ref.mounted) return;
+      await ref.read(hostSetupChecklistStoreProvider).markDone(hostId, {
+        HostSetupStep.agentSignIn,
+      });
+      if (ref.mounted) ref.invalidate(hostSetupChecklistStoreProvider);
+    },
+  );
   ref.onDispose(service.dispose);
   return service;
 });
