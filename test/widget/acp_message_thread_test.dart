@@ -11,6 +11,7 @@ import 'package:monkeyssh/domain/services/acp_audio_clip_cache.dart';
 import 'package:monkeyssh/presentation/models/acp_timeline.dart';
 import 'package:monkeyssh/presentation/models/acp_transcript_search.dart';
 import 'package:monkeyssh/presentation/widgets/acp_audio_player.dart';
+import 'package:monkeyssh/presentation/widgets/acp_code_block.dart';
 import 'package:monkeyssh/presentation/widgets/acp_entry_actions.dart';
 import 'package:monkeyssh/presentation/widgets/acp_inline_image.dart';
 import 'package:monkeyssh/presentation/widgets/acp_markdown_paths.dart';
@@ -2371,7 +2372,7 @@ void main() {
       9000,
       (index) => 'diagnostic line $index: state and timing details',
     ).join('\n');
-    final chunks = splitAcpTextForVirtualization(diagnostics);
+    final chunks = splitAcpPromptForVirtualization(diagnostics).chunks;
 
     await tester.pumpWidget(
       wrap(
@@ -2419,7 +2420,7 @@ void main() {
             '2026-12-05T18:55:${index.toString().padLeft(2, '0')}Z DEBUG '
             'acp.transport payload_line_$index details=enabled',
       ).join('\n');
-      final chunks = splitAcpTextForVirtualization(largePaste);
+      final chunks = splitAcpPromptForVirtualization(largePaste).chunks;
       expect(chunks.length, greaterThanOrEqualTo(3));
 
       final controller = ScrollController();
@@ -2532,7 +2533,10 @@ void main() {
             )
             .first,
       );
-      expect(chunk0Selectable.data ?? '', isNot(endsWith('\n')));
+      expect(
+        chunk0Selectable.data ?? chunk0Selectable.textSpan!.toPlainText(),
+        isNot(endsWith('\n')),
+      );
 
       // Position the viewport right over the boundary between chunk 0 and
       // chunk 1 so both chunks are visible simultaneously.
@@ -3286,6 +3290,138 @@ void main() {
 
     await tester.pumpWidget(const SizedBox.shrink());
     controller.dispose();
+  });
+
+  for (final queued in [false, true]) {
+    testWidgets(
+      'renders Markdown and opens links in ${queued ? 'queued' : 'sent'} prompts',
+      (tester) async {
+        final links = <String>[];
+        String? copied;
+        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          SystemChannels.platform,
+          (_) async => null,
+        );
+        addTearDown(
+          () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+            SystemChannels.platform,
+            null,
+          ),
+        );
+        await tester.pumpWidget(
+          wrap(
+            AcpMessageThread(
+              entries: [
+                AcpUserPromptEntry(
+                  id: 'prompt',
+                  queued: queued,
+                  parts: const [
+                    AcpTextPart(
+                      'Check **this** in `lib/main.dart` and [the docs](https://example.com).\n\n'
+                      '- Run tests\n\n'
+                      '```dart\nvoid main() {}\n```',
+                    ),
+                  ],
+                ),
+              ],
+              onTapLink: (_, href, _) => links.add(href!),
+              onCopyCode: (code) => copied = code,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        if (queued) {
+          expect(find.byType(AcpCodeBlock), findsNothing);
+          expect(
+            find.textContaining('Check this in lib/main.dart and the docs.'),
+            findsOneWidget,
+          );
+          await tester.tap(
+            find.byKey(const ValueKey('acp-queued-stack-header')),
+          );
+          await tester.pumpAndSettle();
+        }
+
+        expect(
+          find.text('Check this in lib/main.dart and the docs.'),
+          findsOneWidget,
+        );
+        expect(find.text('Run tests'), findsOneWidget);
+        expect(
+          tester.widget<AcpCodeBlock>(find.byType(AcpCodeBlock)).language,
+          'dart',
+        );
+        await tapSelectableSubstring(tester, 'lib/main.dart');
+        await tester.pump();
+        expect(resolveAcpMarkdownPath(links.single), 'lib/main.dart');
+        await tapSelectableSubstring(tester, 'the docs');
+        await tester.pump();
+        expect(links.last, 'https://example.com');
+        await tester.tap(findTooltip('Copy code'));
+        await tester.pump();
+        expect(copied, 'void main() {}');
+        await tester.pump(const Duration(seconds: 2));
+      },
+    );
+  }
+
+  testWidgets(
+    'keeps prompt code fenced across segments and copies the source',
+    (tester) async {
+      final line = 'x' * 1100;
+      final source = '```text\n$line\n$line\n```';
+      String? copied;
+      await tester.pumpWidget(
+        wrap(
+          AcpMessageThread(
+            entries: [
+              AcpUserPromptEntry(id: 'paste', parts: [AcpTextPart(source)]),
+            ],
+            entryActions: AcpEntryActions(onCopy: (text, _) => copied = text),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byType(AcpCodeBlock), findsNothing);
+      await tester.tap(
+        find.byKey(const ValueKey('acp-user-text-toggle-paste-0')),
+      );
+      await tester.pumpAndSettle();
+      final blocks = tester.widgetList<AcpCodeBlock>(find.byType(AcpCodeBlock));
+      expect(blocks.map((block) => block.language), ['text', 'text']);
+      expect(blocks.map((block) => block.code), [line, line]);
+      await tester.tap(
+        find.byKey(const ValueKey('acp-user-text-copy-paste-0')),
+      );
+      await tester.pump();
+      expect(copied, source);
+    },
+  );
+
+  testWidgets('resolves inline prompt images through the chat image resolver', (
+    tester,
+  ) async {
+    final resolved = <String?>[];
+    await tester.pumpWidget(
+      wrap(
+        AcpMessageThread(
+          entries: [
+            AcpUserPromptEntry(
+              id: 'diagram',
+              parts: const [AcpTextPart('![diagram](/repo/diagram.png)')],
+            ),
+          ],
+          imageResolver: (image) async {
+            resolved.add(image.uri);
+            return _pngBytes;
+          },
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(resolved, ['/repo/diagram.png']);
+    final image = tester.widget<AcpInlineImage>(find.byType(AcpInlineImage));
+    expect(image.image.label, 'diagram');
   });
 
   testWidgets('preserves user prompt part order', (tester) async {
@@ -4115,7 +4251,7 @@ void main() {
           '2026-12-09T18:55:$index DEBUG queued.diagnostics payload_line_$index',
     ).join('\n');
     expect(hugePaste.length, greaterThan(kAcpTextVirtualChunkChars * 3));
-    final chunks = splitAcpTextForVirtualization(hugePaste);
+    final chunks = splitAcpPromptForVirtualization(hugePaste).chunks;
     expect(chunks.length, greaterThanOrEqualTo(3));
 
     final entries = <AcpTimelineEntry>[

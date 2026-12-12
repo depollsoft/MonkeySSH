@@ -1,4 +1,5 @@
 import 'package:flutter/foundation.dart';
+import 'package:markdown/markdown.dart' as md;
 
 import 'acp_markdown_data_images.dart';
 
@@ -9,7 +10,7 @@ import 'acp_markdown_data_images.dart';
 /// response instead of blocking the UI isolate on the whole document.
 const int kAcpMarkdownVirtualChunkChars = 8 * 1024;
 
-/// Smaller bound for literal user text, whose long wrapped lines are costly.
+/// Smaller bound for user prompts, whose long wrapped lines are costly.
 const int kAcpTextVirtualChunkChars = 2 * 1024;
 
 /// Minimum character count that collapses a large pasted or user text block.
@@ -61,8 +62,20 @@ int acpTextUtf8ByteLength(String text) {
   return bytes;
 }
 
-/// Extracts a bounded leading preview of [text] without scanning past the
-/// first [maxLines] lines or [maxChars] UTF-16 code units.
+// A cheap filter for plain prompts and diagnostics. Let the Markdown parser
+// decide what any possible delimiter, block marker or autolink actually means.
+final _promptMarkdownMarker = RegExp(
+  r'[`*_~\[<\\&|@]|://|www\.|^(?: {0,3}(?:[\t#>+=-]|\d{1,9}[.)])| {4})',
+  multiLine: true,
+  caseSensitive: false,
+);
+
+/// Whether a prompt or bounded preview may need Markdown parsing.
+bool mayContainAcpPromptMarkdown(String text) =>
+    _promptMarkdownMarker.hasMatch(text);
+
+/// Extracts a plain preview from the first [maxLines] lines of prompt Markdown.
+/// Only the bounded sample is parsed, even for a multi-megabyte paste.
 String acpUserTextPreview(String text, {int maxLines = 4, int maxChars = 480}) {
   if (text.isEmpty || maxLines <= 0 || maxChars <= 0) return '';
   final scanLimit = text.length < maxChars * 4 ? text.length : maxChars * 4;
@@ -113,7 +126,42 @@ String acpUserTextPreview(String text, {int maxLines = 4, int maxChars = 480}) {
       _isHighSurrogate(text.codeUnitAt(end - 1))) {
     end--;
   }
-  return text.substring(start, end).trimRight();
+  final sample = text.substring(start, end).trimRight();
+  if (!mayContainAcpPromptMarkdown(sample)) return sample;
+  final document = md.Document(
+    extensionSet: md.ExtensionSet.gitHubFlavored,
+    encodeHtml: false,
+    blockSyntaxes: const [md.HorizontalRuleSyntax()],
+  );
+  // A preview may end in the middle of an image. Close its destination
+  // before parsing so only the label appears, never a screen of base64.
+  final dataImage = sample.lastIndexOf('](data:image/');
+  final clippedImage =
+      end < text.length &&
+      dataImage >= 0 &&
+      !sample.contains(')', dataImage + 2);
+  final blocks = document.parse(
+    clippedImage ? '${sample.substring(0, dataImage + 2)})' : sample,
+  );
+  final preview = blocks.map(_promptPreviewText).join('\n').trimRight();
+  return preview.isEmpty ? sample : preview;
+}
+
+// Keep labels and block boundaries in non-interactive previews. A node's
+// textContent alone drops image alt text and runs adjacent list items together.
+String _promptPreviewText(md.Node node) {
+  if (node is! md.Element) return node.textContent;
+  if (node.tag == 'img') {
+    final alt = node.attributes['alt'];
+    return alt == null || alt.isEmpty ? 'Image' : alt;
+  }
+  if (node.tag == 'br') return '\n';
+  final separator = switch (node.tag) {
+    'ul' || 'ol' || 'blockquote' || 'table' || 'thead' || 'tbody' => '\n',
+    'tr' => ' ',
+    _ => '',
+  };
+  return node.children?.map(_promptPreviewText).join(separator) ?? '';
 }
 
 final _fenceOpenPattern = RegExp('^(`{3,}|~{3,})');
@@ -441,67 +489,15 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
   );
 }
 
-/// Splits large literal user text into bounded, lossless render segments.
-///
-/// Unlike Markdown segmentation this never inserts formatting delimiters: a
-/// pasted diagnostics payload must copy back byte-for-byte in the same order.
-List<String> splitAcpTextForVirtualization(
+/// Splits expanded prompts at the smaller user-text budget. Fences added
+/// for display are excluded from the source offsets used by transcript search.
+AcpMarkdownVirtualSplitState splitAcpPromptForVirtualization(
   String source, {
   int targetChars = kAcpTextVirtualChunkChars,
-}) {
-  assert(targetChars > 0);
-  if (source.length <= targetChars) return <String>[source];
-
-  final chunks = <String>[];
-  var current = StringBuffer();
-
-  void flush() {
-    if (current.isEmpty) return;
-    chunks.add(current.toString());
-    current = StringBuffer();
-  }
-
-  for (final originalLine in _markdownLines(source)) {
-    var line = originalLine;
-    while (line.isNotEmpty) {
-      final remaining = targetChars - current.length;
-      if (remaining <= 0) {
-        flush();
-        continue;
-      }
-      if (line.length <= remaining) {
-        current.write(line);
-        line = '';
-        continue;
-      }
-      if (current.isNotEmpty) {
-        flush();
-        continue;
-      }
-      final splitAt = _safeLineSplit(line, targetChars);
-      current.write(line.substring(0, splitAt));
-      line = line.substring(splitAt);
-      flush();
-    }
-  }
-  flush();
-  return List<String>.unmodifiable(chunks);
-}
-
-List<String> _markdownLines(String source) {
-  final lines = <String>[];
-  var start = 0;
-  while (start < source.length) {
-    final newline = source.indexOf('\n', start);
-    if (newline < 0) {
-      lines.add(source.substring(start));
-      break;
-    }
-    lines.add(source.substring(start, newline + 1));
-    start = newline + 1;
-  }
-  return lines;
-}
+}) => splitAcpMarkdownForVirtualizationIncremental(
+  source,
+  targetChars: targetChars,
+);
 
 int _safeLineSplit(String line, int preferred) {
   final limit = preferred.clamp(1, line.length);

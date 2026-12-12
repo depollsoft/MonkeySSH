@@ -80,7 +80,7 @@ void registerPresentationWidgetsAcpMarkdownVirtualizationTests() {
         (index) => 'diagnostic $index: state, timing, and stack details',
       ).join('\n');
 
-      final chunks = splitAcpTextForVirtualization(source);
+      final chunks = splitAcpPromptForVirtualization(source).chunks;
 
       expect(chunks.length, greaterThan(1));
       expect(
@@ -128,15 +128,18 @@ void registerPresentationWidgetsAcpMarkdownVirtualizationTests() {
       );
     }
 
-    test('tiny budgets preserve complete code points in Markdown and text', () {
-      const source = '🙂🙂x';
-      for (final chunks in [
-        splitAcpMarkdownForVirtualization(source, targetChars: 1),
-        splitAcpTextForVirtualization(source, targetChars: 1),
-      ]) {
-        expect(chunks, ['🙂', '🙂', 'x']);
-      }
-    });
+    test(
+      'tiny budgets preserve complete code points in replies and prompts',
+      () {
+        const source = '🙂🙂x';
+        for (final chunks in [
+          splitAcpMarkdownForVirtualization(source, targetChars: 1),
+          splitAcpPromptForVirtualization(source, targetChars: 1).chunks,
+        ]) {
+          expect(chunks, ['🙂', '🙂', 'x']);
+        }
+      },
+    );
 
     test('splits one giant line without breaking surrogate pairs', () {
       final source = List.filled(10000, '🙂 word').join(' ');
@@ -260,6 +263,20 @@ void registerPresentationWidgetsAcpMarkdownVirtualizationTests() {
       final emojiRun = '🙂' * 20;
       final clipped = acpUserTextPreview(emojiRun, maxChars: 5);
       expect(clipped, '🙂🙂');
+    });
+
+    test('prompt previews keep labels, list boundaries and literal code', () {
+      expect(
+        acpUserTextPreview(
+          '# Check **these**\n- `foo_bar`\n- [ref](a.md)\n- ![chart](a.png)',
+        ),
+        'Check these\nfoo_bar\nref\nchart',
+      );
+      expect(acpUserTextPreview('```text\n**literal**\n```'), '**literal**');
+      expect(
+        acpUserTextPreview('![diagram](data:image/png;base64,${'A' * 1000})'),
+        'diagram',
+      );
     });
 
     test('acpUserTextPreview stays bounded on a large single-line paste', () {

@@ -13,7 +13,6 @@ import 'acp_entry_actions.dart';
 import 'acp_inline_image.dart';
 import 'acp_inline_terminal.dart';
 import 'acp_markdown.dart';
-import 'acp_markdown_paths.dart';
 import 'acp_mcp_app_actions.dart';
 import 'acp_mcp_app_card.dart';
 import 'acp_model_change_entry.dart';
@@ -2579,7 +2578,8 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
           onOpenResource: widget.onOpenResource,
           onCopyResource: widget.onCopyResource,
           onCopyText: widget.entryActions?.onCopy,
-          onTapPath: acpPathTapHandler(widget.onTapLink),
+          onTapLink: widget.onTapLink,
+          onCopyCode: widget.onCopyCode,
           expandedPartIndices: _expandedUserPromptPartIndices(entry),
           onTogglePartExpanded:
               (
@@ -2773,7 +2773,8 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         onOpenResource: widget.onOpenResource,
         onCopyResource: widget.onCopyResource,
         onCopyText: widget.entryActions?.onCopy,
-        onTapPath: acpPathTapHandler(widget.onTapLink),
+        onTapLink: widget.onTapLink,
+        onCopyCode: widget.onCopyCode,
         expandedPartIndicesForEntry: _expandedUserPromptPartIndices,
         onTogglePartExpanded:
             (
@@ -2843,7 +2844,8 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
           onOpenResource: widget.onOpenResource,
           onCopyResource: widget.onCopyResource,
           onCopyText: widget.entryActions?.onCopy,
-          onTapPath: acpPathTapHandler(widget.onTapLink),
+          onTapLink: widget.onTapLink,
+          onCopyCode: widget.onCopyCode,
           expandedPartIndices: _expandedUserPromptPartIndices(queuedEntry),
           onTogglePartExpanded:
               (
@@ -2902,7 +2904,8 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         onOpenResource: widget.onOpenResource,
         onCopyResource: widget.onCopyResource,
         onCopyText: widget.entryActions?.onCopy,
-        onTapPath: acpPathTapHandler(widget.onTapLink),
+        onTapLink: widget.onTapLink,
+        onCopyCode: widget.onCopyCode,
         trailing: corner?.toggle,
         trailingActions: corner?.icons,
       );
