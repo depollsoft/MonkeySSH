@@ -147,7 +147,7 @@ void registerDomainServicesPushMessagingGatewayTests() {
           when(() => settings.authorizationStatus)
               .thenReturn(AuthorizationStatus.denied);
           await expectLater(
-            gateway.registerInstallation(),
+            gateway.registerInstallation(reregister: true),
             failsWith(PushSetupFailure.permissionDenied),
           );
           verify(messaging.getNotificationSettings).called(1);
@@ -158,13 +158,69 @@ void registerDomainServicesPushMessagingGatewayTests() {
 
       // Run the poll and timeout timers on the next turn. Stream events
       // and subscription cancellation still use the normal microtask queue.
-      Future<String?> registerWithoutWaiting() => runZoned(
-        gateway.registerInstallation,
+      Future<T> withoutWaiting<T>(Future<T> Function() action) => runZoned(
+        action,
         zoneSpecification: ZoneSpecification(
           createTimer: (_, parent, zone, duration, callback) =>
               parent.createTimer(zone, Duration.zero, callback),
         ),
       );
+
+      Future<String?> registerWithoutWaiting() =>
+          withoutWaiting(gateway.registerInstallation);
+
+      test(
+        'no FCM signal by the deadline preserves the late native future',
+        () async {
+          final native = Completer<void>();
+          when(messaging.register).thenAnswer((_) => native.future);
+          await expectLater(
+            registerWithoutWaiting(),
+            throwsA(
+              isA<PushSetupException>()
+                  .having(
+                    (e) => e.pendingRegistration,
+                    'native completion',
+                    same(native.future),
+                  )
+                  .having((e) => e.fcmRegistered, 'confirmed', isFalse),
+            ),
+          );
+          native.complete();
+          expect(registrations.hasListener, isFalse);
+        },
+      );
+
+      test(
+        'a stalled rollback is bounded and a retry joins the pending delete',
+        () async {
+          final pending = Completer<void>();
+          when(messaging.unregister).thenAnswer((_) => pending.future);
+          await expectLater(
+            withoutWaiting(gateway.unregisterInstallation),
+            throwsA(isA<TimeoutException>()),
+          );
+          await expectLater(
+            withoutWaiting(gateway.deleteInstallation),
+            throwsA(isA<TimeoutException>()),
+          );
+          final retry = gateway.unregisterInstallation();
+          pending.complete();
+          await retry;
+          verify(messaging.unregister).called(1);
+        },
+      );
+
+      test('a stalled APNs reissue does not hang registration', () async {
+        when(messaging.getAPNSToken).thenAnswer((_) async => null);
+        when(() => messaging.setAutoInitEnabled(true))
+            .thenAnswer((_) => Completer<void>().future);
+        await expectLater(
+          registerWithoutWaiting(),
+          failsWith(PushSetupFailure.apnsUnavailable),
+        );
+        verifyNever(messaging.register);
+      });
 
       test('one APNs retry can recover before FCM registration', () async {
         when(() => settings.authorizationStatus)

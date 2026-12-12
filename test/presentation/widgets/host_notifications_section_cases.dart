@@ -92,6 +92,31 @@ void registerPresentationWidgetsHostNotificationsSectionTests() {
       expect(controller.enableCalls, 1);
     }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
+    testWidgets('a previously enabled host shows revoked iOS permission', (
+      tester,
+    ) async {
+      final calls = answerPermissionChannel((_) async => true);
+      final controller = await _pump(
+        tester,
+        const PushNotificationState(
+          available: true,
+          loaded: true,
+          enabled: true,
+          failure: PushSetupFailure.permissionDenied,
+        ),
+      );
+      expect(
+        find.textContaining('running or closed', findRichText: true),
+        findsNothing,
+      );
+      expect(find.text('Check again'), findsOneWidget);
+      await tester.ensureVisible(find.text('Open Settings'));
+      await tester.tap(find.text('Open Settings'));
+      await tester.pump();
+      expect(calls.single.method, 'openAppSettings');
+      expect(controller.enableCalls, 0);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
     testWidgets('a failed opt-in says why and offers a retry', (tester) async {
       debugDefaultTargetPlatformOverride = TargetPlatform.android;
       addTearDown(() => debugDefaultTargetPlatformOverride = null);

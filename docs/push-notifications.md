@@ -717,8 +717,10 @@ The endpoint is `https://us-central1-monkeyssh.cloudfunctions.net/pushNotify`.
   sealing one expires within 90 days either way. Turning auto-init off and
   deleting the installation are retried separately from later syncs and across
   restarts until each succeeds, serialized with opt-in, and so is the check at
-  every start and resume. A deletion is only scheduled once FCM has registered
-  the app (iOS cannot unregister before its first check-in). A new opt-in
+  every start and resume. A failed opt-in only schedules cleanup for a
+  confirmed FCM registration. If native registration succeeds after the iOS
+  timeout, cleanup runs in the same queue and checks for a newer opt-in first.
+  A new opt-in
   cancels a pending auto-init change but finishes a pending deletion before it
   registers, and fails (to be retried) if the deletion fails again, so the old
   FID never comes back with a new device key.
@@ -885,7 +887,9 @@ in Settings → Notifications or in a MonkeyMux host's notification settings.
 Local alerts use the same system permission, so a previous denial can block
 push without another prompt. Opening iOS Settings does not opt the user in.
 After allowing notifications, retry the switch if it was off. For an existing
-opt-in, returning to MonkeySSH checks permission without prompting.
+opt-in, returning to MonkeySSH checks permission without prompting, even
+during renewal backoff. Use **Check again** if Settings is open beside
+MonkeySSH and the app never went into the background.
 
 In a diagnostics-enabled build, look for these `push` events in Settings →
 Diagnostics. Use the stage and status fields only. Never collect tokens, IDs,
@@ -898,7 +902,7 @@ tickets, notification contents or raw errors.
 | `installation_failed` at `fcm_register` or `fcm_callback` | The native call and its FID event must both finish within 30 seconds. A cached FID alone cannot establish APNs readiness. |
 | `app_check_failed` | Distinguish provider activation from limited-use attestation. Debug uses the debug provider. Distribution uses App Attest with DeviceCheck fallback on unsupported devices. |
 | `callable_failed` | Check transport, HTTP rejection (including App Check rejection), or a malformed success response. |
-| `fcm_check_failed`, `ticket_refresh_failed`, `ticket_refreshed` | A failed check of a current ticket retries on a foreground sync after a minute. A failed renewal keeps the keys and retries with backoff. After permission denial the app checks again when it returns to the foreground. |
+| `fcm_check_failed`, `ticket_refresh_failed`, `ticket_refreshed` | A failed check of a current ticket retries on foreground syncs. Checks and ticket renewals back off independently from one minute to one hour. Failed renewals keep the keys. After permission denial the app checks again when it returns to the foreground. |
 | `opt_in`, `host_register` | Device setup succeeded. Check that the intended MonkeyMux session attached, the event kind is enabled and presence allows a push. |
 
 For a release check, compare the signed app's bundle ID, team, Firebase plist,

@@ -30,6 +30,12 @@ class _FakeController extends PushNotificationController {
   }
 
   @override
+  Future<void> recheckPermission() async {
+    calls.add('recheckPermission');
+    state = state.copyWith(clearFailure: true);
+  }
+
+  @override
   Future<void> disable() async {
     calls.add('disable');
     state = state.copyWith(enabled: false);
@@ -200,10 +206,38 @@ void registerPresentationWidgetsPushNotificationSettingsSectionTests() {
           expect(controller.calls, isEmpty);
           final tile = find.byKey(const ValueKey('push-settings-enabled'));
           expect(tester.widget<SwitchListTile>(tile).value, enabled);
+          if (enabled) {
+            await tester.tap(find.text('Check again'));
+            await tester.pumpAndSettle();
+            expect(controller.calls, ['recheckPermission']);
+            expect(find.text('Open Settings'), findsNothing);
+            final testTile = find.byKey(const ValueKey('push-settings-test'));
+            expect(tester.widget<ListTile>(testTile).enabled, isTrue);
+          } else {
+            expect(find.text('Check again'), findsNothing);
+          }
         },
         variant: TargetPlatformVariant.only(TargetPlatform.iOS),
       );
     }
+
+    testWidgets('an enabled device explains which step is retrying', (
+      tester,
+    ) async {
+      await _pump(
+        tester,
+        available: true,
+        state: const PushNotificationState(
+          available: true,
+          enabled: true,
+          loaded: true,
+          failure: PushSetupFailure.appCheckFailed,
+        ),
+      );
+      expect(find.textContaining('could not verify'), findsOneWidget);
+      expect(find.textContaining('retry automatically'), findsOneWidget);
+      expect(find.text('Open Settings'), findsNothing);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
     testWidgets('hosts can be turned off one by one', (tester) async {
       final controller = await _pump(

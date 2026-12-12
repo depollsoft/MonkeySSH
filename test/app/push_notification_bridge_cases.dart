@@ -101,7 +101,10 @@ class _Gateway implements PushMessagingGateway {
   Future<void> deleteInstallation() async {}
 
   @override
-  Future<String?> registerInstallation() async => null;
+  Future<bool> hasPermission() async => false;
+
+  @override
+  Future<String?> registerInstallation({bool reregister = false}) async => null;
 
   @override
   Future<PushRegistration> register({

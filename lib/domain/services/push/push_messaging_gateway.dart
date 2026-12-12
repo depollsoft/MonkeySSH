@@ -65,7 +65,15 @@ enum PushSetupFailure {
 /// Thrown by [PushMessagingGateway] with a coarse [failure].
 class PushSetupException implements Exception {
   /// Creates an exception.
-  const PushSetupException(this.failure, {this.fcmRegistered = false});
+  const PushSetupException(
+    this.failure, {
+    this.fcmRegistered = false,
+    this.pendingRegistration,
+  });
+
+  /// An iOS registration still running after a failed opt-in. Only a later
+  /// success requires cleanup. No FID or token is carried here.
+  final Future<void>? pendingRegistration;
 
   /// FCM confirmed registration but the other half of the handshake failed.
   /// An unsuccessful opt-in still has to unregister in this case.
@@ -83,13 +91,17 @@ abstract interface class PushMessagingGateway {
   /// Asks the user for notification permission.
   Future<bool> requestPermission();
 
+  /// Reads system authorization without prompting.
+  Future<bool> hasPermission();
+
   /// Turns FCM auto-init on or off. Off means no registration until asked
   /// for.
   Future<void> setAutoInitEnabled({required bool enabled});
 
   /// Registers this app instance with FCM and returns its Firebase
   /// Installation ID (FID), which the function sends to. Contacts FCM.
-  Future<String?> registerInstallation();
+  /// With [reregister], drop a refused cached registration after preflight.
+  Future<String?> registerInstallation({bool reregister = false});
 
   /// Unregisters this app instance from FCM, so sends to its FID fail until
   /// it registers again.
@@ -179,26 +191,42 @@ class FirebasePushMessagingGateway implements PushMessagingGateway {
   }
 
   @override
-  Future<void> setAutoInitEnabled({required bool enabled}) =>
-      _messaging.setAutoInitEnabled(enabled);
+  Future<bool> hasPermission() async {
+    final settings = await _messaging.getNotificationSettings().timeout(
+      _registrationTimeout,
+    );
+    return settings.authorizationStatus == AuthorizationStatus.authorized ||
+        settings.authorizationStatus == AuthorizationStatus.provisional;
+  }
 
   @override
-  Future<String?> registerInstallation() async {
+  Future<void> setAutoInitEnabled({required bool enabled}) {
+    final request = _messaging.setAutoInitEnabled(enabled);
+    return defaultTargetPlatform == TargetPlatform.iOS
+        ? request.timeout(_registrationTimeout)
+        : request;
+  }
+
+  @override
+  Future<String?> registerInstallation({bool reregister = false}) async {
     final ios = defaultTargetPlatform == TargetPlatform.iOS;
     var stage = 'permission_check';
     var fcmRegistered = false;
+    Future<void>? native;
     try {
       if (ios) {
         // Permission may have changed since opt-in. Never prompt on resume.
-        final settings = await _messaging.getNotificationSettings().timeout(
-          _registrationTimeout,
-        );
-        if (settings.authorizationStatus == AuthorizationStatus.denied ||
-            settings.authorizationStatus == AuthorizationStatus.notDetermined) {
+        if (!await hasPermission()) {
           throw const PushSetupException(PushSetupFailure.permissionDenied);
         }
         stage = 'apns';
         await _waitForApns();
+      }
+      if (reregister) {
+        // A refused FID must not be served from cache, but do not unregister
+        // when the replacement cannot even start.
+        stage = 'fcm_unregister';
+        await unregisterInstallation();
       }
       stage = 'fcm_register';
       // On iOS either the event or native completion can arrive first.
@@ -208,7 +236,8 @@ class FirebasePushMessagingGateway implements PushMessagingGateway {
         return fid;
       });
       final fid = await registerForFid(events, () async {
-        await _messaging.register();
+        native = _messaging.register();
+        await native;
         fcmRegistered = true;
         stage = 'fcm_callback';
       }, timeout: _registrationTimeout);
@@ -236,6 +265,9 @@ class FirebasePushMessagingGateway implements PushMessagingGateway {
             ? PushSetupFailure.apnsUnavailable
             : PushSetupFailure.tokenUnavailable,
         fcmRegistered: ios && fcmRegistered,
+        pendingRegistration: ios && !fcmRegistered && stage == 'fcm_register'
+            ? native
+            : null,
       );
     }
   }
@@ -259,16 +291,29 @@ class FirebasePushMessagingGateway implements PushMessagingGateway {
     throw const PushSetupException(PushSetupFailure.apnsUnavailable);
   }
 
+  // Firebase queues deletion behind registration on iOS. A timed-out call
+  // still owns that queue. Join it on retry so a new opt-in cannot pass it.
+  Future<void>? _unregistering;
+
   @override
-  Future<void> unregisterInstallation() => _messaging.unregister();
+  Future<void> unregisterInstallation() {
+    if (defaultTargetPlatform != TargetPlatform.iOS) {
+      return _messaging.unregister();
+    }
+    final request = _unregistering ??= _messaging.unregister().whenComplete(() {
+      _unregistering = null;
+    });
+    return request.timeout(_registrationTimeout);
+  }
 
   @override
   Future<void> deleteInstallation() async {
     // Deleting the installation is what retires the FID; unregistering first
     // only stops FCM sooner, and fails harmlessly when nothing is registered.
     try {
-      await _messaging.unregister();
+      await unregisterInstallation();
     } on Object catch (error) {
+      if (_unregistering != null) rethrow;
       _log.debug(
         'push',
         'fcm_unregister_skipped',

@@ -429,6 +429,8 @@ class PushNotificationController extends Notifier<PushNotificationState> {
   StreamSubscription<String>? _registrations;
   bool _disposed = false;
   DateTime? _retryFcmCheckAt;
+  int _checkFailures = 0;
+  PushSetupFailure? _lastRefreshFailure;
   bool _refreshNeeded = false;
   // A ticket a host reported as refused; it is not offered again.
   String? _refusedTicket;
@@ -439,9 +441,8 @@ class PushNotificationController extends Notifier<PushNotificationState> {
   bool _unregisterPending = false;
   bool _autoInitDisablePending = false;
   DateTime? _lastUnregisterAttempt;
-  // Whether FCM registered this app instance this run or a previous one; an
-  // unregistration only makes sense then (iOS cannot unregister before its
-  // first check-in).
+  // Only retire a confirmed registration. A failed permission prompt or
+  // missing APNs token must not schedule installation deletion.
   bool _fcmRegistered = false;
 
   @override
@@ -663,6 +664,9 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       scheduleSync();
       return null;
     } on PushSetupException catch (error) {
+      if (error.pendingRegistration case final pending?) {
+        unawaited(_retireLateRegistration(pending));
+      }
       await _discardLocalRegistration();
       _log.warning(
         _diagnosticsCategory,
@@ -686,10 +690,27 @@ class PushNotificationController extends Notifier<PushNotificationState> {
     }
   });
 
-  Future<String> _currentFid() async {
+  // A Dart timeout cannot cancel a native registration. Queue its eventual
+  // success behind rollback and any newer opt-in. A new opt-in owns the FID.
+  Future<void> _retireLateRegistration(Future<void> pending) async {
+    try {
+      await pending;
+    } on Object {
+      return;
+    }
+    if (_disposed) return;
+    await _operations.run(() async {
+      if (_disposed || state.enabled) return;
+      _fcmRegistered = true;
+      await _retireRegistration(deleteInstallation: false);
+      _restartHeartbeat();
+    });
+  }
+
+  Future<String> _currentFid({bool reregister = false}) async {
     final String? fid;
     try {
-      fid = await _gateway.registerInstallation();
+      fid = await _gateway.registerInstallation(reregister: reregister);
     } on PushSetupException catch (error) {
       _fcmRegistered |= error.fcmRegistered;
       rethrow;
@@ -752,9 +773,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
         fields: {'errorType': error.runtimeType},
       );
     }
-    // Without a registration there is nothing to undo, and on iOS the call
-    // fails until FCM has checked in, so it would be retried forever. A
-    // pending unregistration means one existed when it was scheduled.
+    // A pending unregistration means one existed when it was scheduled.
     var unregistered = true;
     if (_fcmRegistered || _unregisterPending) {
       try {
@@ -792,6 +811,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
   /// other Firebase SDKs share.
   Future<void> _discardLocalRegistration() async {
     await _retireRegistration(deleteInstallation: false);
+    _restartHeartbeat();
     await _clearNotificationContext();
     try {
       await _store.clear();
@@ -860,6 +880,8 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       }
       _secrets = null;
       _retryFcmCheckAt = null;
+      _checkFailures = 0;
+      _lastRefreshFailure = null;
       _refreshNeeded = false;
       _refreshNeedsReregistration = false;
       _refreshFailures = 0;
@@ -1065,7 +1087,10 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       if (outcome == PushTestOutcome.registrationRejected) {
         // The host dropped the ticket; fetch a new one and register again.
         _registered.remove(_keyOf(link));
-        _requestRefresh(reregister: result.result == 'unregistered');
+        _requestRefresh(
+          reregister: result.result == 'unregistered',
+          force: true,
+        );
       }
       return outcome;
     } on Object catch (error) {
@@ -1159,16 +1184,34 @@ class PushNotificationController extends Notifier<PushNotificationState> {
 
   /// Registers with FCM and re-registers with the function when the FID
   /// changed or the ticket is due for renewal.
-  Future<void> _reconcileRegistration() async {
+  Future<void> _reconcileRegistration() => _operations.run(() async {
+    if (_disposed || _optingOut || !state.enabled) return;
     final secrets = _secrets;
-    if (!state.enabled || secrets == null || !secrets.isRegistered) return;
+    if (secrets == null || !secrets.isRegistered) return;
     _retryFcmCheckAt = null;
-    if (_refreshNeeded && defaultTargetPlatform == TargetPlatform.iOS) {
-      // Resumes must respect an outstanding renewal's backoff. Returning
-      // from Settings after fixing permission can retry immediately.
-      await _maybeRefresh(
-        force: state.failure == PushSetupFailure.permissionDenied,
-      );
+    final ios = defaultTargetPlatform == TargetPlatform.iOS;
+    if (_refreshNeeded && ios) {
+      // A resume queued during renewal observes its final result. Backoff
+      // limits attestations, but Settings can change permission at any time.
+      if (_waitingToRefresh) {
+        try {
+          final allowed = await _gateway.hasPermission();
+          if (_disposed) return;
+          state = state.copyWith(
+            failure: allowed
+                ? _lastRefreshFailure
+                : PushSetupFailure.permissionDenied,
+          );
+        } on Object catch (error) {
+          _log.warning(
+            _diagnosticsCategory,
+            'permission_check_failed',
+            fields: {'errorType': error.runtimeType},
+          );
+        }
+      } else {
+        unawaited(_maybeRefresh());
+      }
       return;
     }
     final issuedAt = secrets.ticketIssuedAt;
@@ -1181,17 +1224,13 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       return;
     }
     try {
-      // Serialized with disable(), so a resume can never register with FCM
-      // again after an opt-out has deleted the installation.
-      await _operations.run(() async {
-        if (!state.enabled || _optingOut) return;
-        final fid = await _currentFid();
-        if (_fingerprint(fid) != _secrets?.tokenFingerprint) {
-          _requestRefresh();
-        } else if (!_disposed && state.failure != null && !_refreshNeeded) {
-          state = state.copyWith(clearFailure: true);
-        }
-      });
+      final fid = await _currentFid();
+      _checkFailures = 0;
+      if (_fingerprint(fid) != _secrets?.tokenFingerprint) {
+        _requestRefresh();
+      } else if (!_disposed && state.failure != null && !_refreshNeeded) {
+        state = state.copyWith(clearFailure: true);
+      }
     } on Object catch (error) {
       _log.warning(
         _diagnosticsCategory,
@@ -1201,58 +1240,67 @@ class PushNotificationController extends Notifier<PushNotificationState> {
           if (error is PushSetupException) 'failure': error.failure.name,
         },
       );
-      if (!_disposed &&
-          state.enabled &&
-          defaultTargetPlatform == TargetPlatform.iOS) {
+      if (!_disposed && ios) {
         final failure = error is PushSetupException
             ? error.failure
             : PushSetupFailure.tokenUnavailable;
         state = state.copyWith(failure: failure);
-        // A fresh ticket only needs its FID checked. Retrying the callable
-        // here would spend an attestation even if nothing changed.
+        // A current ticket only needs an FID check, not a new attestation.
         if (failure != PushSetupFailure.permissionDenied) {
-          _retryFcmCheckAt = _now().add(pushRegistrationRetryInterval);
+          _retryFcmCheckAt = _now().add(_retryDelay(++_checkFailures));
         }
       }
+    }
+  });
+
+  /// Re-checks an existing opt-in when iPad Settings is alongside the app
+  /// and restoring system permission did not trigger a background transition.
+  Future<void> recheckPermission() async {
+    if (state.enabled && state.failure == PushSetupFailure.permissionDenied) {
+      await _reconcileRegistration();
     }
   }
 
   /// Marks the registration for renewal and tries now. A failure is retried
   /// from later syncs, at most once per [pushRegistrationRetryInterval].
-  void _requestRefresh({bool reregister = false}) {
-    final pending = _refreshNeeded;
+  void _requestRefresh({bool reregister = false, bool force = false}) {
+    final newRequest =
+        !_refreshNeeded || (reregister && !_refreshNeedsReregistration);
     _retryFcmCheckAt = null;
     _refreshNeeded = true;
     _refreshNeedsReregistration |= reregister;
     unawaited(
       _maybeRefresh(
-        force: !pending || defaultTargetPlatform != TargetPlatform.iOS,
+        force:
+            force || newRequest || defaultTargetPlatform != TargetPlatform.iOS,
       ),
     );
   }
 
+  bool get _waitingToRefresh {
+    final last = _lastRefreshAttempt;
+    return _refreshFailures > 0 &&
+        last != null &&
+        _now().difference(last) < _retryDelay(_refreshFailures);
+  }
+
   Future<void> _maybeRefresh({bool force = false}) async {
     if (!_refreshNeeded || _refreshRunning || _disposed) return;
-    final last = _lastRefreshAttempt;
-    if (!force && last != null && _now().difference(last) < _refreshDelay()) {
-      return;
-    }
+    if (!force && _waitingToRefresh) return;
     _refreshRunning = true;
-    _lastRefreshAttempt = _now();
-    try {
-      await _operations.run(() async {
-        if (!state.enabled || _optingOut) return;
+    // Publish success or failure and release the running flag inside the
+    // queue so a pending foreground check cannot observe a half-finished run.
+    await _operations.run(() async {
+      try {
+        if (_disposed || !state.enabled || _optingOut) return;
         final reregister = _refreshNeedsReregistration;
-        if (reregister) {
-          // FCM says the FID is not registered. Unregister first so register()
-          // contacts FCM instead of reporting the cached registration; if that
-          // fails, retry later rather than seal the dead FID again.
-          await _gateway.unregisterInstallation();
-        }
-        await _registerFid(await _currentFid());
-        _refreshNeeded = false;
-        _refreshNeedsReregistration = false;
+        final fid = await _currentFid(reregister: reregister);
+        if (reregister) _refreshNeedsReregistration = false;
+        await _registerFid(fid);
+        _refreshNeeded = _refreshNeedsReregistration;
         _refreshFailures = 0;
+        _checkFailures = 0;
+        _lastRefreshFailure = null;
         if (!_disposed && state.failure != null) {
           state = state.copyWith(clearFailure: true);
         }
@@ -1261,39 +1309,40 @@ class PushNotificationController extends Notifier<PushNotificationState> {
           'ticket_refreshed',
           fields: {'reregistered': reregister},
         );
-      });
-      if (!_refreshNeeded) scheduleSync();
-    } on Object catch (error) {
-      _refreshFailures++;
-      _log.warning(
-        _diagnosticsCategory,
-        'ticket_refresh_failed',
-        fields: {
-          'errorType': error.runtimeType,
-          'failures': _refreshFailures,
-          if (error is PushSetupException) 'failure': error.failure.name,
-        },
-      );
-      if (!_disposed &&
-          state.enabled &&
-          defaultTargetPlatform == TargetPlatform.iOS) {
-        state = state.copyWith(
-          failure: error is PushSetupException
-              ? error.failure
-              : PushSetupFailure.registrationFailed,
+      } on Object catch (error) {
+        final failure = error is PushSetupException
+            ? error.failure
+            : PushSetupFailure.registrationFailed;
+        if (failure != PushSetupFailure.permissionDenied) {
+          _lastRefreshAttempt = _now();
+          _lastRefreshFailure = failure;
+          _refreshFailures++;
+        }
+        _log.warning(
+          _diagnosticsCategory,
+          'ticket_refresh_failed',
+          fields: {
+            'errorType': error.runtimeType,
+            'failures': _refreshFailures,
+            if (error is PushSetupException) 'failure': error.failure.name,
+          },
         );
+        if (!_disposed &&
+            state.enabled &&
+            defaultTargetPlatform == TargetPlatform.iOS) {
+          state = state.copyWith(failure: failure);
+        }
+      } finally {
+        _refreshRunning = false;
       }
-    } finally {
-      _refreshRunning = false;
-    }
+    });
+    if (!_refreshNeeded) scheduleSync();
   }
 
-  /// Delay before the next renewal attempt: doubles per failure, capped.
-  Duration _refreshDelay() {
-    if (_refreshFailures <= 1) return pushRegistrationRetryInterval;
+  /// Both FID checks and renewals double their delay per failure, capped.
+  Duration _retryDelay(int failures) {
     final doubled =
-        pushRegistrationRetryInterval *
-        (1 << (_refreshFailures - 1).clamp(0, 10));
+        pushRegistrationRetryInterval * (1 << (failures - 1).clamp(0, 10));
     return doubled > pushRegistrationRetryMax
         ? pushRegistrationRetryMax
         : doubled;
@@ -1376,6 +1425,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
     } else if (_foreground &&
         _retryFcmCheckAt != null &&
         !now.isBefore(_retryFcmCheckAt!)) {
+      _retryFcmCheckAt = null;
       unawaited(_reconcileRegistration());
     }
 
@@ -1628,8 +1678,12 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       );
       if (stale) {
         // The host remembers that the function refused this ticket.
+        final firstRefusal = _refusedTicket != secrets.ticket;
         _refusedTicket = secrets.ticket;
-        _requestRefresh(reregister: result.result == 'token_unregistered');
+        _requestRefresh(
+          reregister: result.result == 'token_unregistered',
+          force: firstRefusal,
+        );
         return false;
       }
       final deviceId = secrets.deviceId;

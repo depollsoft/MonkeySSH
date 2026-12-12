@@ -282,7 +282,15 @@ class PushSetupFailureText extends ConsumerWidget {
         defaultTargetPlatform != TargetPlatform.iOS) {
       return Text(
         enabled
-            ? 'Push registration could not be refreshed. MonkeySSH will retry automatically.'
+            ? switch (failure) {
+                PushSetupFailure.appCheckFailed =>
+                  'MonkeySSH could not verify this app. Check your connection '
+                      'and update MonkeySSH if this continues. Verification will retry automatically.',
+                PushSetupFailure.apnsUnavailable =>
+                  'Apple push registration is unavailable. Check your '
+                      'connection. MonkeySSH will retry automatically.',
+                _ => 'MonkeySSH could not confirm push registration. It will retry automatically.',
+              }
             : pushSetupFailureMessage(failure),
         style: style,
       );
@@ -296,11 +304,24 @@ class PushSetupFailureText extends ConsumerWidget {
               : 'Allow notifications for MonkeySSH in Settings, then return here and try again.',
           style: style,
         ),
-        TextButton(
-          onPressed: () => unawaited(
-            ref.read(appPermissionServiceProvider).openAppSettings(),
-          ),
-          child: const Text('Open Settings'),
+        Wrap(
+          children: [
+            TextButton(
+              onPressed: () => unawaited(
+                ref.read(appPermissionServiceProvider).openAppSettings(),
+              ),
+              child: const Text('Open Settings'),
+            ),
+            if (enabled)
+              TextButton(
+                onPressed: () => unawaited(
+                  ref
+                      .read(pushNotificationControllerProvider.notifier)
+                      .recheckPermission(),
+                ),
+                child: const Text('Check again'),
+              ),
+          ],
         ),
       ],
     );
