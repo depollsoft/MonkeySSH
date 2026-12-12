@@ -43,10 +43,16 @@ void main() {
     String method = 'GET',
     Uri? from,
     String? host,
+    String? destination,
   }) async {
     final request = await client.openUrl(method, uri);
     if (from != null) request.headers.set('Referer', from.toString());
     if (host != null) request.headers.host = host;
+    if (destination != null) {
+      request.headers
+        ..set('Origin', 'null')
+        ..set('Sec-Fetch-Dest', destination);
+    }
     final response = await request.close();
     final bytes = await response.expand((chunk) => chunk).toList();
     return (
@@ -114,6 +120,91 @@ void main() {
       expect(
         windows.remotePath(windows.entry.resolve('..%5Coutside.html')),
         isNull,
+      );
+    },
+  );
+
+  test('permits inline and local scripts without opening network or storage access', () async {
+    final html = await fetch(entry);
+    final policy = html.headers.value('content-security-policy');
+    expect(policy, contains('sandbox allow-scripts;'));
+    expect(policy, contains("script-src ${entry.origin} 'unsafe-inline';"));
+    expect(policy, contains("connect-src 'none'"));
+    expect(policy, isNot(contains('allow-same-origin')));
+    for (final name in ['app.js', 'module.mjs']) {
+      final script = entry.resolve(name);
+      sftp.writeFile('$root/$name', utf8.encode('document.title = "Loaded"'));
+      final loaded = await fetch(script, destination: 'script');
+      expect(loaded.status, 200);
+      expect(loaded.headers.contentType?.mimeType, 'text/javascript');
+      expect(loaded.headers.value('Access-Control-Allow-Origin'), 'null');
+      final xhr = await fetch(script, destination: 'empty');
+      expect(xhr.headers.value('Access-Control-Allow-Origin'), isNull);
+    }
+    expect(
+      (await fetch(
+        entry,
+        destination: 'script',
+      )).headers.value('Access-Control-Allow-Origin'),
+      isNull,
+    );
+  });
+
+  test('saved files preserve declared encodings and only rooted HTML attributes change', () async {
+    const source =
+        '<meta charset=windows-1252>café\r\n<img src="/logo.png"><a href="//example.org/">é</a>';
+    sftp
+      ..writeFile(page, latin1.encode(source))
+      ..writeFile(
+        '$root/styles/base.css',
+        latin1.encode('@charset "windows-1252"; /* café */'),
+      );
+    final saved = await SftpHtmlPreviewServer.start(
+      sftp: sftp,
+      remotePath: page,
+      maxBytes: 1024,
+    );
+    addTearDown(saved.close);
+    final html = await fetch(saved.entry);
+    expect(html.headers.contentType?.charset, isNull);
+    expect(
+      latin1.decode(html.bytes),
+      source.replaceFirst('/logo.png', saved.entry.resolve('logo.png').path),
+    );
+    final css = await fetch(saved.entry.resolve('styles/base.css'));
+    expect(css.headers.contentType?.charset, isNull);
+    expect(latin1.decode(css.bytes), contains('café'));
+  });
+
+  test(
+    'nested draft resolves parent assets and does not escape the original site',
+    () async {
+      final preview = await SftpHtmlPreviewServer.start(
+        sftp: sftp,
+        siteRoot: root,
+        remotePath: '$root/docs/index.html',
+        maxBytes: 100,
+        draft: '<img src="/logo.png">',
+      );
+      addTearDown(preview.close);
+      expect(preview.entry.pathSegments.skip(1), ['docs', 'index.html']);
+      final draft = await fetch(preview.entry);
+      expect(draft.headers.contentType?.charset, 'utf-8');
+      final image = preview.entry.resolve('../logo.png');
+      expect(utf8.decode(draft.bytes), contains(image.path));
+      expect((await fetch(image)).bytes, [0, 1, 255]);
+      expect(
+        (await fetch(preview.entry.resolve('../../secret.html'))).status,
+        403,
+      );
+      await expectLater(
+        SftpHtmlPreviewServer.start(
+          sftp: sftp,
+          siteRoot: root,
+          remotePath: '/home/demo/another/index.html',
+          maxBytes: 100,
+        ),
+        throwsArgumentError,
       );
     },
   );

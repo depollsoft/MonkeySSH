@@ -4,6 +4,7 @@ import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as path;
+import 'package:url_launcher/url_launcher.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
 import '../../domain/services/sftp_html_preview_server.dart';
@@ -19,24 +20,29 @@ class RemoteHtmlPreview extends ConsumerStatefulWidget {
     required this.sftp,
     required this.remotePath,
     required this.edit,
-    this.fragment,
     super.key,
-  }) : draft = null;
+  }) : draft = null,
+       siteRoot = null,
+       fragment = null;
 
   /// Previews unsaved HTML without opening another editor.
   const RemoteHtmlPreview.editor({
     required this.sftp,
     required this.remotePath,
     required this.draft,
+    this.siteRoot,
+    this.fragment,
     super.key,
-  }) : edit = null,
-       fragment = null;
+  }) : edit = null;
 
   /// The browser's existing SFTP channel.
   final SftpClient sftp;
 
   /// Entry document on the host.
   final String remotePath;
+
+  /// Folder where the preview began, when editing a linked document.
+  final String? siteRoot;
 
   /// Initial anchor for a link from Markdown.
   final String? fragment;
@@ -61,6 +67,7 @@ class _RemoteHtmlPreviewState extends ConsumerState<RemoteHtmlPreview> {
   bool _canGoForward = false;
   bool _loading = true;
   bool _editing = false;
+  bool _confirmingLink = false;
 
   @override
   void initState() {
@@ -82,6 +89,7 @@ class _RemoteHtmlPreviewState extends ConsumerState<RemoteHtmlPreview> {
         remotePath: widget.remotePath,
         maxBytes: maxSftpPreviewBytes,
         draft: widget.draft,
+        siteRoot: widget.siteRoot,
       );
       if (!mounted) {
         await server.close();
@@ -89,7 +97,8 @@ class _RemoteHtmlPreviewState extends ConsumerState<RemoteHtmlPreview> {
       }
       _server = server;
       final controller = WebViewController();
-      await controller.setJavaScriptMode(JavaScriptMode.disabled);
+      // The server's sandbox permits inline and local scripts only.
+      await controller.setJavaScriptMode(JavaScriptMode.unrestricted);
       await controller.setNavigationDelegate(
         NavigationDelegate(
           onNavigationRequest: (request) {
@@ -97,17 +106,16 @@ class _RemoteHtmlPreviewState extends ConsumerState<RemoteHtmlPreview> {
               return NavigationDecision.navigate;
             }
             final uri = Uri.tryParse(request.url);
-            if (mounted && uri != null && server.owns(uri)) {
-              return NavigationDecision.navigate;
+            if (!mounted || controller != _controller || uri == null) {
+              return NavigationDecision.prevent;
             }
-            if (mounted && request.isMainFrame) {
-              ScaffoldMessenger.of(context).showSnackBar(
-                const SnackBar(
-                  content: Text(
-                    'This preview only opens files in the SFTP folder.',
-                  ),
-                ),
-              );
+            if (server.owns(uri)) return NavigationDecision.navigate;
+            if (request.isMainFrame &&
+                (uri.scheme == 'https' || uri.scheme == 'http') &&
+                uri.host.isNotEmpty &&
+                uri.userInfo.isEmpty &&
+                !request.url.contains(server.entry.pathSegments.first)) {
+              unawaited(_confirmExternalLink(uri));
             }
             return NavigationDecision.prevent;
           },
@@ -145,6 +153,43 @@ class _RemoteHtmlPreviewState extends ConsumerState<RemoteHtmlPreview> {
       if (mounted) {
         setState(() => _error = 'Could not start the embedded browser.');
       }
+    }
+  }
+
+  // Script redirects and tapped links reach the same delegate. Show the
+  // full destination and require a user action before leaving the preview.
+  Future<void> _confirmExternalLink(Uri uri) async {
+    if (_confirmingLink || ModalRoute.of(context)?.isCurrent != true) return;
+    _confirmingLink = true;
+    try {
+      final open = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('Open in browser?'),
+          content: SingleChildScrollView(child: SelectableText(uri.toString())),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('Open'),
+            ),
+          ],
+        ),
+      );
+      if (!mounted || open != true) return;
+      if (await launchUrl(uri, mode: LaunchMode.externalApplication)) return;
+    } on Exception {
+      // Some devices have no browser registered for this URL.
+    } finally {
+      _confirmingLink = false;
+    }
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Could not open this link.')),
+      );
     }
   }
 

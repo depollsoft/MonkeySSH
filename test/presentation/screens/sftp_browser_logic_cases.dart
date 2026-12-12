@@ -645,27 +645,31 @@ void registerPresentationScreensSftpBrowserLogicTests() {
       );
     });
 
-    test('HTML preview follows embedded browser platform support', () {
-      addTearDown(() => debugDefaultTargetPlatformOverride = null);
-      for (final platform in TargetPlatform.values) {
-        debugDefaultTargetPlatformOverride = platform;
-        final supported = const {
-          TargetPlatform.android,
-          TargetPlatform.iOS,
-          TargetPlatform.macOS,
-        }.contains(platform);
-        for (final name in ['page.HTML', 'report.htm']) {
-          expect(
-            resolveSftpFileTapIntent(isDirectory: false, filename: name),
-            supported ? SftpFileTapIntent.previewHtml : SftpFileTapIntent.edit,
-          );
-          expect(
-            resolveSftpFileTapIntent(isDirectory: true, filename: name),
-            SftpFileTapIntent.navigate,
-          );
+    test(
+      'HTML opens as source, with preview available on WebView platforms',
+      () {
+        addTearDown(() => debugDefaultTargetPlatformOverride = null);
+        for (final platform in TargetPlatform.values) {
+          debugDefaultTargetPlatformOverride = platform;
+          final supported = const {
+            TargetPlatform.android,
+            TargetPlatform.iOS,
+            TargetPlatform.macOS,
+          }.contains(platform);
+          for (final name in ['page.HTML', 'report.htm']) {
+            expect(canPreviewSftpHtml(name), supported);
+            expect(
+              resolveSftpFileTapIntent(isDirectory: false, filename: name),
+              SftpFileTapIntent.edit,
+            );
+            expect(
+              resolveSftpFileTapIntent(isDirectory: true, filename: name),
+              SftpFileTapIntent.navigate,
+            );
+          }
         }
-      }
-    });
+      },
+    );
 
     test('resolves other file taps as edit', () {
       expect(

@@ -500,6 +500,9 @@ String? describeSftpEditorCapabilities(String filename) {
   if (isMarkdownFileName(trimmed)) {
     return 'Markdown · syntax + preview';
   }
+  if (canPreviewSftpHtml(trimmed)) {
+    return 'HTML · syntax + preview';
+  }
   final language = detectLanguageFromFilename(trimmed);
   if (language == null || language == 'plaintext') {
     return null;
@@ -592,9 +595,6 @@ enum SftpFileTapIntent {
   /// Open a tapped Markdown file rendered, with Edit one tap away.
   readMarkdown,
 
-  /// Render a static HTML site over the current SFTP connection.
-  previewHtml,
-
   /// Open a tapped file in the editor.
   edit,
 }
@@ -613,7 +613,6 @@ SftpFileTapIntent resolveSftpFileTapIntent({
     case SftpPreviewKind.video:
       return SftpFileTapIntent.previewVideo;
     case null:
-      if (canPreviewSftpHtml(filename)) return SftpFileTapIntent.previewHtml;
       return isMarkdownFileName(filename)
           ? SftpFileTapIntent.readMarkdown
           : SftpFileTapIntent.edit;

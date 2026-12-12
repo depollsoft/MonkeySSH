@@ -5,6 +5,7 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
+import 'package:html/parser.dart' as html;
 import 'package:mime/mime.dart';
 import 'package:path/path.dart' as path;
 
@@ -18,6 +19,7 @@ class SftpHtmlPreviewServer {
     this._server,
     this._sftp,
     this._document,
+    this._siteRoot,
     this._maxBytes,
     this._draft,
   ) {
@@ -29,29 +31,44 @@ class SftpHtmlPreviewServer {
       scheme: 'http',
       host: _server.address.address,
       port: _server.port,
-      pathSegments: [token, path.posix.basename(_document)],
+      pathSegments: [
+        token,
+        ...path.posix.relative(_document, from: _siteRoot).split('/'),
+      ],
     );
     _server.listen((request) => unawaited(_handle(request)));
   }
 
   /// Binds only to loopback. [draft] shadows the entry file in the editor,
-  /// including when the file has never been saved.
+  /// including when the file has never been saved. [siteRoot] keeps links
+  /// relative to the same site when editing a nested page.
   static Future<SftpHtmlPreviewServer> start({
     required SftpClient sftp,
     required String remotePath,
     required int maxBytes,
     String? draft,
-  }) async => SftpHtmlPreviewServer._(
-    await HttpServer.bind(InternetAddress.loopbackIPv4, 0),
-    sftp,
-    remotePath,
-    maxBytes,
-    draft,
-  );
+    String? siteRoot,
+  }) async {
+    final root = siteRoot ?? parentSftpPath(remotePath);
+    if (!path.posix.isWithin(root, remotePath)) {
+      throw ArgumentError(
+        'The preview document must be inside its site folder.',
+      );
+    }
+    return SftpHtmlPreviewServer._(
+      await HttpServer.bind(InternetAddress.loopbackIPv4, 0),
+      sftp,
+      remotePath,
+      root,
+      maxBytes,
+      draft,
+    );
+  }
 
   final HttpServer _server;
   final SftpClient _sftp;
   final String _document;
+  final String _siteRoot;
   final int _maxBytes;
   final String? _draft;
   bool _closed = false;
@@ -95,7 +112,7 @@ class SftpHtmlPreviewServer {
         )) {
       return null;
     }
-    final target = joinRemotePath(parentSftpPath(_document), parts.join('/'));
+    final target = joinRemotePath(_siteRoot, parts.join('/'));
     if (target != _document && parts.any((part) => part.startsWith('.'))) {
       return null;
     }
@@ -105,16 +122,20 @@ class SftpHtmlPreviewServer {
   Future<void> _handle(HttpRequest request) async {
     final response = request.response;
     try {
+      // Run local scripts in an opaque sandbox. No fetch/XHR, remote
+      // subresources, frames, form submissions or access to origin storage.
+      final origin = entry.origin;
       response.headers
         ..set('Cache-Control', 'no-store')
         ..set('Referrer-Policy', 'same-origin')
         ..set('X-Content-Type-Options', 'nosniff')
-        ..set('Cross-Origin-Resource-Policy', 'same-origin')
         ..set(
           'Content-Security-Policy',
-          "default-src 'none'; base-uri 'self'; form-action 'none'; "
-              "frame-ancestors 'none'; style-src 'self' 'unsafe-inline'; "
-              "img-src 'self' data:; font-src 'self' data:; media-src 'self'",
+          "sandbox allow-scripts; default-src 'none'; frame-ancestors 'none'; "
+              "base-uri $origin; form-action 'none'; connect-src 'none'; "
+              "script-src $origin 'unsafe-inline'; worker-src 'none'; "
+              "style-src $origin 'unsafe-inline'; img-src $origin data:; "
+              'font-src $origin data:; media-src $origin',
         );
       if (request.method != 'GET' && request.method != 'HEAD') {
         response.statusCode = HttpStatus.methodNotAllowed;
@@ -148,7 +169,7 @@ class SftpHtmlPreviewServer {
       _pending++;
       final timer = Stopwatch()..start();
       try {
-        await _serve(uri, response, timer).timeout(_timeout);
+        await _serve(uri, request, timer).timeout(_timeout);
       } finally {
         timer.stop();
         _pending--;
@@ -184,7 +205,8 @@ class SftpHtmlPreviewServer {
 
   static const _timeout = Duration(seconds: 30);
 
-  Future<void> _serve(Uri uri, HttpResponse response, Stopwatch timer) async {
+  Future<void> _serve(Uri uri, HttpRequest request, Stopwatch timer) async {
+    final response = request.response;
     if (uri.path.endsWith('/') || uri.pathSegments.length == 1) {
       _redirect(
         response,
@@ -202,12 +224,13 @@ class SftpHtmlPreviewServer {
     final mime = lookupMimeType(target);
     final draft = _draft;
     final Uint8List bytes;
-    if (target == _document && draft != null) {
+    final isDraft = target == _document && draft != null;
+    if (isDraft) {
       bytes = utf8.encode(draft);
     } else {
       // Never follow a symlink in a page-supplied path, including a link
       // masquerading as a directory partway down the tree.
-      var current = parentSftpPath(_document);
+      var current = _siteRoot;
       late SftpFileAttrs attrs;
       for (final part in uri.pathSegments.skip(1)) {
         if (_closed || !timer.isRunning) return;
@@ -241,19 +264,76 @@ class SftpHtmlPreviewServer {
     }
     if (_closed || !timer.isRunning) return;
     if (bytes.length > _maxBytes) return _tooLarge(response);
+    // Module and font loads from an opaque sandbox require CORS. Only
+    // authorize those resource destinations, never a script's fetch/XHR.
+    final destination = request.headers.value('Sec-Fetch-Dest');
+    if (request.headers.value('Origin') == 'null' &&
+        ((destination == 'script' && mime == 'text/javascript') ||
+            (destination == 'font' &&
+                mime != null &&
+                mime.startsWith('font/')))) {
+      response.headers.set('Access-Control-Allow-Origin', 'null');
+    }
+    final body = mime == 'text/html' ? _rootedLinks(bytes) : bytes;
+    if (body.length > _maxBytes) return _tooLarge(response);
     response
-      ..headers.contentType = ContentType.parse(
-        mime == 'text/html' || mime == 'text/css'
-            ? '$mime; charset=utf-8'
-            : mime!,
-      )
-      ..contentLength = bytes.length
-      ..add(bytes);
+      // Only editor text was encoded here. Saved HTML and CSS can declare
+      // their own encoding, which an HTTP charset would override.
+      ..headers.contentType = isDraft
+          ? ContentType.html
+          : ContentType.parse(mime!)
+      ..contentLength = body.length
+      ..add(body);
   }
+
+  // Sandboxed documents can omit the referrer needed for a root-relative
+  // request. Prefix those HTML attributes with this preview's token. Use
+  // one character per byte for offsets, leaving the source encoding intact.
+  Uint8List _rootedLinks(Uint8List bytes) {
+    final source = latin1.decode(bytes);
+    if (!_hasRootedLink.hasMatch(source)) return bytes;
+    // The parser folds CRLF to LF before reporting offsets. Replace CR in
+    // its private copy so spans still index the original bytes.
+    final document = html.parse(
+      source.replaceAll('\r', ' '),
+      generateSpans: true,
+    );
+    final offsets = <int>{};
+    for (final node in document.querySelectorAll('[href], [src], [poster]')) {
+      for (final name in const ['href', 'src', 'poster']) {
+        final span = node.attributeValueSpans?[name];
+        if (span == null) continue;
+        final value = span.text.trimLeft();
+        if (!value.startsWith('/') || value.startsWith('//')) continue;
+        final offset = span.end.offset - value.length;
+        if (bytes[offset] == 0x2f) offsets.add(offset);
+      }
+    }
+    final prefix = ascii.encode('/${entry.pathSegments.first}');
+    if (offsets.isEmpty ||
+        bytes.length + offsets.length * prefix.length > _maxBytes) {
+      return bytes;
+    }
+    final result = BytesBuilder(copy: false);
+    var start = 0;
+    for (final offset in offsets.toList()..sort()) {
+      result
+        ..add(Uint8List.sublistView(bytes, start, offset))
+        ..add(prefix);
+      start = offset;
+    }
+    return (result..add(Uint8List.sublistView(bytes, start))).takeBytes();
+  }
+
+  static final _hasRootedLink = RegExp(
+    r'''(?:href|src|poster)\s*=\s*["']?\s*/(?!/)''',
+    caseSensitive: false,
+  );
 
   static bool _allowedType(String? mime) =>
       mime == 'text/html' ||
       mime == 'text/css' ||
+      mime == 'text/javascript' ||
       (mime != null &&
           (mime.startsWith('image/') ||
               mime.startsWith('font/') ||

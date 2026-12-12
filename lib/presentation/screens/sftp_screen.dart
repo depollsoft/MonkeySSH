@@ -1326,8 +1326,6 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         await _previewImageFile(file);
       case SftpFileTapIntent.previewVideo:
         await _previewVideoFile(file);
-      case SftpFileTapIntent.previewHtml:
-        await _openHtmlFile(file);
       case SftpFileTapIntent.readMarkdown:
         await _openMarkdownFile(file);
       case SftpFileTapIntent.edit:
@@ -2161,8 +2159,6 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         unawaited(_previewImageFile(file, directory: targetDirectory));
       case SftpFileTapIntent.previewVideo:
         unawaited(_previewVideoFile(file, directory: targetDirectory));
-      case SftpFileTapIntent.previewHtml:
-        unawaited(_openHtmlFile(file, directory: targetDirectory));
       case SftpFileTapIntent.readMarkdown:
         unawaited(_openMarkdownFile(file, directory: targetDirectory));
       case SftpFileTapIntent.edit:
@@ -2912,21 +2908,19 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     }
   }
 
-  Future<void> _openHtmlFile(
-    SftpName file, {
-    String? directory,
-    String? fragment,
-  }) async {
+  // Only the explicit Preview HTML menu action opens the browser directly.
+  // Normal file taps open the source editor before any scripts run.
+  Future<void> _openHtmlFile(SftpName file) async {
     final sftp = _sftp;
     if (sftp == null) return;
-    final remotePath = joinRemotePath(directory ?? _currentPath, file.filename);
+    final siteRoot = _currentPath;
+    final remotePath = joinRemotePath(siteRoot, file.filename);
     await Navigator.of(context).push<void>(
       MaterialPageRoute(
         fullscreenDialog: true,
         builder: (context) => RemoteHtmlPreview(
           sftp: sftp,
           remotePath: remotePath,
-          fragment: fragment,
           edit: (target) => _editFromDocument(
             SftpName(
               filename: path.posix.basename(target),
@@ -2934,13 +2928,18 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
               attr: SftpFileAttrs(),
             ),
             parentSftpPath(target),
+            previewBuilder: _htmlPreviewBuilder(target, siteRoot: siteRoot),
           ),
         ),
       ),
     );
   }
 
-  RemoteEditorPreviewBuilder? _htmlPreviewBuilder(String remotePath) {
+  RemoteEditorPreviewBuilder? _htmlPreviewBuilder(
+    String remotePath, {
+    String? siteRoot,
+    String? fragment,
+  }) {
     final sftp = _sftp;
     if (sftp == null || !canPreviewSftpHtml(remotePath)) return null;
     return (context, text) => RemoteHtmlPreview.editor(
@@ -2948,6 +2947,8 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       sftp: sftp,
       remotePath: remotePath,
       draft: text,
+      siteRoot: siteRoot,
+      fragment: fragment,
     );
   }
 
@@ -3270,7 +3271,11 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
 
   /// Opens [file] in the editor and returns whether it saved, over the
   /// file or as a copy. [directory] defaults to the browser's folder.
-  Future<bool> _editTextFile(SftpName file, {String? directory}) async {
+  Future<bool> _editTextFile(
+    SftpName file, {
+    String? directory,
+    RemoteEditorPreviewBuilder? previewBuilder,
+  }) async {
     if (_sftp == null) {
       return false;
     }
@@ -3307,6 +3312,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       editSession.accept(snapshot);
 
       return await _openRemoteTextEditor(
+        previewBuilder: previewBuilder,
         fileName: file.filename,
         directory: directory,
         remotePath: remotePath,
@@ -3336,8 +3342,10 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     required int initialByteLength,
     required RemoteFileEditSession editSession,
     required bool isNewFile,
+    RemoteEditorPreviewBuilder? previewBuilder,
   }) async =>
       (await _openRemoteTextEditorWithMessage(
+        previewBuilder: previewBuilder,
         fileName: fileName,
         directory: directory,
         remotePath: remotePath,
@@ -3356,6 +3364,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     required int initialByteLength,
     required RemoteFileEditSession editSession,
     required bool isNewFile,
+    RemoteEditorPreviewBuilder? previewBuilder,
     bool ensureParentDirectoryBeforeSave = false,
     bool showSavedMessage = true,
     bool refreshDirectoryAfterSave = true,
@@ -3474,7 +3483,10 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
             terminalTheme: editorTheme,
             fontFamily: fontFamily,
             initialFontSize: initialFontSize,
-            previewBuilder: markdownPreview ?? _htmlPreviewBuilder(remotePath),
+            previewBuilder:
+                previewBuilder ??
+                markdownPreview ??
+                _htmlPreviewBuilder(remotePath),
           ),
         ),
       );
