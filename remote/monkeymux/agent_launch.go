@@ -152,7 +152,7 @@ func runAgentLaunchWrapper(args []string) {
 		}
 		return
 	}
-	self, err := os.Executable()
+	self, err := helperExecutable()
 	if err != nil {
 		fatal(err)
 	}
@@ -458,7 +458,7 @@ func rewriteAgentLaunchCommand(command string) string {
 	if !agentLaunchToolSupported(tool) {
 		return command
 	}
-	executable, err := os.Executable()
+	executable, err := helperExecutable()
 	if err != nil {
 		return command
 	}

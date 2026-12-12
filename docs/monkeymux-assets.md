@@ -45,11 +45,23 @@ hosts without a separate web download.
 For a Mac host, a signed release installs a regular executable at
 `~/.monkeyssh/bin/monkeymux/current/<platform>/monkeymux`. The platform is
 `darwin-arm64` or `darwin-amd64`. The managed `~/.local/bin/monkeymux` launcher
-points there. Each approved update verifies the uploaded bytes, retains a
-hard link under `signed-<version>/<platform>/` for workspaces that defer an
-update, and atomically replaces the executable. Existing processes keep their
-original code. Local builds and PR previews continue to use versioned paths
-so they cannot replace the signed executable.
+points there. Local builds and PR previews use separate versioned paths.
+
+An approved install verifies the upload and keeps an immutable hard link
+under `signed-<version>-<sha256>/<platform>/`. The installer locks the
+platform directory, checks the active helper's signature and version, and
+atomically promotes a newer release. Equal-version rebuilds coexist by hash.
+A newer signed helper can serve an older client when both support the same
+CLI, control and ACP protocol generation. Otherwise the client uses its exact
+archive. Keep `mac-info` and `mac-select` compatible across releases and bump
+`macClientProtocol` and the matching Dart request for breaking changes.
+
+Each SSH connection pins the selected archive. To start a workspace server
+or ACP bridge, the client holds a shared lock and launches via `current`
+when it still refers to that archive. A deferred client uses its own archive
+if another build has since become current. The daemon remembers its archive
+for future subprocesses. The [downgrade command](../remote/monkeymux/README.md#downgrade-the-signed-mac-helper)
+uses the same exclusive lock and requires explicit confirmation.
 
 macOS may ask for access again when switching from an unsigned or ad hoc
 build. Grant only the access you need, and only if macOS identifies the

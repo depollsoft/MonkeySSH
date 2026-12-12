@@ -532,24 +532,25 @@ void main() {
 
   for (final arch in ['arm64', 'amd64']) {
     test(
-      'signed Mac upgrades keep the real executable path on $arch',
+      'Mac connection pins a build while the launcher stays stable on $arch',
       () async {
         final home = await Directory.systemTemp.createTemp("monkeymux 'mac' ");
         addTearDown(() => home.delete(recursive: true));
         final platform = 'darwin-$arch';
         final root = '${home.path}/.monkeyssh/bin/monkeymux';
         final current = File('$root/current/$platform/monkeymux');
-        final legacy = File('$root/9.9.7/$platform/monkeymux');
-        await legacy.parent.create(recursive: true);
-        await legacy.writeAsString('legacy');
         final launcher = Link('${home.path}/.local/bin/monkeymux');
         await launcher.parent.create(recursive: true);
-        await launcher.create(legacy.path);
+        await launcher.create('$root/9.9.7/$platform/monkeymux');
 
+        // Exercise the real installer shell, substituting only codesign and the
+        // helper's reply. The Go tests cover selection, promotion and locking.
         Future<MonkeyMuxInstallation> install(
           String version, {
           bool approve = true,
           bool signed = true,
+          String selection = 'missing',
+          bool trusted = true,
         }) async {
           final remote = _FakeRemoteFileService(
             homeDirectory: home.path,
@@ -560,54 +561,93 @@ void main() {
             version: version,
             darwinArch: arch,
             signed: signed,
-            binaryText: signed ? 'signed $version' : 'preview $version',
+            binaryText: signed
+                ? '#!/bin/sh\n'
+                      'case "\$1" in\n'
+                      'mac-select) echo "\$SELECTION" ;;\n'
+                      'mac-install) echo "\$2 \$3" ;;\n'
+                      'esac\n# $version\n'
+                : 'preview $version',
           );
-          when(() => harness.client.execute(any(), pty: any(named: 'pty')))
-              .thenAnswer((invocation) async {
-                final command = invocation.positionalArguments.single as String;
-                if (command.contains('uname -s')) {
-                  return _execSession(
-                    _markedOutput(
-                      'Darwin\n${arch == 'amd64' ? 'x86_64' : 'arm64'}\n',
-                    ),
-                  );
-                }
-                final result = await Process.run('/bin/sh', ['-c', command]);
-                return _execSession(result.stdout as String);
-              });
-          return harness.installer.ensureInstalled(
+          when(
+            () => harness.client.execute(any(), pty: any(named: 'pty')),
+          ).thenAnswer((invocation) async {
+            final command = invocation.positionalArguments.single as String;
+            if (command.contains('uname -s')) {
+              return _execSession(
+                _markedOutput(
+                  'Darwin\n${arch == 'amd64' ? 'x86_64' : 'arm64'}\n',
+                ),
+              );
+            }
+            if (command.contains('mac-select') ||
+                command.contains('mac-install')) {
+              expect(command, contains('43AWMS3YJX'));
+              expect(command, contains('xyz.depollsoft.monkeyssh.monkeymux'));
+              expect(command, contains("'${harness.digest}' 1"));
+            }
+            final result = await Process.run(
+              '/bin/sh',
+              [
+                '-c',
+                command.replaceAll(
+                  '/usr/bin/codesign',
+                  trusted ? 'true' : 'false',
+                ),
+              ],
+              environment: {'SELECTION': selection},
+            );
+            return _execSession(result.stdout as String);
+          });
+          final result = await harness.installer.ensureInstalled(
             harness.session,
             confirmInstall: (_) async => approve,
           );
+          if (signed && result.installedDuringCall) {
+            expect(
+              result.executablePath,
+              '$root/signed-$version-${harness.digest}/$platform/monkeymux',
+            );
+            await File(harness.remote.uploadedPath!).rename(current.path);
+          }
+          return result;
         }
 
-        expect((await install('9.9.8')).executablePath, current.path);
-        expect(await current.readAsString(), 'signed 9.9.8');
+        final fresh = await install('9.9.9');
+        expect(fresh.installedDuringCall, isTrue);
         expect(await launcher.target(), current.path);
-        expect(FileSystemEntity.isLinkSync(current.path), isFalse);
-        expect((await install('9.9.8')).installedDuringCall, isFalse);
-        // A symlink with an identical digest still has the wrong real path.
-        final moved = await current.rename('${current.path}.old');
-        await Link('${current.parent.path}/monkeymux').create(moved.path);
-        expect((await install('9.9.8')).installedDuringCall, isTrue);
-        expect(FileSystemEntity.isLinkSync(current.path), isFalse);
+        final digest = sha256.convert(await current.readAsBytes()).toString();
+        final older = await install(
+          '9.9.8',
+          approve: false,
+          selection: '9.9.9 $digest',
+        );
+        expect(older.installedDuringCall, isFalse);
+        expect(older.executablePath, fresh.executablePath);
+        expect(older.version, '9.9.9');
+        for (final trusted in [true, false]) {
+          await expectLater(
+            install(
+              '9.9.10',
+              approve: false,
+              trusted: trusted,
+              selection: trusted ? 'missing' : '9.9.9 $digest',
+            ),
+            throwsA(isA<MonkeyMuxInstallDeclinedException>()),
+          );
+        }
         await expectLater(
-          install('9.9.9', approve: false),
-          throwsA(isA<MonkeyMuxInstallDeclinedException>()),
+          install('9.9.10', selection: '9.9.9 ../../wrong'),
+          throwsA(isA<MonkeyMuxInstallException>()),
         );
-        expect(await current.readAsString(), 'signed 9.9.8');
-        expect((await install('9.9.9')).executablePath, current.path);
-        expect(await current.readAsString(), 'signed 9.9.9');
+        await expectLater(
+          install('9.9.10', trusted: false),
+          throwsA(isA<MonkeyMuxInstallException>()),
+        );
+        final preview = await install('9.9.8', signed: false);
+        expect(preview.executablePath, '$root/9.9.8/$platform/monkeymux');
         expect(await launcher.target(), current.path);
-        expect(await legacy.readAsString(), 'legacy');
-        // A second workspace may still be running the previous signed helper.
-        expect(
-          await File('$root/signed-9.9.8/$platform/monkeymux').readAsString(),
-          'signed 9.9.8',
-        );
-        final preview = await install('9.9.9', signed: false);
-        expect(preview.executablePath, '$root/9.9.9/$platform/monkeymux');
-        expect(await current.readAsString(), 'signed 9.9.9');
+        expect(sha256.convert(await current.readAsBytes()).toString(), digest);
       },
       skip: Platform.isWindows,
     );

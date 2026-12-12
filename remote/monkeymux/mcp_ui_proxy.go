@@ -68,7 +68,7 @@ var (
 	// mcpProxyCommandSpec returns the executable and argv used to wrap a stdio
 	// MCP server. Tests may override it to invoke the test binary helper.
 	mcpProxyCommandSpec = func(socketPath string, token string) (string, []string, error) {
-		exe, err := os.Executable()
+		exe, err := helperExecutable()
 		if err != nil {
 			return "", nil, err
 		}

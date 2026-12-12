@@ -78,7 +78,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.309"
+	monkeyMuxVersion                  = "0.1.310"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -415,7 +415,7 @@ var stopNativeAcpBridgeForWindow = requestAcpBridgeStopAndWait
 var beginStopNativeAcpBridgeForWindow = requestAcpBridgeStopBegin
 
 var nativeAcpWindowArguments = func(bridgeID string) ([]string, error) {
-	exe, err := os.Executable()
+	exe, err := helperExecutable()
 	if err != nil {
 		return nil, err
 	}
@@ -1649,6 +1649,10 @@ func main() {
 		}
 	case "cursor-agent-auth":
 		cursorAgentAuthCommand(os.Args[2:])
+	case "mac-info", "mac-select", "mac-install", "downgrade":
+		if err := macManagementCommand(os.Args[1:]); err != nil {
+			fatal(err)
+		}
 	case "version", "--version", "-v":
 		fmt.Println(monkeyMuxVersion)
 	case "help", "--help", "-h":
@@ -1683,6 +1687,9 @@ func printUsage(writer io.Writer) {
 	fmt.Fprintln(writer, "  monkeymux acp start|attach|list|status|stop|gc")
 	fmt.Fprintln(writer, "  monkeymux mcp [--session NAME] [--socket PATH] [--window ID]")
 	fmt.Fprintln(writer, "  monkeymux agent-identity-hook --tool TOOL")
+	if runtime.GOOS == "darwin" {
+		fmt.Fprintln(writer, "  monkeymux downgrade --list | VERSION [SHA256]  switch the signed Mac default")
+	}
 	fmt.Fprintln(writer, "  monkeymux version")
 	fmt.Fprintln(writer)
 	fmt.Fprintln(writer, "Inside a session (prefix Ctrl-B):")
@@ -2611,10 +2618,11 @@ func ensureServerWithCreateOnly(
 		removeAbandonedSessionSocket(socket)
 	}
 
-	exe, err := os.Executable()
+	exe, releaseExecutable, err := daemonExecutable()
 	if err != nil {
 		return false, err
 	}
+	defer releaseExecutable()
 	serveArgs := []string{
 		"serve",
 		// A whitespace-free identity for the session, so another helper can
@@ -2778,6 +2786,11 @@ func prepareRunningServerReplacement(
 	updatePolicy string,
 	startInYoloMode bool,
 ) (*ensureServerReplacement, error) {
+	// A stale client may pass always or force. Neither permits replacing
+	// a newer server. A deliberate Mac downgrade only changes new launches.
+	if helperNewer(status.version, monkeyMuxVersion) {
+		return nil, nil
+	}
 	if status.version == monkeyMuxVersion && updatePolicy != serverUpdatePolicyForce {
 		return nil, nil
 	}
@@ -2906,7 +2919,7 @@ func keepRespondingServerBeforeReplacement(
 	replacement *ensureServerReplacement,
 	updatePolicy string,
 ) (bool, error) {
-	if replacement == nil {
+	if replacement == nil || helperNewer(current.version, monkeyMuxVersion) {
 		return true, nil
 	}
 	if updatePolicy != serverUpdatePolicyForce {

@@ -2549,6 +2549,7 @@ class MonkeyMuxService
               r'plat=${helper%/*}; verdir=${plat%/*}; '
               r'[ -f "$helper" ] && [ -x "$helper" ] && [ ! -L "$helper" ] '
               r'&& [ ! -L "$plat" ] && [ ! -L "$verdir" ] || continue; '
+              '$monkeyMuxCheckDiscoveredMacHelper'
               r'ver=$("$helper" version 2>/dev/null | head -n 1); '
               r'[ -n "$ver" ] || continue; '
               r'''printf '__monkeymux_orch_helper__:%s\t%s\n' "$ver" "$helper"; '''
@@ -2801,6 +2802,7 @@ class MonkeyMuxService
     final command =
         r'for helper in "$HOME"/.monkeyssh/bin/monkeymux/*/*/monkeymux; do '
         r'[ -x "$helper" ] || continue; '
+        '$monkeyMuxCheckDiscoveredMacHelper'
         r'"$helper" control --json '
         '${shellEscapePosix(sessionName)}'
         ' 2>/dev/null && exit 0; done; exit 1';
@@ -2856,6 +2858,7 @@ class MonkeyMuxService
     final command =
         r'for helper in "$HOME"/.monkeyssh/bin/monkeymux/*/*/monkeymux; do '
         r'[ -x "$helper" ] || continue; '
+        '$monkeyMuxCheckDiscoveredMacHelper'
         r'[ "$("$helper" version 2>/dev/null)" = '
         '${shellEscapePosix(runningVersion)} ] || continue; '
         r'''printf '__monkeymux_helper__:%s\n' "$helper"; '''
