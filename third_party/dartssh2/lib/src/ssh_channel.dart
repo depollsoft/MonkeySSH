@@ -333,6 +333,9 @@ class SSHChannelController {
     try {
       sendMessage(request);
     } catch (error, stackTrace) {
+      // MonkeySSH: fail earlier requests too. This request rethrows directly,
+      // so observe its own abandoned waiter before closing the queue.
+      if (reply is Future<bool>) reply.ignore();
       _requestReplyQueue.closeWithError(error, stackTrace);
       rethrow;
     }

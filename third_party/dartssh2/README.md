@@ -1,11 +1,9 @@
 # dartssh2 (vendored)
 
 > **Vendored fork.** This is a copy of [`dartssh2`](https://pub.dev/packages/dartssh2)
-> **4.3.0** from pub.dev (`vicajilau/dartssh2`), carrying one small patch for
-> SSH agent forwarding. Everything outside the files listed below is
-> byte-for-byte the published package. Upstream is MIT licensed; see
-> [`LICENSE`](LICENSE). Only `lib/`, `LICENSE` and `pubspec.yaml` are kept; the
-> upstream tests, examples and tooling live in the upstream repository.
+> **4.3.0** from pub.dev (`vicajilau/dartssh2`), with local patches.
+> Upstream is MIT licensed. See [`LICENSE`](LICENSE). The upstream tests,
+> examples and tooling live in the upstream repository.
 
 MonkeySSH lets a host use the phone's keys through agent forwarding. Upstream
 4.3.0 lets a process on that host stall the app and exhaust its memory through
@@ -71,6 +69,11 @@ patch; that would need backpressure on the transport's socket writes.
   disconnect and burned `MaxSessions` slots (for example when Windows OpenSSH
   refused `AcceptEnv`).
 
-The app's regression tests for these live in
-`test/domain/services/ssh_agent_channel_flood_test.dart` and the opt-in
+When a channel open or request write throws, `SSHClient._openChannel` cancels
+its private waiter and `SSHChannelController._sendRequest` observes the reply
+it abandons while failing the queue. The caller receives the write error once.
+See `test/domain/services/ssh_transport_perf_cases.dart`.
+
+The app's agent forwarding regression tests live in
+`test/domain/services/ssh_agent_channel_flood_cases.dart` and the opt-in
 `test/integration/ssh_agent_forwarding_sshd_e2e_test.dart`.
