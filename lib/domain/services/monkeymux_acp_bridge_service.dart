@@ -1120,13 +1120,15 @@ final class MonkeyMuxAcpBridgeService {
     );
     final startedAt = DateTime.now();
     OrchestratorMcpHandshakeLease? orchestratorLease;
-    if (orchestratorMcpHandshake != null) {
+    Future<bool?> acquirePolicy() async {
       try {
-        orchestratorLease = await orchestratorMcpHandshake();
+        orchestratorLease = await orchestratorMcpHandshake!();
       } on Object {
         orchestratorLease = OrchestratorMcpHandshakeLease(enabled: false);
       }
+      return orchestratorLease!.enabled;
     }
+
     try {
       final message = await _runStartHelper(
         session,
@@ -1135,9 +1137,14 @@ final class MonkeyMuxAcpBridgeService {
         providerLabel: providerLabel,
         providerCommand: providerCommand,
         cwd: cwd,
-        orchestratorMcp: orchestratorLease != null
-            ? orchestratorLease.enabled
+        orchestratorMcp:
+            orchestratorMcpHandshake != null && replaceBridgeId == null
+            ? await acquirePolicy()
             : orchestratorMcp,
+        replacementPolicy:
+            replaceBridgeId != null && orchestratorMcpHandshake != null
+            ? acquirePolicy
+            : null,
         replaceBridgeId: replaceBridgeId,
         resumeSessionId: resumeSession,
       );
@@ -1288,6 +1295,7 @@ final class MonkeyMuxAcpBridgeService {
     required String providerCommand,
     required String cwd,
     bool? orchestratorMcp,
+    Future<bool?> Function()? replacementPolicy,
     String? replaceBridgeId,
     String? resumeSessionId,
   }) async {
@@ -1336,6 +1344,7 @@ final class MonkeyMuxAcpBridgeService {
         command: providerCommand,
         cwd: cwd,
         orchestratorMcp: orchestratorMcp,
+        replacementPolicy: replacementPolicy,
         replaceBridgeId: replaceBridgeId,
         resumeSessionId: resumeSessionId,
       );

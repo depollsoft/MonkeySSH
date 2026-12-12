@@ -2296,7 +2296,8 @@ class MonkeyMuxService
   ///
   /// When [replaceBridgeId] is provided, verifies that the active workspace
   /// control channel is attached and advertises `window-restart-v1` before
-  /// requesting in-place replacement.
+  /// requesting in-place replacement. [replacementPolicy] resolves the
+  /// current host setting once the control channel is ready.
   ///
   /// [resumeSessionId] names the session the agent is started to load, so
   /// the server can answer with the bridge that already runs it.
@@ -2308,6 +2309,7 @@ class MonkeyMuxService
     required String command,
     required String cwd,
     bool? orchestratorMcp,
+    Future<bool?> Function()? replacementPolicy,
     String? replaceBridgeId,
     String? resumeSessionId,
     SshExecPriority priority = SshExecPriority.normal,
@@ -2342,8 +2344,14 @@ class MonkeyMuxService
       final key = _MonkeyMuxWatchKey(session.connectionId, sessionName);
       final observer = _resolveObserver(session, sessionName, key);
       final status = await observer.ensureConnectionStatus();
+      // A live revoke can be queued during the initial ping. Read the
+      // replacement policy after it and check the same channel is still live.
+      final policy = replacementPolicy == null
+          ? orchestratorMcp
+          : await replacementPolicy();
       if (observer.isDisposed ||
           !observer.isControlChannelReady ||
+          !identical(observer._connectionStatus, status) ||
           !identical(_states[key]?.observer, observer) ||
           workspaceName(session) != sessionName) {
         throw const MonkeyMuxAcpBridgeException(
@@ -2367,7 +2375,7 @@ class MonkeyMuxService
           'provider': provider,
           'command': command,
           'cwd': cwd,
-          'orchestratorMcp': ?orchestratorMcp,
+          'orchestratorMcp': ?policy,
           'replaceBridgeId': normalizedReplaceBridgeId,
           'resumeSessionId': ?resumeSessionId,
         }, priority: priority);

@@ -23,11 +23,6 @@ final hostAgentFeaturesReaderProvider =
           return await repository.getAgentFeatures(hostId) ??
               const HostAgentFeatures();
         } on Object {
-          DiagnosticsLogService.instance.warning(
-            'host.features',
-            'read_failed',
-            fields: {'hostId': hostId},
-          );
           return const HostAgentFeatures();
         }
       };
@@ -270,6 +265,7 @@ class HostOrchestratorPolicyCoordinator {
     int hostId, {
     Future<bool?> Function()? readFlag,
   }) async {
+    var retried = false;
     while (true) {
       final inFlight = _hostSyncIdleCompleters[hostId];
       if (inFlight != null) {
@@ -283,16 +279,29 @@ class HostOrchestratorPolicyCoordinator {
       bool? resolved;
       if (_hadStreamError) {
         resolved = false;
-      } else if (readFlag != null) {
-        try {
-          resolved = await readFlag();
-        } on Object {
-          resolved = false;
-        }
       } else {
         try {
-          resolved = (await _readHostFeatures(hostId)).agentOrchestrator;
-        } on Object {
+          resolved = readFlag != null
+              ? await readFlag()
+              : (await _readHostFeatures(hostId)).agentOrchestrator;
+        } on Object catch (error) {
+          // A handshake writes the policy for every open chat. If an
+          // enabled host has a transient read error, verify once more.
+          // Only a successful fresh read can grant access.
+          final retry = !retried && _currentEffectivePolicy(hostId) == true;
+          DiagnosticsLogService.instance.warning(
+            'mux.orchestrator',
+            'read_failed',
+            fields: {
+              'hostId': hostId,
+              'errorType': error.runtimeType.toString(),
+              'retry': retry,
+            },
+          );
+          if (retry) {
+            retried = true;
+            continue;
+          }
           resolved = false;
         }
       }
@@ -371,12 +380,15 @@ final hostOrchestratorPolicyCoordinatorProvider =
     Provider<HostOrchestratorPolicyCoordinator>((ref) {
       final sshService = ref.watch(sshServiceProvider);
       final monkeyMux = ref.watch(monkeyMuxServiceProvider);
-      final readHostFeatures = ref.watch(hostAgentFeaturesReaderProvider);
+      final repository = ref.watch(hostRepositoryProvider);
       final initialFeatures = ref.read(allHostAgentFeaturesProvider);
       final coordinator = HostOrchestratorPolicyCoordinator(
         sshService: sshService,
         monkeyMux: monkeyMux,
-        readHostFeatures: readHostFeatures,
+        // Keep read failures distinct from explicit disables and missing rows.
+        readHostFeatures: (hostId) async =>
+            await repository.getAgentFeatures(hostId) ??
+            const HostAgentFeatures(),
         initialFeatures: initialFeatures.asData?.value,
         initialHadStreamError: initialFeatures.hasError,
       );
@@ -455,8 +467,15 @@ Future<void> syncHostOrchestratorMcpToConnectedSessions({
           if (applied) {
             syncedHostPolicy = true;
           }
-        } on Object {
-          // Best-effort: fall through to any remaining reachable sessions.
+        } on Object catch (error) {
+          DiagnosticsLogService.instance.warning(
+            'mux.orchestrator',
+            'control_sync_failed',
+            fields: {
+              'enabled': enabled,
+              'errorType': error.runtimeType.toString(),
+            },
+          );
         }
       }),
     );
@@ -477,8 +496,13 @@ Future<void> syncHostOrchestratorMcpToConnectedSessions({
         enabled: enabled,
       );
       if (applied) return;
-    } on Object {
-      // Best-effort: try the next reachable SSH session for this host.
+    } on Object catch (error) {
+      // A timeout can leave a remote helper still running during an attach.
+      DiagnosticsLogService.instance.warning(
+        'mux.orchestrator',
+        'host_sync_failed',
+        fields: {'enabled': enabled, 'errorType': error.runtimeType.toString()},
+      );
     }
   }
 }

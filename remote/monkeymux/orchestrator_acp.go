@@ -159,7 +159,7 @@ func (b *acpBridge) setOrchestratorContext(session, socket, windowID string) {
 func (b *acpBridge) setOrchestratorMcpEnabled(enabled bool) {
 	v := enabled
 	b.mu.Lock()
-	b.orchestratorMcpForceDeny = false
+	b.orchestratorMcpForceDeny = nil
 	b.orchestratorMcp = &v
 	b.mu.Unlock()
 }
@@ -177,24 +177,28 @@ func (b *acpBridge) setDisableChildOrchestratorMcp(disabled bool) {
 func (b *acpBridge) applyOrchestratorMcpPolicyLocked(enabled bool) error {
 	if b.muxSocket != "" {
 		dir, err := orchestratorPolicyDirForSocket(b.muxSocket)
+		if err == nil {
+			err = writeOrchestratorMcpPolicy(dir, enabled)
+		}
 		if err != nil {
 			if !enabled {
-				b.orchestratorMcpForceDeny = true
-			}
-			return err
-		}
-		if err := writeOrchestratorMcpPolicy(dir, enabled); err != nil {
-			if !enabled {
-				b.orchestratorMcpForceDeny = true
+				b.orchestratorMcp = nil
+				b.orchestratorMcpForceDeny = denyOrchestratorMcp(dir)
 			}
 			return err
 		}
 		b.orchestratorMcp = nil
-		b.orchestratorMcpForceDeny = false
+		b.orchestratorMcpForceDeny = nil
 		return nil
 	}
 	v := enabled
-	b.orchestratorMcpForceDeny = false
+	b.orchestratorMcpForceDeny = nil
+	if !enabled {
+		// Standalone attaches update memory only. A pending notification
+		// for the grant already on disk must not undo this newer denial.
+		dir, _ := runtimeDirectory()
+		b.orchestratorMcpForceDeny = denyOrchestratorMcp(dir)
+	}
 	b.orchestratorMcp = &v
 	return nil
 }
@@ -213,17 +217,18 @@ func (b *acpBridge) handleOrchestratorSetPolicyCommand(conn net.Conn, message ac
 	var err error
 	b.mu.Lock()
 	if reload {
-		enabled = reloadOrchestratorMcpPolicy(b.muxSocket)
-		// Standalone bridges have no workspace socket and keep their
-		// setting in memory. Workspace bridges follow the file directly.
-		if b.muxSocket == "" {
-			b.orchestratorMcp = &enabled
-		}
+		// Drop any cached grant. A missing policy on reload must not
+		// restore the default used by an unconfigured CLI workspace.
+		b.orchestratorMcp = nil
+		b.orchestratorPolicyRequired = true
 	} else {
 		enabled = *message.OrchestratorMcp
 		err = b.applyOrchestratorMcpPolicyLocked(enabled)
 	}
 	b.mu.Unlock()
+	if reload {
+		enabled = b.isOrchestratorMcpEnabled()
+	}
 	if !enabled {
 		b.stopOrchestratorWatches()
 	}
@@ -247,14 +252,15 @@ func (b *acpBridge) isOrchestratorMcpEnabled() bool {
 	forceDeny := b.orchestratorMcpForceDeny
 	override := b.orchestratorMcp
 	sock := b.muxSocket
+	required := b.orchestratorPolicyRequired
 	b.mu.Unlock()
-	if forceDeny {
+	if !orchestratorMcpEnabled(osEnvironSlice()) {
 		return false
 	}
 	if override != nil {
 		return *override
 	}
-	return isOrchestratorMcpEnabledForSocket(sock, osEnvironSlice())
+	return orchestratorPolicyAllows(sock, forceDeny, !required)
 }
 
 func (b *acpBridge) orchestratorContext() (session, socket, windowID, bridgeID string) {

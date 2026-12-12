@@ -922,6 +922,54 @@ void registerDomainServicesAcpHandoffServiceTests() {
           .called(1);
     });
 
+    test('orchestrator handshake verifies a transient read failure without '
+        'reusing a cached grant', () async {
+      const enabled = HostAgentFeatures(agentOrchestrator: true);
+      final repository = MockHostRepository();
+      when(repository.watchAllAgentFeatures)
+          .thenAnswer((_) => Stream.value(const {1: enabled}));
+      var attempts = 0;
+      var failures = 1;
+      HostAgentFeatures? saved = enabled;
+      when(() => repository.getAgentFeatures(1)).thenAnswer((_) async {
+        if (++attempts <= failures) throw StateError('temporary read failure');
+        return saved;
+      });
+      final container = ProviderContainer(
+        overrides: [
+          hostRepositoryProvider.overrideWithValue(repository),
+          sshServiceProvider.overrideWithValue(MockSshService()),
+          monkeyMuxServiceProvider.overrideWithValue(MockMonkeyMuxService()),
+        ],
+      );
+      addTearDown(container.dispose);
+      final subscription = container.listen(
+        hostOrchestratorPolicyCoordinatorProvider,
+        (_, _) {},
+      );
+      addTearDown(subscription.close);
+      await container.read(allHostAgentFeaturesProvider.future);
+      final coordinator = subscription.read();
+
+      Future<bool?> handshake() async {
+        final lease = await coordinator.acquirePolicyHandshake(1);
+        lease.complete();
+        return lease.enabled;
+      }
+
+      expect(await handshake(), isTrue);
+      expect(attempts, 2);
+      attempts = 0;
+      failures = 2;
+      expect(await handshake(), isFalse);
+      expect(attempts, 2);
+      saved = const HostAgentFeatures();
+      expect(await handshake(), isFalse);
+      saved = null;
+      expect(await handshake(), isFalse);
+      expect(attempts, 4);
+    });
+
     test('hostOrchestratorPolicyCoordinatorProvider coordinates policy-bearing '
         'handshakes with live revocations and stream errors', () async {
       final controller = StreamController<Map<int, HostAgentFeatures>>();

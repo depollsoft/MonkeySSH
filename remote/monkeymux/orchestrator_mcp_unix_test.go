@@ -843,6 +843,144 @@ func TestOrchestratorDelayedHostSyncAfterNativeAttach(t *testing.T) {
 	}
 }
 
+func TestOrchestratorHostEnableAfterFailedRevoke(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("requires an unwritable directory")
+	}
+	t.Setenv(orchestratorMcpEnableEnvVar, "")
+	t.Setenv("SHELL", "/bin/sh")
+	server, sock := startOrchestratorTestServer(t, "recover")
+	bridge, err := startAcpBridgeInProcess(t.Context(), "custom:stub", "Stub",
+		"cat >/dev/null", t.TempDir(), func(b *acpBridge) {
+			b.setOrchestratorContext(server.session, sock, "@1")
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(bridge.stop)
+	if err := setHostOrchestratorMcpPolicy(true); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Dir(sock)
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	if err := setHostOrchestratorMcpPolicy(false); err == nil {
+		t.Fatal("expected failed revoke")
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	sendControlRequestAndWait(t, sock, controlMessage{Type: orchestratorReloadPolicyCommand})
+	if server.isOrchestratorMcpEnabled() || bridge.isOrchestratorMcpEnabled() {
+		t.Fatal("reload of the old grant released a failed revoke")
+	}
+	if err := setHostOrchestratorMcpPolicy(true); err != nil {
+		t.Fatal(err)
+	}
+	if !server.isOrchestratorMcpEnabled() || !bridge.offersOrchestratorMcp() {
+		t.Fatal("fresh host enable left a failed revoke latched")
+	}
+}
+
+func TestOrchestratorLegacyBridgeRevoke(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", shortTempDir(t))
+	sock, err := acpSocketPath("0123456789abcdef0123456789abcdef")
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var revokes atomic.Int32
+	var replace atomic.Bool
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			req, _ := readAcpWireFrame(bufio.NewReader(conn))
+			switch req.Command {
+			case orchestratorReloadPolicyCommand:
+				if replace.Load() {
+					if err := writeOrchestratorMcpPolicy(filepath.Dir(sock), true); err != nil {
+						t.Error(err)
+					}
+				}
+				_ = writeAcpWireFrame(conn, acpWireMessage{Type: "error", Error: "unknown ACP bridge command"})
+			case orchestratorSetPolicyCommand:
+				if req.OrchestratorMcp == nil || *req.OrchestratorMcp {
+					t.Error("unexpected legacy grant")
+				}
+				revokes.Add(1)
+				_ = writeAcpWireFrame(conn, acpWireMessage{Type: req.Command})
+			}
+			_ = conn.Close()
+		}
+	}()
+	defer func() {
+		_ = listener.Close()
+		<-done
+	}()
+	for _, newerGrant := range []bool{false, true} {
+		replace.Store(newerGrant)
+		if err := setHostOrchestratorMcpPolicy(false); err != nil {
+			t.Fatal(err)
+		}
+		if revokes.Load() != 1 {
+			t.Fatalf("legacy revokes = %d, want only the current revoke", revokes.Load())
+		}
+	}
+}
+
+func TestOrchestratorReloadRequiresValidGrant(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", shortTempDir(t))
+	t.Setenv(orchestratorMcpEnableEnvVar, "")
+	sock, err := socketPath("test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := newTestAcpBridge()
+	b.setOrchestratorContext("test", sock, "@1")
+	b.setOrchestratorMcpEnabled(true)
+	b.handleCommand(&recordingConn{}, acpWireMessage{Command: orchestratorReloadPolicyCommand})
+	if b.offersOrchestratorMcp() {
+		t.Fatal("missing policy retained a cached grant")
+	}
+	dir := filepath.Dir(sock)
+	if err := os.WriteFile(filepath.Join(dir, orchestratorMcpPolicyFileName), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if b.offersOrchestratorMcp() {
+		t.Fatal("invalid policy granted access")
+	}
+	if err := writeOrchestratorMcpPolicy(dir, true); err != nil {
+		t.Fatal(err)
+	}
+	if !b.offersOrchestratorMcp() {
+		t.Fatal("did not pick up a fresh grant")
+	}
+	standalone := newTestAcpBridge()
+	if err := standalone.applyOrchestratorMcpPolicyLocked(false); err != nil {
+		t.Fatal(err)
+	}
+	standalone.handleCommand(&recordingConn{}, acpWireMessage{Command: orchestratorReloadPolicyCommand})
+	if standalone.isOrchestratorMcpEnabled() {
+		t.Fatal("old notification undid a standalone deny")
+	}
+	t.Setenv(orchestratorMcpEnableEnvVar, "0")
+	standalone.setOrchestratorMcpEnabled(true)
+	if standalone.isOrchestratorMcpEnabled() || b.offersOrchestratorMcp() {
+		t.Fatal("host grant bypassed environment opt-out")
+	}
+}
+
 func TestOrchestratorRejectsLegacyDaemonWithoutCapability(t *testing.T) {
 	sock := filepath.Join(shortTempDir(t), "legacy.sock")
 	listener, err := net.Listen("unix", sock)

@@ -467,7 +467,8 @@ type acpBridge struct {
 	muxSocket                   string
 	muxWindowID                 string
 	orchestratorMcp             *bool
-	orchestratorMcpForceDeny    bool
+	orchestratorMcpForceDeny    *orchestratorMcpDeny
+	orchestratorPolicyRequired  bool
 	disableChildOrchestratorMcp bool
 	sessionOptions              map[string]handoffSessionOptions
 	sessionSetups               map[string]*acpStoredSessionSetup
