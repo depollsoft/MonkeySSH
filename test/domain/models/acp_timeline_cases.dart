@@ -503,6 +503,55 @@ void registerDomainModelsAcpTimelineTests() {
           expect(entry.streamedSize, text.length);
         });
 
+        test('a partial echo cannot replace a shorter provisional prompt', () {
+          final builder = AcpTimelineBuilder()
+            ..apply(prompt(inputId, 'hello world'), recordTimestamps: false)
+            ..apply(
+              prompt('monkeymux-input-bridge-1', 'hello'),
+              recordTimestamps: false,
+            )
+            ..apply(prompt('provider', 'hello'))
+            ..apply(prompt('provider', ' world'));
+          final messages = builder.snapshot().entries.cast<AcpMessageEntry>();
+          expect(
+            messages.map((m) => (m.content.single as AcpTextContent).text),
+            ['hello world', 'hello'],
+          );
+          expect(messages.first.messageId, 'provider');
+        });
+
+        test('the reply settles an echo of the shorter prompt', () {
+          final builder = AcpTimelineBuilder()
+            ..apply(prompt(inputId, 'hello world'), recordTimestamps: false)
+            ..apply(
+              prompt('monkeymux-input-bridge-1', 'hello'),
+              recordTimestamps: false,
+            )
+            ..apply(prompt('provider', 'hello'))
+            ..apply(_chunk('agent_message_chunk', 'reply', messageId: 'reply'));
+          final messages = builder.snapshot().entries.cast<AcpMessageEntry>();
+          expect(messages.map((m) => m.messageId), [
+            inputId,
+            'provider',
+            'reply',
+          ]);
+        });
+
+        test('one live ID can only replace one provisional prompt', () {
+          for (final first in ['do it', 'earlier']) {
+            final builder = AcpTimelineBuilder()
+              ..apply(prompt(inputId, first), recordTimestamps: false)
+              ..apply(
+                prompt('monkeymux-input-bridge-1'),
+                recordTimestamps: false,
+              )
+              ..apply(prompt('provider'))
+              ..apply(upsert(first));
+            final messages = builder.snapshot().entries.cast<AcpMessageEntry>();
+            expect(messages.map((m) => m.messageId), [inputId, 'provider']);
+          }
+        });
+
         test('keeps identical historical and subsequent live prompts', () {
           final builder = replay()
             ..apply(prompt('history'), recordTimestamps: false)

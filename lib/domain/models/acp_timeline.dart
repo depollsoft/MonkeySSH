@@ -1647,6 +1647,10 @@ class AcpTimelineBuilder {
   int _legacyPlanUpdateSequence = 0;
   final _openMessages = <String?, ({int index, int order, bool plain})>{};
   int? _lastChunkOrder;
+  // An echo adopts the replayed row's earlier order. Its later chunks and
+  // edits must never consume a second replayed prompt.
+  int _reconciledThroughOrder = -1;
+  ({int order, int target, String id})? _ambiguousReplayEcho;
   AcpJsonMap? _openTailMeta;
   AcpJsonMap? _openTailExtensions;
   int _totalBytes = 0;
@@ -2569,6 +2573,12 @@ class AcpTimelineBuilder {
     String? childSessionId,
     bool? recordTimestamps,
   }) {
+    if (childSessionId == null && _ambiguousReplayEcho != null) {
+      final settled = _settleReplayEchoBefore(update);
+      if (settled && update is AcpStateUpdate) {
+        return createSnapshot ? snapshot() : null;
+      }
+    }
     switch (update) {
       case AcpContentChunkUpdate():
         _applyContentChunk(
@@ -3139,7 +3149,9 @@ class AcpTimelineBuilder {
 
   // Replay and live chunks can hit the text coalescing limit at different
   // offsets. Compare each run of text as a whole, preserving attachments.
-  static Iterable<Object> _promptParts(List<AcpContentBlock> blocks) sync* {
+  static Iterable<AcpContentBlock> _promptParts(
+    List<AcpContentBlock> blocks,
+  ) sync* {
     final text = StringBuffer();
     for (final block in blocks) {
       if (block is AcpTextContent) {
@@ -3147,63 +3159,136 @@ class AcpTimelineBuilder {
         continue;
       }
       if (text.isNotEmpty) {
-        yield text.toString();
+        yield AcpTextContent(text.toString());
         text.clear();
       }
-      yield block.toJson();
+      yield block;
     }
-    if (text.isNotEmpty) yield text.toString();
+    if (text.isNotEmpty) yield AcpTextContent(text.toString());
   }
 
-  // When a client joins a workspace chat mid-prompt, it can receive the
-  // bridge's provisional input in replay and the provider's echo live. Only
-  // reconcile adjacent root messages across that boundary. Keep the original
-  // row's order, but take the provider's ID for subsequent edits and cursors.
+  static bool _isReplayedInput(AcpTimelineEntry entry) =>
+      entry is AcpMessageEntry &&
+      entry.role == AcpMessageRole.user &&
+      entry.startedAt == null &&
+      entry.parentToolCallId == null &&
+      entry.droppedSize == 0 &&
+      (entry.messageId?.startsWith(_bridgeInputIdPrefix) ?? false);
+
+  // Joining a workspace chat between dispatch and the provider echo gives
+  // us a provisional prompt in replay, then the provider's live message.
+  // Only compare the consecutive provisional inputs at that boundary.
   int _reconcileReplayedPrompt(int index, AcpSessionUpdate update) {
     if (index < 1 ||
         index != _entries.length - 1 ||
         (update.kind != 'user_message_chunk' &&
-            update.kind != 'user_message')) {
-      return index;
-    }
-    final replay = _entries[index - 1];
-    if (replay is! AcpMessageEntry ||
-        replay.role != AcpMessageRole.user ||
-        replay.startedAt != null ||
-        replay.parentToolCallId != null ||
-        replay.droppedSize != 0 ||
-        !(replay.messageId?.startsWith(_bridgeInputIdPrefix) ?? false)) {
+            update.kind != 'user_message') ||
+        !_isReplayedInput(_entries[index - 1])) {
       return index;
     }
     final echo = _entries[index] as AcpMessageEntry;
     final id = echo.messageId;
     if (echo.startedAt == null ||
+        echo.order <= _reconciledThroughOrder ||
         echo.parentToolCallId != null ||
         echo.isLocalPrompt ||
         id == null ||
         id.startsWith(_bridgeInputIdPrefix) ||
         echo.droppedSize != 0 ||
-        echo.streamedSize != replay.streamedSize ||
-        acpMetaIsSubagentTurn(update.meta) ||
-        !const DeepCollectionEquality().equals(
-          _promptParts(replay.content),
-          _promptParts(echo.content),
-        )) {
+        acpMetaIsSubagentTurn(update.meta)) {
       return index;
     }
 
+    final size = echo.streamedSize;
+    if (size == 0) return index;
+    var start = index - 1;
+    while (start > 0 && _isReplayedInput(_entries[start - 1])) {
+      start--;
+    }
+    // Avoid rebuilding long text runs on every partial chunk.
+    final inputs = _entries.getRange(start, index).cast<AcpMessageEntry>();
+    if (!inputs.any((input) => input.streamedSize == size)) return index;
+    final parts = _promptParts(echo.content).toList();
+    var ambiguous = false;
+    int? matched;
+    for (var i = index - 1; i >= start; i--) {
+      final input = _entries[i] as AcpMessageEntry;
+      if (input.streamedSize < size) continue;
+      _PromptEcho? match = _PromptEcho(_promptParts(input.content).toList());
+      for (final block in parts) {
+        match = match!.advance(block, id);
+        if (match == null) break;
+      }
+      if (match == null) continue;
+      // A complete match for a short input can still be the beginning of
+      // another input. Wait for the rest before replacing either row.
+      if (match.complete) {
+        matched ??= i;
+      } else {
+        ambiguous = true;
+      }
+    }
+    if (matched == null) return index;
+    if (ambiguous) {
+      _ambiguousReplayEcho = (
+        order: echo.order,
+        target: _entries[matched].order,
+        id: id,
+      );
+      return index;
+    }
+    return _adoptReplayEcho(matched, echo);
+  }
+
+  // If the next message starts before the echo grows any further, the
+  // shorter prompt was the complete match. A continuation is checked afresh.
+  bool _settleReplayEchoBefore(AcpSessionUpdate update) {
+    final pending = _ambiguousReplayEcho!;
+    if (acpMetaIsSubagentTurn(update.meta)) return false;
+    switch (update) {
+      case AcpMessageUpdate(hasContent: false):
+        return false;
+      case AcpContentChunkUpdate(kind: 'user_message_chunk', :final messageId)
+          when messageId == pending.id:
+      case AcpMessageUpdate(kind: 'user_message', :final messageId)
+          when messageId == pending.id:
+        _ambiguousReplayEcho = null;
+        return false;
+      case AcpContentChunkUpdate() ||
+          AcpMessageUpdate() ||
+          AcpToolCallUpdate() ||
+          AcpToolCallContentChunkUpdate() ||
+          AcpStateUpdate(state: AcpSessionExecutionState.idle):
+        break;
+      default:
+        return false;
+    }
+    _ambiguousReplayEcho = null;
+    if (_entries.lastOrNull?.order != pending.order) return false;
+    final target = _entries.indexWhere(
+      (entry) => entry.order == pending.target,
+    );
+    if (target < 0) return false;
+    _adoptReplayEcho(target, _entries.last as AcpMessageEntry);
+    _openMessages.remove(null);
+    return true;
+  }
+
+  // Preserve the row's position and use the provider ID for edits and cursors.
+  int _adoptReplayEcho(int matched, AcpMessageEntry echo) {
+    _reconciledThroughOrder = echo.order;
     _totalBytes -= approximateTimelineEntryBytes(_entries.removeLast());
     _replaceEntry(
-      index - 1,
+      matched,
       AcpMessageEntry(
         role: echo.role,
-        order: replay.order,
+        order: _entries[matched].order,
         messageId: echo.messageId,
         startedAt: echo.startedAt,
         content: echo.content,
       ),
     );
-    return index - 1;
+    return matched;
   }
 
   void _rememberOpenTail(
