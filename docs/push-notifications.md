@@ -421,7 +421,7 @@ The helper advertises the `push-v1` capability. Push fields travel in a nested
   that wants it.
 - For a temporary mute the app sends an empty `events` list along with
   `mutedUntilMs` (Unix milliseconds) and `resumeEvents` (the saved categories
-  after applying the global shell switch). From 0.1.310 MonkeyMux stores and
+  after applying the global shell switch). From 0.1.311 MonkeyMux stores and
   echoes the resume list and filters the registration before picking one per
   device. It resumes at the deadline even if the app stays closed. An ordinary
   registration clears the deadline. Older helpers that support category
@@ -476,7 +476,7 @@ two servers could both read, change and rename, and one change would be lost.
   machine user and session (LAN and Tailscale, say) register separately and
   can be turned off separately; an event still goes to each device once,
   through its most recently updated registration for that session.
-- Schema version 4 (0.1.310) adds `mutedUntilMs` to each registration.
+- Schema version 4 (0.1.311) adds `mutedUntilMs` to each registration.
   Version 3 (0.1.233) added `events` and version 2 (0.1.230) added
   `sessionKey`. A helper treats a file with a higher version
   than its own as written by a newer MonkeyMux: it neither sends from it nor
