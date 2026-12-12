@@ -3369,7 +3369,7 @@ void main() {
     'keeps prompt code fenced across segments and copies the source',
     (tester) async {
       final line = 'x' * 1100;
-      final source = '```text\n$line\n$line\n```';
+      final source = '  ```text\n  $line\n  $line\n  ```';
       String? copied;
       await tester.pumpWidget(
         wrap(
@@ -3397,6 +3397,61 @@ void main() {
       expect(copied, source);
     },
   );
+
+  testWidgets(
+    'keeps wrapped image syntax inside a longer prompt code fence literal',
+    (tester) async {
+      const code = '```\n![literal](data:image/\npng;base64,AAAA\nBBBB)';
+      await tester.pumpWidget(
+        wrap(
+          AcpMessageThread(
+            entries: [
+              AcpUserPromptEntry(
+                id: 'literal',
+                parts: const [AcpTextPart('````text\n$code\n````')],
+              ),
+            ],
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.widget<AcpCodeBlock>(find.byType(AcpCodeBlock)).code, code);
+      expect(find.byType(AcpInlineImage), findsNothing);
+    },
+  );
+
+  testWidgets('keeps links tappable across a prompt chunk boundary', (
+    tester,
+  ) async {
+    String? opened;
+    await tester.pumpWidget(
+      wrap(
+        AcpMessageThread(
+          entries: [
+            AcpUserPromptEntry(
+              id: 'linked',
+              parts: [AcpTextPart('${'x' * 2040} [the docs](a.md)')],
+            ),
+          ],
+          onTapLink: (_, href, _) => opened = href,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.byKey(const ValueKey('acp-user-text-toggle-linked-0')),
+    );
+    await tester.pumpAndSettle();
+    await tester.scrollUntilVisible(
+      find.byKey(const ValueKey('acp-user-text-collapse-footer-linked-0')),
+      300,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.pumpAndSettle();
+    await tapSelectableSubstring(tester, 'the docs');
+    await tester.pump();
+    expect(opened, 'a.md');
+  });
 
   testWidgets('resolves inline prompt images through the chat image resolver', (
     tester,

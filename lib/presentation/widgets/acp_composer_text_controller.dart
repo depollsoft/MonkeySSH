@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../domain/models/terminal_theme.dart' show legibleColor;
 import 'acp_chat_typography.dart';
 import 'acp_floating_surface.dart';
+import 'acp_markdown_source.dart';
 import 'acp_markdown_virtualization.dart';
 
 /// Shows Markdown hints in the editable prompt. Every delimiter stays in the
@@ -112,22 +113,6 @@ class AcpComposerTextController extends TextEditingController {
 
 final _heading = RegExp(r'^ {0,3}#{1,6}(?:[ \t]+|$)');
 
-// Only enable inline rules that preserve every source character. In
-// particular, escapes and HTML entities must never be unescaped in a draft.
-final _inline = md.Document(
-  encodeHtml: false,
-  withDefaultInlineSyntaxes: false,
-  inlineSyntaxes: [
-    md.TextSyntax(r'[^\\`*~_\[\]]+'),
-    md.TextSyntax(r'\\.'),
-    _DraftCode(),
-    _DraftLink(),
-    _DraftEmphasis('*'),
-    _DraftEmphasis('_'),
-    _DraftEmphasis('~'),
-  ],
-);
-
 List<md.Node> _parseDraft(String source) {
   final nodes = <md.Node>[];
   String? fence;
@@ -140,7 +125,7 @@ List<md.Node> _parseDraft(String source) {
       continue;
     }
     final heading = _heading.hasMatch(line);
-    final inline = _inline.parseInline(line);
+    final inline = parseAcpMarkdownSourceInlines(line);
     if (heading) {
       nodes.add(md.Element('strong', inline));
     } else {
@@ -148,54 +133,4 @@ List<md.Node> _parseDraft(String source) {
     }
   }
   return nodes;
-}
-
-class _DraftCode extends md.CodeSyntax {
-  @override
-  bool onMatch(md.InlineParser parser, Match match) {
-    parser.addNode(md.Element.text('code', match[0]!));
-    return true;
-  }
-}
-
-class _DraftLink extends md.InlineSyntax {
-  _DraftLink() : super(r'\[[^\[\]]+\]\([^)]+\)');
-
-  @override
-  bool onMatch(md.InlineParser parser, Match match) {
-    parser.addNode(md.Element.text('link', match[0]!));
-    return true;
-  }
-}
-
-// Use the Markdown parser's delimiter pairing so nested emphasis works and
-// underscores in identifiers stay literal. Put the markers back in the tree.
-class _DraftEmphasis extends md.DelimiterSyntax {
-  _DraftEmphasis(String marker)
-    : super(
-        '${RegExp.escape(marker)}+',
-        startCharacter: marker.codeUnitAt(0),
-        requiresDelimiterRun: true,
-        allowIntraWord: marker != '_',
-        tags: marker == '~'
-            ? [md.DelimiterTag('del', 2)]
-            : [md.DelimiterTag('em', 1), md.DelimiterTag('strong', 2)],
-      );
-
-  @override
-  Iterable<md.Node> close(
-    md.InlineParser parser,
-    md.Delimiter opener,
-    md.Delimiter closer, {
-    required String tag,
-    required List<md.Node> Function() getChildren,
-  }) {
-    final marker = md.Element.text(
-      'marker',
-      String.fromCharCode(opener.char) * (tag == 'em' ? 1 : 2),
-    );
-    return [
-      md.Element('span', [marker, md.Element(tag, getChildren()), marker]),
-    ];
-  }
 }

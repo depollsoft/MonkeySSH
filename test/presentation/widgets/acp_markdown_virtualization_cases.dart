@@ -90,6 +90,48 @@ void registerPresentationWidgetsAcpMarkdownVirtualizationTests() {
       );
     }
 
+    for (final inline in [
+      '[the docs](a.md)',
+      '**very important**',
+      '_more detail_',
+      '`one command`',
+      '~~remove this~~',
+      '![a diagram](diagram.png)',
+      '**see [the docs](a.md)**',
+    ]) {
+      test('inline prompt boundary keeps $inline intact', () {
+        final prefix = '${'x' * 2040} ';
+        final source = '$prefix$inline';
+        final split = splitAcpPromptForVirtualization(source);
+        expect(split.chunks, [prefix, inline]);
+        expect(split.sourceStarts, [0, prefix.length]);
+      });
+    }
+
+    test('bounded oversized inline spans always make progress', () {
+      final source = '**${'long ' * 2000}**';
+      final split = splitAcpPromptForVirtualization(source);
+      expect(split.chunks.join(), source);
+      expect(
+        split.chunks.every(
+          (s) => s.isNotEmpty && s.length <= kAcpTextVirtualChunkChars,
+        ),
+        isTrue,
+      );
+    });
+
+    test(
+      'image normalization respects outer fence length and closing rules',
+      () {
+        const image = '![literal](data:image/\npng;base64,AAAA\nBBBB)';
+        const fenced = '~~~~text\n~~~\n~~~~info\n$image\n~~~~~\n';
+        expect(
+          normalizeAcpMarkdownDataImages('$fenced$image'),
+          '$fenced![literal](data:image/png;base64,AAAABBBB)',
+        );
+      },
+    );
+
     test('bounds long literal text without changing pasted diagnostics', () {
       final source = List.generate(
         1200,

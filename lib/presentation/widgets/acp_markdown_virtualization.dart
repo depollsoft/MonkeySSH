@@ -1,6 +1,7 @@
 import 'package:markdown/markdown.dart' as md;
 
 import 'acp_markdown_data_images.dart';
+import 'acp_markdown_source.dart';
 
 /// Target source size for one lazily rendered Markdown segment.
 ///
@@ -161,24 +162,6 @@ String _promptPreviewText(md.Node node) {
     _ => '',
   };
   return node.children?.map(_promptPreviewText).join(separator) ?? '';
-}
-
-final _fencePattern = RegExp('^ {0,3}(`{3,}|~{3,})');
-
-/// Tracks fenced code in both the editable draft and virtual transcript.
-/// A closing fence may be longer than its opener, but may have no info string.
-String? acpMarkdownFenceAfterLine(String line, String? current) {
-  final match = _fencePattern.firstMatch(line);
-  if (match == null) return current;
-  final marker = match[1]!;
-  if (current != null) {
-    return marker.startsWith(current) &&
-            line.substring(match.end).trim().isEmpty
-        ? null
-        : current;
-  }
-  if (marker.startsWith('`') && line.contains('`', match.end)) return null;
-  return marker;
 }
 
 /// Cached segmentation result that supports O(tail) incremental updates when
@@ -429,7 +412,7 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
         flush();
       }
       fenceMarker = nextFence;
-      fenceOpening = nextFence == null ? null : originalLine.trim();
+      fenceOpening = nextFence == null ? null : originalLine.trimRight();
       // Fence delimiters stay atomic even when the requested budget is tiny.
       writeSource(originalLine);
       if (fenceMarker == null && current.length >= targetChars) flush();
@@ -459,7 +442,9 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
         }
         // A fence can exhaust a tiny budget. Still consume at least one
         // complete code point so every overflow iteration makes progress.
-        final splitAt = _safeLineSplit(line, remaining);
+        final splitAt = fenceMarker == null
+            ? _inlineSafeSplit(line, remaining)
+            : _safeLineSplit(line, remaining);
         writeSource(line.substring(0, splitAt));
         hasPayload = true;
         line = line.substring(splitAt);
@@ -504,6 +489,30 @@ AcpMarkdownVirtualSplitState splitAcpPromptForVirtualization(
   source,
   targetChars: targetChars,
 );
+
+final _inlineMarkers = RegExp(r'[`*_~!\[]');
+
+// A whitespace break may be inside a link label, emphasis or code span.
+// Look ahead by at most one more chunk: a longer span cannot fit in a
+// segment anyway. Never add markup or change offsets in the source.
+int _inlineSafeSplit(String line, int budget) {
+  final split = _safeLineSplit(line, budget);
+  if (!_inlineMarkers.hasMatch(line.substring(0, split))) return split;
+
+  final probe = line.substring(0, (split + budget).clamp(0, line.length));
+  var start = 0;
+  for (final node in parseAcpMarkdownSourceInlines(probe)) {
+    final end = start + node.textContent.length;
+    if (end > split) {
+      if (node is md.Element && start < split && end - start <= budget) {
+        return end <= budget ? end : start;
+      }
+      break;
+    }
+    start = end;
+  }
+  return split;
+}
 
 int _safeLineSplit(String line, int preferred) {
   final limit = preferred.clamp(1, line.length);
