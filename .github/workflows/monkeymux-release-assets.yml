@@ -1,0 +1,141 @@
+name: Package MonkeyMux for distribution
+
+# Only the main and release workflows call this. PRs and previews can build
+# arbitrary source refs in build-deploy.yml and never enter this workflow.
+on:
+  workflow_call:
+    secrets:
+      MATCH_GIT_URL:
+        required: true
+      MATCH_PASSWORD:
+        required: true
+      MATCH_GIT_BASIC_AUTHORIZATION:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  monkeymux-assets:
+    name: Build MonkeyMux Assets
+    runs-on: ${{ vars.MONKEYMUX_DEVELOPER_ID == 'true' && 'macos-26' || 'ubicloud-standard-4' }}
+    timeout-minutes: 15
+    steps:
+      - name: Check signing configuration
+        env:
+          SIGNING: ${{ vars.MONKEYMUX_DEVELOPER_ID }}
+        run: |
+          case "$SIGNING" in
+            '') echo "::warning::MonkeyMux Developer ID signing is not configured. See docs/monkeymux-assets.md." ;;
+            true)
+              case "$GITHUB_EVENT_NAME/$GITHUB_REF" in
+                push/refs/heads/main|workflow_dispatch/refs/heads/main|release/refs/tags/*|workflow_dispatch/refs/tags/v*) ;;
+                *) echo "::error::MonkeyMux signing requires main or a release tag."; exit 1 ;;
+              esac ;;
+            *) echo "::error::Expected MONKEYMUX_DEVELOPER_ID=true or unset."; exit 1 ;;
+          esac
+
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+
+      - name: Fingerprint MonkeyMux inputs
+        id: monkeymux-fingerprint
+        run: |
+          if [ -f scripts/verify_monkeymux_assets.py ]; then
+            fingerprint="$(bash scripts/build_monkeymux_assets.sh --print-fingerprint)"
+            echo "value=$fingerprint" >> "$GITHUB_OUTPUT"
+          fi
+
+      # CI mirrors the Linux build into GitHub's cache for macOS runners.
+      # The signed executables have their own cache below.
+      - name: Restore MonkeyMux assets
+        id: monkeymux-cache
+        if: steps.monkeymux-fingerprint.outputs.value != ''
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: assets/monkeymux/
+          key: monkeymux-assets-v1-Linux-${{ steps.monkeymux-fingerprint.outputs.value }}
+
+      - name: Check cached MonkeyMux assets
+        id: monkeymux-ready
+        env:
+          CACHE_HIT: ${{ steps.monkeymux-cache.outputs.cache-hit }}
+          EXPECTED_FINGERPRINT: ${{ steps.monkeymux-fingerprint.outputs.value }}
+        run: |
+          if [ "$CACHE_HIT" = "true" ] &&
+             [ -n "$EXPECTED_FINGERPRINT" ] &&
+             [ -f scripts/verify_monkeymux_assets.py ] &&
+             [ -f assets/monkeymux/.build-inputs.sha256 ] &&
+             [ "$(cat assets/monkeymux/.build-inputs.sha256)" = "$EXPECTED_FINGERPRINT" ] &&
+             python3 scripts/verify_monkeymux_assets.py assets/monkeymux "$(sh remote/monkeymux/monkeymux-version.sh)"; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/setup-go@v7.1.0
+        if: steps.monkeymux-ready.outputs.ready != 'true'
+        with:
+          go-version-file: remote/monkeymux/go.mod
+          cache-dependency-path: remote/monkeymux/go.sum
+
+      - name: Refresh restored Go build cache timestamps
+        if: steps.monkeymux-ready.outputs.ready != 'true'
+        run: find "$(go env GOCACHE)" -type f -exec touch -c {} + 2>/dev/null || true
+
+      - name: Build assets
+        if: steps.monkeymux-ready.outputs.ready != 'true'
+        run: scripts/build_monkeymux_assets.sh
+
+      - name: Restore timestamped Mac executables
+        if: vars.MONKEYMUX_DEVELOPER_ID == 'true'
+        id: signed
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ${{ runner.temp }}/signed-monkeymux
+          key: monkeymux-developer-id-v1-${{ steps.monkeymux-fingerprint.outputs.value }}-${{ hashFiles('scripts/sign_monkeymux_assets.py') }}
+
+      - uses: ruby/setup-ruby@v1.345.0
+        if: vars.MONKEYMUX_DEVELOPER_ID == 'true' && steps.signed.outputs.cache-hit != 'true'
+        with:
+          ruby-version: '3.3'
+          bundler-cache: true
+
+      - name: Import Developer ID Application from match
+        if: vars.MONKEYMUX_DEVELOPER_ID == 'true' && steps.signed.outputs.cache-hit != 'true'
+        working-directory: ios
+        env:
+          MATCH_GIT_URL: ${{ secrets.MATCH_GIT_URL }}
+          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+          MATCH_GIT_BASIC_AUTHORIZATION: ${{ secrets.MATCH_GIT_BASIC_AUTHORIZATION }}
+          BUNDLE_GEMFILE: ${{ github.workspace }}/Gemfile
+        run: bundle exec fastlane setup_monkeymux_signing
+
+      - name: Sign and verify Mac executables
+        if: vars.MONKEYMUX_DEVELOPER_ID == 'true'
+        env:
+          REUSE: ${{ steps.signed.outputs.cache-hit }}
+        run: |
+          args=()
+          if [[ "$REUSE" == true ]]; then args+=(--reuse); fi
+          python3 scripts/sign_monkeymux_assets.py "$RUNNER_TEMP/signed-monkeymux" "${args[@]}"
+
+      - name: Cache timestamped Mac executables
+        if: vars.MONKEYMUX_DEVELOPER_ID == 'true' && steps.signed.outputs.cache-hit != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: ${{ runner.temp }}/signed-monkeymux
+          key: ${{ steps.signed.outputs.cache-primary-key }}
+
+      - name: Upload assets
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: monkeymux-assets-main
+          path: assets/monkeymux/
+          include-hidden-files: true
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1

@@ -765,7 +765,7 @@ class WorkflowContractsTest(unittest.TestCase):
             ('ci.yml', 'monkeymux-assets'),
             ('ci.yml', 'go-test'),
             ('build-deploy.yml', 'monkeymux-assets'),
-            ('deploy-private.yml', 'monkeymux-assets'),
+            ('monkeymux-release-assets.yml', 'monkeymux-assets'),
         ]:
             steps = self.workflows[workflow_name]['jobs'][job_name]['steps']
             setup_idx = next(i for i, s in enumerate(steps) if s.get('uses', '').startswith('actions/setup-go@'))
@@ -1072,7 +1072,11 @@ class WorkflowContractsTest(unittest.TestCase):
 
     def test_deployment_source_is_an_immutable_commit(self):
         for job in self.workflows['deploy-private.yml']['jobs'].values():
-            if 'uses' in job:
+            if job.get('uses') == './.github/workflows/monkeymux-release-assets.yml':
+                steps = self.workflows['monkeymux-release-assets.yml']['jobs']['monkeymux-assets']['steps']
+                checkout = next(s for s in steps if s.get('uses', '').startswith('actions/checkout@'))
+                self.assertEqual(checkout['with']['ref'], '${{ github.sha }}')
+            elif 'uses' in job:
                 self.assertEqual(job['with']['source-ref'], '${{ github.sha }}')
         for job in self.workflows['build-deploy.yml']['jobs'].values():
             for step in job.get('steps', []):

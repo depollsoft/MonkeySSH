@@ -46,7 +46,7 @@ var (
 	// orchestratorMcpCommandSpec returns the executable and argv for launching
 	// the built-in MonkeyMux orchestrator MCP server. Tests may override it.
 	orchestratorMcpCommandSpec = func(socketPath, session, windowID, windowToken, bridgeID string) (string, []string, error) {
-		exe, err := os.Executable()
+		exe, err := helperExecutable()
 		if err != nil {
 			return "", nil, err
 		}
@@ -478,7 +478,7 @@ func isOrchestratorMcpCommand(command string) bool {
 	if base == "monkeymux" || base == "monkeymux.exe" {
 		return true
 	}
-	self, err := os.Executable()
+	self, err := helperExecutable()
 	if err != nil || self == "" {
 		return false
 	}

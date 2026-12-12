@@ -63,7 +63,7 @@ var (
 // anyAgentProviderCommand is the provider process of an any-agent bridge:
 // this executable. Tests may override it.
 var anyAgentProviderCommand = func() (*exec.Cmd, error) {
-	exe, err := os.Executable()
+	exe, err := helperExecutable()
 	if err != nil {
 		return nil, err
 	}
