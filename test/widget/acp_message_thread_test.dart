@@ -5205,6 +5205,49 @@ void main() {
     handle.dispose();
   });
 
+  testWidgets(
+    'merging separate tool rows leaves only their group in the list',
+    (tester) async {
+      AcpToolCallEntry read(String id) => AcpToolCallEntry(
+        id: id,
+        toolCall: AcpToolCall(
+          id: id,
+          title: 'Read $id',
+          kind: AcpToolKind.read,
+          status: AcpToolStatus.completed,
+        ),
+      );
+      final first = read('first');
+      final second = read('second');
+      Future<void> show({required bool separate}) async {
+        await tester.pumpWidget(
+          wrap(
+            AcpMessageThread(
+              entries: [
+                if (separate)
+                  const AcpStatusEntry(id: 'head', message: 'Starting'),
+                first,
+                if (separate)
+                  const AcpStatusEntry(id: 'gap', message: 'Working'),
+                second,
+                const AcpStatusEntry(id: 'tail', message: 'Done'),
+              ],
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+      }
+
+      await show(separate: true);
+      expect(find.byType(AcpToolCallView), findsNWidgets(2));
+      await show(separate: false);
+      expect(tester.takeException(), isNull);
+      expect(find.byType(AcpToolCallView), findsNothing);
+      expect(find.byType(AcpToolCallGroupView), findsOneWidget);
+      expect(find.text('Done'), findsOneWidget);
+    },
+  );
+
   testWidgets('groups consecutive tool calls into a collapsible summary', (
     tester,
   ) async {
