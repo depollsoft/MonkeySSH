@@ -56,7 +56,21 @@ void registerDomainServicesHostSetupChecklistServiceTests() {
       test('a password-only host starts with key login', () {
         final checklist = _checklist();
         expect(checklist.nextStep, HostSetupStep.keyLogin);
+        expect(checklist.nextAgentStep, isNull);
         expect(checklist.doneCount, 0);
+      });
+
+      test('starting a chat skips key login without completing it', () {
+        final checklist = _checklist(
+          probe: const HostSetupProbeResult(
+            connectionId: 7,
+            monkeyMuxInstalled: true,
+            agentsDetected: true,
+          ),
+        );
+        expect(checklist.nextStep, HostSetupStep.keyLogin);
+        expect(checklist.nextAgentStep, HostSetupStep.agentSignIn);
+        expect(checklist.doneCount, 2);
       });
 
       test('a key or no saved password counts as key login', () {
@@ -179,16 +193,35 @@ void registerDomainServicesHostSetupChecklistServiceTests() {
         expect(states[2]!.done, {HostSetupStep.keyLogin});
       });
 
-      test('ignores the dismissed flag older versions saved', () {
-        // The checklist used to show on host rows until hidden; it now opens
-        // only from the host menu, so an old hide no longer applies.
+      test(
+        'dismissing and completing steps preserve each other per host',
+        () async {
+          await store.markDone(1, {HostSetupStep.monkeyMux});
+          await store.dismiss(1);
+          await store.markDone(1, {HostSetupStep.agents});
+          await store.markDone(2, {HostSetupStep.monkeyMux});
+          final states = await HostSetupChecklistStore(SettingsService(db))
+              .load();
+          expect(states[1]?.dismissed, isTrue);
+          expect(states[1]?.done, {
+            HostSetupStep.monkeyMux,
+            HostSetupStep.agents,
+          });
+          expect(states[2]?.dismissed, isFalse);
+        },
+      );
+
+      test('remembers the dismissed flag older versions saved', () {
         expect(
           decodeHostSetupPersistedState(
             '{"3":{"done":["agents"],"dismissed":true},"4":{"dismissed":true}}',
           ),
           {
-            3: const HostSetupPersistedState(done: {HostSetupStep.agents}),
-            4: const HostSetupPersistedState(),
+            3: const HostSetupPersistedState(
+              done: {HostSetupStep.agents},
+              dismissed: true,
+            ),
+            4: const HostSetupPersistedState(dismissed: true),
           },
         );
       });

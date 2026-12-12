@@ -247,6 +247,7 @@ class SecureTransferService {
   /// exist on this device.
   static const _deviceLocalSettingsKeys = {
     monkeyMuxOfferPendingSettingKey,
+    SettingKeys.agentAlertOfferDismissed,
     SettingKeys.hostAgentForwarding,
     SettingKeys.socksBrowserStores,
     SettingKeys.agentRuntimeSnapshots,

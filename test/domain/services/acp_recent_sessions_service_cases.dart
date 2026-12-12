@@ -53,6 +53,23 @@ void registerDomainServicesAcpRecentSessionsServiceTests() {
       expect(list.first.title, 'updated');
     });
 
+    test(
+      'first-session milestones ignore title updates and additional chats',
+      () async {
+        final hosts = <int>[];
+        final recents = AcpRecentSessionsService(
+          settings,
+          onFirstSession: (hostId) async => hosts.add(hostId),
+        );
+        addTearDown(recents.dispose);
+        await recents.record(ref(1, 's1'));
+        await recents.record(ref(1, 's1', title: 'updated'));
+        await recents.record(ref(1, 's2'));
+        await recents.record(ref(2, 's3'));
+        expect(hosts, [1, 2]);
+      },
+    );
+
     test('bounds the retained list', () async {
       for (var i = 1; i <= 5; i++) {
         await service.record(ref(i, 's$i'));

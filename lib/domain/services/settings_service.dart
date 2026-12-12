@@ -110,6 +110,9 @@ abstract final class SettingKeys {
   /// Saved host-scoped coding CLI launch preferences.
   static const hostCliLaunchPreferences = 'host_cli_launch_preferences';
 
+  /// Whether the user visited or dismissed the alert suggestion on this device.
+  static const agentAlertOfferDismissed = 'agent_alert_offer_dismissed';
+
   /// Host-scoped post-connect setup checklist state: completed steps and
   /// whether the checklist is hidden, keyed by host ID.
   static const hostSetupChecklist = 'host_setup_checklist';

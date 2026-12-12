@@ -2791,6 +2791,10 @@ void main() {
         await tester.tap(find.text('Connections').first);
         await tester.pump();
         await tester.pumpAndSettle();
+        expect(
+          find.text('Set up agent chat'),
+          backend == RemoteMuxBackend.monkeyMux ? findsOneWidget : findsNothing,
+        );
         await tester.tap(find.text('$sessionName · 2 windows'));
         await tester.pump();
 

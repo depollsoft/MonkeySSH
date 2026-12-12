@@ -1,5 +1,7 @@
 // ignore_for_file: public_member_api_docs
 
+import 'dart:async';
+
 import 'package:dartssh2/dartssh2.dart';
 import 'package:drift/native.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -342,6 +344,87 @@ void registerWidgetHostSetupChecklistTests() {
         findsOneWidget,
       );
     });
+
+    testWidgets(
+      'chat setup waits for both probes even after sign-in, then retries',
+      (tester) async {
+        final host = _host();
+        await tester.runAsync(
+          () =>
+              HostSetupChecklistStore(SettingsService(db))
+                  .markDone(host.id, {HostSetupStep.agentSignIn}),
+        );
+        final initial = Completer<bool?>();
+        final retry = Completer<bool?>();
+        var attempts = 0;
+        await pump(
+          tester,
+          host: host,
+          connected: {7: host.id},
+          prober: HostSetupProber(
+            probeMonkeyMux: (_) async => true,
+            probeAgents: (_) => ++attempts == 1 ? initial.future : retry.future,
+          ),
+          child: HostSetupChecklistSheet(hostId: host.id, forAgentChat: true),
+        );
+        final ready = find.text('All set. This host is ready for agents.');
+        expect(ready, findsNothing);
+        expect(find.text('Checking this host…'), findsOneWidget);
+        expect(find.text('gpu-box · 1 of 3 done'), findsOneWidget);
+        expect(find.bySemanticsLabel('Key login: optional'), findsOneWidget);
+        initial.complete(null);
+        await tester.pumpAndSettle();
+        expect(ready, findsNothing);
+        expect(
+          find.text('Couldn’t verify the remaining steps.'),
+          findsOneWidget,
+        );
+        expect(find.text('gpu-box · 2 of 3 done'), findsOneWidget);
+        await tester.tap(find.text('Check again'));
+        await tester.pumpAndSettle();
+        expect(attempts, 2);
+        expect(ready, findsNothing);
+        expect(find.text('Checking this host…'), findsOneWidget);
+        retry.complete(true);
+        await tester.pumpAndSettle();
+        expect(ready, findsOneWidget);
+        expect(find.text('gpu-box · 3 of 3 done'), findsOneWidget);
+        expect(find.text('Check again'), findsNothing);
+        expect(find.bySemanticsLabel('Key login: optional'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'chat progress excludes a completed key and requires a verified helper',
+      (tester) async {
+        final host = _host(keyId: 1, password: null);
+        await tester.runAsync(
+          () => HostSetupChecklistStore(SettingsService(db)).markDone(host.id, {
+            HostSetupStep.agents,
+            HostSetupStep.agentSignIn,
+          }),
+        );
+        await pump(
+          tester,
+          host: host,
+          connected: {7: host.id},
+          probes: {
+            host.id: const HostSetupProbeResult(
+              connectionId: 7,
+              agentsDetected: true,
+            ),
+          },
+          child: HostSetupChecklistSheet(hostId: host.id, forAgentChat: true),
+        );
+        expect(find.bySemanticsLabel('Key login: done'), findsOneWidget);
+        expect(find.text('gpu-box · 2 of 3 done'), findsOneWidget);
+        expect(find.text('Check again'), findsOneWidget);
+        expect(
+          find.text('All set. This host is ready for agents.'),
+          findsNothing,
+        );
+      },
+    );
 
     testWidgets('a key host waits for a connection to check the rest', (
       tester,
