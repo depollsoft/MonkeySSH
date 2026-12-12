@@ -436,6 +436,8 @@ class PushNotificationController extends Notifier<PushNotificationState> {
   String? _refusedTicket;
   bool _refreshNeedsReregistration = false;
   bool _refreshRunning = false;
+  String? _reportedDuringRefresh;
+  Future<void>? _queuedReconciliation;
   DateTime? _lastRefreshAttempt;
   int _refreshFailures = 0;
   bool _unregisterPending = false;
@@ -1167,10 +1169,15 @@ class PushNotificationController extends Notifier<PushNotificationState> {
     unawaited(_registrations?.cancel());
     _registrations = _gateway.onRegistered.listen(
       (fid) {
-        if (fid.isEmpty || _secrets?.tokenFingerprint == _fingerprint(fid)) {
+        if (fid.isEmpty) return;
+        final fingerprint = _fingerprint(fid);
+        if (_refreshRunning) {
+          // register() echoes its own FID, but the FID can rotate again
+          // before the ticket is saved. Compare with the new ticket below.
+          _reportedDuringRefresh = fingerprint;
           return;
         }
-        _requestRefresh();
+        if (_secrets?.tokenFingerprint != fingerprint) _requestRefresh();
       },
       onError: (Object error) {
         _log.warning(
@@ -1184,7 +1191,13 @@ class PushNotificationController extends Notifier<PushNotificationState> {
 
   /// Registers with FCM and re-registers with the function when the FID
   /// changed or the ticket is due for renewal.
-  Future<void> _reconcileRegistration() => _operations.run(() async {
+  Future<void> _reconcileRegistration() =>
+      _queuedReconciliation ??= _operations.run(_checkRegistration);
+
+  Future<void> _checkRegistration() async {
+    // A resume and a rotation during the same renewal need one check. Once
+    // it starts, a later resume must be able to queue a fresh check.
+    _queuedReconciliation = null;
     if (_disposed || _optingOut || !state.enabled) return;
     final secrets = _secrets;
     if (secrets == null || !secrets.isRegistered) return;
@@ -1251,7 +1264,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
         }
       }
     }
-  });
+  }
 
   /// Re-checks an existing opt-in when iPad Settings is alongside the app
   /// and restoring system permission did not trigger a background transition.
@@ -1334,6 +1347,17 @@ class PushNotificationController extends Notifier<PushNotificationState> {
         }
       } finally {
         _refreshRunning = false;
+        final reported = _reportedDuringRefresh;
+        _reportedDuringRefresh = null;
+        // Failed renewals and pending repairs already re-read FCM on retry.
+        // On success verify a different callback against the current FID.
+        if (!_disposed &&
+            state.enabled &&
+            !_refreshNeeded &&
+            reported != null &&
+            reported != _secrets?.tokenFingerprint) {
+          unawaited(_reconcileRegistration());
+        }
       }
     });
     if (!_refreshNeeded) scheduleSync();
