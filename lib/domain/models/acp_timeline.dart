@@ -3137,6 +3137,24 @@ class AcpTimelineBuilder {
     }
   }
 
+  // Replay and live chunks can hit the text coalescing limit at different
+  // offsets. Compare each run of text as a whole, preserving attachments.
+  static Iterable<Object> _promptParts(List<AcpContentBlock> blocks) sync* {
+    final text = StringBuffer();
+    for (final block in blocks) {
+      if (block is AcpTextContent) {
+        text.write(block.text);
+        continue;
+      }
+      if (text.isNotEmpty) {
+        yield text.toString();
+        text.clear();
+      }
+      yield block.toJson();
+    }
+    if (text.isNotEmpty) yield text.toString();
+  }
+
   // When a client joins a workspace chat mid-prompt, it can receive the
   // bridge's provisional input in replay and the provider's echo live. Only
   // reconcile adjacent root messages across that boundary. Keep the original
@@ -3166,17 +3184,13 @@ class AcpTimelineBuilder {
         id.startsWith(_bridgeInputIdPrefix) ||
         echo.droppedSize != 0 ||
         echo.streamedSize != replay.streamedSize ||
-        acpMetaIsSubagentTurn(update.meta)) {
+        acpMetaIsSubagentTurn(update.meta) ||
+        !const DeepCollectionEquality().equals(
+          _promptParts(replay.content),
+          _promptParts(echo.content),
+        )) {
       return index;
     }
-    // The provider can split one prompt block over multiple chunks.
-    var match = _PromptEcho(replay.content);
-    for (final block in echo.content) {
-      final next = match.advance(block, id);
-      if (next == null) return index;
-      match = next;
-    }
-    if (!match.complete) return index;
 
     _totalBytes -= approximateTimelineEntryBytes(_entries.removeLast());
     _replaceEntry(
@@ -3309,11 +3323,7 @@ class AcpTimelineBuilder {
             _clearPendingUserEcho();
           }
         }
-        _openMessages[child] = (
-          index: i,
-          order: entry.order,
-          plain: update.meta.isEmpty && update.extensions.isEmpty,
-        );
+        _rememberOpenTail(child, i, update);
         return;
       }
     }

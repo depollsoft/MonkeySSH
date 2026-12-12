@@ -466,6 +466,43 @@ void registerDomainModelsAcpTimelineTests() {
           );
         });
 
+        test('matches a full upsert completing an existing live message', () {
+          for (final initial in [
+            prompt('provider', 'do'),
+            upsert('do'),
+            const AcpMessageUpdate(
+              kind: 'user_message',
+              messageId: 'provider',
+              hasContent: true,
+            ),
+          ]) {
+            final builder = replay()
+              ..apply(initial)
+              ..apply(upsert('do it'));
+            final entry = builder.snapshot().entries.single as AcpMessageEntry;
+            expect(entry.messageId, 'provider');
+            expect(entry.order, 0);
+          }
+        });
+
+        test('matches long text across different replay and live splits', () {
+          final text = 'abc' * 2000;
+          final builder = AcpTimelineBuilder()
+            ..apply(
+              prompt(inputId, text.substring(0, 3000)),
+              recordTimestamps: false,
+            )
+            ..apply(
+              prompt(inputId, text.substring(3000)),
+              recordTimestamps: false,
+            )
+            ..apply(prompt('provider', text.substring(0, 4000)))
+            ..apply(prompt('provider', text.substring(4000)));
+          final entry = builder.snapshot().entries.single as AcpMessageEntry;
+          expect(entry.messageId, 'provider');
+          expect(entry.streamedSize, text.length);
+        });
+
         test('keeps identical historical and subsequent live prompts', () {
           final builder = replay()
             ..apply(prompt('history'), recordTimestamps: false)
