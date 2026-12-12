@@ -197,6 +197,17 @@ class _SessionSwitcherSheet extends StatelessWidget {
   );
 }
 
+/// Uses the normal live, recent and new chat list for a shared draft.
+Widget buildShareSessionPicker(ValueChanged<AcpSessionKey> onOpen) =>
+    _SessionEntriesList(
+      currentKey: null,
+      header: 'Add to an agent draft',
+      headerFontSize: 18,
+      shrinkWrap: true,
+      showHost: true,
+      onOpen: onOpen,
+    );
+
 /// The recents-backed session list shared by the sheet and the wide rail.
 class _SessionEntriesList extends ConsumerStatefulWidget {
   const _SessionEntriesList({
@@ -205,9 +216,11 @@ class _SessionEntriesList extends ConsumerStatefulWidget {
     required this.headerFontSize,
     required this.shrinkWrap,
     required this.onOpen,
+    this.showHost = false,
   });
 
   final AcpSessionKey? currentKey;
+  final bool showHost;
   final String header;
   final double headerFontSize;
   final bool shrinkWrap;
@@ -301,7 +314,7 @@ class _SessionEntriesListState extends ConsumerState<_SessionEntriesList> {
           for (final entry in entries)
             entry.session?.key.hostId ?? entry.recent!.hostId,
         };
-        final showHost = distinctHosts.length > 1;
+        final showHost = widget.showHost || distinctHosts.length > 1;
         Widget buildList(Map<int, String> hostLabels) => ListView(
           shrinkWrap: widget.shrinkWrap,
           children: [

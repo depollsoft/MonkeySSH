@@ -290,6 +290,27 @@ final class AcpAttachmentPreparationService {
   /// Safe diagnostics sink.
   final DiagnosticsLogger diagnostics;
 
+  /// Whether a share can be added without requiring a remote upload.
+  /// Sending rechecks the same rules against the then-current capabilities.
+  bool canEmbed(
+    AcpMemoryAttachmentCandidate file,
+    AcpPromptCapabilities capabilities,
+  ) =>
+      _inlineKind(
+        mimeType: _inlineMimeType(
+          name: file.name,
+          resolved: _resolveMimeType(
+            name: file.name,
+            supplied: file.mimeType,
+            headerBytes: file.bytes.take(limits.mimeSniffBytes).toList(),
+          ),
+          capabilities: capabilities,
+        ),
+        sizeBytes: file.bytes.length,
+        capabilities: capabilities,
+      ) !=
+      null;
+
   /// Prepares an ordered ACP prompt.
   Future<List<AcpContentBlock>> prepare({
     required AcpPromptDraft draft,

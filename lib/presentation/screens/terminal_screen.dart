@@ -141,6 +141,7 @@ import '../widgets/connection_attempt_dialog.dart';
 import '../widgets/cursor_block.dart';
 import '../widgets/device_debug_sheet.dart';
 import '../widgets/display_fold.dart';
+import '../widgets/incoming_share.dart';
 import '../widgets/keyboard_list_navigation.dart';
 import '../widgets/keyboard_toolbar.dart';
 import '../widgets/monkey_terminal_view.dart';
@@ -2273,10 +2274,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     required String Function(TerminalCommandReview review) messageBuilder,
     required String confirmLabel,
     VoidCallback? onReviewShown,
+    bool alwaysReview = false,
   }) async {
     while (mounted) {
       final review = buildReview(_terminalCommandAfterInsertion(insertedText));
-      if (!review.requiresReview) {
+      if (!alwaysReview && !review.requiresReview) {
         return true;
       }
 
@@ -2286,6 +2288,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         message: messageBuilder(review),
         confirmLabel: confirmLabel,
         review: review,
+        showFullCommand: alwaysReview,
       );
       if (!mounted || !shouldInsert) {
         return false;
@@ -14499,6 +14502,30 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           keyboardButton,
       ],
     ];
+    final incoming = IncomingShareScope.maybeOf(context);
+    final destination = incoming?.destination;
+    final shareBar =
+        incoming != null &&
+            destination != null &&
+            destination.hostId == widget.hostId &&
+            !destination.upload &&
+            destination.session == null
+        ? IncomingShareBar(
+            share: incoming,
+            label: showsNativeAgent ? 'Show terminal' : 'Review paste',
+            onPressed: showsNativeAgent
+                ? _showTerminalViewport
+                : connectionState == SshConnectionState.connected &&
+                      activeSession?.hostId == widget.hostId
+                ? () => unawaited(
+                    _pasteClipboard(
+                      promptText: incoming.item!.text,
+                      share: incoming,
+                    ),
+                  )
+                : null,
+          )
+        : null;
     final terminalBody = Builder(
       builder: (bodyContext) {
         final showsKeyboardToolbar =
@@ -14661,6 +14688,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
                       overflowMenu,
                     ],
             ),
+      bottomNavigationBar: shareBar,
       body: verticalBar == null
           ? terminalBody
           : SafeArea(

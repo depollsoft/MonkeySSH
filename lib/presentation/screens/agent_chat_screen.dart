@@ -130,6 +130,7 @@ import '../widgets/cursor_block.dart';
 import '../widgets/delete_confirmation_dialog.dart';
 import '../widgets/display_fold.dart';
 import '../widgets/image_viewer_screen.dart';
+import '../widgets/incoming_share.dart';
 import '../widgets/keyboard_toolbar.dart';
 import '../widgets/scroll_edge_fade.dart';
 import '../widgets/system_vertical_bar.dart';
@@ -558,6 +559,48 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     }
     WidgetsBinding.instance.addPostFrameCallback(
       (_) => _consumePendingComposerContext(),
+    );
+  }
+
+  Widget _sharedDraft(BuildContext context) {
+    final share = IncomingShareScope.maybeOf(context);
+    if (share == null || share.destination?.matches(_key) != true) {
+      return const SizedBox.shrink();
+    }
+    final item = share.item!;
+    return ListenableBuilder(
+      listenable: _composer,
+      builder: (context, _) {
+        final problem = _composer.sharedDraftProblem(item.attachment);
+        return IncomingShareBar(
+          share: share,
+          label: 'Add to draft',
+          message: problem,
+          onPressed: problem == null
+              ? () {
+                  if (!_draftPersistence.isReady) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(
+                        content: Text('Wait for the draft to load.'),
+                      ),
+                    );
+                    return;
+                  }
+                  if (share.destination?.matches(_composer.sessionKey) !=
+                          true ||
+                      _composer.sharedDraftProblem(item.attachment) != null ||
+                      !share.finish()) {
+                    return;
+                  }
+                  if (_composer.appendShare(item.text, item.attachment)) {
+                    (widget.composerFocusController ??
+                            _ownComposerFocusController)
+                        .requestFocus();
+                  }
+                }
+              : null,
+        );
+      },
     );
   }
 
@@ -2730,6 +2773,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                                   onReconnect: _ensureConnected,
                                 ),
                               ),
+                            if (composerVisible) _sharedDraft(context),
                             if (composerVisible && session.remoteWriter == null)
                               AcpPromptSuggestionsBar(
                                 key: const ValueKey(

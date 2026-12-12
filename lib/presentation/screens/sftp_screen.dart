@@ -39,6 +39,7 @@ import '../widgets/brand_list_skeleton.dart';
 import '../widgets/connection_preview_snippet.dart';
 import '../widgets/delete_confirmation_dialog.dart';
 import '../widgets/image_viewer_screen.dart';
+import '../widgets/incoming_share.dart';
 import '../widgets/markdown_document_view.dart';
 import '../widgets/syntax_highlight_controller.dart';
 import '../widgets/syntax_highlight_language.dart';
@@ -1636,6 +1637,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         bottom: false,
         child: Column(
           children: [
+            if (!_isSelectionMode) _sharedUpload(context),
             _buildLocationShortcuts(),
             _buildBreadcrumbs(),
             if (_filterToolbarVisible)
@@ -2632,6 +2634,72 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
           // Temporary storage may already have removed the staging directory.
         }
       }
+    }
+  }
+
+  Widget _sharedUpload(BuildContext context) {
+    final share = IncomingShareScope.maybeOf(context);
+    if (share == null ||
+        share.destination?.upload != true ||
+        share.destination?.hostId != widget.hostId) {
+      return const SizedBox.shrink();
+    }
+    return IncomingShareBar(
+      share: share,
+      label: 'Upload here',
+      onPressed:
+          _sftp != null && !_isLoading && !_batchRunning && _error == null
+          ? () => unawaited(_confirmSharedUpload(share))
+          : null,
+    );
+  }
+
+  Future<void> _confirmSharedUpload(IncomingShareScope share) async {
+    final file = share.item!.attachment!;
+    final sftp = _sftp;
+    final directory = _currentPath;
+    if (sftp == null || validateSftpUploadFileName(file.name) != null) return;
+    final path = joinRemotePath(directory, file.name);
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Upload shared file?'),
+        content: SingleChildScrollView(
+          child: Text(
+            '$_hostLabel\n$path\n\nExisting files won’t be replaced.',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Upload'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted ||
+        confirmed != true ||
+        sftp != _sftp ||
+        _batchRunning ||
+        _currentPath != directory ||
+        !share.finish()) {
+      return;
+    }
+    try {
+      await ref
+          .read(remoteFileServiceProvider)
+          .createFileBytes(sftp: sftp, remotePath: path, bytes: file.bytes);
+      if (!mounted || _sftp != sftp) return;
+      _showMessage('File uploaded');
+      if (_currentPath == directory) await _loadDirectory(directory);
+    } on RemoteFileAlreadyExistsException {
+      if (mounted) _showMessage('A file with that name already exists.');
+    } on Object {
+      if (mounted) _showMessage('Couldn’t upload the shared file.');
     }
   }
 

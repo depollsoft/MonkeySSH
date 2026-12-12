@@ -81,6 +81,7 @@ void registerAppPushNativeConfigTests() {
           'NotificationServiceExtension/NotificationServiceExtension.entitlements';
       var checked = 0;
       var extensionChecked = 0;
+      var shares = 0;
       for (final match in configurations) {
         final entitlements = RegExp('CODE_SIGN_ENTITLEMENTS = ([^;]+);')
             .firstMatch(match.group(2)!)
@@ -88,6 +89,10 @@ void registerAppPushNativeConfigTests() {
         if (entitlements == null) continue;
         if (entitlements == extensionEntitlements) {
           extensionChecked++;
+          continue;
+        }
+        if (entitlements == 'ShareExtension/ShareExtension.entitlements') {
+          shares++;
           continue;
         }
         checked++;
@@ -102,6 +107,36 @@ void registerAppPushNativeConfigTests() {
       }
       expect(checked, 9);
       expect(extensionChecked, 9);
+      expect(shares, 9);
+    });
+
+    test('only Runner and Share share the flavor-specific inbox', () {
+      const group = r'group.$(MONKEYSSH_APP_BUNDLE_ID).share';
+      for (final path in [
+        'ios/Runner/Runner.entitlements',
+        'ios/Runner/RunnerDebug.entitlements',
+        'ios/ShareExtension/ShareExtension.entitlements',
+      ]) {
+        expect(read(path), contains(group));
+      }
+      expect(
+        read('ios/ShareExtension/ShareExtension.entitlements'),
+        isNot(contains('keychain-access-groups')),
+      );
+      expect(
+        read(
+          'ios/NotificationServiceExtension/NotificationServiceExtension.entitlements',
+        ),
+        isNot(contains(group)),
+      );
+      final project = read('ios/Runner.xcodeproj/project.pbxproj');
+      expect(project, contains('ShareExtension.appex in Embed App Extensions'));
+      for (final app in [
+        'xyz.depollsoft.monkeyssh',
+        'xyz.depollsoft.monkeyssh.private',
+      ]) {
+        expect(project, contains('PRODUCT_BUNDLE_IDENTIFIER = $app.Share;'));
+      }
     });
 
     test('the app shares one keychain group with its notification service', () {

@@ -1,11 +1,12 @@
 // ignore_for_file: public_member_api_docs
 
-import 'dart:typed_data';
-
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
+import 'package:monkeyssh/app/incoming_share_bridge.dart';
+import 'package:monkeyssh/app/router.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
@@ -13,15 +14,31 @@ import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/host_agent_features.dart';
 import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
+import 'package:monkeyssh/domain/services/auth_service.dart';
 import 'package:monkeyssh/domain/services/host_agent_features_service.dart';
 import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
+import 'package:monkeyssh/presentation/providers/connection_attention_provider.dart';
+import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
 import 'package:monkeyssh/presentation/screens/agent_chat_screen.dart';
 import 'package:monkeyssh/presentation/widgets/acp_composer.dart';
 
+import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
 import '../support/memory_settings_service.dart';
+
+class _ShareAuth extends AuthStateNotifier {
+  @override
+  AuthState build() => AuthState.locked;
+
+  void unlock() => state = AuthState.unlocked;
+}
+
+class _NoBridges extends ConnectionBridgeMetadataNotifier {
+  @override
+  HostBridgeMetadata build() => HostBridgeMetadata.empty;
+}
 
 class _MockSshService extends Mock implements SshService {}
 
@@ -46,8 +63,9 @@ class _PromptRecordingManager extends FakeAcpSessionManager {
 
 ProviderContainer _container(
   SettingsService settings,
-  AcpSessionManager manager,
-) {
+  AcpSessionManager manager, {
+  _ShareAuth? auth,
+}) {
   final ssh = _MockSshService();
   when(() => ssh.getSessionsForHost(any())).thenReturn(const <SshSession>[]);
   final launchPreferences = _MockHostCliLaunchPreferencesService();
@@ -55,6 +73,11 @@ ProviderContainer _container(
       .thenAnswer((_) async => const HostCliLaunchPreferences());
   final container = ProviderContainer(
     overrides: [
+      if (auth != null) ...[
+        authStateProvider.overrideWith(() => auth),
+        allHostsProvider.overrideWith((_) => Stream.value([])),
+        connectionBridgeMetadataProvider.overrideWith(_NoBridges.new),
+      ],
       settingsServiceProvider.overrideWithValue(settings),
       acpSessionManagerProvider.overrideWithValue(manager),
       sshServiceProvider.overrideWithValue(ssh),
@@ -70,11 +93,17 @@ ProviderContainer _container(
   return container;
 }
 
-Widget _app(ProviderContainer container, {bool showChat = true}) {
+Widget _app(
+  ProviderContainer container, {
+  bool showChat = true,
+  bool shares = false,
+}) {
   final key = fakeAcpKey();
   return UncontrolledProviderScope(
     container: container,
     child: MaterialApp(
+      navigatorKey: shares ? appNavigatorKey : null,
+      builder: shares ? (_, child) => IncomingShareBridge(child: child!) : null,
       home: showChat
           ? AgentChatScreen(
               hostId: key.hostId,
@@ -98,6 +127,103 @@ void registerWidgetAgentChatScreenDraftTests() {
   group('agent_chat_screen_draft', () {
     setUp(() => FluttyTheme.debugUseSystemFonts = true);
     tearDown(() => FluttyTheme.debugUseSystemFonts = false);
+
+    testWidgets(
+      'cold and warm shares wait for unlock, append once and never auto-send',
+      (tester) async {
+        final auth = _ShareAuth();
+        final manager = _PromptRecordingManager(
+          sessions: [
+            fakeAcpSession(
+              title: 'Target agent',
+              capabilities: const AcpAgentCapabilities(
+                prompt: AcpPromptCapabilities(image: true),
+              ),
+            ),
+          ],
+        );
+        addTearDown(manager.dispose);
+        const channel = MethodChannel(
+          'xyz.depollsoft.monkeyssh/incoming_share',
+        );
+        final messenger = tester.binding.defaultBinaryMessenger;
+        final shares = <Map<String, Object>>[
+          {
+            'name': 'shot.png',
+            'bytes': Uint8List.fromList([1, 2, 3]),
+            'text': 'Look here',
+          },
+        ];
+        var pulls = 0;
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          expect(call.method, 'take');
+          pulls++;
+          return shares.isEmpty ? null : shares.removeAt(0);
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+        await tester.pumpWidget(
+          _app(
+            _container(MemorySettingsService(), manager, auth: auth),
+            shares: true,
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(pulls, 0);
+        expect(find.text('shot.png'), findsNothing);
+        final composer =
+            tester.widget<AcpComposer>(find.byType(AcpComposer)).controller
+              ..setText('Keep me  ');
+        auth.unlock();
+        await tester.pumpAndSettle();
+        expect(find.text('shot.png'), findsOneWidget);
+        await tester.tap(find.text('Target agent').last);
+        await tester.pumpAndSettle();
+        expect(composer.attachments, isEmpty);
+        await tester.tap(find.text('Add to draft'));
+        await tester.pumpAndSettle();
+        expect(composer.attachments.single.candidate.name, 'shot.png');
+        expect(composer.text, 'Keep me  \n\nLook here');
+        expect(manager.prompts, isEmpty);
+
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.inactive,
+        );
+        shares.add({'text': 'https://example.org'});
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Target agent').last);
+        await tester.pumpAndSettle();
+        await tester.tap(findTooltip('Discard share'));
+        await tester.pumpAndSettle();
+        expect(composer.text, 'Keep me  \n\nLook here');
+        expect(composer.attachments, hasLength(1));
+        expect(manager.prompts, isEmpty);
+
+        shares.add({'text': 'Another detail'});
+        await messenger.handlePlatformMessage(
+          channel.name,
+          const StandardMethodCodec().encodeMethodCall(
+            const MethodCall('available'),
+          ),
+          (_) {},
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Target agent').last);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Add to draft'));
+        await tester.pumpAndSettle();
+        expect(composer.text, 'Keep me  \n\nLook here\n\nAnother detail');
+        expect(manager.prompts, isEmpty);
+        await tester.tap(find.bySemanticsLabel('Send'));
+        await tester.pumpAndSettle();
+        expect(manager.prompts.single.last, isA<AcpImageContent>());
+      },
+    );
 
     testWidgets('a draft typed before the OS evicts the app comes back on the '
         'next launch, unsent until Send is tapped', (tester) async {
