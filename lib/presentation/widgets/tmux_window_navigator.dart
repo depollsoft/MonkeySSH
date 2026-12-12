@@ -1958,9 +1958,9 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
   /// screen when there is one, otherwise the server's active window.
   bool _showsOnScreen(TmuxWindow window) {
     final nativeKey = widget.activeNativeAcpSessionKey;
-    return nativeKey == null
-        ? window.isActive
-        : window.isNativeAcp && window.nativeAcpBridgeId == nativeKey.bridgeId;
+    return window.isNativeAcp
+        ? window.nativeAcpBridgeId == nativeKey?.bridgeId
+        : nativeKey == null && window.isActive;
   }
 
   Widget _buildWindowTile(
@@ -1971,7 +1971,7 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
     bool canMoveEarlier = false,
     bool canMoveLater = false,
   }) {
-    final isActive = window.isActive;
+    final isActive = _showsOnScreen(window);
     final nativeSession = _projection.sessionForWindow(window);
     final presentation = MuxWindowPresentation.window(
       window,
@@ -2041,7 +2041,7 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
               ),
             )
           : null,
-      autofocus: widget.focusActiveWindow && _showsOnScreen(window),
+      autofocus: widget.focusActiveWindow && isActive,
       onClose: () => unawaited(
         _confirmCloseWindow(window, displayTitle: presentation.title),
       ),

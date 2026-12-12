@@ -78,7 +78,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.309"
+	monkeyMuxVersion                  = "0.1.312"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -384,6 +384,7 @@ var capabilities = []string{
 	"acp-bridge-replay-v1",
 	"acp-bridge-control-start-v1",
 	"acp-window-v1",
+	"view-acp-window",
 	"native-acp-upgrade-handoff-v1",
 	"push-v1",
 	"client-visibility",
@@ -704,6 +705,8 @@ type controlMessage struct {
 	// Hidden is client_visibility's state: true while the client's view of
 	// the attached terminal is hidden.
 	Hidden bool `json:"hidden,omitempty"`
+	// A chat pauses parsing. Unlike a background terminal, it cannot reply.
+	ParsingPaused bool `json:"parsingPaused,omitempty"`
 	// AttachToken names one attach connection, in its hello and in the
 	// attach_delivered reports its client sends over a control connection of
 	// its own; Delivered is how many bytes of that attach's output the
@@ -1077,7 +1080,7 @@ type muxServer struct {
 	// hiddenClientIDs names the attach clients whose view is hidden, each
 	// with the control connection that said so (terminal_visibility.go).
 	// Guarded by mu.
-	hiddenClientIDs map[string]*controlClient
+	hiddenClientIDs map[string]hiddenClientState
 }
 
 type muxWindow struct {
@@ -6736,15 +6739,14 @@ func (s *muxServer) handleWindowOutputForWindow(target *muxWindow, windowID stri
 		attach = s.attachConn
 		shouldWrite = s.attachCountLocked() > 0
 		maxAttachSequence = s.nextAttachSequence
-	} else if terminalBell {
-		window.alert = true
 	}
-	// Desktop notification escapes from a background window never reach the
-	// attached terminal, so without this they would be lost silently — the
-	// client only parses them from the live foreground stream. Capture them
-	// with their source window, mirroring the background-bell alert above.
-	// The foreground window keeps flowing through the live stream.
-	if s.activeID != windowID {
+	// A chat pauses terminal parsing. If every attached terminal is hidden,
+	// keep its bells and notices for the bar, just like a background window.
+	// The shared output stream and input routing stay unchanged.
+	if s.activeID != windowID || (shouldWrite && !window.visibility.potentiallyVisible) {
+		if terminalBell {
+			window.alert = true
+		}
 		for _, payload := range completedOscs {
 			if !isForwardableOscNotification(payload) {
 				continue
@@ -6832,13 +6834,15 @@ func (s *muxServer) handleWindowOutputForWindow(target *muxWindow, windowID stri
 		}
 		queryPrimaryMissing := false
 		if hadQueryCarry && window.secondaryQueryPrimary != nil {
-			if s.isAttachConnectionLocked(window.secondaryQueryPrimary) {
+			if previous := s.attachClients[window.secondaryQueryPrimary]; previous != nil && !s.hiddenClientIDs[previous.id].paused {
 				attach = window.secondaryQueryPrimary
 			} else {
 				queryPrimaryMissing = true
 			}
 		}
-		buildSecondary := s.attachCountLocked() > 1 || window.redrawForwardingPaused
+		primary := s.primaryAttachClientLocked()
+		paused := primary != nil && s.hiddenClientIDs[primary.id].paused
+		buildSecondary := paused || s.attachCountLocked() > 1 || window.redrawForwardingPaused
 		var hasQuery bool
 		secondaryForwarded, hasQuery = window.secondaryAttachOutputForLocked(forwarded, buildSecondary)
 		if !computedLeftQuery {
@@ -6870,6 +6874,14 @@ func (s *muxServer) handleWindowOutputForWindow(target *muxWindow, windowID stri
 				window.secondaryQueryPrimary = attach
 			}
 		} else {
+			window.secondaryQueryPrimary = nil
+		}
+		if paused {
+			// Every parser is paused. Keep the same bounded query backlog
+			// used on detach until one resumes, without stopping normal output.
+			s.storePendingTerminalQueriesLocked(window, terminalQueries)
+			terminalQueries = nil
+			forwarded, failoverForwarded = secondaryForwarded, secondaryForwarded
 			window.secondaryQueryPrimary = nil
 		}
 		if window.redrawForwardingPaused {
@@ -7221,34 +7233,31 @@ func (s *muxServer) markWindowClosedForWindow(target *muxWindow, windowID string
 				(s.pendingResizeWidth > 0 && s.pendingResizeHeight > 0)
 		s.activeID = ""
 		s.pendingFocusRefreshConn = nil
-		for _, candidate := range s.windows {
-			if !candidate.closed {
-				s.activeID = candidate.id
-				candidate.alert = false
-				candidate.notificationOscs = nil
-				s.pendingResizeWidth = 0
-				s.pendingResizeHeight = 0
-				s.pendingResizeRedraw = false
-				s.pendingResizeSyntheticRedraw = false
-				s.pendingResizeThemeWindowID = ""
-				if resetViewportParser {
-					s.enqueueAttachViewportResizeAfterResetLocked(
-						s.width,
-						s.height,
-					)
-				} else {
-					s.enqueueAttachViewportResizeLocked(s.width, s.height)
-				}
-				s.publishedWidth = s.width
-				s.publishedHeight = s.height
-				s.resizeActiveLocked(s.width, s.height)
-				replay, imageFollowUp =
-					s.replayBytesWithImageFollowUpLocked(candidate, nil)
-				foregroundProcessGroup = candidate.foregroundProcessGroupLocked()
-				redrawWindow = candidate
-				activeChanged = true
-				break
+		if candidate := s.replacementWindowForClosedLocked(nil); candidate != nil {
+			s.activeID = candidate.id
+			candidate.alert = false
+			candidate.notificationOscs = nil
+			s.pendingResizeWidth = 0
+			s.pendingResizeHeight = 0
+			s.pendingResizeRedraw = false
+			s.pendingResizeSyntheticRedraw = false
+			s.pendingResizeThemeWindowID = ""
+			if resetViewportParser {
+				s.enqueueAttachViewportResizeAfterResetLocked(
+					s.width,
+					s.height,
+				)
+			} else {
+				s.enqueueAttachViewportResizeLocked(s.width, s.height)
 			}
+			s.publishedWidth = s.width
+			s.publishedHeight = s.height
+			s.resizeActiveLocked(s.width, s.height)
+			replay, imageFollowUp =
+				s.replayBytesWithImageFollowUpLocked(candidate, nil)
+			foregroundProcessGroup = candidate.foregroundProcessGroupLocked()
+			redrawWindow = candidate
+			activeChanged = true
 		}
 	}
 	s.refreshWindowVisibilityLocked()
@@ -9151,6 +9160,10 @@ func (s *muxServer) focusAttachClientLocked(
 	if height > 0 {
 		registered.height = height
 	}
+	if s.terminalOwnerLocked(registered) != registered {
+		s.mu.Unlock()
+		return attachFocusResult{focused: true}
+	}
 	primaryChanged := s.attachConn != registered.conn
 	if primaryChanged {
 		s.pendingFocusRefreshConn = nil
@@ -9258,13 +9271,7 @@ func (s *muxServer) removeAttachClient(client *attachClient) {
 	if s.attachConn == client.conn {
 		primaryRemoved = true
 		s.attachConn = nil
-		var replacement *attachClient
-		for _, candidate := range s.attachClients {
-			if replacement == nil ||
-				moreRecentlyFocusedAttachClient(candidate, replacement) {
-				replacement = candidate
-			}
-		}
+		replacement := s.terminalOwnerLocked(nil)
 		if replacement != nil {
 			s.attachConn = replacement.conn
 			s.applyCellPixelSizeLocked()
@@ -9372,7 +9379,7 @@ func (s *muxServer) handleAttach(conn net.Conn, reader *bufio.Reader, hello cont
 	s.nextFocusSequence++
 	client.focusSequence.Store(s.nextFocusSequence)
 	s.attachClients[conn] = client
-	s.attachConn = conn
+	s.attachConn = s.terminalOwnerLocked(client).conn
 	s.applyCellPixelSizeLocked()
 	s.refreshWindowVisibilityLocked()
 	if themeHint := hintDataFromString(hello.Data, themeHintLimitBytes); len(themeHint) > 0 {
@@ -9745,6 +9752,12 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 		s.handlePinWindowRequest(client, request)
 	case "move_window":
 		s.handleMoveWindowRequest(client, request)
+	case "view_acp_window":
+		if !s.viewAcpWindow(request.BridgeID) {
+			client.sendError(request, errors.New("native agent window not found"))
+			return
+		}
+		client.send(controlResponse{ID: request.ID, Type: "acp_window_viewed", Status: "ok"})
 	case "select_window":
 		s.focusAttachClientByID(request.ClientID, 0, 0, false)
 		id := request.WindowID
@@ -9797,7 +9810,6 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 			ImagesAcknowledged: true,
 		})
 	case "close_window", "kill_window":
-		s.focusAttachClientByID(request.ClientID, 0, 0, false)
 		id := request.WindowID
 		if id == "" && request.WindowIndex != nil {
 			id = s.windowIDForIndex(*request.WindowIndex)
@@ -9805,6 +9817,13 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 		if id == "" {
 			client.sendError(request, errors.New("missing target window"))
 			return
+		}
+		s.mu.Lock()
+		target := s.windowByIDLocked(id)
+		terminal := target != nil && target.nativeAcpBridgeID == ""
+		s.mu.Unlock()
+		if terminal {
+			s.focusAttachClientByID(request.ClientID, 0, 0, false)
 		}
 		shouldShutdown, err := s.closeWindow(id)
 		if err != nil {
@@ -10015,9 +10034,7 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 			client.sendError(request, errors.New("missing client id"))
 			return
 		}
-		s.mu.Lock()
-		s.setClientHiddenLocked(request.ClientID, request.Hidden, client)
-		s.mu.Unlock()
+		s.setClientVisibility(request, client)
 		client.send(controlResponse{ID: request.ID, Type: "client_visibility", Status: "ok"})
 	case "focus_changed":
 		s.focusAttachClientByID(request.ClientID, request.Width, request.Height, false)
@@ -11139,6 +11156,41 @@ func (o *boundedCommandOutput) exceeded() bool {
 	return o.overLimit
 }
 
+// viewAcpWindow acknowledges a native chat without selecting its terminal
+// placeholder. Match the bridge under the lock so a close or a reindex cannot
+// clear another window's alerts.
+func (s *muxServer) viewAcpWindow(bridgeID string) bool {
+	if !validAcpBridgeID(bridgeID) {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, window := range s.windows {
+		if window.closed || window.nativeAcpBridgeID != bridgeID {
+			continue
+		}
+		s.acknowledgeWindowAlertsLocked(window)
+		return true
+	}
+	return false
+}
+
+func (s *muxServer) acknowledgeWindowAlertsLocked(window *muxWindow) {
+	if window.alert || len(window.notificationOscs) != 0 {
+		window.alert = false
+		window.notificationOscs = nil
+		snapshot := s.snapshotLocked(window)
+		s.broadcastLocked(controlResponse{
+			Type:          "window_updated",
+			Session:       s.session,
+			ServerID:      s.serverIDLocked(),
+			OrderRevision: s.orderRevisionLocked(),
+			StateRevision: s.bumpStateRevisionLocked(),
+			Window:        &snapshot,
+		})
+	}
+}
+
 func (s *muxServer) selectWindow(windowID string) error {
 	return s.selectWindowWithSkip(windowID, nil)
 }
@@ -11532,21 +11584,28 @@ func (s *muxServer) closeWindow(windowID string) (bool, error) {
 	return shouldShutdown, nil
 }
 
+// Keep a shared terminal on screen whenever one remains. For an explicit
+// close, start at the next window and wrap. After a process exit or failed
+// replacement the old window is already gone, so start at the first.
 func (s *muxServer) replacementWindowForClosedLocked(closing *muxWindow) *muxWindow {
-	for _, candidate := range s.windows {
-		if candidate.closed || candidate.id == closing.id {
+	start := 0
+	if closing != nil {
+		start = slices.Index(s.windows, closing) + 1
+	}
+	var placeholder *muxWindow
+	for i := range s.windows {
+		candidate := s.windows[(start+i)%len(s.windows)]
+		if candidate.closed || candidate == closing {
 			continue
 		}
-		if candidate.index > closing.index {
+		if candidate.nativeAcpBridgeID == "" {
 			return candidate
 		}
-	}
-	for _, candidate := range s.windows {
-		if !candidate.closed && candidate.id != closing.id {
-			return candidate
+		if placeholder == nil {
+			placeholder = candidate
 		}
 	}
-	return nil
+	return placeholder
 }
 
 func (s *muxServer) resizeForClient(
@@ -13385,6 +13444,13 @@ func (s *muxServer) writeAttachOutputIfActiveForWindow(
 	clients := make([]*attachClient, 0, len(s.attachClients))
 	allClients := make([]*attachClient, 0, len(s.attachClients))
 	for _, client := range s.attachClients {
+		if len(queryData) > 0 && s.hiddenClientIDs[client.id].paused {
+			if client.sequence <= maxAttachSequence && len(secondaryData) > 0 &&
+				!client.suppressesReplayedOutput(windowID, outputGeneration) {
+				client.enqueue(secondaryData, false)
+			}
+			continue
+		}
 		allClients = append(allClients, client)
 		if client.sequence <= maxAttachSequence {
 			clients = append(clients, client)
@@ -13603,7 +13669,9 @@ func (s *muxServer) enqueuePrimaryAttachLocked(
 	clients := make([]*attachClient, 0, len(s.attachClients))
 	currentPrimary := s.attachConn
 	for _, client := range s.attachClients {
-		clients = append(clients, client)
+		if !s.hiddenClientIDs[client.id].paused {
+			clients = append(clients, client)
+		}
 	}
 	s.mu.Unlock()
 	slices.SortFunc(clients, func(a, b *attachClient) int {

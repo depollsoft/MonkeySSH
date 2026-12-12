@@ -512,9 +512,23 @@ connection's attach client id, and one of three states.
 - **Idle**: neither. Sent once.
 
 A report counts while it is under 45 seconds old and the attach client is still
-attached. A device **attends** window W when it is viewing and W is the active
-window, or when a report in the last 30 seconds saw it viewing W. A device is
-**covered locally** for an alert when its last local report covered every
+attached. A device **attends** the shared active terminal when it shows the
+terminal. From 0.1.312, a device showing a native chat attends only the
+reported bridge and session, independently of the shared terminal. A fresh
+foreground report supersedes previous chat views. A 30-second grace period
+covers the last view after leaving the foreground and recently viewed
+terminals after switching terminals.
+
+While a native chat pauses terminal parsing, the app includes
+`parsingPaused: true` in its `client_visibility` report. If all attached
+terminals are hidden the helper retains bells and desktop notifications
+for the window bar. With a helper that lacks `view-acp-window`, the app
+reports idle while showing a chat and declines local terminal alert coverage
+while its parser is paused. This keeps the older helper from treating the
+covered terminal as viewed. The app can still suppress a foreground banner
+for the conversation on screen.
+
+A device is **covered locally** for an alert when its last local report covered every
 category of that alert the device wants (`alerts` for a bell, `notices` for a
 desktop notification), and for a native agent event when that report listed
 the event's bridge. A terminal program's status (OSC 7501) is never covered

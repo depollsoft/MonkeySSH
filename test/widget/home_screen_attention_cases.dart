@@ -494,6 +494,56 @@ void registerWidgetHomeScreenAttentionTests() {
       expect(manager.stopped, isEmpty);
     });
 
+    testWidgets('choosing a terminal on Home clears the saved chat', (
+      tester,
+    ) async {
+      final session = sessions.first;
+      session
+        ..activeNativeAcpSessionKey = fakeAcpKey(hostId: session.hostId)
+        ..setTerminalParsingPaused(paused: true);
+      addTearDown(() => session.activeNativeAcpSessionKey = null);
+      windows[7] = [_shell, _nativeWindow('bridge-a', 'builtin:copilot-cli')];
+      when(() => monkeyMux.selectWindow(session, _workspace, 0))
+          .thenAnswer((_) async {
+            expect(session.terminalParsingPaused, isFalse);
+          });
+      await pumpHome(tester);
+      await tester.tap(find.text('$_workspace · 2 windows').first);
+      await tester.pump();
+      await tester.tap(
+        find.byKey(ValueKey('connection-window-row-${_shell.stableKey}')),
+      );
+      await tester.pump();
+      expect(session.activeNativeAcpSessionKey, isNull);
+      verify(() => monkeyMux.selectWindow(session, _workspace, 0)).called(1);
+    });
+
+    testWidgets('a native window without a local session opens by bridge', (
+      tester,
+    ) async {
+      final chat = _nativeWindow('bridge-a', 'builtin:copilot-cli');
+      windows[7] = [_shell, chat];
+      await pumpHome(tester);
+      await tester.tap(find.text('$_workspace · 2 windows').first);
+      await tester.pump();
+      await tester.tap(
+        find.byKey(ValueKey('connection-window-row-${chat.stableKey}')),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      final location = Uri.parse(opened.single);
+      expect(location.queryParameters['b'], chat.nativeAcpBridgeId);
+      expect(location.queryParameters['connectionId'], '7');
+      verifyNever(
+        () => monkeyMux.selectWindow(
+          sessions.first,
+          _workspace,
+          chat.index,
+          windowId: chat.id,
+        ),
+      );
+    });
+
     testWidgets(
       'tapping a native ACP window row in a connection card opens its terminal and MonkeyMux window',
       (tester) async {

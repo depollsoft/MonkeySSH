@@ -85,18 +85,71 @@ func (s *muxServer) refreshWindowVisibilityLocked() {
 	}
 }
 
-// setClientHiddenLocked records whether the attach client with id says its
-// view is hidden, as told over the control connection owner.
-func (s *muxServer) setClientHiddenLocked(id string, hidden bool, owner *controlClient) {
-	if hidden {
-		if s.hiddenClientIDs == nil {
-			s.hiddenClientIDs = map[string]*controlClient{}
+type hiddenClientState struct {
+	owner  *controlClient
+	paused bool
+}
+
+// A native chat still receives shared output but cannot answer terminal
+// queries. Prefer a visible parser, then a background parser, for the grid
+// and replies. Keep the ordinary focus order within each group.
+func (s *muxServer) terminalOwnerLocked(preferred *attachClient) *attachClient {
+	rank := func(c *attachClient) int {
+		state, hidden := s.hiddenClientIDs[c.id]
+		if !hidden {
+			return 2
 		}
-		s.hiddenClientIDs[id] = owner
+		if !state.paused {
+			return 1
+		}
+		return 0
+	}
+	if preferred != nil && rank(preferred) == 2 {
+		return preferred
+	}
+	best := preferred
+	for _, c := range s.attachClients {
+		if best == nil || rank(c) > rank(best) ||
+			(best != preferred && rank(c) == rank(best) && moreRecentlyFocusedAttachClient(c, best)) {
+			best = c
+		}
+	}
+	return best
+}
+
+// setClientVisibility records whether the attach client with id says its
+// view is hidden, as told over the control connection owner.
+func (s *muxServer) setClientVisibility(request controlMessage, owner *controlClient) {
+	s.resizeMu.Lock()
+	defer s.resizeMu.Unlock()
+	s.mu.Lock()
+	id := request.ClientID
+	wasPaused := s.hiddenClientIDs[id].paused
+	if request.Hidden {
+		if s.hiddenClientIDs == nil {
+			s.hiddenClientIDs = map[string]hiddenClientState{}
+		}
+		s.hiddenClientIDs[id] = hiddenClientState{owner: owner, paused: request.ParsingPaused}
 	} else {
 		delete(s.hiddenClientIDs, id)
+		if window := s.windowByIDLocked(s.activeID); window != nil && window.nativeAcpBridgeID == "" && s.windowPotentiallyVisibleLocked(window) {
+			s.acknowledgeWindowAlertsLocked(window)
+		}
 	}
 	s.refreshWindowVisibilityLocked()
+	current := s.primaryAttachClientLocked()
+	next := s.terminalOwnerLocked(current)
+	resumed := wasPaused && !s.hiddenClientIDs[id].paused
+	activeID := s.activeID
+	s.mu.Unlock()
+	if next != nil && next != current {
+		s.focusAttachClientLocked(next, 0, 0, false, nil)
+	}
+	if resumed && next != nil {
+		s.attachMu.Lock()
+		s.flushPendingTerminalQueriesLocked(next.conn, activeID)
+		s.attachMu.Unlock()
+	}
 }
 
 // forgetClientVisibilityLocked drops a hidden flag once neither an attach
@@ -105,11 +158,11 @@ func (s *muxServer) setClientHiddenLocked(id string, hidden bool, owner *control
 // per control connection, so an attach that reconnects under the same id
 // while that connection lives must find the flag still set.
 func (s *muxServer) forgetClientVisibilityLocked(id string) {
-	owner, ok := s.hiddenClientIDs[id]
+	state, ok := s.hiddenClientIDs[id]
 	if !ok {
 		return
 	}
-	if _, live := s.controls[owner]; live && owner != nil {
+	if _, live := s.controls[state.owner]; live && state.owner != nil {
 		return
 	}
 	for _, client := range s.attachClients {
@@ -123,9 +176,10 @@ func (s *muxServer) forgetClientVisibilityLocked(id string) {
 // releaseClientVisibilityLocked forgets the hidden flags control set once it
 // has gone, unless an attach client still holds them.
 func (s *muxServer) releaseClientVisibilityLocked(control *controlClient) {
-	for id, owner := range s.hiddenClientIDs {
-		if owner == control {
-			s.hiddenClientIDs[id] = nil
+	for id, state := range s.hiddenClientIDs {
+		if state.owner == control {
+			state.owner = nil
+			s.hiddenClientIDs[id] = state
 			s.forgetClientVisibilityLocked(id)
 		}
 	}

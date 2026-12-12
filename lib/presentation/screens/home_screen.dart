@@ -4023,6 +4023,31 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
         .read(activeSessionsProvider.notifier)
         .getSession(widget.connectionId);
     if (session != null && _badge.sessionName != null) {
+      if (window.isNativeAcp) {
+        // The window can be listed before this device has attached its chat.
+        _openTerminalRoute(
+          context,
+          buildAgentChatLocation(
+            hostId: session.hostId,
+            connectionId: session.connectionId,
+            tmuxSessionName: _badge.sessionName,
+            tmuxWindowIndex: window.index,
+            tmuxWindowId: window.id,
+            providerId: window.nativeAcpProviderId!,
+            bridgeId: window.nativeAcpBridgeId!,
+            acpSessionId: window.nativeAcpSessionId ?? '',
+          ),
+        );
+        return;
+      }
+      if (session.activeNativeAcpSessionKey != null) {
+        // The shared terminal replays during selectWindow, before its route
+        // can finish opening. Start accepting that frame now.
+        session.setTerminalParsingPaused(paused: false);
+        ref
+            .read(activeSessionsProvider.notifier)
+            .updateSessionNativeAcpFocus(session.connectionId, key: null);
+      }
       final mux = _serviceForBackend(_badge.muxBackend);
       _runTmuxPreviewAction(
         mux.selectWindow(

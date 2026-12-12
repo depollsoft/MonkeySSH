@@ -4438,6 +4438,38 @@ func TestWindowSelectionPromotesRequestingClient(t *testing.T) {
 	}
 }
 
+func TestViewAcpWindowLeavesSharedTerminalAlone(t *testing.T) {
+	t.Parallel()
+	server := newMuxServerWithSize("work", 120, 40)
+	const bridgeID = "0123456789abcdef0123456789abcdef"
+	chat := &muxWindow{id: "@2", index: 1, nativeAcpBridgeID: bridgeID, alert: true,
+		notificationOscs: []pendingWindowOscNotification{{}}}
+	shell := &muxWindow{id: "@1", alert: true}
+	server.windows = []*muxWindow{shell, chat}
+	server.activeID, server.lastActiveID = shell.id, "@3"
+	terminal, phone := &recordingConn{}, &recordingConn{}
+	registerTestAttachClient(t, server, terminal, "terminal", 120, 40)
+	registerTestAttachClient(t, server, phone, "phone", 80, 24)
+	waitForTestAttachWrites(t, server)
+	terminal.Reset()
+	phone.Reset()
+	primary := server.attachConn
+	for _, id := range []string{"", "ffffffffffffffffffffffffffffffff", bridgeID} {
+		server.handleControlRequest(newControlClient(nil), controlMessage{
+			Type: "view_acp_window", ClientID: "phone", BridgeID: id,
+		})
+		if chat.alert != (id != bridgeID) || !shell.alert {
+			t.Fatalf("unexpected alert change for bridge %q", id)
+		}
+	}
+	waitForTestAttachWrites(t, server)
+	if len(chat.notificationOscs) != 0 || server.activeID != shell.id ||
+		server.lastActiveID != "@3" || server.attachConn != primary ||
+		terminal.String() != "" || phone.String() != "" {
+		t.Fatal("view did not clear native notices or disturbed the shared terminal")
+	}
+}
+
 func TestNativeWindowSelectionSuppressesTerminalReplay(t *testing.T) {
 	t.Parallel()
 	server := newMuxServerWithSize("test", 120, 40)
@@ -6989,6 +7021,38 @@ func TestActiveWindowNotificationOscStreamsWithoutCapture(t *testing.T) {
 	if len(activeWindow.notificationOscs) != 0 {
 		t.Fatalf("foreground notification was captured: %+v", activeWindow.notificationOscs)
 	}
+}
+
+func TestActiveWindowAlertsWhileCoveredByChats(t *testing.T) {
+	t.Parallel()
+	server := newMuxServer("test")
+	shell := &muxWindow{id: "@1", lastActivity: time.Now()}
+	server.windows = []*muxWindow{shell}
+	server.activeID = shell.id
+	registerTestAttachClient(t, server, &recordingConn{}, "phone", 80, 24)
+	registerTestAttachClient(t, server, &recordingConn{}, "tablet", 80, 24)
+	hide := func(id string, hidden bool) {
+		server.handleControlRequest(newControlClient(nil), controlMessage{
+			Type: "client_visibility", ClientID: id, Hidden: hidden, ParsingPaused: hidden,
+		})
+	}
+	check := func(wantAlert bool, wantNotices int) {
+		t.Helper()
+		server.mu.Lock()
+		defer server.mu.Unlock()
+		if shell.alert != wantAlert || len(shell.notificationOscs) != wantNotices || server.activeID != shell.id {
+			t.Fatalf("alert=%v notices=%d active=%s, want %v, %d, @1", shell.alert, len(shell.notificationOscs), server.activeID, wantAlert, wantNotices)
+		}
+	}
+	output := []byte("\a\x1b]9;done\a")
+	hide("phone", true)
+	server.handleWindowOutput(shell.id, output)
+	check(false, 0)
+	hide("tablet", true)
+	server.handleWindowOutput(shell.id, output)
+	check(true, 1)
+	hide("tablet", false)
+	check(false, 0)
 }
 
 func TestSelectWindowClearsPendingNotifications(t *testing.T) {
@@ -11102,6 +11166,29 @@ func TestDiscoverClaudeSessionIDsDoesNotResumeSessionFromBeforeFreshProcess(t *t
 	}
 }
 
+func TestClosingNativeWindowDoesNotPromoteItsClient(t *testing.T) {
+	old := beginStopNativeAcpBridgeForWindow
+	defer func() { beginStopNativeAcpBridgeForWindow = old }()
+	beginStopNativeAcpBridgeForWindow = func(string) (string, bool, error) { return "", false, nil }
+	s := newMuxServer("test")
+	s.windows = []*muxWindow{
+		{id: "@1", index: 0},
+		{id: "@2", index: 1, nativeAcpBridgeID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+	}
+	s.activeID = "@1"
+	registerTestAttachClient(t, s, &recordingConn{}, "phone", 60, 20)
+	tablet := &recordingConn{}
+	registerTestAttachClient(t, s, tablet, "tablet", 120, 40)
+	s.handleControlRequest(newControlClient(nil), controlMessage{
+		Type: "close_window", ClientID: "phone", WindowID: "@2",
+	})
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.windows) != 1 || s.attachConn != tablet || s.width != 120 || s.height != 40 {
+		t.Fatal("closing an unrelated native window changed terminal ownership")
+	}
+}
+
 func TestCloseNativeWindowWaitsForRetryableBridgeStop(t *testing.T) {
 	originalBeginStop := beginStopNativeAcpBridgeForWindow
 	defer func() { beginStopNativeAcpBridgeForWindow = originalBeginStop }()
@@ -11294,6 +11381,28 @@ func TestCloseActiveWindowSelectsNextWindowImmediately(t *testing.T) {
 	want := replayPrefixForTest(replacement) + "three" +
 		replayPostHistorySuffixForTest(true)
 	waitForRecordedOutput(t, attach, want)
+}
+
+func TestClosingSharedTerminalSkipsNativePlaceholders(t *testing.T) {
+	t.Parallel()
+	for _, exit := range []bool{false, true} {
+		s := newMuxServer("test")
+		s.windows = []*muxWindow{
+			{id: "@1", index: 0, nativeAcpBridgeID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", alert: true},
+			{id: "@2", index: 1},
+			{id: "@3", index: 2, nativeAcpBridgeID: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", alert: true},
+			{id: "@4", index: 3},
+		}
+		s.activeID = "@2"
+		if exit {
+			s.markWindowClosed("@2")
+		} else if _, err := s.closeWindow("@2"); err != nil {
+			t.Fatal(err)
+		}
+		if got := s.activeWindowID(); got != "@4" || !s.windows[0].alert || !s.windows[1].alert {
+			t.Fatalf("exit %t selected %q or acknowledged a hidden native chat", exit, got)
+		}
+	}
 }
 
 func TestCloseLastIndexedActiveWindowWrapsToFirstWindow(t *testing.T) {
