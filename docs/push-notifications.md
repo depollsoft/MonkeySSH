@@ -513,7 +513,7 @@ connection's attach client id, and one of three states.
 
 A report counts while it is under 45 seconds old and the attach client is still
 attached. A device **attends** the shared active terminal when it shows the
-terminal. From 0.1.310, a device showing a native chat attends only the
+terminal. From 0.1.312, a device showing a native chat attends only the
 reported bridge and session, independently of the shared terminal. A fresh
 foreground report takes precedence when switching into or out of a chat.
 A 30-second grace period covers recently viewed targets after leaving the
