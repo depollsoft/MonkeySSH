@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/services/app_permission_service.dart';
 import 'package:monkeyssh/domain/services/push/push_messaging_gateway.dart';
+import 'package:monkeyssh/domain/services/push/push_registration_outcome.dart';
 
 import '../../../helpers/permission_channel_test_helper.dart';
 
@@ -42,15 +43,81 @@ void registerDomainServicesPushMessagingGatewayTests() {
             'Error returned from API. code: 403 body: App attestation failed.',
           ),
         );
-        expect(fields, {'code': 'unknown', 'httpStatus': 403});
+        expect(fields, {
+          'code': 'unknown',
+          'httpStatus': 403,
+          'attestationFailed': true,
+        });
+        expect(
+          appCheckRegistrationOutcome(fields),
+          PushRegistrationOutcome.appCheckAttestation403,
+        );
       });
 
-      test('drops anything outside a short code', () {
+      test('drops arbitrary codes, identifiers and unrecognized numbers', () {
         final fields = appCheckFailureFields(
-          failure('weird code/with "quotes"', 'no numbers here'),
+          failure('privateToken123', 'code: 403 Integrity API error (-999)'),
         );
-        expect(fields, {'code': 'weirdcodewithquotes'});
+        expect(fields, {'code': 'unknown'});
+        expect(
+          appCheckRegistrationOutcome(fields),
+          PushRegistrationOutcome.appCheckFailed,
+        );
       });
+
+      test('separates Play failures, App Check rejection and throttling', () {
+        for (final (message, expected) in [
+          ('Integrity API error (-16)', PushRegistrationOutcome.playProject),
+          (
+            'Integrity API error (-15)',
+            PushRegistrationOutcome.playUnavailable,
+          ),
+          ('Integrity API error (-3)', PushRegistrationOutcome.playNetwork),
+          ('Integrity API error (-100)', PushRegistrationOutcome.playIntegrity),
+          ('Integrity API error (-8)', PushRegistrationOutcome.throttled),
+          ('Too many attempts.', PushRegistrationOutcome.throttled),
+          (
+            'Error returned from API. code: 429',
+            PushRegistrationOutcome.throttled,
+          ),
+          (
+            'Error returned from API. code: 403',
+            PushRegistrationOutcome.appCheckForbidden,
+          ),
+        ]) {
+          final fields = appCheckFailureFields(
+            failure(
+              'unknown',
+              'FirebaseException: $message body: privateToken123',
+            ),
+          );
+          expect(appCheckRegistrationOutcome(fields), expected);
+          expect(fields.toString(), isNot(contains('privateToken123')));
+        }
+      });
+    });
+
+    test('callable failures stay distinct from App Check failures', () {
+      for (final (status, expected) in [
+        (401, PushRegistrationOutcome.callableAuth),
+        (403, PushRegistrationOutcome.callableAuth),
+        (400, PushRegistrationOutcome.callableRejected),
+        (503, PushRegistrationOutcome.callableServer),
+        (200, PushRegistrationOutcome.callableInvalid),
+      ]) {
+        expect(
+          () => parsePushRegistrationResponse(status, 'privateToken123'),
+          throwsA(
+            isA<PushSetupException>()
+                .having((e) => e.outcome, 'outcome', expected)
+                .having(
+                  (e) => e.toString(),
+                  'text',
+                  isNot(contains('privateToken123')),
+                ),
+          ),
+        );
+      }
     });
 
     for (final platform in [TargetPlatform.android, TargetPlatform.iOS]) {

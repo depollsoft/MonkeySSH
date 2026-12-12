@@ -27,6 +27,7 @@ import 'push_event.dart';
 import 'push_local_alerts.dart';
 import 'push_messaging_gateway.dart';
 import 'push_notification_context.dart';
+import 'push_registration_outcome.dart';
 
 /// Android channel for closed-app events that wait on the user (approvals,
 /// questions). The Firebase Function names the same id.
@@ -433,7 +434,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
   String? _refusedTicket;
   bool _refreshNeedsReregistration = false;
   bool _refreshRunning = false;
-  DateTime? _lastRefreshAttempt;
+  DateTime? _lastRefreshFailure;
   int _refreshFailures = 0;
   bool _unregisterPending = false;
   bool _autoInitDisablePending = false;
@@ -649,12 +650,14 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       await _settings.setBool(_enabledSettingKey, value: true);
       _listenForRegistrations();
       state = state.copyWith(enabled: true, busy: false);
+      _recordAndroidRegistration(PushRegistrationPhase.optIn);
       _log.info(_diagnosticsCategory, 'opt_in');
       unawaited(_telemetry.logPushNotificationsToggled(enabled: true));
       _restartHeartbeat();
       scheduleSync();
       return null;
     } on PushSetupException catch (error) {
+      _recordAndroidRegistration(PushRegistrationPhase.optIn, error);
       await _discardLocalRegistration();
       _log.warning(
         _diagnosticsCategory,
@@ -664,6 +667,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       state = state.copyWith(busy: false, failure: error.failure);
       return error.failure;
     } on Object catch (error) {
+      _recordAndroidRegistration(PushRegistrationPhase.optIn, error);
       await _discardLocalRegistration();
       _log.warning(
         _diagnosticsCategory,
@@ -678,12 +682,43 @@ class PushNotificationController extends Notifier<PushNotificationState> {
     }
   });
 
+  void _recordAndroidRegistration(
+    PushRegistrationPhase phase, [
+    Object? error,
+  ]) {
+    if (defaultTargetPlatform != TargetPlatform.android) return;
+    final outcome = switch (error) {
+      null => PushRegistrationOutcome.success,
+      PushSetupException(failure: PushSetupFailure.permissionDenied) => null,
+      PushSetupException(outcome: final outcome?) => outcome,
+      PushSetupException(failure: PushSetupFailure.tokenUnavailable) =>
+        PushRegistrationOutcome.fcmUnavailable,
+      PushSetupException(failure: PushSetupFailure.appCheckFailed) =>
+        PushRegistrationOutcome.appCheckFailed,
+      _ => PushRegistrationOutcome.other,
+    };
+    if (outcome == null) return;
+    _log.info(
+      _diagnosticsCategory,
+      'android_registration',
+      fields: {'phase': phase.name, 'outcome': outcome.name},
+    );
+    unawaited(
+      _telemetry.logAndroidPushRegistration(phase: phase, outcome: outcome),
+    );
+  }
+
   Future<String> _currentFid() async {
     final String? fid;
     try {
       fid = await _gateway.registerInstallation();
     } on PushSetupException {
       rethrow;
+    } on TimeoutException {
+      throw const PushSetupException(
+        PushSetupFailure.tokenUnavailable,
+        outcome: PushRegistrationOutcome.fcmTimeout,
+      );
     } on Object {
       // APNs registration failures surface here on iOS.
       throw const PushSetupException(PushSetupFailure.tokenUnavailable);
@@ -794,6 +829,9 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       );
     }
     _secrets = null;
+    // An initial opt-in has no heartbeat yet. Retry any pending cleanup
+    // even if the user stays on the settings screen.
+    _restartHeartbeat();
   }
 
   /// Waits for a sync in progress, so nothing it was about to send to a host
@@ -851,6 +889,10 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       }
       _secrets = null;
       _refreshNeeded = false;
+      _refreshNeedsReregistration = false;
+      _lastRefreshFailure = null;
+      _refreshFailures = 0;
+      _refusedTicket = null;
       await _settings.setBool(_optOutPendingKey, value: false);
       _log.info(
         _diagnosticsCategory,
@@ -1139,6 +1181,9 @@ class PushNotificationController extends Notifier<PushNotificationState> {
   Future<void> _reconcileRegistration() async {
     final secrets = _secrets;
     if (!state.enabled || secrets == null || !secrets.isRegistered) return;
+    // The pending renewal already checks the current FID. A resume must
+    // respect its delay, including when the ticket is overdue.
+    if (_refreshNeeded) return _maybeRefresh();
     final issuedAt = secrets.ticketIssuedAt;
     // A ticket from a build that could not show data-only messages keeps
     // Android on the generic alert until it is renewed, so renew it now.
@@ -1174,17 +1219,19 @@ class PushNotificationController extends Notifier<PushNotificationState> {
   void _requestRefresh({bool reregister = false}) {
     _refreshNeeded = true;
     _refreshNeedsReregistration |= reregister;
-    unawaited(_maybeRefresh(force: true));
+    unawaited(_maybeRefresh());
   }
 
-  Future<void> _maybeRefresh({bool force = false}) async {
+  Future<void> _maybeRefresh() async {
     if (!_refreshNeeded || _refreshRunning || _disposed) return;
-    final last = _lastRefreshAttempt;
-    if (!force && last != null && _now().difference(last) < _refreshDelay()) {
-      return;
-    }
+    // FCM can report the same changed FID on every register() until a
+    // ticket succeeds. All triggers share one delay measured from failure.
+    final last = _lastRefreshFailure;
+    if (last != null && _now().difference(last) < _refreshDelay()) return;
     _refreshRunning = true;
-    _lastRefreshAttempt = _now();
+    final phase = _refreshFailures == 0
+        ? PushRegistrationPhase.renewal
+        : PushRegistrationPhase.retry;
     try {
       await _operations.run(() async {
         if (!state.enabled || _optingOut) return;
@@ -1194,11 +1241,15 @@ class PushNotificationController extends Notifier<PushNotificationState> {
           // contacts FCM instead of reporting the cached registration; if that
           // fails, retry later rather than seal the dead FID again.
           await _gateway.unregisterInstallation();
+          // A subsequent App Check failure must not tear down the repaired
+          // FCM registration again on every ticket retry.
+          _refreshNeedsReregistration = false;
         }
         await _registerFid(await _currentFid());
-        _refreshNeeded = false;
-        _refreshNeedsReregistration = false;
+        _refreshNeeded = _refreshNeedsReregistration;
+        _lastRefreshFailure = null;
         _refreshFailures = 0;
+        _recordAndroidRegistration(phase);
         _log.info(
           _diagnosticsCategory,
           'ticket_refreshed',
@@ -1207,7 +1258,9 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       });
       if (!_refreshNeeded) scheduleSync();
     } on Object catch (error) {
+      _lastRefreshFailure = _now();
       _refreshFailures++;
+      _recordAndroidRegistration(phase, error);
       _log.warning(
         _diagnosticsCategory,
         'ticket_refresh_failed',

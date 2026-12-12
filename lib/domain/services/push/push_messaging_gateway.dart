@@ -10,6 +10,7 @@ import 'package:http/http.dart' as http;
 
 import '../app_permission_service.dart';
 import '../diagnostics_log_service.dart';
+import 'push_registration_outcome.dart';
 
 /// Region the push functions are deployed to.
 const pushFunctionsRegion = 'us-central1';
@@ -63,10 +64,13 @@ enum PushSetupFailure {
 /// Thrown by [PushMessagingGateway] with a coarse [failure].
 class PushSetupException implements Exception {
   /// Creates an exception.
-  const PushSetupException(this.failure);
+  const PushSetupException(this.failure, {this.outcome});
 
   /// What went wrong.
   final PushSetupFailure failure;
+
+  /// More specific evidence for diagnostics, when available.
+  final PushRegistrationOutcome? outcome;
 
   @override
   String toString() => 'PushSetupException(${failure.name})';
@@ -239,12 +243,12 @@ class FirebasePushMessagingGateway implements PushMessagingGateway {
       }
       return token;
     } on FirebaseException catch (error) {
-      _log.warning(
-        'push',
-        'app_check_failed',
-        fields: appCheckFailureFields(error),
+      final fields = appCheckFailureFields(error);
+      _log.warning('push', 'app_check_failed', fields: fields);
+      throw PushSetupException(
+        PushSetupFailure.appCheckFailed,
+        outcome: appCheckRegistrationOutcome(fields),
       );
-      throw const PushSetupException(PushSetupFailure.appCheckFailed);
     }
   }
 
@@ -281,7 +285,10 @@ class FirebasePushMessagingGateway implements PushMessagingGateway {
           )
           .timeout(const Duration(seconds: 20));
     } on Object {
-      throw const PushSetupException(PushSetupFailure.registrationFailed);
+      throw const PushSetupException(
+        PushSetupFailure.registrationFailed,
+        outcome: PushRegistrationOutcome.callableTransport,
+      );
     }
     return parsePushRegistrationResponse(response.statusCode, response.body);
   }
@@ -319,30 +326,64 @@ Future<String> registerForFid(
   }
 }
 
-/// Diagnostics fields for an App Check failure. The message is free text, so
-/// only the error code and the numbers in it that name the cause are kept: a
-/// Play Integrity error code (for example -16 for an unlinked Cloud project)
-/// and the HTTP status the App Check token exchange returned.
+/// Extract only known SDK codes. Both the message and the platform error
+/// code can contain arbitrary text, including identifiers.
 @visibleForTesting
 Map<String, Object> appCheckFailureFields(FirebaseException error) {
   final message = error.message ?? '';
-  final integrityError = RegExp(r'Integrity API error \((-?\d+)\)')
+  final integrityError = RegExp(r'Integrity API error \((-[0-9]{1,3})\)')
       .firstMatch(message)
       ?.group(1);
-  final httpStatus = RegExp(r'\bcode: (\d{3})\b').firstMatch(message)?.group(1);
-  final code = error.code.replaceAll(RegExp('[^A-Za-z0-9_-]'), '');
+  final httpStatus = RegExp(r'Error returned from API\. code: ([45][0-9]{2})\b')
+      .firstMatch(message)
+      ?.group(1);
   return {
-    'code': code.length > 40 ? code.substring(0, 40) : code,
-    'integrityError': ?int.tryParse(integrityError ?? ''),
+    'code': switch (error.code) {
+      'firebase_app_check' || 'network-request-failed' => error.code,
+      _ => 'unknown',
+    },
+    if (int.tryParse(integrityError ?? '') case final int code
+        when code == -100 || (code >= -19 && code <= -1))
+      'integrityError': code,
     'httpStatus': ?int.tryParse(httpStatus ?? ''),
+    if (httpStatus == '403' &&
+        message.contains('body: App attestation failed.'))
+      'attestationFailed': true,
+    if (message.contains('Too many attempts.')) 'throttled': true,
   };
 }
+
+/// Distinguish Play Integrity errors from an App Check HTTP rejection and
+/// the SDK's local backoff. A 403 alone gives no specific integrity verdict.
+@visibleForTesting
+PushRegistrationOutcome appCheckRegistrationOutcome(
+  Map<String, Object> fields,
+) => switch (fields) {
+  {'attestationFailed': true} => PushRegistrationOutcome.appCheckAttestation403,
+  {'httpStatus': 403} => PushRegistrationOutcome.appCheckForbidden,
+  {'httpStatus': 429} ||
+  {'throttled': true} ||
+  {'integrityError': -8} => PushRegistrationOutcome.throttled,
+  {'integrityError': -16} => PushRegistrationOutcome.playProject,
+  {'integrityError': -2 || -6 || -14 || -15} =>
+    PushRegistrationOutcome.playUnavailable,
+  {'integrityError': -3} => PushRegistrationOutcome.playNetwork,
+  {'integrityError': _} => PushRegistrationOutcome.playIntegrity,
+  _ => PushRegistrationOutcome.appCheckFailed,
+};
 
 /// Parses the callable protocol response from `registerPushDevice`.
 @visibleForTesting
 PushRegistration parsePushRegistrationResponse(int statusCode, String body) {
   if (statusCode != 200) {
-    throw const PushSetupException(PushSetupFailure.registrationFailed);
+    throw PushSetupException(
+      PushSetupFailure.registrationFailed,
+      outcome: switch (statusCode) {
+        401 || 403 => PushRegistrationOutcome.callableAuth,
+        >= 500 && < 600 => PushRegistrationOutcome.callableServer,
+        _ => PushRegistrationOutcome.callableRejected,
+      },
+    );
   }
   try {
     final decoded = jsonDecode(body);
@@ -360,5 +401,8 @@ PushRegistration parsePushRegistrationResponse(int statusCode, String body) {
   } on FormatException {
     // Fall through.
   }
-  throw const PushSetupException(PushSetupFailure.registrationFailed);
+  throw const PushSetupException(
+    PushSetupFailure.registrationFailed,
+    outcome: PushRegistrationOutcome.callableInvalid,
+  );
 }

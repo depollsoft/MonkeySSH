@@ -220,12 +220,37 @@ App Check settings differ between the two Android apps:
   recognizes (the default for Play Integrity).
 - **β** (`xyz.depollsoft.monkeyssh.private`) also accepts installs Play does not
   recognize (`appIntegrity.allowUnrecognizedVersion`), so PR previews can opt
-  in. Its Firebase app lists one SHA-256 certificate per way a β build reaches a
-  phone: Play's app signing key (Play tracks), the Internal test certificate
-  from Play Console > Test and release > Internal app sharing, and the upload
-  key, which signs the APKs sent through Firebase App Distribution. App Check
+  in. Its Firebase app lists one SHA-256 certificate per supported
+  distribution channel, covering Play's app signing key (Play tracks), the
+  Internal test certificate from Play Console > Test and release > Internal
+  app sharing, and the upload key for Firebase App Distribution. App Check
   rejects a build whose signing certificate is not on that list with a 403 from
   `ExchangePlayIntegrityToken`, even though Play Integrity itself succeeded.
+
+The **Download APK artifact** link on a PR serves the same release build
+signed with the CI runner's debug key. It still uses Play Integrity, and
+that temporary certificate is outside the registered set. For push tests
+use Play Internal App Sharing or Firebase App Distribution.
+
+#### Diagnosing Android registration
+
+With analytics consent, `android_push_registration` records one outcome per
+attempt. Split by `flavor`, `preview_build`, `provider` and `phase` (`opt_in`,
+`renewal` or `retry`). Retries count separately. The same preview can ship
+through multiple channels. A preview flag alone cannot identify its signer.
+Beta diagnostics show `push android_registration` locally and retain known
+numeric error codes under `push app_check_failed`.
+
+- `app_check_attestation403` means Firebase explicitly reported a failed
+  attestation. Check the install channel, Play recognition policy and
+  registered signing certificates for that flavor. Other App Check 403s
+  are `app_check_forbidden`. Neither reveals the exact Play verdict.
+- For `play_project`, check the Play Console project link. For
+  `play_unavailable`, check the Play Store and Play services versions.
+  `throttled` includes SDK backoff. Let the next renewal retry on schedule.
+- `fcm_unavailable` and `fcm_timeout` precede attestation. For `callable_auth`,
+  check the registration function's App Check verification and replay
+  rejection. The client already obtained a limited-use token.
 
 ### `pushNotify` (HTTPS)
 
