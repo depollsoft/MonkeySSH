@@ -157,6 +157,7 @@ class _TmuxExpandableBar extends StatefulWidget {
     required this.onAction,
     required this.onExpandedChanged,
     required this.onSidebarDragOffsetChanged,
+    this.onOverlayOpening,
     this.onArrangingChanged,
     this.pinnedOpen = false,
     this.pinnedHeader,
@@ -232,6 +233,10 @@ class _TmuxExpandableBar extends StatefulWidget {
 
   /// Callback for navigator actions.
   final Future<void> Function(TmuxNavigatorAction) onAction;
+
+  /// Called as the bottom panel starts covering the terminal, including
+  /// during a drag before [onExpandedChanged] fires.
+  final VoidCallback? onOverlayOpening;
 
   /// Called when the expanded/collapsed state changes.
   final ValueChanged<bool> onExpandedChanged;
@@ -459,6 +464,20 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
   @override
   void didUpdateWidget(covariant _TmuxExpandableBar oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.placement != widget.placement) {
+      // A horizontal drag distance must not become a bottom panel height,
+      // or vice versa. Keep only the settled expansion state across layouts.
+      _resetSidebarPointerDrag();
+      _dragOffset = 0;
+      if (!_isSidebar) {
+        // Let the bar and composer finish moving before updating the shell.
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted || _isSidebar) return;
+          widget.onSidebarDragOffsetChanged(0);
+          if (_expanded) widget.onOverlayOpening?.call();
+        });
+      }
+    }
     if (oldWidget.session.connectionId != widget.session.connectionId) {
       pushLocalAlertListeners
         ..remove(oldWidget.session.connectionId)
@@ -1570,6 +1589,9 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
     if (_isSidebar) {
       return;
     }
+    if (!_expanded && _dragOffset == 0 && details.delta.dy < 0) {
+      widget.onOverlayOpening?.call();
+    }
     setState(() {
       _dragOffset += _expanded ? details.delta.dy : -details.delta.dy;
       _dragOffset = _dragOffset.clamp(0.0, 300.0);
@@ -1583,6 +1605,10 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
     final velocity = details.primaryVelocity ?? 0;
     final shouldExpand = !_expanded && (velocity < -200 || _dragOffset > 60);
     final shouldCollapse = _expanded && (velocity > 200 || _dragOffset > 60);
+    // A quick fling can open the panel without a drag update.
+    if (shouldExpand && _dragOffset == 0) {
+      widget.onOverlayOpening?.call();
+    }
     final wasArranging = _arranging;
     if (shouldCollapse) {
       _reorderCoordinator.reset();
@@ -2102,6 +2128,9 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
   void _toggleExpanded() {
     if (widget.pinnedOpen) return;
     final wasExpanded = _expanded;
+    if (!wasExpanded && !_isSidebar) {
+      widget.onOverlayOpening?.call();
+    }
     final wasArranging = _arranging;
     if (wasExpanded) {
       _reorderCoordinator.reset();

@@ -181,6 +181,9 @@ class AcpComposerFocusController {
     _state?._showKeyboard();
   }
 
+  /// Hides the toolbar and handles without changing the selection or focus.
+  void hideSelectionOverlay() => _state?._editableText?.hideToolbar();
+
   /// Dismisses the platform keyboard and takes focus from the active input
   /// surface without discarding the draft.
   void dismissKeyboard() {
@@ -605,11 +608,13 @@ class _AcpComposerState extends State<AcpComposer>
     if (status.isDismissed && mounted) setState(() {});
   }
 
+  EditableTextState? get _editableText =>
+      _focusNode.context?.findAncestorStateOfType<EditableTextState>();
+
   void _showKeyboard() {
     // A focused field needs its input connection shown again; requesting
     // focus it already has does nothing.
-    final editable = _focusNode.context
-        ?.findAncestorStateOfType<EditableTextState>();
+    final editable = _editableText;
     if (editable != null) {
       editable.requestKeyboard();
     } else {
