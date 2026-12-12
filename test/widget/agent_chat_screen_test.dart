@@ -70,6 +70,7 @@ import 'package:monkeyssh/presentation/widgets/acp_message_thread.dart';
 import 'package:monkeyssh/presentation/widgets/acp_ongoing_activity_bar.dart';
 import 'package:monkeyssh/presentation/widgets/acp_permission_surface.dart';
 import 'package:monkeyssh/presentation/widgets/acp_subagent_row.dart';
+import 'package:monkeyssh/presentation/widgets/acp_tool_chrome.dart';
 import 'package:monkeyssh/presentation/widgets/acp_transcript_search_bar.dart';
 import 'package:monkeyssh/presentation/widgets/acp_usage.dart';
 import 'package:monkeyssh/presentation/widgets/acp_user_prompt.dart';
@@ -944,7 +945,9 @@ void main() {
         findsOneWidget,
       );
       expect(
-        find.byKey(const ValueKey('acp-search-match-highlight')),
+        find.byWidgetPredicate(
+          (widget) => widget is AcpCardFrame && widget.highlighted,
+        ),
         findsOneWidget,
       );
       await tester.pageBack();

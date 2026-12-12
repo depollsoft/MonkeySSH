@@ -2697,6 +2697,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     final entry = threadChild.entry;
     final focus = widget.searchFocus;
     final corner = _entryCorner(threadChild);
+    var highlightRow = focus != null && focus.childKey == threadChild.keyValue;
     Widget content;
     if (threadChild.isToolGroup) {
       final groupEntries = threadChild.toolGroupEntries!;
@@ -2749,6 +2750,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
           }
         }
       }
+      highlightRow = highlightRow || matchingEntryId != null;
       final headerFocusEntryId = groupEntries.first.id;
       content = AcpQueuedPromptStack(
         entries: groupEntries,
@@ -2826,7 +2828,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
           editing:
               widget.editingQueuedMessageId != null &&
               widget.editingQueuedMessageId == queuedEntry.localMessageId,
-          highlighted: focus != null && focus.childKey == threadChild.keyValue,
+          highlighted: highlightRow,
           parts: threadChild.userParts,
           partSourceIndex: threadChild.userPartSourceIndex,
           textChunkIndex: threadChild.userTextChunkIndex,
@@ -2959,29 +2961,11 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         child: content,
       );
     }
-    // Always wrapped so moving the highlight never remounts a child's state.
-    final highlightActive =
-        focus != null &&
-        (focus.childKey == threadChild.keyValue ||
-            (threadChild.toolGroupEntries?.any(
-                  (groupEntry) =>
-                      groupEntry.id == focus.entryId ||
-                      groupEntry.id == focus.childKey,
-                ) ??
-                false) ||
-            (threadChild.queuedGroupEntries?.any(
-                  (groupEntry) =>
-                      groupEntry.id == focus.entryId ||
-                      groupEntry.id == focus.childKey ||
-                      'queued-group-${groupEntry.id}' == focus.childKey ||
-                      acpUserPromptSourceIndexForChildKey(
-                            groupEntry.id,
-                            focus.childKey,
-                          ) !=
-                          null,
-                ) ??
-                false));
-    content = _SearchMatchHighlight(active: highlightActive, child: content);
+    // Tool groups, individual tools and thoughts highlight their own frame.
+    // Keep the wrapper stable on other rows as focus moves between matches.
+    if (entry is! AcpToolCallEntry && entry is! AcpThoughtEntry) {
+      content = _SearchMatchHighlight(active: highlightRow, child: content);
+    }
     final isFirstInTranscript =
         threadChild.entryIndex == 0 && threadChild.isFirstChildOfEntry;
     final gap = isFirstInTranscript || threadChild.isEntryContinuation
