@@ -782,6 +782,67 @@ func TestOrchestratorLiveToggleDisablesAndReenablesSession(t *testing.T) {
 	}
 }
 
+func TestOrchestratorDelayedHostSyncAfterNativeAttach(t *testing.T) {
+	for _, enabled := range []bool{true, false} {
+		t.Run(fmt.Sprintf("attach_enabled_%t", enabled), func(t *testing.T) {
+			t.Setenv(orchestratorMcpEnableEnvVar, "")
+			server, sock := startOrchestratorTestServer(t, "workspace")
+			t.Setenv("SHELL", "/bin/sh")
+			bridge, err := startAcpBridgeInProcess(t.Context(), "custom:stub", "Stub",
+				"cat >/dev/null", t.TempDir(), func(b *acpBridge) {
+					b.setOrchestratorContext(server.session, sock, "@1")
+				})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(bridge.stop)
+			client := newOrchestratorClient(sock, server.session, "@1", "")
+			client.bridgeID = bridge.id
+
+			// Let the writer reattach during discovery, after the SSH helper
+			// saved the old value but before it notified servers and bridges.
+			list := orchestratorListSessions
+			t.Cleanup(func() { orchestratorListSessions = list })
+			orchestratorListSessions = func() ([]runningSessionInfo, error) {
+				orchestratorListSessions = list
+				if got, ok := readOrchestratorMcpPolicy(filepath.Dir(sock)); !ok || got == enabled {
+					t.Fatal("expected the earlier policy to have been persisted")
+				}
+				conn, reader := attachTestClient(t, bridge, acpWireMessage{
+					Capabilities:    []string{acpWriterLeaseCapability},
+					ClientToken:     testTokenIPad,
+					OrchestratorMcp: &enabled,
+				})
+				if hello := readTestAcpFrame(t, reader, conn); !hello.CanSend {
+					t.Fatal("expected an accepted writer attach")
+				}
+				return list()
+			}
+			if err := setHostOrchestratorMcpPolicy(!enabled); err != nil {
+				t.Fatal(err)
+			}
+
+			for _, tool := range []string{"list_windows", "list_sessions"} {
+				out := client.callTool(t.Context(), tool, json.RawMessage(`{}`))
+				if enabled && out.IsError {
+					t.Errorf("%s after enabled attach: %s", tool, out.Text)
+				}
+				if !enabled && (!out.IsError || out.Text != orchestratorMcpDisabledErrMsg) {
+					t.Errorf("%s after disabled attach: expected the disabled error", tool)
+				}
+			}
+			setup := json.RawMessage(`{"method":"session/resume","params":{"sessionId":"test","mcpServers":[]}}`)
+			if got := bridge.injectOrchestratorMcpServer(setup); strings.Contains(string(got), `"name":"monkeymux"`) != enabled {
+				t.Error("session resume lost the accepted attach policy")
+			}
+			bridge.setDisableChildOrchestratorMcp(true)
+			if bridge.offersOrchestratorMcp() {
+				t.Error("host policy overrode the window opt-out")
+			}
+		})
+	}
+}
+
 func TestOrchestratorRejectsLegacyDaemonWithoutCapability(t *testing.T) {
 	sock := filepath.Join(shortTempDir(t), "legacy.sock")
 	listener, err := net.Listen("unix", sock)
@@ -2121,6 +2182,12 @@ func TestOrchestratorReviewFixesPolicyPersistenceQueueOrderAndRestore(t *testing
 			t.Fatal("expected server to fail closed in memory after failed deny persistence")
 		}
 
+		// An earlier sync can still notify us about the old grant on disk.
+		sendControlRequestAndWait(t, sock, controlMessage{Type: orchestratorReloadPolicyCommand})
+		if server.isOrchestratorMcpEnabled() {
+			t.Fatal("reload cleared a failed revoke")
+		}
+
 		// Restoring writability lets a subsequent enable succeed and clear force-deny.
 		if err := os.Chmod(sockDir, 0o700); err != nil {
 			t.Fatalf("chmod writable: %v", err)
@@ -2700,8 +2767,18 @@ done
 		}
 		t.Cleanup(bridge.stop)
 
+		watchCtx, stopWatch := context.WithCancel(ctx)
+		defer stopWatch()
+		state := bridge.ensureOrchestratorWatchState()
+		state.mu.Lock()
+		state.watches["test"] = &orchestratorActiveWatch{cancel: stopWatch}
+		state.mu.Unlock()
+
 		if err := setHostOrchestratorMcpPolicy(false); err != nil {
 			t.Fatalf("setHostOrchestratorMcpPolicy(false): %v", err)
+		}
+		if watchCtx.Err() == nil {
+			t.Fatal("the bridge did not stop the active watch on reload")
 		}
 		if enabled, ok := readOrchestratorMcpPolicy(sockDir); !ok || enabled {
 			t.Fatalf("expected policy file disabled, got enabled=%v ok=%v", enabled, ok)

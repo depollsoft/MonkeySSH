@@ -14,10 +14,12 @@ import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
+import 'package:monkeyssh/domain/models/host_agent_features.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/models/terminal_backend.dart';
 import 'package:monkeyssh/domain/models/terminal_chat_bridge.dart';
+import 'package:monkeyssh/domain/services/acp_bridge_connector.dart';
 import 'package:monkeyssh/domain/services/acp_client.dart';
 import 'package:monkeyssh/domain/services/acp_executable_probe.dart';
 import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
@@ -6524,6 +6526,75 @@ touch "$HOME/installed"
   });
 
   group('start with replaceBridgeId', () {
+    test(
+      'Codex replacement sends the current host orchestrator policy',
+      () async {
+        final session = _sshSession(MockSshClient())
+          ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+          ..remoteMuxSessionName = 'work';
+        final mux = _MockMonkeyMuxService();
+        final policies = <bool?>[];
+        when(
+          () => mux.startAcpBridge(
+            session,
+            'work',
+            providerId: AcpBuiltinProviderIds.codex,
+            provider: 'Codex',
+            command: any(named: 'command'),
+            cwd: '/repo',
+            replaceBridgeId: _bridgeId,
+            resumeSessionId: 'saved-chat',
+            orchestratorMcp: any(named: 'orchestratorMcp'),
+          ),
+        ).thenAnswer((call) async {
+          policies.add(call.namedArguments[#orchestratorMcp] as bool?);
+          return TerminalClientCommandResult(
+            output: _frame({
+              'version': 1,
+              'type': 'started',
+              'bridgeId': _otherBridgeId,
+            }),
+            exitCode: 0,
+          );
+        });
+        final installer = _FakeInstaller(
+          const MonkeyMuxInstallation(
+            executablePath: '/helper',
+            platform: 'linux-amd64',
+            version: 'test',
+          ),
+        );
+        var enabled = true;
+        final connector = MonkeyMuxAcpBridgeConnector(
+          sessionResolver: (_) async => session,
+          monkeyMux: mux,
+          bridgeService: MonkeyMuxAcpBridgeService(
+            installer: installer,
+            monkeyMuxService: mux,
+          ),
+          agentFeaturesReader: (hostId) async {
+            expect(hostId, session.hostId);
+            expect(installer.ensureCount, policies.length + 1);
+            return HostAgentFeatures(agentOrchestrator: enabled);
+          },
+        );
+        for (final setting in [true, false]) {
+          enabled = setting;
+          await connector.replaceBridge(
+            hostId: session.hostId,
+            replaceBridgeId: _bridgeId,
+            providerId: AcpBuiltinProviderIds.codex,
+            providerLabel: 'Codex',
+            launchArgv: const ['codex-acp'],
+            cwd: '/repo',
+            refreshExecutable: false,
+            resumeSessionId: 'saved-chat',
+          );
+        }
+        expect(policies, [true, false]);
+      },
+    );
+
     test(
       'rejects replaceBridgeId when no active MonkeyMux workspace is attached',
       () async {

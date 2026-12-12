@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../data/repositories/host_repository.dart';
 import '../models/host_agent_features.dart';
+import 'diagnostics_log_service.dart';
 import 'monkeymux_acp_bridge_service.dart';
 import 'monkeymux_service.dart';
 import 'ssh_service.dart';
@@ -22,6 +23,11 @@ final hostAgentFeaturesReaderProvider =
           return await repository.getAgentFeatures(hostId) ??
               const HostAgentFeatures();
         } on Object {
+          DiagnosticsLogService.instance.warning(
+            'host.features',
+            'read_failed',
+            fields: {'hostId': hostId},
+          );
           return const HostAgentFeatures();
         }
       };
@@ -114,6 +120,15 @@ class HostOrchestratorPolicyCoordinator {
           final target = _desiredEnabledByHost.remove(hostId);
           if (target == null) return;
           final runEpoch = _syncEpochByHost[hostId]!;
+          DiagnosticsLogService.instance.debug(
+            'mux.orchestrator',
+            'sync_requested',
+            fields: {
+              'hostId': hostId,
+              'enabled': target,
+              'streamError': _hadStreamError,
+            },
+          );
           try {
             await syncHostOrchestratorMcpToConnectedSessions(
               sessions: _sshService.getSessionsForHost(hostId),
@@ -296,6 +311,16 @@ class HostOrchestratorPolicyCoordinator {
 
       final effectiveEnabled = _hadStreamError ? false : resolved;
       final handshakeRevision = _effectiveRevision(hostId);
+      DiagnosticsLogService.instance.debug(
+        'mux.orchestrator',
+        'handshake_policy',
+        fields: {
+          'hostId': hostId,
+          'enabled': effectiveEnabled,
+          'streamError': _hadStreamError,
+          'snapshotEnabled': ?_latestByHost?[hostId]?.agentOrchestrator,
+        },
+      );
       _activeHandshakeCountsByHost[hostId] =
           (_activeHandshakeCountsByHost[hostId] ?? 0) + 1;
 

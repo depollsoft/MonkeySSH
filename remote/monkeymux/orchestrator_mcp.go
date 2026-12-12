@@ -27,6 +27,9 @@ const (
 	orchestratorMcpCapability      = "orchestrator-mcp-v1"
 	orchestratorMcpServerName      = "monkeymux"
 
+	orchestratorSetPolicyCommand    = "set_orchestrator_mcp"
+	orchestratorReloadPolicyCommand = "reload_orchestrator_mcp"
+
 	orchestratorSessionEnvVar     = "MONKEYMUX_SESSION"
 	orchestratorSocketEnvVar      = "MONKEYMUX_SOCKET"
 	orchestratorWindowIDEnvVar    = "MONKEYMUX_WINDOW_ID"
@@ -317,6 +320,17 @@ func readOrchestratorMcpPolicy(dir string) (enabled bool, exists bool) {
 		return false, false
 	}
 	return policy.Enabled, true
+}
+
+// Reloads have no default grant. A missing or unreadable policy cannot
+// authorize a live agent or release a failed revoke.
+func reloadOrchestratorMcpPolicy(socket string) bool {
+	dir, err := orchestratorPolicyDirForSocket(socket)
+	if err != nil {
+		return false
+	}
+	enabled, ok := readOrchestratorMcpPolicy(dir)
+	return ok && enabled
 }
 
 func writeOrchestratorMcpPolicy(dir string, enabled bool) error {
@@ -1724,8 +1738,19 @@ func setHostOrchestratorMcpPolicy(enabled bool) error {
 	if writeErr != nil && enabled {
 		return writeErr
 	}
-	value := enabled
-	if sessions, err := listRunningSessions(); err == nil {
+	// Discovery and notification can outlive the SSH command's caller. A
+	// newer attach or setting change may already have replaced the file.
+	// Tell peers to reload it, never to persist this snapshot a second time.
+	// Older workspace peers already consult the file on each tool call.
+	command := orchestratorReloadPolicyCommand
+	var value *bool
+	if writeErr != nil {
+		// A failed revoke cannot be recovered from the file. Explicitly
+		// deny on every reachable peer, including older helpers.
+		command = orchestratorSetPolicyCommand
+		value = &enabled
+	}
+	if sessions, err := orchestratorListSessions(); err == nil {
 		for _, info := range sessions {
 			if info.name == "" {
 				continue
@@ -1737,8 +1762,8 @@ func setHostOrchestratorMcpPolicy(enabled bool) error {
 			_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
 			_, _ = sendControlRequest(enc, dec, controlMessage{
 				ID:              "set-policy",
-				Type:            "set_orchestrator_mcp",
-				OrchestratorMcp: &value,
+				Type:            command,
+				OrchestratorMcp: value,
 			}, "failed to update orchestrator policy")
 			_ = conn.Close()
 		}
@@ -1753,8 +1778,8 @@ func setHostOrchestratorMcpPolicy(enabled bool) error {
 			_ = writeAcpWireFrame(conn, acpWireMessage{
 				Version:         acpBridgeProtocolVersion,
 				Type:            "command",
-				Command:         acpOrchestratorSetPolicyCommand,
-				OrchestratorMcp: &value,
+				Command:         command,
+				OrchestratorMcp: value,
 			})
 			_, _ = readAcpWireFrame(bufio.NewReader(conn))
 			_ = conn.Close()

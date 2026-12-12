@@ -78,7 +78,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.309"
+	monkeyMuxVersion                  = "0.1.310"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -9592,7 +9592,19 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 	switch request.Type {
 	case "ping":
 		client.send(controlResponse{ID: request.ID, Type: "pong", Status: "ok"})
-	case "set_orchestrator_mcp":
+	case orchestratorReloadPolicyCommand:
+		s.mu.Lock()
+		enabled := reloadOrchestratorMcpPolicy(s.socketPath)
+		// Only a direct, successfully persisted update clears a failed deny.
+		s.orchestratorMcpOverride = &enabled
+		s.mu.Unlock()
+		client.send(controlResponse{
+			ID:      request.ID,
+			Type:    "orchestrator_mcp_updated",
+			Status:  "ok",
+			Session: s.session,
+		})
+	case orchestratorSetPolicyCommand:
 		if request.OrchestratorMcp == nil {
 			client.sendError(request, errors.New("missing orchestratorMcp flag"))
 			return

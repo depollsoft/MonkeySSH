@@ -23,7 +23,6 @@ const (
 	acpOrchestratorConfigureCommand   = "orchestrator_configure"
 	acpOrchestratorInitSessionCommand = "orchestrator_init_session"
 	acpOrchestratorWatchCommand       = "orchestrator_watch"
-	acpOrchestratorSetPolicyCommand   = "set_orchestrator_mcp"
 
 	orchestratorAcpMaxTranscriptEntries = 200
 	orchestratorAcpMaxTranscriptChars   = 64 * 1024
@@ -201,7 +200,8 @@ func (b *acpBridge) applyOrchestratorMcpPolicyLocked(enabled bool) error {
 }
 
 func (b *acpBridge) handleOrchestratorSetPolicyCommand(conn net.Conn, message acpWireMessage) {
-	if message.OrchestratorMcp == nil {
+	reload := message.Command == orchestratorReloadPolicyCommand
+	if !reload && message.OrchestratorMcp == nil {
 		_ = writeAcpWireFrame(conn, acpWireMessage{
 			Version: acpBridgeProtocolVersion,
 			Type:    "error",
@@ -209,9 +209,20 @@ func (b *acpBridge) handleOrchestratorSetPolicyCommand(conn net.Conn, message ac
 		})
 		return
 	}
-	enabled := *message.OrchestratorMcp
+	var enabled bool
+	var err error
 	b.mu.Lock()
-	err := b.applyOrchestratorMcpPolicyLocked(enabled)
+	if reload {
+		enabled = reloadOrchestratorMcpPolicy(b.muxSocket)
+		// Standalone bridges have no workspace socket and keep their
+		// setting in memory. Workspace bridges follow the file directly.
+		if b.muxSocket == "" {
+			b.orchestratorMcp = &enabled
+		}
+	} else {
+		enabled = *message.OrchestratorMcp
+		err = b.applyOrchestratorMcpPolicyLocked(enabled)
+	}
 	b.mu.Unlock()
 	if !enabled {
 		b.stopOrchestratorWatches()
@@ -226,7 +237,7 @@ func (b *acpBridge) handleOrchestratorSetPolicyCommand(conn net.Conn, message ac
 	}
 	_ = writeAcpWireFrame(conn, acpWireMessage{
 		Version:  acpBridgeProtocolVersion,
-		Type:     acpOrchestratorSetPolicyCommand,
+		Type:     message.Command,
 		BridgeID: b.id,
 	})
 }
