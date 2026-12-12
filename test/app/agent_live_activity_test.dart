@@ -552,8 +552,10 @@ void main() {
         connectionBridgeMetadataProvider,
         (_, _) {},
       );
+      await tester.pump(Duration.zero);
+      expect(polls, 7, reason: 'The visible surface refreshes immediately.');
       await tester.pump(connectionAttentionPollInterval);
-      expect(polls, 7);
+      expect(polls, 8);
       visible.close();
       container.dispose();
     },
