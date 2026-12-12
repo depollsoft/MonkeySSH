@@ -16,7 +16,7 @@ import '../widgets/terminal_pinch_zoom_gesture_handler.dart';
 import '../widgets/terminal_text_style.dart';
 import '../widgets/unsaved_changes_guard.dart';
 import 'remote_text_editor_conflict.dart';
-import 'sftp_browser_logic.dart' show maxSftpWholeTextBytes;
+import 'sftp_browser_logic.dart' show isHtmlFileName, maxSftpWholeTextBytes;
 
 part 'remote_text_editor_pages.dart';
 
@@ -246,7 +246,9 @@ class RemoteTextEditorScreen extends StatefulWidget {
 
 class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
   bool _wrapLines = false;
-  bool _previewing = false;
+  // Keep the same draft across rebuilds. The HTML WebView is keyed by the
+  // text object, so joining pages in build would reset its navigation.
+  String? _previewText;
   bool _saving = false;
   late bool _isNewFile;
   late FocusNode _editorFocusNode;
@@ -376,6 +378,9 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
   void _loadDocument(String text, {bool reload = false}) {
     _pages = _splitEditorText(text);
     _savedPages = List.of(_pages);
+    if (_previewText != null) {
+      _previewText = _previewBuilder == null ? null : text;
+    }
     final controller = widget.controller;
     if (_paged || _pageIndex != 0) {
       _showPage(0);
@@ -422,6 +427,13 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
   }
 
   bool get _paged => _pages.length > 1;
+
+  // The embedded browser accepts the whole HTML draft up to the file limit.
+  // Markdown still needs the smaller, single-page rendering limit.
+  RemoteEditorPreviewBuilder? get _previewBuilder =>
+      _paged && !isHtmlFileName(widget.fileName) ? null : widget.previewBuilder;
+
+  String get _documentText => _paged ? _pages.join() : _pages.single;
 
   int get _lineCount => _cachedLineStartOffsets.length;
 
@@ -520,14 +532,18 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
     if (!mounted) {
       return;
     }
-    _pages[_pageIndex] = widget.controller.text;
+    final text = widget.controller.text;
+    if (_pages[_pageIndex] != text) {
+      _pages[_pageIndex] = text;
+      if (_previewText != null) _previewText = _documentText;
+    }
     _refreshCachedMetrics();
     final unsaved = _hasUnsavedChanges;
     final lineCount = _lineCount;
     final longestLine = _cachedLongestLine;
     final longestNonAsciiLine = _cachedLongestNonAsciiLine;
     final needsScreenRebuild =
-        _previewing ||
+        _previewText != null ||
         unsaved != _lastHasUnsavedChanges ||
         lineCount != _lastLineCount ||
         (!_wrapLines &&
@@ -723,9 +739,6 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
       }
       _loadDocument(text, reload: true);
       setState(() {
-        if (_paged) {
-          _previewing = false;
-        }
         _isNewFile = false;
         _lastHasUnsavedChanges = _hasUnsavedChanges;
         _saving = false;
@@ -885,11 +898,11 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
   }
 
   void _togglePreview() {
-    final previewing = !_previewing;
+    final previewing = _previewText == null;
     if (previewing) {
       _editorFocusNode.unfocus();
     }
-    setState(() => _previewing = previewing);
+    setState(() => _previewText = previewing ? _documentText : null);
     if (!previewing) {
       _scheduleSelectionVisibilityUpdate();
     }
@@ -1164,9 +1177,9 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
       pinchFontSize: _pinchFontSize,
     );
     final lineHeight = _measureLineHeight(context, editorTextStyle);
-    // Preview needs the full document. Never render a partial page.
-    final previewBuilder = _paged ? null : widget.previewBuilder;
-    final previewing = _previewing && previewBuilder != null;
+    final previewBuilder = _previewBuilder;
+    final previewText = _previewText;
+    final previewing = previewText != null && previewBuilder != null;
     // One title for both modes; the toggle says which one is showing.
     final title =
         '${_isNewFile ? 'New' : 'Edit'} ${widget.filePath ?? widget.fileName}';
@@ -1274,7 +1287,7 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
                   Positioned.fill(
                     child: ColoredBox(
                       color: theme.colorScheme.surface,
-                      child: previewBuilder(context, widget.controller.text),
+                      child: previewBuilder(context, previewText),
                     ),
                   ),
               ],
