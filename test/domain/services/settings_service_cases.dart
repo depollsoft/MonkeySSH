@@ -412,6 +412,11 @@ void registerDomainServicesSettingsServiceTests() {
           true,
         ),
         (
+          sftpPreviewHtmlByDefaultNotifierProvider,
+          SettingKeys.sftpPreviewHtmlByDefault,
+          false,
+        ),
+        (
           portForwardBrowserLinksNotifierProvider,
           SettingKeys.portForwardBrowserLinks,
           true,
