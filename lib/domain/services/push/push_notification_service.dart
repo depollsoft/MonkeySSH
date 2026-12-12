@@ -1377,14 +1377,15 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       final prefs =
           hostSettings[link.hostId]?.prefs ?? const HostNotificationPrefs();
       final events = _pushEventsFor(prefs);
-      // The registration carries the host's notification kinds, so a change
-      // to them registers again.
-      final registration = '${secrets.ticket}#${events.join(',')}';
+      // Include both the deadline and the choices to resume. A changed
+      // preset during a mute must reach the helper before the app closes.
+      final until = prefs.isMuted(now: _now()) ? prefs.mutedUntilMs : null;
+      final registration = '${secrets.ticket}#${events.join(',')}#$until';
       if (canRegister &&
           _registered[key] != registration &&
           registrants.contains(link.connectionId)) {
         if (secrets.ticket == _refusedTicket) continue;
-        if (!await _registerLink(link, secrets, events)) continue;
+        if (!await _registerLink(link, secrets, events, until)) continue;
         if (_optingOut || state.disabledHostIds.contains(link.hostId)) {
           continue;
         }
@@ -1428,6 +1429,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       final hosts = <String, String>{};
       final hostIds = <String, int>{};
       final allowed = <String, Set<String>>{};
+      final mutedUntilMs = <String, int>{};
       for (final MapEntry(key: hostId, value: label) in labels.entries) {
         final hostRef = await derivePushHostRef(
           hostRefKey: secrets.hostRefKey,
@@ -1438,6 +1440,9 @@ class PushNotificationController extends Notifier<PushNotificationState> {
         // What the host's registration would ask for now; without a good
         // read of the settings the host is not filtered.
         if (settings?[hostId] case (:final prefs, sessionName: _)) {
+          if (prefs.isMuted(now: _now())) {
+            mutedUntilMs[hostRef] = prefs.mutedUntilMs!;
+          }
           allowed[hostRef] =
               prefs.pushWhenClosed && !state.disabledHostIds.contains(hostId)
               ? {..._pushEventsFor(prefs)}
@@ -1449,6 +1454,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
         hosts: hosts,
         hostIds: hostIds,
         allowed: allowed,
+        mutedUntilMs: mutedUntilMs,
       ).encode();
       if (encoded != _lastContext) {
         await _contextStore.write(encoded);
@@ -1514,6 +1520,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
     PushHostLink link,
     PushDeviceSecrets secrets,
     List<String> events,
+    int? mutedUntilMs,
   ) async {
     try {
       final hostRef = await derivePushHostRef(
@@ -1527,7 +1534,13 @@ class PushNotificationController extends Notifier<PushNotificationState> {
           'ticket': secrets.ticket,
           'publicKey': secrets.keyPair.encodedPublicKey,
           'hostRef': hostRef,
-          'events': events,
+          // Older helpers see an empty list and stay quiet until the next
+          // sync after expiry. Current helpers resume without another sync.
+          'events': mutedUntilMs == null ? events : const <String>[],
+          if (mutedUntilMs != null) ...{
+            'mutedUntilMs': mutedUntilMs,
+            'resumeEvents': events,
+          },
         },
       });
       if (result.unsupported) {
@@ -1557,7 +1570,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       final deviceId = secrets.deviceId;
       if (result.ok &&
           result.events == null &&
-          events.length < pushEventCategoryCount &&
+          (mutedUntilMs != null || events.length < pushEventCategoryCount) &&
           deviceId != null) {
         // A helper before 0.1.233 ignores the kinds this host turned off
         // and would push them anyway. Take the registration back and treat

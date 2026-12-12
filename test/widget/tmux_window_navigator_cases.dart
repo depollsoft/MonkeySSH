@@ -2504,6 +2504,7 @@ void registerTmuxWindowNavigatorTests() {
         Future<void> pumpBar(
           WidgetTester tester, {
           HostNotificationPrefs prefs = const HostNotificationPrefs(),
+          Stream<HostNotificationPrefs>? preferenceUpdates,
           AcpSessionKey? activeNativeAcpSessionKey,
           AcpChatActionsController? nativeChatActions,
           FakeAcpSessionManager? acpManager,
@@ -2540,7 +2541,7 @@ void registerTmuxWindowNavigatorTests() {
                   notifications,
                 ),
                 hostNotificationPrefsProvider.overrideWith(
-                  (ref, hostId) => Stream.value(prefs),
+                  (ref, hostId) => preferenceUpdates ?? Stream.value(prefs),
                 ),
               ],
               child: MaterialApp(
@@ -3304,6 +3305,39 @@ void registerTmuxWindowNavigatorTests() {
             buildWindowNotificationId(session.hostId, 'main', '@2'),
           );
         });
+
+        testWidgets(
+          'a live host mute suppresses bells and notices without replay',
+          (tester) async {
+            final updates = StreamController<HostNotificationPrefs>();
+            addTearDown(updates.close);
+            await pumpBar(tester, preferenceUpdates: updates.stream);
+            const enabled = HostNotificationPrefs();
+            updates.add(
+              enabled.withMuteUntil(
+                DateTime.now().add(const Duration(hours: 1)),
+              ),
+            );
+            await tester.pumpAndSettle();
+            final muted = [
+              ringing('@2', []),
+              agent('@3', ['9;Muted']),
+            ];
+            await show(tester, muted);
+            expect(notifications.shown, isEmpty);
+
+            updates.add(enabled);
+            await tester.pumpAndSettle();
+            await show(tester, muted);
+            expect(notifications.shown, isEmpty);
+            await show(tester, [
+              ...muted,
+              ringing('@4', []),
+              agent('@5', ['9;New']),
+            ]);
+            expect(notifications.shown, hasLength(2));
+          },
+        );
 
         testWidgets('a host with shell notifications off forwards none', (
           tester,

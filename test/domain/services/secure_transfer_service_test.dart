@@ -117,6 +117,8 @@ void main() {
         final id = await hostRepository.insert(
           HostsCompanion.insert(
             sortOrder: const Value(8),
+            notifyAgentFinished: const Value(false),
+            notificationsMutedUntilMs: const Value(1800000000123),
             label: 'Mux host',
             hostname: 'example.com',
             username: 'demo',
@@ -150,6 +152,8 @@ void main() {
         } else {
           imported = await transferService.importHostPayload(payload);
         }
+        expect(imported.notifyAgentFinished, isFalse);
+        expect(imported.notificationsMutedUntilMs, isNull);
         expect(imported.sortOrder, migration ? 8 : 9);
         expect(imported.tmuxSessionName, 'workspace');
         expect(imported.tmuxWorkingDirectory, '/repo');

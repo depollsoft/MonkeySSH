@@ -56,6 +56,63 @@ Future<_FakeController> _pump(
 /// Registers tests from host_notifications_section_test.dart.
 void registerPresentationWidgetsHostNotificationsSectionTests() {
   group('host_notifications_section', () {
+    testWidgets('mute expires on screen without changing the switches', (
+      tester,
+    ) async {
+      var now = DateTime(2026, 12, 12, 23, 30);
+      final controller = _FakeController(
+        const PushNotificationState(available: true, loaded: true),
+      );
+      var prefs = const HostNotificationPrefs(agentFinished: false);
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            pushClockProvider.overrideWithValue(() => now),
+            pushNotificationControllerProvider.overrideWith(() => controller),
+          ],
+          child: MaterialApp(
+            home: Scaffold(
+              body: SingleChildScrollView(
+                child: StatefulBuilder(
+                  builder: (context, setState) => HostNotificationsSection(
+                    sessionKind: HostSessionKind.monkeyMux,
+                    sessionName: null,
+                    prefs: prefs,
+                    onChanged: (value) => setState(() => prefs = value),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('Mute this host'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('1 hour'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Muted until'), findsOneWidget);
+      expect(
+        prefs.mutedUntilMs,
+        DateTime(2026, 12, 13, 0, 30).millisecondsSinceEpoch,
+      );
+      expect(find.text('Custom'), findsOneWidget);
+      expect(
+        tester
+            .widget<SwitchListTile>(
+              find.byKey(const ValueKey('host-notify-agentAttention')),
+            )
+            .value,
+        isTrue,
+      );
+      now = now.add(const Duration(hours: 1));
+      await tester.pump(const Duration(hours: 1));
+      await tester.pumpAndSettle();
+      expect(find.text('Unmute'), findsNothing);
+      expect(find.text('Mute this host'), findsOneWidget);
+      expect(prefs.agentFinished, isFalse);
+      expect(controller.enableCalls, 0);
+    });
+
     testWidgets('push that is off offers to turn it on', (tester) async {
       final controller = await _pump(
         tester,
@@ -63,6 +120,7 @@ void registerPresentationWidgetsHostNotificationsSectionTests() {
       );
 
       expect(find.text('Push is off on this device'), findsOneWidget);
+      await tester.ensureVisible(find.text('Turn on'));
       await tester.tap(find.text('Turn on'));
       await tester.pump();
       expect(controller.enableCalls, 1);
@@ -89,6 +147,7 @@ void registerPresentationWidgetsHostNotificationsSectionTests() {
         findsOneWidget,
       );
       expect(find.text('Turn on'), findsNothing);
+      await tester.ensureVisible(find.text('Try again'));
       await tester.tap(find.text('Try again'));
       await tester.pump();
       expect(controller.enableCalls, 1);

@@ -23,6 +23,7 @@ import '../../data/repositories/known_hosts_repository.dart';
 import '../../data/repositories/port_forward_repository.dart';
 import '../models/acp_native_preview.dart';
 import '../models/acp_session_keys.dart';
+import '../models/host_notifications.dart';
 import '../models/port_forward_type.dart';
 import '../models/port_proxy_name.dart';
 import '../models/remote_multiplexer.dart';
@@ -9016,7 +9017,7 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
             _terminalNotificationQueues[session.connectionId],
             queue,
           ) ||
-          !prefs.shellNotifications) {
+          !prefs.allows(HostNotificationKind.shellNotifications)) {
         return;
       }
     }

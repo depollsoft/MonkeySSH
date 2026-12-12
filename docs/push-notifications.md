@@ -23,7 +23,7 @@ file, and intermediate secrets are checked by their SHA-256 digests.
 
 | Party | Sees |
 | --- | --- |
-| MonkeyMux host | Device id, sealed ticket, device public key, host reference, and whether the app is watching, alive in the background, or neither |
+| MonkeyMux host | Device id, sealed ticket, device public key, host reference, allowed categories, mute expiry, and whether the app is watching, alive in the background, or neither |
 | Function, Google, Apple | Sealed ticket and the Firebase Installation ID (or, from older app builds, FCM token) inside it, host IP address, timing, coarse event kind, collapse key, encrypted payload |
 | App (device key holder) | Everything in the payload |
 
@@ -419,6 +419,14 @@ The helper advertises the `push-v1` capability. Push fields travel in a nested
   preference. When a device has two registrations for the session (two saved
   hosts, see Storage), an event goes once, through the newest registration
   that wants it.
+- For a temporary mute the app sends an empty `events` list along with
+  `mutedUntilMs` (Unix milliseconds) and `resumeEvents` (the saved categories
+  after applying the global shell switch). From 0.1.310 MonkeyMux stores and
+  echoes the resume list and filters the registration before picking one per
+  device. It resumes at the deadline even if the app stays closed. An ordinary
+  registration clears the deadline. Older helpers that support category
+  filtering see only the empty list and resume on the first sync after expiry
+  or unmute.
 - `push_registered` echoes the categories the registration will receive in
   `push.events`. Helpers before 0.1.233 ignore `events` and echo nothing, so
   they would push everything. When a saved host has any kind turned off and
@@ -468,15 +476,17 @@ two servers could both read, change and rename, and one change would be lost.
   machine user and session (LAN and Tailscale, say) register separately and
   can be turned off separately; an event still goes to each device once,
   through its most recently updated registration for that session.
-- The file is schema version 3 since 0.1.233, which added `events`; version
-  2 (0.1.230) added `sessionKey`. A helper treats a file with a higher version
+- Schema version 4 (0.1.310) adds `mutedUntilMs` to each registration.
+  Version 3 (0.1.233) added `events` and version 2 (0.1.230) added
+  `sessionKey`. A helper treats a file with a higher version
   than its own as written by a newer MonkeyMux: it neither sends from it nor
   writes it, and its `push_register` fails, so a session still running an
-  older helper cannot strip the session keys or the event lists. It sends
+  older helper cannot strip session keys, event lists or mutes. It sends
   nothing until the app updates it on the next attach.
 - A version 2 file is read as it is: its registrations are already scoped to a
   session and, having no `events`, want everything until the app registers
-  them again. The next write stamps version 3. A version 1 file reads as
+  them again. Version 3 keeps its event lists. Both start unmuted and the
+  next write stamps version 4. A version 1 file reads as
   having no registrations: its records named no session and are replaced by
   the next `push_register`. Its salt and refused tickets are kept.
 - Each server rereads the file when its size, modification time or identity
@@ -738,6 +748,21 @@ The endpoint is `https://us-central1-monkeyssh.cloudfunctions.net/pushNotify`.
   registration. Presence is per device and session: two saved hosts on one
   session with different kinds share the claim the last report made, which
   can let an alert through twice.
+- **Presets and temporary mute** are available in Settings → Notifications.
+  Expand a saved host to change its alerts immediately. The host editor also
+  offers these settings for the selected startup mode and applies them on
+  save. Presets replace the four switches without changing push opt-in or the
+  app-wide Desktop notifications switch. **Only when you need me** allows
+  approvals and questions. **All completions** adds finished turns.
+  **All activity** includes window and shell alerts too. **Off** disables all
+  four. Other combinations show **Custom**.
+
+  A mute applies to this saved host on this device for 15 minutes, 1 hour,
+  8 hours or 24 hours. It silences all four kinds, including urgent approvals.
+  Explicit test pushes and silent clears still work. The deadline survives app
+  restarts and stays out of transfers and duplicate hosts. The switches remain
+  editable. Unmute or expiry restores the latest choices. Changes reach a
+  disconnected host on its next connection.
 - **Tap:** decrypt `p`, map `hostRef` back to a host by recomputing the HMAC for
   each saved host, and open `/terminal/<hostId>` at that MonkeyMux session and
   window. A live connection is reused only when it is attached to that
@@ -764,7 +789,9 @@ The endpoint is `https://us-central1-monkeyssh.cloudfunctions.net/pushNotify`.
   id by host reference, and the categories each host may push now
   (`{"v":1,"seed":"<base64url>","hosts":{"<hostRef>":"<label>"},"ids":{"<hostRef>":3},"allow":{"<hostRef>":["attention","finished","bell","notice"]}}`:
   the host's kinds, without `notice` when Desktop notifications are off in
-  Settings, and none when the host's push is off). It is written after opt-in
+  Settings, and none when the host's push is off). The optional
+  `mutedUntilMs` map stores absolute deadlines by host reference alongside
+  those categories. It is written after opt-in
   and whenever a sync follows a change to the saved hosts or that switch, and
   deleted on opt-out and at any start without a registration (an opt-out the
   app was killed in, or a delete that failed). Android keeps it in secure storage
@@ -782,9 +809,9 @@ The endpoint is `https://us-central1-monkeyssh.cloudfunctions.net/pushNotify`.
   id in the context (one written by an older build) the id comes from the
   collapse key. It drops a push the context's `allow` says the host no longer
   raises: a host's registration changes only when the host is reached, so a
-  kind turned off meanwhile still arrives (iOS cannot drop a push this way and
-  shows it). When the payload does not open (no context yet, or a key from an
-  earlier opt-in) it posts the generic text for `k`. A tap comes back through
+  kind turned off meanwhile can still arrive. When the payload does not open
+  (no context yet, or a key from an earlier opt-in) it posts the generic text
+  for `k`. A tap comes back through
   the local notification plugin carrying the encrypted payload and opens like
   an FCM tap, also when it starts a new activity on the running engine (the
   bridge reads the activity's launch intent again when the app resumes).
@@ -857,7 +884,10 @@ The endpoint is `https://us-central1-monkeyssh.cloudfunctions.net/pushNotify`.
 - **iOS:** the notification service extension
   (`ios/NotificationServiceExtension`) opens the payload with the shared
   context, rewrites the title and body, and groups a host's notifications by
-  thread. Anything it cannot open is shown unchanged.
+  thread. iOS cannot discard an alert already sent by a host with stale
+  settings. When the shared context disallows it, the extension keeps the
+  generic text, removes sound and badge, and requests passive delivery.
+  Anything it cannot open is shown unchanged.
 - **Foreground:** iOS presents nothing while the app is open (the AppDelegate
   answers `willPresent` with no options, as before the app had a notification
   delegate, and runs each completion handler once). `onMessage` drops the push

@@ -13,6 +13,9 @@ struct PushNotificationPresentation: Equatable {
   let body: String
   /// The host reference, so a host's notifications group together.
   let threadIdentifier: String
+  /// iOS cannot discard an alert that was already sent. If the host has
+  /// stale preferences, keep it generic and deliver it passively.
+  var quiet = false
 
   /// Opens [payload] with the device key in [context] and builds the text.
   /// Returns nil when anything fails, and the caller then delivers the
@@ -20,7 +23,8 @@ struct PushNotificationPresentation: Equatable {
   static func make(
     payload: String,
     context: PushNotificationContext,
-    originalBody: String
+    originalBody: String,
+    now: Date = Date()
   ) -> PushNotificationPresentation? {
     guard
       let plaintext = PushPayloadCipher.open(payload: payload, seed: context.seed),
@@ -38,7 +42,8 @@ struct PushNotificationPresentation: Equatable {
         windowTitle: event.windowTitle,
         originalBody: originalBody
       ),
-      threadIdentifier: event.hostRef
+      threadIdentifier: event.hostRef,
+      quiet: !context.allows(event, now: now)
     )
   }
 }
@@ -50,10 +55,37 @@ struct PushNotificationContext {
   let hosts: [String: String]
   let hostIds: [String: Int64]
 
-  init(seed: Data, hosts: [String: String], hostIds: [String: Int64] = [:]) {
+  private let allowed: [String: [String]]
+  private let mutedUntilMs: [String: Int64]
+
+  init(
+    seed: Data, hosts: [String: String], hostIds: [String: Int64] = [:],
+    allowed: [String: [String]] = [:], mutedUntilMs: [String: Int64] = [:]
+  ) {
     self.seed = seed
     self.hosts = hosts
     self.hostIds = hostIds
+    self.allowed = allowed
+    self.mutedUntilMs = mutedUntilMs
+  }
+
+  /// Mirrors pushKindAllowedByHost on Android and in the foreground.
+  func allows(_ event: PushPayloadEvent, now: Date) -> Bool {
+    if event.kind == .test || event.kind == .clear { return true }
+    if let until = mutedUntilMs[event.hostRef], Int64(now.timeIntervalSince1970 * 1000) < until {
+      return false
+    }
+    guard let categories = allowed[event.hostRef] else { return true }
+    switch event.kind {
+    case .permission, .input: return categories.contains("attention")
+    case .finished: return categories.contains("finished")
+    case .alert:
+      if event.alertCategories.isEmpty {
+        return categories.contains("bell") && categories.contains("notice")
+      }
+      return event.alertCategories.contains(where: categories.contains)
+    case .test, .clear: return true
+    }
   }
 
   /// Parses the stored JSON. Unknown fields are ignored; anything else
@@ -85,7 +117,16 @@ struct PushNotificationContext {
         }
       }
     }
-    self.init(seed: seed, hosts: hosts, hostIds: hostIds)
+    var mutes: [String: Int64] = [:]
+    if let entries = root["mutedUntilMs"] as? [String: Any] {
+      for (hostRef, rawDeadline) in entries {
+        mutes[hostRef] = PushJSON.integer(rawDeadline)
+      }
+    }
+    self.init(
+      seed: seed, hosts: hosts, hostIds: hostIds,
+      allowed: root["allow"] as? [String: [String]] ?? [:], mutedUntilMs: mutes
+    )
   }
 }
 
@@ -102,6 +143,7 @@ enum PushEventKind: String {
 struct PushPayloadEvent {
   let hostRef: String
   let kind: PushEventKind
+  let alertCategories: [String]
   let ts: Int64
   /// MonkeyMux window id such as `@3`, nil when absent or malformed.
   let window: String?
@@ -131,6 +173,8 @@ struct PushPayloadEvent {
     }
     self.hostRef = hostRef
     self.kind = kind
+    alertCategories = (root["alert"] as? [Any] ?? []).compactMap { $0 as? String }
+      .filter { $0 == "bell" || $0 == "notice" }
     self.ts = ts
     if let rawWindow = root["window"] as? String,
       PushPayloadEvent.isValidWindowId(rawWindow)

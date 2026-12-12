@@ -164,10 +164,10 @@ func (r pushDeviceRecord) wantsEvent(kind string, alerts pushAlertCategories) bo
 
 // pushRecipients keeps the registrations that want an event, one per device
 // (see pushDevicesByID).
-func pushRecipients(devices []pushDeviceRecord, kind string, alerts pushAlertCategories) []pushDeviceRecord {
+func pushRecipients(devices []pushDeviceRecord, kind string, alerts pushAlertCategories, now time.Time) []pushDeviceRecord {
 	wanted := make([]pushDeviceRecord, 0, len(devices))
 	for _, record := range devices {
-		if record.wantsEvent(kind, alerts) {
+		if record.MutedUntilMs <= now.UnixMilli() && record.wantsEvent(kind, alerts) {
 			wanted = append(wanted, record)
 		}
 	}
@@ -265,8 +265,11 @@ type pushControlRequest struct {
 	HostRef   string `json:"hostRef,omitempty"`
 	// Events lists the categories push_register asks for
 	// (pushEventCategories); absent means all of them.
-	Events     *[]string `json:"events,omitempty"`
-	Foreground bool      `json:"foreground,omitempty"`
+	Events *[]string `json:"events,omitempty"`
+	// Older helpers see empty Events. ResumeEvents holds the actual choices.
+	MutedUntilMs int64     `json:"mutedUntilMs,omitempty"`
+	ResumeEvents *[]string `json:"resumeEvents,omitempty"`
+	Foreground   bool      `json:"foreground,omitempty"`
 	// Local reports that the app is alive in the background with this attach.
 	// Alerts says it raises its own bell alerts for this connection (its
 	// window bar is mounted) and Notices its own desktop notifications;
@@ -560,6 +563,12 @@ func (s *muxServer) pushControlResponse(request controlMessage) controlResponse 
 			HostRef:   strings.TrimSpace(push.HostRef),
 			Events:    normalizePushEvents(push.Events),
 		}
+		if push.MutedUntilMs > 0 {
+			record.MutedUntilMs = push.MutedUntilMs
+			if push.ResumeEvents != nil {
+				record.Events = normalizePushEvents(push.ResumeEvents)
+			}
+		}
 		// The session is this server's, never the app's claim: the
 		// registration only receives this session's events.
 		result, err := notifier.register(record, s.session)
@@ -714,11 +723,11 @@ func (s *muxServer) sendOrchestratorPushNotifyContext(ctx context.Context, reque
 		}
 	}
 
-	recipients := pushRecipients(devices, kind, alerts)
+	now := notifier.now()
+	recipients := pushRecipients(devices, kind, alerts, now)
 	res.SkippedPreference = len(uniqueDevices) - len(recipients)
 
 	view := s.pushView(notifier.presenceClientIDs())
-	now := notifier.now()
 	admitted := make([]pushDeviceRecord, 0, len(recipients))
 	notifier.mu.Lock()
 	for _, device := range recipients {
@@ -1742,7 +1751,7 @@ func (s *muxServer) raisePush(windowID string, kind string, chat pushNativeChat,
 		alerts pushAlertCategories
 	}
 	admitted := make([]admittedDevice, 0, len(devices))
-	for _, device := range pushRecipients(devices, kind, alerts) {
+	for _, device := range pushRecipients(devices, kind, alerts, now) {
 		if notifier.attendingLocked(device.DeviceID, windowID, chat, view, now) ||
 			(kind == pushKindAlert && notifier.alertRedundantLocked(device, windowID, view, now)) {
 			continue
@@ -1818,7 +1827,7 @@ func (s *muxServer) raisePushAttention(
 		return
 	}
 	admitted := make([]admittedDevice, 0, len(devices))
-	for _, device := range pushRecipients(devices, kind, 0) {
+	for _, device := range pushRecipients(devices, kind, 0, now) {
 		key := pushAttentionKey{deviceID: device.DeviceID, bridgeID: chat.BridgeID, kind: kind}
 		previous := max(notifier.delivered[key], bridgeDelivered[acpPushDeliveredKey(device.DeviceID, kind)])
 		if previous >= generation {
@@ -2529,7 +2538,7 @@ func (s *muxServer) flushPushDeferred() {
 	// recipient is the registration a deferred event goes through, if the
 	// device still wants it.
 	recipient := func(event pushDeferred) (pushDeviceRecord, bool) {
-		for _, device := range pushRecipients(devices, event.kind, event.alerts) {
+		for _, device := range pushRecipients(devices, event.kind, event.alerts, now) {
 			if device.DeviceID == event.deviceID {
 				return device, true
 			}

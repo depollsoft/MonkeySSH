@@ -45,7 +45,10 @@ bool pushKindAllowedByHost(
   PushEventKind kind,
   HostNotificationPrefs prefs, {
   Set<String>? alertCategories,
+  DateTime? now,
 }) => switch (kind) {
+  PushEventKind.test || PushEventKind.clear => true,
+  _ when !prefs.pushWhenClosed || prefs.isMuted(now: now) => false,
   PushEventKind.permission || PushEventKind.input => prefs.agentAttention,
   PushEventKind.finished => prefs.agentFinished,
   PushEventKind.alert => switch (alertCategories) {
@@ -54,5 +57,4 @@ bool pushKindAllowedByHost(
           (categories.contains('notice') && prefs.shellNotifications),
     _ => prefs.windowAlerts && prefs.shellNotifications,
   },
-  PushEventKind.test || PushEventKind.clear => true,
 };

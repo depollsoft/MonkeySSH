@@ -281,6 +281,30 @@ func present(_ json: String, hosts: [String: String] = ["h": "Box"]) -> PushNoti
   )
 }
 
+// A host can still have its previous registration while disconnected.
+do {
+  let json = """
+    {"v":1,"seed":"\(encode(deviceSeed))","hosts":{"h":"Box"},
+     "allow":{"h":["attention","bell"]},"mutedUntilMs":{"h":100000}}
+    """
+  let prefs = PushNotificationContext(json: Data(json.utf8))!
+  func quiet(_ kind: String, at seconds: TimeInterval, alert: [String] = []) -> Bool? {
+    let event: [String: Any] = ["v": 1, "hostRef": "h", "kind": kind, "ts": 1, "alert": alert]
+    let bytes = try! JSONSerialization.data(withJSONObject: event)
+    return PushNotificationPresentation.make(
+      payload: seal(String(decoding: bytes, as: UTF8.self), to: device.publicKey),
+      context: prefs, originalBody: "generic", now: Date(timeIntervalSince1970: seconds)
+    )?.quiet
+  }
+  equal(quiet("permission", at: 99), true, "mute includes approvals")
+  equal(quiet("test", at: 99), false, "explicit test bypasses mute")
+  equal(quiet("permission", at: 100), false, "expiry restores approvals")
+  equal(quiet("finished", at: 101), true, "preset still filters completions")
+  equal(quiet("alert", at: 101), true, "unknown alert needs both switches")
+  equal(quiet("alert", at: 101, alert: ["notice"]), true, "disabled shell")
+  equal(quiet("alert", at: 101, alert: ["notice", "bell"]), false, "enabled bell")
+}
+
 let titles: [(kind: String, agent: String?, title: String)] = [
   ("permission", "claude", "Claude Code needs approval"),
   ("permission", nil, "Approval needed"),

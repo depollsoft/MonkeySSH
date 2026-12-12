@@ -481,6 +481,20 @@ void registerDomainServicesAcpLifecycleServiceTests() {
         await _pump();
         expect(notifications.calls, isEmpty);
 
+        // A temporary mute silences even urgent write approvals.
+        prefs = const HostNotificationPrefs().withMuteUntil(
+          DateTime.now().add(const Duration(hours: 1)),
+        );
+        fakeManager.emit(
+          AcpSessionManagerState(
+            sessions: [
+              initial.copyWith(pendingWrites: [write('muted')]),
+            ],
+          ),
+        );
+        await _pump();
+        expect(notifications.calls, isEmpty);
+
         // "Agent finished" being off does not silence approvals.
         prefs = const HostNotificationPrefs(agentFinished: false);
         fakeManager.emit(

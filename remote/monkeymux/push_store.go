@@ -20,14 +20,15 @@ import (
 
 const (
 	// Version 2 (0.1.230) scopes registrations to a session, and version 3
-	// (0.1.233) records which events each one wants. Helpers that only know
+	// (0.1.233) records which events each one wants. Version 4 (0.1.310)
+	// adds a per-registration mute deadline. Helpers that only know
 	// an older version would drop the newer fields when they rewrite the
 	// shared file (unscoping every registration, or sending events the user
 	// turned off), so they must not touch it: they treat a newer file as
 	// unreadable and never write it. A version 2 file reads as is; its
 	// records predate the events list and want everything. A version 1 file
 	// reads as empty; its records named no session and received nothing.
-	pushStateSchemaVersion = 3
+	pushStateSchemaVersion = 4
 	pushStateFileMode      = 0o600
 	pushStateDirMode       = 0o700
 	pushMaxDevices         = 8
@@ -83,9 +84,11 @@ type pushDeviceRecord struct {
 	// Events lists the event categories this saved host wants pushed
 	// (pushEventCategories). Nil, from an app that sent no list, means all
 	// of them; an empty list means none.
-	Events       *[]string `json:"events,omitempty"`
-	RegisteredAt int64     `json:"registeredAt"`
-	UpdatedAt    int64     `json:"updatedAt"`
+	Events *[]string `json:"events,omitempty"`
+	// Unix milliseconds. The saved Events apply again at this instant.
+	MutedUntilMs int64 `json:"mutedUntilMs,omitempty"`
+	RegisteredAt int64 `json:"registeredAt"`
+	UpdatedAt    int64 `json:"updatedAt"`
 }
 
 // pushRejectedTicket remembers a ticket the function refused for good.
@@ -362,9 +365,9 @@ func readPushStateFile(path string) (pushStateFile, error) {
 	if parsed.Version > pushStateSchemaVersion {
 		return empty, errPushStateVersion
 	}
-	if parsed.Version == 2 {
-		// Already session-scoped; its records want every event until the
-		// app registers them again. The next write stamps version 3.
+	if parsed.Version == 2 || parsed.Version == 3 {
+		// Already session-scoped, with no active mute. Version 2 records
+		// want every event until the app registers them again.
 		parsed.Version = pushStateSchemaVersion
 		return parsed, nil
 	}

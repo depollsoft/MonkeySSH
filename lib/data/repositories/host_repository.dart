@@ -101,6 +101,7 @@ class HostRepository {
               _db.hosts.notifyWindowAlerts,
               _db.hosts.notifyShellNotifications,
               _db.hosts.pushWhenClosed,
+              _db.hosts.notificationsMutedUntilMs,
             ]))
             .get();
     return {
@@ -133,6 +134,39 @@ class HostRepository {
                 : _notificationPrefsFromRow(row),
           )
           .distinct();
+
+  /// Applies edits from Notifications settings without overwriting a
+  /// concurrent change to another switch, the mute or background push.
+  Future<bool> updateAlertPreferences(
+    int hostId,
+    HostNotificationPrefs previous,
+    HostNotificationPrefs next,
+  ) => updateFields(
+    hostId,
+    HostsCompanion(
+      notifyAgentAttention: Value.absentIfNull(
+        previous.agentAttention == next.agentAttention
+            ? null
+            : next.agentAttention,
+      ),
+      notifyAgentFinished: Value.absentIfNull(
+        previous.agentFinished == next.agentFinished
+            ? null
+            : next.agentFinished,
+      ),
+      notifyWindowAlerts: Value.absentIfNull(
+        previous.windowAlerts == next.windowAlerts ? null : next.windowAlerts,
+      ),
+      notifyShellNotifications: Value.absentIfNull(
+        previous.shellNotifications == next.shellNotifications
+            ? null
+            : next.shellNotifications,
+      ),
+      notificationsMutedUntilMs: previous.mutedUntilMs == next.mutedUntilMs
+          ? const Value.absent()
+          : Value(next.mutedUntilMs),
+    ),
+  );
 
   /// Reads a single host's agent feature flags without decrypting secrets, or
   /// `null` when no saved host has [hostId].
@@ -327,6 +361,7 @@ class HostRepository {
             createdAt: const Value.absent(),
             updatedAt: const Value.absent(),
             lastConnectedAt: const Value(null),
+            notificationsMutedUntilMs: const Value(null),
             portProxyName: const Value(null),
             sortOrder: const Value.absent(),
           ),
@@ -532,6 +567,7 @@ class HostRepository {
       _db.hosts.notifyWindowAlerts,
       _db.hosts.notifyShellNotifications,
       _db.hosts.pushWhenClosed,
+      _db.hosts.notificationsMutedUntilMs,
     ])
     ..where(_db.hosts.id.equals(hostId));
 
@@ -543,6 +579,7 @@ class HostRepository {
         shellNotifications:
             row.read(_db.hosts.notifyShellNotifications) ?? true,
         pushWhenClosed: row.read(_db.hosts.pushWhenClosed) ?? true,
+        mutedUntilMs: row.read(_db.hosts.notificationsMutedUntilMs),
       );
 
   JoinedSelectStatement<$HostsTable, Host> _agentFeaturesQuery(int hostId) =>

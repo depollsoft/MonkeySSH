@@ -406,7 +406,14 @@ void registerDomainServicesPushPushNotificationServiceTests() {
       final link = _FakeLink(connectionId: 10, hostId: 1);
       h.links.add(link);
       await h.start();
+      await h.editHost(
+        1,
+        const HostNotificationPrefs()
+            .withPreset(HostNotificationPreset.attention)
+            .withMuteUntil(h.now.add(const Duration(hours: 1))),
+      );
       await h.controller.syncNow();
+      await h.editHost(1, h.hostPrefs[1]!.withMuteUntil(null));
       h.controller.reportVisibility(foreground: true, viewedHostId: 1);
       await pumpEventQueue();
 
@@ -782,6 +789,65 @@ void registerDomainServicesPushPushNotificationServiceTests() {
       Map<String, Object?> lastOf(_FakeLink link, String type) =>
           link.commands.lastWhere((command) => command['type'] == type)['push']!
               as Map<String, Object?>;
+
+      test('mute, edits, expiry and early unmute refresh registration and cached context', () async {
+        final link = _FakeLink(connectionId: 10, hostId: 1);
+        h.links.add(link);
+        h.terminalNotifications = false;
+        await h.start();
+        await h.controller.enable();
+        await h.controller.syncNow();
+        final until = h.now.add(const Duration(hours: 1));
+        final muted = const HostNotificationPrefs().withMuteUntil(until);
+        await h.editHost(1, muted);
+        await h.controller.syncNow();
+        Map<String, Object?> registration() => lastOf(link, 'push_register');
+        final hostRef = registration()['hostRef']! as String;
+        expect(registration()['events'], isEmpty);
+        expect(registration()['mutedUntilMs'], until.millisecondsSinceEpoch);
+        expect(registration()['resumeEvents'], [
+          'attention',
+          'finished',
+          'bell',
+        ]);
+        expect(h.state.disabledHostIds, isEmpty);
+
+        final changed = muted.withPreset(HostNotificationPreset.attention);
+        await h.editHost(1, changed);
+        await h.controller.syncNow();
+        expect(registration()['resumeEvents'], ['attention']);
+        expect(registration()['events'], isEmpty);
+        final cached = PushNotificationContext.decode(h.context.stored)!;
+        expect(cached.mutedUntilMs, {hostRef: until.millisecondsSinceEpoch});
+        final request = PushEvent(
+          hostRef: hostRef,
+          kind: PushEventKind.permission,
+          timestamp: h.now,
+        );
+        expect(cached.allows(request, now: h.now), isFalse);
+        expect(cached.allows(request, now: until), isTrue);
+        expect(cached.allowed[hostRef], {'attention'});
+
+        h.now = until;
+        await h.controller.syncNow();
+        expect(registration()['events'], ['attention']);
+        expect(registration().containsKey('mutedUntilMs'), isFalse);
+
+        await h.editHost(
+          1,
+          changed.withMuteUntil(until.add(const Duration(hours: 1))),
+        );
+        await h.controller.syncNow();
+        expect(registration()['events'], isEmpty);
+        await h.editHost(1, changed.withMuteUntil(null));
+        await h.controller.syncNow();
+        expect(registration()['events'], ['attention']);
+        expect(
+          PushNotificationContext.decode(h.context.stored)!.mutedUntilMs,
+          isEmpty,
+        );
+        expect(h.gateway.registrations, hasLength(1));
+      });
 
       test('a registration carries the host\'s notification kinds', () async {
         final link = _FakeLink(connectionId: 10, hostId: 1);

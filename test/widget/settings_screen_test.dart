@@ -3,6 +3,7 @@ import 'dart:ui' show DisplayFeature, DisplayFeatureState, DisplayFeatureType;
 
 // ignore_for_file: public_member_api_docs
 
+import 'package:drift/drift.dart' show Value;
 import 'package:drift/native.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -1004,6 +1005,68 @@ void main() {
             .getBool(SettingKeys.portForwardBrowserLinks, defaultValue: true),
         isFalse,
       );
+    });
+
+    testWidgets('host presets and mute work without enabling push', (
+      tester,
+    ) async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      await db
+          .into(db.hosts)
+          .insert(
+            HostsCompanion.insert(
+              label: 'Dev box',
+              hostname: 'dev.example',
+              username: 'dev',
+              remoteMuxBackend: const Value('monkeyMux'),
+              tmuxSessionName: const Value('main'),
+              notifyWindowAlerts: const Value(false),
+              pushWhenClosed: const Value(false),
+            ),
+          );
+      await _pumpSettingsScreen(tester, db: db);
+      await _openCategory(tester, SettingsCategory.notifications);
+      expect(find.text('Custom'), findsOneWidget);
+      Future<void> choose(String label) async {
+        final item = find.text(label).last;
+        await tester.ensureVisible(item);
+        await tester.pumpAndSettle();
+        await tester.tap(item);
+        await tester.pumpAndSettle();
+      }
+
+      await choose('Dev box');
+      await choose('Notification preset');
+      await choose('Only when you need me');
+      Future<Host> saved() => db.select(db.hosts).getSingle();
+      final attention = await saved();
+      expect(attention.notifyAgentAttention, isTrue);
+      expect(attention.notifyAgentFinished, isFalse);
+      expect(attention.notifyWindowAlerts, isFalse);
+      expect(attention.notifyShellNotifications, isFalse);
+      expect(attention.pushWhenClosed, isFalse);
+
+      await choose('Mute this host');
+      expect(find.textContaining('including urgent approvals'), findsWidgets);
+      await choose('1 hour');
+      final deadline = (await saved()).notificationsMutedUntilMs;
+      expect(deadline, greaterThan(DateTime.now().millisecondsSinceEpoch));
+      expect(find.textContaining('Muted until'), findsWidgets);
+      await choose('Notification preset');
+      await choose('All completions');
+      expect((await saved()).notificationsMutedUntilMs, deadline);
+      await choose('Window alerts');
+      expect(find.text('Custom'), findsOneWidget);
+      await choose('Unmute');
+      final restored = await saved();
+      expect(restored.notificationsMutedUntilMs, isNull);
+      expect(restored.notifyAgentAttention, isTrue);
+      expect(restored.notifyAgentFinished, isTrue);
+      expect(restored.notifyWindowAlerts, isTrue);
+      expect(restored.notifyShellNotifications, isFalse);
+      expect(restored.pushWhenClosed, isFalse);
+      expect(find.text('Custom'), findsNWidgets(2));
     });
 
     testWidgets('toggles desktop notifications from notifications settings', (

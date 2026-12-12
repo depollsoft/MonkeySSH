@@ -56,6 +56,63 @@ func (h *pushTestHarness) sortedKinds() string {
 	return strings.Join(kinds, ",")
 }
 
+func TestPushMuteResumesUpdatedPreferencesWithoutReconnecting(t *testing.T) {
+	h := newPushTestHarness(t)
+	device := newPushTestDevice(t, 1)
+	request := pushTestRegisterRequest(device)
+	request.Push.Events = pushTestEvents()
+	request.Push.ResumeEvents = &pushEventCategories
+	request.Push.MutedUntilMs = h.clock.Now().Add(time.Hour).UnixMilli()
+	if result := h.control(t, request); result.Type != "push_registered" {
+		t.Fatalf("mute failed: %+v", result)
+	}
+	h.raiseEveryCategory()
+	if got := h.kinds(); got != "" {
+		t.Fatalf("muted device received %q", got)
+	}
+	// Switching presets replaces the saved categories, not the deadline.
+	request.Push.ResumeEvents = pushTestEvents(pushEventAttention)
+	h.control(t, request)
+	path, _ := pushStatePath()
+	state, err := readPushStateFile(path)
+	if err != nil || len(state.Devices) != 1 ||
+		state.Devices[0].MutedUntilMs != request.Push.MutedUntilMs {
+		t.Fatalf("mute missing from registration file: %v", err)
+	}
+	h.clock.Advance(time.Hour - time.Millisecond)
+	h.raiseEveryCategory()
+	if got := h.kinds(); got != "" {
+		t.Fatalf("mute ended early: %q", got)
+	}
+	h.clock.Advance(time.Millisecond)
+	h.raiseEveryCategory()
+	if got := h.sortedKinds(); got != "input,permission" {
+		t.Fatalf("pushes at expiry = %q, want approvals and questions", got)
+	}
+}
+
+func TestPushMuteIsScopedAndCanBeRemovedEarly(t *testing.T) {
+	h := newPushTestHarness(t)
+	device := newPushTestDevice(t, 1)
+	h.register(t, newPushTestDevice(t, 2))
+	request := pushTestRegisterRequest(device)
+	request.Push.Events = pushTestEvents()
+	request.Push.ResumeEvents = pushTestEvents(pushEventFinished)
+	request.Push.MutedUntilMs = h.clock.Now().Add(time.Hour).UnixMilli()
+	h.control(t, request)
+	h.server.raisePushEvent("@2", pushKindFinished, pushTestBridgeID)
+	h.notifier.inflight.Wait()
+	if got := h.ticketsSent(); got != "2" {
+		t.Fatalf("mute affected another device: %q", got)
+	}
+	h.registerEvents(t, device, request.Push.ResumeEvents)
+	h.server.raisePushEvent("@3", pushKindFinished, pushTestBridgeID)
+	h.notifier.inflight.Wait()
+	if got := h.ticketsSent(); got != "1,2,2" {
+		t.Fatalf("pushes after early unmute = %q", got)
+	}
+}
+
 func TestPushEventsFilterEachCategory(t *testing.T) {
 	cases := []struct {
 		events []string
@@ -320,7 +377,7 @@ func TestPushVersion2FileKeepsItsRegistrations(t *testing.T) {
 		t.Fatalf("a version 2 registration received %q, want everything", got)
 	}
 
-	// The next write stamps version 3, which helpers that only know version
+	// The next write stamps the current version, which helpers that only know version
 	// 2 refuse to read or write, and keeps the version 2 record.
 	h.registerEvents(t, newPushTestDevice(t, 2), pushTestEvents(pushEventAttention))
 	data, err := os.ReadFile(path)
@@ -331,8 +388,33 @@ func TestPushVersion2FileKeepsItsRegistrations(t *testing.T) {
 	if err := json.Unmarshal(data, &state); err != nil {
 		t.Fatal(err)
 	}
-	if state.Version != 3 || len(state.Devices) != 2 || state.Devices[0].Events != nil {
+	if state.Version != pushStateSchemaVersion || len(state.Devices) != 2 || state.Devices[0].Events != nil {
 		t.Fatalf("after a write, file = %s", data)
+	}
+}
+
+func TestPushVersion3KeepsDisabledKinds(t *testing.T) {
+	h := newPushTestHarness(t)
+	device := newPushTestDevice(t, 1)
+	salt := make([]byte, 32)
+	record := device.record
+	record.SessionKey = pushSessionKey(salt, "work")
+	record.UpdatedAt = h.clock.Now().Unix()
+	record.Events = pushTestEvents(pushEventAttention)
+	path, err := pushStatePath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writePushStateFile(path, pushStateFile{
+		Version: 3,
+		Salt:    base64.RawURLEncoding.EncodeToString(salt),
+		Devices: []pushDeviceRecord{record},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.raiseEveryCategory()
+	if got := h.sortedKinds(); got != "input,permission" {
+		t.Fatalf("version 3 push kinds = %q, want approvals and questions", got)
 	}
 }
 

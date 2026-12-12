@@ -227,6 +227,35 @@ void registerDomainServicesPushPushBackgroundMessageTests() {
       );
     });
 
+    test(
+      'Android drops a stale approval push only for the muted host',
+      () async {
+        final stored = PushNotificationContext(
+          seed: device.seed,
+          hosts: const {},
+          mutedUntilMs: {
+            'one': DateTime.now()
+                .add(const Duration(hours: 1))
+                .millisecondsSinceEpoch,
+          },
+        ).encode();
+        for (final host in ['one', 'two']) {
+          final payload = await seal({
+            'v': 1,
+            'hostRef': host,
+            'kind': 'permission',
+            'ts': 1,
+          });
+          final posts = await show({
+            'v': '1',
+            'p': payload,
+            'k': 'permission',
+          }, context: stored);
+          expect(posts, hasLength(host == 'one' ? 0 : 1));
+        }
+      },
+    );
+
     test('other data messages are ignored', () async {
       expect(await show({'v': '1', 'k': 'finished'}), isEmpty);
       expect(await show({'v': '2', 'p': 'x', 'k': 'finished'}), isEmpty);

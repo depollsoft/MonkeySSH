@@ -74,6 +74,80 @@ void registerDomainServicesPushPushKindFilterTests() {
       expect(pushKindAllowedByHost(PushEventKind.test, off), isTrue);
     });
 
+    test(
+      'only exact switch combinations have a preset, independent of push',
+      () {
+        const expected = {
+          0: HostNotificationPreset.off,
+          1: HostNotificationPreset.attention,
+          3: HostNotificationPreset.completions,
+          15: HostNotificationPreset.all,
+        };
+        for (var mask = 0; mask < 16; mask++) {
+          final prefs = HostNotificationPrefs(
+            agentAttention: mask & 1 != 0,
+            agentFinished: mask & 2 != 0,
+            windowAlerts: mask & 4 != 0,
+            shellNotifications: mask & 8 != 0,
+            pushWhenClosed: false,
+          );
+          expect(prefs.preset, expected[mask], reason: 'switches $mask');
+          if (expected[mask] case final preset?) {
+            expect(
+              const HostNotificationPrefs(pushWhenClosed: false)
+                  .withPreset(preset),
+              prefs,
+            );
+          }
+        }
+      },
+    );
+
+    test(
+      'mute wins over approvals and restores the latest choices at expiry',
+      () {
+        final until = DateTime.utc(2027);
+        final before = until.subtract(const Duration(milliseconds: 1));
+        final prefs = const HostNotificationPrefs()
+            .withMuteUntil(until)
+            .withPreset(HostNotificationPreset.completions)
+            .withKind(HostNotificationKind.agentFinished, enabled: false);
+        expect(prefs.preset, HostNotificationPreset.attention);
+        for (final kind in HostNotificationKind.values) {
+          expect(prefs.allows(kind, now: before), isFalse);
+          expect(
+            prefs.allows(kind, now: until),
+            kind == HostNotificationKind.agentAttention,
+          );
+        }
+        for (final kind in PushEventKind.values) {
+          final bypass =
+              kind == PushEventKind.test || kind == PushEventKind.clear;
+          expect(pushKindAllowedByHost(kind, prefs, now: before), bypass);
+          expect(
+            pushKindAllowedByHost(kind, prefs, now: until),
+            bypass ||
+                kind == PushEventKind.permission ||
+                kind == PushEventKind.input,
+          );
+        }
+        final localOnly = prefs.withPushWhenClosed(enabled: false);
+        expect(localOnly.isMuted(now: before), isTrue);
+        expect(
+          localOnly.allows(HostNotificationKind.agentAttention, now: until),
+          isTrue,
+        );
+        expect(
+          pushKindAllowedByHost(
+            PushEventKind.permission,
+            localOnly,
+            now: until,
+          ),
+          isFalse,
+        );
+      },
+    );
+
     test('a failed read keeps the last good preferences', () async {
       final hosts = MockHostRepository();
       final container = ProviderContainer(

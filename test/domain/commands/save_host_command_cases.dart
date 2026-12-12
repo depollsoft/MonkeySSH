@@ -9,6 +9,7 @@ import 'package:monkeyssh/data/security/secret_encryption_service.dart';
 import 'package:monkeyssh/domain/commands/save_host_command.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
+import 'package:monkeyssh/domain/models/host_notifications.dart';
 import 'package:monkeyssh/domain/services/agent_launch_preset_service.dart';
 import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
@@ -24,11 +25,13 @@ SaveHostInput _minimalInput({
   String hostname = 'example.com',
   int port = 22,
   String username = 'root',
+  HostNotificationPrefs prefs = const HostNotificationPrefs(),
 }) => SaveHostInput(
   label: label,
   hostname: hostname,
   port: port,
   username: username,
+  notificationPrefs: prefs,
   autoConnectRequiresConfirmation: false,
   isFavorite: false,
 );
@@ -66,6 +69,35 @@ void registerDomainCommandsSaveHostCommandTests() {
       tearDown(() async {
         await db.close();
       });
+
+      test(
+        'create, duplicate and edit keep the mute scoped to the original host',
+        () async {
+          const prefs = HostNotificationPrefs(
+            mutedUntilMs: 1800000000123,
+            agentFinished: false,
+            pushWhenClosed: false,
+          );
+          final id = await command.execute(input: _minimalInput(prefs: prefs));
+          final host = (await hostRepo.getById(id))!;
+          expect(HostNotificationPrefs.fromHost(host), prefs);
+          expect(
+            (await hostRepo.getHostNotificationSettings())[id]!.prefs,
+            prefs,
+          );
+          expect(await hostRepo.watchNotificationPrefs(id).first, prefs);
+
+          final unmuted = prefs.withMuteUntil(null);
+          final copy = await hostRepo.duplicate(host);
+          expect(await hostRepo.getNotificationPrefs(copy), unmuted);
+          await command.execute(
+            input: _minimalInput(prefs: unmuted),
+            existingHostId: id,
+            existingHost: host,
+          );
+          expect(await hostRepo.getNotificationPrefs(id), unmuted);
+        },
+      );
 
       group('SaveHostCommand – insert', () {
         test('creates a host and returns its id', () async {
