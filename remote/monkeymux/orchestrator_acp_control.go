@@ -1333,14 +1333,32 @@ func acpBridgeWatch(
 // --- Built-in native ACP launch specs (matches lib/domain/models/acp_provider.dart) ---
 
 type orchestratorBuiltinAcpSpec struct {
-	providerID  string
-	label       string
-	executable  string
-	args        []string
-	directCLI   bool // true when yolo flags apply directly before ACP args
-	requiredExe string
-	defaultEnv  map[string]string
+	providerID      string
+	label           string
+	executable      string
+	args            []string
+	directCLI       bool // true when yolo flags apply directly before ACP args
+	requiredExe     string
+	defaultEnv      map[string]string
+	posixPreamble   string
+	windowsPreamble string
 }
+
+// Match the app's Codex launch in lib/domain/models/acp_provider.dart.
+// Resolve the CLI after the user's profile and explicit overrides, before
+// the adapter can substitute its own bundled version.
+const orchestratorCodexPosixPreamble = `if [ -n "${CODEX_PATH+x}" ]; then export CODEX_PATH; else ` +
+	`__flDirs="${PATH-}:"; while [ -n "$__flDirs" ]; do ` +
+	`__flDir=${__flDirs%%:*}; __flDirs=${__flDirs#*:}; ` +
+	`case "$__flDir" in /*) ;; *) continue;; esac; ` +
+	`__flCodex="${__flDir%/}/codex"; ` +
+	`[ -f "$__flCodex" ] && [ -x "$__flCodex" ] || continue; ` +
+	`export CODEX_PATH="$__flCodex"; break; ` +
+	`done; unset __flDirs __flDir __flCodex; fi; `
+
+const orchestratorCodexWindowsPreamble = `if($null -eq $env:CODEX_PATH){ ` +
+	`$__flCodex=Get-Command codex -CommandType Application -ErrorAction SilentlyContinue|Select-Object -First 1; ` +
+	`if($null -ne $__flCodex){ $env:CODEX_PATH=$__flCodex.Path } };`
 
 var orchestratorBuiltinAcpSpecs = map[string]orchestratorBuiltinAcpSpec{
 	"copilot": {
@@ -1356,10 +1374,12 @@ var orchestratorBuiltinAcpSpecs = map[string]orchestratorBuiltinAcpSpec{
 		executable: "claude-agent-acp",
 	},
 	"codex": {
-		providerID: "builtin:codex-acp",
-		label:      "Codex",
-		executable: "codex-acp",
-		defaultEnv: map[string]string{"NO_BROWSER": "1"},
+		providerID:      "builtin:codex-acp",
+		label:           "Codex",
+		executable:      "codex-acp",
+		defaultEnv:      map[string]string{"NO_BROWSER": "1"},
+		posixPreamble:   orchestratorCodexPosixPreamble,
+		windowsPreamble: orchestratorCodexWindowsPreamble,
 	},
 	"opencode": {
 		providerID: "builtin:opencode",
@@ -1508,7 +1528,7 @@ func resolveOrchestratorBuiltinAcpLaunch(
 		mergedEnv[k] = v
 	}
 
-	cmdStr, err := buildOrchestratorAcpShellCommandForOS(runtime.GOOS, argv, mergedEnv)
+	cmdStr, err := spec.shellCommandForOS(runtime.GOOS, argv, mergedEnv)
 	if err != nil {
 		return "", "", "", "", nil, err
 	}
@@ -1533,11 +1553,7 @@ func isValidOrchestratorEnvKey(key string) bool {
 	return true
 }
 
-func buildOrchestratorAcpShellCommand(argv []string, env map[string]string) (string, error) {
-	return buildOrchestratorAcpShellCommandForOS(runtime.GOOS, argv, env)
-}
-
-func buildOrchestratorAcpShellCommandForOS(goos string, argv []string, env map[string]string) (string, error) {
+func (spec orchestratorBuiltinAcpSpec) shellCommandForOS(goos string, argv []string, env map[string]string) (string, error) {
 	if len(argv) == 0 {
 		return "", errors.New("empty ACP launch command")
 	}
@@ -1553,6 +1569,9 @@ func buildOrchestratorAcpShellCommandForOS(goos string, argv []string, env map[s
 		parts := make([]string, 0, len(keys)+3)
 		for _, k := range keys {
 			parts = append(parts, fmt.Sprintf("$env:%s=%s;", k, psSingleQuote(env[k])))
+		}
+		if spec.windowsPreamble != "" {
+			parts = append(parts, spec.windowsPreamble)
 		}
 		cmdParts := make([]string, 0, len(argv))
 		for i, a := range argv {
@@ -1570,7 +1589,15 @@ func buildOrchestratorAcpShellCommandForOS(goos string, argv []string, env map[s
 	}
 	parts := make([]string, 0, len(keys)+len(argv)+1)
 	for _, k := range keys {
-		parts = append(parts, k+"="+shellQuote(env[k]))
+		assignment := k + "=" + shellQuote(env[k])
+		if spec.posixPreamble != "" {
+			// The lookup must see any PATH and CODEX_PATH overrides too.
+			assignment = "export " + assignment + ";"
+		}
+		parts = append(parts, assignment)
+	}
+	if spec.posixPreamble != "" {
+		parts = append(parts, spec.posixPreamble)
 	}
 	parts = append(parts, "exec")
 	for _, a := range argv {

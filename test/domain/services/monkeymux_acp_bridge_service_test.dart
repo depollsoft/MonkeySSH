@@ -1128,7 +1128,7 @@ void main() {
     );
   });
 
-  group('Codex launches set NO_BROWSER', () {
+  group('Codex adapter launch environment', () {
     const posixDefault =
         r'''[ -n "${NO_BROWSER+x}" ] || NO_BROWSER='1'; export NO_BROWSER; ''';
     const windowsDefault =
@@ -1139,7 +1139,7 @@ void main() {
       acpCodexProvider.adapterFallbackCommand!.argv,
     ];
 
-    test('for the installed adapter and the npx fallback on POSIX', () {
+    test('sets defaults for installed and npx adapters on POSIX', () {
       for (final argv in launches) {
         final posix = buildMonkeyMuxAcpProviderCommand(
           argv,
@@ -1147,6 +1147,7 @@ void main() {
           providerId: AcpBuiltinProviderIds.codex,
         );
         expect(posix, contains(posixDefault), reason: '$argv');
+        expect(posix, contains('CODEX_PATH'), reason: '$argv');
         // After the profile, so a value the user exported there wins, and
         // before the exec.
         expect(
@@ -1160,7 +1161,7 @@ void main() {
       }
     });
 
-    test('for the installed adapter and the npx fallback on Windows', () {
+    test('sets defaults for installed and npx adapters on Windows', () {
       for (final argv in launches) {
         final windows = decodeEncodedPowerShell(
           buildMonkeyMuxAcpProviderCommand(
@@ -1170,6 +1171,12 @@ void main() {
           ),
         );
         expect(windows, contains(windowsDefault), reason: '$argv');
+        expect(windows, contains(r'if($null -eq $env:CODEX_PATH)'));
+        expect(
+          windows,
+          contains('Get-Command codex -CommandType Application '),
+        );
+        expect(windows, contains(r'$env:CODEX_PATH=$__flCodex.Path'));
         expect(
           windows.indexOf(windowsDefault),
           lessThan(windows.indexOf(r'& $__flAcpExe @__flAcpArgs')),
@@ -1177,7 +1184,7 @@ void main() {
       }
     });
 
-    test('and no other provider does', () {
+    test('leaves other providers alone', () {
       for (final providerId in [
         ...acpBuiltinProviders
             .map((provider) => provider.id)
@@ -1194,6 +1201,7 @@ void main() {
             ),
           );
           expect(command, isNot(contains('NO_BROWSER')), reason: providerId);
+          expect(command, isNot(contains('CODEX_PATH')), reason: providerId);
         }
       }
     });
@@ -1223,7 +1231,51 @@ void main() {
       );
     });
 
-    test('keeps a value the user set, even an empty one', () async {
+    test('uses the host CLI unless CODEX_PATH was set', () async {
+      final home = await Directory.systemTemp.createTemp("acp codex's home ");
+      addTearDown(() => home.delete(recursive: true));
+      final bin = await Directory('${home.path}/bin').create();
+      final cli = File('${bin.path}/codex');
+      // A relative PATH entry must not pick up a project-local executable.
+      await Link('${home.path}/codex').create('/bin/sh');
+      await cli.writeAsString('#!/bin/sh\nexit 1\n');
+      Future<String> run({
+        String? inherited,
+        String profile = '',
+        String? override,
+      }) async {
+        await File('${home.path}/.profile').writeAsString(profile);
+        final command = buildMonkeyMuxAcpProviderCommand(
+          const ['/bin/sh', '-c', r'printf %s "${CODEX_PATH-unset}"'],
+          isWindows: false,
+          providerId: AcpBuiltinProviderIds.codex,
+          // Isolate the lookup even on machines with a system-wide Codex.
+          environment: {'PATH': '.:${bin.path}', 'CODEX_PATH': ?override},
+        );
+        final result = await Process.run(
+          '/bin/sh',
+          ['-c', command],
+          workingDirectory: home.path,
+          environment: {'HOME': home.path, 'CODEX_PATH': ?inherited},
+          includeParentEnvironment: false,
+        );
+        expect(result.exitCode, 0, reason: '${result.stderr}');
+        return result.stdout as String;
+      }
+
+      expect(await run(), 'unset');
+      final chmod = await Process.run('/bin/chmod', ['+x', cli.path]);
+      expect(chmod.exitCode, 0, reason: '${chmod.stderr}');
+      expect(await run(), cli.path);
+      expect(await run(inherited: '/other/codex'), '/other/codex');
+      expect(await run(profile: 'CODEX_PATH="custom path"\n'), 'custom path');
+      expect(await run(inherited: ''), '');
+      expect(await run(override: '/explicit/codex'), '/explicit/codex');
+      await cli.delete();
+      expect(await run(), 'unset');
+    }, testOn: 'mac-os || linux');
+
+    test('keeps NO_BROWSER when set, even an empty value', () async {
       final home = await Directory.systemTemp.createTemp('acp-no-browser');
       addTearDown(() => home.delete(recursive: true));
       final command = buildMonkeyMuxAcpProviderCommand(

@@ -1002,12 +1002,12 @@ func TestBuildOrchestratorAcpShellCommandForOSAndEnvValidation(t *testing.T) {
 	t.Parallel()
 	// Reject invalid env keys (shell injection protection).
 	for _, badKey := range []string{"", "1BAD", "FOO;id", "FOO BAR", "A-B"} {
-		if _, err := buildOrchestratorAcpShellCommandForOS("linux", []string{"/bin/agent"}, map[string]string{badKey: "1"}); err == nil {
+		if _, err := (orchestratorBuiltinAcpSpec{}).shellCommandForOS("linux", []string{"/bin/agent"}, map[string]string{badKey: "1"}); err == nil {
 			t.Fatalf("expected error for invalid env key %q", badKey)
 		}
 	}
 
-	posixCmd, err := buildOrchestratorAcpShellCommandForOS(
+	posixCmd, err := (orchestratorBuiltinAcpSpec{}).shellCommandForOS(
 		"linux",
 		[]string{"/usr/bin/opencode", "acp", "--note", "it's ok"},
 		map[string]string{"OPENCODE_PERMISSION": `{"*":"allow"}`},
@@ -1020,7 +1020,7 @@ func TestBuildOrchestratorAcpShellCommandForOSAndEnvValidation(t *testing.T) {
 		t.Fatalf("unexpected posix command: %q", posixCmd)
 	}
 
-	winCmd, err := buildOrchestratorAcpShellCommandForOS(
+	winCmd, err := (orchestratorBuiltinAcpSpec{}).shellCommandForOS(
 		"windows",
 		[]string{`C:\Program Files\Agent\agent.exe`, "--flag", "a&b | c'd"},
 		map[string]string{"NO_BROWSER": "1"},
