@@ -2637,6 +2637,8 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     }
   }
 
+  bool _uploadingShare = false;
+
   Widget _sharedUpload(BuildContext context) {
     final share = IncomingShareScope.maybeOf(context);
     if (share == null ||
@@ -2644,6 +2646,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         share.destination?.hostId != widget.hostId) {
       return const SizedBox.shrink();
     }
+    if (_uploadingShare) return const LinearProgressIndicator();
     return IncomingShareBar(
       share: share,
       label: 'Upload here',
@@ -2658,11 +2661,16 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     final file = share.item!.attachment!;
     final sftp = _sftp;
     final directory = _currentPath;
-    if (sftp == null || validateSftpUploadFileName(file.name) != null) return;
+    if (sftp == null || _uploadingShare) return;
+    final invalid = validateSftpUploadFileName(file.name);
+    if (invalid != null) {
+      _showMessage(invalid);
+      return;
+    }
     final path = joinRemotePath(directory, file.name);
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
+    final confirmed = await share.confirm(
+      context,
+      (context) => AlertDialog(
         title: const Text('Upload shared file?'),
         content: SingleChildScrollView(
           child: Text(
@@ -2686,13 +2694,16 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         sftp != _sftp ||
         _batchRunning ||
         _currentPath != directory ||
-        !share.finish()) {
+        _uploadingShare ||
+        share.isCurrent?.call() == false) {
       return;
     }
+    setState(() => _uploadingShare = true);
     try {
       await ref
           .read(remoteFileServiceProvider)
           .createFileBytes(sftp: sftp, remotePath: path, bytes: file.bytes);
+      share.finish();
       if (!mounted || _sftp != sftp) return;
       _showMessage('File uploaded');
       if (_currentPath == directory) await _loadDirectory(directory);
@@ -2700,6 +2711,8 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       if (mounted) _showMessage('A file with that name already exists.');
     } on Object {
       if (mounted) _showMessage('Couldn’t upload the shared file.');
+    } finally {
+      if (mounted) setState(() => _uploadingShare = false);
     }
   }
 

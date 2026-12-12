@@ -1335,6 +1335,7 @@ void main() {
         remotePath: '/home/demo/shot.png',
         bytes: item.attachment!.bytes,
       );
+      var finished = 0;
       when(create).thenThrow(const RemoteFileAlreadyExistsException());
       await tester.pumpWidget(
         _buildSftpTestApp(
@@ -1344,7 +1345,10 @@ void main() {
             item: item,
             destination: const ShareDestination.host(1, upload: true),
             chooseAgain: () {},
-            finish: () => true,
+            finish: () {
+              finished++;
+              return true;
+            },
             child: const SftpScreen(hostId: 1, connectionId: 7),
           ),
         ),
@@ -1368,6 +1372,14 @@ void main() {
         find.text('A file with that name already exists.'),
         findsOneWidget,
       );
+      expect(finished, 0);
+      when(create).thenAnswer((_) async {});
+      await tester.tap(find.text('Upload here'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, 'Upload'));
+      await tester.pumpAndSettle();
+      verify(create).called(1);
+      expect(finished, 1);
     });
 
     testWidgets('upload picker platform failure returns with feedback', (

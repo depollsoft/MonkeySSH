@@ -26,10 +26,16 @@ final class IncomingShare {
       throw const FormatException('Invalid shared text');
     }
     if (bytes == null) return IncomingShare._(text, null);
-    final name = payload['name'] as String? ?? '';
-    if (bytes.length > kAcpAttachmentImageDisplayMaxBytes ||
+    final original = payload['name'] as String? ?? '';
+    // A colon is legal in sender labels (notably screenshot times) but
+    // cannot appear in a portable remote basename. Reject paths as before.
+    final name = original.replaceAll(':', '_').trim();
+    if (RegExp('^[a-zA-Z]:').hasMatch(original) ||
+        RegExp(r'[\x00-\x1f\x7f]').hasMatch(original)) {
+      throw const FormatException('Invalid shared file');
+    }
+    if (bytes.length > _maxFileBytes ||
         name.isEmpty ||
-        name != name.trim() ||
         name == '.' ||
         name == '..' ||
         utf8.encode(name).length >
@@ -54,6 +60,9 @@ final class IncomingShare {
       AcpMemoryAttachmentCandidate(name: name, bytes: bytes, mimeType: mime),
     );
   }
+
+  // Matches the native inboxes independently of chat display limits.
+  static const _maxFileBytes = 10 * 1024 * 1024;
 
   /// Shared text, link, or optional caption.
   final String text;
@@ -83,14 +92,17 @@ final class ShareDestination {
   /// Whether to choose a directory in SFTP.
   final bool upload;
 
-  /// A provisional chat gains a session ID when setup completes.
-  bool matches(AcpSessionKey key) {
-    final target = session;
-    return target == key ||
-        (target != null &&
-            target.acpSessionId.isEmpty &&
-            target.bridgeId.isNotEmpty &&
-            target.bridge == key.bridge &&
-            target.providerId == key.providerId);
-  }
+  /// An unnamed setup key cannot authorize a sibling on the same bridge.
+  bool matches(AcpSessionKey key) =>
+      key.acpSessionId.isNotEmpty && session == key;
+
+  /// Adopt a replacement bridge only from a successful reconnect of this
+  /// exact agent session. Switching or forking never changes the destination.
+  ShareDestination? reconnected(AcpSessionKey from, AcpSessionKey to) =>
+      matches(from) &&
+          to.hostId == from.hostId &&
+          to.providerId == from.providerId &&
+          to.acpSessionId == from.acpSessionId
+      ? ShareDestination.agent(to)
+      : null;
 }

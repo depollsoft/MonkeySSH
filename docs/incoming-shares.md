@@ -6,12 +6,15 @@ same edition of MonkeySSH within an hour. The [Share extension](https://develope
 finishes in the source app. It never opens a connection or shows account data.
 
 After unlocking, choose an active or recent agent, or start a new session.
+For a new chat, wait for the agent to assign its session ID. If the chat
+becomes unavailable, use **Choose agent** to select a different destination.
 **Add to draft** appends to the existing composer. Review it and tap **Send**
 when ready. If the agent cannot embed the file, change destinations. Sharing
 doesn't start a remote upload as a fallback. A text share can also go through
 **Review in terminal**. Check the active pane and command before pasting.
 For a file, **Upload file with SFTP** opens a folder browser. Confirm the
 remote path with **Upload here** and **Upload**. Existing files are preserved.
+If a file with that name already exists, choose another folder and retry.
 
 ## Storage and expiry
 
@@ -19,11 +22,14 @@ remote path with **Upload here** and **Upload**. Existing files are preserved.
   names are display metadata. The receiver rejects paths and control characters.
 - Android reads a granted content URI on a worker while the grant is valid.
   At most two shares can be pending natively. They live only in process memory.
+  A provider has 30 seconds to return the file. Text can proceed independently.
 - The iOS extension writes up to three protected records in the flavor's App
   Group cache. Runner removes each record as it takes it into memory after
   unlock. The app and extension prune expired records on access, including app
   launch and foreground entry. iOS can purge cache files sooner. Neither process
   runs a background service to wake up for expiry.
+- The one-hour timeout includes native staging time. Locking closes share
+  reviews and requires a fresh destination choice after unlock.
 - Discarding a pending share leaves the composer untouched. Accepted drafts
   follow normal chat persistence rules. In-memory file bytes do not survive
   process termination. No shared content is put into deep links or analytics.

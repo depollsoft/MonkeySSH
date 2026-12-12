@@ -12,7 +12,7 @@ import '../presentation/providers/entity_list_providers.dart';
 import '../presentation/widgets/acp_session_switcher.dart';
 import '../presentation/widgets/incoming_share.dart';
 import 'app_link_navigation.dart';
-import 'notification_navigation.dart';
+import 'auth_lifecycle_controller.dart';
 import 'router.dart';
 import 'routes.dart';
 
@@ -38,9 +38,20 @@ class _IncomingShareBridgeState extends ConsumerState<IncomingShareBridge> {
   IncomingShare? _item;
   ShareDestination? _destination;
   ModalBottomSheetRoute<ShareDestination>? _picker;
+  DialogRoute<bool>? _review;
+  ModalRoute<Object?>? _owner;
   bool _busy = false;
   bool _requested = false;
   Timer? _expiry;
+  DateTime? _deadline;
+
+  // The OS can suspend Dart while the share ages. Recheck on resume and
+  // immediately before authorization, even if the timer has not run yet.
+  bool get _expired {
+    final deadline = _deadline;
+    return deadline != null &&
+        !ref.read(dateTimeNowProvider)().isBefore(deadline);
+  }
 
   bool get _allowed =>
       mounted &&
@@ -58,7 +69,7 @@ class _IncomingShareBridgeState extends ConsumerState<IncomingShareBridge> {
       if (!appLinkNavigationAllowed(state)) {
         // A root sheet can outlive the protected page. Keep the item for a
         // fresh choice after unlock, but revoke both the picker and its result.
-        _destination = null;
+        _releaseDestination();
         _dismissPicker();
       }
       _schedule();
@@ -85,27 +96,44 @@ class _IncomingShareBridgeState extends ConsumerState<IncomingShareBridge> {
     final picker = _picker;
     if (picker == null) return;
     _picker = null;
+    _removeRoute(picker);
+  }
+
+  void _releaseDestination() {
+    _destination = null;
+    _owner = null;
+    final review = _review;
+    _review = null;
+    if (review != null) _removeRoute(review);
+  }
+
+  void _removeRoute(ModalRoute<Object?> route) {
     // Auth changes can rebuild the navigator in this frame. Remove only
     // our route if it survived, even if another dialog is now above it.
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      final navigator = picker.navigator;
-      if (navigator != null && navigator.mounted && picker.isActive) {
-        navigator.removeRoute(picker);
+      final navigator = route.navigator;
+      if (navigator != null && navigator.mounted && route.isActive) {
+        navigator.removeRoute(route);
       }
     });
   }
 
   void _clear() {
     _expiry?.cancel();
+    _deadline = null;
     _dismissPicker();
     setState(() {
       _item = null;
-      _destination = null;
+      _releaseDestination();
     });
     _schedule();
   }
 
   Future<void> _check() async {
+    if (mounted && _expired) {
+      _clear();
+      return;
+    }
     if (!_allowed ||
         _busy ||
         _picker != null ||
@@ -121,8 +149,17 @@ class _IncomingShareBridgeState extends ConsumerState<IncomingShareBridge> {
           'take',
         );
         if (!mounted || payload == null) return;
+        const limit = Duration(hours: 1);
+        final remaining = payload['remainingMs'] ?? limit.inMilliseconds;
+        if (remaining is! int ||
+            remaining <= 0 ||
+            remaining > limit.inMilliseconds) {
+          throw const FormatException('Invalid share lifetime');
+        }
         _item = IncomingShare.decode(payload);
-        _expiry = Timer(const Duration(hours: 1), _clear);
+        final lifetime = Duration(milliseconds: remaining);
+        _deadline = ref.read(dateTimeNowProvider)().add(lifetime);
+        _expiry = Timer(lifetime, _clear);
       }
       if (!_allowed) return;
       final navigator = appNavigatorKey.currentState;
@@ -172,7 +209,7 @@ class _IncomingShareBridgeState extends ConsumerState<IncomingShareBridge> {
     final target = await navigator.push(picker);
     if (!mounted || _picker != picker) return;
     _picker = null;
-    if (!_allowed || _item != item) return;
+    if (!_allowed || _item != item || _expired) return;
     if (target == null) {
       _clear();
       return;
@@ -194,9 +231,8 @@ class _IncomingShareBridgeState extends ConsumerState<IncomingShareBridge> {
             bridgeId: session.bridgeId,
             acpSessionId: session.acpSessionId,
           );
-    // Match notification navigation. In particular, don't leave another
-    // live composer for the same draft underneath a new route.
-    if (session != null) router.go(buildTmuxAlertHomeLocation());
+    // Preserve the current page (including any unsaved editor) underneath.
+    // A chat already on screen was handled above without duplicating it.
     unawaited(
       router.push<Object?>(location).then((_) {
         if (mounted && _destination == target) _clear();
@@ -220,17 +256,47 @@ class _IncomingShareBridgeState extends ConsumerState<IncomingShareBridge> {
   Widget build(BuildContext context) {
     final target = _destination;
     final unlocked = appLinkNavigationAllowed(ref.watch(authStateProvider));
+    bool current() =>
+        _allowed && !_expired && target != null && _destination == target;
     return IncomingShareScope(
       item: unlocked ? _item : null,
       destination: unlocked ? target : null,
+      isCurrent: current,
+      onVisible: (route) {
+        if (_owner != null || target == null || _destination != target) return;
+        _owner = route;
+        // TransitionRoute.completed also runs on replacement (router.go),
+        // where a push result or an embedded chat's PopScope may never run.
+        unawaited(
+          route.completed.then((_) {
+            if (mounted && _owner == route && _destination == target) _clear();
+          }),
+        );
+      },
+      onReconnect: (from, to) {
+        final next = target?.reconnected(from, to);
+        if (!current() || next == null) return;
+        setState(() {
+          _owner = null;
+          _destination = next;
+        });
+      },
+      onReview: (dialog) async {
+        if (!current() || _review != null) return false;
+        _review = dialog;
+        final result = await appNavigatorKey.currentState!.push(dialog);
+        if (!mounted || _review != dialog) return false;
+        _review = null;
+        return current() && result == true;
+      },
       finish: () {
-        if (!_allowed || target == null || _destination != target) return false;
+        if (!current()) return false;
         _clear();
         return true;
       },
       chooseAgain: () {
-        if (!_allowed || _destination != target) return;
-        setState(() => _destination = null);
+        if (!current()) return;
+        setState(_releaseDestination);
         _schedule();
       },
       child: widget.child,

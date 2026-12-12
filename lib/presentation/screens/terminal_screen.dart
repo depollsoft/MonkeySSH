@@ -2274,11 +2274,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     required String Function(TerminalCommandReview review) messageBuilder,
     required String confirmLabel,
     VoidCallback? onReviewShown,
-    bool alwaysReview = false,
+    IncomingShareScope? share,
   }) async {
     while (mounted) {
       final review = buildReview(_terminalCommandAfterInsertion(insertedText));
-      if (!alwaysReview && !review.requiresReview) {
+      if (share == null && !review.requiresReview) {
         return true;
       }
 
@@ -2288,7 +2288,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         message: messageBuilder(review),
         confirmLabel: confirmLabel,
         review: review,
-        showFullCommand: alwaysReview,
+        share: share,
       );
       if (!mounted || !shouldInsert) {
         return false;
@@ -8834,7 +8834,14 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
                       )
                       .firstOrNull
                 : null);
-        if (manager.setupFailure(target) != null ||
+        // A recent chosen for sharing may have lost its window. Let the
+        // embedded chat reconnect it through the normal permission flow.
+        final share = IncomingShareScope.maybeOf(context);
+        final shareTarget =
+            share?.destination?.matches(target) == true &&
+            share?.isCurrent?.call() != false;
+        if (shareTarget ||
+            manager.setupFailure(target) != null ||
             (tracked != null && tracked.isLive)) {
           _openNativeAcpSession(tracked?.key ?? target);
           // Keep suppressing the server's already-active native window so the
@@ -11370,6 +11377,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         case AcpSessionLaunchStarted(:final key):
           if (_activeNativeAcpSessionKey == provisionalKey &&
               key != provisionalKey) {
+            IncomingShareScope.maybeOf(context)?.onReconnect
+                ?.call(provisionalKey, key);
             _openNativeAcpSession(key, preserveNavigationGeneration: true);
           }
           if (key.bridgeId != bridgeId) {
@@ -14504,28 +14513,41 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     ];
     final incoming = IncomingShareScope.maybeOf(context);
     final destination = incoming?.destination;
-    final shareBar =
-        incoming != null &&
-            destination != null &&
-            destination.hostId == widget.hostId &&
-            !destination.upload &&
-            destination.session == null
-        ? IncomingShareBar(
-            share: incoming,
-            label: showsNativeAgent ? 'Show terminal' : 'Review paste',
-            onPressed: showsNativeAgent
-                ? _showTerminalViewport
-                : connectionState == SshConnectionState.connected &&
-                      activeSession?.hostId == widget.hostId
-                ? () => unawaited(
-                    _pasteClipboard(
-                      promptText: incoming.item!.text,
-                      share: incoming,
-                    ),
-                  )
-                : null,
-          )
-        : null;
+    final displayedChat = _activeNativeAcpSessionKey;
+    final Widget? shareBar;
+    if (incoming == null ||
+        destination == null ||
+        destination.hostId != widget.hostId ||
+        destination.upload) {
+      shareBar = null;
+    } else if (destination.session != null) {
+      final atTarget =
+          displayedChat != null && destination.matches(displayedChat);
+      shareBar = atTarget && _activeNativeAcpSessionState != null
+          ? null
+          : IncomingShareBar(
+              share: incoming,
+              message: atTarget ? 'Waiting for agent' : 'Share pending',
+              label: 'Choose agent',
+              onPressed: incoming.chooseAgain,
+            );
+    } else {
+      shareBar = IncomingShareBar(
+        share: incoming,
+        label: showsNativeAgent ? 'Show terminal' : 'Review paste',
+        onPressed: showsNativeAgent
+            ? _showTerminalViewport
+            : connectionState == SshConnectionState.connected &&
+                  activeSession?.hostId == widget.hostId
+            ? () => unawaited(
+                _pasteClipboard(
+                  promptText: incoming.item!.text,
+                  share: incoming,
+                ),
+              )
+            : null,
+      );
+    }
     final terminalBody = Builder(
       builder: (bodyContext) {
         final showsKeyboardToolbar =
@@ -14688,7 +14710,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
                       overflowMenu,
                     ],
             ),
-      bottomNavigationBar: shareBar,
+      bottomNavigationBar: shareBar == null
+          ? null
+          : SafeArea(top: false, child: shareBar),
       body: verticalBar == null
           ? terminalBody
           : SafeArea(

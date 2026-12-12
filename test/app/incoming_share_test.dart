@@ -46,23 +46,44 @@ void main() {
       expect(item.attachment!.isPastedText, isFalse);
     });
 
-    test('a new chat follows setup on its own bridge only', () {
-      AcpSessionKey key(String id, {String bridge = 'b', int host = 3}) =>
-          AcpSessionKey.of(
-            hostId: host,
-            providerId: 'agent',
-            bridgeId: bridge,
-            acpSessionId: id,
-          );
-      final target = ShareDestination.agent(key(''));
-      expect(target.matches(key('ready')), isTrue);
-      expect(target.matches(key('ready', bridge: 'other')), isFalse);
-      expect(target.matches(key('ready', host: 4)), isFalse);
+    test('normalizes screenshot times to portable file names', () {
       expect(
-        ShareDestination.agent(key('ready')).matches(key('other')),
-        isFalse,
+        IncomingShare.decode({
+          'name': ' Screen 12:34.png ',
+          'bytes': Uint8List(1),
+        }).attachment?.name,
+        'Screen 12_34.png',
       );
     });
+
+    test(
+      'only a confirmed reconnect can move an agent share to a new bridge',
+      () {
+        AcpSessionKey key(String id, {String bridge = 'b', int host = 3}) =>
+            AcpSessionKey.of(
+              hostId: host,
+              providerId: 'agent',
+              bridgeId: bridge,
+              acpSessionId: id,
+            );
+        expect(ShareDestination.agent(key('')).matches(key('ready')), isFalse);
+        final target = ShareDestination.agent(key('ready'));
+        expect(target.matches(key('ready')), isTrue);
+        final newBridge = key('ready', bridge: 'other');
+        expect(target.matches(newBridge), isFalse);
+        expect(
+          target.reconnected(key('ready'), newBridge)?.matches(newBridge),
+          isTrue,
+        );
+        expect(target.reconnected(key('ready'), key('sibling')), isNull);
+        expect(target.reconnected(key('other'), newBridge), isNull);
+        expect(target.matches(key('ready', host: 4)), isFalse);
+        expect(
+          ShareDestination.agent(key('ready')).matches(key('other')),
+          isFalse,
+        );
+      },
+    );
 
     test(
       'incompatible or over-limit shares leave the whole existing draft intact',

@@ -1338,6 +1338,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       switch (result) {
         case AcpSessionLaunchStarted(:final key):
           final keyChanged = key != _key;
+          if (keyChanged) {
+            IncomingShareScope.maybeOf(context)?.onReconnect?.call(_key, key);
+          }
           setState(() {
             if (keyChanged) _moveTo(key, manager.state.byKeyValue(key.value));
             _connecting = false;

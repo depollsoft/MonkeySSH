@@ -551,7 +551,7 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
               commandText,
               bracketedPasteModeEnabled: reviewedBracketedPasteMode,
             ),
-            alwaysReview: share != null,
+            share: share,
             title: share != null
                 ? 'Review shared text'
                 : promptText == null
@@ -2116,30 +2116,34 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
     required String message,
     required String confirmLabel,
     required TerminalCommandReview review,
-    bool showFullCommand = false,
+    IncomingShareScope? share,
   }) async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      requestFocus: terminalOverlayRouteRequestFocus(context),
-      builder: (context) => AlertDialog(
-        title: Text(title),
-        content: _buildCommandReviewContent(
-          review: review,
-          message: message,
-          showFullCommand: showFullCommand,
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: Text(confirmLabel),
-          ),
-        ],
+    final requestFocus = terminalOverlayRouteRequestFocus(context);
+    Widget buildReview(BuildContext context) => AlertDialog(
+      title: Text(title),
+      content: _buildCommandReviewContent(
+        review: review,
+        message: message,
+        showFullCommand: share != null,
       ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context, false),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.pop(context, true),
+          child: Text(confirmLabel),
+        ),
+      ],
     );
+    final confirmed = share == null
+        ? await showDialog<bool>(
+            context: context,
+            requestFocus: requestFocus,
+            builder: buildReview,
+          )
+        : await share.confirm(context, buildReview, requestFocus: requestFocus);
     return confirmed ?? false;
   }
 

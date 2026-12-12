@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
+import 'package:monkeyssh/app/auth_lifecycle_controller.dart';
 import 'package:monkeyssh/app/incoming_share_bridge.dart';
 import 'package:monkeyssh/app/router.dart';
 import 'package:monkeyssh/app/theme.dart';
@@ -26,6 +27,7 @@ import 'package:monkeyssh/presentation/providers/connection_attention_provider.d
 import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
 import 'package:monkeyssh/presentation/screens/agent_chat_screen.dart';
 import 'package:monkeyssh/presentation/widgets/acp_composer.dart';
+import 'package:monkeyssh/presentation/widgets/incoming_share.dart';
 
 import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
@@ -68,6 +70,7 @@ ProviderContainer _container(
   SettingsService settings,
   AcpSessionManager manager, {
   _ShareAuth? auth,
+  DateTime Function()? now,
 }) {
   final ssh = _MockSshService();
   when(() => ssh.getSessionsForHost(any())).thenReturn(const <SshSession>[]);
@@ -76,6 +79,7 @@ ProviderContainer _container(
       .thenAnswer((_) async => const HostCliLaunchPreferences());
   final container = ProviderContainer(
     overrides: [
+      if (now != null) dateTimeNowProvider.overrideWithValue(now),
       if (auth != null) ...[
         authStateProvider.overrideWith(() => auth),
         allHostsProvider.overrideWith((_) => Stream.value([])),
@@ -330,6 +334,127 @@ void registerWidgetAgentChatScreenDraftTests() {
         await tester.pumpAndSettle();
         expect(appNavigatorKey.currentState!.canPop(), isFalse);
         expect(manager.prompts, isEmpty);
+      },
+    );
+
+    testWidgets(
+      'share review is revoked on lock and on expiry across suspension',
+      (tester) async {
+        final auth = _ShareAuth();
+        final manager = _PromptRecordingManager(
+          sessions: [fakeAcpSession(title: 'Review target')],
+        );
+        addTearDown(manager.dispose);
+        var now = DateTime(2026);
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+        const channel = MethodChannel(
+          'xyz.depollsoft.monkeyssh/incoming_share',
+        );
+        final messenger = tester.binding.defaultBinaryMessenger;
+        var pulls = 0;
+        messenger.setMockMethodCallHandler(
+          channel,
+          (_) async =>
+              ++pulls == 1 ? {'text': 'share', 'remainingMs': 60000} : null,
+        );
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+        await tester.pumpWidget(
+          _app(
+            _container(
+              MemorySettingsService(),
+              manager,
+              auth: auth,
+              now: () => now,
+            ),
+            shares: true,
+          ),
+        );
+        for (final label in ['Review shared text', 'Upload shared file?']) {
+          auth.unlock();
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Review target').last);
+          await tester.pumpAndSettle();
+          final context = tester.element(find.byType(AcpComposer));
+          final share = tester.widget<IncomingShareScope>(
+            find.byType(IncomingShareScope),
+          );
+          final result = share.confirm(
+            context,
+            (_) => AlertDialog(title: Text(label)),
+          );
+          await tester.pumpAndSettle();
+          expect(find.text(label), findsOneWidget);
+          if (label == 'Review shared text') {
+            auth.lockForAutoLock();
+          } else {
+            tester.binding.handleAppLifecycleStateChanged(
+              AppLifecycleState.inactive,
+            );
+            now = now.add(const Duration(minutes: 2));
+            tester.binding.handleAppLifecycleStateChanged(
+              AppLifecycleState.resumed,
+            );
+          }
+          await tester.pumpAndSettle();
+          expect(find.byType(AlertDialog), findsNothing);
+          expect(await result, isFalse);
+          expect(share.finish(), isFalse);
+          // A late terminal-mode lookup cannot present a revoked review.
+          expect(
+            await share.confirm(context, (_) => const AlertDialog()),
+            isFalse,
+          );
+          expect(appNavigatorKey.currentState!.canPop(), isFalse);
+        }
+        expect(pulls, 2);
+        expect(manager.prompts, isEmpty);
+      },
+    );
+
+    testWidgets(
+      'replacing the owning page releases the next share without a pop',
+      (tester) async {
+        final auth = _ShareAuth();
+        final manager = _PromptRecordingManager(
+          sessions: [fakeAcpSession(title: 'Active agent')],
+        );
+        addTearDown(manager.dispose);
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+        const channel = MethodChannel(
+          'xyz.depollsoft.monkeyssh/incoming_share',
+        );
+        final messenger = tester.binding.defaultBinaryMessenger;
+        final shares = ['one', 'two'];
+        messenger.setMockMethodCallHandler(
+          channel,
+          (_) async => shares.isEmpty ? null : {'text': shares.removeAt(0)},
+        );
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+        await tester.pumpWidget(
+          _app(
+            _container(MemorySettingsService(), manager, auth: auth),
+            shares: true,
+          ),
+        );
+        auth.unlock();
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Active agent').last);
+        await tester.pumpAndSettle();
+        expect(find.text('Add to draft'), findsOneWidget);
+        unawaited(
+          appNavigatorKey.currentState!.pushReplacement<void, void>(
+            MaterialPageRoute(builder: (_) => const Scaffold()),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('two'), findsOneWidget);
+        expect(manager.prompts, isEmpty);
+        await tester.tap(find.text('Cancel'));
+        await tester.pumpAndSettle();
       },
     );
 

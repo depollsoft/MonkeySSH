@@ -13949,6 +13949,94 @@ void registerTerminalScreenTests({required int partIndex}) {
       );
 
       testWidgets(
+        'incoming share reopens a recent without its MonkeyMux window and stays with that chat',
+        (tester) async {
+          final tmuxService = _MockTmuxService();
+          final mux = _MockMonkeyMuxService();
+          final old = fakeAcpKey(
+            hostId: host.id,
+            bridgeId: '11112222333344445555666677778888',
+          );
+          final resumed = fakeAcpKey(
+            hostId: host.id,
+            bridgeId: '99998888777766665555444433332222',
+          );
+          final manager = FakeAcpSessionManager()
+            ..reconnectSessionResult = AcpSessionLaunchStarted(resumed)
+            ..reconnectSessionState = fakeAcpSession(
+              key: resumed,
+              title: 'Selected agent',
+            );
+          addTearDown(manager.dispose);
+          host = _buildHost(
+            id: host.id,
+            tmuxSessionName: 'work',
+            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+          );
+          session
+            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+            ..remoteMuxSessionName = 'work';
+          const windows = [
+            TmuxWindow(index: 0, id: '@0', name: 'shell', isActive: true),
+          ];
+          when(() => mux.hasForegroundClientOrThrow(session, 'work'))
+              .thenAnswer((_) async => true);
+          when(() => mux.listWindows(session, 'work'))
+              .thenAnswer((_) async => windows);
+          when(() => mux.watchWindowChanges(session, 'work'))
+              .thenAnswer((_) => const Stream.empty());
+          when(() => tmuxService.prefetchInstalledAgentTools(session))
+              .thenAnswer((_) async {});
+          final target = ValueNotifier(ShareDestination.agent(old));
+          addTearDown(target.dispose);
+          final item = IncomingShare.decode({'text': 'pending share'});
+          await tester.pumpWidget(
+            buildScreen(
+              overrides: [
+                sshServiceProvider.overrideWithValue(
+                  _SingleSessionSshService(session),
+                ),
+                tmuxServiceProvider.overrideWithValue(tmuxService),
+                monkeyMuxServiceProvider.overrideWithValue(mux),
+                acpSessionManagerProvider.overrideWithValue(manager),
+              ],
+              child: MaterialApp(
+                home: ValueListenableBuilder(
+                  valueListenable: target,
+                  builder: (_, value, child) => IncomingShareScope(
+                    item: item,
+                    destination: value,
+                    onReconnect: (from, to) =>
+                        target.value = value.reconnected(from, to)!,
+                    chooseAgain: () {},
+                    finish: () => true,
+                    child: child!,
+                  ),
+                  child: TerminalScreen(
+                    hostId: host.id,
+                    connectionId: session.connectionId,
+                    initialTmuxSessionName: 'work',
+                    initialNativeAcpSessionKey: old,
+                  ),
+                ),
+              ),
+            ),
+          );
+          await _settle(tester);
+          expect(manager.reconnects.single.bridgeId, old.bridgeId);
+          expect(target.value.session, resumed);
+          expect(find.text('Add to draft'), findsOneWidget);
+          tester
+              .widget<AgentChatScreen>(find.byType(AgentChatScreen))
+              .onExitEmbedded!();
+          await _settle(tester);
+          expect(find.text('Add to draft'), findsNothing);
+          expect(find.text('Choose agent'), findsOneWidget);
+          expect(find.text('Review paste'), findsNothing);
+        },
+      );
+
+      testWidgets(
         'missing notification ACP session target also clears its companion '
         'window ID',
         (tester) async {
