@@ -92,7 +92,7 @@ class _PushGateway implements PushMessagingGateway {
   Stream<String> get onRegistered => const Stream<String>.empty();
 
   @override
-  Future<void> unregisterInstallation() async {}
+  Future<void> unregisterInstallation({bool forRepair = false}) async {}
 
   @override
   Future<void> deleteInstallation() async {}
@@ -101,7 +101,7 @@ class _PushGateway implements PushMessagingGateway {
   Future<bool> hasPermission() async => false;
 
   @override
-  Future<String?> registerInstallation({bool reregister = false}) async => null;
+  Future<String?> registerInstallation() async => null;
 
   @override
   Future<PushRegistration> register({

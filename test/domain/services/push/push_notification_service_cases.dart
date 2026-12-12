@@ -70,8 +70,7 @@ class _FakeGateway implements PushMessagingGateway {
   }
 
   @override
-  Future<String?> registerInstallation({bool reregister = false}) async {
-    if (reregister) await unregisterInstallation();
+  Future<String?> registerInstallation() async {
     calls.add('registerInstallation');
     await registrationGate?.future;
     if (installationError case final error?) throw error;
@@ -79,7 +78,7 @@ class _FakeGateway implements PushMessagingGateway {
   }
 
   @override
-  Future<void> unregisterInstallation() async {
+  Future<void> unregisterInstallation({bool forRepair = false}) async {
     calls.add('unregisterInstallation');
     if (unregisterError case final Exception error) throw error;
   }
@@ -519,6 +518,48 @@ void registerDomainServicesPushPushNotificationServiceTests() {
       },
     );
 
+    group('Android registration compatibility', () {
+      setUp(() => debugDefaultTargetPlatformOverride = TargetPlatform.android);
+      tearDown(() => debugDefaultTargetPlatformOverride = null);
+
+      test('a callback timeout rolls back FCM before App Check', () async {
+        await h.start();
+        h.gateway.installationError = TimeoutException(_fid);
+        expect(await h.controller.enable(), PushSetupFailure.tokenUnavailable);
+        expect(
+          h.gateway.calls,
+          containsAllInOrder(['autoInit:false', 'unregisterInstallation']),
+        );
+        expect(h.gateway.registrations, isEmpty);
+        expect(
+          h.logger.events.map((event) => event.message),
+          contains('fcm_timeout'),
+        );
+        h.expectLogsClean();
+      });
+
+      test('callbacks and resumes respect App Check backoff without checking iOS permission', () async {
+        await h.start();
+        await h.controller.enable();
+        h.gateway
+          ..fid = 'fid-b'
+          ..registerError = const PushSetupException(
+            PushSetupFailure.appCheckFailed,
+          )
+          ..registered.add('fid-b');
+        await pumpEventQueue();
+        expect(h.gateway.registrations, hasLength(2));
+        h.gateway.calls.clear();
+        h.gateway.registered.add('fid-b');
+        h.controller
+          ..reportVisibility(foreground: false)
+          ..reportVisibility(foreground: true);
+        await pumpEventQueue();
+        expect(h.gateway.calls, isEmpty);
+        expect(h.state.failure, isNull);
+      });
+    });
+
     group('iOS registration', () {
       setUp(() => debugDefaultTargetPlatformOverride = TargetPlatform.iOS);
       tearDown(() => debugDefaultTargetPlatformOverride = null);
@@ -527,8 +568,7 @@ void registerDomainServicesPushPushNotificationServiceTests() {
         'an incomplete opt-in retires a confirmed FCM registration',
         () async {
           await h.start();
-          h.gateway.installationError = const PushSetupException(
-            PushSetupFailure.tokenUnavailable,
+          h.gateway.installationError = const IosFcmRegistrationException(
             fcmRegistered: true,
           );
           expect(
@@ -703,8 +743,7 @@ void registerDomainServicesPushPushNotificationServiceTests() {
           'late native success respects a newer opt-in (retry=$retry)',
           () async {
             final pending = Completer<void>();
-            h.gateway.installationError = PushSetupException(
-              PushSetupFailure.tokenUnavailable,
+            h.gateway.installationError = IosFcmRegistrationException(
               pendingRegistration: pending.future,
             );
             await h.start();
@@ -867,33 +906,108 @@ void registerDomainServicesPushPushNotificationServiceTests() {
         },
       );
 
-      test('a rejected test send can escalate a backed-off renewal', () async {
-        final link = _FakeLink(connectionId: 10, hostId: 1);
-        h.links.add(link);
-        await h.start();
-        await h.controller.enable();
-        h.now = h.now.add(pushTicketRefreshAge);
-        h.gateway.registerError = const PushSetupException(
-          PushSetupFailure.appCheckFailed,
-        );
-        resume();
-        await pumpEventQueue();
-        h.gateway
-          ..calls.clear()
-          ..registerError = null;
-        link.testResult = 'unregistered';
-        expect(
-          await h.controller.sendTest(),
-          PushTestOutcome.registrationRejected,
-        );
-        await pumpEventQueue();
-        expect(h.gateway.calls, [
-          'unregisterInstallation',
-          'registerInstallation',
-          'register',
-        ]);
-        expect(h.state.failure, isNull);
-      });
+      test(
+        'a rejected test send queues repair within renewal backoff',
+        () async {
+          final link = _FakeLink(connectionId: 10, hostId: 1);
+          h.links.add(link);
+          await h.start();
+          await h.controller.enable();
+          h.now = h.now.add(pushTicketRefreshAge);
+          h.gateway.registerError = const PushSetupException(
+            PushSetupFailure.appCheckFailed,
+          );
+          resume();
+          await pumpEventQueue();
+          h.gateway
+            ..calls.clear()
+            ..registerError = null;
+          link.testResult = 'unregistered';
+          expect(
+            await h.controller.sendTest(),
+            PushTestOutcome.registrationRejected,
+          );
+          await pumpEventQueue();
+          expect(h.gateway.calls, isEmpty);
+          expect(h.state.failure, PushSetupFailure.appCheckFailed);
+          await afterMinutes(1);
+          expect(h.gateway.calls, [
+            'unregisterInstallation',
+            'registerInstallation',
+            'register',
+          ]);
+          expect(h.state.failure, isNull);
+        },
+      );
+
+      test(
+        'an iOS resume can retry before attestation after one minute',
+        () async {
+          await h.start();
+          await h.controller.enable();
+          h.gateway
+            ..installationError = const PushSetupException(
+              PushSetupFailure.apnsUnavailable,
+            )
+            ..fid = 'fid-b'
+            ..registered.add('fid-b');
+          await pumpEventQueue();
+          await afterMinutes(1);
+          h.gateway.installationError = null;
+          // Even a resume cannot retry immediately after the second failure.
+          resume();
+          await pumpEventQueue();
+          expect(h.state.failure, PushSetupFailure.apnsUnavailable);
+          await afterMinutes(1);
+          expect(h.gateway.registrations, hasLength(1));
+          resume();
+          await pumpEventQueue();
+          expect(h.gateway.registrations.last['fid'], 'fid-b');
+          expect(h.state.failure, isNull);
+        },
+      );
+
+      test(
+        'repeated refusals during iOS repair preserve the new registration',
+        () async {
+          await h.start();
+          await h.controller.enable();
+          final gate = Completer<void>();
+          h.gateway
+            ..calls.clear()
+            ..ticketGate = gate;
+          final link = _FakeLink(connectionId: 10, hostId: 1)
+            ..registerResult = 'token_unregistered'
+            ..testResult = 'unregistered';
+          h.links.add(link);
+          await h.controller.syncNow();
+          await pumpEventQueue();
+          expect(h.gateway.registrations, hasLength(2));
+          expect(
+            await h.controller.sendTest(),
+            PushTestOutcome.registrationRejected,
+          );
+          h.gateway.registerError = const PushSetupException(
+            PushSetupFailure.appCheckFailed,
+          );
+          gate.complete();
+          await pumpEventQueue();
+          expect(
+            await h.controller.sendTest(),
+            PushTestOutcome.registrationRejected,
+          );
+          await pumpEventQueue();
+          expect(h.gateway.registrations, hasLength(2));
+          h.gateway.registerError = null;
+          await afterMinutes(1);
+          expect(h.gateway.registrations, hasLength(3));
+          expect(
+            h.gateway.calls.where((call) => call == 'unregisterInstallation'),
+            hasLength(1),
+          );
+          expect(h.state.failure, isNull);
+        },
+      );
 
       test(
         'a failed check retries without spending another attestation',

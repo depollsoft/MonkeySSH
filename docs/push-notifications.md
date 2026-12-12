@@ -694,13 +694,14 @@ The endpoint is `https://us-central1-monkeyssh.cloudfunctions.net/pushNotify`.
   app was not running is never redelivered) and renews the ticket when it
   changed, when it is a week old, or when a host reports it refused. A ticket
   from a build before FID registration sealed a token, which never matches, so
-  it is renewed at the first start after the update. Each renewal spends
-  an App Check attestation, so a failed renewal is retried from later syncs
-  after 1 minute, then 2, 4 and so on up to an hour. A ticket a host refused is
-  not offered again. After `token_unregistered` the app must unregister from
-  FCM before registering again, because `register()` otherwise reports the
-  cached registration; until that succeeds it keeps retrying rather than
-  sealing the dead FID again.
+  it is renewed at the first start after the update. To conserve App Check
+  quota, a failed renewal retries from later syncs after 1 minute, then 2,
+  4 and so on up to an hour. Test notifications respect this delay. When
+  FCM failed before attestation, resuming can retry after a minute.
+  A ticket a host refused is never offered again. After `token_unregistered`
+  the app must unregister from FCM before registering again, because
+  `register()` otherwise reports the cached registration. Once FCM accepts
+  the unregister, later ticket retries keep the new registration.
 - **Opt out:** wait for any sync in flight, send `push_unregister` to reachable
   hosts and remember the rest for their next attach (deleted saved hosts are
   dropped from that list), turn auto-init off, unregister from FCM and delete

@@ -65,25 +65,29 @@ enum PushSetupFailure {
 /// Thrown by [PushMessagingGateway] with a coarse [failure].
 class PushSetupException implements Exception {
   /// Creates an exception.
-  const PushSetupException(
-    this.failure, {
-    this.fcmRegistered = false,
-    this.pendingRegistration,
-  });
-
-  /// An iOS registration still running after a failed opt-in. Only a later
-  /// success requires cleanup. No FID or token is carried here.
-  final Future<void>? pendingRegistration;
-
-  /// FCM confirmed registration but the other half of the handshake failed.
-  /// An unsuccessful opt-in still has to unregister in this case.
-  final bool fcmRegistered;
+  const PushSetupException(this.failure);
 
   /// What went wrong.
   final PushSetupFailure failure;
 
   @override
   String toString() => 'PushSetupException(${failure.name})';
+}
+
+/// iOS may confirm registration after the Dart deadline. Keep the cleanup
+/// information separate from the platform-independent setup failure.
+class IosFcmRegistrationException extends PushSetupException {
+  /// Creates a failure without retaining any FID or token.
+  const IosFcmRegistrationException({
+    this.fcmRegistered = false,
+    this.pendingRegistration,
+  }) : super(PushSetupFailure.tokenUnavailable);
+
+  /// A native registration that can still succeed after rollback.
+  final Future<void>? pendingRegistration;
+
+  /// Whether FCM already confirmed registration on either channel.
+  final bool fcmRegistered;
 }
 
 /// Seam over Firebase Messaging, App Check and the registration callable.
@@ -100,12 +104,13 @@ abstract interface class PushMessagingGateway {
 
   /// Registers this app instance with FCM and returns its Firebase
   /// Installation ID (FID), which the function sends to. Contacts FCM.
-  /// With [reregister], drop a refused cached registration after preflight.
-  Future<String?> registerInstallation({bool reregister = false});
+  Future<String?> registerInstallation();
 
   /// Unregisters this app instance from FCM, so sends to its FID fail until
   /// it registers again.
-  Future<void> unregisterInstallation();
+  /// For a refused ticket, [forRepair] checks iOS prerequisites before
+  /// removing the cached registration. Opt-out must always be possible.
+  Future<void> unregisterInstallation({bool forRepair = false});
 
   /// Unregisters from FCM and deletes the Firebase installation, so the next
   /// registration gets a new FID and tickets that seal the old one never
@@ -208,29 +213,22 @@ class FirebasePushMessagingGateway implements PushMessagingGateway {
   }
 
   @override
-  Future<String?> registerInstallation({bool reregister = false}) async {
-    final ios = defaultTargetPlatform == TargetPlatform.iOS;
-    var stage = 'permission_check';
+  Future<String?> registerInstallation() async {
+    if (defaultTargetPlatform != TargetPlatform.iOS) {
+      // Android distinguishes a callback timeout from other FCM failures.
+      return registerForFid(
+        _messaging.onRegistered,
+        _messaging.register,
+        timeout: _registrationTimeout,
+      );
+    }
+
+    await _checkIosPrerequisites();
     var fcmRegistered = false;
     Future<void>? native;
+    var stage = 'fcm_register';
     try {
-      if (ios) {
-        // Permission may have changed since opt-in. Never prompt on resume.
-        if (!await hasPermission()) {
-          throw const PushSetupException(PushSetupFailure.permissionDenied);
-        }
-        stage = 'apns';
-        await _waitForApns();
-      }
-      if (reregister) {
-        // A refused FID must not be served from cache, but do not unregister
-        // when the replacement cannot even start.
-        stage = 'fcm_unregister';
-        await unregisterInstallation();
-      }
-      stage = 'fcm_register';
       // On iOS either the event or native completion can arrive first.
-      // Remember either confirmation so rollback can retire a partial opt-in.
       final events = _messaging.onRegistered.map((fid) {
         if (fid.isNotEmpty) fcmRegistered = true;
         return fid;
@@ -242,34 +240,48 @@ class FirebasePushMessagingGateway implements PushMessagingGateway {
         stage = 'fcm_callback';
       }, timeout: _registrationTimeout);
       if (fid.isEmpty) {
-        throw PushSetupException(
-          PushSetupFailure.tokenUnavailable,
-          fcmRegistered: ios && fcmRegistered,
-        );
+        throw const IosFcmRegistrationException(fcmRegistered: true);
       }
       return fid;
     } on Object catch (error) {
-      _log.warning(
-        'push',
-        'installation_failed',
-        fields: {
-          'stage': stage,
-          'errorType': error.runtimeType,
-          if (error is FirebaseException)
-            'code': _messagingErrorCode(error.code),
-        },
+      _logInstallationFailure(stage, error);
+      if (error is PushSetupException) rethrow;
+      throw IosFcmRegistrationException(
+        fcmRegistered: fcmRegistered,
+        pendingRegistration: fcmRegistered ? null : native,
       );
+    }
+  }
+
+  Future<void> _checkIosPrerequisites() async {
+    var stage = 'permission_check';
+    try {
+      if (!await hasPermission()) {
+        throw const PushSetupException(PushSetupFailure.permissionDenied);
+      }
+      stage = 'apns';
+      await _waitForApns();
+    } on Object catch (error) {
+      _logInstallationFailure(stage, error);
       if (error is PushSetupException) rethrow;
       throw PushSetupException(
         stage == 'apns'
             ? PushSetupFailure.apnsUnavailable
             : PushSetupFailure.tokenUnavailable,
-        fcmRegistered: ios && fcmRegistered,
-        pendingRegistration: ios && !fcmRegistered && stage == 'fcm_register'
-            ? native
-            : null,
       );
     }
+  }
+
+  void _logInstallationFailure(String stage, Object error) {
+    _log.warning(
+      'push',
+      'installation_failed',
+      fields: {
+        'stage': stage,
+        'errorType': error.runtimeType,
+        if (error is FirebaseException) 'code': _messagingErrorCode(error.code),
+      },
+    );
   }
 
   // Only reached during an explicit opt-in or for an existing registration.
@@ -296,14 +308,20 @@ class FirebasePushMessagingGateway implements PushMessagingGateway {
   Future<void>? _unregistering;
 
   @override
-  Future<void> unregisterInstallation() {
+  Future<void> unregisterInstallation({bool forRepair = false}) async {
     if (defaultTargetPlatform != TargetPlatform.iOS) {
       return _messaging.unregister();
     }
+    if (forRepair) await _checkIosPrerequisites();
     final request = _unregistering ??= _messaging.unregister().whenComplete(() {
       _unregistering = null;
     });
-    return request.timeout(_registrationTimeout);
+    try {
+      await request.timeout(_registrationTimeout);
+    } on Object catch (error) {
+      if (forRepair) _logInstallationFailure('fcm_unregister', error);
+      rethrow;
+    }
   }
 
   @override
@@ -368,16 +386,29 @@ class FirebasePushMessagingGateway implements PushMessagingGateway {
         throw const PushSetupException(PushSetupFailure.appCheckFailed);
       }
       return token;
+    } on FirebaseException catch (error) {
+      final fields = appCheckFailureFields(error);
+      _log.warning(
+        'push',
+        'app_check_failed',
+        fields: {
+          ...fields,
+          if (defaultTargetPlatform == TargetPlatform.iOS)
+            'stage': _appCheckActivated ? 'attestation' : 'activation',
+        },
+      );
+      throw const PushSetupException(PushSetupFailure.appCheckFailed);
     } on Object catch (error) {
+      if (defaultTargetPlatform != TargetPlatform.iOS) rethrow;
       _log.warning(
         'push',
         'app_check_failed',
         fields: {
           'stage': _appCheckActivated ? 'attestation' : 'activation',
           'errorType': error.runtimeType,
-          if (error is FirebaseException) ...appCheckFailureFields(error),
         },
       );
+      if (error is PushSetupException) rethrow;
       throw const PushSetupException(PushSetupFailure.appCheckFailed);
     }
   }
@@ -415,24 +446,30 @@ class FirebasePushMessagingGateway implements PushMessagingGateway {
           )
           .timeout(const Duration(seconds: 20));
     } on Object catch (error) {
-      _log.warning(
-        'push',
-        'callable_failed',
-        fields: {'stage': 'transport', 'errorType': error.runtimeType},
-      );
+      if (defaultTargetPlatform == TargetPlatform.iOS) {
+        _log.warning(
+          'push',
+          'callable_failed',
+          fields: {'stage': 'transport', 'errorType': error.runtimeType},
+        );
+      }
       throw const PushSetupException(PushSetupFailure.registrationFailed);
     }
     try {
       return parsePushRegistrationResponse(response.statusCode, response.body);
     } on PushSetupException {
-      _log.warning(
-        'push',
-        'callable_failed',
-        fields: {
-          'stage': response.statusCode == 200 ? 'invalid_response' : 'rejected',
-          'httpStatus': response.statusCode,
-        },
-      );
+      if (defaultTargetPlatform == TargetPlatform.iOS) {
+        _log.warning(
+          'push',
+          'callable_failed',
+          fields: {
+            'stage': response.statusCode == 200
+                ? 'invalid_response'
+                : 'rejected',
+            'httpStatus': response.statusCode,
+          },
+        );
+      }
       rethrow;
     }
   }
@@ -496,34 +533,36 @@ Future<String> registerForFid(
   }
 }
 
-/// Diagnostics fields for an App Check failure. The message is free text, so
-/// only the error code and the numbers in it that name the cause are kept: a
-/// Play Integrity error code (for example -16 for an unlinked Cloud project)
-/// and the HTTP status the App Check token exchange returned.
+/// Keep only recognized App Check codes, bounded Play Integrity errors,
+/// and the HTTP status from known token exchange error formats.
 @visibleForTesting
 Map<String, Object> appCheckFailureFields(FirebaseException error) {
-  if (defaultTargetPlatform == TargetPlatform.iOS) {
-    // The Apple plugin maps AppCheckErrorCode to these fixed strings.
-    return {
-      'code': switch (error.code) {
-        'server-unreachable' ||
-        'invalid-configuration' ||
-        'code-keychain' ||
-        'code-unsupported' => error.code,
-        _ => 'unknown',
-      },
-    };
-  }
   final message = error.message ?? '';
-  final integrityError = RegExp(r'Integrity API error \((-?\d+)\)')
+  final integrityError = RegExp(r'Integrity API error \((-[0-9]{1,3})\)')
       .firstMatch(message)
       ?.group(1);
-  final httpStatus = RegExp(r'\bcode: (\d{3})\b').firstMatch(message)?.group(1);
-  final code = error.code.replaceAll(RegExp('[^A-Za-z0-9_-]'), '');
+  final httpStatus = RegExp(
+    r'(?:Error returned from API\. code|HTTP status code): ([45][0-9]{2})\b',
+  ).firstMatch(message)?.group(1);
   return {
-    'code': code.length > 40 ? code.substring(0, 40) : code,
-    'integrityError': ?int.tryParse(integrityError ?? ''),
+    'code': switch (error.code) {
+      'firebase_app_check' ||
+      'network-request-failed' ||
+      'server-unreachable' ||
+      'invalid-configuration' ||
+      'code-keychain' ||
+      'code-unsupported' ||
+      'no-messenger' => error.code,
+      _ => 'unknown',
+    },
+    if (int.tryParse(integrityError ?? '') case final int code
+        when code == -100 || (code >= -19 && code <= -1))
+      'integrityError': code,
     'httpStatus': ?int.tryParse(httpStatus ?? ''),
+    if (httpStatus == '403' &&
+        message.contains('body: App attestation failed.'))
+      'attestationFailed': true,
+    if (message.contains('Too many attempts.')) 'sdkBackoff': true,
   };
 }
 

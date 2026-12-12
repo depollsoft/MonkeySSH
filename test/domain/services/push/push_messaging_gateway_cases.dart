@@ -58,14 +58,32 @@ void registerDomainServicesPushMessagingGatewayTests() {
             'Error returned from API. code: 403 body: App attestation failed.',
           ),
         );
-        expect(fields, {'code': 'unknown', 'httpStatus': 403});
+        expect(fields, {
+          'code': 'unknown',
+          'httpStatus': 403,
+          'attestationFailed': true,
+        });
       });
 
-      test('drops anything outside a short code', () {
-        final fields = appCheckFailureFields(
-          failure('weird code/with "quotes"', 'no numbers here'),
+      test('retains only recognized SDK codes and HTTP failure statuses', () {
+        expect(appCheckFailureFields(failure('private-id', 'code: 403')), {
+          'code': 'unknown',
+        });
+        expect(
+          appCheckFailureFields(
+            failure(
+              'network-request-failed',
+              'HTTP status code: 429 private-id',
+            ),
+          ),
+          {'code': 'network-request-failed', 'httpStatus': 429},
         );
-        expect(fields, {'code': 'weirdcodewithquotes'});
+        expect(
+          appCheckFailureFields(
+            failure('server-unreachable', 'HTTP status code: 503 private-id'),
+          ),
+          {'code': 'server-unreachable', 'httpStatus': 503},
+        );
       });
     });
 
@@ -100,6 +118,56 @@ void registerDomainServicesPushMessagingGatewayTests() {
         });
       });
     }
+
+    // Run the poll and timeout timers on the next turn. Stream events
+    // and subscription cancellation still use the normal microtask queue.
+    Future<T> withoutWaiting<T>(Future<T> Function() action) => runZoned(
+      action,
+      zoneSpecification: ZoneSpecification(
+        createTimer: (_, parent, zone, duration, callback) =>
+            parent.createTimer(zone, Duration.zero, callback),
+      ),
+    );
+
+    group('Android registration compatibility', () {
+      setUp(() => debugDefaultTargetPlatformOverride = TargetPlatform.android);
+      tearDown(() => debugDefaultTargetPlatformOverride = null);
+
+      test(
+        'a missing Android FCM callback still throws TimeoutException',
+        () async {
+          final events = StreamController<String>.broadcast();
+          addTearDown(events.close);
+          final messaging = _Messaging();
+          when(() => messaging.onRegistered).thenAnswer((_) => events.stream);
+          when(messaging.register).thenAnswer((_) async {});
+          final gateway = FirebasePushMessagingGateway(messaging: messaging);
+          await expectLater(
+            withoutWaiting(gateway.registerInstallation),
+            throwsA(isA<TimeoutException>()),
+          );
+          expect(events.hasListener, isFalse);
+          verifyNever(messaging.getNotificationSettings);
+          verifyNever(messaging.getAPNSToken);
+        },
+      );
+
+      test('native Android errors reach the caller unchanged', () async {
+        final failure = FirebaseException(
+          plugin: 'firebase_messaging',
+          code: 'unavailable',
+        );
+        final messaging = _Messaging();
+        when(() => messaging.onRegistered)
+            .thenAnswer((_) => const Stream.empty());
+        when(messaging.register).thenThrow(failure);
+        await expectLater(
+          FirebasePushMessagingGateway(messaging: messaging)
+              .registerInstallation(),
+          throwsA(same(failure)),
+        );
+      });
+    });
 
     group('iOS push registration', () {
       const sensitive = 'never-log-this-value';
@@ -141,30 +209,24 @@ void registerDomainServicesPushMessagingGatewayTests() {
         isA<PushSetupException>().having((e) => e.failure, 'failure', failure),
       );
 
-      test(
-        'revoked permission blocks APNs and FCM without prompting',
-        () async {
-          when(() => settings.authorizationStatus)
-              .thenReturn(AuthorizationStatus.denied);
-          await expectLater(
-            gateway.registerInstallation(reregister: true),
-            failsWith(PushSetupFailure.permissionDenied),
-          );
-          verify(messaging.getNotificationSettings).called(1);
-          verifyNoMoreInteractions(messaging);
-          expect(log.events.single.fields['stage'], 'permission_check');
-        },
-      );
-
-      // Run the poll and timeout timers on the next turn. Stream events
-      // and subscription cancellation still use the normal microtask queue.
-      Future<T> withoutWaiting<T>(Future<T> Function() action) => runZoned(
-        action,
-        zoneSpecification: ZoneSpecification(
-          createTimer: (_, parent, zone, duration, callback) =>
-              parent.createTimer(zone, Duration.zero, callback),
-        ),
-      );
+      for (final repair in [false, true]) {
+        test(
+          'revoked permission blocks FCM without prompting (repair=$repair)',
+          () async {
+            when(() => settings.authorizationStatus)
+                .thenReturn(AuthorizationStatus.denied);
+            await expectLater(
+              repair
+                  ? gateway.unregisterInstallation(forRepair: true)
+                  : gateway.registerInstallation(),
+              failsWith(PushSetupFailure.permissionDenied),
+            );
+            verify(messaging.getNotificationSettings).called(1);
+            verifyNoMoreInteractions(messaging);
+            expect(log.events.single.fields['stage'], 'permission_check');
+          },
+        );
+      }
 
       Future<String?> registerWithoutWaiting() =>
           withoutWaiting(gateway.registerInstallation);
@@ -177,7 +239,7 @@ void registerDomainServicesPushMessagingGatewayTests() {
           await expectLater(
             registerWithoutWaiting(),
             throwsA(
-              isA<PushSetupException>()
+              isA<IosFcmRegistrationException>()
                   .having(
                     (e) => e.pendingRegistration,
                     'native completion',
@@ -262,7 +324,7 @@ void registerDomainServicesPushMessagingGatewayTests() {
           await expectLater(
             registerWithoutWaiting(),
             throwsA(
-              isA<PushSetupException>().having(
+              isA<IosFcmRegistrationException>().having(
                 (error) => error.fcmRegistered,
                 'FCM confirmed',
                 isTrue,
