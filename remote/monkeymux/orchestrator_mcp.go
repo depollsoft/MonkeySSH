@@ -998,18 +998,20 @@ type orchestratorToolOutcome struct {
 	IsError bool
 }
 
+const orchestratorDelegationGuidance = agentDelegationGuidance +
+	" Open a separate MonkeyMux window or session only as a last resort or when the user explicitly requests one."
+
 const orchestratorMcpInstructions = "MonkeyMux is the terminal multiplexer and agent workspace running on this machine. " +
-	"Use these tools to act as an orchestrator: inspect MonkeyMux sessions and windows, see live agent progress " +
+	orchestratorDelegationGuidance + " " +
+	"Use `monkeymux` to inspect sessions and windows, see live agent progress " +
 	"(working, blocked on permission/input, done, error, or idle), launch coding agents or shells in terminal or " +
 	"native ACP chat windows, resume recent agent sessions, switch/rename/resize/close windows, configure ACP " +
 	"models and modes, read terminal screens or native ACP transcripts (incrementally with `cursor`/`since_cursor` " +
 	"or filtered with `pattern`), inject prompts or keys, broadcast prompts across windows, wait or register async " +
 	"watches (`watch_windows`) for native ACP wakeups, and alert the user's devices with `notify_user`. " +
-	"If MonkeySSH Agent Handoff (`monkeyssh` tools) is also available, use `monkeymux` for visible, persistent " +
-	"workspace windows and sessions the user can open, inspect, or take over (both terminal TUIs and native ACP " +
-	"chats), and use `monkeyssh` handoff for short-lived, self-contained background subtasks inside your own chat. " +
-	"Prefer `create_window` with `kind: \"acp\"` for supported agents when you want structured chat UI, model/mode " +
-	"control, and deterministic prompt delivery; use `kind: \"terminal\"` for TUI sessions or shell commands. " +
+	"New windows persist in the user's workspace. When opening one, use `create_window` with " +
+	"`kind: \"acp\"` for structured chat, model/mode control, and deterministic prompt delivery with supported " +
+	"agents. Use `kind: \"terminal\"` for TUI sessions or shell commands. " +
 	"Pending permission and elicitation prompts on native ACP windows are human-only: inspect them in `read_window` " +
 	"and alert the user with `notify_user` if needed. " +
 	"By default tools target the current MonkeyMux session (omit `session`), and `create_window` opens new windows " +
@@ -1056,7 +1058,7 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 		Name:  "create_session",
 		Title: "Create a MonkeyMux session",
 		Description: "Start a new detached MonkeyMux session on this machine, optionally launching a " +
-			"coding agent or command in its initial window.",
+			"coding agent or command in its initial window. " + orchestratorDelegationGuidance,
 		InputSchema: orchestratorObjectSchema([]string{"session"}, map[string]any{
 			"session": map[string]any{
 				"type":        "string",
@@ -1204,8 +1206,8 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 		Name:  "create_window",
 		Title: "Create a window or launch an agent",
 		Description: "Create a new terminal or native ACP chat window in a MonkeyMux session running a " +
-			"shell, command, or coding agent. Opens in the background by default so the user's active " +
-			"window is not interrupted. Set `kind: \"acp\"` with `agent` to launch a native ACP chat " +
+			"shell, command, or coding agent. " + orchestratorDelegationGuidance + " " +
+			"The window opens in the background by default. Set `kind: \"acp\"` with `agent` to launch a native ACP chat " +
 			"window with structured UI, model/mode selection, and deterministic prompt delivery.",
 		InputSchema: orchestratorObjectSchema(nil, map[string]any{
 			"session": orchestratorSessionParamSchema,

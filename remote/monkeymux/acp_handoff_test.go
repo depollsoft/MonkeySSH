@@ -1136,17 +1136,23 @@ func TestHandoffToolsAreServedOverMcp(t *testing.T) {
 	rig := newHandoffTestRig(t, handoffTestConfig, child)
 	send, read := handoffTestServer(t, rig.sockPath, handoffTestScope)
 	send(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`)
-	if answer := read(); !strings.Contains(string(answer["result"]), `"instructions"`) {
-		t.Fatalf("initialize = %s", answer["result"])
+	var initResult struct {
+		Instructions string `json:"instructions"`
+	}
+	if err := json.Unmarshal(read()["result"], &initResult); err != nil || !strings.Contains(initResult.Instructions, agentDelegationGuidance) {
+		t.Fatalf("initialize = %+v (%v)", initResult, err)
 	}
 	send(`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
 	var tools struct {
-		Tools []struct {
-			Name string `json:"name"`
-		} `json:"tools"`
+		Tools []handoffMcpTool `json:"tools"`
 	}
 	if err := json.Unmarshal(read()["result"], &tools); err != nil || len(tools.Tools) != 5 {
 		t.Fatalf("tools = %#v (%v)", tools, err)
+	}
+	if !slices.ContainsFunc(tools.Tools, func(tool handoffMcpTool) bool {
+		return tool.Name == "delegate_task" && strings.Contains(tool.Description, agentDelegationGuidance)
+	}) {
+		t.Error("delegate_task missing delegation guidance")
 	}
 	send(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"delegate_task","arguments":{"agent":"codex","task":"x","wait_seconds":30}}}`)
 	if text, isError := handoffToolText(t, read()); isError || text != "Task t1: Codex finished. Its final message:\n\nDone." {
