@@ -131,6 +131,16 @@ void registerPresentationWidgetsAcpMarkdownVirtualizationTests() {
       expect(next.sourceStarts.last, source.indexOf('[the'));
     });
 
+    test('keeps nested links inside oversized emphasis together', () {
+      final prefix = '**${'x' * 2038} ';
+      for (final link in ['[the docs](a.md)', '[the\ndocs](a.md)']) {
+        final suffix = '$link more text**';
+        final split = splitAcpPromptForVirtualization('$prefix$suffix');
+        expect(split.chunks, [prefix, suffix]);
+        expect(split.sourceStarts, [0, prefix.length]);
+      }
+    });
+
     test('bounded oversized inline spans always make progress', () {
       final source = '**${'long ' * 2000}**';
       final split = splitAcpPromptForVirtualization(source);

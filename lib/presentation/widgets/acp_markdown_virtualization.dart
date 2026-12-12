@@ -547,18 +547,32 @@ int _inlineSafeSplit(String line, int budget) {
 }
 
 ({int start, int end})? _inlineAt(String probe, int split, int budget) {
-  var start = 0;
-  for (final node in parseAcpMarkdownSourceInlines(probe)) {
-    final end = start + node.textContent.length;
-    if (end > split) {
-      if (node is md.Element && start < split && end - start <= budget) {
-        return (start: start, end: end);
-      }
-      break;
+  var offset = 0;
+  ({int start, int end})? result;
+  // Prefer the outermost complete span that fits. A longer passage of
+  // emphasis can still contain a short link or code span worth preserving.
+  void visit(md.Node node) {
+    if (node is! md.Element) {
+      offset += node.textContent.length;
+      return;
     }
-    start = end;
+    final start = offset;
+    for (final child in node.children!) {
+      visit(child);
+    }
+    if (start < split &&
+        split < offset &&
+        offset - start <= budget &&
+        (node.tag == 'span' || node.tag == 'link' || node.tag == 'code')) {
+      result = (start: start, end: offset);
+    }
   }
-  return null;
+
+  for (final node in parseAcpMarkdownSourceInlines(probe)) {
+    visit(node);
+    if (offset >= split) break;
+  }
+  return result;
 }
 
 int _safeLineSplit(String line, int preferred) {
