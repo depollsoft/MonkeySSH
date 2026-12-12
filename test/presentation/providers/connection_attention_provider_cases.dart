@@ -257,6 +257,55 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
         },
       );
 
+      test('a mirrored question leaves a blocked child visible in either fork order', () {
+        final shared = AcpSessionElicitation(
+          requestKey: 'shared',
+          requestedAt: DateTime(2026),
+          request: AcpElicitationRequest.parse(
+            const {
+              'requestId': 1,
+              'mode': 'form',
+              'message': 'Choose',
+              'requestedSchema': {
+                'type': 'object',
+                'properties': <String, Object?>{},
+              },
+            },
+            formSupported: true,
+            urlSupported: true,
+          ),
+        );
+        final sibling = fakeAcpSession(pendingElicitations: [shared]);
+        final blocked = sibling.copyWith(
+          key: fakeAcpKey(acpSessionId: 'fork'),
+          childStates: {
+            'child': (
+              status: 'requires_action',
+              title: null,
+              description: null,
+              canCancel: false,
+              stopping: false,
+            ),
+          },
+        );
+        for (final sessions in [
+          [sibling, blocked],
+          [blocked, sibling],
+        ]) {
+          final items = buildWaitingOnYouItems(
+            sessions: sessions,
+            bridges: HostBridgeMetadata.empty,
+            connectedHosts: const {1},
+            hostLabels: const {},
+          );
+          expect(items.map((item) => item.reason), [
+            AttentionReason.input,
+            AttentionReason.blocked,
+          ]);
+          expect(items.last.key, blocked.key);
+        }
+      });
+
       test(
         'host counts never resurrect closed sessions or multiply across forks',
         () {
@@ -595,11 +644,61 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
               _permission(DateTime(2026), interaction: true),
             ],
           );
-          final result = items([
-            session,
-          ], _bridge(id: 'shared', pending: 1, permissions: 1, inputs: 0));
-          expect(result.single.key, session.key);
-          expect(result.single.reason, AttentionReason.input);
+          for (final report in [
+            _bridge(id: 'shared', pending: 1, permissions: 1, inputs: 0),
+            _bridge(id: 'shared', pending: 1),
+          ]) {
+            final result = items([session], report);
+            expect(result.single.key, session.key);
+            expect(result.single.reason, AttentionReason.input);
+          }
+          // Go counts interactions as request_permission. An input-only
+          // report is a new elicitation, not the retained interaction.
+          final input = items(
+            [session],
+            _bridge(
+              id: 'shared',
+              sessionId: 'fork-b',
+              pending: 1,
+              permissions: 0,
+              inputs: 1,
+            ),
+          );
+          expect(input.single.key.acpSessionId, 'fork-b');
+        });
+
+        test('an accepted browser step cannot claim a new host question', () {
+          final accepted = DateTime(2026);
+          final live = fakeAcpSession(
+            key: fakeAcpKey(bridgeId: 'shared', acpSessionId: 'fork-a'),
+            awaitingElicitations: [
+              AcpAwaitingElicitation(
+                elicitationId: 'browser',
+                url: 'https://example.test/step',
+                sessionId: 'fork-a',
+                acceptedAt: accepted,
+              ),
+            ],
+          );
+          final detached = live.copyWith(
+            status: AcpConnectionStatus.detached,
+            attached: false,
+          );
+          final quiet = _bridge(id: 'shared');
+          expect(items([live], quiet).single.since, accepted);
+          expect(items([detached], quiet), isEmpty);
+          final report = _bridge(
+            id: 'shared',
+            sessionId: 'fork-b',
+            pending: 1,
+            permissions: 0,
+            inputs: 1,
+          );
+          final question = items([detached], report).single;
+          expect(question.key.acpSessionId, 'fork-b');
+          expect(question.reason, AttentionReason.input);
+          expect(question.since, report.lastActivity);
+          expect(question.request, isNull);
         });
 
         test('a tracked fork does not hide an untracked sibling', () {
@@ -1555,6 +1654,45 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
         });
       },
     );
+
+    test('reconnecting host requests are unverified and sign-in is never counted twice', () {
+      fakeAsync((async) {
+        final manager = FakeAcpSessionManager(
+          sessions: [
+            fakeAcpSession(status: AcpConnectionStatus.reconnecting),
+            fakeAcpSession(
+              key: fakeAcpKey(hostId: 2),
+              status: AcpConnectionStatus.failed,
+              error: const AcpSessionError(
+                kind: AcpSessionErrorKind.authenticationRequired,
+                message: 'Sign in',
+              ),
+              pendingPermissions: [_permission(DateTime(2026))],
+            ),
+          ],
+        );
+        final container = _container(
+          sessions: _Sessions([
+            _session(connectionId: 10, hostId: 1),
+            _session(connectionId: 20, hostId: 2),
+          ]),
+          manager: manager,
+          lister: (session) async {
+            if (session.hostId == 2) throw StateError('Unavailable');
+            return [_bridge(pending: 1, permissions: 1, inputs: 0)];
+          },
+        );
+        final inbox = container.listen(waitingOnYouProvider, (_, _) {});
+        async.flushMicrotasks();
+        final signIn = inbox.read().items.single as WaitingOnYouItem;
+        expect(signIn.key.hostId, 2);
+        expect(signIn.reason, AttentionReason.signIn);
+        expect(inbox.read().unavailable, ['Host 1 · requests unverified']);
+        inbox.close();
+        container.dispose();
+        unawaited(manager.dispose());
+      });
+    });
 
     test(
       'a plain terminal reports and clears blocked work without SSH probes',

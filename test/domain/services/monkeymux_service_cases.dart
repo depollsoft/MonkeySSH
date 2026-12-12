@@ -2754,6 +2754,79 @@ void registerDomainServicesMonkeymuxServiceTests() {
         await service.clearCache(913);
       });
 
+      test(
+        'a dropped control channel resyncs the same inbox subscription',
+        () async {
+          final client = MockSshClient();
+          final session = _buildSession(client, connectionId: 88923);
+          final installer = _MockMonkeyMuxInstaller();
+          when(() => client.isClosed).thenReturn(false);
+          when(() => installer.ensureInstalled(session))
+              .thenAnswer((_) async => _fakeInstallation);
+          final first = StreamController<Uint8List>();
+          final reconnected = Completer<void>();
+          final next = StreamController<Uint8List>(
+            onListen: reconnected.complete,
+          );
+          final lost = Completer<void>();
+          final original = _buildSilentControlSession(first);
+          when(() => original.done).thenAnswer((_) => lost.future);
+          final replacement = _buildSilentControlSession(next);
+          var opens = 0;
+          when(() => client.execute(any(), pty: any(named: 'pty')))
+              .thenAnswer((_) async => ++opens == 1 ? original : replacement);
+
+          void blocked(StreamController<Uint8List> channel, int index) {
+            final frame = jsonEncode({
+              'type': 'window_list',
+              'status': 'ok',
+              'windows': [
+                if (index == 1) _fakeWindowJson,
+                {
+                  ..._fakeWindowJson,
+                  'id': '@42',
+                  'index': index,
+                  'active': index == 0,
+                  'programStatus': {'state': 'blocked', 'kind': 'question'},
+                },
+              ],
+            });
+            channel.add(Uint8List.fromList(utf8.encode('$frame\n')));
+          }
+
+          final service = MonkeyMuxService(installer: installer);
+          final updates = <TmuxWindowChangeEvent>[];
+          final inbox = service
+              .watchWindowStatusChanges(session, 'work')
+              .listen(updates.add);
+          List<TmuxWindow> latest() =>
+              (updates.last as TmuxWindowListEvent).windows;
+          await pumpEventQueue();
+          blocked(first, 1);
+          await pumpEventQueue();
+          expect(latest().last.index, 1);
+          lost.complete();
+          await pumpEventQueue();
+          expect(latest(), isEmpty);
+          await reconnected.future.timeout(const Duration(seconds: 5));
+          expect(opens, 2);
+          expect(latest(), isEmpty);
+          blocked(next, 0);
+          await pumpEventQueue();
+          expect(latest().single.id, '@42');
+          expect(latest().single.index, 0);
+          expect(
+            latest().single.programStatus?.state,
+            TerminalProgramState.blocked,
+          );
+          verifyNever(() => replacement.write(any()));
+          await inbox.cancel();
+          await first.close();
+          await next.close();
+          await service.clearCache(session.connectionId);
+        },
+      );
+
       testWidgets('inbox shares a live channel without metadata probes and '
           'survives a delayed removal list', (tester) async {
         final client = MockSshClient();

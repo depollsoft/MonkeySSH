@@ -29,7 +29,12 @@ enum AcpDecisionKind {
 /// session travels in the URL. The time distinguishes reused request IDs.
 @immutable
 final class AcpRequestFocus {
-  const AcpRequestFocus._(this.anchor, this.since, this.kind);
+  const AcpRequestFocus._(
+    this.anchor,
+    this.since,
+    this.kind, {
+    this.shared = false,
+  });
 
   /// A permission can also be a single-choice interaction.
   factory AcpRequestFocus.permission(AcpPendingPermission request) =>
@@ -54,6 +59,7 @@ final class AcpRequestFocus {
         'elicitation:${request.requestKey}',
         request.requestedAt,
         AcpDecisionKind.question,
+        shared: request.isRequestScoped,
       );
 
   /// A browser step, without the URL.
@@ -62,6 +68,7 @@ final class AcpRequestFocus {
         'elicitation-awaiting:${request.elicitationId}',
         request.acceptedAt,
         AcpDecisionKind.browser,
+        shared: request.sessionId == null,
       );
 
   /// The same stable key the ongoing activity list uses to reveal a card.
@@ -72,6 +79,9 @@ final class AcpRequestFocus {
 
   /// What the user needs to do.
   final AcpDecisionKind kind;
+
+  /// Whether every fork on the bridge shows this request-scoped card.
+  final bool shared;
 
   /// Decisions mirrored from the bridge's capability registry.
   static Iterable<AcpRequestFocus> pending(AcpSessionState session) sync* {
@@ -86,8 +96,9 @@ final class AcpRequestFocus {
       other is AcpRequestFocus &&
       other.anchor == anchor &&
       other.since == since &&
-      other.kind == kind;
+      other.kind == kind &&
+      other.shared == shared;
 
   @override
-  int get hashCode => Object.hash(anchor, since, kind);
+  int get hashCode => Object.hash(anchor, since, kind, shared);
 }

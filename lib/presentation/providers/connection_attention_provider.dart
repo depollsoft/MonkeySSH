@@ -673,17 +673,18 @@ List<WaitingOnYouItem> buildWaitingOnYouItems({
       add(reason);
       continue;
     }
-    // A request-scoped question is mirrored on all forks. A sibling may
-    // still have a sign-in or blocked child of its own.
-    var added = false;
+    // Whichever fork displays a shared card can still have a blocked
+    // child of its own. Deduplication order must not hide that work.
+    var addedSessionCard = false;
     for (final request in AcpRequestFocus.pending(session)) {
       if (seen.add((key.bridge, request.anchor))) {
         add(request.kind.reason, request: request);
-        added = true;
+        if (!request.shared) addedSessionCard = true;
       }
     }
     final action = acpSessionAction(session);
-    if (action != null && (!added || action == AttentionReason.signIn)) {
+    if (action != null &&
+        (!addedSessionCard || action == AttentionReason.signIn)) {
       add(action);
     }
   }

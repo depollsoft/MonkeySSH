@@ -792,6 +792,45 @@ void registerWidgetHomeScreenAttentionTests() {
             .called(1);
         verifyNever(() => monkeyMux.watchWindowChanges(target, 'side'));
         verifyNever(() => monkeyMux.listWindows(target, 'side'));
+
+        // The terminal covers Home. No badge or inbox listener sees this
+        // second removal, and the next control channel sends a fresh list.
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(changes.hasListener, isFalse);
+        final current = TmuxWindowListEvent([
+          blocked.copyWith(index: 0),
+          neighbor.copyWith(index: 1, isActive: true),
+        ]);
+        changes
+          ..add(const TmuxWindowReloadEvent())
+          ..add(current);
+        router.pop();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 16));
+        expect(changes.hasListener, isTrue);
+        expect(badge, findsNothing);
+        expect(row, findsNothing, reason: 'Do not replay the old index.');
+        changes.add(current);
+        await tester.pump(const Duration(milliseconds: 16));
+        await tester.pump();
+        expect(
+          tester.widget<WaitingOnYouRow>(row).item.title,
+          contains('window 0'),
+        );
+        await tester.tap(row);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(opened, hasLength(2));
+        expect(Uri.parse(opened.last).queryParameters, {
+          'connectionId': '9',
+          'tmuxSession': 'side',
+          'tmuxWindow': '0',
+          'tmuxWindowId': '@42',
+        });
+        verify(() => monkeyMux.watchWindowStatusChanges(target, 'side'))
+            .called(1);
+        verifyNever(() => monkeyMux.watchWindowChanges(target, 'side'));
+        verifyNever(() => monkeyMux.listWindows(target, 'side'));
       },
     );
 
