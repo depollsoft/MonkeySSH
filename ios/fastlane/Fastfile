@@ -571,6 +571,17 @@ platform :ios do
     sh(command.map(&:shellescape).join(' '))
   end
 
+  desc 'Import the existing Developer ID Application identity for the standalone Mac helper'
+  lane :setup_monkeymux_signing do
+    match(
+      type: 'developer_id',
+      platform: 'macos',
+      team_id: TEAM_ID,
+      readonly: true,
+      skip_provisioning_profiles: true,
+    )
+  end
+
   desc 'Setup code signing for CI builds'
   lane :setup_signing do |options|
     app_id = options[:app_identifier] || 'xyz.depollsoft.monkeyssh.private'

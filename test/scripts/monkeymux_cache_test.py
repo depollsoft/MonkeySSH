@@ -10,10 +10,12 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'scripts'))
 from verify_monkeymux_assets import PLATFORMS, verify
+from sign_monkeymux_assets import IDENTIFIER, TEAM, sign_assets
 
 
 class MonkeyMuxCacheTest(unittest.TestCase):
@@ -76,6 +78,60 @@ class MonkeyMuxCacheTest(unittest.TestCase):
 
     def write_manifest(self):
         (self.assets / 'manifest.json').write_text(json.dumps(self.manifest))
+
+    def test_signing_and_verified_cache_hits_only_replace_darwin_payloads(self):
+        cache = self.root / 'signed'
+        commands = []
+
+        def codesign(args, check):
+            self.assertTrue(check)
+            self.assertEqual(args[0], '/usr/bin/codesign')
+            binary = args[-1]
+            commands.append(args)
+            if '--sign' in args:
+                self.assertIn('Developer ID Application', args)
+                self.assertEqual(args[args.index('--identifier') + 1], IDENTIFIER)
+                self.assertIn('--timestamp', args)
+                self.assertEqual(args[args.index('--options') + 1], 'runtime')
+                binary.write_bytes(binary.read_bytes() + b' signed')
+            else:
+                self.assertIn('--verify', args)
+                self.assertIn('--strict', args)
+                self.assertIn(TEAM, args[-2])
+                self.assertIn(IDENTIFIER, args[-2])
+                self.assertTrue(binary.read_bytes().endswith(b' signed'))
+
+        for reuse in (False, True):
+            commands.clear()
+            self.write_manifest()
+            for relative, data in self.payloads.items():
+                (self.assets / relative).write_bytes(data)
+            with patch('sign_monkeymux_assets.subprocess.run', side_effect=codesign):
+                sign_assets(self.assets, '1.2.3', cache, reuse=reuse)
+            self.assertEqual(sum('--sign' in cmd for cmd in commands), 0 if reuse else 2)
+            self.assertEqual(sum('--verify' in cmd for cmd in commands), 2)
+            verify(self.assets, '1.2.3')
+            self.assertFalse(self.stamp.exists())
+            entries = json.loads((self.assets / 'manifest.json').read_text())['entries']
+            for old, new in zip(self.manifest['entries'], entries):
+                relative = Path(f"bin/{new['platform']}/monkeymux.gz")
+                data = (self.assets / relative).read_bytes()
+                if new['platform'].startswith('darwin-'):
+                    self.assertEqual(new['macosSigningIdentifier'], IDENTIFIER)
+                    self.assertEqual(gzip.decompress(data), gzip.decompress(self.payloads[relative]) + b' signed')
+                else:
+                    self.assertEqual(old, new)
+                    self.assertEqual(data, self.payloads[relative])
+
+    def test_invalid_signature_aborts_before_publishing_either_architecture(self):
+        original = (self.assets / 'manifest.json').read_bytes()
+        failure = subprocess.CalledProcessError(3, 'codesign')
+        with patch('sign_monkeymux_assets.subprocess.run', side_effect=[None, None, None, failure]):
+            with self.assertRaises(subprocess.CalledProcessError):
+                sign_assets(self.assets, '1.2.3', self.root / 'signed')
+        self.assertEqual((self.assets / 'manifest.json').read_bytes(), original)
+        self.assertTrue(self.stamp.exists())
+        verify(self.assets, '1.2.3')
 
     def test_valid_cache_skips_go_entirely(self):
         result = self.builder()

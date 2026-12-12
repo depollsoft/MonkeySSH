@@ -353,7 +353,7 @@ run_tests() {
       test/scripts/*_test.py) py_tests+=("$f") ;;
       test/scripts/*_test.rb) rb_tests+=("$f") ;;
       test/scripts/*_test.cjs) cjs_tests+=("$f") ;;
-      scripts/build_monkeymux_assets.sh | scripts/verify_monkeymux_assets.py)
+      scripts/build_monkeymux_assets.sh | scripts/verify_monkeymux_assets.py | scripts/sign_monkeymux_assets.py)
         [[ -f "test/scripts/monkeymux_cache_test.py" ]] && py_tests+=("test/scripts/monkeymux_cache_test.py")
         ;;
       scripts/cache_sqlite3_native_assets.sh)

@@ -23,6 +23,7 @@ on:
       - 'scripts/deterministic_gzip.go'
       - 'scripts/verify_monkeymux_assets.py'
       - 'scripts/android_signing.sh'
+      - 'scripts/sign_monkeymux_assets.py'
       - 'scripts/cache_sqlite3_native_assets.sh'
       - 'scripts/fetch_pr_commits.py'
       - 'scripts/version_codename.py'
@@ -35,6 +36,7 @@ on:
       - 'Gemfile.lock'
       - '.github/workflows/build-deploy.yml'
       - '.github/workflows/deploy-private.yml'
+      - '.github/workflows/monkeymux-release-assets.yml'
       - '.github/workflows/firebase-distribution.yml'
       - '.github/workflows/preview.yml'
       - '.github/workflows/preview-ios.yml'
@@ -98,77 +100,12 @@ jobs:
             core.setOutput('pr-number', pull ? String(pull.number) : '');
             core.setOutput('pr-title', pull?.title ?? '');
 
-  # Build or restore the ignored MonkeyMux payloads once for this main commit
-  # in parallel with compute-version, and share them across build-android and
-  # build-ios instead of running two duplicate Go cross-compiles.
   monkeymux-assets:
-    name: Build MonkeyMux Assets
-    runs-on: ubicloud-standard-4
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-          ref: ${{ github.sha }}
-          fetch-depth: 1
-
-      - name: Fingerprint MonkeyMux inputs
-        id: monkeymux-fingerprint
-        run: |
-          if [ -f scripts/verify_monkeymux_assets.py ]; then
-            fingerprint="$(bash scripts/build_monkeymux_assets.sh --print-fingerprint)"
-            echo "value=$fingerprint" >> "$GITHUB_OUTPUT"
-          fi
-
-      # Read only: CI's push-to-main job is the sole payload cache writer.
-      - name: Restore MonkeyMux assets
-        id: monkeymux-cache
-        if: steps.monkeymux-fingerprint.outputs.value != ''
-        uses: actions/cache/restore@v6.1.0
-        with:
-          path: assets/monkeymux/
-          key: monkeymux-assets-v1-${{ runner.os }}-${{ steps.monkeymux-fingerprint.outputs.value }}
-
-      - name: Check cached MonkeyMux assets
-        id: monkeymux-ready
-        env:
-          CACHE_HIT: ${{ steps.monkeymux-cache.outputs.cache-hit }}
-          EXPECTED_FINGERPRINT: ${{ steps.monkeymux-fingerprint.outputs.value }}
-        run: |
-          if [ "$CACHE_HIT" = "true" ] &&
-             [ -n "$EXPECTED_FINGERPRINT" ] &&
-             [ -f scripts/verify_monkeymux_assets.py ] &&
-             [ -f assets/monkeymux/.build-inputs.sha256 ] &&
-             [ "$(cat assets/monkeymux/.build-inputs.sha256)" = "$EXPECTED_FINGERPRINT" ] &&
-             python3 scripts/verify_monkeymux_assets.py assets/monkeymux "$(sh remote/monkeymux/monkeymux-version.sh)"; then
-            echo "ready=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "ready=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - uses: actions/setup-go@v7.1.0
-        if: steps.monkeymux-ready.outputs.ready != 'true'
-        with:
-          go-version-file: remote/monkeymux/go.mod
-          cache-dependency-path: remote/monkeymux/go.sum
-
-      - name: Refresh restored Go build cache timestamps
-        if: steps.monkeymux-ready.outputs.ready != 'true'
-        run: find "$(go env GOCACHE)" -type f -exec touch -c {} + 2>/dev/null || true
-
-      - name: Build assets
-        if: steps.monkeymux-ready.outputs.ready != 'true'
-        run: scripts/build_monkeymux_assets.sh
-
-      - name: Upload assets
-        uses: actions/upload-artifact@v7.0.2
-        with:
-          name: monkeymux-assets-main
-          path: assets/monkeymux/
-          include-hidden-files: true
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 1
+    uses: ./.github/workflows/monkeymux-release-assets.yml
+    secrets:
+      MATCH_GIT_URL: ${{ secrets.MATCH_GIT_URL }}
+      MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+      MATCH_GIT_BASIC_AUTHORIZATION: ${{ secrets.MATCH_GIT_BASIC_AUTHORIZATION }}
 
   build-android:
     name: Build Private Android

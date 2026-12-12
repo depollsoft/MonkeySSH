@@ -31,14 +31,78 @@ source and toolchain produce the same payloads on every supported build host.
 
 CI builds `assets/monkeymux/` once per workflow run and uploads it as a
 short-lived workflow artifact. Flutter analysis, tests, and platform package
-jobs download that artifact before running `flutter pub get`. The reusable
-build-and-deploy workflow follows the same process for release and preview
-source builds; jobs that reuse an already packaged AAB or IPA do not regenerate
-MonkeyMux.
+jobs download that artifact before running `flutter pub get`. Preview builds
+follow the same process. Private and production builds share
+a separate packaging workflow for the release commit. Jobs that reuse an
+already packaged AAB or IPA do not regenerate MonkeyMux.
 
 The workflow artifact is only an internal build handoff. The final Flutter
 application still contains all six helpers, preserving installation on remote
 hosts without a separate web download.
+
+## Mac helper identity
+
+For a Mac host, a signed release installs a regular executable at
+`~/.monkeyssh/bin/monkeymux/current/<platform>/monkeymux`. The platform is
+`darwin-arm64` or `darwin-amd64`. The managed `~/.local/bin/monkeymux` launcher
+points there. Each approved update verifies the uploaded bytes, retains a
+hard link under `signed-<version>/<platform>/` for workspaces that defer an
+update, and atomically replaces the executable. Existing processes keep their
+original code. Local builds and PR previews continue to use versioned paths
+so they cannot replace the signed executable.
+
+macOS may ask for access again when switching from an unsigned or ad hoc
+build. Grant only the access you need, and only if macOS identifies the
+helper as the responsible process. No installer step changes privacy settings.
+A timeout in a child process alone does not establish a privacy denial.
+
+### Enable Developer ID signing
+
+1. Use the existing encrypted Fastlane match repository. The Apple Account
+   Holder can [create a Developer ID Application certificate](https://developer.apple.com/help/account/certificates/create-developer-id-certificates)
+   for team `43AWMS3YJX` if the team has no usable one. The iOS distribution
+   certificate and Developer ID Installer certificate cannot sign this helper.
+2. On a trusted Mac with write access to match, use the team's usual
+   `MATCH_GIT_URL`, `MATCH_PASSWORD` and Git authentication. If the certificate
+   is missing from `certs/developer_id_application`, run
+   `cd ios` and `bundle exec fastlane match import --type developer_id --platform macos`.
+   Supply the certificate and matching private key in
+   [match's import format](https://docs.fastlane.tools/actions/match/#importing-existing-certificates).
+   Leave the provisioning profile blank. Keep key material out of the app
+   repository. Check the import with `bundle exec fastlane setup_monkeymux_signing`
+   and `security find-identity -v -p codesigning`.
+3. Set the MonkeySSH Actions repository variable `MONKEYMUX_DEVELOPER_ID` to
+   `true` before the next main build or release. While unset, builds emit a
+   warning and keep the original packaging. Once enabled, missing credentials
+   on a cache miss or a failed signature check stops distribution.
+
+The private and production workflows share `monkeymux-release-assets.yml`.
+On a cache miss, the Fastlane lane uses read-only match in the runner's
+temporary keychain. The packager signs both Mac targets with a secure
+timestamp, hardened runtime, and the same identifier. It checks the Apple
+certificate chain, team and identifier on every build, including cache hits,
+before updating the manifest sizes and SHA-256 digests. The separate signed
+cache preserves timestamped bytes across app-only updates. Only main pushes
+write it. Changing the signer script invalidates the cache.
+
+### Check an upgrade
+
+After approving the install, start a new workspace. An already running server
+with the same helper version retains its original identity until restarted.
+Check the actual executable on the Mac, substituting `darwin-amd64` on Intel.
+
+```sh
+helper="$HOME/.monkeyssh/bin/monkeymux/current/darwin-arm64/monkeymux"
+codesign --verify --strict "$helper"
+codesign --display --verbose=2 -r- "$helper"
+"$helper" version
+```
+
+Repeat after a second signed release. Check that `Identifier` stays
+`xyz.depollsoft.monkeyssh.monkeymux`, `TeamIdentifier` stays `43AWMS3YJX`
+and the [designated requirement](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements/)
+stays compatible. Test the same protected operation in a new session for
+each version.
 
 ## Windows host cleanup
 

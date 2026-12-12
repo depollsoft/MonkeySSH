@@ -90,6 +90,7 @@ class MonkeyMuxManifestEntry {
     required this.sha256,
     required this.size,
     this.encoding,
+    this.macosSigningIdentifier,
   });
 
   /// Parses a manifest entry JSON object.
@@ -98,6 +99,7 @@ class MonkeyMuxManifestEntry {
         platform: json['platform'] as String? ?? '',
         asset: json['asset'] as String? ?? '',
         encoding: json['encoding'] as String?,
+        macosSigningIdentifier: json['macosSigningIdentifier'] as String?,
         sha256: json['sha256'] as String? ?? '',
         size: json['size'] as int? ?? 0,
       );
@@ -110,6 +112,10 @@ class MonkeyMuxManifestEntry {
 
   /// Optional asset encoding used to keep bundled executables as data files.
   final String? encoding;
+
+  /// Set by the release packager after Developer ID verification. The normal
+  /// bundled and remote SHA-256 checks cover the complete signed executable.
+  final String? macosSigningIdentifier;
 
   /// Expected SHA-256 of the binary bytes.
   final String sha256;
@@ -412,9 +418,15 @@ class MonkeyMuxInstallerService {
       final buildSubdirectory = isWindows
           ? '/${entry.sha256.toLowerCase()}'
           : '';
+      // Only Developer ID builds share the path macOS associates with the
+      // user's grant. A local build or PR preview must never replace it.
+      final signedMac =
+          platform.startsWith('darwin-') &&
+          entry.macosSigningIdentifier == 'xyz.depollsoft.monkeyssh.monkeymux';
+      final slot = signedMac ? 'current' : manifest.version;
       final installDirectory = joinRemotePath(
         homeDirectory,
-        '.monkeyssh/bin/monkeymux/${manifest.version}/$platform$buildSubdirectory',
+        '.monkeyssh/bin/monkeymux/$slot/$platform$buildSubdirectory',
       );
       final executableName = isWindows ? 'monkeymux.exe' : 'monkeymux';
       final executableSftpPath = joinRemotePath(
@@ -431,6 +443,7 @@ class MonkeyMuxInstallerService {
         executablePath,
         entry.sha256,
         isWindows: isWindows,
+        requireRegularExecutable: signedMac,
         priority: priority,
       );
       if (reused) {
@@ -567,6 +580,19 @@ class MonkeyMuxInstallerService {
             );
           } else {
             installStage = 'finalize_upload';
+            // Keep a versioned hard link so a second workspace can defer its
+            // upgrade even after current has been atomically replaced.
+            final archive = joinRemotePath(
+              homeDirectory,
+              '.monkeyssh/bin/monkeymux/signed-${manifest.version}/$platform',
+            );
+            final retainVersion = signedMac
+                ? '[ ! -d ${shellEscapePosixArg(executableSftpPath)} ] && '
+                      'mkdir -p ${shellEscapePosixArg(archive)} && '
+                      '[ ! -d ${shellEscapePosixArg('$archive/monkeymux')} ] && '
+                      'ln -f ${shellEscapePosixArg(temporaryExecutablePath)} '
+                      '${shellEscapePosixArg('$archive/monkeymux')} && '
+                : '';
             await _runRemoteCommand(
               session,
               r'__monkeymux_sha__=$(sha256sum '
@@ -575,6 +601,7 @@ class MonkeyMuxInstallerService {
               '2>/dev/null) && '
               '[ "\${__monkeymux_sha__%% *}" = ${shellEscapePosixArg(entry.sha256)} ] && '
               'chmod 700 ${shellEscapePosixArg(temporaryExecutablePath)} && '
+              '$retainVersion'
               'mv -f ${shellEscapePosixArg(temporaryExecutablePath)} '
               '${shellEscapePosixArg(executableSftpPath)}',
               priority: priority,
@@ -1001,6 +1028,7 @@ class MonkeyMuxInstallerService {
     String expectedSha, {
     required bool isWindows,
     required SshExecPriority priority,
+    bool requireRegularExecutable = false,
   }) async {
     try {
       if (isWindows) {
@@ -1012,10 +1040,15 @@ class MonkeyMuxInstallerService {
         final digest = _extractCertutilSha(output);
         return digest != null && digest == expectedSha.toLowerCase();
       }
+      final path = shellEscapePosixArg(executablePath);
+      // A symlink can have the right bytes while resolving to a versioned path.
+      final guard = requireRegularExecutable
+          ? '[ -f $path ] && [ -x $path ] && [ ! -L $path ] && '
+          : '';
       final output = await _runRemoteCommand(
         session,
-        '(sha256sum ${shellEscapePosixArg(executablePath)} 2>/dev/null || '
-        'shasum -a 256 ${shellEscapePosixArg(executablePath)} 2>/dev/null) | '
+        '$guard(sha256sum $path 2>/dev/null || '
+        'shasum -a 256 $path 2>/dev/null) | '
         r"awk '{print $1}'",
         priority: priority,
       );
