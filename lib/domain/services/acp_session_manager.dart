@@ -1722,6 +1722,41 @@ class AcpSessionManager {
   Future<void> setModel(AcpSessionKey key, String modelId) =>
       _requireController(key).setModel(modelId);
 
+  /// The exact, unanswered request on this session's live writer. Unlike a
+  /// chat reopening after a handoff, a notification must never follow a
+  /// successor, borrow a replacement's requests, or acquire an input lease.
+  cap.AcpPendingClientRequest? liveNotificationRequest(
+    AcpSessionKey key,
+    String decisionKey,
+  ) {
+    final controller = _controllers[key.value];
+    if (_disposed ||
+        _appLocked ||
+        controller == null ||
+        controller._disposed ||
+        !controller._holdsAttachment ||
+        controller._replacementSessionId != null ||
+        controller.state.key != key ||
+        !controller.state.attached ||
+        controller.state.status != AcpConnectionStatus.ready ||
+        controller.attachment.isTerminated ||
+        !controller.attachment.isTransportConnected) {
+      return null;
+    }
+    final service = controller.attachment.capabilityService;
+    if (service == null || service.isClosed) return null;
+    final pending = service.registry.forDecision(decisionKey);
+    if (pending == null ||
+        pending.request.isAnswered ||
+        pending.sessionId != key.acpSessionId ||
+        key.acpSessionId.isEmpty ||
+        (pending is cap.AcpPendingElicitation &&
+            !service.capabilities.elicitationForm)) {
+      return null;
+    }
+    return pending;
+  }
+
   /// Answers a pending permission request with [optionId].
   Future<void> respondToPermission(
     AcpSessionKey key,

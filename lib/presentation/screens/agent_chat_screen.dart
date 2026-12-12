@@ -53,6 +53,7 @@ import '../../domain/models/terminal_theme.dart';
 import '../../domain/models/tmux_state.dart';
 import '../../domain/services/acp_attachment_service.dart';
 import '../../domain/services/acp_composer_draft_store.dart';
+import '../../domain/services/acp_lifecycle_service.dart';
 import '../../domain/services/acp_pending_draft_service.dart';
 import '../../domain/services/acp_session_manager.dart';
 import '../../domain/services/agent_management_service.dart';
@@ -443,6 +444,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   List<ui.AcpTimelineEntry>? _mergedEntries;
   final _requestAnchor = GlobalKey();
   String? _selectedRequest;
+  String? _focusedNotification;
   AcpThreadSearchFocus? _activityFocus;
   AcpSessionKey? _activitySession;
   int _activitySerial = 0;
@@ -2484,6 +2486,23 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     _queuePreviewPublish(session, entries, activity);
     final toolTitles = _toolTitles(session);
     final prompts = _prompts(session, toolTitles, entries);
+    if (prompts.isNotEmpty || session.pendingElicitations.isNotEmpty) {
+      if (ModalRoute.settingsOf(context)?.arguments
+          case {acpNotificationRequestQueryKey: final String reference}
+          when reference != _focusedNotification) {
+        final card = ref
+            .read(acpLifecycleServiceProvider)
+            .notificationCard(session.key, reference);
+        if (card != null) {
+          _focusedNotification = reference;
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted && session.key == _key) {
+              _selectActivity(AcpActivityRequestTarget(card));
+            }
+          });
+        }
+      }
+    }
     final isMobile =
         Theme.of(context).platform == TargetPlatform.iOS ||
         Theme.of(context).platform == TargetPlatform.android;

@@ -1,0 +1,156 @@
+package xyz.depollsoft.monkeyssh
+
+import android.app.KeyguardManager
+import android.app.Notification
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.RemoteInput
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import androidx.annotation.RequiresApi
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.MethodCall
+import io.flutter.plugin.common.MethodChannel
+import org.json.JSONObject
+
+/** Delivers authenticated actions to the existing SSH engine, never a new isolate. */
+class AcpNotificationReceiver : BroadcastReceiver() {
+    companion object {
+        private const val CHANNEL = "xyz.depollsoft.monkeyssh/acp_notification_actions"
+        private const val REPLY = "acp.reply"
+        private const val REFERENCE = "acp.request"
+        private const val INPUT = "acp.input"
+        private var channel: MethodChannel? = null
+        private val inFlight = mutableSetOf<String>()
+
+        fun attachToEngine(engine: FlutterEngine, context: Context) {
+            channel = MethodChannel(engine.dartExecutor.binaryMessenger, CHANNEL).apply {
+                setMethodCallHandler { call, result ->
+                    when (call.method) {
+                        "show" -> result.success(
+                            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && show(context, call),
+                        )
+                        "isDeviceUnlocked" -> result.success(
+                            call.arguments in inFlight && unlocked(context),
+                        )
+                        else -> result.notImplemented()
+                    }
+                }
+            }
+        }
+
+        private fun unlocked(context: Context): Boolean {
+            val lock = context.getSystemService(KeyguardManager::class.java) ?: return false
+            return !lock.isKeyguardLocked && !lock.isDeviceLocked
+        }
+
+        @RequiresApi(Build.VERSION_CODES.S)
+        private fun show(context: Context, call: MethodCall): Boolean {
+            val id = call.argument<Int>("id") ?: return false
+            val payload = call.argument<String>("payload") ?: return false
+            val reference = JSONObject(payload).optString("requestRef")
+            if (reference.isEmpty()) return false
+            // Match the plugin's foreground tap contract. MainActivity may be
+            // launched externally, so this path can only ever navigate.
+            val openIntent = Intent(context, MainActivity::class.java)
+                .setAction("SELECT_NOTIFICATION")
+                .setIdentifier(reference)
+                .putExtra("notificationId", id)
+                .putExtra("payload", payload)
+            val open = PendingIntent.getActivity(context, id, openIntent, PendingIntent.FLAG_IMMUTABLE)
+            val builder = Notification.Builder(context, call.argument<String>("channel")!!)
+                .setSmallIcon(R.drawable.ic_notification_monkey)
+                .setContentTitle(call.argument<String>("title"))
+                .setContentText(call.argument<String>("body"))
+                .setContentIntent(open)
+                .setAutoCancel(true)
+                .setOnlyAlertOnce(true)
+                .setLocalOnly(true)
+                .setAllowSystemGeneratedContextualActions(false)
+            builder.extras.putString(REFERENCE, reference)
+            builder.extras.putString("payload", payload)
+            for ((action, label) in call.argument<Map<String, String>>("answers").orEmpty()) {
+                // Extras are NOT part of PendingIntent identity. A new request
+                // in this slot must never retarget an old button to itself.
+                val intent = Intent(context, AcpNotificationReceiver::class.java)
+                    .setAction(action)
+                    .setIdentifier(reference)
+                    .putExtra("notificationId", id)
+                val mutability = if (action == REPLY) PendingIntent.FLAG_MUTABLE else PendingIntent.FLAG_IMMUTABLE
+                val send = PendingIntent.getBroadcast(context, id, intent, mutability or PendingIntent.FLAG_ONE_SHOT)
+                val button = Notification.Action.Builder(null, label, send)
+                    .setAuthenticationRequired(true)
+                    .setAllowGeneratedReplies(false)
+                if (action == REPLY) {
+                    button.addRemoteInput(RemoteInput.Builder(INPUT).setLabel("Reply").build())
+                }
+                builder.addAction(button.build())
+            }
+            builder.addAction(openAction(open))
+            context.getSystemService(NotificationManager::class.java).notify(id, builder.build())
+            return true
+        }
+
+        @RequiresApi(Build.VERSION_CODES.S)
+        private fun openAction(open: PendingIntent) =
+            Notification.Action.Builder(null, "Open", open).setAuthenticationRequired(true).build()
+    }
+
+    override fun onReceive(context: Context, intent: Intent) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+        val reference = intent.identifier ?: return
+        val id = intent.getIntExtra("notificationId", -1)
+        val manager = context.getSystemService(NotificationManager::class.java)
+        fun current() = manager.activeNotifications.firstOrNull {
+            it.id == id && it.tag == null && it.notification.extras.getString(REFERENCE) == reference
+        }?.notification
+        val payload = current()?.extras?.getString("payload") ?: return
+        if (!inFlight.add(reference)) return
+
+        val broadcast = goAsync()
+        val handler = Handler(Looper.getMainLooper())
+        fun finish(answered: Boolean) {
+            if (!inFlight.remove(reference)) return
+            handler.removeCallbacksAndMessages(null)
+            try {
+                val notification = current() ?: return
+                if (answered) {
+                    manager.cancel(id)
+                } else {
+                    // Android forbids launching an activity from a notification
+                    // receiver. Leave the precise foreground Open action instead.
+                    val review = Notification.Builder.recoverBuilder(context, notification)
+                        .setActions(openAction(notification.contentIntent))
+                        .setContentText("Open the app to review and respond.")
+                        .build()
+                    manager.notify(id, review)
+                }
+            } finally {
+                broadcast.finish()
+            }
+        }
+
+        val engine = channel
+        if (engine == null || !unlocked(context)) {
+            finish(false)
+            return
+        }
+        handler.postDelayed({ finish(false) }, 8000)
+        val input = if (intent.action == REPLY) {
+            RemoteInput.getResultsFromIntent(intent)?.getCharSequence(INPUT)?.toString()
+        } else null
+        engine.invokeMethod(
+            "answer",
+            mapOf("id" to id, "payload" to payload, "action" to intent.action, "input" to input),
+            object : MethodChannel.Result {
+                override fun success(result: Any?) = finish(result == true)
+                override fun error(code: String, message: String?, details: Any?) = finish(false)
+                override fun notImplemented() = finish(false)
+            },
+        )
+    }
+}
