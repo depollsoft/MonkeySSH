@@ -5457,7 +5457,8 @@ class AcpSessionManager {
           MonkeyMuxAcpBridgeErrorKind.closed => true,
           MonkeyMuxAcpBridgeErrorKind.startRefused =>
             error.startRefusal == MonkeyMuxAcpStartRefusal.sessionBusy ||
-                error.startRefusal == MonkeyMuxAcpStartRefusal.providerStart,
+                error.startRefusal == MonkeyMuxAcpStartRefusal.providerStart ||
+                error.startRefusal == MonkeyMuxAcpStartRefusal.bridgeTimeout,
           _ => false,
         },
         message: switch (error.kind) {
@@ -5471,6 +5472,8 @@ class AcpSessionManager {
                 'The host rejected the command that starts this agent.',
               MonkeyMuxAcpStartRefusal.providerStart =>
                 'The agent did not start on the host. Try again.',
+              MonkeyMuxAcpStartRefusal.bridgeTimeout =>
+                'The host took too long to start the agent bridge. Try again.',
               MonkeyMuxAcpStartRefusal.windowCreate =>
                 'The host could not open a window for the agent.',
               MonkeyMuxAcpStartRefusal.sessionBusy =>

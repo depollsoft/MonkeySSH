@@ -9957,6 +9957,21 @@ void registerDomainServicesAcpSessionManagerTests() {
         expect(error.message, isNot(contains('prepared')));
       });
 
+      test('a bridge startup timeout remains retryable', () async {
+        connector.startError = monkeyMuxAcpStartRefused(
+          'ACP bridge did not start',
+        );
+        final result = await manager.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.codex,
+          cwd: '/repo',
+        );
+
+        final error = (result as AcpSessionLaunchFailed).error;
+        expect(error.retryable, isTrue);
+        expect(error.message, contains('too long'));
+      });
+
       test(
         'discovered native session starts a fresh bridge and resumes',
         () async {
