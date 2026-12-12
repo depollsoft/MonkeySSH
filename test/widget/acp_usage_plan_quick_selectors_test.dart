@@ -56,6 +56,10 @@ void main() {
         ),
         findsOneWidget,
       );
+      expect(
+        tester.getTopLeft(find.textContaining('Last turn:')).dx,
+        moreOrLessEquals(tester.getTopLeft(find.text('53k / 200k context')).dx),
+      );
       final label = tester.getSemantics(find.byType(AcpUsageView)).label;
       expect(label, contains('context 27 percent'));
       expect(label, contains('Last turn: 35k in · 12k out'));

@@ -17,12 +17,14 @@ import 'package:monkeyssh/presentation/widgets/acp_message_thread.dart'
     show kAcpMessageThreadPadding;
 import 'package:monkeyssh/presentation/widgets/acp_ongoing_activity_bar.dart';
 import 'package:monkeyssh/presentation/widgets/acp_restored_draft_banner.dart';
+import 'package:monkeyssh/presentation/widgets/acp_subagent_row.dart';
 import 'package:monkeyssh/presentation/widgets/acp_thought.dart';
 import 'package:monkeyssh/presentation/widgets/acp_tool_call.dart';
 import 'package:monkeyssh/presentation/widgets/acp_tool_call_group.dart';
 import 'package:monkeyssh/presentation/widgets/acp_tool_chrome.dart';
 import 'package:monkeyssh/presentation/widgets/acp_turn_recovery_banner.dart';
 import 'package:monkeyssh/presentation/widgets/acp_unread_digest_bar.dart';
+import 'package:monkeyssh/presentation/widgets/agent_tool_icon.dart';
 
 Widget _wrap(Widget child, {double width = 360, double textScale = 1}) =>
     MaterialApp(
@@ -126,6 +128,40 @@ void main() {
       expect(tester.getSize(group).height, tester.getSize(thought).height);
     },
   );
+
+  testWidgets('subagent mark centers on the first model line at chat zoom', (
+    tester,
+  ) async {
+    for (final compact in [false, true]) {
+      for (final (scale, model, lines) in [
+        (0.75, 'Mini', 1),
+        (1.5, 'Long model name that wraps across lines', 2),
+      ]) {
+        await tester.pumpWidget(
+          _wrap(
+            AcpSubagentRow(
+              agent: AcpSubagentTranscriptEntry(
+                id: 'child',
+                launchToolCallId: 'launch',
+                entries: const [],
+                agentLabel: 'Codex',
+                modelLabel: model,
+              ),
+              compact: compact,
+              onTap: () {},
+            ),
+            textScale: scale,
+          ),
+        );
+        final mark = tester.getRect(find.byType(AgentToolIcon));
+        final label = tester.getRect(find.text('Codex · $model'));
+        expect(
+          mark.center.dy,
+          closeTo(label.top + label.height / (2 * lines), 0.5),
+        );
+      }
+    }
+  });
 
   testWidgets('a wrapped headline keeps the icon on its first line', (
     tester,

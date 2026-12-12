@@ -7,6 +7,7 @@ import '../../app/theme.dart';
 import '../../domain/models/terminal_theme.dart';
 import '../models/acp_timeline.dart';
 import 'acp_chat_typography.dart';
+import 'acp_tool_chrome.dart' show acpLineHeight;
 
 /// Renders token-usage and context-window metrics as unobtrusive, monospace
 /// session metadata.
@@ -146,7 +147,6 @@ class AcpUsageView extends StatelessWidget {
     final turnSummary = _formatTurnSummary();
     final rawModel = usage.modelLabel?.trim();
     final model = rawModel != null && rawModel.isNotEmpty ? rawModel : null;
-    final hasLeadingMetrics = stats.isNotEmpty || fraction != null;
     final hasPrimaryRow = usage.hasContextData || cost != null || model != null;
 
     if (!hasPrimaryRow && turnSummary == null) {
@@ -174,111 +174,89 @@ class AcpUsageView extends StatelessWidget {
       ?turnSummary,
     ];
 
-    Widget? primaryRow;
-    if (hasPrimaryRow) {
-      final icon = Icon(
-        Icons.data_usage_rounded,
-        size: 13,
-        color: scheme.onSurfaceVariant,
-      );
-      final trailingItems = <Widget>[
-        if (cost != null) Text(cost, style: labelStyle),
-        if (model != null) _buildModelBadge(theme, scheme, labelStyle, model),
-      ];
-      final Widget leadingCluster;
-      if (hasLeadingMetrics) {
-        final contextDetails = <Widget>[
-          icon,
-          if (stats.isNotEmpty) Text(stats, style: labelStyle),
-          if (fraction != null) ...[
-            SizedBox(
-              width: 48,
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(2),
-                child: LinearProgressIndicator(
-                  value: fraction,
-                  minHeight: 4,
-                  backgroundColor: scheme.outlineVariant,
-                  valueColor: AlwaysStoppedAnimation<Color>(scheme.primary),
-                ),
-              ),
-            ),
-            Text('${(fraction * 100).round()}%', style: labelStyle),
-          ],
-        ];
-        if (trailingItems.isEmpty && trailing != null) {
-          contextDetails.last = withTrailing(contextDetails.last);
-        }
-        leadingCluster = Wrap(
-          crossAxisAlignment: WrapCrossAlignment.center,
-          spacing: FluttyTheme.spacingXs,
-          children: contextDetails,
-        );
-      } else if (trailingItems.isNotEmpty) {
-        final first = trailingItems.removeAt(0);
-        final leadingDetail = trailingItems.isEmpty && trailing != null
-            ? withTrailing(first)
-            : first;
-        leadingCluster = Row(
-          mainAxisSize: MainAxisSize.min,
-          spacing: FluttyTheme.spacingXs,
-          children: [
-            icon,
-            Flexible(child: leadingDetail),
-          ],
-        );
-      } else {
-        leadingCluster = trailing != null ? withTrailing(icon) : icon;
-      }
-
-      if (trailingItems.isNotEmpty && trailing != null) {
-        trailingItems.last = withTrailing(trailingItems.last);
-      }
-
-      primaryRow = Wrap(
-        crossAxisAlignment: WrapCrossAlignment.center,
-        spacing: FluttyTheme.spacingSm,
-        runSpacing: FluttyTheme.spacingXs,
-        children: [leadingCluster, ...trailingItems],
-      );
-    }
-
-    final Widget content;
-    if (primaryRow != null && turnSummary != null) {
-      content = Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisSize: MainAxisSize.min,
-        spacing: FluttyTheme.spacingXs,
-        children: [
-          primaryRow,
-          Text(turnSummary, style: labelStyle),
-        ],
-      );
-    } else if (primaryRow != null) {
-      content = primaryRow;
-    } else {
-      content = Row(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        spacing: FluttyTheme.spacingXs,
-        children: [
-          Padding(
-            padding: const EdgeInsets.only(top: 1),
-            child: Icon(
-              Icons.data_usage_rounded,
-              size: 13,
-              color: scheme.onSurfaceVariant,
+    final contextDetails = <Widget>[
+      if (stats.isNotEmpty) Text(stats, style: labelStyle),
+      if (fraction != null) ...[
+        SizedBox(
+          width: 48,
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(2),
+            child: LinearProgressIndicator(
+              value: fraction,
+              minHeight: 4,
+              backgroundColor: scheme.outlineVariant,
+              valueColor: AlwaysStoppedAnimation<Color>(scheme.primary),
             ),
           ),
-          Flexible(child: withTrailing(Text(turnSummary!, style: labelStyle))),
-        ],
-      );
+        ),
+        Text('${(fraction * 100).round()}%', style: labelStyle),
+      ],
+    ];
+    final extras = <Widget>[
+      if (cost != null) Text(cost, style: labelStyle),
+      if (model != null) _buildModelBadge(theme, scheme, labelStyle, model),
+    ];
+    final lastGroup = extras.isEmpty ? contextDetails : extras;
+    if (lastGroup.isNotEmpty) {
+      lastGroup.last = withTrailing(lastGroup.last);
+    }
+    final rows = <Widget>[
+      if (lastGroup.isNotEmpty)
+        Wrap(
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: FluttyTheme.spacingSm,
+          runSpacing: FluttyTheme.spacingXs,
+          children: [
+            if (contextDetails.isNotEmpty)
+              Wrap(
+                crossAxisAlignment: WrapCrossAlignment.center,
+                spacing: FluttyTheme.spacingXs,
+                children: contextDetails,
+              ),
+            ...extras,
+          ],
+        ),
+    ];
+    if (turnSummary != null) {
+      final turn = Text(turnSummary, style: labelStyle);
+      rows.add(rows.isEmpty ? withTrailing(turn) : turn);
     }
 
+    // Keep the icon in its own column. Wrapped metrics and the last turn
+    // both start under the first number, even on a narrow screen.
+    const iconSize = 13.0;
+    final icon = SizedBox(
+      height: math.max(iconSize, acpLineHeight(context, labelStyle)),
+      child: Center(
+        child: Icon(
+          Icons.data_usage_rounded,
+          size: iconSize,
+          color: scheme.onSurfaceVariant,
+        ),
+      ),
+    );
     return Semantics(
       container: true,
       label: semanticParts.join(', '),
-      child: content,
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        spacing: FluttyTheme.spacingXs,
+        children: [
+          icon,
+          if (rows.isNotEmpty)
+            Flexible(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                spacing: FluttyTheme.spacingXs,
+                children: rows,
+              ),
+            )
+          else
+            ?trailing,
+        ],
+      ),
     );
   }
 }
