@@ -6,6 +6,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:uuid/uuid.dart';
 
+import '../domain/models/acp_elicitation.dart';
 import '../domain/models/acp_session_keys.dart';
 import '../domain/models/acp_session_state.dart';
 import '../domain/models/connection_attention.dart';
@@ -59,11 +60,11 @@ AgentActivitySummary summarizeAgentActivity({
     final prefs = connectedHosts[hostId];
     if (prefs == null) return;
     if (pending > 0) {
-      if (!prefs.agentAttention) return;
+      if (!prefs.allows(HostNotificationKind.agentAttention)) return;
       waiting.add(location);
       requests += pending;
     } else {
-      if (!prefs.agentFinished) return;
+      if (!prefs.allows(HostNotificationKind.agentFinished)) return;
       working.add(location);
     }
     if (observedAt != null) onBridgeObservation?.call(observedAt);
@@ -142,11 +143,20 @@ AgentActivitySummary summarizeAgentActivity({
     final local = <String>{};
     final detached = <String, AcpSessionKey>{};
     final waitingHere = <String>{};
+    final questions = <String>{};
+    final browserSteps = <String>{};
     var localDecisions = 0;
     var localWrites = 0;
     for (final session in forks) {
       final key = session.key;
       final sessionId = key.acpSessionId;
+      if (session.remoteWriter != null ||
+          session.status == AcpConnectionStatus.reconnecting) {
+        // Neither a retained card nor a stale host poll can make this
+        // device the owner of a read-only or reconnecting chat.
+        local.add(sessionId);
+        continue;
+      }
       final reason = acpSessionWaitingReason(
         session,
         bridge: bridge,
@@ -165,14 +175,35 @@ AgentActivitySummary summarizeAgentActivity({
         continue;
       }
       local.add(sessionId);
-      if (reason != null) {
-        final decisions =
-            session.pendingPermissions.length +
-            session.pendingElicitations.length;
-        localDecisions += decisions;
+      if (reason != null || session.awaitingElicitations.isNotEmpty) {
+        localDecisions += session.pendingPermissions.length;
         localWrites += session.pendingWrites.length;
-        final count = decisions + session.pendingWrites.length;
-        add(hostId, chat(key), pending: count > 0 ? count : 1);
+        var count =
+            session.pendingPermissions.length + session.pendingWrites.length;
+
+        // Request-scoped questions are mirrored across forks. URL consent
+        // enters the awaiting registry before its pending RPC is removed,
+        // so both phases share one bridge-local identity.
+        for (final question in session.pendingElicitations) {
+          if (!questions.add(question.requestKey)) continue;
+          localDecisions++;
+          final urlId = _urlId(question.request);
+          if (urlId != null && !browserSteps.add(urlId)) {
+            continue;
+          }
+          count++;
+        }
+        // Once answered, a browser step is still actionable locally but
+        // cannot offset a sibling's unanswered request on the host.
+        for (final step in session.awaitingElicitations) {
+          if (browserSteps.add(step.elicitationId)) count++;
+        }
+        if (count > 0) {
+          add(hostId, chat(key), pending: count);
+        } else if (reason == AttentionReason.signIn ||
+            reason == AttentionReason.blocked) {
+          add(hostId, chat(key), pending: 1);
+        }
       } else if (nativeTurnState(session: session) == NativeTurnState.running) {
         add(hostId, chat(key));
       }
@@ -213,7 +244,7 @@ AgentActivitySummary summarizeAgentActivity({
       final missing = decisions > 0
           ? decisions - localDecisions
           : bridge.pendingRequestCount - localDecisions - localWrites;
-      if (missing > 0 && (!attached || candidates.isNotEmpty)) {
+      if (missing > 0 && (local.isEmpty || candidates.isNotEmpty)) {
         addRemote(candidates.values.singleOrNull, pending: missing);
         // With no per-request fork ID we cannot safely attribute a busy
         // turn to a different session than the one waiting.
@@ -285,6 +316,9 @@ final _heartbeatProvider = StreamProvider.autoDispose<int>(
   (ref) => Stream.periodic(_refreshInterval, (tick) => tick),
 );
 
+String? _urlId(AcpElicitationRequest request) =>
+    request is AcpUrlElicitation ? request.elicitationId : null;
+
 AgentActivityReport _observe(Ref ref, AgentActivityReport? previous) {
   final auth = ref.watch(authStateProvider);
   if (auth == AuthState.unknown ||
@@ -310,12 +344,18 @@ AgentActivityReport _observe(Ref ref, AgentActivityReport? previous) {
         if (active.getSession(entry.key) case final session?)
           if (!session.isClosing && !isAppReviewDemoSession(session)) session,
   ];
+  final hostIds = connections.map((s) => s.hostId).toSet();
   final prefs = <int, HostNotificationPrefs>{
-    for (final hostId in connections.map((s) => s.hostId).toSet())
+    for (final hostId in hostIds)
       if (ref.watch(hostNotificationPrefsProvider(hostId)).asData?.value
           case final settings?)
-        if (settings.agentAttention || settings.agentFinished) hostId: settings,
+        if (settings.allows(HostNotificationKind.agentAttention) ||
+            settings.allows(HostNotificationKind.agentFinished))
+          hostId: settings,
   };
+  // A temporary mute can expire without a database event. Recheck policy
+  // locally, even if every host is muted and there's no active report.
+  if (visible && prefs.length < hostIds.length) ref.watch(_heartbeatProvider);
   if (prefs.isEmpty) return AgentActivityReport(_empty);
 
   final manager = ref.watch(acpSessionManagerProvider);
@@ -323,8 +363,14 @@ AgentActivityReport _observe(Ref ref, AgentActivityReport? previous) {
     acpSessionManagerStateProvider.select(
       (value) => AcpSessionsDigest([
         for (final session
-            in value.asData?.value.sessions ?? manager.state.sessions)
-          AcpSessionsDigest.coreFields(session),
+            in value.asData?.value.sessions ?? manager.state.sessions) ...[
+          (AcpSessionsDigest.coreFields(session), session.remoteWriter != null),
+          // Equal-length replacements can change cross-fork deduplication.
+          // Only compare opaque identities, never URLs or prompt contents.
+          for (final question in session.pendingElicitations)
+            (question.requestKey, _urlId(question.request)),
+          for (final step in session.awaitingElicitations) step.elicitationId,
+        ],
       ]),
     ),
   );

@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:clock/clock.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -8,6 +9,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/app/agent_live_activity.dart';
+import 'package:monkeyssh/domain/models/acp_elicitation.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/host_notifications.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
@@ -25,6 +27,36 @@ import 'package:monkeyssh/presentation/providers/connection_attention_provider.d
 import '../support/fake_acp_session_manager.dart';
 
 class _Client extends Mock implements SSHClient {}
+
+// The underlying switches stay enabled while delivery is silenced.
+class _MutedPrefs extends HostNotificationPrefs {
+  const _MutedPrefs(this.until);
+
+  final DateTime until;
+
+  @override
+  bool allows(HostNotificationKind kind, {DateTime? now}) =>
+      !(now ?? clock.now()).isBefore(until) && super.allows(kind);
+}
+
+AcpAwaitingElicitation _browser(String id) => AcpAwaitingElicitation(
+  elicitationId: id,
+  url: 'https://example.test/private-step',
+  acceptedAt: DateTime(2026),
+);
+
+AcpSessionState _heldElsewhere(AcpSessionState session) => session.copyWith(
+  attached: false,
+  transportState: MonkeyMuxAcpTransportState(
+    status: MonkeyMuxAcpTransportStatus.heldElsewhere,
+    bridgeId: 'bridge-1',
+    lastDeliveredSequence: 0,
+    writer: MonkeyMuxAcpRemoteWriter(
+      lastActiveAt: DateTime(2026),
+      leaseLost: true,
+    ),
+  ),
+);
 
 class _Auth extends AuthStateNotifier {
   @override
@@ -205,6 +237,127 @@ void main() {
     },
   );
 
+  test(
+    'browser steps count once alongside permissions and bridge decisions',
+    () {
+      final browser = working.copyWith(awaitingElicitations: [_browser('one')]);
+      final two = _summary(
+        sessions: [
+          browser.copyWith(
+            awaitingElicitations: [_browser('one'), _browser('two')],
+          ),
+        ],
+      );
+      expect(two.requests, 2);
+      expect(two.running, 0);
+      expect(Uri.parse(two.location!).queryParameters['s'], 'session-1');
+
+      final mixed = _summary(
+        sessions: [
+          browser.copyWith(pendingPermissions: [_permission('p')]),
+        ],
+        bridges: [_bridge('bridge-1', pending: 1, decisions: 1, clients: 1)],
+      );
+      expect(mixed.requests, 2);
+      expect(mixed.running, 0);
+      expect(mixed.location, two.location);
+      // Accepted URL steps are no longer pending RPCs. A sibling's
+      // outstanding permission must not be subtracted as a duplicate.
+      final sibling = _summary(
+        sessions: [browser],
+        bridges: [
+          _bridge(
+            'bridge-1',
+            primary: 'other',
+            pending: 1,
+            decisions: 1,
+            clients: 1,
+          ),
+        ],
+      );
+      expect(sibling.requests, 2);
+      expect(sibling.location, isNull);
+    },
+  );
+
+  test('browser consent overlap and mirrored forks represent one decision', () {
+    final pending = AcpSessionElicitation(
+      requestKey: 'url-question',
+      requestedAt: DateTime(2026),
+      request: const AcpUrlElicitation(
+        message: 'private',
+        scope: AcpElicitationScope.request(1),
+        elicitationId: 'shared',
+        url: 'https://example.test/private-step',
+      ),
+    );
+    final accepting = working.copyWith(
+      pendingElicitations: [pending],
+      awaitingElicitations: [_browser('shared')],
+    );
+    final other = accepting.copyWith(key: fakeAcpKey(acpSessionId: 'other'));
+    for (final sessions in [
+      [accepting],
+      [accepting, other],
+      [other.copyWith(pendingElicitations: []), accepting],
+    ]) {
+      final summary = _summary(sessions: sessions);
+      expect(summary.requests, 1);
+      expect(summary.running, 0);
+    }
+    expect(
+      _summary(
+        sessions: [
+          accepting,
+          accepting.copyWith(key: fakeAcpKey(bridgeId: 'other')),
+        ],
+      ).requests,
+      2,
+    );
+  });
+
+  test(
+    'browser steps obey ownership, live status and effective mute policy',
+    () {
+      final browser = working.copyWith(awaitingElicitations: [_browser('one')]);
+      final held = _heldElsewhere(browser);
+      expect(held.remoteWriter, isNotNull);
+      expect(
+        _summary(sessions: [held], bridges: [_bridge('bridge-1', pending: 1)]),
+        (running: 0, requests: 0, location: null),
+      );
+      for (final status in [
+        AcpConnectionStatus.detached,
+        AcpConnectionStatus.reconnecting,
+        AcpConnectionStatus.closed,
+      ]) {
+        expect(_summary(sessions: [browser.copyWith(status: status)]), (
+          running: 0,
+          requests: 0,
+          location: null,
+        ));
+      }
+      expect(
+        _summary(
+          sessions: [browser],
+          prefs: const HostNotificationPrefs(agentAttention: false),
+        ),
+        (running: 0, requests: 0, location: null),
+      );
+      final prefs = _MutedPrefs(clock.now().add(const Duration(minutes: 1)));
+      expect(
+        _summary(
+          sessions: [
+            browser,
+            working.copyWith(key: fakeAcpKey(bridgeId: 'other')),
+          ],
+          prefs: prefs,
+        ),
+        (running: 0, requests: 0, location: null),
+      );
+    },
+  );
+
   test('busy references identify the right fork and preserve ambiguity', () {
     final a = fakeAcpSession(
       key: fakeAcpKey(acpSessionId: 'a'),
@@ -380,7 +533,14 @@ void main() {
         calls.add(call);
         return null;
       });
-      final summary = _summary(sessions: [waiting]);
+      final summary = _summary(
+        sessions: [
+          working.copyWith(
+            pendingPermissions: [_permission('p')],
+            awaitingElicitations: [_browser('private-id')],
+          ),
+        ],
+      );
       final report = AgentActivityReport(summary);
       debugDefaultTargetPlatformOverride = TargetPlatform.android;
       await report.publish();
@@ -561,6 +721,82 @@ void main() {
     },
   );
 
+  testWidgets(
+    'browser-only updates re-evaluate the digest and effective mute',
+    (tester) async {
+      final auth = _Auth();
+      final enabled = _Enabled();
+      final one = working.copyWith(awaitingElicitations: [_browser('one')]);
+      final fork = one.copyWith(key: fakeAcpKey(acpSessionId: 'fork'));
+      final manager = FakeAcpSessionManager(sessions: [one]);
+      addTearDown(manager.dispose);
+      final prefs = _MutedPrefs(clock.now().add(const Duration(minutes: 1)));
+      final container =
+          ProviderContainer(
+              overrides: [
+                authStateProvider.overrideWith(() => auth),
+                agentLiveActivityEnabledProvider.overrideWith(() => enabled),
+                liveActivitiesAvailableProvider.overrideWith((_) async => true),
+                activeSessionsProvider.overrideWith(_Connections.new),
+                acpSessionManagerProvider.overrideWithValue(manager),
+                hostNotificationPrefsProvider(1)
+                    .overrideWith((_) => Stream.value(prefs)),
+                connectionBridgeListerProvider.overrideWithValue(
+                  (_) async => [_bridge('bridge-1', pending: 1)],
+                ),
+              ],
+            )
+            ..read(authStateProvider)
+            ..read(agentLiveActivityEnabledProvider);
+      auth.current = AuthState.notConfigured;
+      enabled.current = true;
+      final subscription = container.listen(
+        agentActivityReportProvider,
+        (_, _) {},
+      );
+      await tester.pump(Duration.zero);
+      expect(subscription.read().summary.requests, 0);
+      expect(subscription.read().tapId, isNull);
+      expect(container.read(activityBridgeReportsProvider.exists), isFalse);
+
+      // The mute can expire without the preferences stream emitting a row.
+      await tester.pump(const Duration(minutes: 1));
+      expect(subscription.read().summary.requests, 1);
+      expect(subscription.read().summary.running, 0);
+      expect(subscription.read().tapId, isNotNull);
+
+      Future<void> update(List<AcpSessionState> sessions, int requests) async {
+        manager.emit(AcpSessionManagerState(sessions: sessions));
+        await tester.pump(Duration.zero);
+        expect(subscription.read().summary.requests, requests);
+      }
+
+      await update([
+        one.copyWith(awaitingElicitations: [_browser('one'), _browser('two')]),
+      ], 2);
+      await update([one], 1);
+      await update([one, fork], 1);
+      // Same list lengths, but the second ID now names a different step.
+      await update([
+        one,
+        fork.copyWith(awaitingElicitations: [_browser('two')]),
+      ], 2);
+      expect(subscription.read().tapId, isNull);
+      await update([working], 0);
+      expect(subscription.read().summary.running, 1);
+
+      // The host still reports a request. Changing only the input lease
+      // must withdraw the local target before the next bridge poll.
+      final detached = one.copyWith(attached: false);
+      await update([detached], 1);
+      expect(subscription.read().tapId, isNotNull);
+      await update([_heldElsewhere(detached)], 0);
+      expect(subscription.read().tapId, isNull);
+      await update([detached], 1);
+      container.dispose();
+    },
+  );
+
   testWidgets('opt-in, OS permission, auth and connection gate updates', (
     tester,
   ) async {
@@ -615,7 +851,14 @@ void main() {
     );
     await tester.pump(Duration.zero);
     expect(reports.last, same(first));
-    manager.emit(AcpSessionManagerState(sessions: [waiting]));
+    final one = working.copyWith(awaitingElicitations: [_browser('one')]);
+    manager.emit(
+      AcpSessionManagerState(
+        sessions: [
+          one.copyWith(pendingPermissions: [_permission('p')]),
+        ],
+      ),
+    );
     await tester.pump(Duration.zero);
     expect(reports.last.summary.requests, 2);
     expect(reports.last.protect, isTrue);
