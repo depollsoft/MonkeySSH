@@ -314,13 +314,11 @@ class _WhenClosedRow extends ConsumerWidget {
       contentPadding: EdgeInsets.zero,
       leading: icon,
       title: title,
-      subtitle: Text(
-        push.busy
-            ? 'Turning on…'
-            : failure != null
-            ? pushSetupFailureMessage(failure)
-            : 'Push is off on this device',
-      ),
+      subtitle: push.busy
+          ? const Text('Turning on…')
+          : failure != null
+          ? PushSetupFailureText(failure)
+          : const Text('Push is off on this device'),
       trailing: TextButton(
         onPressed: !push.loaded || push.busy
             ? null

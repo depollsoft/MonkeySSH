@@ -666,11 +666,11 @@ The endpoint is `https://us-central1-monkeyssh.cloudfunctions.net/pushNotify`.
   (`FirebaseMessagingInstallationIdEnabled` in `Info.plist`,
   `firebase_messaging_installation_id_enabled` in `AndroidManifest.xml`), so
   FCM registers the Firebase Installation ID and the token APIs are disabled.
-  `test/app/push_native_config_test.dart` pins these keys.
-- **Opt in:** request notification permission, activate App Check, register
-  with FCM (`register()` reports the FID through `onRegistered`), create the
-  X25519 key pair and the host reference key in secure
-  storage, call `registerPushDevice` with a limited-use App Check token, and
+  `test/app/push_native_config_cases.dart` pins these keys.
+- **Opt in:** request notification permission, enable FCM auto-init, wait
+  for APNs on iOS, register with FCM (`register()` reports the FID through
+  `onRegistered`), create the X25519 key pair and the host reference key in secure
+  storage, activate App Check, call `registerPushDevice` with a limited-use token, and
   store the device id, the ticket and when it was issued. If push is still on
   from a run whose keys the app could not read at start (a keychain error, say),
   hosts may hold tickets for that FID, so the opt-in first deletes the Firebase
@@ -877,6 +877,38 @@ The endpoint is `https://us-central1-monkeyssh.cloudfunctions.net/pushNotify`.
   never raises an existing channel's importance, so the app deletes it and
   creates the new id. A message naming a channel the app has not created shows
   on the manifest default, `agent-attention`.
+
+### Diagnosing iOS registration
+
+An installation can exist before anyone asks for push. The user turns it on
+in Settings → Notifications or in a MonkeyMux host's notification settings.
+Local alerts use the same system permission, so a previous denial can block
+push without another prompt. Opening iOS Settings does not opt the user in.
+After allowing notifications, retry the switch if it was off. For an existing
+opt-in, returning to MonkeySSH checks permission without prompting.
+
+In a diagnostics-enabled build, look for these `push` events in Settings →
+Diagnostics. Use the stage and status fields only. Never collect tokens, IDs,
+tickets, notification contents or raw errors.
+
+| Event | What to check |
+| --- | --- |
+| `permission_result`, `opt_in_failed` | OS decision and the step that stopped setup. A build without Firebase initialization hides the switch. Check `firebase_initialization_failed` if it is missing. |
+| `installation_failed` | `permission_check` reads current authorization. `apns` means the Apple token was unavailable. FlutterFire requests APNs when auto-init turns on and once per launch while enabled. If the token is missing the app reissues the request once after five seconds of polling and stops after ten seconds of polling. |
+| `installation_failed` at `fcm_register` or `fcm_callback` | The native call and its FID event must both finish within 30 seconds. A cached FID alone cannot establish APNs readiness. |
+| `app_check_failed` | Distinguish provider activation from limited-use attestation. Debug uses the debug provider. Distribution uses App Attest with DeviceCheck fallback on unsupported devices. |
+| `callable_failed` | Check transport, HTTP rejection (including App Check rejection), or a malformed success response. |
+| `fcm_check_failed`, `ticket_refresh_failed`, `ticket_refreshed` | A failed check of a current ticket retries on a foreground sync after a minute. A failed renewal keeps the keys and retries with backoff. After permission denial the app checks again when it returns to the foreground. |
+| `opt_in`, `host_register` | Device setup succeeded. Check that the intended MonkeyMux session attached, the event kind is enabled and presence allows a push. |
+
+For a release check, compare the signed app's bundle ID, team, Firebase plist,
+production `aps-environment` and production App Attest entitlement for each
+flavor. Private IPAs can be re-signed with profile entitlements. Verify on a
+physical device with a fresh opt-in, a return after revoking and restoring
+permission, a restart, and an alert while the app is closed. Simulator tests
+and accepted sends cannot verify APNs credentials, attestation on a particular
+device, notification display or user uptake. Installation, registration and
+send totals include repeats and measure different operations.
 
 ### iOS notification service extension
 

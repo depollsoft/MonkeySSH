@@ -2,14 +2,30 @@
 
 import 'dart:async';
 
+import 'package:firebase_app_check/firebase_app_check.dart';
 import 'package:firebase_core/firebase_core.dart';
+import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/domain/services/app_permission_service.dart';
 import 'package:monkeyssh/domain/services/push/push_messaging_gateway.dart';
 
 import '../../../helpers/permission_channel_test_helper.dart';
+import '../../../helpers/recording_diagnostics_logger.dart';
+
+class _Messaging extends Mock implements FirebaseMessaging {}
+
+class _NotificationSettings extends Mock implements NotificationSettings {}
+
+class _AppCheck extends Mock implements FirebaseAppCheck {}
+
+// FirebaseApp has a private constructor. The gateway reads only its options.
+// ignore: avoid_implementing_value_types
+class _App extends Mock implements FirebaseApp {}
 
 /// Registers tests for PushMessagingGateway and App Check failure fields.
 void registerDomainServicesPushMessagingGatewayTests() {
@@ -84,6 +100,201 @@ void registerDomainServicesPushMessagingGatewayTests() {
         });
       });
     }
+
+    group('iOS push registration', () {
+      const sensitive = 'never-log-this-value';
+      late _Messaging messaging;
+      late _NotificationSettings settings;
+      late StreamController<String> registrations;
+      late FirebasePushMessagingGateway gateway;
+      late RecordingDiagnosticsLogger log;
+
+      setUp(() {
+        debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+        messaging = _Messaging();
+        settings = _NotificationSettings();
+        registrations = StreamController<String>.broadcast();
+        log = RecordingDiagnosticsLogger();
+        gateway = FirebasePushMessagingGateway(
+          messaging: messaging,
+          diagnosticsLog: log,
+        );
+        when(messaging.getNotificationSettings)
+            .thenAnswer((_) async => settings);
+        when(() => settings.authorizationStatus)
+            .thenReturn(AuthorizationStatus.authorized);
+        when(messaging.getAPNSToken).thenAnswer((_) async => sensitive);
+        when(() => messaging.setAutoInitEnabled(true)).thenAnswer((_) async {});
+        when(() => messaging.onRegistered)
+            .thenAnswer((_) => registrations.stream);
+      });
+      tearDown(() async {
+        debugDefaultTargetPlatformOverride = null;
+        expect(registrations.hasListener, isFalse);
+        await registrations.close();
+        for (final event in log.events) {
+          expect(event.searchableText, isNot(contains(sensitive)));
+        }
+      });
+
+      Matcher failsWith(PushSetupFailure failure) => throwsA(
+        isA<PushSetupException>().having((e) => e.failure, 'failure', failure),
+      );
+
+      test(
+        'revoked permission blocks APNs and FCM without prompting',
+        () async {
+          when(() => settings.authorizationStatus)
+              .thenReturn(AuthorizationStatus.denied);
+          await expectLater(
+            gateway.registerInstallation(),
+            failsWith(PushSetupFailure.permissionDenied),
+          );
+          verify(messaging.getNotificationSettings).called(1);
+          verifyNoMoreInteractions(messaging);
+          expect(log.events.single.fields['stage'], 'permission_check');
+        },
+      );
+
+      // Run the poll and timeout timers on the next turn. Stream events
+      // and subscription cancellation still use the normal microtask queue.
+      Future<String?> registerWithoutWaiting() => runZoned(
+        gateway.registerInstallation,
+        zoneSpecification: ZoneSpecification(
+          createTimer: (_, parent, zone, duration, callback) =>
+              parent.createTimer(zone, Duration.zero, callback),
+        ),
+      );
+
+      test('one APNs retry can recover before FCM registration', () async {
+        when(() => settings.authorizationStatus)
+            .thenReturn(AuthorizationStatus.provisional);
+        var ready = false;
+        when(messaging.getAPNSToken)
+            .thenAnswer((_) async => ready ? sensitive : null);
+        when(() => messaging.setAutoInitEnabled(true)).thenAnswer((_) async {
+          ready = true;
+        });
+        when(messaging.register).thenAnswer((_) async {
+          expect(ready, isTrue);
+          registrations.add(sensitive);
+        });
+        expect(await registerWithoutWaiting(), sensitive);
+        verify(() => messaging.setAutoInitEnabled(true)).called(1);
+        expect(log.events.single.message, 'apns_retry');
+      });
+
+      test('missing APNs token never reaches FCM', () async {
+        when(messaging.getAPNSToken).thenAnswer((_) async => '');
+        await expectLater(
+          registerWithoutWaiting(),
+          failsWith(PushSetupFailure.apnsUnavailable),
+        );
+        verifyNever(messaging.register);
+        verify(() => messaging.setAutoInitEnabled(true)).called(1);
+        expect(log.events.last.fields['stage'], 'apns');
+      });
+
+      for (final stage in ['fcm_register', 'fcm_callback']) {
+        test('bounds a stalled $stage and cancels the listener', () async {
+          when(messaging.register).thenAnswer((_) async {
+            if (stage == 'fcm_register') {
+              registrations.add(sensitive);
+              await Completer<void>().future;
+            }
+          });
+          await expectLater(
+            registerWithoutWaiting(),
+            throwsA(
+              isA<PushSetupException>().having(
+                (error) => error.fcmRegistered,
+                'FCM confirmed',
+                isTrue,
+              ),
+            ),
+          );
+          expect(log.events.single.fields['stage'], stage);
+        });
+      }
+
+      test(
+        'a stream error before native completion is handled and redacted',
+        () async {
+          when(messaging.register).thenAnswer((_) async {
+            registrations.addError(
+              FirebaseException(
+                plugin: 'firebase_messaging',
+                code: sensitive,
+                message: sensitive,
+              ),
+            );
+            await Completer<void>().future;
+          });
+          await expectLater(
+            gateway.registerInstallation(),
+            failsWith(PushSetupFailure.tokenUnavailable),
+          );
+          expect(log.events.single.fields['code'], 'unknown');
+        },
+      );
+
+      test('separates App Check failure from a rejected callable without logging data', () async {
+        final check = _AppCheck();
+        final app = _App();
+        when(() => app.options).thenReturn(
+          const FirebaseOptions(
+            apiKey: sensitive,
+            appId: sensitive,
+            messagingSenderId: sensitive,
+            projectId: 'test',
+          ),
+        );
+        when(() => check.app).thenReturn(app);
+        when(
+          () => check.activate(
+            providerAndroid: const AndroidDebugProvider(),
+            providerApple: const AppleDebugProvider(),
+          ),
+        ).thenAnswer((_) async {});
+        when(() => check.setTokenAutoRefreshEnabled(false))
+            .thenAnswer((_) async {});
+        when(check.getLimitedUseToken).thenThrow(
+          FirebaseException(
+            plugin: 'firebase_app_check',
+            code: sensitive,
+            message: sensitive,
+          ),
+        );
+        gateway = FirebasePushMessagingGateway(
+          diagnosticsLog: log,
+          appCheck: check,
+          httpClient: MockClient(
+            (request) async => http.Response(sensitive, 401),
+          ),
+        );
+        Future<PushRegistration> register() => gateway.register(
+          fid: sensitive,
+          platform: 'ios',
+          deviceId: sensitive,
+        );
+        await expectLater(
+          register(),
+          failsWith(PushSetupFailure.appCheckFailed),
+        );
+        expect(log.events.single.fields['stage'], 'attestation');
+        expect(log.events.single.fields['code'], 'unknown');
+        when(check.getLimitedUseToken).thenAnswer((_) async => sensitive);
+        await expectLater(
+          register(),
+          failsWith(PushSetupFailure.registrationFailed),
+        );
+        expect(log.events.last.fields, {
+          'stage': 'rejected',
+          'httpStatus': 401,
+        });
+        verify(check.getLimitedUseToken).called(2);
+      });
+    });
 
     group('registerForFid', () {
       const timeout = Duration(seconds: 30);

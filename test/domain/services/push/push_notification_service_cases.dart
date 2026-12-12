@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:drift/native.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/data/database/database.dart';
@@ -25,6 +26,7 @@ const _deviceId = 'pX7cQe2LrV0sNw4yJk9aTg';
 class _FakeGateway implements PushMessagingGateway {
   bool permission = true;
   String? fid = _fid;
+  Exception? installationError;
   Exception? registerError;
   Exception? unregisterError;
   Exception? deleteError;
@@ -64,6 +66,7 @@ class _FakeGateway implements PushMessagingGateway {
   Future<String?> registerInstallation() async {
     calls.add('registerInstallation');
     await registrationGate?.future;
+    if (installationError case final error?) throw error;
     return fid;
   }
 
@@ -534,6 +537,132 @@ void registerDomainServicesPushPushNotificationServiceTests() {
         expect(h.gateway.calls, ['autoInit:false', 'deleteInstallation']);
       },
     );
+
+    group('iOS registration', () {
+      setUp(() => debugDefaultTargetPlatformOverride = TargetPlatform.iOS);
+      tearDown(() => debugDefaultTargetPlatformOverride = null);
+
+      test(
+        'an incomplete opt-in retires a confirmed FCM registration',
+        () async {
+          await h.start();
+          h.gateway.installationError = const PushSetupException(
+            PushSetupFailure.tokenUnavailable,
+            fcmRegistered: true,
+          );
+          expect(
+            await h.controller.enable(),
+            PushSetupFailure.tokenUnavailable,
+          );
+          expect(h.state.enabled, isFalse);
+          expect(
+            h.gateway.calls,
+            containsAllInOrder(['autoInit:false', 'unregisterInstallation']),
+          );
+          expect(h.gateway.registrations, isEmpty);
+          expect(h.secrets.values, isEmpty);
+          h.expectLogsClean();
+        },
+      );
+
+      void resume() {
+        h.controller.reportVisibility(foreground: false);
+        h.controller.reportVisibility(foreground: true);
+      }
+
+      test(
+        'a failed check retries without spending another attestation',
+        () async {
+          await h.start();
+          await h.controller.enable();
+          h.gateway
+            ..calls.clear()
+            ..installationError = const PushSetupException(
+              PushSetupFailure.tokenUnavailable,
+            );
+          resume();
+          await pumpEventQueue();
+          expect(h.state.enabled, isTrue);
+          expect(h.state.failure, PushSetupFailure.tokenUnavailable);
+          expect(h.gateway.calls, ['registerInstallation']);
+          h.gateway.installationError = null;
+          await h.controller.syncNow();
+          await pumpEventQueue();
+          expect(h.gateway.calls, hasLength(1));
+
+          h.now = h.now.add(pushRegistrationRetryInterval);
+          await h.controller.syncNow();
+          await pumpEventQueue();
+          expect(h.gateway.calls, [
+            'registerInstallation',
+            'registerInstallation',
+          ]);
+          expect(h.state.failure, isNull);
+          expect(h.gateway.registrations, hasLength(1));
+          h.expectLogsClean();
+        },
+      );
+
+      test(
+        'a resumed weekly renewal respects backoff and keeps its ticket',
+        () async {
+          await h.start();
+          await h.controller.enable();
+          final saved = Map.of(h.secrets.values);
+          h.now = h.now.add(pushTicketRefreshAge);
+          h.gateway.registerError = const PushSetupException(
+            PushSetupFailure.appCheckFailed,
+          );
+          resume();
+          await pumpEventQueue();
+          resume();
+          await pumpEventQueue();
+
+          expect(h.gateway.registrations, hasLength(2));
+          expect(h.secrets.values, saved);
+          expect(h.state.enabled, isTrue);
+          expect(h.state.failure, PushSetupFailure.appCheckFailed);
+          expect(
+            h.logger.events
+                .singleWhere(
+                  (event) => event.message == 'ticket_refresh_failed',
+                )
+                .fields['failure'],
+            'appCheckFailed',
+          );
+
+          h.gateway.registerError = null;
+          h.now = h.now.add(pushRegistrationRetryInterval);
+          await h.controller.syncNow();
+          await pumpEventQueue();
+          expect(h.gateway.registrations, hasLength(3));
+          expect(h.state.failure, isNull);
+          h.expectLogsClean();
+        },
+      );
+
+      test('revoked permission recovers on return without prompting', () async {
+        await h.start();
+        await h.controller.enable();
+        h.gateway
+          ..calls.clear()
+          ..installationError = const PushSetupException(
+            PushSetupFailure.permissionDenied,
+          );
+        resume();
+        await pumpEventQueue();
+        expect(h.state.failure, PushSetupFailure.permissionDenied);
+        expect(h.state.enabled, isTrue);
+        h.gateway.installationError = null;
+        resume();
+        await pumpEventQueue();
+        expect(h.state.failure, isNull);
+        expect(h.gateway.calls, [
+          'registerInstallation',
+          'registerInstallation',
+        ]);
+      });
+    });
 
     test('a missing FID is reported and cleaned up', () async {
       h.gateway.fid = null;

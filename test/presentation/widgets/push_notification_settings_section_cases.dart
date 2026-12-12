@@ -9,6 +9,8 @@ import 'package:monkeyssh/domain/services/push/push_notification_service.dart';
 import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
 import 'package:monkeyssh/presentation/widgets/push_notification_settings_section.dart';
 
+import '../../helpers/permission_channel_test_helper.dart';
+
 class _FakeController extends PushNotificationController {
   _FakeController(this.initial);
 
@@ -171,6 +173,37 @@ void registerPresentationWidgetsPushNotificationSettingsSectionTests() {
       final icon = tester.widget<Icon>(find.byIcon(Icons.error_outline));
       expect(icon.semanticLabel, 'Error');
     });
+
+    for (final enabled in [false, true]) {
+      testWidgets(
+        'iOS permission recovery preserves opt-in (enabled=$enabled)',
+        (tester) async {
+          final calls = answerPermissionChannel((_) async => true);
+          final controller = await _pump(
+            tester,
+            available: true,
+            state: PushNotificationState(
+              available: true,
+              loaded: true,
+              enabled: enabled,
+              failure: PushSetupFailure.permissionDenied,
+            ),
+          );
+          expect(calls, isEmpty);
+          if (enabled) {
+            final testTile = find.byKey(const ValueKey('push-settings-test'));
+            expect(tester.widget<ListTile>(testTile).enabled, isFalse);
+          }
+          await tester.tap(find.text('Open Settings'));
+          await tester.pumpAndSettle();
+          expect(calls.map((call) => call.method), ['openAppSettings']);
+          expect(controller.calls, isEmpty);
+          final tile = find.byKey(const ValueKey('push-settings-enabled'));
+          expect(tester.widget<SwitchListTile>(tile).value, enabled);
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+      );
+    }
 
     testWidgets('hosts can be turned off one by one', (tester) async {
       final controller = await _pump(
