@@ -8054,7 +8054,7 @@ class _SessionController {
       final timeline = refused && messageId != null
           ? _timelineBuilder.removeLocalUserPrompt(messageId)
           : _timelineBuilder.snapshot();
-      final mapped = _mapClientError(failure!);
+      final mapped = _mapPromptError(failure!);
       if (running || justEnded) {
         if (running) _stopDetachedTurnMonitor();
         _backgroundWork.endAgentTurn();
@@ -15043,15 +15043,20 @@ class _SessionController {
     }
     final limit = classifyAcpUsageLimit(error.message, error.data);
     if (limit == null) return mapped;
+    // Capture the failed turn before a pre-admission rejection restores
+    // the prior transcript model. Do not offer for a different selection.
+    final selected = resolveAcpSessionModel(
+      providerId: _key.providerId,
+      configOptions: _state.configOptions,
+      modelState: _state.modelState,
+    );
+    final active = _state.activeModel;
+    if (active != null && selected != null && !active.sameModelAs(selected)) {
+      return mapped;
+    }
     final target = acpResetTarget(
       providerId: _key.providerId,
-      model:
-          _state.activeModel ??
-          resolveAcpSessionModel(
-            providerId: _key.providerId,
-            configOptions: _state.configOptions,
-            modelState: _state.modelState,
-          ),
+      model: active ?? selected,
       limit: limit,
     );
     if (target == null) return mapped;

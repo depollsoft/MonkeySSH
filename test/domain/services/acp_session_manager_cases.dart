@@ -4839,6 +4839,53 @@ void registerDomainServicesAcpSessionManagerTests() {
         },
       );
 
+      test('a bridge-queued usage refusal keeps the failed model scope through rollback', () async {
+        final started = await manager.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.claudeAgent,
+          cwd: '/repo',
+        );
+        final key = (started as AcpSessionLaunchStarted).key;
+        final server = connector.servers[key.bridgeId]!;
+        AcpSessionState current() => manager.state.byKeyValue(key.value)!;
+        server.pushUpdate(key.acpSessionId, {
+          'sessionUpdate': 'config_option_update',
+          'configOptions': [
+            {
+              'type': 'select',
+              'id': 'model',
+              'category': 'model',
+              'name': 'Model',
+              'currentValue': 'claude-fable-5-2',
+              'options': [
+                {'value': 'claude-fable-5-2', 'name': 'Fable 5.2'},
+              ],
+            },
+          ],
+        });
+        await _pump();
+        server.pushNotification(kAcpPeerPromptMethod, {
+          'sessionId': key.acpSessionId,
+          'requestId': 'quota-request',
+          'queueId': 'quota-queued',
+          'prompt': [
+            {'type': 'text', 'text': 'Queued prompt'},
+          ],
+        });
+        await _pump();
+        expect(current().activeModel?.id, 'claude-fable-5-2');
+        server.pushNotification(kAcpQueueDoneMethod, {
+          'sessionId': key.acpSessionId,
+          'id': 'quota-queued',
+          'requestId': 'quota-request',
+          'error': {'code': -32000, 'message': 'Weekly Fable limit reached'},
+        });
+        await _pump();
+        expect(current().promptStatus, AcpPromptStatus.idle);
+        expect(current().error?.resetTarget?.limit, AcpUsageLimit.fable);
+        expect(current().error?.resetTarget?.fableVersion, '5.2');
+      });
+
       test('clears a stale prompt error when the next prompt starts', () async {
         final transientConnector = _FakeConnector(
           serverFactory: (_, _) =>

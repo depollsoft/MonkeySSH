@@ -2244,7 +2244,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       }
       if (session != null &&
           previousSession?.key == session.key &&
-          previousSession?.activeModel == session.activeModel &&
+          // The rejected turn may roll activeModel back in this very
+          // update. The actual selection must still match the failed turn.
           session.error?.resetTarget != null &&
           !selectionChanged &&
           _usageTickerEnabled &&
@@ -2695,15 +2696,24 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                                 text: 'handing off to $agent',
                                 gutter: gutter,
                               ),
-                            if (composerVisible &&
-                                !_search.isOpen &&
-                                !hasVisiblePendingCard &&
-                                !hasTerminalDisconnect &&
-                                session.remoteWriter == null &&
-                                session.attached &&
-                                session.status == AcpConnectionStatus.ready &&
-                                session.promptStatus == AcpPromptStatus.idle)
-                              ?_buildUsageReset(session, gutter),
+                            // Search can temporarily cover the offer. Keep its
+                            // single recheck and expiry tied to the failed turn.
+                            if (_usageFailure case final failure?)
+                              Offstage(
+                                key: ObjectKey(failure.revision),
+                                offstage:
+                                    !composerVisible ||
+                                    _search.isOpen ||
+                                    hasVisiblePendingCard ||
+                                    hasTerminalDisconnect ||
+                                    session.remoteWriter != null ||
+                                    !session.attached ||
+                                    session.status !=
+                                        AcpConnectionStatus.ready ||
+                                    session.promptStatus !=
+                                        AcpPromptStatus.idle,
+                                child: _buildUsageReset(session, gutter),
+                              ),
                             if (_outdatedRestartOffer(session) case final offer?
                                 when composerVisible &&
                                     !_search.isOpen &&

@@ -682,6 +682,41 @@ void main() {
     },
   );
 
+  testWidgets(
+    'transcript search preserves the usage offer deadline and read budget',
+    (tester) async {
+      final chat = await pumpResetChat(tester);
+      chat.emit(chat.failed);
+      await tester.pumpAndSettle();
+      expect(find.text('Review'), findsOneWidget);
+      await tester.pump(const Duration(minutes: 4));
+      await tester.tap(findTooltip('Search chat'));
+      await tester.pumpAndSettle();
+      expect(find.text('Review'), findsNothing);
+      await tester.tap(
+        find.byKey(const ValueKey('acp-transcript-search-close')),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Review'), findsOneWidget);
+      expect(chat.reader.reads, 1);
+      await tester.pump(const Duration(minutes: 1, seconds: 1));
+      await tester.pumpAndSettle();
+      expect(find.text('Review'), findsNothing);
+      expect(chat.reader.reads, 1);
+    },
+  );
+
+  testWidgets(
+    'usage errors survive a rejected turn restoring its previous transcript model',
+    (tester) async {
+      final chat = await pumpResetChat(tester, modelPicker: true);
+      chat.emit(chat.failed.copyWith(clearActiveModel: true));
+      await tester.pumpAndSettle();
+      expect(chat.reader.reads, 1);
+      expect(find.text('Review'), findsOneWidget);
+    },
+  );
+
   testWidgets('background usage failures never replay as foreground offers', (
     tester,
   ) async {

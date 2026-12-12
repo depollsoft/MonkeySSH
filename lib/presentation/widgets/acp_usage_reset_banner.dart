@@ -108,10 +108,14 @@ class _AcpUsageResetBannerState extends ConsumerState<AcpUsageResetBanner> {
         return;
       }
       final deadline = [
-        now.add(agentUsageRefreshInterval(target.tool)),
+        widget.failedAt.add(agentUsageRefreshInterval(target.tool)),
         ?offer.expiresAt,
         ?offer.exhausted?.resetsAt,
       ].reduce((a, b) => a.isBefore(b) ? a : b);
+      if (!deadline.isAfter(now)) {
+        widget.onDismiss();
+        return;
+      }
       _expiry = Timer(deadline.difference(now), widget.onDismiss);
       setState(() => _offer = offer);
     } on Object {
