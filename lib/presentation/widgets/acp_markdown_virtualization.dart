@@ -1,4 +1,3 @@
-import 'package:flutter/foundation.dart';
 import 'package:markdown/markdown.dart' as md;
 
 import 'acp_markdown_data_images.dart';
@@ -164,7 +163,23 @@ String _promptPreviewText(md.Node node) {
   return node.children?.map(_promptPreviewText).join(separator) ?? '';
 }
 
-final _fenceOpenPattern = RegExp('^(`{3,}|~{3,})');
+final _fencePattern = RegExp('^ {0,3}(`{3,}|~{3,})');
+
+/// Tracks fenced code in both the editable draft and virtual transcript.
+/// A closing fence may be longer than its opener, but may have no info string.
+String? acpMarkdownFenceAfterLine(String line, String? current) {
+  final match = _fencePattern.firstMatch(line);
+  if (match == null) return current;
+  final marker = match[1]!;
+  if (current != null) {
+    return marker.startsWith(current) &&
+            line.substring(match.end).trim().isEmpty
+        ? null
+        : current;
+  }
+  if (marker.startsWith('`') && line.contains('`', match.end)) return null;
+  return marker;
+}
 
 /// Cached segmentation result that supports O(tail) incremental updates when
 /// text is appended to a streaming Markdown message.
@@ -407,23 +422,14 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
       pos = newline + 1;
     }
 
-    var isFenceLine = false;
-    _updateFenceState(
-      originalLine,
-      currentFence: fenceMarker,
-      onOpen: (marker, opening) {
-        if (current.length + originalLine.length > targetChars) flush();
-        fenceMarker = marker;
-        fenceOpening = opening;
-        isFenceLine = true;
-      },
-      onClose: () {
-        fenceMarker = null;
-        fenceOpening = null;
-        isFenceLine = true;
-      },
-    );
-    if (isFenceLine) {
+    final nextFence = acpMarkdownFenceAfterLine(originalLine, fenceMarker);
+    if (nextFence != fenceMarker) {
+      if (nextFence != null &&
+          current.length + originalLine.length > targetChars) {
+        flush();
+      }
+      fenceMarker = nextFence;
+      fenceOpening = nextFence == null ? null : originalLine.trim();
       // Fence delimiters stay atomic even when the requested budget is tiny.
       writeSource(originalLine);
       if (fenceMarker == null && current.length >= targetChars) flush();
@@ -519,24 +525,3 @@ bool _isWhitespace(int codeUnit) =>
     codeUnit == 0x0D;
 
 bool _isHighSurrogate(int codeUnit) => codeUnit >= 0xD800 && codeUnit <= 0xDBFF;
-
-void _updateFenceState(
-  String line, {
-  required String? currentFence,
-  required void Function(String marker, String opening) onOpen,
-  required VoidCallback onClose,
-}) {
-  final trimmed = line.trimLeft().trimRight();
-  if (trimmed.isEmpty) return;
-  if (currentFence != null) {
-    if (trimmed.startsWith(currentFence) &&
-        trimmed.substring(currentFence.length).trim().isEmpty) {
-      onClose();
-    }
-    return;
-  }
-  final match = _fenceOpenPattern.firstMatch(trimmed);
-  if (match == null) return;
-  final marker = match.group(1)!;
-  onOpen(marker, trimmed);
-}

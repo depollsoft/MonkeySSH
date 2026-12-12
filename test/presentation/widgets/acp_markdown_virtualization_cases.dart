@@ -74,6 +74,22 @@ void registerPresentationWidgetsAcpMarkdownVirtualizationTests() {
       expect(normalizeAcpMarkdownDataImages(source), source);
     });
 
+    for (final marker in ['```', '~~~']) {
+      test(
+        'a longer $marker closing fence ends code before the next prompt segment',
+        () {
+          final source =
+              '${marker}text\nexample\n$marker${marker[0]}\n**More prose**';
+          final chunks = splitAcpPromptForVirtualization(
+            source,
+            targetChars: 22,
+          ).chunks;
+          expect(chunks.last, '**More prose**');
+          expect(chunks.join(), source);
+        },
+      );
+    }
+
     test('bounds long literal text without changing pasted diagnostics', () {
       final source = List.generate(
         1200,
