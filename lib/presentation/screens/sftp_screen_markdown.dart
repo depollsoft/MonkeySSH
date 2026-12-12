@@ -118,13 +118,13 @@ extension _SftpScreenMarkdown on _SftpScreenState {
           },
           // The size the listing reported goes stale once the file is
           // edited; the editor checks what it reads.
-          edit: () => _editFromDocument(
+          edit: () => _editTextFile(
             SftpName(
               filename: file.filename,
               longname: '',
               attr: SftpFileAttrs(),
             ),
-            folder,
+            directory: folder,
           ),
           initialFragment: fragment,
           closeButton: !fromLink,
@@ -141,27 +141,6 @@ extension _SftpScreenMarkdown on _SftpScreenState {
       _markdownSessionCount = 0;
       _markdownImageCache.clear();
     }
-  }
-
-  /// Opens the editor from a rendered document. Returns whether it saved.
-  Future<bool> _editFromDocument(
-    SftpName file,
-    String directory, {
-    RemoteEditorPreviewBuilder? previewBuilder,
-  }) async {
-    // Saving could collide with a running batch, as in the browser.
-    if (_batchProgress case final progress?) {
-      _showMessage(
-        'Files open for editing once ${progress.verb.toLowerCase()} '
-        'finishes.',
-      );
-      return false;
-    }
-    return _editTextFile(
-      file,
-      directory: directory,
-      previewBuilder: previewBuilder,
-    );
   }
 
   /// Follows a link from [documentPath] to a file or folder on the host.
@@ -240,13 +219,10 @@ extension _SftpScreenMarkdown on _SftpScreenState {
           fromLink: true,
         );
       case SftpFileTapIntent.edit:
-        await _editFromDocument(
+        await _openTextFile(
           file,
-          directory,
-          previewBuilder: _htmlPreviewBuilder(
-            remotePath,
-            fragment: target.fragment,
-          ),
+          directory: directory,
+          fragment: target.fragment,
         );
     }
   }
