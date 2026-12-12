@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/app/theme.dart';
+import 'package:monkeyssh/domain/models/acp_usage_limit.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/models/agent_usage.dart';
 import 'package:monkeyssh/domain/models/monetization.dart';
@@ -14,12 +15,23 @@ import 'package:monkeyssh/domain/services/agent_management_service.dart';
 import 'package:monkeyssh/domain/services/monetization_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
+import 'package:monkeyssh/presentation/widgets/acp_usage_reset_banner.dart';
 import 'package:monkeyssh/presentation/widgets/agent_tool_icon.dart';
 import 'package:monkeyssh/presentation/widgets/agent_usage_rings.dart';
 import 'package:monkeyssh/presentation/widgets/agent_usage_rings_menu_item.dart';
 import 'package:monkeyssh/presentation/widgets/terminal_menu_style.dart';
 
-void main() => runApp(const UsageRingsFeaturePreview());
+const _fableLimit = bool.fromEnvironment('PREVIEW_FABLE_RESET');
+const _codexLimit = bool.fromEnvironment('PREVIEW_CODEX_RESET');
+
+void main() => runApp(
+  _codexLimit
+      ? const UsageRingsFeaturePreview(
+          tool: AgentLaunchTool.codex,
+          codexUsedPercent: 100,
+        )
+      : const UsageRingsFeaturePreview(),
+);
 
 class UsageRingsFeaturePreview extends StatefulWidget {
   const UsageRingsFeaturePreview({
@@ -42,6 +54,7 @@ class _UsageRingsFeaturePreviewState extends State<UsageRingsFeaturePreview> {
   final session = _Session();
   final menu = MenuController();
   bool expanded = false;
+  bool showFailure = _codexLimit || _fableLimit;
 
   @override
   void dispose() {
@@ -102,7 +115,11 @@ class _UsageRingsFeaturePreviewState extends State<UsageRingsFeaturePreview> {
                 ),
                 const SizedBox(height: 16),
                 Text(
-                  'Reading connection state…',
+                  _fableLimit
+                      ? 'Weekly Fable limit reached.'
+                      : _codexLimit
+                      ? 'Usage limit reached.'
+                      : 'Reading connection state…',
                   style: TextStyle(
                     fontFamily: 'JetBrains Mono',
                     color: scheme.onSurfaceVariant,
@@ -174,6 +191,7 @@ class _UsageRingsFeaturePreviewState extends State<UsageRingsFeaturePreview> {
                   child: Text(billing.pro ? 'Preview: Pro' : 'Preview: Free'),
                 ),
                 MenuAnchor(
+                  childFocusNode: TerminalMenuStyles.anchorFocusNode,
                   controller: menu,
                   style: TerminalMenuStyles.menuStyle(context),
                   menuChildren: [
@@ -222,6 +240,31 @@ class _UsageRingsFeaturePreviewState extends State<UsageRingsFeaturePreview> {
                           const Padding(
                             padding: EdgeInsets.all(16),
                             child: Text('MonkeyMux windows'),
+                          ),
+                        if (showFailure)
+                          Padding(
+                            padding: const EdgeInsets.all(8),
+                            child: AcpUsageResetBanner(
+                              key: const ValueKey('preview-failed-turn'),
+                              failedAt: DateTime.now(),
+                              session: session,
+                              isCurrent: () => mounted && showFailure,
+                              onDismiss: () =>
+                                  setState(() => showFailure = false),
+                              target: _fableLimit
+                                  ? const (
+                                      tool: AgentLaunchTool.claudeCode,
+                                      account: 'Claude',
+                                      limit: AcpUsageLimit.fable,
+                                      fableVersion: null,
+                                    )
+                                  : const (
+                                      tool: AgentLaunchTool.codex,
+                                      account: 'Codex',
+                                      limit: AcpUsageLimit.weekly,
+                                      fableVersion: null,
+                                    ),
+                            ),
                           ),
                         bar,
                       ],
@@ -273,16 +316,45 @@ class _Preference extends ShowUsageRingsNotifier {
 
 class _Reader extends Fake implements AgentManagementService {
   _Reader(this.codexUsedPercent);
-  final double codexUsedPercent;
+  double codexUsedPercent;
+
+  @override
+  Future<AgentResetOutcome> consumeUsageReset(
+    SshSession session,
+    String usageId,
+    String key,
+  ) async {
+    codexUsedPercent = 0;
+    return AgentResetOutcome.reset;
+  }
 
   @override
   Future<AgentUsage?> readUsageForTool(
     SshSession session,
     AgentLaunchTool tool, {
     bool Function()? shouldContinue,
+    bool forceRefresh = false,
   }) async => AgentUsage(
     status: AgentUsageStatus.available,
     checkedAt: DateTime.now(),
+    claudeResetsByAccount: {
+      if (_fableLimit)
+        'Claude': [
+          ClaudeResetGrant(
+            kind: ClaudeResetKind.fable,
+            count: 1,
+            clears: const {'fable', 'session'},
+            key: 'fable',
+            expiresAt: DateTime.now().add(const Duration(days: 2)),
+          ),
+        ],
+    },
+    resetCredits: tool == AgentLaunchTool.codex && codexUsedPercent >= 100
+        ? 2
+        : null,
+    resetKey: tool == AgentLaunchTool.codex && codexUsedPercent >= 100
+        ? 'preview'
+        : null,
     windows: switch (tool) {
       AgentLaunchTool.codex => [
         AgentUsageWindow(label: 'Weekly', usedPercent: codexUsedPercent),
@@ -315,6 +387,8 @@ class _Reader extends Fake implements AgentManagementService {
         AgentUsageWindow(label: 'Vision · Pro', usedPercent: 75),
       ],
       _ => [
+        if (_fableLimit)
+          const AgentUsageWindow(label: 'Weekly · Fable', usedPercent: 100),
         AgentUsageWindow(
           label: '5 hours',
           usedPercent: 42,

@@ -86,7 +86,14 @@ Map<String, AgentUsage> parseAgentUsageOutput(
           );
         }
       }
-      final credits = _number(data['resetCredits']);
+      final credits = _count(data['resetCredits']);
+      final saved = data['resetCreditsByAccount'];
+      final savedClaude = data['claudeResetsByAccount'];
+      final resetKey = data['resetKey'];
+      final expires = data['resetExpiresAt'];
+      final expiry = expires is String
+          ? DateTime.tryParse(expires)?.toUtc()
+          : null;
       final retryAfter = _number(data['retryAfterSeconds']);
       final throttled =
           status == AgentUsageStatus.rateLimited ||
@@ -105,7 +112,40 @@ Map<String, AgentUsage> parseAgentUsageOutput(
                 Duration(seconds: retryAfter.clamp(1, 604800).ceil()),
               )
             : null,
-        resetCredits: credits != null && credits >= 0 ? credits.toInt() : null,
+        resetCredits: id == 'codex' ? credits : null,
+        resetKey:
+            id == 'codex' &&
+                (credits ?? 0) > 0 &&
+                resetKey is String &&
+                RegExp(r'^[a-f0-9]{64}$').hasMatch(resetKey) &&
+                (expires == null || expiry != null)
+            ? resetKey
+            : null,
+        resetExpiresAt: id == 'codex' ? expiry : null,
+        claudeResetsByAccount: {
+          if (id == 'claude' && data['claudeResets'] is List)
+            'Claude': _claudeGrants(
+              data['claudeResets'] as List<dynamic>,
+              direct: true,
+            ),
+          if (const {'pi', 'opencode', 'hermes'}.contains(id) &&
+              savedClaude is Map<String, dynamic>)
+            for (final entry in savedClaude.entries)
+              if (RegExp(r'^Anthropic( · Account [1-9][0-9]*)?$')
+                      .hasMatch(entry.key) &&
+                  entry.value is List<dynamic>)
+                entry.key: _claudeGrants(
+                  entry.value as List<dynamic>,
+                  direct: false,
+                ),
+        },
+        resetCreditsByAccount: {
+          if (saved is Map<String, dynamic>)
+            for (final entry in saved.entries)
+              if (RegExp(r'^OpenAI( Codex)?( · Account [1-9][0-9]*)?$')
+                  .hasMatch(entry.key))
+                entry.key: ?_count(entry.value),
+        },
       );
     } on Object {
       // Malformed records must not hide results from other providers.
@@ -116,3 +156,57 @@ Map<String, AgentUsage> parseAgentUsageOutput(
 
 double? _number(Object? value) =>
     value is num && value.isFinite ? value.toDouble() : null;
+
+int? _count(Object? value) =>
+    value is int && value >= 0 && value <= 9007199254740991 ? value : null;
+
+List<ClaudeResetGrant> _claudeGrants(
+  List<dynamic> rows, {
+  required bool direct,
+}) {
+  final grants = <ClaudeResetGrant>[];
+  const allowed = {'session', 'weekly', 'fable', 'opus', 'sonnet'};
+  for (final row in rows) {
+    if (row is! Map<String, dynamic>) continue;
+    final kind = ClaudeResetKind.values
+        .where((k) => k.name == row['kind'])
+        .firstOrNull;
+    final count = _count(row['count']);
+    final scopes = row['clears'];
+    if (kind == null ||
+        count == null ||
+        count == 0 ||
+        scopes is! List<dynamic> ||
+        scopes.isEmpty ||
+        !scopes.every(allowed.contains)) {
+      continue;
+    }
+    final clears = scopes.cast<String>().toSet();
+    final valid = switch (kind) {
+      ClaudeResetKind.session =>
+        clears.length == 1 && clears.contains('session'),
+      ClaudeResetKind.weekly =>
+        clears.contains('weekly') && !clears.contains('session'),
+      ClaudeResetKind.full => clears.containsAll({'weekly', 'session'}),
+      ClaudeResetKind.fable =>
+        clears.contains('fable') &&
+            clears.every(const {'fable', 'session'}.contains),
+    };
+    final raw = row['expiresAt'];
+    final expiry = raw is String ? DateTime.tryParse(raw)?.toUtc() : null;
+    if (!valid || (raw != null && expiry == null)) continue;
+    final key = row['key'];
+    grants.add(
+      ClaudeResetGrant(
+        kind: kind,
+        count: count,
+        clears: clears,
+        expiresAt: expiry,
+        key: direct && key is String && RegExp(r'^[a-f0-9]{64}$').hasMatch(key)
+            ? key
+            : null,
+      ),
+    );
+  }
+  return grants;
+}

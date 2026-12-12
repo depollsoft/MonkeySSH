@@ -32,6 +32,9 @@ import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_session_workspace.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
+import 'package:monkeyssh/domain/models/acp_usage_limit.dart';
+import 'package:monkeyssh/domain/models/agent_catalog.dart';
+import 'package:monkeyssh/domain/models/agent_usage.dart';
 import 'package:monkeyssh/domain/models/git_working_tree.dart';
 import 'package:monkeyssh/domain/models/host_agent_features.dart';
 import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
@@ -41,6 +44,7 @@ import 'package:monkeyssh/domain/models/terminal_themes.dart';
 import 'package:monkeyssh/domain/services/acp_concurrency_policy.dart';
 import 'package:monkeyssh/domain/services/acp_handoff_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
+import 'package:monkeyssh/domain/services/agent_management_service.dart';
 import 'package:monkeyssh/domain/services/git_working_tree_service.dart';
 import 'package:monkeyssh/domain/services/host_agent_features_service.dart';
 import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
@@ -472,7 +476,221 @@ Future<void> _openComposer(WidgetTester tester) async {
   await tester.pumpAndSettle();
 }
 
+class _UsageReader extends Fake implements AgentManagementService {
+  int reads = 0;
+  int writes = 0;
+  AgentUsage? cached;
+  Completer<AgentResetOutcome>? pendingWrite;
+
+  @override
+  Future<AgentUsage?> readUsageForTool(
+    SshSession session,
+    AgentLaunchTool tool, {
+    bool Function()? shouldContinue,
+    bool forceRefresh = false,
+  }) async {
+    reads++;
+    expect(tool, AgentLaunchTool.codex);
+    expect(forceRefresh, isTrue);
+    if (cached != null) return cached;
+    return const AgentUsage(
+      status: AgentUsageStatus.available,
+      resetKey: 'credit',
+      resetCredits: 1,
+      windows: [AgentUsageWindow(label: 'Weekly', usedPercent: 100)],
+    );
+  }
+
+  @override
+  Future<AgentResetOutcome> consumeUsageReset(
+    SshSession session,
+    String usageId,
+    String key,
+  ) async {
+    writes++;
+    if (pendingWrite != null) return pendingWrite!.future;
+    return AgentResetOutcome.reset;
+  }
+}
+
 void main() {
+  Future<
+    ({
+      _UsageReader reader,
+      AcpSessionState session,
+      AcpSessionState failed,
+      void Function(AcpSessionState) emit,
+    })
+  >
+  pumpResetChat(WidgetTester tester) async {
+    FluttyTheme.debugUseSystemFonts = true;
+    addTearDown(() => FluttyTheme.debugUseSystemFonts = false);
+    final key = fakeAcpKey(providerId: AcpBuiltinProviderIds.codex);
+    final session = fakeAcpSession(
+      key: key,
+      providerLabel: 'Codex',
+      timeline: fakeAcpTimeline('Started'),
+    );
+    final reader = _UsageReader();
+    final manager = FakeAcpSessionManager(sessions: [session]);
+    await tester.pumpWidget(
+      _wrap(
+        manager,
+        routeKey: key,
+        hasActiveSshSession: true,
+        connectOnMount: false,
+        overrides: [agentManagementServiceProvider.overrideWithValue(reader)],
+      ),
+    );
+    await tester.pump();
+    const error = AcpSessionError(
+      kind: AcpSessionErrorKind.protocol,
+      message: 'Usage limit reached',
+      resetTarget: (
+        tool: AgentLaunchTool.codex,
+        account: 'Codex',
+        limit: AcpUsageLimit.weekly,
+        fableVersion: null,
+      ),
+    );
+    return (
+      reader: reader,
+      session: session,
+      failed: session.copyWith(error: error),
+      emit: (state) => manager.emit(AcpSessionManagerState(sessions: [state])),
+    );
+  }
+
+  testWidgets('background usage failures never replay as foreground offers', (
+    tester,
+  ) async {
+    final chat = await pumpResetChat(tester);
+    for (final state in [
+      AppLifecycleState.inactive,
+      AppLifecycleState.hidden,
+      AppLifecycleState.paused,
+    ]) {
+      tester.binding.handleAppLifecycleStateChanged(state);
+    }
+    chat.emit(chat.failed);
+    await tester.pump();
+    for (final state in [
+      AppLifecycleState.hidden,
+      AppLifecycleState.inactive,
+      AppLifecycleState.resumed,
+    ]) {
+      tester.binding.handleAppLifecycleStateChanged(state);
+    }
+    await tester.pumpAndSettle();
+    expect(chat.reader.reads, 0);
+    expect(find.text('Review'), findsNothing);
+  });
+
+  testWidgets(
+    'a cached pre-failure usage check gets one delayed refresh while current',
+    (tester) async {
+      final chat = await pumpResetChat(tester);
+      final nearLimit = AgentUsage(
+        status: AgentUsageStatus.available,
+        checkedAt: DateTime.now().subtract(const Duration(seconds: 5)),
+        resetCredits: 1,
+        windows: const [AgentUsageWindow(label: 'Weekly', usedPercent: 99)],
+      );
+      chat.reader.cached = nearLimit;
+      chat.emit(chat.failed);
+      await tester.pumpAndSettle();
+      expect(chat.reader.reads, 1);
+      expect(find.text('Review'), findsNothing);
+      await tester.pump(const Duration(seconds: 15));
+      expect(chat.reader.reads, 1);
+      chat.reader.cached = null;
+      await tester.pump(const Duration(seconds: 15));
+      await tester.pumpAndSettle();
+      expect(chat.reader.reads, 2);
+      expect(find.text('Review'), findsOneWidget);
+      chat.emit(chat.session);
+      await tester.pumpAndSettle();
+      chat.reader.cached = nearLimit;
+      chat.emit(chat.failed);
+      await tester.pumpAndSettle();
+      chat.emit(chat.session);
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(seconds: 45));
+      expect(chat.reader.reads, 3);
+      chat.emit(chat.failed);
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(seconds: 45));
+      await tester.pump(const Duration(seconds: 45));
+      expect(chat.reader.reads, 5);
+    },
+  );
+
+  testWidgets(
+    'usage reload survives dismissing a pending reset with no rings',
+    (tester) async {
+      final chat = await pumpResetChat(tester);
+      final pending = chat.reader.pendingWrite = Completer<AgentResetOutcome>();
+      chat.emit(chat.failed);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Review'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Use 1 reset'));
+      await tester.pumpAndSettle();
+      expect(chat.reader.writes, 1);
+      await tester.tap(findTooltip('Dismiss reset offer'));
+      await tester.pumpAndSettle();
+      pending.complete(AgentResetOutcome.unknown);
+      await tester.pumpAndSettle();
+      expect(chat.reader.reads, 2);
+      expect(find.text('Review'), findsNothing);
+      expect(find.textContaining('confirm the reset'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'a failed usage-limited chat turn offers one dismissible reset without replaying older errors',
+    (tester) async {
+      final (:reader, :session, :failed, :emit) = await pumpResetChat(tester);
+      emit(
+        session.copyWith(
+          error: const AcpSessionError(
+            kind: AcpSessionErrorKind.protocol,
+            message: 'Rate limited',
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(reader.reads, 0);
+      emit(failed);
+      await tester.pumpAndSettle();
+      expect(reader.reads, 1);
+      expect(find.text('Review'), findsOneWidget);
+      await tester.tap(find.text('Review'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
+      await tester.tap(findTooltip('Dismiss reset offer'));
+      await tester.pumpAndSettle();
+      emit(failed.copyWith(title: 'Changed'));
+      await tester.pumpAndSettle();
+      expect(find.text('Review'), findsNothing);
+      expect(reader.reads, 1);
+      expect(reader.writes, 0);
+      emit(session);
+      await tester.pumpAndSettle();
+      emit(failed);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Review'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Use 1 reset'));
+      await tester.pumpAndSettle();
+      expect(reader.writes, 1);
+      expect(find.text('Review'), findsNothing);
+      // One read per failed turn and one after redemption.
+      expect(reader.reads, 3);
+    },
+  );
+
   testWidgets(
     'parent summary and bottom list open the same live subagent window',
     (tester) async {

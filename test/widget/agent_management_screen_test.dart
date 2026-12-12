@@ -15,6 +15,7 @@ import 'package:monkeyssh/presentation/screens/agent_management_screen.dart';
 import 'package:monkeyssh/presentation/widgets/monkey_terminal_view.dart';
 
 import '../helpers/mocks.dart';
+import '../helpers/tooltip_finder.dart';
 
 class _MockAgentManagementService extends Mock
     implements AgentManagementService {}
@@ -241,6 +242,154 @@ void main() {
           service.refreshAll(session, onDiscovered: any(named: 'onDiscovered')),
     ).called(1);
   });
+
+  testWidgets(
+    'Claude usage offers only a matching Fable reset and confirms the selected kind',
+    (tester) async {
+      final deadline = DateTime.now().add(const Duration(days: 1));
+      var spent = false;
+      when(() => service.consumeUsageReset(session, 'claude', 'fable'))
+          .thenAnswer((_) async {
+            spent = true;
+            return AgentResetOutcome.reset;
+          });
+      when(
+        () => service.readUsage(
+          session,
+          any(),
+          forceRefresh: any(named: 'forceRefresh'),
+          shouldContinue: any(named: 'shouldContinue'),
+          onUpdate: any(named: 'onUpdate'),
+        ),
+      ).thenAnswer(
+        (_) async => {
+          'cli:claude': AgentUsage(
+            status: AgentUsageStatus.available,
+            claudeResetsByAccount: {
+              'Claude': [
+                const ClaudeResetGrant(
+                  kind: ClaudeResetKind.weekly,
+                  count: 2,
+                  clears: {'weekly'},
+                  key: 'weekly',
+                ),
+                if (!spent)
+                  ClaudeResetGrant(
+                    kind: ClaudeResetKind.fable,
+                    count: 1,
+                    clears: {'session', 'fable'},
+                    key: 'fable',
+                    expiresAt: deadline,
+                  ),
+              ],
+            },
+            windows: [
+              const AgentUsageWindow(label: 'Weekly', usedPercent: 38),
+              AgentUsageWindow(
+                label: 'Weekly · Fable',
+                usedPercent: spent ? 0 : 100,
+              ),
+            ],
+          ),
+        },
+      );
+      await pumpScreen(tester);
+      expect(find.text('1 Fable reset available'), findsOneWidget);
+      expect(find.text('2 Weekly resets available'), findsOneWidget);
+      expect(find.text('Use reset'), findsOneWidget);
+      await tester.ensureVisible(find.text('Use reset'));
+      await tester.tap(find.text('Use reset'));
+      await tester.pumpAndSettle();
+      expect(find.text('Use a Fable reset?'), findsOneWidget);
+      expect(find.textContaining('your last Fable reset'), findsOneWidget);
+      expect(find.textContaining('5-hour allowance'), findsOneWidget);
+      expect(find.textContaining('Reset expires'), findsOneWidget);
+      expect(spent, isFalse);
+      await tester.tap(find.text('Use 1 reset'));
+      await tester.pumpAndSettle();
+      verify(() => service.consumeUsageReset(session, 'claude', 'fable'))
+          .called(1);
+      expect(find.text('1 Fable reset available'), findsNothing);
+      expect(find.text('2 Weekly resets available'), findsOneWidget);
+      expect(find.text('Use reset'), findsNothing);
+      await tester.ensureVisible(
+        find.byKey(const ValueKey('agent-details-cli:claude')),
+      );
+      await tester.tap(find.byKey(const ValueKey('agent-details-cli:claude')));
+      await tester.pumpAndSettle();
+      expect(find.text('Use reset'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'an exhausted account offers a reset, waits for confirmation and re-reads usage',
+    (tester) async {
+      runtimes = [
+        AgentRuntimeInfo(
+          definition: agentCliRuntimeDefinitions.firstWhere(
+            (d) => d.id == 'cli:codex',
+          ),
+          status: AgentRuntimeStatus.installed,
+          executablePath: '/bin/codex',
+        ),
+      ];
+      final pending = Completer<AgentResetOutcome>();
+      when(() => service.consumeUsageReset(session, 'codex', 'chosen'))
+          .thenAnswer((_) => pending.future);
+      when(
+        () => service.readUsage(
+          session,
+          any(),
+          forceRefresh: any(named: 'forceRefresh'),
+          shouldContinue: any(named: 'shouldContinue'),
+          onUpdate: any(named: 'onUpdate'),
+        ),
+      ).thenAnswer(
+        (_) async => {
+          'cli:codex': AgentUsage(
+            status: AgentUsageStatus.available,
+            resetCredits: pending.isCompleted ? 1 : 2,
+            resetKey: pending.isCompleted ? null : 'chosen',
+            windows: [
+              AgentUsageWindow(
+                label: 'Weekly',
+                usedPercent: pending.isCompleted ? 0 : 100,
+                resetsAt: DateTime.now().add(const Duration(days: 1)),
+              ),
+            ],
+          ),
+        },
+      );
+      await pumpScreen(tester);
+      expect(find.text('2 resets available'), findsOneWidget);
+      await tester.tap(findTooltip('Dismiss reset offer'));
+      await tester.pumpAndSettle();
+      expect(find.text('2 resets available'), findsOneWidget);
+      expect(find.text('Use reset'), findsNothing);
+      await tester.tap(find.byKey(const ValueKey('agent-details-cli:codex')));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('Use reset'));
+      await tester.tap(find.text('Use reset'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Scheduled refill'), findsOneWidget);
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
+      verifyNever(() => service.consumeUsageReset(session, 'codex', any()));
+      await tester.tap(find.text('Use reset'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Use 1 reset'));
+      await pumpFrames(tester);
+      expect(find.text('Resetting…'), findsOneWidget);
+      expect(refreshHandler(tester), isNull);
+      pending.complete(AgentResetOutcome.reset);
+      await tester.pumpAndSettle();
+      verify(() => service.consumeUsageReset(session, 'codex', 'chosen'))
+          .called(1);
+      expect(find.text('1 reset available'), findsOneWidget);
+      expect(find.text('Use reset'), findsNothing);
+      expect(find.textContaining('100% remaining'), findsOneWidget);
+    },
+  );
 
   testWidgets('usage loads independently and refreshes with runtime checks', (
     tester,

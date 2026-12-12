@@ -122,6 +122,113 @@ void main() {
         '__monkeyssh_usage__={"id":"claude","status":"available","windows":[{"label":"Weekly","usedPercent":25}]}';
 
     test(
+      'Claude usage reset commands target only Claude and respect cooldowns',
+      () async {
+        final client = MockSshClient();
+        final session = _remoteSession(client);
+        final service = _unlockedManagementService(_MockDiscovery());
+        final key = 'e' * 64;
+        final commands = <String>[];
+        when(() => client.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((invocation) async {
+              final command = invocation.positionalArguments.first as String;
+              commands.add(command);
+              if (command.contains(key)) {
+                return _execOutput('__monkeyssh_reset__=cooldown');
+              }
+              return _execOutput(
+                '__monkeyssh_usage__=${jsonEncode({
+                  'id': 'claude',
+                  'status': 'available',
+                  'claudeResets': [
+                    {
+                      'count': 1,
+                      'kind': 'weekly',
+                      'clears': ['weekly'],
+                      'key': key,
+                    },
+                  ],
+                  'windows': [
+                    {'label': 'Weekly', 'usedPercent': 100},
+                  ],
+                })}',
+              );
+            });
+        await service.readUsage(session, [runtime]);
+        expect(
+          await service.consumeUsageReset(session, 'pi', key),
+          AgentResetOutcome.changed,
+        );
+        expect(
+          await service.consumeUsageReset(session, 'claude', key),
+          AgentResetOutcome.cooldown,
+        );
+        expect(commands, hasLength(2));
+        expect(
+          commands.last,
+          contains(
+            base64.encode(utf8.encode(jsonEncode({'claude': '/bin/claude'}))),
+          ),
+        );
+        final refreshed = await service.readUsage(session, [
+          runtime,
+        ], forceRefresh: true);
+        expect(refreshed['cli:claude']!.isRateLimited, isTrue);
+        expect(commands, hasLength(2));
+      },
+    );
+
+    test('a reset requires the originating session, serializes writes and refreshes Codex only', () async {
+      final client = MockSshClient();
+      final session = _remoteSession(client);
+      final service = _unlockedManagementService(_MockDiscovery());
+      final codex = AgentRuntimeInfo(
+        definition: agentCliRuntimeDefinitions.firstWhere(
+          (d) => d.id == 'cli:codex',
+        ),
+        status: AgentRuntimeStatus.installed,
+        executablePath: '/bin/codex',
+      );
+      final key = 'd' * 64;
+      final calls = <String>[];
+      final pending = Completer<SSHSession>();
+      when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
+        call,
+      ) async {
+        final command = call.positionalArguments.first as String;
+        calls.add(command);
+        if (command.contains(key)) return pending.future;
+        if (calls.length == 1) {
+          return _execOutput(
+            '$quota\n__monkeyssh_usage__={"id":"codex","status":"available","resetCredits":2,"resetKey":"$key","windows":[{"label":"Weekly","usedPercent":100}]}',
+          );
+        }
+        return _execOutput(
+          '__monkeyssh_usage__={"id":"codex","status":"available","resetCredits":1,"windows":[{"label":"Weekly","usedPercent":0}]}',
+        );
+      });
+      final runtimes = [runtime, codex];
+      await service.readUsage(session, runtimes);
+      expect(
+        await service.consumeUsageReset(_remoteSession(client), 'codex', key),
+        AgentResetOutcome.changed,
+      );
+      final action = service.consumeUsageReset(session, 'codex', key);
+      expect(
+        await service.consumeUsageReset(session, 'codex', key),
+        AgentResetOutcome.changed,
+      );
+      final refreshed = service.readUsage(session, runtimes);
+      pending.complete(_execOutput('__monkeyssh_reset__=reset'));
+      expect(await action, AgentResetOutcome.reset);
+      final after = await refreshed;
+      expect(after['cli:codex']!.resetCredits, 1);
+      expect(after['cli:claude']!.windows.single.usedPercent, 25);
+      expect(calls, hasLength(3));
+      expect(calls.where((command) => command.contains(key)), hasLength(1));
+    });
+
+    test(
       'cachedState returns the last probe with its session quotas',
       () async {
         final client = MockSshClient();

@@ -207,6 +207,66 @@ test('Codex uses all buckets without duplicating the legacy bucket', () => {
   assert.equal(result.resetCredits, 2);
 });
 
+const {consumeCodexReset} = require('../../assets/scripts/agent_usage_probe.cjs');
+const bank = {
+  rateLimits: {primary: {usedPercent: 100, windowDurationMins: 300}},
+  rateLimitResetCredits: {availableCount: 2, credits: [
+    {id: 'SECRET-later', resetType: 'codexRateLimits', status: 'available', expiresAt: null},
+    {id: 'SECRET-first', resetType: 'codexRateLimits', status: 'available', expiresAt: 4102444800},
+  ]},
+};
+test('Codex only binds a live, available banked reset for a partially spent main limit', () => {
+  const result = codexUsage(bank);
+  assert.match(result.resetKey, /^[a-f0-9]{64}$/);
+  assert.equal(result.resetExpiresAt, '2100-01-01T00:00:00.000Z');
+  assert.ok(!JSON.stringify(result).includes('SECRET'));
+  const credit = bank.rateLimitResetCredits.credits[0];
+  for (const override of [{availableCount: 0}, {credits: null}, {credits: []},
+    {credits: [{...credit, expiresAt: 1}]}, {credits: [{...credit, status: 'redeemed'}]},
+    {credits: [{...credit, resetType: 'unknown'}]}]) {
+    assert.equal(codexUsage({...bank, rateLimitResetCredits: {...bank.rateLimitResetCredits, ...override}}).resetKey, undefined);
+  }
+  assert.equal(codexUsage({...bank, rateLimitsByLimitId: {review: bank.rateLimits}}).resetKey, undefined);
+  assert.equal(codexUsage({...bank, rateLimits: {primary: {usedPercent: 20}}}).resetKey, undefined);
+  assert.equal(codexUsage({...bank, rateLimits: {primary: {usedPercent: 100, resetsAt: 1}}}).resetKey, undefined);
+});
+
+test('Codex checks the same credit before spending once and only returns a known outcome', async () => {
+  const key = codexUsage(bank).resetKey;
+  const run = (data, outcome) => consumeCodexReset(process.execPath, key, ['-e', `
+    const reply = (id, result) => process.stdout.write(JSON.stringify({id,result})+'\\n');
+    require('readline').createInterface({input:process.stdin}).on('line', line => {
+      const {id,method,params} = JSON.parse(line);
+      if (method === 'initialize') reply(id,{});
+      if (method === 'account/rateLimits/read') {
+        reply(id, ${JSON.stringify(data)});
+        reply(id, ${JSON.stringify(data)});
+      }
+      if (method === 'account/rateLimitResetCredit/consume' &&
+          params.creditId === 'SECRET-first' && /^[0-9a-f-]{36}$/.test(params.idempotencyKey)) {
+        reply(id,{outcome:${JSON.stringify(outcome)}, secret:'SECRET'});
+      }
+    });
+  `]);
+  for (const outcome of ['reset', 'noCredit', 'alreadyRedeemed', 'nothingToReset']) {
+    assert.equal(await run(bank, outcome), outcome);
+  }
+  assert.equal(await run(bank, 'SECRET'), 'unknown');
+  assert.equal(await run({...bank, rateLimits: {primary: {usedPercent: 25}}}, 'reset'), 'changed');
+  assert.equal(await run({...bank, rateLimitResetCredits: {availableCount: 0}}, 'reset'), 'changed');
+  assert.equal(await run({...bank, rateLimitResetCredits: {...bank.rateLimitResetCredits, availableCount: 1}}, 'reset'), 'changed');
+});
+
+test('saved reset balances stay scoped to the matching anonymous account', async () => {
+  const {multiProvider} = require('../../assets/scripts/agent_usage_probe.cjs');
+  for (const id of ['opencode', 'hermes', 'pi']) {
+    const result = await multiProvider(id, [['openai', {n: 0}], ['openai', {n: 2}]],
+      async (_, c) => ({windows: [{label: 'Weekly', usedPercent: 100}], resetCredits: c.n, resetKey: 'SECRET'}));
+    assert.deepEqual(result.resetCreditsByAccount, {'OpenAI · Account 1': 0, 'OpenAI · Account 2': 2});
+    assert.ok(!JSON.stringify(result).includes('SECRET'));
+  }
+});
+
 test('Copilot distinguishes exhausted, unlimited, missing, and paid overage', () => {
   const result = copilotUsage({quotaSnapshots: {
     premium_interactions: {remainingPercentage: 0, usedRequests: 300,
@@ -222,6 +282,147 @@ test('Copilot distinguishes exhausted, unlimited, missing, and paid overage', ()
   assert.equal(result.windows[1].unlimited, true);
   assert.equal(result.windows[1].usedPercent, null);
   assert.equal(result.windows[1].limit, null);
+});
+
+test('Claude reset grants keep their real scopes, filter unavailable entries and stay account-local', async () => {
+  const {fetchAnthropicOAuthUsage, multiProvider} = require('../../assets/scripts/agent_usage_probe.cjs');
+  const grant = (id, extra = {}) => ({id, usable_now:true, resets_left:1, ...extra});
+  const sample = {
+    five_hour:{utilization:100}, seven_day:{utilization:35},
+    limits:[{kind:'weekly_scoped', percent:100, scope:{model:{display_name:'Fable'}}}],
+    cedar_ember:{eligible:true, grants:[
+      grant('session', {clears:['five_hour'], resets_left:2}),
+      grant('weekly', {type:'weekly'}),
+      grant('fable-a', {type:'full', gives_back_weekly:true, clears:['five_hour','seven_day_overage_included']}),
+      grant('fable-b', {type:'weekly', clears:['seven_day_overage_included']}),
+      grant('all', {type:'full', clears:['five_hour','seven_day','seven_day_overage_included'],
+        ends_at:'2099-01-01T12:00:00Z'}),
+      grant('all', {type:'full'}),
+      grant('other', {clears:['unrelated']}),
+      grant('paused', {type:'full', paused:true}),
+      grant('empty', {type:'weekly', resets_left:0}),
+      grant('locked', {type:'session', usable_now:false}),
+      grant('later', {type:'full', starts_at:'2099-01-01T12:00:00Z'}),
+      grant('expired', {type:'full', ends_at:'2000-01-01T12:00:00Z'}),
+      grant('bad', {type:'full', ends_at:'2099-02-31T00:00:00Z'}),
+      grant('private grant', {type:'full'}),
+    ]},
+  };
+  const usage = await fetchAnthropicOAuthUsage('SECRET', async (url) => {
+    assert.equal(url,'https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1');
+    return sample;
+  });
+  assert.deepEqual(usage.claudeResets.map(g => [g.kind,g.count,g.clears]), [
+    ['session',2,['session']],['weekly',1,['weekly']],['fable',1,['fable','session']],
+    ['fable',1,['fable']],['full',1,['session','weekly','fable']],
+  ]);
+  assert.equal(usage.claudeResets[4].expiresAt, '2099-01-01T12:00:00.000Z');
+  assert.ok(!usage.claudeResets.some(g => g.key));
+  const saved = await multiProvider('pi', [['anthropic',{}],['anthropic',{}]],
+    async () => ({...usage, claudeResets:usage.claudeResets.map(g => ({...g,key:'SECRET'}))}));
+  assert.deepEqual(saved.claudeResetsByAccount['Anthropic · Account 2'], usage.claudeResets);
+  assert.ok(!JSON.stringify(saved).includes('SECRET'));
+  assert.deepEqual((await fetchAnthropicOAuthUsage('x', async () =>
+    ({...sample,cedar_ember:{eligible:false}}))).claudeResets, []);
+  assert.equal((await fetchAnthropicOAuthUsage('x', async () =>
+    ({...sample,cedar_ember:null}))).claudeResets, undefined);
+});
+
+test('Claude retains quota data if reset inventory is unsupported and never retries throttling', async () => {
+  const {fetchAnthropicOAuthUsage} = require('../../assets/scripts/agent_usage_probe.cjs');
+  const calls = [];
+  const result = await fetchAnthropicOAuthUsage('fixture', async url => {
+    calls.push(url);
+    if (url.includes('?')) throw Object.assign(new Error('unsupported'), {statusCode:400});
+    return {seven_day:{utilization:41}};
+  });
+  assert.equal(result.windows[0].usedPercent,41);
+  assert.equal(result.claudeResets,undefined);
+  assert.equal(calls.length,2);
+  await assert.rejects(fetchAnthropicOAuthUsage('fixture', async url => {
+    calls.push(url);
+    throw Object.assign(new Error('rateLimited'), {statusCode:429});
+  }), /rateLimited/);
+  assert.equal(calls.length,3);
+});
+
+test('Claude redemption binds the original login, organization, grant and exhausted window and reuses the request ID', async () => {
+  const {claude, consumeClaudeReset} = require('../../assets/scripts/agent_usage_probe.cjs');
+  const fs = require('fs'), os = require('os'), path = require('path');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-claude-grant-'));
+  const env = ['CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_OAUTH_TOKEN'].map(k => [k,process.env[k]]);
+  const config = path.join(dir,'.claude.json'), credentials = path.join(dir,'.credentials.json');
+  const account = (org,token) => {
+    fs.writeFileSync(config,JSON.stringify({oauthAccount:{organizationUuid:org}}));
+    fs.writeFileSync(credentials,JSON.stringify({claudeAiOauth:{accessToken:token}}));
+  };
+  try {
+    process.env.CLAUDE_CONFIG_DIR = dir;
+    delete process.env.CLAUDE_CODE_OAUTH_TOKEN;
+    account('private-org','PRIVATE_LOGIN');
+    const chosen = {id:'private-fable',type:'weekly',gives_back_weekly:true,usable_now:true,resets_left:2};
+    const data = {seven_day:{utilization:40}, limits:[
+      {kind:'weekly_scoped',percent:100,scope:{model:{display_name:'Fable'}}}],
+      cedar_ember:{eligible:true,grants:[chosen,{id:'other',type:'weekly',usable_now:true,resets_left:1}]}};
+    const writes = [];
+    let result = 'reset';
+    const fetch = async (url, request) => {
+      if (!request.body) return data;
+      writes.push({url,request});
+      if (result === 'lost') throw new Error('private-error');
+      return {result};
+    };
+    const version = '2.1.316';
+    const usage = await claude(fetch,{version});
+    assert.ok(!JSON.stringify(usage).toLowerCase().includes('private'));
+    const key = usage.claudeResets[0].key;
+    assert.match(key,/^[a-f0-9]{64}$/);
+    assert.equal(writes.length,0);
+    const claim = () => consumeClaudeReset(key, version, fetch);
+    account('switched-org','PRIVATE_LOGIN');
+    assert.equal(await claim(),'changed');
+    account('private-org','OTHER_LOGIN');
+    assert.equal(await claim(),'changed');
+    account('private-org','PRIVATE_LOGIN');
+    chosen.resets_left = 1;
+    assert.equal(await claim(),'changed');
+    chosen.resets_left = 2;
+    data.limits[0].percent = 20;
+    assert.equal(await claim(),'changed');
+    data.limits[0].percent = 100;
+    data.seven_day.utilization = 100;
+    assert.equal(await claim(),'changed');
+    data.seven_day.utilization = 40;
+    chosen.paused = true;
+    assert.equal(await claim(),'changed');
+    chosen.paused = false;
+    assert.equal(writes.length,0);
+    result = 'lost';
+    assert.equal(await claim(),'unknown');
+    assert.equal(writes.length,1);
+    result = 'reset';
+    assert.equal(await claim(),'reset');
+    assert.equal(writes.length,2);
+    const {url,request} = writes[0];
+    assert.equal(url,'https://api.anthropic.com/api/organizations/private-org/reset_rate_limits');
+    assert.equal(request.body.program,'cedar_ember');
+    assert.equal(request.body.grant_id,chosen.id);
+    assert.equal(request.token,'PRIVATE_LOGIN');
+    assert.match(request.headers['User-Agent'],/2\.1\.316/);
+    assert.match(request.body.request_id,/^[a-f0-9-]{36}$/);
+    assert.equal(writes[1].request.body.request_id,request.body.request_id);
+    for (const [raw, expected] of [['cooldown','cooldown'],['already_used','alreadyRedeemed'],
+      ['not_limited','nothingToReset'],['ineligible','noCredit'],['unexpected','unknown']]) {
+      result = raw;
+      assert.equal(await claim(),expected);
+    }
+    process.env.CLAUDE_CODE_OAUTH_TOKEN = 'OVERRIDE';
+    assert.equal((await claude(fetch)).claudeResets[0].key, undefined);
+    assert.equal(await claim(),'changed');
+  } finally {
+    for (const [k,v] of env) v == null ? delete process.env[k] : process.env[k] = v;
+    fs.unlinkSync(credentials); fs.unlinkSync(config); fs.rmdirSync(dir);
+  }
 });
 
 test('Claude accepts zero utilization and ignores account fields', () => {

@@ -32,6 +32,7 @@ import '../models/acp_timeline.dart';
 import '../models/acp_tool_meta.dart';
 import '../models/acp_tool_subject.dart';
 import '../models/acp_updates.dart';
+import '../models/acp_usage_limit.dart';
 import '../models/acp_writer_lease.dart';
 import '../models/agent_catalog.dart';
 import '../models/agent_outdated_restart.dart';
@@ -12326,7 +12327,7 @@ class _SessionController {
     final rolledBackTimeline = midTurn
         ? _timelineBuilder.snapshot()
         : _timelineBuilder.removeLocalUserPrompt(queued.localMessageId);
-    final mapped = _mapClientError(error);
+    final mapped = _mapPromptError(error);
     if (turn != null) {
       final olderStillInFlight = turn.hasOlderInFlight(seq);
       final recordTurnError =
@@ -13032,7 +13033,7 @@ class _SessionController {
         return;
       }
       _applyReceivedSessionUpdates();
-      final mapped = _mapClientError(error);
+      final mapped = _mapPromptError(error);
       _backgroundWork.endAgentTurn();
       _update(
         (s) => s.copyWith(
@@ -15032,6 +15033,34 @@ class _SessionController {
       // caller finishes binding subscriptions and publishing the session.
       scheduleMicrotask(() => unawaited(_drainPromptQueue()));
     }
+  }
+
+  AcpSessionError _mapPromptError(Object error) {
+    final mapped = _mapClientError(error);
+    if (mapped.kind != AcpSessionErrorKind.protocol ||
+        error is! AcpRemoteException) {
+      return mapped;
+    }
+    final limit = classifyAcpUsageLimit(error.message, error.data);
+    if (limit == null) return mapped;
+    final target = acpResetTarget(
+      providerId: _key.providerId,
+      model:
+          _state.activeModel ??
+          resolveAcpSessionModel(
+            providerId: _key.providerId,
+            configOptions: _state.configOptions,
+            modelState: _state.modelState,
+          ),
+      limit: limit,
+    );
+    if (target == null) return mapped;
+    return AcpSessionError(
+      kind: mapped.kind,
+      message: mapped.message,
+      retryable: mapped.retryable,
+      resetTarget: target,
+    );
   }
 
   AcpSessionError _mapClientError(Object error) => switch (error) {
