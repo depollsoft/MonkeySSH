@@ -22,8 +22,14 @@ const _sftpHighlightedFileScrollPadding = 16.0;
 
 const _sftpOperationTimeout = Duration(seconds: 10);
 
+const _maxSftpEditableMiB = 10;
+
 /// Maximum remote text file size accepted by the editor.
-const maxSftpEditableBytes = 1024 * 1024;
+const maxSftpEditableBytes = _maxSftpEditableMiB * 1024 * 1024;
+
+/// Larger documents open as paged source. Rendering Markdown and laying out
+/// a whole file in a single text field are both expensive on mobile.
+const maxSftpWholeTextBytes = 1024 * 1024;
 
 /// Bounds SFTP operations so stale SSH channels don't leave the browser loading
 /// forever.
@@ -333,7 +339,7 @@ String? resolveSftpTextEditBlockMessage({
   Uint8List? loadedBytes,
 }) {
   if (byteCount > maxSftpEditableBytes) {
-    return 'File is too large to edit here (max 1 MB)';
+    return 'File is too large to edit here (max $_maxSftpEditableMiB MB)';
   }
   if (loadedBytes != null && looksLikeBinaryContent(loadedBytes)) {
     return 'Binary files cannot be edited here';
@@ -624,7 +630,7 @@ String? resolveSftpMarkdownViewBlockMessage({
   required int byteCount,
   Uint8List? loadedBytes,
 }) {
-  if (byteCount > maxSftpEditableBytes) {
+  if (byteCount > maxSftpWholeTextBytes) {
     return 'File is too large to render here (max 1 MB)';
   }
   if (loadedBytes != null && looksLikeBinaryContent(loadedBytes)) {

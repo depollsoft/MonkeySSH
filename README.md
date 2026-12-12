@@ -62,7 +62,9 @@ Native Codex chats use the host's `codex` executable so they can use the same mo
 | **Keys and trust** | Generate/import/export Ed25519 and RSA keys, verify SSH host fingerprints, track trusted hosts locally |
 | **Security and portability** | PIN + biometrics, auto-lock, encrypted offline transfer bundles, encrypted full-app migration packages, no required cloud sync, telemetry sharing off by default |
 
-SFTP opens `.html` and `.htm` files as source initially. On Android, iOS, and macOS, choose **Preview** to render the current text, including unsaved edits, or **Preview HTML** from the file menu to open the saved version. Start with the top-level `index.html` to use its folder as the site root.
+The SFTP editor opens UTF-8 text files up to 10 MB. It shows files over 1 MB in pages, including Markdown source. Use the arrows to turn pages or tap the page number to jump. **Save** writes the entire file, including edits on other pages.
+
+SFTP opens `.html` and `.htm` files as source initially. On Android, iOS, and macOS, choose **Preview** for files up to 1 MB to render the current text, including unsaved edits, or **Preview HTML** from the file menu to open the saved version. Start with the top-level `index.html` to use its folder as the site root.
 
 To open HTML in preview on all hosts, choose **Enable** in the preview or turn on **Settings → Terminal & Input → Preview HTML by default**. Turn the switch off to return to source first. **Edit** always opens the source.
 

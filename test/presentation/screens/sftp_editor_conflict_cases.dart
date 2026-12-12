@@ -27,12 +27,13 @@ String _text(InMemorySftpClient server, String path) =>
 Future<InMemorySftpClient> _openNotesInEditor(
   WidgetTester tester, {
   String filePath = _notes,
+  String initialText = 'line one\n',
   bool openFromLink = false,
   bool hideHiddenFiles = false,
   String? browserFilter,
 }) async {
   final server = InMemorySftpClient()
-    ..writeFile(filePath, utf8.encode('line one\n'));
+    ..writeFile(filePath, utf8.encode(initialText));
   final ssh = ClosableMockSshClient();
   when(ssh.sftp).thenAnswer((_) async => server);
   final session = SshSession(
@@ -116,6 +117,41 @@ Future<void> _tearDown(WidgetTester tester) async {
 void registerPresentationScreensSftpEditorConflictTests() {
   group('sftp_editor_conflict', () {
     group('SFTP editor save conflicts', () {
+      testWidgets('a 10 MB file keeps the untouched tail on save', (
+        tester,
+      ) async {
+        final page = 'abcdefg\n' * (128 * 1024 ~/ 8);
+        final server = await _openNotesInEditor(tester, initialText: page * 80);
+        expect(find.text('Page 1 of 80'), findsOneWidget);
+        await _tapSave(tester);
+
+        expect(find.byType(RemoteTextEditorScreen), findsNothing);
+        expect(_text(server, _notes), 'line one\nfrom the phone\n${page * 79}');
+        await _tearDown(tester);
+      });
+
+      testWidgets('a stale listing cannot open a truncated file for editing', (
+        tester,
+      ) async {
+        final server = await _openNotesInEditor(tester);
+        await tester.tap(findTooltip('Close editor'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Discard'));
+        await tester.pumpAndSettle();
+
+        server.writeFile(_notes, utf8.encode('a' * (10 * 1024 * 1024 + 1)));
+        await tester.tap(find.text('notes.txt'));
+        await tester.pumpAndSettle();
+
+        expect(find.byType(RemoteTextEditorScreen), findsNothing);
+        expect(
+          find.text('File is too large to edit here (max 10 MB)'),
+          findsOneWidget,
+        );
+        expect(server.writes, isEmpty);
+        await _tearDown(tester);
+      });
+
       testWidgets('an unchanged file saves with no extra prompt', (
         tester,
       ) async {
