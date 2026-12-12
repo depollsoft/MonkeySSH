@@ -5714,7 +5714,17 @@ if(-not \$watcher.HasExited){& taskkill.exe /PID \$watcher.Id /T /F *> \$null}
         isEmpty,
       );
 
-      hostPrefs = const HostNotificationPrefs();
+      hostPrefs = const HostNotificationPrefs().withMuteUntil(
+        DateTime.now().add(const Duration(hours: 1)),
+      );
+      session.debugHandlePrivateOsc('99', const ['i=paused', 'Paused']);
+      await pumpEventQueue();
+      expect(
+        notificationService.calls.where((call) => call.startsWith('show')),
+        isEmpty,
+      );
+
+      hostPrefs = hostPrefs.withMuteUntil(null);
       session.debugHandlePrivateOsc('99', const ['i=shown', 'Shown']);
       for (
         var attempt = 0;

@@ -4832,6 +4832,7 @@ TmuxWindow? _windowFromJson(Object? value) {
     currentPath: trimmedOrNull(value['currentPath'] as String?),
     panePid: value['panePid'] as int?,
     flags: trimmedOrNull(value['flags'] as String?),
+    bellSequence: value['bellSeq'] is int ? value['bellSeq'] as int? : null,
     paneTitle: trimmedOrNull(value['paneTitle'] as String?),
     agentTool: agentTool,
     hasUnsupportedAgentTool: unsupportedTool,

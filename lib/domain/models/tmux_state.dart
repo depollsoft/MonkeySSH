@@ -158,6 +158,7 @@ class TmuxWindow {
     this.currentCommand,
     this.currentPath,
     this.flags,
+    this.bellSequence,
     this.paneTitle,
     this.paneStartCommand,
     this.agentTool,
@@ -266,6 +267,9 @@ class TmuxWindow {
 
   /// tmux window flags (`*` active, `-` last, `#` alert/bell, etc.).
   final String? flags;
+
+  /// Background bell sequence, absent on tmux and older MonkeyMux helpers.
+  final int? bellSequence;
 
   /// The pane title set by the running application, if available.
   final String? paneTitle;
@@ -443,6 +447,7 @@ class TmuxWindow {
     currentCommand: currentCommand ?? this.currentCommand,
     currentPath: currentPath,
     flags: flags,
+    bellSequence: bellSequence,
     paneTitle: paneTitle,
     paneStartCommand: paneStartCommand,
     agentTool: agentTool,
@@ -810,6 +815,7 @@ class TmuxWindow {
           currentCommand == other.currentCommand &&
           currentPath == other.currentPath &&
           flags == other.flags &&
+          bellSequence == other.bellSequence &&
           paneTitle == other.paneTitle &&
           paneStartCommand == other.paneStartCommand &&
           agentTool == other.agentTool &&
@@ -847,6 +853,7 @@ class TmuxWindow {
     currentCommand,
     currentPath,
     flags,
+    bellSequence,
     paneTitle,
     paneStartCommand,
     agentTool,

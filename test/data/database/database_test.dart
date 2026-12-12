@@ -725,6 +725,53 @@ void main() {
       },
     );
 
+    test(
+      'v13 preserves existing switches and mute survives reopening',
+      () async {
+        final file = await createTestDbFile('host-mute-v12');
+        final old = AppDatabase.forTesting(NativeDatabase(file));
+        await old
+            .into(old.hosts)
+            .insert(
+              HostsCompanion.insert(
+                label: 'one',
+                hostname: 'one.example',
+                username: 'ops',
+                notifyAgentAttention: const Value(false),
+                notifyWindowAlerts: const Value(false),
+                pushWhenClosed: const Value(false),
+              ),
+            );
+        await old.customStatement(
+          'ALTER TABLE hosts DROP COLUMN notifications_muted_until_ms',
+        );
+        await old.customStatement('PRAGMA user_version = 12');
+        await old.close();
+
+        final migrated = AppDatabase.forTesting(NativeDatabase(file));
+        final host = await migrated.select(migrated.hosts).getSingle();
+        expect(host.notificationsMutedUntilMs, isNull);
+        expect(host.notifyAgentAttention, isFalse);
+        expect(host.notifyAgentFinished, isTrue);
+        expect(host.notifyWindowAlerts, isFalse);
+        expect(host.notifyShellNotifications, isTrue);
+        expect(host.pushWhenClosed, isFalse);
+        const deadline = 1800000000123;
+        await migrated
+            .update(migrated.hosts)
+            .write(
+              const HostsCompanion(notificationsMutedUntilMs: Value(deadline)),
+            );
+        await migrated.close();
+
+        final reopened = AppDatabase.forTesting(NativeDatabase(file));
+        addTearDown(reopened.close);
+        final saved = await reopened.select(reopened.hosts).getSingle();
+        expect(saved.notificationsMutedUntilMs, deadline);
+        expect(saved.pushWhenClosed, isFalse);
+      },
+    );
+
     test('v12 moves global acp_agent_handoff onto hosts and defaults orchestrator off', () async {
       final dbFile = await createTestDbFile('agent-handoff-v11-on');
       final db1 = AppDatabase.forTesting(NativeDatabase(dbFile));

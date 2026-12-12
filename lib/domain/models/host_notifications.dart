@@ -1,3 +1,4 @@
+import 'package:clock/clock.dart';
 import 'package:flutter/foundation.dart';
 
 import '../../data/database/database.dart';
@@ -49,8 +50,35 @@ extension HostSessionKindNotifications on HostSessionKind {
   bool get canPushWhenClosed => this == HostSessionKind.monkeyMux;
 }
 
+/// Shortcuts for the four switches. A combination outside these sets is
+/// custom. Delivery settings and temporary mutes are independent.
+enum HostNotificationPreset {
+  /// Questions and approval requests only.
+  attention({HostNotificationKind.agentAttention}),
+
+  /// Questions, approvals and completed agent turns.
+  completions({
+    HostNotificationKind.agentAttention,
+    HostNotificationKind.agentFinished,
+  }),
+
+  /// All four categories.
+  all({...HostNotificationKind.values}),
+
+  /// No notifications, even after a temporary mute ends.
+  off({});
+
+  const HostNotificationPreset(this.kinds);
+
+  /// The switches this preset turns on.
+  final Set<HostNotificationKind> kinds;
+}
+
 /// How many push event categories exist: attention, finished, bell, notice.
 const pushEventCategoryCount = 4;
+
+/// Applies a choice to the latest settings, even if a dialog opened earlier.
+typedef HostAlertEdit = HostNotificationPrefs Function(HostNotificationPrefs);
 
 /// A saved host's notification preferences. Each kind applies to every
 /// notification from the host, shown by the app or pushed while it is closed.
@@ -63,6 +91,7 @@ class HostNotificationPrefs {
     this.windowAlerts = true,
     this.shellNotifications = true,
     this.pushWhenClosed = true,
+    this.mutedUntilMs,
   });
 
   /// Reads the preferences stored on [host].
@@ -72,6 +101,7 @@ class HostNotificationPrefs {
     windowAlerts: host.notifyWindowAlerts,
     shellNotifications: host.notifyShellNotifications,
     pushWhenClosed: host.pushWhenClosed,
+    mutedUntilMs: host.notificationsMutedUntilMs,
   );
 
   /// Whether a native agent may notify when it needs the user.
@@ -89,13 +119,59 @@ class HostNotificationPrefs {
   /// Whether the host may push while MonkeySSH is closed.
   final bool pushWhenClosed;
 
-  /// Whether [kind] may notify.
-  bool allows(HostNotificationKind kind) => switch (kind) {
+  /// Absolute expiry. An expired value is inert, even without an app restart
+  /// or a timer firing. Never replace the underlying preferences on expiry.
+  final int? mutedUntilMs;
+
+  /// Whether all alerts, including approvals, are temporarily silenced.
+  bool isMuted({DateTime? now}) =>
+      mutedUntilMs != null &&
+      (now ?? clock.now()).millisecondsSinceEpoch < mutedUntilMs!;
+
+  /// Whether [kind] may notify at delivery time.
+  bool allows(HostNotificationKind kind, {DateTime? now}) =>
+      !isMuted(now: now) && configured(kind);
+
+  /// The underlying switch value, including while muted.
+  bool configured(HostNotificationKind kind) => switch (kind) {
     HostNotificationKind.agentAttention => agentAttention,
     HostNotificationKind.agentFinished => agentFinished,
     HostNotificationKind.windowAlerts => windowAlerts,
     HostNotificationKind.shellNotifications => shellNotifications,
   };
+
+  /// The exact match for the saved switches, or null for custom settings.
+  HostNotificationPreset? get preset => HostNotificationPreset.values
+      .where(
+        (preset) => HostNotificationKind.values.every(
+          (kind) => configured(kind) == preset.kinds.contains(kind),
+        ),
+      )
+      .firstOrNull;
+
+  /// Replaces only the kind switches.
+  HostNotificationPrefs withPreset(
+    HostNotificationPreset preset,
+  ) => HostNotificationPrefs(
+    agentAttention: preset.kinds.contains(HostNotificationKind.agentAttention),
+    agentFinished: preset.kinds.contains(HostNotificationKind.agentFinished),
+    windowAlerts: preset.kinds.contains(HostNotificationKind.windowAlerts),
+    shellNotifications: preset.kinds.contains(
+      HostNotificationKind.shellNotifications,
+    ),
+    pushWhenClosed: pushWhenClosed,
+    mutedUntilMs: mutedUntilMs,
+  );
+
+  /// Silences this host until [until], or resumes its current choices now.
+  HostNotificationPrefs withMuteUntil(DateTime? until) => HostNotificationPrefs(
+    agentAttention: agentAttention,
+    agentFinished: agentFinished,
+    windowAlerts: windowAlerts,
+    shellNotifications: shellNotifications,
+    pushWhenClosed: pushWhenClosed,
+    mutedUntilMs: until?.millisecondsSinceEpoch,
+  );
 
   /// Returns a copy with [kind] turned on or off.
   HostNotificationPrefs withKind(
@@ -115,6 +191,7 @@ class HostNotificationPrefs {
         ? enabled
         : shellNotifications,
     pushWhenClosed: pushWhenClosed,
+    mutedUntilMs: mutedUntilMs,
   );
 
   /// Returns a copy with push while closed turned on or off.
@@ -125,6 +202,7 @@ class HostNotificationPrefs {
         windowAlerts: windowAlerts,
         shellNotifications: shellNotifications,
         pushWhenClosed: enabled,
+        mutedUntilMs: mutedUntilMs,
       );
 
   /// The push event categories the host may send, as `push_register`'s
@@ -143,7 +221,8 @@ class HostNotificationPrefs {
       other.agentFinished == agentFinished &&
       other.windowAlerts == windowAlerts &&
       other.shellNotifications == shellNotifications &&
-      other.pushWhenClosed == pushWhenClosed;
+      other.pushWhenClosed == pushWhenClosed &&
+      other.mutedUntilMs == mutedUntilMs;
 
   @override
   int get hashCode => Object.hash(
@@ -152,5 +231,6 @@ class HostNotificationPrefs {
     windowAlerts,
     shellNotifications,
     pushWhenClosed,
+    mutedUntilMs,
   );
 }

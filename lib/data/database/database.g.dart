@@ -2427,6 +2427,17 @@ class $HostsTable extends Hosts with TableInfo<$HostsTable, Host> {
     ),
     defaultValue: const Constant(true),
   );
+  static const VerificationMeta _notificationsMutedUntilMsMeta =
+      const VerificationMeta('notificationsMutedUntilMs');
+  @override
+  late final GeneratedColumn<int> notificationsMutedUntilMs =
+      GeneratedColumn<int>(
+        'notifications_muted_until_ms',
+        aliasedName,
+        true,
+        type: DriftSqlType.int,
+        requiredDuringInsert: false,
+      );
   static const VerificationMeta _agentHandoffMeta = const VerificationMeta(
     'agentHandoff',
   );
@@ -2494,6 +2505,7 @@ class $HostsTable extends Hosts with TableInfo<$HostsTable, Host> {
     notifyWindowAlerts,
     notifyShellNotifications,
     pushWhenClosed,
+    notificationsMutedUntilMs,
     agentHandoff,
     agentOrchestrator,
   ];
@@ -2782,6 +2794,15 @@ class $HostsTable extends Hosts with TableInfo<$HostsTable, Host> {
         ),
       );
     }
+    if (data.containsKey('notifications_muted_until_ms')) {
+      context.handle(
+        _notificationsMutedUntilMsMeta,
+        notificationsMutedUntilMs.isAcceptableOrUnknown(
+          data['notifications_muted_until_ms']!,
+          _notificationsMutedUntilMsMeta,
+        ),
+      );
+    }
     if (data.containsKey('agent_handoff')) {
       context.handle(
         _agentHandoffMeta,
@@ -2949,6 +2970,10 @@ class $HostsTable extends Hosts with TableInfo<$HostsTable, Host> {
         DriftSqlType.bool,
         data['${effectivePrefix}push_when_closed'],
       )!,
+      notificationsMutedUntilMs: attachedDatabase.typeMapping.read(
+        DriftSqlType.int,
+        data['${effectivePrefix}notifications_muted_until_ms'],
+      ),
       agentHandoff: attachedDatabase.typeMapping.read(
         DriftSqlType.bool,
         data['${effectivePrefix}agent_handoff'],
@@ -3087,6 +3112,9 @@ class Host extends DataClass implements Insertable<Host> {
   /// device while MonkeySSH is closed.
   final bool pushWhenClosed;
 
+  /// Device-local deadline for silencing this host, in Unix milliseconds.
+  final int? notificationsMutedUntilMs;
+
   /// Whether native agent chats on this host may delegate tasks to other host
   /// agents and start "Any agent" chats.
   final bool agentHandoff;
@@ -3130,6 +3158,7 @@ class Host extends DataClass implements Insertable<Host> {
     required this.notifyWindowAlerts,
     required this.notifyShellNotifications,
     required this.pushWhenClosed,
+    this.notificationsMutedUntilMs,
     required this.agentHandoff,
     required this.agentOrchestrator,
   });
@@ -3213,6 +3242,11 @@ class Host extends DataClass implements Insertable<Host> {
       notifyShellNotifications,
     );
     map['push_when_closed'] = Variable<bool>(pushWhenClosed);
+    if (!nullToAbsent || notificationsMutedUntilMs != null) {
+      map['notifications_muted_until_ms'] = Variable<int>(
+        notificationsMutedUntilMs,
+      );
+    }
     map['agent_handoff'] = Variable<bool>(agentHandoff);
     map['agent_orchestrator'] = Variable<bool>(agentOrchestrator);
     return map;
@@ -3291,6 +3325,10 @@ class Host extends DataClass implements Insertable<Host> {
       notifyWindowAlerts: Value(notifyWindowAlerts),
       notifyShellNotifications: Value(notifyShellNotifications),
       pushWhenClosed: Value(pushWhenClosed),
+      notificationsMutedUntilMs:
+          notificationsMutedUntilMs == null && nullToAbsent
+          ? const Value.absent()
+          : Value(notificationsMutedUntilMs),
       agentHandoff: Value(agentHandoff),
       agentOrchestrator: Value(agentOrchestrator),
     );
@@ -3359,6 +3397,9 @@ class Host extends DataClass implements Insertable<Host> {
         json['notifyShellNotifications'],
       ),
       pushWhenClosed: serializer.fromJson<bool>(json['pushWhenClosed']),
+      notificationsMutedUntilMs: serializer.fromJson<int?>(
+        json['notificationsMutedUntilMs'],
+      ),
       agentHandoff: serializer.fromJson<bool>(json['agentHandoff']),
       agentOrchestrator: serializer.fromJson<bool>(json['agentOrchestrator']),
     );
@@ -3406,6 +3447,9 @@ class Host extends DataClass implements Insertable<Host> {
         notifyShellNotifications,
       ),
       'pushWhenClosed': serializer.toJson<bool>(pushWhenClosed),
+      'notificationsMutedUntilMs': serializer.toJson<int?>(
+        notificationsMutedUntilMs,
+      ),
       'agentHandoff': serializer.toJson<bool>(agentHandoff),
       'agentOrchestrator': serializer.toJson<bool>(agentOrchestrator),
     };
@@ -3447,6 +3491,7 @@ class Host extends DataClass implements Insertable<Host> {
     bool? notifyWindowAlerts,
     bool? notifyShellNotifications,
     bool? pushWhenClosed,
+    Value<int?> notificationsMutedUntilMs = const Value.absent(),
     bool? agentHandoff,
     bool? agentOrchestrator,
   }) => Host(
@@ -3511,6 +3556,9 @@ class Host extends DataClass implements Insertable<Host> {
     notifyShellNotifications:
         notifyShellNotifications ?? this.notifyShellNotifications,
     pushWhenClosed: pushWhenClosed ?? this.pushWhenClosed,
+    notificationsMutedUntilMs: notificationsMutedUntilMs.present
+        ? notificationsMutedUntilMs.value
+        : this.notificationsMutedUntilMs,
     agentHandoff: agentHandoff ?? this.agentHandoff,
     agentOrchestrator: agentOrchestrator ?? this.agentOrchestrator,
   );
@@ -3594,6 +3642,9 @@ class Host extends DataClass implements Insertable<Host> {
       pushWhenClosed: data.pushWhenClosed.present
           ? data.pushWhenClosed.value
           : this.pushWhenClosed,
+      notificationsMutedUntilMs: data.notificationsMutedUntilMs.present
+          ? data.notificationsMutedUntilMs.value
+          : this.notificationsMutedUntilMs,
       agentHandoff: data.agentHandoff.present
           ? data.agentHandoff.value
           : this.agentHandoff,
@@ -3643,6 +3694,7 @@ class Host extends DataClass implements Insertable<Host> {
           ..write('notifyWindowAlerts: $notifyWindowAlerts, ')
           ..write('notifyShellNotifications: $notifyShellNotifications, ')
           ..write('pushWhenClosed: $pushWhenClosed, ')
+          ..write('notificationsMutedUntilMs: $notificationsMutedUntilMs, ')
           ..write('agentHandoff: $agentHandoff, ')
           ..write('agentOrchestrator: $agentOrchestrator')
           ..write(')'))
@@ -3686,6 +3738,7 @@ class Host extends DataClass implements Insertable<Host> {
     notifyWindowAlerts,
     notifyShellNotifications,
     pushWhenClosed,
+    notificationsMutedUntilMs,
     agentHandoff,
     agentOrchestrator,
   ]);
@@ -3729,6 +3782,7 @@ class Host extends DataClass implements Insertable<Host> {
           other.notifyWindowAlerts == this.notifyWindowAlerts &&
           other.notifyShellNotifications == this.notifyShellNotifications &&
           other.pushWhenClosed == this.pushWhenClosed &&
+          other.notificationsMutedUntilMs == this.notificationsMutedUntilMs &&
           other.agentHandoff == this.agentHandoff &&
           other.agentOrchestrator == this.agentOrchestrator);
 }
@@ -3769,6 +3823,7 @@ class HostsCompanion extends UpdateCompanion<Host> {
   final Value<bool> notifyWindowAlerts;
   final Value<bool> notifyShellNotifications;
   final Value<bool> pushWhenClosed;
+  final Value<int?> notificationsMutedUntilMs;
   final Value<bool> agentHandoff;
   final Value<bool> agentOrchestrator;
   const HostsCompanion({
@@ -3807,6 +3862,7 @@ class HostsCompanion extends UpdateCompanion<Host> {
     this.notifyWindowAlerts = const Value.absent(),
     this.notifyShellNotifications = const Value.absent(),
     this.pushWhenClosed = const Value.absent(),
+    this.notificationsMutedUntilMs = const Value.absent(),
     this.agentHandoff = const Value.absent(),
     this.agentOrchestrator = const Value.absent(),
   });
@@ -3846,6 +3902,7 @@ class HostsCompanion extends UpdateCompanion<Host> {
     this.notifyWindowAlerts = const Value.absent(),
     this.notifyShellNotifications = const Value.absent(),
     this.pushWhenClosed = const Value.absent(),
+    this.notificationsMutedUntilMs = const Value.absent(),
     this.agentHandoff = const Value.absent(),
     this.agentOrchestrator = const Value.absent(),
   }) : label = Value(label),
@@ -3887,6 +3944,7 @@ class HostsCompanion extends UpdateCompanion<Host> {
     Expression<bool>? notifyWindowAlerts,
     Expression<bool>? notifyShellNotifications,
     Expression<bool>? pushWhenClosed,
+    Expression<int>? notificationsMutedUntilMs,
     Expression<bool>? agentHandoff,
     Expression<bool>? agentOrchestrator,
   }) {
@@ -3938,6 +3996,8 @@ class HostsCompanion extends UpdateCompanion<Host> {
       if (notifyShellNotifications != null)
         'notify_shell_notifications': notifyShellNotifications,
       if (pushWhenClosed != null) 'push_when_closed': pushWhenClosed,
+      if (notificationsMutedUntilMs != null)
+        'notifications_muted_until_ms': notificationsMutedUntilMs,
       if (agentHandoff != null) 'agent_handoff': agentHandoff,
       if (agentOrchestrator != null) 'agent_orchestrator': agentOrchestrator,
     });
@@ -3979,6 +4039,7 @@ class HostsCompanion extends UpdateCompanion<Host> {
     Value<bool>? notifyWindowAlerts,
     Value<bool>? notifyShellNotifications,
     Value<bool>? pushWhenClosed,
+    Value<int?>? notificationsMutedUntilMs,
     Value<bool>? agentHandoff,
     Value<bool>? agentOrchestrator,
   }) {
@@ -4021,6 +4082,8 @@ class HostsCompanion extends UpdateCompanion<Host> {
       notifyShellNotifications:
           notifyShellNotifications ?? this.notifyShellNotifications,
       pushWhenClosed: pushWhenClosed ?? this.pushWhenClosed,
+      notificationsMutedUntilMs:
+          notificationsMutedUntilMs ?? this.notificationsMutedUntilMs,
       agentHandoff: agentHandoff ?? this.agentHandoff,
       agentOrchestrator: agentOrchestrator ?? this.agentOrchestrator,
     );
@@ -4150,6 +4213,11 @@ class HostsCompanion extends UpdateCompanion<Host> {
     if (pushWhenClosed.present) {
       map['push_when_closed'] = Variable<bool>(pushWhenClosed.value);
     }
+    if (notificationsMutedUntilMs.present) {
+      map['notifications_muted_until_ms'] = Variable<int>(
+        notificationsMutedUntilMs.value,
+      );
+    }
     if (agentHandoff.present) {
       map['agent_handoff'] = Variable<bool>(agentHandoff.value);
     }
@@ -4199,6 +4267,7 @@ class HostsCompanion extends UpdateCompanion<Host> {
           ..write('notifyWindowAlerts: $notifyWindowAlerts, ')
           ..write('notifyShellNotifications: $notifyShellNotifications, ')
           ..write('pushWhenClosed: $pushWhenClosed, ')
+          ..write('notificationsMutedUntilMs: $notificationsMutedUntilMs, ')
           ..write('agentHandoff: $agentHandoff, ')
           ..write('agentOrchestrator: $agentOrchestrator')
           ..write(')'))
@@ -7319,6 +7388,7 @@ typedef $$HostsTableCreateCompanionBuilder = HostsCompanion Function({
   Value<bool> notifyWindowAlerts,
   Value<bool> notifyShellNotifications,
   Value<bool> pushWhenClosed,
+  Value<int?> notificationsMutedUntilMs,
   Value<bool> agentHandoff,
   Value<bool> agentOrchestrator,
 });
@@ -7358,6 +7428,7 @@ typedef $$HostsTableUpdateCompanionBuilder = HostsCompanion Function({
   Value<bool> notifyWindowAlerts,
   Value<bool> notifyShellNotifications,
   Value<bool> pushWhenClosed,
+  Value<int?> notificationsMutedUntilMs,
   Value<bool> agentHandoff,
   Value<bool> agentOrchestrator,
 });
@@ -7615,6 +7686,11 @@ class $$HostsTableFilterComposer extends Composer<_$AppDatabase, $HostsTable> {
 
   ColumnFilters<bool> get pushWhenClosed => $composableBuilder(
     column: $table.pushWhenClosed,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<int> get notificationsMutedUntilMs => $composableBuilder(
+    column: $table.notificationsMutedUntilMs,
     builder: (column) => ColumnFilters(column),
   );
 
@@ -7911,6 +7987,11 @@ class $$HostsTableOrderingComposer
     builder: (column) => ColumnOrderings(column),
   );
 
+  ColumnOrderings<int> get notificationsMutedUntilMs => $composableBuilder(
+    column: $table.notificationsMutedUntilMs,
+    builder: (column) => ColumnOrderings(column),
+  );
+
   ColumnOrderings<bool> get agentHandoff => $composableBuilder(
     column: $table.agentHandoff,
     builder: (column) => ColumnOrderings(column),
@@ -8155,6 +8236,11 @@ class $$HostsTableAnnotationComposer
     builder: (column) => column,
   );
 
+  GeneratedColumn<int> get notificationsMutedUntilMs => $composableBuilder(
+    column: $table.notificationsMutedUntilMs,
+    builder: (column) => column,
+  );
+
   GeneratedColumn<bool> get agentHandoff => $composableBuilder(
     column: $table.agentHandoff,
     builder: (column) => column,
@@ -8353,6 +8439,7 @@ class $$HostsTableTableManager
                 Value<bool> notifyWindowAlerts = const Value.absent(),
                 Value<bool> notifyShellNotifications = const Value.absent(),
                 Value<bool> pushWhenClosed = const Value.absent(),
+                Value<int?> notificationsMutedUntilMs = const Value.absent(),
                 Value<bool> agentHandoff = const Value.absent(),
                 Value<bool> agentOrchestrator = const Value.absent(),
               }) => HostsCompanion(
@@ -8392,6 +8479,7 @@ class $$HostsTableTableManager
                 notifyWindowAlerts: notifyWindowAlerts,
                 notifyShellNotifications: notifyShellNotifications,
                 pushWhenClosed: pushWhenClosed,
+                notificationsMutedUntilMs: notificationsMutedUntilMs,
                 agentHandoff: agentHandoff,
                 agentOrchestrator: agentOrchestrator,
               ),
@@ -8433,6 +8521,7 @@ class $$HostsTableTableManager
                 Value<bool> notifyWindowAlerts = const Value.absent(),
                 Value<bool> notifyShellNotifications = const Value.absent(),
                 Value<bool> pushWhenClosed = const Value.absent(),
+                Value<int?> notificationsMutedUntilMs = const Value.absent(),
                 Value<bool> agentHandoff = const Value.absent(),
                 Value<bool> agentOrchestrator = const Value.absent(),
               }) => HostsCompanion.insert(
@@ -8472,6 +8561,7 @@ class $$HostsTableTableManager
                 notifyWindowAlerts: notifyWindowAlerts,
                 notifyShellNotifications: notifyShellNotifications,
                 pushWhenClosed: pushWhenClosed,
+                notificationsMutedUntilMs: notificationsMutedUntilMs,
                 agentHandoff: agentHandoff,
                 agentOrchestrator: agentOrchestrator,
               ),

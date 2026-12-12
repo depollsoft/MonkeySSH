@@ -240,6 +240,21 @@ List<SettingsSearchEntry> buildSettingsSearchIndex({
 
     // Notifications
     const SettingsSearchEntry(
+      title: 'Notification presets and temporary mute',
+      subtitle: 'Choose agent, window and shell alerts for each host',
+      category: SettingsCategory.notifications,
+      icon: Icons.notifications_paused_outlined,
+      keywords: [
+        'approvals',
+        'questions',
+        'finished',
+        'completions',
+        'unmute',
+        'snooze',
+        'only when you need me',
+      ],
+    ),
+    const SettingsSearchEntry(
       title: 'Bell sound',
       subtitle: 'Play sound on terminal bell',
       category: SettingsCategory.notifications,

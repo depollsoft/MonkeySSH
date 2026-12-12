@@ -7042,6 +7042,20 @@ func TestPendingNotificationsBoundOldestFirst(t *testing.T) {
 	}
 }
 
+func TestWindowSnapshotDistinguishesRepeatedBackgroundBells(t *testing.T) {
+	server := newMuxServer("test")
+	window := &muxWindow{id: "@2", index: 1}
+	server.windows = []*muxWindow{{id: "@1"}, window}
+	server.activeID = "@1"
+	for seq := uint64(1); seq <= 2; seq++ {
+		server.handleWindowOutput("@2", []byte("\x07"))
+		snapshot := server.snapshotLocked(window)
+		if snapshot.BellSeq != seq || snapshot.Flags != "#" {
+			t.Fatalf("got bell %d flags %q, want bell %d", snapshot.BellSeq, snapshot.Flags, seq)
+		}
+	}
+}
+
 func TestWindowSnapshotCarriesPendingNotifications(t *testing.T) {
 	t.Parallel()
 	server := newMuxServer("test")

@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:clock/clock.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../data/repositories/host_repository.dart';
@@ -120,19 +121,27 @@ class AcpLifecycleService {
     _stateSubscription = null;
     await _windowStateSubscription?.cancel();
     _windowStateSubscription = null;
-    _pendingNotifications.clear();
+    _cancelPending((_) => true);
+  }
+
+  void _cancelPending(bool Function(_PendingAcpNotification) matches) {
+    _pendingNotifications.removeWhere((pending) {
+      if (!matches(pending)) return false;
+      pending.invalidated = true;
+      pending.retry?.cancel();
+      return true;
+    });
   }
 
   void _onWindowStateChanged(MonkeyMuxSessionWindowState state) {
-    for (final pending in _pendingNotifications) {
-      if (pending.hostId != state.hostId) continue;
-      if (state.closedBridgeIds.contains(pending.bridgeId) ||
-          (pending.sessionName == state.sessionName &&
-              pending.windowId != null &&
-              state.isWindowClosed(pending.windowId!))) {
-        pending.invalidated = true;
-      }
-    }
+    _cancelPending(
+      (pending) =>
+          pending.key.hostId == state.hostId &&
+          (state.closedBridgeIds.contains(pending.key.bridgeId) ||
+              (pending.sessionName == state.sessionName &&
+                  pending.windowId != null &&
+                  state.isWindowClosed(pending.windowId!))),
+    );
   }
 
   /// Call when the app returns to the foreground. Healthy attachments remain
@@ -141,6 +150,7 @@ class AcpLifecycleService {
   /// nudged to retry right away.
   Future<void> handleForeground() async {
     _isForeground = true;
+    _cancelPending((_) => true);
     for (final session in _sessionManager.state.sessions) {
       if (session.status == AcpConnectionStatus.reconnecting) {
         _sessionManager.retryReconnect(session.key);
@@ -168,6 +178,7 @@ class AcpLifecycleService {
   Future<void> handleAuthLocked() async {
     // Also covers a background attach the list below misses because it
     // isn't live yet.
+    _cancelPending((_) => true);
     _sessionManager.setAppLocked(locked: true);
     final live = _sessionManager.state.sessions
         .where((session) => session.isLive)
@@ -243,6 +254,11 @@ class AcpLifecycleService {
   };
 
   void _onManagerStateChanged(AcpSessionManagerState state) {
+    _cancelPending(
+      (pending) =>
+          pending.kind != AcpNotificationKind.completion &&
+          !pending.stillWaiting(state),
+    );
     final currentKeyValues = <String>{};
     for (final session in state.sessions) {
       currentKeyValues.add(session.key.value);
@@ -363,17 +379,39 @@ class AcpLifecycleService {
       session.key.hostId,
       session.key.bridgeId,
     );
+    // Coalesce requests in the same slot while a mute is active.
+    _cancelPending(
+      (other) =>
+          other.retry != null && other.key == session.key && other.kind == kind,
+    );
     final pending = _PendingAcpNotification(
-      hostId: session.key.hostId,
-      bridgeId: session.key.bridgeId,
+      key: session.key,
+      kind: kind,
       sessionName: muxWindow?.sessionName,
       windowId: muxWindow?.windowId,
     );
     _pendingNotifications.add(pending);
     try {
       final hostLabel = await _hostLabelFor(session.key.hostId);
-      if (!await _hostAllows(session.key.hostId, kind)) return;
+      final prefs = await _hostPrefs(session.key.hostId);
       if (_disposed || pending.invalidated || !_canNotify(session.key.hostId)) {
+        return;
+      }
+      final attention = kind != AcpNotificationKind.completion;
+      if (attention ? !prefs.agentAttention : !prefs.agentFinished) return;
+      final now = clock.now();
+      if (prefs.isMuted(now: now)) {
+        // Like MonkeyMux's bridge poll, remind only for a request still
+        // waiting at expiry. Never replay an old completion or retain the
+        // session, its transcript or the host label in the timer.
+        if (attention) {
+          _retryAtExpiry(
+            pending,
+            Duration(
+              milliseconds: prefs.mutedUntilMs! - now.millisecondsSinceEpoch,
+            ),
+          );
+        }
         return;
       }
       final payload = _payload(session, kind, muxWindow: muxWindow);
@@ -388,27 +426,48 @@ class AcpLifecycleService {
         payload: payload,
       );
     } finally {
-      _pendingNotifications.remove(pending);
+      if (pending.retry == null) _pendingNotifications.remove(pending);
     }
   }
 
-  /// Whether the host's notification preferences allow [kind]: completion
-  /// is "agent finished", everything else is "agent needs you".
-  Future<bool> _hostAllows(int hostId, AcpNotificationKind kind) async {
-    final resolve = _resolveNotificationPrefs;
-    if (resolve == null) return true;
-    final HostNotificationPrefs prefs;
-    try {
-      prefs = await resolve(hostId);
-    } on Object {
-      return true;
-    }
-    return prefs.allows(switch (kind) {
-      AcpNotificationKind.completion => HostNotificationKind.agentFinished,
-      AcpNotificationKind.permission ||
-      AcpNotificationKind.writeApproval ||
-      AcpNotificationKind.input => HostNotificationKind.agentAttention,
+  void _retryAtExpiry(_PendingAcpNotification pending, Duration delay) {
+    _cancelPending(
+      (other) =>
+          !identical(other, pending) &&
+          other.key == pending.key &&
+          other.kind == pending.kind,
+    );
+    pending.retry = Timer(delay, () {
+      _pendingNotifications.remove(pending);
+      if (_disposed || pending.invalidated || !_canNotify(pending.key.hostId)) {
+        return;
+      }
+      final state = _sessionManager.state;
+      if (!pending.stillWaiting(state)) return;
+      final session = state.byKeyValue(pending.key.value)!;
+      if (session.status != AcpConnectionStatus.ready) return;
+      // Re-run the normal preferences and lifecycle checks, including any
+      // change to the deadline or enabled kinds since the request arrived.
+      switch (pending.kind) {
+        case AcpNotificationKind.permission:
+          _maybeNotifyNewPermission(session, null);
+        case AcpNotificationKind.writeApproval:
+          _maybeNotifyNewWrite(session, null);
+        case AcpNotificationKind.input:
+          _maybeNotifyNewElicitation(session, null);
+        case AcpNotificationKind.completion:
+          return;
+      }
     });
+  }
+
+  Future<HostNotificationPrefs> _hostPrefs(int hostId) async {
+    try {
+      return await _resolveNotificationPrefs?.call(hostId) ??
+          const HostNotificationPrefs();
+    } on Object {
+      return const HostNotificationPrefs();
+    }
   }
 
   Future<String?> _hostLabelFor(int hostId) async {
@@ -448,17 +507,29 @@ class AcpLifecycleService {
 
 final class _PendingAcpNotification {
   _PendingAcpNotification({
-    required this.hostId,
-    required this.bridgeId,
+    required this.key,
+    required this.kind,
     this.sessionName,
     this.windowId,
   });
 
-  final int hostId;
-  final String bridgeId;
+  final AcpSessionKey key;
+  final AcpNotificationKind kind;
   final String? sessionName;
   final String? windowId;
   bool invalidated = false;
+  Timer? retry;
+
+  bool stillWaiting(AcpSessionManagerState state) {
+    final session = state.byKeyValue(key.value);
+    if (session == null || !session.isLive) return false;
+    return switch (kind) {
+      AcpNotificationKind.permission => session.pendingPermissions.isNotEmpty,
+      AcpNotificationKind.writeApproval => session.pendingWrites.isNotEmpty,
+      AcpNotificationKind.input => session.pendingElicitations.isNotEmpty,
+      AcpNotificationKind.completion => false,
+    };
+  }
 }
 
 final class _AcpNotificationSnapshot {

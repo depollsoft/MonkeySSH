@@ -239,6 +239,9 @@ class SaveHostCommand {
           notifyWindowAlerts: input.notificationPrefs.windowAlerts,
           notifyShellNotifications: input.notificationPrefs.shellNotifications,
           pushWhenClosed: input.notificationPrefs.pushWhenClosed,
+          notificationsMutedUntilMs: drift.Value(
+            input.notificationPrefs.mutedUntilMs,
+          ),
           agentHandoff: input.agentFeatures.agentHandoff,
           agentOrchestrator: input.agentFeatures.agentOrchestrator,
         ),
@@ -283,6 +286,9 @@ class SaveHostCommand {
             input.notificationPrefs.shellNotifications,
           ),
           pushWhenClosed: drift.Value(input.notificationPrefs.pushWhenClosed),
+          notificationsMutedUntilMs: drift.Value(
+            input.notificationPrefs.mutedUntilMs,
+          ),
           agentHandoff: drift.Value(input.agentFeatures.agentHandoff),
           agentOrchestrator: drift.Value(input.agentFeatures.agentOrchestrator),
         ),
