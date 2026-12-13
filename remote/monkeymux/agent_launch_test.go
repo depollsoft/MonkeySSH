@@ -30,6 +30,12 @@ var programResumeTestEmitter func(args []string)
 var nativeProgramResumeElevated func() bool
 
 func TestMain(m *testing.M) {
+	// Workspace lifecycle tests re-exec the test binary as the CLI and its
+	// detached server. Keep normal -test.run invocations in the test harness.
+	if os.Getenv("MONKEYMUX_TEST_CLI") == "1" && len(os.Args) > 1 && !strings.HasPrefix(os.Args[1], "-") {
+		main()
+		os.Exit(0)
+	}
 	if len(os.Args) > 1 && os.Args[1] == "agent-launch" {
 		runAgentLaunchWrapper(os.Args[2:])
 		os.Exit(0)
