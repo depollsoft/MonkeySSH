@@ -3,6 +3,7 @@
 package main
 
 import (
+	"fmt"
 	"testing"
 	"time"
 )
@@ -33,6 +34,26 @@ func TestCreateWindowDoesNotBlockControlReader(t *testing.T) {
 			}
 			break
 		}
+	}
+}
+
+func TestCreateWindowDisconnectClosesAcpBeforeDrainingQueue(t *testing.T) {
+	h := newAcpStreamTestHarness(t)
+	bridge := h.open("chat")
+
+	h.server.attachMu.Lock()
+	defer h.server.attachMu.Unlock()
+	h.write(controlMessage{ID: "new", Type: "create_window", Args: []string{"/bin/sleep", "30"}})
+	// Fill the 16 slots even if the worker has already picked up the create.
+	for i := range 17 {
+		h.write(controlMessage{ID: fmt.Sprintf("edit-%d", i), Type: "rename_window", Name: "renamed"})
+	}
+	if reply := h.read(); reply.Status != "error" || reply.Error != "window operation queue is full" {
+		t.Fatalf("expected queue overflow while activation was blocked, got %+v", reply)
+	}
+	_ = h.client.Close()
+	if !waitAcpStreamBridgeClosed(bridge) {
+		t.Fatal("disconnect left the chat subscribed while the window queue was blocked")
 	}
 }
 

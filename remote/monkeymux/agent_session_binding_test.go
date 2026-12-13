@@ -1010,7 +1010,32 @@ func TestBackedOffWatchConsumesSlowScanWithoutReusingLaunchBaseline(t *testing.T
 		if next.baseline != nil {
 			t.Error("an expired result became the baseline for a new launch")
 		}
-		s.windowWatchers.Wait()
+		<-s.agentSessionBindings.stores[tool].ready
+	})
+}
+
+func TestSlowSessionScanDoesNotDelayWindowShutdown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		original := openCodeSessionEntriesReader
+		defer func() { openCodeSessionEntriesReader = original }()
+		release := make(chan struct{})
+		openCodeSessionEntriesReader = func() []openCodeSessionEntry {
+			<-release
+			return []openCodeSessionEntry{{sessionID: "ses_late"}}
+		}
+		s := &muxServer{}
+		s.agentSessionStore("opencode", time.Now())
+		s.mu.Lock()
+		s.closed = true
+		scan := s.agentSessionBindings.stores["opencode"]
+		s.mu.Unlock()
+		before := time.Now()
+		s.waitForWindowWatchers(windowWatcherShutdownTimeout)
+		close(release)
+		<-scan.ready
+		if time.Since(before) != 0 || scan.baseline != nil || len(scan.candidates) != 0 {
+			t.Error("a history scan delayed shutdown or published after close")
+		}
 	})
 }
 

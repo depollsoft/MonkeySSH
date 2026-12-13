@@ -445,22 +445,27 @@ func (s *muxServer) agentSessionStore(tool string, now time.Time) agentSessionSt
 			previous: snapshot,
 		}
 		stores[tool] = snapshot
-		s.windowWatchers.Go(func() {
-			started := agentSessionStoreClock()
+		// This read owns no child or PTY. An uninterruptible filesystem
+		// read must not consume the shutdown budget for window watchers.
+		clock := agentSessionStoreClock
+		go func() {
+			started := clock()
 			candidates := readAgentSessionCandidates(tool)
 			var baseline map[string]bool
 			if sessions := agentRegistry[tool].sessions; sessions != nil && !sessions.exactOwnershipOnly {
 				baseline = agentSessionBaseline(candidates)
 			}
 			s.mu.Lock()
-			// Count the reuse interval from completion, even for slow stores.
-			snapshot.at = now.Add(agentSessionStoreClock().Sub(started))
-			snapshot.candidates = candidates
-			snapshot.baseline = baseline
+			if !s.closed {
+				// Count the reuse interval from completion, even for slow stores.
+				snapshot.at = now.Add(clock().Sub(started))
+				snapshot.candidates = candidates
+				snapshot.baseline = baseline
+			}
 			snapshot.previous = nil
 			close(snapshot.ready)
 			s.mu.Unlock()
-		})
+		}()
 	}
 	previous := snapshot.previous
 	s.mu.Unlock()

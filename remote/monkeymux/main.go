@@ -9576,16 +9576,21 @@ func (s *muxServer) handleControl(conn net.Conn, reader *bufio.Reader) {
 		s.triggerBackgroundMetadataRefreshLocked()
 	}
 	s.mu.Unlock()
+	var windowOps chan controlMessage
+	var pendingWindowOps atomic.Int32
+	var worker sync.WaitGroup
 	defer func() {
+		// Release subscriptions and cancel commands immediately, even if a
+		// pending launch is blocked. A half-closed peer can still read replies.
 		client.close()
 		s.removeControl(client)
-		// Responses still queued reach a peer that half-closed after its
-		// request before the connection closes.
+		if windowOps != nil {
+			close(windowOps)
+			worker.Wait()
+		}
 		client.closeOutput()
 	}()
 
-	var windowOps chan controlMessage
-	var pendingWindowOps atomic.Int32
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, 0, 64*1024), controlMaxFrameBytes)
 	for scanner.Scan() {
@@ -9603,17 +9608,12 @@ func (s *muxServer) handleControl(conn net.Conn, reader *bufio.Reader) {
 		// without delaying pings, clipboard commands or ACP stream traffic.
 		if request.Type == "create_window" && windowOps == nil {
 			windowOps = make(chan controlMessage, 16)
-			var worker sync.WaitGroup
 			worker.Go(func() {
 				for op := range windowOps {
 					s.handleControlRequest(client, op)
 					pendingWindowOps.Add(-1)
 				}
 			})
-			defer func() {
-				close(windowOps)
-				worker.Wait() // Keep replies for a peer that half-closed.
-			}()
 		}
 		// Once the queue drains, ordinary edits run inline as before.
 		if request.Type == "create_window" || pendingWindowOps.Load() > 0 {

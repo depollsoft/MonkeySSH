@@ -2659,12 +2659,20 @@ exit 17
         await tester.pump();
         await tester.pump(const Duration(seconds: 11));
         respond('create_window', 'window_created');
+        await tester.pump();
+        // The helper can still have the selection queued after acknowledging
+        // creation. Requests behind that edit also need the launch deadline.
+        final replay = service.replayActiveWindow(session, 'work');
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 11));
         respond('select_window', 'window_selected');
+        respond('replay_active_window', 'window_replayed');
         await tester.pump();
         await lateEdit;
+        expect(await replay, isTrue);
         verifyNever(control.close);
 
-        // A late reply retires the launch. New edits use ten seconds again.
+        // Once every reply arrives, new edits use ten seconds again.
         final ordinaryEdit = expectLater(
           service.selectWindow(session, 'work', 0),
           throwsA(isA<TimeoutException>()),
