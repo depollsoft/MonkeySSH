@@ -1080,9 +1080,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   final _tmuxSidebarDragOffset = ValueNotifier<double>(0);
   AcpSessionKey? _activeNativeAcpSessionKey;
   String? _autoOpenedNativeAcpBridgeId;
-  // Until the watch confirms a foreground selection it can report either
-  // the old window or the requested one, even after the user exits to shell.
-  String? _unconfirmedPushBridgeId;
+  // In dispatch order. Several selections can still be awaiting a watch
+  // update after a timeout, a later tap, or a return to the terminal.
+  final _unconfirmedPushBridgeIds = <String>{};
   NativeAcpWindowPreloader? _nativeAcpWindowPreloader;
   String? _openingNativeAcpBridgeId;
   String? _openingNativeAcpSessionId;
@@ -7992,7 +7992,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _tmuxOwnershipConfirmed = false;
     _tmuxSessionName = null;
     _autoOpenedNativeAcpBridgeId = null;
-    _unconfirmedPushBridgeId = null;
+    _unconfirmedPushBridgeIds.clear();
     _monkeyMuxAttachEstablished = false;
     _pendingMonkeyMuxServerReplacement = null;
     _monkeyMuxForegroundFalseProbeCount = 0;
@@ -9633,6 +9633,25 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _reportPushFocus();
   }
 
+  /// Recognizes a delayed selection even if its chat has been dismissed.
+  /// The session still holds the previous snapshot at this point.
+  bool _acknowledgePushSelection(SshSession session, TmuxWindow? active) {
+    if (active == null || _unconfirmedPushBridgeIds.isEmpty) return false;
+    final bridgeId = active.nativeAcpBridgeId;
+    final matches = _unconfirmedPushBridgeIds.contains(bridgeId);
+    if (active.id != session.activeMuxWindowId) {
+      // A confirmed change retires selections through the one observed.
+      // An unrelated window (including a shell) supersedes all of them.
+      // Metadata updates for the same window don't confirm a switch.
+      while (_unconfirmedPushBridgeIds.isNotEmpty) {
+        final first = _unconfirmedPushBridgeIds.first;
+        _unconfirmedPushBridgeIds.remove(first);
+        if (first == bridgeId) break;
+      }
+    }
+    return matches;
+  }
+
   void _syncActiveNativeAcpMuxWindow(
     SshSession session,
     List<TmuxWindow> windows,
@@ -9680,7 +9699,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         _clearPendingInitialMuxWindowTargets();
       }
     }
-    final active = requestedWindow ?? activeTmuxWindow(windows);
+    final serverWindow = activeTmuxWindow(windows);
+    final acknowledgedPush = _acknowledgePushSelection(session, serverWindow);
+    final active = requestedWindow ?? serverWindow;
     final bridgeId = active?.nativeAcpBridgeId;
     final providerId = active?.nativeAcpProviderId;
     if (active == null || bridgeId == null || providerId == null) {
@@ -9705,10 +9726,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         return;
       }
       if (_activeNativeAcpSessionKey?.bridgeId == bridgeId ||
-          _unconfirmedPushBridgeId == bridgeId) {
+          acknowledgedPush) {
         // Acknowledging the selected bridge must not reopen an exited
         // chat. Future changes away from it are genuine switches again.
-        _unconfirmedPushBridgeId = null;
         _autoOpenedNativeAcpBridgeId = bridgeId;
         return;
       }
@@ -11044,9 +11064,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           _nativeAcpLaunchState != null) {
         _openNativeAcpSession(tracked.key, preserveNavigationGeneration: true);
       }
-      // Keep both identities until the watcher catches up. Leaving the
-      // chat clears the active key but must not undo this suppression.
-      _unconfirmedPushBridgeId = bridgeId;
+      // Ignore repeated reports of the old active bridge until the
+      // watcher catches up with our local selection.
       _autoOpenedNativeAcpBridgeId =
           activeTmuxWindow(_currentTmuxWindowsSnapshot ?? const [])
               ?.nativeAcpBridgeId ??
@@ -11282,6 +11301,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (tracked != null && tracked.isLive) {
       if (tracked.status == AcpConnectionStatus.reconnecting) {
         manager.retryReconnect(tracked.key);
+      }
+      if (alreadyShown) {
+        // A queued request can be superseded before it runs. Only a
+        // dispatched selection can produce a late acknowledgement.
+        _unconfirmedPushBridgeIds
+          ..remove(bridgeId)
+          ..add(bridgeId);
       }
       await _switchTmuxWindow(
         sshSession,
@@ -11659,7 +11685,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         },
       );
     }
-    _unconfirmedPushBridgeId = null;
     _autoOpenedNativeAcpBridgeId = key.bridgeId;
     setState(() {
       _nativeAcpLaunchState = null;

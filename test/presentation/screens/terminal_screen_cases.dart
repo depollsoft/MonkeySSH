@@ -12186,6 +12186,8 @@ void registerTerminalScreenTests({required int partIndex}) {
         'cached window',
         'second tap during selection',
         'second tap before reconnect',
+        'second tap then exit',
+        'exit after timeout then switch through terminal',
         'exit before selection',
         'exit before selection timeout',
         'close before selection reply',
@@ -12451,6 +12453,41 @@ void registerTerminalScreenTests({required int partIndex}) {
               for (final window in windows)
                 window.copyWith(isActive: window.id == '@5'),
             ]);
+            if (scenario == 'exit after timeout then switch through terminal') {
+              selection.completeError(TimeoutException('no reply'));
+              reload.complete(snapshot);
+              await tester.pump();
+              tester
+                  .widget<AgentChatScreen>(find.byType(AgentChatScreen))
+                  .onExitEmbedded!();
+              await tester.pump();
+              const shell = TmuxWindow(
+                index: 3,
+                id: '@6',
+                name: 'Shell',
+                isActive: true,
+              );
+              fixture.windowEvents.add(
+                TmuxWindowListEvent([
+                  for (final window in windows)
+                    window.copyWith(isActive: false),
+                  shell,
+                ]),
+              );
+              await tester.pump();
+              expect(find.byType(AgentChatScreen), findsNothing);
+              when(selectWaiting).thenAnswer((_) async {});
+              fixture.windowEvents.add(selected);
+              await _settle(tester);
+              verify(selectWaiting).called(1);
+              expect(
+                tester
+                    .widget<AgentChatScreen>(find.byType(AgentChatScreen))
+                    .bridgeId,
+                bridge,
+              );
+              return;
+            }
             if (scenario.startsWith('exit before selection')) {
               tester
                   .widget<AgentChatScreen>(find.byType(AgentChatScreen))
@@ -12507,6 +12544,22 @@ void registerTerminalScreenTests({required int partIndex}) {
               expect(visibleChat(), current.acpSessionId);
               expect(session.activeNativeAcpSessionKey, current);
               verifyNever(selectCurrent);
+              if (scenario == 'second tap then exit') {
+                tester
+                    .widget<AgentChatScreen>(find.byType(AgentChatScreen))
+                    .onExitEmbedded!();
+                await tester.pump();
+                reload.complete(snapshot);
+                fixture.windowEvents.add(selected);
+                await tester.pump();
+                selection.complete();
+                await _settle(tester);
+                verifyNever(selectWaiting);
+                verifyNever(selectCurrent);
+                expect(find.byType(AgentChatScreen), findsNothing);
+                expect(session.activeNativeAcpSessionKey, isNull);
+                return;
+              }
 
               // The old selection can arrive before the first reply or,
               // on reconnect, after the second selection has started.
