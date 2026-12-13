@@ -523,7 +523,7 @@ class WorkflowContractsTest(unittest.TestCase):
         self.assertIn("needs.changes.outputs.go == 'true'", mm_if)
         self.assertIn('monkeymux-assets', jobs['go-test']['needs'])
         self.assertEqual(self.workflows['build-deploy.yml']['jobs']['monkeymux-assets']['runs-on'],
-                         'ubicloud-standard-4')
+                         "${{ needs.validate-build-inputs.outputs.signed-preview-key != '' && 'macos-26' || 'ubicloud-standard-4' }}")
 
     def test_tooling_discovers_all_python_suites_and_publication_validates_artifacts(self):
         steps = self.workflows['ci.yml']['jobs']['tooling']['steps']

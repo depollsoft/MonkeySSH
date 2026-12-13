@@ -301,6 +301,83 @@ class DeploymentContractsTest(unittest.TestCase):
         self.assertIn("github.ref == 'refs/heads/main'", save['if'])
         self.assertNotIn('assets/monkeymux/', save['with']['path'])
 
+    def test_preview_reuses_only_an_exact_verified_main_cache_without_credentials(self):
+        jobs = self.workflows['build-deploy.yml']['jobs']
+        validate = jobs['validate-build-inputs']
+        probe = {step.get('id'): step for step in validate['steps']}
+        checkout = probe['preview-checkout']
+        for rule in ["github.event_name == 'pull_request'", "github.base_ref == 'main'",
+                     'github.event.pull_request.head.repo.full_name == github.repository',
+                     'inputs.source-ref == github.event.pull_request.head.sha',
+                     "vars.MONKEYMUX_DEVELOPER_ID == 'true'"]:
+            self.assertIn(rule, checkout['if'])
+        self.assertEqual(checkout['with']['fetch-depth'], 2)
+        self.assertIn("steps.preview-cache.outputs.hit == 'true'", validate['outputs']['signed-preview-key'])
+        self.assertIn('ci_cache_probe.py --check-key', probe['preview-cache']['run'])
+        packaging = jobs['monkeymux-assets']
+        steps = packaging['steps']
+        self.assertNotIn('secrets.', json.dumps([validate, packaging]))
+        cache = next(s for s in steps if s.get('id') == 'signed-preview')
+        self.assertTrue(cache['uses'].startswith('actions/cache/restore@'))
+        self.assertNotIn('restore-keys', cache['with'])
+        self.assertIn('steps.monkeymux-fingerprint.outputs.value', cache['if'])
+        self.assertIn("hashFiles('scripts/sign_monkeymux_assets.py')", cache['if'])
+        release = self.workflows['monkeymux-release-assets.yml']['jobs']['monkeymux-assets']
+        source = next(s for s in release['steps'] if s.get('id') == 'signed')
+        self.assertEqual(cache['with']['path'], source['with']['path'])
+        self.assertEqual(cache['with']['key'], "${{ needs.validate-build-inputs.outputs.signed-preview-key }}")
+        self.assertIn(source['with']['key'].split('${{')[0], cache['if'])
+        verify, = [s for s in steps if 'python3 scripts/sign_monkeymux_assets.py' in s.get('run', '')]
+        self.assertEqual(verify['if'], "steps.signed-preview.outputs.cache-hit == 'true'")
+        self.assertTrue(verify['run'].endswith(' --reuse'))
+        self.assertLess(steps.index(verify), next(i for i, s in enumerate(steps)
+                                                 if s.get('uses', '').startswith('actions/upload-artifact@')))
+
+    def test_preview_compares_real_head_and_base_even_when_merge_tree_matches_main(self):
+        validate = self.workflows['build-deploy.yml']['jobs']['validate-build-inputs']
+        compare = next(s for s in validate['steps'] if s.get('id') == 'preview-inputs')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            def git(*args):
+                return subprocess.check_output(['git', '-C', tmp, '-c', 'user.name=Test',
+                                                '-c', 'user.email=test@example.invalid',
+                                                '-c', 'commit.gpgsign=false', *args], text=True).strip()
+
+            def commit(path, content):
+                (root / path).write_text(content)
+                git('add', '.')
+                git('commit', '-qm', 'fixture')
+                return git('rev-parse', 'HEAD')
+
+            def preview_key(base, head):
+                output = root / '.git/result'
+                output.write_text('')
+                subprocess.run(['bash', '-ec', compare['run']], check=True, cwd=tmp, env={
+                    **os.environ, 'BASE_SHA': base, 'SOURCE_REF': head,
+                    'TMPDIR': str(root / '.git'), 'GITHUB_OUTPUT': str(output), 'SIGNER_HASH': 'a' * 64})
+                return output.read_text().strip()
+
+            git('init', '-q')
+            (root / 'scripts').mkdir()
+            for name in ('build_monkeymux_assets.sh', 'deterministic_gzip.go',
+                         'verify_monkeymux_assets.py', 'sign_monkeymux_assets.py'):
+                shutil.copyfile(ROOT / 'scripts' / name, root / 'scripts' / name)
+            (root / 'remote/monkeymux').mkdir(parents=True)
+            for name in ('go.mod', 'go.sum', 'monkeymux-version.sh'):
+                shutil.copyfile(ROOT / 'remote/monkeymux' / name, root / 'remote/monkeymux' / name)
+            source = 'remote/monkeymux/main.go'
+            base = commit(source, 'const dummy = 0\nmonkeyMuxVersion = "0.1.311"\n')
+            app = commit('main.dart', 'app change')
+            exact = preview_key(base, app)
+            self.assertRegex(exact, r'^key=monkeymux-developer-id-v1-[0-9a-f]{64}-a{64}$')
+            tests = commit('remote/monkeymux/fixture_test.go', 'test only')
+            self.assertEqual(preview_key(base, tests), exact)
+            changed = commit(source, 'const dummy = 1\nmonkeyMuxVersion = "0.1.311"\n')
+            self.assertEqual(preview_key(base, changed), '')
+            self.assertEqual(preview_key(changed, app), '')
+            signer = commit('scripts/sign_monkeymux_assets.py', 'new signing policy')
+            self.assertEqual(preview_key(changed, signer), '')
+
     def test_build_deploy_skips_monkeymux_when_reusing_artifacts_and_preserves_source_sha(self):
         jobs = self.workflows['build-deploy.yml']['jobs']
         mm_if = jobs['monkeymux-assets']['if']

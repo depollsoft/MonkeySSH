@@ -31,21 +31,36 @@ source and toolchain produce the same payloads on every supported build host.
 
 CI builds `assets/monkeymux/` once per workflow run and uploads it as a
 short-lived workflow artifact. Flutter analysis, tests, and platform package
-jobs download that artifact before running `flutter pub get`. Preview builds
-follow the same process. Private and production builds share
-a separate packaging workflow for the release commit. Jobs that reuse an
+jobs download that artifact before running `flutter pub get`. Private and
+production builds share a separate packaging workflow for the release commit. Jobs that reuse an
 already packaged AAB or IPA do not regenerate MonkeyMux.
 
 The workflow artifact is only an internal build handoff. The final Flutter
 application still contains all six helpers, preserving installation on remote
 hosts without a separate web download.
 
+### Signed helpers in PR previews
+
+A same-repository PR preview can reuse the signed Mac helpers from its
+`main` base. Both preview workflows compare the PR head and base using the
+packaging fingerprint and signer script. An app-only change or a helper
+test change qualifies. A change to the packaged Go sources, toolchain or
+signing policy does not, even if the version string stayed the same.
+
+On an exact match with a warm main cache, the packaging job uses a Mac
+runner to verify the cached signatures and package the same executables.
+Each cached file is looked up by the SHA-256 of the corresponding unsigned
+binary. The job uses `--reuse` without match credentials, a signing key or
+a cache write. Changed inputs and cache misses keep the ordinary preview
+helpers. A cache hit that fails verification stops the build.
+
 ## Mac helper identity
 
 For a Mac host, a signed release installs a regular executable at
 `~/.monkeyssh/bin/monkeymux/current/<platform>/monkeymux`. The platform is
 `darwin-arm64` or `darwin-amd64`. The managed `~/.local/bin/monkeymux` launcher
-points there. Local builds and PR previews use separate versioned paths.
+points there. Local builds and previews without a matching signed helper
+use separate versioned paths.
 Both kinds of install update the launcher under the same host lock as
 promotion. A preview rechecks the signed default before changing a link.
 Custom launchers are preserved.
