@@ -21,7 +21,8 @@ import '../../domain/models/monetization.dart';
 import '../../domain/models/remote_multiplexer.dart';
 import '../../domain/models/terminal_chat_bridge.dart';
 import '../../domain/models/terminal_progress.dart';
-import '../../domain/models/terminal_theme.dart' show legibleColor;
+import '../../domain/models/terminal_theme.dart'
+    show contrastRatio, legibleColor;
 import '../../domain/models/tmux_state.dart';
 import '../../domain/services/acp_session_manager.dart';
 import '../../domain/services/agent_launch_preset_service.dart';
@@ -2884,6 +2885,7 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
     ThemeData theme,
     MuxWindowPresentation p,
     Color background,
+    Color secondaryColor,
   ) {
     if (widget.arranging) return null;
     final session = p.session;
@@ -2904,7 +2906,7 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
       }
       final scheme = theme.colorScheme;
       final color = activity.tone == AcpStatusTone.active
-          ? legibleColor(scheme.onSurfaceVariant, background: background)
+          ? secondaryColor
           : acpStatusColor(scheme, activity.tone, background: background);
       return Row(
         mainAxisSize: MainAxisSize.min,
@@ -2941,24 +2943,39 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
     final prefix = orphan
         ? (widget.inBar ? 'monkeymux-acp' : 'native-acp')
         : (widget.inBar ? 'monkeymux-window' : 'tmux-window');
-    final iconColor = agentWindowIdentityColor(
-      theme.colorScheme,
-      isActive: p.isActive,
+    final scheme = theme.colorScheme;
+    final base = widget.inBar ? scheme.surfaceContainerHighest : scheme.surface;
+    final selection = Color.alphaBlend(
+      scheme.primaryContainer.withAlpha(52),
+      base,
     );
-    final selection = theme.colorScheme.primaryContainer.withAlpha(52);
-    final background = Color.alphaBlend(
-      p.isActive ? selection : Colors.transparent,
-      widget.inBar
-          ? theme.colorScheme.surfaceContainerHighest
-          : theme.colorScheme.surface,
+    final background = p.isActive ? selection : base;
+    // Preserve the ordinary title's contrast on the tinted row as far as
+    // the palette allows. The check uses the same ink, even on teal.
+    final titleColor = legibleColor(
+      scheme.onSurface,
+      background: background,
+      minimumContrast: p.isActive
+          ? math.max(
+              4.5,
+              contrastRatio(Color.alphaBlend(scheme.onSurface, base), base),
+            )
+          : 4.5,
     );
-    final secondaryColor = legibleColor(
-      theme.colorScheme.onSurfaceVariant,
+    final iconColor = legibleColor(
+      agentWindowIdentityColor(scheme, isActive: p.isActive),
       background: background,
     );
-    final surface = widget.inBar
-        ? theme.colorScheme.surfaceContainerHigh
-        : theme.colorScheme.surfaceContainerHighest;
+    final secondaryColor = legibleColor(
+      scheme.onSurfaceVariant,
+      background: background,
+      minimumContrast: p.isActive ? 5.5 : 4.5,
+    );
+    final numberFill = p.isActive
+        ? scheme.primary
+        : widget.inBar
+        ? scheme.surfaceContainerHigh
+        : scheme.surfaceContainerHighest;
     final numberSize = widget.inBar ? 22.0 : 24.0;
     final iconSize = widget.inBar && orphan ? 17.0 : 16.0;
     final icon = AgentToolIcon(
@@ -3054,7 +3071,11 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
       }
     } else {
       trailing = IconButton(
-        icon: const Icon(Icons.close, size: 18),
+        icon: Icon(
+          Icons.close,
+          size: 18,
+          color: p.isActive ? titleColor : secondaryColor,
+        ),
         visualDensity: VisualDensity.standard,
         constraints: BoxConstraints.tightFor(
           width: minTouchTarget,
@@ -3066,7 +3087,7 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
       );
     }
 
-    final activity = _windowActivity(theme, p, background);
+    final activity = _windowActivity(theme, p, background, secondaryColor);
     final rowOwnsFocusNode = widget.arranging && !orphan;
     Widget tile = Builder(
       builder: (tileContext) => ListTile(
@@ -3082,7 +3103,8 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
         minVerticalPadding: FluttyTheme.spacingSm,
         minTileHeight: minTouchTarget,
         selected: p.isActive,
-        selectedColor: theme.colorScheme.onSurface,
+        textColor: titleColor,
+        selectedColor: titleColor,
         selectedTileColor: selection,
         contentPadding: EdgeInsets.only(left: widget.inBar ? 12 : 16, right: 4),
         horizontalTitleGap: 10,
@@ -3100,11 +3122,7 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
                       Icons.check_rounded,
                       size: 18,
                       key: ValueKey('$prefix-selected-$identity'),
-                      color: legibleColor(
-                        theme.colorScheme.primary,
-                        background: background,
-                        minimumContrast: 3,
-                      ),
+                      color: titleColor,
                     )
                   : null,
             ),
@@ -3113,7 +3131,7 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
               width: numberSize,
               height: numberSize,
               decoration: BoxDecoration(
-                color: p.isActive ? theme.colorScheme.primary : surface,
+                color: numberFill,
                 borderRadius: BorderRadius.circular(6),
               ),
               alignment: Alignment.center,
@@ -3126,11 +3144,13 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
                               ? theme.textTheme.labelSmall
                               : theme.textTheme.labelMedium)
                           ?.copyWith(
-                            color: p.isActive
-                                ? theme.colorScheme.onPrimary
-                                : widget.inBar && orphan
-                                ? iconColor
-                                : secondaryColor,
+                            color: legibleColor(
+                              p.isActive ? scheme.onPrimary : secondaryColor,
+                              background: Color.alphaBlend(
+                                numberFill,
+                                background,
+                              ),
+                            ),
                             fontWeight: FontWeight.bold,
                           ),
                 ),
@@ -3143,7 +3163,10 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
             if (p.isNative)
               AcpNativeBadgeOverlay(
                 size: iconSize,
-                color: iconColor,
+                color: legibleColor(
+                  iconColor,
+                  background: scheme.surfaceContainerHigh,
+                ),
                 badgeKey: ValueKey(badgeKey),
                 child: icon,
               )
@@ -3161,9 +3184,8 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
                           : 1,
                       overflow: TextOverflow.ellipsis,
                       style: p.isActive
-                          ? theme.textTheme.bodyMedium?.copyWith(
-                              color: theme.colorScheme.onSurface,
-                              fontWeight: FontWeight.w600,
+                          ? theme.textTheme.labelLarge?.copyWith(
+                              color: titleColor,
                             )
                           : null,
                     ),
@@ -3217,6 +3239,7 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
                     MuxWindowProgressIndicator(
                       key: ValueKey(progressKey),
                       progress: p.progress!,
+                      background: background,
                       semanticsWindowLabel: orphan
                           ? 'Native agent window: ${p.title}'
                           : p.isActive
@@ -3291,6 +3314,7 @@ class MuxWindowProgressIndicator extends StatelessWidget {
   const MuxWindowProgressIndicator({
     required this.progress,
     required this.semanticsWindowLabel,
+    this.background,
     this.compact = false,
     super.key,
   });
@@ -3300,6 +3324,9 @@ class MuxWindowProgressIndicator extends StatelessWidget {
 
   /// Window label, omitted for the active window.
   final String? semanticsWindowLabel;
+
+  /// Surface behind the progress track, including the selection fill.
+  final Color? background;
 
   /// Uses the thinner rail indicator.
   final bool compact;
@@ -3329,14 +3356,22 @@ class MuxWindowProgressIndicator extends StatelessWidget {
         ? progress.fraction
         : (disableAnimations ? 0.5 : null);
 
+    final color = legibleColor(
+      _color(colorScheme),
+      background: background ?? colorScheme.surface,
+    );
     final indicator = ExcludeSemantics(
       child: ClipRRect(
         borderRadius: BorderRadius.circular(999),
         child: LinearProgressIndicator(
           value: indicatorValue,
           minHeight: compact ? 2 : 3,
-          color: _color(colorScheme),
-          backgroundColor: colorScheme.surfaceContainerHighest,
+          color: color,
+          backgroundColor: legibleColor(
+            colorScheme.surfaceContainerHighest,
+            background: color,
+            minimumContrast: 3,
+          ),
         ),
       ),
     );

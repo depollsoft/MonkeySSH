@@ -10,6 +10,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
+import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
@@ -31,6 +32,7 @@ import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/domain/services/tmux_service.dart';
 import 'package:monkeyssh/presentation/screens/terminal_screen.dart';
 import 'package:monkeyssh/presentation/shortcuts/app_shortcuts.dart';
+import 'package:monkeyssh/presentation/widgets/agent_tool_icon.dart';
 import 'package:monkeyssh/presentation/widgets/mux_window_layout_controls.dart';
 import 'package:monkeyssh/presentation/widgets/tmux_window_navigator.dart';
 
@@ -970,6 +972,13 @@ void main() {
           placement: TmuxBarPlacement.sidebar,
           initiallyExpanded: false,
           direction: TextDirection.rtl,
+          theme: FluttyTheme.dark.copyWith(
+            platform: defaultTargetPlatform,
+            colorScheme: FluttyTheme.dark.colorScheme.copyWith(
+              primaryContainer: const Color(0xff253735),
+              onPrimaryContainer: const Color(0xff334844),
+            ),
+          ),
         );
         final check = tester.getRect(
           find.byKey(const ValueKey('mux-rail-selected')),
@@ -983,13 +992,29 @@ void main() {
         expect(check.overlaps(number), isFalse);
         expect(check.overlaps(progress), isFalse);
         final tile = find.byKey(const ValueKey('tmux-sidebar-window-3'));
+        final ink = tester.widget<Ink>(
+          find.descendant(of: tile, matching: find.byType(Ink)).first,
+        );
+        final fill = (ink.decoration! as BoxDecoration).color!;
+        final mark = tester.widget<Icon>(
+          find.byKey(const ValueKey('mux-rail-selected')),
+        );
+        final icon = tester.widget<AgentToolIcon>(
+          find.descendant(of: tile, matching: find.byType(AgentToolIcon)),
+        );
+        for (final color in [mark.color!, icon.color!]) {
+          expect(contrastRatio(color, fill), greaterThanOrEqualTo(4.5));
+        }
         expect(tester.getSemantics(tile), isSemantics(isSelected: true));
+        final minimum = defaultTargetPlatform == TargetPlatform.iOS
+            ? 44.0
+            : 48.0;
         expect(
           tester.getSize(tile).shortestSide,
-          greaterThanOrEqualTo(
-            muxNavigatorMinTouchTarget(Theme.of(tester.element(tile)).platform),
-          ),
+          greaterThanOrEqualTo(minimum),
         );
+        final add = find.byKey(const ValueKey('tmux-sidebar-new-window'));
+        expect(tester.getSize(add).shortestSide, greaterThanOrEqualTo(minimum));
       },
       variant: const TargetPlatformVariant(<TargetPlatform>{
         TargetPlatform.android,
@@ -1183,6 +1208,7 @@ Future<_BarHostResult> _pumpBarHost(
   required TmuxBarPlacement placement,
   required bool initiallyExpanded,
   TextDirection direction = TextDirection.ltr,
+  ThemeData? theme,
   double availableHeight = 420,
 }) async {
   final result = _BarHostResult();
@@ -1224,6 +1250,7 @@ Future<_BarHostResult> _pumpBarHost(
         ),
       ],
       child: MaterialApp(
+        theme: theme,
         builder: (_, child) =>
             Directionality(textDirection: direction, child: child!),
         home: Scaffold(

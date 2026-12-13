@@ -10,6 +10,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
+import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
@@ -26,6 +27,8 @@ import 'package:monkeyssh/domain/models/monetization.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/models/terminal_program_status.dart';
 import 'package:monkeyssh/domain/models/terminal_progress.dart';
+import 'package:monkeyssh/domain/models/terminal_theme.dart' show contrastRatio;
+import 'package:monkeyssh/domain/models/terminal_themes.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
 import 'package:monkeyssh/domain/services/acp_provider_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
@@ -667,9 +670,7 @@ void registerTmuxWindowNavigatorTests() {
             expect(
               tester.getSize(close).shortestSide,
               greaterThanOrEqualTo(
-                muxNavigatorMinTouchTarget(
-                  Theme.of(tester.element(close)).platform,
-                ),
+                defaultTargetPlatform == TargetPlatform.iOS ? 44.0 : 48.0,
               ),
             );
             expect(tester.takeException(), isNull);
@@ -682,6 +683,137 @@ void registerTmuxWindowNavigatorTests() {
       );
 
       for (final inBar in [false, true]) {
+        testWidgets(
+          'selected row contrast on the blended highlight inBar=$inBar',
+          (tester) async {
+            final session = fakeAcpSession(
+              title: 'Review changes',
+              promptStatus: AcpPromptStatus.streaming,
+              plan: _halfFinishedPlan(AcpPlanPriority.high),
+            );
+            final presentation = MuxWindowPresentation.session(
+              session,
+              index: 3,
+              isActive: true,
+            );
+            final custom = TerminalThemes.monkeyDark.copyWith(
+              id: 'low-contrast',
+              name: 'Custom',
+              isCustom: true,
+              background: const Color(0xff303840),
+              foreground: const Color(0xff77808b),
+              cursor: const Color(0xff299282),
+            );
+            for (final (name, theme) in [
+              ('dark', FluttyTheme.dark),
+              ('light', FluttyTheme.light),
+              for (final palette in [...TerminalThemes.all, custom])
+                (
+                  palette.name,
+                  FluttyTheme.fromTerminalTheme(
+                    palette,
+                    brightness: palette.isDark
+                        ? Brightness.dark
+                        : Brightness.light,
+                  ),
+                ),
+            ]) {
+              final scheme = theme.colorScheme;
+              final surface = inBar
+                  ? scheme.surfaceContainerHighest
+                  : scheme.surface;
+              await tester.pumpWidget(
+                MaterialApp(
+                  key: ValueKey(name),
+                  theme: theme,
+                  home: Material(
+                    color: surface,
+                    child: MuxWindowRow(
+                      presentation: presentation,
+                      inBar: inBar,
+                      onTap: () {},
+                      onClose: () {},
+                    ),
+                  ),
+                ),
+              );
+              final tile = tester.widget<ListTile>(find.byType(ListTile));
+              final fill = Color.alphaBlend(tile.selectedTileColor!, surface);
+              void check(
+                Color color,
+                String role, {
+                Color? on,
+                double min = 4.5,
+              }) {
+                final background = on ?? fill;
+                expect(
+                  contrastRatio(
+                    Color.alphaBlend(color, background),
+                    background,
+                  ),
+                  greaterThanOrEqualTo(min),
+                  reason: '$name $role on $background',
+                );
+              }
+
+              Color textColor(String text) => tester
+                  .widget<RichText>(
+                    find.descendant(
+                      of: find.text(text),
+                      matching: find.byType(RichText),
+                    ),
+                  )
+                  .text
+                  .style!
+                  .color!;
+              final title = textColor(presentation.title);
+              final mark = tester.widget<Icon>(
+                find.byIcon(Icons.check_rounded),
+              );
+              check(title, 'title');
+              check(textColor('working'), 'activity');
+              check(textColor(presentation.subtitle!), 'detail');
+              check(mark.color!, 'check');
+              check(
+                tester.widget<Icon>(find.byIcon(Icons.close)).color!,
+                'close',
+              );
+              expect(mark.color, title);
+              // A muted body style can pass AA yet dim the selected title.
+              final surfaceInk = Color.alphaBlend(scheme.onSurface, fill);
+              check(
+                title,
+                'title vs onSurface',
+                min: contrastRatio(surfaceInk, fill),
+              );
+              check(
+                tester.widget<AgentToolIcon>(find.byType(AgentToolIcon)).color!,
+                'tool',
+              );
+              check(
+                tester
+                    .widget<AcpNativeBadge>(find.byType(AcpNativeBadge))
+                    .color,
+                'native badge',
+                on: scheme.surfaceContainerHigh,
+              );
+              final progress = tester.widget<LinearProgressIndicator>(
+                find.byType(LinearProgressIndicator),
+              );
+              check(textColor('3'), 'number', on: scheme.primary);
+              check(progress.color!, 'progress', min: 3);
+              check(
+                progress.color!,
+                'progress track',
+                on: progress.backgroundColor,
+                min: 3,
+              );
+              expect(tile.selected, isTrue);
+              expect(tester.takeException(), isNull);
+            }
+          },
+        );
+
         for (final identity in [
           'terminal',
           'server native',
