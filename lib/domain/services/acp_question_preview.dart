@@ -10,10 +10,13 @@ import 'agent_notification_privacy.dart';
 typedef AcpQuestionPreview = ({String question, bool canReply});
 
 final _fieldName = RegExp(r'^[a-z][a-z0-9_]{0,39}$');
-final _header = RegExp(r'^[\p{L}][\p{L} -]{0,63}$', unicode: true);
-final _choice = RegExp(r'^[\p{L}\p{N}][\p{L}\p{N} _-]{0,79}$', unicode: true);
+final _header = RegExp(r'^[\p{L}][\p{L}\p{N} ,-]{0,63}$', unicode: true);
+final _choice = RegExp(
+  r'^[\p{L}\p{N}][\p{L}\p{N} _().-]{0,79}$',
+  unicode: true,
+);
 final _sensitive = RegExp(
-  r'passw|passcode|passphrase|credential|secret|token|private|auth|pwd|key|ssh|otp|pin|mfa|login|sign[ -]?in|security|verification|recovery|challenge|certificate|username|account|credit|card|email|payment|wallet|identity|signature|biometric|contraseña|mot de passe|密码|密碼|パスワード|permission|approv|allow|den(y|ial)|grant|reject|execute|command|delete|destructive|terminal|shell|^yes$|^no$',
+  r'passw|passcode|passphrase|credential|secret|token|private|auth|pwd|key|ssh|otp|(?:^|[^a-z])pin(?:$|[^a-z])|pincode|(?:bank|device|user|access|numeric)pin|mfa|login|sign[ -]?in|security|verification|recovery|challenge|certificate|username|account|credit|card|email|payment|wallet|identity|signature|biometric|contraseña|mot de passe|密码|密碼|パスワード|permission|approv|allow|den(y|ial)|grant|reject|execute|command|delete|destructive|terminal|shell|^yes$|^no$',
   caseSensitive: false,
   unicode: true,
 );
@@ -204,7 +207,6 @@ AcpQuestionPreview? acpQuestionPreview(AcpPendingClientRequest? pending) {
       field.companionOf == null &&
       !raw.containsKey('title') &&
       !raw.containsKey('description') &&
-      form.message.split(' ').length > 2 &&
       _canReplyToPrompt(form.message);
   return (question: form.message, canReply: direct);
 }
@@ -212,7 +214,11 @@ AcpQuestionPreview? acpQuestionPreview(AcpPendingClientRequest? pending) {
 // Only the primary subject can qualify a reply. Context appended after
 // "for", "on" or "in" must not upgrade a review-only decision.
 bool _canReplyToPrompt(String prompt) {
-  if (_deployment.hasMatch(prompt)) return false;
+  if (_requiresReview.hasMatch(prompt)) return false;
+  // The complete question was already validated. CJK preference questions
+  // have no word separators, so require a concrete subject and verb.
+  if (!prompt.contains(' ')) return _compactPreference.hasMatch(prompt);
+  if (prompt.split(' ').length < 3) return false;
   // In "How should I build the store?" the subject follows the verb.
   // In "Which store should I build?" it precedes it.
   final primary = _verbFirst.hasMatch(prompt)
@@ -221,9 +227,14 @@ bool _canReplyToPrompt(String prompt) {
   return _replySubject.hasMatch(primary);
 }
 
-final _deployment = RegExp(r'\b(deploy|deployment|environment|migration)\b');
+final _requiresReview = RegExp(
+  r'\b(deploy|deployment|environment|migration|port|listen|bind)\b',
+);
+final _compactPreference = RegExp(
+  r'^(?:どの|どんな)(?:色|テーマ|名前|言語)(?:を|に|が)|(?:喜欢|喜歡|选择|選擇|使用|想用)(?:哪个|哪种|哪個|哪種|什么|什麼)(?:颜色|顏色|主题|主題|名字|名称|语言|語言)[？?]$',
+);
 final _verbFirst = RegExp('^(?:How|What|Where|When) (?:should|can|do) ');
 final _context = RegExp(' (?:for|on|in|should|do|would) ');
 final _replySubject = RegExp(
-  r'\b(branch|color|colour|theme|project|feature|page|button|style|language|framework|library|approach|version|format|title|design|layout|size|test|tests|section|heading|release|milestone|task|priority|platform|component|module|package|summary|documentation|interface|screen|font|spacing|icon|draft|build|rama|nombre|tema|branche|couleur)\b',
+  r'\b(branch|color|colour|theme|project|feature|page|button|style|language|framework|library|approach|version|format|title|design|layout|size|test|tests|section|heading|release|milestone|task|priority|platform|component|module|package|summary|documentation|interface|screen|font|spacing|icon|draft|build|rama|nombre|tema|branche|couleur|Farbe|cor)\b',
 );

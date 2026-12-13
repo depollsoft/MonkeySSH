@@ -106,7 +106,8 @@ func TestEncryptedQuestionProviderForms(t *testing.T) {
 			Question string
 			Payload  string
 		}
-		PrivateQuestions []string
+		PlainQuestionCases []struct{ Text string }
+		PrivateQuestions   []string
 	}
 	if json.Unmarshal(raw, &vectors) != nil || len(vectors.QuestionCases) < 6 {
 		t.Fatal("missing preview cases")
@@ -114,6 +115,11 @@ func TestEncryptedQuestionProviderForms(t *testing.T) {
 	var base map[string]any
 	if json.Unmarshal(openPushPayloadForTest(t, key, vectors.QuestionFixture), &base) != nil {
 		t.Fatal("missing base event")
+	}
+	for _, sample := range vectors.PlainQuestionCases {
+		if !plainQuestion(sample.Text) {
+			t.Fatal("missing localized question")
+		}
 	}
 	for _, text := range vectors.PrivateQuestions {
 		if plainQuestion(text) {
@@ -219,6 +225,14 @@ func TestQuestionPreviewRejectsSensitiveOrUnsupportedForms(t *testing.T) {
 	if previewableQuestion(json.RawMessage(enum)) != "Which color should I use?" {
 		t.Fatal("safe enum question unavailable")
 	}
+	for _, field := range []string{
+		`"title":"Step 1","enum":["Mapping","Alpine","Node.js 22","PostgreSQL (recommended)"]`,
+		`"title":"Environment","description":"staging, prod"`,
+	} {
+		if previewableQuestion(json.RawMessage(strings.Replace(valid, `"type":"string"`, `"type":"string",`+field, 1))) != "Which color should I use?" {
+			t.Fatal("benign metadata changed the preview")
+		}
+	}
 	for _, change := range [][2]string{
 		{"Which color should I use?", "What is your password?"},
 		{"Which color should I use?", "Run a command?"},
@@ -226,6 +240,10 @@ func TestQuestionPreviewRejectsSensitiveOrUnsupportedForms(t *testing.T) {
 		{"Which color should I use?", "Which /path?"},
 		{"Which color should I use?", strings.Repeat("Which ", 40) + "theme?"},
 		{"answer", "password"},
+		{"answer", "pin"},
+		{"answer", "device_pin"},
+		{`"type":"string"`, `"type":"string","title":"PIN code"`},
+		{`"type":"string"`, `"type":"string","enum":["PIN","Other"]`},
 		{`"type":"string"`, `"type":"string","format":"password"`},
 		{`"type":"object"`, `"type":"object","oneOf":[]`},
 		{`"sessionId":"s"`, `"requestId":1`},

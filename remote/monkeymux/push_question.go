@@ -171,8 +171,9 @@ const questionSubject = `(?:(?:new|next|first|default|current|preferred|main|oth
 var questionPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`^(?:What|Which) (?:is (?:the |your )?)?` + questionSubject + `(?: (?:do you (?:want|prefer|like)|would you (?:like|prefer)|should (?:I|we) (?:use|choose|pick|select|keep|test|build|update|deploy to|start with|work on)))?(?: (?:for|on|in) (?:the |this )?` + questionSubject + `)?\?$`),
 	regexp.MustCompile(`^(?:How|What|When|Where) (?:should|can|do) (?:I|we) (?:run|name|call|label|test|build|start|use|order|format|organize|deploy|update|design) (?:the |a |our |this |my )?` + questionSubject + `\?$`),
-	regexp.MustCompile(`^¿(?:Qué|Cuál|Cuáles) (?:es (?:el |la )?)?(?:rama|nombre|color|tema|estilo|versión|entorno|formato|plataforma|idioma|proyecto|opción|tamaño|diseño|base de datos)(?: (?:prefieres|quieres|te gusta|debo usar|usamos|uso|elegimos|quieres usar|elegir))?\?$`),
-	regexp.MustCompile(`^(?:Quel|Quelle) (?:nom|branche|couleur|version|thème|langue|style|format|environnement)(?: (?:préférez-vous|choisir|utiliser|dois-je utiliser))? ?\?$`),
+	regexp.MustCompile(`^(?:Which|What) (?:port|interface) should (?:the|this|our) (?:server|service|client|app|application) (?:use|listen on|bind to)\?$`),
+	regexp.MustCompile(`^¿?(?:Qué|Cuál|Cuáles) (?:es (?:el |la )?)?(?:rama|nombre|color|tema|estilo|versión|entorno|formato|plataforma|idioma|proyecto|opción|tamaño|diseño|base de datos)(?: (?:prefieres|quieres|te gusta|debo usar|usamos|uso|elegimos|quieres usar|elegir))?\?$`),
+	regexp.MustCompile(`^(?:Quel|Quelle) (?:nom|branche|couleur|version|thème|langue|style|format|environnement)(?: (?:préférez-vous|choisir|utiliser|dois-je utiliser))?[ \x{00a0}\x{202f}]?\?$`),
 	regexp.MustCompile(`^(?:Welche|Welchen|Welches) (?:Farbe|Version|Sprache|Design|Namen|Branch|Format|Umgebung)(?: (?:soll ich (?:verwenden|wählen)|bevorzugst du|möchtest du))?\?$`),
 	regexp.MustCompile(`^(?:Qual|Que) (?:cor|nome|ramo|versão|idioma|tema|formato|ambiente)(?: (?:você prefere|devo usar|usar))?\?$`),
 	regexp.MustCompile(`^(?:どの|どんな)(?:色|テーマ|名前|言語|ブランチ|環境|バージョン)(?:を使いますか|を使用しますか|にしますか|がいいですか|にします|を選びますか)[？?]$`),
@@ -181,9 +182,9 @@ var questionPatterns = []*regexp.Regexp{
 
 var (
 	questionFieldName = regexp.MustCompile(`^[a-z][a-z0-9_]{0,39}$`)
-	questionHeader    = regexp.MustCompile(`^[\p{L}][\p{L} -]{0,63}$`)
-	questionChoice    = regexp.MustCompile(`^[\p{L}\p{N}][\p{L}\p{N} _-]{0,79}$`)
-	questionSensitive = regexp.MustCompile(`(?i)passw|passcode|passphrase|credential|secret|token|private|auth|pwd|key|ssh|otp|pin|mfa|login|sign[ -]?in|security|verification|recovery|challenge|certificate|username|account|credit|card|email|payment|wallet|identity|signature|biometric|contraseña|mot de passe|密码|密碼|パスワード|permission|approv|allow|den(y|ial)|grant|reject|execute|command|delete|destructive|terminal|shell|^yes$|^no$`)
+	questionHeader    = regexp.MustCompile(`^[\p{L}][\p{L}\p{N} ,-]{0,63}$`)
+	questionChoice    = regexp.MustCompile(`^[\p{L}\p{N}][\p{L}\p{N} _().-]{0,79}$`)
+	questionSensitive = regexp.MustCompile(`(?i)passw|passcode|passphrase|credential|secret|token|private|auth|pwd|key|ssh|otp|(?:^|[^a-z])pin(?:$|[^a-z])|pincode|(?:bank|device|user|access|numeric)pin|mfa|login|sign[ -]?in|security|verification|recovery|challenge|certificate|username|account|credit|card|email|payment|wallet|identity|signature|biometric|contraseña|mot de passe|密码|密碼|パスワード|permission|approv|allow|den(y|ial)|grant|reject|execute|command|delete|destructive|terminal|shell|^yes$|^no$`)
 	claudeQuestionID  = regexp.MustCompile(`^question_[0-9]+$`)
 )
 

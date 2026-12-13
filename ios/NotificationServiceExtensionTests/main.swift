@@ -103,6 +103,14 @@ for sample in samples.values {
 }
 let plainFixture = PushPayloadCipher.open(payload: questionFixture, seed: deviceSeed)!
 var privateEvent = try JSONSerialization.jsonObject(with: plainFixture) as! [String: Any]
+for sample in vectors["plainQuestionCases"] as! [[String: Any]] {
+  let text = sample["text"] as! String
+  privateEvent["question"] = text
+  let message = try JSONSerialization.data(withJSONObject: privateEvent)
+  let sealed = seal(String(decoding: message, as: UTF8.self), to: device.publicKey)
+  check(presentQuestion(sealed, fixtureConsent)?.body == text, "localized prompt changed")
+  check(presentQuestion(sealed, nil)?.body == "Private", "private mode exposed a localized prompt")
+}
 for text in vectors["privateQuestions"] as! [String] {
   privateEvent["question"] = text
   let message = try JSONSerialization.data(withJSONObject: privateEvent)

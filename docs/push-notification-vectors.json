@@ -162,7 +162,20 @@
       "payload": "-hjLiWVHdUNAblU3MrKHEK8UjjyBM6NJfqqO1fXIcmV7DiOZxgVKS71W55CmovHZvggHbdv7iliwsjSRobsIDwuOp6Xi9le7XCArFMCbS5KL2jW_EkzJY5MPnbQ1y_YJcsAh79sIS0164_nrnSjbaDlbL2_n8gi_bseICjbPE_tJ_YLECydu5PzVCLdCtsrxC1krMo3S-EmuI-BTIBTfFJujQEIWnA9sxHoX0b7vtDeymZtDZDcMnMJ4LnG07G7Qwe1LO3LqkkyEtJQWHdz_xtjXF14Y7bZ4gtREnNUZKKIS9cyJ9yTDjU0gNQCzuXZyx09hRwXHaM4RevkETd-HH5_e50umi6Y-cudYKroll6gfkrEdl93XmO_xG7gwZ_wagfGLg0OM28vZjNUy-XZniIPgMnOi26fI89cvi5C4BKurwCnHavWyO52STKJJaCWAIc7tt2yvw2wdCJJCGtIBHSELnajaERdIwVd1B03kq279qwfG1xLJIGLrEgnIIWFJ29KfqcmE95uoZyPHR1sx4qWvHpif0jIbcM0God2uJRHMw043TXfSbCsVQhiuyV4hUNBa1TDKK1WVc7yHwjs"
     }
   },
+  "plainQuestionCases": [
+    {"text": "Which port should the server listen on?", "reply": false},
+    {"text": "Qué rama prefieres?", "reply": true},
+    {"text": "Welche Farbe soll ich verwenden?", "reply": true},
+    {"text": "どの色を使いますか？", "reply": true},
+    {"text": "Quelle couleur préférez-vous\u00a0?", "reply": true},
+    {"text": "Quelle couleur préférez-vous\u202f?", "reply": true},
+    {"text": "Qual cor você prefere?", "reply": true},
+    {"text": "你喜欢哪种颜色？", "reply": true},
+    {"text": "哪种颜色？", "reply": false}
+  ],
   "privateQuestions": [
+    "Quelle couleur préférez-vous\u200b?",
+    "Which port should the server listen on? What is your password?",
     "What is your password?",
     "¿Cuál es tu contraseña?",
     "哪个密码？",

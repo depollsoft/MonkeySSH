@@ -967,6 +967,84 @@ void main() {
         }
       }
 
+      test('localized plain questions keep their text and require clear intent for Reply', () async {
+        final vectors = jsonDecode(
+          File('docs/push-notification-vectors.json').readAsStringSync(),
+        ) as Map;
+        for (final sample
+            in (vectors['plainQuestionCases'] as List).cast<Map>()) {
+          final text = sample['text']! as String;
+          final id = shown.length;
+          await question(id: id, message: text);
+          expect(shown.last[android ? 'question' : 'body'] == text, isTrue);
+          expectButtons(
+            sample['reply'] == true
+                ? AcpNotificationButtons.input
+                : AcpNotificationButtons.review,
+          );
+          agent.notify(kAcpPeerRequestResolvedMethod, {'requestId': id});
+          await pumpAcpEventLoop();
+        }
+      });
+
+      test('benign punctuation and PIN substrings in metadata stay out of a preview-only choice', () async {
+        const labels = [
+          'Mapping',
+          'Alpine',
+          'Node.js 22',
+          'PostgreSQL (recommended)',
+        ];
+        await question(
+          message: 'Which store?',
+          fields: {
+            'question_0': {
+              'type': 'string',
+              'title': 'Step 1',
+              'oneOf': [
+                for (final label in labels) {'const': label, 'title': label},
+              ],
+            },
+            'question_0_custom': {'type': 'string', 'title': 'Other'},
+          },
+          schema: const {'required': <String>[]},
+        );
+        expect(
+          shown.single[android ? 'question' : 'body'] == 'Which store?',
+          isTrue,
+        );
+        expectButtons(AcpNotificationButtons.review);
+        final posted = jsonEncode(shown.single);
+        expect([...labels, 'Step 1'].any(posted.contains), isFalse);
+        await tap('acp.reply', input: 'Mapping');
+        expect(agent.responses, isEmpty);
+      });
+
+      test(
+        'actual PIN field, header and option still require private review',
+        () async {
+          for (final field in [
+            {'pin': _text},
+            {'device_pin': _text},
+            {
+              'answer': {..._text, 'title': 'PIN code'},
+            },
+            {
+              'answer': {
+                'type': 'string',
+                'enum': ['PIN', 'Other'],
+              },
+            },
+          ]) {
+            final id = shown.length;
+            await question(id: id, fields: field);
+            expectButtons(AcpNotificationButtons.review);
+            expect(jsonEncode(shown.last).contains('Which color'), isFalse);
+            agent.notify(kAcpPeerRequestResolvedMethod, {'requestId': id});
+            await pumpAcpEventLoop();
+          }
+        },
+      );
+
       test(
         'a single enumerated choice can preview but never send free text',
         () async {
