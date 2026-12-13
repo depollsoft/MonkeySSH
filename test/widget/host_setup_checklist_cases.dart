@@ -8,9 +8,11 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
+import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/models/acp_recent_session.dart';
 import 'package:monkeyssh/domain/models/monetization.dart';
+import 'package:monkeyssh/domain/models/terminal_theme.dart' show contrastRatio;
 import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
 import 'package:monkeyssh/domain/services/host_setup_checklist_service.dart';
 import 'package:monkeyssh/domain/services/monetization_service.dart';
@@ -340,6 +342,7 @@ void registerWidgetHostSetupChecklistTests() {
         child: const HostSetupChecklistSheet(hostId: 3),
       );
       expect(find.bySemanticsLabel('Agent sign-in: next'), findsOneWidget);
+      expect(find.textContaining('You’re connected over SSH'), findsNothing);
 
       final container = ProviderScope.containerOf(
         tester.element(find.byType(HostSetupChecklistSheet)),
@@ -387,7 +390,10 @@ void registerWidgetHostSetupChecklistTests() {
             probeMonkeyMux: (_) async => true,
             probeAgents: (_) => ++attempts == 1 ? initial.future : retry.future,
           ),
-          child: HostSetupChecklistSheet(hostId: host.id, forAgentChat: true),
+          child: Theme(
+            data: FluttyTheme.light,
+            child: HostSetupChecklistSheet(hostId: host.id, forAgentChat: true),
+          ),
         );
         final ready = find.text('All set. This host is ready for agents.');
         expect(ready, findsNothing);
@@ -397,9 +403,17 @@ void registerWidgetHostSetupChecklistTests() {
         initial.complete(null);
         await tester.pumpAndSettle();
         expect(ready, findsNothing);
+        final failure = find.text(
+          'Couldn’t check installed agents. Try again.',
+        );
+        expect(find.byIcon(Icons.error_outline), findsOneWidget);
+        final theme = Theme.of(tester.element(failure));
+        final surface = theme.bottomSheetTheme.backgroundColor!;
+        final ink = tester.widget<Text>(failure).style!.color!;
+        expect(ink, theme.colorScheme.onSurface);
         expect(
-          find.text('Couldn’t check installed agents. Try again.'),
-          findsOneWidget,
+          contrastRatio(Color.alphaBlend(ink, surface), surface),
+          greaterThanOrEqualTo(4.5),
         );
         expect(find.text('gpu-box · 2 of 3 done'), findsOneWidget);
         await tester.tap(find.text('Check again'));

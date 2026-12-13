@@ -3611,9 +3611,6 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
       ref.watch(monetizationStateProvider),
     );
     final totalWindowCount = entries.length;
-    final windowCountLabel = totalWindowCount == 1
-        ? '1 window'
-        : '$totalWindowCount windows';
     // Blocked agents and program-reported alerts; warnings stay in the rows.
     final alerts = [
       for (final entry in entries)
@@ -3638,20 +3635,19 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
                 children: [
                   _buildMuxSummaryIcon(theme),
                   const SizedBox(width: 4),
-                  Expanded(
-                    child: Text(
-                      '${_badge.sessionName ?? _badge.muxBackend.label} · $windowCountLabel',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.labelSmall?.copyWith(
-                        color: theme.colorScheme.onSurfaceVariant,
-                      ),
+                  Text(
+                    _badge.sessionName != null
+                        ? '${_badge.sessionName} · $totalWindowCount windows'
+                        : '${_badge.muxBackend.label} · $totalWindowCount windows',
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      color: theme.colorScheme.onSurfaceVariant,
                     ),
                   ),
                   if (alerts.isNotEmpty) ...[
                     const SizedBox(width: 6),
                     _buildAttentionCount(theme, alerts),
                   ],
+                  const Spacer(),
                   Icon(
                     _expanded ? Icons.expand_less : Icons.expand_more,
                     size: 16,

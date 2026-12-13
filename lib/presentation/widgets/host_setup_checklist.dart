@@ -40,15 +40,14 @@ String _task(HostSetupStep step) => switch (step) {
   HostSetupStep.agentSignIn => 'Sign in to an agent',
 };
 
-String _hint(HostSetupStep step, Host host) => switch (step) {
+String _hint(HostSetupStep step, {required bool connected}) => switch (step) {
   HostSetupStep.keyLogin =>
     'Install an SSH key and verify it before removing your saved password.',
   HostSetupStep.monkeyMux =>
     'MonkeyMux keeps your workspace running on the host if SSH disconnects.',
   HostSetupStep.agents =>
     'No supported agent found. Install one in the terminal, then check again.',
-  HostSetupStep.agentSignIn when hostUsesPasswordOnly(host) =>
-    'You can start a chat now. Your SSH login stays the same.',
+  HostSetupStep.agentSignIn when connected => 'You’re connected over SSH. Start a chat and sign in to the agent if prompted.',
   HostSetupStep.agentSignIn =>
     'Choose an agent to start a chat. Sign in if prompted.',
 };
@@ -203,7 +202,7 @@ class _HostSetupChecklistSheetState
     final message = showError
         ? failure.message
         : (next != null
-              ? _hint(next, host)
+              ? _hint(next, connected: connected)
               : complete
               ? 'All set. This host is ready for agents.'
               : !connected
@@ -263,7 +262,11 @@ class _HostSetupChecklistSheetState
                           Expanded(
                             child: Text(
                               message,
-                              style: theme.textTheme.bodyMedium,
+                              style: showError || failedCheck
+                                  ? theme.textTheme.bodyMedium?.copyWith(
+                                      color: colorScheme.onSurface,
+                                    )
+                                  : theme.textTheme.bodyMedium,
                             ),
                           ),
                         ],

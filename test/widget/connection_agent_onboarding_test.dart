@@ -331,7 +331,13 @@ void main() {
       await tester.pumpAndSettle();
       expect(probes, 2);
       expect(find.text('Sign in to an agent'), findsOneWidget);
-      expect(find.textContaining('start a chat now'), findsOneWidget);
+      expect(
+        find.text(
+          'You’re connected over SSH. Start a chat and sign in to the agent if prompted.',
+        ),
+        findsOneWidget,
+      );
+      expect(find.textContaining('SSH password'), findsNothing);
       expect(find.text('Agent signed in'), findsNothing);
       final required = find.text('Agent sign-in');
       final optional = find.text('Set up SSH key (optional)');
