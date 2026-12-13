@@ -26,24 +26,43 @@ type pushQuestionTarget struct {
 	Sequence   uint64
 }
 
-func currentQuestionRecipient(session, device, host, grant string) (pushDeviceRecord, bool) {
-	if !validQuestionGrant.MatchString(grant) || !pushDeviceIDPattern.MatchString(device) || !pushHostRefPattern.MatchString(host) || validateSessionName(session) != nil {
+// Read the saved host's current registration without the poller's cache.
+// The file lock covers only the snapshot, never a bridge or HTTP call.
+func currentAttentionRecipient(session, device, host string, now func() time.Time) (pushDeviceRecord, bool) {
+	if !pushDeviceIDPattern.MatchString(device) || !pushHostRefPattern.MatchString(host) || validateSessionName(session) != nil {
 		return pushDeviceRecord{}, false
 	}
-	// Bypass the poller's cached snapshot for sensitive delivery and retries.
-	store := pushStore{now: time.Now}
+	store := pushStore{now: now}
 	records, _ := store.snapshotFor(session)
 	var match pushDeviceRecord
+	ambiguous := false
 	for _, r := range records {
 		if r.DeviceID != device {
 			continue
 		}
-		if match.DeviceID != "" || r.HostRef != host || r.QuestionGrant != grant || r.Events == nil || !r.wants(pushEventAttention) {
+		if r.HostRef != host {
+			ambiguous = true
+			continue
+		}
+		if match.DeviceID != "" || !r.wants(pushEventAttention) {
 			return pushDeviceRecord{}, false
 		}
 		match = r
 	}
+	// Another alias or legacy registration can permit a generic alert,
+	// but cannot identify a single explicit preview enrollment.
+	if ambiguous || match.Events == nil {
+		match.QuestionGrant = ""
+	}
 	return match, match.DeviceID != ""
+}
+
+func currentQuestionRecipient(session, device, host, grant string) (pushDeviceRecord, bool) {
+	if !validQuestionGrant.MatchString(grant) {
+		return pushDeviceRecord{}, false
+	}
+	record, ok := currentAttentionRecipient(session, device, host, time.Now)
+	return record, ok && record.QuestionGrant == grant
 }
 
 func encryptedPushQuestion(device pushDeviceRecord, chat pushNativeChat, session, window string, generation, sequence uint64) string {

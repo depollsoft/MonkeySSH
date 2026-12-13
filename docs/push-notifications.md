@@ -950,6 +950,18 @@ A fresh push_register for a saved host and workspace can include questionGrant, 
 
 Only an unambiguous native `elicitation/create` with one required plain string and a complete question of at most 96 characters from the supported English vocabulary qualifies. Questions must begin with What, Which, How, Where or When. Yes-or-no prompts can resemble permission requests and stay private. The bridge checks the original event sequence, generation, fork reference, age, pending status and enrolled recipient, then seals the event directly to the registered public key. The workspace process gets ciphertext, never question text in status, metadata, diagnostic output or persistent registration records. The v1 envelope can carry requestSequence for navigation, and for eligible input events only, question, asked (original Unix seconds) and questionGrant. No partial or truncated questions. Devices fall back to private presentation after five minutes. The existing 3072-character payload and 4096-byte request limits stand. Relay configuration and generic alert text are unchanged.
 
+For each native question delivery attempt, including retries, finish any
+blocking bridge lookup before reading the registration again without the
+poller's cache. The same snapshot must still allow attention for this
+workspace, saved host, device, ticket and public key before either payload
+can be posted. If only the preview grant changed, send the generic alert.
+A disabled, missing or replaced recipient receives neither. No registration
+lock spans a bridge lookup or HTTP request.
+
+When integrating #1204, evaluate the current host mute in this final check
+as well. A mute can start during bridge I/O, after the poller admitted
+the job. Exercise that transition on the first attempt and on retry.
+
 A push never answers. A tap routes to the exact bridge, fork and original sequence after authentication. Replayed sequences support review only. Quick replies additionally require an unlocked device, no app lock, the current host preference, the original live responder and a sequenced_answer writer. The bridge checks the output sequence and ID under the request claim lock. A lost connection never retries the answer. Permissions always require in-app review.
 
 On Android the OS notification tag is the opaque request reference. The app

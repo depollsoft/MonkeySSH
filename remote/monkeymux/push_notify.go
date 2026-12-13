@@ -1858,12 +1858,15 @@ func (s *muxServer) raisePushAttention(
 		if err != nil {
 			continue
 		}
+		// Even a generic question may have waited on a bridge before posting.
+		if kind == pushKindInput {
+			job.questionKey = entry.record.PublicKey
+		}
 		if kind == pushKindInput && len(requestSequence) == 1 && requestSequence[0] > 0 && validQuestionGrant.MatchString(entry.record.QuestionGrant) {
 			if sealed := encryptedPushQuestion(entry.record, chat, view.session, windowID, generation, requestSequence[0]); sealed != "" &&
 				len(sealed) <= 3072 && len(entry.record.Ticket)+len(sealed)+160 <= 4096 {
 				job.questionPayload = sealed
 				job.questionGrant = entry.record.QuestionGrant
-				job.questionKey = entry.record.PublicKey
 				job.questionBridge = chat.BridgeID
 				job.questionSequence = requestSequence[0]
 			}
@@ -2210,32 +2213,27 @@ func (n *pushNotifier) deliverWithRetriesContext(ctx context.Context, job pushJo
 			return pushResultFailed
 		}
 		delivery := body
+		preview := false
 		if job.questionPayload != "" {
-			store := pushStore{now: time.Now}
-			records, _ := store.snapshotFor(job.session)
-			found := false
-			for _, r := range records {
-				if r.DeviceID == job.deviceID && r.HostRef == job.hostRef && r.PublicKey == job.questionKey && r.Ticket == job.ticket &&
-					r.wants(pushEventAttention) {
-					found = true
-				}
-			}
-			// Never use a revoked recipient. The poller rolls back delivery and
-			// re-evaluates the current registration for this pending generation.
-			if !found {
-				return pushResultFailed
-			}
 			info, err := pushBridgeStatus(job.questionBridge)
 			if err == nil && info.InputSequence != job.questionSequence {
 				return pushResultRejected
 			}
-			if err == nil && info.PendingInput == 1 {
-				record, ok := currentQuestionRecipient(job.session, job.deviceID, job.hostRef, job.questionGrant)
-				if ok && record.Ticket == job.ticket && record.PublicKey == job.questionKey {
-					enriched, _ := json.Marshal(map[string]string{"ticket": job.ticket, "kind": job.kind, "collapse": job.collapse, "payload": job.questionPayload})
-					if len(enriched) > 0 && len(enriched) <= 4096 && len(job.questionPayload) <= 3072 {
-						delivery = enriched
-					}
+			preview = err == nil && info.PendingInput == 1
+		}
+		if job.questionKey != "" || job.questionPayload != "" {
+			// Bridge I/O can block while a different server revokes this
+			// registration. Decide both alert and preview from ONE fresh
+			// snapshot after that I/O on every attempt, including retries.
+			record, ok := currentAttentionRecipient(job.session, job.deviceID, job.hostRef, n.now)
+			if !ok || record.Ticket != job.ticket || record.PublicKey != job.questionKey {
+				// Roll back admission so a new registration can be considered.
+				return pushResultFailed
+			}
+			if preview && validQuestionGrant.MatchString(job.questionGrant) && record.QuestionGrant == job.questionGrant {
+				enriched, _ := json.Marshal(map[string]string{"ticket": job.ticket, "kind": job.kind, "collapse": job.collapse, "payload": job.questionPayload})
+				if len(enriched) > 0 && len(enriched) <= 4096 && len(job.questionPayload) <= 3072 {
+					delivery = enriched
 				}
 			}
 		}

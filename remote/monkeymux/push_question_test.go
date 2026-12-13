@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/ecdh"
 	"encoding/json"
+	"net/http"
 	"os"
 	"strings"
 	"testing"
@@ -137,5 +138,114 @@ func TestQuestionGrantDeliveryRechecksRecipient(t *testing.T) {
 	register(grant, []string{pushEventFinished})
 	if h.notifier.deliver(job) == pushResultSent || len(h.endpoint.received()) != 2 {
 		t.Fatal("muted host received a notification")
+	}
+}
+
+// A second server can change the shared registration while a bridge status
+// request is blocked. Exercise that gap synchronously, including on retry.
+func TestQuestionGrantDeliveryChangesDuringBridgeRead(t *testing.T) {
+	for _, change := range []string{"disable", "other events only", "unregister", "ticket", "key", "preview off", "preview rotated"} {
+		for _, retry := range []bool{false, true} {
+			name := change
+			var statuses []int
+			if retry {
+				name += "/retry"
+				statuses = []int{http.StatusServiceUnavailable}
+			}
+			t.Run(name, func(t *testing.T) {
+				h := newPushTestHarness(t, statuses...)
+				h.clock.now = time.Now()
+				device := newPushTestDevice(t, 9)
+				request := pushTestRegisterRequest(device)
+				request.Push.Events = pushTestEvents(pushEventAttention)
+				request.Push.QuestionGrant = strings.Repeat("c", 64)
+				if h.control(t, request).Type != "push_registered" {
+					t.Fatal("initial registration failed")
+				}
+				job := pushJob{
+					deviceID: device.id, session: "work", hostRef: device.record.HostRef, ticket: device.record.Ticket,
+					kind: pushKindInput, payload: "generic", questionPayload: "sealed", questionKey: device.record.PublicKey,
+					questionGrant: request.Push.QuestionGrant, questionSequence: 3,
+				}
+
+				// Use an independent store. The sending notifier's cache must
+				// not observe the change without an uncached read.
+				other, _ := newPushTestSessionServer(t, h, "work")
+				old := pushBridgeStatus
+				t.Cleanup(func() { pushBridgeStatus = old })
+				reads := 0
+				pushBridgeStatus = func(string) (acpBridgeInfo, error) {
+					reads++
+					info := acpBridgeInfo{PendingInput: 1, InputSequence: job.questionSequence}
+					if retry && reads == 1 {
+						return info, nil
+					}
+					want := "push_registered"
+					switch change {
+					case "disable":
+						request.Push.Events = pushTestEvents()
+					case "other events only":
+						request.Push.Events = pushTestEvents(pushEventFinished)
+					case "unregister":
+						request.Type, want = "push_unregister", "push_unregistered"
+					case "ticket":
+						request.Push.Ticket = "v1.k2.fresh"
+					case "key":
+						request.Push.PublicKey = newPushTestDevice(t, 10).record.PublicKey
+					case "preview off":
+						request.Push.QuestionGrant = ""
+					case "preview rotated":
+						request.Push.QuestionGrant = strings.Repeat("d", 64)
+					}
+					if other.pushControlResponse(request).Type != want {
+						t.Fatal("registration change failed")
+					}
+					return info, nil
+				}
+				result := h.notifier.deliver(job)
+				got := h.endpoint.received()
+				if retry {
+					if reads != 2 || len(got) == 0 || got[0].Payload != job.questionPayload {
+						t.Fatal("expected initial preview and a second bridge check")
+					}
+					got = got[1:]
+				} else if reads != 1 {
+					t.Fatal("bridge check was not exercised")
+				}
+				if change == "preview off" || change == "preview rotated" {
+					if result != pushResultSent || len(got) != 1 || got[0].Payload != job.payload {
+						t.Fatal("expected only a generic alert after preview revocation")
+					}
+				} else if len(got) != 0 || result != pushResultFailed {
+					t.Errorf("unexpected delivery after revocation (attempts %d, result %s)", len(got), result)
+				}
+			})
+		}
+	}
+}
+
+// A private question has no preview status lookup, but recording the bridge
+// generation before queueing the job can also race with unregistration.
+func TestQuestionGenericDeliveryRechecksAfterBridgeRecord(t *testing.T) {
+	h := newPushTestHarness(t)
+	device := newPushTestDevice(t, 9)
+	h.register(t, device)
+	other, _ := newPushTestSessionServer(t, h, "work")
+	var changed bool
+	pushRecordBridgeDelivered = func(_, deviceID, _ string, generation uint64) error {
+		if generation == 0 {
+			return nil // rollback
+		}
+		response := other.pushControlResponse(controlMessage{
+			Type: "push_unregister",
+			Push: &pushControlRequest{DeviceID: deviceID, HostRef: device.record.HostRef},
+		})
+		changed = response.Type == "push_unregistered"
+		return nil
+	}
+	h.server.raisePushAttention("@7", pushNativeChat{BridgeID: pushTestBridgeID}, pushKindInput, 1, nil, 3)
+	h.notifier.inflight.Wait()
+	if !changed || len(h.endpoint.received()) != 0 {
+		t.Fatal("generic question must respect unregistration during bridge I/O")
 	}
 }
