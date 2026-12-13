@@ -2560,6 +2560,12 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     ({Widget toggle, Widget? icons})? corner,
   }) {
     switch (entry) {
+      case AcpQuestionResponseEntry():
+        return AcpQuestionResponseView(
+          entry: entry,
+          trailing: corner?.toggle,
+          trailingActions: corner?.icons,
+        );
       case AcpUserPromptEntry():
         return AcpUserPromptView(
           entry: entry,
@@ -2948,11 +2954,12 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         corner: corner,
       );
     }
-    // Prompts and thoughts place their corner inside their own box. Every
+    // User bubbles and thoughts place their corner inside their own box. Every
     // other top-level row keeps the wrapper, so a corner appearing never
     // remounts it.
     if (widget.entryActions != null &&
         entry is! AcpUserPromptEntry &&
+        entry is! AcpQuestionResponseEntry &&
         entry is! AcpThoughtEntry &&
         entry is! AcpSubagentTranscriptEntry) {
       content = AcpTrailingCorner(

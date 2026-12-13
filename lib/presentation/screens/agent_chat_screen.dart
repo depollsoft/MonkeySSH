@@ -514,6 +514,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     _openChats = ref.read(acpOpenChatsProvider)..add(_key, _isOnScreen);
     _inlineTerminals = ref.read(acpInlineTerminalsProvider)
       ..addListener(_onInlineTerminalsChanged);
+    unawaited(_inlineTerminals.restore(_key));
     _returnedPrompts =
         ref.read(acpSessionManagerProvider).returnedPromptsRevision
           ..addListener(_takeReturnedPromptsLater);
@@ -785,6 +786,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     ref.read(acpSessionManagerProvider).moveReturnedPrompts(_key, next);
     ref.read(acpPendingComposerContextProvider.notifier).rekey(_key, next);
     _inlineTerminals.rekey(_key, next);
+    unawaited(_inlineTerminals.restore(next));
     _openChats
       ..remove(_key, _isOnScreen)
       ..add(next, _isOnScreen);
@@ -1053,7 +1055,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   );
 
   void _onInlineTerminalsChanged() {
-    if (mounted) setState(() {});
+    if (mounted) setState(() => _mergedInlineTerminals = null);
   }
 
   void _onSearchChanged() {
@@ -1144,6 +1146,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.hidden ||
         state == AppLifecycleState.paused) {
+      _inlineTerminals.checkpoint();
       if (_usageFailure != null) setState(() => _usageFailure = null);
     }
     if (state != AppLifecycleState.resumed || !_isOnScreen()) return;
@@ -1157,15 +1160,16 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     unawaited(_refreshAuth(session, quiet: true));
   }
 
-  bool _runInlineTerminalCommand(String command) {
+  bool _runInlineTerminalCommand(
+    String command, {
+    required bool sendToAgent,
+    String? cwd,
+  }) {
     final trimmed = command.trim();
     if (trimmed.isEmpty) return false;
     final session =
         _lastSession ??
         ref.read(acpSessionManagerProvider).state.byKeyValue(_key.value);
-    final anchorId = resolveAcpInlineTerminalAnchorId(
-      _lastBaseEntries ?? const <ui.AcpTimelineEntry>[],
-    );
     final starter = _buildInlineTerminalStarter(
       sshService: ref.read(sshServiceProvider),
       hostId: widget.hostId,
@@ -1174,8 +1178,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     _inlineTerminals.launch(
       sessionKey: _key,
       command: trimmed,
-      cwd: session?.cwd,
-      anchorEntryId: anchorId,
+      cwd: cwd ?? session?.cwd,
+      sendToAgent: sendToAgent,
+      entries: _lastBaseEntries ?? const [],
       start: starter,
     );
     if (mounted) {
@@ -2505,6 +2510,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         case ui.AcpSubagentTranscriptEntry() ||
             ui.AcpPlanEntry() ||
             ui.AcpUsageEntry() ||
+            ui.AcpQuestionResponseEntry() ||
             ui.AcpModelChangeEntry() ||
             ui.AcpInlineTerminalEntry():
           break;
@@ -3012,6 +3018,12 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                                 AcpInlineTerminalScope(
                                   resolve: (id) =>
                                       _inlineTerminals.byId(_key, id),
+                                  onRunAgain: (run) =>
+                                      _runInlineTerminalCommand(
+                                        run.command,
+                                        sendToAgent: run.sendToAgent,
+                                        cwd: run.cwd,
+                                      ),
                                   focusController:
                                       widget.composerFocusController ??
                                       _ownComposerFocusController,
@@ -4856,7 +4868,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
           if (mounted) _leaveChat();
         case _ChatAction.delete:
           if (!await _confirmDeleteSession() || !mounted) return;
-          await manager.deleteSession(_key);
+          final deleted = _key;
+          await manager.deleteSession(deleted);
+          await _inlineTerminals.forgetSession(deleted);
           _draftPersistence.discard();
           if (mounted) _leaveChat();
         case _ChatAction.refreshAuth:
@@ -6448,7 +6462,7 @@ class _AcpEmptyConversation extends StatelessWidget {
         theme.platform == TargetPlatform.iOS ||
         theme.platform == TargetPlatform.android;
     final primaryHint = isMobile
-        ? 'Type / for commands · ! to run a shell command · pinch to resize.'
+        ? 'Type / for commands · pinch to resize.'
         : 'Type / for commands · Ctrl/⌘ + Enter to send · pinch to resize.';
     final navHint = embedded
         ? 'Switch windows or agents from the bottom bar.'
@@ -6485,7 +6499,8 @@ class _AcpEmptyConversation extends StatelessWidget {
             ),
             const SizedBox(height: FluttyTheme.spacingSm),
             Text(
-              primaryHint,
+              '$primaryHint\n! runs a command and sends the output to the agent. '
+              '!! keeps it in this chat only.',
               textAlign: TextAlign.center,
               style: theme.textTheme.bodySmall?.copyWith(
                 color: scheme.onSurfaceVariant,

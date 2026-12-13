@@ -1019,7 +1019,7 @@ void registerHostRepositoryTests() {
         expect(portForwards, isEmpty);
       });
 
-      test('delete removes the host\'s saved chat drafts only', () async {
+      test('delete removes the host\'s saved chat data only', () async {
         final id = await repository.insert(
           HostsCompanion.insert(
             label: 'Test Server',
@@ -1029,12 +1029,14 @@ void registerHostRepositoryTests() {
         );
         String row(String prefix, int hostId) => '$prefix[$hostId,"p","s"]';
         final doomed = [
+          row(SettingKeys.acpInlineTranscriptPrefix, id),
           row(SettingKeys.acpComposerDraftPrefix, id),
           row(SettingKeys.acpComposerDraftChipsPrefix, id),
           '${SettingKeys.acpModelProvidersPrefix}[$id,"p"]',
         ];
         final kept = [
           // Another host whose id starts with the same digit.
+          row(SettingKeys.acpInlineTranscriptPrefix, id * 10),
           row(SettingKeys.acpComposerDraftPrefix, id * 10),
           row(SettingKeys.acpComposerDraftChipsPrefix, id * 10),
           '${SettingKeys.acpModelProvidersPrefix}[${id * 10},"p"]',

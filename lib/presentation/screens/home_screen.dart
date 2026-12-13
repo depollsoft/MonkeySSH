@@ -26,6 +26,7 @@ import '../../domain/models/snippet_key_tokens.dart';
 import '../../domain/models/terminal_themes.dart';
 import '../../domain/models/tmux_state.dart';
 import '../../domain/services/acp_composer_draft_store.dart';
+import '../../domain/services/acp_inline_transcript_store.dart';
 import '../../domain/services/acp_session_manager.dart';
 import '../../domain/services/agent_session_discovery_service.dart';
 import '../../domain/services/app_review_demo_service.dart';
@@ -2076,6 +2077,9 @@ class _HostRow extends ConsumerWidget {
           .delete(host.id);
       if (deletedCount > 0) {
         unawaited(ref.read(acpComposerDraftStoreProvider).forgetHost(host.id));
+        unawaited(
+          ref.read(acpInlineTranscriptStoreProvider).forgetHost(host.id),
+        );
         unawaited(
           ref.read(socksBrowserStoreServiceProvider).forgetHost(host.id),
         );

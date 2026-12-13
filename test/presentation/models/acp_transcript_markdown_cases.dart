@@ -95,6 +95,21 @@ List<AcpTimelineEntry> _conversation() => [
 
 void registerAcpTranscriptMarkdownTests() {
   group('buildAcpTranscriptMarkdown', () {
+    test('keeps submitted form answers out of shared files', () {
+      final export = _export([
+        ..._conversation(),
+        AcpQuestionResponseEntry(
+          id: 'response',
+          sentAt: _exportedAt,
+          answers: const [
+            (question: 'Which target?', answer: 'Private choice', note: null),
+          ],
+        ),
+      ]);
+      expect(export.markdown, isNot(contains('Private choice')));
+      expect(export.prompts, 2);
+    });
+
     test('renders a readable header, turns and summaries', () {
       final export = _export(_conversation());
       final markdown = export.markdown;
