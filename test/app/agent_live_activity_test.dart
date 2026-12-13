@@ -554,6 +554,58 @@ void main() {
     );
   }
 
+  test('a parent reference confirms only a known child decision', () {
+    final old = DateTime(2025);
+    final session = working.copyWith(
+      pendingPermissions: [
+        AcpPendingPermission(
+          requestKey: 'p',
+          sessionId: 'child',
+          toolCallId: 't',
+          options: const [],
+          requestedAt: old,
+        ),
+      ],
+    );
+    final host = HostBridges(
+      connectionId: 42,
+      bridges: [
+        _bridge(
+          'bridge-1',
+          pending: 1,
+          decisions: 1,
+          clients: 1,
+          owner: 'session-1',
+        ),
+      ],
+    );
+    for (final knownChild in [true, false]) {
+      final dates = <DateTime>[];
+      final summary = summarizeAgentActivity(
+        sessions: [
+          session.copyWith(
+            childStates: {
+              if (knownChild)
+                'child': (
+                  status: 'requires_action',
+                  title: null,
+                  description: null,
+                  canCancel: false,
+                  stopping: false,
+                ),
+            },
+          ),
+        ],
+        bridges: HostBridgeMetadata({1: host}),
+        connectedHosts: const {1: HostNotificationPrefs()},
+        workspaces: const [],
+        onObservation: dates.add,
+      );
+      expect(dates.single, knownChild ? host.observedAt : old);
+      expect(summary.requests, 1);
+    }
+  });
+
   test('a sibling work report cannot renew an old blocked child', () {
     final old = DateTime(2025);
     final times = <DateTime>[];
@@ -619,6 +671,43 @@ void main() {
         location: null,
       ));
     }
+  });
+
+  test('untracked decision owners count without a busy reference', () {
+    for (final question in [false, true]) {
+      final summary = _summary(
+        sessions: [fakeAcpSession()],
+        bridges: [
+          _bridge(
+            'bridge-1',
+            clients: 1,
+            pending: 2,
+            decisions: 2,
+            question: question,
+            owner: 'untracked',
+          ),
+        ],
+      );
+      expect(summary, (running: 0, requests: 2, location: null));
+    }
+  });
+
+  test('local cards cannot mask a confirmed remote permission', () {
+    // The local client may already have received different decisions since
+    // the last bridge poll. At least the named sibling request is distinct.
+    final summary = _summary(
+      sessions: [waiting],
+      bridges: [
+        _bridge(
+          'bridge-1',
+          clients: 1,
+          pending: 2,
+          decisions: 2,
+          owner: 'untracked',
+        ),
+      ],
+    );
+    expect(summary, (running: 0, requests: 3, location: null));
   });
 
   test('a confirmed waiting fork leaves another busy fork running', () {

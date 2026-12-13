@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' show max;
 
 import 'package:clock/clock.dart';
 import 'package:collection/collection.dart';
@@ -313,28 +314,31 @@ AgentActivitySummary summarizeAgentActivity({
           ? decisions - localDecisions
           : bridge.pendingRequestCount - localDecisions - localWrites;
       final owner = _singleDecisionOwner(bridge);
-      final unknownFork =
-          busy?.any(
-            (ref) => !localRefs.contains(ref) && !byRef.containsKey(ref),
-          ) ??
-          false;
-      // A locally answered card can outlive its response in the last
-      // host poll. Do not reassign it to an unrelated busy fork.
-      final outstanding = owner != null
-          ? !localRefs.contains(owner)
-          : unknownFork || local.isEmpty || candidates.isNotEmpty;
-      if (outstanding && (owner != null || missing > 0)) {
-        // A setup session alone cannot establish ownership, even when
-        // it is the only known fork. Keep unowned requests anonymous.
-        if (owner == null) {
-          addRemote(null, pending: missing);
+      if (owner != null) {
+        // A locally answered card can outlive its response in the last
+        // host poll. Do not reassign it to an unrelated busy fork.
+        if (!localRefs.contains(owner)) {
+          addRemote(byRef[owner], pending: 1);
+          if (busy == null || busy.isEmpty) continue;
+          localRefs.add(owner);
+        }
+      } else {
+        // The helper identifies only the oldest decision of each kind.
+        // Those on other forks are a lower bound, even without busy turns.
+        final remoteMinimum = [
+          if ((bridge.pendingPermissionCount ?? 0) > 0)
+            ?bridge.permissionSessionRef,
+          if ((bridge.pendingInputCount ?? 0) > 0) ?bridge.inputSessionRef,
+        ].whereNot(localRefs.contains).length;
+        final otherFork =
+            local.isEmpty ||
+            candidates.isNotEmpty ||
+            (busy?.any((ref) => !localRefs.contains(ref)) ?? false);
+        if (remoteMinimum > 0 || (otherFork && missing > 0)) {
+          // A setup session alone cannot establish ownership.
+          addRemote(null, pending: max(missing, remoteMinimum));
           continue;
         }
-        addRemote(byRef[owner], pending: 1);
-        // A known waiting fork cannot also be running, but independent
-        // busy references on the same bridge are still useful.
-        if (busy == null || busy.isEmpty) continue;
-        localRefs.add(owner);
       }
     }
     if (nativeTurnState(bridge: bridge) != NativeTurnState.running) continue;
@@ -411,11 +415,15 @@ DateTime _sessionReportTime(
       session.pendingPermissions.firstOrNull?.sessionId ??
       session.pendingElicitations.firstOrNull?.request.scope.sessionId ??
       session.key.acpSessionId;
-  return sameKind &&
-          owner != null &&
-          owner == pushNativeChat(bridge.id, cardSession)?.sessionRef
-      ? polledAt
-      : received;
+  if (!sameKind || owner == null) return received;
+  // MonkeyMux attributes a known child's decision to its root chat.
+  // A card borrowed from a replacement session has no such association.
+  final confirmed =
+      owner == pushNativeChat(bridge.id, cardSession)?.sessionRef ||
+      (session.childStates.containsKey(cardSession) &&
+          owner ==
+              pushNativeChat(bridge.id, session.key.acpSessionId)?.sessionRef);
+  return confirmed ? polledAt : received;
 }
 
 /// Rechecked when returning from iOS Settings.
