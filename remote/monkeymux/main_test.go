@@ -7058,12 +7058,16 @@ func TestActiveWindowAlertsWhileCoveredByChats(t *testing.T) {
 		}
 	}
 	output := []byte("\a\x1b]9;done\a")
-	hide("phone", true)
 	server.handleWindowOutput(shell.id, output)
 	check(false, 0)
-	hide("tablet", true)
+	// The tablet (or a CLI attach) still sees the terminal. The phone
+	// needs the metadata because its chat has paused terminal parsing.
+	hide("phone", true)
 	server.handleWindowOutput(shell.id, output)
 	check(true, 1)
+	hide("tablet", true)
+	server.handleWindowOutput(shell.id, output)
+	check(true, 2)
 	hide("tablet", false)
 	check(false, 0)
 }
@@ -11394,6 +11398,40 @@ func TestCloseActiveWindowSelectsNextWindowImmediately(t *testing.T) {
 	want := replayPrefixForTest(replacement) + "three" +
 		replayPostHistorySuffixForTest(true)
 	waitForRecordedOutput(t, attach, want)
+}
+
+func TestTerminalFallbackRequiresVisibleClient(t *testing.T) {
+	for _, hidden := range []bool{false, true} {
+		t.Run(fmt.Sprintf("hidden=%t", hidden), func(t *testing.T) {
+			s := newMuxServer("test")
+			shell := &muxWindow{id: "@2", index: 1, alert: true,
+				notificationOscs: []pendingWindowOscNotification{{Seq: 1}}}
+			s.windows = []*muxWindow{{id: "@1"}, shell}
+			s.activeID = "@1"
+			registerTestAttachClient(t, s, &recordingConn{}, "phone", 80, 24)
+			if hidden {
+				s.setClientVisibility(controlMessage{ClientID: "phone", Hidden: true, ParsingPaused: true}, nil)
+			}
+			check := func(want bool) {
+				t.Helper()
+				s.mu.Lock()
+				defer s.mu.Unlock()
+				if s.activeID != shell.id || shell.alert != want || (len(shell.notificationOscs) != 0) != want {
+					t.Fatalf("active=%s alert=%t notices=%d, want @2 and pending=%t", s.activeID, shell.alert, len(shell.notificationOscs), want)
+				}
+			}
+			s.markWindowClosed("@1")
+			check(hidden)
+			if err := s.selectWindowWithSkip("", nil); err != nil {
+				t.Fatal(err)
+			}
+			check(hidden)
+			if err := s.selectWindow(shell.id); err != nil {
+				t.Fatal(err)
+			}
+			check(false)
+		})
+	}
 }
 
 func TestNativeFallbackKeepsAlertsUntilViewed(t *testing.T) {

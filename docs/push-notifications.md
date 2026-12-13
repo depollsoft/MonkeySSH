@@ -520,9 +520,11 @@ covers the last view after leaving the foreground and recently viewed
 terminals after switching terminals.
 
 While a native chat pauses terminal parsing, the app includes
-`parsingPaused: true` in its `client_visibility` report. If all attached
-terminals are hidden the helper retains bells and desktop notifications
-for the window bar. With a helper that lacks `view-acp-window`, the app
+`parsingPaused: true` in its `client_visibility` report. The helper retains
+bells and desktop notifications for the window bar when all terminals are
+hidden or an attached client has paused parsing, even if another client is
+watching the shell. Automatic fallback and replay acknowledge a terminal
+only when it is visible. With a helper that lacks `view-acp-window`, the app
 reports idle while showing a chat and declines local terminal alert coverage
 while its parser is paused. This keeps the older helper from treating the
 covered terminal as viewed. The app can still suppress a foreground banner

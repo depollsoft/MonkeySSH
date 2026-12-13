@@ -6812,10 +6812,10 @@ func (s *muxServer) handleWindowOutputForWindow(target *muxWindow, windowID stri
 		shouldWrite = s.attachCountLocked() > 0
 		maxAttachSequence = s.nextAttachSequence
 	}
-	// A chat pauses terminal parsing. If every attached terminal is hidden,
-	// keep its bells and notices for the bar, just like a background window.
-	// The shared output stream and input routing stay unchanged.
-	if s.activeID != windowID || (shouldWrite && !window.visibility.potentiallyVisible) {
+	// A chat needs bell and notice metadata even when a different client
+	// can parse the active terminal's output. Visible clients still get the
+	// original bytes and ignore the bar's copy for their selected window.
+	if (terminalBell || len(completedOscs) > 0) && s.shouldForwardWindowAlertsLocked(window) {
 		if terminalBell {
 			window.alert = true
 		}
@@ -7320,7 +7320,7 @@ func (s *muxServer) markWindowClosedForWindow(target *muxWindow, windowID string
 		s.pendingFocusRefreshConn = nil
 		if candidate := s.replacementWindowForClosedLocked(nil); candidate != nil {
 			s.activeID = candidate.id
-			candidate.clearTerminalAlertsLocked()
+			s.clearVisibleTerminalAlertsLocked(candidate)
 			s.pendingResizeWidth = 0
 			s.pendingResizeHeight = 0
 			s.pendingResizeRedraw = false
@@ -11438,7 +11438,7 @@ func (s *muxServer) selectWindowWithSkip(
 		s.refreshWindowVisibilityLocked()
 	}
 	if replayOnly {
-		window.clearTerminalAlertsLocked()
+		s.clearVisibleTerminalAlertsLocked(window)
 	} else {
 		window.alert = false
 		window.notificationOscs = nil
@@ -11623,7 +11623,7 @@ func (s *muxServer) closeWindowWithHandoff(windowID string, handoff bool) (bool,
 		if replacement != nil {
 			s.activeID = replacement.id
 			s.pendingFocusRefreshConn = nil
-			replacement.clearTerminalAlertsLocked()
+			s.clearVisibleTerminalAlertsLocked(replacement)
 			s.pendingResizeWidth = 0
 			s.pendingResizeHeight = 0
 			s.pendingResizeRedraw = false
@@ -11728,10 +11728,10 @@ func (s *muxServer) closeWindowWithHandoff(windowID string, handoff bool) (bool,
 	return shouldShutdown, nil
 }
 
-// Falling back to a native placeholder or repainting it does not mean a
-// device opened that chat. Only a chat view or explicit selection clears it.
-func (w *muxWindow) clearTerminalAlertsLocked() {
-	if w.nativeAcpBridgeID == "" {
+// An automatic fallback or replay only acknowledges a visible terminal.
+// A native placeholder still needs an explicit chat view or selection.
+func (s *muxServer) clearVisibleTerminalAlertsLocked(w *muxWindow) {
+	if w.nativeAcpBridgeID == "" && s.windowPotentiallyVisibleLocked(w) {
 		w.alert = false
 		w.notificationOscs = nil
 	}

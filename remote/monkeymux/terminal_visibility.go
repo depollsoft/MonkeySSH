@@ -67,6 +67,23 @@ func (s *muxServer) windowPotentiallyVisibleLocked(window *muxWindow) bool {
 	return false
 }
 
+// shouldForwardWindowAlertsLocked uses the visibility computed for this read.
+// Ignore paused reports whose attach client has already gone away.
+func (s *muxServer) shouldForwardWindowAlertsLocked(window *muxWindow) bool {
+	if window.id != s.activeID {
+		return true
+	}
+	if !window.visibility.potentiallyVisible {
+		return s.attachCountLocked() > 0
+	}
+	for _, client := range s.attachClients {
+		if s.hiddenClientIDs[client.id].paused {
+			return true
+		}
+	}
+	return false
+}
+
 // refreshWindowVisibilityLocked reports a visibility change to every window
 // that has visibility reports enabled. Callers run it after the active window,
 // the attached clients or a client's visibility change.
