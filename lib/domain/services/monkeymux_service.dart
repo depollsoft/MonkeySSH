@@ -324,6 +324,32 @@ class MonkeyMuxServerStatus {
   }
 }
 
+final _signedMacArchive = RegExp(
+  r'^(/(?:.*/)?\.monkeyssh/bin/monkeymux)/signed-\d+\.\d+\.\d+-[a-f0-9]{64}'
+  r'/(darwin-(?:arm64|amd64))/monkeymux$',
+);
+
+// A prepared command can outlive a promotion or downgrade. Take a shared
+// lock on the install root (three parents above the pin) through exec, just
+// as the installer takes an exclusive lock when replacing current. macOS
+// zsh closes the lock descriptor on exec, so an attached terminal never
+// blocks updates. Keep the selected archive if the lock is unavailable.
+const _macAttachScript =
+    r'pin=$1; current=$2; shift 2; exe=$pin; '
+    'if zmodload zsh/system 2>/dev/null && '
+    r'zsystem flock -r -t 2 "${pin:h:h:h}" 2>/dev/null && '
+    r'[[ ! -L $current && $current -ef $pin ]]; then exe=$current; fi; '
+    r'[[ -f $pin && ! -L $pin ]] || exit 126; '
+    r'exec "$exe" "$@"';
+
+String _attachExecutable(String path, {required bool windows}) {
+  final match = windows ? null : _signedMacArchive.firstMatch(path);
+  if (match == null) return _monkeyMuxQuoteArg(path, windows: windows);
+  final current = '${match[1]}/current/${match[2]}/monkeymux';
+  return '/bin/zsh -fc ${shellEscapePosix(_macAttachScript)} monkeymux '
+      '${shellEscapePosix(path)} ${shellEscapePosix(current)}';
+}
+
 /// Builds the foreground attach command for an installed MonkeyMux helper.
 String buildMonkeyMuxAttachCommand({
   required String executablePath,
@@ -346,7 +372,7 @@ String buildMonkeyMuxAttachCommand({
   final themeHint = terminalThemeReports?.trim();
   final capabilityHint = terminalCapabilityReports?.trim();
   final parts = <String>[
-    _monkeyMuxQuoteArg(executablePath, windows: windows),
+    _attachExecutable(executablePath, windows: windows),
     'attach',
     '--quiet',
     if (clientId != null && clientId.trim().isNotEmpty) ...[
