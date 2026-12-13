@@ -546,9 +546,20 @@ final class AcpInlineTerminalEntry extends AcpTimelineEntry {
   const AcpInlineTerminalEntry({
     required super.id,
     required this.command,
+    this.sendToAgent = true,
+    this.output,
     this.cwd,
     this.startedAt,
   });
+
+  /// Whether the command sends its completed output to the agent.
+  final bool sendToAgent;
+
+  /// Rendered output of a finished run for in-chat search.
+  final String? output;
+
+  /// The prefix entered in the composer.
+  String get prefix => sendToAgent ? '!' : '!!';
 
   /// The shell command launched in this terminal (never logged).
   final String command;
@@ -560,7 +571,7 @@ final class AcpInlineTerminalEntry extends AcpTimelineEntry {
   final DateTime? startedAt;
 
   @override
-  List<Object?> get props => [id, command, cwd, startedAt];
+  List<Object?> get props => [id, command, sendToAgent, cwd, startedAt, output];
 }
 
 /// A single, ordered part of a user prompt.

@@ -204,7 +204,7 @@ String? buildAcpConversationPreview(
         AcpModelChangeEntry() => '',
         AcpStatusEntry() => clean(entry.message),
         AcpInlineTerminalEntry(:final command) =>
-          'Terminal: !${clean(command)}',
+          'Terminal: ${entry.prefix}${clean(command)}',
         AcpSubagentTranscriptEntry() => '',
       };
       if (line.isNotEmpty) {

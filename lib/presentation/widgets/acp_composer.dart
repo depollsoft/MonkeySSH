@@ -439,6 +439,7 @@ class _AcpComposerState extends State<AcpComposer>
       !_collapsible ||
       _focusEngaged ||
       _controller.isEditingQueuedPrompt ||
+      _controller.isShellCommandMode ||
       (_expanded && _openSelectorCount > 0);
 
   @override
@@ -624,6 +625,29 @@ class _AcpComposerState extends State<AcpComposer>
     } else {
       _focusNode.requestFocus();
     }
+  }
+
+  void _toggleShellSharing() {
+    if (!_controller.isShellCommandMode || !_controller.isEditable) return;
+    final value = _text.value;
+    final share = _controller.sendsShellOutput;
+    // Keep a literal shell negation separate from the mode prefix.
+    final prefix = share
+        ? '!!'
+        : value.text.startsWith('!!!')
+        ? '! '
+        : '!';
+    final oldLength = share ? 1 : 2;
+    int shift(int offset) => offset <= oldLength
+        ? prefix.length
+        : offset + prefix.length - oldLength;
+    _text.value = TextEditingValue(
+      text: value.text.replaceRange(0, oldLength, prefix),
+      selection: value.selection.copyWith(
+        baseOffset: shift(value.selection.baseOffset),
+        extentOffset: shift(value.selection.extentOffset),
+      ),
+    );
   }
 
   void _onFieldChanged() {
@@ -1536,6 +1560,10 @@ class _AcpComposerState extends State<AcpComposer>
                                                         _ShellModeIndicator(
                                                           surface:
                                                               composerSurface,
+                                                          sharing: _controller
+                                                              .sendsShellOutput,
+                                                          onToggle:
+                                                              _toggleShellSharing,
                                                         ),
                                                     ],
                                                   ),
@@ -2012,54 +2040,59 @@ class _RenderComposerReveal extends RenderProxyBox {
 }
 
 class _ShellModeIndicator extends StatelessWidget {
-  const _ShellModeIndicator({required this.surface});
+  const _ShellModeIndicator({
+    required this.surface,
+    required this.sharing,
+    required this.onToggle,
+  });
 
   final Color surface;
+  final bool sharing;
+  final VoidCallback onToggle;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    final isDark = theme.brightness == Brightness.dark;
-    final pillBackground = Color.lerp(
-      surface,
-      scheme.tertiary,
-      isDark ? 0.14 : 0.16,
-    )!;
-    final accent = legibleColor(scheme.tertiary, background: pillBackground);
-    final mono = AcpChatTypography.monoStyleOf(context);
-    return Padding(
-      padding: const EdgeInsetsDirectional.only(start: 4),
-      child: DecoratedBox(
-        key: const ValueKey('acp-shell-mode-indicator'),
-        decoration: BoxDecoration(
-          color: pillBackground,
-          borderRadius: BorderRadius.circular(999),
-          border: Border.all(
-            color: scheme.tertiary.withValues(alpha: isDark ? 0.32 : 0.4),
-          ),
-        ),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(Icons.terminal, size: 14, color: accent),
-              const SizedBox(width: 5),
-              Flexible(
-                child: Text(
-                  'Terminal',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: mono.copyWith(
-                    fontSize: 11.5,
-                    fontWeight: FontWeight.w600,
-                    color: accent,
-                    height: 1.1,
+    final accent = legibleColor(
+      theme.colorScheme.tertiary,
+      background: surface,
+    );
+    final label = sharing ? 'Send output to agent' : 'Keep in chat only';
+    return Semantics(
+      liveRegion: true,
+      toggled: sharing,
+      child: Tooltip(
+        message: sharing
+            ? 'Switch to !! to run without sending'
+            : 'Switch to ! to send output to the agent',
+        child: TextFieldTapRegion(
+          child: TextButton(
+            key: const ValueKey('acp-shell-mode-indicator'),
+            style: TextButton.styleFrom(
+              foregroundColor: accent,
+              minimumSize: const Size(44, 44),
+              padding: const EdgeInsets.symmetric(horizontal: 6),
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            ),
+            onPressed: onToggle,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  sharing ? Icons.send_outlined : Icons.lock_outline,
+                  size: 16,
+                ),
+                const SizedBox(width: 6),
+                Flexible(
+                  child: Text(
+                    label,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.labelMedium?.copyWith(height: 1.1),
                   ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),
