@@ -14,6 +14,7 @@ import '../models/acp_background_work.dart';
 import '../models/acp_client_capabilities.dart' as cap;
 import '../models/acp_content.dart';
 import '../models/acp_elicitation.dart';
+import '../models/acp_elicitation_questions.dart';
 import '../models/acp_handoff.dart';
 import '../models/acp_initial_config_options.dart';
 import '../models/acp_json.dart';
@@ -11661,16 +11662,16 @@ class _SessionController {
         awaiting,
   ];
 
-  /// The registry ID of the request whose card the user decided on.
+  /// The request whose card the user decided on.
   ///
   /// [requestKey] names that one request. Since the card was drawn, another
   /// device may have answered the request and the agent used its ID again:
   /// the decision is not for the later request, and nothing is answered.
-  static String _decidedRequestId(
+  static cap.AcpPendingClientRequest _decidedRequest(
     AcpClientCapabilityService service,
     String requestKey,
   ) =>
-      service.registry.forDecision(requestKey)?.id ??
+      service.registry.forDecision(requestKey) ??
       (throw StateError('No pending request for this decision'));
 
   Future<void> acceptElicitation(
@@ -11679,22 +11680,57 @@ class _SessionController {
   ) async {
     final service = attachment.capabilityService;
     if (service == null) return;
-    await service.acceptElicitation(
-      _decidedRequestId(service, requestKey),
-      content: content,
+    final pending = _decidedRequest(service, requestKey);
+    final submitted = content == null ? null : AcpJson.immutableObject(content);
+    await service.acceptElicitation(pending.id, content: submitted);
+    if (pending
+        case cap.AcpPendingElicitation(
+          elicitation: final AcpFormElicitation form,
+        )
+        when submitted != null) {
+      _recordQuestionResponse(
+        form.scope.sessionId,
+        AcpElicitationQuestionnaire.of(form).answers(submitted),
+      );
+    }
+  }
+
+  void _recordQuestionResponse(
+    String? sessionId,
+    List<AcpQuestionAnswer> answers,
+  ) {
+    // A request without a session appears on every attached chat. Record it
+    // only where it was answered. Never copy a replacement's request into
+    // the conversation it is replacing.
+    if (_disposed ||
+        answers.isEmpty ||
+        (sessionId != null && !_ownsSession(sessionId))) {
+      return;
+    }
+    final child = sessionId == null ? null : _childScope(sessionId);
+    _applyReceivedSessionUpdates();
+    void append(AcpTimelineBuilder timeline) =>
+        timeline.appendQuestionResponse(answers, childSessionId: child);
+    _historyLoadLateWrites?.add(append);
+    append(_loadingTimelineBuilder ?? _timelineBuilder);
+    _update(
+      (s) => s.copyWith(
+        lastActivityAt: _clock(),
+        timeline: _timelineBuilder.snapshot(),
+      ),
     );
   }
 
   Future<void> declineElicitation(String requestKey) async {
     final service = attachment.capabilityService;
     if (service == null) return;
-    await service.declineElicitation(_decidedRequestId(service, requestKey));
+    await service.declineElicitation(_decidedRequest(service, requestKey).id);
   }
 
   Future<void> cancelElicitation(String requestKey) async {
     final service = attachment.capabilityService;
     if (service == null) return;
-    await service.cancelElicitation(_decidedRequestId(service, requestKey));
+    await service.cancelElicitation(_decidedRequest(service, requestKey).id);
   }
 
   void dismissAwaitingElicitation(String elicitationId) =>
@@ -11703,10 +11739,27 @@ class _SessionController {
   Future<void> respondToPermission(String requestKey, String optionId) async {
     final service = attachment.capabilityService;
     if (service == null) return;
-    await service.selectPermission(
-      _decidedRequestId(service, requestKey),
-      optionId,
-    );
+    final pending = _decidedRequest(service, requestKey);
+    await service.selectPermission(pending.id, optionId);
+    if (pending case cap.AcpPendingPermission(:final permission)
+        when isAcpInteractionPermissionRequest(permission)) {
+      final option = permission.options.firstWhere(
+        (item) => item.id == optionId,
+      );
+      final tool = permission.toolCall;
+      final question =
+          [permission.title, tool.title, tool.reason, permission.description]
+              .whereType<String>()
+              .map((text) => text.trim())
+              .firstWhereOrNull((text) => text.isNotEmpty);
+      _recordQuestionResponse(permission.sessionId, [
+        (
+          question: question ?? 'Choose an option',
+          answer: option.name.isEmpty ? option.id : option.name,
+          note: null,
+        ),
+      ]);
+    }
     _diagnostics.debug(
       'acp.session',
       'permission_resolved',
@@ -11718,7 +11771,7 @@ class _SessionController {
   Future<void> cancelPermission(String requestKey) async {
     final service = attachment.capabilityService;
     if (service == null) return;
-    await service.cancelPermission(_decidedRequestId(service, requestKey));
+    await service.cancelPermission(_decidedRequest(service, requestKey).id);
     _diagnostics.debug(
       'acp.session',
       'permission_resolved',
@@ -11737,7 +11790,7 @@ class _SessionController {
   Future<void> approveWrite(String requestKey) async {
     final service = attachment.capabilityService;
     if (service == null) return;
-    await service.approveWrite(_decidedRequestId(service, requestKey));
+    await service.approveWrite(_decidedRequest(service, requestKey).id);
     _diagnostics.debug(
       'acp.session',
       'write_resolved',
@@ -11749,7 +11802,7 @@ class _SessionController {
   Future<void> rejectWrite(String requestKey) async {
     final service = attachment.capabilityService;
     if (service == null) return;
-    await service.rejectWrite(_decidedRequestId(service, requestKey));
+    await service.rejectWrite(_decidedRequest(service, requestKey).id);
     _diagnostics.debug(
       'acp.session',
       'write_resolved',

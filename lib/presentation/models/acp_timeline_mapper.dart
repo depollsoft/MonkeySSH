@@ -197,7 +197,11 @@ String? buildAcpConversationPreview(
               : entry.plan.isFileReference
               ? 'Plan file: ${clean(entry.plan.path ?? entry.plan.uri!)}'
               : 'Plan: ${entry.plan.completedCount}/${entry.plan.totalCount}',
-        AcpUsageEntry() || AcpThoughtEntry() || AcpModelChangeEntry() => '',
+        // Keep form values in the chat, out of connection previews.
+        AcpQuestionResponseEntry() ||
+        AcpUsageEntry() ||
+        AcpThoughtEntry() ||
+        AcpModelChangeEntry() => '',
         AcpStatusEntry() => clean(entry.message),
         AcpInlineTerminalEntry(:final command) =>
           'Terminal: !${clean(command)}',
@@ -218,6 +222,7 @@ String? buildAcpConversationPreview(
 /// domain [entry], so callers can relate rendered rows to domain entries.
 String acpPresentationEntryId(d.AcpTimelineEntry entry) => switch (entry) {
   d.AcpActivityRecord(:final order) => 'activity-$order',
+  d.AcpQuestionResponseEntry(:final order) => 'response-$order',
   d.AcpModelChangeEntry(:final order) => 'model-change-$order',
   d.AcpMessageEntry() when entry.isLocalPrompt => entry.messageId!,
   d.AcpMessageEntry(:final order) => 'msg-$order',
@@ -391,6 +396,15 @@ AcpTimelineEntry? _mapTimelineEntryCached(
 
   final mapped = switch (entry) {
     d.AcpActivityRecord() => _mapActivity(entry),
+    d.AcpQuestionResponseEntry(:final childSessionId) =>
+      AcpQuestionResponseEntry(
+        id: acpPresentationEntryId(entry),
+        parentToolCallId: childSessionId == null
+            ? null
+            : d.acpChildGroup(childSessionId),
+        answers: entry.answers,
+        sentAt: entry.sentAt,
+      ),
     d.AcpModelChangeEntry() => AcpModelChangeEntry(
       id: acpPresentationEntryId(entry),
       previousModelLabel: entry.previousModelLabel,
@@ -649,6 +663,7 @@ int? _firstConversationOrder(
   for (final entry in entries) {
     final order = switch (entry) {
       AcpUserPromptEntry() ||
+      AcpQuestionResponseEntry() ||
       AcpAssistantMessageEntry() ||
       AcpThoughtEntry() ||
       AcpToolCallEntry() ||

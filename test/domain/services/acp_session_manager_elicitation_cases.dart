@@ -12,6 +12,7 @@ import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
+import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
 import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
@@ -156,6 +157,64 @@ void registerDomainServicesAcpSessionManagerElicitationTests() {
         'action': 'accept',
         'content': {'strategy': 'safe'},
       });
+      final response =
+          stateOf(key).timeline.entries.single as AcpQuestionResponseEntry;
+      expect(response.answers, [
+        (question: 'Pick a strategy', answer: 'safe', note: null),
+      ]);
+      expect(stateOf(key).timeline.queuedPrompts, isEmpty);
+    });
+
+    test('records the selected interaction label but not approvals', () async {
+      final key = await start();
+      final agent = connector.agents[key.bridgeId]!;
+      for (final id in ['interaction_1', 'shell']) {
+        agent.request(id, 'session/request_permission', {
+          'sessionId': key.acpSessionId,
+          'toolCall': {'toolCallId': id, 'title': 'Which target?'},
+          'options': [
+            {'optionId': 'a', 'name': 'Staging', 'kind': 'allow_once'},
+            {'optionId': 'b', 'name': 'Production', 'kind': 'allow_once'},
+          ],
+        });
+        await _pump();
+        final pending = stateOf(key).pendingPermissions.single;
+        await manager.respondToPermission(key, pending.requestKey, 'a');
+        await _pump();
+      }
+      final entries = stateOf(key).timeline.entries;
+      expect(entries.whereType<AcpQuestionResponseEntry>().single.answers, [
+        (question: 'Which target?', answer: 'Staging', note: null),
+      ]);
+      expect(entries.whereType<AcpMessageEntry>(), isEmpty);
+    });
+
+    test('an invalid form leaves no answer and can be retried', () async {
+      final key = await start();
+      connector.agents[key.bridgeId]!.request('form', 'elicitation/create', {
+        ..._form,
+        'sessionId': key.acpSessionId,
+      });
+      await _pump();
+      final pending = stateOf(key).pendingElicitations.single;
+      await expectLater(
+        manager.acceptElicitation(
+          key,
+          pending.requestKey,
+          content: {'strategy': 'unknown'},
+        ),
+        throwsArgumentError,
+      );
+      expect(stateOf(key).timeline.entries, isEmpty);
+      await manager.acceptElicitation(
+        key,
+        pending.requestKey,
+        content: {'strategy': 'fast'},
+      );
+      expect(
+        stateOf(key).timeline.entries.single,
+        isA<AcpQuestionResponseEntry>(),
+      );
     });
 
     test(
@@ -221,6 +280,7 @@ void registerDomainServicesAcpSessionManagerElicitationTests() {
         throwsStateError,
       );
       expect(agent.responses.containsKey('elicit-1'), isFalse);
+      expect(stateOf(key).timeline.entries, isEmpty);
     });
 
     test('an elicitation sent while a session loads is shown before the load '
@@ -262,6 +322,10 @@ void registerDomainServicesAcpSessionManagerElicitationTests() {
       agent.releaseSetup();
       expect(await reconnect, isA<AcpSessionLaunchStarted>());
       expect(manager.state.sessions.single.pendingElicitations, isEmpty);
+      expect(
+        manager.state.sessions.single.timeline.entries.single,
+        isA<AcpQuestionResponseEntry>(),
+      );
     });
 
     test('an accepted URL waits for elicitation/complete', () async {
@@ -281,6 +345,7 @@ void registerDomainServicesAcpSessionManagerElicitationTests() {
       );
       await _pump();
       expect(agent.responses['url-1']!['result'], {'action': 'accept'});
+      expect(stateOf(key).timeline.entries, isEmpty);
       expect(stateOf(key).awaitingElicitations.single.host, 'auth.example.com');
 
       agent.notify('elicitation/complete', {'elicitationId': 'oauth-1'});
@@ -311,6 +376,7 @@ void registerDomainServicesAcpSessionManagerElicitationTests() {
         expect(stateOf(key).pendingElicitations, isEmpty);
         expect(stateOf(fork).pendingElicitations, isEmpty);
         expect(agent.responses['scoped']!['result'], {'action': 'decline'});
+        expect(stateOf(fork).timeline.entries, isEmpty);
       },
     );
 

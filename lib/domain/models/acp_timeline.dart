@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import '../services/acp_v2_terminal_decoder.dart';
 import 'acp_attachment.dart';
 import 'acp_content.dart';
+import 'acp_elicitation_questions.dart';
 import 'acp_json.dart';
 import 'acp_session_cursors.dart';
 import 'acp_tool_meta.dart';
@@ -816,6 +817,31 @@ final class AcpActivityRecord extends AcpTimelineEntry {
   final AcpMessageEntry body;
 }
 
+/// An answer sent to the agent during a turn. It has no prompt ID, queue
+/// state or echo to reconcile and never starts a new turn.
+@immutable
+final class AcpQuestionResponseEntry extends AcpTimelineEntry {
+  /// Creates an in-memory response with its questions in form order.
+  AcpQuestionResponseEntry({
+    required this.order,
+    required this.sentAt,
+    required List<AcpQuestionAnswer> answers,
+    this.childSessionId,
+  }) : answers = List.unmodifiable(answers);
+
+  @override
+  final int order;
+
+  /// When the response was sent.
+  final DateTime sentAt;
+
+  /// The child that asked, or null for the root conversation.
+  final String? childSessionId;
+
+  /// Only the questions answered in this submission.
+  final List<AcpQuestionAnswer> answers;
+}
+
 /// Records a transition from one in-use model to another in conversation
 /// order.
 @immutable
@@ -1422,6 +1448,16 @@ int approximateTimelineEntryBytes(AcpTimelineEntry entry) => switch (entry) {
         _approximateJsonBytes(entry.fields) +
         entry.id.length +
         (entry.scope?.length ?? 0),
+  AcpQuestionResponseEntry() =>
+    _utf8ByteLength(entry.childSessionId ?? '') +
+        entry.answers.fold<int>(
+          0,
+          (bytes, item) =>
+              bytes +
+              _utf8ByteLength(item.question) +
+              _utf8ByteLength(item.answer ?? '') +
+              _utf8ByteLength(item.note ?? ''),
+        ),
   AcpModelChangeEntry() =>
     _utf8ByteLength(entry.previousModelLabel) +
         _utf8ByteLength(entry.modelLabel) +
@@ -1757,6 +1793,30 @@ class AcpTimelineBuilder {
     _rememberPromptEcho(messageId, content);
     _enforceLimits();
     return messageId;
+  }
+
+  /// Records a delivered reply between the agent's preceding and following
+  /// output. The prompt queue and the current turn are unaffected.
+  void appendQuestionResponse(
+    List<AcpQuestionAnswer> answers, {
+    String? childSessionId,
+  }) {
+    if (answers.isEmpty) return;
+    final entry = AcpQuestionResponseEntry(
+      order: _nextOrder++,
+      answers: answers,
+      childSessionId: childSessionId,
+      sentAt: _clock(),
+    );
+    final bytes = approximateTimelineEntryBytes(entry);
+    if (bytes > _limits.maxEntryBytes) {
+      _overflowed = true;
+      return;
+    }
+    _entries.add(entry);
+    _totalBytes += bytes;
+    _openMessages.remove(childSessionId);
+    _enforceLimits();
   }
 
   /// Appends a model-change marker at the current conversation tail, or
@@ -2930,6 +2990,10 @@ class AcpTimelineBuilder {
       var crossedLocalPrompt = false;
       for (var i = _entries.length - 1; i >= 0; i--) {
         final entry = _entries[i];
+        if (entry is AcpQuestionResponseEntry &&
+            entry.childSessionId == child) {
+          break;
+        }
         if (entry is AcpMessageEntry && entry.isLocalPrompt) {
           crossedLocalPrompt = true;
         }
@@ -3176,6 +3240,7 @@ class AcpTimelineBuilder {
     AcpMessageEntry() => entry.parentToolCallId != null,
     AcpToolCallEntry() => entry.parentToolCallId != null,
     AcpActivityRecord() => entry.scope != null || entry.kind == 'child',
+    AcpQuestionResponseEntry() => entry.childSessionId != null,
     AcpModelChangeEntry() => false,
   };
 
@@ -3830,7 +3895,7 @@ class AcpTimelineBuilder {
     final bounded = switch (updated) {
       AcpToolCallEntry() => _boundedToolCall(updated),
       AcpActivityRecord() => updated,
-      AcpModelChangeEntry() => updated,
+      AcpModelChangeEntry() || AcpQuestionResponseEntry() => updated,
       AcpMessageEntry() => _boundedMessageEntry(updated),
     };
     _totalBytes += approximateTimelineEntryBytes(bounded);

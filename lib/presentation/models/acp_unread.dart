@@ -111,6 +111,7 @@ final class AcpLastSeenMarker {
     }
     final newestOrder = entries.last.order;
     return switch (seen) {
+      d.AcpQuestionResponseEntry(:final order) ||
       d.AcpModelChangeEntry(:final order) => AcpLastSeenMarker._(
         order: order,
         newestOrder: newestOrder,
@@ -264,6 +265,7 @@ final class AcpLastSeenMarker {
       if (entryKind != kind) continue;
       switch (entry) {
         case d.AcpActivityRecord():
+        case d.AcpQuestionResponseEntry():
         case d.AcpModelChangeEntry():
           break;
         case d.AcpToolCallEntry(:final toolCallId):
@@ -647,6 +649,8 @@ final class _DigestCounter {
   /// is new or a tool call that finished while the user was away.
   (bool, bool) visitTopLevel(AcpTimelineEntry entry) {
     switch (entry) {
+      case AcpQuestionResponseEntry():
+        return (false, false);
       case AcpUserPromptEntry():
         _repliedThisTurn = false;
         return (newIds.contains(entry.id), false);
@@ -712,6 +716,7 @@ String _activityKey(d.AcpActivityRecord entry) =>
 
 String _kindOf(d.AcpTimelineEntry entry) => switch (entry) {
   d.AcpActivityRecord() => 'activity',
+  d.AcpQuestionResponseEntry() => 'response',
   d.AcpModelChangeEntry() => 'model-change',
   d.AcpToolCallEntry() => _toolKind,
   d.AcpMessageEntry(:final role) => role.name,

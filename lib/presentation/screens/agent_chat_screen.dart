@@ -2443,6 +2443,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         case ui.AcpSubagentTranscriptEntry() ||
             ui.AcpPlanEntry() ||
             ui.AcpUsageEntry() ||
+            ui.AcpQuestionResponseEntry() ||
             ui.AcpModelChangeEntry() ||
             ui.AcpInlineTerminalEntry():
           break;
