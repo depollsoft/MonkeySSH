@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../domain/models/host_agent_features.dart';
 import '../../domain/models/host_notifications.dart';
 import '../../domain/models/port_proxy_name.dart';
+import '../../domain/services/agent_notification_privacy.dart';
 import '../../domain/services/auth_service.dart';
 import '../../domain/services/diagnostics_log_service.dart';
 import '../../domain/services/settings_service.dart';
@@ -18,10 +19,15 @@ class HostRepository {
   HostRepository(
     this._db,
     this._secretEncryptionService, {
+    AgentAlertPreferences? alertPreferences,
     DiagnosticsLogService? diagnosticsLog,
-  }) : _diagnosticsLog = diagnosticsLog ?? DiagnosticsLogService.instance;
+  }) : _alertPreferences = alertPreferences,
+       _diagnosticsLog = diagnosticsLog ?? DiagnosticsLogService.instance;
 
+  final AgentAlertPreferences? _alertPreferences;
   final AppDatabase _db;
+  Future<T> _withEnrollmentCheck<T>(Future<T> Function() write) =>
+      _alertPreferences?.changeEnrollment(write) ?? write();
   final SecretEncryptionService _secretEncryptionService;
   final DiagnosticsLogService _diagnosticsLog;
   late final _decryptCache = PlaintextCache(_secretEncryptionService);
@@ -354,7 +360,9 @@ class HostRepository {
   });
 
   /// Update an existing host.
-  Future<bool> update(Host host) async {
+  Future<bool> update(Host host) => _withEnrollmentCheck(() => _update(host));
+
+  Future<bool> _update(Host host) async {
     final generation = _decryptCache.generation;
     final previousStoredPassword = await _storedPasswordForHost(host.id);
     final preservesUnreadablePassword =
@@ -377,7 +385,9 @@ class HostRepository {
   }
 
   /// Delete a host.
-  Future<int> delete(int id) async {
+  Future<int> delete(int id) => _withEnrollmentCheck(() => _delete(id));
+
+  Future<int> _delete(int id) async {
     final host = await (_db.select(
       _db.hosts,
     )..where((h) => h.id.equals(id))).getSingleOrNull();
@@ -414,7 +424,16 @@ class HostRepository {
   /// stale in-memory [Host] snapshot cannot clobber fields changed elsewhere.
   /// The `password` column is always left untouched here; use [update] for
   /// credential changes so the secret is encrypted and cached correctly.
-  Future<bool> updateFields(int id, HostsCompanion changes) async {
+  Future<bool> updateFields(int id, HostsCompanion changes) {
+    if (changes.pushWhenClosed.present ||
+        changes.notifyAgentAttention.present ||
+        changes.tmuxSessionName.present) {
+      return _withEnrollmentCheck(() => _updateFields(id, changes));
+    }
+    return _updateFields(id, changes);
+  }
+
+  Future<bool> _updateFields(int id, HostsCompanion changes) async {
     final updatedRows =
         await (_db.update(_db.hosts)..where((h) => h.id.equals(id))).write(
           changes.copyWith(
@@ -576,6 +595,7 @@ final hostRepositoryProvider = Provider<HostRepository>((ref) {
   final repository = HostRepository(
     ref.watch(databaseProvider),
     ref.watch(secretEncryptionServiceProvider),
+    alertPreferences: ref.watch(agentAlertOptionsProvider.notifier),
   );
   ref.listen<AuthState>(authStateProvider, (_, next) {
     if (next == AuthState.locked) {

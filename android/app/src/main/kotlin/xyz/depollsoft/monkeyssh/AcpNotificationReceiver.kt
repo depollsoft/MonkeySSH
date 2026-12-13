@@ -44,9 +44,13 @@ class AcpNotificationReceiver : BroadcastReceiver() {
                                 id != null && reference != null
                             ) {
                                 val manager = context.getSystemService(NotificationManager::class.java)
-                                update(context, manager, id, reference, remove = call.method == "remove")
+                                if (current(manager, id, reference) != null) {
+                                    update(context, manager, id, reference, remove = call.method == "remove")
+                                    result.success(true)
+                                    return@setMethodCallHandler
+                                }
                             }
-                            result.success(null)
+                            result.success(false)
                         }
                         else -> result.notImplemented()
                     }
@@ -108,20 +112,25 @@ class AcpNotificationReceiver : BroadcastReceiver() {
                 .putExtra("notificationId", id)
                 .putExtra("payload", payload)
             val open = PendingIntent.getActivity(context, id, openIntent, PendingIntent.FLAG_IMMUTABLE)
+            val question = call.argument<String>("question")?.takeIf { unlocked(context) }
             val builder = Notification.Builder(context, call.argument<String>("channel")!!)
                 .setSmallIcon(R.drawable.ic_notification_monkey)
                 .setContentTitle(call.argument<String>("title"))
-                .setContentText(call.argument<String>("body"))
+                .setContentText(question ?: call.argument<String>("body"))
+                .setVisibility(if (question != null) Notification.VISIBILITY_SECRET else Notification.VISIBILITY_PRIVATE)
                 .setContentIntent(open)
                 .setAutoCancel(true)
                 .setOnlyAlertOnce(true)
                 .setLocalOnly(true)
                 .setAllowSystemGeneratedContextualActions(false)
+            if (question != null) builder.setStyle(Notification.BigTextStyle().bigText(question))
             builder.extras.putString(REFERENCE, reference)
             // Notification listeners can read extras. Keep the route inside
             // the explicit intents, and impose a stable order on codec maps.
             val answers = call.argument<Map<String, String>>("answers").orEmpty()
-            for (action in listOf("acp.allow", "acp.deny", REPLY)) {
+            builder.addAction(openAction(open))
+            for (action in listOf(REPLY)) {
+                if (question == null) continue
                 val label = answers[action] ?: continue
                 // Extras are NOT part of PendingIntent identity. A new request
                 // in this slot must never retarget an old button to itself.
@@ -140,14 +149,13 @@ class AcpNotificationReceiver : BroadcastReceiver() {
                 }
                 builder.addAction(button.build())
             }
-            builder.addAction(openAction(open))
             context.getSystemService(NotificationManager::class.java).notify(id, builder.build())
             return true
         }
 
         @RequiresApi(Build.VERSION_CODES.S)
         private fun openAction(open: PendingIntent) =
-            Notification.Action.Builder(null, "Open", open).setAuthenticationRequired(true).build()
+            Notification.Action.Builder(null, "Review request", open).setAuthenticationRequired(true).build()
     }
 
     override fun onReceive(context: Context, intent: Intent) {

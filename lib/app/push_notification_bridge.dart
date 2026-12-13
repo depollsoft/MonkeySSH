@@ -43,6 +43,10 @@ String buildPushNotificationTerminalLocation(
     },
     if (target.bridgeId case final String bridgeId) ...<String, String>{
       acpAgentChatBridgeQueryKey: bridgeId,
+      if (target.requestSequence != null && target.acpSessionRef != null) ...{
+        acpReviewSequenceKey: '${target.requestSequence}',
+        acpAgentChatHostQueryKey: '${target.hostId}',
+      },
       if (target.acpSessionRef case final String sessionRef)
         acpAgentChatSessionRefQueryKey: sessionRef,
     },
@@ -264,6 +268,7 @@ class _PushNotificationBridgeState
           page == _focusPage &&
           _foreground &&
           target != null &&
+          target.requestSequence == null &&
           ref.read(pushPageFocusProvider(page).notifier).tryOpen(target)) {
         return;
       }

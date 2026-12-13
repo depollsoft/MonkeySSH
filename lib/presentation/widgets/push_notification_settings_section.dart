@@ -142,8 +142,7 @@ class PushNotificationSettingsSection extends ConsumerWidget {
       return 'Alerts are encrypted to this device. Only the event type, such '
           'as "approval needed", is readable on the way.';
     }
-    return 'Relayed by a MonkeySSH Firebase service. Prompts, output, paths '
-        'and names stay on your hosts.';
+    return 'Encrypted alerts via Firebase. Showing agent questions requires a separate choice on this device.';
   }
 }
 

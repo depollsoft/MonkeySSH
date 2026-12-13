@@ -64,6 +64,25 @@ let ephemeral = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: epheme
 let payload = string("payload")
 let plaintext = string("plaintext")
 
+// Use boolean checks so a failure never prints a decrypted question.
+let questionFixture = vectors["questionFixture"] as! String
+let fixtureHost = "fixture-host"
+let fixtureDevice = "fixture-device-000001"
+let fixtureConsent = "v1:11111111-2222-4333-8444-555555555555:0"
+func visibleQuestion(_ consent: String?, device: String = fixtureDevice, allowed: Bool = true,
+                     now: Int64 = 1800000000) -> Bool {
+  let context = PushNotificationContext(seed: deviceSeed, hosts: [fixtureHost: "Box"],
+    hostIds: [fixtureHost: 7], deviceId: device, allowed: [fixtureHost: allowed ? ["attention"] : []])
+  return PushNotificationPresentation.make(payload: questionFixture, context: context,
+    originalBody: "Private", consent: { consent }, now: now)?.body == "Which color should I use?"
+}
+check(visibleQuestion(fixtureConsent), "eligible question did not open")
+check(!visibleQuestion(nil), "locked or private device showed a question")
+check(!visibleQuestion(fixtureConsent, device: "different"), "wrong device")
+check(!visibleQuestion(fixtureConsent, allowed: false), "muted host")
+check(!visibleQuestion(fixtureConsent, now: 1800000301), "stale question")
+check(!visibleQuestion("v1:aaaaaaaa-2222-4333-8444-555555555555:1"), "replaced consent")
+
 // Key derivation matches the other implementations.
 equal(encode(device.publicKey.rawRepresentation), string("devicePublic"), "device public key")
 equal(encode(ephemeral.publicKey.rawRepresentation), string("ephemeralPublic"), "ephemeral public key")

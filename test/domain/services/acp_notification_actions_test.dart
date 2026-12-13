@@ -18,6 +18,7 @@ import 'package:monkeyssh/domain/services/acp_notification_buttons.dart';
 import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/acp_transport.dart';
+import 'package:monkeyssh/domain/services/agent_notification_privacy.dart';
 import 'package:monkeyssh/domain/services/app_permission_service.dart';
 import 'package:monkeyssh/domain/services/local_notification_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_service.dart';
@@ -139,6 +140,9 @@ void main() {
       late bool allowed;
       late bool nativeActions;
       late bool allowSecondChat;
+      late AgentAlertOptions options;
+      late int revision;
+      late bool prefsFail;
       Map<String, Object?>? launch;
       Completer<bool>? unlockCheck;
 
@@ -150,6 +154,12 @@ void main() {
             : IOSFlutterLocalNotificationsPlugin();
         authEnabled = false;
         allowSecondChat = false;
+        revision = 0;
+        prefsFail = false;
+        options = const AgentAlertOptions(
+          epoch: 'test-epoch',
+          quickReply: true,
+        );
         authKnownOff = unlocked = connected = allowed = nativeActions = true;
         shown = [];
         opened = [];
@@ -175,7 +185,7 @@ void main() {
             }
             if (call.method == 'remove' || call.method == 'review') {
               updates.add(call);
-              return null;
+              return nativeActions;
             }
             expect(call.method, 'show');
             if (nativeActions) shown.add(call.arguments as Map);
@@ -199,6 +209,12 @@ void main() {
           hasActiveSshSession: (_) => connected,
           notificationService: service,
           windowStates: windows.stream,
+          readOptions: () async => options,
+          privacyRevision: () => revision,
+          strictPreferences: (_) async {
+            if (prefsFail) throw StateError('unavailable');
+            return HostNotificationPrefs(agentAttention: allowed);
+          },
           isAuthEnabled: () async => authEnabled,
           isAuthUnconfigured: () => authKnownOff,
           resolveNotificationPrefs: (_) async =>
@@ -263,13 +279,14 @@ void main() {
 
       Future<void> question({
         Object id = 'question',
+        String message = 'Which color should I use?',
         Map<String, Object?> fields = const {'note': _text},
         Map<String, Object?> schema = const {},
       }) async {
         agent.request(id, 'elicitation/create', {
           'sessionId': key.acpSessionId,
           'mode': 'form',
-          'message': 'Private question',
+          'message': message,
           'requestedSchema': {
             'type': 'object',
             'properties': fields,
@@ -297,8 +314,8 @@ void main() {
             (c) => c.identifier == buttons.category,
           );
           expect(category.actions.map((a) => a.identifier), [
-            for (final answer in buttons.answers) answer.id,
             'acp.open',
+            for (final answer in buttons.answers) answer.id,
           ]);
           for (final action in category.actions) {
             expect(
@@ -347,31 +364,101 @@ void main() {
         await pumpAcpEventLoop();
       }
 
-      for (final (button, option) in [
-        ('acp.allow', 'single'),
-        ('acp.deny', 'refuse'),
-      ]) {
-        test(
-          '$button sends the one-time option once without navigating',
-          () async {
-            await permission();
-            expectButtons(AcpNotificationButtons.permission);
-            expect(shown.single['body'], 'Read');
-            expect(jsonEncode(shown.single), isNot(contains('Private')));
-            expect(latest().encode(), isNot(contains('private-wire-id')));
-            await tap(button);
-            expect(opened, isEmpty);
-            expect(agent.responses['private-wire-id']!['result'], {
-              'outcome': {'outcome': 'selected', 'optionId': option},
-            });
-            await tap('acp.deny');
-            expect(opened, isEmpty);
-            expect(agent.responses['private-wire-id']!['result'], {
-              'outcome': {'outcome': 'selected', 'optionId': option},
-            });
-          },
-        );
+      test('permissions never grant or deny from an alert, even with quick replies', () async {
+        for (final kind in ['read', 'search']) {
+          await permission(id: kind, kind: kind);
+          expectButtons(AcpNotificationButtons.review);
+          await tap('acp.allow');
+          await tap('acp.deny');
+          expect(agent.responses, isEmpty);
+          expect(jsonEncode(shown.last), isNot(contains('Private')));
+        }
+      });
+
+      for (final policy in ['private', 'preview', 'quick reply']) {
+        test('question presentation respects $policy', () async {
+          options = AgentAlertOptions(
+            epoch: policy == 'private' ? null : 'test',
+            quickReply: policy == 'quick reply',
+          );
+          await question();
+          expectButtons(
+            options.quickReply
+                ? AcpNotificationButtons.input
+                : AcpNotificationButtons.review,
+          );
+          expect(
+            (shown.single[android ? 'question' : 'body'] as String?) ==
+                'Which color should I use?',
+            options.previews,
+          );
+          expect(latest().encode().contains('Which color'), isFalse);
+          await tap('acp.reply', input: 'yes');
+          expect(agent.replyCount, options.quickReply ? 1 : 0);
+        });
       }
+
+      for (final reason in [
+        'PIN',
+        'mute',
+        'read failure',
+        'opt out',
+        'changed twice',
+      ]) {
+        test('rechecks $reason during device unlock', () async {
+          await question();
+          final original = latest();
+          unlockCheck = Completer<bool>();
+          final submitted = tap('acp.reply', input: 'yes');
+          await pumpAcpEventLoop();
+          switch (reason) {
+            case 'PIN':
+              authEnabled = true;
+            case 'mute':
+              allowed = false;
+            case 'read failure':
+              prefsFail = true;
+            case 'opt out':
+              options = const AgentAlertOptions();
+            case 'changed twice':
+              revision += 2;
+          }
+          unlockCheck!.complete(true);
+          await submitted;
+          // Foreground Apple callbacks route asynchronously after the native
+          // completion handler returns.
+          await pumpAcpEventLoop();
+          expect(agent.responses, isEmpty);
+          if (!android) expect(opened, [original]);
+        });
+      }
+
+      test('a vague question cannot be answered from the alert', () async {
+        await question(message: 'What should I do next?');
+        expectButtons(AcpNotificationButtons.review);
+        await tap('acp.reply', input: 'yes');
+        expect(agent.replyCount, 0);
+      });
+
+      test('only a complete plain question may be displayed', () async {
+        for (final text in [
+          'What is your password?',
+          'Can I update the project?',
+          'Should I proceed?',
+          'Run a command?',
+          'Which file /path?',
+          'Which color should I use?\n',
+          'Which ${'color ' * 25}should I use?',
+        ]) {
+          await question(id: shown.length, message: text);
+          expectButtons(AcpNotificationButtons.review);
+          expect(jsonEncode(shown.last).contains(text), isFalse);
+          agent.notify(kAcpPeerRequestResolvedMethod, {
+            'requestId': shown.length - 1,
+          });
+          await pumpAcpEventLoop();
+        }
+      });
 
       test(
         'destructive and external operations require exact in-app review',
@@ -396,62 +483,41 @@ void main() {
         },
       );
 
-      test(
-        'same agent on another host disarms an approval during unlock',
-        () async {
-          await permission();
-          final first = latest();
-          expectButtons(AcpNotificationButtons.permission);
-          unlockCheck = Completer<bool>();
-          final answering = tap('acp.allow', target: first);
-          await pumpAcpEventLoop();
-          final (other, otherKey) = await startSecondChat(key.providerId);
-          if (android) {
-            expect(updates.single.method, 'review');
-            expect(
-              updates.single.arguments,
-              containsPair('reference', first.requestRef),
-            );
-          } else {
-            expectButtons(AcpNotificationButtons.review);
-          }
-          other.request('second', 'session/request_permission', {
-            'sessionId': otherKey.acpSessionId,
-            'toolCall': {
-              'toolCallId': 'other',
-              'kind': 'read',
-              'title': 'Private second task',
-              'rawInput': {'path': '/Private/second.txt'},
-            },
-            'options': [_allow, _deny],
-          });
-          await pumpAcpEventLoop();
-          final second = latest();
-          expectButtons(AcpNotificationButtons.review);
-          expect(second.hostId, otherKey.hostId);
-          expect(shown.last['title'], shown.first['title']);
-          expect(shown.last['body'], shown.first['body']);
-          expect(jsonEncode(shown), isNot(contains('Private')));
-          unlockCheck!.complete(true);
-          await answering;
-          await tap('acp.deny', target: second);
-          if (android) {
-            await tap('acp.open', target: first, foreground: true);
-            await tap('acp.open', target: second, foreground: true);
-          }
-          expect(opened, [first, second]);
-          expect(
-            lifecycle.takeNotificationCard(key, first.requestRef!),
-            contains('s:private-wire-id#'),
-          );
-          expect(
-            lifecycle.takeNotificationCard(otherKey, second.requestRef!),
-            contains('s:second#'),
-          );
-          expect(agent.responses, isEmpty);
-          expect(other.responses, isEmpty);
-        },
-      );
+      test('switching hosts during unlock cannot redirect a reply', () async {
+        await question();
+        final first = latest();
+        expectButtons(AcpNotificationButtons.input);
+        unlockCheck = Completer<bool>();
+        final answering = tap('acp.reply', target: first, input: 'yes');
+        await pumpAcpEventLoop();
+        final (other, otherKey) = await startSecondChat(key.providerId);
+        other.request('question', 'elicitation/create', {
+          'sessionId': otherKey.acpSessionId,
+          'mode': 'form',
+          'message': 'Which theme should I use?',
+          'requestedSchema': {
+            'type': 'object',
+            'properties': {'note': _text},
+            'required': ['note'],
+          },
+        });
+        await pumpAcpEventLoop();
+        final second = latest();
+        expectButtons(AcpNotificationButtons.review);
+        expect(second.hostId, otherKey.hostId);
+        unlockCheck!.complete(true);
+        await answering;
+        expect(
+          lifecycle.takeNotificationCard(key, first.requestRef!),
+          contains('s:question#'),
+        );
+        expect(
+          lifecycle.takeNotificationCard(otherKey, second.requestRef!),
+          contains('s:question#'),
+        );
+        expect(agent.responses, isEmpty);
+        expect(other.responses, isEmpty);
+      });
 
       test('ambiguous questions do not accept a private reply', () async {
         await startSecondChat(key.providerId);
@@ -480,14 +546,17 @@ void main() {
         },
       );
 
-      test('different agent labels keep a single search actionable', () async {
-        await startSecondChat(AcpBuiltinProviderIds.openCode);
-        await permission(kind: 'search');
-        expectButtons(AcpNotificationButtons.permission);
-        await tap('acp.allow');
-        expect(agent.replyCount, 1);
-        expect(opened, isEmpty);
-      });
+      test(
+        'different agent labels keep one safe question actionable',
+        () async {
+          await startSecondChat(AcpBuiltinProviderIds.openCode);
+          await question();
+          expectButtons(AcpNotificationButtons.input);
+          await tap('acp.reply', input: 'yes');
+          expect(agent.replyCount, 1);
+          expect(opened, isEmpty);
+        },
+      );
 
       test('Open focuses the exact card among simultaneous requests', () async {
         await permission(id: 1);
@@ -541,9 +610,10 @@ void main() {
           );
           await tap('acp.open', target: newer, foreground: true);
           await tap(null, target: newer, foreground: true);
-          expect(opened, isEmpty);
+          expect(opened, [newer]);
+          expect(manager.reviewCard(key, newer.requestSequence!), isNull);
           await tap('acp.deny', target: remaining);
-          expect(agent.responses.keys, [1]);
+          expect(agent.responses, isEmpty);
         },
       );
 
@@ -563,7 +633,7 @@ void main() {
           expect(updates, isEmpty);
         }
         await tap('acp.allow', target: newer);
-        expect(agent.responses.keys, [2]);
+        expect(agent.responses, isEmpty);
       });
 
       test('app lock removes buttons and forbids a pending reply', () async {
@@ -597,8 +667,8 @@ void main() {
         await pumpAcpEventLoop();
         await tap('acp.allow');
         await tap('acp.open', foreground: true);
-        expect(updates.single.method, android ? 'remove' : 'cancel');
-        expect(opened, isEmpty);
+        expect(updates.first.method, android ? 'remove' : 'cancel');
+        expect(opened.single, latest());
         expect(agent.responses, isEmpty);
       });
 
@@ -794,29 +864,30 @@ void main() {
       }
 
       test('withdrawal while checking unlock and reused ids never redirect a decision', () async {
-        await permission();
+        await question();
         final old = latest();
         unlockCheck = Completer<bool>();
-        final tapFuture = tap('acp.allow');
+        final tapFuture = tap('acp.reply', input: 'yes');
         await pumpAcpEventLoop();
-        agent.notify(kAcpPeerRequestResolvedMethod, {
-          'requestId': 'private-wire-id',
-        });
+        agent.notify(kAcpPeerRequestResolvedMethod, {'requestId': 'question'});
         await pumpAcpEventLoop();
-        await permission();
+        await question();
         expect(latest().requestRef, isNot(old.requestRef));
         unlockCheck!.complete(true);
         await tapFuture;
-        await tap('acp.allow', target: old);
+        await tap('acp.reply', target: old, input: 'yes');
         expect(agent.responses, isEmpty);
       });
 
       test('an expired request stays available only in the app', () async {
-        await permission();
+        await question();
         final sent = await time.withClock(
           time.Clock.fixed(DateTime.now().add(const Duration(minutes: 11))),
-          () =>
-              service.onAcpAction!(latest(), AcpNotificationAction.allow, null),
+          () => service.onAcpAction!(
+            latest(),
+            AcpNotificationAction.reply,
+            'yes',
+          ),
         );
         expect(sent, isFalse);
         expect(agent.responses, isEmpty);
@@ -829,11 +900,10 @@ void main() {
       test(
         'concurrent decisions claim only the exact pending request',
         () async {
-          await permission(id: 1);
-          await permission(id: '1', kind: 'search');
+          await question(id: '1');
           await Future.wait([
-            service.onAcpAction!(latest(), AcpNotificationAction.allow, null),
-            service.onAcpAction!(latest(), AcpNotificationAction.deny, null),
+            service.onAcpAction!(latest(), AcpNotificationAction.reply, 'yes'),
+            service.onAcpAction!(latest(), AcpNotificationAction.reply, 'no'),
           ]);
           expect(agent.replyCount, 1);
           expect(agent.responses.keys, ['1']);
@@ -852,6 +922,61 @@ void main() {
           await tap('acp.allow', target: approval);
           await tap('acp.reply', input: 'yes');
           expect(agent.responses, isEmpty);
+        },
+      );
+
+      test('new fork or request cannot inherit a review sequence', () async {
+        await question();
+        final target = latest();
+        final sequence = target.requestSequence!;
+        expect(manager.reviewCard(key, sequence), contains('elicitation:'));
+        expect(
+          manager.reviewCard(
+            AcpSessionKey.of(
+              hostId: key.hostId,
+              providerId: key.providerId,
+              bridgeId: key.bridgeId,
+              acpSessionId: 'different',
+            ),
+            sequence,
+          ),
+          isNull,
+        );
+        agent.notify(kAcpPeerRequestResolvedMethod, {'requestId': 'question'});
+        await pumpAcpEventLoop();
+        await question();
+        expect(manager.reviewCard(key, sequence), isNull);
+        expect(manager.reviewCard(key, latest().requestSequence!), isNotNull);
+        expect(agent.responses, isEmpty);
+      });
+
+      test('review after opt-out removes visible previews and reply', () async {
+        await question();
+        options = const AgentAlertOptions();
+        revision++;
+        lifecycle.privacyChanged();
+        await pumpAcpEventLoop();
+        if (android) {
+          expect(updates.last.method, 'review');
+          expect(
+            (updates.last.arguments as Map).containsKey('question'),
+            isFalse,
+          );
+        } else {
+          expectButtons(AcpNotificationButtons.review);
+          expect(shown.last['body'] == 'Which color should I use?', isFalse);
+        }
+        await tap('acp.reply', input: 'yes');
+        expect(agent.responses, isEmpty);
+      });
+
+      test(
+        'missing privacy preference does not fall back to display defaults',
+        () async {
+          prefsFail = true;
+          await question();
+          expectButtons(AcpNotificationButtons.review);
+          expect(jsonEncode(shown).contains('Which color'), isFalse);
         },
       );
 
@@ -949,6 +1074,21 @@ void main() {
             await pumpAcpEventLoop();
             expect(opened, [payload, completion]);
             expect(agent.responses, isEmpty);
+          },
+        );
+
+        test(
+          'legacy plugin removes only the original delivered request',
+          () async {
+            nativeActions = false;
+            await permission();
+            final target = latest();
+            agent.notify(kAcpPeerRequestResolvedMethod, {
+              'requestId': 'private-wire-id',
+            });
+            await pumpAcpEventLoop();
+            expect(updates.map((call) => call.method), contains('cancel'));
+            expect(service.isAcpRequestResolved(target), isTrue);
           },
         );
 

@@ -6,6 +6,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/models/host_notifications.dart';
+import 'package:monkeyssh/domain/services/agent_notification_privacy.dart';
+import 'package:monkeyssh/domain/services/auth_service.dart';
 import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_service.dart';
 import 'package:monkeyssh/domain/services/push/push_crypto.dart';
@@ -172,6 +174,9 @@ class _FakeLink implements PushHostLink {
   });
 
   @override
+  bool supportsQuestions = true;
+
+  @override
   final int connectionId;
 
   @override
@@ -265,12 +270,18 @@ class _MemoryContextStore implements PushNotificationContextStore {
   Future<void> delete() async => stored = null;
 }
 
+class _UnlockedDevice extends AuthService {
+  @override
+  Future<bool> isAuthEnabled() async => false;
+}
+
 class _Harness {
   _Harness({_FakeGateway? gateway}) : gateway = gateway ?? _FakeGateway() {
     database = AppDatabase.forTesting(NativeDatabase.memory());
     settings = SettingsService(database);
   }
 
+  AgentAlertOptions options = const AgentAlertOptions();
   late final AppDatabase database;
   late final SettingsService settings;
   final _FakeGateway gateway;
@@ -309,6 +320,8 @@ class _Harness {
 
   ProviderContainer get container => _container ??= ProviderContainer(
     overrides: [
+      agentAlertReaderProvider.overrideWithValue(() async => options),
+      authServiceProvider.overrideWithValue(_UnlockedDevice()),
       pushNotificationsAvailableProvider.overrideWithValue(true),
       pushMessagingGatewayProvider.overrideWithValue(gateway),
       pushDeviceStoreProvider.overrideWithValue(
@@ -401,6 +414,38 @@ void registerDomainServicesPushPushNotificationServiceTests() {
 
     setUp(() => h = _Harness());
     tearDown(() => h.dispose());
+
+    test(
+      'question enrollment is independent, recipient-bound and fails closed',
+      () async {
+        final link = _FakeLink(connectionId: 9, hostId: 1);
+        h.links.add(link);
+        await h.start();
+        await h.controller.enable();
+        await h.controller.syncNow();
+        Map last() =>
+            link.commands.lastWhere(
+                  (c) => c['type'] == 'push_register',
+                )['push']!
+                as Map;
+        expect(last().containsKey('questionGrant'), isFalse);
+        link.supportsQuestions = false;
+        h.options = const AgentAlertOptions(epoch: 'fresh');
+        await h.controller.syncNow();
+        expect(last().containsKey('questionGrant'), isFalse);
+        link.supportsQuestions = true;
+        await h.controller.syncNow();
+        expect(
+          last()['questionGrant'] ==
+              h.options.grant(_deviceId, last()['hostRef'] as String, 'main'),
+          isTrue,
+        );
+        h.hostSettingsFail = true;
+        await h.controller.syncNow();
+        expect(last().containsKey('questionGrant'), isFalse);
+        h.expectLogsClean();
+      },
+    );
 
     test('nothing contacts FCM or hosts before opt-in', () async {
       final link = _FakeLink(connectionId: 10, hostId: 1);

@@ -2,8 +2,10 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:monkeyssh/domain/services/agent_notification_privacy.dart';
 import 'package:monkeyssh/domain/services/local_notification_service.dart';
 import 'package:monkeyssh/domain/services/push/push_background_message.dart';
 import 'package:monkeyssh/domain/services/push/push_crypto.dart';
@@ -32,6 +34,71 @@ void registerDomainServicesPushPushBackgroundMessageTests() {
   group('push_background_message', () {
     final seed = List<int>.generate(32, (index) => index + 1);
     late PushDeviceKeyPair device;
+
+    test(
+      'encrypted question requires current recipient consent at posting',
+      () async {
+        final vectors = jsonDecode(
+          File('docs/push-notification-vectors.json').readAsStringSync(),
+        ) as Map;
+        final payload = vectors['questionFixture'] as String;
+        const host = 'fixture-host';
+        const consent = AgentAlertOptions(
+          epoch: '11111111-2222-4333-8444-555555555555',
+        );
+        const sample = 'Which color should I use?';
+        var options = consent;
+        var seconds = 1800000000;
+        String context({
+          bool muted = false,
+          String id = 'fixture-device-000001',
+        }) => PushNotificationContext(
+          seed: Uint8List.fromList(
+            sha256
+                .convert(utf8.encode('monkeyssh push vector device key'))
+                .bytes,
+          ),
+          hosts: const {host: 'Box'},
+          hostIds: const {host: 7},
+          deviceId: id,
+          allowed: {
+            host: {if (!muted) 'attention'},
+          },
+        ).encode();
+        final store = _MemoryContextStore(context());
+        late PushNotificationPost notification;
+        await showPushNotificationFromData(
+          {'v': '1', 'p': payload, 'k': 'input'},
+          store: store,
+          post: (item) async {
+            notification = item;
+          },
+          readOptions: () async => options,
+          now: () =>
+              DateTime.fromMillisecondsSinceEpoch(seconds * 1000, isUtc: true),
+        );
+        expect(
+          notification.body.contains(sample) ||
+              notification.title.contains(sample) ||
+              notification.tapPayload.contains(sample),
+          isFalse,
+        );
+        final read = notification.preview!;
+        expect(await read() == sample, isTrue);
+        options = const AgentAlertOptions();
+        expect(await read() == null, isTrue);
+        options = consent;
+        store.stored = context(muted: true);
+        expect(await read() == null, isTrue);
+        store.stored = context(id: 'other-device');
+        expect(await read() == null, isTrue);
+        store.stored = context();
+        seconds += 301;
+        expect(await read() == null, isTrue);
+        store.stored = null;
+        expect(await read() == null, isTrue);
+      },
+    );
 
     setUpAll(() async {
       device = await pushDeviceKeyPairFromSeed(seed);

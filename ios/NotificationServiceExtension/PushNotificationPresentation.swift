@@ -20,7 +20,9 @@ struct PushNotificationPresentation: Equatable {
   static func make(
     payload: String,
     context: PushNotificationContext,
-    originalBody: String
+    originalBody: String,
+    consent: () -> String? = { nil },
+    now: Int64 = Int64(Date().timeIntervalSince1970)
   ) -> PushNotificationPresentation? {
     guard
       let plaintext = PushPayloadCipher.open(payload: payload, seed: context.seed),
@@ -28,6 +30,14 @@ struct PushNotificationPresentation: Equatable {
       event.kind != .clear
     else {
       return nil
+    }
+    if event.sequence != nil || event.question != nil {
+      let text = event.preview(context: context, choice: consent(), now: now)
+      return PushNotificationPresentation(
+        title: PushNotificationText.title(kind: event.kind, agent: nil),
+        body: text ?? originalBody,
+        threadIdentifier: event.hostRef
+      )
     }
     return PushNotificationPresentation(
       title: PushNotificationText.title(kind: event.kind, agent: event.agent),
@@ -49,11 +59,16 @@ struct PushNotificationContext {
   let seed: Data
   let hosts: [String: String]
   let hostIds: [String: Int64]
+  let deviceId: String?
+  let allowed: [String: [String]]
 
-  init(seed: Data, hosts: [String: String], hostIds: [String: Int64] = [:]) {
+  init(seed: Data, hosts: [String: String], hostIds: [String: Int64] = [:],
+       deviceId: String? = nil, allowed: [String: [String]] = [:]) {
     self.seed = seed
     self.hosts = hosts
     self.hostIds = hostIds
+    self.deviceId = deviceId
+    self.allowed = allowed
   }
 
   /// Parses the stored JSON. Unknown fields are ignored; anything else
@@ -85,7 +100,8 @@ struct PushNotificationContext {
         }
       }
     }
-    self.init(seed: seed, hosts: hosts, hostIds: hostIds)
+    self.init(seed: seed, hosts: hosts, hostIds: hostIds,
+      deviceId: root["deviceId"] as? String, allowed: root["allow"] as? [String: [String]] ?? [:])
   }
 }
 
@@ -113,6 +129,11 @@ struct PushPayloadEvent {
   /// The window's title (MonkeyMux 0.1.237 on), nil when absent, blank or
   /// longer than MonkeyMux sends.
   let windowTitle: String?
+  let question: String?
+  let sequence: Int64?
+  let asked: Int64?
+  let grant: String?
+  let sessionRef: String?
 
   init?(plaintext: Data) {
     guard
@@ -129,6 +150,11 @@ struct PushPayloadEvent {
     else {
       return nil
     }
+    question = root["question"] as? String
+    sequence = PushJSON.integer(root["requestSequence"])
+    asked = PushJSON.integer(root["asked"])
+    grant = root["questionGrant"] as? String
+    sessionRef = root["acpSessionRef"] as? String
     self.hostRef = hostRef
     self.kind = kind
     self.ts = ts
@@ -153,6 +179,32 @@ struct PushPayloadEvent {
     }
     agent = root["agent"] as? String
     windowTitle = (root["title"] as? String).flatMap(PushPayloadEvent.cleanTitle)
+  }
+
+  private static let vocabulary = Set("a an the this that new next first second last main default current other preferred newest I we you it do does would should can is are be to as for from in on or and with of like want prefer choose pick select call use name label start keep try continue go proceed called named best more less long short light dark red green blue branch color colour theme project feature page button style language framework library approach option version format title design layout size direction test tests example examples section heading release milestone task plan priority target platform component module package order step summary detail details documentation interface screen view mode display font spacing icon variant draft build change changes before after update review add include show here instead".split(separator: " "))
+  private static let starters = Set("What Which How Where When".split(separator: " "))
+
+  func preview(context: PushNotificationContext, choice: String?, now: Int64) -> String? {
+    guard kind == .input, let question, let sequence, sequence > 0, window != nil,
+      let sessionId, let bridgeId, let sessionRef,
+      bridgeId.utf8.count == 32, sessionRef.utf8.count == 64,
+      bridgeId.range(of: "^[a-f0-9]{32}$", options: .regularExpression) != nil,
+      sessionRef.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+      let asked, asked <= ts, ts <= now + 30, asked >= now - 300,
+      context.hostIds[hostRef] != nil, context.hosts[hostRef] != nil,
+      context.allowed[hostRef]?.contains("attention") == true,
+      let device = context.deviceId, !device.isEmpty, let choice, choice.utf8.count == 41,
+      choice.range(of: "^v1:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}:[01]$", options: .regularExpression) != nil,
+      question.utf8.count <= 96, question.hasSuffix("?")
+    else { return nil }
+    let words = question.dropLast().split(separator: " ", omittingEmptySubsequences: false)
+    guard words.count >= 3, Self.starters.contains(words[0]),
+      words.dropFirst().allSatisfy(Self.vocabulary.contains) else { return nil }
+    let epoch = choice.split(separator: ":")[1]
+    let mac = HMAC<SHA256>.authenticationCode(
+      for: Data("question-v1\n\(device)\n\(hostRef)\n\(sessionId)".utf8),
+      using: SymmetricKey(data: Data(epoch.utf8)))
+    return mac.map { String(format: "%02x", $0) }.joined() == grant ? question : nil
   }
 
   private static func isValidWindowId(_ value: String) -> Bool {

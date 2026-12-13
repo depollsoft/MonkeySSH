@@ -95,7 +95,11 @@ final class AcpDecodedFrame {
     required this.byteLength,
     this.isReplay = false,
     this.liveRequest,
+    this.reviewSequence,
   });
+
+  /// Navigation only, including on a pending replay. Never grants a response.
+  final int? reviewSequence;
 
   /// Present only on sequenced live requests from capable transports.
   final AcpLiveRequest? liveRequest;

@@ -55,7 +55,21 @@ final class NotificationService: UNNotificationServiceExtension {
       let presentation = PushNotificationPresentation.make(
         payload: payload,
         context: context,
-        originalBody: content.body
+        originalBody: content.body,
+        consent: {
+          // Protected consent is separate from the after-first-unlock key.
+          // A concurrent host/context change invalidates this delivery.
+          // The deployed APNs relay identifies the kind with its fixed
+          // generic alert. A separate clear-text kind must agree if supplied.
+          guard content.userInfo["v"] as? String == "1",
+            content.title == "Input needed",
+            content.body == "An agent is waiting for your answer.",
+            content.userInfo["k"] == nil || content.userInfo["k"] as? String == "input",
+            PushNotificationContextKeychain.read(accessGroup: accessGroup) == stored,
+            let data = PushNotificationContextKeychain.read(accessGroup: accessGroup, consent: true)
+          else { return nil }
+          return String(data: data, encoding: .utf8)
+        }
       ),
       let updated = content.mutableCopy() as? UNMutableNotificationContent
     else {

@@ -547,7 +547,9 @@ void main() {
       // fresh channel immediately.
       expect(transport.reconnectNow(), isFalse);
       expect(transport.reconnectNow(resetAttempts: true), isTrue);
-      await tester.pump();
+      // Processing the first hello can exhaust the wire pump's time budget.
+      // Run its zero-delay yield without advancing the reconnect backoff.
+      await tester.pump(Duration.zero);
       expect(stalledHandshakeChannel.localCloseCount, 1);
       expect(calls, 3);
       expect(transport.isConnected, isTrue);

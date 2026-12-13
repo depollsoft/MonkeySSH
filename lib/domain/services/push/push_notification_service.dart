@@ -14,6 +14,8 @@ import '../../models/acp_session_state.dart';
 import '../../models/host_notifications.dart';
 import '../../models/remote_multiplexer.dart';
 import '../acp_session_manager.dart';
+import '../agent_notification_privacy.dart';
+import '../auth_service.dart';
 import '../diagnostics_log_service.dart';
 import '../monkeymux_service.dart';
 import '../serial_task_queue.dart';
@@ -244,6 +246,9 @@ Future<void> installPushNotificationChannels() async {
 
 /// One live MonkeyMux attachment the app can send push operations to.
 abstract interface class PushHostLink {
+  /// Whether this exact server understands device-bound question grants.
+  bool get supportsQuestions;
+
   /// The SSH connection.
   int get connectionId;
 
@@ -268,6 +273,10 @@ abstract interface class PushHostLink {
 
 class _SshPushHostLink implements PushHostLink {
   _SshPushHostLink(this._session, this._monkeyMux);
+
+  @override
+  bool get supportsQuestions =>
+      _monkeyMux.supportsPushQuestions(_session, sessionName);
 
   final SshSession _session;
   final MonkeyMuxService _monkeyMux;
@@ -473,6 +482,10 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       unawaited(_hostChanges?.cancel());
     });
     if (available) {
+      ref.listen(agentAlertOptionsProvider, (_, _) {
+        _contextDirty = true;
+        if (state.loaded && state.enabled) scheduleSync();
+      });
       Future.microtask(_load);
       // A host's settings change in its edit screen as well as here.
       _hostChanges = ref.watch(pushHostChangesProvider)().listen((_) {
@@ -815,6 +828,16 @@ class PushNotificationController extends Notifier<PushNotificationState> {
     await _settings.setBool(_optOutPendingKey, value: true);
     await _settings.setBool(_enabledSettingKey, value: false);
     try {
+      // Removing the key and finishing push opt-out must still run if
+      // protected consent storage is unavailable.
+      await _clearNotificationContext();
+      try {
+        await ref
+            .read(agentAlertOptionsProvider.notifier)
+            .changeEnrollment(() async {});
+      } on Object {
+        _log.warning(_diagnosticsCategory, 'consent_reset_unavailable');
+      }
       await _quiesceSync();
       await _pruneDeletedHosts(state.disabledHostIds);
       final deviceId = _secrets?.deviceId;
@@ -1329,13 +1352,18 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       if (pending.isEmpty) _pendingUnregister.remove(link.hostId);
     }
 
+    final privacy = ref.read(agentAlertOptionsProvider.notifier);
+    final settingsRevision = privacy.revision;
     Map<int, PushHostSettings>? hostSettings;
+    var freshSettings = false;
     try {
       hostSettings = await _hostSettings();
+      freshSettings = true;
       _lastHostSettings = hostSettings;
     } on Object {
       // Registering from defaults would turn kinds and hosts back on; keep
       // the last good read, and register nothing until there is one.
+      _contextDirty = true;
       hostSettings = _lastHostSettings;
     }
     final canRegister = hostSettings != null;
@@ -1379,12 +1407,41 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       final events = _pushEventsFor(prefs);
       // The registration carries the host's notification kinds, so a change
       // to them registers again.
-      final registration = '${secrets.ticket}#${events.join(',')}';
+      final grant =
+          link.supportsQuestions &&
+              freshSettings &&
+              settingsRevision == privacy.revision &&
+              hostSettings.containsKey(link.hostId) &&
+              prefs.pushWhenClosed &&
+              prefs.agentAttention &&
+              (configuredSessions[link.hostId] == null ||
+                  configuredSessions[link.hostId] == link.sessionName)
+          ? await _questionGrant(link, secrets)
+          : null;
+      if (_disposed ||
+          _optingOut ||
+          state.disabledHostIds.contains(link.hostId)) {
+        continue;
+      }
+      if (privacy.revision != settingsRevision) {
+        _syncQueued = true;
+        break;
+      }
+      final registration =
+          '${secrets.ticket}#${events.join(',')}#${grant ?? ''}';
       if (canRegister &&
           _registered[key] != registration &&
           registrants.contains(link.connectionId)) {
         if (secrets.ticket == _refusedTicket) continue;
-        if (!await _registerLink(link, secrets, events)) continue;
+        if (!await _registerLink(
+          link,
+          secrets,
+          events,
+          grant,
+          settingsRevision,
+        )) {
+          continue;
+        }
         if (_optingOut || state.disabledHostIds.contains(link.hostId)) {
           continue;
         }
@@ -1416,8 +1473,10 @@ class PushNotificationController extends Notifier<PushNotificationState> {
     try {
       final labels = await _hostLabels();
       Map<int, PushHostSettings>? settings;
+      var freshSettings = false;
       try {
         settings = await _hostSettings();
+        freshSettings = true;
         _lastHostSettings = settings;
       } on Object {
         // The last good read can predate a change; a later sync writes the
@@ -1446,6 +1505,9 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       }
       final encoded = PushNotificationContext(
         seed: secrets.keyPair.seed,
+        deviceId: freshSettings && !_optingOut && state.enabled
+            ? secrets.deviceId
+            : null,
         hosts: hosts,
         hostIds: hostIds,
         allowed: allowed,
@@ -1510,16 +1572,49 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       if (event != 'notice' || _terminalNotificationsEnabled()) event,
   ];
 
+  Future<String?> _questionGrant(
+    PushHostLink link,
+    PushDeviceSecrets secrets,
+  ) async {
+    try {
+      if (!link.supportsQuestions) return null;
+      final choices = ref.read(agentAlertOptionsProvider.notifier);
+      final revision = choices.revision;
+      final options = await choices.read();
+      if (!options.previews ||
+          await ref.read(authServiceProvider).isAuthEnabled()) {
+        return null;
+      }
+      final hostRef = await derivePushHostRef(
+        hostRefKey: secrets.hostRefKey,
+        hostId: link.hostId,
+      );
+      if (revision != choices.revision || _disposed || _optingOut) return null;
+      return options.grant(secrets.deviceId, hostRef, link.sessionName);
+    } on Object {
+      return null;
+    }
+  }
+
   Future<bool> _registerLink(
     PushHostLink link,
     PushDeviceSecrets secrets,
     List<String> events,
+    String? grant,
+    int settingsRevision,
   ) async {
     try {
       final hostRef = await derivePushHostRef(
         hostRefKey: secrets.hostRefKey,
         hostId: link.hostId,
       );
+      if (_disposed ||
+          _optingOut ||
+          state.disabledHostIds.contains(link.hostId) ||
+          settingsRevision !=
+              ref.read(agentAlertOptionsProvider.notifier).revision) {
+        return false;
+      }
       final result = await link.send(<String, Object?>{
         'type': 'push_register',
         'push': {
@@ -1528,6 +1623,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
           'publicKey': secrets.keyPair.encodedPublicKey,
           'hostRef': hostRef,
           'events': events,
+          'questionGrant': ?grant,
         },
       });
       if (result.unsupported) {
@@ -1760,6 +1856,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       windowId: event.windowId,
       bridgeId: event.bridgeId,
       acpSessionRef: event.acpSessionRef,
+      requestSequence: event.requestSequence,
       connectionId: connectionId,
       alertCategories: event.alertCategories,
       timestamp: event.timestamp,

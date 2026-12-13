@@ -13,6 +13,7 @@ import '../models/host_notifications.dart';
 import 'acp_notification_actions.dart';
 import 'acp_notification_buttons.dart';
 import 'acp_session_manager.dart';
+import 'agent_notification_privacy.dart';
 import 'auth_service.dart';
 import 'diagnostics_log_service.dart';
 import 'host_notification_prefs_reader.dart';
@@ -50,6 +51,9 @@ class AcpLifecycleService {
     required AcpSessionManager sessionManager,
     required bool Function(int hostId) hasActiveSshSession,
     required LocalNotificationService notificationService,
+    Future<AgentAlertOptions> Function()? readOptions,
+    int Function()? privacyRevision,
+    Future<HostNotificationPrefs?> Function(int hostId)? strictPreferences,
     Future<bool> Function()? isAuthEnabled,
     bool Function()? isAuthUnconfigured,
     Future<String?> Function(int hostId)? resolveHostLabel,
@@ -65,6 +69,9 @@ class AcpLifecycleService {
   }) : _sessionManager = sessionManager,
        _hasActiveSshSession = hasActiveSshSession,
        _notificationService = notificationService,
+       _readOptions = readOptions,
+       _privacyRevision = privacyRevision,
+       _strictPreferences = strictPreferences,
        _isAuthEnabled = isAuthEnabled,
        _isAuthUnconfigured = isAuthUnconfigured,
        _resolveHostLabel = resolveHostLabel,
@@ -94,6 +101,10 @@ class AcpLifecycleService {
   final LocalNotificationService _notificationService;
 
   final DiagnosticsLogger _diagnostics;
+  final Future<AgentAlertOptions> Function()? _readOptions;
+  final int Function()? _privacyRevision;
+  final Future<HostNotificationPrefs?> Function(int)? _strictPreferences;
+  int get _revision => _privacyRevision?.call() ?? 0;
   final Future<bool> Function()? _isAuthEnabled;
   final bool Function()? _isAuthUnconfigured;
   final _decisions = <String, AcpNotificationDecision>{};
@@ -120,8 +131,35 @@ class AcpLifecycleService {
     }
   }
 
-  // Only the safe agent label and tool kind distinguish these alerts.
-  // Hosts, chat titles, subjects and questions are deliberately hidden.
+  /// Host preferences are freshly read for every release of question text or
+  /// answer. Best-effort cached preferences only control private notices.
+  Future<AgentAlertOptions> _consent(int hostId) async {
+    const off = AgentAlertOptions();
+    try {
+      final revision = _revision;
+      final options = await _readOptions?.call() ?? off;
+      if (!options.previews || !await _canAnswer()) return off;
+      final prefs = await _strictPreferences?.call(hostId);
+      return prefs?.agentAttention == true &&
+              !_disposed &&
+              revision == _revision &&
+              _isAuthUnconfigured?.call() == true
+          ? options
+          : off;
+    } on Object {
+      return off;
+    }
+  }
+
+  /// Revoke visible previews and pending callbacks when policy changes.
+  void privacyChanged() {
+    for (final decision in _decisions.values) {
+      _requireReview(decision);
+    }
+  }
+
+  // Even a complete question may belong to one of several chats with
+  // the same safe label. Never use a host or chat title to disambiguate.
   static bool _distinguishable(
     AcpSessionManagerState state,
     AcpNotificationDecision decision,
@@ -162,9 +200,15 @@ class AcpLifecycleService {
     final decision = _decisions[reference];
     if (decision == null || decision.payload != payload) return false;
     try {
-      if (!await _hostAllows(payload.hostId, payload.kind, onError: false) ||
-          !await _canAnswer() ||
+      if (!decision.isActionable ||
+          action != AcpNotificationAction.reply ||
+          !decision.options.quickReply ||
+          decision.revision != _revision ||
           !await _notificationService.isDeviceUnlocked(reference) ||
+          (await _consent(payload.hostId)).encoded !=
+              decision.options.encoded ||
+          !await _notificationService.isDeviceUnlocked(reference) ||
+          decision.revision != _revision ||
           _disposed ||
           _isAuthUnconfigured?.call() != true ||
           !_hasActiveSshSession(payload.hostId)) {
@@ -405,6 +449,7 @@ class AcpLifecycleService {
 
   static bool _containsRequest(AcpSessionState session, String key) =>
       session.pendingPermissions.any((p) => p.requestKey == key) ||
+      session.pendingWrites.any((w) => w.requestKey == key) ||
       session.pendingElicitations.any((e) => e.requestKey == key);
 
   void _maybeNotifyNewPermission(
@@ -434,13 +479,15 @@ class AcpLifecycleService {
     AcpSessionState session,
     _AcpNotificationSnapshot? previous,
   ) {
-    final previousCount = previous?.pendingWriteCount ?? 0;
-    if (session.pendingWrites.length <= previousCount) return;
+    final write = session.pendingWrites.lastOrNull;
+    if (write == null || write.requestKey == previous?.writeKey) return;
     if (!_canNotify(session.key.hostId)) return;
     unawaited(
       _notify(
         session,
         AcpNotificationKind.writeApproval,
+        requestKey: write.requestKey,
+        cardKey: 'write:${write.sessionId}:${write.requestKey}',
         title: '${acpSafeAgentDisplayLabel(session)} needs write approval',
         body: 'Open the app to review and respond.',
       ),
@@ -533,11 +580,14 @@ class AcpLifecycleService {
     try {
       // A request notification never shows a host or an agent-supplied
       // session title. The title may itself contain the command or question.
-      final hostLabel = requestKey == null
+      final hostLabel = kind == AcpNotificationKind.completion
           ? await _hostLabelFor(session.key.hostId)
           : null;
       if (!await _hostAllows(session.key.hostId, kind)) return;
-      final allowAnswers = requestKey != null && await _canAnswer();
+      final revision = _revision;
+      final options = kind == AcpNotificationKind.input
+          ? await _consent(session.key.hostId)
+          : const AgentAlertOptions();
       if (_disposed || pending.invalidated || !_canNotify(session.key.hostId)) {
         return;
       }
@@ -546,15 +596,22 @@ class AcpLifecycleService {
         kind,
         muxWindow: muxWindow,
         requestRef: requestKey == null ? null : const Uuid().v4(),
+        requestSequence: requestKey == null
+            ? null
+            : _sessionManager.notificationSequence(session.key, requestKey),
       );
       final id = acpNotificationIdFor(payload);
       AcpNotificationDecision? decision;
       if (requestKey != null && cardKey != null) {
         final current = _sessionManager.state.byKeyValue(session.key.value);
         if (current == null ||
-            (kind == AcpNotificationKind.permission
-                    ? current.pendingPermissions.lastOrNull?.requestKey
-                    : current.pendingElicitations.lastOrNull?.requestKey) !=
+            switch (kind) {
+                  AcpNotificationKind.permission =>
+                    current.pendingPermissions.lastOrNull?.requestKey,
+                  AcpNotificationKind.writeApproval =>
+                    current.pendingWrites.lastOrNull?.requestKey,
+                  _ => current.pendingElicitations.lastOrNull?.requestKey,
+                } !=
                 requestKey) {
           return;
         }
@@ -563,7 +620,9 @@ class AcpLifecycleService {
           key: session.key,
           requestKey: requestKey,
           cardKey: cardKey,
-          pending: allowAnswers
+          options: options,
+          revision: revision,
+          pending: options.previews
               ? _sessionManager.liveNotificationRequest(session.key, requestKey)
               : null,
         );
@@ -574,19 +633,32 @@ class AcpLifecycleService {
         decision.disarm();
         buttons = AcpNotificationButtons.review;
       }
+      final question = decision?.preview(_sessionManager);
+      if (question == null && buttons != null) {
+        buttons = AcpNotificationButtons.review;
+      }
       final shown = await _notificationService.showAcpNotification(
         notificationId: id,
         buttons: buttons,
         title: title,
-        subtitle: requestKey != null
+        subtitle: kind != AcpNotificationKind.completion
             ? null
             : buildNotificationSubtitle(<String?>[
                 hostLabel,
                 session.title,
               ], title: title),
-        body: buttons == AcpNotificationButtons.input
-            ? 'Open to read the question. Never reply with secrets.'
-            : body,
+        body: body,
+        preview: question,
+        canPreview: question == null || decision == null
+            ? null
+            : () async =>
+                  (await _consent(session.key.hostId)).encoded ==
+                      options.encoded &&
+                  revision == _revision &&
+                  !pending.invalidated &&
+                  _canNotify(session.key.hostId) &&
+                  _distinguishable(_sessionManager.state, decision!) &&
+                  decision.preview(_sessionManager) == question,
         payload: payload,
       );
       if (!shown || decision == null || _disposed) return;
@@ -616,6 +688,7 @@ class AcpLifecycleService {
       if (!current.attached ||
           current.status != AcpConnectionStatus.ready ||
           !_canNotify(session.key.hostId) ||
+          revision != _revision ||
           _isAuthUnconfigured?.call() != true ||
           !_distinguishable(_sessionManager.state, decision)) {
         _requireReview(decision);
@@ -673,9 +746,11 @@ class AcpLifecycleService {
     AcpNotificationKind kind, {
     ({String sessionName, String windowId})? muxWindow,
     String? requestRef,
+    int? requestSequence,
   }) => AcpNotificationPayload(
     kind: kind,
     requestRef: requestRef,
+    requestSequence: requestSequence,
     hostId: session.key.hostId,
     providerId: session.key.providerId,
     bridgeId: session.key.bridgeId,
@@ -704,7 +779,7 @@ final class _AcpNotificationSnapshot {
   const _AcpNotificationSnapshot({
     required this.permissionKey,
     required this.questionKey,
-    required this.pendingWriteCount,
+    required this.writeKey,
     required this.promptStatus,
     required this.activeWork,
   });
@@ -713,7 +788,7 @@ final class _AcpNotificationSnapshot {
       _AcpNotificationSnapshot(
         permissionKey: session.pendingPermissions.lastOrNull?.requestKey,
         questionKey: session.pendingElicitations.lastOrNull?.requestKey,
-        pendingWriteCount: session.pendingWrites.length,
+        writeKey: session.pendingWrites.lastOrNull?.requestKey,
         promptStatus: session.promptStatus,
         activeWork: session.hasActiveWork,
       );
@@ -721,7 +796,7 @@ final class _AcpNotificationSnapshot {
   // When the top request goes away, notify for the next one still waiting.
   final String? permissionKey;
   final String? questionKey;
-  final int pendingWriteCount;
+  final String? writeKey;
   final AcpPromptStatus promptStatus;
   final bool activeWork;
 }
@@ -730,11 +805,16 @@ final class _AcpNotificationSnapshot {
 final acpLifecycleServiceProvider = Provider<AcpLifecycleService>((ref) {
   final sshService = ref.watch(sshServiceProvider);
   final hostRepository = ref.watch(hostRepositoryProvider);
+  final privacy = ref.watch(agentAlertOptionsProvider.notifier);
   final service = AcpLifecycleService(
+    readOptions: privacy.read,
+    privacyRevision: () => privacy.revision,
+    strictPreferences: hostRepository.getNotificationPrefs,
     sessionManager: ref.watch(acpSessionManagerProvider),
     isAuthEnabled: ref.watch(authServiceProvider).isAuthEnabled,
     isAuthUnconfigured: () =>
-        ref.read(authStateProvider) == AuthState.notConfigured,
+        ref.read(authStateProvider) == AuthState.notConfigured &&
+        !ref.read(authServiceProvider).configuringPin,
     hasActiveSshSession: (hostId) =>
         sshService.getSessionsForHost(hostId).isNotEmpty,
     notificationService: ref.watch(localNotificationServiceProvider),
@@ -750,7 +830,13 @@ final acpLifecycleServiceProvider = Provider<AcpLifecycleService>((ref) {
         ),
     windowStates: MonkeyMuxService.sessionWindowStates,
   )..start();
-  ref.onDispose(() => unawaited(service.dispose()));
+  ref
+    ..listen(agentAlertOptionsProvider, (previous, next) {
+      if (!next.previews || previous?.encoded != next.encoded) {
+        service.privacyChanged();
+      }
+    })
+    ..onDispose(() => unawaited(service.dispose()));
   return service;
 });
 

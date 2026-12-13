@@ -169,6 +169,7 @@ final class AcpJsonRpcNotification {
 final class AcpJsonRpcServerRequest {
   AcpJsonRpcServerRequest._({
     required AcpLiveRequest? liveRequest,
+    required this.reviewSequence,
     required this.byteLength,
     required this.id,
     required this.method,
@@ -198,6 +199,8 @@ final class AcpJsonRpcServerRequest {
   /// Complete request object.
   final AcpJsonMap raw;
 
+  /// Original sequence for navigation only, even on an unanswerable replay.
+  final int? reviewSequence;
   final AcpLiveRequest? _liveRequest;
   final Future<void> Function(Object? result) _respond;
   final Future<void> Function(int code, String message, Object? data)
@@ -564,6 +567,7 @@ final class AcpJsonRpcConnection {
       immutable: true,
       isReplay: frame.isReplay,
       liveRequest: frame.liveRequest,
+      reviewSequence: frame.reviewSequence ?? frame.liveRequest?.sequence,
     );
   }
 
@@ -583,6 +587,7 @@ final class AcpJsonRpcConnection {
     bool immutable = false,
     bool isReplay = false,
     AcpLiveRequest? liveRequest,
+    int? reviewSequence,
   }) {
     if (message == null || message['jsonrpc'] != '2.0') {
       _protocolFailure(
@@ -617,6 +622,7 @@ final class AcpJsonRpcConnection {
       }
       final request = AcpJsonRpcServerRequest._(
         liveRequest: isReplay ? null : liveRequest,
+        reviewSequence: reviewSequence,
         byteLength: byteLength,
         id: id,
         method: method,

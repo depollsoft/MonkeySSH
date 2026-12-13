@@ -3,17 +3,11 @@ import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 /// Only these fixed identifiers and labels cross the platform boundary.
 /// The provider's options, their labels and the question stay in memory.
 enum AcpNotificationAction {
-  /// Select the agent's one-time grant.
-  allow('acp.allow', 'Allow once'),
-
-  /// Select the agent's one-time refusal.
-  deny('acp.deny', 'Deny'),
-
   /// Submit a single text field.
   reply('acp.reply', 'Reply'),
 
   /// Navigate through app authentication.
-  open('acp.open', 'Open');
+  open('acp.open', 'Review request');
 
   const AcpNotificationAction(this.id, this.label);
 
@@ -33,15 +27,6 @@ enum AcpNotificationButtons {
   /// Open the request for review.
   review([]),
 
-  /// Both one-time options exist.
-  permission([AcpNotificationAction.allow, AcpNotificationAction.deny]),
-
-  /// Only a one-time grant exists.
-  allow([AcpNotificationAction.allow]),
-
-  /// Only a one-time refusal exists.
-  deny([AcpNotificationAction.deny]),
-
   /// One free-text answer.
   input([AcpNotificationAction.reply]);
 
@@ -60,7 +45,7 @@ enum AcpNotificationButtons {
       DarwinNotificationCategory(
         buttons.category,
         actions: [
-          for (final action in [...buttons.answers, AcpNotificationAction.open])
+          for (final action in [AcpNotificationAction.open, ...buttons.answers])
             if (action == AcpNotificationAction.reply)
               DarwinNotificationAction.text(
                 action.id,

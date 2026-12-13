@@ -63,6 +63,7 @@ import '../../domain/services/git_working_tree_service.dart';
 import '../../domain/services/host_agent_features_service.dart';
 import '../../domain/services/host_cli_launch_preferences_service.dart';
 import '../../domain/services/local_notification_service.dart';
+import '../../domain/services/push/push_event.dart' show pushNativeChat;
 import '../../domain/services/settings_service.dart';
 import '../../domain/services/ssh_service.dart';
 import '../controllers/acp_chat_actions_controller.dart';
@@ -451,6 +452,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   final _requestAnchor = GlobalKey();
   String? _selectedRequest;
   String? _focusedNotification;
+  Timer? _reviewWait;
   AcpThreadSearchFocus? _activityFocus;
   AcpSessionKey? _activitySession;
   int _activitySerial = 0;
@@ -1056,6 +1058,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
 
   @override
   void dispose() {
+    _reviewWait?.cancel();
     _openChats.remove(_key, _isOnScreen);
     _inlineTerminals.removeListener(_onInlineTerminalsChanged);
     _returnedPrompts.removeListener(_takeReturnedPromptsLater);
@@ -2550,20 +2553,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     _queuePreviewPublish(session, entries, activity);
     final toolTitles = _toolTitles(session);
     final prompts = _prompts(session, toolTitles, entries);
-    if (prompts.isNotEmpty || session.pendingElicitations.isNotEmpty) {
-      if (ModalRoute.settingsOf(context)?.arguments
-          case {acpNotificationRequestQueryKey: final String reference}
-          when reference != _focusedNotification) {
-        _focusedNotification = reference;
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (!mounted || session.key != _key) return;
-          final card = ref
-              .read(acpLifecycleServiceProvider)
-              .takeNotificationCard(session.key, reference);
-          if (card != null) _selectActivity(AcpActivityRequestTarget(card));
-        });
-      }
-    }
+    _focusNotification(session);
     final isMobile =
         Theme.of(context).platform == TargetPlatform.iOS ||
         Theme.of(context).platform == TargetPlatform.android;
@@ -3841,6 +3831,64 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     return fallbackIndex;
   }
 
+  void _focusNotification(AcpSessionState session) {
+    final args = ModalRoute.settingsOf(context)?.arguments;
+    if (args is! Map<String, String>) return;
+    final reference = args[acpNotificationRequestQueryKey];
+    final sequence = int.tryParse(args[acpReviewSequenceKey] ?? '');
+    if (reference == null && sequence == null) return;
+    final tap = args['notificationTap'] ?? reference ?? '$sequence';
+    if (_focusedNotification == tap) return;
+    final key = session.key;
+    if (args[acpAgentChatBridgeQueryKey] != key.bridgeId ||
+        (args[acpAgentChatHostQueryKey] ?? '${key.hostId}') !=
+            '${key.hostId}' ||
+        (args[acpAgentChatSessionQueryKey] ?? key.acpSessionId) !=
+            key.acpSessionId ||
+        (args[acpAgentChatProviderQueryKey] ?? key.providerId) !=
+            key.providerId ||
+        (args[acpAgentChatSessionRefQueryKey] != null &&
+            args[acpAgentChatSessionRefQueryKey] !=
+                pushNativeChat(key.bridgeId, key.acpSessionId)?.sessionRef)) {
+      return;
+    }
+    if (session.status != AcpConnectionStatus.ready || !session.attached) {
+      return;
+    }
+    _reviewWait?.cancel();
+    _focusedNotification = tap;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _key != key || _focusedNotification != tap) return;
+      final card = sequence != null
+          ? ref.read(acpSessionManagerProvider).reviewCard(key, sequence)
+          : ref
+                .read(acpLifecycleServiceProvider)
+                .takeNotificationCard(key, reference!);
+      if (card != null) {
+        _selectActivity(AcpActivityRequestTarget(card));
+        return;
+      }
+      // A cold attach may finish setup before pending replay arrives.
+      _reviewWait = Timer(const Duration(seconds: 2), () {
+        if (!mounted || _key != key || _focusedNotification != tap) return;
+        final replayed = sequence == null
+            ? null
+            : ref.read(acpSessionManagerProvider).reviewCard(key, sequence);
+        if (replayed != null) {
+          _selectActivity(AcpActivityRequestTarget(replayed));
+          return;
+        }
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'This request is no longer available. Showing the current session.',
+            ),
+          ),
+        );
+      });
+    });
+  }
+
   void _selectActivity(AcpActivityTarget target) {
     if (!mounted) return;
     switch (target) {
@@ -3943,6 +3991,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
             _elicitationSurface(session, toolTitles),
             AcpPermissionSurface(
               prompts: prompts,
+              reviewKey: _focusedNotification == null ? null : _selectedRequest,
               anchorKey: _activityRequestKey,
             ),
           ],

@@ -2189,6 +2189,14 @@ class MonkeyMuxService
     );
   }
 
+  /// Only explicitly capable workspace servers receive a question grant.
+  bool supportsPushQuestions(SshSession session, String sessionName) =>
+      _states[_MonkeyMuxWatchKey(session.connectionId, sessionName)]
+          ?.serverStatus
+          ?.capabilities
+          .contains('push-question-v1') ??
+      false;
+
   /// Whether the running MonkeyMux server for [sessionName] advertises atomic
   /// in-place window restarts and ACP bridge replacement.
   bool supportsWindowRestart(SshSession session, String sessionName) =>

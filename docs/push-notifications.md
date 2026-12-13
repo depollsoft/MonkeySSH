@@ -32,9 +32,9 @@ agent's short command name and the window's title as the window bar shows it.
 The title is whatever the agent, the program or the user named the window (an
 agent's summary of its task, a window name, a folder's name), so it can say
 what the window is working on; MonkeyMux leaves out titles that are only a
-path, a host name or a shell's `user@host`. The payload never contains
-prompts, the agent's messages, terminal output or full paths, and only the
-device can read it. The coarse kind is sent in clear text so a phone that
+path, a host name or a shell's `user@host`. Except for the opt-in question below, the payload
+excludes conversation text, terminal output and full paths. Only the device
+can read it. The coarse kind is sent in clear text so a phone that
 cannot open the payload can still say something useful. The phone adds the
 host's label itself, from its own saved hosts.
 
@@ -941,3 +941,13 @@ job runs it.
 ## Follow-ups
 
 - Live Activity push updates for #922.
+
+## Optional questions and request review (0.1.320)
+
+Preview questions and Quick replies start off separately on every device. Ordinary push enrollment enables neither. Enabling Preview questions covers supported local alerts and, if push is enabled, hosts enrolled for attention on this device. Displayed questions may be visible to the recipient, the OS, notification listeners, history and anyone who can see these surfaces. Disabling previews invalidates in-flight grants but cannot recall prior disclosures. Raw permission subjects, commands, file names, credentials and user replies stay out of this channel.
+
+A fresh push_register for a saved host and workspace can include questionGrant, a lowercase hex HMAC-SHA256 under a device-only, rotating UUID epoch. Its UTF-8 input is question-v1, device id, host reference and exact workspace name joined by newlines. No fallback from general opt-in, a missing category list, failed preference reads or legacy helpers is allowed. The device checks the current protected choice again on presentation. PIN setup revokes it. Enrollment changes rotate it. The shared iOS consent item is accessible only while unlocked. The Android background engine checks keyguard independently.
+
+Only an unambiguous native `elicitation/create` with one required plain string and a complete question of at most 96 characters from the supported English vocabulary qualifies. Questions must begin with What, Which, How, Where or When. Yes-or-no prompts can resemble permission requests and stay private. The bridge checks the original event sequence, generation, fork reference, age, pending status and enrolled recipient, then seals the event directly to the registered public key. The workspace process gets ciphertext, never question text in status, metadata, diagnostic output or persistent registration records. The v1 envelope can carry requestSequence for navigation, and for eligible input events only, question, asked (original Unix seconds) and questionGrant. No partial or truncated questions. Devices fall back to private presentation after five minutes. The existing 3072-character payload and 4096-byte request limits stand. Relay configuration and generic alert text are unchanged.
+
+A push never answers. A tap routes to the exact bridge, fork and original sequence after authentication. Replayed sequences support review only. Quick replies additionally require an unlocked device, no app lock, the current host preference, the original live responder and a sequenced_answer writer. The bridge checks the output sequence and ID under the request claim lock. A lost connection never retries the answer. Permissions always require in-app review.

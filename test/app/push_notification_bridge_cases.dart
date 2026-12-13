@@ -304,6 +304,34 @@ void registerAppPushNotificationBridgeTests() {
       });
     });
 
+    test('native question tap only carries the exact review address', () {
+      final location = Uri.parse(
+        buildPushNotificationTerminalLocation(
+          PushNavigationTarget(
+            hostId: 6,
+            kind: PushEventKind.input,
+            sessionName: 'main',
+            windowId: '@4',
+            bridgeId: 'a' * 32,
+            acpSessionRef: 'b' * 64,
+            requestSequence: 42,
+          ),
+          notificationTapId: 'tap',
+        ),
+      );
+      expect(location.path, '/terminal/6');
+      expect(location.queryParameters, {
+        'tmuxSession': 'main',
+        'tmuxWindow': '0',
+        'tmuxWindowId': '@4',
+        'h': '6',
+        'b': 'a' * 32,
+        'sr': 'b' * 64,
+        'acpReviewSequence': '42',
+        'notificationTap': 'tap',
+      });
+    });
+
     testWidgets('without push support the bridge is inert', (tester) async {
       final (gateway, controller, _) = await _pump(tester, available: false);
       expect(gateway.messages.hasListener, isFalse);

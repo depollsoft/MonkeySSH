@@ -1,0 +1,15 @@
+name: notification_privacy
+description: Device-only notification consent shared with the Android background messaging engine.
+publish_to: none
+version: 1.0.0
+environment:
+  sdk: ^3.12.0
+dependencies:
+  flutter:
+    sdk: flutter
+flutter:
+  plugin:
+    platforms:
+      android:
+        package: xyz.depollsoft.notification_privacy
+        pluginClass: NotificationPrivacyPlugin

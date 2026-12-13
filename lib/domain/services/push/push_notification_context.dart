@@ -21,9 +21,13 @@ class PushNotificationContext {
   const PushNotificationContext({
     required this.seed,
     required this.hosts,
+    this.deviceId,
     this.hostIds = const {},
     this.allowed = const {},
   });
+
+  /// Present only after a fresh read of the host selections.
+  final String? deviceId;
 
   /// The device's 32-byte X25519 private key.
   final Uint8List seed;
@@ -66,6 +70,7 @@ class PushNotificationContext {
   String encode() => jsonEncode({
     'v': 1,
     'seed': encodePushBase64(seed),
+    'deviceId': ?deviceId,
     'hosts': hosts,
     if (hostIds.isNotEmpty) 'ids': hostIds,
     if (allowed.isNotEmpty)
@@ -88,6 +93,7 @@ class PushNotificationContext {
       if (seed == null || seed.length != 32 || hosts is! Map) return null;
       return PushNotificationContext(
         seed: seed,
+        deviceId: decoded['deviceId'] as String?,
         hosts: {
           for (final MapEntry(:key, :value) in hosts.entries)
             if (key is String && value is String) key: value,

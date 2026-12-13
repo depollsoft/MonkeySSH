@@ -111,6 +111,7 @@ type acpWireMessage struct {
 	WindowID          string          `json:"windowId,omitempty"`
 	ClientID          string          `json:"clientId,omitempty"`
 	Sequence          uint64          `json:"sequence,omitempty"`
+	RequestSequence   uint64          `json:"requestSequence,omitempty"`
 	Ack               uint64          `json:"ack,omitempty"`
 	LastAck           uint64          `json:"lastAck,omitempty"`
 	RetainedFrom      uint64          `json:"retainedFrom,omitempty"`
@@ -213,6 +214,8 @@ type acpBridgeInfo struct {
 	CompletedSessionSince   uint64 `json:"completedSessionSince,omitempty"`
 	PermissionSessionRef    string `json:"permissionSessionRef,omitempty"`
 	InputSessionRef         string `json:"inputSessionRef,omitempty"`
+	InputSequence           uint64 `json:"inputSequence,omitempty"`
+	PermissionSequence      uint64 `json:"permissionSequence,omitempty"`
 	// LegacyPendingAttention is the combined count an earlier build of this
 	// branch reported; read only so a bridge preserved across an upgrade keeps
 	// raising its pending requests.
@@ -3334,6 +3337,10 @@ func (b *acpBridge) publishRouted(
 		State:             state,
 		ExitCode:          exitCode,
 	}
+	if request, tracked := b.push.attention[pendingID]; tracked && pendingID != "" && acpBroadcastRequestMethod(envelope.method) {
+		request.sequence, request.requestedAt = message.Sequence, now
+		b.push.attention[pendingID] = request
+	}
 	b.appendReplayLocked(message, pendingID, route)
 	if isStateUpdate && !b.childInLoadLocked(stateUpdate.SessionID) {
 		if _, isChild := b.childIndex[stateUpdate.SessionID]; !isChild {
@@ -3645,6 +3652,8 @@ func (b *acpBridge) handleCommand(conn net.Conn, message acpWireMessage) {
 		if b.shouldIdleShutdown(time.Now()) {
 			b.stop()
 		}
+	case pushQuestionCommand:
+		b.handlePushQuestion(conn, message)
 	case acpPushDeliveredCommand:
 		b.handlePushDeliveredCommand(conn, message)
 	case acpOrchestratorTranscriptCommand:
@@ -3910,10 +3919,11 @@ func (b *acpBridge) handleAttach(
 				continue
 			}
 			primed = append(primed, acpWireMessage{
-				Version:  acpBridgeProtocolVersion,
-				Type:     "pending",
-				BridgeID: b.id,
-				Data:     event.message.Data,
+				Version:         acpBridgeProtocolVersion,
+				Type:            "pending",
+				RequestSequence: event.message.Sequence,
+				BridgeID:        b.id,
+				Data:            event.message.Data,
 			})
 		}
 		// The client commits and ACKs the high-water baseline only after this
@@ -4656,6 +4666,7 @@ func (b *acpBridge) snapshotLocked() acpBridgeInfo {
 	pending := b.push.pendingAttentionLocked(b.pendingRequests)
 	info.PendingPermission, info.PendingInput = pending.permission, pending.input
 	info.OldestPendingPermission, info.OldestPendingInput = pending.oldestPermission.generation, pending.oldestInput.generation
+	info.PermissionSequence, info.InputSequence = pending.oldestPermission.sequence, pending.oldestInput.sequence
 	info.PermissionSessionRef, info.InputSessionRef = pending.oldestPermission.sessionRef, pending.oldestInput.sessionRef
 	info.CompletedSessionRef, info.CompletedSessionSince = b.push.completedSessionRef, b.push.completedSessionSince
 	info.PushDelivered = b.push.deliveredSnapshotLocked()

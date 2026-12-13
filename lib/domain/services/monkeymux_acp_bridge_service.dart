@@ -3832,6 +3832,7 @@ final class MonkeyMuxAcpTransport
           AcpDecodedFrame(
             message: output!.message,
             byteLength: output.byteLength,
+            reviewSequence: sequence,
             isReplay: true,
           ),
         );
@@ -3895,7 +3896,15 @@ final class MonkeyMuxAcpTransport
     // baseline. Otherwise an automatic response could release it remotely,
     // followed by a channel loss that leaves the client at ACK 0 with nothing
     // left for the helper to replay.
-    _pendingReplayFrames.add(output!);
+    final sequence = _readNonNegativeInt(message['requestSequence']);
+    _pendingReplayFrames.add(
+      AcpDecodedFrame(
+        message: output!.message,
+        byteLength: output.byteLength,
+        isReplay: output.isReplay,
+        reviewSequence: sequence,
+      ),
+    );
   }
 
   void _deliverOutput(AcpDecodedFrame output) => _incoming.add(output);

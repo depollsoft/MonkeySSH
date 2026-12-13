@@ -222,8 +222,12 @@ class AcpPermissionSurface extends StatefulWidget {
   const AcpPermissionSurface({
     required this.prompts,
     this.anchorKey,
+    this.reviewKey,
     super.key,
   });
+
+  /// On a notification tap, show the actual subject before the decision.
+  final String? reviewKey;
 
   /// Optional scroll anchor for a decision selected in the activity list.
   final Key? Function(String)? anchorKey;
@@ -285,6 +289,7 @@ class _AcpPermissionSurfaceState extends State<AcpPermissionSurface> {
             child: _PermissionCard(
               key: widget.anchorKey?.call(prompt.stableKey),
               prompt: prompt,
+              reviewing: widget.reviewKey == prompt.stableKey,
               busy: _resolving.contains(prompt.stableKey),
               onResolve: (action) => _resolve(prompt.stableKey, action),
             ),
@@ -298,11 +303,13 @@ class _PermissionCard extends StatefulWidget {
   const _PermissionCard({
     super.key,
     required this.prompt,
+    required this.reviewing,
     required this.busy,
     required this.onResolve,
   });
 
   final AcpPermissionPrompt prompt;
+  final bool reviewing;
   final bool busy;
   final void Function(Future<void> Function() action) onResolve;
 
@@ -420,7 +427,9 @@ class _PermissionCardState extends State<_PermissionCard> {
         final maxWidth = constraints.maxWidth;
         final textScaler = MediaQuery.textScalerOf(context);
         final textDirection = Directionality.of(context);
-        final previewText = prompt.contextLine;
+        final previewText = widget.reviewing
+            ? prompt.fullContextLine ?? prompt.contextLine
+            : prompt.contextLine;
         final fullText = prompt.fullContextLine ?? previewText;
         final bool canExpand;
         if (previewText != null) {
@@ -484,8 +493,10 @@ class _PermissionCardState extends State<_PermissionCard> {
               const SizedBox(height: 2),
               Text(
                 location,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
+                maxLines: widget.reviewing ? null : 1,
+                overflow: widget.reviewing
+                    ? TextOverflow.visible
+                    : TextOverflow.ellipsis,
                 style: mono.copyWith(
                   color: scheme.onSurfaceVariant,
                   fontSize: 11.5,
@@ -531,12 +542,25 @@ class _PermissionCardState extends State<_PermissionCard> {
               else if (previewText != null)
                 Text(
                   previewText,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
+                  maxLines: widget.reviewing ? null : 2,
+                  overflow: widget.reviewing
+                      ? TextOverflow.visible
+                      : TextOverflow.ellipsis,
                   style: previewStyle,
                 ),
             ],
-            if (canExpand && fullText != null)
+            if (widget.reviewing &&
+                primaryOptions.any(
+                  (o) => o.kind == AcpPermissionOptionKind.allowOnce,
+                ))
+              Padding(
+                padding: const EdgeInsets.only(top: FluttyTheme.spacingSm),
+                child: Text(
+                  'Allow once applies only to this request.',
+                  style: theme.textTheme.bodySmall,
+                ),
+              ),
+            if (!widget.reviewing && canExpand && fullText != null)
               Align(
                 alignment: Alignment.centerLeft,
                 child: TextButton(

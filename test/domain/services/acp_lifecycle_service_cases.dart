@@ -51,6 +51,8 @@ class _RecordingAcpNotificationService extends LocalNotificationService {
     required AcpNotificationPayload payload,
     String? subtitle,
     AcpNotificationButtons? buttons,
+    String? preview,
+    Future<bool> Function()? canPreview,
   }) async {
     calls.add((
       id: notificationId,
@@ -396,55 +398,52 @@ void registerDomainServicesAcpLifecycleServiceTests() {
       },
     );
 
-    test(
-      'background alerts name the host and session in the subtitle',
-      () async {
-        final key = fakeAcpKey();
-        final initial = fakeAcpSession(key: key, title: 'Fix login bug');
-        final fakeManager = FakeAcpSessionManager(sessions: [initial]);
-        final notifications = _RecordingAcpNotificationService();
-        final testLifecycle = AcpLifecycleService(
-          sessionManager: fakeManager,
-          hasActiveSshSession: (_) => true,
-          notificationService: notifications,
-          resolveHostLabel: (hostId) async =>
-              hostId == key.hostId ? 'devbox' : null,
-          diagnostics: const NoopDiagnosticsLogger(),
-        )..start();
-        addTearDown(testLifecycle.dispose);
-        addTearDown(fakeManager.dispose);
-        addTearDown(notifications.dispose);
+    test('write requests omit host, session and path', () async {
+      final key = fakeAcpKey();
+      final initial = fakeAcpSession(key: key, title: 'Fix login bug');
+      final fakeManager = FakeAcpSessionManager(sessions: [initial]);
+      final notifications = _RecordingAcpNotificationService();
+      final testLifecycle = AcpLifecycleService(
+        sessionManager: fakeManager,
+        hasActiveSshSession: (_) => true,
+        notificationService: notifications,
+        resolveHostLabel: (hostId) async =>
+            hostId == key.hostId ? 'devbox' : null,
+        diagnostics: const NoopDiagnosticsLogger(),
+      )..start();
+      addTearDown(testLifecycle.dispose);
+      addTearDown(fakeManager.dispose);
+      addTearDown(notifications.dispose);
 
-        await _pump();
-        await testLifecycle.handleBackground();
-        fakeManager.emit(
-          AcpSessionManagerState(
-            sessions: [
-              initial.copyWith(
-                pendingWrites: [
-                  AcpPendingWrite(
-                    requestKey: 's:write-1',
-                    sessionId: key.acpSessionId,
-                    path: '/private/path-never-notified',
-                    contentByteLength: 7,
-                    requestedAt: DateTime(2026),
-                  ),
-                ],
-              ),
-            ],
-          ),
-        );
-        await _pump();
+      await _pump();
+      await testLifecycle.handleBackground();
+      fakeManager.emit(
+        AcpSessionManagerState(
+          sessions: [
+            initial.copyWith(
+              pendingWrites: [
+                AcpPendingWrite(
+                  requestKey: 's:write-1',
+                  sessionId: key.acpSessionId,
+                  path: '/private/path-never-notified',
+                  contentByteLength: 7,
+                  requestedAt: DateTime(2026),
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+      await _pump();
 
-        expect(notifications.calls, hasLength(1));
-        final call = notifications.calls.single;
-        expect(call.title, 'Copilot CLI needs write approval');
-        expect(call.subtitle, 'devbox · Fix login bug');
-        expect(call.body, 'Open the app to review and respond.');
-        // The working directory and write path never reach the notification.
-        expect(call.subtitle, isNot(contains('/')));
-      },
-    );
+      expect(notifications.calls, hasLength(1));
+      final call = notifications.calls.single;
+      expect(call.title, 'Copilot CLI needs write approval');
+      expect(call.subtitle, isNull);
+      expect(call.body, 'Open the app to review and respond.');
+      // The working directory and write path never reach the notification.
+      expect(call.body, isNot(contains('/')));
+    });
 
     test(
       'a host whose "agent needs you" is off raises no approval alert',

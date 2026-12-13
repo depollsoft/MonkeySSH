@@ -1723,6 +1723,38 @@ class AcpSessionManager {
   Future<void> setModel(AcpSessionKey key, String modelId) =>
       _requireController(key).setModel(modelId);
 
+  /// Stable review address, separate from the live-only response identity.
+  int? notificationSequence(AcpSessionKey key, String decisionKey) =>
+      _controllers[key.value]?.attachment.capabilityService?.registry
+          .forDecision(decisionKey)
+          ?.request
+          .reviewSequence;
+
+  /// A cold tap can only scroll to a pending card of this exact fork and
+  /// bridge event. Never choose the current or first pending request instead.
+  String? reviewCard(AcpSessionKey key, int sequence) {
+    final controller = _controllers[key.value];
+    if (sequence <= 0 || controller == null || controller.state.key != key) {
+      return null;
+    }
+    final matches = controller.attachment.capabilityService?.registry.requests
+        .where(
+          (p) =>
+              p.request.reviewSequence == sequence &&
+              !p.request.isAnswered &&
+              controller._showsRequestsFor(p.sessionId),
+        )
+        .singleOrNull;
+    return switch (matches) {
+      cap.AcpPendingPermission() =>
+        'session:${matches.sessionId}:${matches.decisionKey}',
+      cap.AcpPendingElicitation() => 'elicitation:${matches.decisionKey}',
+      cap.AcpPendingFileWrite() =>
+        'write:${matches.sessionId}:${matches.decisionKey}',
+      _ => null,
+    };
+  }
+
   /// A transient gap in published chat state is not proof of withdrawal.
   /// Only a live registry for that exact session can confirm the decision left.
   bool notificationDecisionEnded(AcpSessionKey key, String decisionKey) {
@@ -1782,7 +1814,6 @@ class AcpSessionManager {
   bool tryAnswerNotification(
     AcpSessionKey key,
     cap.AcpPendingClientRequest pending, {
-    AcpPermissionOption? option,
     Map<String, String>? content,
   }) {
     if (!identical(
@@ -1794,14 +1825,8 @@ class AcpSessionManager {
     final attachment = _controllers[key.value]!.attachment;
     final AcpJsonMap result;
     switch (pending) {
-      case cap.AcpPendingPermission(:final permission):
-        if (option == null ||
-            !permission.options.contains(option) ||
-            (option.kind != AcpPermissionOptionKind.allowOnce &&
-                option.kind != AcpPermissionOptionKind.rejectOnce)) {
-          return false;
-        }
-        result = {'outcome': AcpSelectedPermissionOutcome(option.id).toJson()};
+      case cap.AcpPendingPermission():
+        return false;
       case cap.AcpPendingElicitation(:final elicitation):
         if (content == null ||
             elicitation is! AcpFormElicitation ||
@@ -1822,9 +1847,6 @@ class AcpSessionManager {
     final registry = attachment.capabilityService!.registry;
     if (identical(registry.forDecision(pending.decisionKey), pending)) {
       registry.remove(pending.id);
-    }
-    if (pending is cap.AcpPendingPermission) {
-      _telemetry.permissionOutcome(outcome: 'selected');
     }
     return true;
   }

@@ -1,0 +1,288 @@
+import 'dart:async';
+import 'dart:io';
+import 'dart:ui' as ui;
+
+import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:monkeyssh/app/theme.dart';
+import 'package:monkeyssh/domain/models/acp_elicitation.dart';
+import 'package:monkeyssh/domain/models/acp_session_state.dart';
+import 'package:monkeyssh/domain/models/acp_updates.dart';
+import 'package:monkeyssh/domain/services/agent_notification_privacy.dart';
+import 'package:monkeyssh/domain/services/auth_service.dart';
+import 'package:monkeyssh/presentation/screens/settings/agent_question_settings.dart';
+import 'package:monkeyssh/presentation/widgets/acp_elicitation_surface.dart';
+import 'package:monkeyssh/presentation/widgets/acp_permission_surface.dart';
+import 'package:notification_privacy/notification_privacy.dart';
+
+class _NoPin extends AuthStateNotifier {
+  @override
+  AuthState build() => AuthState.notConfigured;
+}
+
+class _Auth extends AuthService {
+  @override
+  Future<bool> isAuthEnabled() async => false;
+}
+
+const _evidence = String.fromEnvironment('AGENT_NOTIFICATION_EVIDENCE');
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  if (_evidence.isNotEmpty) {
+    setUpAll(() async {
+      for (final (family, path) in [
+        ('Inter', 'assets/fonts/Inter.ttf'),
+        ('JetBrains Mono', 'assets/fonts/JetBrainsMono.ttf'),
+        ('MaterialIcons', 'fonts/MaterialIcons-Regular.otf'),
+      ]) {
+        await (FontLoader(family)..addFont(rootBundle.load(path))).load();
+      }
+      FluttyTheme.debugUseSystemFonts = false;
+    });
+  }
+  test('host changes revoke unreadable consent before saving', () async {
+    final events = <String>[];
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          ..setMockMethodCallHandler(notificationPrivacyChannel, (call) async {
+            if (call.method == 'read') throw PlatformException(code: 'locked');
+            events.add(call.method);
+            return true;
+          });
+    addTearDown(
+      () =>
+          messenger.setMockMethodCallHandler(notificationPrivacyChannel, null),
+    );
+    final container = ProviderContainer();
+    addTearDown(container.dispose);
+    final privacy = container.read(agentAlertOptionsProvider.notifier);
+    final revision = privacy.revision;
+    final update = privacy.changeEnrollment(() async => events.add('mute'));
+    expect(privacy.revision, isNot(revision));
+    expect((await privacy.read()).previews, isFalse);
+    await update;
+    expect(events, ['disable', 'mute']);
+    expect(container.read(agentAlertOptionsProvider).previews, isFalse);
+  });
+
+  test(
+    'PIN setup invalidates a pending read even if storage later fails',
+    () async {
+      final deferred = Completer<AgentAlertOptions>();
+      final container = ProviderContainer(
+        overrides: [
+          agentAlertReaderProvider.overrideWithValue(() => deferred.future),
+        ],
+      );
+      addTearDown(container.dispose);
+      final privacy = container.read(agentAlertOptionsProvider.notifier);
+      final choice = privacy.read();
+      final revision = privacy.revision;
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            ..setMockMethodCallHandler(
+              notificationPrivacyChannel,
+              (_) async => false,
+            );
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(
+          notificationPrivacyChannel,
+          null,
+        ),
+      );
+      final auth = container.read(authServiceProvider);
+      final setup = auth.setupPin('123456');
+      expect(auth.configuringPin, isTrue);
+      expect(privacy.revision, isNot(revision));
+      deferred.complete(
+        const AgentAlertOptions(epoch: 'old', quickReply: true),
+      );
+      expect((await choice).previews, isFalse);
+      await expectLater(setup, throwsStateError);
+      expect(auth.configuringPin, isFalse);
+    },
+  );
+
+  for (final dark in [false, true]) {
+    testWidgets('private default and explicit choices, dark = $dark', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final boundary = GlobalKey();
+      String? stored;
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            ..setMockMethodCallHandler(notificationPrivacyChannel, (
+              call,
+            ) async {
+              if (call.method == 'read') return stored;
+              stored = call.method == 'disable'
+                  ? null
+                  : call.arguments as String;
+              return true;
+            });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(
+          notificationPrivacyChannel,
+          null,
+        ),
+      );
+      Future<void> capture(String name) async {
+        if (_evidence.isEmpty) return;
+        await tester.runAsync(() async {
+          final box =
+              boundary.currentContext!.findRenderObject()!
+                  as RenderRepaintBoundary;
+          final image = await box.toImage(pixelRatio: 2);
+          final data = await image.toByteData(format: ui.ImageByteFormat.png);
+          await File('$_evidence/$name-${dark ? 'dark-large' : 'light'}.png')
+              .writeAsBytes(data!.buffer.asUint8List());
+          image.dispose();
+        });
+      }
+
+      Future<void> show(String title, Widget child) async {
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              authStateProvider.overrideWith(_NoPin.new),
+              authServiceProvider.overrideWithValue(_Auth()),
+            ],
+            child: RepaintBoundary(
+              key: boundary,
+              child: MaterialApp(
+                debugShowCheckedModeBanner: false,
+                theme: dark ? FluttyTheme.dark : FluttyTheme.light,
+                builder: (context, child) => MediaQuery(
+                  data: MediaQuery.of(context)
+                      .copyWith(textScaler: TextScaler.linear(dark ? 1.3 : 1)),
+                  child: child!,
+                ),
+                home: Scaffold(
+                  appBar: AppBar(title: Text(title)),
+                  body: SafeArea(
+                    child: ListView(
+                      padding: const EdgeInsets.all(16),
+                      children: [child],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+      }
+
+      await show('Notifications', const AgentQuestionSettings());
+      expect(stored, isNull);
+      await capture('01-private');
+      await tester.tap(find.text('Preview questions'));
+      await tester.pumpAndSettle();
+      expect(stored, isNull);
+      await capture('02-disclosure');
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
+      expect(stored, isNull);
+      await tester.tap(find.text('Preview questions'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Show questions'));
+      await tester.pumpAndSettle();
+      expect(AgentAlertOptions.decode(stored).previews, isTrue);
+      expect(AgentAlertOptions.decode(stored).quickReply, isFalse);
+      await tester.tap(find.text('Quick replies'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Allow quick replies'));
+      await tester.pumpAndSettle();
+      expect(AgentAlertOptions.decode(stored).quickReply, isTrue);
+      await capture('03-question-preview');
+      await tester.tap(find.text('Preview questions'));
+      await tester.pumpAndSettle();
+      expect(stored, isNull);
+
+      final prompt = acpToolPromptFromSession(
+        AcpPendingPermission(
+          requestKey: 'r',
+          sessionId: 's',
+          toolCallId: 't',
+          title: 'reading this file',
+          subject: 'lib/features/calendar.dart',
+          fullSubject: '/workspace/atlas/lib/features/calendar.dart',
+          requestedAt: DateTime(2026),
+          options: const [
+            AcpPermissionOption(
+              id: 'a',
+              name: 'Allow once',
+              kind: AcpPermissionOptionKind.allowOnce,
+            ),
+            AcpPermissionOption(
+              id: 'd',
+              name: 'Deny',
+              kind: AcpPermissionOptionKind.rejectOnce,
+            ),
+          ],
+        ),
+        onSelect: (_) async {},
+        onCancel: () async {},
+        locationLine: 'Demo host · /workspace/atlas',
+      );
+      await show(
+        'Codex',
+        AcpPermissionSurface(prompts: [prompt], reviewKey: prompt.stableKey),
+      );
+      expect(
+        find.text('/workspace/atlas/lib/features/calendar.dart'),
+        findsOneWidget,
+      );
+      expect(
+        find.text('Allow once applies only to this request.'),
+        findsOneWidget,
+      );
+      await capture('04-unlocked-permission');
+      final question = AcpElicitationRequest.parse(
+        const {
+          'sessionId': 's',
+          'mode': 'form',
+          'message': 'Which color should I use?',
+          'requestedSchema': {
+            'type': 'object',
+            'properties': {
+              'answer': {'type': 'string'},
+            },
+            'required': ['answer'],
+          },
+        },
+        formSupported: true,
+        urlSupported: false,
+      );
+      await show(
+        'Codex',
+        AcpElicitationSurface(
+          agentLabel: 'Codex',
+          elicitations: [
+            AcpSessionElicitation(
+              requestKey: 'q',
+              request: question,
+              requestedAt: DateTime(2026),
+            ),
+          ],
+          awaiting: const [],
+          onAccept: (_, _) async {},
+          onDecline: (_) async {},
+          onCancel: (_) async {},
+          onOpenUrl: (_) async => false,
+          onDismissAwaiting: (_) {},
+        ),
+      );
+      await capture('05-unlocked-question');
+    });
+  }
+}

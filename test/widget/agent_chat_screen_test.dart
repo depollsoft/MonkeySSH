@@ -1442,6 +1442,43 @@ void main() {
     verify(() => lifecycle.takeNotificationCard(key, reference)).called(1);
   });
 
+  testWidgets(
+    'an expired notification opens the session without selecting a replacement',
+    (tester) async {
+      final key = fakeAcpKey();
+      final manager = FakeAcpSessionManager(
+        sessions: [fakeAcpSession(key: key)],
+      );
+      addTearDown(manager.dispose);
+      final location = buildAcpNotificationLocation(
+        AcpNotificationPayload(
+          hostId: key.hostId,
+          providerId: key.providerId,
+          bridgeId: key.bridgeId,
+          acpSessionId: key.acpSessionId,
+          kind: AcpNotificationKind.input,
+          requestSequence: 42,
+          requestRef: '11111111-2222-3333-4444-555555555555',
+        ),
+      );
+      await tester.pumpWidget(
+        _wrap(
+          manager,
+          embedded: true,
+          connectOnMount: false,
+          routeArguments: Uri.parse(location).queryParameters,
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pumpAndSettle();
+      expect(
+        find.textContaining('This request is no longer available.'),
+        findsOneWidget,
+      );
+    },
+  );
+
   testWidgets('a subagent request names it by its title, else its '
       'description', (tester) async {
     for (final (fields, owner) in [

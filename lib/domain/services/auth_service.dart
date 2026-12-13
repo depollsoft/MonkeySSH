@@ -10,6 +10,7 @@ import 'package:local_auth/local_auth.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
 import '../../data/security/hardened_keychain_store.dart';
+import 'agent_notification_privacy.dart';
 import 'serial_task_queue.dart';
 
 const _defaultAuthAppName = 'MonkeySSH';
@@ -79,6 +80,7 @@ class BiometricAvailability {
 class AuthService {
   /// Creates a new [AuthService].
   AuthService({
+    this.beforePinSetup,
     FlutterSecureStorage? storage,
     LocalAuthentication? localAuth,
     int pinKdfIterations = 120000,
@@ -86,6 +88,8 @@ class AuthService {
        _store = HardenedKeychainStore(storage),
        _localAuth = localAuth ?? LocalAuthentication();
 
+  /// Invalidate interactive notification decisions before persisting a PIN.
+  final Future<void> Function()? beforePinSetup;
   final HardenedKeychainStore _store;
   final LocalAuthentication _localAuth;
 
@@ -115,6 +119,10 @@ class AuthService {
   static const _pinHashLength = _pinKdfBits ~/ 8;
   static const _pinSaltLength = 16;
   final _pinWriteQueue = SerialTaskQueue();
+  int _pinChanges = 0;
+
+  /// Notification privacy must fail closed throughout PIN setup.
+  bool get configuringPin => _pinChanges > 0;
 
   /// Check if authentication is enabled.
   Future<bool> isAuthEnabled() async {
@@ -211,23 +219,29 @@ class AuthService {
 
   /// Set up PIN authentication.
   Future<void> setupPin(String pin) async {
-    await _pinWriteQueue.run(() async {
-      final salt = await _getOrCreateSalt();
-      final hash = await _derivePinHash(
-        pin: pin,
-        salt: salt,
-        iterations: _pinKdfIterations,
-      );
-      await _store.write(
-        _pinKey,
-        jsonEncode({
-          'version': _pinKdfVersion,
-          'iterations': _pinKdfIterations,
-          'hash': hash,
-        }),
-      );
-      await _store.write(_authEnabledKey, 'true');
-    });
+    _pinChanges++;
+    try {
+      await beforePinSetup?.call();
+      await _pinWriteQueue.run(() async {
+        final salt = await _getOrCreateSalt();
+        final hash = await _derivePinHash(
+          pin: pin,
+          salt: salt,
+          iterations: _pinKdfIterations,
+        );
+        await _store.write(
+          _pinKey,
+          jsonEncode({
+            'version': _pinKdfVersion,
+            'iterations': _pinKdfIterations,
+            'hash': hash,
+          }),
+        );
+        await _store.write(_authEnabledKey, 'true');
+      });
+    } finally {
+      _pinChanges--;
+    }
   }
 
   /// Enable or disable biometric authentication.
@@ -392,7 +406,11 @@ Future<String> _defaultLocalizedReason() async {
 }
 
 /// Provider for [AuthService].
-final authServiceProvider = Provider<AuthService>((ref) => AuthService());
+final authServiceProvider = Provider<AuthService>(
+  (ref) => AuthService(
+    beforePinSetup: () => ref.read(agentAlertOptionsProvider.notifier).revoke(),
+  ),
+);
 
 /// Provider for the current authentication state.
 final authStateProvider = NotifierProvider<AuthStateNotifier, AuthState>(

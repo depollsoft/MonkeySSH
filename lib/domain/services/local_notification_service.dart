@@ -634,6 +634,7 @@ class AcpNotificationPayload {
     required this.bridgeId,
     required this.acpSessionId,
     this.requestRef,
+    this.requestSequence,
     this.tmuxSessionName,
     this.tmuxWindowId,
   });
@@ -647,6 +648,9 @@ class AcpNotificationPayload {
   /// Random, process-local reference to a pending decision. Neither a wire
   /// request id nor an option, and never sufficient to authorize a response.
   final String? requestRef;
+
+  /// Original bridge event for review after app restart, never an answer.
+  final int? requestSequence;
 
   /// Host that owns the ACP session.
   final int hostId;
@@ -673,6 +677,7 @@ class AcpNotificationPayload {
     'version': _version,
     'kind': kind.name,
     'requestRef': ?requestRef,
+    'requestSequence': ?requestSequence,
     'hostId': hostId,
     'providerId': providerId,
     'bridgeId': bridgeId,
@@ -728,6 +733,10 @@ class AcpNotificationPayload {
       final requestRef = decoded['requestRef'];
       return AcpNotificationPayload(
         kind: kind,
+        requestSequence: switch (decoded['requestSequence']) {
+          final int value when value > 0 => value,
+          _ => null,
+        },
         requestRef:
             requestRef is String &&
                 RegExp(r'^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$')
@@ -752,6 +761,7 @@ class AcpNotificationPayload {
       other is AcpNotificationPayload &&
           kind == other.kind &&
           requestRef == other.requestRef &&
+          requestSequence == other.requestSequence &&
           hostId == other.hostId &&
           providerId == other.providerId &&
           bridgeId == other.bridgeId &&
@@ -763,6 +773,7 @@ class AcpNotificationPayload {
   int get hashCode => Object.hash(
     kind,
     requestRef,
+    requestSequence,
     hostId,
     providerId,
     bridgeId,
@@ -791,6 +802,9 @@ const acpAgentChatSessionQueryKey = 's';
 /// Query key for a process-local card reference. Used only for scrolling.
 const acpNotificationRequestQueryKey = 'acpRequest';
 
+/// Original event for matching an exact request on reopen.
+const acpReviewSequenceKey = 'acpReviewSequence';
+
 /// Query key carrying the SHA-256 reference of the originating ACP session
 /// from a push notification tap.
 const acpAgentChatSessionRefQueryKey = 'sr';
@@ -812,6 +826,7 @@ String buildAgentChatLocation({
   required String bridgeId,
   required String acpSessionId,
   String? requestRef,
+  int? requestSequence,
   int? connectionId,
   String? tmuxSessionName,
   int? tmuxWindowIndex,
@@ -836,6 +851,10 @@ String buildAgentChatLocation({
       acpAgentChatBridgeQueryKey: bridgeId,
       acpAgentChatSessionQueryKey: acpSessionId,
       acpNotificationRequestQueryKey: ?requestRef,
+      if (requestSequence != null) ...{
+        acpReviewSequenceKey: '$requestSequence',
+        acpAgentChatHostQueryKey: '$hostId',
+      },
     },
   ).toString();
 }
@@ -851,6 +870,7 @@ String buildAcpNotificationLocation(AcpNotificationPayload payload) =>
       bridgeId: payload.bridgeId,
       acpSessionId: payload.acpSessionId,
       requestRef: payload.requestRef,
+      requestSequence: payload.requestSequence,
       tmuxSessionName: payload.tmuxSessionName,
       tmuxWindowId: payload.tmuxWindowId,
     );
@@ -962,18 +982,34 @@ class LocalNotificationService {
       if (review && isAcpRequestResolved(payload)) return;
       try {
         if (defaultTargetPlatform == TargetPlatform.android) {
-          await _actionsChannel.invokeMethod<void>(
-            review ? 'review' : 'remove',
-            {'id': id, 'reference': payload.requestRef},
-          );
-        } else if (defaultTargetPlatform == TargetPlatform.iOS) {
+          try {
+            if (await _actionsChannel.invokeMethod<bool>(
+                  review ? 'review' : 'remove',
+                  {'id': id, 'reference': payload.requestRef},
+                ) ==
+                true) {
+              return;
+            }
+          } on MissingPluginException {
+            // Legacy plugin notification on an older engine.
+          }
+        }
+        if (defaultTargetPlatform == TargetPlatform.iOS ||
+            defaultTargetPlatform == TargetPlatform.android ||
+            defaultTargetPlatform == TargetPlatform.macOS) {
           final active = await _plugin.getActiveNotifications();
           final current = active
               .where(
-                (item) => item.id == id && item.payload == payload.encode(),
+                (item) =>
+                    item.id == id &&
+                    (item.payload == payload.encode() ||
+                        (defaultTargetPlatform == TargetPlatform.android &&
+                            payload.requestRef != null &&
+                            item.tag == payload.requestRef)),
               )
               .firstOrNull;
           if (current == null) return;
+          if (review && defaultTargetPlatform != TargetPlatform.iOS) return;
           if (review) {
             await _plugin.show(
               id: id,
@@ -986,7 +1022,7 @@ class LocalNotificationService {
               ),
             );
           } else {
-            await _plugin.cancel(id: id);
+            await _plugin.cancel(id: id, tag: current.tag);
           }
         }
       } on MissingPluginException {
@@ -1004,7 +1040,7 @@ class LocalNotificationService {
   bool _takeAcpTap(AcpNotificationPayload payload) {
     final reference = payload.requestRef;
     if (reference == null) return true;
-    if (isAcpRequestResolved(payload) || !_openedRequests.add(reference)) {
+    if (!_openedRequests.add(reference)) {
       return false;
     }
     if (_openedRequests.length > 128) {
@@ -1463,6 +1499,8 @@ class LocalNotificationService {
     required String title,
     required String body,
     required AcpNotificationPayload payload,
+    String? preview,
+    Future<bool> Function()? canPreview,
     String? subtitle,
     AcpNotificationButtons? buttons,
   }) => _showNotification(
@@ -1471,6 +1509,8 @@ class LocalNotificationService {
     body: body,
     payload: payload.encode(),
     acpButtons: buttons,
+    preview: preview,
+    canPreview: canPreview,
     details: _alertDetails(
       _acpNotificationChannel,
       subtitle: subtitle,
@@ -1480,6 +1520,7 @@ class LocalNotificationService {
 
   NotificationDetails _alertDetails(
     AndroidNotificationChannel channel, {
+    String? requestTag,
     String? subtitle,
     AcpNotificationButtons? buttons,
   }) {
@@ -1499,13 +1540,14 @@ class LocalNotificationService {
         priority: Priority.high,
         icon: _androidNotificationIcon,
         onlyAlertOnce: true,
+        tag: requestTag,
         subText: subtitle,
         actions: buttons == null
             ? null
             : const [
                 AndroidNotificationAction(
                   'acp.open',
-                  'Open',
+                  'Review request',
                   showsUserInterface: true,
                 ),
               ],
@@ -1522,12 +1564,20 @@ class LocalNotificationService {
     required String payload,
     required NotificationDetails details,
     AcpNotificationButtons? acpButtons,
+    String? preview,
+    Future<bool> Function()? canPreview,
     bool allowSound = false,
   }) => _enqueueNotification(notificationId, () async {
     if (!await initialize()) return false;
     if (!await _requestNotificationPermission(allowSound: allowSound)) {
       return false;
     }
+    final display = preview != null && await canPreview?.call() == true
+        ? preview
+        : null;
+    final safeButtons = display == null
+        ? AcpNotificationButtons.review
+        : acpButtons;
     // The plugin's background actions use a separate engine, reuse
     // PendingIntents and cannot require authentication. Use the shared
     // engine on Android 12+, otherwise keep the foreground Open button.
@@ -1537,9 +1587,10 @@ class LocalNotificationService {
               'id': notificationId,
               'title': title,
               'body': body,
+              'question': ?display,
               'channel': acpNotificationChannelId,
               'payload': payload,
-              'answers': {for (final a in acpButtons.answers) a.id: a.label},
+              'answers': {for (final a in safeButtons!.answers) a.id: a.label},
             }) ==
             true) {
           return true;
@@ -1554,8 +1605,18 @@ class LocalNotificationService {
       await _plugin.show(
         id: notificationId,
         title: title,
-        body: body,
-        notificationDetails: details,
+        body: defaultTargetPlatform == TargetPlatform.iOS
+            ? display ?? body
+            : body,
+        notificationDetails: acpButtons == null
+            ? details
+            : _alertDetails(
+                _acpNotificationChannel,
+                requestTag: AcpNotificationPayload.decode(payload)?.requestRef,
+                buttons: defaultTargetPlatform == TargetPlatform.iOS
+                    ? safeButtons
+                    : AcpNotificationButtons.review,
+              ),
         payload: payload,
       );
       return true;
@@ -1702,7 +1763,8 @@ class LocalNotificationService {
     AcpNotificationAction action,
     String? input,
   ) async {
-    if (await onAcpAction?.call(payload, action, input) != true) {
+    if (await onAcpAction?.call(payload, action, input) != true &&
+        !isAcpRequestResolved(payload)) {
       _openAcpRequest(payload);
     }
   }
