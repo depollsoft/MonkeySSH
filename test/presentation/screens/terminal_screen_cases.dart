@@ -17,6 +17,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
+import 'package:monkeyssh/app/push_notification_bridge.dart';
+import 'package:monkeyssh/app/router.dart';
 import 'package:monkeyssh/app/routes.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/data/database/database.dart';
@@ -57,6 +59,7 @@ import 'package:monkeyssh/domain/services/agent_worktree_launcher.dart';
 import 'package:monkeyssh/domain/services/agent_worktree_registry.dart';
 import 'package:monkeyssh/domain/services/agent_worktree_service.dart';
 import 'package:monkeyssh/domain/services/app_review_prompt_service.dart';
+import 'package:monkeyssh/domain/services/auth_service.dart';
 import 'package:monkeyssh/domain/services/device_debug_service.dart';
 import 'package:monkeyssh/domain/services/git_working_tree_service.dart';
 import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
@@ -69,6 +72,8 @@ import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_service.dart';
 import 'package:monkeyssh/domain/services/mux_session_end_holds.dart';
 import 'package:monkeyssh/domain/services/push/push_event.dart';
+import 'package:monkeyssh/domain/services/push/push_messaging_gateway.dart';
+import 'package:monkeyssh/domain/services/push/push_notification_service.dart';
 import 'package:monkeyssh/domain/services/remote_clipboard_sync_service.dart';
 import 'package:monkeyssh/domain/services/remote_file_service.dart';
 import 'package:monkeyssh/domain/services/remote_multiplexer_service.dart';
@@ -865,6 +870,34 @@ class _RecordingPortForwardBrowserPageState
   @override
   Widget build(BuildContext context) =>
       const Scaffold(body: Text('Forward browser opened'));
+}
+
+class _PushGateway extends Mock implements PushMessagingGateway {}
+
+class _UnlockedAuth extends AuthStateNotifier {
+  @override
+  AuthState build() => AuthState.notConfigured;
+}
+
+class _PushController extends PushNotificationController {
+  _PushController(this.target);
+  final PushNavigationTarget target;
+
+  @override
+  PushNotificationState build() =>
+      const PushNotificationState(available: true, loaded: true);
+
+  @override
+  Future<PushNavigationTarget?> resolve(PushRemoteMessage message) async =>
+      target;
+
+  @override
+  void reportVisibility({
+    required bool foreground,
+    int? viewedHostId,
+    int? viewedConnectionId,
+    PushNativeChat? viewedChat,
+  }) {}
 }
 
 class _RecordingLocalNotificationService extends LocalNotificationService {
@@ -12146,6 +12179,289 @@ void registerTerminalScreenTests({required int partIndex}) {
             expect(windows.singleWhere((window) => window.isActive).index, 0);
           },
           variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+        );
+      }
+
+      for (final scenario in [
+        'cached window',
+        'selection timeout',
+        'new window',
+        'recycled window id',
+        'another connection',
+        'another workspace',
+        'left during refresh',
+      ]) {
+        testWidgets(
+          'Open on a waiting agent push with the window list expanded ($scenario)',
+          (tester) async {
+            final shouldNavigate =
+                scenario == 'another connection' ||
+                scenario == 'another workspace';
+            final needsRefresh = const {
+              'new window',
+              'recycled window id',
+              'left during refresh',
+            }.contains(scenario);
+            final tmux = _MockTmuxService();
+            final mux = _MockMonkeyMuxService();
+            host = _buildHost(
+              id: host.id,
+              tmuxSessionName: 'work',
+              remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+            );
+            const bridge = '0123456789abcdef0123456789abcdef';
+            final current = fakeAcpKey(
+              hostId: host.id,
+              providerId: AcpBuiltinProviderIds.pi,
+              bridgeId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+              acpSessionId: 'current',
+            );
+            AcpSessionKey chat(String id) => fakeAcpKey(
+              hostId: host.id,
+              providerId: AcpBuiltinProviderIds.pi,
+              bridgeId: bridge,
+              acpSessionId: id,
+            );
+            final waiting = chat('waiting');
+            final manager = FakeAcpSessionManager(
+              sessions: [
+                for (final key in [current, chat('sibling'), waiting])
+                  fakeAcpSession(key: key, providerLabel: 'Pi'),
+              ],
+            );
+            addTearDown(manager.dispose);
+            session
+              ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+              ..remoteMuxSessionName = 'work'
+              ..activeNativeAcpSessionKey = current;
+            final windows = [
+              TmuxWindow(
+                index: 0,
+                id: '@1',
+                name: 'Current',
+                isActive: true,
+                nativeAcpBridgeId: current.bridgeId,
+                nativeAcpProviderId: current.providerId,
+              ),
+              TmuxWindow(
+                index: 2,
+                id: '@5',
+                name: 'Waiting',
+                isActive: false,
+                nativeAcpBridgeId: bridge,
+                nativeAcpProviderId: waiting.providerId,
+              ),
+            ];
+            final snapshot = needsRefresh
+                ? [
+                    windows.first,
+                    const TmuxWindow(
+                      index: 2,
+                      id: '@5',
+                      name: 'other',
+                      isActive: false,
+                    ),
+                  ]
+                : windows;
+            final fixture = createMuxFixture(tmux, mux, 'work')
+              ..stubPrefetch()
+              ..stubForegroundClient()
+              ..stubWindows(() => snapshot)
+              ..stubWindowEvents()
+              ..stubPaneContext()
+              ..stubThemeRefresh();
+            final messages = StreamController<PushRemoteMessage>.broadcast();
+            addTearDown(messages.close);
+            final gateway = _PushGateway();
+            when(() => gateway.onMessage).thenAnswer((_) => messages.stream);
+            when(() => gateway.onMessageOpenedApp)
+                .thenAnswer((_) => const Stream.empty());
+            when(gateway.getInitialMessage).thenAnswer((_) async => null);
+            final target = PushNavigationTarget(
+              hostId: host.id,
+              connectionId: scenario == 'another connection'
+                  ? session.connectionId + 1
+                  : session.connectionId,
+              kind: PushEventKind.input,
+              sessionName: scenario == 'another workspace' ? 'other' : 'work',
+              windowId: '@5',
+              bridgeId: bridge,
+              acpSessionRef: pushNativeChat(
+                bridge,
+                waiting.acpSessionId,
+              )!.sessionRef,
+            );
+            final router = GoRouter(
+              routes: [
+                GoRoute(path: '/', builder: (_, _) => const Text('Home')),
+                GoRoute(
+                  path: '/terminal/:hostId',
+                  builder: (_, state) =>
+                      state.uri.queryParameters.containsKey('notificationTap')
+                      ? const Text('Replacement terminal')
+                      : TerminalScreen(
+                          hostId: host.id,
+                          connectionId: session.connectionId,
+                        ),
+                ),
+              ],
+            );
+            addTearDown(router.dispose);
+            await tester.pumpWidget(
+              buildScreen(
+                overrides: [
+                  tmuxServiceProvider.overrideWithValue(tmux),
+                  monkeyMuxServiceProvider.overrideWithValue(mux),
+                  acpSessionManagerProvider.overrideWithValue(manager),
+                  routerProvider.overrideWithValue(router),
+                  authStateProvider.overrideWith(_UnlockedAuth.new),
+                  pushNotificationsAvailableProvider.overrideWithValue(true),
+                  pushMessagingGatewayProvider.overrideWithValue(gateway),
+                  pushNotificationControllerProvider.overrideWith(
+                    () => _PushController(target),
+                  ),
+                ],
+                child: PushNotificationBridge(
+                  child: MaterialApp.router(routerConfig: router),
+                ),
+              ),
+            );
+            await _settle(tester);
+            unawaited(router.push<void>('/terminal/${host.id}'));
+            await _settle(tester);
+            final page = router.state.pageKey;
+            final terminal = tester.state(find.byType(TerminalScreen));
+            String visibleChat() => tester
+                .widget<AgentChatScreen>(find.byType(AgentChatScreen))
+                .acpSessionId;
+            expect(visibleChat(), current.acpSessionId);
+            final refresh = Completer<List<TmuxWindow>>();
+            when(() => mux.refreshWindows(session, 'work'))
+                .thenAnswer((_) => refresh.future);
+            final reload = Completer<List<TmuxWindow>>();
+            when(() => mux.listWindows(session, 'work'))
+                .thenAnswer((_) => reload.future);
+            final selection = Completer<void>();
+            Future<void> selectWaiting() => mux.selectWindow(
+              session,
+              'work',
+              2,
+              windowId: '@5',
+              clientImageSignatures: any(named: 'clientImageSignatures'),
+              suppressReplay: true,
+            );
+            when(selectWaiting).thenAnswer((_) => selection.future);
+            await tester.tap(find.byKey(const ValueKey('tmux-handle-bar')));
+            await tester.pump();
+            await tester.pump(const Duration(milliseconds: 400));
+            final overlay = find.byKey(
+              const ValueKey('tmux-terminal-dismiss-region'),
+            );
+            expect(overlay, findsOneWidget);
+            messages.add(
+              const PushRemoteMessage(data: {'v': '1', 'p': 'sealed'}),
+            );
+            await tester.pump();
+            await tester.pump(const Duration(milliseconds: 400));
+            await tester.tap(find.text('Open'));
+            await tester.pump();
+            await tester.pump(const Duration(milliseconds: 400));
+
+            if (shouldNavigate) {
+              reload.complete(snapshot);
+              await _settle(tester);
+              expect(find.text('Replacement terminal'), findsOneWidget);
+              expect(
+                router.state.uri.queryParameters['tmuxSession'],
+                target.sessionName,
+              );
+              expect(
+                router.state.uri.queryParameters['connectionId'],
+                '${target.connectionId}',
+              );
+              verifyNever(selectWaiting);
+              return;
+            }
+            expect(router.state.pageKey, page);
+            expect(tester.state(find.byType(TerminalScreen)), same(terminal));
+            expect(overlay, findsNothing);
+            expect(find.byType(MonkeyTerminalView), findsNothing);
+            if (needsRefresh) {
+              verify(() => mux.refreshWindows(session, 'work')).called(1);
+              expect(visibleChat(), current.acpSessionId);
+              if (scenario == 'left during refresh') {
+                router.pop();
+                await _settle(tester);
+                reload.complete(snapshot);
+                refresh.complete(windows);
+                await tester.pump();
+                expect(find.text('Home'), findsOneWidget);
+                verifyNever(selectWaiting);
+                return;
+              }
+              if (scenario == 'recycled window id') {
+                reload.complete(snapshot);
+                refresh.complete(snapshot);
+                await tester.pump();
+                await tester.pump(const Duration(milliseconds: 400));
+                expect(
+                  find.text('The native agent window is no longer available.'),
+                  findsOneWidget,
+                );
+                expect(visibleChat(), current.acpSessionId);
+                verifyNever(selectWaiting);
+                return;
+              }
+              refresh.complete(windows);
+              await tester.pump();
+            } else {
+              verifyNever(() => mux.refreshWindows(session, 'work'));
+            }
+            // Neither an outstanding select nor the earlier list's late
+            // response should hide the live chat or reopen its sibling.
+            expect(visibleChat(), waiting.acpSessionId);
+            expect(session.activeNativeAcpSessionKey, waiting);
+            verify(selectWaiting).called(1);
+            if (scenario == 'selection timeout') {
+              // A recycled watch can report the old active window again.
+              selection.completeError(TimeoutException('no reply'));
+              reload.completeError(TimeoutException('no reply'));
+              await tester.pump();
+              fixture.windowEvents.add(
+                TmuxWindowListEvent([
+                  snapshot.first.copyWith(lastActivityEpochSeconds: 10),
+                  snapshot.last,
+                ]),
+              );
+              await tester.pump();
+              await tester.pump(const Duration(milliseconds: 400));
+              expect(visibleChat(), waiting.acpSessionId);
+              expect(session.activeNativeAcpSessionKey, waiting);
+              return;
+            }
+            reload.complete([...snapshot]);
+            await tester.pump();
+            expect(visibleChat(), waiting.acpSessionId);
+            fixture.windowEvents.add(
+              TmuxWindowListEvent([
+                for (final window in windows)
+                  window.copyWith(isActive: window.id == '@5'),
+              ]),
+            );
+            selection.complete();
+            await tester.pump();
+            expect(visibleChat(), waiting.acpSessionId);
+            await _settle(tester);
+            // Once the selection is confirmed, a real switch back to the
+            // previous window must still work.
+            fixture.windowEvents.add(TmuxWindowListEvent(windows));
+            await _settle(tester);
+            expect(visibleChat(), current.acpSessionId);
+            router.pop();
+            await _settle(tester);
+            expect(find.text('Home'), findsOneWidget);
+          },
+          variant: TargetPlatformVariant.only(TargetPlatform.android),
         );
       }
 

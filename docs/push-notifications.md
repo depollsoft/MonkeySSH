@@ -863,7 +863,12 @@ The endpoint is `https://us-central1-monkeyssh.cloudfunctions.net/pushNotify`.
   delegate, and runs each completion handler once). `onMessage` drops the push
   when the terminal on screen shows that window, or when it is an `alert` from
   the session on screen, whose window bar raises its own alert. Anything else
-  shows a snackbar with an Open action. A finished-turn snackbar expires
+  shows a snackbar with an Open action. If the target belongs to the
+  current MonkeyMux connection and workspace, Open switches windows in
+  place. A live native chat appears immediately, even while the window list
+  is refreshing or the server is acknowledging the switch. A target missing
+  from the list gets a fresh lookup with the current view still visible.
+  A finished-turn snackbar expires
   after a few seconds; the others stay until dismissed. A native chat
   consumes events that match its host, bridge and ACP session reference.
   Opening the window or chat a snackbar is about dismisses it, whatever its

@@ -7833,7 +7833,104 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       windowId: monkeyMux ? session?.activeMuxWindowId : null,
       bridgeId: _activeNativeAcpSessionKey?.bridgeId,
       acpSessionId: _activeNativeAcpSessionKey?.acpSessionId,
-    ));
+    ), onOpen: _tryOpenForegroundPush);
+  }
+
+  SshSession? _foregroundPushSession(PushNavigationTarget target) {
+    if (!mounted || ModalRoute.isCurrentOf(context) != true) return null;
+    final session = _activeSession();
+    if (session == null ||
+        session.isClosing ||
+        _isConnecting ||
+        _sessionsNotifier?.getState(session.connectionId) !=
+            SshConnectionState.connected ||
+        !_isTmuxActive ||
+        _activeMuxBackend != RemoteMuxBackend.monkeyMux ||
+        _tmuxStateConnectionId != session.connectionId ||
+        target.hostId != session.hostId ||
+        (target.connectionId != null &&
+            target.connectionId != session.connectionId) ||
+        !target.hasWindow ||
+        target.sessionName != _tmuxSessionName) {
+      return null;
+    }
+    return session;
+  }
+
+  bool _tryOpenForegroundPush(PushNavigationTarget target) {
+    final session = _foregroundPushSession(target);
+    if (session == null) return false;
+    _collapseTmuxBarIfExpanded();
+    unawaited(_openForegroundPushWindow(session, target));
+    return true;
+  }
+
+  Future<void> _openForegroundPushWindow(
+    SshSession session,
+    PushNavigationTarget target,
+  ) async {
+    TmuxWindow? match(Iterable<TmuxWindow> windows) => _matchMuxWindow(
+      windows,
+      bridgeId: target.bridgeId,
+      windowId: target.windowId,
+    );
+
+    // A control request may be stalled. Prefer the navigator's existing
+    // snapshot so opening a live conversation needs no round trip.
+    var window = match(_currentTmuxWindowsSnapshot ?? const []);
+    if (window == null) {
+      // The push can beat the new window's first snapshot. Keep the current
+      // viewport until we know where to go, and let newer navigation win.
+      final generation = ++_nativeAcpNavigationGeneration;
+      bool stillCurrent() =>
+          generation == _nativeAcpNavigationGeneration &&
+          identical(session, _foregroundPushSession(target));
+      try {
+        final windows = await _monkeyMuxService.refreshWindows(
+          session,
+          target.sessionName!,
+        );
+        if (!mounted || !stillCurrent()) return;
+        window = match(windows);
+      } on Object catch (error) {
+        if (error is! Exception && !isExpectedSshOperationError(error)) rethrow;
+        if (mounted && stillCurrent()) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('Could not load MonkeyMux windows. Try again.'),
+            ),
+          );
+        }
+        return;
+      }
+      if (window == null) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              target.bridgeId == null
+                  ? 'The window is no longer available.'
+                  : 'The native agent window is no longer available.',
+            ),
+          ),
+        );
+        return;
+      }
+    }
+
+    if (window.isNativeAcp) {
+      await _openNativeWindowFromSnapshot(
+        session,
+        window,
+        requestedSessionRef: target.bridgeId == null
+            ? null
+            : target.acpSessionRef,
+        showLiveChatImmediately: true,
+      );
+    } else {
+      await _handleTmuxAction(
+        TmuxSwitchWindowAction(window.index, windowId: window.id),
+      );
+    }
   }
 
   /// Clears the published mux window snapshot so later terminal
@@ -8787,7 +8884,22 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         target.sessionName != sessionName) {
       return null;
     }
-    final bridgeId = _pendingInitialNativeAcpBridgeId;
+    return _matchMuxWindow(
+      windows,
+      bridgeId: _pendingInitialNativeAcpBridgeId,
+      windowId: target?.windowId,
+      windowIndex: target?.windowIndex,
+    );
+  }
+
+  // A window id can be recycled. When a push identifies a bridge, never
+  // fall back to a different chat that happens to have the same window id.
+  TmuxWindow? _matchMuxWindow(
+    Iterable<TmuxWindow> windows, {
+    String? bridgeId,
+    String? windowId,
+    int? windowIndex,
+  }) {
     if (bridgeId != null) {
       return windows
           .where(
@@ -8796,17 +8908,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           )
           .firstOrNull;
     }
-    if (target == null) {
-      return null;
+    if (windowId != null) {
+      return windows.where((window) => window.id == windowId).firstOrNull;
     }
-    if (target.windowId != null) {
-      return windows
-          .where((window) => window.id == target.windowId)
-          .firstOrNull;
-    }
-    return windows
-        .where((window) => window.index == target.windowIndex)
-        .firstOrNull;
+    if (windowIndex == null) return null;
+    return windows.where((window) => window.index == windowIndex).firstOrNull;
   }
 
   Future<void> _activateInitialTmuxWindowIfNeeded(
@@ -8918,29 +9024,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (_activeMuxBackend == RemoteMuxBackend.monkeyMux &&
         targetWindow.isNativeAcp) {
       _clearPendingInitialMuxWindowTargets();
-      try {
-        await _openServerOwnedNativeAcpWindow(
-          session,
-          windowIndex: targetWindow.index,
-          windowId: targetWindow.id,
-          bridgeId: targetWindow.nativeAcpBridgeId!,
-          providerId: targetWindow.nativeAcpProviderId!,
-          workingDirectory: targetWindow.currentPath,
-          requestedSessionRef: targetWindow.nativeAcpBridgeId == pendingBridgeId
-              ? pendingSessionRef
-              : null,
-        );
-      } on Object catch (error) {
-        if (error is! Exception && !isExpectedSshOperationError(error)) {
-          rethrow;
-        }
-        if (mounted) {
-          _showTmuxActionFailure(
-            error,
-            TmuxSwitchWindowAction(targetWindow.index),
-          );
-        }
-      }
+      await _openNativeWindowFromSnapshot(
+        session,
+        targetWindow,
+        requestedSessionRef: targetWindow.nativeAcpBridgeId == pendingBridgeId
+            ? pendingSessionRef
+            : null,
+      );
       return;
     }
     if (_activatingInitialTmuxWindow) {
@@ -9583,11 +9673,15 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       _autoOpenedNativeAcpBridgeId = null;
       return;
     }
-    if (requestedWindow == null &&
-        (_nativeAcpLaunchState != null ||
-            _activeNativeAcpSessionKey?.bridgeId == bridgeId ||
-            _autoOpenedNativeAcpBridgeId == bridgeId)) {
-      return;
+    if (requestedWindow == null) {
+      if (_nativeAcpLaunchState != null) return;
+      if (_activeNativeAcpSessionKey?.bridgeId == bridgeId) {
+        // The server caught up to a local selection. Future changes away
+        // from this bridge are genuine switches again.
+        _autoOpenedNativeAcpBridgeId = bridgeId;
+        return;
+      }
+      if (_autoOpenedNativeAcpBridgeId == bridgeId) return;
     }
     // A window MonkeyMux made active for a launch still starting belongs to
     // that launch, which opens its chat once the session is tracked.
@@ -9603,24 +9697,40 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
     _autoOpenedNativeAcpBridgeId = bridgeId;
     unawaited(
-      _openServerOwnedNativeAcpWindow(
+      _openNativeWindowFromSnapshot(
         session,
-        windowIndex: active.index,
-        windowId: active.id,
-        bridgeId: bridgeId,
-        providerId: providerId,
-        workingDirectory: active.currentPath,
+        active,
         requestedSessionId: requestedSessionId,
         requestedSessionRef: requestedSessionRef,
-      ).catchError((Object error, StackTrace stackTrace) {
-        if (error is! Exception && !isExpectedSshOperationError(error)) {
-          Error.throwWithStackTrace(error, stackTrace);
-        }
-        if (mounted && identical(session, _activeSession())) {
-          _showTmuxActionFailure(error, TmuxSwitchWindowAction(active.index));
-        }
-      }),
+      ),
     );
+  }
+
+  Future<void> _openNativeWindowFromSnapshot(
+    SshSession session,
+    TmuxWindow window, {
+    String? requestedSessionId,
+    String? requestedSessionRef,
+    bool showLiveChatImmediately = false,
+  }) async {
+    try {
+      await _openServerOwnedNativeAcpWindow(
+        session,
+        windowIndex: window.index,
+        windowId: window.id,
+        bridgeId: window.nativeAcpBridgeId!,
+        providerId: window.nativeAcpProviderId!,
+        workingDirectory: window.currentPath,
+        requestedSessionId: requestedSessionId,
+        requestedSessionRef: requestedSessionRef,
+        showLiveChatImmediately: showLiveChatImmediately,
+      );
+    } on Object catch (error) {
+      if (error is! Exception && !isExpectedSshOperationError(error)) rethrow;
+      if (mounted && identical(session, _activeSession())) {
+        _showTmuxActionFailure(error, TmuxSwitchWindowAction(window.index));
+      }
+    }
   }
 
   /// Attaches this connection's other native windows in the background, after
@@ -10855,6 +10965,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     String? requestedSessionId,
     String? requestedSessionRef,
     int? requestGeneration,
+    bool showLiveChatImmediately = false,
     bool restoringViewport = false,
     int? navigationGeneration,
   }) {
@@ -10929,6 +11040,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             requestedSessionId: requestedSessionId,
             requestedSessionRef: requestedSessionRef,
             requestGeneration: requestedGeneration,
+            showLiveChatImmediately: showLiveChatImmediately,
             restoringViewport: restoringViewport,
             navigationGeneration: requestedNavigationGeneration,
           );
@@ -10983,6 +11095,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           requestedSessionId: requestedSessionId,
           requestedSessionRef: requestedSessionRef,
           requestGeneration: requestedGeneration,
+          showLiveChatImmediately: showLiveChatImmediately,
           cancellation: cancellation.future,
           navigationGeneration: requestedNavigationGeneration,
         );
@@ -11071,6 +11184,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     required String bridgeId,
     required String providerId,
     required int requestGeneration,
+    required bool showLiveChatImmediately,
     required Future<void> cancellation,
     required int navigationGeneration,
     String? windowId,
@@ -11111,16 +11225,27 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       if (tracked.status == AcpConnectionStatus.reconnecting) {
         manager.retryReconnect(tracked.key);
       }
+      // A foreground push can arrive while the control channel is stalled.
+      // The conversation is already attached. Show it while MonkeyMux
+      // catches up, and never re-apply the selection on a late reply.
+      if (showLiveChatImmediately) {
+        _openNativeAcpSession(tracked.key, preserveNavigationGeneration: true);
+        // A stalled or reconnecting watch may keep reporting the previous
+        // active bridge, even after select times out. Don't reopen it.
+        _autoOpenedNativeAcpBridgeId =
+            activeTmuxWindow(_currentTmuxWindowsSnapshot ?? const [])
+                ?.nativeAcpBridgeId ??
+            bridgeId;
+      }
       await _switchTmuxWindow(
         sshSession,
         windowIndex,
         windowId: windowId,
         suppressTerminalReplay: true,
       );
-      if (!requestIsCurrent()) {
-        return;
+      if (!showLiveChatImmediately && requestIsCurrent()) {
+        _openNativeAcpSession(tracked.key, preserveNavigationGeneration: true);
       }
-      _openNativeAcpSession(tracked.key, preserveNavigationGeneration: true);
       return;
     }
 
