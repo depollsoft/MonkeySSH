@@ -51,6 +51,7 @@ import 'package:monkeyssh/domain/services/host_agent_features_service.dart';
 import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
 import 'package:monkeyssh/domain/services/local_notification_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
+import 'package:monkeyssh/domain/services/push/push_event.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/controllers/acp_chat_actions_controller.dart';
@@ -212,9 +213,29 @@ class _SteeringChatManager extends FakeAcpSessionManager {
 
 class _NotificationLifecycle extends Mock implements AcpLifecycleService {}
 
+class _ReplayingManager extends FakeAcpSessionManager {
+  _ReplayingManager({required super.sessions});
+
+  final replay = Completer<bool>();
+  int waits = 0;
+  String? card;
+
+  @override
+  Future<bool> waitForNotificationReplay(AcpSessionKey key, int? sequence) {
+    expect(sequence, 42);
+    waits++;
+    return replay.future;
+  }
+
+  @override
+  String? reviewCard(AcpSessionKey key, int sequence) =>
+      sequence == 42 ? card : null;
+}
+
 Widget _wrap(
   FakeAcpSessionManager manager, {
   Map<String, String>? routeArguments,
+  PushNavigationTarget? foregroundReview,
   Size size = const Size(390, 800),
   AcpSessionKey? routeKey,
   bool hasActiveSshSession = false,
@@ -259,6 +280,7 @@ Widget _wrap(
   when(() => launchPreferences.getPreferencesForHost(any()))
       .thenAnswer((_) async => const HostCliLaunchPreferences());
   Widget chat = AgentChatScreen(
+    foregroundReview: foregroundReview,
     hostId: key.hostId,
     providerId: key.providerId,
     bridgeId: key.bridgeId,
@@ -1446,9 +1468,7 @@ void main() {
     'an expired notification opens the session without selecting a replacement',
     (tester) async {
       final key = fakeAcpKey();
-      final manager = FakeAcpSessionManager(
-        sessions: [fakeAcpSession(key: key)],
-      );
+      final manager = _ReplayingManager(sessions: [fakeAcpSession(key: key)]);
       addTearDown(manager.dispose);
       final location = buildAcpNotificationLocation(
         AcpNotificationPayload(
@@ -1470,7 +1490,14 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      await tester.pump(const Duration(seconds: 2));
+      await tester.pump(const Duration(seconds: 8));
+      expect(manager.waits, 1);
+      expect(
+        find.textContaining('This request is no longer available.'),
+        findsNothing,
+      );
+      manager.replay.complete(true);
+      await tester.pump();
       await tester.pumpAndSettle();
       expect(
         find.textContaining('This request is no longer available.'),
@@ -1478,6 +1505,76 @@ void main() {
       );
     },
   );
+
+  testWidgets('a foreground review finds the exact card during slow replay', (
+    tester,
+  ) async {
+    final key = fakeAcpKey();
+    final initial = fakeAcpSession(key: key);
+    final manager = _ReplayingManager(sessions: [initial]);
+    addTearDown(manager.dispose);
+    await tester.pumpWidget(
+      _wrap(
+        manager,
+        embedded: true,
+        connectOnMount: false,
+        foregroundReview: PushNavigationTarget(
+          hostId: key.hostId,
+          kind: PushEventKind.permission,
+          bridgeId: key.bridgeId,
+          acpSessionRef: pushNativeChat(
+            key.bridgeId,
+            key.acpSessionId,
+          )!.sessionRef,
+          requestSequence: 42,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(seconds: 8));
+    expect(manager.waits, 1);
+    expect(
+      find.textContaining('This request is no longer available.'),
+      findsNothing,
+    );
+    manager
+      ..card = 'session:${key.acpSessionId}:request-5'
+      ..emit(
+        AcpSessionManagerState(
+          sessions: [
+            initial.copyWith(
+              pendingPermissions: [
+                for (var i = 0; i < 8; i++)
+                  AcpPendingPermission(
+                    requestKey: 'request-$i',
+                    sessionId: key.acpSessionId,
+                    toolCallId: 'tool-$i',
+                    title: 'Task $i',
+                    options: const [
+                      AcpPermissionOption(
+                        id: 'once',
+                        name: 'Allow once',
+                        kind: AcpPermissionOptionKind.allowOnce,
+                      ),
+                    ],
+                    requestedAt: DateTime(2026),
+                  ),
+              ],
+            ),
+          ],
+        ),
+      );
+    await tester.pumpAndSettle();
+    expect(find.text('Allow Task 5?').hitTestable(), findsOneWidget);
+    expect(find.text('Allow Task 0?').hitTestable(), findsNothing);
+    manager.replay.complete(true);
+    await tester.pumpAndSettle();
+    expect(
+      find.textContaining('This request is no longer available.'),
+      findsNothing,
+    );
+    expect(manager.waits, 1);
+  });
 
   testWidgets('a subagent request names it by its title, else its '
       'description', (tester) async {

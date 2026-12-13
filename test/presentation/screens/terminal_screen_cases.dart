@@ -12309,6 +12309,10 @@ void registerTerminalScreenTests({required int partIndex}) {
                   ? session.connectionId + 1
                   : session.connectionId,
               kind: PushEventKind.input,
+              requestSequence:
+                  scenario == 'cached window' || scenario == 'new window'
+                  ? 42
+                  : null,
               sessionName: scenario == 'another workspace' ? 'other' : 'work',
               windowId: '@5',
               bridgeId: bridge,
@@ -12462,6 +12466,13 @@ void registerTerminalScreenTests({required int partIndex}) {
             // Neither an outstanding select nor the earlier list's late
             // response should hide the live chat or reopen its sibling.
             expect(visibleChat(), waiting.acpSessionId);
+            if (target.requestSequence != null) {
+              final chat = tester.widget<AgentChatScreen>(
+                find.byType(AgentChatScreen),
+              );
+              expect(chat.foregroundReview, target);
+              expect(chat.foregroundReview?.requestSequence, 42);
+            }
             expect(session.activeNativeAcpSessionKey, waiting);
             verify(selectWaiting).called(1);
             final selected = TmuxWindowListEvent([

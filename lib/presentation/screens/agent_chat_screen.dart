@@ -63,7 +63,8 @@ import '../../domain/services/git_working_tree_service.dart';
 import '../../domain/services/host_agent_features_service.dart';
 import '../../domain/services/host_cli_launch_preferences_service.dart';
 import '../../domain/services/local_notification_service.dart';
-import '../../domain/services/push/push_event.dart' show pushNativeChat;
+import '../../domain/services/push/push_event.dart'
+    show PushNavigationTarget, pushNativeChat;
 import '../../domain/services/settings_service.dart';
 import '../../domain/services/ssh_service.dart';
 import '../controllers/acp_chat_actions_controller.dart';
@@ -287,6 +288,7 @@ class AgentChatScreen extends ConsumerStatefulWidget {
     this.composerFocusController,
     this.embedded = false,
     this.connectionId,
+    this.foregroundReview,
     this.connectOnMount = true,
     this.preferredFontSize,
     this.preferredFontFamily,
@@ -306,6 +308,9 @@ class AgentChatScreen extends ConsumerStatefulWidget {
     this.suppressStatusBanner = false,
     super.key,
   });
+
+  /// A foreground push handled in-place by the owning terminal page.
+  final PushNavigationTarget? foregroundReview;
 
   /// Saved host identifier.
   final int hostId;
@@ -452,7 +457,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   final _requestAnchor = GlobalKey();
   String? _selectedRequest;
   String? _focusedNotification;
-  Timer? _reviewWait;
+  ({String tap, Object token})? _pendingReview;
   AcpThreadSearchFocus? _activityFocus;
   AcpSessionKey? _activitySession;
   int _activitySerial = 0;
@@ -646,6 +651,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   @override
   void didUpdateWidget(covariant AgentChatScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.foregroundReview != widget.foregroundReview) {
+      _pendingReview = null;
+    }
     if (!identical(oldWidget.chatActions, widget.chatActions)) {
       oldWidget.chatActions?.detach(this);
       _attachChatActions(widget.chatActions);
@@ -1060,7 +1068,6 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
 
   @override
   void dispose() {
-    _reviewWait?.cancel();
     _openChats.remove(_key, _isOnScreen);
     _inlineTerminals.removeListener(_onInlineTerminalsChanged);
     _returnedPrompts.removeListener(_takeReturnedPromptsLater);
@@ -3848,7 +3855,16 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   }
 
   void _focusNotification(AcpSessionState session) {
-    final args = ModalRoute.settingsOf(context)?.arguments;
+    final foreground = widget.foregroundReview;
+    final args = foreground == null
+        ? ModalRoute.settingsOf(context)?.arguments
+        : <String, String>{
+            acpAgentChatHostQueryKey: '${foreground.hostId}',
+            acpAgentChatBridgeQueryKey: foreground.bridgeId ?? '',
+            acpAgentChatSessionRefQueryKey: foreground.acpSessionRef ?? '',
+            acpReviewSequenceKey: '${foreground.requestSequence}',
+            'notificationTap': 'foreground-${foreground.requestSequence}',
+          };
     if (args is! Map<String, String>) return;
     final reference = args[acpNotificationRequestQueryKey];
     final sequence = int.tryParse(args[acpReviewSequenceKey] ?? '');
@@ -3869,39 +3885,49 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       return;
     }
     if (session.status != AcpConnectionStatus.ready || !session.attached) {
+      _pendingReview = null;
       return;
     }
-    _reviewWait?.cancel();
-    _focusedNotification = tap;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || _key != key || _focusedNotification != tap) return;
-      final card = sequence != null
-          ? ref.read(acpSessionManagerProvider).reviewCard(key, sequence)
+    final manager = ref.read(acpSessionManagerProvider);
+    // Pending requests may surface before the replay barrier finishes.
+    // Focus as soon as this exact sequence appears, even on a slow link.
+    if (_pendingReview?.tap == tap &&
+        (sequence == null || manager.reviewCard(key, sequence) == null)) {
+      return;
+    }
+    final token = Object();
+    _pendingReview = (tap: tap, token: token);
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      bool current() => _key == key && _pendingReview?.token == token;
+      if (!mounted || !current()) return;
+      String? lookup() => sequence != null
+          ? manager.reviewCard(key, sequence)
           : ref
                 .read(acpLifecycleServiceProvider)
                 .takeNotificationCard(key, reference!);
+      var card = lookup();
+      if (card == null) {
+        final complete = await manager.waitForNotificationReplay(key, sequence);
+        if (!mounted || !current()) return;
+        if (!complete) {
+          _pendingReview = null;
+          return;
+        }
+        card = lookup();
+      }
+      _pendingReview = null;
+      _focusedNotification = tap;
       if (card != null) {
         _selectActivity(AcpActivityRequestTarget(card));
         return;
       }
-      // A cold attach may finish setup before pending replay arrives.
-      _reviewWait = Timer(const Duration(seconds: 2), () {
-        if (!mounted || _key != key || _focusedNotification != tap) return;
-        final replayed = sequence == null
-            ? null
-            : ref.read(acpSessionManagerProvider).reviewCard(key, sequence);
-        if (replayed != null) {
-          _selectActivity(AcpActivityRequestTarget(replayed));
-          return;
-        }
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text(
-              'This request is no longer available. Showing the current session.',
-            ),
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'This request is no longer available. Showing the current session.',
           ),
-        );
-      });
+        ),
+      );
     });
   }
 

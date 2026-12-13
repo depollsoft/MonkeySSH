@@ -1110,6 +1110,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   var _nativeAcpWindowRequestGeneration = 0;
   var _nativeAcpNavigationGeneration = 0;
   int? _foregroundPushLookupGeneration;
+  ({int generation, PushNavigationTarget target})? _foregroundReview;
   Completer<void>? _nativeAcpWindowCancellation;
   final Map<String, AcpChatScrollState> _nativeAcpScrollStates = {};
   String? _connectionOpenedWorkingDirectory;
@@ -7995,7 +7996,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
 
     if (window.isNativeAcp) {
-      await _openNativeWindowFromSnapshot(
+      final opening = _openNativeWindowFromSnapshot(
         session,
         window,
         requestedSessionRef: target.bridgeId == null
@@ -8003,6 +8004,17 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             : target.acpSessionRef,
         showLiveChatImmediately: true,
       );
+      // The open selects a live chat synchronously, before the remote
+      // selection completes. Bind the review to this navigation only.
+      if (mounted && target.requestSequence != null) {
+        setState(() {
+          _foregroundReview = (
+            generation: _nativeAcpNavigationGeneration,
+            target: target,
+          );
+        });
+      }
+      await opening;
     } else {
       await _handleTmuxAction(
         TmuxSwitchWindowAction(window.index, windowId: window.id),
@@ -12114,8 +12126,15 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         _host?.terminalFontFamily ??
         ref.watch(fontFamilyNotifierProvider) ??
         'monospace';
+    final review = _foregroundReview;
     return AgentChatScreen(
       connectionId: _connectionId,
+      foregroundReview:
+          review != null &&
+              review.generation == _nativeAcpNavigationGeneration &&
+              _activeNativeAcpSessionKey == key
+          ? review.target
+          : null,
       key: _nativeAgentViewKeys.putIfAbsent(key.value, GlobalKey.new),
       hostId: key.hostId,
       providerId: key.providerId,

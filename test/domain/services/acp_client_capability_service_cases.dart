@@ -726,6 +726,39 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
         },
       );
 
+      test(
+        'review waits for the exact replayed write to finish path validation',
+        () async {
+          await service.detach();
+          final replay = _ReviewTransport();
+          final replayClient = AcpClient(
+            AcpJsonRpcConnection(transport: replay),
+          );
+          addTearDown(replayClient.close);
+          service.attach(replayClient);
+          final gate = Completer<void>();
+          files.canonicalizeGate = gate.future;
+          replay.sendRequest('write', 'fs/write_text_file', {
+            'sessionId': 'session-1',
+            'path': '/workspace/a.txt',
+            'content': 'ok',
+          });
+          await _settle();
+          var ready = false;
+          final wait = service
+              .waitForReviewRouting(42)
+              .then((_) => ready = true);
+          await service.waitForReviewRouting(41);
+          await _settle();
+          expect(ready, isFalse);
+          expect(registry.requests, isEmpty);
+          gate.complete();
+          await wait;
+          expect(registry.requests.single.request.reviewSequence, 42);
+          expect(files.writePaths, isEmpty);
+        },
+      );
+
       test('a request replayed before its chat registered its workspace is '
           'checked again, not failed', () async {
         // A new app process attaches to a bridge whose agent is waiting on a
@@ -2140,6 +2173,19 @@ final class _ServerTransport implements AcpTransport {
     }
     return null;
   }
+}
+
+final class _ReviewTransport extends _ServerTransport
+    implements AcpDecodedTransport {
+  @override
+  Stream<AcpDecodedFrame> get incomingFrames => incoming.map(
+    (bytes) => AcpDecodedFrame(
+      message: jsonDecode(utf8.decode(bytes)) as Map<String, Object?>,
+      byteLength: bytes.length,
+      isReplay: true,
+      reviewSequence: 42,
+    ),
+  );
 }
 
 final class _FakeFileSystem implements AcpRemoteFileSystem {

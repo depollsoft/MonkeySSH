@@ -268,7 +268,6 @@ class _PushNotificationBridgeState
           page == _focusPage &&
           _foreground &&
           target != null &&
-          target.requestSequence == null &&
           ref.read(pushPageFocusProvider(page).notifier).tryOpen(target)) {
         return;
       }

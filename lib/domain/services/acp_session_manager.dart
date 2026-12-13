@@ -1731,6 +1731,35 @@ class AcpSessionManager {
           ?.request
           .reviewSequence;
 
+  /// A missing card is conclusive only once this attachment has replayed
+  /// pending requests and the session has applied the queued notifications.
+  Future<bool> waitForNotificationReplay(
+    AcpSessionKey key,
+    int? sequence,
+  ) async {
+    final controller = _controllers[key.value];
+    if (controller == null || !controller._holdsAttachment) return false;
+    final attachment = controller.attachment;
+    try {
+      await attachment.waitForReplay();
+      await controller._drainHistoryReplayNotifications();
+      if (sequence != null) {
+        await attachment.capabilityService?.waitForReviewRouting(sequence);
+      }
+    } on Object {
+      // An interrupted replay does not mean the request expired.
+      return false;
+    }
+    return !_disposed &&
+        !_appLocked &&
+        identical(_controllers[key.value], controller) &&
+        controller._holdsAttachment &&
+        controller.state.key == key &&
+        controller.state.status == AcpConnectionStatus.ready &&
+        identical(controller.attachment, attachment) &&
+        attachment.isTransportConnected;
+  }
+
   /// A cold tap can only scroll to a pending card of this exact fork and
   /// bridge event. Never choose the current or first pending request instead.
   String? reviewCard(AcpSessionKey key, int sequence) {
