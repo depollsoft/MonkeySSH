@@ -2152,6 +2152,33 @@ void registerDomainServicesPushPushNotificationServiceTests() {
         },
       );
 
+      test(
+        'a delayed B echo cannot hide a rotation to C during renewal',
+        () async {
+          await h.start();
+          await h.controller.enable();
+          final gate = Completer<void>();
+          h.gateway
+            ..ticketGate = gate
+            ..fid = 'fid-b'
+            ..registered.add('fid-b');
+          await pumpEventQueue();
+          expect(h.gateway.registrations.last['fid'], 'fid-b');
+          h.gateway
+            ..fid = 'fid-c'
+            ..registered.add('fid-c')
+            ..registered.add('fid-b');
+          await pumpEventQueue();
+          gate.complete();
+          await pumpEventQueue();
+          expect(h.gateway.registrations.map((r) => r['fid']), [
+            _fid,
+            'fid-b',
+            'fid-c',
+          ]);
+        },
+      );
+
       for (final (event, callback, resume) in [
         ('callback', true, false),
         ('resume', false, true),

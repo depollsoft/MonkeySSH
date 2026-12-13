@@ -466,7 +466,9 @@ class PushNotificationController extends Notifier<PushNotificationState> {
   _FcmRepair _repair = _FcmRepair.none;
   bool _refreshRunning = false;
   bool _resumedDuringRefresh = false;
-  String? _reportedDuringRefresh;
+  // Two distinct callbacks suffice to prove at least one differs from
+  // the saved ticket, regardless of how many duplicate echoes arrive.
+  final _reportedDuringRefresh = <String>{};
   bool _failedBeforeTicket = false;
   DateTime? _lastRefreshFailure;
   int _refreshFailures = 0;
@@ -1304,7 +1306,9 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       if (_refreshRunning) {
         // register() itself emits a callback, but the FID may rotate again
         // while the limited-use token or the new ticket is in flight.
-        _reportedDuringRefresh = fingerprint;
+        if (_reportedDuringRefresh.length < 2) {
+          _reportedDuringRefresh.add(fingerprint);
+        }
         return;
       }
       if (_secrets?.tokenFingerprint != fingerprint) _requestRefresh();
@@ -1376,7 +1380,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       return;
     }
     _refreshRunning = true;
-    _reportedDuringRefresh = null;
+    _reportedDuringRefresh.clear();
     _resumedDuringRefresh = false;
     var requestingTicket = false;
     final phase = _refreshFailures == 0
@@ -1423,16 +1427,17 @@ class PushNotificationController extends Notifier<PushNotificationState> {
     } finally {
       _refreshRunning = false;
     }
-    final reported = _reportedDuringRefresh;
-    _reportedDuringRefresh = null;
+    final registrationChanged = _reportedDuringRefresh.any(
+      (fingerprint) => fingerprint != _secrets?.tokenFingerprint,
+    );
+    _reportedDuringRefresh.clear();
     if (_disposed || !state.enabled) return;
     if (_refreshNeeded) {
       // A refusal that first arrived mid-renewal still needs FCM repair.
       if (_lastRefreshFailure == null) unawaited(_maybeRefresh());
       return;
     }
-    if (_resumedDuringRefresh ||
-        (reported != null && reported != _secrets?.tokenFingerprint)) {
+    if (_resumedDuringRefresh || registrationChanged) {
       unawaited(_reconcileRegistration());
     }
     scheduleSync();
