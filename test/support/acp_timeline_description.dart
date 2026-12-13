@@ -67,6 +67,7 @@ Object? _describeEntry(AcpTimelineEntry entry) => switch (entry) {
   AcpQuestionResponseEntry() => [
     'response',
     entry.order,
+    entry.toolCallId,
     entry.parentToolCallId,
     entry.sentAt,
     entry.answers,

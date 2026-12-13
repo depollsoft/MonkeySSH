@@ -32,13 +32,24 @@ class _Agent extends FakeAcpTransport {
         onRequest: (transport, id, method, _) {
           final agent = transport as _Agent;
           if (method == 'initialize' && replaySession != null) {
-            agent.notify('session/update', {
-              'sessionId': replaySession,
-              'update': {
-                'sessionUpdate': 'agent_message_chunk',
-                'content': {'type': 'text', 'text': 'Bridge history'},
-              },
-            });
+            agent
+              ..notify('session/update', {
+                'sessionId': replaySession,
+                'update': {
+                  'sessionUpdate': 'agent_message_chunk',
+                  'content': {'type': 'text', 'text': 'Bridge history'},
+                },
+              })
+              // Only the bridge knows which subagent asked this question.
+              ..notify('session/update', {
+                'sessionId': replaySession,
+                'update': {
+                  'sessionUpdate': 'tool_call',
+                  'toolCallId': 'interaction_1',
+                  'title': 'Pick a strategy',
+                  '_meta': {'parentToolUseId': 'launch'},
+                },
+              });
           }
           if (method == 'session/prompt') {
             agent.heldPromptId = id;
@@ -459,6 +470,7 @@ void registerDomainServicesAcpSessionManagerElicitationTests() {
             agent.request('during-load', 'elicitation/create', {
               ..._form,
               'sessionId': 'stored',
+              if (!replay) 'toolCallId': 'interaction_1',
             });
             await _pump();
             final chat = manager.state.sessions.single;
@@ -471,16 +483,18 @@ void registerDomainServicesAcpSessionManagerElicitationTests() {
           agent.releaseSetup();
           expect(await loading, isA<AcpSessionLaunchStarted>());
           final entries = manager.state.sessions.single.timeline.entries;
-          expect(entries, hasLength(2));
+          expect(entries, hasLength(replay ? 2 : 3));
           final message = entries.first as AcpMessageEntry;
           expect(
             (message.content.single as AcpTextContent).text,
             replay ? 'Provider history' : 'Bridge history',
           );
-          expect(
-            (entries.last as AcpQuestionResponseEntry).answers.single.answer,
-            'fast',
-          );
+          final answer = entries.last as AcpQuestionResponseEntry;
+          expect(answer.answers.single.answer, 'fast');
+          if (!replay) {
+            expect((entries[1] as AcpToolCallEntry).parentToolCallId, 'launch');
+            expect(answer.parentToolCallId, 'launch');
+          }
         },
       );
     }

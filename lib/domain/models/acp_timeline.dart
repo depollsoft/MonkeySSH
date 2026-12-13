@@ -826,6 +826,7 @@ final class AcpQuestionResponseEntry extends AcpTimelineEntry {
     required this.order,
     required this.sentAt,
     required List<AcpQuestionAnswer> answers,
+    this.toolCallId,
     this.parentToolCallId,
   }) : answers = List.unmodifiable(answers);
 
@@ -834,6 +835,10 @@ final class AcpQuestionResponseEntry extends AcpTimelineEntry {
 
   /// When the response was sent.
   final DateTime sentAt;
+
+  /// Requesting tool, used to recover its parent if only retained bridge
+  /// history has the original call.
+  final String? toolCallId;
 
   /// The launching tool or standard child group, as on the requesting tool.
   final String? parentToolCallId;
@@ -1449,7 +1454,8 @@ int approximateTimelineEntryBytes(AcpTimelineEntry entry) => switch (entry) {
         entry.id.length +
         (entry.scope?.length ?? 0),
   AcpQuestionResponseEntry() =>
-    _utf8ByteLength(entry.parentToolCallId ?? '') +
+    _utf8ByteLength(entry.toolCallId ?? '') +
+        _utf8ByteLength(entry.parentToolCallId ?? '') +
         entry.answers.fold<int>(
           0,
           (bytes, item) =>
@@ -1822,6 +1828,7 @@ class AcpTimelineBuilder {
     final entry = AcpQuestionResponseEntry(
       order: _nextOrder++,
       answers: answers,
+      toolCallId: toolCallId,
       parentToolCallId: parent,
       sentAt: sentAt ?? _clock(),
     );
@@ -2882,6 +2889,7 @@ class AcpTimelineBuilder {
       appendQuestionResponse(
         entry.answers,
         childSessionId: acpChildSessionId(entry.parentToolCallId),
+        toolCallId: entry.toolCallId,
         parentToolCallId: entry.parentToolCallId,
         sentAt: entry.sentAt,
       );
