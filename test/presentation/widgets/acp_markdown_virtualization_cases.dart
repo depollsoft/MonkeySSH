@@ -74,13 +74,104 @@ void registerPresentationWidgetsAcpMarkdownVirtualizationTests() {
       expect(normalizeAcpMarkdownDataImages(source), source);
     });
 
+    for (final marker in ['```', '~~~']) {
+      test(
+        'a longer $marker closing fence ends code before the next prompt segment',
+        () {
+          final source =
+              '${marker}text\nexample\n$marker${marker[0]}\n**More prose**';
+          final chunks = splitAcpPromptForVirtualization(
+            source,
+            targetChars: 22,
+          ).chunks;
+          expect(chunks.last, '**More prose**');
+          expect(chunks.join(), source);
+        },
+      );
+    }
+
+    for (final inline in [
+      '[the docs](a.md)',
+      '[the\ndocs](a.md)',
+      '[the\ndocs](path/guide(a).md "Guide")',
+      '**very important**',
+      '_more detail_',
+      '`one command`',
+      '~~remove this~~',
+      '![a diagram](diagram.png)',
+      '**see [the docs](a.md)**',
+    ]) {
+      final label = inline.replaceAll('\n', r'\n');
+      test('inline prompt boundary keeps $label intact', () {
+        final prefix = '${'x' * 2040} ';
+        final source = '$prefix$inline';
+        final split = splitAcpPromptForVirtualization(source);
+        expect(split.chunks, [prefix, inline]);
+        expect(split.sourceStarts, [0, prefix.length]);
+      });
+    }
+
+    test('a streamed link can finish beyond a previous newline break', () {
+      final prefix = '${'paragraph\n' * 10}${'x' * 26} [the\ndoc';
+      final first = splitAcpMarkdownForVirtualizationIncremental(
+        prefix,
+        targetChars: 32,
+      );
+      final source = '${prefix}s](a.md)';
+      final next = splitAcpMarkdownForVirtualizationIncremental(
+        source,
+        previous: first,
+        targetChars: 32,
+      );
+      expect(
+        next.chunks,
+        splitAcpMarkdownForVirtualization(source, targetChars: 32),
+      );
+      expect(next.chunks.last, '[the\ndocs](a.md)');
+      expect(next.sourceStarts.last, source.indexOf('[the'));
+    });
+
+    test('keeps nested links inside oversized emphasis together', () {
+      final prefix = '**${'x' * 2038} ';
+      for (final link in ['[the docs](a.md)', '[the\ndocs](a.md)']) {
+        final suffix = '$link more text**';
+        final split = splitAcpPromptForVirtualization('$prefix$suffix');
+        expect(split.chunks, [prefix, suffix]);
+        expect(split.sourceStarts, [0, prefix.length]);
+      }
+    });
+
+    test('bounded oversized inline spans always make progress', () {
+      final source = '**${'long ' * 2000}**';
+      final split = splitAcpPromptForVirtualization(source);
+      expect(split.chunks.join(), source);
+      expect(
+        split.chunks.every(
+          (s) => s.isNotEmpty && s.length <= kAcpTextVirtualChunkChars,
+        ),
+        isTrue,
+      );
+    });
+
+    test(
+      'image normalization respects outer fence length and closing rules',
+      () {
+        const image = '![literal](data:image/\npng;base64,AAAA\nBBBB)';
+        const fenced = '~~~~text\n~~~\n~~~~info\n$image\n~~~~~\n';
+        expect(
+          normalizeAcpMarkdownDataImages('$fenced$image'),
+          '$fenced![literal](data:image/png;base64,AAAABBBB)',
+        );
+      },
+    );
+
     test('bounds long literal text without changing pasted diagnostics', () {
       final source = List.generate(
         1200,
         (index) => 'diagnostic $index: state, timing, and stack details',
       ).join('\n');
 
-      final chunks = splitAcpTextForVirtualization(source);
+      final chunks = splitAcpPromptForVirtualization(source).chunks;
 
       expect(chunks.length, greaterThan(1));
       expect(
@@ -128,15 +219,18 @@ void registerPresentationWidgetsAcpMarkdownVirtualizationTests() {
       );
     }
 
-    test('tiny budgets preserve complete code points in Markdown and text', () {
-      const source = '🙂🙂x';
-      for (final chunks in [
-        splitAcpMarkdownForVirtualization(source, targetChars: 1),
-        splitAcpTextForVirtualization(source, targetChars: 1),
-      ]) {
-        expect(chunks, ['🙂', '🙂', 'x']);
-      }
-    });
+    test(
+      'tiny budgets preserve complete code points in replies and prompts',
+      () {
+        const source = '🙂🙂x';
+        for (final chunks in [
+          splitAcpMarkdownForVirtualization(source, targetChars: 1),
+          splitAcpPromptForVirtualization(source, targetChars: 1).chunks,
+        ]) {
+          expect(chunks, ['🙂', '🙂', 'x']);
+        }
+      },
+    );
 
     test('splits one giant line without breaking surrogate pairs', () {
       final source = List.filled(10000, '🙂 word').join(' ');
@@ -260,6 +354,20 @@ void registerPresentationWidgetsAcpMarkdownVirtualizationTests() {
       final emojiRun = '🙂' * 20;
       final clipped = acpUserTextPreview(emojiRun, maxChars: 5);
       expect(clipped, '🙂🙂');
+    });
+
+    test('prompt previews keep labels, list boundaries and literal code', () {
+      expect(
+        acpUserTextPreview(
+          '# Check **these**\n- `foo_bar`\n- [ref](a.md)\n- ![chart](a.png)',
+        ),
+        'Check these\nfoo_bar\nref\nchart',
+      );
+      expect(acpUserTextPreview('```text\n**literal**\n```'), '**literal**');
+      expect(
+        acpUserTextPreview('![diagram](data:image/png;base64,${'A' * 1000})'),
+        'diagram',
+      );
     });
 
     test('acpUserTextPreview stays bounded on a large single-line paste', () {

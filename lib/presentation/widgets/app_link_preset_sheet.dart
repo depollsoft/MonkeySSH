@@ -33,7 +33,7 @@ class AppLinkPresetReview {
   /// Whether the preset starts the agent without approval prompts.
   final bool yoloMode;
 
-  /// Remote window session the agent starts in, if the preset uses one.
+  /// MonkeyMux workspace or tmux session for this launch, if configured.
   final String? muxSessionName;
 
   /// Backend for [muxSessionName].
@@ -148,7 +148,9 @@ class AppLinkPresetSheet extends StatelessWidget {
                 _ReviewField(label: 'agent', value: review.tool.label),
                 if (muxSessionName != null)
                   _ReviewField(
-                    label: 'session',
+                    label: review.muxBackend == RemoteMuxBackend.monkeyMux
+                        ? 'workspace'
+                        : 'session',
                     value: switch (review.muxBackend) {
                       final backend? when backend != RemoteMuxBackend.auto =>
                         '$muxSessionName (${backend.label})',
@@ -270,7 +272,7 @@ class _ReviewField extends StatelessWidget {
           children: [
             // Grows with the text size so the longest label keeps its gap.
             SizedBox(
-              width: MediaQuery.textScalerOf(context).scale(72),
+              width: MediaQuery.textScalerOf(context).scale(80),
               child: Text(
                 label,
                 style: FluttyTheme.monoStyle.copyWith(

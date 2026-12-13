@@ -20,7 +20,7 @@ import (
 
 const (
 	// Version 2 (0.1.230) scopes registrations to a session, and version 3
-	// (0.1.233) records which events each one wants. Version 4 (0.1.311)
+	// (0.1.233) records which events each one wants. Version 4 (0.1.318)
 	// adds a per-registration mute deadline. Helpers that only know
 	// an older version would drop the newer fields when they rewrite the
 	// shared file (unscoping every registration, or sending events the user
@@ -555,16 +555,20 @@ func (st *pushStore) mutate(change func(state *pushStateFile, now time.Time) boo
 }
 
 func writePushStateFile(path string, state pushStateFile) error {
+	data, err := json.MarshalIndent(state, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writePrivateStateFile(path, ".push-devices-*.json", data, os.Rename)
+}
+
+func writePrivateStateFile(path, pattern string, data []byte, publish func(string, string) error) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, pushStateDirMode); err != nil {
 		return err
 	}
 	_ = os.Chmod(dir, pushStateDirMode)
-	data, err := json.MarshalIndent(state, "", "  ")
-	if err != nil {
-		return err
-	}
-	temp, err := os.CreateTemp(dir, ".push-devices-*.json")
+	temp, err := os.CreateTemp(dir, pattern)
 	if err != nil {
 		return err
 	}
@@ -585,5 +589,5 @@ func writePushStateFile(path string, state pushStateFile) error {
 	if err := temp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tempPath, path)
+	return publish(tempPath, path)
 }

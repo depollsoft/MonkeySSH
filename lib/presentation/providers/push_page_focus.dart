@@ -3,6 +3,8 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../domain/services/push/push_event.dart';
+
 /// The connection, MonkeyMux window or native agent shown by one app page.
 typedef PushPageFocus = ({
   int hostId,
@@ -25,9 +27,18 @@ class PushPageFocusNotifier extends Notifier<PushPageFocus?> {
   PushPageFocus? build() => null;
 
   PushPageFocus? _latest;
+  bool Function(PushNavigationTarget)? _open;
+
+  /// Gives the terminal that reported this page's focus first chance to
+  /// handle a foreground notification without replacing the page.
+  bool tryOpen(PushNavigationTarget target) => _open?.call(target) ?? false;
 
   /// A build can be followed by a newer window snapshot in the same frame.
-  void report(PushPageFocus focus) {
+  void report(
+    PushPageFocus focus, {
+    bool Function(PushNavigationTarget)? onOpen,
+  }) {
+    _open = onOpen;
     if (_latest == focus) return;
     _latest = focus;
     scheduleMicrotask(() {

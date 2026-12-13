@@ -151,6 +151,120 @@ void registerDomainServicesMonkeymuxServiceTests() {
     });
 
     group('buildMonkeyMuxAttachCommand', () {
+      for (final platform in ['darwin-arm64', 'darwin-amd64']) {
+        test(
+          'signed $platform attach follows current only while it is the pinned file',
+          () async {
+            final home = await Directory.systemTemp.createTemp("mux 'home' ");
+            addTearDown(() => home.delete(recursive: true));
+            final root = '${home.path}/.monkeyssh/bin/monkeymux';
+            final slot = "signed-0.1.312-${'a' * 64}";
+            final pin = File('$root/$slot/$platform/monkeymux');
+            final current = File('$root/current/$platform/monkeymux');
+            await pin.parent.create(recursive: true);
+            await current.parent.create(recursive: true);
+            await pin.writeAsString(
+              r'''
+#!/bin/sh
+set -eu
+printf "%s\n" "$0" "$@"
+if [ -n "${MONKEYMUX_ATTACH_LOCK:-}" ]; then
+  test -d "/dev/fd/${MONKEYMUX_ATTACH_LOCK%%:*}"
+  printf "%s\n" "${MONKEYMUX_ATTACH_LOCK#*:}"
+fi
+exit 17
+'''
+                  .trimLeft(),
+            );
+            expect((await Process.run('chmod', ['700', pin.path])).exitCode, 0);
+            const launch = r"echo '$HOME' && echo $(whoami)";
+            final command = buildMonkeyMuxAttachCommand(
+              executablePath: pin.path,
+              sessionName: "work'space",
+              launchCommand: launch,
+              serverUpdatePolicy: MonkeyMuxServerUpdatePolicy.never,
+              existingOnly: true,
+            );
+
+            Future<void> expectAttach(File expected) async {
+              final result = await Process.run('/bin/sh', ['-c', command]);
+              expect(result.exitCode, 17, reason: result.stderr as String);
+              expect(result.stderr, isEmpty);
+              expect(
+                result.stdout,
+                [
+                  expected.path,
+                  'attach',
+                  '--quiet',
+                  '--existing',
+                  '--update-policy',
+                  'never',
+                  '--command',
+                  launch,
+                  "work'space",
+                  if (expected == current) slot,
+                  '',
+                ].join('\n'),
+              );
+            }
+
+            Future<void> promote() async {
+              final link = await Process.run('ln', [pin.path, current.path]);
+              expect(link.exitCode, 0, reason: link.stderr as String);
+            }
+
+            // Reuse one prepared command across promotion, a same-version
+            // rebuild (identical bytes, different inode), and rollback.
+            await promote();
+            await expectAttach(current);
+            await current.delete();
+            await pin.copy(current.path);
+            await expectAttach(pin);
+            await current.delete();
+            await expectAttach(pin);
+            final alias = await Link(current.path).create(pin.path);
+            await expectAttach(pin);
+            await alias.delete();
+            await promote();
+            await expectAttach(current);
+          },
+          skip: Platform.isWindows || !File('/bin/zsh').existsSync(),
+        );
+      }
+
+      test(
+        'offers both the current path and exact signed archive on a Mac',
+        () {
+          const root = '/Users/me/.monkeyssh/bin/monkeymux';
+          final pin = "$root/signed-0.1.312-${'a' * 64}/darwin-arm64/monkeymux";
+          final command = buildMonkeyMuxAttachCommand(
+            executablePath: pin,
+            sessionName: 'work',
+          );
+          expect(command, contains("'$pin'"));
+          expect(command, contains("'$root/current/darwin-arm64/monkeymux'"));
+          expect(command, endsWith("attach --quiet 'work'"));
+        },
+      );
+
+      test('keeps older, preview, unmanaged, and Linux attaches direct', () {
+        final signed = "signed-0.1.312-${'a' * 64}";
+        for (final path in [
+          '/home/me/.monkeyssh/bin/monkeymux/0.1.312/darwin-arm64/monkeymux',
+          "/home/me/.monkeyssh/bin/monkeymux/signed-0.1.311-${'a' * 64}/darwin-arm64/monkeymux",
+          '/opt/$signed/darwin-arm64/monkeymux',
+          '/home/me/.monkeyssh/bin/monkeymux/$signed/linux-amd64/monkeymux',
+        ]) {
+          expect(
+            buildMonkeyMuxAttachCommand(
+              executablePath: path,
+              sessionName: 'work',
+            ),
+            "'$path' attach --quiet 'work'",
+          );
+        }
+      });
+
       test('passes the force reload policy to attach', () {
         final command = buildMonkeyMuxAttachCommand(
           executablePath: '/home/me/.monkeyssh/bin/monkeymux',
@@ -416,10 +530,16 @@ void registerDomainServicesMonkeymuxServiceTests() {
         );
       });
 
-      test('allows one-shot run_command responses to reach server timeout', () {
+      test('gives slow commands and window launches longer deadlines', () {
         expect(
           monkeyMuxOneShotResponseTimeoutForTesting(const <String, Object?>{
             'type': 'run_command',
+          }),
+          const Duration(seconds: 25),
+        );
+        expect(
+          monkeyMuxOneShotResponseTimeoutForTesting(const <String, Object?>{
+            'type': 'create_window',
           }),
           const Duration(seconds: 25),
         );
@@ -1314,6 +1434,70 @@ void registerDomainServicesMonkeymuxServiceTests() {
           },
         );
       }
+
+      test('replacement probe reads the new hello and attach together', () async {
+        final client = MockSshClient();
+        final installer = _MockMonkeyMuxInstaller();
+        final session = _buildSession(client, connectionId: 8991);
+        final oldOutput = StreamController<Uint8List>();
+        final oldControl = _buildRespondingControlSession(
+          oldOutput,
+          window: _fakeWindowJson,
+        );
+        oldOutput.add(
+          Uint8List.fromList(
+            utf8.encode('{"type":"hello","status":"ok","version":"0.1.13"}\n'),
+          ),
+        );
+        final newOutput = StreamController<Uint8List>();
+        final newControl = _buildSilentControlSession(newOutput);
+        when(() => newControl.write(any())).thenAnswer((invocation) {
+          final data = invocation.positionalArguments.single as List<int>;
+          final request = jsonDecode(utf8.decode(data)) as Map<String, Object?>;
+          expect(request['type'], 'query_attach_state');
+          expect(request['clientId'], session.monkeyMuxClientId);
+          final response = jsonEncode({
+            'id': request['id'],
+            'type': 'attach_state',
+            'status': 'ok',
+            'hasForegroundClient': true,
+          });
+          newOutput.add(
+            Uint8List.fromList(
+              utf8.encode(
+                '{"type":"hello","status":"ok","version":"0.1.14"}\n$response\n',
+              ),
+            ),
+          );
+        });
+        for (final priority in [SshExecPriority.low, SshExecPriority.normal]) {
+          when(() => installer.ensureInstalled(session, priority: priority))
+              .thenAnswer((_) async => _fakeInstallation);
+        }
+        var opens = 0;
+        when(() => client.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((_) async => opens++ == 0 ? oldControl : newControl);
+        final service = MonkeyMuxService(
+          installer: installer,
+          agentSessionMetadataPeriodicRefreshInterval: Duration.zero,
+        );
+        final subscription = service
+            .watchWindowChanges(session, 'work')
+            .listen((_) {});
+        addTearDown(() async {
+          await subscription.cancel();
+          await service.clearCache(session.connectionId);
+          await oldOutput.close();
+          await newOutput.close();
+        });
+        await service.listWindows(session, 'work');
+        expect(await service.detectedVersion(session, 'work'), '0.1.13');
+        expect(await service.probeServerReplacement(session, 'work'), (
+          version: '0.1.14',
+          hasForegroundClient: true,
+        ));
+        expect(opens, 2);
+      });
 
       test('recycles a watcher without closing existing consumers', () async {
         final client = MockSshClient();
@@ -2409,9 +2593,105 @@ void registerDomainServicesMonkeymuxServiceTests() {
         },
       );
 
+      testWidgets('window edits wait until the helper replies to a launch', (
+        tester,
+      ) async {
+        final client = MockSshClient();
+        final installer = _MockMonkeyMuxInstaller();
+        final session = _buildSession(client, connectionId: 910);
+        final output = StreamController<Uint8List>();
+        final control = _buildSilentControlSession(output);
+        final requests = <String, Object?>{};
+        when(() => installer.ensureInstalled(session))
+            .thenAnswer((_) async => _fakeInstallation);
+        when(() => client.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((_) async => control);
+        when(() => control.write(any())).thenAnswer((invocation) {
+          final data = invocation.positionalArguments.single as List<int>;
+          final request = jsonDecode(utf8.decode(data)) as Map<String, Object?>;
+          requests[request['type']! as String] = request['id'];
+        });
+        final service = MonkeyMuxService(
+          installer: installer,
+          agentSessionMetadataPeriodicRefreshInterval: Duration.zero,
+        )..watchWindowChanges(session, 'work');
+
+        void respond(String command, String type) {
+          expect(requests, contains(command));
+          final line = jsonEncode({'id': requests[command], 'type': type});
+          output.add(utf8.encode('$line\n'));
+        }
+
+        final launch = service.createWindow(session, 'work');
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 1));
+        final selection = service.selectWindow(session, 'work', 0);
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 8));
+        final check = service.listWindows(session, 'work');
+        await tester.pump();
+        respond('list_windows', 'window_list');
+        await tester.pump();
+        await check;
+        await tester.pump(const Duration(seconds: 3));
+        respond('create_window', 'window_created');
+        await tester.pump();
+        await launch;
+        respond('select_window', 'window_selected');
+        await tester.pump();
+        await selection;
+        verifyNever(control.close);
+
+        // A caller giving up on a second launch doesn't cancel the helper's
+        // work. The next edit may still queue behind it on the live channel.
+        final timeout = expectLater(
+          service.createWindow(session, 'work'),
+          throwsA(isA<TimeoutException>()),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 20));
+        final refresh = service.listWindows(session, 'work');
+        await tester.pump();
+        respond('list_windows', 'window_list');
+        await tester.pump();
+        await refresh;
+        await tester.pump(const Duration(seconds: 5));
+        await timeout;
+        final lateEdit = service.selectWindow(session, 'work', 0);
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 11));
+        respond('create_window', 'window_created');
+        await tester.pump();
+        // The helper can still have the selection queued after acknowledging
+        // creation. Requests behind that edit also need the launch deadline.
+        final replay = service.replayActiveWindow(session, 'work');
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 11));
+        respond('select_window', 'window_selected');
+        respond('replay_active_window', 'window_replayed');
+        await tester.pump();
+        await lateEdit;
+        expect(await replay, isTrue);
+        verifyNever(control.close);
+
+        // Once every reply arrives, new edits use ten seconds again.
+        final ordinaryEdit = expectLater(
+          service.selectWindow(session, 'work', 0),
+          throwsA(isA<TimeoutException>()),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 10));
+        await ordinaryEdit;
+
+        await tester.runAsync(() async {
+          await output.close();
+          await service.clearCache(910);
+        });
+      });
+
       test(
-        'normal-priority run_command timeout keeps a live control channel and '
-        'active ACP streams',
+        'normal-priority commands, launches and queued edits preserve active '
+        'ACP streams on timeout',
         () async {
           final client = MockSshClient();
           final installer = _MockMonkeyMuxInstaller();
@@ -2476,15 +2756,22 @@ void registerDomainServicesMonkeymuxServiceTests() {
             isTrue,
           );
 
-          // Normal-priority run_command stalls while the channel keeps
-          // receiving other traffic.
-          final slowCommand = service.runClientCommand(
-            session,
-            'work',
-            'pbpaste',
+          // An edit can time out after its launch has already timed out.
+          // Window lists and the native chat still share a live channel.
+          final commandTimeout = expectLater(
+            service.runClientCommand(session, 'work', 'pbpaste'),
+            throwsA(isA<TimeoutException>()),
+          );
+          final createTimeout = expectLater(
+            service.createWindow(session, 'work'),
+            throwsA(isA<TimeoutException>()),
+          );
+          final editTimeout = expectLater(
+            service.selectWindow(session, 'work', 0),
+            throwsA(isA<TimeoutException>()),
           );
           final listFuture = service.listWindows(session, 'work');
-          for (var turn = 0; turn < 100 && requests.length < 4; turn++) {
+          for (var turn = 0; turn < 100 && requests.length < 6; turn++) {
             await Future<void>.value();
           }
           _respondToWindowListRequest(
@@ -2494,7 +2781,15 @@ void registerDomainServicesMonkeymuxServiceTests() {
           );
           expect(await listFuture, hasLength(1));
 
-          await expectLater(slowCommand, throwsA(isA<TimeoutException>()));
+          await commandTimeout;
+          await createTimeout;
+          await editTimeout;
+          // Let a recycled channel deliver onDone to the chat listener.
+          await Future<void>.delayed(Duration.zero);
+          expect(
+            requests.where((r) => r['type'] == 'create_window'),
+            hasLength(1),
+          );
           expect(acpClosed, isFalse);
           verifyNever(controlSession.close);
 
@@ -3378,6 +3673,106 @@ void registerDomainServicesMonkeymuxServiceTests() {
         expect(commands.first, startsWith('powershell '));
         expect(commands.last, '"$winNewer" set-orchestrator-mcp off');
       });
+    });
+
+    group('MonkeyMux window recovery', () {
+      final token = 'a' * 24;
+      const installation = MonkeyMuxInstallation(
+        executablePath: '/tmp/monkey mux',
+        platform: 'linux-amd64',
+        version: '0.1.316',
+      );
+
+      test('probes only new helpers and ignores profile output', () async {
+        final client = MockSshClient();
+        final session = _buildSession(client, connectionId: 930);
+        final service = MonkeyMuxService(installer: _MockMonkeyMuxInstaller());
+        final commands = <String>[];
+        when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
+          invocation,
+        ) async {
+          commands.add(invocation.positionalArguments.single as String);
+          return _buildOutputSession(
+            'welcome\n{banner}\n{"token":"$token","windows":1,"agents":1, '
+            '"preview":[{"name":"work","active":true,"tool":"claude"}]}\r\n',
+          );
+        });
+        expect(
+          await service.recoveryOffer(
+            session,
+            const MonkeyMuxInstallation(
+              executablePath: '/tmp/monkeymux',
+              platform: 'linux-amd64',
+              version: '0.1.315',
+            ),
+            'work',
+          ),
+          isNull,
+        );
+        expect(commands, isEmpty);
+        final offer = await service.recoveryOffer(
+          session,
+          installation,
+          'my work',
+        );
+        expect(offer?.token, token);
+        expect(offer?.windows, 1);
+        expect(offer?.agents, 1);
+        expect(offer?.preview.single, (
+          name: 'work',
+          active: true,
+          tool: AgentLaunchTool.claudeCode,
+        ));
+        expect(commands.single, "'/tmp/monkey mux' recovery-info 'my work'");
+      });
+
+      test(
+        'distinguishes no recovery from incomplete or invalid offers',
+        () async {
+          final client = MockSshClient();
+          final session = _buildSession(client, connectionId: 931);
+          final service = MonkeyMuxService(
+            installer: _MockMonkeyMuxInstaller(),
+          );
+          const row = '"preview":[{"name":"work","active":true,"tool":""}]';
+          when(() => client.execute(any(), pty: any(named: 'pty')))
+              .thenAnswer((_) async => _buildOutputSession('null\n'));
+          expect(
+            await service.recoveryOffer(session, installation, 'work'),
+            isNull,
+          );
+          for (final response in [
+            '',
+            'banner only',
+            '{"token":"$token","windows":0,"agents":0,$row}',
+            '{"token":"$token","windows":1,"agents":2,$row}',
+            '{"token":"unsafe&","windows":1,"agents":0,$row}',
+            '{"token":"$token","windows":1,"agents":0,"preview":[{}]}',
+          ]) {
+            when(() => client.execute(any(), pty: any(named: 'pty')))
+                .thenAnswer((_) async => _buildOutputSession(response));
+            await expectLater(
+              service.recoveryOffer(session, installation, 'work'),
+              throwsA(isA<MonkeyMuxInstallException>()),
+            );
+          }
+          when(() => client.execute(any(), pty: any(named: 'pty')))
+              .thenThrow(const SocketException('closed'));
+          await expectLater(
+            service.recoveryOffer(session, installation, 'work'),
+            throwsA(isA<SocketException>()),
+          );
+          expect(
+            () => buildMonkeyMuxAttachCommand(
+              executablePath: 'monkeymux',
+              sessionName: 'work',
+              recovery: (token: 'unsafe&', restore: true),
+              windows: true,
+            ),
+            throwsFormatException,
+          );
+        },
+      );
     });
 
     group('MonkeyMuxService.installedHelperVersion', () {

@@ -748,13 +748,14 @@ void main() {
       );
     });
 
-    testWidgets('choosing MonkeyMux names the session after the label', (
+    testWidgets('choosing MonkeyMux names the workspace after the label', (
       tester,
     ) async {
       await _pumpHostCreateScreen(tester);
       await _fillRequiredHostFields(tester);
       await _selectStartupMode(tester, 'MonkeyMux');
       final session = find.byKey(const Key('host-tmux-session-field'));
+      expect(find.text('MonkeyMux workspace name'), findsOneWidget);
       expect(
         tester.widget<TextFormField>(session).controller!.text,
         'new-host',
@@ -779,7 +780,7 @@ void main() {
       expect(tester.widget<TextFormField>(session).controller!.text, 'mine');
     });
 
-    testWidgets('the suggested session follows the destination too', (
+    testWidgets('the suggested workspace follows the destination too', (
       tester,
     ) async {
       // The saved host uses `new-host` on imported.example.com:22.
@@ -845,7 +846,7 @@ void main() {
     });
 
     testWidgets('Use MonkeyMux switches a plain-shell host and names its '
-        'session', (tester) async {
+        'workspace', (tester) async {
       await _pumpHostCreateScreen(tester);
       await _fillRequiredHostFields(tester);
       final use = find.byKey(const ValueKey('host-notify-use-monkeymux'));
@@ -1377,7 +1378,7 @@ void main() {
           const Key('host-agent-mux-backend-field'),
         );
         expect(backendField, findsOneWidget);
-        expect(find.text('MonkeyMux session (optional)'), findsOneWidget);
+        expect(find.text('MonkeyMux workspace (optional)'), findsOneWidget);
         expect(
           find.byKey(const Key('host-agent-disable-status-bar-checkbox')),
           findsNothing,
@@ -1657,9 +1658,7 @@ void main() {
       );
     });
 
-    testWidgets('requires a session before saving a worktree preset', (
-      tester,
-    ) async {
+    testWidgets('requires a workspace for a worktree preset', (tester) async {
       final fixture = HostEditFixture(
         host: _testHost(
           id: 1,
@@ -1691,10 +1690,10 @@ void main() {
         ],
       );
 
-      // The session reads as required, above the worktree switch that
+      // The workspace reads as required, above the worktree switch that
       // needs it, before any save attempt.
-      expect(find.text('MonkeyMux session'), findsOneWidget);
-      expect(find.text('MonkeyMux session (optional)'), findsNothing);
+      expect(find.text('MonkeyMux workspace'), findsOneWidget);
+      expect(find.text('MonkeyMux workspace (optional)'), findsNothing);
       expect(
         find.text(
           'Required for worktree launches, so reconnecting returns to the '
