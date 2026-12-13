@@ -96,22 +96,27 @@ class _HostAlertTileState extends ConsumerState<_HostAlertTile> {
   // indistinguishable Undo actions behind other hosts or agent requests.
   ({HostNotificationPrefs before, HostNotificationPreset? after})? _undo;
 
-  // Agent launch presets override the host's ordinary startup session.
-  HostSessionKind _sessionKind(HostAgentBadgePreferences? agent) {
-    final RemoteMuxBackend backend;
-    if (agent != null && agent.toolName != null) {
-      final presetBackend = agent.muxBackend;
-      if (presetBackend == null) return HostSessionKind.shell;
-      backend = presetBackend;
-    } else {
-      if (host.tmuxSessionName?.trim().isNotEmpty != true) {
-        return HostSessionKind.shell;
-      }
-      backend = resolveRemoteMuxBackendForStartup(
-        storedBackend: host.remoteMuxBackend,
-        tmuxExtraFlags: host.tmuxExtraFlags,
-      );
+  // Use the configured launch preset directly. Tools such as OpenClaw
+  // can open a workspace without advertising discoverable sessions.
+  HostSessionKind _sessionKind() {
+    final presetKind = ref.watch(
+      agentLaunchPresetMapProvider.select((presets) {
+        final preset = presets.value?[host.id.toString()];
+        if (preset == null) return null;
+        if (!preset.usesMuxSession) return HostSessionKind.shell;
+        return preset.usesTmuxSession
+            ? HostSessionKind.tmux
+            : HostSessionKind.monkeyMux;
+      }),
+    );
+    if (presetKind != null) return presetKind;
+    if (host.tmuxSessionName?.trim().isNotEmpty != true) {
+      return HostSessionKind.shell;
     }
+    final backend = resolveRemoteMuxBackendForStartup(
+      storedBackend: host.remoteMuxBackend,
+      tmuxExtraFlags: host.tmuxExtraFlags,
+    );
     return backend == RemoteMuxBackend.tmux
         ? HostSessionKind.tmux
         : HostSessionKind.monkeyMux;
@@ -120,8 +125,7 @@ class _HostAlertTileState extends ConsumerState<_HostAlertTile> {
   @override
   Widget build(BuildContext context) {
     final undo = _undo;
-    final agent = ref.watch(hostAgentBadgePreferencesProvider(host.id));
-    final sessionKind = _sessionKind(agent.value);
+    final sessionKind = _sessionKind();
     final prefs = HostNotificationPrefs.fromHost(host);
     final summary = switch (sessionKind) {
       HostSessionKind.monkeyMux => prefs.presetLabel,

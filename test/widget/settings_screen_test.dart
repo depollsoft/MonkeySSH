@@ -17,7 +17,11 @@ import 'package:monkeyssh/app/routes.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/models/agent_catalog.dart';
+import 'package:monkeyssh/domain/models/agent_launch_preset.dart'
+    show AgentLaunchPreset;
 import 'package:monkeyssh/domain/models/monetization.dart';
+import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
+import 'package:monkeyssh/domain/services/agent_launch_preset_service.dart';
 import 'package:monkeyssh/domain/services/auth_service.dart';
 import 'package:monkeyssh/domain/services/background_ssh_service.dart';
 import 'package:monkeyssh/domain/services/monetization_service.dart';
@@ -1103,6 +1107,41 @@ void main() {
         await tester.pumpAndSettle();
       }
     });
+
+    testWidgets(
+      'OpenClaw uses its configured workspace without session discovery',
+      (tester) async {
+        final db = AppDatabase.forTesting(NativeDatabase.memory());
+        addTearDown(db.close);
+        final id = await db
+            .into(db.hosts)
+            .insert(
+              HostsCompanion.insert(
+                label: 'Dev box',
+                hostname: 'dev.example',
+                username: 'demo',
+              ),
+            );
+        await AgentLaunchPresetService(SettingsService(db)).setPresetForHost(
+          id,
+          const AgentLaunchPreset(
+            tool: AgentLaunchTool.openclaw,
+            tmuxSessionName: 'work',
+            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+          ),
+        );
+        await _pumpSettingsScreen(tester, db: db);
+        await _openCategory(tester, SettingsCategory.notifications);
+        await tester.tap(find.text('Dev box'));
+        await tester.pumpAndSettle();
+        expect(find.text('Only when you need me'), findsOneWidget);
+        await tester.ensureVisible(find.text('Customize'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Customize').hitTestable());
+        await tester.pumpAndSettle();
+        expect(find.text('Window alerts'), findsOneWidget);
+      },
+    );
 
     testWidgets('host presets and mute work without enabling push', (
       tester,

@@ -1773,11 +1773,7 @@ func (s *muxServer) raisePush(windowID string, kind string, chat pushNativeChat,
 			}
 		}
 	}
-	type admittedDevice struct {
-		record pushDeviceRecord
-		alerts pushAlertCategories
-	}
-	admitted := make([]admittedDevice, 0, len(devices))
+	admitted := make([]pushDeviceRecord, 0, len(devices))
 	for _, device := range pushRecipients(devices, kind, alerts, now) {
 		if notifier.attendingLocked(device.DeviceID, windowID, chat, view, now) ||
 			(kind == pushKindAlert && notifier.alertRedundantLocked(device, windowID, view, now)) {
@@ -1791,7 +1787,7 @@ func (s *muxServer) raisePush(windowID string, kind string, chat pushNativeChat,
 				windowID: windowID,
 				chat:     chat,
 				kind:     kind,
-				alerts:   wanted,
+				alerts:   alerts,
 				at:       now,
 			})
 			continue
@@ -1807,13 +1803,13 @@ func (s *muxServer) raisePush(windowID string, kind string, chat pushNativeChat,
 			notifier.forgetStatusLocked(device.DeviceID, windowID, kind, now)
 			continue
 		}
-		admitted = append(admitted, admittedDevice{device, wanted})
+		admitted = append(admitted, device)
 	}
 	notifier.mu.Unlock()
 
-	for _, entry := range admitted {
+	for _, device := range admitted {
 		request := kind == pushKindAlert && view.blocked[windowID] != ""
-		job, err := buildPushJob(entry.record, salt, view.session, windowID, chat, view.agents[windowID], view.titles[windowID], kind, entry.alerts, request, now, devices...)
+		job, err := buildPushJob(device, salt, view.session, windowID, chat, view.agents[windowID], view.titles[windowID], kind, alerts, request, now, devices...)
 		if err != nil {
 			continue
 		}
@@ -2125,8 +2121,10 @@ func buildPushJob(
 	if err != nil {
 		return pushJob{}, err
 	}
-	// An alert says whether it was a bell, a program's notification, or
-	// both, so the app can honour each of the host's switches on its own.
+	// Each saved alias chooses independently from the original event.
+	// Narrow only the categories sealed into this alias's payload.
+	sourceAlerts := alerts
+	alerts = device.wantedAlerts(sourceAlerts)
 	var alertNames []string
 	if alerts&pushAlertBell != 0 {
 		alertNames = append(alertNames, pushEventBell)
@@ -2171,13 +2169,13 @@ func buildPushJob(
 		for _, alias := range aliases {
 			if alias.DeviceID != device.DeviceID || alias.HostRef == device.HostRef ||
 				alias.SessionKey != device.SessionKey || alias.MutedUntilMs > now.UnixMilli() ||
-				!alias.wantsEvent(kind, alerts) {
+				!alias.wantsEvent(kind, sourceAlerts) {
 				continue
 			}
 			// The reference is inside the ciphertext. Never relabel a
 			// sealed message or send it through a newly acquired alias.
 			alternate, err := buildPushJob(alias, salt, session, windowID, chat, agent, title,
-				kind, alias.wantedAlerts(alerts), request, now)
+				kind, sourceAlerts, request, now)
 			if err == nil {
 				job.alternates = append(job.alternates, alternate)
 			}
@@ -2607,7 +2605,11 @@ func (s *muxServer) flushPushDeferred() {
 	}
 
 	notifier.mu.Lock()
-	due := make([]pushDeferred, 0)
+	type admittedEvent struct {
+		event  pushDeferred
+		record pushDeviceRecord
+	}
+	admitted := make([]admittedEvent, 0)
 	kept := notifier.deferred[:0]
 	for _, event := range notifier.deferred {
 		if now.Sub(event.at) > pushDeferWindow {
@@ -2616,21 +2618,16 @@ func (s *muxServer) flushPushDeferred() {
 		if _, closed := notifier.closedWindows[event.windowID]; closed {
 			continue
 		}
-		if notifier.coveredLocallyLocked(allDevices, event.deviceID, event.kind, event.chat.BridgeID, event.alerts, view, now) {
+		record, ok := recipient(event)
+		if !ok {
+			continue
+		}
+		wanted := record.wantedAlerts(event.alerts)
+		if notifier.coveredLocallyLocked(allDevices, event.deviceID, event.kind, event.chat.BridgeID, wanted, view, now) {
 			kept = append(kept, event)
 			continue
 		}
-		due = append(due, event)
-	}
-	notifier.deferred = kept
-	type admittedEvent struct {
-		event  pushDeferred
-		record pushDeviceRecord
-	}
-	admitted := make([]admittedEvent, 0, len(due))
-	for _, event := range due {
-		record, ok := recipient(event)
-		if !ok || notifier.attendingLocked(event.deviceID, event.windowID, event.chat, view, now) {
+		if notifier.attendingLocked(event.deviceID, event.windowID, event.chat, view, now) {
 			continue
 		}
 		if event.kind == pushKindAlert && notifier.alertRedundantLocked(record, event.windowID, view, now) {
@@ -2642,6 +2639,7 @@ func (s *muxServer) flushPushDeferred() {
 		}
 		admitted = append(admitted, admittedEvent{event, record})
 	}
+	notifier.deferred = kept
 	notifier.mu.Unlock()
 
 	for _, entry := range admitted {

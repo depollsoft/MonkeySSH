@@ -755,3 +755,38 @@ func TestPushAttentionFailuresStillCoalesce(t *testing.T) {
 		t.Fatalf("after coalescing expired: %d attempts", got)
 	}
 }
+
+func TestPushQueuedCombinedAlertPreservesOtherAliasCategory(t *testing.T) {
+	h := newPushTestHarness(t)
+	bells := newPushTestDevice(t, 1)
+	notices := bells
+	notices.record.HostRef = "notice-only"
+	h.registerEvents(t, notices, pushTestEvents(pushEventNotice))
+	h.clock.Advance(time.Second)
+	h.registerEvents(t, bells, pushTestEvents(pushEventBell))
+
+	h.notifier.posts = make(chan struct{}, 1)
+	h.notifier.posts <- struct{}{}
+	h.server.raisePushAlert("@2", pushAlertBell|pushAlertNotice)
+	request := pushTestRegisterRequest(bells)
+	request.Push.Events = pushTestEvents()
+	request.Push.ResumeEvents = pushTestEvents(pushEventBell)
+	request.Push.MuteForMs = time.Minute.Milliseconds()
+	reply := h.control(t, request)
+	<-h.notifier.posts
+	h.notifier.inflight.Wait()
+	sent := h.endpoint.received()
+	if reply.Type != "push_registered" || len(sent) != 1 {
+		t.Fatalf("mute result %q, got %d alerts, want one", reply.Type, len(sent))
+	}
+	var event struct {
+		HostRef string
+		Alert   []string
+	}
+	if err := json.Unmarshal(openPushPayloadForTest(t, notices.private, sent[0].Payload), &event); err != nil {
+		t.Fatal(err)
+	}
+	if event.HostRef != notices.record.HostRef || !slices.Equal(event.Alert, []string{pushEventNotice}) {
+		t.Fatalf("expected only the surviving alias's notice, got %+v", event)
+	}
+}
