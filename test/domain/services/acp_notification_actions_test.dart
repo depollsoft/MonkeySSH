@@ -7,6 +7,7 @@ import 'package:drift/native.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/models/acp_peer.dart';
@@ -22,6 +23,7 @@ import 'package:monkeyssh/domain/services/agent_notification_privacy.dart';
 import 'package:monkeyssh/domain/services/app_permission_service.dart';
 import 'package:monkeyssh/domain/services/local_notification_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_service.dart';
+import 'package:monkeyssh/domain/services/push/push_background_message.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 
 import '../../helpers/acp_test_fakes.dart';
@@ -109,6 +111,8 @@ void main() {
         contains('!lock.isKeyguardLocked && !lock.isDeviceLocked'),
       );
       expect(source, contains('PendingIntent.FLAG_ONE_SHOT'));
+      expect(source, contains('.notify(reference, id, builder.build())'));
+      expect(source, contains('it.tag == reference'));
       expect(source, isNot(contains('PendingIntent.FLAG_UPDATE_CURRENT')));
       expect(source, isNot(contains('.extras.putString("payload"')));
     },
@@ -136,6 +140,7 @@ void main() {
       late bool authEnabled;
       late bool authKnownOff;
       late bool unlocked;
+      List<Map<String, Object?>>? visible;
       late bool connected;
       late bool allowed;
       late bool nativeActions;
@@ -161,6 +166,8 @@ void main() {
           quickReply: true,
         );
         authKnownOff = unlocked = connected = allowed = nativeActions = true;
+        FlutterSecureStorage.setMockInitialValues({});
+        visible = null;
         shown = [];
         opened = [];
         updates = [];
@@ -173,7 +180,7 @@ void main() {
           ..setMockMethodCallHandler(_plugin, (call) async {
             if (call.method == 'getNotificationAppLaunchDetails') return launch;
             if (call.method == 'getActiveNotifications') {
-              return shown.isEmpty ? [] : [shown.last];
+              return visible ?? (shown.isEmpty ? [] : [shown.last]);
             }
             if (call.method == 'cancel') updates.add(call);
             if (call.method == 'show') shown.add(call.arguments as Map);
@@ -1076,6 +1083,78 @@ void main() {
             expect(agent.responses, isEmpty);
           },
         );
+
+        for (final native in [true, false]) {
+          test(
+            'Android tag survives restart and only its exact alert clears, native = $native',
+            () async {
+              nativeActions = native;
+              await question();
+              final original = latest();
+              final slot = acpNotificationIdFor(original);
+              Map<String, Object?> tagOnly(AcpNotificationPayload p) => {
+                'id': slot,
+                'tag': p.requestRef,
+                'channelId': acpNotificationChannelId,
+              };
+              visible = [tagOnly(original)];
+              final restarted = LocalNotificationService();
+              addTearDown(restarted.dispose);
+              final first = await restarted.deliveredNotifications();
+              expect(first.single.payload, original.encode());
+              final active = await activeNotificationsWithRoutes(
+                FlutterLocalNotificationsPlugin(),
+              );
+              final matched = await matchingActiveNotificationsForClear(
+                active,
+                PushNotificationClearRequest(
+                  hostRef: 'fake',
+                  hostId: key.hostId,
+                  sessionName: 'work',
+                  windowId: '@7',
+                  bridgeId: key.bridgeId,
+                  timestamp: DateTime.now(),
+                  seed: Uint8List(32),
+                ),
+              );
+              expect(matched.single.tag, original.requestRef);
+              final stored = await const FlutterSecureStorage().readAll();
+              expect(
+                stored.values.any((value) => value.contains('Which color')),
+                isFalse,
+              );
+              await question(id: 'replacement');
+              final replacement = latest();
+              expect(replacement.requestRef, isNot(original.requestRef));
+              expect(
+                updates.where((c) => c.method == 'cancel').last.arguments,
+                containsPair('tag', original.requestRef),
+              );
+              visible = [tagOnly(replacement)];
+              expect(
+                await restarted.removeDeliveredNotifications(first),
+                isEmpty,
+              );
+              final current = await activeNotificationsWithRoutes(
+                FlutterLocalNotificationsPlugin(),
+              );
+              expect(
+                confirmedActiveNotificationsForClear(matched, current),
+                isEmpty,
+              );
+              final second = await restarted.deliveredNotifications();
+              expect(second.single.payload, replacement.encode());
+              expect(
+                await restarted.removeDeliveredNotifications(second),
+                hasLength(1),
+              );
+              expect(
+                updates.last.arguments,
+                containsPair('tag', replacement.requestRef),
+              );
+            },
+          );
+        }
 
         test(
           'legacy plugin removes only the original delivered request',

@@ -951,3 +951,9 @@ A fresh push_register for a saved host and workspace can include questionGrant, 
 Only an unambiguous native `elicitation/create` with one required plain string and a complete question of at most 96 characters from the supported English vocabulary qualifies. Questions must begin with What, Which, How, Where or When. Yes-or-no prompts can resemble permission requests and stay private. The bridge checks the original event sequence, generation, fork reference, age, pending status and enrolled recipient, then seals the event directly to the registered public key. The workspace process gets ciphertext, never question text in status, metadata, diagnostic output or persistent registration records. The v1 envelope can carry requestSequence for navigation, and for eligible input events only, question, asked (original Unix seconds) and questionGrant. No partial or truncated questions. Devices fall back to private presentation after five minutes. The existing 3072-character payload and 4096-byte request limits stand. Relay configuration and generic alert text are unchanged.
 
 A push never answers. A tap routes to the exact bridge, fork and original sequence after authentication. Replayed sequences support review only. Quick replies additionally require an unlocked device, no app lock, the current host preference, the original live responder and a sequenced_answer writer. The bridge checks the output sequence and ID under the request claim lock. A lost connection never retries the answer. Permissions always require in-app review.
+
+On Android the OS notification tag is the opaque request reference. The app
+keeps the matching navigation identifiers in encrypted device storage so the
+background engine can clear a closed window even after a restart. The next
+post prunes dismissed entries. The index contains no question or answer and
+cannot authorize a reply. Cleanup checks both the slot and the reference.

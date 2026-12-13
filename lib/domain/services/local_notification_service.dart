@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 import '../models/tmux_state.dart';
 import 'acp_notification_buttons.dart';
@@ -13,6 +14,7 @@ import 'diagnostics_log_service.dart';
 import 'push/push_notification_service.dart'
     show pushAgentAttentionChannelId, pushAgentUpdatesChannelId;
 import 'push/push_tap_payload.dart';
+import 'serial_task_queue.dart';
 import 'terminal_notification.dart';
 
 /// Local notification channel used for tmux activity alerts.
@@ -431,17 +433,102 @@ bool isPushNotification(ActiveNotification notification) =>
 
 /// Of [slots], the ones holding a notification the app raised itself, which
 /// a push may clear; a push in one stays (see `PushNotificationPost`).
-List<int> localNotificationSlots(
+List<ActiveNotification> localNotificationSlots(
   Iterable<ActiveNotification> active,
   Iterable<int> slots,
 ) => [
-  for (final slot in slots)
-    if (active.any(
-      (notification) =>
-          notification.id == slot && !isPushNotification(notification),
-    ))
-      slot,
+  for (final notification in active)
+    if (slots.contains(notification.id) && !isPushNotification(notification))
+      notification,
 ];
+
+// The Android plugin lists tags but omits tap payloads. Only the random
+// reference is visible to listeners. Both engines can recover the route
+// from device storage, never the question, response or authority to answer.
+const _routeStore = FlutterSecureStorage();
+const _routeKey = 'monkeyssh_acp_delivered_v1';
+final _androidPosts = SerialTaskQueue();
+final _requestTag = RegExp(r'^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$');
+
+Future<Map<String, String>> _requestRoutes() async {
+  final stored = await _routeStore.read(key: _routeKey);
+  if (stored == null) return {};
+  final routes = jsonDecode(stored) as Map<String, Object?>;
+  return routes.cast<String, String>();
+}
+
+/// Recovers only verified routes for the exact currently visible (id, tag).
+/// Never consult this index to select or authorize a response.
+Future<List<ActiveNotification>> activeNotificationsWithRoutes(
+  FlutterLocalNotificationsPlugin plugin,
+) async {
+  final active = await plugin.getActiveNotifications();
+  if (defaultTargetPlatform != TargetPlatform.android ||
+      !active.any((a) => a.tag != null && a.payload == null)) {
+    return active;
+  }
+  try {
+    final routes = await _requestRoutes();
+    return active.map((item) {
+      final tag = item.tag;
+      if (tag == null || item.payload != null || isPushNotification(item)) {
+        return item;
+      }
+      final route = AcpNotificationPayload.decode(routes[tag]);
+      if (route == null ||
+          route.requestRef != tag ||
+          acpNotificationIdFor(route) != item.id) {
+        return item;
+      }
+      return ActiveNotification(
+        id: item.id,
+        tag: tag,
+        channelId: item.channelId,
+        payload: route.encode(),
+      );
+    }).toList();
+  } on Object {
+    return active;
+  }
+}
+
+// Only the app engine adds requests. Serialize posts and prune dismissed
+// entries on the next post. Capture superseded tags BEFORE posting so cleanup
+// of an older alert can never cancel a newer one, even after process death.
+Future<List<String>> _rememberAndroidRequest(
+  FlutterLocalNotificationsPlugin plugin,
+  int id,
+  String payload,
+) async {
+  final route = AcpNotificationPayload.decode(payload);
+  final tag = route?.requestRef;
+  if (route == null || tag == null || acpNotificationIdFor(route) != id) {
+    return [];
+  }
+  final superseded = <String>[];
+  try {
+    final active = await plugin.getActiveNotifications();
+    final visible = <String>{};
+    for (final item in active) {
+      final previous = item.tag;
+      if (previous == null ||
+          !_requestTag.hasMatch(previous) ||
+          item.channelId != null &&
+              item.channelId != acpNotificationChannelId) {
+        continue;
+      }
+      visible.add(previous);
+      if (item.id == id && previous != tag) superseded.add(previous);
+    }
+    final routes = await _requestRoutes();
+    routes.removeWhere((key, _) => !visible.contains(key));
+    routes[tag] = route.encode();
+    await _routeStore.write(key: _routeKey, value: jsonEncode(routes));
+  } on Object {
+    // Failure to index a private alert cannot authorize a cleanup by id.
+  }
+  return superseded;
+}
 
 /// A notification slot for one multiplexer window. A window has two, as its
 /// pushes do (see MonkeyMux's collapse key): one for a request its program
@@ -737,10 +824,7 @@ class AcpNotificationPayload {
           final int value when value > 0 => value,
           _ => null,
         },
-        requestRef:
-            requestRef is String &&
-                RegExp(r'^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$')
-                    .hasMatch(requestRef)
+        requestRef: requestRef is String && _requestTag.hasMatch(requestRef)
             ? requestRef
             : null,
         hostId: hostId,
@@ -1349,7 +1433,7 @@ class LocalNotificationService {
     if (!listsDelivered || !await initialize()) return const [];
     final delivered = <DeliveredNotification>[];
     try {
-      for (final active in await _plugin.getActiveNotifications()) {
+      for (final active in await activeNotificationsWithRoutes(_plugin)) {
         final id = active.id;
         final payload = active.payload;
         if (id == null || payload == null || payload.isEmpty) continue;
@@ -1406,7 +1490,7 @@ class LocalNotificationService {
             try {
               // A newer notification may have taken this id since the list
               // was read; that one is about something else.
-              final active = await _plugin.getActiveNotifications();
+              final active = await activeNotificationsWithRoutes(_plugin);
               if (!active.any(notification._isStill)) return;
               await _plugin.cancel(id: id, tag: notification._tag);
               removed.add(notification);
@@ -1503,20 +1587,26 @@ class LocalNotificationService {
     Future<bool> Function()? canPreview,
     String? subtitle,
     AcpNotificationButtons? buttons,
-  }) => _showNotification(
-    notificationId: notificationId,
-    title: title,
-    body: body,
-    payload: payload.encode(),
-    acpButtons: buttons,
-    preview: preview,
-    canPreview: canPreview,
-    details: _alertDetails(
-      _acpNotificationChannel,
-      subtitle: subtitle,
-      buttons: buttons,
-    ),
-  );
+  }) {
+    Future<bool> post() => _showNotification(
+      notificationId: notificationId,
+      title: title,
+      body: body,
+      payload: payload.encode(),
+      acpButtons: buttons,
+      preview: preview,
+      canPreview: canPreview,
+      details: _alertDetails(
+        _acpNotificationChannel,
+        subtitle: subtitle,
+        buttons: buttons,
+      ),
+    );
+
+    return defaultTargetPlatform == TargetPlatform.android && buttons != null
+        ? _androidPosts.run(post)
+        : post();
+  }
 
   NotificationDetails _alertDetails(
     AndroidNotificationChannel channel, {
@@ -1572,6 +1662,21 @@ class LocalNotificationService {
     if (!await _requestNotificationPermission(allowSound: allowSound)) {
       return false;
     }
+    final superseded =
+        defaultTargetPlatform == TargetPlatform.android && acpButtons != null
+        ? await _rememberAndroidRequest(_plugin, notificationId, payload)
+        : const <String>[];
+    Future<bool> posted() async {
+      for (final tag in superseded) {
+        try {
+          await _plugin.cancel(id: notificationId, tag: tag);
+        } on Object {
+          // This notification was posted. Never retry with different controls.
+        }
+      }
+      return true;
+    }
+
     final display = preview != null && await canPreview?.call() == true
         ? preview
         : null;
@@ -1593,7 +1698,7 @@ class LocalNotificationService {
               'answers': {for (final a in safeButtons!.answers) a.id: a.label},
             }) ==
             true) {
-          return true;
+          return await posted();
         }
       } on MissingPluginException {
         // Fall through to Open.
@@ -1619,7 +1724,7 @@ class LocalNotificationService {
               ),
         payload: payload,
       );
-      return true;
+      return await posted();
     } on MissingPluginException {
       // Widget and unit tests don't register platform notification plugins.
       return false;

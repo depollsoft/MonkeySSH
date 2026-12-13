@@ -357,12 +357,12 @@ Future<void> _clearWithPlugin(PushNotificationClearRequest request) async {
         android: AndroidInitializationSettings('ic_notification_monkey'),
       ),
     );
-    final active = await plugin.getActiveNotifications();
+    final active = await activeNotificationsWithRoutes(plugin);
     final matched = await matchingActiveNotificationsForClear(active, request);
     if (matched.isEmpty) return;
     // Revalidate immediately before cancelling each notification so a newer
     // push that took the same (id, tag) during decryption stays.
-    final latest = await plugin.getActiveNotifications();
+    final latest = await activeNotificationsWithRoutes(plugin);
     for (final notification in confirmedActiveNotificationsForClear(
       matched,
       latest,
@@ -398,8 +398,8 @@ Future<void> _postWithPlugin(PushNotificationPost post) async {
     if (post.replaces.isNotEmpty) {
       try {
         final active = await plugin.getActiveNotifications();
-        for (final id in localNotificationSlots(active, post.replaces)) {
-          await plugin.cancel(id: id);
+        for (final slot in localNotificationSlots(active, post.replaces)) {
+          await plugin.cancel(id: slot.id!, tag: slot.tag);
         }
       } on PlatformException {
         // Without the list, leave the other slot as it is.

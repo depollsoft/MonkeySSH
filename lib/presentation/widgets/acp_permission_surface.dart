@@ -98,6 +98,8 @@ final class AcpWritePermissionPrompt extends AcpPermissionPrompt {
     required this.contentBytes,
     required this.onApprove,
     required this.onReject,
+    this.fullPath,
+    this.locationLine,
     this.owner,
     this.revealContent,
   });
@@ -110,6 +112,12 @@ final class AcpWritePermissionPrompt extends AcpPermissionPrompt {
 
   /// Basename of the target path, shown as metadata only.
   final String fileName;
+
+  /// Complete destination shown on the unlocked review card.
+  final String? fullPath;
+
+  /// Host and working directory when known for this request.
+  final String? locationLine;
 
   /// Size of the write body in bytes.
   final int contentBytes;
@@ -995,6 +1003,20 @@ class _PermissionCardState extends State<_PermissionCard> {
             ),
           ],
         ),
+        // A neighboring write may have exactly the same basename. Keep
+        // both destinations visible and add scope to the selected one.
+        for (final detail in [
+          if (widget.reviewing) ?prompt.locationLine,
+          ?prompt.fullPath,
+        ])
+          Padding(
+            padding: const EdgeInsets.only(top: FluttyTheme.spacingXs),
+            child: Text(
+              detail,
+              style: AcpChatTypography.monoStyleOf(context)
+                  .copyWith(color: scheme.onSurfaceVariant, fontSize: 12),
+            ),
+          ),
         Padding(
           padding: const EdgeInsets.only(top: FluttyTheme.spacingXs),
           child: Text(

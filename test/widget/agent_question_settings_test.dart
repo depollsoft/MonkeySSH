@@ -283,6 +283,36 @@ void main() {
         ),
       );
       await capture('05-unlocked-question');
+      await show(
+        'Codex',
+        AcpPermissionSurface(
+          reviewKey: 'write-2',
+          prompts: [
+            for (final index in [1, 2])
+              AcpWritePermissionPrompt(
+                stableKey: 'write-$index',
+                fileName: 'config.json',
+                fullPath: '/workspace/atlas/module-$index/config.json',
+                locationLine: 'Demo host · /workspace/atlas',
+                contentBytes: 18,
+                onApprove: () async {},
+                onReject: () async {},
+                revealContent: () => 'hidden until requested',
+              ),
+          ],
+        ),
+      );
+      expect(
+        find.text('/workspace/atlas/module-2/config.json'),
+        findsOneWidget,
+      );
+      expect(
+        find.text('/workspace/atlas/module-1/config.json'),
+        findsOneWidget,
+      );
+      expect(find.text('Demo host · /workspace/atlas'), findsOneWidget);
+      expect(find.text('hidden until requested'), findsNothing);
+      await capture('06-unlocked-write');
     });
   }
 }

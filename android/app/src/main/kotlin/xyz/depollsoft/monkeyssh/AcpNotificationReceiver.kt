@@ -65,7 +65,7 @@ class AcpNotificationReceiver : BroadcastReceiver() {
 
         private fun current(manager: NotificationManager, id: Int, reference: String) =
             manager.activeNotifications.firstOrNull {
-                it.id == id && it.tag == null && it.notification.extras.getString(REFERENCE) == reference
+                it.id == id && it.tag == reference && it.notification.extras.getString(REFERENCE) == reference
             }?.notification
 
         @RequiresApi(Build.VERSION_CODES.S)
@@ -78,7 +78,7 @@ class AcpNotificationReceiver : BroadcastReceiver() {
         ) {
             val notification = current(manager, id, reference) ?: return
             if (remove) {
-                manager.cancel(id)
+                manager.cancel(reference, id)
                 return
             }
             // A receiver can't launch an activity. Preserve the exact Open
@@ -95,7 +95,7 @@ class AcpNotificationReceiver : BroadcastReceiver() {
                 .setAllowSystemGeneratedContextualActions(false)
                 .addAction(openAction(open))
             review.extras.putString(REFERENCE, reference)
-            manager.notify(id, review.build())
+            manager.notify(reference, id, review.build())
         }
 
         @RequiresApi(Build.VERSION_CODES.S)
@@ -149,7 +149,7 @@ class AcpNotificationReceiver : BroadcastReceiver() {
                 }
                 builder.addAction(button.build())
             }
-            context.getSystemService(NotificationManager::class.java).notify(id, builder.build())
+            context.getSystemService(NotificationManager::class.java).notify(reference, id, builder.build())
             return true
         }
 

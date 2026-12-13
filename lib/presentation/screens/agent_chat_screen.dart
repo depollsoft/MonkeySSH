@@ -1824,6 +1824,10 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
           stableKey: 'write:${write.sessionId}:${write.requestKey}',
           owner: _childLabel(session, write.sessionId),
           fileName: _basename(write.path),
+          fullPath: write.path,
+          locationLine: write.sessionId == session.key.acpSessionId
+              ? parentLocationLine
+              : foreignLocationLine,
           contentBytes: write.contentByteLength,
           onApprove: () => manager.approveWrite(_key, write.requestKey),
           onReject: () => manager.rejectWrite(_key, write.requestKey),

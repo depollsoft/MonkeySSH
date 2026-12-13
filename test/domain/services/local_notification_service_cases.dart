@@ -313,10 +313,23 @@ void registerDomainServicesLocalNotificationServiceTests() {
       test('a push clears only what the app raised in a slot', () {
         final active = [
           const ActiveNotification(id: 1, channelId: 'agent-updates-v2'),
-          const ActiveNotification(id: 2, channelId: 'tmux-alerts'),
+          const ActiveNotification(
+            id: 2,
+            channelId: 'tmux-alerts',
+            tag: 'older',
+          ),
+          const ActiveNotification(id: 2, channelId: 'agent-updates-v2'),
           ActiveNotification(id: 3, payload: pushTapPayload('sealed')),
         ];
-        expect(localNotificationSlots(active, [1, 2, 3, 4]), [2]);
+        expect(
+          localNotificationSlots(active, [
+            1,
+            2,
+            3,
+            4,
+          ]).map((n) => (n.id, n.tag)),
+          [(2, 'older')],
+        );
       });
 
       test('macOS still asks the plugin and passes the sound choice', () async {
