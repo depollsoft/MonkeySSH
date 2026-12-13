@@ -38,7 +38,7 @@ MonkeySSH supports Claude Code, Copilot CLI, Codex, OpenCode, Antigravity, Pi, H
   While an agent is responding, tap the queue button to send a follow-up later. If the agent supports steering, hold or swipe up from the queue button and slide to **Steer now** or **Queue message**.
 - **Agent window mode** decides whether a launch opens native chat, a terminal window, or asks each time.
 - **Recent sessions** use the same picker in chat and the terminal. Find live MonkeyMux windows for the current project alongside sessions from installed agents that support resuming.
-- **Saved launch presets** with working-directory changes, MonkeyMux/tmux session names, extra arguments, YOLO mode where the agent supports it, and optional one-tap automation.
+- **Saved launch presets** with working-directory changes, MonkeyMux workspace names or tmux session names, extra arguments, YOLO mode where the agent supports it, and optional one-tap automation.
 - **Agent Management** installs, repairs, and updates agent CLIs and ACP adapters on the connected host through npm, pipx, Homebrew, or the agent's own updater. It shows installed and latest versions, updates supported installations together, and flags available updates with a dot on the terminal menu. Tools that need a manual install or update are labeled.
 - **Remote window navigation** for discovering sessions and windows, tracking the active pane path, launching agents into persistent workspaces, and switching windows from a bottom sheet or wide-screen sidebar.
 - **IME keyboard support** so autocorrect, suggestions, swipe typing, keyboard dictation, and password-friendly prompt input behave more like a normal mobile text field, even in a terminal.
@@ -60,7 +60,7 @@ The counts reflect the last report. iOS can suspend updates while MonkeySSH is i
 | **SSH connections** | Password and key auth, jump hosts, cancellable connection attempts, multiple concurrent sessions, host organization, search, favorites, home-screen shortcuts |
 | **Terminal** | xterm-256color, customizable themes, adjustable fonts, modifier keys, function keys, gestures, macros, bell, inline images and animations, tap-to-show keyboard, and IME-friendly typing with autocorrect, swipe, keyboard dictation, and password-friendly prompt input |
 | **Native agent chat** | ACP conversations for supported agents with streamed responses, tool progress, plans, diffs, permission controls, images, attachments, slash commands, model and mode selectors, session history, fork, and background notifications |
-| **Coding workflow** | Terminal or native window per agent, AI session picker, scoped recent session resume, MonkeyMux/tmux launch flows, multi-client MonkeyMux sessions shared with your desktop, window switcher, wide-screen sidebar, clickable file paths, shared clipboard, safer paste review |
+| **Coding workflow** | Terminal or native window per agent, AI session picker, scoped recent session resume, MonkeyMux/tmux launch flows, MonkeyMux workspaces shared with your desktop, window switcher, wide-screen sidebar, clickable file paths, shared clipboard, safer paste review |
 | **Agent Management** | Install, repair, and update agent CLIs and ACP adapters on a host, installed and latest versions, update all, update indicators on the terminal menu |
 | **Files** | SFTP browser, upload/download, remote file creation, direct remote text editing, syntax highlighting, path-aware navigation from terminal output |
 | **Automation** | Snippets, variable-aware snippet insertion, host auto-connect commands, saved agent launch presets |
@@ -68,7 +68,11 @@ The counts reflect the last report. iOS can suspend updates while MonkeySSH is i
 | **Keys and trust** | Generate/import/export Ed25519 and RSA keys, verify SSH host fingerprints, track trusted hosts locally |
 | **Security and portability** | PIN + biometrics, auto-lock, encrypted offline transfer bundles, encrypted full-app migration packages, no required cloud sync, telemetry sharing off by default |
 
-Tap an `.html` or `.htm` file in SFTP to see its source. On Android, iOS, and macOS, choose **Preview** to render the current text, including unsaved edits, or **Preview HTML** from the file menu to open the saved version. Start with the top-level `index.html` to use its folder as the site root.
+The SFTP editor opens UTF-8 text files up to 10 MB. It shows files over 1 MB in pages, including Markdown source. Use the arrows to turn pages or tap the page number to jump. **Save** writes the entire file, including edits on other pages.
+
+SFTP opens `.html` and `.htm` files as source initially. On Android, iOS, and macOS, choose **Preview** to render the entire HTML document, including unsaved edits across pages, or **Preview HTML** from the file menu to open the saved version. Start with the top-level `index.html` to use its folder as the site root.
+
+To open HTML in preview on all hosts, choose **Enable** in the preview or turn on **Settings → Terminal & Input → Preview HTML by default**. Turn the switch off to return to source first. **Edit** always opens the source.
 
 The preview runs inline and local JavaScript. Follow links within the site or confirm an outside link to open it in your device’s browser. The preview loads web assets over SFTP, skips symlinks, and limits each file to 10 MB. Scripts run in a sandbox without network requests or browser storage.
 

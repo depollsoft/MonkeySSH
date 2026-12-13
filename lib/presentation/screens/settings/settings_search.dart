@@ -5,6 +5,7 @@ import '../../../app/app_metadata.dart';
 import '../../../app/theme.dart';
 import '../../../domain/models/agent_catalog.dart';
 import '../../../domain/services/background_ssh_service.dart';
+import '../../../domain/services/port_forward_browser_service.dart';
 import '../../shortcuts/app_shortcuts.dart';
 import '../../widgets/cursor_block.dart';
 import 'settings_components.dart';
@@ -171,6 +172,14 @@ List<SettingsSearchEntry> buildSettingsSearchIndex({
       icon: Icons.format_underline,
       keywords: ['links', 'files', 'sftp'],
     ),
+    if (isPortForwardBrowserSupported())
+      const SettingsSearchEntry(
+        title: 'Preview HTML by default',
+        subtitle: 'Open HTML files in the SFTP browser preview',
+        category: SettingsCategory.terminal,
+        icon: Icons.language,
+        keywords: ['htm', 'javascript', 'source', 'editor'],
+      ),
     const SettingsSearchEntry(
       title: 'Open forwarded links in app',
       subtitle: 'Browse port-forwarded URLs without leaving SSH',

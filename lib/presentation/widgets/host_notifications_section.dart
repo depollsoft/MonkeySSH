@@ -27,7 +27,7 @@ class HostNotificationsSection extends ConsumerWidget {
   /// What the host opens after connecting.
   final HostSessionKind sessionKind;
 
-  /// The multiplexer session name in the form, or null when empty.
+  /// The MonkeyMux workspace or tmux session name in the form, or null when empty.
   final String? sessionName;
 
   /// The preferences being edited.
@@ -124,8 +124,8 @@ class _ScopeLine extends StatelessWidget {
     );
     final name = sessionName;
     final backend = switch (sessionKind) {
-      HostSessionKind.monkeyMux => 'MonkeyMux',
-      HostSessionKind.tmux => 'tmux',
+      HostSessionKind.monkeyMux => 'MonkeyMux workspace',
+      HostSessionKind.tmux => 'tmux session',
       HostSessionKind.shell => null,
     };
     final when = reachesWhenClosed
@@ -138,9 +138,9 @@ class _ScopeLine extends StatelessWidget {
           if (backend == null)
             const TextSpan(text: "From this host's shell, ")
           else if (name == null)
-            TextSpan(text: "From this host's $backend session, ")
+            TextSpan(text: "From this host's $backend, ")
           else ...[
-            TextSpan(text: 'From $backend session '),
+            TextSpan(text: 'From $backend '),
             TextSpan(
               text: name,
               style: FluttyTheme.monoStyle.copyWith(

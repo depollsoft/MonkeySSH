@@ -10,7 +10,7 @@ Work with coding agents
 
 Pick up where you left off
 
-- Keep work running in MonkeyMux or tmux. Pin and reorder MonkeyMux windows, share a session with your desktop, and connect to the same native chat from several devices.
+- Keep work running in MonkeyMux or tmux. Pin and reorder MonkeyMux windows, share a workspace with your desktop, and connect to the same native chat from several devices.
 - Find recent conversations for the current project. Save launch presets per host, including an initial prompt and a separate Git worktree.
 - Check installed versions and available updates in Agent Management. Install, repair, or update supported agents and adapters on the host. See usage and reset times where available.
 

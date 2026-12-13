@@ -13,7 +13,6 @@ import 'acp_entry_actions.dart';
 import 'acp_inline_image.dart';
 import 'acp_inline_terminal.dart';
 import 'acp_markdown.dart';
-import 'acp_markdown_paths.dart';
 import 'acp_mcp_app_actions.dart';
 import 'acp_mcp_app_card.dart';
 import 'acp_model_change_entry.dart';
@@ -2579,7 +2578,8 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
           onOpenResource: widget.onOpenResource,
           onCopyResource: widget.onCopyResource,
           onCopyText: widget.entryActions?.onCopy,
-          onTapPath: acpPathTapHandler(widget.onTapLink),
+          onTapLink: widget.onTapLink,
+          onCopyCode: widget.onCopyCode,
           expandedPartIndices: _expandedUserPromptPartIndices(entry),
           onTogglePartExpanded:
               (
@@ -2697,6 +2697,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     final entry = threadChild.entry;
     final focus = widget.searchFocus;
     final corner = _entryCorner(threadChild);
+    var highlightRow = focus != null && focus.childKey == threadChild.keyValue;
     Widget content;
     if (threadChild.isToolGroup) {
       final groupEntries = threadChild.toolGroupEntries!;
@@ -2749,6 +2750,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
           }
         }
       }
+      highlightRow = highlightRow || matchingEntryId != null;
       final headerFocusEntryId = groupEntries.first.id;
       content = AcpQueuedPromptStack(
         entries: groupEntries,
@@ -2773,7 +2775,8 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         onOpenResource: widget.onOpenResource,
         onCopyResource: widget.onCopyResource,
         onCopyText: widget.entryActions?.onCopy,
-        onTapPath: acpPathTapHandler(widget.onTapLink),
+        onTapLink: widget.onTapLink,
+        onCopyCode: widget.onCopyCode,
         expandedPartIndicesForEntry: _expandedUserPromptPartIndices,
         onTogglePartExpanded:
             (
@@ -2825,7 +2828,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
           editing:
               widget.editingQueuedMessageId != null &&
               widget.editingQueuedMessageId == queuedEntry.localMessageId,
-          highlighted: focus != null && focus.childKey == threadChild.keyValue,
+          highlighted: highlightRow,
           parts: threadChild.userParts,
           partSourceIndex: threadChild.userPartSourceIndex,
           textChunkIndex: threadChild.userTextChunkIndex,
@@ -2843,7 +2846,8 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
           onOpenResource: widget.onOpenResource,
           onCopyResource: widget.onCopyResource,
           onCopyText: widget.entryActions?.onCopy,
-          onTapPath: acpPathTapHandler(widget.onTapLink),
+          onTapLink: widget.onTapLink,
+          onCopyCode: widget.onCopyCode,
           expandedPartIndices: _expandedUserPromptPartIndices(queuedEntry),
           onTogglePartExpanded:
               (
@@ -2902,7 +2906,8 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         onOpenResource: widget.onOpenResource,
         onCopyResource: widget.onCopyResource,
         onCopyText: widget.entryActions?.onCopy,
-        onTapPath: acpPathTapHandler(widget.onTapLink),
+        onTapLink: widget.onTapLink,
+        onCopyCode: widget.onCopyCode,
         trailing: corner?.toggle,
         trailingActions: corner?.icons,
       );
@@ -2956,29 +2961,11 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         child: content,
       );
     }
-    // Always wrapped so moving the highlight never remounts a child's state.
-    final highlightActive =
-        focus != null &&
-        (focus.childKey == threadChild.keyValue ||
-            (threadChild.toolGroupEntries?.any(
-                  (groupEntry) =>
-                      groupEntry.id == focus.entryId ||
-                      groupEntry.id == focus.childKey,
-                ) ??
-                false) ||
-            (threadChild.queuedGroupEntries?.any(
-                  (groupEntry) =>
-                      groupEntry.id == focus.entryId ||
-                      groupEntry.id == focus.childKey ||
-                      'queued-group-${groupEntry.id}' == focus.childKey ||
-                      acpUserPromptSourceIndexForChildKey(
-                            groupEntry.id,
-                            focus.childKey,
-                          ) !=
-                          null,
-                ) ??
-                false));
-    content = _SearchMatchHighlight(active: highlightActive, child: content);
+    // Tool groups, individual tools and thoughts highlight their own frame.
+    // Keep the wrapper stable on other rows as focus moves between matches.
+    if (entry is! AcpToolCallEntry && entry is! AcpThoughtEntry) {
+      content = _SearchMatchHighlight(active: highlightRow, child: content);
+    }
     final isFirstInTranscript =
         threadChild.entryIndex == 0 && threadChild.isFirstChildOfEntry;
     final gap = isFirstInTranscript || threadChild.isEntryContinuation

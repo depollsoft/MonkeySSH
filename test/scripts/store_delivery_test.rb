@@ -222,6 +222,12 @@ class FastfileDeliveryTest < Minitest::Test
     refute options.key?(:git_basic_authorization)
   end
 
+  def test_monkeymux_uses_only_the_existing_developer_id_application_identity
+    @harness.setup_monkeymux_signing
+    assert_equal [[:match, {type: 'developer_id', platform: 'macos', team_id: '43AWMS3YJX',
+                            readonly: true, skip_provisioning_profiles: true}]], @harness.calls
+  end
+
   def test_profile_regeneration_registers_and_signs_every_extension
     registered = []
     @harness.lanes[:ensure_bundle_ids] = proc { |options| registered << options[:identifiers] }
