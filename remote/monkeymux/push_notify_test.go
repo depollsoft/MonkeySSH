@@ -500,7 +500,7 @@ func TestPushUnregisteredAndBadTicketsDropTheRegistration(t *testing.T) {
 			h.endpoint.statuses = []int{status, http.StatusAccepted}
 			h.endpoint.mu.Unlock()
 			// Only the phone's request fails; send to it alone first.
-			h.notifier.deliver(pushJob{deviceID: phone.id, ticket: phone.record.Ticket, kind: "alert", collapse: "c", payload: "p"})
+			h.notifier.deliver(pushJob{deviceID: phone.id, hostRef: phone.record.HostRef, session: "work", alerts: pushAlertAny, ticket: phone.record.Ticket, kind: "alert", collapse: "c", payload: "p"})
 			ids := h.registeredIDs(t)
 			if len(ids) != 1 || ids[0] != tablet.id {
 				t.Fatalf("registrations after %d = %v", status, ids)
@@ -516,7 +516,7 @@ func TestPushDropKeepsAReplacedTicket(t *testing.T) {
 	stale := phone.record.Ticket
 	phone.record.Ticket = "v1.k1.replaced"
 	h.register(t, phone)
-	h.notifier.deliver(pushJob{deviceID: phone.id, ticket: stale, kind: "alert", collapse: "c", payload: "p"})
+	h.notifier.deliver(pushJob{deviceID: phone.id, hostRef: phone.record.HostRef, session: "work", alerts: pushAlertAny, ticket: stale, kind: "alert", collapse: "c", payload: "p"})
 	if ids := h.registeredIDs(t); len(ids) != 1 {
 		t.Fatalf("a 410 for an old ticket dropped the new registration: %v", ids)
 	}
@@ -546,7 +546,7 @@ func TestPushRetriesServerErrorsTwice(t *testing.T) {
 	h.register(t, phone)
 	var slept []time.Duration
 	h.notifier.sleep = func(d time.Duration) { slept = append(slept, d) }
-	result := h.notifier.deliver(pushJob{deviceID: phone.id, ticket: phone.record.Ticket, kind: "alert", collapse: "c", payload: "p"})
+	result := h.notifier.deliver(pushJob{deviceID: phone.id, hostRef: phone.record.HostRef, session: "work", alerts: pushAlertAny, ticket: phone.record.Ticket, kind: "alert", collapse: "c", payload: "p"})
 	if result != pushResultSent || len(h.endpoint.received()) != 3 {
 		t.Fatalf("result = %s after %d attempts", result, len(h.endpoint.received()))
 	}
@@ -557,7 +557,7 @@ func TestPushRetriesServerErrorsTwice(t *testing.T) {
 	h.endpoint.mu.Lock()
 	h.endpoint.statuses = []int{503, 503, 503, 202}
 	h.endpoint.mu.Unlock()
-	result = h.notifier.deliver(pushJob{deviceID: phone.id, ticket: phone.record.Ticket, kind: "alert", collapse: "c", payload: "p"})
+	result = h.notifier.deliver(pushJob{deviceID: phone.id, hostRef: phone.record.HostRef, session: "work", alerts: pushAlertAny, ticket: phone.record.Ticket, kind: "alert", collapse: "c", payload: "p"})
 	if result != pushResultFailed || len(h.endpoint.received()) != 6 {
 		t.Fatalf("result = %s after %d attempts, want failed after 3 more", result, len(h.endpoint.received()))
 	}

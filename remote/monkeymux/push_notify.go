@@ -191,6 +191,7 @@ const (
 	pushResultRateLimited   = "rate_limited"
 	pushResultCapped        = "capped"
 	// The device was sent the same kind for the window a moment ago.
+	pushResultFiltered  = "filtered"
 	pushResultCoalesced = "coalesced"
 	pushResultFailed    = "failed"
 	// The function refused the event itself (400, 413, 415, other 4xx);
@@ -387,12 +388,16 @@ type pushServerView struct {
 
 // pushJob is one event addressed to one device.
 type pushJob struct {
-	deviceID string
-	hostRef  string
-	ticket   string
-	kind     string
-	collapse string
-	payload  string
+	// A one-shot event can have other eligible saved aliases on the
+	// same device and workspace. Keep only sealed payloads in the queue.
+	alternates []pushJob
+	alerts     pushAlertCategories
+	deviceID   string
+	hostRef    string
+	ticket     string
+	kind       string
+	collapse   string
+	payload    string
 	// session and windowID name the window the push is for.
 	session  string
 	windowID string
@@ -767,6 +772,7 @@ func (s *muxServer) sendOrchestratorPushNotifyContext(ctx context.Context, reque
 			alerts,
 			kind == pushKindInput,
 			now,
+			devices...,
 		)
 		if err != nil {
 			continue
@@ -800,6 +806,8 @@ func (s *muxServer) sendOrchestratorPushNotifyContext(ctx context.Context, reque
 			switch result {
 			case pushResultSent:
 				res.DeliveredDevices++
+			case pushResultFiltered:
+				res.SkippedPreference++
 			case pushResultRateLimited:
 				res.RateLimited++
 			}
@@ -1745,7 +1753,7 @@ func (s *muxServer) raisePushAlert(windowID string, categories pushAlertCategori
 
 func (s *muxServer) raisePush(windowID string, kind string, chat pushNativeChat, alerts pushAlertCategories) {
 	notifier := s.pushNotifier()
-	devices, salt := notifier.store.snapshotFor(s.session)
+	devices, allDevices, salt := notifier.store.deliverySnapshot(s.session)
 	if len(devices) == 0 || windowID == "" {
 		return
 	}
@@ -1776,7 +1784,7 @@ func (s *muxServer) raisePush(windowID string, kind string, chat pushNativeChat,
 			continue
 		}
 		wanted := device.wantedAlerts(alerts)
-		if notifier.coveredLocallyLocked(devices, device.DeviceID, kind, chat.BridgeID, wanted, view, now) {
+		if notifier.coveredLocallyLocked(allDevices, device.DeviceID, kind, chat.BridgeID, wanted, view, now) {
 			notifier.noteWindowPushedLocked(device.DeviceID, windowID, device.HostRef, now)
 			notifier.deferLocked(pushDeferred{
 				deviceID: device.DeviceID,
@@ -1805,7 +1813,7 @@ func (s *muxServer) raisePush(windowID string, kind string, chat pushNativeChat,
 
 	for _, entry := range admitted {
 		request := kind == pushKindAlert && view.blocked[windowID] != ""
-		job, err := buildPushJob(entry.record, salt, view.session, windowID, chat, view.agents[windowID], view.titles[windowID], kind, entry.alerts, request, now)
+		job, err := buildPushJob(entry.record, salt, view.session, windowID, chat, view.agents[windowID], view.titles[windowID], kind, entry.alerts, request, now, devices...)
 		if err != nil {
 			continue
 		}
@@ -1828,7 +1836,7 @@ func (s *muxServer) raisePushAttention(
 	bridgeDelivered map[string]uint64,
 ) {
 	notifier := s.pushNotifier()
-	devices, salt := notifier.store.snapshotFor(s.session)
+	devices, allDevices, salt := notifier.store.deliverySnapshot(s.session)
 	if len(devices) == 0 || windowID == "" || generation == 0 {
 		return
 	}
@@ -1856,7 +1864,7 @@ func (s *muxServer) raisePushAttention(
 		if notifier.attendingLocked(device.DeviceID, windowID, chat, view, now) {
 			continue
 		}
-		if notifier.coveredLocallyLocked(devices, device.DeviceID, kind, chat.BridgeID, 0, view, now) {
+		if notifier.coveredLocallyLocked(allDevices, device.DeviceID, kind, chat.BridgeID, 0, view, now) {
 			notifier.noteWindowPushedLocked(device.DeviceID, windowID, device.HostRef, now)
 			continue
 		}
@@ -1889,6 +1897,14 @@ func (s *muxServer) raisePushAttention(
 			// refused (bad ticket, dead token). Let a later poll raise it
 			// again, which reaches the app once it registers afresh.
 			notifier.mu.Lock()
+			// Release only a filtered attempt. Ordinary network failures
+			// must retain the normal coalescing interval between polls.
+			if result == pushResultFiltered {
+				sent := pushCoalesceKey{deviceID: key.deviceID, windowID: windowID, kind: kind}
+				if notifier.lastSent[sent].Equal(now) {
+					delete(notifier.lastSent, sent)
+				}
+			}
 			current := notifier.delivered[key]
 			if current == generation {
 				notifier.delivered[key] = previous
@@ -2103,6 +2119,7 @@ func buildPushJob(
 	alerts pushAlertCategories,
 	request bool,
 	now time.Time,
+	aliases ...pushDeviceRecord,
 ) (pushJob, error) {
 	publicKey, err := parsePushPublicKey(device.PublicKey)
 	if err != nil {
@@ -2139,7 +2156,8 @@ func buildPushJob(
 	if err != nil {
 		return pushJob{}, err
 	}
-	return pushJob{
+	job := pushJob{
+		alerts:   alerts,
 		deviceID: device.DeviceID,
 		hostRef:  device.HostRef,
 		ticket:   device.Ticket,
@@ -2148,7 +2166,24 @@ func buildPushJob(
 		payload:  payload,
 		session:  session,
 		windowID: windowID,
-	}, nil
+	}
+	if kind == pushKindAlert || kind == pushKindFinished {
+		for _, alias := range aliases {
+			if alias.DeviceID != device.DeviceID || alias.HostRef == device.HostRef ||
+				alias.SessionKey != device.SessionKey || alias.MutedUntilMs > now.UnixMilli() ||
+				!alias.wantsEvent(kind, alerts) {
+				continue
+			}
+			// The reference is inside the ciphertext. Never relabel a
+			// sealed message or send it through a newly acquired alias.
+			alternate, err := buildPushJob(alias, salt, session, windowID, chat, agent, title,
+				kind, alias.wantedAlerts(alerts), request, now)
+			if err == nil {
+				job.alternates = append(job.alternates, alternate)
+			}
+		}
+	}
+	return job, nil
 }
 
 // deliver posts a job with retries and applies the function's answer.
@@ -2194,17 +2229,23 @@ func (n *pushNotifier) deliverWithRetriesContext(ctx context.Context, job pushJo
 	if ctx.Err() != nil {
 		return pushResultFailed
 	}
-	body, err := json.Marshal(map[string]string{
-		"ticket":   job.ticket,
-		"kind":     job.kind,
-		"collapse": job.collapse,
-		"payload":  job.payload,
-	})
-	if err != nil {
-		return pushResultFailed
-	}
 	for attempt := 0; ; attempt++ {
 		if ctx.Err() != nil {
+			return pushResultFailed
+		}
+		target, ok := n.store.attemptTarget(job)
+		if !ok {
+			// A skipped approval has not been delivered. Its generation
+			// can be polled again after the mute ends if still pending.
+			return pushResultFiltered
+		}
+		body, err := json.Marshal(map[string]string{
+			"ticket":   target.ticket,
+			"kind":     target.kind,
+			"collapse": target.collapse,
+			"payload":  target.payload,
+		})
+		if err != nil || ctx.Err() != nil {
 			return pushResultFailed
 		}
 		status, retryAfter, err := n.postOnceContext(ctx, body)
@@ -2218,7 +2259,7 @@ func (n *pushNotifier) deliverWithRetriesContext(ctx context.Context, job pushJo
 					copyInfo := info
 					closedInfo = &copyInfo
 				} else {
-					n.noteWindowPushedLocked(job.deviceID, job.windowID, job.hostRef, now)
+					n.noteWindowPushedLocked(job.deviceID, job.windowID, target.hostRef, now)
 					switch job.kind {
 					case pushKindPermission, pushKindInput, pushKindFinished:
 						n.noteStatusSentLocked(job.deviceID, job.windowID, job.kind, now)
@@ -2226,15 +2267,15 @@ func (n *pushNotifier) deliverWithRetriesContext(ctx context.Context, job pushJo
 				}
 				n.mu.Unlock()
 				if closedInfo != nil {
-					n.sendClearSyncContext(ctx, job.deviceID, job.hostRef, job.session, job.windowID, closedInfo.bridgeID, closedInfo.at)
+					n.sendClearSyncContext(ctx, job.deviceID, target.hostRef, job.session, job.windowID, closedInfo.bridgeID, closedInfo.at)
 				}
 			}
 			return pushResultSent
 		case err == nil && status == http.StatusUnauthorized:
-			n.rejectTicket(job.deviceID, job.ticket, pushRejectedBadTicket)
+			n.rejectTicket(job.deviceID, target.ticket, pushRejectedBadTicket)
 			return pushResultBadTicket
 		case err == nil && status == http.StatusGone:
-			n.rejectTicket(job.deviceID, job.ticket, pushRejectedUnregistered)
+			n.rejectTicket(job.deviceID, target.ticket, pushRejectedUnregistered)
 			return pushResultUnregistered
 		case err == nil && status == http.StatusTooManyRequests:
 			n.backOff(job.deviceID, pushBudgetFor(job.kind), retryAfter)
@@ -2551,7 +2592,7 @@ func (s *muxServer) flushPushDeferred() {
 		return
 	}
 	notifier.mu.Unlock()
-	devices, salt := notifier.store.snapshotFor(s.session)
+	devices, allDevices, salt := notifier.store.deliverySnapshot(s.session)
 	view := s.pushView(notifier.presenceClientIDs())
 	now := notifier.now()
 	// recipient is the registration a deferred event goes through, if the
@@ -2575,7 +2616,7 @@ func (s *muxServer) flushPushDeferred() {
 		if _, closed := notifier.closedWindows[event.windowID]; closed {
 			continue
 		}
-		if notifier.coveredLocallyLocked(devices, event.deviceID, event.kind, event.chat.BridgeID, event.alerts, view, now) {
+		if notifier.coveredLocallyLocked(allDevices, event.deviceID, event.kind, event.chat.BridgeID, event.alerts, view, now) {
 			kept = append(kept, event)
 			continue
 		}
@@ -2616,6 +2657,7 @@ func (s *muxServer) flushPushDeferred() {
 			entry.event.alerts,
 			entry.event.kind == pushKindAlert && view.blocked[entry.event.windowID] != "",
 			entry.event.at,
+			devices...,
 		)
 		if err != nil {
 			continue

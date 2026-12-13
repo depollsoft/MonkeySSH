@@ -460,18 +460,70 @@ func (st *pushStore) snapshot() ([]pushDeviceRecord, []byte) {
 // snapshotFor returns the registrations made through session, the only ones
 // that session's server sends to, and the collapse-key salt.
 func (st *pushStore) snapshotFor(session string) ([]pushDeviceRecord, []byte) {
-	devices, salt := st.snapshot()
+	devices, _, salt := st.deliverySnapshot(session)
+	return devices, salt
+}
+
+// A listener may report local coverage on a second workspace. Look up its
+// saved-host mute across the entire device, but never send outside session.
+func (st *pushStore) deliverySnapshot(session string) (devices, all []pushDeviceRecord, salt []byte) {
+	all, salt = st.snapshot()
 	if len(salt) == 0 {
-		return nil, salt
+		return nil, nil, salt
 	}
 	key := pushSessionKey(salt, session)
-	kept := devices[:0]
-	for _, record := range devices {
+	for _, record := range all {
 		if record.SessionKey == key {
-			kept = append(kept, record)
+			devices = append(devices, record)
 		}
 	}
-	return kept, salt
+	return devices, all, salt
+}
+
+// A job can wait for a post slot or a retry while another server replaces
+// its registration. Recheck the exact target without the polling cache.
+// The sidecar lock is released before we perform any network I/O.
+func (st *pushStore) attemptTarget(job pushJob) (pushJob, bool) {
+	if job.kind == pushKindTest || job.kind == pushKindClear {
+		return job, true
+	}
+	path, err := pushStatePath()
+	if err != nil {
+		return pushJob{}, false
+	}
+	unlock, err := lockPushState(path)
+	if err != nil {
+		return pushJob{}, false
+	}
+	defer unlock()
+	state, err := readPushStateFile(path)
+	if err != nil {
+		return pushJob{}, false
+	}
+	salt, err := decodePushBase64(state.Salt)
+	if err != nil || len(salt) == 0 {
+		return pushJob{}, false
+	}
+	now := st.now()
+	prunePushState(&state, now)
+	session := pushSessionKey(salt, job.session)
+	var fallback pushJob
+	var newest int64
+	for _, record := range state.Devices {
+		if record.DeviceID != job.deviceID || record.SessionKey != session ||
+			record.MutedUntilMs > now.UnixMilli() {
+			continue
+		}
+		if record.HostRef == job.hostRef && record.wantsEvent(job.kind, job.alerts) {
+			return job, true
+		}
+		for _, alt := range job.alternates {
+			if alt.hostRef == record.HostRef && record.UpdatedAt > newest && record.wantsEvent(alt.kind, alt.alerts) {
+				newest, fallback = record.UpdatedAt, alt
+			}
+		}
+	}
+	return fallback, fallback.hostRef != ""
 }
 
 // ensurePushSalt returns the file's collapse and session key salt, creating

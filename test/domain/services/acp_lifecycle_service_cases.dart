@@ -622,8 +622,23 @@ void registerDomainServicesAcpLifecycleServiceTests() {
 
         request('pending');
         expect(notifications.calls, isEmpty);
+        // Viewing another page must not consume the muted approval.
+        unawaited(observer.handleForeground());
         prefs = prefs.withMuteUntil(clock.now().add(duration * 2));
-        async.elapse(duration);
+        async.elapse(const Duration(minutes: 1));
+        final waiting = fakeManager.state.sessions.single;
+        fakeManager.emit(
+          AcpSessionManagerState(
+            sessions: [
+              waiting.copyWith(status: AcpConnectionStatus.reconnecting),
+            ],
+          ),
+        );
+        async.flushMicrotasks();
+        unawaited(observer.handleBackground());
+        async.elapse(const Duration(minutes: 1));
+        fakeManager.emit(AcpSessionManagerState(sessions: [waiting]));
+        async.elapse(const Duration(minutes: 13));
         expect(notifications.calls, isEmpty);
         async.elapse(duration);
         expect(
@@ -638,10 +653,20 @@ void registerDomainServicesAcpLifecycleServiceTests() {
         async.elapse(duration);
         expect(notifications.calls, hasLength(1));
         prefs = prefs.withMuteUntil(clock.now().add(duration));
+        unawaited(observer.handleForeground());
+        request('foreground arrival');
+        async.elapse(duration);
+        expect(notifications.calls, hasLength(1));
+        unawaited(observer.handleBackground());
+        async.elapse(Duration.zero);
+        expect(notifications.calls, hasLength(2));
+        fakeManager.emit(AcpSessionManagerState(sessions: [initial]));
+        async.flushMicrotasks();
+        prefs = prefs.withMuteUntil(clock.now().add(duration));
         request('locked');
         unawaited(observer.handleAuthLocked());
         async.elapse(duration);
-        expect(notifications.calls, hasLength(1));
+        expect(notifications.calls, hasLength(2));
         unawaited(observer.dispose());
         unawaited(fakeManager.dispose());
         notifications.dispose();

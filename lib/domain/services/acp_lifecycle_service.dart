@@ -94,6 +94,7 @@ class AcpLifecycleService {
   final List<_PendingAcpNotification> _pendingNotifications =
       <_PendingAcpNotification>[];
   bool _isForeground = true;
+  bool _locked = false;
   bool _started = false;
   bool _disposed = false;
 
@@ -150,7 +151,13 @@ class AcpLifecycleService {
   /// nudged to retry right away.
   Future<void> handleForeground() async {
     _isForeground = true;
-    _cancelPending((_) => true);
+    // Opening an unrelated page doesn't answer a muted approval. Keep
+    // only the reminder metadata. The live session can still withdraw it.
+    _cancelPending((pending) => pending.kind == AcpNotificationKind.completion);
+    for (final pending in _pendingNotifications) {
+      pending.retry?.cancel();
+      pending.retry = null;
+    }
     for (final session in _sessionManager.state.sessions) {
       if (session.status == AcpConnectionStatus.reconnecting) {
         _sessionManager.retryReconnect(session.key);
@@ -166,7 +173,11 @@ class AcpLifecycleService {
   /// explicit detach/close, and terminal transport failure remain teardown
   /// boundaries.
   Future<void> handleBackground() async {
+    if (!_isForeground) return;
     _isForeground = false;
+    // Re-read preferences rather than reviving an old deadline. The user
+    // may have shortened, extended or removed the mute in Settings.
+    _resumeReminders(_sessionManager.state);
   }
 
   /// Call when the app locks (auto-lock or explicit lock).
@@ -179,6 +190,7 @@ class AcpLifecycleService {
     // Also covers a background attach the list below misses because it
     // isn't live yet.
     _cancelPending((_) => true);
+    _locked = true;
     _sessionManager.setAppLocked(locked: true);
     final live = _sessionManager.state.sessions
         .where((session) => session.isLive)
@@ -196,7 +208,10 @@ class AcpLifecycleService {
   /// A lock detach still waiting for a session's load then does nothing, and
   /// background attaches may run again. Sessions the lock detached stay
   /// detached until the user opens them.
-  void handleAuthUnlocked() => _sessionManager.setAppLocked(locked: false);
+  void handleAuthUnlocked() {
+    _locked = false;
+    _sessionManager.setAppLocked(locked: false);
+  }
 
   /// Call whenever the set of currently connected SSH hosts may have
   /// changed (for example after [SshService] active-session changes).
@@ -204,6 +219,7 @@ class AcpLifecycleService {
   /// Detaches every live ACP session whose host no longer has an active SSH
   /// session, isolating each host's cleanup from every other host's.
   Future<void> handleSshConnectivityChanged() async {
+    _resumeReminders(_sessionManager.state);
     final affected = _sessionManager.state.sessions
         .where(
           (session) =>
@@ -253,12 +269,27 @@ class AcpLifecycleService {
     AcpDetachReason.user => 'user',
   };
 
+  void _resumeReminders(AcpSessionManagerState state) {
+    if (_disposed || _isForeground || _locked) return;
+    for (final pending in _pendingNotifications.toList()) {
+      if (pending.deferred &&
+          pending.retry == null &&
+          pending.stillWaiting(state) &&
+          state.byKeyValue(pending.key.value)?.status ==
+              AcpConnectionStatus.ready &&
+          _hasActiveSshSession(pending.key.hostId)) {
+        _retryAtExpiry(pending, Duration.zero);
+      }
+    }
+  }
+
   void _onManagerStateChanged(AcpSessionManagerState state) {
     _cancelPending(
       (pending) =>
           pending.kind != AcpNotificationKind.completion &&
           !pending.stillWaiting(state),
     );
+    _resumeReminders(state);
     final currentKeyValues = <String>{};
     for (final session in state.sessions) {
       currentKeyValues.add(session.key.value);
@@ -281,7 +312,7 @@ class AcpLifecycleService {
   ) {
     final previousCount = previous?.pendingPermissionCount ?? 0;
     if (session.pendingPermissions.length <= previousCount) return;
-    if (!_canNotify(session.key.hostId)) return;
+    if (_locked || !_hasActiveSshSession(session.key.hostId)) return;
     unawaited(
       _notify(
         session,
@@ -298,7 +329,7 @@ class AcpLifecycleService {
   ) {
     final previousCount = previous?.pendingWriteCount ?? 0;
     if (session.pendingWrites.length <= previousCount) return;
-    if (!_canNotify(session.key.hostId)) return;
+    if (_locked || !_hasActiveSshSession(session.key.hostId)) return;
     unawaited(
       _notify(
         session,
@@ -315,7 +346,7 @@ class AcpLifecycleService {
   ) {
     final previousCount = previous?.pendingElicitationCount ?? 0;
     if (session.pendingElicitations.length <= previousCount) return;
-    if (!_canNotify(session.key.hostId)) return;
+    if (_locked || !_hasActiveSshSession(session.key.hostId)) return;
     unawaited(
       _notify(
         session,
@@ -380,10 +411,14 @@ class AcpLifecycleService {
       session.key.bridgeId,
     );
     // Coalesce requests in the same slot while a mute is active.
-    _cancelPending(
-      (other) =>
-          other.retry != null && other.key == session.key && other.kind == kind,
-    );
+    var wasDeferred = false;
+    _cancelPending((other) {
+      if (!other.deferred || other.key != session.key || other.kind != kind) {
+        return false;
+      }
+      wasDeferred = true;
+      return true;
+    });
     final pending = _PendingAcpNotification(
       key: session.key,
       kind: kind,
@@ -392,11 +427,15 @@ class AcpLifecycleService {
     );
     _pendingNotifications.add(pending);
     try {
-      final hostLabel = await _hostLabelFor(session.key.hostId);
+      // A request may first arrive while Settings is visible. Only retain
+      // reminder metadata if it was muted. Never post a foreground arrival
+      // just because the app backgrounded during the preferences read.
+      final foregroundArrival = _isForeground;
+      final hostLabel = foregroundArrival
+          ? null
+          : await _hostLabelFor(session.key.hostId);
       final prefs = await _hostPrefs(session.key.hostId);
-      if (_disposed || pending.invalidated || !_canNotify(session.key.hostId)) {
-        return;
-      }
+      if (_disposed || _locked || pending.invalidated) return;
       final attention = kind != AcpNotificationKind.completion;
       if (attention ? !prefs.agentAttention : !prefs.agentFinished) return;
       final now = clock.now();
@@ -414,6 +453,15 @@ class AcpLifecycleService {
         }
         return;
       }
+      if (_isForeground ||
+          foregroundArrival ||
+          !_hasActiveSshSession(session.key.hostId) ||
+          (wasDeferred &&
+              _sessionManager.state.byKeyValue(session.key.value)?.status !=
+                  AcpConnectionStatus.ready)) {
+        pending.deferred = wasDeferred;
+        return;
+      }
       final payload = _payload(session, kind, muxWindow: muxWindow);
       await _notificationService.showAcpNotification(
         notificationId: acpNotificationIdFor(payload),
@@ -426,7 +474,7 @@ class AcpLifecycleService {
         payload: payload,
       );
     } finally {
-      if (pending.retry == null) _pendingNotifications.remove(pending);
+      if (!pending.deferred) _pendingNotifications.remove(pending);
     }
   }
 
@@ -437,13 +485,20 @@ class AcpLifecycleService {
           other.key == pending.key &&
           other.kind == pending.kind,
     );
+    pending.deferred = true;
+    pending.retry?.cancel();
+    pending.retry = null;
+    if (_isForeground) return;
     pending.retry = Timer(delay, () {
-      _pendingNotifications.remove(pending);
+      pending.retry = null;
       if (_disposed || pending.invalidated || !_canNotify(pending.key.hostId)) {
         return;
       }
       final state = _sessionManager.state;
-      if (!pending.stillWaiting(state)) return;
+      if (!pending.stillWaiting(state)) {
+        _pendingNotifications.remove(pending);
+        return;
+      }
       final session = state.byKeyValue(pending.key.value)!;
       if (session.status != AcpConnectionStatus.ready) return;
       // Re-run the normal preferences and lifecycle checks, including any
@@ -486,7 +541,7 @@ class AcpLifecycleService {
   /// stale). There is no push path when disconnected, so this coordinator
   /// never attempts to notify in that case.
   bool _canNotify(int hostId) {
-    if (_isForeground) return false;
+    if (_isForeground || _locked) return false;
     return _hasActiveSshSession(hostId);
   }
 
@@ -519,6 +574,7 @@ final class _PendingAcpNotification {
   final String? windowId;
   bool invalidated = false;
   Timer? retry;
+  bool deferred = false;
 
   bool stillWaiting(AcpSessionManagerState state) {
     final session = state.byKeyValue(key.value);

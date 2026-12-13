@@ -199,16 +199,30 @@ func TestPushMutePendingApprovalSurvivesExpiry(t *testing.T) {
 }
 
 func TestPushMuteDoesNotCoverUnmutedAlias(t *testing.T) {
+	for _, workspace := range []string{"work", "build"} {
+		t.Run(workspace, func(t *testing.T) {
+			checkMutedAlias(t, workspace)
+		})
+	}
+}
+
+func checkMutedAlias(t *testing.T, workspace string) {
 	h := newPushTestHarness(t)
 	phone := newPushTestDevice(t, 1)
 	alias := phone
 	alias.record.HostRef = "other"
-	h.register(t, alias)
+	reportingServer := h.server
+	if workspace != h.server.session {
+		reportingServer, _ = newPushTestSessionServer(t, h, workspace)
+	}
 	request := pushTestRegisterRequest(phone)
 	request.Push.Events = pushTestEvents()
 	request.Push.ResumeEvents = &pushEventCategories
 	request.Push.MuteForMs = time.Second.Milliseconds()
-	h.control(t, request)
+	if reply := reportingServer.pushControlResponse(request); reply.Type != "push_registered" {
+		t.Fatal(reply.Type)
+	}
+	h.register(t, alias)
 	registerTestAttachClient(t, h.server, &recordingConn{}, "client", 80, 24)
 	h.presenceReport(t, phone, "client", pushControlRequest{
 		Local: true, HostRef: phone.record.HostRef, Alerts: true, Bridges: []string{pushTestBridgeID},
@@ -618,5 +632,126 @@ func TestPushAlertPayloadNamesItsCategory(t *testing.T) {
 		if got[window] != alert {
 			t.Fatalf("alert categories = %v, want %v", got, want)
 		}
+	}
+}
+
+// Exercise the actual posting queue, not just recipient selection.
+func TestPushMuteRechecksBeforeEveryAttempt(t *testing.T) {
+	for _, retry := range []bool{false, true} {
+		t.Run(fmt.Sprintf("retry=%t", retry), func(t *testing.T) {
+			h := newPushTestHarness(t, 503)
+			phone := newPushTestDevice(t, 1)
+			h.register(t, phone)
+			n := h.notifier
+			blocked := make(chan struct{})
+			resume := make(chan struct{})
+			if retry {
+				n.sleep = func(time.Duration) {
+					select {
+					case <-blocked:
+						return
+					default:
+						close(blocked)
+						<-resume
+					}
+				}
+			} else {
+				n.posts = make(chan struct{}, 1)
+				n.posts <- struct{}{}
+				close(blocked)
+			}
+
+			chat := pushNativeChat{BridgeID: pushTestBridgeID}
+			h.server.raisePushAttention("@2", chat, pushKindPermission, 1, nil)
+			select {
+			case <-blocked:
+			case <-time.After(5 * time.Second):
+				close(resume)
+				t.Fatal("retry did not start")
+			}
+			request := pushTestRegisterRequest(phone)
+			request.Push.Events = pushTestEvents()
+			request.Push.ResumeEvents = &pushEventCategories
+			request.Push.MuteForMs = time.Minute.Milliseconds()
+			reply := h.control(t, request)
+			close(resume)
+			if !retry {
+				<-n.posts
+			}
+			n.inflight.Wait()
+			if reply.Type != "push_registered" {
+				t.Fatal(reply.Type)
+			}
+			want := ""
+			if retry {
+				want = "permission"
+			} // Only the initial 503.
+			if got := h.kinds(); got != want {
+				t.Fatalf("attempts while muted: got %q want %q", got, want)
+			}
+			h.endpoint.mu.Lock()
+			h.endpoint.statuses = nil
+			h.endpoint.mu.Unlock()
+			if result := n.sendTest(phone.id, h.server.session); result != pushResultSent {
+				t.Fatalf("explicit test was filtered: %s", result)
+			}
+			h.clock.Advance(time.Minute)
+			h.server.raisePushAttention("@2", chat, pushKindPermission, 1, nil)
+			n.inflight.Wait()
+			if got := h.kinds(); !strings.HasSuffix(got, "test,permission") {
+				t.Fatalf("approval never retried after expiry: %q", got)
+			}
+		})
+	}
+}
+
+func TestPushQueuedCompletionUsesOnlyAnAlreadyEligibleAlias(t *testing.T) {
+	h := newPushTestHarness(t)
+	phone := newPushTestDevice(t, 1)
+	other := phone
+	other.record.HostRef = "same-workspace"
+	h.register(t, other)
+	h.clock.Advance(time.Second)
+	h.register(t, phone)
+	n := h.notifier
+	n.posts = make(chan struct{}, 1)
+	n.posts <- struct{}{}
+	h.server.raisePushEvent("@2", pushKindFinished, pushTestBridgeID)
+	request := pushTestRegisterRequest(phone)
+	request.Push.MuteForMs = time.Minute.Milliseconds()
+	h.control(t, request)
+	late := phone
+	late.record.HostRef = "registered-too-late"
+	h.clock.Advance(time.Second)
+	h.register(t, late)
+	<-n.posts
+	n.inflight.Wait()
+	sent := h.endpoint.received()
+	if len(sent) != 1 {
+		t.Fatalf("sent %d completions, want 1", len(sent))
+	}
+	var event struct{ HostRef string }
+	if err := json.Unmarshal(openPushPayloadForTest(t, phone.private, sent[0].Payload), &event); err != nil || event.HostRef != other.record.HostRef {
+		t.Fatalf("wrong alias after mute: %q", event.HostRef)
+	}
+}
+
+func TestPushAttentionFailuresStillCoalesce(t *testing.T) {
+	h := newPushTestHarness(t, 503, 503, 503)
+	h.register(t, newPushTestDevice(t, 1))
+	raise := func() {
+		h.server.raisePushAttention("@2", pushNativeChat{BridgeID: pushTestBridgeID}, pushKindPermission, 1, nil)
+		h.notifier.inflight.Wait()
+	}
+	raise()
+	h.clock.Advance(time.Second)
+	raise()
+	if got := len(h.endpoint.received()); got != 3 {
+		t.Fatalf("early retry after relay failure: %d attempts", got)
+	}
+	h.clock.Advance(pushCoalesceWindow)
+	raise()
+	if got := len(h.endpoint.received()); got != 4 {
+		t.Fatalf("after coalescing expired: %d attempts", got)
 	}
 }
