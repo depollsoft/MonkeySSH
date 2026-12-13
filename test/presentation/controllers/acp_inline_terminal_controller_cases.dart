@@ -8,15 +8,21 @@ import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
+import 'package:monkeyssh/data/security/secret_encryption_service.dart';
+import 'package:monkeyssh/domain/models/acp_content.dart' show AcpTextContent;
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
+import 'package:monkeyssh/domain/services/acp_inline_transcript_store.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
+import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/presentation/controllers/acp_inline_terminal_controller.dart';
 import 'package:monkeyssh/presentation/models/acp_timeline.dart';
+import 'package:monkeyssh/presentation/models/acp_transcript_search.dart';
 
 import '../../helpers/mock_ssh_exec_session.dart';
 import '../../helpers/mocks.dart';
 import '../../support/fake_acp_session_manager.dart';
+import '../../support/memory_settings_service.dart';
 
 final class _RekeyableFakeManager extends FakeAcpSessionManager {
   _RekeyableFakeManager({required super.sessions, required this.rekeys});
@@ -71,6 +77,19 @@ AcpSessionKey _sessionKey({String sessionId = 'session-1'}) => AcpSessionKey.of(
   bridgeId: 'bridge-1',
   acpSessionId: sessionId,
 );
+
+ProviderContainer _terminalContainer(FakeAcpSessionManager manager) {
+  final store = AcpInlineTranscriptStore(
+    MemorySettingsService(),
+    SecretEncryptionService.forTesting(),
+  );
+  return ProviderContainer(
+    overrides: [
+      acpSessionManagerProvider.overrideWithValue(manager),
+      acpInlineTranscriptStoreProvider.overrideWithValue(store),
+    ],
+  );
+}
 
 /// Registers tests for `AcpInlineTerminalSession`, `AcpInlineTerminalRegistry`,
 /// command construction, and timeline merging.
@@ -265,6 +284,269 @@ void registerPresentationControllersAcpInlineTerminalControllerTests() {
       expect(session.isActive, isFalse);
     });
 
+    group('terminal transcript history', () {
+      late SettingsService settings;
+      late SecretEncryptionService secrets;
+      late AcpInlineTranscriptStore store;
+      late FakeAcpSessionManager manager;
+      late AcpInlineTerminalRegistry registry;
+      late List<_FakeInlineProcess> processes;
+      final key = _sessionKey();
+      final base = <AcpTimelineEntry>[
+        AcpUserPromptEntry(id: 'local', parts: const [AcpTextPart('check')]),
+        const AcpAssistantMessageEntry(id: 'msg-1', markdown: 'first reply'),
+      ];
+
+      AcpInlineTerminalRegistry open() => AcpInlineTerminalRegistry(
+        store: store,
+        manager: manager,
+        fallbackStartDelay: Duration.zero,
+      );
+
+      setUp(() {
+        settings = MemorySettingsService();
+        secrets = SecretEncryptionService.forTesting();
+        store = AcpInlineTranscriptStore(settings, secrets);
+        manager = FakeAcpSessionManager();
+        processes = [];
+        registry = open();
+      });
+
+      tearDown(() async {
+        registry.dispose();
+        await store.read(key); // Drain any last in-flight checkpoint.
+        await manager.dispose();
+      });
+
+      Future<AcpInlineTerminalSession> launch({
+        required bool share,
+        AcpSessionKey? session,
+        String command = 'run tests',
+      }) async {
+        final terminal = registry.launch(
+          sessionKey: session ?? key,
+          entries: base,
+          command: command,
+          cwd: '/project',
+          sendToAgent: share,
+          start:
+              ({required command, required columns, required rows, cwd}) async {
+                final process = _FakeInlineProcess();
+                processes.add(process);
+                return process;
+              },
+        );
+        await pumpEventQueue();
+        return terminal;
+      }
+
+      Future<void> finish(String output, {int status = 0}) async {
+        final process = processes.last
+          ..emit(output)
+          ..exit.complete(status);
+        await process.outputController.close();
+        await pumpEventQueue();
+      }
+
+      test(
+        'restores encrypted runs in launch order across a bridge replacement '
+        'and folds only the matching dispatched echo',
+        () async {
+          final shared = await launch(share: true);
+          await finish('\x1b[31mfailed\x1b[0m\r\n  details 🐒', status: 7);
+          final local = await launch(share: false, command: 'show private');
+          await finish('private text');
+          expect(manager.sentPromptKeys, [key]);
+          final text =
+              (manager.sentPrompts.single.single as AcpTextContent).text;
+          expect(text, contains('exit code 7'));
+          expect(text, contains('failed\n  details 🐒'));
+          expect(text, isNot(contains('\x1b')));
+          expect(text, isNot(contains('private')));
+          final records = await store.read(key);
+          expect(records, hasLength(2));
+          final rows = await settings.getStringsWithPrefix(
+            SettingKeys.acpInlineTranscriptPrefix,
+          );
+          expect(rows.values.every(secrets.isEncryptedValue), isTrue);
+          registry.dispose();
+          store = AcpInlineTranscriptStore(settings, secrets);
+          registry = open();
+          final next = AcpSessionKey.of(
+            hostId: key.hostId,
+            providerId: key.providerId,
+            bridgeId: 'replacement',
+            acpSessionId: key.acpSessionId,
+          );
+          await registry.restore(next);
+          await registry.restore(next);
+          final runs = registry.sessionsFor(next);
+          expect(runs.map((item) => item.id), [shared.id, local.id]);
+          expect(runs.first.exitCode, 7);
+          expect(runs.first.delivery, AcpTranscriptDelivery.sent);
+          expect(runs.first.plainTextSnapshot(), 'failed\n  details 🐒');
+          expect(runs.last.plainTextSnapshot(), 'private text');
+          expect(runs.last.sendToAgent, isFalse);
+          expect(runs.last.cwd, '/project');
+          expect(runs.last.isInteractive, isFalse);
+          await runs.first.ensureStarted();
+          await pumpEventQueue();
+          expect(manager.sentPrompts, hasLength(1));
+          expect(processes, hasLength(2));
+          final replay = <AcpTimelineEntry>[
+            const AcpAssistantMessageEntry(id: 'msg-0', markdown: 'earlier'),
+            AcpUserPromptEntry(
+              id: 'msg-1',
+              parts: const [AcpTextPart('check')],
+            ),
+            const AcpAssistantMessageEntry(
+              id: 'msg-2',
+              markdown: 'first reply',
+            ),
+            AcpUserPromptEntry(id: 'echo', parts: [AcpTextPart(text)]),
+            const AcpAssistantMessageEntry(id: 'msg-4', markdown: 'later'),
+            AcpUserPromptEntry(
+              id: 'waiting',
+              parts: [AcpTextPart(text)],
+              queued: true,
+            ),
+          ];
+          final merged = mergeAcpInlineTerminals(replay, runs);
+          expect(
+            AcpTranscriptSearchIndex()
+                .search(merged, 'private text')
+                .matches
+                .single
+                .entryIndex,
+            4,
+          );
+          expect(merged.map((e) => e.id), [
+            'msg-0',
+            'msg-1',
+            'msg-2',
+            shared.id,
+            local.id,
+            'msg-4',
+            'waiting',
+          ]);
+          expect(await store.read(_sessionKey(sessionId: 'other')), isEmpty);
+          await store.forgetHost(key.hostId);
+          expect(
+            await settings.getKeysWithPrefix(
+              SettingKeys.acpInlineTranscriptPrefix,
+            ),
+            isEmpty,
+          );
+        },
+      );
+
+      test(
+        'interrupted commands reopen inert with their last checkpoint',
+        () async {
+          await launch(share: true, session: _sessionKey(sessionId: ''));
+          registry.rekey(_sessionKey(sessionId: ''), key);
+          processes.single.emit('partial');
+          await pumpEventQueue();
+          registry
+            ..checkpoint()
+            ..disposeSession(key);
+          await registry.restore(key);
+          final run = registry.sessionsFor(key).single;
+          expect(run.phase, AcpInlineTerminalPhase.stopped);
+          expect(run.plainTextSnapshot(), 'partial');
+          expect(processes.single.closed, isTrue);
+          expect(manager.sentPrompts, isEmpty);
+        },
+      );
+
+      test(
+        'a fresh launch during a read survives, and deletion erases both',
+        () async {
+          final first = await launch(share: false);
+          await finish('earlier');
+          registry.disposeSession(key);
+          final loading = registry.restore(key);
+          final second = await launch(share: false);
+          await finish('later');
+          await loading;
+          expect(registry.sessionsFor(key).map((item) => item.id), [
+            first.id,
+            second.id,
+          ]);
+          await registry.forgetSession(key);
+          await registry.restore(key);
+          expect(registry.sessionsFor(key), isEmpty);
+          expect(await store.read(key), isEmpty);
+        },
+      );
+
+      test(
+        'output stays with the original chat when a different session opens',
+        () async {
+          final other = _sessionKey(sessionId: 'other');
+          await launch(share: true);
+          registry.rekey(key, other);
+          await finish('belongs to the first chat');
+          expect(manager.sentPromptKeys, [key]);
+          expect(registry.sessionsFor(other), isEmpty);
+          expect(await store.read(other), isEmpty);
+        },
+      );
+
+      test('large transcripts keep a marked Unicode-safe tail', () async {
+        final terminal = await launch(share: true);
+        await finish('${'line of output 🐒 ' * 4000}last line');
+        final text = (manager.sentPrompts.single.single as AcpTextContent).text;
+        expect(text, contains('[Earlier output trimmed]'));
+        expect(text, endsWith('last line'));
+        expect(text, isNot(contains('\uFFFD')));
+        expect(
+          terminal.toTimelineEntry().output!.length,
+          lessThanOrEqualTo(64 * 1024),
+        );
+        expect(
+          (await store.read(key)).single['output'],
+          terminal.toTimelineEntry().output,
+        );
+      });
+
+      test(
+        'a refusal retries just the transcript, never the process',
+        () async {
+          manager.promptError = const AcpPromptQueueFullException();
+          final run = await launch(share: true);
+          await finish('');
+          expect(run.delivery, AcpTranscriptDelivery.failed);
+          manager.promptError = null;
+          run
+            ..retrySend()
+            ..retrySend();
+          await pumpEventQueue();
+          expect(run.delivery, AcpTranscriptDelivery.sent);
+          expect(processes, hasLength(1));
+          expect(manager.sentPrompts, hasLength(2));
+          expect(
+            (manager.sentPrompts.last.single as AcpTextContent).text,
+            contains('(no output)'),
+          );
+        },
+      );
+
+      test(
+        'stop cancels sharing and a setup rekey targets the named chat',
+        () async {
+          final stopped = await launch(share: true);
+          stopped.stop();
+          expect(stopped.delivery, AcpTranscriptDelivery.none);
+          final setup = _sessionKey(sessionId: '');
+          await launch(share: true, session: setup);
+          registry.rekey(setup, key);
+          await finish('done');
+          expect(manager.sentPromptKeys, [key]);
+        },
+      );
+    });
+
     test('registry bounds per-session count and rekeys across setup', () async {
       final registry = AcpInlineTerminalRegistry(
         maxPerSession: 2,
@@ -327,9 +609,7 @@ void registerPresentationControllersAcpInlineTerminalControllerTests() {
         lastActivityAt: now,
       );
       final manager = FakeAcpSessionManager(sessions: [ready]);
-      final container = ProviderContainer(
-        overrides: [acpSessionManagerProvider.overrideWithValue(manager)],
-      );
+      final container = _terminalContainer(manager);
       addTearDown(() {
         container.dispose();
         manager.dispose();
@@ -387,9 +667,7 @@ void registerPresentationControllersAcpInlineTerminalControllerTests() {
         sessions: [provisional],
         rekeys: rekeys.stream,
       );
-      final container = ProviderContainer(
-        overrides: [acpSessionManagerProvider.overrideWithValue(manager)],
-      );
+      final container = _terminalContainer(manager);
       addTearDown(() async {
         container.dispose();
         await manager.dispose();

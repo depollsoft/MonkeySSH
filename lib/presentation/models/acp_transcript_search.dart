@@ -490,10 +490,13 @@ String _segmentText(AcpThreadChild child) {
       detail,
     ]),
     AcpModelChangeEntry(:final displayText) => displayText,
-    AcpInlineTerminalEntry(:final command, :final cwd) => _joinNonEmpty([
-      '!$command',
-      cwd,
-    ]),
+    AcpInlineTerminalEntry(
+      :final prefix,
+      :final command,
+      :final cwd,
+      :final output,
+    ) =>
+      _joinNonEmpty(['$prefix$command', cwd, output]),
     AcpSubagentTranscriptEntry() || AcpUsageEntry() => '',
   };
 }
