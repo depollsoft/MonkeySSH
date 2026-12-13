@@ -881,7 +881,7 @@ class _UnlockedAuth extends AuthStateNotifier {
 
 class _PushController extends PushNotificationController {
   _PushController(this.target);
-  final PushNavigationTarget target;
+  PushNavigationTarget target;
 
   @override
   PushNotificationState build() =>
@@ -12184,6 +12184,7 @@ void registerTerminalScreenTests({required int partIndex}) {
 
       for (final scenario in [
         'cached window',
+        'second tap during selection',
         'selection timeout',
         'new window',
         'recycled window id',
@@ -12291,6 +12292,7 @@ void registerTerminalScreenTests({required int partIndex}) {
                 waiting.acpSessionId,
               )!.sessionRef,
             );
+            final controller = _PushController(target);
             final router = GoRouter(
               routes: [
                 GoRoute(path: '/', builder: (_, _) => const Text('Home')),
@@ -12318,7 +12320,7 @@ void registerTerminalScreenTests({required int partIndex}) {
                   pushNotificationsAvailableProvider.overrideWithValue(true),
                   pushMessagingGatewayProvider.overrideWithValue(gateway),
                   pushNotificationControllerProvider.overrideWith(
-                    () => _PushController(target),
+                    () => controller,
                   ),
                 ],
                 child: PushNotificationBridge(
@@ -12358,14 +12360,16 @@ void registerTerminalScreenTests({required int partIndex}) {
               const ValueKey('tmux-terminal-dismiss-region'),
             );
             expect(overlay, findsOneWidget);
-            messages.add(
-              const PushRemoteMessage(data: {'v': '1', 'p': 'sealed'}),
-            );
-            await tester.pump();
-            await tester.pump(const Duration(milliseconds: 400));
-            await tester.tap(find.text('Open'));
-            await tester.pump();
-            await tester.pump(const Duration(milliseconds: 400));
+            Future<void> tapOpen(String payload) async {
+              messages.add(PushRemoteMessage(data: {'v': '1', 'p': payload}));
+              await tester.pump();
+              await tester.pump(const Duration(milliseconds: 400));
+              await tester.tap(find.text('Open'));
+              await tester.pump();
+              await tester.pump(const Duration(milliseconds: 400));
+            }
+
+            await tapOpen('first');
 
             if (shouldNavigate) {
               reload.complete(snapshot);
@@ -12422,6 +12426,55 @@ void registerTerminalScreenTests({required int partIndex}) {
             expect(visibleChat(), waiting.acpSessionId);
             expect(session.activeNativeAcpSessionKey, waiting);
             verify(selectWaiting).called(1);
+            if (scenario == 'second tap during selection') {
+              // A new request takes us back to the original conversation
+              // before the server has even acknowledged the first tap.
+              controller.target = PushNavigationTarget(
+                hostId: host.id,
+                connectionId: session.connectionId,
+                kind: PushEventKind.permission,
+                sessionName: 'work',
+                windowId: '@1',
+                bridgeId: current.bridgeId,
+                acpSessionRef: pushNativeChat(
+                  current.bridgeId,
+                  current.acpSessionId,
+                )!.sessionRef,
+              );
+              Future<void> selectCurrent() => mux.selectWindow(
+                session,
+                'work',
+                0,
+                windowId: '@1',
+                clientImageSignatures: any(named: 'clientImageSignatures'),
+                suppressReplay: true,
+              );
+              clearInteractions(mux);
+              await tapOpen('second');
+              expect(visibleChat(), current.acpSessionId);
+              expect(session.activeNativeAcpSessionKey, current);
+              verifyNever(selectCurrent);
+
+              // MonkeyMux broadcasts its selection before replying. The
+              // superseded window must not take back the viewport.
+              fixture.windowEvents.add(
+                TmuxWindowListEvent([
+                  for (final window in windows)
+                    window.copyWith(isActive: window.id == '@5'),
+                ]),
+              );
+              await tester.pump();
+              expect(visibleChat(), current.acpSessionId);
+              selection.complete();
+              await tester.pump();
+              verify(selectCurrent).called(1);
+              reload.complete(snapshot);
+              fixture.windowEvents.add(TmuxWindowListEvent(windows));
+              await _settle(tester);
+              expect(visibleChat(), current.acpSessionId);
+              expect(tester.state(find.byType(TerminalScreen)), same(terminal));
+              return;
+            }
             if (scenario == 'selection timeout') {
               // A recycled watch can report the old active window again.
               selection.completeError(TimeoutException('no reply'));

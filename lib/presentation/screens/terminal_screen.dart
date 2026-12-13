@@ -9675,6 +9675,14 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
     if (requestedWindow == null) {
       if (_nativeAcpLaunchState != null) return;
+      // MonkeyMux broadcasts a selection before replying. While a newer
+      // choice is queued, the older broadcast must not take back the view.
+      final pending = _pendingNativeAcpOpenTarget;
+      if (pending != null &&
+          pending.navigationGeneration == _nativeAcpNavigationGeneration &&
+          pending.requestGeneration != _openingNativeAcpRequestGeneration) {
+        return;
+      }
       if (_activeNativeAcpSessionKey?.bridgeId == bridgeId) {
         // The server caught up to a local selection. Future changes away
         // from this bridge are genuine switches again.
@@ -10975,9 +10983,52 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (!mounted ||
         !identical(sshSession, _activeSession()) ||
         !_isTmuxActive ||
-        _activeMuxBackend != RemoteMuxBackend.monkeyMux) {
+        _activeMuxBackend != RemoteMuxBackend.monkeyMux ||
+        (navigationGeneration != null &&
+            navigationGeneration != _nativeAcpNavigationGeneration) ||
+        (requestGeneration != null &&
+            requestGeneration != _nativeAcpWindowRequestGeneration)) {
       return Future<void>.value();
     }
+
+    bool matchesRequestedSession(String candidateSessionId) {
+      if (requestedSessionId != null) {
+        return candidateSessionId == requestedSessionId;
+      }
+      if (requestedSessionRef != null) {
+        return pushNativeChat(bridgeId, candidateSessionId)?.sessionRef ==
+            requestedSessionRef;
+      }
+      return true;
+    }
+
+    final manager = ref.read(acpSessionManagerProvider);
+    final tracked = manager.state.sessions
+        .where(
+          (session) =>
+              session.key.hostId == sshSession.hostId &&
+              session.key.bridgeId == bridgeId &&
+              session.key.providerId == providerId &&
+              matchesRequestedSession(session.key.acpSessionId),
+        )
+        .firstOrNull;
+    final showNow =
+        showLiveChatImmediately && tracked != null && tracked.isLive;
+    // Only the server selections need to queue. A second notification can
+    // show its attached conversation even while the first select is stalled.
+    if (showNow) {
+      if (_activeNativeAcpSessionKey != tracked.key ||
+          _nativeAcpLaunchState != null) {
+        _openNativeAcpSession(tracked.key, preserveNavigationGeneration: true);
+      }
+      // A reconnecting watch may keep reporting the previous active bridge,
+      // even after select times out. Don't reopen it.
+      _autoOpenedNativeAcpBridgeId =
+          activeTmuxWindow(_currentTmuxWindowsSnapshot ?? const [])
+              ?.nativeAcpBridgeId ??
+          bridgeId;
+    }
+
     final opening = _openingNativeAcpWindow;
     final sameOpening =
         opening != null &&
@@ -10987,9 +11038,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         _openingNativeAcpRequestGeneration == _nativeAcpWindowRequestGeneration;
     if (sameOpening &&
         _openingNativeAcpNavigationGeneration ==
-            _nativeAcpNavigationGeneration &&
-        (navigationGeneration == null ||
-            navigationGeneration == _nativeAcpNavigationGeneration)) {
+            _nativeAcpNavigationGeneration) {
       return opening;
     }
     if (!restoringViewport && navigationGeneration == null) {
@@ -10997,18 +11046,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
     final requestedNavigationGeneration =
         navigationGeneration ?? _nativeAcpNavigationGeneration;
-    if (requestedNavigationGeneration != _nativeAcpNavigationGeneration) {
-      return Future<void>.value();
-    }
     if (opening != null && requestGeneration == null) {
       _cancelNativeAcpWindowOpen();
     }
     final requestedGeneration =
         requestGeneration ?? ++_nativeAcpWindowRequestGeneration;
-    if (requestGeneration != null &&
-        requestGeneration != _nativeAcpWindowRequestGeneration) {
-      return Future<void>.value();
-    }
     _pendingNativeAcpOpenTarget = (
       bridgeId: bridgeId,
       providerId: providerId,
@@ -11068,21 +11110,23 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _openingNativeAcpNavigationGeneration = requestedNavigationGeneration;
     _openingNativeAcpWindow = completer.future;
     _nativeAcpWindowCancellation = cancellation;
-    _autoOpenedNativeAcpBridgeId = bridgeId;
-    final providerLabel = _acpProviderLabel(providerId);
     final generation = ++_nativeAcpLaunchGeneration;
-    _beginNativeAcpLaunch(
-      sshSession,
-      _NativeAcpLaunchState(
-        generation: generation,
-        navigationGeneration: requestedNavigationGeneration,
-        providerId: providerId,
-        providerLabel: providerLabel ?? 'Native agent',
-        phase: _NativeAcpLaunchPhase.startingSession,
-        resuming: true,
-        startedAt: DateTime.now(),
-      ),
-    );
+    if (!showNow) {
+      _autoOpenedNativeAcpBridgeId = bridgeId;
+      final providerLabel = _acpProviderLabel(providerId);
+      _beginNativeAcpLaunch(
+        sshSession,
+        _NativeAcpLaunchState(
+          generation: generation,
+          navigationGeneration: requestedNavigationGeneration,
+          providerId: providerId,
+          providerLabel: providerLabel ?? 'Native agent',
+          phase: _NativeAcpLaunchPhase.startingSession,
+          resuming: true,
+          startedAt: DateTime.now(),
+        ),
+      );
+    }
     unawaited(() async {
       try {
         await _performOpenServerOwnedNativeAcpWindow(
@@ -11095,7 +11139,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           requestedSessionId: requestedSessionId,
           requestedSessionRef: requestedSessionRef,
           requestGeneration: requestedGeneration,
-          showLiveChatImmediately: showLiveChatImmediately,
+          tracked: tracked,
+          matchesRequestedSession: matchesRequestedSession,
+          alreadyShown: showNow,
           cancellation: cancellation.future,
           navigationGeneration: requestedNavigationGeneration,
         );
@@ -11184,7 +11230,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     required String bridgeId,
     required String providerId,
     required int requestGeneration,
-    required bool showLiveChatImmediately,
+    required AcpSessionState? tracked,
+    required bool Function(String) matchesRequestedSession,
+    required bool alreadyShown,
     required Future<void> cancellation,
     required int navigationGeneration,
     String? windowId,
@@ -11200,42 +11248,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         requestGeneration == _nativeAcpWindowRequestGeneration &&
         navigationGeneration == _nativeAcpNavigationGeneration;
     if (!requestIsCurrent()) return;
-    bool matchesRequestedSession(String candidateSessionId) {
-      if (requestedSessionId != null) {
-        return candidateSessionId == requestedSessionId;
-      }
-      if (requestedSessionRef != null) {
-        return pushNativeChat(bridgeId, candidateSessionId)?.sessionRef ==
-            requestedSessionRef;
-      }
-      return true;
-    }
-
     final manager = ref.read(acpSessionManagerProvider);
-    final tracked = manager.state.sessions
-        .where(
-          (session) =>
-              session.key.hostId == sshSession.hostId &&
-              session.key.bridgeId == bridgeId &&
-              session.key.providerId == providerId &&
-              matchesRequestedSession(session.key.acpSessionId),
-        )
-        .firstOrNull;
     if (tracked != null && tracked.isLive) {
       if (tracked.status == AcpConnectionStatus.reconnecting) {
         manager.retryReconnect(tracked.key);
-      }
-      // A foreground push can arrive while the control channel is stalled.
-      // The conversation is already attached. Show it while MonkeyMux
-      // catches up, and never re-apply the selection on a late reply.
-      if (showLiveChatImmediately) {
-        _openNativeAcpSession(tracked.key, preserveNavigationGeneration: true);
-        // A stalled or reconnecting watch may keep reporting the previous
-        // active bridge, even after select times out. Don't reopen it.
-        _autoOpenedNativeAcpBridgeId =
-            activeTmuxWindow(_currentTmuxWindowsSnapshot ?? const [])
-                ?.nativeAcpBridgeId ??
-            bridgeId;
       }
       await _switchTmuxWindow(
         sshSession,
@@ -11243,7 +11259,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         windowId: windowId,
         suppressTerminalReplay: true,
       );
-      if (!showLiveChatImmediately && requestIsCurrent()) {
+      if (!alreadyShown && requestIsCurrent()) {
         _openNativeAcpSession(tracked.key, preserveNavigationGeneration: true);
       }
       return;
