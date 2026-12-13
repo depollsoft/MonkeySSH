@@ -155,7 +155,6 @@ AgentActivitySummary summarizeAgentActivity({
     final attached = forks.any((s) => s.isLive);
     final local = <String>{};
     final detached = <String, AcpSessionKey>{};
-    final waitingHere = <String>{};
     final questions = <String>{};
     final browserSteps = <String>{};
     var localDecisions = 0;
@@ -179,7 +178,6 @@ AgentActivitySummary summarizeAgentActivity({
         if (session.isOpenMuxWindow ||
             session.status == AcpConnectionStatus.failed) {
           detached[sessionId] = key;
-          if (reason != null) waitingHere.add(sessionId);
         }
         if (reason == AttentionReason.signIn) {
           add(
@@ -343,15 +341,12 @@ AgentActivitySummary summarizeAgentActivity({
     }
     if (nativeTurnState(bridge: bridge) != NativeTurnState.running) continue;
     if (busy != null && busy.isNotEmpty) {
-      final excluded = {
-        ...localRefs,
-        for (final sessionId in waitingHere)
-          pushNativeChat(bridgeId, sessionId)?.sessionRef,
-      };
+      // Exclude the counted decision owner and local sessions. A
+      // detached setup chat can still be busy while a sibling waits.
       for (final sessionRef in busy) {
-        if (!excluded.contains(sessionRef)) addRemote(byRef[sessionRef]);
+        if (!localRefs.contains(sessionRef)) addRemote(byRef[sessionRef]);
       }
-    } else if (!attached && local.isEmpty && waitingHere.isEmpty) {
+    } else if (!attached && local.isEmpty) {
       // Older helpers only confirm bridge-level work. A setup ID by
       // itself cannot identify a running fork. Only use a sole tracked
       // session when there is no competing candidate.

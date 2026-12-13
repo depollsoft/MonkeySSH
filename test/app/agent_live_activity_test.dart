@@ -731,6 +731,33 @@ void main() {
     expect(Uri.parse(summary.location!).queryParameters['s'], 'b');
   });
 
+  test('a detached setup fork keeps running when its sibling waits', () {
+    final a = fakeAcpSession(
+      key: fakeAcpKey(acpSessionId: 'a'),
+      status: AcpConnectionStatus.detached,
+    );
+    final b = a.copyWith(key: fakeAcpKey(acpSessionId: 'b'));
+    for (final primary in ['a', 'b', null]) {
+      final report = _summary(
+        sessions: [a, b],
+        bridges: [
+          _bridge(
+            'bridge-1',
+            primary: primary,
+            pending: 1,
+            decisions: 1,
+            owner: 'b',
+            turns: 2,
+            busy: {'a', 'b'},
+          ),
+        ],
+      );
+      expect(report.running, 1);
+      expect(report.requests, 1);
+      expect(Uri.parse(report.location!).queryParameters['s'], 'b');
+    }
+  });
+
   test('local activity alone does not confirm a turn', () {
     final turn = working.copyWith(workObservedAt: DateTime(2025));
     DateTime? time;
