@@ -425,6 +425,7 @@ final class AcpSessionState {
     List<AcpNoticeUpdate>? notices,
     AcpNoticeUpdate? notice,
     Map<String, AcpChildActivity> childStates = const {},
+    Map<String, DateTime> blockedChildReports = const {},
     Map<String, AcpTokenUsage> childUsages = const {},
     Map<String, AcpLiveTool> liveTools = const {},
     this.backgroundWork = AcpBackgroundWork.none,
@@ -460,6 +461,9 @@ final class AcpSessionState {
                  : <AcpNoticeUpdate>[notice]),
        ),
        childStates = Map.unmodifiable(childStates),
+       blockedChildReports = blockedChildReports.isEmpty
+           ? const {}
+           : Map.unmodifiable(blockedChildReports),
        childUsages = Map.unmodifiable(childUsages),
        liveTools = Map.unmodifiable(liveTools),
        v2BackgroundWork = List<AcpBackgroundWorkRef>.unmodifiable(
@@ -588,6 +592,10 @@ final class AcpSessionState {
 
   /// Activity confirmed by child announcements on the current connection.
   final Map<String, AcpChildActivity> childStates;
+
+  /// Last explicit live requires_action report for each still-blocked child.
+  /// Label changes and output from siblings do not confirm these reports.
+  final Map<String, DateTime> blockedChildReports;
 
   /// Per-child token usage reported on subagent `idle` states (unstable
   /// `Usage`), keyed by child session id.
@@ -780,6 +788,7 @@ final class AcpSessionState {
     AcpNoticeUpdate? notice,
     bool clearNotice = false,
     Map<String, AcpChildActivity>? childStates,
+    Map<String, DateTime>? blockedChildReports,
     Map<String, AcpTokenUsage>? childUsages,
     Map<String, AcpLiveTool>? liveTools,
     AcpBackgroundWork? backgroundWork,
@@ -844,6 +853,11 @@ final class AcpSessionState {
         ? null
         : (lastTurnUsage ?? this.lastTurnUsage),
     childStates: childStates ?? this.childStates,
+    blockedChildReports:
+        blockedChildReports ??
+        (childStates != null && childStates.isEmpty
+            ? const {}
+            : this.blockedChildReports),
     childUsages: childUsages ?? this.childUsages,
     liveTools: liveTools ?? this.liveTools,
     backgroundWork: backgroundWork ?? this.backgroundWork,
@@ -902,6 +916,10 @@ final class AcpSessionState {
           const ListEquality<AcpNoticeUpdate>().equals(
             notices,
             other.notices,
+          ) &&
+          const MapEquality<String, DateTime>().equals(
+            blockedChildReports,
+            other.blockedChildReports,
           ) &&
           const MapEquality<String, AcpChildActivity>().equals(
             childStates,
@@ -1007,6 +1025,7 @@ final class AcpSessionState {
       detachReason,
       authStatus,
       const MapEquality<String, AcpChildActivity>().hash(childStates),
+      const MapEquality<String, DateTime>().hash(blockedChildReports),
       const MapEquality<String, AcpTokenUsage>().hash(childUsages),
       const MapEquality<String, AcpLiveTool>().hash(liveTools),
       backgroundWork,

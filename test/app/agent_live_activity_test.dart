@@ -133,6 +133,7 @@ MonkeyMuxAcpBridgeMetadata _bridge(
   String? primary = 'session-1',
   int? decisions,
   String? owner,
+  bool question = false,
   Set<String>? busy,
 }) => MonkeyMuxAcpBridgeMetadata(
   id: id,
@@ -142,9 +143,14 @@ MonkeyMuxAcpBridgeMetadata _bridge(
   commandHash: 'private',
   state: MonkeyMuxAcpProviderState.running,
   clientCount: clients,
-  pendingPermissionCount: decisions,
-  permissionSessionRef: pushNativeChat(id, owner)?.sessionRef,
-  pendingInputCount: decisions == null ? null : 0,
+  pendingPermissionCount: question ? 0 : decisions,
+  permissionSessionRef: question ? null : pushNativeChat(id, owner)?.sessionRef,
+  pendingInputCount: question
+      ? decisions
+      : decisions == null
+      ? null
+      : 0,
+  inputSessionRef: question ? pushNativeChat(id, owner)?.sessionRef : null,
   inFlightSessionRefs: busy
       ?.map((s) => pushNativeChat(id, s)!.sessionRef)
       .toSet(),
@@ -485,6 +491,94 @@ void main() {
       expect(summary.requests, owner == 'sibling' ? 2 : 1);
       if (owner == 'sibling') expect(summary.location, isNull);
     }
+  });
+
+  for (final question in [true, false]) {
+    test(
+      'a child decision counts once, renews and opens the parent (question: $question)',
+      () {
+        final old = DateTime(2025);
+        final session = working.copyWith(
+          pendingPermissions: [
+            if (!question)
+              AcpPendingPermission(
+                requestKey: 'p',
+                sessionId: 'child',
+                toolCallId: 't',
+                options: const [],
+                requestedAt: old,
+              ),
+          ],
+          pendingElicitations: [
+            if (question)
+              AcpSessionElicitation(
+                requestKey: 'q',
+                requestedAt: old,
+                request: const AcpUrlElicitation(
+                  scope: AcpElicitationScope.session('child'),
+                  message: 'private',
+                  elicitationId: 'step',
+                  url: 'https://example.test',
+                ),
+              ),
+          ],
+        );
+        final host = HostBridges(
+          connectionId: 42,
+          bridges: [
+            _bridge(
+              'bridge-1',
+              clients: 1,
+              pending: 1,
+              decisions: 1,
+              owner: 'child',
+              question: question,
+              turns: 1,
+              busy: {'child'},
+            ),
+          ],
+        );
+        final times = <DateTime>[];
+        final summary = summarizeAgentActivity(
+          sessions: [session],
+          bridges: HostBridgeMetadata({1: host}),
+          connectedHosts: const {1: HostNotificationPrefs()},
+          workspaces: const [],
+          onObservation: times.add,
+        );
+        expect(times, [host.observedAt]);
+        expect(summary.requests, 1);
+        expect(summary.running, 0);
+        expect(Uri.parse(summary.location!).queryParameters['s'], 'session-1');
+      },
+    );
+  }
+
+  test('a sibling work report cannot renew an old blocked child', () {
+    final old = DateTime(2025);
+    final times = <DateTime>[];
+    summarizeAgentActivity(
+      sessions: [
+        working.copyWith(
+          workObservedAt: clock.now(),
+          childStates: {
+            'child': (
+              status: 'requires_action',
+              title: 'private',
+              description: null,
+              canCancel: false,
+              stopping: false,
+            ),
+          },
+          blockedChildReports: {'child': old},
+        ),
+      ],
+      bridges: HostBridgeMetadata.empty,
+      connectedHosts: const {1: HostNotificationPrefs()},
+      workspaces: const [],
+      onObservation: times.add,
+    );
+    expect(times, [old]);
   });
 
   test('an answered local card does not migrate to a busy sibling', () {

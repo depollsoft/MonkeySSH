@@ -117,6 +117,7 @@ void registerDomainServicesAcpSessionManagerSubagentTests() {
       _FramedTransport Function(String bridgeId) wire,
     })
     build({
+      DateTime Function() clock = DateTime.now,
       FutureOr<bool> Function(
         FakeAcpTransport,
         Object,
@@ -134,6 +135,7 @@ void registerDomainServicesAcpSessionManagerSubagentTests() {
         ),
       );
       final manager = AcpSessionManager(
+        clock: clock,
         connector: connector,
         recentSessions: recents,
         isProUnlocked: () => true,
@@ -218,6 +220,41 @@ void registerDomainServicesAcpSessionManagerSubagentTests() {
         await _pump();
         expect(child()?.description, isNull);
         expect(child()?.title, 'Renamed');
+      },
+    );
+
+    test(
+      'only explicit live child state refreshes a blocked observation',
+      () async {
+        var now = DateTime.utc(2026);
+        final (:manager, :wire, connector: _) = build(clock: () => now);
+        final key = await start(manager);
+        final transport = wire(key.bridgeId);
+        AcpSessionState state() => manager.state.byKeyValue(key.value)!;
+        const blocked = {
+          'state': {'state': 'requires_action'},
+        };
+        announce(transport, key.acpSessionId, 'child', blocked);
+        await _pump();
+        final original = state().blockedChildReports['child']!;
+        final work = state().workObservedAt;
+        now = now.add(const Duration(minutes: 3));
+        announce(transport, key.acpSessionId, 'child', {'title': 'changed'});
+        await _pump();
+        expect(state().workObservedAt, work);
+        announce(transport, key.acpSessionId, 'sibling', {
+          'state': {'state': 'running'},
+        });
+        await _pump();
+        expect(state().blockedChildReports, {'child': original});
+        announce(transport, key.acpSessionId, 'child', blocked);
+        await _pump();
+        expect(state().blockedChildReports['child'], now);
+        announce(transport, key.acpSessionId, 'child', {
+          'state': {'state': 'idle'},
+        });
+        await _pump();
+        expect(state().blockedChildReports, isEmpty);
       },
     );
 

@@ -10568,8 +10568,17 @@ class _SessionController {
           nextChildUsages = Map<String, AcpTokenUsage>.of(_state.childUsages)
             ..remove(child);
         }
+        final observed = hasStateField ? _clock() : null;
         _state = _state.copyWith(
           childStates: nextChildStates,
+          workObservedAt: status == 'running' ? observed : null,
+          blockedChildReports: observed == null
+              ? null
+              : {
+                  for (final entry in _state.blockedChildReports.entries)
+                    if (entry.key != child) entry.key: entry.value,
+                  if (status == 'requires_action') child: observed,
+                },
           childUsages: nextChildUsages,
         );
       }
@@ -11318,8 +11327,7 @@ class _SessionController {
         final liveWork =
             _historicalNotifications[notification] != true &&
             !notification.isReplay &&
-            (_isRootOutputNotification(notification) ||
-                update.kind == 'subagent_update');
+            _isRootOutputNotification(notification);
         var next = s.copyWith(
           lastActivityAt: now,
           workObservedAt: liveWork ? now : null,

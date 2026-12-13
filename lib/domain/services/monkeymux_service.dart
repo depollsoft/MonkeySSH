@@ -3377,7 +3377,12 @@ class MonkeyMuxService
     });
   }
 
-  static ({bool accepted, bool changed, List<TmuxWindow>? displayed})
+  static ({
+    bool accepted,
+    bool incorporated,
+    bool changed,
+    List<TmuxWindow>? displayed,
+  })
   _applyConfirmedWindowList(
     _MonkeyMuxWatchKey key,
     List<TmuxWindow> windows, {
@@ -3402,13 +3407,15 @@ class MonkeyMuxService
       return result;
     }
     state.confirmedWindowListVersion++;
-    final observedAt = clock.now();
-    state.windowReportTimes
-      ..clear()
-      ..addEntries(
-        windows.map((window) => MapEntry(window.stableKey, observedAt)),
-      );
-    _windowChanges.add(null);
+    if (result.incorporated) {
+      final observedAt = clock.now();
+      state.windowReportTimes
+        ..clear()
+        ..addEntries(
+          windows.map((window) => MapEntry(window.stableKey, observedAt)),
+        );
+      _windowChanges.add(null);
+    }
     if (hostId == null) {
       return result;
     }

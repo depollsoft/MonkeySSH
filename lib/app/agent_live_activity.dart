@@ -191,7 +191,17 @@ AgentActivitySummary summarizeAgentActivity({
         }
         continue;
       }
-      local.add(sessionId);
+      // A child can own a card shown in its parent chat. The bridge
+      // identifies the child, but navigation must still open the parent.
+      local
+        ..add(sessionId)
+        ..addAll(session.pendingPermissions.map((card) => card.sessionId))
+        ..addAll(session.pendingWrites.map((card) => card.sessionId))
+        ..addAll(
+          session.pendingElicitations
+              .map((card) => card.request.scope.sessionId)
+              .whereType<String>(),
+        );
       final blocked = _childNeedsAction(session);
       if (reason != null ||
           blocked ||
@@ -378,6 +388,10 @@ DateTime _sessionReportTime(
     for (final card in session.pendingElicitations) card.requestedAt,
     for (final step in session.awaitingElicitations) step.acceptedAt,
   ];
+  if (dates.isEmpty && _childNeedsAction(session)) {
+    return session.blockedChildReports.values.minOrNull ??
+        session.workObservedAt;
+  }
   final received = dates.minOrNull ?? session.workObservedAt;
   if (bridge == null ||
       polledAt == null ||
@@ -392,10 +406,13 @@ DateTime _sessionReportTime(
           bridge.pendingPermissionCount == 1) ||
       (session.pendingElicitations.isNotEmpty && bridge.pendingInputCount == 1);
   final owner = _singleDecisionOwner(bridge);
+  final cardSession =
+      session.pendingPermissions.firstOrNull?.sessionId ??
+      session.pendingElicitations.firstOrNull?.request.scope.sessionId ??
+      session.key.acpSessionId;
   return sameKind &&
           owner != null &&
-          owner ==
-              pushNativeChat(bridge.id, session.key.acpSessionId)?.sessionRef
+          owner == pushNativeChat(bridge.id, cardSession)?.sessionRef
       ? polledAt
       : received;
 }
@@ -512,6 +529,7 @@ AgentActivityReport _observe(Ref ref, AgentActivityReport? previous) {
             AcpSessionsDigest.coreFields(session),
             session.remoteWriter != null,
             _childNeedsAction(session),
+            session.blockedChildReports.values.minOrNull,
             // Use the rolling publication deadline, not a wall-clock
             // minute boundary which may precede it by nearly a minute.
             _ifDue(session.workObservedAt, renewAfter),
