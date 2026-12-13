@@ -33,7 +33,8 @@ class PushNotificationSettingsSection extends ConsumerWidget {
     final state = ref.watch(pushNotificationControllerProvider);
     final controller = ref.read(pushNotificationControllerProvider.notifier);
     final theme = Theme.of(context);
-    final hosts = state.enabled
+    // In Notifications each saved host already owns its push switch.
+    final hosts = state.enabled && !embedded
         ? ref.watch(allHostsProvider).asData?.value ?? const <Host>[]
         : const <Host>[];
 
@@ -79,13 +80,6 @@ class PushNotificationSettingsSection extends ConsumerWidget {
         if (state.failure case final failure? when !state.enabled)
           _FailureNote(failure: failure),
         if (state.enabled) ...[
-          if (embedded)
-            Divider(
-              height: 1,
-              thickness: 1,
-              indent: 16,
-              color: theme.colorScheme.outlineVariant,
-            ),
           for (final host in hosts)
             SwitchListTile(
               key: ValueKey('push-settings-host-${host.id}'),

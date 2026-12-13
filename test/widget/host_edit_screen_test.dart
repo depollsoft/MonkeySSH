@@ -255,6 +255,18 @@ Future<void> _fillRequiredHostFields(WidgetTester tester) async {
   await tester.enterText(find.byKey(const Key('host-username-field')), 'root');
 }
 
+Future<void> _openAlertControls(WidgetTester tester, Finder customize) async {
+  // Finish the focused field's reveal before moving the form to the switch.
+  tester.binding.focusManager.primaryFocus?.unfocus();
+  await tester.pump();
+  await tester.pump(const Duration(milliseconds: 300));
+  await Scrollable.ensureVisible(tester.element(customize), alignment: 0.5);
+  await tester.pump();
+  await tester.tap(find.text('Customize').hitTestable());
+  await tester.pump();
+  await tester.pump(const Duration(milliseconds: 400));
+}
+
 Future<void> _selectStartupMode(WidgetTester tester, String label) async {
   final formScroll = find.byType(Scrollable).first;
   final startupModeField = find.byKey(const Key('host-startup-mode-field'));
@@ -818,6 +830,9 @@ void main() {
       );
 
       // A plain shell: shell notifications, and what MonkeyMux would add.
+      final customize = find.byKey(const ValueKey('host-notify-customize'));
+      expect(row('shellNotifications'), findsNothing);
+      await _openAlertControls(tester, customize);
       expect(row('shellNotifications'), findsOneWidget);
       expect(row('windowAlerts'), findsNothing);
       expect(row('agentAttention'), findsNothing);
@@ -867,10 +882,7 @@ void main() {
             .text,
         'new-host',
       );
-      expect(
-        find.byKey(const ValueKey('host-notify-agentAttention')),
-        findsOneWidget,
-      );
+      expect(find.text('Only when you need me'), findsOneWidget);
     });
 
     testWidgets('a turned-off notification kind is saved on the host', (
@@ -878,6 +890,8 @@ void main() {
     ) async {
       final harness = await _pumpHostCreateScreen(tester);
       await _fillRequiredHostFields(tester);
+      final customize = find.byKey(const ValueKey('host-notify-customize'));
+      await _openAlertControls(tester, customize);
       final shell = find.byKey(
         const ValueKey('host-notify-shellNotifications'),
       );

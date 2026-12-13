@@ -1088,8 +1088,11 @@ void main() {
         await tester.ensureVisible(host);
         await tester.tap(host);
         await tester.pumpAndSettle();
-        expect(find.text('Notification preset'), findsNothing);
+        expect(find.text('Only when you need me'), findsNothing);
         expect(find.text('Mute this host'), findsOneWidget);
+        expect(find.text('Shell notifications'), findsNothing);
+        await tester.tap(find.text('Customize'));
+        await tester.pumpAndSettle();
         expect(
           find.text('Window alerts'),
           label == 'Tmux box' ? findsOneWidget : findsNothing,
@@ -1131,9 +1134,9 @@ void main() {
       }
 
       await choose('Dev box');
-      await choose('Notification preset');
-      // A concurrent change while the dialog is open must not leave the
-      // chosen preset partially applied.
+      expect(find.text('Agent finished'), findsNothing);
+      expect(find.text('All completions'), findsOneWidget);
+      // A preset replaces all the switches even after a concurrent edit.
       await db
           .update(db.hosts)
           .write(const HostsCompanion(notifyAgentAttention: Value(false)));
@@ -1148,16 +1151,30 @@ void main() {
       expect(attention.pushWhenClosed, isFalse);
 
       await choose('Mute this host');
-      expect(find.textContaining('including urgent approvals'), findsWidgets);
+      expect(find.text('Mute Dev box?'), findsOneWidget);
+      expect(
+        find.text(
+          'Includes approvals. Pending requests can alert you when mute ends.',
+        ),
+        findsOneWidget,
+      );
       await choose('1 hour');
       final deadline = (await saved()).notificationsMutedUntilMs;
       expect(deadline, greaterThan(DateTime.now().millisecondsSinceEpoch));
-      expect(find.textContaining('Muted until'), findsWidgets);
-      await choose('Notification preset');
+      expect(find.textContaining('Muted until'), findsOneWidget);
+      expect(find.text('Unmute'), findsOneWidget);
+      expect(find.textContaining('Reconnect'), findsNothing);
+      // Undo only the preset, leaving the later mute and push opt-out intact.
+      await choose('Undo');
+      expect((await saved()).notifyAgentAttention, isFalse);
+      expect((await saved()).notificationsMutedUntilMs, deadline);
       await choose('All completions');
       expect((await saved()).notificationsMutedUntilMs, deadline);
+      await choose('Customize');
       await choose('Window alerts');
-      expect(find.text('Custom'), findsOneWidget);
+      // A stale Undo cannot overwrite a newer customization.
+      expect(find.text('Undo'), findsNothing);
+      expect((await saved()).notifyWindowAlerts, isTrue);
       await choose('Unmute');
       final restored = await saved();
       expect(restored.notificationsMutedUntilMs, isNull);
@@ -1166,7 +1183,14 @@ void main() {
       expect(restored.notifyWindowAlerts, isTrue);
       expect(restored.notifyShellNotifications, isFalse);
       expect(restored.pushWhenClosed, isFalse);
-      expect(find.text('Custom'), findsNWidgets(2));
+      expect(find.text('Custom'), findsOneWidget);
+      await choose('Off');
+      await choose('All activity');
+      await choose('Off');
+      expect(find.text('Undo'), findsOneWidget);
+      await choose('Undo');
+      expect((await saved()).notifyShellNotifications, isTrue);
+      expect((await saved()).pushWhenClosed, isFalse);
     });
 
     testWidgets('toggles desktop notifications from notifications settings', (

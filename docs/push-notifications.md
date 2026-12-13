@@ -428,7 +428,12 @@ The helper advertises the `push-v1` capability. Push fields travel in a nested
   before picking one per device. It resumes at the deadline even if the app
   stays closed. An ordinary registration clears the deadline. Older helpers
   that support category filtering see only the empty list and resume on the
-  first sync after expiry or unmute.
+  first sync after expiry or unmute. Before every send and retry, the helper
+  checks the current registration under the shared file lock. Explicit tests
+  and silent clears bypass that check. For an alert or completion it can
+  use a separately encrypted copy for another saved alias on the same device
+  and workspace, only if the alias was eligible both at admission and at send
+  time.
 - `push_registered` echoes the categories the registration will receive in
   `push.events`. Helpers before 0.1.233 ignore `events` and echo nothing, so
   they would push everything. When a saved host has any kind turned off and
@@ -522,8 +527,8 @@ connection's attach client id, and one of three states.
   covers desktop notifications too. `bridges` lists the native agent bridges
   whose events it is receiving. A local report includes `hostRef`. While that
   registration is muted, its listener cannot cover another saved host for
-  the same session. The claim applies again at expiry, even before the next
-  heartbeat. A background bell sequence (`bellSeq`) distinguishes a new bell
+  the same workspace, even if the listener registered on another workspace.
+  The claim applies again at expiry, even before the next heartbeat. A background bell sequence (`bellSeq`) distinguishes a new bell
   from a muted bell whose window still has an alert flag.
   Repeated every 20 seconds. iOS suspends a backgrounded app, so iOS reports
   idle instead.
@@ -759,7 +764,10 @@ The endpoint is `https://us-central1-monkeyssh.cloudfunctions.net/pushNotify`.
 - **Presets and temporary mute** are available in Settings → Notifications.
   Expand a saved host to change its alerts immediately. The host editor also
   offers these settings for the selected startup mode and applies them on
-  save. Shell and tmux hosts show only their applicable alert switches.
+  save. Common presets are available directly. Expand **Customize** for the
+  individual switches. Undo restores only the most recent preset change on
+  that host, preserving the current mute and push settings. Shell and tmux
+  hosts show only their applicable alert switches.
   MonkeyMux presets replace the four switches without changing push opt-in or the
   app-wide Desktop notifications switch. **Only when you need me** allows
   approvals and questions. **All completions** adds finished turns.
@@ -772,7 +780,9 @@ The endpoint is `https://us-central1-monkeyssh.cloudfunctions.net/pushNotify`.
   restarts and stays out of transfers and duplicate hosts. The switches remain
   editable. Unmute or expiry restores the latest choices. A native chat still
   waiting on an enabled approval or question can alert again at expiry.
-  Resolved requests, completions and old window alerts are not replayed.
+  Foregrounding pauses the reminder. A live background connection rechecks
+  it against current preferences and the outstanding requests. App lock,
+  closure and withdrawal cancel it. Resolved requests, completions and old window alerts are not replayed.
   Changes reach a disconnected host on its next connection.
 - **Tap:** decrypt `p`, map `hostRef` back to a host by recomputing the HMAC for
   each saved host, and open `/terminal/<hostId>` at that MonkeyMux workspace and

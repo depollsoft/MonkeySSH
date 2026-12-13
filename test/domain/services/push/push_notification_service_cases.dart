@@ -889,6 +889,9 @@ void registerDomainServicesPushPushNotificationServiceTests() {
         Map<String, Object?> registration() => lastOf(link, 'push_register');
         final hostRef = registration()['hostRef']! as String;
         expect(registration()['events'], isEmpty);
+        // The legacy fake only echoes events, not resumeEvents.
+        expect(h.state.legacyMuteHostIds, {1});
+        expect(h.state.linkedHostIds, {1});
         expect(
           registration()['muteForMs'],
           const Duration(hours: 1).inMilliseconds,
@@ -921,10 +924,19 @@ void registerDomainServicesPushPushNotificationServiceTests() {
         expect(cached.allows(request, now: until), isTrue);
         expect(cached.allowed[hostRef], {'attention'});
 
+        // No link at expiry: the legacy helper still needs an ordinary
+        // registration even though the device mute has ended.
+        h.links.clear();
         h.now = until;
         await h.controller.syncNow();
+        expect(h.state.linkedHostIds, isEmpty);
+        expect(h.state.legacyMuteHostIds, {1});
+        h.links.add(link);
+        await h.controller.syncNow();
+        expect(h.state.linkedHostIds, {1});
         expect(registration()['events'], ['attention']);
         expect(registration().containsKey('muteForMs'), isFalse);
+        expect(h.state.legacyMuteHostIds, isEmpty);
 
         await h.editHost(
           1,

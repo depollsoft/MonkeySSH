@@ -334,6 +334,8 @@ class PushNotificationState {
     this.busy = false,
     this.disabledHostIds = const <int>{},
     this.registeredHostIds = const <int>{},
+    this.legacyMuteHostIds = const <int>{},
+    this.linkedHostIds = const <int>{},
     this.failure,
   });
 
@@ -355,6 +357,14 @@ class PushNotificationState {
   /// Hosts that have accepted this device's registration.
   final Set<int> registeredHostIds;
 
+  /// Hosts with a current MonkeyMux link at the last push sync. An SSH
+  /// connection by itself is insufficient to deliver a registration.
+  final Set<int> linkedHostIds;
+
+  /// Hosts that acknowledged the empty event list but cannot resume the
+  /// saved list themselves. Cleared on the next ordinary registration.
+  final Set<int> legacyMuteHostIds;
+
   /// Why the last opt-in failed, if it did.
   final PushSetupFailure? failure;
 
@@ -365,6 +375,8 @@ class PushNotificationState {
     bool? busy,
     Set<int>? disabledHostIds,
     Set<int>? registeredHostIds,
+    Set<int>? legacyMuteHostIds,
+    Set<int>? linkedHostIds,
     PushSetupFailure? failure,
     bool clearFailure = false,
   }) => PushNotificationState(
@@ -374,6 +386,8 @@ class PushNotificationState {
     busy: busy ?? this.busy,
     disabledHostIds: disabledHostIds ?? this.disabledHostIds,
     registeredHostIds: registeredHostIds ?? this.registeredHostIds,
+    legacyMuteHostIds: legacyMuteHostIds ?? this.legacyMuteHostIds,
+    linkedHostIds: linkedHostIds ?? this.linkedHostIds,
     failure: clearFailure ? null : (failure ?? this.failure),
   );
 }
@@ -1273,6 +1287,10 @@ class PushNotificationController extends Notifier<PushNotificationState> {
 
   Future<void> _sync() async {
     final links = _links();
+    final linked = {for (final link in links) link.hostId};
+    if (state.enabled && !setEquals(linked, state.linkedHostIds)) {
+      state = state.copyWith(linkedHostIds: Set.unmodifiable(linked));
+    }
     final liveKeys = {for (final link in links) _keyOf(link)};
     _registered.removeWhere((key, _) => !liveKeys.contains(key));
     _lastPresence.removeWhere((key, _) => !liveKeys.contains(key));
@@ -1622,6 +1640,21 @@ class PushNotificationController extends Notifier<PushNotificationState> {
           await _persistHostBookkeeping();
         }
         return false;
+      }
+      if (result.ok && !_disposed && !_optingOut) {
+        final needsSync =
+            remainingMs > 0 &&
+            events.isNotEmpty &&
+            result.events?.isEmpty == true;
+        if (needsSync != state.legacyMuteHostIds.contains(link.hostId)) {
+          final ids = {...state.legacyMuteHostIds};
+          if (needsSync) {
+            ids.add(link.hostId);
+          } else {
+            ids.remove(link.hostId);
+          }
+          state = state.copyWith(legacyMuteHostIds: Set.unmodifiable(ids));
+        }
       }
       return result.ok;
     } on Object catch (error) {

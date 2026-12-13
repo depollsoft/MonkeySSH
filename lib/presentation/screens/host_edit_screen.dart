@@ -721,8 +721,11 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
                           ),
                           const SizedBox(height: 24),
 
-                          _buildNotificationsSection(
-                            hasAgentPresetAccess: hasAgentPresetAccess,
+                          ValueListenableBuilder<TextEditingValue>(
+                            valueListenable: _labelController,
+                            builder: (_, _, _) => _buildNotificationsSection(
+                              hasAgentPresetAccess: hasAgentPresetAccess,
+                            ),
                           ),
                           const SizedBox(height: 24),
 
@@ -1978,6 +1981,8 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
             .trim();
     return HostNotificationsSection(
       key: const Key('host-notifications-section'),
+      hostLabel: _labelController.text.trim(),
+      hostId: widget.hostId,
       sessionKind: hostSessionKindForStartup(
         mode: _selectedStartupMode,
         agentMuxBackend: _selectedAgentMuxBackend,

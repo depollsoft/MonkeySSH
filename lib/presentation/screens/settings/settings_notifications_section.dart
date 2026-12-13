@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../../app/theme.dart';
 import '../../../data/database/database.dart';
 import '../../../data/repositories/host_repository.dart';
 import '../../../domain/models/host_notifications.dart';
@@ -53,7 +54,7 @@ class NotificationsSettingsBody extends ConsumerWidget {
             ),
           ],
         ),
-        const SettingsSectionHeader(title: 'presets and temporary mute'),
+        const SettingsSectionHeader(title: 'alerts by host'),
         hosts.when(
           data: (hosts) => hosts.isEmpty
               ? const Text(
@@ -79,10 +80,21 @@ class NotificationsSettingsBody extends ConsumerWidget {
   }
 }
 
-class _HostAlertTile extends ConsumerWidget {
+class _HostAlertTile extends ConsumerStatefulWidget {
   const _HostAlertTile({required this.host, super.key});
 
   final Host host;
+
+  @override
+  ConsumerState<_HostAlertTile> createState() => _HostAlertTileState();
+}
+
+class _HostAlertTileState extends ConsumerState<_HostAlertTile> {
+  Host get host => widget.host;
+
+  // One local action per host. Preset changes replace it instead of queuing
+  // indistinguishable Undo actions behind other hosts or agent requests.
+  ({HostNotificationPrefs before, HostNotificationPreset? after})? _undo;
 
   // Agent launch presets override the host's ordinary startup session.
   HostSessionKind _sessionKind(HostAgentBadgePreferences? agent) {
@@ -106,7 +118,8 @@ class _HostAlertTile extends ConsumerWidget {
   }
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  Widget build(BuildContext context) {
+    final undo = _undo;
     final agent = ref.watch(hostAgentBadgePreferencesProvider(host.id));
     final sessionKind = _sessionKind(agent.value);
     final prefs = HostNotificationPrefs.fromHost(host);
@@ -117,41 +130,123 @@ class _HostAlertTile extends ConsumerWidget {
       _ => prefs.shellNotifications ? 'Shell notifications' : 'Off',
     };
     final until = ref.watch(activeHostMuteProvider(prefs.mutedUntilMs));
+    final push = ref.watch(pushNotificationsAvailableProvider)
+        ? ref.watch(pushNotificationControllerProvider)
+        : null;
+    final muted = until == null ? null : hostMuteLabel(context, until);
+    final scheme = Theme.of(context).colorScheme;
     return ExpansionTile(
       leading: Icon(
         until == null ? Icons.tune : Icons.notifications_paused_outlined,
       ),
-      title: Text(host.label, maxLines: 1, overflow: TextOverflow.ellipsis),
-      subtitle: Text(until == null ? summary : hostMuteLabel(context, until)),
+      shape: const Border(),
+      collapsedShape: const Border(),
+      textColor: scheme.onSurface,
+      iconColor: scheme.onSurfaceVariant,
+      title: Text(
+        host.label,
+        style: FluttyTheme.displayMono(fontSize: 16, color: scheme.onSurface),
+      ),
+      subtitle: Text(muted ?? summary),
       childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
       children: [
         HostAlertControls(
           prefs: prefs,
           sessionKind: sessionKind,
-          onChanged: (edit) => unawaited(_save(context, ref, edit)),
+          hostId: host.id,
+          hostLabel: host.label,
+          onChanged: (edit) => unawaited(_save(edit)),
+          onUndo: undo != null && undo.after == prefs.preset
+              ? () => unawaited(
+                  _save((current) {
+                    if (_undo != undo || current.preset != undo.after) {
+                      return current;
+                    }
+                    var restored = current;
+                    for (final kind in HostNotificationKind.values) {
+                      restored = restored.withKind(
+                        kind,
+                        enabled: undo.before.configured(kind),
+                      );
+                    }
+                    return restored;
+                  }),
+                )
+              : null,
+          onPreset: (preset) => unawaited(
+            _save((current) => current.withPreset(preset), offerUndo: true),
+          ),
+          pushSwitch:
+              sessionKind.canPushWhenClosed && push != null && push.enabled
+              ? SwitchListTile(
+                  key: ValueKey('push-settings-host-${host.id}'),
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(
+                    'When MonkeySSH is closed',
+                    semanticsLabel:
+                        'Push notifications for ${host.label} when MonkeySSH is closed',
+                  ),
+                  subtitle: Text(
+                    push.disabledHostIds.contains(host.id)
+                        ? 'Push off for this host'
+                        : 'Applies to this MonkeyMux workspace',
+                  ),
+                  value:
+                      prefs.pushWhenClosed &&
+                      !push.disabledHostIds.contains(host.id),
+                  onChanged: push.busy
+                      ? null
+                      : (enabled) => unawaited(_setPush(enabled: enabled)),
+                )
+              : null,
         ),
       ],
     );
   }
 
-  Future<void> _save(
-    BuildContext context,
-    WidgetRef ref,
-    HostAlertEdit edit,
-  ) async {
+  Future<void> _setPush({required bool enabled}) async {
     try {
-      if (await ref
-          .read(hostRepositoryProvider)
-          .updateAlertPreferences(host.id, edit)) {
+      await ref
+          .read(pushNotificationControllerProvider.notifier)
+          .setHostEnabled(host.id, enabled: enabled);
+    } on Object {
+      if (mounted) _showError(context, 'push');
+    }
+  }
+
+  Future<void> _save(HostAlertEdit edit, {bool offerUndo = false}) async {
+    final repository = ref.read(hostRepositoryProvider);
+    late HostNotificationPrefs previous;
+    late HostNotificationPrefs applied;
+    try {
+      final saved = await repository.updateAlertPreferences(host.id, (current) {
+        previous = current;
+        return applied = edit(current);
+      });
+      if (!mounted) return;
+      if (!saved) {
+        _showError(context, 'alert');
         return;
       }
     } on Object {
-      // The watched host retains the last saved choices.
+      if (mounted) _showError(context, 'alert');
+      return;
     }
-    if (context.mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Could not save notification settings.')),
-      );
+    if (previous == applied) return;
+    if (offerUndo) {
+      setState(() => _undo = (before: previous, after: applied.preset));
+    } else if (_undo != null && previous.preset != applied.preset) {
+      setState(() => _undo = null);
     }
+  }
+
+  void _showError(BuildContext context, String setting) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          'Could not save $setting settings for ${host.label}. Try again.',
+        ),
+      ),
+    );
   }
 }
