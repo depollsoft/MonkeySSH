@@ -3945,6 +3945,10 @@ class _MonkeyMuxWindowChangeObserver {
   final _normalCommandQueue = Queue<_MonkeyMuxControlRequest>();
   final _lowCommandQueue = Queue<_MonkeyMuxControlRequest>();
   final _pendingCommands = <String, _MonkeyMuxControlRequest>{};
+
+  // The helper can still be draining its window queue after a caller times
+  // out. Keep only request IDs until the replies arrive or the channel ends.
+  final _unansweredWindowOps = <String>{};
   final _acpStreams = <String, _MonkeyMuxAcpControlStream>{};
   var _nextAcpStreamId = 0;
   // The current control connection's own hello. The service-wide status can
@@ -4249,13 +4253,12 @@ class _MonkeyMuxWindowChangeObserver {
       final request = _normalCommandQueue.isNotEmpty
           ? _normalCommandQueue.removeFirst()
           : _lowCommandQueue.removeFirst();
-      // Record this at send time. The launch reply can precede the edit's
-      // timeout, even when the edit spent most of its time in the queue.
+      final type = request.payload['type'];
       request.queuedBehindLaunch =
-          _windowEdits.contains(request.payload['type']) &&
-          _pendingCommands.values.any(
-            (r) => r.payload['type'] == 'create_window',
-          );
+          _windowEdits.contains(type) && _unansweredWindowOps.isNotEmpty;
+      if (type == 'create_window' || request.queuedBehindLaunch) {
+        _unansweredWindowOps.add(request.id);
+      }
       _pendingCommands[request.id] = request;
       request.rescheduleTimeout(
         _responseTimeoutFor(request),
@@ -4348,6 +4351,7 @@ class _MonkeyMuxWindowChangeObserver {
       }
       return;
     }
+    if (response.id != null) _unansweredWindowOps.remove(response.id);
     final pendingCommand = _pendingCommands.remove(response.id);
     if (pendingCommand != null) {
       if (response.isError) {
@@ -4511,6 +4515,7 @@ class _MonkeyMuxWindowChangeObserver {
   }
 
   Future<void> _cleanup() async {
+    _unansweredWindowOps.clear();
     _endAcpStreams();
     _connectionStatus = null;
     _connectionEpoch = null;

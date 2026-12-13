@@ -2591,7 +2591,7 @@ exit 17
         },
       );
 
-      testWidgets('selection behind a 12-second launch waits for creation', (
+      testWidgets('window edits wait until the helper replies to a launch', (
         tester,
       ) async {
         final client = MockSshClient();
@@ -2639,6 +2639,39 @@ exit 17
         await tester.pump();
         await selection;
         verifyNever(control.close);
+
+        // A caller giving up on a second launch doesn't cancel the helper's
+        // work. The next edit may still queue behind it on the live channel.
+        final timeout = expectLater(
+          service.createWindow(session, 'work'),
+          throwsA(isA<TimeoutException>()),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 20));
+        final refresh = service.listWindows(session, 'work');
+        await tester.pump();
+        respond('list_windows', 'window_list');
+        await tester.pump();
+        await refresh;
+        await tester.pump(const Duration(seconds: 5));
+        await timeout;
+        final lateEdit = service.selectWindow(session, 'work', 0);
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 11));
+        respond('create_window', 'window_created');
+        respond('select_window', 'window_selected');
+        await tester.pump();
+        await lateEdit;
+        verifyNever(control.close);
+
+        // A late reply retires the launch. New edits use ten seconds again.
+        final ordinaryEdit = expectLater(
+          service.selectWindow(session, 'work', 0),
+          throwsA(isA<TimeoutException>()),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 10));
+        await ordinaryEdit;
 
         await tester.runAsync(() async {
           await output.close();
