@@ -136,6 +136,77 @@ void registerWidgetAgentChatScreenDraftTests() {
     setUp(() => FluttyTheme.debugUseSystemFonts = true);
     tearDown(() => FluttyTheme.debugUseSystemFonts = false);
 
+    for (final prefix in ['!', '!!']) {
+      testWidgets('a $prefix command draft keeps the incoming share pending', (
+        tester,
+      ) async {
+        final auth = _ShareAuth();
+        final manager = _PromptRecordingManager(
+          sessions: [fakeAcpSession(title: 'Target chat')],
+        );
+        addTearDown(manager.dispose);
+        const channel = MethodChannel(
+          'xyz.depollsoft.monkeyssh/incoming_share',
+        );
+        final messenger = tester.binding.defaultBinaryMessenger;
+        final shared = '${prefix}date';
+        var pulls = 0;
+        messenger.setMockMethodCallHandler(
+          channel,
+          (_) async => ++pulls == 1 ? {'text': shared} : null,
+        );
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+        await tester.pumpWidget(
+          _app(
+            _container(MemorySettingsService(), manager, auth: auth),
+            shares: true,
+          ),
+        );
+        await tester.pumpAndSettle();
+        final pending = '${prefix}pending';
+        await tester.enterText(find.byType(TextField), pending);
+        auth.unlock();
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Target chat').last);
+        await tester.pumpAndSettle();
+
+        final composer = tester
+            .widget<AcpComposer>(find.byType(AcpComposer))
+            .controller;
+        final add = find.widgetWithText(TextButton, 'Add to draft');
+        expect(composer.text, pending);
+        expect(composer.isShellCommandMode, isTrue);
+        expect(tester.widget<TextButton>(add).onPressed, isNull);
+        expect(
+          tester
+              .widget<IncomingShareScope>(find.byType(IncomingShareScope))
+              .item
+              ?.text,
+          shared,
+        );
+        expect(pulls, 1);
+        expect(manager.prompts, isEmpty);
+
+        await tester.enterText(find.byType(TextField), '');
+        await tester.pumpAndSettle();
+        await tester.tap(add);
+        await tester.pumpAndSettle();
+        expect(composer.isShellCommandMode, isFalse);
+        expect(composer.text, 'Shared text\n$shared');
+        expect(manager.prompts, isEmpty);
+        await tester.tap(find.bySemanticsLabel('Send'));
+        await tester.pumpAndSettle();
+        expect(
+          (manager.prompts.single.single as AcpTextContent).text,
+          'Shared text\n$shared',
+        );
+        expect(pulls, 2);
+      });
+    }
+
     testWidgets(
       'cold and warm shares wait for unlock, append once and never auto-send',
       (tester) async {

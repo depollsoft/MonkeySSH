@@ -2,6 +2,7 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_attachment.dart';
+import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/services/acp_attachment_service.dart';
@@ -163,22 +164,34 @@ void main() {
       expect(file.bytes, [0x61, 0xff]);
     });
 
-    test('shared commands stay literal in the draft', () {
-      final manager = FakeAcpSessionManager();
-      addTearDown(manager.dispose);
-      final composer = AcpComposerController(
-        manager: manager,
-        sessionKey: fakeAcpKey(),
-        initialSession: fakeAcpSession(),
-        onShellCommand: (_) => fail('must never run a command'),
-      );
-      addTearDown(composer.dispose);
-      expect(composer.appendShare('!date', null), isTrue);
-      expect(composer.isShellCommandMode, isFalse);
-      expect(composer.text, contains('!date'));
-      composer.setText('!pending');
-      expect(composer.appendShare('more', null), isFalse);
-      expect(composer.text, '!pending');
-    });
+    for (final prefix in ['!', '!!']) {
+      test('shared $prefix text stays literal through explicit Send', () async {
+        final manager = FakeAcpSessionManager();
+        addTearDown(manager.dispose);
+        final composer = AcpComposerController(
+          manager: manager,
+          sessionKey: fakeAcpKey(),
+          initialSession: fakeAcpSession(),
+          onShellCommand: (_, {required bool sendToAgent}) =>
+              fail('A share must never run a shell command'),
+        );
+        addTearDown(composer.dispose);
+        final shared = '${prefix}date';
+        final pending = '${prefix}pending';
+        composer.setText(pending);
+        expect(composer.isShellCommandMode, isTrue);
+        expect(composer.appendShare(shared, null), isFalse);
+        expect(composer.text, pending);
+
+        composer.setText('');
+        expect(composer.appendShare(shared, null), isTrue);
+        expect(composer.isShellCommandMode, isFalse);
+        expect(composer.text, 'Shared text\n$shared');
+        expect(manager.sentPrompts, isEmpty);
+        expect(await composer.send(), isTrue);
+        final sent = manager.sentPrompts.single.single as AcpTextContent;
+        expect(sent.text, 'Shared text\n$shared');
+      });
+    }
   });
 }
