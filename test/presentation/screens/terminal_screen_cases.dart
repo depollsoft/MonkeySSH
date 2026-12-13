@@ -15951,7 +15951,12 @@ void registerTerminalScreenTests({required int partIndex}) {
       );
 
       for (final fromChat in [false, true]) {
-        for (final outcome in ['success', 'failure', 'target closed']) {
+        for (final outcome in [
+          'success',
+          'failure',
+          'target closed',
+          'queued target closed',
+        ]) {
           testWidgets(
             'pending native navigation reports no viewed window and honors a remote close (chat $fromChat, $outcome)',
             (tester) async {
@@ -15967,14 +15972,17 @@ void registerTerminalScreenTests({required int partIndex}) {
                 bridgeId: 'b' * 32,
                 acpSessionId: 'two',
               );
+              final queued = outcome == 'queued target closed';
+              final c = fakeAcpKey(hostId: host.id, bridgeId: 'c' * 32);
               final manager =
                   _GatedRemoteBridgesAcpSessionManager(
                       sessions: [
                         fakeAcpSession(key: a),
-                        fakeAcpSession(
-                          key: b,
-                          status: AcpConnectionStatus.detached,
-                        ),
+                        for (final key in [b, if (queued) c])
+                          fakeAcpSession(
+                            key: key,
+                            status: AcpConnectionStatus.detached,
+                          ),
                       ],
                     )
                     ..reconnectSessionResult = AcpSessionLaunchStarted(b)
@@ -15998,7 +16006,7 @@ void registerTerminalScreenTests({required int partIndex}) {
                   name: 'shell',
                   isActive: true,
                 ),
-                for (final (index, key) in [a, b].indexed)
+                for (final (index, key) in [a, b, if (queued) c].indexed)
                   TmuxWindow(
                     index: index + 1,
                     id: '@${index + 1}',
@@ -16059,17 +16067,33 @@ void registerTerminalScreenTests({required int partIndex}) {
               expect(container.read(focus)?.connectionId, isNull);
               expect(container.read(focus)?.windowId, isNull);
               expect(container.read(focus)?.bridgeId, isNull);
+              if (queued) {
+                final target = PushNavigationTarget(
+                  hostId: host.id,
+                  connectionId: session.connectionId,
+                  kind: PushEventKind.input,
+                  sessionName: 'work',
+                  windowId: '@3',
+                  bridgeId: c.bridgeId,
+                );
+                expect(container.read(focus.notifier).tryOpen(target), isTrue);
+                await tester.pump();
+                expect(manager.remoteBridgeLookups, 1);
+              }
+              final closed = switch (outcome) {
+                'queued target closed' => c,
+                'target closed' => b,
+                _ => a,
+              };
               states.add(
                 MonkeyMuxSessionWindowState(
                   hostId: host.id,
                   sessionName: 'work',
-                  closedBridgeIds: {
-                    if (outcome == 'target closed') b.bridgeId else a.bridgeId,
-                  },
+                  closedBridgeIds: {closed.bridgeId},
                 ),
               );
               await tester.pump();
-              if (outcome == 'target closed') {
+              if (closed != a) {
                 // The previous viewport returns even if lookup is stalled.
                 await tester.pump();
                 expect(
@@ -16088,7 +16112,7 @@ void registerTerminalScreenTests({required int partIndex}) {
               await _settle(tester);
               final expected = switch (outcome) {
                 'success' => b,
-                'target closed' when fromChat => a,
+                _ when closed != a && fromChat => a,
                 _ => null,
               };
               expect(

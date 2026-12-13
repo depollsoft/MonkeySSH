@@ -11746,11 +11746,16 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         pending.requestGeneration == _nativeAcpWindowRequestGeneration &&
         pending.navigationGeneration == _nativeAcpNavigationGeneration &&
         state.closedBridgeIds.contains(pending.bridgeId)) {
+      // A queued target still shows the original lookup's overlay. Retire
+      // both without waiting for that lookup or affecting another launch.
+      final openingGeneration = _openingNativeAcpNavigationGeneration;
       _nativeAcpWindowRequestGeneration++;
+      _nativeAcpPendingNavigationGenerations.remove(
+        pending.navigationGeneration,
+      );
       _cancelNativeAcpWindowOpen(abandon: true);
       final launch = _nativeAcpLaunchState;
-      if (launch != null &&
-          launch.navigationGeneration == pending.navigationGeneration) {
+      if (launch != null && launch.navigationGeneration == openingGeneration) {
         _finishNativeAcpLaunch(session, launch.generation);
       }
     }
