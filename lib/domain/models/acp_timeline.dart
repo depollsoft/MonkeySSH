@@ -1728,6 +1728,10 @@ class AcpTimelineBuilder {
   /// Whether any transcript entries have been collected.
   bool get isEmpty => _entries.isEmpty;
 
+  /// Whether a load brought history beyond answers sent on this device.
+  bool get hasReplayedHistory =>
+      _entries.any((entry) => entry is! AcpQuestionResponseEntry);
+
   /// Gives this builder the clock of the isolate that now owns it. A builder
   /// filled on a worker isolate was created with that isolate's clock.
   // ignore: use_setters_to_change_properties
@@ -1804,6 +1808,7 @@ class AcpTimelineBuilder {
     String? childSessionId,
     String? toolCallId,
     String? parentToolCallId,
+    DateTime? sentAt,
   }) {
     if (answers.isEmpty) return;
     // A legacy subagent shares the root session. The agent can name its
@@ -1818,7 +1823,7 @@ class AcpTimelineBuilder {
       order: _nextOrder++,
       answers: answers,
       parentToolCallId: parent,
-      sentAt: _clock(),
+      sentAt: sentAt ?? _clock(),
     );
     final bytes = approximateTimelineEntryBytes(entry);
     if (bytes > _limits.maxEntryBytes) {
@@ -2869,6 +2874,19 @@ class AcpTimelineBuilder {
     },
     legacyPlanUpdateSequence: _legacyPlanUpdateSequence,
   );
+
+  /// Keeps replies sent during a load whose replay we did not adopt.
+  void retainQuestionResponsesFrom(AcpTimelineBuilder loading) {
+    for (final entry
+        in loading._entries.whereType<AcpQuestionResponseEntry>()) {
+      appendQuestionResponse(
+        entry.answers,
+        childSessionId: acpChildSessionId(entry.parentToolCallId),
+        parentToolCallId: entry.parentToolCallId,
+        sentAt: entry.sentAt,
+      );
+    }
+  }
 
   /// Carries unsent local prompts into a replacement history after a reload.
   /// Their identifiers remain valid for dispatch and failed-send rollback.

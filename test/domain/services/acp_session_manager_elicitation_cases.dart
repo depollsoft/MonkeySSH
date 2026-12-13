@@ -23,7 +23,7 @@ import 'package:monkeyssh/domain/services/settings_service.dart';
 import '../../helpers/acp_test_fakes.dart';
 
 class _Agent extends FakeAcpTransport {
-  _Agent({this.holdSetup = false})
+  _Agent({this.holdSetup = false, String? replaySession})
     : super(
         agentCapabilities: const <String, Object?>{
           'loadSession': true,
@@ -31,6 +31,15 @@ class _Agent extends FakeAcpTransport {
         },
         onRequest: (transport, id, method, _) {
           final agent = transport as _Agent;
+          if (method == 'initialize' && replaySession != null) {
+            agent.notify('session/update', {
+              'sessionId': replaySession,
+              'update': {
+                'sessionUpdate': 'agent_message_chunk',
+                'content': {'type': 'text', 'text': 'Bridge history'},
+              },
+            });
+          }
           if (method == 'session/prompt') {
             agent.heldPromptId = id;
             return true;
@@ -55,8 +64,7 @@ class _Agent extends FakeAcpTransport {
 }
 
 class _Connector extends FakeAcpBridgeConnector {
-  _Connector() : super(listAvailableBridges: false);
-
+  String? replaySession;
   final agents = <String, _Agent>{};
   bool holdSessionSetup = false;
 
@@ -68,8 +76,10 @@ class _Connector extends FakeAcpBridgeConnector {
     required bool takeOver,
   })
   get transportFactory =>
-      (_, bridgeId, _, {required takeOver}) =>
-          agents[bridgeId] = _Agent(holdSetup: holdSessionSetup);
+      (_, bridgeId, _, {required takeOver}) => agents[bridgeId] = _Agent(
+        holdSetup: holdSessionSetup,
+        replaySession: replaySession,
+      );
 }
 
 Future<void> _pump() => pumpAcpEventLoop();
@@ -394,6 +404,86 @@ void registerDomainServicesAcpSessionManagerElicitationTests() {
         isA<AcpQuestionResponseEntry>(),
       );
     });
+
+    for (final (replay, interaction) in [
+      (false, false),
+      (true, false),
+      (false, true),
+    ]) {
+      test(
+        'an answer during load keeps the ${replay ? 'provider' : 'bridge'} history '
+        'for a ${interaction ? 'choice' : 'form'}',
+        () async {
+          connector
+            ..holdSessionSetup = true
+            ..replaySession = 'stored'
+            ..availableBridges.add('live');
+          final loading = manager.reconnectSession(
+            hostId: 1,
+            providerId: AcpBuiltinProviderIds.copilotCli,
+            bridgeId: 'live',
+            acpSessionId: 'stored',
+            cwd: '/repo',
+          );
+          await _pump();
+          final agent = connector.agents['live']!;
+          expect(agent.methods, contains('session/load'));
+          if (replay) {
+            agent.notify('session/update', {
+              'sessionId': 'stored',
+              'update': {
+                'sessionUpdate': 'agent_message_chunk',
+                'content': {'type': 'text', 'text': 'Provider history'},
+              },
+            });
+          }
+          if (interaction) {
+            agent.request('choice', 'session/request_permission', {
+              'sessionId': 'stored',
+              'toolCall': {
+                'toolCallId': 'interaction_1',
+                'title': 'Pick a strategy',
+              },
+              'options': [
+                {'optionId': 'a', 'name': 'fast', 'kind': 'allow_once'},
+              ],
+            });
+            await _pump();
+            final chat = manager.state.sessions.single;
+            await manager.respondToPermission(
+              chat.key,
+              chat.pendingPermissions.single.requestKey,
+              'a',
+            );
+          } else {
+            agent.request('during-load', 'elicitation/create', {
+              ..._form,
+              'sessionId': 'stored',
+            });
+            await _pump();
+            final chat = manager.state.sessions.single;
+            await manager.acceptElicitation(
+              chat.key,
+              chat.pendingElicitations.single.requestKey,
+              content: {'strategy': 'fast'},
+            );
+          }
+          agent.releaseSetup();
+          expect(await loading, isA<AcpSessionLaunchStarted>());
+          final entries = manager.state.sessions.single.timeline.entries;
+          expect(entries, hasLength(2));
+          final message = entries.first as AcpMessageEntry;
+          expect(
+            (message.content.single as AcpTextContent).text,
+            replay ? 'Provider history' : 'Bridge history',
+          );
+          expect(
+            (entries.last as AcpQuestionResponseEntry).answers.single.answer,
+            'fast',
+          );
+        },
+      );
+    }
 
     test('an accepted URL waits for elicitation/complete', () async {
       final key = await start();

@@ -9837,10 +9837,11 @@ class _SessionController {
       if (historyLoad != null && !replayIdleWon) await historyLoad.finish();
       _historyLoadLateWrites = null;
       await _drainHistoryReplayNotifications();
-      // Some live providers acknowledge load with only setup/usage. Keep
-      // the conversation the bridge delivered in that case.
+      // Local answers during setup do not mean the provider replayed the
+      // conversation. Restore the bridge tail before choosing a timeline.
       final replayed = loadingTimeline;
-      if (!(loaded && !historyLost && replayed != null && !replayed.isEmpty)) {
+      final hasHistory = replayed?.hasReplayedHistory ?? false;
+      if (!loaded || historyLost || !hasHistory) {
         // The load did not bring the conversation: keep what the bridge
         // replayed.
         for (final notification in replayedTail) {
@@ -9850,7 +9851,7 @@ class _SessionController {
       if (loaded &&
           !historyLost &&
           replayed != null &&
-          (!replayed.isEmpty || _timelineBuilder.isEmpty)) {
+          (hasHistory || _timelineBuilder.isEmpty)) {
         final loadedLabels = <String, AcpChildLabel>{
           ...replayed.childLabels,
           ...?_loadingChildLabels,
@@ -9903,8 +9904,11 @@ class _SessionController {
               for (final prompt in _promptQueue) prompt.localMessageId,
             },
           );
+      } else if (replayed != null) {
+        // Only the local answers survive a discarded replay. An adopted
+        // replay already has them in order among the provider's messages.
+        _timelineBuilder.retainQuestionResponsesFrom(replayed);
       }
-      // Failed loads discard the partial replay and retain the original.
       _loadingTimelineBuilder = null;
       _loadingChildLabels = null;
       _deferredLoadLabelFields = null;
@@ -11630,6 +11634,14 @@ class _SessionController {
     AcpPermissionRequest permission,
   ) {
     if (permission.toolCall.toolCallId.isEmpty) return;
+    // An interaction already carries its question on the prompt and reply.
+    // During load, synthesizing a tool from it would look like replayed
+    // history and displace the bridge transcript. Real tool updates still
+    // arrive on the session stream.
+    if (_loadingTimelineBuilder != null &&
+        isAcpInteractionPermissionRequest(permission)) {
+      return;
+    }
     if (!_mergedPermissionToolCalls.add(requestKey)) return;
     _enqueueTimelineUpdate(
       AcpSessionNotification(
@@ -11721,8 +11733,10 @@ class _SessionController {
     }
     final child = sessionId == null ? null : _childScope(sessionId);
     _applyReceivedSessionUpdates();
+    final sentAt = _clock();
     void append(AcpTimelineBuilder timeline) => timeline.appendQuestionResponse(
       answers,
+      sentAt: sentAt,
       childSessionId: child,
       toolCallId: toolCallId,
       parentToolCallId: parentToolCallId,
@@ -11731,7 +11745,7 @@ class _SessionController {
     append(_loadingTimelineBuilder ?? _timelineBuilder);
     _update(
       (s) => s.copyWith(
-        lastActivityAt: _clock(),
+        lastActivityAt: sentAt,
         timeline: _timelineBuilder.snapshot(),
       ),
     );
