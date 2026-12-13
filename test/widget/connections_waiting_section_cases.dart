@@ -142,10 +142,11 @@ void registerWidgetConnectionsWaitingSectionTests() {
       expect(find.byIcon(Icons.pending_actions), findsOneWidget);
       expect(find.text('Sign in'), findsOneWidget);
       expect(find.byIcon(Icons.key), findsOneWidget);
-      expect(find.text('Beta · Claude Code · …/api'), findsOneWidget);
+      expect(find.text('Beta · Claude Code'), findsOneWidget);
+      expect(find.text('…/api'), findsNWidgets(2));
       expect(find.text('5m ago'), findsNWidgets(2));
       // The provider is not repeated when it is already the title.
-      expect(find.text('Beta · …/api'), findsOneWidget);
+      expect(find.text('Beta'), findsOneWidget);
       expect(_chevron, findsNWidgets(2));
 
       await tester.tap(find.text('Fix the flaky test'));
@@ -226,27 +227,35 @@ void registerWidgetConnectionsWaitingSectionTests() {
       }
     });
 
-    testWidgets('large text wraps the details instead of eliding them', (
+    testWidgets('large text moves a short folder intact to the next line', (
       tester,
     ) async {
       tester.view
         ..physicalSize = const Size(320 * 3, 900 * 3)
         ..devicePixelRatio = 3;
       addTearDown(tester.view.reset);
+      tester.platformDispatcher.textScaleFactorTestValue = 2;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
       await tester.pumpWidget(
-        MediaQuery(
-          data: const MediaQueryData(
-            size: Size(320, 900),
-            textScaler: TextScaler.linear(2),
-          ),
-          child: _harness(
-            items: [_item(title: 'A long session title that will not fit')],
-            opened: [],
-          ),
+        _harness(
+          items: [_item(title: 'A long session title that will not fit')],
+          opened: [],
         ),
       );
       expect(tester.takeException(), isNull);
       expect(_chevron, findsOneWidget);
+      final folder = find.text('…/api');
+      expect(
+        tester.getTopLeft(folder).dy,
+        greaterThanOrEqualTo(
+          tester.getBottomLeft(find.text('Beta · Claude Code')).dy,
+        ),
+      );
+      final paragraph = tester.renderObject<RenderParagraph>(folder);
+      final boxes = paragraph.getBoxesForSelection(
+        const TextSelection(baseOffset: 0, extentOffset: '…/api'.length),
+      );
+      expect(boxes.map((box) => box.top).toSet(), hasLength(1));
     });
 
     testWidgets('a host-reported row keeps its working directory in view', (
@@ -255,7 +264,9 @@ void registerWidgetConnectionsWaitingSectionTests() {
       // A host-reported session is titled by its agent, so the working
       // directory is what tells two of them apart; it must not be elided on
       // a phone, even with larger text.
-      for (final scale in [1.0, 1.3]) {
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      for (final scale in [1.0, 1.3, 2.0]) {
+        tester.platformDispatcher.textScaleFactorTestValue = scale;
         tester.view
           ..physicalSize = const Size(390 * 3, 900 * 3)
           ..devicePixelRatio = 3;
@@ -275,18 +286,19 @@ void registerWidgetConnectionsWaitingSectionTests() {
           since: DateTime(2026, 1, 1, 11, 56),
           tracked: false,
         );
-        await tester.pumpWidget(
-          MediaQuery(
-            data: MediaQueryData(
-              size: const Size(390, 900),
-              textScaler: TextScaler.linear(scale),
-            ),
-            child: _harness(items: [item], opened: []),
-          ),
-        );
+        await tester.pumpWidget(_harness(items: [item], opened: []));
         final details = tester.renderObject<RenderParagraph>(
-          find.text('Beta · …/billing-service'),
+          find.text('…/billing-service'),
         );
+        if (scale == 2) {
+          final boxes = details.getBoxesForSelection(
+            const TextSelection(
+              baseOffset: 0,
+              extentOffset: '…/billing-service'.length,
+            ),
+          );
+          expect(boxes.map((box) => box.top).toSet().length, greaterThan(1));
+        }
         expect(
           details.didExceedMaxLines,
           isFalse,

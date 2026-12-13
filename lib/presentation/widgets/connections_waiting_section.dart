@@ -480,8 +480,12 @@ class WaitingOnYouRow extends StatelessWidget {
       item.hostLabel,
       if (native?.reported ?? false) 'reported by host',
       if (item.providerLabel != item.title) item.providerLabel,
-      ?native?.cwdSummary,
     ].join(' · ');
+    final detailStyle = FluttyTheme.monoStyle.copyWith(
+      fontSize: 12,
+      height: 1.35,
+      color: scheme.onSurfaceVariant,
+    );
     final action = switch (expanded) {
       true => 'Hide $countText for',
       false => 'Show $countText for',
@@ -523,13 +527,13 @@ class WaitingOnYouRow extends StatelessWidget {
             ],
           ),
           const SizedBox(height: FluttyTheme.spacingXs),
-          Text(
-            details,
-            style: FluttyTheme.monoStyle.copyWith(
-              fontSize: 12,
-              height: 1.35,
-              color: scheme.onSurfaceVariant,
-            ),
+          Wrap(
+            spacing: FluttyTheme.spacingSm,
+            children: [
+              Text(details, style: detailStyle),
+              if (native?.cwdSummary case final folder?)
+                Text(folder, style: detailStyle),
+            ],
           ),
           const SizedBox(height: FluttyTheme.spacingXs),
           Row(
