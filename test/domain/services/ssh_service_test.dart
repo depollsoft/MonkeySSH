@@ -4541,6 +4541,48 @@ if(-not \$watcher.HasExited){& taskkill.exe /PID \$watcher.Id /T /F *> \$null}
       );
     });
 
+    test('clipboard suspension drops reads across a window handoff', () async {
+      final opened = await openShell();
+      final platform = _FakeKittyClipboardPlatform()
+        ..stored['text/plain'] = utf8.encode('before');
+      final kittyRead = Completer<Uint8List?>();
+      platform.pendingRead = kittyRead.future;
+      final oscRead = Completer<Map<String, String>>();
+      final calls = <String>[];
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            ..setMockMethodCallHandler(SystemChannels.platform, (call) async {
+              calls.add(call.method);
+              return call.method == 'Clipboard.getData' ? oscRead.future : null;
+            });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+      );
+      final read = ['type=read:id=r', base64Encode(utf8.encode('text/plain'))];
+      opened.session
+        ..kittyClipboard.platform = platform
+        ..clipboardSharingEnabled = true
+        ..localClipboardReadEnabled = true
+        ..debugHandlePrivateOsc('52', const ['c', '?'])
+        ..debugHandlePrivateOsc('5522', read);
+      await pumpEventQueue();
+      expect(platform.pendingRead, isNull);
+      expect(calls, ['Clipboard.getData']);
+
+      opened.session
+        ..clipboardAccessSuspended = true
+        ..debugHandlePrivateOsc('52', const ['c', '?'])
+        ..debugHandlePrivateOsc('52', const ['c', ''])
+        ..debugHandlePrivateOsc('5522', read)
+        ..clipboardAccessSuspended = false;
+      oscRead.complete({'text': 'before'});
+      kittyRead.complete(utf8.encode('before'));
+      await opened.session.kittyClipboard.idle;
+      await pumpEventQueue();
+      expect(calls, ['Clipboard.getData']);
+      expect(opened.shellWrites, isEmpty);
+    });
+
     test(
       'answers kitty clipboard requests under the OSC 52 settings',
       () async {

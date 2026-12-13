@@ -4182,10 +4182,12 @@ class SshSession {
     this.terminalThemeLightId,
     this.terminalThemeDarkId,
     this.terminalFontSize,
-    this.clipboardSharingEnabled = false,
-    this.localClipboardReadEnabled = false,
+    bool clipboardSharingEnabled = false,
+    bool localClipboardReadEnabled = false,
     String? monkeyMuxClientId,
-  }) : monkeyMuxClientId =
+  }) : _clipboardSharingEnabled = clipboardSharingEnabled,
+       _localClipboardReadEnabled = localClipboardReadEnabled,
+       monkeyMuxClientId =
            monkeyMuxClientId ?? _createMonkeyMuxClientId(connectionId),
        createdAt = DateTime.now();
 
@@ -4348,11 +4350,35 @@ class SshSession {
   /// learns it.
   bool terminalViewHidden = false;
 
+  /// Blocks OSC 52, kitty clipboard and polling while a terminal target is
+  /// unverified, even if a settings update reaches this session meanwhile.
+  bool get clipboardAccessSuspended => _clipboardAccessSuspended;
+  bool _clipboardAccessSuspended = false;
+  int _clipboardGeneration = 0;
+
+  set clipboardAccessSuspended(bool suspended) {
+    _clipboardAccessSuspended = suspended;
+    if (suspended) {
+      // A read or paste grant from the previous window cannot follow a switch.
+      _clipboardGeneration++;
+      kittyClipboard.abandonChannel();
+    }
+  }
+
+  bool _clipboardSharingEnabled;
+  bool _localClipboardReadEnabled;
+
   /// Whether OSC 52 clipboard sharing is enabled for this session.
-  bool clipboardSharingEnabled;
+  bool get clipboardSharingEnabled =>
+      !clipboardAccessSuspended && _clipboardSharingEnabled;
+  set clipboardSharingEnabled(bool enabled) =>
+      _clipboardSharingEnabled = enabled;
 
   /// Whether the remote side may read the local clipboard.
-  bool localClipboardReadEnabled;
+  bool get localClipboardReadEnabled =>
+      !clipboardAccessSuspended && _localClipboardReadEnabled;
+  set localClipboardReadEnabled(bool enabled) =>
+      _localClipboardReadEnabled = enabled;
 
   /// When the session was created.
   final DateTime createdAt;
@@ -5250,7 +5276,7 @@ class SshSession {
     }
 
     if (code == kittyClipboardOscCode) {
-      kittyClipboard.handleOsc(args);
+      if (!clipboardAccessSuspended) kittyClipboard.handleOsc(args);
       return;
     }
 
@@ -5470,12 +5496,16 @@ class SshSession {
 
   void _handleOsc52(List<String> args) {
     if (!clipboardSharingEnabled) return;
+    final generation = _clipboardGeneration;
 
     unawaited(
       _clipboardSharingService
           .handleOsc52(args, allowLocalClipboardRead: localClipboardReadEnabled)
           .then((response) {
-            if (response != null) {
+            if (response != null &&
+                generation == _clipboardGeneration &&
+                clipboardSharingEnabled &&
+                localClipboardReadEnabled) {
               _runtime.writeToShell(response);
             }
           })

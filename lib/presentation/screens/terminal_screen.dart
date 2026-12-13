@@ -2599,6 +2599,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     SshSession? session,
     bool waitForInitialSync = true,
   }) async {
+    if (_continuationTarget != null) return;
     await _sessionController.applySharedClipboardSetting(
       enabled: enabled,
       allowLocalClipboardRead: allowLocalClipboardRead,
@@ -4326,13 +4327,14 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       if (existingMuxBackend != null) {
         _activeMuxBackend = existingMuxBackend;
       }
-      // A newly opened continuation has not yet proved which window it
-      // owns. _finishShellOpen applies the opt-ins once selection succeeds.
+      // An explicit normal open also clears a failed Continue attempt's hold.
+      // Continue releases it only after the complete handoff succeeds.
       if (_continuationTarget == null) {
         session
           ..clipboardSharingEnabled = sharedClipboardEnabled
           ..localClipboardReadEnabled =
-              sharedClipboardEnabled && sharedClipboardLocalReadEnabled;
+              sharedClipboardEnabled && sharedClipboardLocalReadEnabled
+          ..clipboardAccessSuspended = false;
       }
       _terminal.removeListener(_onTerminalStateChanged);
       _terminal = sessionTerminal;
@@ -4605,6 +4607,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         _shell != null &&
         (_continuationTarget == null ||
             (_continuationCurrent &&
+                ref.read(lastSessionProvider) == _continuationTarget &&
                 identical(_shell, session.resumableShell?.channel)));
     if (!stillOwnsSession()) return false;
     if (_continuationTarget != null && !await _selectContinuation(session)) {

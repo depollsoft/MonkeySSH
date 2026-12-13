@@ -387,6 +387,10 @@ extension _TerminalContinuation on _TerminalScreenState {
         }
       }
 
+      // Reused terminals retain their opt-ins. Block clipboard access before
+      // _openShell resumes parsing or a window probe can replay output.
+      // On cancellation stay suspended until the next explicit open.
+      session.clipboardAccessSuspended = true;
       if (target.window != null && created != null) {
         if (await _findContinueWindow(target, session) == null) return;
         _monkeyMuxReconnectSessionName = target.window!.workspace;
@@ -405,11 +409,28 @@ extension _TerminalContinuation on _TerminalScreenState {
       _connectionId = session.connectionId;
       if (!await _openShell(session) ||
           !_continuationCurrent ||
-          _error != null) {
+          _error != null ||
+          _shell == null ||
+          !identical(_shell, session.resumableShell?.channel) ||
+          !identical(session, _activeSession()) ||
+          ref.read(lastSessionProvider) != target) {
         return;
       }
       opened = true;
       _updateState(() => _continuationTarget = null);
+      // _openShell initialized these preferences. Honor changes made during
+      // verification instead of restoring the previous screen's permissions.
+      session.clipboardAccessSuspended = false;
+      unawaited(
+        _applySharedClipboardSetting(
+          enabled: ref.read(sharedClipboardNotifierProvider),
+          allowLocalClipboardRead: ref.read(
+            sharedClipboardLocalReadNotifierProvider,
+          ),
+          session: session,
+          waitForInitialSync: false,
+        ),
+      );
       if (created != null) {
         unawaited(sessions.releaseAutomaticForwardingHold(host.id));
         unawaited(_startPortForwards(session));

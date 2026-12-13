@@ -17,6 +17,7 @@ import 'package:monkeyssh/domain/models/acp_recent_session.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
+import 'package:monkeyssh/domain/models/terminal_theme.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
 import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
@@ -28,6 +29,7 @@ import 'package:monkeyssh/domain/services/monkeymux_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_exec_queue.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
+import 'package:monkeyssh/domain/services/terminal_theme_service.dart';
 import 'package:monkeyssh/domain/services/tmux_service.dart';
 import 'package:monkeyssh/domain/services/transfer_intent_service.dart';
 import 'package:monkeyssh/presentation/providers/continue_session.dart';
@@ -46,6 +48,20 @@ import '../support/fake_acp_session_manager.dart';
 class _Installer extends Mock implements MonkeyMuxInstallerService {
   @override
   final uploadProgress = ValueNotifier(<int, MonkeyMuxInstallProgress>{});
+}
+
+class _DelayedTheme extends TerminalThemeService {
+  _DelayedTheme(super.settings);
+
+  final result = Completer<TerminalThemeData?>();
+  bool restoring = false;
+
+  @override
+  Future<TerminalThemeData?> getThemeById(String id) {
+    if (id != 'delayed') return super.getThemeById(id);
+    restoring = true;
+    return result.future;
+  }
 }
 
 class _Auth extends AuthStateNotifier {
@@ -211,6 +227,7 @@ void main() {
     bool cold = false,
     MockMonkeyMuxService? mux,
     _Installer? installer,
+    _DelayedTheme? theme,
   }) {
     sessions = _Sessions(cold ? [] : [first, second]);
     auth = _Auth();
@@ -218,6 +235,8 @@ void main() {
       overrides: [
         databaseProvider.overrideWithValue(db),
         tmuxServiceProvider.overrideWithValue(tmux),
+        if (theme != null)
+          terminalThemeServiceProvider.overrideWithValue(theme),
         if (mux != null) monkeyMuxServiceProvider.overrideWithValue(mux),
         if (installer != null)
           monkeyMuxInstallerServiceProvider.overrideWithValue(installer),
@@ -659,6 +678,28 @@ void main() {
     },
   );
 
+  testWidgets('shell EOF on live SSH offers a picker for durable work only', (
+    tester,
+  ) async {
+    rememberWindow();
+    sessions.close(second.connectionId);
+    await pumpHome(tester);
+    expect(find.text(_title), findsOneWidget);
+    final bookmark = container.read(lastSessionProvider);
+    first.done.complete();
+    await tester.pumpAndSettle();
+
+    expect(sessions.getState(first.connectionId), SshConnectionState.connected);
+    expect(container.read(lastSessionProvider), bookmark);
+    expect(find.text(_title), findsNothing);
+    await tester.tap(find.text('Choose a connection'));
+    await tester.pumpAndSettle();
+    expect(find.byType(TerminalScreen), findsNothing);
+    expect(first.commands, isEmpty);
+    expect(sessions.attempts, 0);
+    expect(container.read(lastSessionProvider), bookmark);
+  });
+
   testWidgets('a settings refresh preserves the exact live selection', (
     tester,
   ) async {
@@ -857,6 +898,51 @@ void main() {
         }
       },
     );
+  }
+
+  for (final cancel in [false, true]) {
+    testWidgets('reused clipboard waits for exact handoff (cancel=$cancel)', (
+      tester,
+    ) async {
+      await settings.setBool(SettingKeys.sharedClipboard, value: true);
+      await settings.setBool(SettingKeys.sharedClipboardLocalRead, value: true);
+      first
+        ..clipboardSharingEnabled = true
+        ..localClipboardReadEnabled = true;
+      final selection = Completer<String?>();
+      when(() => tmux.foregroundSessionNameOrThrow(first))
+          .thenAnswer((_) => selection.future);
+      container.read(lastSessionProvider.notifier).remember(host, first);
+      await pumpHome(tester);
+      await tester.tap(find.text(_title));
+      for (var i = 0; i < 6; i++) {
+        await tester.pump(const Duration(milliseconds: 150));
+      }
+      verify(() => tmux.foregroundSessionNameOrThrow(first)).called(1);
+      expect(first.clipboardSharingEnabled, isFalse);
+      expect(first.localClipboardReadEnabled, isFalse);
+      // An app-wide settings refresh cannot lift the hold. Honor a new opt-out
+      // when handing off, even if the old screen had allowed both operations.
+      first
+        ..clipboardSharingEnabled = true
+        ..localClipboardReadEnabled = true;
+      await container
+          .read(sharedClipboardLocalReadNotifierProvider.notifier)
+          .setEnabled(enabled: false);
+      expect(first.kittyClipboard.canRead(), isFalse);
+      expect(first.kittyClipboard.canWrite(), isFalse);
+      if (cancel) await tester.tap(find.text('Cancel'));
+      selection.complete(null);
+      for (var i = 0; i < 6; i++) {
+        await tester.pump(const Duration(milliseconds: 150));
+      }
+      expect(first.clipboardSharingEnabled, !cancel);
+      expect(first.localClipboardReadEnabled, isFalse);
+      expect(first.commands, isEmpty);
+      expect(sessions.attempts, 0);
+      if (!cancel) container.read(routerProvider).pop();
+      await tester.pumpAndSettle();
+    });
   }
 
   testWidgets('a rejected tmux switch never exposes the other window', (
@@ -1185,6 +1271,55 @@ void main() {
       },
     );
   }
+
+  testWidgets('closing the window during theme restore aborts the handoff', (
+    tester,
+  ) async {
+    rememberWindow();
+    await tester.pump();
+    final mux = MockMonkeyMuxService();
+    final installer = _Installer();
+    final theme = _DelayedTheme(settings);
+    container = makeContainer(
+      cold: true,
+      mux: mux,
+      installer: installer,
+      theme: theme,
+    );
+    final remote = _Terminal(host, 19, cold: true)
+      ..terminalThemeLightId = 'delayed'
+      ..terminalThemeDarkId = 'delayed';
+    sessions.nextConnection = remote;
+    stubColdAttach(mux, installer, remote);
+    stubMux(mux, remote, const [
+      TmuxWindow(index: 1, id: '@2', name: '', isActive: true),
+    ]);
+    await pumpHome(tester);
+    await tester.tap(find.text(_title));
+    for (var i = 0; i < 12 && !theme.restoring; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+    expect(theme.restoring, isTrue);
+    verify(() => mux.refreshWindows(remote, _workspace)).called(3);
+    changes.add(
+      MonkeyMuxSessionWindowState(
+        hostId: host.id,
+        sessionName: _workspace,
+        liveWindowIds: const {'@3'},
+      ),
+    );
+    await tester.pump();
+    expect(container.read(lastSessionProvider), isNull);
+    theme.result.complete(null);
+    for (var i = 0; i < 6; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(find.byType(MonkeyTerminalView), findsNothing);
+    }
+    expect(sessions.disconnected, [19]);
+    expect(sessions.forwardingReleases, 0);
+    expect(remote.clipboardAccessSuspended, isTrue);
+    expect(find.byType(TerminalScreen), findsNothing);
+  });
 
   for (final replaced in [false, true]) {
     testWidgets(

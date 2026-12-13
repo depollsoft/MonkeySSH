@@ -544,7 +544,9 @@ final continueSessionProvider = Provider.autoDispose<ContinueRow?>((ref) {
     }),
   );
   var choose = !availability.canOpen;
-  if (choose && (target.connection != null || !availability.hasLive)) {
+  // A durable target can outlive just its shell. Keep the original binding
+  // until SSH disconnects and offer the picker without opening a new shell.
+  if (choose && (!target.durable || !availability.hasLive)) {
     return null;
   }
   if (target.chat case final chat?) {
