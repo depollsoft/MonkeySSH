@@ -263,7 +263,7 @@ void registerPresentationWidgetsPushNotificationSettingsSectionTests() {
       expect(
         find.descendant(
           of: first,
-          matching: find.text('On for the MonkeyMux session this host opens'),
+          matching: find.text('On for the MonkeyMux workspace this host opens'),
         ),
         findsOneWidget,
       );
@@ -345,11 +345,11 @@ void registerPresentationWidgetsPushNotificationSettingsSectionTests() {
       );
       expect(
         pushHostStatus(state, 1),
-        'On for the MonkeyMux session this host opens',
+        'On for the MonkeyMux workspace this host opens',
       );
       expect(
         pushHostStatus(state, 2),
-        'On once this host opens a MonkeyMux session',
+        'On once this host opens a MonkeyMux workspace',
       );
       expect(pushHostStatus(state, 3), 'Off');
     });

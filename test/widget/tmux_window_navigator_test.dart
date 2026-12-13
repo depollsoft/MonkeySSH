@@ -33,9 +33,12 @@ void main() {
       await tester.tap(find.text('open'));
       await tester.pumpAndSettle();
       expect(find.text('Use MonkeyMux on Proj Alpha?'), findsOneWidget);
-      // The upload and the session it opens are stated before agreeing.
+      // The upload and the workspace it opens are stated before agreeing.
       expect(find.textContaining('~/.monkeyssh', findRichText: true), findsOne);
-      expect(find.textContaining('proj-alpha', findRichText: true), findsOne);
+      expect(
+        find.textContaining('opens workspace proj-alpha', findRichText: true),
+        findsOne,
+      );
       await tester.tap(find.byKey(ValueKey(buttonKey)));
       await tester.pumpAndSettle();
       return result;

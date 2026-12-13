@@ -423,6 +423,233 @@ void registerDomainModelsAcpTimelineTests() {
         );
       });
 
+      group('workspace prompt replay', () {
+        const inputId = 'monkeymux-input-bridge-0';
+        AcpContentChunkUpdate prompt(String id, [String text = 'do it']) =>
+            _chunk('user_message_chunk', text, messageId: id);
+        AcpMessageUpdate upsert(String text) => AcpMessageUpdate(
+          kind: 'user_message',
+          messageId: 'provider',
+          hasContent: true,
+          content: [AcpTextContent(text)],
+        );
+        AcpTimelineBuilder replay() =>
+            AcpTimelineBuilder()
+              ..apply(prompt(inputId), recordTimestamps: false);
+
+        test('adopts the live ID and edits the same row', () {
+          final builder = replay()
+            ..apply(upsert('do it'))
+            ..apply(upsert('updated'));
+          final entry = builder.snapshot().entries.single as AcpMessageEntry;
+          expect(entry.order, 0);
+          expect(entry.messageId, 'provider');
+          expect((entry.content.single as AcpTextContent).text, 'updated');
+        });
+
+        test('matches a split echo only once it is complete', () {
+          final builder = replay()..apply(prompt('provider', 'do'));
+          expect(builder.snapshot().entries, hasLength(2));
+          builder.apply(
+            const AcpContentChunkUpdate(
+              kind: 'user_message_chunk',
+              content: AcpTextContent(' it'),
+              messageId: 'provider',
+              meta: {'part': 2},
+            ),
+          );
+          final entry = builder.snapshot().entries.single as AcpMessageEntry;
+          expect(entry.messageId, 'provider');
+          expect(
+            entry.content.cast<AcpTextContent>().map((c) => c.text).join(),
+            'do it',
+          );
+        });
+
+        test('matches a full upsert completing an existing live message', () {
+          for (final initial in [
+            prompt('provider', 'do'),
+            upsert('do'),
+            const AcpMessageUpdate(
+              kind: 'user_message',
+              messageId: 'provider',
+              hasContent: true,
+            ),
+          ]) {
+            final builder = replay()
+              ..apply(initial)
+              ..apply(upsert('do it'));
+            final entry = builder.snapshot().entries.single as AcpMessageEntry;
+            expect(entry.messageId, 'provider');
+            expect(entry.order, 0);
+          }
+        });
+
+        test('matches long text across different replay and live splits', () {
+          final text = 'abc' * 2000;
+          final builder = AcpTimelineBuilder()
+            ..apply(
+              prompt(inputId, text.substring(0, 3000)),
+              recordTimestamps: false,
+            )
+            ..apply(
+              prompt(inputId, text.substring(3000)),
+              recordTimestamps: false,
+            )
+            ..apply(prompt('provider', text.substring(0, 4000)))
+            ..apply(prompt('provider', text.substring(4000)));
+          final entry = builder.snapshot().entries.single as AcpMessageEntry;
+          expect(entry.messageId, 'provider');
+          expect(entry.streamedSize, text.length);
+        });
+
+        test('a partial echo cannot replace a shorter provisional prompt', () {
+          final builder = AcpTimelineBuilder()
+            ..apply(prompt(inputId, 'hello world'), recordTimestamps: false)
+            ..apply(
+              prompt('monkeymux-input-bridge-1', 'hello'),
+              recordTimestamps: false,
+            )
+            ..apply(prompt('provider', 'hello'))
+            ..apply(prompt('provider', ' world'));
+          final messages = builder.snapshot().entries.cast<AcpMessageEntry>();
+          expect(
+            messages.map((m) => (m.content.single as AcpTextContent).text),
+            ['hello world', 'hello'],
+          );
+          expect(messages.first.messageId, 'provider');
+        });
+
+        test('the reply settles an echo of the shorter prompt', () {
+          final builder = AcpTimelineBuilder()
+            ..apply(prompt(inputId, 'hello world'), recordTimestamps: false)
+            ..apply(
+              prompt('monkeymux-input-bridge-1', 'hello'),
+              recordTimestamps: false,
+            )
+            ..apply(prompt('provider', 'hello'))
+            ..apply(_chunk('agent_message_chunk', 'reply', messageId: 'reply'));
+          final messages = builder.snapshot().entries.cast<AcpMessageEntry>();
+          expect(messages.map((m) => m.messageId), [
+            inputId,
+            'provider',
+            'reply',
+          ]);
+        });
+
+        test('one live ID can only replace one provisional prompt', () {
+          for (final first in ['do it', 'earlier']) {
+            final builder = AcpTimelineBuilder()
+              ..apply(prompt(inputId, first), recordTimestamps: false)
+              ..apply(
+                prompt('monkeymux-input-bridge-1'),
+                recordTimestamps: false,
+              )
+              ..apply(prompt('provider'))
+              ..apply(upsert(first));
+            final messages = builder.snapshot().entries.cast<AcpMessageEntry>();
+            expect(messages.map((m) => m.messageId), [inputId, 'provider']);
+          }
+        });
+
+        test('keeps identical historical and subsequent live prompts', () {
+          final builder = replay()
+            ..apply(prompt('history'), recordTimestamps: false)
+            ..apply(prompt('first'))
+            ..apply(prompt('second'));
+          expect(builder.snapshot().entries, hasLength(4));
+        });
+
+        test('child continuations without parent metadata do not settle a root echo', () {
+          const parent = {'parentToolUseId': 'launch'};
+          for (final continuation in <AcpSessionUpdate>[
+            _chunk('agent_message_chunk', 'continued', messageId: 'child'),
+            const AcpMessageUpdate(
+              kind: 'agent_message',
+              messageId: 'child',
+              hasContent: true,
+              content: [AcpTextContent('updated')],
+            ),
+            const AcpToolCallUpdate(toolCallId: 'tool'),
+          ]) {
+            final builder = AcpTimelineBuilder()
+              ..apply(prompt(inputId, 'hello world'), recordTimestamps: false)
+              ..apply(
+                prompt('monkeymux-input-bridge-1', 'hello'),
+                recordTimestamps: false,
+              )
+              ..apply(
+                const AcpContentChunkUpdate(
+                  kind: 'agent_message_chunk',
+                  messageId: 'child',
+                  content: AcpTextContent('started'),
+                  meta: parent,
+                ),
+              )
+              ..apply(
+                const AcpToolCallUpdate(
+                  isInitial: true,
+                  toolCallId: 'tool',
+                  meta: parent,
+                ),
+              )
+              ..apply(prompt('provider', 'hello'))
+              ..apply(continuation)
+              ..apply(prompt('provider', ' world'));
+            final prompts = builder
+                .snapshot()
+                .entries
+                .whereType<AcpMessageEntry>()
+                .where((m) => m.role == AcpMessageRole.user);
+            expect(prompts.map((m) => m.messageId), [
+              'provider',
+              'monkeymux-input-bridge-1',
+            ]);
+          }
+        });
+
+        test('only a root idle ends replay matching', () {
+          const idle = AcpStateUpdate(state: AcpSessionExecutionState.idle);
+          final ended = replay()
+            ..apply(idle)
+            ..apply(prompt('next'));
+          expect(ended.snapshot().entries, hasLength(2));
+          final active = replay()
+            ..apply(idle, childSessionId: 'other')
+            ..apply(prompt('provider'));
+          expect(active.snapshot().entries, hasLength(1));
+        });
+
+        test('interleaved child output keeps its own stream open', () {
+          final builder = replay()
+            ..apply(prompt('child'), childSessionId: 'other')
+            ..apply(prompt('provider', 'do'))
+            ..apply(
+              _chunk('agent_message_chunk', 'still'),
+              childSessionId: 'other',
+            )
+            ..apply(prompt('provider', ' it'))
+            ..apply(
+              _chunk('agent_message_chunk', ' here'),
+              childSessionId: 'other',
+            );
+          final messages = builder.snapshot().entries.cast<AcpMessageEntry>();
+          expect(messages.map((m) => m.messageId), ['provider', 'child', null]);
+          expect(
+            (messages.last.content.single as AcpTextContent).text,
+            'still here',
+          );
+        });
+
+        test('keeps child prompts and repeats after a reply', () {
+          final builder = replay()
+            ..apply(prompt('child'), childSessionId: 'other')
+            ..apply(_chunk('agent_message_chunk', 'done'))
+            ..apply(prompt('later'));
+          expect(builder.snapshot().entries, hasLength(4));
+        });
+      });
+
       test('shows a local prompt and suppresses the provider echo', () {
         final builder = AcpTimelineBuilder()
           ..appendLocalUserPrompt(const [AcpTextContent('hello')])
