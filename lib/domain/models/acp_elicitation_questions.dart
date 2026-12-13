@@ -1,6 +1,6 @@
 import 'package:flutter/foundation.dart';
 
-import '../../domain/models/acp_elicitation.dart';
+import 'acp_elicitation.dart';
 
 /// How the answer sheet lays out a form-mode elicitation.
 enum AcpElicitationLayout {
@@ -27,6 +27,10 @@ enum AcpCompanionRole {
   /// A note beside the answer, such as Codex's per-question note field.
   note,
 }
+
+/// The visible parts of one reply. Only these strings go into the timeline,
+/// never a form's schema, option IDs, defaults or unselected alternatives.
+typedef AcpQuestionAnswer = ({String question, String? answer, String? note});
 
 /// One question in a form-mode elicitation: the field that holds the answer
 /// and, when the agent sent one, the free-text field that goes with it.
@@ -63,6 +67,38 @@ final class AcpElicitationQuestion {
 
   /// [tag], or [prompt] when the question has no short name.
   String get shortLabel => tag ?? prompt;
+
+  /// Resolves a draft or submitted value to the labels the user chose.
+  /// [companionText] is present only when the companion is in use.
+  AcpQuestionAnswer summarize(Object? value, String? companionText) {
+    final extra = AcpElicitationQuestionnaire._text(companionText);
+    final isNote =
+        companionRole == AcpCompanionRole.note ||
+        (companionRole == AcpCompanionRole.otherOrNote && value != null);
+    final other = isNote ? null : extra;
+    final answer = switch (field) {
+      AcpStringElicitationField(:final options?) =>
+        options.where((option) => option.value == value).firstOrNull?.title ??
+            other,
+      AcpStringElicitationField() || AcpNumberElicitationField() =>
+        AcpElicitationQuestionnaire._text(value?.toString()),
+      AcpBooleanElicitationField() => switch (value) {
+        true => 'Yes',
+        false => 'No',
+        _ => null,
+      },
+      AcpMultiSelectElicitationField(:final options) => switch ([
+        for (final option in options)
+          if (value is Iterable && value.contains(option.value)) option.title,
+        ?other,
+      ]) {
+        [] => null,
+        final picks => picks.join(', '),
+      },
+      AcpUnsupportedElicitationField() => null,
+    };
+    return (question: prompt, answer: answer, note: isNote ? extra : null);
+  }
 }
 
 /// A form-mode elicitation read as questions.
@@ -146,7 +182,12 @@ final class AcpElicitationQuestionnaire {
           for (final field in primaries)
             AcpElicitationQuestion(
               field: field,
-              prompt: field.label,
+              prompt:
+                  primaries.length == 1 &&
+                      _text(field.title) == null &&
+                      message.isNotEmpty
+                  ? message
+                  : field.label,
               detail: _text(field.description),
             ),
         ],
@@ -198,6 +239,29 @@ final class AcpElicitationQuestionnaire {
       questions: questions,
       intro: messageUsed || message.isEmpty ? null : message,
     );
+  }
+
+  /// Keeps only submitted fields, in the order the agent asked them.
+  /// An explicit empty selection is different from an omitted optional field.
+  List<AcpQuestionAnswer> answers(Map<String, Object?> content) {
+    final answers = <AcpQuestionAnswer>[];
+    for (final question in questions) {
+      final value = content[question.field.name];
+      final reply = question.summarize(
+        value,
+        content[question.companion?.name] as String?,
+      );
+      if (reply.answer != null || reply.note != null) {
+        answers.add(reply);
+      } else if (value != null) {
+        answers.add((
+          question: question.prompt,
+          answer: value is List ? 'None selected' : 'Left blank',
+          note: null,
+        ));
+      }
+    }
+    return answers;
   }
 
   /// The questions in the agent's order.

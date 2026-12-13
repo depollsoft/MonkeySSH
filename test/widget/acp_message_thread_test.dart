@@ -183,6 +183,56 @@ void main() {
     );
   }
 
+  testWidgets('answers wrap, stay searchable and copy in question order', (
+    tester,
+  ) async {
+    final entry = AcpQuestionResponseEntry(
+      id: 'response',
+      sentAt: DateTime(2026, 1, 1, 14, 30),
+      answers: const [
+        (
+          question: 'Which environment should receive the update first?',
+          answer: 'Staging',
+          note: 'Wait for **review**.',
+        ),
+        (question: 'Which platforms?', answer: 'iOS, Android', note: null),
+      ],
+    );
+    String? copied;
+    await tester.pumpWidget(
+      wrap(
+        MediaQuery(
+          data: const MediaQueryData(textScaler: TextScaler.linear(1.4)),
+          child: SizedBox(
+            width: 320,
+            child: AcpMessageThread(
+              entries: [entry],
+              entryActions: AcpEntryActions(onCopy: (text, _) => copied = text),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.text(entry.answers.first.question), findsOneWidget);
+    expect(find.text('Staging'), findsOneWidget);
+    expect(find.text('Wait for **review**.'), findsOneWidget);
+    expect(find.text('iOS, Android'), findsOneWidget);
+    expect(find.byType(AcpUserPromptView), findsNothing);
+    final match = searchAcpTranscript([entry], 'review').matches.single;
+    expect(match.source, AcpTranscriptMatchSource.user);
+    await tester.tap(find.byKey(const ValueKey('acp-entry-corner')));
+    await tester.pumpAndSettle();
+    await tester.tap(findTooltip('Copy answers'));
+    await tester.pumpAndSettle();
+    expect(
+      copied,
+      'Which environment should receive the update first?\n'
+      'Staging\nWait for **review**.\n\nWhich platforms?\niOS, Android',
+    );
+  });
+
   testWidgets('uses a dense native transcript viewport', (tester) async {
     await tester.pumpWidget(
       wrap(

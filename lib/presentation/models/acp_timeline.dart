@@ -13,6 +13,7 @@ library;
 import 'package:equatable/equatable.dart';
 import 'package:flutter/foundation.dart';
 
+import '../../domain/models/acp_elicitation_questions.dart';
 import '../../domain/models/mcp_ui.dart';
 
 /// Streaming lifecycle of a piece of assistant content.
@@ -151,6 +152,32 @@ final class AcpUserPromptEntry extends AcpTimelineEntry {
 
   @override
   List<Object?> get props => [id, parts, queued, localMessageId, startedAt];
+}
+
+/// A reply to one or more questions within the current turn.
+final class AcpQuestionResponseEntry extends AcpTimelineEntry {
+  /// Creates a read-only reply in the order the questions were asked.
+  AcpQuestionResponseEntry({
+    required super.id,
+    super.parentToolCallId,
+    required this.sentAt,
+    required List<AcpQuestionAnswer> answers,
+  }) : answers = List.unmodifiable(answers);
+
+  /// Time of the local submission.
+  final DateTime sentAt;
+
+  /// Question text, submitted labels or free text, and any notes.
+  final List<AcpQuestionAnswer> answers;
+
+  /// Plain text for in-chat search and explicit copy.
+  String get displayText => [
+    for (final item in answers)
+      [item.question, ?item.answer, ?item.note].join('\n'),
+  ].join('\n\n');
+
+  @override
+  List<Object?> get props => [id, parentToolCallId, sentAt, answers];
 }
 
 /// A chunk of assistant Markdown text.
