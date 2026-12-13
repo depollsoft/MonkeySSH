@@ -58,7 +58,7 @@ func codexResumeGateInvocation(sessionID string) string {
 	// Internal to the installed helper: no client capability/version change is
 	// needed. Run in the window shell so gates for different windows overlap and
 	// inherit that shell's CODEX_HOME instead of blocking server startup.
-	executable, err := os.Executable()
+	executable, err := helperExecutable()
 	if err != nil {
 		return ""
 	}

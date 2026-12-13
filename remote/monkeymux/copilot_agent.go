@@ -71,16 +71,11 @@ func readCopilotSessionCandidates(home string) []agentSessionCandidate {
 		if err != nil || !info.IsDir() {
 			continue
 		}
-		eventsPath := filepath.Join(dir, "events.jsonl")
-		updated := time.Time{}
-		if eventInfo, err := os.Stat(eventsPath); err == nil {
-			updated = eventInfo.ModTime()
-		}
+		// Live ownership needs only the directory and locks. Opening every
+		// historical events log is reserved for restore's directory fallback.
 		candidate := agentSessionCandidate{
-			id:      filepath.Base(dir),
-			path:    eventsPath,
-			cwd:     copilotSessionWorkingDirectory(eventsPath),
-			updated: updated,
+			id:   filepath.Base(dir),
+			path: filepath.Join(dir, "events.jsonl"),
 		}
 		// A directory alone confirms a wrapper-assigned ID. PID locks work
 		// even before workspace.yaml/events.jsonl have been flushed.
@@ -122,10 +117,16 @@ func copilotRecentSessions() []recentAgentSession {
 	}
 	var sessions []recentAgentSession
 	for _, candidate := range readCopilotSessionCandidates(home) {
-		if candidate.ownerPID != 0 || candidate.cwd == "" {
+		if candidate.ownerPID != 0 {
 			continue
 		}
-		sessions = append(sessions, recentAgentSession{candidate.id, candidate.cwd, candidate.updated})
+		info, err := os.Stat(candidate.path)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if cwd := copilotSessionWorkingDirectory(candidate.path); cwd != "" {
+			sessions = append(sessions, recentAgentSession{candidate.id, cwd, info.ModTime()})
+		}
 	}
 	return sessions
 }

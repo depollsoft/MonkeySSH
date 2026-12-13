@@ -491,7 +491,7 @@ void registerPresentationModelsAcpTimelineMapperContentTests() {
       test('maps orchestrator watch wakeups as status entries', () {
         final triggered = mapped(
           '$kAcpHandoffMessageHeader\n\n'
-          '[MonkeyMux watch w1 triggered | session=work condition=idle_or_blocked mode=any elapsed=120ms]\n'
+          '[MonkeyMux watch w1 triggered | workspace=work condition=idle_or_blocked mode=any elapsed=120ms]\n'
           '- @2 (Worker): matched=true reason=idle status=idle',
         ) as p.AcpStatusEntry;
         expect(triggered.message, 'Window watch triggered · w1');

@@ -23,6 +23,25 @@ const monkeyMuxManifestAssetPath = 'assets/monkeymux/manifest.json';
 const _monkeyMuxInstallTimeout = Duration(seconds: 20);
 const _monkeyMuxExecMarker = '__monkeymux_exec_done__';
 
+// Match the release packager. A remote executable with a different checksum
+// may report its version only after its Developer ID identity checks out.
+const _macRequirement =
+    'identifier "xyz.depollsoft.monkeyssh.monkeymux" and anchor apple generic '
+    'and certificate 1[field.1.2.840.113635.100.6.2.6] exists '
+    'and certificate leaf[field.1.2.840.113635.100.6.1.13] exists '
+    'and certificate leaf[subject.OU] = "43AWMS3YJX"';
+const _verifyMacHelper =
+    "/usr/bin/codesign --verify --strict -R='$_macRequirement'";
+
+/// Discovery also runs before the install dialog. Skip the mutable alias and
+/// use only verified archives for signed builds, including deferred sessions.
+const monkeyMuxCheckDiscoveredMacHelper =
+    r'case "$helper" in */monkeymux/current/darwin-*/monkeymux) continue ;; '
+    '*/monkeymux/signed-*/darwin-*/monkeymux) '
+    r'[ ! -L "$helper" ] && '
+    '$_verifyMacHelper '
+    r'"$helper" 2>/dev/null || continue ;; esac; ';
+
 /// Provides the app-bundled MonkeyMux binary manifest.
 final monkeyMuxManifestProvider = FutureProvider<MonkeyMuxManifest>(
   (ref) => MonkeyMuxManifest.load(),
@@ -90,6 +109,7 @@ class MonkeyMuxManifestEntry {
     required this.sha256,
     required this.size,
     this.encoding,
+    this.macosSigningIdentifier,
   });
 
   /// Parses a manifest entry JSON object.
@@ -98,6 +118,7 @@ class MonkeyMuxManifestEntry {
         platform: json['platform'] as String? ?? '',
         asset: json['asset'] as String? ?? '',
         encoding: json['encoding'] as String?,
+        macosSigningIdentifier: json['macosSigningIdentifier'] as String?,
         sha256: json['sha256'] as String? ?? '',
         size: json['size'] as int? ?? 0,
       );
@@ -110,6 +131,10 @@ class MonkeyMuxManifestEntry {
 
   /// Optional asset encoding used to keep bundled executables as data files.
   final String? encoding;
+
+  /// Set by the release packager after Developer ID verification. The normal
+  /// bundled and remote SHA-256 checks cover the complete signed executable.
+  final String? macosSigningIdentifier;
 
   /// Expected SHA-256 of the binary bytes.
   final String sha256;
@@ -412,9 +437,15 @@ class MonkeyMuxInstallerService {
       final buildSubdirectory = isWindows
           ? '/${entry.sha256.toLowerCase()}'
           : '';
+      // Only Developer ID builds share the path macOS associates with the
+      // user's grant. A local build or PR preview must never replace it.
+      final signedMac =
+          platform.startsWith('darwin-') &&
+          entry.macosSigningIdentifier == 'xyz.depollsoft.monkeyssh.monkeymux';
+      final slot = signedMac ? 'current' : manifest.version;
       final installDirectory = joinRemotePath(
         homeDirectory,
-        '.monkeyssh/bin/monkeymux/${manifest.version}/$platform$buildSubdirectory',
+        '.monkeyssh/bin/monkeymux/$slot/$platform$buildSubdirectory',
       );
       final executableName = isWindows ? 'monkeymux.exe' : 'monkeymux';
       final executableSftpPath = joinRemotePath(
@@ -426,13 +457,28 @@ class MonkeyMuxInstallerService {
       final executablePath = isWindows
           ? sftpPathToWindowsShellPath(executableSftpPath)
           : executableSftpPath;
-      final reused = await _remoteShaMatches(
-        session,
-        executablePath,
-        entry.sha256,
-        isWindows: isWindows,
-        priority: priority,
-      );
+      // Keep connection caches and deferred clients pinned to the selected
+      // bytes. The host starts daemons via current under a shared lock.
+      MonkeyMuxInstallation? selected;
+      if (signedMac) {
+        selected = await _selectMacHelper(
+          session,
+          homeDirectory,
+          executablePath,
+          entry,
+          manifest.version,
+          priority,
+        );
+      }
+      final reused = signedMac
+          ? selected != null
+          : await _remoteShaMatches(
+              session,
+              executablePath,
+              entry.sha256,
+              isWindows: isWindows,
+              priority: priority,
+            );
       if (reused) {
         DiagnosticsLogService.instance.info(
           'monkeymux.install',
@@ -567,18 +613,27 @@ class MonkeyMuxInstallerService {
             );
           } else {
             installStage = 'finalize_upload';
-            await _runRemoteCommand(
-              session,
-              r'__monkeymux_sha__=$(sha256sum '
-              '${shellEscapePosixArg(temporaryExecutablePath)} 2>/dev/null || '
-              'shasum -a 256 ${shellEscapePosixArg(temporaryExecutablePath)} '
-              '2>/dev/null) && '
-              '[ "\${__monkeymux_sha__%% *}" = ${shellEscapePosixArg(entry.sha256)} ] && '
-              'chmod 700 ${shellEscapePosixArg(temporaryExecutablePath)} && '
-              'mv -f ${shellEscapePosixArg(temporaryExecutablePath)} '
-              '${shellEscapePosixArg(executableSftpPath)}',
-              priority: priority,
-            );
+            if (signedMac) {
+              selected = await _selectMacHelper(
+                session,
+                homeDirectory,
+                temporaryExecutablePath,
+                entry,
+                manifest.version,
+                priority,
+                install: true,
+              );
+            } else {
+              final temp = shellEscapePosixArg(temporaryExecutablePath);
+              await _runRemoteCommand(
+                session,
+                r'__monkeymux_sha__=$(sha256sum '
+                '$temp 2>/dev/null || shasum -a 256 $temp 2>/dev/null) && '
+                '[ "\${__monkeymux_sha__%% *}" = ${shellEscapePosixArg(entry.sha256)} ] && '
+                'chmod 700 $temp && mv -f $temp ${shellEscapePosixArg(executableSftpPath)}',
+                priority: priority,
+              );
+            }
           }
         } on Object catch (error, stackTrace) {
           DiagnosticsLogService.instance.warning(
@@ -619,21 +674,22 @@ class MonkeyMuxInstallerService {
         reportsUploadProgress = false;
         _setUploadProgress(session.connectionId, null);
       }
+      final installation =
+          selected ??
+          MonkeyMuxInstallation(
+            executablePath: executablePath,
+            platform: platform,
+            version: manifest.version,
+            installedDuringCall: !reused,
+          );
       await _ensureDirectCommandLauncherBestEffort(
         session,
         homeDirectory: homeDirectory,
         executablePath: executablePath,
-        version: manifest.version,
-        platform: platform,
-        isWindows: isWindows,
+        installation: installation,
         priority: priority,
       );
-      return MonkeyMuxInstallation(
-        executablePath: executablePath,
-        platform: platform,
-        version: manifest.version,
-        installedDuringCall: !reused,
-      );
+      return installation;
     } finally {
       // A probe-only call on the same connection can finish while an approved
       // install is still uploading; only the uploading call clears the entry.
@@ -644,52 +700,133 @@ class MonkeyMuxInstallerService {
     }
   }
 
+  Future<MonkeyMuxInstallation?> _selectMacHelper(
+    SshSession session,
+    String home,
+    String executable,
+    MonkeyMuxManifestEntry entry,
+    String version,
+    SshExecPriority priority, {
+    bool install = false,
+  }) async {
+    final path = shellEscapePosixArg(executable);
+    final digest = shellEscapePosixArg(entry.sha256);
+    // Protocol 1 covers today's CLI, control messages and ACP bridge. The
+    // helper can select a newer release only if it supports this protocol.
+    final request = '${shellEscapePosixArg(version)} $digest 1';
+    final output = await _runRemoteCommand(
+      session,
+      install
+          ? 'hash=\$(/usr/bin/shasum -a 256 $path) && '
+                '[ "\${hash%% *}" = $digest ] && chmod 700 $path && '
+                '$_verifyMacHelper $path && $path mac-install $request'
+          : 'if [ -f $path ] && [ -x $path ] && [ ! -L $path ] && '
+                '$_verifyMacHelper $path 2>/dev/null; then '
+                '$path mac-select $request; else echo missing; fi',
+      priority: priority,
+    );
+    if (!install && output.trim() == 'missing') return null;
+    final match = RegExp(r'^(\d+\.\d+\.\d+) ([a-f0-9]{64})$')
+        .firstMatch(output.trim());
+    if (match == null) {
+      throw const MonkeyMuxInstallException(
+        'Invalid signed MonkeyMux selection.',
+      );
+    }
+    final selectedVersion = match[1]!;
+    return MonkeyMuxInstallation(
+      executablePath: joinRemotePath(
+        home,
+        '.monkeyssh/bin/monkeymux/signed-$selectedVersion-${match[2]}/${entry.platform}/monkeymux',
+      ),
+      platform: entry.platform,
+      version: selectedVersion,
+      installedDuringCall: install,
+    );
+  }
+
   Future<void> _ensureDirectCommandLauncherBestEffort(
     SshSession session, {
     required String homeDirectory,
     required String executablePath,
-    required String version,
-    required String platform,
-    required bool isWindows,
+    required MonkeyMuxInstallation installation,
     required SshExecPriority priority,
   }) async {
     try {
-      await _ensureDirectCommandLauncher(
+      final cleanup = await _ensureDirectCommandLauncher(
         session,
         homeDirectory: homeDirectory,
         executablePath: executablePath,
-        version: version,
-        platform: platform,
-        isWindows: isWindows,
+        installation: installation,
         priority: priority,
       );
+      if (cleanup != null) {
+        // Run once per verified install/reuse, outside the critical attach path.
+        // The queue reserves a slot for user actions even during a slow scan.
+        unawaited(_cleanupBuilds(session, cleanup));
+      }
     } on Object catch (error) {
       DiagnosticsLogService.instance.warning(
         'monkeymux.install',
         'launcher_unavailable',
         fields: {
           'connectionId': session.connectionId,
-          'platform': platform,
+          'platform': installation.platform,
           'errorType': error.runtimeType.toString(),
         },
       );
     }
   }
 
-  Future<void> _ensureDirectCommandLauncher(
+  Future<void> _cleanupBuilds(SshSession session, String command) async {
+    try {
+      final output = await _runRawRemoteCommand(
+        session,
+        command,
+        priority: SshExecPriority.low,
+      );
+      final cleanup = RegExp(r'MONKEYMUX_CLEANUP:(\d+):(\d+)')
+          .firstMatch(output);
+      if (cleanup != null) {
+        DiagnosticsLogService.instance.info(
+          'monkeymux.install',
+          'old_builds_cleanup',
+          fields: {
+            'connectionId': session.connectionId,
+            'removedCount': int.tryParse(cleanup[1]!),
+            'retainedCount': int.tryParse(cleanup[2]!),
+          },
+        );
+      }
+    } on Object catch (error) {
+      DiagnosticsLogService.instance.debug(
+        'monkeymux.install',
+        'cleanup_unavailable',
+        fields: {
+          'connectionId': session.connectionId,
+          'errorType': error.runtimeType.toString(),
+        },
+      );
+    }
+  }
+
+  // Return the background command only after a successful launcher update.
+  Future<String?> _ensureDirectCommandLauncher(
     SshSession session, {
     required String homeDirectory,
     required String executablePath,
-    required String version,
-    required String platform,
-    required bool isWindows,
+    required MonkeyMuxInstallation installation,
     required SshExecPriority priority,
   }) async {
+    final platform = installation.platform;
+    final version = installation.version;
+    final isWindows = installation.isWindows;
     final launcherDirectory = joinRemotePath(homeDirectory, '.local/bin');
     final launcherSftpPath = joinRemotePath(
       launcherDirectory,
       isWindows ? 'monkeymux.cmd' : 'monkeymux',
     );
+    String? windowsCleanup;
     if (isWindows) {
       final launcherPath = sftpPathToWindowsShellPath(launcherSftpPath);
       final pointerSftpPath = joinRemotePath(
@@ -743,13 +880,6 @@ class MonkeyMuxInstallerService {
         r'''  '"%~dp0..\..\.monkeyssh\bin\monkeymux\%MONKEYMUX_TARGET%" %*',''',
         "  'exit /b %errorlevel%'",
         ')',
-        buildMonkeyMuxWindowsCleanupScript(
-          installRoot: sftpPathToWindowsShellPath(
-            joinRemotePath(homeDirectory, '.monkeyssh/bin/monkeymux'),
-          ),
-          executablePath: executablePath,
-          platform: platform,
-        ),
         "Write-Output 'MONKEYMUX_LAUNCHER_MANAGED'",
       ].join('\n');
       final output = await _runRawRemoteCommand(
@@ -763,23 +893,30 @@ class MonkeyMuxInstallerService {
           'Could not install the MonkeyMux command launcher.',
         );
       }
-      final cleanup = RegExp(r'MONKEYMUX_CLEANUP:(\d+):(\d+)')
-          .firstMatch(output);
-      if (cleanup != null) {
-        DiagnosticsLogService.instance.info(
-          'monkeymux.install',
-          'old_builds_cleanup',
-          fields: {
-            'connectionId': session.connectionId,
-            'removedCount': int.tryParse(cleanup[1]!),
-            'retainedCount': int.tryParse(cleanup[2]!),
-          },
-        );
-      }
+      if (output.contains('MONKEYMUX_LAUNCHER_PRESERVED')) return null;
+      windowsCleanup = buildCompactWindowsPowerShellCommand(
+        buildMonkeyMuxWindowsCleanupScript(
+          installRoot: sftpPathToWindowsShellPath(
+            joinRemotePath(homeDirectory, '.monkeyssh/bin/monkeymux'),
+          ),
+          executablePath: executablePath,
+          platform: platform,
+          pointerPath: pointerPath,
+          relativeTarget: relativeTarget,
+        ),
+      );
+    } else if (platform.startsWith('darwin-')) {
+      // Run the verified, pinned build. Preview and signed installs must
+      // decide which link to publish under the host's promotion lock.
+      await _runRemoteCommand(
+        session,
+        '${shellEscapePosixArg(installation.executablePath)} mac-launcher',
+        priority: priority,
+      );
     } else {
       final managedPrefix = joinRemotePath(
         homeDirectory,
-        '.monkeyssh/bin/monkeymux/',
+        '.monkeyssh/bin/monkeymux',
       );
       await _runRemoteCommand(
         session,
@@ -792,7 +929,7 @@ class MonkeyMuxInstallerService {
         r'__monkeymux_link="$(readlink '
         '${shellEscapePosixArg(launcherSftpPath)} 2>/dev/null || true)"; '
         r'case "$__monkeymux_link" in '
-        '${shellEscapePosixArg(managedPrefix)}*) '
+        '${shellEscapePosixArg('$managedPrefix/')}*) '
         'ln -sfn ${shellEscapePosixArg(executablePath)} '
         '${shellEscapePosixArg(launcherSftpPath)} ;; '
         'esac; fi',
@@ -807,6 +944,8 @@ class MonkeyMuxInstallerService {
         'platform': isWindows ? 'windows' : 'posix',
       },
     );
+    return windowsCleanup ??
+        '${shellEscapePosixArg(installation.executablePath)} prune-builds';
   }
 
   /// Probes the remote host and returns a manifest platform key.
@@ -1012,10 +1151,11 @@ class MonkeyMuxInstallerService {
         final digest = _extractCertutilSha(output);
         return digest != null && digest == expectedSha.toLowerCase();
       }
+      final path = shellEscapePosixArg(executablePath);
       final output = await _runRemoteCommand(
         session,
-        '(sha256sum ${shellEscapePosixArg(executablePath)} 2>/dev/null || '
-        'shasum -a 256 ${shellEscapePosixArg(executablePath)} 2>/dev/null) | '
+        '(sha256sum $path 2>/dev/null || '
+        'shasum -a 256 $path 2>/dev/null) | '
         r"awk '{print $1}'",
         priority: priority,
       );
