@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -90,7 +91,7 @@ func bindingTestStore(t *testing.T, tool string) (string, func(string, string, t
 
 func bindingTestWindow(tool, cwd, id string, started time.Time) *muxWindow {
 	return &muxWindow{id: id, cwd: cwd, command: tool, agentTool: tool, agentToolConfirmed: true,
-		agentSessionWatch: newAgentSessionWatch(tool, cwd, started, readAgentSessionCandidates(tool))}
+		agentSessionWatch: newAgentSessionWatch(tool, cwd, started, agentSessionBaseline(readAgentSessionCandidates(tool)))}
 }
 
 func pollBindingTest(s *muxServer, w *muxWindow, at time.Time, args string, paths ...string) {
@@ -489,9 +490,8 @@ func bindingTestExpireForeignOwnership() {
 func bindingTestNextPoll(s *muxServer, w *muxWindow) {
 	bindingTestExpireForeignOwnership()
 	w.agentSessionWatch.lastPoll = time.Time{}
-	for tool, cached := range s.agentSessionBindings.stores {
+	for _, cached := range s.agentSessionBindings.stores {
 		cached.at = time.Now().Add(-agentSessionStorePollInterval)
-		s.agentSessionBindings.stores[tool] = cached
 	}
 }
 
@@ -913,6 +913,68 @@ func TestAgentSessionBindingAntigravityConversations(t *testing.T) {
 	}
 }
 
+func TestCopilotLaunchSkipsSessionStore(t *testing.T) {
+	s := &muxServer{}
+	watch, finish := s.prepareAgentSessionWatch("copilot", "/project", createWindowOptions{})
+	defer finish()
+	if watch == nil || watch.baseline != nil || len(s.agentSessionBindings.stores) != 0 {
+		t.Fatal("Copilot should watch for exact signals without starting a store scan")
+	}
+}
+
+func TestSlowLaunchSharesScanAndRequiresExactSession(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const tool, cwd, id = "opencode", "/project", "ses_late"
+		s := &muxServer{}
+		original := openCodeSessionEntriesReader
+		defer func() { openCodeSessionEntriesReader = original }()
+		var reads int
+		release := make(chan struct{})
+		openCodeSessionEntriesReader = func() []openCodeSessionEntry {
+			reads++
+			select {
+			case <-release:
+			case <-time.After(5 * time.Second):
+				t.Error("launch waited for the entire store scan")
+			}
+			return []openCodeSessionEntry{{sessionID: id, directory: cwd, createdAt: time.Now()}}
+		}
+
+		// Neither the first launch nor a second one joining the same read
+		// can wait indefinitely. The clock advances without real sleeps.
+		start := time.Now()
+		watch, finish := s.prepareAgentSessionWatch(tool, cwd, createWindowOptions{})
+		finish()
+		_, finish = s.prepareAgentSessionWatch(tool, cwd, createWindowOptions{})
+		finish()
+		close(release)
+		synctest.Wait()
+		if elapsed := time.Since(start); elapsed != agentSessionStoreWait || reads != 1 || s.agentSessionBindings.pending != 0 {
+			t.Fatalf("elapsed=%v reads=%d pending=%d", elapsed, reads, s.agentSessionBindings.pending)
+		}
+
+		// A late snapshot may include a file updated after the launch. Never
+		// infer that this window owns it just because the directory matches.
+		w := &muxWindow{id: "@1", agentTool: tool, cwd: cwd, agentSessionWatch: watch}
+		s.windows = []*muxWindow{w}
+		candidates := s.agentSessionBindings.stores[tool].candidates
+		s.bindAgentSessionCandidatesLocked(w, watch, candidates, "", decodedOpenPathEvidence{}, time.Now())
+		if w.agentSessionID != "" {
+			t.Fatal("matched a session by timing after missing the launch snapshot")
+		}
+		s.bindAgentSessionCandidatesLocked(w, watch, candidates, id, decodedOpenPathEvidence{}, time.Now())
+		if !w.agentSessionIdentityExact || w.agentSessionID != id {
+			t.Fatal("an explicit session ID should still bind")
+		}
+		// A later launch can use the completed snapshot normally.
+		next, finish := s.prepareAgentSessionWatch(tool, cwd, createWindowOptions{})
+		finish()
+		if !next.baseline[id] || reads != 1 {
+			t.Fatal("next launch did not reuse the completed scan")
+		}
+	})
+}
+
 func TestAgentSessionBindingSharedStorePoll(t *testing.T) {
 	cwd, write := bindingTestStore(t, "codex")
 	now := time.Now()
@@ -927,7 +989,7 @@ func TestAgentSessionBindingSharedStorePoll(t *testing.T) {
 	var group sync.WaitGroup
 	for i := range results {
 		group.Add(1)
-		go func(i int) { defer group.Done(); results[i] = s.agentSessionStore("codex", now) }(i)
+		go func(i int) { defer group.Done(); results[i] = s.agentSessionStore("codex", now).candidates }(i)
 	}
 	group.Wait()
 	for _, result := range results {
@@ -936,10 +998,10 @@ func TestAgentSessionBindingSharedStorePoll(t *testing.T) {
 		}
 	}
 	write(bindingTestIDs[1], cwd, now)
-	if got := s.agentSessionStore("codex", now.Add(agentSessionStorePollInterval)); len(got) != 1 {
+	if got := s.agentSessionStore("codex", now.Add(agentSessionStorePollInterval)).candidates; len(got) != 1 {
 		t.Fatal("store reread before poll interval after the read completed")
 	}
-	if got := s.agentSessionStore("codex", now.Add(time.Second/2+agentSessionStorePollInterval)); len(got) != 2 {
+	if got := s.agentSessionStore("codex", now.Add(time.Second/2+agentSessionStorePollInterval)).candidates; len(got) != 2 {
 		t.Fatal("store did not refresh at next interval")
 	}
 }
@@ -1201,7 +1263,7 @@ func TestAgentSessionOwnershipExclusion(t *testing.T) {
 			if !agentSessionOwnedElsewhere(tool, id, map[int]struct{}{101: {}}) {
 				t.Fatal("unknown ownership was not excluded")
 			}
-			watch := newAgentSessionWatch(tool, cwd, now.Add(-time.Minute), nil)
+			watch := newAgentSessionWatch(tool, cwd, now.Add(-time.Minute), map[string]bool{})
 			candidates := []agentSessionCandidate{{id: id, cwd: cwd, created: now}}
 			if got := excludeForeignAgentSessions(tool, candidates, nil, watch, ""); len(got) != 0 {
 				t.Fatal("candidate with unknown ownership survived exclusion")
@@ -1239,7 +1301,7 @@ func TestAgentSessionOwnershipForeignWorkers(t *testing.T) {
 			if agentSessionOwnedElsewhere(tool, id, agentProcessTree(processes, 201)) {
 				t.Fatal("window's own root and worker were treated as foreign")
 			}
-			watch := newAgentSessionWatch(tool, cwd, now.Add(-time.Minute), nil)
+			watch := newAgentSessionWatch(tool, cwd, now.Add(-time.Minute), map[string]bool{})
 			candidates := []agentSessionCandidate{{id: id, cwd: cwd, created: now}}
 			if got := excludeForeignAgentSessions(tool, candidates, own, watch, ""); len(got) != 0 {
 				t.Fatal("watcher retained a candidate held by a foreign worker")

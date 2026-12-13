@@ -54,19 +54,19 @@ func TestCreateWindowWithSlowSessionStore(t *testing.T) {
 	peer, _, _ := connectLayoutControlPeer(t, server)
 	loading := make(chan struct{})
 	server.mu.Lock()
-	server.agentSessionBindings.stores = map[string]agentSessionStoreSnapshot{
-		"copilot": {loading: loading},
+	server.agentSessionBindings.stores = map[string]*agentSessionStoreSnapshot{
+		"codex": {ready: loading, deadline: time.Now().Add(agentSessionStoreWait)},
 	}
 	server.mu.Unlock()
 	defer func() {
 		server.mu.Lock()
-		server.agentSessionBindings.stores["copilot"] = agentSessionStoreSnapshot{at: time.Now()}
+		server.agentSessionBindings.stores["codex"].at = time.Now()
 		close(loading)
 		server.mu.Unlock()
 	}()
 
-	// Use the same session watch as a Copilot terminal without running the CLI.
-	peer.send(controlMessage{ID: "new", Type: "create_window", Name: "copilot", Args: []string{"/bin/sleep", "30"}})
+	// Exercise a history-backed launch without running the actual agent.
+	peer.send(controlMessage{ID: "new", Type: "create_window", Name: "codex", Args: []string{"/bin/sleep", "30"}})
 	expectCreatedWindow(t, peer)
 }
 
