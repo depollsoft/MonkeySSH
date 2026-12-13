@@ -96,6 +96,60 @@ func TestMacSelectionRequiresCompatibilityAndRetainsDistinctBuilds(t *testing.T)
 	requireMacDefault(t, s, incompatible)
 }
 
+// The launcher has exec'd current, but init has not yet pinned it. An
+// installer must see the inherited lock until pinning finishes, even if
+// the other release has exactly the same version number.
+func TestMacAttachPinsBeforeReleasingInstallLock(t *testing.T) {
+	s := testMacStore(t)
+	old := installMacBuild(t, s, "0.1.312", "1", "old")
+	rebuild := installMacBuild(t, s, old.version, "1", "rebuild")
+	installer, err := os.Open(s.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer installer.Close()
+	inherit := func() string {
+		fd, err := unix.Open(s.root, unix.O_RDONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := unix.Flock(fd, unix.LOCK_SH); err != nil {
+			t.Fatal(err)
+		}
+		return fmt.Sprintf("%d:signed-%s-%s", fd, old.version, old.digest)
+	}
+
+	lock := inherit()
+	if err := unix.Flock(int(installer.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != unix.EWOULDBLOCK {
+		t.Fatalf("promotion could acquire the lock before pinning: %v", err)
+	}
+	pin, err := s.pinLockedAttach(s.path("current"), old.version, lock)
+	if err != nil || pin != s.archive(old) {
+		t.Fatalf("pin = %q, %v", pin, err)
+	}
+	if err := unix.Flock(int(installer.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		t.Fatalf("attached terminal still blocks promotion: %v", err)
+	}
+	if err := s.promote(rebuild); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Flock(int(installer.Fd()), unix.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.verifyRetained(old); err != nil {
+		t.Fatal(err)
+	}
+
+	// Even if the launcher hands off a stale selection, init must never
+	// silently bind a same-version replacement for later self-launches.
+	if _, err := s.pinLockedAttach(s.path("current"), old.version, inherit()); err == nil {
+		t.Fatal("accepted a replacement archive with a different digest")
+	}
+	if err := unix.Flock(int(installer.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		t.Fatalf("failed startup leaked the lock: %v", err)
+	}
+}
+
 func TestMacConcurrentPromotionAndDaemonPin(t *testing.T) {
 	s := testMacStore(t)
 	old := installMacBuild(t, s, "0.1.9", "1", "original")

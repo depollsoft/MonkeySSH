@@ -947,52 +947,48 @@ func TestOrchestratorTerminalSendPromptSerializesConcurrentCalls(t *testing.T) {
 	}
 
 	// Wait for bracketed paste mode 2004 to be observed on the window.
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
+	waitUntil(t, 5*time.Second, 25*time.Millisecond, func() bool {
 		_, content, err := server.readWindowContent(win.id, 10, true)
-		if err == nil && content != nil && content.BracketedPaste {
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
+		return err == nil && content != nil && content.BracketedPaste
+	}, func() {
+		t.Fatal("reader did not enable bracketed paste")
+	})
 
 	origDelay := orchestratorPasteDelay
 	orchestratorPasteDelay = 120 * time.Millisecond
 	defer func() { orchestratorPasteDelay = origDelay }()
 
 	// Fire two concurrent send_prompt calls from separate clients.
-	c1 := newOrchestratorClient(socket, "serial-prompt", "", "")
-	c2 := newOrchestratorClient(socket, "serial-prompt", "", "")
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		_ = c1.callTool(ctx, "send_prompt", json.RawMessage(fmt.Sprintf(`{"window":%q,"text":"ALPHA_FIRST","bracketed_paste":true}`, win.id)))
-	}()
-	go func() {
-		defer wg.Done()
-		_ = c2.callTool(ctx, "send_prompt", json.RawMessage(fmt.Sprintf(`{"window":%q,"text":"BETA_SECOND","bracketed_paste":true}`, win.id)))
-	}()
+	for _, prompt := range []string{"ALPHA_FIRST", "BETA_SECOND"} {
+		client := newOrchestratorClient(socket, "serial-prompt", "", "")
+		wg.Go(func() {
+			args := fmt.Sprintf(`{"window":%q,"text":%q,"bracketed_paste":true}`, win.id, prompt)
+			if out := client.callTool(ctx, "send_prompt", json.RawMessage(args)); out.IsError {
+				t.Errorf("send_prompt(%s): %s", prompt, out.Text)
+			}
+		})
+	}
 	wg.Wait()
 
-	// Wait for outFile to be written and confirm neither prompt merged into the other.
-	var data []byte
-	readDeadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(readDeadline) {
-		if raw, err := os.ReadFile(outFile); err == nil && len(raw) > 0 {
-			data = raw
-			break
+	// The shell's printf can write each line separately. Wait for both
+	// terminators before judging the payloads, regardless of their contents.
+	var got string
+	waitUntil(t, 5*time.Second, 25*time.Millisecond, func() bool {
+		if raw, err := os.ReadFile(outFile); err == nil {
+			got = string(raw)
 		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	got := string(data)
+		return strings.Count(got, "\n") >= 2
+	}, func() {
+		t.Fatalf("incomplete output from concurrent send_prompt calls: %q", got)
+	})
 	// Strip bracketed paste markers if shell read echoed them literally.
 	got = strings.ReplaceAll(got, "\x1b[200~", "")
 	got = strings.ReplaceAll(got, "\x1b[201~", "")
-	order1 := strings.Contains(got, "L1=ALPHA_FIRST\nL2=BETA_SECOND\n")
-	order2 := strings.Contains(got, "L1=BETA_SECOND\nL2=ALPHA_FIRST\n")
+	order1 := got == "L1=ALPHA_FIRST\nL2=BETA_SECOND\n"
+	order2 := got == "L1=BETA_SECOND\nL2=ALPHA_FIRST\n"
 	if !order1 && !order2 {
 		t.Fatalf("concurrent send_prompt payloads interleaved or dropped: %q", got)
 	}

@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -385,6 +386,32 @@ func (s buildStore) verifyRetained(target macBuild) error {
 		return errors.New("retained MonkeyMux build mismatch")
 	}
 	return nil
+}
+
+// zsystem flock -e leaves the shared install-root lock open across exec.
+// Validate the descriptor before closing it, and compare the launcher's slot
+// with the actual pin so even a same-version replacement fails closed.
+func (s buildStore) pinLockedAttach(exe, version, handoff string) (string, error) {
+	rawFD, slot, ok := strings.Cut(handoff, ":")
+	fd, err := strconv.ParseUint(rawFD, 10, 31)
+	var held, root unix.Stat_t
+	if !ok || err != nil || fd < 3 || unix.Fstat(int(fd), &held) != nil ||
+		unix.Stat(s.root, &root) != nil || held.Dev != root.Dev || held.Ino != root.Ino {
+		return "", errors.New("invalid MonkeyMux attach lock")
+	}
+	defer unix.Close(int(fd))
+
+	pin, err := s.pinCurrent(version)
+	if err != nil {
+		return "", err
+	}
+	launched, err := os.Stat(exe)
+	pinned, pinErr := os.Lstat(pin)
+	if err != nil || pinErr != nil || !os.SameFile(launched, pinned) ||
+		filepath.Base(filepath.Dir(filepath.Dir(pin))) != slot {
+		return "", errors.New("MonkeyMux changed during attach startup, reconnect to retry")
+	}
+	return pin, nil
 }
 
 func (s buildStore) pinCurrent(version string) (string, error) {

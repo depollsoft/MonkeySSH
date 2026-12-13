@@ -151,6 +151,120 @@ void registerDomainServicesMonkeymuxServiceTests() {
     });
 
     group('buildMonkeyMuxAttachCommand', () {
+      for (final platform in ['darwin-arm64', 'darwin-amd64']) {
+        test(
+          'signed $platform attach follows current only while it is the pinned file',
+          () async {
+            final home = await Directory.systemTemp.createTemp("mux 'home' ");
+            addTearDown(() => home.delete(recursive: true));
+            final root = '${home.path}/.monkeyssh/bin/monkeymux';
+            final slot = "signed-0.1.312-${'a' * 64}";
+            final pin = File('$root/$slot/$platform/monkeymux');
+            final current = File('$root/current/$platform/monkeymux');
+            await pin.parent.create(recursive: true);
+            await current.parent.create(recursive: true);
+            await pin.writeAsString(
+              r'''
+#!/bin/sh
+set -eu
+printf "%s\n" "$0" "$@"
+if [ -n "${MONKEYMUX_ATTACH_LOCK:-}" ]; then
+  test -d "/dev/fd/${MONKEYMUX_ATTACH_LOCK%%:*}"
+  printf "%s\n" "${MONKEYMUX_ATTACH_LOCK#*:}"
+fi
+exit 17
+'''
+                  .trimLeft(),
+            );
+            expect((await Process.run('chmod', ['700', pin.path])).exitCode, 0);
+            const launch = r"echo '$HOME' && echo $(whoami)";
+            final command = buildMonkeyMuxAttachCommand(
+              executablePath: pin.path,
+              sessionName: "work'space",
+              launchCommand: launch,
+              serverUpdatePolicy: MonkeyMuxServerUpdatePolicy.never,
+              existingOnly: true,
+            );
+
+            Future<void> expectAttach(File expected) async {
+              final result = await Process.run('/bin/sh', ['-c', command]);
+              expect(result.exitCode, 17, reason: result.stderr as String);
+              expect(result.stderr, isEmpty);
+              expect(
+                result.stdout,
+                [
+                  expected.path,
+                  'attach',
+                  '--quiet',
+                  '--existing',
+                  '--update-policy',
+                  'never',
+                  '--command',
+                  launch,
+                  "work'space",
+                  if (expected == current) slot,
+                  '',
+                ].join('\n'),
+              );
+            }
+
+            Future<void> promote() async {
+              final link = await Process.run('ln', [pin.path, current.path]);
+              expect(link.exitCode, 0, reason: link.stderr as String);
+            }
+
+            // Reuse one prepared command across promotion, a same-version
+            // rebuild (identical bytes, different inode), and rollback.
+            await promote();
+            await expectAttach(current);
+            await current.delete();
+            await pin.copy(current.path);
+            await expectAttach(pin);
+            await current.delete();
+            await expectAttach(pin);
+            final alias = await Link(current.path).create(pin.path);
+            await expectAttach(pin);
+            await alias.delete();
+            await promote();
+            await expectAttach(current);
+          },
+          skip: Platform.isWindows || !File('/bin/zsh').existsSync(),
+        );
+      }
+
+      test(
+        'offers both the current path and exact signed archive on a Mac',
+        () {
+          const root = '/Users/me/.monkeyssh/bin/monkeymux';
+          final pin = "$root/signed-0.1.312-${'a' * 64}/darwin-arm64/monkeymux";
+          final command = buildMonkeyMuxAttachCommand(
+            executablePath: pin,
+            sessionName: 'work',
+          );
+          expect(command, contains("'$pin'"));
+          expect(command, contains("'$root/current/darwin-arm64/monkeymux'"));
+          expect(command, endsWith("attach --quiet 'work'"));
+        },
+      );
+
+      test('keeps older, preview, unmanaged, and Linux attaches direct', () {
+        final signed = "signed-0.1.312-${'a' * 64}";
+        for (final path in [
+          '/home/me/.monkeyssh/bin/monkeymux/0.1.312/darwin-arm64/monkeymux',
+          "/home/me/.monkeyssh/bin/monkeymux/signed-0.1.311-${'a' * 64}/darwin-arm64/monkeymux",
+          '/opt/$signed/darwin-arm64/monkeymux',
+          '/home/me/.monkeyssh/bin/monkeymux/$signed/linux-amd64/monkeymux',
+        ]) {
+          expect(
+            buildMonkeyMuxAttachCommand(
+              executablePath: path,
+              sessionName: 'work',
+            ),
+            "'$path' attach --quiet 'work'",
+          );
+        }
+      });
+
       test('passes the force reload policy to attach', () {
         final command = buildMonkeyMuxAttachCommand(
           executablePath: '/home/me/.monkeyssh/bin/monkeymux',
