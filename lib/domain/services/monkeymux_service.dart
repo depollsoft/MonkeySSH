@@ -325,27 +325,34 @@ class MonkeyMuxServerStatus {
 }
 
 final _signedMacArchive = RegExp(
-  r'^(/(?:.*/)?\.monkeyssh/bin/monkeymux)/signed-\d+\.\d+\.\d+-[a-f0-9]{64}'
+  r'^(/(?:.*/)?\.monkeyssh/bin/monkeymux)/signed-(\d+\.\d+\.\d+)-[a-f0-9]{64}'
   r'/(darwin-(?:arm64|amd64))/monkeymux$',
 );
 
-// A prepared command can outlive a promotion or downgrade. Take a shared
-// lock on the install root (three parents above the pin) through exec, just
-// as the installer takes an exclusive lock when replacing current. macOS
-// zsh closes the lock descriptor on exec, so an attached terminal never
-// blocks updates. Keep the selected archive if the lock is unavailable.
+// Hold the install-root lock across exec (-e). Starting with 0.1.312 the
+// helper validates the inherited descriptor and selected archive, then
+// closes the descriptor as soon as it has pinned itself. Older builds would
+// hold the lock for the lifetime of the terminal, so launch those directly.
 const _macAttachScript =
     r'pin=$1; current=$2; shift 2; exe=$pin; '
+    'unset MONKEYMUX_ATTACH_LOCK; '
     'if zmodload zsh/system 2>/dev/null && '
-    r'zsystem flock -r -t 2 "${pin:h:h:h}" 2>/dev/null && '
-    r'[[ ! -L $current && $current -ef $pin ]]; then exe=$current; fi; '
+    r'zsystem flock -r -e -f lockfd -t 2 "${pin:h:h:h}" 2>/dev/null; then '
+    r'if [[ ! -L $current && $current -ef $pin ]]; then '
+    r'export MONKEYMUX_ATTACH_LOCK="$lockfd:${pin:h:h:t}"; exe=$current; '
+    r'else zsystem flock -u "$lockfd" || exit 126; fi; fi; '
     r'[[ -f $pin && ! -L $pin ]] || exit 126; '
     r'exec "$exe" "$@"';
 
 String _attachExecutable(String path, {required bool windows}) {
   final match = windows ? null : _signedMacArchive.firstMatch(path);
-  if (match == null) return _monkeyMuxQuoteArg(path, windows: windows);
-  final current = '${match[1]}/current/${match[2]}/monkeymux';
+  final version = _parseMonkeyMuxSemver(match?[2]);
+  if (match == null ||
+      version == null ||
+      _compareMonkeyMuxSemver(version, (0, 1, 312)) < 0) {
+    return _monkeyMuxQuoteArg(path, windows: windows);
+  }
+  final current = '${match[1]}/current/${match[3]}/monkeymux';
   return '/bin/zsh -fc ${shellEscapePosix(_macAttachScript)} monkeymux '
       '${shellEscapePosix(path)} ${shellEscapePosix(current)}';
 }

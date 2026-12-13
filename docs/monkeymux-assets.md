@@ -75,12 +75,15 @@ CLI, control and ACP protocol generation. Otherwise the client uses its exact
 archive. Keep `mac-info` and `mac-select` compatible across releases and bump
 `macClientProtocol` and the matching Dart request for breaking changes.
 
-Each SSH connection pins the selected archive. For a foreground `attach`,
+Each SSH connection pins the selected archive. For a foreground `attach`
+with a signed Mac helper starting at 0.1.312,
 MonkeySSH uses the Mac's `/bin/zsh` to take a shared lock on the install
 root and compare the two files just before launch. It executes `current`
-only when it is a hard link to that exact archive. If the default changed
-or the lock is unavailable, it runs the pinned archive. The lock closes
-on exec, so an open terminal doesn't block upgrades or rollbacks.
+only when it is a hard link to that exact archive. The helper inherits
+the lock across exec, checks the selected version and digest, and releases
+the lock after pinning its archive. Upgrades and rollbacks can proceed
+while the terminal stays open. Older helpers, a changed default, or an
+unavailable lock cause MonkeySSH to launch the pinned archive directly.
 
 Workspace servers and ACP bridges make the same file comparison and hold
 the shared lock through daemon startup. The daemon remembers its archive

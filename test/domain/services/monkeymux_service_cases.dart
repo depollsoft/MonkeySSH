@@ -158,16 +158,23 @@ void registerDomainServicesMonkeymuxServiceTests() {
             final home = await Directory.systemTemp.createTemp("mux 'home' ");
             addTearDown(() => home.delete(recursive: true));
             final root = '${home.path}/.monkeyssh/bin/monkeymux';
-            final pin = File(
-              '$root/signed-0.1.311-${'a' * 64}/$platform/monkeymux',
-            );
+            final slot = "signed-0.1.312-${'a' * 64}";
+            final pin = File('$root/$slot/$platform/monkeymux');
             final current = File('$root/current/$platform/monkeymux');
             await pin.parent.create(recursive: true);
             await current.parent.create(recursive: true);
             await pin.writeAsString(
-              '#!/bin/sh\n'
-              'printf "%s\\n" "\$0" "\$@"\n'
-              'exit 17\n',
+              r'''
+#!/bin/sh
+set -eu
+printf "%s\n" "$0" "$@"
+if [ -n "${MONKEYMUX_ATTACH_LOCK:-}" ]; then
+  test -d "/dev/fd/${MONKEYMUX_ATTACH_LOCK%%:*}"
+  printf "%s\n" "${MONKEYMUX_ATTACH_LOCK#*:}"
+fi
+exit 17
+'''
+                  .trimLeft(),
             );
             expect((await Process.run('chmod', ['700', pin.path])).exitCode, 0);
             const launch = r"echo '$HOME' && echo $(whoami)";
@@ -195,6 +202,7 @@ void registerDomainServicesMonkeymuxServiceTests() {
                   '--command',
                   launch,
                   "work'space",
+                  if (expected == current) slot,
                   '',
                 ].join('\n'),
               );
@@ -228,7 +236,7 @@ void registerDomainServicesMonkeymuxServiceTests() {
         'offers both the current path and exact signed archive on a Mac',
         () {
           const root = '/Users/me/.monkeyssh/bin/monkeymux';
-          final pin = "$root/signed-0.1.311-${'a' * 64}/darwin-arm64/monkeymux";
+          final pin = "$root/signed-0.1.312-${'a' * 64}/darwin-arm64/monkeymux";
           final command = buildMonkeyMuxAttachCommand(
             executablePath: pin,
             sessionName: 'work',
@@ -239,10 +247,11 @@ void registerDomainServicesMonkeymuxServiceTests() {
         },
       );
 
-      test('keeps preview, unmanaged, and Linux attach commands direct', () {
-        final signed = "signed-0.1.311-${'a' * 64}";
+      test('keeps older, preview, unmanaged, and Linux attaches direct', () {
+        final signed = "signed-0.1.312-${'a' * 64}";
         for (final path in [
-          '/home/me/.monkeyssh/bin/monkeymux/0.1.311/darwin-arm64/monkeymux',
+          '/home/me/.monkeyssh/bin/monkeymux/0.1.312/darwin-arm64/monkeymux',
+          "/home/me/.monkeyssh/bin/monkeymux/signed-0.1.311-${'a' * 64}/darwin-arm64/monkeymux",
           '/opt/$signed/darwin-arm64/monkeymux',
           '/home/me/.monkeyssh/bin/monkeymux/$signed/linux-amd64/monkeymux',
         ]) {
