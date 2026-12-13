@@ -7,6 +7,7 @@ import '../../app/app_link_navigation.dart';
 import '../../app/auth_lifecycle_controller.dart';
 import '../../app/theme.dart';
 import '../../data/database/database.dart';
+import '../../domain/models/acp_provider.dart';
 import '../../domain/models/acp_recent_session.dart';
 import '../../domain/models/acp_session_keys.dart';
 import '../../domain/services/acp_session_manager.dart';
@@ -103,9 +104,27 @@ class _IncomingSharePickerState extends ConsumerState<IncomingSharePicker> {
     }
   }
 
-  String _address(Host host) {
+  Widget _address(Host host) {
+    final user = '${host.username}@';
     final port = host.port == 22 ? '' : ':${host.port}';
-    return '${host.username}@${host.hostname}$port';
+    // Keep the address in protocol order even in a right-to-left sheet.
+    // Wrap prefers the field boundaries, while Text can still wrap a long field.
+    return Semantics(
+      label: '$user${host.hostname}$port',
+      textDirection: TextDirection.ltr,
+      excludeSemantics: true,
+      child: Wrap(
+        textDirection: TextDirection.ltr,
+        alignment: Directionality.of(context) == TextDirection.rtl
+            ? WrapAlignment.end
+            : WrapAlignment.start,
+        children: [
+          Text(user, textDirection: TextDirection.ltr),
+          Text(host.hostname, textDirection: TextDirection.ltr),
+          if (port.isNotEmpty) Text(port, textDirection: TextDirection.ltr),
+        ],
+      ),
+    );
   }
 
   void _chooseHost(Host host, _HostChoice choice) {
@@ -144,11 +163,8 @@ class _IncomingSharePickerState extends ConsumerState<IncomingSharePicker> {
         : item.linkHost != null
         ? Icons.link
         : Icons.notes;
-    final detail = [
-      if (file != null) formatResourceSize(file.bytes.length),
-      if (file != null && item.text.isNotEmpty) 'With caption',
-      'Expires at $time',
-    ].join(' · ');
+    final size = file == null ? null : formatResourceSize(file.bytes.length);
+    final captioned = file != null && item.text.isNotEmpty;
     final compact =
         MediaQuery.sizeOf(context).width < 360 ||
         MediaQuery.textScalerOf(context).scale(14) > 18;
@@ -188,10 +204,32 @@ class _IncomingSharePickerState extends ConsumerState<IncomingSharePicker> {
                           style: theme.textTheme.titleMedium,
                         ),
                         const SizedBox(height: FluttyTheme.spacingXs),
-                        Text(
-                          detail,
-                          style: theme.textTheme.bodyMedium?.copyWith(
-                            color: colors.onSurfaceVariant,
+                        Semantics(
+                          label: [
+                            ?size,
+                            if (captioned) 'With caption',
+                            'Expires at $time',
+                          ].join(' · '),
+                          excludeSemantics: true,
+                          child: DefaultTextStyle.merge(
+                            style: theme.textTheme.bodyMedium?.copyWith(
+                              color: colors.onSurfaceVariant,
+                            ),
+                            child: Wrap(
+                              spacing: FluttyTheme.spacingMd,
+                              runSpacing: FluttyTheme.spacingXs,
+                              children: [
+                                if (size != null) Text(size),
+                                if (captioned) const Text('With caption'),
+                                Wrap(
+                                  spacing: FluttyTheme.spacingXs,
+                                  children: [
+                                    const Text('Expires at'),
+                                    Text(time),
+                                  ],
+                                ),
+                              ],
+                            ),
                           ),
                         ),
                       ],
@@ -287,7 +325,7 @@ class _IncomingSharePickerState extends ConsumerState<IncomingSharePicker> {
             ListTile(
               contentPadding: EdgeInsets.zero,
               title: Text(host.label, style: FluttyTheme.monoStyle),
-              subtitle: Text(_address(host)),
+              subtitle: _address(host),
               trailing: const Icon(Icons.chevron_right),
               onTap: () => _chooseHost(host, choice),
             ),
@@ -416,10 +454,13 @@ class _IncomingSharePickerState extends ConsumerState<IncomingSharePicker> {
         ? '${localizations.formatShortDate(local)} · ${localizations.formatTimeOfDay(TimeOfDay.fromDateTime(local))}'
         : acpRelativeTime(activity, now: ref.read(dateTimeNowProvider)());
     final scheme = Theme.of(context).colorScheme;
-    final subtitle = acpSwitcherEntrySubtitle(
-      entry,
-      hostLabel: host.label,
-      includeTime: false,
+    final provider =
+        entry.session?.providerLabel ??
+        acpAppDefinedProviderLabel(key.providerId);
+    final identity = [host.label, ?provider].join(' · ');
+    final folder = acpCwdSummary(entry.session?.cwd ?? entry.recent?.cwd);
+    final detailStyle = FluttyTheme.monoStyle.copyWith(
+      color: scheme.onSurfaceVariant,
     );
     return ListTile(
       contentPadding: EdgeInsets.zero,
@@ -432,12 +473,19 @@ class _IncomingSharePickerState extends ConsumerState<IncomingSharePicker> {
       subtitle: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(
-            subtitle,
-            maxLines: 3,
-            overflow: TextOverflow.ellipsis,
-            style: FluttyTheme.monoStyle.copyWith(
-              color: scheme.onSurfaceVariant,
+          Semantics(
+            label: '$identity · $folder',
+            excludeSemantics: true,
+            child: Wrap(
+              spacing: FluttyTheme.spacingMd,
+              children: [
+                Text(identity, style: detailStyle),
+                Text(
+                  folder,
+                  style: detailStyle,
+                  textDirection: TextDirection.ltr,
+                ),
+              ],
             ),
           ),
           const SizedBox(height: FluttyTheme.spacingXs),
