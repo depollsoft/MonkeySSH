@@ -21,6 +21,7 @@ import '../../domain/models/monetization.dart';
 import '../../domain/models/remote_multiplexer.dart';
 import '../../domain/models/terminal_chat_bridge.dart';
 import '../../domain/models/terminal_progress.dart';
+import '../../domain/models/terminal_theme.dart' show legibleColor;
 import '../../domain/models/tmux_state.dart';
 import '../../domain/services/acp_session_manager.dart';
 import '../../domain/services/agent_launch_preset_service.dart';
@@ -55,8 +56,8 @@ export 'tmux_window_policy.dart';
 const _tmuxNavigatorDenseVisualDensity = VisualDensity(vertical: -2);
 const _tmuxNavigatorTilePadding = EdgeInsets.symmetric(horizontal: 16);
 const _tmuxNavigatorGroupTilePadding = EdgeInsets.only(left: 16, right: 16);
-const _tmuxNavigatorMaxHeightFactor = 0.48;
-const _tmuxNavigatorMaxHeightCap = 440.0;
+const _tmuxNavigatorMaxHeightFactor = 0.62;
+const _tmuxNavigatorMaxHeightCap = 520.0;
 const _tmuxToolPickerMaxHeightFactor = 0.36;
 const _tmuxToolPickerMaxHeightCap = 320.0;
 
@@ -252,6 +253,7 @@ Future<bool> confirmMuxWindowClose({
     requestFocus: terminalOverlayRouteRequestFocus(context),
     builder: (dialogContext) => StatefulBuilder(
       builder: (context, setDialogState) => AlertDialog(
+        scrollable: true,
         title: Text(isPinned ? 'Close pinned window?' : 'Close window?'),
         content: Column(
           mainAxisSize: MainAxisSize.min,
@@ -930,16 +932,20 @@ class TmuxOpenAcpSessionAction extends TmuxNavigatorAction {
 
 /// Open a server-owned native ACP MonkeyMux window.
 class TmuxOpenAcpWindowAction extends TmuxNavigatorAction {
-  /// Creates an action that selects and reconnects a durable native window.
+  /// Creates an action that opens a durable native chat on this device.
   const TmuxOpenAcpWindowAction({
     required this.windowIndex,
     required this.bridgeId,
     required this.providerId,
     this.workingDirectory,
     this.windowId,
+    this.requestedSessionId,
   });
 
-  /// Real MonkeyMux window index to select before opening the native viewport.
+  /// The conversation shown by the row, when it is already live.
+  final String? requestedSessionId;
+
+  /// Current index, used when no stable window id is available.
   final int windowIndex;
 
   /// Stable MonkeyMux window id. Selected in preference to [windowIndex],
@@ -1150,6 +1156,7 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
   ValueListenable<bool>? _layoutSupportListenable;
   bool _supportsWindowLayout = false;
   bool _arranging = false;
+  bool _showShortcuts = false;
   String? _layoutError;
   Timer? _layoutErrorTimer;
 
@@ -1666,21 +1673,25 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
       widget.remoteMuxBackend == RemoteMuxBackend.monkeyMux
           ? _watchHostMuxSessions()
           : const [],
+      selectedChat: widget.activeNativeAcpSessionKey,
       liveOrphansOnly: true,
     );
 
     final theme = Theme.of(context);
     final screenHeight = MediaQuery.sizeOf(context).height;
-    final maxSheetHeight = _arranging
-        ? math.min<double>(screenHeight * 0.62, 520)
-        : math.min(
-            screenHeight * _tmuxNavigatorMaxHeightFactor,
-            _tmuxNavigatorMaxHeightCap,
-          );
+    final maxSheetHeight = math.min(
+      screenHeight *
+          (screenHeight < 500 ? 0.82 : _tmuxNavigatorMaxHeightFactor),
+      _tmuxNavigatorMaxHeightCap,
+    );
 
     final windows = _windows ?? const <TmuxWindow>[];
     final showArrangeAction =
         !_isLoadingWindows && (_arranging || _canArrangeWindows);
+    final showShortcutButton =
+        !_arranging &&
+        widget.remoteMuxBackend == RemoteMuxBackend.monkeyMux &&
+        windows.isNotEmpty;
 
     return PopScope(
       canPop: !_arranging,
@@ -1705,20 +1716,31 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
                   padding: const EdgeInsets.fromLTRB(16, 16, 8, 0),
                   child: Row(
                     children: [
-                      Icon(
-                        Icons.window_outlined,
-                        size: 20,
-                        color: theme.colorScheme.primary,
-                      ),
-                      const SizedBox(width: 8),
-                      Text(
-                        'windows',
-                        style: FluttyTheme.displayMono(
-                          fontSize: 18,
-                          color: theme.colorScheme.onSurface,
+                      Expanded(
+                        child: Text(
+                          'windows',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: FluttyTheme.displayMono(
+                            fontSize: 18,
+                            color: theme.colorScheme.onSurface,
+                          ),
                         ),
                       ),
-                      const Spacer(),
+                      if (showShortcutButton)
+                        MergeSemantics(
+                          child: Semantics(
+                            expanded: _showShortcuts,
+                            child: IconButton(
+                              key: const ValueKey('mux-shortcuts-toggle'),
+                              tooltip: 'Keyboard shortcuts',
+                              icon: const Icon(Icons.keyboard_alt_outlined),
+                              onPressed: () => setState(
+                                () => _showShortcuts = !_showShortcuts,
+                              ),
+                            ),
+                          ),
+                        ),
                       if (showArrangeAction)
                         buildMuxArrangeHeaderButton(
                           theme,
@@ -1727,13 +1749,11 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
                           buttonKey: const ValueKey(
                             'mux-navigator-arrange-button',
                           ),
-                          compact: true,
                         ),
                       IconButton(
                         icon: const Icon(Icons.close, size: 20),
                         tooltip: 'Close window navigator',
                         onPressed: () => Navigator.pop(context),
-                        visualDensity: VisualDensity.compact,
                       ),
                     ],
                   ),
@@ -1753,6 +1773,10 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
                     child: CustomScrollView(
                       shrinkWrap: true,
                       slivers: [
+                        if (showShortcutButton && _showShortcuts)
+                          SliverToBoxAdapter(
+                            child: _buildMonkeyMuxShortcutHint(theme),
+                          ),
                         if (_isLoadingWindows)
                           const SliverToBoxAdapter(
                             child: Padding(
@@ -1816,13 +1840,6 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
                                 ),
                           ),
                         ],
-                        if (!_arranging &&
-                            widget.remoteMuxBackend ==
-                                RemoteMuxBackend.monkeyMux &&
-                            windows.isNotEmpty)
-                          SliverToBoxAdapter(
-                            child: _buildMonkeyMuxShortcutHint(theme),
-                          ),
                         if (widget.remoteMuxBackend ==
                             RemoteMuxBackend.monkeyMux)
                           SliverToBoxAdapter(
@@ -1833,7 +1850,9 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
                           SliverToBoxAdapter(
                             child: ListTile(
                               visualDensity: _tmuxNavigatorDenseVisualDensity,
-                              minTileHeight: 42,
+                              minTileHeight: muxNavigatorMinTouchTarget(
+                                theme.platform,
+                              ),
                               contentPadding: _tmuxNavigatorTilePadding,
                               horizontalTitleGap: 12,
                               minLeadingWidth: 20,
@@ -1903,7 +1922,7 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
     presentation: MuxWindowPresentation.session(
       session,
       index: _projection.nativeIndices[session.key]!,
-      isActive: false,
+      isActive: widget.activeNativeAcpSessionKey == session.key,
       includeProvider: true,
     ),
     onClose: () => unawaited(
@@ -1932,36 +1951,47 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
 
   Widget _buildMonkeyMuxShortcutHint(ThemeData theme) => Padding(
     key: const ValueKey('monkeymux-shortcut-hint'),
-    padding: const EdgeInsets.fromLTRB(16, 8, 16, 10),
-    child: Row(
+    padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Icon(
-          Icons.keyboard_alt_outlined,
-          size: 16,
-          color: theme.colorScheme.onSurfaceVariant,
+        Text(
+          'Press Ctrl-B before each terminal shortcut.',
+          style: theme.textTheme.labelLarge,
         ),
-        const SizedBox(width: 8),
-        Expanded(
-          child: Text(
-            'Ctrl-B: c new / n,p switch / 0-9 select / & then y close / d detach',
-            style: FluttyTheme.monoStyle.copyWith(
-              color: theme.colorScheme.onSurfaceVariant,
-              fontSize: 11,
+        for (final (keys, action) in const [
+          ('c', 'New window'),
+          ('n / p', 'Next / previous window'),
+          ('0–9', 'Select by number'),
+          ('& then y', 'Close current window'),
+          ('d', 'Detach this terminal'),
+        ])
+          Padding(
+            padding: const EdgeInsets.only(top: FluttyTheme.spacingXs),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(
+                  flex: 2,
+                  child: Text(
+                    keys,
+                    style: FluttyTheme.monoStyle.copyWith(
+                      color: theme.colorScheme.onSurface,
+                      fontSize: 13,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: FluttyTheme.spacingSm),
+                Expanded(
+                  flex: 5,
+                  child: Text(action, style: theme.textTheme.bodySmall),
+                ),
+              ],
             ),
           ),
-        ),
       ],
     ),
   );
-
-  /// Whether [window] is what the viewport shows: the native session on
-  /// screen when there is one, otherwise the server's active window.
-  bool _showsOnScreen(TmuxWindow window) {
-    final nativeKey = widget.activeNativeAcpSessionKey;
-    return window.isNativeAcp
-        ? window.nativeAcpBridgeId == nativeKey?.bridgeId
-        : nativeKey == null && window.isActive;
-  }
 
   Widget _buildWindowTile(
     TmuxWindow window, {
@@ -1971,7 +2001,10 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
     bool canMoveEarlier = false,
     bool canMoveLater = false,
   }) {
-    final isActive = _showsOnScreen(window);
+    final isActive = isMuxWindowSelectedHere(
+      window,
+      widget.activeNativeAcpSessionKey,
+    );
     final nativeSession = _projection.sessionForWindow(window);
     final presentation = MuxWindowPresentation.window(
       window,
@@ -2045,7 +2078,9 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
       onClose: () => unawaited(
         _confirmCloseWindow(window, displayTitle: presentation.title),
       ),
-      onTap: window.isNativeAcp
+      onTap: isActive
+          ? () => Navigator.pop(context)
+          : window.isNativeAcp
           ? () => Navigator.pop(
               context,
               TmuxOpenAcpWindowAction(
@@ -2054,10 +2089,9 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
                 bridgeId: window.nativeAcpBridgeId!,
                 providerId: window.nativeAcpProviderId!,
                 workingDirectory: nativeSession?.cwd ?? window.currentPath,
+                requestedSessionId: _projection.liveSessionIdForWindow(window),
               ),
             )
-          : isActive
-          ? () => Navigator.pop(context)
           : () => _switchToWindow(window),
     );
   }
@@ -2132,7 +2166,7 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
       headerBuilder: (context, toggle, {required expanded}) => ListTile(
         dense: true,
         visualDensity: _tmuxNavigatorDenseVisualDensity,
-        minTileHeight: 42,
+        minTileHeight: muxNavigatorMinTouchTarget(theme.platform),
         contentPadding: _tmuxNavigatorTilePadding,
         horizontalTitleGap: 12,
         minLeadingWidth: 18,
@@ -2449,11 +2483,17 @@ class MuxWindowProjection {
   MuxWindowProjection(
     List<TmuxWindow> windows,
     List<AcpSessionState> sessions, {
+    AcpSessionKey? selectedChat,
     bool liveOrphansOnly = false,
   }) {
     for (final session in sessions) {
-      sessionsByBridge[(session.key.bridgeId, session.key.providerId)] =
-          session;
+      // A bridge may carry several conversations. Keep this device's
+      // conversation label and activity even if a sibling updates later.
+      final bridge = (session.key.bridgeId, session.key.providerId);
+      if (selectedChat == null ||
+          sessionsByBridge[bridge]?.key != selectedChat) {
+        sessionsByBridge[bridge] = session;
+      }
     }
     final serverBridges = <String>{};
     var nextIndex = 0;
@@ -2485,6 +2525,18 @@ class MuxWindowProjection {
     for (final session in orphanSessions) {
       nativeIndices[session.key] = nextIndex++;
     }
+  }
+
+  /// Carry the conversation the user saw even if sibling sessions reorder
+  /// before the tap is dispatched. Unattached windows use remote discovery.
+  String? liveSessionIdForWindow(TmuxWindow window) {
+    final session = sessionForWindow(window);
+    if (session == null ||
+        !session.isLive ||
+        session.key.acpSessionId.isEmpty) {
+      return null;
+    }
+    return session.key.acpSessionId;
   }
 
   /// Sessions keyed by the identity supplied by server windows.
@@ -2546,6 +2598,13 @@ Future<Map<(String, String), String>> loadRecentNativeWindowTitles(
   }
 }
 
+/// A native chat is selected by this device. Only terminal selection follows
+/// the server, and only while the terminal is on screen.
+bool isMuxWindowSelectedHere(TmuxWindow window, AcpSessionKey? chat) =>
+    window.isNativeAcp
+    ? window.nativeAcpBridgeId == chat?.bridgeId
+    : chat == null && window.isActive;
+
 /// The identity, activity and text rendered by either expanded window list.
 class MuxWindowPresentation {
   /// Projects a server window, optionally substituting store screenshot text.
@@ -2571,7 +2630,7 @@ class MuxWindowPresentation {
            ? null
            : session == null
            ? window.programStatus?.attentionMessage ?? window.secondaryTitle
-           : '${session.providerLabel} · ${acpCwdSummary(session.cwd)} · ${acpSessionActivityDisplay(session).label}',
+           : '${session.providerLabel} · ${acpCwdSummary(session.cwd)}',
        progress = !showProgress
            ? null
            : session == null
@@ -2587,7 +2646,7 @@ class MuxWindowPresentation {
   }) : window = null,
        title = acpSessionDisplayTitle(session),
        subtitle =
-           '${includeProvider ? '${session.providerLabel} · ' : ''}${acpCwdSummary(session.cwd)} · ${acpSessionActivityDisplay(session).label}',
+           '${includeProvider ? '${session.providerLabel} · ' : ''}${acpCwdSummary(session.cwd)}',
        progress = acpActivityTerminalProgress(
          acpSessionActivityDisplay(session),
        );
@@ -2656,7 +2715,6 @@ class MuxWindowRow extends StatefulWidget {
     required this.onTap,
     required this.onClose,
     this.inBar = false,
-    this.comfortable = false,
     this.autofocus = false,
     this.arranging = false,
     this.canEditLayout = false,
@@ -2687,10 +2745,6 @@ class MuxWindowRow extends StatefulWidget {
 
   /// Uses the compact persistent-bar layout.
   final bool inBar;
-
-  /// Gives the row and its close button full-size touch targets, for a
-  /// navigator that fills a page of its own rather than a compact bar.
-  final bool comfortable;
 
   /// Whether the row takes keyboard focus when its scope has none.
   final bool autofocus;
@@ -2824,6 +2878,60 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
     }
   }
 
+  // Keep routine shells quiet. Agent identity, the selected window and
+  // reported work have separate visual and accessibility cues.
+  Widget? _windowActivity(
+    ThemeData theme,
+    MuxWindowPresentation p,
+    Color background,
+  ) {
+    if (widget.arranging) return null;
+    final session = p.session;
+    if (session != null) {
+      final current = acpSessionActivityDisplay(session);
+      // Falling back to a native placeholder can leave an unseen alert
+      // even on a bridge this device has attached in the background.
+      final activity =
+          !p.isActive && (p.window?.hasAlert ?? false) && !current.needsInput
+          ? const AcpStatusDisplay(
+              label: 'alert',
+              icon: Icons.notifications_active,
+              tone: AcpStatusTone.error,
+            )
+          : current;
+      if (activity.isReady && session.backgroundWork.watches.isEmpty) {
+        return null;
+      }
+      final scheme = theme.colorScheme;
+      final color = activity.tone == AcpStatusTone.active
+          ? legibleColor(scheme.onSurfaceVariant, background: background)
+          : acpStatusColor(scheme, activity.tone, background: background);
+      return Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(activity.icon, size: 14, color: color),
+          const SizedBox(width: FluttyTheme.spacingXs),
+          Flexible(
+            child: Text(
+              activity.label,
+              style: theme.textTheme.labelMedium?.copyWith(color: color),
+            ),
+          ),
+        ],
+      );
+    }
+    final window = p.window!;
+    if (window.hasAlert || window.reportedStatus != null) {
+      return TmuxWindowStatusBadge(window: window);
+    }
+    if (window.isNativeAcp) {
+      return const AcpMuxWindowStatusBadge(
+        fallback: AcpMuxWindowFallback.native,
+      );
+    }
+    return null;
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -2837,7 +2945,17 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
       theme.colorScheme,
       isActive: p.isActive,
     );
-    final secondaryColor = theme.colorScheme.onSurfaceVariant;
+    final selection = theme.colorScheme.primaryContainer.withAlpha(52);
+    final background = Color.alphaBlend(
+      p.isActive ? selection : Colors.transparent,
+      widget.inBar
+          ? theme.colorScheme.surfaceContainerHighest
+          : theme.colorScheme.surface,
+    );
+    final secondaryColor = legibleColor(
+      theme.colorScheme.onSurfaceVariant,
+      background: background,
+    );
     final surface = widget.inBar
         ? theme.colorScheme.surfaceContainerHigh
         : theme.colorScheme.surfaceContainerHighest;
@@ -2857,9 +2975,6 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
         ? '$prefix-progress-$identity'
         : '${widget.inBar ? 'monkeymux-window' : 'native-acp-window'}-progress-$identity';
     final minTouchTarget = muxNavigatorMinTouchTarget(theme.platform);
-    final closeSize = widget.comfortable
-        ? minTouchTarget
-        : (widget.inBar ? 30.0 : 44.0);
     final arrangeControlSize = minTouchTarget;
     final showContextMenu =
         !orphan &&
@@ -2938,37 +3053,20 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
         );
       }
     } else {
-      trailing = Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Padding(
-            padding: const EdgeInsets.only(right: 6),
-            child: p.isNative
-                ? AcpMuxWindowStatusBadge(
-                    session: p.session,
-                    fallback: orphan
-                        ? AcpMuxWindowFallback.recent
-                        : AcpMuxWindowFallback.native,
-                  )
-                : TmuxWindowStatusBadge(window: p.window!),
-          ),
-          IconButton(
-            icon: const Icon(Icons.close, size: 16),
-            visualDensity: widget.comfortable
-                ? VisualDensity.standard
-                : VisualDensity.compact,
-            constraints: BoxConstraints.tightFor(
-              width: closeSize,
-              height: closeSize,
-            ),
-            padding: EdgeInsets.zero,
-            tooltip: 'Close window',
-            onPressed: widget.onClose,
-          ),
-        ],
+      trailing = IconButton(
+        icon: const Icon(Icons.close, size: 18),
+        visualDensity: VisualDensity.standard,
+        constraints: BoxConstraints.tightFor(
+          width: minTouchTarget,
+          height: minTouchTarget,
+        ),
+        padding: EdgeInsets.zero,
+        tooltip: 'Close window “${p.title}”',
+        onPressed: widget.onClose,
       );
     }
 
+    final activity = _windowActivity(theme, p, background);
     final rowOwnsFocusNode = widget.arranging && !orphan;
     Widget tile = Builder(
       builder: (tileContext) => ListTile(
@@ -2980,52 +3078,65 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
         focusNode: rowOwnsFocusNode ? null : _tileFocusNode,
         autofocus: !rowOwnsFocusNode && widget.autofocus,
         dense: true,
-        visualDensity: widget.comfortable || widget.arranging
-            ? VisualDensity.standard
-            : widget.inBar && orphan
-            ? null
-            : _tmuxNavigatorDenseVisualDensity,
-        minVerticalPadding: widget.inBar && orphan ? null : 2,
-        minTileHeight: widget.arranging
-            ? minTouchTarget
-            : widget.inBar && orphan
-            ? (widget.comfortable ? minTouchTarget : 44)
-            : null,
-        selected: widget.inBar && orphan && p.isActive,
-        selectedTileColor: theme.colorScheme.primaryContainer.withAlpha(96),
+        visualDensity: VisualDensity.standard,
+        minVerticalPadding: FluttyTheme.spacingSm,
+        minTileHeight: minTouchTarget,
+        selected: p.isActive,
+        selectedColor: theme.colorScheme.onSurface,
+        selectedTileColor: selection,
         contentPadding: EdgeInsets.only(left: widget.inBar ? 12 : 16, right: 4),
         horizontalTitleGap: 10,
         minLeadingWidth: widget.inBar ? 24 : 28,
-        tileColor: !orphan && p.isActive
-            ? theme.colorScheme.primaryContainer.withAlpha(80)
-            : null,
         shape: orphan
             ? null
             : RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-        leading: Container(
-          key: orphan ? ValueKey('$prefix-number-slot-$identity') : null,
-          width: numberSize,
-          height: numberSize,
-          decoration: BoxDecoration(
-            color: !orphan && p.isActive ? theme.colorScheme.primary : surface,
-            borderRadius: BorderRadius.circular(6),
-          ),
-          alignment: Alignment.center,
-          child: Text(
-            '${p.index}',
-            style:
-                (widget.inBar && !orphan
-                        ? theme.textTheme.labelSmall
-                        : theme.textTheme.labelMedium)
-                    ?.copyWith(
-                      color: !orphan && p.isActive
-                          ? theme.colorScheme.onPrimary
-                          : widget.inBar && orphan
-                          ? iconColor
-                          : secondaryColor,
-                      fontWeight: FontWeight.bold,
-                    ),
-          ),
+        leading: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            SizedBox(
+              width: 18,
+              child: p.isActive
+                  ? Icon(
+                      Icons.check_rounded,
+                      size: 18,
+                      key: ValueKey('$prefix-selected-$identity'),
+                      color: legibleColor(
+                        theme.colorScheme.primary,
+                        background: background,
+                        minimumContrast: 3,
+                      ),
+                    )
+                  : null,
+            ),
+            Container(
+              key: orphan ? ValueKey('$prefix-number-slot-$identity') : null,
+              width: numberSize,
+              height: numberSize,
+              decoration: BoxDecoration(
+                color: p.isActive ? theme.colorScheme.primary : surface,
+                borderRadius: BorderRadius.circular(6),
+              ),
+              alignment: Alignment.center,
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text(
+                  '${p.index}',
+                  style:
+                      (widget.inBar && !orphan
+                              ? theme.textTheme.labelSmall
+                              : theme.textTheme.labelMedium)
+                          ?.copyWith(
+                            color: p.isActive
+                                ? theme.colorScheme.onPrimary
+                                : widget.inBar && orphan
+                                ? iconColor
+                                : secondaryColor,
+                            fontWeight: FontWeight.bold,
+                          ),
+                ),
+              ),
+            ),
+          ],
         ),
         title: Row(
           children: [
@@ -3045,10 +3156,13 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
                   Flexible(
                     child: Text(
                       p.title,
-                      maxLines: 1,
+                      maxLines: MediaQuery.textScalerOf(context).scale(14) > 18
+                          ? 2
+                          : 1,
                       overflow: TextOverflow.ellipsis,
                       style: p.isActive
                           ? theme.textTheme.bodyMedium?.copyWith(
+                              color: theme.colorScheme.onSurface,
                               fontWeight: FontWeight.w600,
                             )
                           : null,
@@ -3071,26 +3185,35 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
             ),
           ],
         ),
-        subtitle: p.subtitle == null && p.progress == null
+        subtitle: p.subtitle == null && p.progress == null && activity == null
             ? null
             : Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  if (p.subtitle != null)
-                    Text(
-                      p.subtitle!,
-                      key: !widget.inBar
-                          ? ValueKey('$prefix-subtitle-$identity')
-                          : null,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        color: secondaryColor,
-                      ),
+                  if (p.subtitle != null || activity != null)
+                    Wrap(
+                      spacing: 12,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        ?activity,
+                        if (p.subtitle != null)
+                          Text(
+                            p.subtitle!,
+                            key: !widget.inBar
+                                ? ValueKey('$prefix-subtitle-$identity')
+                                : null,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: secondaryColor,
+                            ),
+                          ),
+                      ],
                     ),
                   if (p.progress != null) ...[
-                    if (p.subtitle != null) const SizedBox(height: 3),
+                    if (p.subtitle != null || activity != null)
+                      const SizedBox(height: FluttyTheme.spacingXs),
                     MuxWindowProgressIndicator(
                       key: ValueKey(progressKey),
                       progress: p.progress!,

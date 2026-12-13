@@ -16,6 +16,7 @@ import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/host_notifications.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/models/terminal_backend.dart';
+import 'package:monkeyssh/domain/models/terminal_progress.dart';
 import 'package:monkeyssh/domain/models/terminal_theme.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
@@ -488,7 +489,7 @@ void main() {
           findsOneWidget,
         );
         // Close buttons replaced while arranging.
-        expect(findTooltip('Close window'), findsNothing);
+        expect(findTooltip(RegExp('^Close window “')), findsNothing);
         // Single-window pinned partition can still pin/unpin, has no drag listener.
         expect(
           find.byKey(const ValueKey('mux-arrange-pin-@1')),
@@ -587,7 +588,7 @@ void main() {
           find.byKey(const ValueKey('mux-navigator-arrange-button')),
         );
         await tester.pumpAndSettle();
-        await tester.tap(findTooltip('Close window').first);
+        await tester.tap(findTooltip(RegExp('^Close window “')).first);
         await tester.pumpAndSettle();
         expect(find.text('Close pinned window?'), findsOneWidget);
       },
@@ -948,6 +949,55 @@ void main() {
 
   group('Expandable bar & sidebar layout affordances', () {
     testWidgets(
+      'RTL rail keeps selection, progress and window number separate',
+      (tester) async {
+        final mux = _FakeLayoutMuxService([
+          const TmuxWindow(
+            index: 3,
+            id: '@4',
+            name: 'build',
+            isActive: true,
+            terminalProgress: TerminalProgress(
+              state: TerminalProgressState.normal,
+              percentage: 50,
+            ),
+          ),
+        ]);
+        addTearDown(mux.dispose);
+        await _pumpBarHost(
+          tester,
+          mux: mux,
+          placement: TmuxBarPlacement.sidebar,
+          initiallyExpanded: false,
+          direction: TextDirection.rtl,
+        );
+        final check = tester.getRect(
+          find.byKey(const ValueKey('mux-rail-selected')),
+        );
+        final number = tester.getRect(
+          find.byKey(const ValueKey('tmux-sidebar-window-index-3')),
+        );
+        final progress = tester.getRect(
+          find.byKey(const ValueKey('monkeymux-sidebar-progress-3')),
+        );
+        expect(check.overlaps(number), isFalse);
+        expect(check.overlaps(progress), isFalse);
+        final tile = find.byKey(const ValueKey('tmux-sidebar-window-3'));
+        expect(tester.getSemantics(tile), isSemantics(isSelected: true));
+        expect(
+          tester.getSize(tile).shortestSide,
+          greaterThanOrEqualTo(
+            muxNavigatorMinTouchTarget(Theme.of(tester.element(tile)).platform),
+          ),
+        );
+      },
+      variant: const TargetPlatformVariant(<TargetPlatform>{
+        TargetPlatform.android,
+        TargetPlatform.iOS,
+      }),
+    );
+
+    testWidgets(
       'collapsed sidebar rail shows pinned divider + indicator without drag; expanded Arrange blocks diagonal sidebar collapse',
       (tester) async {
         final mux = _FakeLayoutMuxService([
@@ -1132,6 +1182,7 @@ Future<_BarHostResult> _pumpBarHost(
   required _FakeLayoutMuxService mux,
   required TmuxBarPlacement placement,
   required bool initiallyExpanded,
+  TextDirection direction = TextDirection.ltr,
   double availableHeight = 420,
 }) async {
   final result = _BarHostResult();
@@ -1173,6 +1224,8 @@ Future<_BarHostResult> _pumpBarHost(
         ),
       ],
       child: MaterialApp(
+        builder: (_, child) =>
+            Directionality(textDirection: direction, child: child!),
         home: Scaffold(
           body: StatefulBuilder(
             builder: (context, setHostState) => Consumer(

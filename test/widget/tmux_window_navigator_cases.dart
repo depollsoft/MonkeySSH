@@ -612,6 +612,75 @@ void registerTmuxWindowNavigatorTests() {
         });
       });
 
+      testWidgets(
+        'unseen native fallback keeps its alert and a named close target',
+        (tester) async {
+          final session = fakeAcpSession(title: 'Review results');
+          final window = TmuxWindow(
+            index: 2,
+            name: 'agent',
+            id: '@2',
+            isActive: true,
+            flags: '#',
+            nativeAcpBridgeId: session.key.bridgeId,
+            nativeAcpProviderId: session.key.providerId,
+          );
+          await tester.binding.setSurfaceSize(const Size(320, 640));
+          addTearDown(() => tester.binding.setSurfaceSize(null));
+          for (final local in [false, true]) {
+            await tester.pumpWidget(
+              MaterialApp(
+                home: MediaQuery(
+                  data: const MediaQueryData(
+                    textScaler: TextScaler.linear(1.8),
+                  ),
+                  child: Scaffold(
+                    body: MuxWindowRow(
+                      presentation: MuxWindowPresentation.window(
+                        window,
+                        session: session,
+                        isActive: isMuxWindowSelectedHere(
+                          window,
+                          local ? session.key : null,
+                        ),
+                      ),
+                      inBar: true,
+                      onTap: () {},
+                      onClose: () {},
+                    ),
+                  ),
+                ),
+              ),
+            );
+            await tester.pumpAndSettle();
+            expect(find.text('alert'), local ? findsNothing : findsOneWidget);
+            expect(
+              find.byIcon(Icons.notifications_active),
+              local ? findsNothing : findsOneWidget,
+            );
+            expect(
+              find.byIcon(Icons.check_rounded),
+              local ? findsOneWidget : findsNothing,
+            );
+            expect(find.text('running'), findsNothing);
+            final close = findTooltip('Close window “Review results”');
+            expect(
+              tester.getSize(close).shortestSide,
+              greaterThanOrEqualTo(
+                muxNavigatorMinTouchTarget(
+                  Theme.of(tester.element(close)).platform,
+                ),
+              ),
+            );
+            expect(tester.takeException(), isNull);
+          }
+        },
+        variant: const TargetPlatformVariant(<TargetPlatform>{
+          TargetPlatform.android,
+          TargetPlatform.iOS,
+        }),
+      );
+
       for (final inBar in [false, true]) {
         for (final identity in [
           'terminal',
@@ -706,7 +775,18 @@ void registerTmuxWindowNavigatorTests() {
                 }
                 await tester.tap(find.text(presentation.title));
                 expect(taps, 1);
-                await tester.tap(findTooltip('Close window'));
+                final close = findTooltip(
+                  'Close window “${presentation.title}”',
+                );
+                expect(
+                  tester.getSize(close).shortestSide,
+                  greaterThanOrEqualTo(
+                    muxNavigatorMinTouchTarget(
+                      Theme.of(tester.element(close)).platform,
+                    ),
+                  ),
+                );
+                await tester.tap(close);
                 expect(closes, 1);
                 expect(taps, 1);
               },
@@ -3494,7 +3574,7 @@ void registerTmuxWindowNavigatorTests() {
 
           await tester.tap(find.text('Open'));
           await tester.pumpAndSettle();
-          await tester.tap(findTooltip('Close window').last);
+          await tester.tap(findTooltip(RegExp('^Close window “')).last);
           await tester.pumpAndSettle();
           await tester.tap(find.widgetWithText(FilledButton, 'Close window'));
           await tester.pumpAndSettle();
@@ -3642,37 +3722,66 @@ void registerTmuxWindowNavigatorTests() {
         });
       });
 
-      testWidgets('shows MonkeyMux terminal shortcuts', (tester) async {
-        const sessionName = 'main';
+      testWidgets(
+        'discloses MonkeyMux terminal shortcuts and cancels a named close',
+        (tester) async {
+          const sessionName = 'main';
 
-        when(() => tmuxService.listWindows(session, sessionName))
-            .thenAnswer((_) async => windows);
+          when(() => tmuxService.listWindows(session, sessionName))
+              .thenAnswer((_) async => windows);
 
-        await pumpNavigatorHost(
-          tester,
-          tmuxSessionName: sessionName,
-          remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-          confirmWindowClose: true,
-        );
-        await tester.tap(find.text('Open'));
-        await tester.pumpAndSettle();
+          await pumpNavigatorHost(
+            tester,
+            tmuxSessionName: sessionName,
+            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+            confirmWindowClose: true,
+          );
+          await tester.tap(find.text('Open'));
+          await tester.pumpAndSettle();
 
-        expect(
-          find.byKey(const ValueKey('monkeymux-shortcut-hint')),
-          findsOneWidget,
-        );
-        expect(find.textContaining('Ctrl-B: c new'), findsOneWidget);
-        expect(find.textContaining('& then y close'), findsOneWidget);
-        expect(find.textContaining('d detach'), findsOneWidget);
+          final toggle = findTooltip('Keyboard shortcuts');
+          expect(toggle, findsOneWidget);
+          final shortcutButton = find.byKey(
+            const ValueKey('mux-shortcuts-toggle'),
+          );
+          expect(
+            tester.getSemantics(shortcutButton),
+            isSemantics(
+              isButton: true,
+              hasExpandedState: true,
+              isExpanded: false,
+            ),
+          );
+          expect(find.textContaining('Ctrl-B'), findsNothing);
+          expect(find.text('running'), findsNothing);
+          await tester.tap(toggle);
+          await tester.pumpAndSettle();
+          expect(find.textContaining('Ctrl-B'), findsOneWidget);
+          expect(
+            tester.getSemantics(shortcutButton),
+            isSemantics(
+              isButton: true,
+              hasExpandedState: true,
+              isExpanded: true,
+            ),
+          );
+          expect(find.text('& then y'), findsOneWidget);
+          expect(find.text('Detach this terminal'), findsOneWidget);
+          await tester.tap(toggle);
+          await tester.pumpAndSettle();
+          expect(find.textContaining('Ctrl-B'), findsNothing);
 
-        final closeButton = findTooltip('Close window').first;
-        await tester.tap(closeButton);
-        await tester.pumpAndSettle();
-        expect(find.text('Close window?'), findsOneWidget);
-        await tester.tap(find.text('Cancel'));
-        await tester.pumpAndSettle();
-        expect(find.text('windows'), findsOneWidget);
-      });
+          final title = windows.first.displayTitle;
+          final closeButton = findTooltip('Close window “$title”');
+          await tester.tap(closeButton);
+          await tester.pumpAndSettle();
+          expect(find.text('Close window?'), findsOneWidget);
+          expect(find.textContaining('“$title”'), findsOneWidget);
+          await tester.tap(find.text('Cancel'));
+          await tester.pumpAndSettle();
+          expect(find.text('windows'), findsOneWidget);
+        },
+      );
 
       testWidgets('new window picker stays above the visible keyboard', (
         tester,
@@ -4778,12 +4887,9 @@ void registerTmuxWindowNavigatorTests() {
         final nativeRow = find.byKey(
           ValueKey('native-acp-session-${key.value}'),
         );
+        expect(find.text('Copilot CLI · …/monkeyssh'), findsOneWidget);
         expect(
-          find.text('Copilot CLI · …/monkeyssh · working'),
-          findsOneWidget,
-        );
-        expect(
-          find.descendant(of: nativeRow, matching: find.text('running')),
+          find.descendant(of: nativeRow, matching: find.text('working')),
           findsOneWidget,
         );
         final numberSlot = find.byKey(
@@ -4804,7 +4910,7 @@ void registerTmuxWindowNavigatorTests() {
         final scheme = Theme.of(tester.element(nativeRow)).colorScheme;
         final tile = tester.widget<ListTile>(nativeRow);
         expect(tile.dense, isTrue);
-        expect(tile.visualDensity, const VisualDensity(vertical: -2));
+        expect(tile.visualDensity, VisualDensity.standard);
         expect(tester.getSize(numberSlot), const Size.square(24));
         final agentIcon = tester.widget<AgentToolIcon>(
           find.descendant(of: nativeRow, matching: find.byType(AgentToolIcon)),
@@ -4831,7 +4937,10 @@ void registerTmuxWindowNavigatorTests() {
           findsOneWidget,
         );
         expect(
-          find.descendant(of: nativeRow, matching: findTooltip('Close window')),
+          find.descendant(
+            of: nativeRow,
+            matching: findTooltip(RegExp('^Close window “')),
+          ),
           findsOneWidget,
         );
 
@@ -4853,6 +4962,10 @@ void registerTmuxWindowNavigatorTests() {
           final showsChat = locallySelected.currentValue!;
           final manager = FakeAcpSessionManager(
             sessions: [
+              fakeAcpSession(
+                key: fakeAcpKey(acpSessionId: 'sibling'),
+                title: 'Another fork',
+              ),
               fakeAcpSession(
                 key: key,
                 title: 'Live panel title',
@@ -4927,7 +5040,7 @@ void registerTmuxWindowNavigatorTests() {
           );
           final nativeRow = find.byKey(const ValueKey('tmux-window-3'));
           expect(
-            find.descendant(of: nativeRow, matching: find.text('running')),
+            find.descendant(of: nativeRow, matching: find.text('working')),
             findsOneWidget,
           );
           final scheme = Theme.of(tester.element(nativeRow)).colorScheme;
@@ -4942,6 +5055,18 @@ void registerTmuxWindowNavigatorTests() {
             // stays unchanged. This device alone chooses the visible chat.
             expect(row.presentation.window!.isActive, serverActive);
             expect(row.presentation.isActive, showsChat);
+            expect(
+              tester.getSemantics(nativeRow),
+              isSemantics(isSelected: showsChat),
+            );
+            expect(
+              find.descendant(
+                of: nativeRow,
+                matching: find.byIcon(Icons.check_rounded),
+              ),
+              showsChat ? findsOneWidget : findsNothing,
+            );
+            expect(find.text('running'), findsNothing);
             final icon = tester.widget<AgentToolIcon>(
               find.byKey(const ValueKey('tmux-window-agent-icon-3')),
             );
@@ -5024,12 +5149,23 @@ void registerTmuxWindowNavigatorTests() {
           await tester.pump(const Duration(milliseconds: 100));
           expect(find.text('Live panel title'), findsNothing);
           expect(find.text('Synchronized panel title'), findsOneWidget);
+          expect(
+            findTooltip('Close window “Synchronized panel title”'),
+            findsOneWidget,
+          );
 
           await tester.tap(find.text('Synchronized panel title'));
           await tester.pumpAndSettle();
+          expect(find.text('windows'), findsNothing);
+          if (showsChat) {
+            // Re-tapping this row must not redirect to the bridge's first fork.
+            expect(selected, isNull);
+            return;
+          }
           expect(selected, isA<TmuxOpenAcpWindowAction>());
           final action = selected! as TmuxOpenAcpWindowAction;
           expect(action.windowIndex, 3);
+          expect(action.requestedSessionId, key.acpSessionId);
           // The id survives another client renumbering earlier windows.
           expect(action.windowId, '@4');
           expect(action.bridgeId, key.bridgeId);

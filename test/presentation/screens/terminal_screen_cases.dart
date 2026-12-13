@@ -6338,12 +6338,12 @@ void registerTerminalScreenTests({required int partIndex}) {
 
         // Closing the active window selects another on the server while the
         // request is in flight, so the sequence must stop before it ends.
-        if (findTooltip('Close window').evaluate().isEmpty) {
+        if (findTooltip(RegExp('^Close window “')).evaluate().isEmpty) {
           await tester.tap(find.byKey(const ValueKey('tmux-handle-bar')));
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 350));
         }
-        await tester.tap(findTooltip('Close window').first);
+        await tester.tap(findTooltip(RegExp('^Close window “')).first);
         await _settle(tester);
         await tester.tap(find.widgetWithText(FilledButton, 'Close window'));
         await tester.pump();
@@ -8457,12 +8457,12 @@ void registerTerminalScreenTests({required int partIndex}) {
           );
           expect(tester.getSemantics(progressFinder).value, '65');
 
-          if (findTooltip('Close window').evaluate().isEmpty) {
+          if (findTooltip(RegExp('^Close window “')).evaluate().isEmpty) {
             await tester.tap(find.byKey(const ValueKey('tmux-handle-bar')));
             await tester.pump();
             await tester.pump(const Duration(milliseconds: 350));
           }
-          final closeWindowButtons = findTooltip('Close window');
+          final closeWindowButtons = findTooltip(RegExp('^Close window “'));
           expect(closeWindowButtons, findsNWidgets(3));
           await tester.tap(closeWindowButtons.at(1));
           await _settle(tester);
@@ -9387,10 +9387,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           await tester.tap(find.byKey(const ValueKey('tmux-handle-bar')));
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 350));
-          final closeWindowButton = find.byWidgetPredicate(
-            (widget) =>
-                widget is IconButton && widget.tooltip == 'Close window',
-          );
+          final closeWindowButton = findTooltip(RegExp('^Close window “'));
           expect(closeWindowButton, findsNWidgets(2));
           await tester.tap(closeWindowButton.last);
           await _settle(tester);
@@ -9520,10 +9517,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           await tester.tap(find.byKey(const ValueKey('tmux-handle-bar')));
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 350));
-          final closeWindowButton = find.byWidgetPredicate(
-            (widget) =>
-                widget is IconButton && widget.tooltip == 'Close window',
-          );
+          final closeWindowButton = findTooltip(RegExp('^Close window “'));
           await tester.tap(closeWindowButton);
           await _settle(tester);
           await tester.tap(find.widgetWithText(FilledButton, 'Close window'));
@@ -12682,7 +12676,7 @@ void registerTerminalScreenTests({required int partIndex}) {
               await tester.tap(
                 find.descendant(
                   of: find.byKey(const ValueKey('monkeymux-window-2')),
-                  matching: findTooltip('Close window'),
+                  matching: findTooltip(RegExp('^Close window “')),
                 ),
               );
               await _settle(tester);
@@ -16064,6 +16058,196 @@ void registerTerminalScreenTests({required int partIndex}) {
       }
 
       testWidgets(
+        'phone chat retains selection and input when a tablet switches the shared terminal',
+        (tester) async {
+          // A second terminal can keep scheduling cursor frames.
+          Future<void> pumpFrames() async {
+            for (var i = 0; i < 5; i++) {
+              await tester.pump(const Duration(milliseconds: 120));
+            }
+          }
+
+          const phoneSize = Size(390, 844);
+          const tabletSize = Size(1024, 768);
+          await tester.binding.setSurfaceSize(
+            Size(phoneSize.width + tabletSize.width, phoneSize.height),
+          );
+          addTearDown(() => tester.binding.setSurfaceSize(null));
+          host = _buildHost(
+            id: host.id,
+            tmuxSessionName: 'work',
+            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+          );
+          final tablet = SshSession(
+            connectionId: 8,
+            hostId: host.id,
+            client: sshClient,
+            config: session.config,
+          )..getOrCreateTerminal();
+          final key = fakeAcpKey(hostId: host.id, bridgeId: 'a' * 32);
+          session.activeNativeAcpSessionKey = key;
+          final manager = FakeAcpSessionManager(
+            sessions: [
+              fakeAcpSession(key: key, title: 'Review tests'),
+              fakeAcpSession(
+                key: fakeAcpKey(
+                  hostId: host.id,
+                  bridgeId: key.bridgeId,
+                  acpSessionId: 'sibling',
+                ),
+                title: 'Other fork',
+              ),
+            ],
+          );
+          addTearDown(manager.dispose);
+          final events = StreamController<TmuxWindowChangeEvent>.broadcast();
+          addTearDown(events.close);
+          final mux = _MockMonkeyMuxService();
+          final tmux = _MockTmuxService();
+          var active = 0;
+          List<TmuxWindow> windows() => [
+            for (final i in [0, 1])
+              TmuxWindow(
+                index: i,
+                id: '@$i',
+                name: 'Shell $i',
+                isActive: active == i,
+              ),
+            TmuxWindow(
+              index: 2,
+              id: '@2',
+              name: 'Agent',
+              isActive: false,
+              nativeAcpBridgeId: key.bridgeId,
+              nativeAcpProviderId: key.providerId,
+            ),
+          ];
+          final choices = <int>[];
+          Widget device(SshSession ssh, Size size) {
+            ssh
+              ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+              ..remoteMuxSessionName = 'work';
+            when(() => tmux.prefetchInstalledAgentTools(ssh))
+                .thenAnswer((_) async {});
+            when(() => mux.hasForegroundClientOrThrow(ssh, 'work'))
+                .thenAnswer((_) async => true);
+            when(() => mux.listWindows(ssh, 'work'))
+                .thenAnswer((_) async => windows());
+            when(() => mux.watchWindowChanges(ssh, 'work'))
+                .thenAnswer((_) => events.stream);
+            when(
+              () => mux.selectWindow(
+                ssh,
+                'work',
+                1,
+                windowId: '@1',
+                clientImageSignatures: any(named: 'clientImageSignatures'),
+              ),
+            ).thenAnswer((_) async {
+              active = 1;
+              choices.add(ssh.connectionId);
+              events.add(TmuxWindowListEvent(windows()));
+            });
+            return SizedBox.fromSize(
+              size: size,
+              child: buildScreen(
+                activeSessions: _TestActiveSessionsNotifier(ssh),
+                overrides: [
+                  tmuxServiceProvider.overrideWithValue(tmux),
+                  monkeyMuxServiceProvider.overrideWithValue(mux),
+                  acpSessionManagerProvider.overrideWithValue(manager),
+                ],
+                child: MaterialApp(
+                  builder: (context, child) => MediaQuery(
+                    data: MediaQuery.of(context).copyWith(size: size),
+                    child: child!,
+                  ),
+                  home: TerminalScreen(
+                    hostId: host.id,
+                    connectionId: ssh.connectionId,
+                  ),
+                ),
+              ),
+            );
+          }
+
+          await tester.pumpWidget(
+            Row(
+              textDirection: TextDirection.ltr,
+              children: [
+                // A route's modal barrier should affect only its own device.
+                Semantics(
+                  container: true,
+                  explicitChildNodes: true,
+                  child: device(session, phoneSize),
+                ),
+                Semantics(
+                  container: true,
+                  explicitChildNodes: true,
+                  child: device(tablet, tabletSize),
+                ),
+              ],
+            ),
+          );
+          await pumpFrames();
+          final panel = find.descendant(
+            of: find.byType(TerminalScreen).first,
+            matching: find.byKey(const ValueKey('tmux-handle-bar')),
+          );
+          await tester.tap(panel);
+          await pumpFrames();
+          final row = find.byKey(const ValueKey('monkeymux-window-2'));
+          await tester.ensureVisible(row);
+          await tester.pump();
+          final before = tester.getSemantics(row);
+          expect(before, isSemantics(isSelected: true));
+          final announcement = before.label;
+          expect(announcement, contains('Review tests'));
+          final shell = find.byKey(const ValueKey('tmux-sidebar-window-1'));
+          expect(tester.getSize(shell).shortestSide, greaterThanOrEqualTo(48));
+          await tester.tap(shell);
+          await pumpFrames();
+          expect(choices, [tablet.connectionId]);
+          expect(session.activeNativeAcpSessionKey, key);
+          expect(session.activeMuxWindowId, '@1');
+          expect(
+            tester.getSemantics(row),
+            isSemantics(isSelected: true, label: announcement),
+          );
+          expect(tester.getSemantics(shell), isSemantics(isSelected: true));
+          expect(
+            find.byKey(const ValueKey('mux-rail-selected')),
+            findsOneWidget,
+          );
+          await tester.tap(panel);
+          await pumpFrames();
+          await tester.enterText(
+            find.descendant(
+              of: find.byType(AcpComposer),
+              matching: find.byType(EditableText),
+            ),
+            'Run tests',
+          );
+          await tester.pump();
+          await tester.tap(findTooltip('Send'));
+          await pumpFrames();
+          expect(manager.sentPromptKeys, [key]);
+          await tester.tap(panel);
+          await pumpFrames();
+          await tester.tap(find.byKey(const ValueKey('monkeymux-window-1')));
+          await pumpFrames();
+          expect(choices, [tablet.connectionId, session.connectionId]);
+          expect(session.activeNativeAcpSessionKey, isNull);
+          expect(session.terminalParsingPaused, isFalse);
+          expect(find.byType(AgentChatScreen), findsNothing);
+          expect(find.byType(MonkeyTerminalView), findsNWidgets(2));
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.android),
+      );
+
+      testWidgets(
         'remote native selection never replaces the terminal or a local chat',
         (tester) async {
           await tester.binding.setSurfaceSize(const Size(1100, 800));
@@ -17443,7 +17627,7 @@ void registerTerminalScreenTests({required int partIndex}) {
                     await tester.tap(
                       find.descendant(
                         of: closingRow,
-                        matching: findTooltip('Close window'),
+                        matching: findTooltip(RegExp('^Close window “')),
                       ),
                     );
                     await _settle(tester);
@@ -18110,7 +18294,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           await tester.tap(
             find.descendant(
               of: closingRow,
-              matching: findTooltip('Close window'),
+              matching: findTooltip(RegExp('^Close window “')),
             ),
           );
           await _settle(tester);
@@ -18290,7 +18474,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           );
           final nativeRow = find.byKey(const ValueKey('monkeymux-window-2'));
           expect(
-            find.descendant(of: nativeRow, matching: find.text('running')),
+            find.descendant(of: nativeRow, matching: find.text('working')),
             findsOneWidget,
           );
           final nativeAgentIcon = tester.widget<AgentToolIcon>(
@@ -18357,7 +18541,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           await tester.tap(
             find.descendant(
               of: find.byKey(const ValueKey('monkeymux-window-2')),
-              matching: findTooltip('Close window'),
+              matching: findTooltip(RegExp('^Close window “')),
             ),
           );
           await _settle(tester);

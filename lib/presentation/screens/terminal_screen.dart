@@ -10115,6 +10115,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           :final bridgeId,
           :final providerId,
           :final workingDirectory,
+          :final requestedSessionId,
         ):
           await _openServerOwnedNativeAcpWindow(
             session,
@@ -10123,6 +10124,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             bridgeId: bridgeId,
             providerId: providerId,
             workingDirectory: workingDirectory,
+            requestedSessionId: requestedSessionId,
           );
         case TmuxCloseAcpSessionAction(:final key):
           final manager = ref.read(acpSessionManagerProvider);
