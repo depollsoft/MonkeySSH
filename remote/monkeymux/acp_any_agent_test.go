@@ -456,7 +456,12 @@ func (r *anyTestRig) send(format string, args ...any) {
 // read returns the next frame match accepts, skipping the others.
 func (r *anyTestRig) read(match func(anyFrame) bool) anyFrame {
 	r.t.Helper()
-	timeout := time.After(5 * time.Second)
+	return r.readWithin(5*time.Second, match)
+}
+
+func (r *anyTestRig) readWithin(limit time.Duration, match func(anyFrame) bool) anyFrame {
+	r.t.Helper()
+	timeout := time.After(limit)
 	for {
 		select {
 		case frame, ok := <-r.frames:
@@ -1690,40 +1695,38 @@ func TestAnyAgentConcurrentPromptSteerEdgeCases(t *testing.T) {
 		<-started
 
 		rig.send(`{"jsonrpc":"2.0","id":"st1","method":"_session/steering","params":{"sessionId":%q,"prompt":[{"type":"text","text":"rejected after output"}]}}`, createdResult.SessionID)
-		anyTestContains(t, string(rig.answer("st1").Result), `"outcome":"injected"`)
-		<-started
-
-		// Wait until the original-turn chunk reaches the client, confirming
-		// flushProvisionalSteers already published S1 to store and items.
-		deadline := time.Now().Add(2 * time.Second)
-		for {
-			select {
-			case frame := <-rig.frames:
-				if strings.Contains(string(frame.Params), "original output before rejection") {
-					goto flushed
-				}
-			case <-time.After(time.Until(deadline)):
-				t.Fatal("timed out waiting for original output before rejection")
+		// The backend can emit the chunk before the router acknowledges S1.
+		// Observe both in one pass so neither read discards the other frame.
+		var injected, sawOutput bool
+		rig.readWithin(2*time.Second, func(frame anyFrame) bool {
+			switch {
+			case frame.Method == "" && string(frame.ID) == `"st1"`:
+				anyTestContains(t, string(frame.Result), `"outcome":"injected"`)
+				injected = true
+			case frame.Method == "session/update" && strings.Contains(string(frame.Params), copilot.promptBurstBeforeError):
+				sawOutput = true
 			}
+			return injected && sawOutput
+		})
+
+		rig.router.mu.Lock()
+		session := rig.router.sessions[createdResult.SessionID]
+		turn := session.turn.concurrentTurn
+		flushed := len(turn.flushed)
+		rig.router.mu.Unlock()
+		if flushed != 1 {
+			t.Fatalf("flushed steers before rejection = %d, want 1", flushed)
 		}
-	flushed:
 
 		// Reject S1 with -32602 (pre-admission protocol error), then let P1 finish.
 		close(gateS1)
-		session := rig.router.sessions[createdResult.SessionID]
-		rig.router.mu.Lock()
-		turn := session.turn.concurrentTurn
-		rig.router.mu.Unlock()
-		deadline = time.Now().Add(2 * time.Second)
-		for time.Now().Before(deadline) {
+		waitUntil(t, 2*time.Second, 5*time.Millisecond, func() bool {
 			rig.router.mu.Lock()
-			inFlight := turn.inFlight
-			rig.router.mu.Unlock()
-			if inFlight == 1 {
-				break
-			}
-			time.Sleep(5 * time.Millisecond)
-		}
+			defer rig.router.mu.Unlock()
+			return turn.inFlight == 1
+		}, func() {
+			t.Fatal("steer rejection did not settle while the original prompt was pending")
+		})
 		close(gateP1)
 		p1Answer := rig.answer("p1")
 		if p1Answer.Error != nil {

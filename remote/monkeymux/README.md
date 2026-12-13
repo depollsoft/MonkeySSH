@@ -3,8 +3,8 @@
 MonkeyMux is MonkeySSH's purpose-built remote terminal multiplexer. It is a
 per-user helper that runs on the SSH target and exposes:
 
-- `monkeymux attach <session>` for the foreground terminal path.
-- `monkeymux control <session> --json` for newline-delimited JSON control.
+- `monkeymux attach <workspace>` for the foreground terminal path.
+- `monkeymux control <workspace> --json` for newline-delimited JSON control.
 - `monkeymux acp` for persistent, local-only Agent Client Protocol (ACP)
   provider bridges.
 
@@ -17,22 +17,27 @@ directory to `PATH` once if the host does not already include it:
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-Running `monkeymux` with no arguments creates `main` when nothing is running,
-attaches immediately when there is one session, or shows a numbered chooser
-when several sessions are available.
+Running `monkeymux` with no arguments creates `main` when no workspaces exist,
+attaches immediately when there is one workspace, or shows a numbered chooser
+when several workspaces are available.
 
-The direct CLI accepts both concise and familiar tmux-style commands:
+A **workspace** is a named group of windows. Each window holds a terminal or
+a native chat. An **agent session** is a conversation with a coding agent.
+For a fresh session, open a window in your current workspace and start the
+agent there. Create a workspace when you want a separate group of windows.
 
 ```sh
-monkeymux                         # attach, create, or choose
-monkeymux attach work             # attach to work
-monkeymux attach --existing work  # attach only if work is still running
-monkeymux attach-session -t work  # same operation, tmux spelling
-monkeymux new-session -s review   # create and attach
-monkeymux new-session -d -s build # create in the background
-monkeymux list-sessions           # alias: ls
-monkeymux kill-session -t review
+monkeymux                           # attach, create, or choose
+monkeymux attach work               # attach to work
+monkeymux attach --existing work    # attach only if work is still running
+monkeymux new-workspace -s review   # create and attach
+monkeymux new-workspace -d -s build # create in the background
+monkeymux list-workspaces           # aliases: ls, workspaces
+monkeymux kill-workspace -t review
 ```
+
+`attach-workspace` is an alias for `attach`. The control protocol keeps its
+`session` field for the workspace name.
 
 Every attached terminal remains connected. The active window is shared, as it
 is for clients attached to the same tmux session, so a switch made on the phone
@@ -42,6 +47,61 @@ window becomes primary, and MonkeyMux resizes the shared PTY to that client's
 viewport. Other clients stay attached and follow the same window; interacting
 with one immediately makes its screen size authoritative. A stalled client is
 disconnected instead of blocking the others.
+
+### Restore windows after a reboot
+
+When a host reboots or the helper stops unexpectedly, reconnect to the same
+workspace in MonkeySSH or run `monkeymux attach work` on the host. With no live
+workspaces, interactive `monkeymux` also finds saved workspaces by name. Check the
+preview for the last active window. With more than four windows, tap **Show all**
+or type `all` at the CLI prompt to see every name in order. Choose **Restore**
+or **Start fresh**.
+Closing the last window or using `kill-workspace` clears the saved workspace.
+Reattaching to a live server leaves it running.
+
+Restore reopens the windows in order with their names, IDs, pins, last reported
+directories and active selection. It restarts recognized CLI agents with their
+normal permissions and tries to resume known exact conversation IDs. Native
+chat bridges and other programs come back as shells. Running processes and
+scrollback do not survive a reboot.
+
+Each server checks the layout once a second and saves changes atomically in a
+private file under `~/.monkeyssh/state/workspaces/`. After a sudden power loss
+the most recent second of changes may be missing. The file excludes terminal
+output, command lines, environment variables and program-supplied resume commands.
+
+For a client without a terminal prompt, `monkeymux recovery-info work` returns
+`null` or a JSON summary with a snapshot token, window and agent counts, and
+the window names with their active state and agent type. Pass the
+choice to `attach --recovery restore-TOKEN work` or
+`attach --recovery fresh-TOKEN work`. A changed snapshot requires a new
+decision. Quiet and noninteractive attaches never prompt. If a saved workspace
+exists, they leave it untouched and fail without a decision. `--existing`
+always requires a live workspace. Explicit `new-workspace` starts fresh.
+
+### Downgrade the signed Mac helper
+
+On a Mac with [Developer ID builds](../../docs/monkeymux-assets.md#mac-helper-identity),
+list the verified older builds available for your architecture. Pick one of
+the listed versions, for example `0.1.310` if you have it.
+
+```sh
+monkeymux downgrade --list
+monkeymux downgrade 0.1.310
+```
+
+Check both versions and type `yes` to switch the default for new workspaces.
+If multiple builds share a version, append the full SHA-256 shown by
+`--list`. The command checks both builds again after confirmation. If a
+different device changed the default, run the command again to review it.
+Only retained signed builds qualify. Old ad hoc helpers and PR previews
+cannot be selected.
+
+[Background cleanup](../../docs/monkeymux-assets.md#cleanup-on-ssh-hosts)
+keeps two previous releases, recently used builds and live workspaces' helpers.
+Running workspaces and connected clients keep their selected builds.
+Reconnect to use the new default. A newer app can still ask to install an
+upgrade. Approving it advances the default again.
 
 ### Prefix keys
 
@@ -57,7 +117,7 @@ The default prefix is `Ctrl-B`:
 | `Ctrl-B d` | Detach only this terminal |
 | `Ctrl-B Ctrl-B` | Send a literal `Ctrl-B` to the program |
 
-Use `monkeymux attach --no-prefix <session>` when an application must receive
+Use `monkeymux attach --no-prefix <workspace>` when an application must receive
 every `Ctrl-B` unchanged.
 
 Prefix keys also work after a program switches the terminal to the kitty
@@ -85,7 +145,7 @@ reconnects.
 
 Each bridge has an opaque ID and a distinct user-only socket in MonkeyMux's
 existing runtime directory. The bridge namespace is intentionally separate from
-terminal session sockets. The supported operations are:
+workspace sockets. The supported operations are:
 
 ```text
 monkeymux acp start --provider-id ID --provider LABEL --command COMMAND --cwd DIR [--resume-session SESSION_ID]
@@ -525,51 +585,60 @@ reports none in flight:
 ### Orchestrator MCP server
 
 `monkeymux mcp` runs a stdio MCP server (server name `monkeymux`) that lets any
-agent inspect and control MonkeyMux sessions, terminal windows, and native ACP
-chat windows on the same host. One primary session can start worker windows,
-launch coding agents, watch their live progress, read their output or
-transcripts, send prompts or keystrokes, switch windows, and close windows when
-done.
+agent inspect and control MonkeyMux workspaces and their windows on the same
+host. Omit `workspace` to target the current workspace.
+
+A request for a new session explicitly asks for a window. The delegation
+guidance below applies when assigning work to another agent.
+
+- For “open a new Codex session”, call `create_window` with `{"agent":"codex"}`.
+  Add `"kind":"acp"` for native chat. This starts a fresh agent session in a
+  background window. Omit `resume_session` and `continue_last`.
+- To resume a conversation, find it with `list_recent_sessions` and pass its
+  ID as `resume_session` to `create_window` with the matching `agent`.
+- For a separate group of windows, call `create_workspace` with a `workspace`
+  name. To open a window in another workspace and create it if missing,
+  pass `workspace` and `create_workspace: true` to `create_window`.
 
 Unless the user specifies otherwise, agents should delegate to their own
 subagents first. Next, they should use MonkeySSH Agent Handoff in the current
 chat with an agent that matches the model provider, such as Antigravity
 (`agy`) for Gemini, Claude Code for Claude, or Codex for GPT. Opening a separate
-MonkeyMux window or session is the last resort.
+MonkeyMux window or workspace is the last resort for delegation.
 
 MonkeyMux injects this MCP server automatically into both native ACP chats and
 wrapped terminal agent launches:
 
-- **Native ACP bridges.** Every bridge started inside a MonkeyMux session
+- **Native ACP bridges.** Every bridge started inside a MonkeyMux workspace
   injects `monkeymux` into `mcpServers` on `session/new`, `session/load`,
   `session/resume`, and `session/fork` (including `builtin:any-agent` and all
   backed ACP adapters). Delegated child handoff bridges stay excluded.
-- **Terminal agent launches.** Every window sets `MONKEYMUX_SESSION`,
+- **Terminal agent launches.** Every window sets `MONKEYMUX_WORKSPACE`,
   `MONKEYMUX_SOCKET`, and `MONKEYMUX_WINDOW_TOKEN` in its environment. Wrapped
   launches (`monkeymux agent-launch`) inject `monkeymux` for Claude Code
   (`--mcp-config`), Copilot CLI (`--additional-mcp-config`), Codex
   (`-c mcp_servers.monkeymux=...`), OpenCode (`OPENCODE_CONFIG_CONTENT`), and
   Cursor Agent (`.mcp.json` in the launch plugin directory).
 - **Direct CLI.** Any other agent can register `monkeymux mcp` directly. It
-  reads `MONKEYMUX_SOCKET`, `MONKEYMUX_SESSION`, `MONKEYMUX_WINDOW_ID`, and
+  reads `MONKEYMUX_SOCKET`, `MONKEYMUX_WORKSPACE`, `MONKEYMUX_WINDOW_ID`, and
   `MONKEYMUX_WINDOW_TOKEN` from the environment, accepts explicit `--socket`,
-  `--session`, and `--window` flags, and falls back to the sole running session
-  when only one exists.
+  `--workspace`, and `--window` flags, and falls back to the sole running
+  workspace.
 - **Opt-in / per-host control.** MonkeySSH configures this per host (off by
   default) via `monkeymux attach --orchestrator-mcp on|off`, ACP attach `hello`
   handshakes (`orchestratorMcp`), and live `set_orchestrator_mcp` control
   updates, persisted in the host's runtime directory
   (`orchestrator-mcp-policy.json`). Toggling it on or off takes effect
-  immediately across all sessions on that host (including detached sessions,
+  immediately across all workspaces on that host (including detached workspaces,
   already-open terminal windows, already-running `monkeymux mcp` processes, and
   live or upgrade-restored native ACP bridges). Standalone CLI users can also
   set `MONKEYMUX_ORCHESTRATOR_MCP=0` in the environment or pass
-  `orchestrator_mcp: false` to `create_window` / `create_session` for leaf
+  `orchestrator_mcp: false` to `create_window` / `create_workspace` for leaf
   workers (terminal or native ACP).
 
 Tools exposed by `monkeymux mcp`:
 
-- `list_sessions`, `create_session`, `kill_session` for session management
+- `list_workspaces`, `create_workspace`, `kill_workspace` to manage workspaces
   (including optional `cols`/`rows` detached viewport sizing).
 - `list_available_agents` to check installed coding agents, their terminal and
   native ACP capabilities, auto-MCP injection, and YOLO support, plus
@@ -602,6 +671,10 @@ Tools exposed by `monkeymux mcp`:
   prompt when matched or timed out), and `notify_user` (explicit E2EE push
   notification to registered MonkeySSH devices, respecting per-device
   preferences, attendance suppression, and rate budgets).
+
+MCP results identify workspaces with `workspace`, `workspaces`,
+`currentWorkspace` and `workspaceCreated`. The `sessionId` field and the
+`sessions` array from `list_recent_sessions` refer to agent conversations.
 
 ### Custom instructions
 
@@ -761,12 +834,12 @@ by `pin_window` and `move_window` echo `appliedRequestId` so clients can pair
 them with their direct acknowledgements. Upgrade restore snapshots preserve
 window order, `pinned` state, and each window's `@N` ID.
 
-### Terminal session details
+### Workspace details
 
-`attach` and `new-session` can start a session server. Optional `--cwd`,
+`attach` and `new-workspace` can start a workspace server. Optional `--cwd`,
 `--name`, and `--command` flags seed the initial window only when a new server
 is created, so MonkeySSH can launch a coding agent without creating a duplicate
-window on reconnect. If a session process is still alive but its socket is not
+window on reconnect. If a workspace process is still alive but its socket is not
 accepting connections, `attach` refuses to steal the socket path and create a
 replacement server — on Windows that race previously orphaned the real windows
 behind an unreachable helper while auto-connect surfaced a fresh one-window
@@ -816,7 +889,7 @@ which MonkeySSH renders and opens.
 SSH agent forwarding outlives reconnects through a stable path. sshd gives
 each forwarding connection its own agent socket and deletes it when the
 connection closes, while windows outlive connections. On POSIX hosts every
-`attach`, `new-session`, `control` and `acp` command whose `SSH_AUTH_SOCK` is a
+`attach`, `new-workspace`, `control` and `acp` command whose `SSH_AUTH_SOCK` is a
 live socket points `agent.sock` in the MonkeyMux runtime directory at it, and
 windows and ACP agents started after that get `SSH_AUTH_SOCK` set to the link,
 so `git push` in a window opened before a reconnect uses the agent the client
@@ -983,8 +1056,9 @@ terminal only. Ordinary output and notifications still reach every attached
 terminal. This prevents several real terminals from returning duplicate query
 responses to the foreground program.
 
-When `attach` finds an existing server from a different helper version, it asks
-before replacing that session. Choosing no attaches to the running server
+When `attach` finds a newer running server, it keeps it even with an automatic
+update or forced reload. For an older server the default policy asks
+before replacing that workspace. Choosing no attaches to the running server
 best-effort so app updates do not silently discard in-progress windows. If the
 old helper predates safe shutdown support, the prompt says the update may
 abandon existing windows before starting the newer helper.

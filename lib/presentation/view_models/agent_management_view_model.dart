@@ -80,7 +80,37 @@ class AgentManagementViewModel extends ChangeNotifier {
   int completedUpdates = 0;
   int totalUpdates = 0;
 
-  bool get busy => updatingAll || runningActions.isNotEmpty;
+  String? resettingUsageKey;
+  bool get busy =>
+      updatingAll || runningActions.isNotEmpty || resettingUsageKey != null;
+
+  Future<AgentResetOutcome> redeemReset(String usageId, String key) async {
+    final target = session();
+    final allowed = await canManageAgents();
+    final snapshot = usage['cli:$usageId'];
+    if (!allowed ||
+        !mounted ||
+        busy ||
+        refreshing ||
+        !identical(target, session()) ||
+        snapshot == null ||
+        !agentUsageResets(
+          usageId,
+          snapshot,
+          DateTime.now(),
+        ).any((reset) => reset.key == key)) {
+      return AgentResetOutcome.changed;
+    }
+    _change(() => resettingUsageKey = key);
+    try {
+      return await service().consumeUsageReset(target, usageId, key);
+    } finally {
+      if (mounted) {
+        _change(() => resettingUsageKey = null);
+        unawaited(_refreshUsage());
+      }
+    }
+  }
 
   /// Whether either a foreground or background version refresh is in flight.
   bool get isRefreshing => refreshing || backgroundRefreshing;

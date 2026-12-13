@@ -574,22 +574,23 @@ func acpStartCommand(args []string) {
 	if err != nil {
 		fatal(errors.New("unable to allocate ACP bridge"))
 	}
-	exe, err := os.Executable()
+	exe, releaseExecutable, err := daemonExecutable()
 	if err != nil {
 		fatal(errors.New("unable to start ACP bridge"))
 	}
+	defer releaseExecutable()
 	launch := acpLaunchConfig{
 		ProviderID:      *providerID,
 		Provider:        *provider,
 		Command:         *command,
 		Cwd:             *cwd,
-		MuxSession:      strings.TrimSpace(os.Getenv(orchestratorSessionEnvVar)),
+		MuxSession:      strings.TrimSpace(os.Getenv(orchestratorWorkspaceEnvVar)),
 		MuxSocket:       strings.TrimSpace(os.Getenv(orchestratorSocketEnvVar)),
 		MuxWindowID:     strings.TrimSpace(os.Getenv(orchestratorWindowIDEnvVar)),
 		ResumeSessionID: *resumeSession,
 	}
 	buildCommand := func() (*exec.Cmd, io.WriteCloser, error) {
-		// #nosec G204 -- exe is os.Executable(), never provider or user input.
+		// #nosec G204 -- exe is the selected MonkeyMux binary, never provider or user input.
 		cmd := exec.Command(exe, "acp", "serve", "--id", id) // nosemgrep
 		stdin, err := cmd.StdinPipe()
 		if err != nil {
@@ -1301,6 +1302,7 @@ func acpGCCommand() {
 }
 
 func acpServeCommand(args []string) {
+	defer holdRunningBuild()()
 	fs := flag.NewFlagSet("acp serve", flag.ExitOnError)
 	id := fs.String("id", "", "bridge ID")
 	_ = fs.Parse(args)
@@ -1439,7 +1441,7 @@ func newAcpBridge(
 		}
 	}
 	cmd.Dir = expandedCwd
-	cmdEnv := withForwardedAgentSocket(slices.Clone(os.Environ()))
+	cmdEnv := withForwardedAgentSocket(withoutEnvironmentKeys(os.Environ(), retiredSessionEnvVar))
 	cmdEnv, customInstructionsViaEnv := withAcpBridgeCustomInstructionsEnv(providerID, expandedCwd, cmdEnv)
 	var browserToken, browserShimDir string
 	if socketPath, sockErr := acpSocketPath(id); sockErr == nil {

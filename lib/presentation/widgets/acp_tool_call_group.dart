@@ -163,6 +163,7 @@ class _AcpToolCallGroupViewState extends State<AcpToolCallGroupView> {
     final remainingCount = widget.entries.length - visibleCount;
 
     return AcpCardFrame(
+      highlighted: widget.revealToken != null,
       color: surfaceBackground,
       borderColor: summary.hasFailures && !summary.isActive
           ? scheme.error.withValues(alpha: 0.65)

@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../../domain/services/background_ssh_service.dart';
+import '../../../domain/services/port_forward_browser_service.dart';
 import '../../../domain/services/settings_service.dart';
 import '../../../domain/services/ssh_service.dart';
 import '../../shortcuts/app_shortcuts.dart';
@@ -118,6 +119,15 @@ class TerminalSettingsBody extends ConsumerWidget {
                     )
                   : null,
             ),
+            if (isPortForwardBrowserSupported())
+              SettingsSwitchRow(
+                provider: sftpPreviewHtmlByDefaultNotifierProvider,
+                icon: Icons.language,
+                title: 'Preview HTML by default',
+                subtitle: 'Open SFTP HTML files in the browser with local JavaScript enabled',
+                setEnabled: (notifier, {required enabled}) =>
+                    notifier.setEnabled(enabled: enabled),
+              ),
             SettingsSwitchRow(
               provider: portForwardBrowserLinksNotifierProvider,
               icon: Icons.open_in_browser_outlined,

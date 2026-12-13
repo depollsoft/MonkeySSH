@@ -19,6 +19,7 @@ import '../controllers/acp_composer_controller.dart';
 import '../controllers/system_keyboard_visibility_controller.dart';
 import 'acp_attachment_strip.dart';
 import 'acp_chat_typography.dart';
+import 'acp_composer_text_controller.dart';
 import 'acp_floating_surface.dart';
 import 'acp_message_thread.dart' show kAcpMessageThreadPadding;
 import 'acp_restored_draft_banner.dart';
@@ -180,6 +181,9 @@ class AcpComposerFocusController {
     }
     _state?._showKeyboard();
   }
+
+  /// Hides the toolbar and handles without changing the selection or focus.
+  void hideSelectionOverlay() => _state?._editableText?.hideToolbar();
 
   /// Dismisses the platform keyboard and takes focus from the active input
   /// surface without discarding the draft.
@@ -440,7 +444,10 @@ class _AcpComposerState extends State<AcpComposer>
   @override
   void initState() {
     super.initState();
-    _text = TextEditingController(text: _controller.text);
+    _text = AcpComposerTextController(
+      text: _controller.text,
+      isShellCommand: () => _controller.isShellCommandMode,
+    );
     _lastText = _controller.text;
     _lastEditingQueuedMessageId = _controller.editingQueuedMessageId;
     _focusNode = FocusNode(onKeyEvent: _handleKey);
@@ -605,11 +612,13 @@ class _AcpComposerState extends State<AcpComposer>
     if (status.isDismissed && mounted) setState(() {});
   }
 
+  EditableTextState? get _editableText =>
+      _focusNode.context?.findAncestorStateOfType<EditableTextState>();
+
   void _showKeyboard() {
     // A focused field needs its input connection shown again; requesting
     // focus it already has does nothing.
-    final editable = _focusNode.context
-        ?.findAncestorStateOfType<EditableTextState>();
+    final editable = _editableText;
     if (editable != null) {
       editable.requestKeyboard();
     } else {
