@@ -454,7 +454,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
   Set<int> _registeredHostIds = <int>{};
   Map<int, Set<String>> _pendingUnregister = <int, Set<String>>{};
   final _operations = SerialTaskQueue();
-  Future<void>? _syncFuture;
+  Future<Map<int, PushHostSettings>?>? _syncFuture;
   bool _syncQueued = false;
   bool _optingOut = false;
   bool _foreground = true;
@@ -1107,7 +1107,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
     }
     int? hostId;
     for (var attempt = 0; attempt < 2; attempt++) {
-      await syncNow();
+      final settings = await _syncWithSettings();
       final current = _secrets;
       if (_disposed ||
           _optingOut ||
@@ -1118,33 +1118,32 @@ class PushNotificationController extends Notifier<PushNotificationState> {
           !identical(optIn, current.keyPair)) {
         return const PushTestResult(PushTestOutcome.registrationChanged);
       }
-      final all = _links();
-      final settings = _lastHostSettings;
-      final links = all
-          .where(
-            (link) =>
-                (hostId == null || hostId == link.hostId) &&
-                !state.disabledHostIds.contains(link.hostId) &&
-                settings?[link.hostId]?.prefs.pushWhenClosed == true,
-          )
+      final candidates = _links()
+          .where((link) => hostId == null || hostId == link.hostId)
           .toList();
-      if (links.isEmpty) {
-        if (hostId != null) {
-          return const PushTestResult(PushTestOutcome.registrationChanged);
-        }
-        if (all.isEmpty) {
-          return const PushTestResult(PushTestOutcome.noConnectedHost);
-        }
-        // Missing preferences cannot authorize a test or prove a switch is off.
-        final allDisabled = all.every(
-          (link) =>
-              state.disabledHostIds.contains(link.hostId) ||
-              settings?[link.hostId]?.prefs.pushWhenClosed == false,
-        );
+      if (candidates.isEmpty) {
         return PushTestResult(
-          allDisabled
+          hostId == null
+              ? PushTestOutcome.noConnectedHost
+              : PushTestOutcome.registrationChanged,
+        );
+      }
+      // Treat unknown, enabled and explicitly disabled as distinct states
+      // on the initial send and on a not_registered retry.
+      bool? enabled(PushHostLink link) {
+        if (state.disabledHostIds.contains(link.hostId)) return false;
+        return settings?[link.hostId]?.prefs.pushWhenClosed;
+      }
+
+      final links = candidates.where((link) => enabled(link) == true).toList();
+      if (links.isEmpty) {
+        if (candidates.any((link) => enabled(link) == null)) {
+          return const PushTestResult(PushTestOutcome.registrationUnavailable);
+        }
+        return PushTestResult(
+          hostId == null
               ? PushTestOutcome.noEnabledHost
-              : PushTestOutcome.registrationUnavailable,
+              : PushTestOutcome.registrationChanged,
         );
       }
       if (current.ticket == _refusedTicket && _refreshNeeded) {
@@ -1489,8 +1488,12 @@ class PushNotificationController extends Notifier<PushNotificationState> {
   ///
   /// A call while a sync runs queues one more pass and completes with it.
   @visibleForTesting
-  Future<void> syncNow() {
-    if (_disposed) return Future<void>.value();
+  Future<void> syncNow() => _syncWithSettings();
+
+  // Only a fresh read from the final sync pass can authorize a test.
+  // Background presence and notification context may use cached settings.
+  Future<Map<int, PushHostSettings>?> _syncWithSettings() {
+    if (_disposed) return Future.value();
     final running = _syncFuture;
     if (running != null) {
       _syncQueued = true;
@@ -1499,13 +1502,15 @@ class PushNotificationController extends Notifier<PushNotificationState> {
     return _syncFuture = _runSyncs();
   }
 
-  Future<void> _runSyncs() async {
+  Future<Map<int, PushHostSettings>?> _runSyncs() async {
+    Map<int, PushHostSettings>? fresh;
     try {
       do {
         _syncQueued = false;
         try {
-          await _sync();
+          fresh = await _sync();
         } on Object catch (error) {
+          fresh = null;
           _log.warning(
             _diagnosticsCategory,
             'sync_failed',
@@ -1513,12 +1518,13 @@ class PushNotificationController extends Notifier<PushNotificationState> {
           );
         }
       } while (_syncQueued && !_disposed);
+      return fresh;
     } finally {
       _syncFuture = null;
     }
   }
 
-  Future<void> _sync() async {
+  Future<Map<int, PushHostSettings>?> _sync() async {
     final links = _links();
     final liveKeys = {for (final link in links) _keyOf(link)};
     _registered.removeWhere((key, _) => !liveKeys.contains(key));
@@ -1580,17 +1586,15 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       if (pending.isEmpty) _pendingUnregister.remove(link.hostId);
     }
 
-    Map<int, PushHostSettings>? hostSettings;
+    Map<int, PushHostSettings>? fresh;
     try {
-      hostSettings = await _hostSettings();
-      _lastHostSettings = hostSettings;
+      fresh = await _hostSettings();
+      _lastHostSettings = fresh;
     } on Object {
-      // Registering from defaults would turn kinds and hosts back on; keep
-      // the last good read, and register nothing until there is one.
-      hostSettings = _lastHostSettings;
+      // A cached opt-in cannot authorize a new registration or a test.
     }
-    final canRegister = hostSettings != null;
-    hostSettings ??= const {};
+    final hostSettings =
+        fresh ?? _lastHostSettings ?? const <int, PushHostSettings>{};
     final configuredSessions = {
       for (final MapEntry(:key, :value) in hostSettings.entries)
         key: value.sessionName,
@@ -1625,14 +1629,18 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       if (state.disabledHostIds.contains(link.hostId)) continue;
       final key = _keyOf(link);
       if (_unsupported.containsKey(key)) continue;
-      final prefs =
-          hostSettings[link.hostId]?.prefs ?? const HostNotificationPrefs();
+      final prefs = hostSettings[link.hostId]?.prefs;
+      if (prefs == null || !prefs.pushWhenClosed) {
+        // A live connection can outlast its saved host.
+        _registered.remove(key);
+        continue;
+      }
       final events = _pushEventsFor(prefs);
       // The registration carries the host's notification kinds, so a change
       // to them registers again.
       final previous = _registered[key];
       final eventList = events.join(',');
-      if (canRegister &&
+      if (fresh != null &&
           (previous?.ticket != secrets.ticket ||
               previous?.events != eventList) &&
           registrants.contains(link.connectionId)) {
@@ -1663,6 +1671,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       _heartbeat?.cancel();
       _heartbeat = null;
     }
+    return fresh;
   }
 
   /// Stores what the phone needs to show a push while the app is not running

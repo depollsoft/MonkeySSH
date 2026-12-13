@@ -1125,6 +1125,125 @@ void registerDomainServicesPushPushNotificationServiceTests() {
       group('test registration snapshot on ${platform.name}', () {
         setUp(() => debugDefaultTargetPlatformOverride = platform);
         tearDown(() => debugDefaultTargetPlatformOverride = null);
+        test(
+          'cached opt-in cannot authorize a test after a read failure',
+          () async {
+            final link = _FakeLink(connectionId: 10, hostId: 1);
+            h.links.add(link);
+            await h.start();
+            await h.controller.enable();
+            await h.controller.syncNow();
+            expect(h.state.registeredHostIds, {1});
+            link.commands.clear();
+
+            // A change can reach storage before the host watcher reconciles.
+            h.hostPrefs[1] = const HostNotificationPrefs(pushWhenClosed: false);
+            h.hostSettingsFail = true;
+            final unknown = await h.controller.sendTestWithResult();
+            expect(unknown.outcome, PushTestOutcome.registrationUnavailable);
+            expect(unknown.hostId, isNull);
+            expect(link.types, isNot(contains('push_test_targeted')));
+
+            h.hostSettingsFail = false;
+            expect(
+              await h.controller.sendTest(),
+              PushTestOutcome.noEnabledHost,
+            );
+            expect(link.types, isNot(contains('push_register')));
+            h.hostPrefs[1] = const HostNotificationPrefs();
+            expect(await h.controller.sendTest(), PushTestOutcome.sent);
+            expect(h.gateway.ticketGeneration, 1);
+            h.expectLogsClean();
+          },
+        );
+
+        for (final withDisabled in [false, true]) {
+          test(
+            'a missing host cannot register (disabled peer: $withDisabled)',
+            () async {
+              final missing = _FakeLink(connectionId: 10, hostId: 1);
+              h.hostIds = () => [2];
+              h.links.add(missing);
+              if (withDisabled) {
+                h.hostPrefs[2] = const HostNotificationPrefs(
+                  pushWhenClosed: false,
+                );
+                h.links.add(_FakeLink(connectionId: 20, hostId: 2));
+              }
+              await h.start();
+              await h.controller.enable();
+              final result = await h.controller.sendTestWithResult();
+              expect(result.outcome, PushTestOutcome.registrationUnavailable);
+              expect(result.hostId, isNull);
+              for (final link in h.links) {
+                expect(link.types, isNot(contains('push_register')));
+                expect(link.types, isNot(contains('push_test_targeted')));
+              }
+
+              h.hostIds = () => [1, 2];
+              final recovered = await h.controller.sendTestWithResult();
+              expect(recovered.outcome, PushTestOutcome.sent);
+              expect(recovered.hostId, 1);
+              expect(h.gateway.ticketGeneration, 1);
+            },
+          );
+        }
+
+        test(
+          'a not_registered retry also requires readable settings',
+          () async {
+            final link = _FakeLink(connectionId: 10, hostId: 1)
+              ..testGate = Completer<void>()
+              ..testResults.add('not_registered');
+            h.links.add(link);
+            await h.start();
+            await h.controller.enable();
+            final sending = h.controller.sendTestWithResult();
+            await pumpEventQueue();
+            expect(link.types.last, 'push_test_targeted');
+            link.commands.clear();
+            h.hostSettingsFail = true;
+            link.testGate!.complete();
+            final result = await sending;
+            expect(result.outcome, PushTestOutcome.registrationUnavailable);
+            expect(result.hostId, isNull);
+            expect(link.types, isNot(contains('push_register')));
+            expect(link.types, isNot(contains('push_test_targeted')));
+            h.hostSettingsFail = false;
+            expect(await h.controller.sendTest(), PushTestOutcome.sent);
+          },
+        );
+
+        test(
+          'a failed queued pass cannot reuse the first pass for a test',
+          () async {
+            await h.start();
+            await h.controller.enable();
+            await h.controller.syncNow();
+            final link = _FakeLink(connectionId: 10, hostId: 1)
+              ..registerGate = Completer<void>();
+            h.links.add(link);
+            final first = h.controller.syncNow();
+            await pumpEventQueue();
+            expect(link.types, ['push_register']);
+            final sending = h.controller.sendTestWithResult();
+            h.hostSettingsFail = true;
+            link.registerGate!.complete();
+            await first;
+            expect(
+              (await sending).outcome,
+              PushTestOutcome.registrationUnavailable,
+            );
+            expect(link.types, isNot(contains('push_test_targeted')));
+            // Existing presence can continue with the cached preferences.
+            link.commands.clear();
+            h.controller.reportVisibility(foreground: true, viewedHostId: 1);
+            await h.controller.syncNow();
+            expect(link.types, contains('push_presence'));
+            expect(link.types, isNot(contains('push_register')));
+          },
+        );
+
         Future<void> rotate() async {
           h.gateway
             ..fid = 'rotated'
