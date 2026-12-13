@@ -106,6 +106,27 @@ class _FailingInstaller implements MonkeyMuxInstallerService {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
+class _PendingInstall implements MonkeyMuxInstallerService {
+  final attempts = <Completer<MonkeyMuxInstallation>>[];
+  final connectionIds = <int>[];
+
+  @override
+  Future<MonkeyMuxInstallation> ensureInstalled(
+    SshSession session, {
+    SshExecPriority priority = SshExecPriority.low,
+    MonkeyMuxInstallConfirmation? confirmInstall,
+    MonkeyMuxInstallation? Function()? reuseInstallation,
+  }) {
+    connectionIds.add(session.connectionId);
+    final attempt = Completer<MonkeyMuxInstallation>();
+    attempts.add(attempt);
+    return attempt.future;
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
 const _freeState = MonetizationState(
   billingAvailability: MonetizationBillingAvailability.available,
   entitlements: MonetizationEntitlements.free(),
@@ -151,6 +172,7 @@ void registerWidgetHostSetupChecklistTests() {
       required Host host,
       required Widget child,
       Map<int, int> connected = const {},
+      Map<int, int>? liveSessions,
       HostSetupProber? prober,
       Map<int, HostSetupProbeResult>? probes,
       MonkeyMuxInstallerService? installer,
@@ -163,7 +185,7 @@ void registerWidgetHostSetupChecklistTests() {
             allHostsProvider.overrideWith((ref) => Stream.value([host])),
             activeSessionsProvider.overrideWith(() => _Sessions(connected)),
             sshServiceProvider.overrideWithValue(
-              _FakeSshService(host.id, connected: connected),
+              _FakeSshService(host.id, connected: liveSessions ?? connected),
             ),
             monetizationStateProvider.overrideWith(
               (ref) => Stream.value(monetization),
@@ -282,6 +304,159 @@ void registerWidgetHostSetupChecklistTests() {
       expect(find.text('Open Agent Management'), findsOneWidget);
       expect(find.text('Open Agent Management (Pro)'), findsNothing);
     });
+
+    for (final pro in [false, true]) {
+      testWidgets('agent actions stay above optional key setup (pro=$pro)', (
+        tester,
+      ) async {
+        final host = _host();
+        await pump(
+          tester,
+          host: host,
+          connected: {7: host.id},
+          probes: {
+            host.id: const HostSetupProbeResult(
+              connectionId: 7,
+              monkeyMuxInstalled: true,
+              agentsDetected: false,
+            ),
+          },
+          monetization: pro
+              ? _freeState.copyWith(
+                  entitlements: const MonetizationEntitlements.pro(),
+                )
+              : _freeState,
+          child: HostSetupChecklistSheet(hostId: host.id, forAgentChat: true),
+        );
+        final divider = tester.getTopLeft(find.byType(Divider)).dy;
+        final stepBottom = tester.getBottomLeft(find.text('Coding agent')).dy;
+        final management = find.text(
+          pro ? 'Open Agent Management' : 'Open Agent Management (Pro)',
+        );
+        final check = find.text('Check again');
+        for (final action in [management, check]) {
+          expect(tester.getTopLeft(action).dy, greaterThan(stepBottom));
+          expect(tester.getBottomLeft(action).dy, lessThan(divider));
+        }
+        expect(
+          tester.getTopLeft(find.text('Set up SSH key (optional)')).dy,
+          greaterThan(divider),
+        );
+        expect(
+          find.ancestor(
+            of: pro ? management : check,
+            matching: find.byType(FilledButton),
+          ),
+          findsOneWidget,
+        );
+      });
+    }
+
+    for (final route in ['disconnected', 'replaced', 'selected replacement']) {
+      testWidgets('a pending install reports failure when SSH is $route', (
+        tester,
+      ) async {
+        final host = _host();
+        final live = {(route == 'selected replacement' ? 8 : 7): host.id};
+        final installer = _PendingInstall();
+        await pump(
+          tester,
+          host: host,
+          connected: {7: host.id},
+          liveSessions: live,
+          prober: HostSetupProber(
+            probeMonkeyMux: (_) async => false,
+            probeAgents: (_) async => true,
+          ),
+          installer: installer,
+          child: HostSetupChecklistSheet(hostId: host.id, forAgentChat: true),
+        );
+        final install = find.widgetWithText(FilledButton, 'Install MonkeyMux');
+        final container = ProviderScope.containerOf(tester.element(install));
+        final sessions =
+            container.read(activeSessionsProvider.notifier) as _Sessions;
+        await tester.tap(install);
+        await tester.pumpAndSettle();
+        expect(installer.connectionIds, [live.keys.single]);
+        live.clear();
+        if (route == 'disconnected') {
+          sessions.dropConnections();
+        } else {
+          live[8] = host.id;
+          sessions.reconnect(8, host.id);
+        }
+        await tester.pumpAndSettle();
+        installer.attempts.single.completeError(
+          const MonkeyMuxInstallException('Helper upload failed.'),
+        );
+        await tester.pumpAndSettle();
+        expect(find.textContaining('Helper upload failed.'), findsOneWidget);
+        if (route == 'disconnected') {
+          expect(find.textContaining('Reconnect'), findsOneWidget);
+          expect(install, findsNothing);
+          live[8] = host.id;
+          sessions.reconnect(8, host.id);
+          await tester.pumpAndSettle();
+          expect(find.textContaining('Helper upload failed.'), findsNothing);
+        } else {
+          expect(
+            find.textContaining('previous SSH connection'),
+            route == 'replaced' ? findsOneWidget : findsNothing,
+          );
+        }
+        if (route == 'replaced') {
+          // A later channel with the very same missing step is unrelated.
+          live
+            ..clear()
+            ..[9] = host.id;
+          sessions.reconnect(9, host.id);
+          await tester.pumpAndSettle();
+          expect(find.textContaining('Helper upload failed.'), findsNothing);
+        }
+        await tester.tap(install);
+        await tester.pumpAndSettle();
+        expect(installer.connectionIds.last, live.keys.single);
+        expect(find.textContaining('Helper upload failed.'), findsNothing);
+        installer.attempts.last.complete(
+          const MonkeyMuxInstallation(
+            executablePath: '/test',
+            platform: 'linux-amd64',
+            version: 'test',
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('Start Agent Chat'), findsOneWidget);
+        expect(find.textContaining('Helper upload failed.'), findsNothing);
+        expect(tester.takeException(), isNull);
+      });
+    }
+
+    testWidgets(
+      'the public step runner handles expected failures without a sheet',
+      (tester) async {
+        final host = _host();
+        await pump(
+          tester,
+          host: host,
+          connected: {7: host.id},
+          installer: _FailingInstaller(),
+          child: Consumer(
+            builder: (context, ref, _) => TextButton(
+              onPressed: () =>
+                  runHostSetupStep(context, ref, host, HostSetupStep.monkeyMux),
+              child: const Text('Install'),
+            ),
+          ),
+        );
+        await tester.tap(find.text('Install'));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        expect(
+          find.textContaining('Couldn’t install MonkeyMux'),
+          findsOneWidget,
+        );
+      },
+    );
 
     testWidgets('an SSH error while installing MonkeyMux is reported', (
       tester,

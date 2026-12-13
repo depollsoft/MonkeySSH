@@ -2698,6 +2698,86 @@ void main() {
     );
   }
 
+  testWidgets('attention count keeps a gap before the workspace chevron', (
+    tester,
+  ) async {
+    final db = AppDatabase.forTesting(NativeDatabase.memory());
+    addTearDown(db.close);
+    final session = _badgeSession()
+      ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+      ..remoteMuxSessionName = 'workspace';
+    final sessions = _MutableActiveSessionsNotifier(
+      initialConnections: [
+        _buildActiveConnection(
+          connectionId: 7,
+          hostId: 1,
+          remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+          remoteMuxSessionName: 'workspace',
+        ),
+      ],
+      initialSessions: [session],
+    );
+    final mux = MockMonkeyMuxService();
+    when(() => mux.watchWindowChanges(session, 'workspace'))
+        .thenAnswer((_) => _idleWindowChanges());
+    when(() => mux.listWindows(session, 'workspace')).thenAnswer(
+      (_) async => const [
+        TmuxWindow(id: '@1', index: 0, name: 'shell', isActive: true),
+        TmuxWindow(
+          id: '@2',
+          index: 1,
+          name: 'build',
+          isActive: false,
+          flags: '!',
+        ),
+      ],
+    );
+    final manager = FakeAcpSessionManager();
+    addTearDown(manager.dispose);
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(480, 800);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(
+      buildMobileHomeScreen(
+        db: db,
+        initialTab: HomeScreenTab.connections,
+        overrides: [
+          activeSessionsProvider.overrideWith(() => sessions),
+          allHostsProvider.overrideWith(
+            (ref) =>
+                Stream.value([_buildHost(id: 1, label: 'Alpha', sortOrder: 0)]),
+          ),
+          monetizationServiceProvider.overrideWithValue(
+            createMockMonetizationService(),
+          ),
+          monetizationStateProvider.overrideWith(
+            (ref) => Stream.value(freeMonetizationState),
+          ),
+          monkeyMuxServiceProvider.overrideWithValue(mux),
+          acpSessionManagerProvider.overrideWithValue(manager),
+        ],
+      ),
+    );
+    await tester.pumpAndSettle();
+    final count = find.byKey(const ValueKey('connection-attention-count'));
+    final row = find.ancestor(of: count, matching: find.byType(Row)).first;
+    final chevron = find.descendant(
+      of: row,
+      matching: find.byIcon(Icons.expand_more),
+    );
+    double gap() =>
+        tester.getTopLeft(chevron).dx - tester.getTopRight(count).dx;
+    // Leave exactly one pixel of free space in the original summary row.
+    tester.view.physicalSize = Size(480 - gap() + 1, 800);
+    await tester.pumpAndSettle();
+    expect(gap(), greaterThanOrEqualTo(4));
+    tester.view.physicalSize = const Size(320, 700);
+    await tester.pumpAndSettle();
+    expect(gap(), greaterThanOrEqualTo(4));
+    expect(tester.takeException(), isNull);
+  });
+
   for (final backend in [RemoteMuxBackend.tmux, RemoteMuxBackend.monkeyMux]) {
     testWidgets(
       '${backend.name} badge switches and closes using the stable window ID',

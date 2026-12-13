@@ -10,6 +10,20 @@ import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
 import 'package:monkeyssh/domain/services/host_setup_checklist_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 
+class _FailingChecklist extends HostSetupChecklistStore {
+  _FailingChecklist(super.settings);
+
+  bool unavailable = true;
+  int attempts = 0;
+
+  @override
+  Future<void> markDone(int hostId, Set<HostSetupStep> steps) async {
+    attempts++;
+    if (unavailable) throw StateError('Checklist storage unavailable');
+    await super.markDone(hostId, steps);
+  }
+}
+
 /// Registers tests from acp_recent_sessions_service_test.dart.
 void registerDomainServicesAcpRecentSessionsServiceTests() {
   group('acp_recent_sessions_service', () {
@@ -103,6 +117,66 @@ void registerDomainServicesAcpRecentSessionsServiceTests() {
       expect(saved[1]?.done, {HostSetupStep.agents, HostSetupStep.agentSignIn});
       expect(saved[2]?.done, {HostSetupStep.agentSignIn});
       expect(saved[3]?.done, {HostSetupStep.agentSignIn});
+    });
+
+    test(
+      'a settings import resets remembered hosts without recreating recents',
+      () async {
+        final container = ProviderContainer(
+          overrides: [settingsServiceProvider.overrideWithValue(settings)],
+        );
+        addTearDown(container.dispose);
+        final recents = container.read(acpRecentSessionsServiceProvider);
+        final store = container.read(hostSetupChecklistStoreProvider);
+        await settings.preload();
+        await recents.record(ref(1, 'before'));
+        expect(
+          (await store.load())[1]?.done,
+          contains(HostSetupStep.agentSignIn),
+        );
+
+        // Import writes behind the active service's cache and invalidates its
+        // generation. The same numeric host ID can now be a different host.
+        final imported = SettingsService(database);
+        await imported.delete(SettingKeys.hostSetupChecklist);
+        await imported.delete(SettingKeys.acpRecentSessions);
+        container.invalidate(settingsGenerationProvider);
+        await container.pump();
+        expect(container.read(acpRecentSessionsServiceProvider), same(recents));
+        expect(await store.load(), isEmpty);
+        await recents.record(ref(1, 'after'));
+        expect(
+          (await store.load())[1]?.done,
+          contains(HostSetupStep.agentSignIn),
+        );
+        expect((await recents.list()).single.acpSessionId, 'after');
+      },
+    );
+
+    test('checklist write failures do not lose recents or block deletion and can retry', () async {
+      final store = _FailingChecklist(settings);
+      final container = ProviderContainer(
+        overrides: [
+          settingsServiceProvider.overrideWithValue(settings),
+          hostSetupChecklistStoreProvider.overrideWithValue(store),
+        ],
+      );
+      addTearDown(container.dispose);
+      final recents = container.read(acpRecentSessionsServiceProvider);
+      final first = ref(1, 'first');
+      await recents.record(first);
+      expect((await recents.list()).single.key, first.key);
+      await recents.remove(first.key);
+      expect(await recents.list(), isEmpty);
+      expect(store.attempts, 2);
+      store.unavailable = false;
+      await recents.record(ref(1, 'second'));
+      expect(store.attempts, 3);
+      expect(
+        (await store.load())[1]?.done,
+        contains(HostSetupStep.agentSignIn),
+      );
+      expect((await recents.list()).single.acpSessionId, 'second');
     });
 
     test('bounds the retained list', () async {

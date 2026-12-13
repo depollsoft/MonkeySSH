@@ -3635,19 +3635,21 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
                 children: [
                   _buildMuxSummaryIcon(theme),
                   const SizedBox(width: 4),
-                  Text(
-                    _badge.sessionName != null
-                        ? '${_badge.sessionName} · $totalWindowCount windows'
-                        : '${_badge.muxBackend.label} · $totalWindowCount windows',
-                    style: theme.textTheme.labelSmall?.copyWith(
-                      color: theme.colorScheme.onSurfaceVariant,
+                  Expanded(
+                    child: Text(
+                      _badge.sessionName != null
+                          ? '${_badge.sessionName} · $totalWindowCount windows'
+                          : '${_badge.muxBackend.label} · $totalWindowCount windows',
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
                     ),
                   ),
                   if (alerts.isNotEmpty) ...[
                     const SizedBox(width: 6),
                     _buildAttentionCount(theme, alerts),
+                    const SizedBox(width: FluttyTheme.spacingXs),
                   ],
-                  const Spacer(),
                   Icon(
                     _expanded ? Icons.expand_less : Icons.expand_more,
                     size: 16,

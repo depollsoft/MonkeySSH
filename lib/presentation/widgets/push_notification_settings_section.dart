@@ -33,15 +33,30 @@ class PushNotificationSettingsSection extends ConsumerWidget {
     final state = ref.watch(pushNotificationControllerProvider);
     final controller = ref.read(pushNotificationControllerProvider.notifier);
     final theme = Theme.of(context);
-    // Keep usable text width beside the switch on small, scaled displays.
-    final compact =
-        MediaQuery.sizeOf(context).width <
-        MediaQuery.textScalerOf(context).scale(360);
-    final hostInset = compact ? FluttyTheme.spacingMd : 72.0;
     final hosts = state.enabled
         ? ref.watch(allHostsProvider).asData?.value ?? const <Host>[]
         : const <Host>[];
 
+    return LayoutBuilder(
+      builder: (context, constraints) => _content(
+        theme,
+        state,
+        controller,
+        hosts,
+        compact:
+            constraints.maxWidth < MediaQuery.textScalerOf(context).scale(360),
+      ),
+    );
+  }
+
+  Widget _content(
+    ThemeData theme,
+    PushNotificationState state,
+    PushNotificationController controller,
+    List<Host> hosts, {
+    required bool compact,
+  }) {
+    final hostInset = compact ? FluttyTheme.spacingMd : 72.0;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -71,6 +86,9 @@ class PushNotificationSettingsSection extends ConsumerWidget {
           ),
         SwitchListTile(
           key: const ValueKey('push-settings-enabled'),
+          contentPadding: const EdgeInsets.symmetric(
+            horizontal: FluttyTheme.spacingMd,
+          ),
           secondary: compact
               ? null
               : const Icon(Icons.notifications_active_outlined),
@@ -84,7 +102,7 @@ class PushNotificationSettingsSection extends ConsumerWidget {
                 ),
         ),
         if (state.failure case final failure? when !state.enabled)
-          _FailureNote(failure: failure),
+          _FailureNote(failure: failure, compact: compact),
         if (state.enabled) ...[
           if (embedded)
             Divider(
@@ -137,7 +155,11 @@ class PushNotificationSettingsSection extends ConsumerWidget {
               indent: 16,
               color: theme.colorScheme.outlineVariant,
             ),
-          _SendTestTile(enabled: !state.busy, controller: controller),
+          _SendTestTile(
+            enabled: !state.busy,
+            controller: controller,
+            compact: compact,
+          ),
         ],
       ],
     );
@@ -156,7 +178,13 @@ class PushNotificationSettingsSection extends ConsumerWidget {
 
 /// "Send test notification", disabled while a test is on its way.
 class _SendTestTile extends StatefulWidget {
-  const _SendTestTile({required this.enabled, required this.controller});
+  const _SendTestTile({
+    required this.enabled,
+    required this.controller,
+    required this.compact,
+  });
+
+  final bool compact;
 
   final bool enabled;
   final PushNotificationController controller;
@@ -188,7 +216,10 @@ class _SendTestTileState extends State<_SendTestTile> {
   @override
   Widget build(BuildContext context) => ListTile(
     key: const ValueKey('push-settings-test'),
-    leading: const Icon(Icons.send_outlined),
+    contentPadding: const EdgeInsets.symmetric(
+      horizontal: FluttyTheme.spacingMd,
+    ),
+    leading: widget.compact ? null : const Icon(Icons.send_outlined),
     title: const Text('Send test notification'),
     subtitle: Text(
       _sending
@@ -253,28 +284,32 @@ String pushSetupFailureMessage(PushSetupFailure failure) => switch (failure) {
 };
 
 class _FailureNote extends StatelessWidget {
-  const _FailureNote({required this.failure});
+  const _FailureNote({required this.failure, required this.compact});
+
+  final bool compact;
 
   final PushSetupFailure failure;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final icon = Icon(
+      Icons.error_outline,
+      size: 18,
+      color: theme.colorScheme.error,
+      semanticLabel: 'Error',
+    );
     return Padding(
-      padding: const EdgeInsetsDirectional.fromSTEB(72, 0, 16, 12),
+      padding: EdgeInsetsDirectional.fromSTEB(
+        compact ? FluttyTheme.spacingMd : 72,
+        0,
+        16,
+        12,
+      ),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Padding(
-            padding: const EdgeInsets.only(top: 1),
-            child: Icon(
-              Icons.error_outline,
-              size: 18,
-              color: theme.colorScheme.error,
-              semanticLabel: 'Error',
-            ),
-          ),
-          const SizedBox(width: 8),
+          if (!compact) ...[icon, const SizedBox(width: FluttyTheme.spacingSm)],
           Expanded(
             child: Text(
               pushSetupFailureMessage(failure),
@@ -283,6 +318,7 @@ class _FailureNote extends StatelessWidget {
               ),
             ),
           ),
+          if (compact) ...[const SizedBox(width: FluttyTheme.spacingSm), icon],
         ],
       ),
     );
