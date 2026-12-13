@@ -127,6 +127,9 @@ type agentSessionSpec struct {
 	resumeArgPatterns []*regexp.Regexp
 	// fileBacked agents write sessions as files MonkeyMux watches and binds.
 	fileBacked bool
+	// exactOwnershipOnly skips the pre-launch snapshot for stores that never
+	// infer ownership from a newly created file in the same directory.
+	exactOwnershipOnly bool
 	// existsInStore checks whether a provisional assigned session id has been
 	// persisted on disk under home.
 	existsInStore func(home, id string) bool
@@ -308,6 +311,7 @@ func init() {
 				sessionIDPattern:    agentIdentityUUIDPattern,
 				resumeArgPatterns:   []*regexp.Regexp{resumeFlagArgumentPattern},
 				fileBacked:          true,
+				exactOwnershipOnly:  true,
 				existsInStore:       copilotSessionExistsInStore,
 				readCandidates:      readCopilotSessionCandidates,
 				readExactCandidates: readCopilotSessionCandidates,

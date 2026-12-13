@@ -78,6 +78,7 @@ class DelayedPreference extends Preference {
 
 class Reader extends Fake implements AgentManagementService {
   int calls = 0;
+  int? resetCredits;
   final requestedTools = <AgentLaunchTool>[];
   DateTime now = DateTime.utc(2026, 9, 8);
   Completer<AgentUsage?>? pending;
@@ -91,6 +92,7 @@ class Reader extends Fake implements AgentManagementService {
     SshSession session,
     AgentLaunchTool tool, {
     bool Function()? shouldContinue,
+    bool forceRefresh = false,
   }) async {
     calls++;
     requestedTools.add(tool);
@@ -98,6 +100,8 @@ class Reader extends Fake implements AgentManagementService {
     if (pending != null) return pending!.future;
     return AgentUsage(
       status: status,
+      resetCredits: resetCredits,
+      resetKey: resetCredits == null ? null : 'preview',
       checkedAt: now,
       retryAt: retryAt,
       windows:
@@ -376,6 +380,36 @@ void registerWidgetAgentUsageRingsTests() {
       await tester.pumpAndSettle();
       return ProviderScope.containerOf(tester.element(find.byType(Scaffold)));
     }
+
+    testWidgets('depleted usage rings alone never prompt for a reset', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(400, 850);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final reader = Reader()
+        ..resetCredits = 1
+        ..reportedWindows = const [
+          AgentUsageWindow(label: 'Weekly', usedPercent: 100),
+        ];
+      await pumpIcon(
+        tester,
+        reader,
+        Billing(true),
+        Preference(true),
+        body: AgentUsageRingIcon(
+          session: Session(),
+          tool: AgentLaunchTool.codex,
+          child: const Icon(Icons.code),
+        ),
+      );
+      expect(find.byType(SplitUsageRing), findsOneWidget);
+      expect(find.text('Review'), findsNothing);
+      expect(find.textContaining('reset available'), findsNothing);
+      await tester.pump(const Duration(minutes: 5));
+      await tester.pumpAndSettle();
+      expect(find.text('Review'), findsNothing);
+    });
 
     testWidgets('Pi rings follow provider changes and hide while unknown', (
       tester,

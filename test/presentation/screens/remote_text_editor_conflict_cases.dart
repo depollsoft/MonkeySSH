@@ -134,6 +134,79 @@ bool _editorIsEditable(WidgetTester tester) =>
 void registerPresentationScreensRemoteTextEditorConflictTests() {
   group('remote_text_editor_conflict', () {
     group('remote editor save conflicts', () {
+      testWidgets('large files keep edits across pages and save all the text', (
+        tester,
+      ) async {
+        final host = _FakeHost();
+        final harness = _EditorHarness(host);
+        addTearDown(harness.controller.dispose);
+        // Include CRLF and a supplementary character across a long-line split.
+        final lines = 'log line\r\n' * 13000;
+        final longLine = 'x' * (128 * 1024 - 1);
+        final original = '$lines$longLine🐒${'y' * (1024 * 1024)}';
+        harness.controller.text = original;
+        await tester.pumpWidget(harness.build());
+        await tester.tap(find.text('Open editor'));
+        await tester.pumpAndSettle();
+
+        final first = harness.controller.text;
+        expect(first.length, lessThan(256 * 1024));
+        expect(first.endsWith('\r\n'), isTrue);
+        await tester.enterText(find.byType(TextField), 'intro\n$first');
+        await tester.tap(findTooltip('Next page'));
+        await tester.pumpAndSettle();
+        expect(find.text('Line 13002, Column 1'), findsOneWidget);
+        final second = harness.controller.text;
+        expect(second, longLine);
+        await tester.enterText(find.byType(TextField), 'edit$second');
+        await tester.tap(findTooltip('Next page'));
+        await tester.pumpAndSettle();
+        expect(harness.controller.text.startsWith('🐒'), isTrue);
+        await tester.tap(findTooltip('Close editor'));
+        await tester.pumpAndSettle();
+        expect(find.text('Discard changes?'), findsOneWidget);
+        await tester.tap(find.text('Keep editing'));
+        await tester.pumpAndSettle();
+        await tester.tap(findTooltip('Previous page'));
+        await tester.pumpAndSettle();
+        expect(harness.controller.text, 'edit$second');
+
+        await _save(tester);
+        expect(
+          host.saved.single,
+          'intro\n${first}edit${original.substring(first.length)}',
+        );
+        expect(harness.result, isTrue);
+      });
+
+      testWidgets(
+        'reload paginates a larger host version and saves the entire copy',
+        (tester) async {
+          final host = _FakeHost()
+            ..change = RemoteFileChange.modified
+            ..hostText = 'some text\n' * 110000;
+          final harness = await _openEditor(tester, host, edit: null);
+          await _save(tester);
+          await tester.tap(find.text('Reload from host'));
+          await tester.pumpAndSettle();
+          // Let the reload snackbar clear the page controls.
+          await tester.pump(const Duration(seconds: 5));
+          await tester.pumpAndSettle();
+          await tester.tap(findTooltip('Go to page'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Page 3'));
+          await tester.pumpAndSettle();
+          expect(find.text('Page 3 of 9'), findsOneWidget);
+          expect(harness.controller.text.length, lessThan(256 * 1024));
+          host.change = RemoteFileChange.modified;
+          await _save(tester);
+          await tester.tap(find.text('Save as a copy'));
+          await tester.pumpAndSettle();
+          expect(host.copies.single, host.hostText);
+          expect(harness.result, isA<RemoteEditorSavedCopy>());
+        },
+      );
+
       testWidgets('an unchanged file saves without asking', (tester) async {
         final host = _FakeHost();
         final harness = await _openEditor(tester, host);

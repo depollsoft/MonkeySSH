@@ -262,6 +262,8 @@ jobs:
     name: Validate Build Inputs
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    outputs:
+      signed-preview-key: ${{ steps.preview-cache.outputs.hit == 'true' && steps.preview-inputs.outputs.key || '' }}
     env:
       BUILD_FLAVOR: ${{ inputs.flavor }}
       BUILD_NAME: ${{ inputs.build-name }}
@@ -289,6 +291,56 @@ jobs:
             exit 1
           fi
 
+      # A preview can reuse already-signed releases, never sign PR code.
+      # Compare the two original parents, not the merged tree (a stale PR
+      # head can still bundle an older helper than the merge commit).
+      - name: Fetch preview and main helper inputs
+        id: preview-checkout
+        if: >-
+          github.event_name == 'pull_request' && github.base_ref == 'main' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          inputs.source-ref == github.event.pull_request.head.sha &&
+          inputs.flavor == 'private' && vars.MONKEYMUX_DEVELOPER_ID == 'true'
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          sparse-checkout: |
+            remote/monkeymux
+            scripts
+
+      - name: Compare preview helper inputs with main
+        id: preview-inputs
+        if: steps.preview-checkout.outcome == 'success'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          SIGNER_HASH: ${{ hashFiles('scripts/sign_monkeymux_assets.py') }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$SIGNER_HASH" ]] ||
+             ! git diff --quiet "$BASE_SHA" "$SOURCE_REF" -- scripts/sign_monkeymux_assets.py; then
+            exit 0
+          fi
+          fingerprint() {
+            local dir
+            dir="$(mktemp -d)"
+            git archive "$1" remote/monkeymux scripts | tar -x -C "$dir"
+            bash "$dir/scripts/build_monkeymux_assets.sh" --print-fingerprint
+          }
+          base="$(fingerprint "$BASE_SHA")"
+          if [[ "$base" =~ ^[a-f0-9]{64}$ && "$base" == "$(fingerprint "$SOURCE_REF")" ]]; then
+            echo "key=monkeymux-developer-id-v1-$base-$SIGNER_HASH" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check for signed Mac helpers on main
+        id: preview-cache
+        if: steps.preview-inputs.outputs.key != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIGNED_KEY: ${{ steps.preview-inputs.outputs.key }}
+        run: python3 scripts/ci_cache_probe.py --check-key "$SIGNED_KEY"
+
   # Source builds need the six ignored MonkeyMux payloads. Build them once for
   # the requested source ref and share the exact bytes between Android and iOS.
   # Skip this job when every requested platform reuses a prebuilt package
@@ -300,7 +352,8 @@ jobs:
       !inputs.monkeymux-assets-reuse-existing &&
       ((inputs.build-android && inputs.android-reuse-aab-artifact-name == '') ||
        (inputs.build-ios && inputs.ios-reuse-ipa-artifact-name == ''))
-    runs-on: ubicloud-standard-4
+    # Use Apple's verifier on a Mac only for a matching signed cache entry.
+    runs-on: ${{ needs.validate-build-inputs.outputs.signed-preview-key != '' && 'macos-26' || 'ubicloud-standard-4' }}
     timeout-minutes: 10
     outputs:
       android-source-sha: ${{ inputs.android-reuse-source-sha || steps.source-sha.outputs.value }}
@@ -350,7 +403,7 @@ jobs:
         uses: actions/cache/restore@v6.1.0
         with:
           path: assets/monkeymux/
-          key: monkeymux-assets-v1-${{ runner.os }}-${{ steps.monkeymux-fingerprint.outputs.value }}
+          key: monkeymux-assets-v1-Linux-${{ steps.monkeymux-fingerprint.outputs.value }}
 
       - name: Check cached MonkeyMux assets
         id: monkeymux-ready
@@ -382,6 +435,25 @@ jobs:
       - name: Build assets
         if: steps.monkeymux-ready.outputs.ready != 'true'
         run: scripts/build_monkeymux_assets.sh
+
+      - name: Restore exact signed preview helpers
+        id: signed-preview
+        if: >-
+          needs.validate-build-inputs.outputs.signed-preview-key != '' &&
+          needs.validate-build-inputs.outputs.signed-preview-key ==
+          format('monkeymux-developer-id-v1-{0}-{1}', steps.monkeymux-fingerprint.outputs.value, hashFiles('scripts/sign_monkeymux_assets.py'))
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ${{ runner.temp }}/signed-monkeymux
+          key: ${{ needs.validate-build-inputs.outputs.signed-preview-key }}
+
+      - name: Verify and package signed preview helpers
+        if: steps.signed-preview.outputs.cache-hit == 'true'
+        run: python3 scripts/sign_monkeymux_assets.py "$RUNNER_TEMP/signed-monkeymux" --reuse
+
+      - name: Report preview without a matching signed helper
+        if: github.event_name == 'pull_request' && steps.signed-preview.outputs.cache-hit != 'true'
+        run: echo "::notice::Using versioned preview helpers. No exact signed MonkeyMux cache hit from main."
 
       - name: Upload assets
         uses: actions/upload-artifact@v7.0.2

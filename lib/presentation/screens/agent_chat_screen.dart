@@ -27,6 +27,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../app/theme.dart';
+import '../../domain/models/acp_active_model.dart';
 import '../../domain/models/acp_attachment.dart';
 import '../../domain/models/acp_authentication.dart';
 import '../../domain/models/acp_background_work.dart'
@@ -123,6 +124,7 @@ import '../widgets/acp_tool_chrome.dart'
 import '../widgets/acp_transcript_export_sheet.dart';
 import '../widgets/acp_transcript_search_bar.dart';
 import '../widgets/acp_unread_digest_bar.dart';
+import '../widgets/acp_usage_reset_banner.dart';
 import '../widgets/acp_writer_lease_banner.dart';
 import '../widgets/agent_outdated_restart_banner.dart';
 import '../widgets/ai_session_picker.dart';
@@ -283,6 +285,7 @@ class AgentChatScreen extends ConsumerStatefulWidget {
     this.attachmentActionsBuilder,
     this.composerFocusController,
     this.embedded = false,
+    this.connectionId,
     this.connectOnMount = true,
     this.preferredFontSize,
     this.preferredFontFamily,
@@ -324,6 +327,9 @@ class AgentChatScreen extends ConsumerStatefulWidget {
 
   /// Lets the containing terminal shell control the native composer keyboard.
   final AcpComposerFocusController? composerFocusController;
+
+  /// Originating SSH connection for an embedded chat.
+  final int? connectionId;
 
   /// Whether the conversation replaces a terminal viewport inside its shell.
   final bool embedded;
@@ -468,6 +474,17 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   AcpProviderChatState? _providerChatState;
   late final AcpUnreadVisit _unread;
   AcpSessionState? _lastSession;
+  ({
+    AcpSessionError error,
+    SshSession connection,
+    DateTime at,
+    Object revision,
+    String? model,
+  })?
+  _usageFailure;
+  Object? _reviewingUsage;
+  bool _usageTickerEnabled = true;
+
   List<ui.AcpTimelineEntry>? _lastEntries;
   domain.AcpTimeline? _forkPointsTimeline;
   Map<String, List<AcpForkPoint>> _forkPoints = const {};
@@ -687,6 +704,13 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   void didChangeDependencies() {
     super.didChangeDependencies();
     _route = ModalRoute.of(context);
+    _usageTickerEnabled = TickerMode.valuesOf(context).enabled;
+    // A covered chat must forget the failed turn. Its own confirmation is
+    // the one overlay that needs to retain the exact offer being reviewed.
+    if ((!_isOnScreen() || !_usageTickerEnabled) &&
+        !identical(_usageFailure?.revision, _reviewingUsage)) {
+      _usageFailure = null;
+    }
   }
 
   /// Lets the composers that sent the returned prompts claim them first,
@@ -1078,6 +1102,10 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.paused) {
+      if (_usageFailure != null) setState(() => _usageFailure = null);
+    }
     if (state != AppLifecycleState.resumed || !_isOnScreen()) return;
     final session = _lastSession;
     if (session == null ||
@@ -2209,6 +2237,42 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
           if (widget.embedded) widget.onEmbeddedSetupRemoved?.call();
         }
       }
+      // Only a newly failed turn in this visible chat can prompt. Reopening
+      // history, model changes and fresh ring snapshots must not re-offer it.
+      final selectionChanged =
+          (_usageFailure != null || session?.error?.resetTarget != null) &&
+          _selectedUsageModel(previousSession) != _selectedUsageModel(session);
+      if (selectionChanged ||
+          previousSession?.key != session?.key ||
+          previousSession?.activeModel != session?.activeModel ||
+          !identical(_usageFailure?.error, session?.error)) {
+        _usageFailure = null;
+      }
+      if (session != null &&
+          previousSession?.key == session.key &&
+          // The rejected turn may roll activeModel back in this very
+          // update. The actual selection must still match the failed turn.
+          session.error?.resetTarget != null &&
+          !selectionChanged &&
+          _usageTickerEnabled &&
+          session.promptStatus == AcpPromptStatus.idle &&
+          (!identical(previousSession?.error, session.error) ||
+              previousSession?.promptStatus != AcpPromptStatus.idle) &&
+          _isOnScreen() &&
+          (WidgetsBinding.instance.lifecycleState == null ||
+              WidgetsBinding.instance.lifecycleState ==
+                  AppLifecycleState.resumed)) {
+        final origin = _usageConnection();
+        if (origin != null && origin.hostId == session.key.hostId) {
+          _usageFailure = (
+            error: session.error!,
+            connection: origin,
+            at: DateTime.now(),
+            revision: Object(),
+            model: _selectedUsageModel(session),
+          );
+        }
+      }
       _composer.updateSession(session);
       _syncClientCommands();
       _syncSwitchAgents(session);
@@ -2649,6 +2713,24 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                                 text: 'handing off to $agent',
                                 gutter: gutter,
                               ),
+                            // Search can temporarily cover the offer. Keep its
+                            // single recheck and expiry tied to the failed turn.
+                            if (_usageFailure case final failure?)
+                              Offstage(
+                                key: ObjectKey(failure.revision),
+                                offstage:
+                                    !composerVisible ||
+                                    _search.isOpen ||
+                                    hasVisiblePendingCard ||
+                                    hasTerminalDisconnect ||
+                                    session.remoteWriter != null ||
+                                    !session.attached ||
+                                    session.status !=
+                                        AcpConnectionStatus.ready ||
+                                    session.promptStatus !=
+                                        AcpPromptStatus.idle,
+                                child: _buildUsageReset(session, gutter),
+                              ),
                             if (_outdatedRestartOffer(session) case final offer?
                                 when composerVisible &&
                                     !_search.isOpen &&
@@ -3033,6 +3115,62 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
           ),
         _buildOverflowMenu(session),
       ],
+    );
+  }
+
+  // activeModel describes the last turn. The picker can already point at
+  // another model even while that turn's error is still in session state.
+  String? _selectedUsageModel(AcpSessionState? session) => session == null
+      ? null
+      : resolveAcpSessionModel(
+          providerId: session.key.providerId,
+          configOptions: session.configOptions,
+          modelState: session.modelState,
+        )?.id;
+
+  SshSession? _usageConnection() {
+    final ssh = ref.read(sshServiceProvider);
+    return widget.connectionId == null
+        ? ssh.getSessionsForHost(_key.hostId).singleOrNull
+        : ssh.getSession(widget.connectionId!);
+  }
+
+  Widget? _buildUsageReset(AcpSessionState session, double gutter) {
+    final failure = _usageFailure;
+    final target = failure?.error.resetTarget;
+    if (failure == null ||
+        target == null ||
+        !identical(failure.error, session.error) ||
+        !identical(failure.connection, _usageConnection())) {
+      return null;
+    }
+    return Padding(
+      padding: EdgeInsets.symmetric(horizontal: gutter + FluttyTheme.spacingSm),
+      child: AcpUsageResetBanner(
+        key: ObjectKey(failure.revision),
+        onReviewing: (reviewing) {
+          if (reviewing) {
+            _reviewingUsage = failure.revision;
+          } else if (identical(_reviewingUsage, failure.revision)) {
+            _reviewingUsage = null;
+          }
+        },
+        failedAt: failure.at,
+        session: failure.connection,
+        target: target,
+        isCurrent: () =>
+            _isOnScreen() &&
+            _usageTickerEnabled &&
+            session.key == _key &&
+            identical(_usageFailure?.revision, failure.revision) &&
+            _selectedUsageModel(_lastSession) == failure.model &&
+            identical(_usageConnection(), failure.connection),
+        onDismiss: () {
+          if (mounted && identical(_usageFailure?.revision, failure.revision)) {
+            setState(() => _usageFailure = null);
+          }
+        },
+      ),
     );
   }
 
