@@ -189,6 +189,73 @@ void registerDomainServicesAcpSessionManagerElicitationTests() {
       expect(entries.whereType<AcpMessageEntry>(), isEmpty);
     });
 
+    test('the open chat borrows a question while the resumed chat keeps the answer', () async {
+      final key = await start();
+      final agent = connector.agents[key.bridgeId]!..holdSetup = true;
+      final resuming = manager.resumeSessionInPlace(
+        key,
+        acpSessionId: 'stored',
+      );
+      await _pump();
+      expect(agent.heldSetupId, isNotNull);
+      agent.request('borrowed', 'elicitation/create', {
+        ..._form,
+        'sessionId': 'stored',
+      });
+      await _pump();
+      await manager.acceptElicitation(
+        key,
+        stateOf(key).pendingElicitations.single.requestKey,
+        content: {'strategy': 'safe'},
+      );
+      expect(stateOf(key).timeline.entries, isEmpty);
+      agent.releaseSetup();
+      final resumed = (await resuming as AcpSessionLaunchStarted).key;
+      final answer = stateOf(resumed).timeline.entries
+          .whereType<AcpQuestionResponseEntry>()
+          .single;
+      expect(answer.answers.single.answer, 'safe');
+    });
+
+    test(
+      'a legacy interaction answer follows the parent of its requesting tool',
+      () async {
+        final key = await start();
+        const id = 'interaction_1';
+        connector.agents[key.bridgeId]!
+          ..notify('session/update', {
+            'sessionId': key.acpSessionId,
+            'update': {
+              'sessionUpdate': 'tool_call',
+              'toolCallId': id,
+              'title': 'Which target?',
+              '_meta': {
+                'claudeCode': {'parentToolUseId': 'launch'},
+              },
+            },
+          })
+          ..request('pick', 'session/request_permission', {
+            'sessionId': key.acpSessionId,
+            'toolCall': {'toolCallId': id, 'title': 'Which target?'},
+            'options': [
+              {'optionId': 'a', 'name': 'Staging', 'kind': 'allow_once'},
+            ],
+          });
+        await _pump();
+        final pending = stateOf(key).pendingPermissions.single;
+        await manager.respondToPermission(key, pending.requestKey, 'a');
+        final entries = stateOf(key).timeline.entries;
+        expect(
+          entries.whereType<AcpToolCallEntry>().single.parentToolCallId,
+          'launch',
+        );
+        expect(
+          entries.whereType<AcpQuestionResponseEntry>().single.parentToolCallId,
+          'launch',
+        );
+      },
+    );
+
     test('an invalid form leaves no answer and can be retried', () async {
       final key = await start();
       connector.agents[key.bridgeId]!.request('form', 'elicitation/create', {

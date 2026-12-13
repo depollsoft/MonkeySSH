@@ -337,7 +337,8 @@ bool acpChangedSince(
   if (_isNewError(marker, sessionErrorFingerprint)) return true;
   return timeline.entries.any(
     (entry) =>
-        entry.order > marker.newestOrder ||
+        (entry is! d.AcpQuestionResponseEntry &&
+            entry.order > marker.newestOrder) ||
         (entry is d.AcpToolCallEntry &&
             _isTerminal(entry.status) &&
             marker.runningToolIds.contains(entry.toolCallId)) ||
@@ -587,6 +588,8 @@ AcpUnreadState? computeAcpUnreadState({
   final newIds = <String>{};
   final finishedIds = <String>{};
   for (final entry in domainEntries) {
+    // Filter our own answers before grouping, including nested replies.
+    if (entry is d.AcpQuestionResponseEntry) continue;
     // A message that kept streaming is unread from its start. In a rebuilt
     // timeline only the relocated last seen entry can be compared.
     final seenOrder = sameSource
@@ -649,8 +652,6 @@ final class _DigestCounter {
   /// is new or a tool call that finished while the user was away.
   (bool, bool) visitTopLevel(AcpTimelineEntry entry) {
     switch (entry) {
-      case AcpQuestionResponseEntry():
-        return (false, false);
       case AcpUserPromptEntry():
         _repliedThisTurn = false;
         return (newIds.contains(entry.id), false);
@@ -672,7 +673,8 @@ final class _DigestCounter {
           anyFinished = anyFinished || isFinished;
         }
         return (anyNew, anyFinished);
-      case AcpToolCallEntry() ||
+      case AcpQuestionResponseEntry() ||
+          AcpToolCallEntry() ||
           AcpThoughtEntry() ||
           AcpPlanEntry() ||
           AcpUsageEntry() ||

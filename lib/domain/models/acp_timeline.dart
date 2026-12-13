@@ -826,7 +826,7 @@ final class AcpQuestionResponseEntry extends AcpTimelineEntry {
     required this.order,
     required this.sentAt,
     required List<AcpQuestionAnswer> answers,
-    this.childSessionId,
+    this.parentToolCallId,
   }) : answers = List.unmodifiable(answers);
 
   @override
@@ -835,8 +835,8 @@ final class AcpQuestionResponseEntry extends AcpTimelineEntry {
   /// When the response was sent.
   final DateTime sentAt;
 
-  /// The child that asked, or null for the root conversation.
-  final String? childSessionId;
+  /// The launching tool or standard child group, as on the requesting tool.
+  final String? parentToolCallId;
 
   /// Only the questions answered in this submission.
   final List<AcpQuestionAnswer> answers;
@@ -1449,7 +1449,7 @@ int approximateTimelineEntryBytes(AcpTimelineEntry entry) => switch (entry) {
         entry.id.length +
         (entry.scope?.length ?? 0),
   AcpQuestionResponseEntry() =>
-    _utf8ByteLength(entry.childSessionId ?? '') +
+    _utf8ByteLength(entry.parentToolCallId ?? '') +
         entry.answers.fold<int>(
           0,
           (bytes, item) =>
@@ -1679,6 +1679,8 @@ class AcpTimelineBuilder {
   final bool _recordTimestamps;
   final _queuedPrompts = <String, AcpMessageEntry>{};
   int _nextOrder = 0;
+  // Avoid scanning the history for local answers during ordinary replays.
+  int _lastResponseOrder = -1;
   int _nextActivityUpdateSequence = 0;
   int _legacyPlanUpdateSequence = 0;
   final _openMessages = <String?, ({int index, int order, bool plain})>{};
@@ -1800,12 +1802,22 @@ class AcpTimelineBuilder {
   void appendQuestionResponse(
     List<AcpQuestionAnswer> answers, {
     String? childSessionId,
+    String? toolCallId,
+    String? parentToolCallId,
   }) {
     if (answers.isEmpty) return;
+    // A legacy subagent shares the root session. The agent can name its
+    // parent on the initial tool call and omit it on the question itself.
+    var parent = parentToolCallId;
+    if (childSessionId != null) {
+      parent = acpChildGroup(childSessionId);
+    } else if (_toolCallIndex[toolCallId] case final index?) {
+      parent ??= (_entries[index] as AcpToolCallEntry).parentToolCallId;
+    }
     final entry = AcpQuestionResponseEntry(
       order: _nextOrder++,
       answers: answers,
-      childSessionId: childSessionId,
+      parentToolCallId: parent,
       sentAt: _clock(),
     );
     final bytes = approximateTimelineEntryBytes(entry);
@@ -1815,7 +1827,12 @@ class AcpTimelineBuilder {
     }
     _entries.add(entry);
     _totalBytes += bytes;
-    _openMessages.remove(childSessionId);
+    _lastResponseOrder = entry.order;
+    if (_openMessages[childSessionId] case final open?
+        when (_entries[open.index] as AcpMessageEntry).parentToolCallId ==
+            parent) {
+      _openMessages.remove(childSessionId);
+    }
     _enforceLimits();
   }
 
@@ -2925,7 +2942,7 @@ class AcpTimelineBuilder {
     final role = _roleFor(update.kind);
     if (role == null) return;
     final messageId = update.messageId;
-    final parentToolCallId = child == null
+    var parentToolCallId = child == null
         ? acpMetaParentToolCallId(update.meta)
         : acpChildGroup(child);
     final isSubagentTurn = child != null || acpMetaIsSubagentTurn(update.meta);
@@ -2988,11 +3005,11 @@ class AcpTimelineBuilder {
     // but a Claude subagent continuation may omit its original parent.
     if (messageId != null) {
       var crossedLocalPrompt = false;
+      Set<String?>? answered;
       for (var i = _entries.length - 1; i >= 0; i--) {
         final entry = _entries[i];
-        if (entry is AcpQuestionResponseEntry &&
-            entry.childSessionId == child) {
-          break;
+        if (entry is AcpQuestionResponseEntry) {
+          (answered ??= {}).add(entry.parentToolCallId);
         }
         if (entry is AcpMessageEntry && entry.isLocalPrompt) {
           crossedLocalPrompt = true;
@@ -3004,6 +3021,12 @@ class AcpTimelineBuilder {
                 (parentToolCallId == null &&
                     acpChildSessionId(entry.parentToolCallId) == null))) {
           if (crossedLocalPrompt && entry.parentToolCallId == null) break;
+          if (answered?.contains(entry.parentToolCallId) ?? false) {
+            // The continuation still belongs to the same legacy subagent
+            // when it omits its parent after the user's answer.
+            parentToolCallId = entry.parentToolCallId;
+            break;
+          }
           _replaceEntry(i, entry.appendContent(block));
           _rememberOpenTail(child, i, update);
           return;
@@ -3240,7 +3263,7 @@ class AcpTimelineBuilder {
     AcpMessageEntry() => entry.parentToolCallId != null,
     AcpToolCallEntry() => entry.parentToolCallId != null,
     AcpActivityRecord() => entry.scope != null || entry.kind == 'child',
-    AcpQuestionResponseEntry() => entry.childSessionId != null,
+    AcpQuestionResponseEntry() => entry.parentToolCallId != null,
     AcpModelChangeEntry() => false,
   };
 
@@ -3395,6 +3418,35 @@ class AcpTimelineBuilder {
   int get _maxCoalescedTextChars =>
       math.min(4 * 1024, _limits.maxEntryBytes ~/ 4);
 
+  // A whole-message snapshot supersedes all pieces split by answers.
+  // Keep the newest position and the answers themselves. An ID reused
+  // across a local steer still represents separate root replies.
+  int _removeEarlierResponseSegments(int index, AcpMessageEntry latest) {
+    if (_lastResponseOrder < 0 || latest.role == AcpMessageRole.user) {
+      return index;
+    }
+    var crossedAnswer = false;
+    var retained = index;
+    for (var i = index - 1; i >= 0; i--) {
+      final entry = _entries[i];
+      if (entry is AcpQuestionResponseEntry &&
+          entry.parentToolCallId == latest.parentToolCallId) {
+        crossedAnswer = true;
+      }
+      if (entry is! AcpMessageEntry) continue;
+      if (latest.parentToolCallId == null && entry.isLocalPrompt) break;
+      if (crossedAnswer &&
+          entry.role == latest.role &&
+          entry.messageId == latest.messageId &&
+          entry.parentToolCallId == latest.parentToolCallId) {
+        _totalBytes -= approximateTimelineEntryBytes(_entries.removeAt(i));
+        retained--;
+      }
+    }
+    if (retained != index) _rebuildIndexes();
+    return retained;
+  }
+
   void _applyMessageUpsert(
     AcpMessageUpdate update,
     String? child, {
@@ -3452,8 +3504,9 @@ class AcpTimelineBuilder {
               (parentToolCallId == null &&
                   acpChildSessionId(entry.parentToolCallId) == null))) {
         if (!update.hasContent) return;
+        final index = _removeEarlierResponseSegments(i, entry);
         _replaceEntry(
-          i,
+          index,
           AcpMessageEntry(
             role: entry.role,
             order: entry.order,
@@ -3484,7 +3537,18 @@ class AcpTimelineBuilder {
             _clearPendingUserEcho();
           }
         }
-        _rememberOpenTail(child, i, update);
+        // Editing a message from before an answer must not reopen it for
+        // streaming across that answer.
+        final answered =
+            _lastResponseOrder > entry.order &&
+            _entries
+                .skip(index + 1)
+                .any(
+                  (later) =>
+                      later is AcpQuestionResponseEntry &&
+                      later.parentToolCallId == entry.parentToolCallId,
+                );
+        if (!answered) _rememberOpenTail(child, index, update);
         return;
       }
     }

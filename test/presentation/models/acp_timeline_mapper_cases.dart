@@ -110,6 +110,42 @@ void registerAcpTimelineMapperTests() {
       expect(buildAcpConversationPreview(rows), isNot(contains('Postgres')));
     });
 
+    test('a legacy subagent continuation stays with its answer when it omits its parent', () {
+      final builder = AcpTimelineBuilder()
+        ..apply(
+          const AcpToolCallUpdate(
+            toolCallId: 'launch',
+            title: 'Worker',
+            meta: {'subagent': true},
+          ),
+        )
+        ..apply(
+          const AcpContentChunkUpdate(
+            kind: 'agent_message_chunk',
+            messageId: 'nested',
+            content: AcpTextContent('Before'),
+            meta: {'parentToolCallId': 'launch'},
+          ),
+        )
+        ..appendQuestionResponse([
+          (question: 'Which store?', answer: 'Postgres', note: null),
+        ], parentToolCallId: 'launch')
+        ..apply(
+          const AcpContentChunkUpdate(
+            kind: 'agent_message_chunk',
+            messageId: 'nested',
+            content: AcpTextContent('After'),
+          ),
+        );
+      final rows = mapAcpSessionTimeline(_state(timeline: builder.snapshot()));
+      final worker = rows.single as p.AcpSubagentTranscriptEntry;
+      expect(worker.entries, [
+        isA<p.AcpAssistantMessageEntry>(),
+        isA<p.AcpQuestionResponseEntry>(),
+        isA<p.AcpAssistantMessageEntry>(),
+      ]);
+    });
+
     test('a subagent answer stays inside its own transcript', () {
       final builder = AcpTimelineBuilder()
         ..appendQuestionResponse([

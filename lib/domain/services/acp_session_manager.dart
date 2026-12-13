@@ -11681,6 +11681,7 @@ class _SessionController {
     final service = attachment.capabilityService;
     if (service == null) return;
     final pending = _decidedRequest(service, requestKey);
+    final owner = _responseOwner(pending.sessionId);
     final submitted = content == null ? null : AcpJson.immutableObject(content);
     await service.acceptElicitation(pending.id, content: submitted);
     if (pending
@@ -11688,20 +11689,31 @@ class _SessionController {
           elicitation: final AcpFormElicitation form,
         )
         when submitted != null) {
-      _recordQuestionResponse(
+      owner?._recordQuestionResponse(
         form.scope.sessionId,
         AcpElicitationQuestionnaire.of(form).answers(submitted),
+        toolCallId: form.scope.toolCallId,
       );
     }
   }
 
+  // Resolve before sending. In-place resume can retire this controller
+  // while the answer is in flight. The loading chat already leases this
+  // attachment even though it is not yet published in the manager.
+  _SessionController? _responseOwner(String sessionId) {
+    if (sessionId.isEmpty || _ownsSession(sessionId)) return this;
+    if (sessionId != _replacementSessionId) return null;
+    return attachment._openSessions.entries
+        .firstWhereOrNull((entry) => entry.value == sessionId)
+        ?.key;
+  }
+
   void _recordQuestionResponse(
     String? sessionId,
-    List<AcpQuestionAnswer> answers,
-  ) {
-    // A request without a session appears on every attached chat. Record it
-    // only where it was answered. Never copy a replacement's request into
-    // the conversation it is replacing.
+    List<AcpQuestionAnswer> answers, {
+    String? toolCallId,
+    String? parentToolCallId,
+  }) {
     if (_disposed ||
         answers.isEmpty ||
         (sessionId != null && !_ownsSession(sessionId))) {
@@ -11709,8 +11721,12 @@ class _SessionController {
     }
     final child = sessionId == null ? null : _childScope(sessionId);
     _applyReceivedSessionUpdates();
-    void append(AcpTimelineBuilder timeline) =>
-        timeline.appendQuestionResponse(answers, childSessionId: child);
+    void append(AcpTimelineBuilder timeline) => timeline.appendQuestionResponse(
+      answers,
+      childSessionId: child,
+      toolCallId: toolCallId,
+      parentToolCallId: parentToolCallId,
+    );
     _historyLoadLateWrites?.add(append);
     append(_loadingTimelineBuilder ?? _timelineBuilder);
     _update(
@@ -11740,6 +11756,7 @@ class _SessionController {
     final service = attachment.capabilityService;
     if (service == null) return;
     final pending = _decidedRequest(service, requestKey);
+    final owner = _responseOwner(pending.sessionId);
     await service.selectPermission(pending.id, optionId);
     if (pending case cap.AcpPendingPermission(:final permission)
         when isAcpInteractionPermissionRequest(permission)) {
@@ -11752,13 +11769,18 @@ class _SessionController {
               .whereType<String>()
               .map((text) => text.trim())
               .firstWhereOrNull((text) => text.isNotEmpty);
-      _recordQuestionResponse(permission.sessionId, [
-        (
-          question: question ?? 'Choose an option',
-          answer: option.name.isEmpty ? option.id : option.name,
-          note: null,
-        ),
-      ]);
+      owner?._recordQuestionResponse(
+        permission.sessionId,
+        [
+          (
+            question: question ?? 'Choose an option',
+            answer: option.name.isEmpty ? option.id : option.name,
+            note: null,
+          ),
+        ],
+        toolCallId: tool.toolCallId,
+        parentToolCallId: acpMetaParentToolCallId(tool.meta),
+      );
     }
     _diagnostics.debug(
       'acp.session',

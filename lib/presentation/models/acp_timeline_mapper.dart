@@ -396,15 +396,12 @@ AcpTimelineEntry? _mapTimelineEntryCached(
 
   final mapped = switch (entry) {
     d.AcpActivityRecord() => _mapActivity(entry),
-    d.AcpQuestionResponseEntry(:final childSessionId) =>
-      AcpQuestionResponseEntry(
-        id: acpPresentationEntryId(entry),
-        parentToolCallId: childSessionId == null
-            ? null
-            : d.acpChildGroup(childSessionId),
-        answers: entry.answers,
-        sentAt: entry.sentAt,
-      ),
+    d.AcpQuestionResponseEntry() => AcpQuestionResponseEntry(
+      id: acpPresentationEntryId(entry),
+      parentToolCallId: entry.parentToolCallId,
+      answers: entry.answers,
+      sentAt: entry.sentAt,
+    ),
     d.AcpModelChangeEntry() => AcpModelChangeEntry(
       id: acpPresentationEntryId(entry),
       previousModelLabel: entry.previousModelLabel,
