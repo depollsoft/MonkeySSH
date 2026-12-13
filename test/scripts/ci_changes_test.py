@@ -78,6 +78,29 @@ class ClassificationTest(unittest.TestCase):
                 self.assertTrue(result['tooling'])
                 self.assertFalse(result['run_check'])
 
+    def test_local_plugin_native_changes_build_only_the_affected_platform(self):
+        for path in [
+            'packages/notification_privacy/android/build.gradle',
+            'packages/notification_privacy/android/src/main/AndroidManifest.xml',
+            'packages/notification_privacy/android/src/main/java/xyz/depollsoft/'
+            'notification_privacy/NotificationPrivacyPlugin.java',
+        ]:
+            with self.subTest(path=path):
+                result = self.assert_platforms([path], ['android'])
+                self.assertTrue(result['run_check'])
+                self.assertTrue(result['android_native'])
+                self.assertFalse(result['go'])
+
+    def test_local_plugin_metadata_dart_and_documentation(self):
+        result = self.assert_platforms(['packages/notification_privacy/pubspec.yaml'],
+                                       changes.PLATFORMS)
+        self.assertTrue(result['run_check'])
+        self.assertFalse(result['deps'])
+        self.assertFalse(any(result[key] for key in changes.NATIVE_OUTPUTS))
+        dart = 'packages/notification_privacy/lib/notification_privacy.dart'
+        self.assertTrue(self.assert_platforms([dart], [])['run_check'])
+        self.assertFalse(any(changes.classify(['packages/notification_privacy/README.md']).values()))
+
     def test_each_native_platform_is_checked_in_isolation(self):
         for platform in changes.PLATFORMS:
             with self.subTest(platform=platform):
@@ -510,6 +533,10 @@ class WorkflowContractsTest(unittest.TestCase):
                 self.assertEqual(triggers[event]['paths'], changes.MOBILE_PATHS)
                 self.assertNotIn('**.dart', triggers[event]['paths'])
                 self.assertIn('remote/monkeymux/**', triggers[event]['paths'])
+                for path in ['packages/*/pubspec.yaml', 'packages/*/lib/**',
+                             'packages/*/android/**', '!packages/*/android/src/test/**',
+                             'packages/*/ios/**']:
+                    self.assertIn(path, triggers[event]['paths'])
                 self.assertIn('third_party/**', triggers[event]['paths'])
                 self.assertIn('!third_party/**/test/**', triggers[event]['paths'])
                 self.assertIn('!third_party/**/android/src/test/**', triggers[event]['paths'])
