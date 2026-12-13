@@ -560,12 +560,12 @@ void registerDomainServicesAcpLifecycleServiceTests() {
         final initial = fakeAcpSession(key: key);
         final fakeManager = FakeAcpSessionManager(sessions: [initial]);
         final notifications = _RecordingAcpNotificationService();
-        final hostLookup = Completer<String?>();
+        final prefsLookup = Completer<HostNotificationPrefs>();
         final testLifecycle = AcpLifecycleService(
           sessionManager: fakeManager,
           hasActiveSshSession: (_) => true,
           notificationService: notifications,
-          resolveHostLabel: (_) => hostLookup.future,
+          resolveNotificationPrefs: (_) => prefsLookup.future,
           diagnostics: const NoopDiagnosticsLogger(),
         )..start();
         addTearDown(testLifecycle.dispose);
@@ -594,9 +594,9 @@ void registerDomainServicesAcpLifecycleServiceTests() {
         await _pump();
         expect(notifications.calls, isEmpty);
 
-        // The user opens the app while the label is still resolving.
+        // The user opens the app while the preference read is pending.
         await testLifecycle.handleForeground();
-        hostLookup.complete('devbox');
+        prefsLookup.complete(const HostNotificationPrefs());
         await _pump();
 
         expect(notifications.calls, isEmpty);
@@ -610,7 +610,7 @@ void registerDomainServicesAcpLifecycleServiceTests() {
         final initial = fakeAcpSession(key: key);
         final fakeManager = FakeAcpSessionManager(sessions: [initial]);
         final notifications = _RecordingAcpNotificationService();
-        final hostLookup = Completer<String?>();
+        final prefsLookup = Completer<HostNotificationPrefs>();
         final windowStates =
             StreamController<MonkeyMuxSessionWindowState>.broadcast();
         ({String sessionName, String windowId})? muxWindow = (
@@ -621,7 +621,7 @@ void registerDomainServicesAcpLifecycleServiceTests() {
           sessionManager: fakeManager,
           hasActiveSshSession: (_) => true,
           notificationService: notifications,
-          resolveHostLabel: (_) => hostLookup.future,
+          resolveNotificationPrefs: (_) => prefsLookup.future,
           resolveMuxWindow: (_, _) => muxWindow,
           windowStates: windowStates.stream,
           diagnostics: const NoopDiagnosticsLogger(),
@@ -653,7 +653,7 @@ void registerDomainServicesAcpLifecycleServiceTests() {
         await _pump();
         expect(notifications.calls, isEmpty);
 
-        // The window closes and leaves the cache while the host lookup runs.
+        // The window closes and leaves the cache while the preference read is pending.
         muxWindow = null;
         windowStates.add(
           MonkeyMuxSessionWindowState(
@@ -663,7 +663,7 @@ void registerDomainServicesAcpLifecycleServiceTests() {
             closedBridgeIds: {key.bridgeId},
           ),
         );
-        hostLookup.complete('devbox');
+        prefsLookup.complete(const HostNotificationPrefs());
         await _pump();
 
         expect(notifications.calls, isEmpty);

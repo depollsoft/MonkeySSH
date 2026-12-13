@@ -115,7 +115,12 @@ void registerPresentationWidgetsPushNotificationSettingsSectionTests() {
       final controller = await _pump(tester, available: true);
       final optIn = find.byKey(const ValueKey('push-settings-enabled'));
       expect(tester.widget<SwitchListTile>(optIn).value, isFalse);
-      expect(find.textContaining('Prompts, output, paths'), findsOneWidget);
+      expect(
+        find.textContaining(
+          'Showing agent questions requires a separate choice on this device.',
+        ),
+        findsOneWidget,
+      );
       expect(find.byKey(const ValueKey('push-settings-test')), findsNothing);
 
       await tester.tap(optIn);
