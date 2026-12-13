@@ -1787,18 +1787,24 @@ class MonkeyMuxService
     }
   }
 
-  /// Queries attach ownership through a fresh control process after a server
-  /// replacement, bypassing any watcher still connected to the outgoing host.
-  Future<bool> hasForegroundClientAfterServerReplacement(
+  /// Reads the version and attach ownership from the same fresh connection.
+  /// The cached version and watcher can still belong to the outgoing helper
+  /// while it hosts native agent sessions.
+  Future<({String? version, bool hasForegroundClient})> probeServerReplacement(
     SshSession session,
     String sessionName,
   ) async {
-    if (isAppReviewDemoSession(session)) return true;
+    if (isAppReviewDemoSession(session)) {
+      return (version: null, hasForegroundClient: true);
+    }
     final response = await _runControlCommand(session, sessionName, {
       'type': 'query_attach_state',
       'clientId': session.monkeyMuxClientId,
     }, forceOneShot: true);
-    return response.hasForegroundClient;
+    return (
+      version: response.version,
+      hasForegroundClient: response.hasForegroundClient,
+    );
   }
 
   @override
@@ -3530,6 +3536,7 @@ Future<_MonkeyMuxControlResponse> _runOneShotControlCommand(
     execSession.stderr.drain<void>().ignore();
     final requestId = request['id'] as String?;
     String? helloServerId;
+    String? helloVersion;
     execSession.write(utf8.encode('${jsonEncode(request)}\n'));
     return await (() async {
       while (await lines.moveNext()) {
@@ -3540,6 +3547,7 @@ Future<_MonkeyMuxControlResponse> _runOneShotControlCommand(
         }
         if (response.type == 'hello') {
           helloServerId = response.serverId;
+          helloVersion = response.version;
           onServerStatus?.call(
             MonkeyMuxServerStatus(
               version: response.version,
@@ -3563,6 +3571,7 @@ Future<_MonkeyMuxControlResponse> _runOneShotControlCommand(
         }
         return response.copyWithTransport(
           serverId: response.serverId ?? helloServerId,
+          version: response.version ?? helloVersion,
           connectionEpoch: connectionEpoch,
         );
       }
@@ -4737,6 +4746,7 @@ class _MonkeyMuxControlResponse {
 
   _MonkeyMuxControlResponse copyWithTransport({
     String? serverId,
+    String? version,
     int? connectionEpoch,
     bool? alreadyReconciled,
   }) => _MonkeyMuxControlResponse(
@@ -4757,7 +4767,7 @@ class _MonkeyMuxControlResponse {
     data: data,
     exitCode: exitCode,
     timedOut: timedOut,
-    version: version,
+    version: version ?? this.version,
     capabilities: capabilities,
     hasForegroundClient: hasForegroundClient,
     imageIds: imageIds,

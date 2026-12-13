@@ -6892,6 +6892,17 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     return MonkeyMuxServerUpdatePolicy.never;
   }
 
+  bool _hasPendingMonkeyMuxServerReplacement(
+    SshSession session,
+    String? sessionName,
+  ) {
+    final pending = _pendingMonkeyMuxServerReplacement;
+    return pending != null &&
+        pending.connectionId == session.connectionId &&
+        pending.sessionName == sessionName &&
+        pending.expiresAt.isAfter(DateTime.now());
+  }
+
   void _startMonkeyMuxServerReplacementRecovery(
     SshSession session,
     _PendingMonkeyMuxServerReplacement pending,
@@ -6972,23 +6983,18 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         return;
       }
       try {
-        final version = (await _monkeyMuxService.detectedVersion(
+        final probe = await _monkeyMuxService.probeServerReplacement(
           session,
           pending.sessionName,
-        ))?.trim();
+        );
+        final version = probe.version?.trim();
         replacementObserved =
             version != null &&
             version.isNotEmpty &&
             (version == pending.targetVersion ||
                 version != pending.previousVersion);
-        if (replacementObserved) {
-          foregroundAttached = await _monkeyMuxService
-              .hasForegroundClientAfterServerReplacement(
-                session,
-                pending.sessionName,
-              );
-          if (foregroundAttached) break;
-        }
+        foregroundAttached = replacementObserved && probe.hasForegroundClient;
+        if (foregroundAttached) break;
       } on Object {
         // Socket takeover and attach registration are transiently unavailable.
       }
@@ -8046,13 +8052,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       }
 
       _monkeyMuxForegroundFalseProbeCount += 1;
-      final pendingReplacement = _pendingMonkeyMuxServerReplacement;
+      final replacementPending = _hasPendingMonkeyMuxServerReplacement(
+        session,
+        sessionName,
+      );
       final preserveChrome = shouldPreserveMonkeyMuxChromeAfterAttachProbe(
         backend: _activeMuxBackend,
-        serverReplacementPending:
-            pendingReplacement?.connectionId == session.connectionId &&
-            pendingReplacement?.sessionName == sessionName &&
-            pendingReplacement!.expiresAt.isAfter(DateTime.now()),
+        serverReplacementPending: replacementPending,
         nativeAgentActive:
             _activeNativeAcpSessionKey != null || _nativeAcpLaunchState != null,
         attachEstablished: _monkeyMuxAttachEstablished,
@@ -8064,7 +8070,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           'foreground_detach_deferred',
           fields: {
             'connectionId': session.connectionId,
-            'replacementPending': pendingReplacement != null,
+            'replacementPending': replacementPending,
             'nativeAgentActive': _activeNativeAcpSessionKey != null,
             'attempt': _monkeyMuxForegroundFalseProbeCount,
           },
@@ -8507,11 +8513,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       }
 
       _monkeyMuxForegroundFalseProbeCount += 1;
-      final pendingReplacement = _pendingMonkeyMuxServerReplacement;
-      final replacementPending =
-          pendingReplacement?.connectionId == session.connectionId &&
-          pendingReplacement?.sessionName == candidateSessionName &&
-          pendingReplacement!.expiresAt.isAfter(DateTime.now());
+      final replacementPending = _hasPendingMonkeyMuxServerReplacement(
+        session,
+        candidateSessionName,
+      );
       if (shouldPreserveMonkeyMuxChromeAfterAttachProbe(
         backend: muxBackend,
         serverReplacementPending: replacementPending,
@@ -12486,6 +12491,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           _tmuxSessionName != sessionName) {
         return;
       }
+    }
+    // Native windows can open before the new shell does. The watcher may
+    // still be on the outgoing helper, so leave reattachment to upgrade
+    // recovery instead of closing the shell that's taking over.
+    if (_activeMuxBackend == RemoteMuxBackend.monkeyMux &&
+        _hasPendingMonkeyMuxServerReplacement(session, sessionName)) {
+      return;
     }
     await _reattachTmuxIfNeeded(
       session,

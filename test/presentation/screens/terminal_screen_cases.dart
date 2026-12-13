@@ -24132,6 +24132,150 @@ void registerTerminalScreenTests({required int partIndex}) {
         }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
       }
 
+      for (final slowShell in [false, true]) {
+        testWidgets(
+          'MonkeyMux upgrade keeps native chat on the replacement server '
+          'with the shell opening ${slowShell ? 'after' : 'before'} chat',
+          (tester) async {
+            const sessionName = 'work';
+            const oldServer = MonkeyMuxServerStatus(
+              version: '0.1.13',
+              capabilities: {'shutdown'},
+              nativeAcpWindowCount: 1,
+            );
+            final installer = _PromptingMonkeyMuxInstallerService(
+              request: const MonkeyMuxInstallRequest(
+                platform: 'darwin-arm64',
+                version: '0.1.14',
+                size: 1536,
+              ),
+            );
+            addTearDown(installer.progress.dispose);
+            final mux = _MockMonkeyMuxService()
+              ..installedHelpersStatus = oldServer
+              ..runningStatus = oldServer
+              ..detectedVersionValue = oldServer.version;
+            final tmux = _MockTmuxService();
+            host = _buildHost(
+              id: host.id,
+              tmuxSessionName: sessionName,
+              remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+            );
+            session = SshSession(
+              connectionId: session.connectionId,
+              hostId: host.id,
+              client: sshClient,
+              config: session.config,
+            );
+            final key = fakeAcpKey(hostId: host.id);
+            final manager = FakeAcpSessionManager(
+              sessions: [fakeAcpSession(key: key)],
+            );
+            addTearDown(manager.dispose);
+            createMuxFixture(tmux, mux, sessionName)
+              ..stubPrefetch()
+              ..stubThemeRefresh()
+              ..stubPaneContext()
+              ..stubWindows(
+                () => [
+                  TmuxWindow(
+                    index: 0,
+                    id: '@1',
+                    name: 'Copilot',
+                    isActive: true,
+                    nativeAcpBridgeId: key.bridgeId,
+                    nativeAcpProviderId: key.providerId,
+                  ),
+                ],
+              );
+            when(() => mux.watchWindowChanges(session, sessionName))
+                .thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
+            final openingShell = Completer<SSHSession>();
+            if (!slowShell) openingShell.complete(shellChannel);
+            when(() => sshClient.execute(any(), pty: _interactivePty()))
+                .thenAnswer((_) => openingShell.future);
+
+            // The outgoing helper keeps serving native chat, but only the
+            // replacement on the public socket sees this terminal's attach.
+            var watcherSwitched = false;
+            var probe = (
+              version: oldServer.version,
+              hasForegroundClient: false,
+            );
+            when(() => mux.hasForegroundClientOrThrow(session, sessionName))
+                .thenAnswer((_) async => watcherSwitched);
+            when(() => mux.probeServerReplacement(session, sessionName))
+                .thenAnswer((_) async => probe);
+            when(
+              () => mux.resetServerRuntime(session.connectionId, sessionName),
+            ).thenAnswer((_) async {
+              watcherSwitched = true;
+            });
+
+            await pumpScreen(
+              tester,
+              tmuxService: tmux,
+              monkeyMuxService: mux,
+              acpSessionManager: manager,
+              overrides: [
+                monkeyMuxInstallerServiceProvider.overrideWithValue(installer),
+              ],
+            );
+            await tester.tap(find.text('Update and restore'));
+            await tester.pump();
+            await tester.pump(const Duration(milliseconds: 300));
+            await tester.pump();
+            // Let the window switch's background reattach check run before
+            // the replacement has taken over the workspace socket.
+            await tester.pump(const Duration(seconds: 1));
+            await tester.pump();
+            expect(installer.ensureInstalledCalls, 1);
+            if (slowShell) {
+              openingShell.complete(shellChannel);
+              await tester.pump();
+              await tester.pump();
+            }
+            expect(find.byType(AgentChatScreen), findsOneWidget);
+            expect(watcherSwitched, isFalse);
+            probe = (version: '0.1.14', hasForegroundClient: false);
+            await tester.pump(const Duration(milliseconds: 500));
+            expect(watcherSwitched, isFalse);
+            probe = (version: '0.1.14', hasForegroundClient: true);
+            await tester.pump(const Duration(milliseconds: 500));
+            await tester.pump();
+            expect(watcherSwitched, isTrue);
+
+            // Resume and keep checking past the native chat detach grace period.
+            for (final state in [
+              AppLifecycleState.inactive,
+              AppLifecycleState.hidden,
+              AppLifecycleState.paused,
+              AppLifecycleState.hidden,
+              AppLifecycleState.inactive,
+              AppLifecycleState.resumed,
+            ]) {
+              tester.binding.handleAppLifecycleStateChanged(state);
+              if (state == AppLifecycleState.paused) {
+                await tester.pump(const Duration(minutes: 1));
+              }
+            }
+            for (var i = 0; i < 5; i++) {
+              await tester.pump(const Duration(seconds: 5));
+              await tester.pump();
+            }
+            expect(find.byType(AgentChatScreen), findsOneWidget);
+            expect(
+              find.byKey(const ValueKey('tmux-handle-bar')),
+              findsOneWidget,
+            );
+            expect(session.activeNativeAcpSessionKey, key);
+            await tester.pumpWidget(const SizedBox.shrink());
+            await tester.pump();
+          },
+          variant: TargetPlatformVariant.only(TargetPlatform.android),
+        );
+      }
+
       // The bundled manifest version is only a packaging label. `attach` decides
       // whether to restart a running server by comparing it against the version
       // compiled into the helper binary, so when the two drift the update dialog
