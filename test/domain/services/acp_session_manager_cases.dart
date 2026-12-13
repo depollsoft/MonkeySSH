@@ -3553,6 +3553,9 @@ void registerDomainServicesAcpSessionManagerTests() {
         );
         await _pump();
 
+        // Loading another conversation keeps this bridge, so a close
+        // from another device still applies to the open chat.
+        expect(target.isReplacingBridge(key), isFalse);
         // A turn started now would be cut off by the handoff.
         await expectLater(
           target.prompt(key, const [AcpTextContent('too early')]),

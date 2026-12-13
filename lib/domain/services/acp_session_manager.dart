@@ -2725,8 +2725,13 @@ class AcpSessionManager {
 
   /// Whether the chat is waiting for its own replacement bridge to start.
   /// Losing the old window during that operation does not dismiss the chat.
-  bool isReplacingBridge(AcpSessionKey key) =>
-      _controllerFor(key)?._replacementSessionId != null;
+  bool isReplacingBridge(AcpSessionKey key) {
+    final controller = _controllerFor(key);
+    // A restart reserves the current conversation. A different id means
+    // resumeSessionInPlace is loading another conversation on this bridge.
+    return controller != null &&
+        controller._replacementSessionId == controller.state.key.acpSessionId;
+  }
 
   /// Notes that the user is closing [bridgeId]'s MonkeyMux window, before
   /// the close is sent. Nothing queued in its sessions is sent from now on,

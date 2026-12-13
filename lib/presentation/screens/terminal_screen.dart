@@ -11724,21 +11724,40 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   // A local close owns its recovery, and a setup may still publish a new key
   // or leave a retryable error in the chat.
   void _handleRemoteNativeWindowClose(MonkeyMuxSessionWindowState state) {
-    final key = _activeNativeAcpSessionKey;
     if (!mounted ||
-        key == null ||
-        key.hostId != state.hostId ||
+        widget.hostId != state.hostId ||
         _tmuxSessionName != state.sessionName ||
+        state.closedBridgeIds.isEmpty) {
+      return;
+    }
+    final session = _activeSession();
+    if (session == null) return;
+
+    // During lookup the previous viewport still owns the active key.
+    // Retire the requested bridge before a stale lookup can recreate it.
+    final pending = _pendingNativeAcpOpenTarget;
+    if (pending != null &&
+        pending.requestGeneration == _nativeAcpWindowRequestGeneration &&
+        pending.navigationGeneration == _nativeAcpNavigationGeneration &&
+        state.closedBridgeIds.contains(pending.bridgeId)) {
+      _nativeAcpWindowRequestGeneration++;
+      _cancelNativeAcpWindowOpen(abandon: true);
+      final launch = _nativeAcpLaunchState;
+      if (launch != null &&
+          launch.navigationGeneration == pending.navigationGeneration) {
+        _finishNativeAcpLaunch(session, launch.generation);
+      }
+    }
+
+    final key = _activeNativeAcpSessionKey;
+    if (key == null ||
         !state.closedBridgeIds.contains(key.bridgeId) ||
         _pendingNativeAcpCloseRecovery != null ||
         key.acpSessionId.isEmpty) {
       return;
     }
     final manager = ref.read(acpSessionManagerProvider);
-    final session = _activeSession();
-    if (session == null ||
-        manager.setupFailure(key) != null ||
-        manager.isReplacingBridge(key)) {
+    if (manager.setupFailure(key) != null || manager.isReplacingBridge(key)) {
       return;
     }
     // A pending switch may still fail and reveal this closed chat.

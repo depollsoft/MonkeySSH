@@ -15925,9 +15925,9 @@ void registerTerminalScreenTests({required int partIndex}) {
       );
 
       for (final fromChat in [false, true]) {
-        for (final succeeds in [false, true]) {
+        for (final outcome in ['success', 'failure', 'target closed']) {
           testWidgets(
-            'pending native navigation reports no viewed window and honors a remote close (chat $fromChat, success $succeeds)',
+            'pending native navigation reports no viewed window and honors a remote close (chat $fromChat, $outcome)',
             (tester) async {
               await tester.binding.setSurfaceSize(const Size(1100, 800));
               addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -16037,11 +16037,22 @@ void registerTerminalScreenTests({required int partIndex}) {
                 MonkeyMuxSessionWindowState(
                   hostId: host.id,
                   sessionName: 'work',
-                  closedBridgeIds: {a.bridgeId},
+                  closedBridgeIds: {
+                    if (outcome == 'target closed') b.bridgeId else a.bridgeId,
+                  },
                 ),
               );
               await tester.pump();
-              if (succeeds) {
+              if (outcome == 'target closed') {
+                // The previous viewport returns even if lookup is stalled.
+                await tester.pump();
+                expect(
+                  container.read(focus)?.connectionId,
+                  session.connectionId,
+                );
+                expect(session.terminalParsingPaused, fromChat);
+              }
+              if (outcome != 'failure') {
                 manager.remoteBridgesGate.complete();
               } else {
                 manager.remoteBridgesGate.completeError(
@@ -16049,8 +16060,17 @@ void registerTerminalScreenTests({required int partIndex}) {
                 );
               }
               await _settle(tester);
-              expect(session.activeNativeAcpSessionKey, succeeds ? b : isNull);
-              expect(session.terminalParsingPaused, succeeds);
+              final expected = switch (outcome) {
+                'success' => b,
+                'target closed' when fromChat => a,
+                _ => null,
+              };
+              expect(
+                manager.reconnects,
+                hasLength(outcome == 'success' ? 1 : 0),
+              );
+              expect(session.activeNativeAcpSessionKey, expected);
+              expect(session.terminalParsingPaused, expected != null);
               expect(container.read(focus)?.connectionId, session.connectionId);
             },
           );
@@ -25083,6 +25103,9 @@ void registerTerminalScreenTests({required int partIndex}) {
               tmuxService: tmux,
               monkeyMuxService: mux,
               acpSessionManager: manager,
+              // This device chose the chat. The outgoing helper's active
+              // window alone cannot open it during the upgrade.
+              initialNativeAcpSessionKey: key,
               overrides: [
                 monkeyMuxInstallerServiceProvider.overrideWithValue(installer),
               ],
@@ -25096,6 +25119,10 @@ void registerTerminalScreenTests({required int partIndex}) {
             await tester.pump(const Duration(seconds: 1));
             await tester.pump();
             expect(installer.ensureInstalledCalls, 1);
+            // Even when the connection screen still covers the chat, this
+            // device has selected it and paused the shared terminal parser.
+            expect(session.activeNativeAcpSessionKey, key);
+            expect(session.terminalParsingPaused, isTrue);
             if (slowShell) {
               openingShell.complete(shellChannel);
               await tester.pump();
