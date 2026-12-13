@@ -78,7 +78,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.311"
+	monkeyMuxVersion                  = "0.1.312"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -9584,6 +9584,8 @@ func (s *muxServer) handleControl(conn net.Conn, reader *bufio.Reader) {
 		client.closeOutput()
 	}()
 
+	var windowOps chan controlMessage
+	var pendingWindowOps atomic.Int32
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, 0, 64*1024), controlMaxFrameBytes)
 	for scanner.Scan() {
@@ -9595,6 +9597,38 @@ func (s *muxServer) handleControl(conn net.Conn, reader *bufio.Reader) {
 				Error:  err.Error(),
 			})
 			continue
+		}
+		// Starting a PTY may wait on the filesystem or on activation.
+		// Serialize launches and subsequent window edits on this connection
+		// without delaying pings, clipboard commands or ACP stream traffic.
+		if request.Type == "create_window" && windowOps == nil {
+			windowOps = make(chan controlMessage, 16)
+			var worker sync.WaitGroup
+			worker.Go(func() {
+				for op := range windowOps {
+					s.handleControlRequest(client, op)
+					pendingWindowOps.Add(-1)
+				}
+			})
+			defer func() {
+				close(windowOps)
+				worker.Wait() // Keep replies for a peer that half-closed.
+			}()
+		}
+		// Once the queue drains, ordinary edits run inline as before.
+		if request.Type == "create_window" || pendingWindowOps.Load() > 0 {
+			switch request.Type {
+			case "create_window", "select_window", "close_window", "kill_window",
+				"rename_window", "inject_input", "replay_active_window", "pin_window", "move_window":
+				pendingWindowOps.Add(1)
+				select {
+				case windowOps <- request:
+				default:
+					pendingWindowOps.Add(-1)
+					client.sendError(request, errors.New("window operation queue is full"))
+				}
+				continue
+			}
 		}
 		s.handleControlRequest(client, request)
 	}
@@ -9690,7 +9724,6 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 			client.sendError(request, err)
 			return
 		}
-		s.refreshWindowProcessMetadataAndBroadcast(window)
 		s.mu.Lock()
 		snap := s.snapshotLocked(window)
 		serverID := s.serverIDLocked()
@@ -9707,6 +9740,9 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 			StateRevision: stateRev,
 			Window:        ptrWindowSnapshot(snap),
 		})
+		// The window has been published. Send any process, session and
+		// version changes later via window_updated.
+		s.scheduleProcessMetadataRefresh(window)
 	case "rename_window":
 		id := request.WindowID
 		if id == "" && request.WindowIndex != nil {

@@ -416,10 +416,16 @@ void registerDomainServicesMonkeymuxServiceTests() {
         );
       });
 
-      test('allows one-shot run_command responses to reach server timeout', () {
+      test('gives slow commands and window launches longer deadlines', () {
         expect(
           monkeyMuxOneShotResponseTimeoutForTesting(const <String, Object?>{
             'type': 'run_command',
+          }),
+          const Duration(seconds: 25),
+        );
+        expect(
+          monkeyMuxOneShotResponseTimeoutForTesting(const <String, Object?>{
+            'type': 'create_window',
           }),
           const Duration(seconds: 25),
         );
@@ -2472,8 +2478,8 @@ void registerDomainServicesMonkeymuxServiceTests() {
       );
 
       test(
-        'normal-priority run_command timeout keeps a live control channel and '
-        'active ACP streams',
+        'normal-priority run_command and create_window timeouts keep the live '
+        'control channel and ACP streams',
         () async {
           final client = MockSshClient();
           final installer = _MockMonkeyMuxInstaller();
@@ -2538,15 +2544,18 @@ void registerDomainServicesMonkeymuxServiceTests() {
             isTrue,
           );
 
-          // Normal-priority run_command stalls while the channel keeps
-          // receiving other traffic.
-          final slowCommand = service.runClientCommand(
-            session,
-            'work',
-            'pbpaste',
+          // Both a command and a window launch stall while the same channel
+          // still delivers window lists and carries a native chat.
+          final commandTimeout = expectLater(
+            service.runClientCommand(session, 'work', 'pbpaste'),
+            throwsA(isA<TimeoutException>()),
+          );
+          final createTimeout = expectLater(
+            service.createWindow(session, 'work'),
+            throwsA(isA<TimeoutException>()),
           );
           final listFuture = service.listWindows(session, 'work');
-          for (var turn = 0; turn < 100 && requests.length < 4; turn++) {
+          for (var turn = 0; turn < 100 && requests.length < 5; turn++) {
             await Future<void>.value();
           }
           _respondToWindowListRequest(
@@ -2556,7 +2565,14 @@ void registerDomainServicesMonkeymuxServiceTests() {
           );
           expect(await listFuture, hasLength(1));
 
-          await expectLater(slowCommand, throwsA(isA<TimeoutException>()));
+          await commandTimeout;
+          await createTimeout;
+          // Let a recycled channel deliver onDone to the chat listener.
+          await Future<void>.delayed(Duration.zero);
+          expect(
+            requests.where((r) => r['type'] == 'create_window'),
+            hasLength(1),
+          );
           expect(acpClosed, isFalse);
           verifyNever(controlSession.close);
 

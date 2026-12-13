@@ -84,7 +84,10 @@ func (s *muxServer) prepareAgentSessionWatch(tool, cwd string, options createWin
 	s.mu.Lock()
 	s.agentSessionBindings.pending++
 	s.mu.Unlock()
-	baseline := s.agentSessionStore(tool, time.Now())
+	var baseline []agentSessionCandidate
+	if !agentRegistry[tool].sessions.exactOwnershipOnly {
+		baseline = s.agentSessionStore(tool, time.Now())
+	}
 	watch := newAgentSessionWatch(tool, cwd, time.Now(), baseline)
 	return watch, func() {
 		s.mu.Lock()
@@ -735,7 +738,7 @@ func (s *muxServer) bindAgentSessionCandidatesLocked(w *muxWindow, watch *agentS
 		if w.agentSessionAssigned && candidate.id == w.agentSessionID {
 			confirmed = candidate
 		}
-		if !sameCwd || candidate.registry || candidate.ownerPID > 0 {
+		if !sameCwd || candidate.registry || candidate.ownerPID > 0 || (sessions != nil && sessions.exactOwnershipOnly) {
 			continue
 		}
 		first, seen := watch.firstSeen[candidate.id]

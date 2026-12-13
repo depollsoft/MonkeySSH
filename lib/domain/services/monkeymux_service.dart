@@ -3589,6 +3589,17 @@ Future<_MonkeyMuxControlResponse> _runOneShotControlCommand(
   }
 }
 
+// These operations run outside the helper's control reader. Give them the
+// longer deadline and let other traffic establish that the channel is live.
+const _asyncControlCommands = {
+  'run_command',
+  'create_window',
+  'start_acp_bridge',
+  'restart_window',
+  'promote_window_to_acp',
+  'demote_acp_window_to_terminal',
+};
+
 Duration _oneShotResponseTimeout(Map<String, Object?> request) {
   if (request['type'] == 'run_command') {
     final timeoutMs = request['timeoutMs'];
@@ -3607,10 +3618,7 @@ Duration _oneShotResponseTimeout(Map<String, Object?> request) {
     }
     return _oneShotRunCommandResponseTimeout;
   }
-  return request['type'] == 'start_acp_bridge' ||
-          request['type'] == 'restart_window' ||
-          request['type'] == 'promote_window_to_acp' ||
-          request['type'] == 'demote_acp_window_to_terminal' ||
+  return _asyncControlCommands.contains(request['type']) ||
           request['type'] == 'push_test'
       ? _oneShotRunCommandResponseTimeout
       : _oneShotControlResponseTimeout;
@@ -4218,19 +4226,10 @@ class _MonkeyMuxWindowChangeObserver {
     final lastLineAt = _lastLineAt;
     final channelSilent =
         armedAt == null || lastLineAt == null || lastLineAt.isBefore(armedAt);
-    // The server runs `run_command` and `start_acp_bridge` asynchronously, so a
-    // slow command proves nothing about the channel while other lines keep
-    // arriving. A synchronous normal-priority stall, an unsent request, or a
-    // channel that stayed silent for the whole window means it is wedged: fail
-    // the in-flight requests and recycle it so the next command runs on a fresh
-    // session instead of leaving the UI stuck on a perpetual spinner.
+    // A synchronous normal-priority stall, an unsent request, or a channel
+    // that stayed silent for the whole deadline still warrants a reconnect.
     final requestType = request.payload['type'];
-    final isAsyncServerCommand =
-        requestType == 'run_command' ||
-        requestType == 'start_acp_bridge' ||
-        requestType == 'restart_window' ||
-        requestType == 'promote_window_to_acp' ||
-        requestType == 'demote_acp_window_to_terminal';
+    final isAsyncServerCommand = _asyncControlCommands.contains(requestType);
     final recycle =
         (!isAsyncServerCommand && request.priority == SshExecPriority.normal) ||
         !sent ||
@@ -4242,6 +4241,8 @@ class _MonkeyMuxWindowChangeObserver {
         'connectionId': session.connectionId,
         'sent': sent,
         'disposed': _disposed,
+        'windowLaunch': requestType == 'create_window',
+        'channelSilent': channelSilent,
         'recycle': recycle,
       },
     );
