@@ -31,6 +31,8 @@ void main() {
     File current, {
     String before = '',
     String after = '',
+    String? pointerPath,
+    String? relativeTarget,
   }) async {
     final script = File('${fixture.path}/cleanup.ps1');
     await script.writeAsString(
@@ -38,7 +40,7 @@ void main() {
       '''
 \$ErrorActionPreference = 'Stop'
 $before
-${buildMonkeyMuxWindowsCleanupScript(installRoot: root, executablePath: current.path, platform: 'windows-amd64')}
+${buildMonkeyMuxWindowsCleanupScript(installRoot: root, executablePath: current.path, platform: 'windows-amd64', pointerPath: pointerPath, relativeTarget: relativeTarget)}
 $after
 Write-Output 'CONNECTION_CAN_CONTINUE'
 ''',
@@ -71,6 +73,11 @@ Write-Output 'CONNECTION_CAN_CONTINUE'
       final current = await binary('0.2.0/windows-amd64/$digest');
       final oldSameVersion = await binary('0.2.0/windows-amd64/$otherDigest');
       final oldVersion = await binary('0.1.0/windows-amd64/$digest');
+      final previous = await binary('0.1.10/windows-amd64/$digest');
+      final previousLegacy = await binary('0.1.9/windows-amd64');
+      // An empty version and a different architecture cannot take a slot.
+      await Directory('$root/0.1.11/windows-amd64').create(recursive: true);
+      await binary('0.1.12/windows-arm64/$digest');
       final legacy = await binary('0.0.1/windows-amd64');
       final recentInstall = await binary(
         '0.1.1/windows-amd64/$digest',
@@ -100,6 +107,8 @@ Write-Output 'CONNECTION_CAN_CONTINUE'
       expect(result.stdout, contains('MONKEYMUX_CLEANUP:5:0'));
       for (final file in [
         current,
+        previous,
+        previousLegacy,
         recentInstall,
         recentUse,
         otherPlatform,
@@ -174,6 +183,43 @@ Write-Output 'CONNECTION_CAN_CONTINUE'
     tags: ['windows-ci'],
   );
 
+  test('keeps two previous versions even with duplicate builds and an older client', () async {
+    final current = await binary('0.1.99/windows-amd64/$digest');
+    final newer = await binary('0.1.100/windows-amd64/$digest');
+    final previous = await binary('0.1.98/windows-amd64/$digest');
+    await binary('0.1.98/windows-amd64/$otherDigest');
+    final previous2 = await binary('0.1.97/windows-amd64');
+    final expired = await binary('0.1.96/windows-amd64/$digest');
+    if (await runCleanup(current) == null) return;
+    for (final file in [current, newer, previous, previous2]) {
+      expect(file.existsSync(), isTrue, reason: file.path);
+    }
+    expect(expired.existsSync(), isFalse);
+  }, tags: ['windows-ci']);
+
+  test('a changed Windows launcher pointer cancels stale cleanup', () async {
+    final current = await binary('1.0.0/windows-amd64/$digest');
+    await binary('0.9.9/windows-amd64');
+    await binary('0.9.8/windows-amd64');
+    final old = await binary('0.9.7/windows-amd64');
+    final pointer = File('$root/.monkeymux-current');
+    await pointer.writeAsString('other');
+    final stale = await runCleanup(
+      current,
+      pointerPath: pointer.path,
+      relativeTarget: 'this',
+    );
+    if (stale == null) return;
+    expect(old.existsSync(), isTrue);
+    await pointer.writeAsString('this\r\n');
+    await runCleanup(
+      current,
+      pointerPath: pointer.path,
+      relativeTarget: 'this',
+    );
+    expect(old.existsSync(), isFalse);
+  }, tags: ['windows-ci']);
+
   test('cleanup failure does not prevent connecting', () async {
     final current = await binary('0.2.0/windows-amd64/$digest');
     await Directory('${current.parent.path}/.last-used').create();
@@ -188,6 +234,8 @@ Write-Output 'CONNECTION_CAN_CONTINUE'
     'Windows locked builds survive and are pruned after release',
     () async {
       final current = await binary('0.2.0/windows-amd64/$digest');
+      await binary('0.1.2/windows-amd64/$digest');
+      await binary('0.1.1/windows-amd64/$digest');
       final locked = await binary('0.1.0/windows-amd64/$digest');
       final result = await runCleanup(
         current,
@@ -211,6 +259,8 @@ Write-Output 'CONNECTION_CAN_CONTINUE'
     'Windows running executable survives until its process exits',
     () async {
       final current = await binary('0.2.0/windows-amd64/$digest');
+      await binary('0.1.2/windows-amd64/$digest');
+      await binary('0.1.1/windows-amd64/$digest');
       final running = await binary('0.1.0/windows-amd64/$digest');
       await File(Platform.environment['ComSpec']!).copy(running.path);
       await running.setLastModified(old);

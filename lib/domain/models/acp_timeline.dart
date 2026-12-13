@@ -79,6 +79,10 @@ final class AcpTimelineLimits {
 /// them.
 const _localUserMessageIdPrefix = 'monkeyssh-user-';
 
+/// MonkeyMux's recordPromptTranscriptLocked assigns this prefix until the
+/// provider acknowledges a prompt sent without a message ID.
+const _bridgeInputIdPrefix = 'monkeymux-input-';
+
 /// Text length of [content] plus one for each block that is not text.
 int acpContentSize(List<AcpContentBlock> content) {
   var size = 0;
@@ -1643,6 +1647,11 @@ class AcpTimelineBuilder {
   int _legacyPlanUpdateSequence = 0;
   final _openMessages = <String?, ({int index, int order, bool plain})>{};
   int? _lastChunkOrder;
+  // An echo adopts the replayed row's earlier order. Its later chunks and
+  // edits must never consume a second replayed prompt.
+  int _reconciledThroughOrder = -1;
+  int _turnStartOrder = 0;
+  ({int order, int target})? _ambiguousReplayEcho;
   AcpJsonMap? _openTailMeta;
   AcpJsonMap? _openTailExtensions;
   int _totalBytes = 0;
@@ -2565,6 +2574,14 @@ class AcpTimelineBuilder {
     String? childSessionId,
     bool? recordTimestamps,
   }) {
+    if (childSessionId == null &&
+        update is AcpStateUpdate &&
+        update.state == AcpSessionExecutionState.idle &&
+        !acpMetaIsSubagentTurn(update.meta)) {
+      final settled = _settleReplayEcho();
+      _turnStartOrder = _nextOrder;
+      return settled && createSnapshot ? snapshot() : null;
+    }
     switch (update) {
       case AcpContentChunkUpdate():
         _applyContentChunk(
@@ -2930,6 +2947,7 @@ class AcpTimelineBuilder {
       }
     }
 
+    if (!isSubagentTurn) _settleReplayEcho();
     final entry = _boundedMessageEntry(
       AcpMessageEntry(
         role: role,
@@ -3133,17 +3151,172 @@ class AcpTimelineBuilder {
     }
   }
 
+  // Replay and live chunks can hit the text coalescing limit at different
+  // offsets. Compare each run of text as a whole, preserving attachments.
+  static Iterable<AcpContentBlock> _promptParts(
+    List<AcpContentBlock> blocks,
+  ) sync* {
+    final text = StringBuffer();
+    for (final block in blocks) {
+      if (block is AcpTextContent) {
+        text.write(block.text);
+        continue;
+      }
+      if (text.isNotEmpty) {
+        yield AcpTextContent(text.toString());
+        text.clear();
+      }
+      yield block;
+    }
+    if (text.isNotEmpty) yield AcpTextContent(text.toString());
+  }
+
+  // Child output shares the timeline but does not separate root prompts.
+  static bool _childOutput(AcpTimelineEntry entry) => switch (entry) {
+    AcpMessageEntry() => entry.parentToolCallId != null,
+    AcpToolCallEntry() => entry.parentToolCallId != null,
+    AcpActivityRecord() => entry.scope != null || entry.kind == 'child',
+    AcpModelChangeEntry() => false,
+  };
+
+  Iterable<int> _replayedInputsBefore(int index) sync* {
+    for (var i = index - 1; i >= 0; i--) {
+      final entry = _entries[i];
+      if (_childOutput(entry)) continue;
+      if (entry is! AcpMessageEntry ||
+          entry.order < _turnStartOrder ||
+          entry.role != AcpMessageRole.user ||
+          entry.startedAt != null ||
+          entry.droppedSize != 0 ||
+          !(entry.messageId?.startsWith(_bridgeInputIdPrefix) ?? false)) {
+        break;
+      }
+      yield i;
+    }
+  }
+
+  // Joining a workspace chat between dispatch and the provider echo gives
+  // us a provisional prompt in replay, then the provider's live message.
+  // Only compare the consecutive provisional inputs at that boundary.
+  int _reconcileReplayedPrompt(int index, AcpSessionUpdate update) {
+    if (index < 1 ||
+        (update.kind != 'user_message_chunk' &&
+            update.kind != 'user_message') ||
+        !_entries.skip(index + 1).every(_childOutput)) {
+      return index;
+    }
+    final echo = _entries[index] as AcpMessageEntry;
+    final id = echo.messageId;
+    if (echo.startedAt == null ||
+        echo.order <= _reconciledThroughOrder ||
+        echo.parentToolCallId != null ||
+        echo.isLocalPrompt ||
+        id == null ||
+        id.startsWith(_bridgeInputIdPrefix) ||
+        echo.droppedSize != 0 ||
+        acpMetaIsSubagentTurn(update.meta)) {
+      return index;
+    }
+
+    final size = echo.streamedSize;
+    if (size == 0) return index;
+    // Avoid rebuilding long text runs on every partial chunk.
+    final inputs = _replayedInputsBefore(index);
+    if (!inputs.any(
+      (i) => (_entries[i] as AcpMessageEntry).streamedSize == size,
+    )) {
+      return index;
+    }
+    final parts = _promptParts(echo.content).toList();
+    var ambiguous = false;
+    int? matched;
+    for (final i in inputs) {
+      final input = _entries[i] as AcpMessageEntry;
+      if (input.streamedSize < size) continue;
+      _PromptEcho? match = _PromptEcho(_promptParts(input.content).toList());
+      for (final block in parts) {
+        match = match!.advance(block, id);
+        if (match == null) break;
+      }
+      if (match == null) continue;
+      // A complete match for a short input can still be the beginning of
+      // another input. Wait for the rest before replacing either row.
+      if (match.complete) {
+        matched ??= i;
+      } else {
+        ambiguous = true;
+      }
+    }
+    if (matched == null) return index;
+    if (ambiguous) {
+      _ambiguousReplayEcho = (
+        order: echo.order,
+        target: _entries[matched].order,
+      );
+      return index;
+    }
+    return _adoptReplayEcho(matched, index);
+  }
+
+  // A new root message or tool, or the end of the turn, confirms the
+  // shorter match. Wait until after looking up existing entries because
+  // continuations can omit the parent metadata of the original update.
+  bool _settleReplayEcho() {
+    final pending = _ambiguousReplayEcho;
+    if (pending == null) return false;
+    _ambiguousReplayEcho = null;
+    final index = _entries.lastIndexWhere(
+      (entry) => entry.order == pending.order,
+    );
+    if (index < 1 || !_entries.skip(index + 1).every(_childOutput)) {
+      return false;
+    }
+    final target = _replayedInputsBefore(index)
+        .firstWhereOrNull((i) => _entries[i].order == pending.target);
+    if (target == null) return false;
+    _adoptReplayEcho(target, index);
+    _openMessages.remove(null);
+    return true;
+  }
+
+  // Preserve the row's position and use the provider ID for edits and cursors.
+  int _adoptReplayEcho(int matched, int index) {
+    final echo = _entries.removeAt(index) as AcpMessageEntry;
+    _reconciledThroughOrder = echo.order;
+    _totalBytes -= approximateTimelineEntryBytes(echo);
+    _replaceEntry(
+      matched,
+      AcpMessageEntry(
+        role: echo.role,
+        order: _entries[matched].order,
+        messageId: echo.messageId,
+        startedAt: echo.startedAt,
+        content: echo.content,
+      ),
+    );
+    if (index < _entries.length) _rebuildIndexes();
+    return matched;
+  }
+
   void _rememberOpenTail(
     String? child,
-    int index,
-    AcpContentChunkUpdate update,
+    int messageIndex,
+    AcpSessionUpdate update,
   ) {
+    // The echo itself grew or was edited. Match its new contents afresh.
+    if (_ambiguousReplayEcho?.order == _entries[messageIndex].order) {
+      _ambiguousReplayEcho = null;
+    }
+    final index = child == null
+        ? _reconcileReplayedPrompt(messageIndex, update)
+        : messageIndex;
     final order = _entries[index].order;
     _openMessages[child] = (
       index: index,
       order: order,
       plain: update.meta.isEmpty && update.extensions.isEmpty,
     );
+    if (update is! AcpContentChunkUpdate) return;
     // Keep only one full pair of provider-owned metadata maps. Across
     // interleaved streams an uncertain metadata match starts a new block.
     _lastChunkOrder = order;
@@ -3246,15 +3419,12 @@ class AcpTimelineBuilder {
             _clearPendingUserEcho();
           }
         }
-        _openMessages[child] = (
-          index: i,
-          order: entry.order,
-          plain: update.meta.isEmpty && update.extensions.isEmpty,
-        );
+        _rememberOpenTail(child, i, update);
         return;
       }
     }
 
+    if (!isSubagentTurn) _settleReplayEcho();
     final entry = _boundedMessageEntry(
       AcpMessageEntry(
         role: role,
@@ -3267,11 +3437,7 @@ class AcpTimelineBuilder {
     );
     _totalBytes += approximateTimelineEntryBytes(entry);
     _entries.add(entry);
-    _openMessages[child] = (
-      index: _entries.length - 1,
-      order: entry.order,
-      plain: update.meta.isEmpty && update.extensions.isEmpty,
-    );
+    _rememberOpenTail(child, _entries.length - 1, update);
   }
 
   bool _consumePromptEchoUpsert(
@@ -3438,6 +3604,11 @@ class AcpTimelineBuilder {
         ? _absorbMatchingSyntheticMcpUi(merged)
         : merged;
     final entry = _boundedToolCall(absorbed);
+    if (child == null &&
+        entry.parentToolCallId == null &&
+        !acpMetaIsSubagentTurn(update.meta)) {
+      _settleReplayEcho();
+    }
     _toolCallIndex[id] = _entries.length;
     _totalBytes += approximateTimelineEntryBytes(entry);
     _entries.add(entry);
@@ -3476,6 +3647,11 @@ class AcpTimelineBuilder {
       child: child,
     );
     final entry = _boundedToolCall(created);
+    if (child == null &&
+        entry.parentToolCallId == null &&
+        !acpMetaIsSubagentTurn(update.meta)) {
+      _settleReplayEcho();
+    }
     _toolCallIndex[id] = _entries.length;
     _totalBytes += approximateTimelineEntryBytes(entry);
     _entries.add(entry);

@@ -129,7 +129,7 @@ void registerWidgetAcpEntryActionsTests() {
           id: 'msg-0',
           startedAt: _sent,
           parts: const [
-            AcpTextPart('Run the tests'),
+            AcpTextPart('Run **the tests**'),
             AcpResourcePart(
               AcpResourceRef(uri: 'file:///repo/notes.md', name: 'notes.md'),
             ),
@@ -158,7 +158,7 @@ void registerWidgetAcpEntryActionsTests() {
       semantics.dispose();
       await tester.tap(findTooltip('Copy message'));
       await tester.pumpAndSettle();
-      expect(_copies, [('Run the tests\n\nPasted log', 'Message')]);
+      expect(_copies, [('Run **the tests**\n\nPasted log', 'Message')]);
       // Using an action closes the corner.
       expect(_actions, findsNothing);
     });

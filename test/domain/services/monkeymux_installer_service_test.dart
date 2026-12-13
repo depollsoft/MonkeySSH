@@ -270,8 +270,7 @@ void main() {
           .thenAnswer((invocation) async {
             final command = invocation.positionalArguments.single as String;
             commands.add(command);
-            if (scenario.launcherFails &&
-                command.contains('.local/bin/monkeymux')) {
+            if (scenario.launcherFails && command.contains(' mac-launcher')) {
               throw StateError('launcher directory is read-only');
             }
             return _execSession(
@@ -307,13 +306,58 @@ void main() {
         commands,
         contains(
           allOf(
-            contains('.local/bin/monkeymux'),
-            contains('ln -s'),
+            contains(' mac-launcher'),
+            isNot(contains('ln -s')),
             contains('.monkeyssh/bin/monkeymux/'),
           ),
         ),
       );
     });
+  }
+
+  for (final reused in [true, false]) {
+    test(
+      'cleanup cannot block or fail a verified helper, reuse=$reused',
+      () async {
+        final harness = _InstallHarness();
+        harness.remote.uploaded = reused;
+        final started = Completer<void>();
+        final cleanup = Completer<SSHSession>();
+        when(() => harness.client.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((invocation) async {
+              final command = invocation.positionalArguments.single as String;
+              harness.commands.add(command);
+              if (command.endsWith(' prune-builds')) {
+                started.complete();
+                return cleanup.future;
+              }
+              return _execSession(
+                _outputForCommand(
+                  command,
+                  expectedSha: harness.digest,
+                  remoteFileService: harness.remote,
+                ),
+              );
+            });
+        final install = harness.installer.ensureInstalled(
+          harness.session,
+          confirmInstall: (_) async => true,
+        );
+        await started.future.timeout(const Duration(seconds: 3));
+        final result = await install.timeout(const Duration(seconds: 1));
+        expect(result.installedDuringCall, !reused);
+        cleanup.completeError(const SocketException('disconnected'));
+        await Future<void>.delayed(Duration.zero);
+        expect(
+          await harness.installer.ensureInstalled(harness.session),
+          same(result),
+        );
+        expect(
+          harness.commands.where((c) => c.endsWith(' prune-builds')),
+          hasLength(1),
+        );
+      },
+    );
   }
 
   for (final confirmation in ['missing', 'declined', 'accepted']) {
@@ -332,8 +376,10 @@ void main() {
         await install;
         expect(harness.bundle.loads, hasLength(1));
         expect(harness.remote.uploadedBytes, harness.binary);
-        // Probe, existing-file checksum, one finalization, launcher.
-        expect(harness.commands, hasLength(4));
+        // Probe, checksum, finalization, launcher and one background cleanup.
+        await _waitUntil(() => harness.commands.length >= 5);
+        expect(harness.commands, hasLength(5));
+        expect(harness.commands.last, endsWith(' prune-builds'));
         expect(
           harness.commands.where((command) => command.contains('mv -f')),
           hasLength(1),
@@ -530,6 +576,134 @@ void main() {
     });
   }
 
+  for (final arch in ['arm64', 'amd64']) {
+    test(
+      'Mac connection pins a build while the launcher stays stable on $arch',
+      () async {
+        final home = await Directory.systemTemp.createTemp("monkeymux 'mac' ");
+        addTearDown(() => home.delete(recursive: true));
+        final platform = 'darwin-$arch';
+        final root = '${home.path}/.monkeyssh/bin/monkeymux';
+        final current = File('$root/current/$platform/monkeymux');
+        final launcherCommands = <String>[];
+
+        // Exercise the real installer shell, substituting only codesign and the
+        // helper's reply. The Go tests cover selection, promotion and locking.
+        Future<MonkeyMuxInstallation> install(
+          String version, {
+          bool approve = true,
+          bool signed = true,
+          String selection = 'missing',
+          bool trusted = true,
+        }) async {
+          final remote = _FakeRemoteFileService(
+            homeDirectory: home.path,
+            writeUploads: true,
+          );
+          final harness = _InstallHarness(
+            remote: remote,
+            version: version,
+            darwinArch: arch,
+            signed: signed,
+            binaryText: signed
+                ? '#!/bin/sh\n'
+                      'case "\$1" in\n'
+                      'mac-select) echo "\$SELECTION" ;;\n'
+                      'mac-install) echo "\$2 \$3" ;;\n'
+                      'esac\n# $version\n'
+                : 'preview $version',
+          );
+          when(
+            () => harness.client.execute(any(), pty: any(named: 'pty')),
+          ).thenAnswer((invocation) async {
+            final command = invocation.positionalArguments.single as String;
+            if (command.contains('uname -s')) {
+              return _execSession(
+                _markedOutput(
+                  'Darwin\n${arch == 'amd64' ? 'x86_64' : 'arm64'}\n',
+                ),
+              );
+            }
+            if (command.contains(' mac-launcher')) {
+              launcherCommands.add(command);
+              return _execSession(_markedOutput(''));
+            }
+            if (command.endsWith(' prune-builds')) return _execSession('');
+            if (command.contains('mac-select') ||
+                command.contains('mac-install')) {
+              expect(command, contains('43AWMS3YJX'));
+              expect(command, contains('xyz.depollsoft.monkeyssh.monkeymux'));
+              expect(command, contains("'${harness.digest}' 1"));
+            }
+            final result = await Process.run(
+              '/bin/sh',
+              [
+                '-c',
+                command.replaceAll(
+                  '/usr/bin/codesign',
+                  trusted ? 'true' : 'false',
+                ),
+              ],
+              environment: {'SELECTION': selection},
+            );
+            return _execSession(result.stdout as String);
+          });
+          final result = await harness.installer.ensureInstalled(
+            harness.session,
+            confirmInstall: (_) async => approve,
+          );
+          if (signed && result.installedDuringCall) {
+            expect(
+              result.executablePath,
+              '$root/signed-$version-${harness.digest}/$platform/monkeymux',
+            );
+            await File(harness.remote.uploadedPath!).rename(current.path);
+          }
+          return result;
+        }
+
+        final fresh = await install('9.9.9');
+        expect(fresh.installedDuringCall, isTrue);
+        expect(launcherCommands.single, contains('signed-9.9.9-'));
+        final digest = sha256.convert(await current.readAsBytes()).toString();
+        final older = await install(
+          '9.9.8',
+          approve: false,
+          selection: '9.9.9 $digest',
+        );
+        expect(older.installedDuringCall, isFalse);
+        expect(older.executablePath, fresh.executablePath);
+        expect(older.version, '9.9.9');
+        for (final trusted in [true, false]) {
+          await expectLater(
+            install(
+              '9.9.10',
+              approve: false,
+              trusted: trusted,
+              selection: trusted ? 'missing' : '9.9.9 $digest',
+            ),
+            throwsA(isA<MonkeyMuxInstallDeclinedException>()),
+          );
+        }
+        await expectLater(
+          install('9.9.10', selection: '9.9.9 ../../wrong'),
+          throwsA(isA<MonkeyMuxInstallException>()),
+        );
+        await expectLater(
+          install('9.9.10', trusted: false),
+          throwsA(isA<MonkeyMuxInstallException>()),
+        );
+        final preview = await install('9.9.8', signed: false);
+        expect(preview.executablePath, '$root/9.9.8/$platform/monkeymux');
+        expect(launcherCommands, hasLength(3));
+        expect(launcherCommands[1], launcherCommands.first);
+        expect(launcherCommands.last, contains('9.9.8/$platform/monkeymux'));
+        expect(sha256.convert(await current.readAsBytes()).toString(), digest);
+      },
+      skip: Platform.isWindows,
+    );
+  }
+
   for (final scenario in [
     'sha256sum',
     'shasum',
@@ -643,6 +817,11 @@ void main() {
       );
       await current.parent.create(recursive: true);
       await current.writeAsBytes(harness.binary);
+      for (final version in ['0.1.1', '0.1.2']) {
+        final retained = File('$root/$version/windows-amd64/monkeymux.exe');
+        await retained.parent.create(recursive: true);
+        await retained.writeAsBytes(harness.binary);
+      }
       final previous = File('$root/0.1.0/windows-amd64/monkeymux.exe');
       await previous.parent.create(recursive: true);
       await previous.writeAsBytes(harness.binary);
@@ -650,9 +829,17 @@ void main() {
         DateTime.now().subtract(const Duration(days: 30)),
       );
       await harness.installer.ensureInstalled(harness.session);
-      final command = harness.commands.singleWhere(
-        (command) => command.startsWith('powershell '),
+      await _waitUntil(
+        () =>
+            harness.commands.where((c) => c.startsWith('powershell ')).length ==
+            2,
       );
+      final commands = harness.commands.where(
+        (c) => c.startsWith('powershell '),
+      );
+      final command = commands.first;
+      final cleanup = commands.last;
+      expect(cleanup.length, lessThan(7500));
       expect(command.length, lessThan(7500));
       final batch = File('${directory.path}/install.cmd');
       await batch.writeAsString('@echo off\r\n$command\r\n');
@@ -663,7 +850,20 @@ void main() {
       ]).timeout(const Duration(seconds: 20));
       expect(result.exitCode, 0, reason: '${result.stdout}\n${result.stderr}');
       expect(result.stdout, contains('MONKEYMUX_LAUNCHER_MANAGED'));
-      expect(result.stdout, contains('MONKEYMUX_CLEANUP:1:0'));
+      expect(previous.existsSync(), isTrue);
+      final cleanupBatch = File('${directory.path}/cleanup.cmd');
+      await cleanupBatch.writeAsString('@echo off\r\n$cleanup\r\n');
+      final cleaned = await Process.run('cmd.exe', [
+        '/d',
+        '/c',
+        cleanupBatch.path,
+      ]).timeout(const Duration(seconds: 20));
+      expect(
+        cleaned.exitCode,
+        0,
+        reason: '${cleaned.stdout}\n${cleaned.stderr}',
+      );
+      expect(cleaned.stdout, contains('MONKEYMUX_CLEANUP:1:0'));
       expect(previous.existsSync(), isFalse);
       expect(current.existsSync(), isTrue);
       final pointer = File('$home/.local/bin/.monkeymux-current');
@@ -758,7 +958,10 @@ void main() {
       expect(reused.executablePath, installed.executablePath);
       expect(reused.installedDuringCall, isFalse);
       expect(harness.remote.uploadCount, 1);
-      final launcher = decodeEncodedPowerShell(harness.commands.last);
+      final launcher = harness.commands
+          .where((command) => command.startsWith('powershell '))
+          .map(decodeEncodedPowerShell)
+          .lastWhere((script) => script.contains('MONKEYMUX_LAUNCHER_MANAGED'));
       expect(
         launcher,
         contains('9.9.9\\windows-amd64\\${harness.digest}\\monkeymux.exe'),
@@ -957,7 +1160,7 @@ void main() {
           '/C:/Users/proof’s/.monkeyssh/bin/monkeymux/9.9.9/windows-amd64/'
           '$expectedSha/monkeymux.exe',
         );
-        final launcherCommand = commands.singleWhere(
+        final launcherCommand = commands.firstWhere(
           (command) =>
               command.contains('powershell -NoProfile -NonInteractive'),
         );
@@ -993,8 +1196,13 @@ class _InstallHarness {
     String? encoding,
     _FakeRemoteFileService? remote,
     bool windows = false,
+    String version = '9.9.9',
+    String darwinArch = 'arm64',
+    bool signed = false,
+    String binaryText = 'monkeymux-binary',
     Map<String, Uint8List>? assets,
-  }) : remote = remote ?? _FakeRemoteFileService() {
+  }) : remote = remote ?? _FakeRemoteFileService(),
+       binary = Uint8List.fromList(utf8.encode(binaryText)) {
     bundle = _FakeAssetBundle(
       assets ??
           {
@@ -1011,20 +1219,22 @@ class _InstallHarness {
     );
     installer = MonkeyMuxInstallerService(
       manifestFuture: Future.value(
-        MonkeyMuxManifest(
-          version: '9.9.9',
-          entries: [
-            MonkeyMuxManifestEntry(
-              platform: windows ? 'windows-amd64' : 'darwin-arm64',
-              asset: 'assets/test/monkeymux',
-              encoding: (encoding?.contains('gzip') ?? false)
+        MonkeyMuxManifest.fromJson({
+          'version': version,
+          'entries': [
+            {
+              'platform': windows ? 'windows-amd64' : 'darwin-$darwinArch',
+              'asset': 'assets/test/monkeymux',
+              'encoding': (encoding?.contains('gzip') ?? false)
                   ? 'gzip'
                   : encoding,
-              sha256: digest,
-              size: binary.length,
-            ),
+              'sha256': digest,
+              'size': binary.length,
+              if (signed)
+                'macosSigningIdentifier': 'xyz.depollsoft.monkeyssh.monkeymux',
+            },
           ],
-        ),
+        }),
       ),
       remoteFileService: this.remote,
       assetBundle: bundle,
@@ -1064,7 +1274,7 @@ class _InstallHarness {
   }
 
   static int _nextConnectionId = 800000;
-  final binary = Uint8List.fromList(utf8.encode('monkeymux-binary'));
+  final Uint8List binary;
   String get digest => sha256.convert(binary).toString();
   final _FakeRemoteFileService remote;
   final client = MockSshClient();

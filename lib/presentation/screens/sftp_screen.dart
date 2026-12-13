@@ -1329,7 +1329,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       case SftpFileTapIntent.readMarkdown:
         await _openMarkdownFile(file);
       case SftpFileTapIntent.edit:
-        await _editTextFile(file);
+        await _openTextFile(file, directory: _currentPath);
     }
     if (!mounted) {
       return;
@@ -2162,16 +2162,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       case SftpFileTapIntent.readMarkdown:
         unawaited(_openMarkdownFile(file, directory: targetDirectory));
       case SftpFileTapIntent.edit:
-        // Saving could collide with the running batch, as in the options
-        // sheet, where Edit waits too.
-        if (_batchProgress case final progress?) {
-          _showMessage(
-            'Files open for editing once ${progress.verb.toLowerCase()} '
-            'finishes.',
-          );
-          return;
-        }
-        unawaited(_editTextFile(file, directory: targetDirectory));
+        unawaited(_openTextFile(file, directory: targetDirectory));
     }
   }
 
@@ -2899,12 +2890,49 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     }
   }
 
-  // Only the explicit Preview HTML menu action opens the browser directly.
-  // Normal file taps open the source editor before any scripts run.
-  Future<void> _openHtmlFile(SftpName file) async {
+  // Ordinary opens respect the default. Explicit Edit and Preview actions
+  // bypass it, as do new files and requests that specify openInEditor.
+  Future<void> _openTextFile(
+    SftpName file, {
+    required String directory,
+    String? fragment,
+  }) async {
+    if (canPreviewSftpHtml(file.filename)) {
+      final request = _directoryRequest;
+      var preview = false;
+      try {
+        preview = await ref
+            .read(sftpPreviewHtmlByDefaultNotifierProvider.notifier)
+            .initializedValue();
+      } on Exception {
+        // A failed preference read must not opt the user into running scripts.
+      }
+      if (!mounted || request != _directoryRequest) return;
+      if (preview) {
+        await _openHtmlFile(file, directory: directory, fragment: fragment);
+        return;
+      }
+    }
+    await _editTextFile(
+      file,
+      directory: directory,
+      previewBuilder: fragment == null
+          ? null
+          : _htmlPreviewBuilder(
+              joinRemotePath(directory, file.filename),
+              fragment: fragment,
+            ),
+    );
+  }
+
+  Future<void> _openHtmlFile(
+    SftpName file, {
+    String? directory,
+    String? fragment,
+  }) async {
     final sftp = _sftp;
     if (sftp == null) return;
-    final siteRoot = _currentPath;
+    final siteRoot = directory ?? _currentPath;
     final remotePath = joinRemotePath(siteRoot, file.filename);
     await Navigator.of(context).push<void>(
       MaterialPageRoute(
@@ -2912,13 +2940,14 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         builder: (context) => RemoteHtmlPreview(
           sftp: sftp,
           remotePath: remotePath,
-          edit: (target) => _editFromDocument(
+          fragment: fragment,
+          edit: (target) => _editTextFile(
             SftpName(
               filename: path.posix.basename(target),
               longname: '',
               attr: SftpFileAttrs(),
             ),
-            parentSftpPath(target),
+            directory: parentSftpPath(target),
             previewBuilder: _htmlPreviewBuilder(target, siteRoot: siteRoot),
           ),
         ),
@@ -3271,6 +3300,15 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       return false;
     }
 
+    // Saving could collide with a running batch, whether opened from the
+    // browser, a document link, or the preview's Edit source action.
+    if (_batchProgress case final progress?) {
+      _showMessage(
+        'Files open for editing once ${progress.verb.toLowerCase()} '
+        'finishes.',
+      );
+      return false;
+    }
     final preflightMessage = resolveSftpTextEditBlockMessage(
       byteCount: file.attr.size ?? 0,
     );

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"net"
 	"os"
+	"path/filepath"
 	"slices"
 	"sync"
 	"testing"
@@ -233,27 +234,68 @@ func TestStartAcpBridgeForASessionThatIsRunningReturnsItsBridge(t *testing.T) {
 	}
 }
 
-func TestCloseNativeWindowReturnsBeforeSlowProviderExits(t *testing.T) {
-	t.Setenv("XDG_RUNTIME_DIR", shortUnixSocketDir(t))
+// The bridge listener can be ready before the shell has installed its TERM
+// trap. Wait for the trap so a fast close really exercises the SIGTERM grace.
+func startSlowClaimBridge(t *testing.T, configure func(*acpBridge)) (*acpBridge, string) {
+	t.Helper()
 	dir := t.TempDir()
-
-	// Start an in-process native ACP bridge whose provider ignores SIGTERM so
-	// stopAcpProvider hits its 2-second grace period before SIGKILL.
 	bridge, err := startAcpBridgeInProcess(
 		context.Background(),
 		"test:agent",
 		"Slow Agent",
-		"trap '' TERM; sleep 30",
+		"trap '' TERM; : > ready; sleep 30",
 		dir,
-		acpBridgeForChat("session-slow"),
+		configure,
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(bridge.stop)
 	socket, err := acpSocketPath(bridge.id)
 	if err != nil {
 		t.Fatal(err)
 	}
+	waitUntil(t, 2*time.Second, 10*time.Millisecond, func() bool {
+		_, err := os.Stat(filepath.Join(dir, "ready"))
+		return err == nil
+	}, func() {
+		t.Fatal("provider did not install its TERM trap")
+	})
+	return bridge, socket
+}
+
+func assertClaimWaitsForProvider(t *testing.T, bridge *acpBridge, socket, sessionID string) {
+	t.Helper()
+	existing, unlock, err := claimAcpSessionStart(context.Background(), "test:agent", sessionID, "")
+	defer unlock()
+	if err != nil || existing != nil {
+		t.Fatalf("claimAcpSessionStart(%q) = %#v, %v, want no existing bridge", sessionID, existing, err)
+	}
+	// Check shutdown immediately. Waiting here would hide a premature claim.
+	select {
+	case <-bridge.done:
+	default:
+		t.Fatal("session claim returned before the retiring provider stopped")
+	}
+	if _, err := os.Lstat(socket); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("retiring bridge socket after session claim: %v, want absent", err)
+	}
+
+	// The lifetime file can still be visible between unlock and unlink.
+	// servedDone closes after both operations.
+	select {
+	case <-bridge.servedDone:
+	case <-time.After(time.Second):
+		t.Fatal("bridge did not finish cleanup after provider shutdown")
+	}
+	if got := probeAcpBridgeLifetime(socket); got != acpBridgeLifetimeAbsent {
+		t.Fatalf("retiring bridge lifetime after cleanup = %v, want absent", got)
+	}
+}
+
+func TestCloseNativeWindowReturnsBeforeSlowProviderExits(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", shortUnixSocketDir(t))
+	bridge, socket := startSlowClaimBridge(t, acpBridgeForChat("session-slow"))
 
 	// Attach a client so we can also verify it is disconnected immediately on
 	// close rather than hanging open for the provider's SIGTERM grace period.
@@ -350,34 +392,10 @@ func TestCloseNativeWindowReturnsBeforeSlowProviderExits(t *testing.T) {
 
 	// Reopening the SAME session waits until the stopping provider finishes
 	// exiting so two processes never touch the same session files concurrently.
-	reopenExisting, unlockReopen, err := claimAcpSessionStart(context.Background(), "test:agent", "session-client-only", "")
-	if err != nil || reopenExisting != nil {
-		t.Fatalf("same-session claim after close = %#v, %v", reopenExisting, err)
-	}
-	unlockReopen()
-	if _, statErr := os.Lstat(socket); !errors.Is(statErr, os.ErrNotExist) {
-		t.Fatalf("old bridge socket still exists after same-session claim returned: %v", statErr)
-	}
-	if got := probeAcpBridgeLifetime(socket); got != acpBridgeLifetimeAbsent {
-		t.Fatalf("old bridge lifetime after same-session claim = %v, want absent", got)
-	}
+	assertClaimWaitsForProvider(t, bridge, socket, "session-client-only")
 
 	// Verify server.close() also waits for any background bridge teardown.
-	bridge2, err := startAcpBridgeInProcess(
-		context.Background(),
-		"test:agent",
-		"Slow Agent 2",
-		"trap '' TERM; sleep 30",
-		dir,
-		nil,
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	socket2, err := acpSocketPath(bridge2.id)
-	if err != nil {
-		t.Fatal(err)
-	}
+	bridge2, socket2 := startSlowClaimBridge(t, nil)
 	server.trackInProcessAcpBridge(bridge2)
 	server.windows = []*muxWindow{
 		{
@@ -407,23 +425,7 @@ func TestCloseNativeWindowReturnsBeforeSlowProviderExits(t *testing.T) {
 
 func TestStoppingBridgePreservesPrimarySessionAcrossLateSetupResponse(t *testing.T) {
 	t.Setenv("XDG_RUNTIME_DIR", shortUnixSocketDir(t))
-	dir := t.TempDir()
-
-	bridge, err := startAcpBridgeInProcess(
-		context.Background(),
-		"test:agent",
-		"Slow Agent",
-		"trap '' TERM; sleep 30",
-		dir,
-		nil,
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	socket, err := acpSocketPath(bridge.id)
-	if err != nil {
-		t.Fatal(err)
-	}
+	bridge, socket := startSlowClaimBridge(t, nil)
 
 	// Simulate a bridge with an active primary session and a second setup
 	// request already in flight when shutdown begins.
@@ -472,39 +474,13 @@ func TestStoppingBridgePreservesPrimarySessionAcrossLateSetupResponse(t *testing
 	}
 
 	// Reopening the original session must still wait until the stopping bridge
-	// finishes tearing down its provider process and removes its socket/lock.
-	existing, unlock, err := claimAcpSessionStart(context.Background(), "test:agent", "session-original", "")
-	if err != nil || existing != nil {
-		t.Fatalf("claimAcpSessionStart(session-original) = %#v, %v", existing, err)
-	}
-	unlock()
-	if _, statErr := os.Lstat(socket); !errors.Is(statErr, os.ErrNotExist) {
-		t.Fatalf("old bridge socket still exists after reopening original session: %v", statErr)
-	}
-	if got := probeAcpBridgeLifetime(socket); got != acpBridgeLifetimeAbsent {
-		t.Fatalf("old bridge lifetime = %v, want absent", got)
-	}
+	// finishes tearing down its provider process and removes its socket.
+	assertClaimWaitsForProvider(t, bridge, socket, "session-original")
 }
 
 func TestMarkWindowClosedMarksBridgeStoppedBeforeBroadcastingRemoval(t *testing.T) {
 	t.Setenv("XDG_RUNTIME_DIR", shortUnixSocketDir(t))
-	dir := t.TempDir()
-
-	bridge, err := startAcpBridgeInProcess(
-		context.Background(),
-		"test:agent",
-		"Slow Agent",
-		"trap '' TERM; sleep 30",
-		dir,
-		acpBridgeForChat("session-wait-exit"),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	socket, err := acpSocketPath(bridge.id)
-	if err != nil {
-		t.Fatal(err)
-	}
+	bridge, socket := startSlowClaimBridge(t, acpBridgeForChat("session-wait-exit"))
 
 	server := newMuxServer("wait-exit")
 	t.Cleanup(server.close)
@@ -573,41 +549,22 @@ func TestMarkWindowClosedMarksBridgeStoppedBeforeBroadcastingRemoval(t *testing.
 		t.Fatalf("window_removed took %v, expected immediate broadcast after begin-stop", elapsed)
 	}
 
+	bridge.mu.Lock()
+	state := bridge.state
+	bridge.mu.Unlock()
+	if state != "stopped" {
+		t.Fatalf("bridge state at window_removed = %q, want stopped", state)
+	}
+
 	// Reopening the session right after window_removed must never receive the
 	// retiring bridge; it must wait for the provider to finish exiting.
-	existing, unlock, err := claimAcpSessionStart(context.Background(), "test:agent", "session-wait-exit", "")
-	if err != nil || existing != nil {
-		t.Fatalf("claimAcpSessionStart after window_removed = %#v, %v, want nil existing bridge", existing, err)
-	}
-	unlock()
-	if _, statErr := os.Lstat(socket); !errors.Is(statErr, os.ErrNotExist) {
-		t.Fatalf("retiring bridge socket still exists after reopening session: %v", statErr)
-	}
-	if got := probeAcpBridgeLifetime(socket); got != acpBridgeLifetimeAbsent {
-		t.Fatalf("retiring bridge lifetime = %v, want absent", got)
-	}
+	assertClaimWaitsForProvider(t, bridge, socket, "session-wait-exit")
 	<-markDone
 }
 
 func TestStoppingBridgePreservesPendingSetupTargetBeforeResponse(t *testing.T) {
 	t.Setenv("XDG_RUNTIME_DIR", shortUnixSocketDir(t))
-	dir := t.TempDir()
-
-	bridge, err := startAcpBridgeInProcess(
-		context.Background(),
-		"test:agent",
-		"Slow Agent",
-		"trap '' TERM; sleep 30",
-		dir,
-		nil,
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	socket, err := acpSocketPath(bridge.id)
-	if err != nil {
-		t.Fatal(err)
-	}
+	bridge, socket := startSlowClaimBridge(t, nil)
 
 	// Simulate an in-flight session/load (such as orchestrator_init_session)
 	// with no attached clients, no resumeSessionID, and no primary sessionID yet.
@@ -646,38 +603,12 @@ func TestStoppingBridgePreservesPendingSetupTargetBeforeResponse(t *testing.T) {
 		t.Fatalf("stopping bridge omitted pending setup target: %#v", info)
 	}
 
-	existing, unlock, err := claimAcpSessionStart(context.Background(), "test:agent", "session-pending-target", "")
-	if err != nil || existing != nil {
-		t.Fatalf("claimAcpSessionStart(session-pending-target) = %#v, %v", existing, err)
-	}
-	unlock()
-	if _, statErr := os.Lstat(socket); !errors.Is(statErr, os.ErrNotExist) {
-		t.Fatalf("old bridge socket still exists after reopening pending setup target: %v", statErr)
-	}
-	if got := probeAcpBridgeLifetime(socket); got != acpBridgeLifetimeAbsent {
-		t.Fatalf("old bridge lifetime = %v, want absent", got)
-	}
+	assertClaimWaitsForProvider(t, bridge, socket, "session-pending-target")
 }
 
 func TestStoppingBridgeCapturesSetupRegisteredAfterStopStartedBeforeInputClose(t *testing.T) {
 	t.Setenv("XDG_RUNTIME_DIR", shortUnixSocketDir(t))
-	dir := t.TempDir()
-
-	bridge, err := startAcpBridgeInProcess(
-		context.Background(),
-		"test:agent",
-		"Slow Agent",
-		"trap '' TERM; sleep 30",
-		dir,
-		nil,
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	socket, err := acpSocketPath(bridge.id)
-	if err != nil {
-		t.Fatal(err)
-	}
+	bridge, socket := startSlowClaimBridge(t, nil)
 
 	// Simulate an interleaving where state transitioned to "stopped" (e.g.
 	// claimUnattachedStop or the first phase of beginStop) and an
@@ -716,17 +647,7 @@ func TestStoppingBridgeCapturesSetupRegisteredAfterStopStartedBeforeInputClose(t
 		t.Fatalf("stopping bridge missed raced session/load target: %#v", info)
 	}
 
-	existing, unlock, err := claimAcpSessionStart(context.Background(), "test:agent", "session-raced-load", "")
-	if err != nil || existing != nil {
-		t.Fatalf("claimAcpSessionStart(session-raced-load) = %#v, %v", existing, err)
-	}
-	unlock()
-	if _, statErr := os.Lstat(socket); !errors.Is(statErr, os.ErrNotExist) {
-		t.Fatalf("old bridge socket still exists after reopening raced session/load target: %v", statErr)
-	}
-	if got := probeAcpBridgeLifetime(socket); got != acpBridgeLifetimeAbsent {
-		t.Fatalf("old bridge lifetime = %v, want absent", got)
-	}
+	assertClaimWaitsForProvider(t, bridge, socket, "session-raced-load")
 }
 
 func TestServerCloseWaitsForMarkWindowClosedBridgeTeardown(t *testing.T) {

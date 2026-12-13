@@ -1016,6 +1016,7 @@ class _AcpToolCallViewState extends State<AcpToolCallView> {
     final surface = widget.grouped
         ? body
         : AcpCardFrame(
+            highlighted: widget.revealToken != null,
             color: surfaceBackground,
             borderColor: switch (status) {
               AcpToolStatus.failed => scheme.error.withValues(alpha: 0.65),

@@ -27,13 +27,16 @@ const (
 	orchestratorMcpCapability      = "orchestrator-mcp-v1"
 	orchestratorMcpServerName      = "monkeymux"
 
-	orchestratorSessionEnvVar     = "MONKEYMUX_SESSION"
+	// Strip this retired key when launching children of older workspaces.
+	retiredSessionEnvVar = "MONKEYMUX_SESSION"
+
+	orchestratorWorkspaceEnvVar   = "MONKEYMUX_WORKSPACE"
 	orchestratorSocketEnvVar      = "MONKEYMUX_SOCKET"
 	orchestratorWindowIDEnvVar    = "MONKEYMUX_WINDOW_ID"
 	orchestratorWindowTokenEnvVar = "MONKEYMUX_WINDOW_TOKEN"
 	orchestratorMcpEnableEnvVar   = "MONKEYMUX_ORCHESTRATOR_MCP"
 	orchestratorMcpPolicyFileName = "orchestrator-mcp-policy.json"
-	orchestratorMcpDisabledErrMsg = "MonkeyMux workspace orchestrator is disabled for this session"
+	orchestratorMcpDisabledErrMsg = "MonkeyMux orchestration is disabled for this workspace"
 
 	orchestratorMcpMaxLineBytes = 4 * 1024 * 1024
 	orchestratorMaxReadLines    = 1000
@@ -46,7 +49,7 @@ var (
 	// orchestratorMcpCommandSpec returns the executable and argv for launching
 	// the built-in MonkeyMux orchestrator MCP server. Tests may override it.
 	orchestratorMcpCommandSpec = func(socketPath, session, windowID, windowToken, bridgeID string) (string, []string, error) {
-		exe, err := os.Executable()
+		exe, err := helperExecutable()
 		if err != nil {
 			return "", nil, err
 		}
@@ -433,7 +436,7 @@ func buildOrchestratorMcpArgs(socketPath, session, windowID, windowToken, bridge
 		args = append(args, "--socket", socketPath)
 	}
 	if session = strings.TrimSpace(session); session != "" {
-		args = append(args, "--session", session)
+		args = append(args, "--workspace", session)
 	}
 	if windowID = strings.TrimSpace(windowID); windowID != "" {
 		args = append(args, "--window", windowID)
@@ -449,11 +452,11 @@ func buildOrchestratorMcpArgs(socketPath, session, windowID, windowToken, bridge
 
 // orchestratorMcpArgsFromEnv returns the `monkeymux mcp ...` arguments for an
 // agent launching inside a MonkeyMux window. Returns ok=false when outside a
-// MonkeyMux session, when disabled via MONKEYMUX_ORCHESTRATOR_MCP=0, or when
+// MonkeyMux workspace, when disabled via MONKEYMUX_ORCHESTRATOR_MCP=0, or when
 // disabled in the host's runtime policy file.
 func orchestratorMcpArgsFromEnv(env []string) ([]string, bool) {
 	socketPath, _ := envLookupValue(env, orchestratorSocketEnvVar)
-	session, _ := envLookupValue(env, orchestratorSessionEnvVar)
+	session, _ := envLookupValue(env, orchestratorWorkspaceEnvVar)
 	windowID, _ := envLookupValue(env, orchestratorWindowIDEnvVar)
 	windowToken, _ := envLookupValue(env, orchestratorWindowTokenEnvVar)
 	socketPath = strings.TrimSpace(socketPath)
@@ -478,7 +481,7 @@ func isOrchestratorMcpCommand(command string) bool {
 	if base == "monkeymux" || base == "monkeymux.exe" {
 		return true
 	}
-	self, err := os.Executable()
+	self, err := helperExecutable()
 	if err != nil || self == "" {
 		return false
 	}
@@ -999,11 +1002,16 @@ type orchestratorToolOutcome struct {
 }
 
 const orchestratorDelegationGuidance = agentDelegationGuidance +
-	" Open a separate MonkeyMux window or session only as a last resort or when the user explicitly requests one."
+	" For delegated work, open a separate MonkeyMux window or workspace only as a last resort or when the user explicitly requests one."
 
-const orchestratorMcpInstructions = "MonkeyMux is the terminal multiplexer and agent workspace running on this machine. " +
+const orchestratorNewSessionGuidance = "A request for a “new session” is an explicit request for a new window. " +
+	"Use `create_window` with `agent` in the current workspace. " +
+	"Omit `workspace`, `create_workspace`, `resume_session` and `continue_last` to start a fresh agent session. "
+
+const orchestratorMcpInstructions = "A MonkeyMux workspace holds terminal and native chat windows. An agent session is a conversation in a window. " +
+	orchestratorNewSessionGuidance + "Use `create_workspace` only for a separate group of windows. " +
 	orchestratorDelegationGuidance + " " +
-	"Use `monkeymux` to inspect sessions and windows, see live agent progress " +
+	"Use `monkeymux` to inspect workspaces and windows, see live agent progress " +
 	"(working, blocked on permission/input, done, error, or idle), launch coding agents or shells in terminal or " +
 	"native ACP chat windows, resume recent agent sessions, switch/rename/resize/close windows, configure ACP " +
 	"models and modes, read terminal screens or native ACP transcripts (incrementally with `cursor`/`since_cursor` " +
@@ -1014,7 +1022,7 @@ const orchestratorMcpInstructions = "MonkeyMux is the terminal multiplexer and a
 	"agents. Use `kind: \"terminal\"` for TUI sessions or shell commands. " +
 	"Pending permission and elicitation prompts on native ACP windows are human-only: inspect them in `read_window` " +
 	"and alert the user with `notify_user` if needed. " +
-	"By default tools target the current MonkeyMux session (omit `session`), and `create_window` opens new windows " +
+	"By default tools target the current MonkeyMux workspace (omit `workspace`), and `create_window` opens new windows " +
 	"in the background (`background: true`) so you do not disrupt the user's active view unless you set `background: false` " +
 	"or call `select_window`. Call `list_windows` first to orient yourself and see which window is yours (`isSelf: true`)."
 
@@ -1030,9 +1038,20 @@ func orchestratorObjectSchema(required []string, properties map[string]any) map[
 	}
 }
 
-var orchestratorSessionParamSchema = map[string]any{
+// Each tool declares an object schema, including an empty properties map
+// for tools with no arguments. A nil result means the tool is unknown.
+func orchestratorToolProperties(name string) map[string]any {
+	for _, tool := range orchestratorMcpTools {
+		if tool.Name == name {
+			return tool.InputSchema["properties"].(map[string]any)
+		}
+	}
+	return nil
+}
+
+var orchestratorWorkspaceParamSchema = map[string]any{
 	"type":        "string",
-	"description": "Optional MonkeyMux session name. Omit to target the current session (or the sole running session).",
+	"description": "Optional MonkeyMux workspace name. Omit to target the current workspace (or the sole running workspace).",
 }
 
 var orchestratorWindowParamSchema = map[string]any{
@@ -1043,10 +1062,10 @@ var orchestratorWindowParamSchema = map[string]any{
 
 var orchestratorMcpTools = []orchestratorMcpTool{
 	{
-		Name:  "list_sessions",
-		Title: "List MonkeyMux sessions",
-		Description: "List all running MonkeyMux sessions on this machine with their window counts, " +
-			"attached clients, active window, and which session is current.",
+		Name:  "list_workspaces",
+		Title: "List MonkeyMux workspaces",
+		Description: "List all running MonkeyMux workspaces on this machine with their window counts, " +
+			"attached clients, active window, and which workspace is current.",
 		InputSchema: orchestratorObjectSchema(nil, map[string]any{
 			"include_agents": map[string]any{
 				"type":        "boolean",
@@ -1055,14 +1074,15 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 		}),
 	},
 	{
-		Name:  "create_session",
-		Title: "Create a MonkeyMux session",
-		Description: "Start a new detached MonkeyMux session on this machine, optionally launching a " +
-			"coding agent or command in its initial window. " + orchestratorDelegationGuidance,
-		InputSchema: orchestratorObjectSchema([]string{"session"}, map[string]any{
-			"session": map[string]any{
+		Name:  "create_workspace",
+		Title: "Create a MonkeyMux workspace",
+		Description: "Create a separate, detached group of windows only when the user wants a new workspace. " +
+			"Optionally launch an agent or command in its first window. " +
+			"For a new session with an agent, use `create_window` in the current workspace. " + orchestratorDelegationGuidance,
+		InputSchema: orchestratorObjectSchema([]string{"workspace"}, map[string]any{
+			"workspace": map[string]any{
 				"type":        "string",
-				"description": "Name for the new MonkeyMux session.",
+				"description": "Name for the new MonkeyMux workspace.",
 			},
 			"name": map[string]any{
 				"type":        "string",
@@ -1136,18 +1156,18 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 		}),
 	},
 	{
-		Name:  "kill_session",
-		Title: "Stop a MonkeyMux session",
-		Description: "Shut down a running MonkeyMux session and all of its windows. Refuses to stop " +
-			"your own current session unless `allow_self: true` is passed.",
-		InputSchema: orchestratorObjectSchema([]string{"session"}, map[string]any{
-			"session": map[string]any{
+		Name:  "kill_workspace",
+		Title: "Stop a MonkeyMux workspace",
+		Description: "Shut down a running MonkeyMux workspace and all of its windows. Refuses to stop " +
+			"your own current workspace unless `allow_self: true` is passed.",
+		InputSchema: orchestratorObjectSchema([]string{"workspace"}, map[string]any{
+			"workspace": map[string]any{
 				"type":        "string",
-				"description": "Name of the MonkeyMux session to stop.",
+				"description": "Name of the MonkeyMux workspace to stop.",
 			},
 			"allow_self": map[string]any{
 				"type":        "boolean",
-				"description": "Set true to allow stopping your own current session.",
+				"description": "Set true to allow stopping your own current workspace.",
 			},
 		}),
 	},
@@ -1184,12 +1204,12 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 	{
 		Name:  "list_windows",
 		Title: "List windows and agent progress",
-		Description: "List all windows in a MonkeyMux session with live progress status (working, " +
+		Description: "List all windows in a MonkeyMux workspace with live progress status (working, " +
 			"blocked on permission/input/auth, done, error, idle, or exited), agent identity, live ACP " +
 			"model/mode/subagents and pending approval details, working directory, notifications, and " +
 			"optional screen/transcript previews.",
 		InputSchema: orchestratorObjectSchema(nil, map[string]any{
-			"session": orchestratorSessionParamSchema,
+			"workspace": orchestratorWorkspaceParamSchema,
 			"include_preview": map[string]any{
 				"type":        "boolean",
 				"description": "Include the last few lines of terminal output or latest ACP message for every window.",
@@ -1204,16 +1224,16 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 	},
 	{
 		Name:  "create_window",
-		Title: "Create a window or launch an agent",
-		Description: "Create a new terminal or native ACP chat window in a MonkeyMux session running a " +
-			"shell, command, or coding agent. " + orchestratorDelegationGuidance + " " +
+		Title: "Open a window or start a fresh agent session",
+		Description: orchestratorNewSessionGuidance +
+			"Use a terminal window for a shell, command, or agent TUI. " + orchestratorDelegationGuidance + " " +
 			"The window opens in the background by default. Set `kind: \"acp\"` with `agent` to launch a native ACP chat " +
 			"window with structured UI, model/mode selection, and deterministic prompt delivery.",
 		InputSchema: orchestratorObjectSchema(nil, map[string]any{
-			"session": orchestratorSessionParamSchema,
-			"create_session": map[string]any{
+			"workspace": orchestratorWorkspaceParamSchema,
+			"create_workspace": map[string]any{
 				"type":        "boolean",
-				"description": "If true and `session` is not running yet, start it first.",
+				"description": "Start the named `workspace` if missing. Leave unset for a new agent session in the current workspace.",
 			},
 			"kind": map[string]any{
 				"type":        "string",
@@ -1283,13 +1303,13 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 				"type":        "integer",
 				"minimum":     40,
 				"maximum":     400,
-				"description": "Initial detached session width in columns when `create_session` starts a new session (default 140).",
+				"description": "Initial detached workspace width in columns when `create_workspace` starts a new workspace (default 140).",
 			},
 			"rows": map[string]any{
 				"type":        "integer",
 				"minimum":     12,
 				"maximum":     200,
-				"description": "Initial detached session height in rows when `create_session` starts a new session (default 42).",
+				"description": "Initial detached workspace height in rows when `create_workspace` starts a new workspace (default 42).",
 			},
 			"prompt": map[string]any{
 				"type":        "string",
@@ -1317,8 +1337,8 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 		Description: "Switch the model, mode, thought level, or ACP config options of a running native " +
 			"ACP chat window. Call `read_window` first to inspect available options.",
 		InputSchema: orchestratorObjectSchema([]string{"window"}, map[string]any{
-			"session": orchestratorSessionParamSchema,
-			"window":  orchestratorWindowParamSchema,
+			"workspace": orchestratorWorkspaceParamSchema,
+			"window":    orchestratorWindowParamSchema,
 			"model": map[string]any{
 				"type":        "string",
 				"description": "Model ID or display name to select.",
@@ -1339,13 +1359,13 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 	},
 	{
 		Name:  "resize_window",
-		Title: "Resize a detached session or background window",
-		Description: "Resize the PTY viewport (columns and rows) of a detached MonkeyMux session or " +
+		Title: "Resize a detached workspace or background window",
+		Description: "Resize the PTY viewport (columns and rows) of a detached MonkeyMux workspace or " +
 			"a background terminal window. Refuses to override the active window's viewport while an " +
 			"interactive client is attached.",
 		InputSchema: orchestratorObjectSchema([]string{"cols", "rows"}, map[string]any{
-			"session": orchestratorSessionParamSchema,
-			"window":  orchestratorWindowParamSchema,
+			"workspace": orchestratorWorkspaceParamSchema,
+			"window":    orchestratorWindowParamSchema,
 			"cols": map[string]any{
 				"type":        "integer",
 				"minimum":     20,
@@ -1366,7 +1386,7 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 		Description: "Switch the active MonkeyMux window across all attached clients (including MonkeySSH). " +
 			"Accepts a window ID (\"@2\"), index (\"1\"), name, \"next\", \"previous\", or \"last\".",
 		InputSchema: orchestratorObjectSchema([]string{"window"}, map[string]any{
-			"session": orchestratorSessionParamSchema,
+			"workspace": orchestratorWorkspaceParamSchema,
 			"window": map[string]any{
 				"type":        "string",
 				"description": "Target window ID (\"@2\"), index (\"1\"), name, \"next\", \"previous\", or \"last\".",
@@ -1379,8 +1399,8 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 		Description: "Rename a MonkeyMux window. Updates all attached clients immediately. Defaults to " +
 			"your own window if `window` is omitted.",
 		InputSchema: orchestratorObjectSchema([]string{"name"}, map[string]any{
-			"session": orchestratorSessionParamSchema,
-			"window":  orchestratorWindowParamSchema,
+			"workspace": orchestratorWorkspaceParamSchema,
+			"window":    orchestratorWindowParamSchema,
 			"name": map[string]any{
 				"type":        "string",
 				"description": "New window label.",
@@ -1393,8 +1413,8 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 		Description: "Close a MonkeyMux terminal window or stop a native ACP chat window. Refuses to " +
 			"close your own window unless `allow_self: true` is set.",
 		InputSchema: orchestratorObjectSchema([]string{"window"}, map[string]any{
-			"session": orchestratorSessionParamSchema,
-			"window":  orchestratorWindowParamSchema,
+			"workspace": orchestratorWorkspaceParamSchema,
+			"window":    orchestratorWindowParamSchema,
 			"allow_self": map[string]any{
 				"type":        "boolean",
 				"description": "Set true to allow closing your own window.",
@@ -1409,8 +1429,8 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 			"available models/modes/config options, and active subagents). Returns a `cursor` that you " +
 			"can pass back as `since_cursor` for incremental polling, and supports regex filtering via `pattern`.",
 		InputSchema: orchestratorObjectSchema(nil, map[string]any{
-			"session": orchestratorSessionParamSchema,
-			"window":  orchestratorWindowParamSchema,
+			"workspace": orchestratorWorkspaceParamSchema,
+			"window":    orchestratorWindowParamSchema,
 			"lines": map[string]any{
 				"type":        "integer",
 				"minimum":     1,
@@ -1454,8 +1474,8 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 			"paste when the TUI supports it, followed by Enter when `submit` is true) or into a native " +
 			"ACP chat window. Optionally wait for progress or a reply.",
 		InputSchema: orchestratorObjectSchema([]string{"window", "text"}, map[string]any{
-			"session": orchestratorSessionParamSchema,
-			"window":  orchestratorWindowParamSchema,
+			"workspace": orchestratorWorkspaceParamSchema,
+			"window":    orchestratorWindowParamSchema,
 			"text": map[string]any{
 				"type":        "string",
 				"description": "Prompt text or command to inject.",
@@ -1483,8 +1503,8 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 			"\"Ctrl+C\", \"Escape\", \"Shift+Tab\", \"Up\", \"Down\", \"Enter\", \"y\"). On a native " +
 			"ACP window, sending \"Ctrl+C\" or \"Escape\" cancels the active turn.",
 		InputSchema: orchestratorObjectSchema([]string{"window", "keys"}, map[string]any{
-			"session": orchestratorSessionParamSchema,
-			"window":  orchestratorWindowParamSchema,
+			"workspace": orchestratorWorkspaceParamSchema,
+			"window":    orchestratorWindowParamSchema,
 			"keys": map[string]any{
 				"type":        "array",
 				"items":       map[string]any{"type": "string"},
@@ -1504,9 +1524,9 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 		Name:  "broadcast_prompt",
 		Title: "Broadcast a prompt to multiple windows",
 		Description: "Send the same prompt or command to multiple windows at once. Pass `[\"*\"]` or " +
-			"`[\"all\"]` in `windows` to target every window in the session except your own.",
+			"`[\"all\"]` in `windows` to target every window in the workspace except your own.",
 		InputSchema: orchestratorObjectSchema([]string{"windows", "text"}, map[string]any{
-			"session": orchestratorSessionParamSchema,
+			"workspace": orchestratorWorkspaceParamSchema,
 			"windows": map[string]any{
 				"type":        "array",
 				"items":       map[string]any{"type": "string"},
@@ -1534,7 +1554,7 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 			"finish working, become idle, block on a permission/question prompt, match a regex pattern, " +
 			"produce new output/status changes, or close.",
 		InputSchema: orchestratorObjectSchema(nil, map[string]any{
-			"session": orchestratorSessionParamSchema,
+			"workspace": orchestratorWorkspaceParamSchema,
 			"windows": map[string]any{
 				"type":        "array",
 				"items":       map[string]any{"type": "string"},
@@ -1591,7 +1611,7 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 				"type":        "string",
 				"description": "Watch ID to cancel when `action` is \"cancel\" (or \"*\" to cancel all watches).",
 			},
-			"session": orchestratorSessionParamSchema,
+			"workspace": orchestratorWorkspaceParamSchema,
 			"windows": map[string]any{
 				"type":        "array",
 				"items":       map[string]any{"type": "string"},
@@ -1633,7 +1653,7 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 		Name:  "notify_user",
 		Title: "Send a push notification to the user",
 		Description: "Send an encrypted push notification through MonkeyMux to the user's registered " +
-			"MonkeySSH mobile/desktop devices, linking directly to the target window or session. Respects " +
+			"MonkeySSH mobile/desktop devices, linking directly to the target window or workspace. Respects " +
 			"the user's registered devices, notification category preferences, active view suppression, and " +
 			"hourly rate limits.",
 		InputSchema: orchestratorObjectSchema([]string{"message"}, map[string]any{
@@ -1646,8 +1666,8 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 				"enum":        []string{"alert", "finished", "input"},
 				"description": "Notification urgency/category: \"alert\" (default), \"finished\" (batch/work completed), or \"input\" (needs a decision or approval).",
 			},
-			"session": orchestratorSessionParamSchema,
-			"window":  orchestratorWindowParamSchema,
+			"workspace": orchestratorWorkspaceParamSchema,
+			"window":    orchestratorWindowParamSchema,
 			"force": map[string]any{
 				"type":        "boolean",
 				"description": "Deliver even if a device appears to be currently viewing the target window (still obeys opt-in preferences and rate limits).",
@@ -1669,9 +1689,9 @@ func resolveOrchestratorMcpClientConfig(
 	explicitWindow = strings.TrimSpace(explicitWindow)
 	explicitToken = strings.TrimSpace(explicitToken)
 	explicitBridgeID = strings.TrimSpace(explicitBridgeID)
-	envSession := strings.TrimSpace(getenv(orchestratorSessionEnvVar))
-	// Only inherit ambient session/socket/window identity from the environment
-	// when --session was omitted or matches the caller's own session.
+	envSession := strings.TrimSpace(getenv(orchestratorWorkspaceEnvVar))
+	// Only inherit ambient workspace/socket/window identity from the environment
+	// when --workspace was omitted or matches the caller's own workspace.
 	inheritEnv := explicitSession == "" || (envSession != "" && explicitSession == envSession)
 	if !inheritEnv {
 		return explicitSocket, explicitSession, explicitWindow, explicitToken, explicitBridgeID
@@ -1685,8 +1705,8 @@ func resolveOrchestratorMcpClientConfig(
 
 func orchestratorMcpCommand(args []string) {
 	fs := flag.NewFlagSet(orchestratorMcpSubcommand, flag.ExitOnError)
-	socket := fs.String("socket", "", "MonkeyMux session socket path")
-	session := fs.String("session", "", "MonkeyMux session name")
+	socket := fs.String("socket", "", "MonkeyMux workspace socket path")
+	workspace := fs.String("workspace", "", "MonkeyMux workspace name")
 	windowID := fs.String("window", "", "Caller window ID")
 	windowToken := fs.String("window-token", "", "Caller window identity token")
 	bridgeID := fs.String("bridge-id", "", "Caller native ACP bridge ID")
@@ -1697,7 +1717,7 @@ func orchestratorMcpCommand(args []string) {
 	}
 	sock, sess, win, tok, bridge := resolveOrchestratorMcpClientConfig(
 		*socket,
-		*session,
+		*workspace,
 		*windowID,
 		*windowToken,
 		*bridgeID,
@@ -1866,10 +1886,7 @@ func runOrchestratorMcpServer(
 				Name      string          `json:"name"`
 				Arguments json.RawMessage `json:"arguments"`
 			}
-			if json.Unmarshal(message.Params, &params) != nil ||
-				!slices.ContainsFunc(orchestratorMcpTools, func(tool orchestratorMcpTool) bool {
-					return tool.Name == params.Name
-				}) {
+			if json.Unmarshal(message.Params, &params) != nil || orchestratorToolProperties(params.Name) == nil {
 				if hasID {
 					fail(message.ID, -32602, "unknown tool")
 				}

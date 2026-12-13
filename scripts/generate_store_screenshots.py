@@ -1796,7 +1796,7 @@ def _shutdown_monkeymux_session(
             process_groups = _monkeymux_window_process_groups(windows)
         control.request({'type': 'shutdown'}, timeout=2)
     except RuntimeError as error:
-        _warn_cleanup(f'Could not shut down stale MonkeyMux session {session}: {error}')
+        _warn_cleanup(f'Could not shut down stale MonkeyMux workspace {session}: {error}')
         _terminate_process_groups(process_groups)
         return False
     finally:
@@ -1804,7 +1804,7 @@ def _shutdown_monkeymux_session(
             control.close()
 
     if not _wait_for_monkeymux_session_exit(executable, session, env, timeout=5):
-        _warn_cleanup(f'MonkeyMux session {session} did not exit after shutdown.')
+        _warn_cleanup(f'MonkeyMux workspace {session} did not exit after shutdown.')
         _terminate_process_groups(process_groups)
         return _wait_for_monkeymux_session_exit(executable, session, env, timeout=2)
     _terminate_process_groups(process_groups)
@@ -1929,7 +1929,7 @@ def _update_registered_monkeymux_sessions(update):
             )
             return updated_entries
     except OSError as error:
-        _warn_cleanup(f'Could not update MonkeyMux session registry: {error}')
+        _warn_cleanup(f'Could not update MonkeyMux workspace registry: {error}')
         return []
 
 
@@ -1941,7 +1941,7 @@ def _read_registered_monkeymux_sessions_unlocked(
     try:
         payload = json.loads(path.read_text())
     except (OSError, json.JSONDecodeError) as error:
-        _warn_cleanup(f'Could not read MonkeyMux session registry: {error}')
+        _warn_cleanup(f'Could not read MonkeyMux workspace registry: {error}')
         return []
     if not isinstance(payload, list):
         return []

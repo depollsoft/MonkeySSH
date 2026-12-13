@@ -412,6 +412,19 @@ func TestDefaultShellPathFallsBackToSh(t *testing.T) {
 	}
 }
 
+func TestUsageNamesWorkspaces(t *testing.T) {
+	var out strings.Builder
+	printUsage(&out)
+	for _, name := range []string{"new-workspace", "list-workspaces", "kill-workspace", "mcp [--workspace"} {
+		if !strings.Contains(out.String(), name) {
+			t.Errorf("missing %q in CLI help", name)
+		}
+	}
+	if strings.Contains(out.String(), "session") {
+		t.Errorf("CLI help calls a workspace a session: %s", out.String())
+	}
+}
+
 func TestNormalizeServerUpdatePolicy(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
@@ -528,7 +541,7 @@ func TestShouldUpdateRunningServerForceSkipsPrompt(t *testing.T) {
 			if input.Len() != 2 {
 				t.Fatal("force policy read stdin")
 			}
-			want := fmt.Sprintf("monkeymux: forcing reload of session %q on helper %s\r\n", "work", version)
+			want := fmt.Sprintf("monkeymux: forcing reload of workspace %q on helper %s\r\n", "work", version)
 			if output.String() != want {
 				t.Fatalf("force output = %q, want %q", output.String(), want)
 			}
@@ -9699,7 +9712,7 @@ func TestNativeAcpUpgradeHandoffClosesOnlyTerminalWindows(t *testing.T) {
 				serverDone <- err
 				return
 			}
-			if request.Type != "close_window" || request.WindowID != expectedID {
+			if request.Type != "close_window" || request.WindowID != expectedID || !request.KeepRecovery {
 				serverDone <- fmt.Errorf("handoff request = %#v, want close %s", request, expectedID)
 				return
 			}

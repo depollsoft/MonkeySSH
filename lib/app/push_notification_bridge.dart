@@ -185,9 +185,12 @@ bool pushClosedStateMatchesLocalNotification(
 
 @immutable
 class _PushTap {
-  const _PushTap(this.target);
+  const _PushTap(this.target, {this.sourcePage});
 
   final PushNavigationTarget? target;
+
+  /// Only the in-app Open button can reuse the terminal it was tapped on.
+  final LocalKey? sourcePage;
 }
 
 /// Wires Firebase push messages to navigation, reports app visibility to the
@@ -254,11 +257,22 @@ class _PushNotificationBridgeState
       final auth = ref.read(authStateProvider);
       return mounted && auth != AuthState.unknown && auth != AuthState.locked;
     },
-    open: (tap) => openPushNotificationStack(
-      router: ref.read(routerProvider),
-      target: tap.target,
-      notificationTapId: 'push-${DateTime.now().microsecondsSinceEpoch}',
-    ),
+    open: (tap) {
+      final page = tap.sourcePage;
+      final target = tap.target;
+      if (page != null &&
+          page == _focusPage &&
+          _foreground &&
+          target != null &&
+          ref.read(pushPageFocusProvider(page).notifier).tryOpen(target)) {
+        return;
+      }
+      openPushNotificationStack(
+        router: ref.read(routerProvider),
+        target: target,
+        notificationTapId: 'push-${DateTime.now().microsecondsSinceEpoch}',
+      );
+    },
   );
 
   @override
@@ -759,7 +773,8 @@ class _PushNotificationBridgeState
           ? null
           : SnackBarAction(
               label: 'Open',
-              onPressed: () => _navigation.add(_PushTap(target)),
+              onPressed: () =>
+                  _navigation.add(_PushTap(target, sourcePage: _focusPage)),
             ),
     );
     if (notice == null) {

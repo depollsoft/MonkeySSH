@@ -27,7 +27,7 @@ file, and intermediate secrets are checked by their SHA-256 digests.
 | Function, Google, Apple | Sealed ticket and the Firebase Installation ID (or, from older app builds, FCM token) inside it, host IP address, timing, coarse event kind, collapse key, encrypted payload |
 | App (device key holder) | Everything in the payload |
 
-Besides opaque ids, the payload names the session and, when known, the
+Besides opaque ids, the payload names the workspace and, when known, the
 agent's short command name and the window's title as the window bar shows it.
 The title is whatever the agent, the program or the user named the window (an
 agent's summary of its task, a window name, a folder's name), so it can say
@@ -58,15 +58,15 @@ vectors include a non-canonical ticket that every implementation must refuse.
   pattern: `^[A-Za-z0-9_-]{1,64}$`.
 - **Collapse key.** Chosen by the host so repeated events for one window replace
   each other on the device: the first 32 hex characters of
-  `HMAC-SHA256(hostSalt, deviceId + "\n" + session + "\n" + window + "\n" + group)`,
+  `HMAC-SHA256(hostSalt, deviceId + "\n" + workspace + "\n" + window + "\n" + group)`,
   where `group` is `attention` for `permission` and `input`, `clear` for `clear`,
   and `update` for every other kind (since 0.1.237), so a routine event never
   replaces a request still waiting on the user, and `hostSalt` is 32 random bytes
   kept in the host's registration file. Accepted pattern: `^[A-Za-z0-9_-]{1,64}$`.
-- **Session key.** Names a MonkeyMux session in the host's registration file
-  without writing the name there: the first 32 hex characters of
-  `HMAC-SHA256(hostSalt, "session\n" + session)`. The server that receives
-  `push_register` computes it from its own session name; the app never sends
+- **Workspace key (`sessionKey`).** The host identifies the workspace in its
+  registration file without storing its name. It uses the first 32 hex characters of
+  `HMAC-SHA256(hostSalt, "session\n" + workspace)`. The server that receives
+  `push_register` computes it from its own workspace name. The app never sends
   one.
 
 ## Ticket
@@ -142,7 +142,7 @@ AES-256-GCM with empty AAD and a 16-byte tag. The plaintext is UTF-8 JSON:
 | `v` | Payload version, `1` |
 | `hostRef` | The host reference the app registered on this host |
 | `window` | MonkeyMux window id such as `@3`, empty for a test |
-| `sessionId` | MonkeyMux session name that owns the window, empty for a test |
+| `sessionId` | MonkeyMux workspace name that owns the window, empty for a test |
 | `kind` | One of the kinds below |
 | `agent` | Since 0.1.236, when known: the agent the window runs, as the short command name MonkeyMux detects (`claude`, `codex`, `copilot`, `opencode`, `antigravity`, `cursor-agent`, `pi`, `hermes`, `openclaw`, `grok`, `muse`). Only lowercase letters, digits and `-`, at most 32 bytes. The phone names the agent in the notification it shows |
 | `title` | Since 0.1.237, when the window has one worth showing: its title, the first of the agent's session title, the title the program set (without a leading spinner or status glyph), the window name and the working folder's name that is not generic (a shell's name, the agent's own name, a host name, a path, `user@host`, a bare status word such as `working`, or the home folder). Control characters and runs of space become one space; at most 64 characters, cut with `…` |
@@ -416,7 +416,7 @@ The helper advertises the `push-v1` capability. Push fields travel in a nested
 
   One chunk of output can raise both; such an alert goes to a registration
   that wants either. `test` is always sent: it checks the path, not a
-  preference. When a device has two registrations for the session (two saved
+  preference. When a device has two registrations for the workspace (two saved
   hosts, see Storage), an event goes once, through the newest registration
   that wants it.
 - `push_registered` echoes the categories the registration will receive in
@@ -434,17 +434,17 @@ The helper advertises the `push-v1` capability. Push fields travel in a nested
   "<result>"}}`: `sent`, `not_registered`, `bad_ticket`, `unregistered`,
   `rate_limited`, `capped` or `failed`. A test is sent once, without retries,
   because the app waits for the answer. It only finds a registration for this
-  server's session; `not_registered` means the device has none here (another
-  connection of the same saved host may have moved it to its session), so the
+  server's workspace; `not_registered` means the device has none here (another
+  connection of the same saved host may have moved it to its workspace), so the
   app registers through that connection again and retries once.
 - A helper older than the registration file answers with an error that names
   a newer MonkeyMux (see Storage). The app treats it like a helper without
   `push-v1`, which answers `unsupported command`: it skips that connection
   (another connection of the saved host registers instead, if there is one)
   and Send test reports that the host needs a MonkeyMux update. An unregister
-  that either kind of helper refuses stays pending, because another session on
+  that either kind of helper refuses stays pending, because another workspace on
   the machine may run a newer helper that holds the registration; an updated
-  session removes it on its next attach.
+  workspace removes it on its next attach.
 
 ### Storage
 
@@ -455,29 +455,29 @@ shares it, so each read and each read-modify-write holds an exclusive lock on
 two servers could both read, change and rename, and one change would be lost.
 
 - A registration is a device as reached through one saved host, for the one
-  MonkeyMux session that saved host attaches to: `(deviceId, hostRef,
-  sessionKey)`, plus the `events` it wants (absent means all). Only that session's server sends to it. Saved hosts that reach
-  the same machine with different session names (one per project, say) are
+  MonkeyMux workspace that saved host attaches to: `(deviceId, hostRef,
+  sessionKey)`, plus the `events` it wants (absent means all). Only that workspace's server sends to it. Saved hosts that reach
+  the same machine with different workspace names (one per project, say) are
   therefore separate: none receives another's events, and every notification
-  names the saved host and session the app opens on a tap. Attaching a saved
-  host through another session (its session setting changed) moves its
-  registration rather than adding one. A saved host attached to two sessions
-  at once (by hand, or by a tap on a notification from its old session) would
+  names the saved host and workspace the app opens on a tap. Attaching a saved
+  host through another workspace (its workspace setting changed) moves its
+  registration rather than adding one. A saved host attached to two workspaces
+  at once (by hand, or by a tap on a notification from its old workspace) would
   move it back and forth, so the app registers one connection per saved host:
-  the one on the saved host's configured session, or else the newest. Two saved hosts that reach the same
-  machine user and session (LAN and Tailscale, say) register separately and
+  the one on the saved host's configured workspace, or else the newest. Two saved hosts that reach the same
+  machine user and workspace (LAN and Tailscale, say) register separately and
   can be turned off separately; an event still goes to each device once,
-  through its most recently updated registration for that session.
+  through its most recently updated registration for that workspace.
 - The file is schema version 3 since 0.1.233, which added `events`; version
   2 (0.1.230) added `sessionKey`. A helper treats a file with a higher version
   than its own as written by a newer MonkeyMux: it neither sends from it nor
-  writes it, and its `push_register` fails, so a session still running an
-  older helper cannot strip the session keys or the event lists. It sends
+  writes it, and its `push_register` fails, so a workspace still running an
+  older helper cannot strip the workspace keys or the event lists. It sends
   nothing until the app updates it on the next attach.
 - A version 2 file is read as it is: its registrations are already scoped to a
-  session and, having no `events`, want everything until the app registers
+  workspace and, having no `events`, want everything until the app registers
   them again. The next write stamps version 3. A version 1 file reads as
-  having no registrations: its records named no session and are replaced by
+  having no registrations: its records named no workspace and are replaced by
   the next `push_register`. Its salt and refused tickets are kept.
 - Each server rereads the file when its size, modification time or identity
   changed, at most once a second. Every write renames a new file into place,
@@ -513,7 +513,7 @@ connection's attach client id, and one of three states.
 
 A report counts while it is under 45 seconds old and the attach client is still
 attached. A device **attends** the shared active terminal when it shows the
-terminal. From 0.1.312, a device showing a native chat attends only the
+terminal. From 0.1.319, a device showing a native chat attends only the
 reported bridge and session, independently of the shared terminal. A fresh
 foreground report supersedes previous chat views. A 30-second grace period
 covers the last view after leaving the foreground and recently viewed
@@ -568,7 +568,7 @@ second notification beside the status one. From 0.1.243:
 - A closing server raises the window events still queued, lets status pushes
   still on their way land (up to a second), then raises the held alerts and,
   beside its teardown, waits up to 2 seconds in all for pushes in flight, so
-  a session that ends right after an alert still delivers it within the time
+  a workspace that ends right after an alert still delivers it within the time
   an upgrade gives the outgoing helper.
 
 ### Coalescing, caps and retries
@@ -577,9 +577,9 @@ second notification beside the status one. From 0.1.243:
   never arrived (refused or failed) does not hold the next one back.
 - Four budgets per device, each at most 20 events an hour: urgent
   (`permission`, `input`), routine (`finished`, `alert`), `test` and `clear`. They are
-  kept by each MonkeyMux server, and every session has its own server, so a
-  device attached to several sessions gets a budget per session. The
-  function's per-token buckets bound the total across sessions and hosts.
+  kept by each MonkeyMux server, and every workspace has its own server, so a
+  device attached to several workspaces gets a budget per workspace. The
+  function's per-token buckets bound the total across workspaces and hosts.
 - When a window closes (`close_window` or process/bridge exit, since 0.1.282),
   MonkeyMux drops any queued, held or deferred alerts for that window and sends
   a `clear` push (carrying `bridgeId` when the closed window ran a native agent,
@@ -608,7 +608,7 @@ requests and completed prompt turns, plus how many permission and input
 requests are pending right now. From 0.1.245 it also reports the generation of
 the oldest pending request of each kind (`oldestPendingPermission`,
 `oldestPendingInput`). While at least one device is registered for
-its session, each server polls the bridges behind its native agent windows
+its workspace, each server polls the bridges behind its native agent windows
 every 2 seconds.
 
 - `finished` is raised when the completed-turn counter grows.
@@ -696,8 +696,8 @@ The endpoint is `https://us-central1-monkeyssh.cloudfunctions.net/pushNotify`.
 - **Attach:** for each saved host with push enabled, send `push_register`
   through one of its live MonkeyMux connections (see Storage for which), once
   per connection, then presence for every connection (see Attendance). The
-  registration is for that connection's MonkeyMux session: each saved host
-  receives only the events of the session it attaches to.
+  registration is for that connection's MonkeyMux workspace: each saved host
+  receives only the events of the workspace it attaches to.
   The terminal page reports the connection it actually opened, including after
   a reconnect. Until then the app uses the route's connection id, or the
   host's sole MonkeyMux connection if the id is absent or stale. When two
@@ -749,26 +749,26 @@ The endpoint is `https://us-central1-monkeyssh.cloudfunctions.net/pushNotify`.
   sent again when they change, so a connected host follows within one sync
   and one that is not connected on its next attach. The app-wide Desktop
   notifications switch in Settings removes `notice` from every
-  registration. Presence is per device and session: two saved hosts on one
-  session with different kinds share the claim the last report made, which
+  registration. Presence is per device and workspace: two saved hosts on one
+  workspace with different kinds share the claim the last report made, which
   can let an alert through twice.
 - **Tap:** decrypt `p`, map `hostRef` back to a host by recomputing the HMAC for
-  each saved host, and open `/terminal/<hostId>` at that MonkeyMux session and
+  each saved host, and open `/terminal/<hostId>` at that MonkeyMux workspace and
   window. A live connection is reused only when it is attached to that
-  MonkeyMux session, or when it has no terminal yet (an earlier tap replaced
+  MonkeyMux workspace, or when it has no terminal yet (an earlier tap replaced
   the terminal that was opening it), see `resolveMuxSessionConnection`.
-  Otherwise the terminal opens a new connection that attaches to the session,
-  rather than showing another session's terminal on a connection to the same
+  Otherwise the terminal opens a new connection that attaches to the workspace,
+  rather than showing another workspace's terminal on a connection to the same
   host. A native agent window opens its chat. A payload
   that does not decrypt opens the app on Connections.
 - **Notification text:** the phone names the agent, the window, the saved
-  host and the MonkeyMux session, from the decrypted payload and its own host
+  host and the MonkeyMux workspace, from the decrypted payload and its own host
   labels: "Claude Code finished" / "Fix login bug · build-box · MonkeySSH".
   Titles are "<Agent> needs approval", "<Agent> has a question" and "<Agent>
   finished" when the payload names a known agent (otherwise the generic titles
   in the Kinds table), and "Terminal alert" or "MonkeySSH" for the other
   kinds. The body joins the window's title, the host label when the phone
-  knows the host, and then the session with ` · `, each once (the session is
+  knows the host, and then the workspace with ` · `, each once (the workspace is
   named after the host by default, so it usually shows once); with none of
   them it is the generic body.
   `lib/domain/services/push/push_notification_text.dart` and the iOS
@@ -807,7 +807,7 @@ The endpoint is `https://us-central1-monkeyssh.cloudfunctions.net/pushNotify`.
   request its program waits on and one for everything else
   (`buildWindowNotificationId`). The app's bells and the desktop
   notifications the helper forwards share them across every connection to
-  the session, and a bell that arrives with a desktop notification for the
+  the workspace, and a bell that arrives with a desktop notification for the
   same window is not posted on its own. While the window's program waits on
   the user, its bells and notifications go to the request slot and say what
   it waits for, so on Android they and the host's push for that request are
@@ -834,7 +834,7 @@ The endpoint is `https://us-central1-monkeyssh.cloudfunctions.net/pushNotify`.
     (using `UIBackgroundModes: remote-notification` and the shared keychain
     context, without starting a Dart isolate). Both compare decrypted push
     timestamps (`item.ts <= clear.ts`) so a late `clear` never removes a newer
-    push from a recreated session reusing the same window id, and also remove
+    push from a recreated workspace reusing the same window id, and also remove
     local notifications for that window or native bridge.
   - While connected to MonkeyMux, `MonkeyMuxService` broadcasts closed windows
     (on `killWindow`, `window_removed`, and any authoritative `window_list`
@@ -856,7 +856,7 @@ The endpoint is `https://us-central1-monkeyssh.cloudfunctions.net/pushNotify`.
   one that took its id stays. While a native chat covers the terminal, only
   that chat's notifications are removed. A
   push the phone cannot open, a test push, an alert for another window of
-  the session, and anything for a tmux window (its page does not report
+  the workspace, and anything for a tmux window (its page does not report
   which window shows; the window bar clears its bells) stay. The app's own
   notifications are removed this way in builds without push too.
   Known limits: iOS notifications from pushes and from the app have
@@ -867,7 +867,7 @@ The endpoint is `https://us-central1-monkeyssh.cloudfunctions.net/pushNotify`.
   app checking a slot and clearing it can be cleared; the active window's own desktop
   notifications (from the live terminal stream) and native chat
   notifications keep their own ids; and two saved hosts for one machine and
-  session have separate slots.
+  workspace have separate slots.
 - **iOS:** the notification service extension
   (`ios/NotificationServiceExtension`) opens the payload with the shared
   context, rewrites the title and body, and groups a host's notifications by
@@ -876,9 +876,14 @@ The endpoint is `https://us-central1-monkeyssh.cloudfunctions.net/pushNotify`.
   answers `willPresent` with no options, as before the app had a notification
   delegate, and runs each completion handler once). `onMessage` drops the push
   when the terminal on screen shows that window, or when it is an `alert` from
-  the session on screen, whose window bar raises its own alert. Anything else
-  shows a snackbar with an Open action. A finished-turn snackbar expires
-  after a few seconds; the others stay until dismissed. A native chat
+  the workspace on screen, whose window bar raises its own alert. Anything else
+  shows a snackbar with an Open action. If the target belongs to the
+  current MonkeyMux connection and workspace, Open switches windows in
+  place. A live native chat appears immediately, even while the window list
+  is refreshing or the server is acknowledging the switch. A target missing
+  from the list gets a fresh lookup with the current view still visible.
+  A finished-turn snackbar expires after a few seconds. The others stay
+  until dismissed. A native chat
   consumes events that match its host, bridge and ACP session reference.
   Opening the window or chat a snackbar is about dismisses it, whatever its
   kind, including when another snackbar was ahead of it in the queue.
@@ -909,8 +914,8 @@ Agent labels: `claude` Claude Code, `codex` Codex, `copilot` Copilot,
 `opencode` OpenCode, `antigravity` Antigravity, `cursor-agent` Cursor Agent,
 `pi` Pi, `hermes` Hermes, `openclaw` OpenClaw, `grok` Grok, `muse` Muse Code.
 The body is "Push notifications are working." for a test, otherwise
-"<host label> · <session>" when the app shared a label for `hostRef` (just the
-label when there is no session or the session is named after the host, as it is
+"<host label> · <workspace>" when the app shared a label for `hostRef` (just the
+label when there is no workspace or the workspace is named after the host, as it is
 by default), and the generic body when it did not. The thread
 identifier becomes `hostRef`, so each host's notifications group together.
 `userInfo` is never changed, and any failure (no `p`, no keychain item, a
