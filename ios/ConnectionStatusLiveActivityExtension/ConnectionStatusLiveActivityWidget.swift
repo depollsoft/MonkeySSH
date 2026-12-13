@@ -8,15 +8,10 @@ struct ConnectionStatusLiveActivityWidget: Widget {
   var body: some WidgetConfiguration {
     ActivityConfiguration(for: ConnectionStatusAttributes.self) { context in
       let stale = isStale(context)
-      HStack(spacing: 12) {
-        monkeyLogo(size: 32)
-        summary(context.state, stale: stale)
-      }
-      .padding()
-      .foregroundStyle(.white)
-      .activityBackgroundTint(Color.black)
-      .activitySystemActionForegroundColor(Color.green)
-      .widgetURL(context.state.destination(stale: stale))
+      lockScreen(context.state, stale: stale)
+        .activityBackgroundTint(.black)
+        .activitySystemActionForegroundColor(.white)
+        .widgetURL(context.state.destination(stale: stale))
     } dynamicIsland: { context in
       let stale = isStale(context)
       return DynamicIsland {
@@ -27,31 +22,17 @@ struct ConnectionStatusLiveActivityWidget: Widget {
           }
         }
         DynamicIslandExpandedRegion(.trailing) {
-          if let agents = context.state.agents {
-            signal(agents, stale: stale)
-          } else {
-            Text("SSH").font(.caption)
+          if context.state.agents != nil && !stale {
+            Text(context.state.sshSummary).font(.caption)
           }
         }
         DynamicIslandExpandedRegion(.bottom) {
-          summary(context.state, stale: stale)
+          summary(context.state, stale: stale, inIsland: true)
         }
       } compactLeading: {
         monkeyLogo(size: 22, style: .dynamicIsland, accessibilityLabel: "MonkeySSH")
       } compactTrailing: {
-        if let agents = context.state.agents {
-          HStack(spacing: 2) {
-            signal(agents, stale: stale)
-            if !stale {
-              Text(agents.compactCount).monospacedDigit().accessibilityHidden(true)
-            }
-          }
-          .font(.caption2.bold())
-        } else {
-          Text("\(context.state.connectionCount)")
-            .font(.caption2.bold())
-            .accessibilityLabel(Text(context.state.sshSummary))
-        }
+        compact(context.state, stale: stale)
       } minimal: {
         if let agents = context.state.agents {
           signal(agents, stale: stale)
@@ -64,45 +45,94 @@ struct ConnectionStatusLiveActivityWidget: Widget {
   }
 
   private func isStale(_ context: ActivityViewContext<ConnectionStatusAttributes>) -> Bool {
-    if #available(iOS 16.2, *) { return context.isStale }
+    if #available(iOS 16.2, *), context.isStale { return true }
     return context.state.isExpired(at: Date())
   }
 
+  private func lockScreen(
+    _ state: ConnectionStatusAttributes.ContentState, stale: Bool
+  ) -> some View {
+    HStack(spacing: 12) {
+      monkeyLogo(size: 32)
+      summary(state, stale: stale)
+    }
+    .padding()
+    .foregroundStyle(.white)
+  }
+
+  @ViewBuilder
+  private func compact(
+    _ state: ConnectionStatusAttributes.ContentState, stale: Bool
+  ) -> some View {
+    if let agents = state.agents {
+      HStack(spacing: 2) {
+        signal(agents, stale: stale)
+        Text(stale ? "Stale" : agents.compactCount)
+          .monospacedDigit().accessibilityHidden(true)
+      }
+      .font(.caption2.bold())
+    } else {
+      Text("\(state.connectionCount)")
+        .font(.caption2.bold())
+        .accessibilityLabel(Text(state.sshSummary))
+    }
+  }
+
   private func signal(_ agents: ConnectionStatusAttributes.Agents, stale: Bool) -> some View {
-    Image(systemName: stale ? "clock" : agents.symbol)
-      .foregroundStyle(stale ? Color.secondary : agents.requests > 0 ? .orange : .green)
-      .accessibilityLabel(Text(stale ? "Agent status out of date" : agents.headline))
+    Image(systemName: stale ? "clock.badge.exclamationmark" : agents.symbol)
+      .foregroundStyle(stale ? Color.yellow : agents.requests > 0 ? .orange : .green)
+      .accessibilityLabel(Text(stale ? "Status out of date" : agents.headline))
+  }
+
+  @ViewBuilder
+  private func age(_ date: Date) -> some View {
+    if #available(iOS 18.0, *) {
+      Text(.currentDate, format: .reference(to: date, maxFieldCount: 1))
+    } else {
+      Text("\(date, style: .relative) ago")
+    }
   }
 
   private func summary(
-    _ state: ConnectionStatusAttributes.ContentState, stale: Bool
+    _ state: ConnectionStatusAttributes.ContentState, stale: Bool, inIsland: Bool = false
   ) -> some View {
     VStack(alignment: .leading, spacing: 4) {
       if let agents = state.agents {
-        HStack(spacing: 5) {
-          signal(agents, stale: stale).accessibilityHidden(true)
-          Text(agents.headline).font(.headline)
-        }
         HStack(spacing: 6) {
-          if agents.requests > 0 && agents.running > 0 {
-            Text("\(agents.running) running ·")
+          signal(agents, stale: stale).accessibilityHidden(true)
+          Text(state.headline(stale: stale)).font(.headline.bold())
+        }
+        if stale {
+          HStack(spacing: 4) {
+            Text("Last report")
+            age(agents.observedAt)
           }
-          Text(state.sshSummary)
+          .font(.subheadline)
+          Text(agents.history)
+            .font(.subheadline)
+            .foregroundStyle(.white.opacity(0.82))
+        } else {
+          if agents.requests > 0 && agents.running > 0 {
+            Text(inIsland ? "\(agents.running) running" : "\(agents.running) running · \(state.sshSummary)")
+              .font(.subheadline)
+          } else if !inIsland {
+            Text(state.sshSummary).font(.subheadline)
+          }
+          HStack(spacing: 4) {
+            Text("Last report")
+            age(agents.observedAt)
+          }
+          .font(.caption)
+          .foregroundStyle(.white.opacity(0.8))
         }
-        .font(.subheadline)
-        HStack(spacing: 4) {
-          Text(stale ? "Out of date · Last report" : "Last report")
-          Text(agents.observedAt, style: .relative)
-          Text("ago")
-        }
-        .font(.caption)
-        .foregroundStyle(.secondary)
       } else {
         Text(state.sshSummary).font(.headline)
-        Text("Last known SSH status").font(.caption).foregroundStyle(.secondary)
+        Text("Last known SSH status").font(.caption).foregroundStyle(.white.opacity(0.8))
       }
     }
     .frame(maxWidth: .infinity, alignment: .leading)
+    .accessibilityElement(children: .combine)
+    .accessibilityHint(stale ? "Opens Connections to check current status" : "")
   }
 
   private enum MonkeyLogoStyle {

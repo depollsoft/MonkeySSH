@@ -400,6 +400,7 @@ final class AcpSessionState {
     required this.status,
     required this.createdAt,
     required this.lastActivityAt,
+    DateTime? workObservedAt,
     this.sessionUpdatedAt,
     this.title,
     this.attached = true,
@@ -446,7 +447,8 @@ final class AcpSessionState {
     this.error,
     this.warning,
     this.timeline = const AcpTimeline.empty(),
-  }) : permissionPolicy =
+  }) : workObservedAt = workObservedAt ?? lastActivityAt,
+       permissionPolicy =
            permissionPolicy ??
            (autoApprovePermissions
                ? AcpPermissionPolicy.yolo
@@ -516,6 +518,10 @@ final class AcpSessionState {
 
   /// Most recent local activity timestamp.
   final DateTime lastActivityAt;
+
+  /// Last local evidence of a turn or change in work status. A local
+  /// queue edit, title change or history replay must not advance this.
+  final DateTime workObservedAt;
 
   /// Optional agent-reported session update timestamp from
   /// `session_info_update.updatedAt`, kept separate from [lastActivityAt].
@@ -749,6 +755,7 @@ final class AcpSessionState {
     AcpDetachReason? detachReason,
     bool clearDetachReason = false,
     DateTime? lastActivityAt,
+    DateTime? workObservedAt,
     DateTime? sessionUpdatedAt,
     bool clearSessionUpdatedAt = false,
     AcpInitializeResult? initialization,
@@ -808,6 +815,7 @@ final class AcpSessionState {
         : (detachReason ?? this.detachReason),
     createdAt: createdAt,
     lastActivityAt: lastActivityAt ?? this.lastActivityAt,
+    workObservedAt: workObservedAt ?? this.workObservedAt,
     sessionUpdatedAt: clearSessionUpdatedAt
         ? null
         : (sessionUpdatedAt ?? this.sessionUpdatedAt),
@@ -882,6 +890,7 @@ final class AcpSessionState {
           detachReason == other.detachReason &&
           createdAt == other.createdAt &&
           lastActivityAt == other.lastActivityAt &&
+          workObservedAt == other.workObservedAt &&
           sessionUpdatedAt == other.sessionUpdatedAt &&
           initialization == other.initialization &&
           pendingAuthentication == other.pendingAuthentication &&
@@ -980,6 +989,7 @@ final class AcpSessionState {
     Object.hash(
       promptStatus,
       activeTurnToken,
+      workObservedAt,
       steeringMessageId,
       editingQueuedMessageId,
       sessionUpdatedAt,

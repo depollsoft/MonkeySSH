@@ -10617,7 +10617,10 @@ class _SessionController {
       if (hadAgentTurnBeforeObserve != _backgroundWork.state.agentTurn) {
         _unpromptedTurnGeneration++;
       }
-      _state = _state.copyWith(backgroundWork: _effectiveBackgroundWork());
+      _state = _state.copyWith(
+        backgroundWork: _effectiveBackgroundWork(),
+        workObservedAt: _clock(),
+      );
     }
     // Classify a suggestion list on arrival: the update pump can apply it
     // after the load response has already ended the load, and a replayed or
@@ -11311,7 +11314,16 @@ class _SessionController {
         (update is AcpConfigOptionsUpdate || update is AcpCurrentModelUpdate);
     _update(
       (s) {
-        var next = s.copyWith(lastActivityAt: _clock());
+        final now = _clock();
+        final liveWork =
+            _historicalNotifications[notification] != true &&
+            !notification.isReplay &&
+            (_isRootOutputNotification(notification) ||
+                update.kind == 'subagent_update');
+        var next = s.copyWith(
+          lastActivityAt: now,
+          workObservedAt: liveWork ? now : null,
+        );
         if (update is AcpNoticeUpdate) {
           if (update.title.trim().isNotEmpty) {
             next = next.copyWith(notices: _enqueueNotice(next.notices, update));
@@ -14954,6 +14966,7 @@ class _SessionController {
     bool fromRemoteBaseline = false,
   }) {
     final previousStatus = _state.status;
+    final previousTurn = _state.activeTurnToken;
     final previousNeedsAuth =
         _state.status == AcpConnectionStatus.authenticationRequired ||
         (_state.error?.kind.requiresAuthentication ?? false);
@@ -14974,6 +14987,11 @@ class _SessionController {
     final nextNeedsAuth =
         _state.status == AcpConnectionStatus.authenticationRequired ||
         (_state.error?.kind.requiresAuthentication ?? false);
+    if ((nextNeedsAuth && !previousNeedsAuth) ||
+        (_state.activeTurnToken != previousTurn &&
+            _state.promptStatus == AcpPromptStatus.streaming)) {
+      _state = _state.copyWith(workObservedAt: _clock());
+    }
     if (!nextNeedsAuth) {
       _authRequiredQuerySequence = null;
       _authRequiredUpdateCount = null;

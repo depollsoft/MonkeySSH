@@ -11,6 +11,7 @@ import '../domain/models/acp_session_keys.dart';
 import '../domain/models/acp_session_state.dart';
 import '../domain/models/connection_attention.dart';
 import '../domain/models/host_notifications.dart';
+import '../domain/models/monkeymux_acp_bridge.dart';
 import '../domain/models/terminal_program_status.dart';
 import '../domain/models/tmux_state.dart';
 import '../domain/services/acp_session_manager.dart';
@@ -45,11 +46,13 @@ AgentActivitySummary summarizeAgentActivity({
   required HostBridgeMetadata bridges,
   required Map<int, HostNotificationPrefs> connectedHosts,
   required Iterable<ActivityWorkspace> workspaces,
-  void Function(DateTime)? onBridgeObservation,
+  void Function(DateTime)? onObservation,
+  DateTime? Function(int, String, String)? windowObservedAt,
 }) {
   final waiting = <String?>[];
   final working = <String?>[];
   var requests = 0;
+  var mirroredRequest = false;
 
   void add(
     int hostId,
@@ -67,7 +70,7 @@ AgentActivitySummary summarizeAgentActivity({
       if (!prefs.allows(HostNotificationKind.agentFinished)) return;
       working.add(location);
     }
-    if (observedAt != null) onBridgeObservation?.call(observedAt);
+    if (observedAt != null) onObservation?.call(observedAt);
   }
 
   final nativeWindows = <(int, String), (ActivityWorkspace, TmuxWindow)>{};
@@ -92,6 +95,12 @@ AgentActivitySummary summarizeAgentActivity({
           state != TerminalProgramState.blocked) {
         continue;
       }
+      final observedAt = windowObservedAt?.call(
+        workspace.connectionId,
+        workspace.name,
+        window.stableKey,
+      );
+      if (windowObservedAt != null && observedAt == null) continue;
       final location = !isValidTmuxWindowId(window.id ?? '')
           ? null
           : buildTmuxAlertTerminalLocation(
@@ -107,6 +116,7 @@ AgentActivitySummary summarizeAgentActivity({
         hostId,
         location,
         pending: state == TerminalProgramState.blocked ? 1 : 0,
+        observedAt: observedAt,
       );
     }
   }
@@ -135,7 +145,9 @@ AgentActivitySummary summarizeAgentActivity({
       for (final bridgeId in entry.value.byId.keys) (entry.key, bridgeId),
   }) {
     final (hostId, bridgeId) = id;
-    if (!connectedHosts.containsKey(hostId)) continue;
+    final prefs = connectedHosts[hostId];
+    if (prefs == null) continue;
+    final canShowRequests = prefs.allows(HostNotificationKind.agentAttention);
     final forks = byBridge[id] ?? const <AcpSessionState>[];
     final host = bridges.hosts[hostId];
     final bridge = host?.byId[bridgeId];
@@ -169,13 +181,21 @@ AgentActivitySummary summarizeAgentActivity({
           if (reason != null) waitingHere.add(sessionId);
         }
         if (reason == AttentionReason.signIn) {
-          add(hostId, chat(key), pending: 1, observedAt: host?.observedAt);
+          add(
+            hostId,
+            chat(key),
+            pending: 1,
+            observedAt: session.workObservedAt,
+          );
           local.add(sessionId);
         }
         continue;
       }
       local.add(sessionId);
-      if (reason != null || session.awaitingElicitations.isNotEmpty) {
+      final blocked = _childNeedsAction(session);
+      if (reason != null ||
+          blocked ||
+          session.awaitingElicitations.isNotEmpty) {
         localDecisions += session.pendingPermissions.length;
         localWrites += session.pendingWrites.length;
         var count =
@@ -185,7 +205,10 @@ AgentActivitySummary summarizeAgentActivity({
         // enters the awaiting registry before its pending RPC is removed,
         // so both phases share one bridge-local identity.
         for (final question in session.pendingElicitations) {
-          if (!questions.add(question.requestKey)) continue;
+          if (!questions.add(question.requestKey)) {
+            if (canShowRequests) mirroredRequest = true;
+            continue;
+          }
           localDecisions++;
           final urlId = _urlId(question.request);
           if (urlId != null && !browserSteps.add(urlId)) {
@@ -196,16 +219,42 @@ AgentActivitySummary summarizeAgentActivity({
         // Once answered, a browser step is still actionable locally but
         // cannot offset a sibling's unanswered request on the host.
         for (final step in session.awaitingElicitations) {
-          if (browserSteps.add(step.elicitationId)) count++;
+          if (browserSteps.add(step.elicitationId)) {
+            count++;
+          } else if (forks.length > 1 && step.sessionId == null) {
+            if (canShowRequests) mirroredRequest = true;
+          }
+        }
+        // A mirrored decision may already have been counted on another
+        // fork. Decide the child fallback from the original cards.
+        if (count == 0 &&
+            session.pendingElicitations.isEmpty &&
+            session.awaitingElicitations.isEmpty &&
+            (blocked ||
+                reason == AttentionReason.signIn ||
+                reason == AttentionReason.blocked)) {
+          count = 1;
         }
         if (count > 0) {
-          add(hostId, chat(key), pending: count);
-        } else if (reason == AttentionReason.signIn ||
-            reason == AttentionReason.blocked) {
-          add(hostId, chat(key), pending: 1);
+          add(
+            hostId,
+            chat(key),
+            pending: count,
+            observedAt: _sessionReportTime(session, bridge, host?.observedAt),
+          );
         }
       } else if (nativeTurnState(session: session) == NativeTurnState.running) {
-        add(hostId, chat(key));
+        // A busy reference can confirm a running turn. The bridge's setup
+        // session ID alone says nothing about which fork is working.
+        final confirmed =
+            bridge?.inFlightSessionRefs != null &&
+            bridge!.hasTurnInFlightFor(sessionId) &&
+            nativeTurnState(bridge: bridge) == NativeTurnState.running;
+        final time =
+            confirmed && host!.observedAt.isAfter(session.workObservedAt)
+            ? host.observedAt
+            : session.workObservedAt;
+        add(hostId, chat(key), observedAt: time);
       }
     }
     if (host == null || bridge == null) continue;
@@ -234,6 +283,15 @@ AgentActivitySummary summarizeAgentActivity({
       );
     }
 
+    final busy = bridge.inFlightSessionRefs;
+    final localRefs = {
+      for (final sessionId in local)
+        pushNativeChat(bridgeId, sessionId)?.sessionRef,
+    };
+    final byRef = {
+      for (final entry in candidates.entries)
+        pushNativeChat(bridgeId, entry.key)?.sessionRef: entry.value,
+    };
     if (bridgeWaitingReason(bridge, attachedHere: attached) != null) {
       // The aggregate includes attached decisions already counted above.
       // Typed helpers distinguish these from transient protocol requests.
@@ -244,22 +302,35 @@ AgentActivitySummary summarizeAgentActivity({
       final missing = decisions > 0
           ? decisions - localDecisions
           : bridge.pendingRequestCount - localDecisions - localWrites;
-      if (missing > 0 && (local.isEmpty || candidates.isNotEmpty)) {
-        addRemote(candidates.values.singleOrNull, pending: missing);
-        // With no per-request fork ID we cannot safely attribute a busy
-        // turn to a different session than the one waiting.
-        continue;
+      final owner = _singleDecisionOwner(bridge);
+      final unknownFork =
+          busy?.any(
+            (ref) => !localRefs.contains(ref) && !byRef.containsKey(ref),
+          ) ??
+          false;
+      // A locally answered card can outlive its response in the last
+      // host poll. Do not reassign it to an unrelated busy fork.
+      final outstanding = owner != null
+          ? !localRefs.contains(owner)
+          : unknownFork || local.isEmpty || candidates.isNotEmpty;
+      if (outstanding && (owner != null || missing > 0)) {
+        final target = owner != null
+            ? byRef[owner]
+            : unknownFork
+            ? null
+            : candidates.values.singleOrNull;
+        addRemote(target, pending: owner == null ? missing : 1);
+        // A known waiting fork cannot also be running, but independent
+        // busy references on the same bridge are still useful.
+        if (owner == null || busy == null || busy.isEmpty) continue;
+        localRefs.add(owner);
       }
     }
     if (nativeTurnState(bridge: bridge) != NativeTurnState.running) continue;
-    final busy = bridge.inFlightSessionRefs;
     if (busy != null && busy.isNotEmpty) {
-      final byRef = {
-        for (final entry in candidates.entries)
-          pushNativeChat(bridgeId, entry.key)?.sessionRef: entry.value,
-      };
       final excluded = {
-        for (final sessionId in {...local, ...waitingHere})
+        ...localRefs,
+        for (final sessionId in waitingHere)
           pushNativeChat(bridgeId, sessionId)?.sessionRef,
       };
       for (final sessionRef in busy) {
@@ -276,8 +347,57 @@ AgentActivitySummary summarizeAgentActivity({
   return (
     running: working.length,
     requests: requests,
-    location: targets.length == 1 ? targets.single : null,
+    location: targets.length == 1 && !mirroredRequest ? targets.single : null,
   );
+}
+
+bool _childNeedsAction(AcpSessionState session) => session.childStates.values
+    .any((child) => child.status == 'requires_action');
+
+// The wire references identify the oldest decision of each kind. Only
+// use one as proof of ownership when it identifies the whole decision.
+String? _singleDecisionOwner(MonkeyMuxAcpBridgeMetadata bridge) {
+  final permissions = bridge.pendingPermissionCount ?? 0;
+  final inputs = bridge.pendingInputCount ?? 0;
+  if (permissions + inputs != 1) return null;
+  return permissions == 1
+      ? bridge.permissionSessionRef
+      : bridge.inputSessionRef;
+}
+
+// A new poll may reconfirm a quiet card. Neither the host's setup session
+// nor a busy sibling proves that this particular decision is still pending.
+DateTime _sessionReportTime(
+  AcpSessionState session,
+  MonkeyMuxAcpBridgeMetadata? bridge,
+  DateTime? polledAt,
+) {
+  final dates = [
+    for (final card in session.pendingPermissions) card.requestedAt,
+    for (final card in session.pendingWrites) card.requestedAt,
+    for (final card in session.pendingElicitations) card.requestedAt,
+    for (final step in session.awaitingElicitations) step.acceptedAt,
+  ];
+  final received = dates.minOrNull ?? session.workObservedAt;
+  if (bridge == null ||
+      polledAt == null ||
+      !polledAt.isAfter(received) ||
+      bridge.state != MonkeyMuxAcpProviderState.running ||
+      bridge.pendingRequestCount < 1 ||
+      dates.length != 1) {
+    return received;
+  }
+  final sameKind =
+      (session.pendingPermissions.isNotEmpty &&
+          bridge.pendingPermissionCount == 1) ||
+      (session.pendingElicitations.isNotEmpty && bridge.pendingInputCount == 1);
+  final owner = _singleDecisionOwner(bridge);
+  return sameKind &&
+          owner != null &&
+          owner ==
+              pushNativeChat(bridge.id, session.key.acpSessionId)?.sessionRef
+      ? polledAt
+      : received;
 }
 
 /// Rechecked when returning from iOS Settings.
@@ -310,14 +430,37 @@ class _Visibility extends Notifier<bool> {
 const _refreshInterval = Duration(minutes: 1);
 const _expiry = Duration(minutes: 2);
 
-// Re-evaluate live local state at a bounded cadence. No network I/O and no
-// timer while backgrounded. Remote observations carry their own deadlines.
+// A tick can prompt a foreground check but never extends an observation.
+// No timer runs for this surface in the background.
 final _heartbeatProvider = StreamProvider.autoDispose<int>(
   (ref) => Stream.periodic(_refreshInterval, (tick) => tick),
 );
 
+// Ask for an updated list only for an aging contributing window and only
+// over an already-live workspace. listWindows shares an in-flight request.
+// The accepted server response (never this Future) dates the new snapshot.
+final _recheckWindows = FutureProvider.autoDispose
+    .family<void, (SshSession, String)>((ref, target) async {
+      final (session, name) = target;
+      ref.watch(_heartbeatProvider);
+      final mux = ref.watch(monkeyMuxServiceProvider);
+      if (!ref.watch(_visibilityProvider) ||
+          session.isClosing ||
+          !mux.hasLiveControlChannel(session, name)) {
+        return;
+      }
+      try {
+        await mux.listWindows(session, name);
+      } on Object {
+        // Leave the original observation to expire on failure.
+      }
+    });
+
 String? _urlId(AcpElicitationRequest request) =>
     request is AcpUrlElicitation ? request.elicitationId : null;
+
+DateTime? _ifDue(DateTime time, DateTime? threshold) =>
+    threshold == null || !time.isBefore(threshold) ? time : null;
 
 AgentActivityReport _observe(Ref ref, AgentActivityReport? previous) {
   final auth = ref.watch(authStateProvider);
@@ -359,12 +502,20 @@ AgentActivityReport _observe(Ref ref, AgentActivityReport? previous) {
   if (prefs.isEmpty) return AgentActivityReport(_empty);
 
   final manager = ref.watch(acpSessionManagerProvider);
+  final renewAfter = previous?.observedAt.add(_refreshInterval);
   ref.watch(
     acpSessionManagerStateProvider.select(
       (value) => AcpSessionsDigest([
         for (final session
             in value.asData?.value.sessions ?? manager.state.sessions) ...[
-          (AcpSessionsDigest.coreFields(session), session.remoteWriter != null),
+          (
+            AcpSessionsDigest.coreFields(session),
+            session.remoteWriter != null,
+            _childNeedsAction(session),
+            // Use the rolling publication deadline, not a wall-clock
+            // minute boundary which may precede it by nearly a minute.
+            _ifDue(session.workObservedAt, renewAfter),
+          ),
           // Equal-length replacements can change cross-fork deduplication.
           // Only compare opaque identities, never URLs or prompt contents.
           for (final question in session.pendingElicitations)
@@ -380,7 +531,17 @@ AgentActivityReport _observe(Ref ref, AgentActivityReport? previous) {
   final now = clock.now();
   var observedAt = now;
   final summary = summarizeAgentActivity(
-    onBridgeObservation: (date) {
+    windowObservedAt: (connectionId, name, windowKey) {
+      final time = mux.windowStatusObservedAt(connectionId, name, windowKey);
+      if (visible && time != null && now.difference(time) >= _refreshInterval) {
+        final session = active.getSession(connectionId);
+        if (session != null && prefs.containsKey(session.hostId)) {
+          ref.watch(_recheckWindows((session, name)));
+        }
+      }
+      return time;
+    },
+    onObservation: (date) {
       if (date.isBefore(observedAt)) observedAt = date;
     },
     sessions: manager.state.sessions,
@@ -415,7 +576,9 @@ AgentActivityReport _observe(Ref ref, AgentActivityReport? previous) {
       previous.summary == summary &&
       previous.protect == protect &&
       (!visible ||
-          observedAt.difference(previous.observedAt) < _refreshInterval)) {
+          observedAt == previous.observedAt ||
+          (now.difference(previous.observedAt) < _expiry &&
+              observedAt.difference(previous.observedAt) < _refreshInterval))) {
     return previous;
   }
   return AgentActivityReport(
@@ -436,7 +599,10 @@ class AgentActivityReport {
     this.protect = false,
     AgentActivityReport? previous,
   }) : observedAt = observedAt ?? clock.now(),
-       tapId = summary.location == null
+       tapId =
+           summary.location == null ||
+               (observedAt != null &&
+                   clock.now().difference(observedAt) >= _expiry)
            ? null
            : previous != null &&
                  previous.resolve(previous.tapId) == summary.location

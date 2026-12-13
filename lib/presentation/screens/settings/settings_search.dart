@@ -248,10 +248,10 @@ List<SettingsSearchEntry> buildSettingsSearchIndex({
     ),
 
     // Notifications
-    if (defaultTargetPlatform == TargetPlatform.iOS)
+    if (agentActivityTrial && defaultTargetPlatform == TargetPlatform.iOS)
       const SettingsSearchEntry(
         title: 'Show agent activity',
-        subtitle: 'Include agent counts in the SSH Live Activity',
+        subtitle: 'Show the last reported counts in the SSH Live Activity',
         category: SettingsCategory.notifications,
         icon: Icons.dynamic_feed_outlined,
         keywords: [

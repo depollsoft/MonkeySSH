@@ -89,7 +89,9 @@ final class RunnerTests: XCTestCase {
     let observed = try XCTUnwrap(state.agents?.observedAt)
     XCTAssertFalse(state.isExpired(at: observed))
     XCTAssertTrue(state.isExpired(at: observed.addingTimeInterval(120)))
-    XCTAssertEqual(state.agents?.headline, "1 request waiting")
+    XCTAssertEqual(state.headline(stale: false), "1 request waiting")
+    XCTAssertEqual(state.headline(stale: true), "Status out of date")
+    XCTAssertEqual(state.agents?.history, "1 request · 2 running")
     XCTAssertEqual(state.agents?.compactCount, "1")
     XCTAssertEqual(
       state.destination(stale: false)?.absoluteString,

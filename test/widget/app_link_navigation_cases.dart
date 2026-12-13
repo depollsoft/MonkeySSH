@@ -616,6 +616,32 @@ void registerWidgetAppLinkNavigationTests() {
     }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
     testWidgets(
+      'an expired agent tap opens Connections without opening a terminal',
+      (tester) async {
+        final report = AgentActivityReport((
+          running: 0,
+          requests: 1,
+          location: '/terminal/3?connectionId=8',
+        ));
+        await pumpBridge(tester, activity: report);
+        final scope = ProviderScope.containerOf(
+          tester.element(find.byType(AppLinkNavigationBridge)),
+          listen: false,
+        );
+        final subscription = scope.listen(
+          agentActivityReportProvider,
+          (_, _) {},
+        );
+        addTearDown(subscription.close);
+        await tester.pump(const Duration(minutes: 3));
+        await platformPush(tester, 'monkeyssh://activity?id=${report.tapId}');
+        expect(router.state.uri.toString(), buildTmuxAlertHomeLocation());
+        expect(router.canPop(), isFalse);
+        expect(sessions.connects, isEmpty);
+      },
+    );
+
+    testWidgets(
       'a current activity opens only its in-memory location above Connections',
       (tester) async {
         final report = AgentActivityReport((

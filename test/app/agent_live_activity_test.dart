@@ -14,17 +14,20 @@ import 'package:monkeyssh/domain/models/acp_elicitation.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/host_notifications.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
+import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/models/terminal_program_status.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/auth_service.dart';
 import 'package:monkeyssh/domain/services/background_ssh_service.dart';
 import 'package:monkeyssh/domain/services/host_notification_prefs_reader.dart';
+import 'package:monkeyssh/domain/services/monkeymux_service.dart';
 import 'package:monkeyssh/domain/services/push/push_event.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/providers/connection_attention_provider.dart';
 
+import '../helpers/mocks.dart' show MockMonkeyMuxService;
 import '../support/fake_acp_session_manager.dart';
 
 class _Client extends Mock implements SSHClient {}
@@ -52,7 +55,7 @@ class _MutedPrefs extends HostNotificationPrefs {
 AcpAwaitingElicitation _browser(String id) => AcpAwaitingElicitation(
   elicitationId: id,
   url: 'https://example.test/private-step',
-  acceptedAt: DateTime(2026),
+  acceptedAt: clock.now(),
 );
 
 AcpSessionState _heldElsewhere(AcpSessionState session) => session.copyWith(
@@ -119,7 +122,7 @@ AcpPendingPermission _permission(String id) => AcpPendingPermission(
   sessionId: 'private',
   toolCallId: 'call',
   options: const [],
-  requestedAt: DateTime(2026),
+  requestedAt: clock.now(),
 );
 
 MonkeyMuxAcpBridgeMetadata _bridge(
@@ -129,6 +132,7 @@ MonkeyMuxAcpBridgeMetadata _bridge(
   int clients = 0,
   String? primary = 'session-1',
   int? decisions,
+  String? owner,
   Set<String>? busy,
 }) => MonkeyMuxAcpBridgeMetadata(
   id: id,
@@ -139,6 +143,7 @@ MonkeyMuxAcpBridgeMetadata _bridge(
   state: MonkeyMuxAcpProviderState.running,
   clientCount: clients,
   pendingPermissionCount: decisions,
+  permissionSessionRef: pushNativeChat(id, owner)?.sessionRef,
   pendingInputCount: decisions == null ? null : 0,
   inFlightSessionRefs: busy
       ?.map((s) => pushNativeChat(id, s)!.sessionRef)
@@ -175,7 +180,10 @@ AgentActivitySummary _summary({
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  final working = fakeAcpSession(promptStatus: AcpPromptStatus.streaming);
+  final working = fakeAcpSession(
+    promptStatus: AcpPromptStatus.streaming,
+    lastActivityAt: clock.now(),
+  );
   final waiting = working.copyWith(
     title: 'sensitive prompt',
     pendingPermissions: [_permission('first'), _permission('second')],
@@ -293,7 +301,7 @@ void main() {
   test('browser consent overlap and mirrored forks represent one decision', () {
     final pending = AcpSessionElicitation(
       requestKey: 'url-question',
-      requestedAt: DateTime(2026),
+      requestedAt: clock.now(),
       request: const AcpUrlElicitation(
         message: 'private',
         scope: AcpElicitationScope.request(1),
@@ -306,6 +314,29 @@ void main() {
       awaitingElicitations: [_browser('shared')],
     );
     final other = accepting.copyWith(key: fakeAcpKey(acpSessionId: 'other'));
+    final blocked = accepting.copyWith(
+      pendingElicitations: [],
+      childStates: {
+        'child': (
+          status: 'requires_action',
+          title: 'private',
+          description: null,
+          canCancel: false,
+          stopping: false,
+        ),
+      },
+    );
+    final mirror = other.copyWith(pendingElicitations: []);
+    for (final sessions in [
+      [blocked, mirror],
+      [mirror, blocked],
+    ]) {
+      expect(_summary(sessions: sessions), (
+        running: 0,
+        requests: 1,
+        location: null,
+      ));
+    }
     for (final sessions in [
       [accepting],
       [accepting, other],
@@ -367,6 +398,146 @@ void main() {
       );
     },
   );
+
+  test(
+    'a blocked untracked fork is anonymous even if setup names a local chat',
+    () {
+      final summary = _summary(
+        sessions: [fakeAcpSession()],
+        bridges: [
+          _bridge(
+            'bridge-1',
+            clients: 1,
+            pending: 1,
+            decisions: 1,
+            turns: 1,
+            busy: {'untracked'},
+          ),
+        ],
+      );
+      expect(summary, (running: 0, requests: 1, location: null));
+    },
+  );
+
+  test(
+    'a blocked child asks for attention once, including with a decision card',
+    () {
+      final blocked = working.copyWith(
+        childStates: {
+          'child': (
+            status: 'requires_action',
+            title: 'private',
+            description: null,
+            canCancel: false,
+            stopping: false,
+          ),
+        },
+      );
+      for (final session in [
+        blocked,
+        blocked.copyWith(pendingPermissions: [_permission('request')]),
+      ]) {
+        final summary = _summary(sessions: [session]);
+        expect(summary.running, 0);
+        expect(summary.requests, 1);
+      }
+    },
+  );
+
+  test('only host evidence matching a quiet card can renew it', () {
+    final old = DateTime(2025);
+    final card = AcpPendingPermission(
+      requestKey: 'p',
+      sessionId: 'session-1',
+      toolCallId: 't',
+      options: const [],
+      requestedAt: old,
+    );
+    for (final owner in [null, 'sibling', 'session-1']) {
+      final host = HostBridges(
+        connectionId: 42,
+        bridges: [
+          _bridge(
+            'bridge-1',
+            clients: 1,
+            pending: 1,
+            decisions: 1,
+            owner: owner,
+          ),
+        ],
+      );
+      final observations = <DateTime>[];
+      final summary = summarizeAgentActivity(
+        sessions: [
+          working.copyWith(pendingPermissions: [card]),
+        ],
+        bridges: HostBridgeMetadata({1: host}),
+        connectedHosts: const {1: HostNotificationPrefs()},
+        workspaces: const [],
+        onObservation: observations.add,
+      );
+      // A sibling's confirmed request contributes a separate observation.
+      // It cannot replace the older local observation in the aggregate.
+      expect(observations, [
+        if (owner == 'session-1') host.observedAt else old,
+        if (owner == 'sibling') host.observedAt,
+      ]);
+      expect(summary.requests, owner == 'sibling' ? 2 : 1);
+      if (owner == 'sibling') expect(summary.location, isNull);
+    }
+  });
+
+  test('an answered local card does not migrate to a busy sibling', () {
+    final summary = _summary(
+      sessions: [fakeAcpSession()],
+      bridges: [
+        _bridge(
+          'bridge-1',
+          clients: 1,
+          pending: 1,
+          decisions: 1,
+          owner: 'session-1',
+          turns: 1,
+          busy: {'other'},
+        ),
+      ],
+    );
+    expect(summary, (running: 1, requests: 0, location: null));
+  });
+
+  test('a confirmed waiting fork leaves another busy fork running', () {
+    final summary = _summary(
+      sessions: [fakeAcpSession()],
+      bridges: [
+        _bridge(
+          'bridge-1',
+          clients: 1,
+          pending: 1,
+          decisions: 1,
+          primary: 'b',
+          owner: 'b',
+          turns: 2,
+          busy: {'b', 'c'},
+        ),
+      ],
+    );
+    expect(summary.requests, 1);
+    expect(summary.running, 1);
+    expect(Uri.parse(summary.location!).queryParameters['s'], 'b');
+  });
+
+  test('local activity alone does not confirm a turn', () {
+    final turn = working.copyWith(workObservedAt: DateTime(2025));
+    DateTime? time;
+    summarizeAgentActivity(
+      sessions: [turn.copyWith(lastActivityAt: clock.now())],
+      bridges: HostBridgeMetadata.empty,
+      connectedHosts: const {1: HostNotificationPrefs()},
+      workspaces: const [],
+      onObservation: (date) => time = date,
+    );
+    expect(time, turn.workObservedAt);
+  });
 
   test('busy references identify the right fork and preserve ambiguity', () {
     final a = fakeAcpSession(
@@ -582,6 +753,189 @@ void main() {
   );
 
   testWidgets(
+    'a cached terminal report stays expired until the window is confirmed',
+    (tester) async {
+      final auth = _Auth();
+      final enabled = _Enabled();
+      final connections = _Connections();
+      final session = connections.session
+        ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+        ..remoteMuxSessionName = 'workspace';
+      final manager = FakeAcpSessionManager();
+      final mux = MockMonkeyMuxService();
+      var reads = 0;
+      when(() => mux.listWindows(session, 'workspace')).thenAnswer((_) async {
+        reads++;
+        return [];
+      });
+      final poll = Completer<List<MonkeyMuxAcpBridgeMetadata>>();
+      var observed = clock.now();
+      when(() => mux.hasLiveControlChannel(session, 'workspace'))
+          .thenReturn(true);
+      when(() => mux.windowStatusObservedAt(42, 'workspace', '@7'))
+          .thenAnswer((_) => observed);
+      when(() => mux.confirmedWindowSnapshot(session, 'workspace')).thenReturn((
+        version: 1,
+        windows: const [
+          TmuxWindow(
+            index: 7,
+            name: 'private',
+            id: '@7',
+            isActive: true,
+            programStatus: TerminalProgramStatus(
+              state: TerminalProgramState.working,
+            ),
+          ),
+        ],
+      ));
+      addTearDown(manager.dispose);
+      final container =
+          ProviderContainer(
+              overrides: [
+                authStateProvider.overrideWith(() => auth),
+                agentLiveActivityEnabledProvider.overrideWith(() => enabled),
+                liveActivitiesAvailableProvider.overrideWith((_) async => true),
+                activeSessionsProvider.overrideWith(() => connections),
+                acpSessionManagerProvider.overrideWithValue(manager),
+                hostNotificationPrefsProvider(1).overrideWith(
+                  (_) => Stream.value(const HostNotificationPrefs()),
+                ),
+                connectionBridgeListerProvider.overrideWithValue(
+                  (_) => poll.future,
+                ),
+                monkeyMuxServiceProvider.overrideWithValue(mux),
+              ],
+            )
+            ..read(authStateProvider)
+            ..read(agentLiveActivityEnabledProvider);
+      auth.current = AuthState.notConfigured;
+      enabled.current = true;
+      final sub = container.listen(agentActivityReportProvider, (_, _) {});
+      await tester.pump(Duration.zero);
+      final before = sub.read();
+      expect(before.summary.running, 1);
+      expect(before.resolve(before.tapId), isNotNull);
+      for (final lifecycle in [
+        AppLifecycleState.inactive,
+        AppLifecycleState.hidden,
+        AppLifecycleState.paused,
+      ]) {
+        tester.binding.handleAppLifecycleStateChanged(lifecycle);
+      }
+      await tester.pump(const Duration(minutes: 3));
+      for (final lifecycle in [
+        AppLifecycleState.hidden,
+        AppLifecycleState.inactive,
+        AppLifecycleState.resumed,
+      ]) {
+        tester.binding.handleAppLifecycleStateChanged(lifecycle);
+      }
+      expect(reads, 0, reason: 'Never check windows while suspended.');
+      poll.complete([]);
+      await tester.pump(Duration.zero);
+      expect(reads, 1);
+      await tester.pump(const Duration(seconds: 20));
+      expect(sub.read().observedAt, before.observedAt);
+      expect(sub.read().resolve(sub.read().tapId), isNull);
+      expect(reads, 1, reason: 'An empty reply cannot create a poll loop.');
+      observed = clock.now();
+      await tester.pump(const Duration(seconds: 40));
+      expect(sub.read().observedAt, observed);
+      expect(sub.read().resolve(before.tapId), isNull);
+      expect(sub.read().resolve(sub.read().tapId), before.summary.location);
+      container.dispose();
+    },
+  );
+
+  for (final protected in [false, true]) {
+    testWidgets('resume never renews a suspended request without evidence '
+        '(auto-lock: $protected)', (tester) async {
+      final auth = _Auth();
+      final enabled = _Enabled();
+      final first = waiting.copyWith(
+        lastActivityAt: clock.now(),
+        pendingPermissions: [_permission('one')],
+      );
+      final manager = FakeAcpSessionManager(sessions: [first]);
+      addTearDown(manager.dispose);
+      final pendingPoll = Completer<List<MonkeyMuxAcpBridgeMetadata>>();
+      var polls = 0;
+      final container =
+          ProviderContainer(
+              overrides: [
+                authStateProvider.overrideWith(() => auth),
+                autoLockTimeoutNotifierProvider.overrideWith(_Timeout.new),
+                agentLiveActivityEnabledProvider.overrideWith(() => enabled),
+                liveActivitiesAvailableProvider.overrideWith((_) async => true),
+                activeSessionsProvider.overrideWith(_Connections.new),
+                acpSessionManagerProvider.overrideWithValue(manager),
+                hostNotificationPrefsProvider(1).overrideWith(
+                  (_) => Stream.value(const HostNotificationPrefs()),
+                ),
+                connectionBridgeListerProvider.overrideWithValue((_) async {
+                  if (++polls == 1) return [];
+                  return pendingPoll.future;
+                }),
+              ],
+            )
+            ..read(authStateProvider)
+            ..read(agentLiveActivityEnabledProvider);
+      auth.current = protected ? AuthState.unlocked : AuthState.notConfigured;
+      enabled.current = true;
+      final sub = container.listen(agentActivityReportProvider, (_, _) {});
+      await tester.pump(Duration.zero);
+      final original = sub.read();
+      final tap = original.tapId!;
+      expect(original.resolve(tap), isNotNull);
+      for (final state in [
+        AppLifecycleState.inactive,
+        AppLifecycleState.hidden,
+        AppLifecycleState.paused,
+      ]) {
+        tester.binding.handleAppLifecycleStateChanged(state);
+      }
+      await tester.pump(const Duration(minutes: 3));
+      expect(polls, 1);
+      if (protected) auth.current = AuthState.locked;
+      for (final state in [
+        AppLifecycleState.hidden,
+        AppLifecycleState.inactive,
+        AppLifecycleState.resumed,
+      ]) {
+        tester.binding.handleAppLifecycleStateChanged(state);
+      }
+      await tester.pump(Duration.zero);
+      if (protected) {
+        expect(sub.read().summary.requests, 0);
+        auth.current = AuthState.unlocked;
+        await tester.pump(Duration.zero);
+      }
+      expect(sub.read().resolve(tap), isNull);
+      expect(sub.read().observedAt, original.observedAt);
+      expect(sub.read().resolve(sub.read().tapId), isNull);
+      // Queuing a follow-up updates local activity but cannot confirm the card.
+      manager.emit(
+        AcpSessionManagerState(
+          sessions: [first.copyWith(lastActivityAt: clock.now())],
+        ),
+      );
+      await tester.pump(Duration.zero);
+      expect(sub.read().observedAt, original.observedAt);
+      // An unrelated poll and timer must not validate a cached local card.
+      pendingPoll.complete([]);
+      await tester.pump(const Duration(minutes: 1));
+      expect(sub.read().observedAt, original.observedAt);
+      expect(sub.read().resolve(sub.read().tapId), isNull);
+      // The local client finally hears that the remote agent finished.
+      manager.emit(AcpSessionManagerState(sessions: [fakeAcpSession()]));
+      await tester.pump(Duration.zero);
+      expect(sub.read().summary.requests, 0);
+      expect(sub.read().resolve(tap), isNull);
+      container.dispose();
+    });
+  }
+
+  testWidgets(
     'hiding preserves the last report without continuing host polls',
     (tester) async {
       final auth = _Auth();
@@ -630,7 +984,16 @@ void main() {
       await tester.pump(Duration.zero);
       expect(polls, 1);
       expect(subscription.read(), same(report));
-      manager.emit(AcpSessionManagerState(sessions: [working]));
+      manager.emit(
+        AcpSessionManagerState(
+          sessions: [
+            working.copyWith(
+              lastActivityAt: clock.now(),
+              workObservedAt: clock.now(),
+            ),
+          ],
+        ),
+      );
       await tester.pump(Duration.zero);
       expect(subscription.read().summary.running, 1);
       expect(subscription.read().summary.requests, 1);
@@ -823,6 +1186,14 @@ void main() {
     final summary = summarizeAgentActivity(
       sessions: [
         waiting,
+        working.copyWith(
+          key: fakeAcpKey(acpSessionId: 'first'),
+          awaitingElicitations: [_browser('shared')],
+        ),
+        working.copyWith(
+          key: fakeAcpKey(acpSessionId: 'sibling'),
+          awaitingElicitations: [_browser('shared')],
+        ),
         working.copyWith(key: fakeAcpKey(hostId: 2)),
       ],
       bridges: HostBridgeMetadata.empty,
@@ -1017,7 +1388,14 @@ void main() {
     final auth = _Auth();
     final enabled = _Enabled();
     final connections = _Connections();
-    final manager = FakeAcpSessionManager(sessions: [working]);
+    final manager = FakeAcpSessionManager(
+      sessions: [
+        working.copyWith(
+          lastActivityAt: clock.now(),
+          workObservedAt: clock.now(),
+        ),
+      ],
+    );
     var available = false;
     final container = ProviderContainer(
       overrides: [
@@ -1053,19 +1431,38 @@ void main() {
     await tester.pump(Duration.zero);
     expect(reports.last.summary.running, 1);
     final initial = reports.last;
-    await tester.pump(const Duration(minutes: 1));
-    final first = reports.last;
-    expect(
-      first.observedAt,
-      initial.observedAt.add(const Duration(minutes: 1)),
+    await tester.pump(const Duration(seconds: 55));
+    manager.emit(
+      AcpSessionManagerState(
+        sessions: [
+          working.copyWith(
+            lastActivityAt: clock.now(),
+            workObservedAt: clock.now(),
+          ),
+        ],
+      ),
     );
+    await tester.pump(const Duration(seconds: 5));
+    expect(
+      reports.last,
+      same(initial),
+      reason: 'A heartbeat alone cannot renew work.',
+    );
+    final updated = working.copyWith(
+      lastActivityAt: clock.now(),
+      workObservedAt: clock.now(),
+    );
+    manager.emit(AcpSessionManagerState(sessions: [updated]));
+    await tester.pump(Duration.zero);
+    final first = reports.last;
+    expect(first.observedAt, updated.lastActivityAt);
     expect(first.resolve(first.tapId), initial.summary.location);
     manager.emit(
-      AcpSessionManagerState(sessions: [working.copyWith(title: 'private')]),
+      AcpSessionManagerState(sessions: [updated.copyWith(title: 'private')]),
     );
     await tester.pump(Duration.zero);
     expect(reports.last, same(first));
-    final one = working.copyWith(awaitingElicitations: [_browser('one')]);
+    final one = updated.copyWith(awaitingElicitations: [_browser('one')]);
     manager.emit(
       AcpSessionManagerState(
         sessions: [

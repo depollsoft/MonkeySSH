@@ -100,6 +100,8 @@ final class HostBridges {
     bridge.pendingRequestCount,
     bridge.pendingPermissionCount,
     bridge.pendingInputCount,
+    bridge.permissionSessionRef,
+    bridge.inputSessionRef,
     bridge.inFlightTurnCount,
     bridge.inFlightSessionRefs == null
         ? null

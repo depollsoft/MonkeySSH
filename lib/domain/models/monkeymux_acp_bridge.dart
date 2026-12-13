@@ -77,6 +77,8 @@ final class MonkeyMuxAcpBridgeMetadata {
     this.cwd,
     this.pendingPermissionCount,
     this.pendingInputCount,
+    this.permissionSessionRef,
+    this.inputSessionRef,
     this.activeSubagentCount = 0,
     this.inFlightSessionRefs,
     this.writer,
@@ -123,6 +125,12 @@ final class MonkeyMuxAcpBridgeMetadata {
   /// How many of [pendingRequestCount] are questions (`elicitation/create`),
   /// when the helper reports request kinds.
   final int? pendingInputCount;
+
+  /// Hashed session ID for the oldest pending permission, when known.
+  final String? permissionSessionRef;
+
+  /// Hashed session ID for the oldest pending question, when known.
+  final String? inputSessionRef;
 
   /// Number of in-flight client-to-provider requests.
   final int inFlightTurnCount;

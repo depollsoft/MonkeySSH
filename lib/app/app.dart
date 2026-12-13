@@ -195,7 +195,7 @@ class _BackgroundLifecycleBridgeState
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _startTmuxAlertNotificationRouting();
-    if (defaultTargetPlatform == TargetPlatform.iOS) {
+    if (agentActivityTrial && defaultTargetPlatform == TargetPlatform.iOS) {
       ref.listenManual(
         agentActivityReportProvider,
         (_, report) => unawaited(report.publish()),
@@ -444,7 +444,8 @@ class _BackgroundLifecycleBridgeState
     _runLifecycleSync(
       () async {
         await _syncAuthLifecycle(state);
-        if (returningToForeground &&
+        if (agentActivityTrial &&
+            returningToForeground &&
             mounted &&
             defaultTargetPlatform == TargetPlatform.iOS) {
           ref.invalidate(liveActivitiesAvailableProvider);

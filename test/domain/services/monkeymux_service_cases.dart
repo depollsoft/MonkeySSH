@@ -1684,6 +1684,10 @@ exit 17
         final beforeClose = service.confirmedWindowSnapshot(session, 'work');
         expect(beforeClose, isNotNull);
         expect(beforeClose!.windows.map((w) => w.id), ['@1', '@2']);
+        expect(
+          service.windowStatusObservedAt(session.connectionId, 'work', '@2'),
+          isNotNull,
+        );
 
         await service.killWindow(session, 'work', 1, windowId: '@2');
         final afterClose = service.confirmedWindowSnapshot(session, 'work');
@@ -1691,6 +1695,10 @@ exit 17
         expect(afterClose!.version, greaterThan(beforeClose.version));
         expect(afterClose.windows.map((w) => w.id), ['@1']);
         expect(afterClose.windows.single.isActive, isTrue);
+        expect(
+          service.windowStatusObservedAt(session.connectionId, 'work', '@2'),
+          isNull,
+        );
 
         // Passive consumers must stop using the last confirmed list when
         // the observer closes, even if the SSH session stays connected.

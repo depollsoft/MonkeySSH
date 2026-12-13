@@ -3,6 +3,7 @@ import 'dart:collection';
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:clock/clock.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
@@ -777,6 +778,15 @@ class MonkeyMuxService
     return (version: state.confirmedWindowListVersion, windows: confirmed);
   }
 
+  /// When the server last confirmed this window. A refresh of a different
+  /// window or replay of the cached layout does not count as evidence.
+  DateTime? windowStatusObservedAt(
+    int connectionId,
+    String sessionName,
+    String windowKey,
+  ) => _states[_MonkeyMuxWatchKey(connectionId, sessionName)]
+      ?.windowReportTimes[windowKey];
+
   /// Fetches a new window snapshot without reusing an older in-flight request.
   ///
   /// If another list request is running, this waits for it to finish and then
@@ -1061,6 +1071,7 @@ class MonkeyMuxService
                 orderRevision: null,
               );
             }
+            state.windowReportTimes[window.stableKey] = clock.now();
             _windowChanges.add(null);
             final windows = state.layoutController.confirmedWindows;
             if (windows != null) {
@@ -3391,6 +3402,12 @@ class MonkeyMuxService
       return result;
     }
     state.confirmedWindowListVersion++;
+    final observedAt = clock.now();
+    state.windowReportTimes
+      ..clear()
+      ..addEntries(
+        windows.map((window) => MapEntry(window.stableKey, observedAt)),
+      );
     _windowChanges.add(null);
     if (hostId == null) {
       return result;
@@ -3509,6 +3526,7 @@ class _MonkeyMuxSessionState {
 
   final layoutController = MonkeyMuxWindowLayoutController();
   int confirmedWindowListVersion = 0;
+  final windowReportTimes = <String, DateTime>{};
   final windowLayoutSupported = ValueNotifier<bool>(false);
   final layoutMutationQueue = Queue<_QueuedMonkeyMuxLayoutMutation>();
   bool drainingLayoutMutations = false;
@@ -3572,6 +3590,7 @@ class _MonkeyMuxSessionState {
     cancelAgentMetadataPeriodicRefresh();
     _failLayoutMutationQueue();
     layoutController.resetAll();
+    windowReportTimes.clear();
     windowListRequest?.ignore();
     agentMetadataRequest?.ignore();
     agentMetadataLastPanePids = null;

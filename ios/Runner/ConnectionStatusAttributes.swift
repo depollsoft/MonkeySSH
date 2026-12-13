@@ -20,6 +20,14 @@ struct ConnectionStatusAttributes: ActivityAttributes {
       return running == 1 ? "1 agent running" : "\(running) agents running"
     }
 
+    var history: String {
+      let requestCount = requests == 1 ? "1 request" : "\(requests) requests"
+      let agentCount = running == 1 ? "1 agent running" : "\(running) agents running"
+      if requests == 0 { return agentCount }
+      if running == 0 { return requestCount }
+      return "\(requestCount) · \(running) running"
+    }
+
     var symbol: String {
       requests > 0 ? "exclamationmark.bubble.fill" : "bolt.fill"
     }
@@ -45,6 +53,11 @@ struct ConnectionStatusAttributes: ActivityAttributes {
     func isExpired(at date: Date) -> Bool {
       guard let agents else { return false }
       return date >= agents.staleDate
+    }
+
+    func headline(stale: Bool) -> String {
+      guard let agents else { return sshSummary }
+      return stale ? "Status out of date" : agents.headline
     }
 
     func destination(stale: Bool) -> URL? {

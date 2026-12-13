@@ -3,6 +3,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../../app/agent_live_activity.dart';
+import '../../../app/app_metadata.dart';
+import '../../../app/theme.dart';
 import '../../../domain/services/auth_service.dart';
 import '../../../domain/services/push/push_notification_service.dart';
 import '../../../domain/services/settings_service.dart';
@@ -18,10 +20,15 @@ class NotificationsSettingsBody extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final pushAvailable = ref.watch(pushNotificationsAvailableProvider);
-    final liveAvailable = defaultTargetPlatform == TargetPlatform.iOS
+    final liveAvailable =
+        agentActivityTrial && defaultTargetPlatform == TargetPlatform.iOS
         ? ref.watch(liveActivitiesAvailableProvider).value
         : null;
 
+    final autoLock =
+        liveAvailable != null &&
+        ref.watch(authStateProvider) == AuthState.unlocked &&
+        ref.watch(autoLockTimeoutNotifierProvider) > 0;
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 4, 16, 32),
       children: [
@@ -65,18 +72,31 @@ class NotificationsSettingsBody extends ConsumerWidget {
                   provider: agentLiveActivityEnabledProvider,
                   icon: Icons.dynamic_feed_outlined,
                   title: 'Show agent activity',
-                  subtitle:
-                      ref.watch(authStateProvider) == AuthState.unlocked &&
-                          ref.watch(autoLockTimeoutNotifierProvider) > 0
-                      ? 'Show running agent and request counts in the Dynamic Island. '
-                            'Auto-lock hides counts when you leave MonkeySSH.'
-                      : 'Add running agent and request counts to the Lock Screen '
-                            'and Dynamic Island. Updates may pause in the background.',
+                  subtitle: autoLock
+                      ? 'Agent and request counts in the Dynamic Island'
+                      : 'Agent and request counts on the Lock Screen and Dynamic Island',
                   setEnabled: (notifier, {required enabled}) =>
                       notifier.setEnabled(enabled: enabled),
                 ),
             ],
           ),
+          if (liveAvailable)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(
+                FluttyTheme.spacingMd,
+                FluttyTheme.spacingSm,
+                FluttyTheme.spacingMd,
+                0,
+              ),
+              child: Text(
+                autoLock
+                    ? 'Auto-lock hides counts when you leave MonkeySSH.'
+                    : 'Updates pause when iOS suspends MonkeySSH. After 2 minutes '
+                          'without an update, tap the activity to check Connections.',
+                style: Theme.of(context).textTheme.bodySmall
+                    ?.copyWith(color: settingsSecondaryColor(context)),
+              ),
+            ),
         ],
         if (pushAvailable) ...[
           const SettingsSectionHeader(title: 'background push'),

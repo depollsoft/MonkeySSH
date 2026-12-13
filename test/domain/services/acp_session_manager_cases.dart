@@ -7948,6 +7948,7 @@ void registerDomainServicesAcpSessionManagerTests() {
 
           final first = manager.prompt(key, const [AcpTextContent('active')]);
           await _pump();
+          final observed = manager.state.byKeyValue(key.value)!.workObservedAt;
           String? secondId;
           final second = manager.prompt(key, const [
             AcpTextContent('old second'),
@@ -7958,6 +7959,7 @@ void registerDomainServicesAcpSessionManagerTests() {
           ], onQueued: (id) => thirdId = id);
           await _pump();
 
+          expect(manager.state.byKeyValue(key.value)!.workObservedAt, observed);
           final editingContent = manager.beginEditingQueuedPrompt(
             key,
             secondId!,

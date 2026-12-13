@@ -1073,6 +1073,11 @@ void main() {
       );
       await _pumpSettingsScreen(tester, db: db);
       await _openCategory(tester, SettingsCategory.notifications);
+      expect(
+        find.textContaining('Updates pause when iOS suspends MonkeySSH'),
+        findsOneWidget,
+      );
+      expect(find.textContaining('After 2 minutes'), findsOneWidget);
       final tile = find.widgetWithText(SwitchListTile, 'Show agent activity');
       expect(tester.widget<SwitchListTile>(tile).value, isFalse);
       await tester.tap(tile);
