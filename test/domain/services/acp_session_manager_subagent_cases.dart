@@ -223,6 +223,31 @@ void registerDomainServicesAcpSessionManagerSubagentTests() {
       },
     );
 
+    test('queued work keeps its receipt time across suspension', () async {
+      var now = DateTime.utc(2026);
+      final (:manager, :wire, connector: _) = build(clock: () => now);
+      final key = await start(manager);
+      final transport = wire(key.bridgeId);
+      AcpSessionState state() => manager.state.byKeyValue(key.value)!;
+      void running() => transport.notify('session/update', {
+        'sessionId': key.acpSessionId,
+        'update': {'sessionUpdate': 'state_update', 'state': 'running'},
+      });
+      running();
+      await _pump();
+      // The transport delivers synchronously, but the timeline pump runs
+      // later. Advancing only the clock simulates a suspended isolate.
+      now = now.add(const Duration(minutes: 1));
+      final received = now;
+      running();
+      now = now.add(const Duration(minutes: 3));
+      await _pump();
+      expect(state().workObservedAt, received);
+      running();
+      await _pump();
+      expect(state().workObservedAt, now);
+    });
+
     test(
       'repeated live root running reports renew work, replay does not',
       () async {
@@ -286,8 +311,11 @@ void registerDomainServicesAcpSessionManagerSubagentTests() {
         expect(state().workObservedAt, before);
         await output('idle');
         expect(state().workObservedAt, before);
-        await output('running');
-        expect(state().workObservedAt, now);
+        final received = now;
+        final draining = output('running');
+        now = now.add(const Duration(minutes: 3));
+        await draining;
+        expect(state().workObservedAt, received);
       },
     );
 
