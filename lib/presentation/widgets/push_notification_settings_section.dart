@@ -20,10 +20,18 @@ class PushNotificationSettingsSection extends ConsumerWidget {
   ///
   /// When [embedded] is true, omits the standalone `push` header so the caller
   /// can place this section inside a grouped card under its own section title.
-  const PushNotificationSettingsSection({this.embedded = false, super.key});
+  const PushNotificationSettingsSection({
+    this.embedded = false,
+    this.showHostChoices = true,
+    super.key,
+  });
 
   /// Whether this section is embedded inside a grouped settings container.
   final bool embedded;
+
+  /// Hide only the duplicate rows when the parent provides host controls.
+  /// An embedded section (such as onboarding) can be the only editor.
+  final bool showHostChoices;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -33,8 +41,7 @@ class PushNotificationSettingsSection extends ConsumerWidget {
     final state = ref.watch(pushNotificationControllerProvider);
     final controller = ref.read(pushNotificationControllerProvider.notifier);
     final theme = Theme.of(context);
-    // In Notifications each saved host already owns its push switch.
-    final hosts = state.enabled && !embedded
+    final hosts = state.enabled
         ? ref.watch(allHostsProvider).asData?.value ?? const <Host>[]
         : const <Host>[];
 
@@ -79,7 +86,14 @@ class PushNotificationSettingsSection extends ConsumerWidget {
         ),
         if (state.failure case final failure? when !state.enabled)
           _FailureNote(failure: failure),
-        if (state.enabled) ...[
+        if (state.enabled && showHostChoices) ...[
+          if (embedded && hosts.isNotEmpty)
+            Divider(
+              height: 1,
+              thickness: 1,
+              indent: 16,
+              color: theme.colorScheme.outlineVariant,
+            ),
           for (final host in hosts)
             SwitchListTile(
               key: ValueKey('push-settings-host-${host.id}'),
@@ -117,6 +131,8 @@ class PushNotificationSettingsSection extends ConsumerWidget {
                 ),
               ),
             ),
+        ],
+        if (state.enabled) ...[
           if (embedded)
             Divider(
               height: 1,

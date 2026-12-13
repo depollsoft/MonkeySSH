@@ -8,6 +8,7 @@ import '../../../data/database/database.dart';
 import '../../../data/repositories/host_repository.dart';
 import '../../../domain/models/host_notifications.dart';
 import '../../../domain/models/remote_multiplexer.dart';
+import '../../../domain/services/push/push_messaging_gateway.dart';
 import '../../../domain/services/push/push_notification_service.dart';
 import '../../../domain/services/settings_service.dart';
 import '../../providers/host_row_providers.dart';
@@ -71,8 +72,15 @@ class NotificationsSettingsBody extends ConsumerWidget {
         ),
         if (pushAvailable) ...[
           const SettingsSectionHeader(title: 'background push'),
-          const SettingsGroupCard(
-            children: [PushNotificationSettingsSection(embedded: true)],
+          SettingsGroupCard(
+            children: [
+              PushNotificationSettingsSection(
+                embedded: true,
+                // Keep a fallback if the separate host editor is unavailable.
+                showHostChoices:
+                    hosts.hasError || hosts.value?.isNotEmpty != true,
+              ),
+            ],
           ),
         ],
       ],
@@ -180,24 +188,21 @@ class _HostAlertTileState extends ConsumerState<_HostAlertTile> {
           onPreset: (preset) => unawaited(
             _save((current) => current.withPreset(preset), offerUndo: true),
           ),
-          pushSwitch:
-              sessionKind.canPushWhenClosed && push != null && push.enabled
+          // Startup settings describe what opens automatically. Even a
+          // plain shell host may have saved push preferences for MonkeyMux.
+          pushSwitch: push != null && push.enabled
               ? SwitchListTile(
                   key: ValueKey('push-settings-host-${host.id}'),
                   contentPadding: EdgeInsets.zero,
                   title: Text(
-                    'When MonkeySSH is closed',
+                    sessionKind.canPushWhenClosed
+                        ? 'When MonkeySSH is closed'
+                        : 'Push for MonkeyMux',
                     semanticsLabel:
                         'Push notifications for ${host.label} when MonkeySSH is closed',
                   ),
-                  subtitle: Text(
-                    push.disabledHostIds.contains(host.id)
-                        ? 'Push off for this host'
-                        : 'Applies to this MonkeyMux workspace',
-                  ),
-                  value:
-                      prefs.pushWhenClosed &&
-                      !push.disabledHostIds.contains(host.id),
+                  subtitle: Text(_pushStatus(push, sessionKind)),
+                  value: !push.disabledHostIds.contains(host.id),
                   onChanged: push.busy
                       ? null
                       : (enabled) => unawaited(_setPush(enabled: enabled)),
@@ -206,6 +211,19 @@ class _HostAlertTileState extends ConsumerState<_HostAlertTile> {
         ),
       ],
     );
+  }
+
+  String _pushStatus(PushNotificationState push, HostSessionKind kind) {
+    if (push.failure == PushSetupFailure.permissionDenied) {
+      return Theme.of(context).platform == TargetPlatform.iOS
+          ? 'Saved choice · Blocked by iOS'
+          : 'Saved choice · Notifications blocked';
+    }
+    if (push.failure != null) return 'Saved choice · Delivery unconfirmed';
+    if (!kind.canPushWhenClosed) return 'Requires a MonkeyMux workspace';
+    return push.disabledHostIds.contains(host.id)
+        ? 'Push off for this host'
+        : 'Applies to this MonkeyMux workspace';
   }
 
   Future<void> _setPush({required bool enabled}) async {
