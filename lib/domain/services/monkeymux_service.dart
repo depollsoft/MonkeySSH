@@ -3600,6 +3600,19 @@ const _asyncControlCommands = {
   'demote_acp_window_to_terminal',
 };
 
+// The helper serializes these edits behind a pending create_window. Outside
+// a launch they still use the ordinary control deadline.
+const _windowEdits = {
+  'select_window',
+  'close_window',
+  'kill_window',
+  'rename_window',
+  'inject_input',
+  'replay_active_window',
+  'pin_window',
+  'move_window',
+};
+
 Duration _oneShotResponseTimeout(Map<String, Object?> request) {
   if (request['type'] == 'run_command') {
     final timeoutMs = request['timeoutMs'];
@@ -3993,7 +4006,9 @@ class _MonkeyMuxWindowChangeObserver {
           ? lowPriorityControlResponseTimeoutOverride
           : null) ??
       controlResponseTimeoutOverride ??
-      _oneShotResponseTimeout(request.payload);
+      (request.queuedBehindLaunch
+          ? _oneShotRunCommandResponseTimeout
+          : _oneShotResponseTimeout(request.payload));
 
   Future<_MonkeyMuxControlResponse> runCommand(
     Map<String, Object?> command, {
@@ -4201,6 +4216,13 @@ class _MonkeyMuxWindowChangeObserver {
       final request = _normalCommandQueue.isNotEmpty
           ? _normalCommandQueue.removeFirst()
           : _lowCommandQueue.removeFirst();
+      // Record this at send time. The launch reply can precede the edit's
+      // timeout, even when the edit spent most of its time in the queue.
+      request.queuedBehindLaunch =
+          _windowEdits.contains(request.payload['type']) &&
+          _pendingCommands.values.any(
+            (r) => r.payload['type'] == 'create_window',
+          );
       _pendingCommands[request.id] = request;
       request.rescheduleTimeout(
         _responseTimeoutFor(request),
@@ -4229,7 +4251,9 @@ class _MonkeyMuxWindowChangeObserver {
     // A synchronous normal-priority stall, an unsent request, or a channel
     // that stayed silent for the whole deadline still warrants a reconnect.
     final requestType = request.payload['type'];
-    final isAsyncServerCommand = _asyncControlCommands.contains(requestType);
+    final isAsyncServerCommand =
+        request.queuedBehindLaunch ||
+        _asyncControlCommands.contains(requestType);
     final recycle =
         (!isAsyncServerCommand && request.priority == SshExecPriority.normal) ||
         !sent ||
@@ -4242,6 +4266,7 @@ class _MonkeyMuxWindowChangeObserver {
         'sent': sent,
         'disposed': _disposed,
         'windowLaunch': requestType == 'create_window',
+        'queuedBehindLaunch': request.queuedBehindLaunch,
         'channelSilent': channelSilent,
         'recycle': recycle,
       },
@@ -4561,6 +4586,7 @@ class _MonkeyMuxControlRequest {
   final void Function(String stream, String data)? onChunk;
   final _completer = Completer<_MonkeyMuxControlResponse>();
   Timer? _timeoutTimer;
+  bool queuedBehindLaunch = false;
 
   /// When the response deadline was armed; lines received after this point
   /// prove the channel is alive even if this request never completes.
