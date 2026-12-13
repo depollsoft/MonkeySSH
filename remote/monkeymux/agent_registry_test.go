@@ -392,7 +392,7 @@ func TestNativeAcpWindowsSkipCliSessionBindingAndDoNotBlockSiblings(t *testing.T
 	// 3. An open native ACP window in the same cwd must not block CLI creation-time
 	// fallback or Cursor periodic fallback for a sibling CLI window.
 	started := time.Now().Add(-time.Second)
-	cliWatch := newAgentSessionWatch("cursor-agent", cwd, started, nil)
+	cliWatch := newAgentSessionWatch("cursor-agent", cwd, started, map[string]bool{})
 	cliWin.agentSessionWatch = cliWatch
 	const cliSessionID = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
 	server.mu.Lock()
