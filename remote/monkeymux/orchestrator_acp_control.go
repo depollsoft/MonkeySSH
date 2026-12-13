@@ -722,7 +722,8 @@ type acpOrchestratorWatchRequest struct {
 type orchestratorWatchInfo struct {
 	WatchID        string   `json:"watchId"`
 	SessionID      string   `json:"sessionId,omitempty"`
-	Session        string   `json:"session"`
+	Session        string   `json:"session,omitempty"`   // Bridge protocol
+	Workspace      string   `json:"workspace,omitempty"` // MCP result
 	WindowIDs      []string `json:"windowIds"`
 	Mode           string   `json:"mode"`
 	Condition      string   `json:"condition"`
@@ -1262,8 +1263,8 @@ func formatOrchestratorWatchWakeMessage(info orchestratorWatchInfo, res orchestr
 	} else {
 		header += " triggered"
 	}
-	header += fmt.Sprintf(" | session=%s condition=%s mode=%s elapsed=%dms]",
-		cmp.Or(res.Session, info.Session), info.Condition, info.Mode, res.ElapsedMs)
+	header += fmt.Sprintf(" | workspace=%s condition=%s mode=%s elapsed=%dms]",
+		cmp.Or(res.Workspace, info.Session), info.Condition, info.Mode, res.ElapsedMs)
 	sb.WriteString(header)
 	for _, m := range res.Windows {
 		sb.WriteString("\n- ")

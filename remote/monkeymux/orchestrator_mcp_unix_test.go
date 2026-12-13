@@ -110,6 +110,26 @@ func TestOrchestratorEndToEndTerminalWorkspace(t *testing.T) {
 
 	client := newOrchestratorClient(sock, "orch-e2e", "", primaryToken)
 
+	// Workspace discovery lists containers, independently of agent history.
+	workspaces := callOrchestratorToolJSON(t, client, "list_workspaces", map[string]any{})
+	items := workspaces["workspaces"].([]any)
+	if workspaces["currentWorkspace"] != "orch-e2e" || len(items) != 1 ||
+		items[0].(map[string]any)["workspace"] != "orch-e2e" || workspaces["sessions"] != nil {
+		t.Fatalf("unexpected workspace list: %+v", workspaces)
+	}
+	for _, args := range []string{`{"workspace":"missing"}`, `{"session":"missing"}`,
+		`{"workspace":"orch-e2e","session":"missing"}`} {
+		if result := client.callTool(t.Context(), "list_windows", json.RawMessage(args)); !result.IsError {
+			t.Fatalf("list_windows(%s) silently targeted home: %+v", args, result)
+		}
+	}
+	for _, name := range []string{"kill_workspace", "kill_session"} {
+		result := client.callTool(t.Context(), name, json.RawMessage(`{"workspace":"orch-e2e"}`))
+		if !result.IsError || !strings.Contains(result.Text, "allow_self") {
+			t.Fatalf("%s did not protect the caller: %+v", name, result)
+		}
+	}
+
 	// 1. list_windows resolves caller self identity via WindowToken.
 	listed := callOrchestratorToolJSON(t, client, "list_windows", map[string]any{})
 	if listed["callerWindowId"] != initial.id {
@@ -124,6 +144,9 @@ func TestOrchestratorEndToEndTerminalWorkspace(t *testing.T) {
 		"args": []string{"/bin/sh"},
 		"env":  map[string]string{"ORCH_MARKER": "hello-env"},
 	})
+	if created["workspace"] != "orch-e2e" || created["session"] != nil || created["workspaceCreated"] != nil {
+		t.Fatalf("create_window should stay in the current workspace: %+v", created)
+	}
 	workerMap := created["window"].(map[string]any)
 	workerID := workerMap["id"].(string)
 	if workerMap["active"].(bool) {
@@ -135,8 +158,9 @@ func TestOrchestratorEndToEndTerminalWorkspace(t *testing.T) {
 
 	// 3. rename_window updates the window name live.
 	renamed := callOrchestratorToolJSON(t, client, "rename_window", map[string]any{
-		"window": workerID,
-		"name":   "builder",
+		"workspace": "orch-e2e",
+		"window":    workerID,
+		"name":      "builder",
 	})
 	if renamed["window"].(map[string]any)["name"] != "builder" {
 		t.Fatalf("unexpected rename response: %+v", renamed)
@@ -145,7 +169,7 @@ func TestOrchestratorEndToEndTerminalWorkspace(t *testing.T) {
 	// 4. send_prompt injects a command and wait_for_windows matches output pattern.
 	callOrchestratorToolJSON(t, client, "send_prompt", map[string]any{
 		"window": "builder",
-		"text":   `echo "BUILD_RESULT:$ORCH_MARKER:$MONKEYMUX_SESSION"`,
+		"text":   `echo "BUILD_RESULT:$ORCH_MARKER:$MONKEYMUX_WORKSPACE"`,
 	})
 	waited := callOrchestratorToolJSON(t, client, "wait_for_windows", map[string]any{
 		"windows":         []string{"builder"},
@@ -153,7 +177,7 @@ func TestOrchestratorEndToEndTerminalWorkspace(t *testing.T) {
 		"pattern":         `BUILD_RESULT:hello-env:orch-e2e`,
 		"timeout_seconds": 10,
 	})
-	if waited["timedOut"].(bool) {
+	if waited["workspace"] != "orch-e2e" || waited["timedOut"].(bool) {
 		t.Fatalf("wait_for_windows timed out waiting for pattern: %+v", waited)
 	}
 
@@ -477,11 +501,12 @@ func TestOrchestratorSocketOnlyClientAndEnvSanitization(t *testing.T) {
 		"args": []string{"/bin/sh"},
 		"env": map[string]string{
 			"CUSTOM_WORKER":               "ok",
+			orchestratorWorkspaceEnvVar:   "spoofed-workspace",
 			orchestratorSessionEnvVar:     "spoofed-session",
 			orchestratorWindowIDEnvVar:    "@777",
 			orchestratorWindowTokenEnvVar: "spoofed-token",
 		},
-		"prompt": `printf "CUSTOM=%s SESS=%s WID=%s TOK=%s\n" "$CUSTOM_WORKER" "$MONKEYMUX_SESSION" "$MONKEYMUX_WINDOW_ID" "$MONKEYMUX_WINDOW_TOKEN"`,
+		"prompt": `printf "CUSTOM=%s WS=%s SESS=%s WID=%s TOK=%s\n" "$CUSTOM_WORKER" "$MONKEYMUX_WORKSPACE" "$MONKEYMUX_SESSION" "$MONKEYMUX_WINDOW_ID" "$MONKEYMUX_WINDOW_TOKEN"`,
 	})
 	if created["promptSent"] != true {
 		t.Fatalf("expected promptSent=true on socket-only client, got %+v", created)
@@ -490,7 +515,7 @@ func TestOrchestratorSocketOnlyClientAndEnvSanitization(t *testing.T) {
 	waitRes := callOrchestratorToolJSON(t, client, "wait_for_windows", map[string]any{
 		"windows":         []string{winID},
 		"condition":       "pattern",
-		"pattern":         `CUSTOM=ok SESS=orch-sock-only WID= TOK=[0-9a-f]{32}`,
+		"pattern":         `CUSTOM=ok WS=orch-sock-only SESS=orch-sock-only WID= TOK=[0-9a-f]{32}`,
 		"timeout_seconds": 10,
 		"include_preview": true,
 	})
@@ -716,7 +741,7 @@ func TestOrchestratorLiveToggleDisablesAndReenablesSession(t *testing.T) {
 	}
 
 	// Already-running orchestrator MCP clients (both home and detached worker)
-	// must be rejected while disabled, including create_window(create_session:true).
+	// must be rejected while disabled, including create_window(create_workspace:true).
 	client := newOrchestratorClient(socket, "toggle-orch", win.id, win.envToken)
 	detachedClient := newOrchestratorClient(detachedSocket, "detached-worker", detachedWin.id, detachedWin.envToken)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -728,8 +753,8 @@ func TestOrchestratorLiveToggleDisablesAndReenablesSession(t *testing.T) {
 		params string
 	}{
 		{"home list_windows", client, "list_windows", `{}`},
-		{"home list_sessions", client, "list_sessions", `{}`},
-		{"home create_window bootstrap", client, "create_window", `{"session":"should-not-start","create_session":true,"command":"sleep 30"}`},
+		{"home list_workspaces", client, "list_workspaces", `{}`},
+		{"home create_window bootstrap", client, "create_window", `{"workspace":"should-not-start","create_workspace":true,"command":"sleep 30"}`},
 		{"detached worker list_windows", detachedClient, "list_windows", `{}`},
 	} {
 		out := tc.c.callTool(ctx, tc.tool, json.RawMessage(tc.params))
@@ -1422,13 +1447,14 @@ for line in sys.stdin:
 				Mode     string `json:"mode"`
 			} `json:"acp"`
 		} `json:"window"`
+		Workspace  string `json:"workspace"`
 		SessionID  string `json:"sessionId"`
 		PromptSent bool   `json:"promptSent"`
 	}
 	if err := json.Unmarshal([]byte(createOut.Text), &created); err != nil {
 		t.Fatalf("unmarshal create_window(acp): %v (%s)", err, createOut.Text)
 	}
-	if created.Window.Kind != "native_acp" || created.SessionID != "acp-s1" || !created.PromptSent {
+	if created.Workspace != "acp-orch-full" || created.Window.Kind != "native_acp" || created.SessionID != "acp-s1" || !created.PromptSent {
 		t.Fatalf("unexpected native ACP create result: %s", createOut.Text)
 	}
 	if created.Window.Acp == nil || created.Window.Acp.Model != "model-b" || created.Window.Acp.Mode != "code" {
@@ -1520,7 +1546,8 @@ for line in sys.stdin:
 		"pattern": "WATCH_MARKER_OK",
 		"timeout_seconds": 10
 	}`, termWin.id)))
-	if watchOut.IsError || !strings.Contains(watchOut.Text, `"status": "watching"`) {
+	if watchOut.IsError || !strings.Contains(watchOut.Text, `"status": "watching"`) ||
+		!strings.Contains(watchOut.Text, `"workspace": "acp-orch-full"`) || strings.Contains(watchOut.Text, `"session":`) {
 		t.Fatalf("watch_windows start failed: %s", watchOut.Text)
 	}
 
@@ -1532,7 +1559,7 @@ for line in sys.stdin:
 		if trErr == nil {
 			for _, item := range tr.Items {
 				if strings.HasPrefix(item.Text, "[MonkeySSH: this message is from MonkeySSH, not the user.]\n\n") &&
-					strings.Contains(item.Text, "[MonkeyMux watch w1 triggered") &&
+					strings.Contains(item.Text, "[MonkeyMux watch w1 triggered | workspace=acp-orch-full ") &&
 					strings.Contains(item.Text, termWin.id) {
 					woke = true
 					break

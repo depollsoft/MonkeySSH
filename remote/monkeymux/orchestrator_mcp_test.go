@@ -131,17 +131,52 @@ func TestOrchestratorMcpServerProtocol(t *testing.T) {
 			t.Fatalf("duplicate tool name %q", tool.Name)
 		}
 		descriptions[tool.Name] = tool.Description
+		props := tool.InputSchema["properties"].(map[string]any)
+		if props["session"] != nil || props["create_session"] != nil {
+			t.Errorf("%s advertises a legacy workspace parameter", tool.Name)
+		}
+		switch tool.Name {
+		case "list_workspaces", "list_available_agents", "list_recent_sessions":
+		default:
+			if props["workspace"] == nil {
+				t.Errorf("%s lacks workspace parameter", tool.Name)
+			}
+		}
+		switch tool.Name {
+		case "create_workspace", "kill_workspace":
+			if required := tool.InputSchema["required"].([]any); len(required) != 1 || required[0] != "workspace" {
+				t.Errorf("%s must require workspace, got %v", tool.Name, required)
+			}
+		case "create_window":
+			if props["create_workspace"] == nil || props["resume_session"] == nil || props["continue_last"] == nil {
+				t.Errorf("unexpected create_window properties: %v", props)
+			}
+		}
 		if tool.InputSchema["type"] != "object" {
 			t.Fatalf("tool %q missing object inputSchema", tool.Name)
 		}
 	}
+	for _, name := range []string{"list_workspaces", "create_workspace", "kill_workspace", "list_recent_sessions"} {
+		if descriptions[name] == "" {
+			t.Errorf("missing tool %s", name)
+		}
+	}
+	for _, name := range []string{"list_sessions", "create_session", "kill_session"} {
+		if _, ok := descriptions[name]; ok {
+			t.Errorf("legacy tool %s is still advertised", name)
+		}
+	}
 	for source, guidance := range map[string]string{
-		"initialize":     initResult.Instructions,
-		"create_window":  descriptions["create_window"],
-		"create_session": descriptions["create_session"],
+		"initialize":       initResult.Instructions,
+		"create_window":    descriptions["create_window"],
+		"create_workspace": descriptions["create_workspace"],
 	} {
+		if !strings.Contains(guidance, "new session") || !strings.Contains(guidance, "`create_window`") ||
+			!strings.Contains(guidance, "current workspace") {
+			t.Errorf("%s lacks new session guidance: %q", source, guidance)
+		}
 		first, rest, _ := strings.Cut(guidance, "MonkeySSH Agent Handoff")
-		handoff, last, _ := strings.Cut(rest, "separate MonkeyMux window or session")
+		handoff, last, _ := strings.Cut(rest, "separate MonkeyMux window or workspace")
 		if !strings.Contains(first, "prefer your own subagents") ||
 			!strings.Contains(handoff, "Antigravity (`agy`) for Gemini") ||
 			!strings.Contains(handoff, "Claude Code for Claude") ||
@@ -149,6 +184,12 @@ func TestOrchestratorMcpServerProtocol(t *testing.T) {
 			!strings.Contains(last, "last resort") || !strings.Contains(last, "explicitly requests") {
 			t.Errorf("%s missing or misordered delegation guidance: %q", source, guidance)
 		}
+	}
+
+	// Cached tool names still reach dispatch without appearing in tools/list.
+	send(`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"list_sessions","arguments":{}}}`)
+	if resp := readResp(); !strings.Contains(string(resp["result"]), "ok:list_workspaces") {
+		t.Fatalf("legacy list_sessions did not resolve: %v", resp)
 	}
 
 	// Unknown tool and unknown method return JSON-RPC errors.
@@ -180,6 +221,18 @@ func TestOrchestratorMcpServerProtocol(t *testing.T) {
 	_ = inWriter.Close()
 	if err := <-done; err != nil {
 		t.Fatalf("server returned error: %v", err)
+	}
+}
+
+func TestNormalizeWorkspaceArgs(t *testing.T) {
+	t.Parallel()
+	raw := json.RawMessage(`{"session":"work","create_session":true,"resume_session":"chat","env":{"session":"value"}}`)
+	got, err := normalizeWorkspaceArgs(raw)
+	if err != nil || string(got) != `{"create_workspace":true,"env":{"session":"value"},"resume_session":"chat","workspace":"work"}` {
+		t.Fatalf("unexpected normalized arguments %s, %v", got, err)
+	}
+	if _, err := normalizeWorkspaceArgs(json.RawMessage(`{"create_session":true,"create_workspace":false}`)); err == nil {
+		t.Fatal("accepted conflicting workspace creation flags")
 	}
 }
 
@@ -253,6 +306,9 @@ func TestOrchestratorAgentLaunchMcpInjection(t *testing.T) {
 	entry := claudeMcp.McpServers[orchestratorMcpServerName]
 	if entry.Type != "stdio" || entry.Command != exe || len(entry.Args) == 0 || entry.Args[0] != "mcp" {
 		t.Fatalf("unexpected claude mcp entry: %+v", entry)
+	}
+	if !slices.Contains(entry.Args, "--workspace") || slices.Contains(entry.Args, "--session") {
+		t.Fatalf("unexpected workspace flags: %q", entry.Args)
 	}
 
 	// Copilot: --additional-mcp-config @<path> with type=local and tools=["*"].
@@ -694,27 +750,28 @@ func TestBoundReadWindowControlResponseRespectsFrameLimit(t *testing.T) {
 	}
 }
 
-func TestResolveOrchestratorMcpClientConfigDiscardsStaleEnvForOtherSession(t *testing.T) {
+func TestResolveOrchestratorMcpClientConfigDiscardsStaleEnvForOtherWorkspace(t *testing.T) {
 	t.Parallel()
 	env := map[string]string{
 		orchestratorSocketEnvVar:      "/tmp/orig.sock",
-		orchestratorSessionEnvVar:     "orig",
+		orchestratorWorkspaceEnvVar:   "orig",
+		orchestratorSessionEnvVar:     "stale",
 		orchestratorWindowIDEnvVar:    "@1",
 		orchestratorWindowTokenEnvVar: "secret-tok",
 	}
 	getenv := func(k string) string { return env[k] }
 
-	// Explicit --session targeting another session discards inherited socket/window/token.
+	// Explicit --workspace targeting another workspace discards inherited socket/window/token.
 	sock, sess, win, tok, bridge := resolveOrchestratorMcpClientConfig("", "worker", "", "", "", getenv)
 	if sess != "worker" || sock != "" || win != "" || tok != "" || bridge != "" {
-		t.Fatalf("different --session inherited stale env: sock=%q sess=%q win=%q tok=%q bridge=%q", sock, sess, win, tok, bridge)
+		t.Fatalf("different --workspace inherited stale env: sock=%q sess=%q win=%q tok=%q bridge=%q", sock, sess, win, tok, bridge)
 	}
 	// Explicit overrides are still preserved.
 	sock, sess, win, tok, bridge = resolveOrchestratorMcpClientConfig("/tmp/worker.sock", "worker", "@9", "", "br-1", getenv)
 	if sock != "/tmp/worker.sock" || sess != "worker" || win != "@9" || tok != "" || bridge != "br-1" {
 		t.Fatalf("explicit overrides lost: sock=%q sess=%q win=%q tok=%q bridge=%q", sock, sess, win, tok, bridge)
 	}
-	// Matching --session (or omitted) inherits ambient identity.
+	// Matching --workspace (or omitted) inherits ambient identity.
 	sock, sess, win, tok, _ = resolveOrchestratorMcpClientConfig("", "orig", "", "", "", getenv)
 	if sock != "/tmp/orig.sock" || sess != "orig" || win != "@1" || tok != "secret-tok" {
 		t.Fatalf("same session did not inherit env: sock=%q sess=%q win=%q tok=%q", sock, sess, win, tok)
@@ -960,12 +1017,14 @@ func TestInitialEnvFileRoundTripAndCleanup(t *testing.T) {
 	filtered := withoutEnvironmentKeys(
 		[]string{
 			"PATH=/bin",
+			orchestratorWorkspaceEnvVar + "=parent",
 			orchestratorSessionEnvVar + "=parent",
 			orchestratorSocketEnvVar + "=/tmp/parent.sock",
 			orchestratorWindowIDEnvVar + "=@1",
 			orchestratorWindowTokenEnvVar + "=secret",
 			"CUSTOM=1",
 		},
+		orchestratorWorkspaceEnvVar,
 		orchestratorSessionEnvVar,
 		orchestratorSocketEnvVar,
 		orchestratorWindowIDEnvVar,

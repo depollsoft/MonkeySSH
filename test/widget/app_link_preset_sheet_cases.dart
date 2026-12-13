@@ -71,7 +71,7 @@ Future<List<bool>> _openSheet(
 /// Registers tests from app_link_preset_sheet_test.dart.
 void registerWidgetAppLinkPresetSheetTests() {
   group('app_link_preset_sheet', () {
-    testWidgets('shows the host, agent, session and exact command', (
+    testWidgets('shows the host, agent, workspace and exact command', (
       tester,
     ) async {
       final review = _review();
@@ -80,6 +80,7 @@ void registerWidgetAppLinkPresetSheetTests() {
       expect(find.text('Run launch preset?'), findsOneWidget);
       expect(find.text('build box'), findsOneWidget);
       expect(find.text('Claude Code'), findsOneWidget);
+      expect(find.text('workspace'), findsOneWidget);
       expect(find.text('agents (MonkeyMux)'), findsOneWidget);
       final command = tester.widget<SelectableText>(
         find.byKey(const ValueKey<String>('app-link-preset-command')),
@@ -219,6 +220,7 @@ void registerWidgetAppLinkPresetSheetTests() {
         ),
       );
 
+      expect(find.text('session'), findsOneWidget);
       expect(
         find.textContaining('tmux session work is already running'),
         findsOneWidget,

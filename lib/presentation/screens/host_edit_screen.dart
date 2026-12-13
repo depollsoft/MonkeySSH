@@ -1084,7 +1084,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
         _selectedStartupMode == HostStartupMode.muxAuto;
     final sessionLabel = isTmuxMode
         ? 'tmux session name'
-        : 'MonkeyMux session name';
+        : 'MonkeyMux workspace name';
     final sessionHelperText = switch (_selectedStartupMode) {
       HostStartupMode.muxAuto =>
         'Legacy automatic mode. New edits use MonkeyMux or tmux explicitly.',
@@ -1130,7 +1130,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
               if (value == null || value.trim().isEmpty) {
                 return _selectedStartupMode == HostStartupMode.tmux
                     ? 'Enter a tmux session name'
-                    : 'Enter a MonkeyMux session name';
+                    : 'Enter a MonkeyMux workspace name';
               }
               return null;
             },
@@ -1211,6 +1211,9 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
     String? generatedCommandError;
     final isAgentTmuxBackend =
         _selectedAgentMuxBackend == RemoteMuxBackend.tmux;
+    final muxLabel = isAgentTmuxBackend
+        ? 'tmux session'
+        : 'MonkeyMux workspace';
     try {
       generatedCommand = buildAgentLaunchCommand(
         currentPreset,
@@ -1332,14 +1335,13 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
             validator: (value) =>
                 _agentWorkspaceForm.worktreeEnabled &&
                     (value?.trim().isEmpty ?? true)
-                ? 'Worktree launches need a session, so reconnecting returns to '
-                      'the same worktree.'
+                ? 'Enter a $muxLabel name for worktree launches.'
                 : null,
             decoration: InputDecoration(
-              // A worktree launch needs the session, so it stops being
+              // A worktree launch needs a name, so it stops being
               // optional when worktrees are on.
               labelText: [
-                if (isAgentTmuxBackend) 'tmux session' else 'MonkeyMux session',
+                muxLabel,
                 if (!_agentWorkspaceForm.worktreeEnabled) '(optional)',
               ].join(' '),
               hintText: 'app-agent',
@@ -1349,7 +1351,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
                         'to the same worktree.'
                   : isAgentTmuxBackend
                   ? 'Add a tmux session to keep agent workspaces visible in the window bar.'
-                  : 'Add a MonkeyMux session to keep agent workspaces visible in the window bar.',
+                  : 'Name a MonkeyMux workspace to show the agent in the window bar.',
               helperMaxLines: _hostFieldHelperMaxLines,
               errorMaxLines: _hostFieldHelperMaxLines,
             ),

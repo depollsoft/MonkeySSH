@@ -78,7 +78,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.312"
+	monkeyMuxVersion                  = "0.1.313"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -405,7 +405,7 @@ var (
 	errRunCommandOutputLimit        = errors.New("command output limit exceeded")
 	errRunCommandTimeout            = errors.New("command timed out")
 	errServerClosed                 = errors.New("server is closed")
-	errSessionAlreadyExists         = errors.New("session already exists")
+	errSessionAlreadyExists         = errors.New("workspace already exists")
 	errServerUpdateNoSnapshot       = errors.New("MonkeyMux update could not snapshot the running workspace; the existing helper was kept")
 	errServerUpdateNativeAcpHandoff = errors.New("MonkeyMux update could not preserve the running native agent windows; the existing helper was kept")
 	errServerUpdateStillAlive       = errors.New("MonkeyMux update could not stop the running workspace; the existing helper was kept")
@@ -1607,15 +1607,13 @@ func main() {
 		linkForwardedAgent()
 	}
 	switch os.Args[1] {
-	case "attach":
+	case "attach", "attach-workspace", "attach-session", "a", "at":
 		attachCommand(os.Args[2:])
-	case "attach-session", "a", "at":
-		attachCommand(os.Args[2:])
-	case "new-session", "new":
+	case "new-workspace", "new-session", "new":
 		newSessionCommand(os.Args[2:])
-	case "list-sessions", "ls", "sessions":
+	case "list-workspaces", "workspaces", "list-sessions", "ls", "sessions":
 		listSessionsCommand(os.Args[2:])
-	case "kill-session":
+	case "kill-workspace", "kill-session":
 		killSessionCommand(os.Args[2:])
 	case "control":
 		controlCommand(os.Args[2:])
@@ -1670,7 +1668,7 @@ func main() {
 // environment is a window's or the server's, not a live connection's.
 func commandRepointsForwardedAgent(command string) bool {
 	switch command {
-	case "attach", "attach-session", "a", "at", "new-session", "new", "control", "acp":
+	case "attach", "attach-workspace", "attach-session", "a", "at", "new-workspace", "new-session", "new", "control", "acp":
 		return true
 	default:
 		return false
@@ -1681,20 +1679,20 @@ func printUsage(writer io.Writer) {
 	fmt.Fprintln(writer, "MonkeyMux - persistent terminal windows for MonkeySSH")
 	fmt.Fprintln(writer)
 	fmt.Fprintln(writer, "Usage:")
-	fmt.Fprintln(writer, "  monkeymux                              attach or choose a session")
+	fmt.Fprintln(writer, "  monkeymux                              attach or choose a workspace")
 	fmt.Fprintln(writer, "  monkeymux attach [--existing] [-t NAME] [NAME]")
-	fmt.Fprintln(writer, "  monkeymux new-session [-d] [-s NAME] [COMMAND...]")
-	fmt.Fprintln(writer, "  monkeymux list-sessions")
-	fmt.Fprintln(writer, "  monkeymux kill-session -t NAME")
+	fmt.Fprintln(writer, "  monkeymux new-workspace [-d] [-s NAME] [COMMAND...]")
+	fmt.Fprintln(writer, "  monkeymux list-workspaces")
+	fmt.Fprintln(writer, "  monkeymux kill-workspace -t NAME")
 	fmt.Fprintln(writer, "  monkeymux acp start|attach|list|status|stop|gc")
-	fmt.Fprintln(writer, "  monkeymux mcp [--session NAME] [--socket PATH] [--window ID]")
+	fmt.Fprintln(writer, "  monkeymux mcp [--workspace NAME] [--socket PATH] [--window ID]")
 	fmt.Fprintln(writer, "  monkeymux agent-identity-hook --tool TOOL")
 	if runtime.GOOS == "darwin" {
 		fmt.Fprintln(writer, "  monkeymux downgrade --list | VERSION [SHA256]  switch the signed Mac default")
 	}
 	fmt.Fprintln(writer, "  monkeymux version")
 	fmt.Fprintln(writer)
-	fmt.Fprintln(writer, "Inside a session (prefix Ctrl-B):")
+	fmt.Fprintln(writer, "Inside a workspace (prefix Ctrl-B):")
 	fmt.Fprintln(writer, "  c       create window       n / p   next / previous window")
 	fmt.Fprintln(writer, "  0..9    select window       l       last window")
 	fmt.Fprintln(writer, "  &       close window        d       detach this client")
@@ -1717,13 +1715,13 @@ func attachCommand(args []string) {
 	updatePolicy := fs.String("update-policy", serverUpdatePolicyPrompt, "running server update policy: prompt, never, always, or force")
 	clientID := fs.String("client-id", "", "stable foreground client identifier")
 	clipViewport := fs.Bool("clip-viewport", false, "clip a shared terminal grid to this client's viewport")
-	existingOnly := fs.Bool("existing", false, "fail instead of creating a missing session")
+	existingOnly := fs.Bool("existing", false, "fail instead of creating a missing workspace")
 	widthFlag := fs.Int("width", 0, "terminal columns when stdout has no PTY")
 	heightFlag := fs.Int("height", 0, "terminal rows when stdout has no PTY")
 	noPrefix := fs.Bool("no-prefix", false, "disable Ctrl-B window commands")
 	quiet := fs.Bool("quiet", false, "suppress attach and detach messages")
 	orchestratorMcpFlag := fs.String("orchestrator-mcp", "", "workspace orchestrator MCP mode: on or off")
-	target := fs.String("t", "", "target session")
+	target := fs.String("t", "", "target workspace")
 	_ = fs.Parse(args)
 	if fs.NArg() > 1 || (*target != "" && fs.NArg() != 0) {
 		usageAndExit()
@@ -1925,7 +1923,7 @@ func attachCommand(args []string) {
 		if _, err := queryRunningServerStatus(session); err == nil {
 			fmt.Fprintf(os.Stderr, "\r\nmonkeymux: detached from %s\r\n", session)
 		} else {
-			fmt.Fprintf(os.Stderr, "\r\nmonkeymux: session %s ended\r\n", session)
+			fmt.Fprintf(os.Stderr, "\r\nmonkeymux: workspace %s ended\r\n", session)
 		}
 	}
 }
@@ -1974,12 +1972,12 @@ type runningSessionInfo struct {
 }
 
 func newSessionCommand(args []string) {
-	fs := flag.NewFlagSet("new-session", flag.ExitOnError)
-	session := fs.String("s", "main", "session name")
+	fs := flag.NewFlagSet("new-workspace", flag.ExitOnError)
+	session := fs.String("s", "main", "workspace name")
 	cwd := fs.String("c", "", "initial working directory")
 	name := fs.String("n", "", "initial window name")
 	detached := fs.Bool("d", false, "start without attaching")
-	attachExisting := fs.Bool("A", false, "attach if the session already exists")
+	attachExisting := fs.Bool("A", false, "attach if the workspace already exists")
 	noPrefix := fs.Bool("no-prefix", false, "disable Ctrl-B window commands")
 	quiet := fs.Bool("quiet", false, "suppress attach and detach messages")
 	_ = fs.Parse(args)
@@ -1991,7 +1989,7 @@ func newSessionCommand(args []string) {
 	_, runningErr := queryRunningServerStatus(target)
 	if runningErr == nil && !*attachExisting {
 		fatal(fmt.Errorf(
-			"session %q already exists; use new-session -A or attach",
+			"workspace %q already exists; use new-workspace -A or attach",
 			target,
 		))
 	}
@@ -2017,7 +2015,7 @@ func newSessionCommand(args []string) {
 	}
 	if *detached {
 		if !*quiet {
-			fmt.Fprintf(os.Stdout, "monkeymux: session %s started\r\n", target)
+			fmt.Fprintf(os.Stdout, "monkeymux: workspace %s started\r\n", target)
 		}
 		return
 	}
@@ -2034,7 +2032,7 @@ func newSessionCommand(args []string) {
 }
 
 func listSessionsCommand(args []string) {
-	fs := flag.NewFlagSet("list-sessions", flag.ExitOnError)
+	fs := flag.NewFlagSet("list-workspaces", flag.ExitOnError)
 	_ = fs.Parse(args)
 	if fs.NArg() != 0 {
 		usageAndExit()
@@ -2044,7 +2042,7 @@ func listSessionsCommand(args []string) {
 		fatal(err)
 	}
 	if len(sessions) == 0 {
-		fmt.Fprintln(os.Stdout, "no MonkeyMux sessions")
+		fmt.Fprintln(os.Stdout, "no MonkeyMux workspaces")
 		return
 	}
 	slices.SortFunc(sessions, func(a, b runningSessionInfo) int {
@@ -2082,8 +2080,8 @@ func listSessionsCommand(args []string) {
 }
 
 func killSessionCommand(args []string) {
-	fs := flag.NewFlagSet("kill-session", flag.ExitOnError)
-	target := fs.String("t", "", "target session")
+	fs := flag.NewFlagSet("kill-workspace", flag.ExitOnError)
+	target := fs.String("t", "", "target workspace")
 	_ = fs.Parse(args)
 	if fs.NArg() != 0 {
 		usageAndExit()
@@ -2095,7 +2093,7 @@ func killSessionCommand(args []string) {
 			fatal(err)
 		}
 		if len(sessions) != 1 {
-			fatal(errors.New("specify a session with -t"))
+			fatal(errors.New("specify a workspace with -t"))
 		}
 		session = sessions[0].name
 	}
@@ -2103,15 +2101,15 @@ func killSessionCommand(args []string) {
 		fatal(err)
 	}
 	if _, err := queryRunningServerStatus(session); err != nil {
-		fatal(fmt.Errorf("session %q is not running", session))
+		fatal(fmt.Errorf("workspace %q is not running", session))
 	}
 	if err := requestServerShutdown(session); err != nil {
 		fatal(err)
 	}
 	if !waitForServerExit(session, serverExitWaitTimeout) {
-		fatal(fmt.Errorf("session %q did not stop", session))
+		fatal(fmt.Errorf("workspace %q did not stop", session))
 	}
-	fmt.Fprintf(os.Stdout, "monkeymux: session %s stopped\r\n", safeDisplayText(session))
+	fmt.Fprintf(os.Stdout, "monkeymux: workspace %s stopped\r\n", safeDisplayText(session))
 }
 
 func defaultAttachSession(reader io.Reader, writer io.Writer) (string, error) {
@@ -2129,10 +2127,10 @@ func defaultAttachSession(reader io.Reader, writer io.Writer) (string, error) {
 		return cmp.Or(cmp.Compare(b.lastActive, a.lastActive), cmp.Compare(a.name, b.name))
 	})
 	if file, ok := reader.(*os.File); ok && !term.IsTerminal(int(file.Fd())) {
-		return "", errors.New("multiple sessions are running; specify one with -t")
+		return "", errors.New("multiple workspaces are running; specify one with -t")
 	}
 
-	fmt.Fprintln(writer, "MonkeyMux sessions:")
+	fmt.Fprintln(writer, "MonkeyMux workspaces:")
 	for index, session := range sessions {
 		fmt.Fprintf(
 			writer,
@@ -2143,7 +2141,7 @@ func defaultAttachSession(reader io.Reader, writer io.Writer) (string, error) {
 			session.attachCount,
 		)
 	}
-	fmt.Fprintf(writer, "Attach [1], or enter a new session name: ")
+	fmt.Fprintf(writer, "Attach [1], or enter a new workspace name: ")
 	line, err := bufio.NewReader(reader).ReadString('\n')
 	if err != nil && !errors.Is(err, io.EOF) {
 		return "", err
@@ -2154,7 +2152,7 @@ func defaultAttachSession(reader io.Reader, writer io.Writer) (string, error) {
 	}
 	if index, parseErr := strconv.Atoi(selection); parseErr == nil {
 		if index < 1 || index > len(sessions) {
-			return "", fmt.Errorf("session selection %d is out of range", index)
+			return "", fmt.Errorf("workspace selection %d is out of range", index)
 		}
 		return sessions[index-1].name, nil
 	}
@@ -2233,14 +2231,14 @@ func querySessionAtSocket(path string) (runningSessionInfo, error) {
 
 func validateSessionName(value string) error {
 	if strings.TrimSpace(value) == "" {
-		return errors.New("session name cannot be empty")
+		return errors.New("workspace name cannot be empty")
 	}
 	if len(value) > 128 {
-		return errors.New("session name is too long")
+		return errors.New("workspace name is too long")
 	}
 	for _, character := range value {
 		if character < 0x20 || character == 0x7f {
-			return errors.New("session name cannot contain control characters")
+			return errors.New("workspace name cannot contain control characters")
 		}
 	}
 	return nil
@@ -2258,7 +2256,7 @@ func safeDisplayText(value string) string {
 func controlCommand(args []string) {
 	fs := flag.NewFlagSet("control", flag.ExitOnError)
 	jsonMode := fs.Bool("json", false, "use newline-delimited JSON")
-	_ = fs.String("cwd", "", "ignored; only attach starts sessions")
+	_ = fs.String("cwd", "", "ignored; only attach starts workspaces")
 	_ = fs.Parse(args)
 	if fs.NArg() != 1 || !*jsonMode {
 		usageAndExit()
@@ -2267,7 +2265,7 @@ func controlCommand(args []string) {
 
 	conn, err := dialSession(session)
 	if err != nil {
-		fatal(fmt.Errorf("monkeymux session %q is not running; attach before opening control", session))
+		fatal(fmt.Errorf("monkeymux workspace %q is not running; attach before opening control", session))
 	}
 	defer conn.Close()
 
@@ -2294,11 +2292,11 @@ func controlCommand(args []string) {
 func serveCommand(args []string) {
 	defer holdRunningBuild()()
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
-	session := fs.String("session", "", "session name")
+	session := fs.String("session", "", "workspace name")
 	// Accepted so the flag set does not reject it; the session name itself
 	// remains authoritative. It exists to identify this process's session in
 	// its command line.
-	_ = fs.String("session-token", "", "session identity token")
+	_ = fs.String("session-token", "", "workspace identity token")
 	cwd := fs.String("cwd", "", "initial working directory")
 	name := fs.String("name", "", "initial window name")
 	command := fs.String("command", "", "initial command")
@@ -2558,7 +2556,7 @@ func ensureServerWithCreateOnly(
 		}
 		replacement = outcome
 	case existingOnly:
-		return false, fmt.Errorf("MonkeyMux session %q is not running", session)
+		return false, fmt.Errorf("MonkeyMux workspace %q is not running", session)
 	default:
 		owner, ownership := sessionServerOwner(session)
 		if ownership != pidOwnershipGone {
@@ -2581,7 +2579,7 @@ func ensureServerWithCreateOnly(
 				replacement = outcome
 			} else {
 				return false, fmt.Errorf(
-					"MonkeyMux session %q is running (%s) but not accepting connections",
+					"MonkeyMux workspace %q is running (%s) but not accepting connections",
 					session,
 					describeSessionOwner(owner, ownership),
 				)
@@ -2658,7 +2656,7 @@ func ensureServerWithCreateOnly(
 		path, err := writeRestoreFile(session, restore)
 		if err != nil {
 			return false, fmt.Errorf(
-				"monkeymux: could not write restore snapshot for session %q: %w",
+				"monkeymux: could not write restore snapshot for workspace %q: %w",
 				session,
 				err,
 			)
@@ -2694,7 +2692,7 @@ func ensureServerWithCreateOnly(
 			envPath, err := writeInitialEnvFile(session, initialWindow.env)
 			if err != nil {
 				return false, fmt.Errorf(
-					"monkeymux: could not write initial environment for session %q: %w",
+					"monkeymux: could not write initial environment for workspace %q: %w",
 					session,
 					err,
 				)
@@ -2722,6 +2720,7 @@ func ensureServerWithCreateOnly(
 	}
 	daemonEnv := withoutEnvironmentKeys(
 		os.Environ(),
+		orchestratorWorkspaceEnvVar,
 		orchestratorSessionEnvVar,
 		orchestratorSocketEnvVar,
 		orchestratorWindowIDEnvVar,
@@ -2776,7 +2775,7 @@ func ensureServerWithCreateOnly(
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	return false, fmt.Errorf("monkeymux server did not start for session %q", session)
+	return false, fmt.Errorf("monkeymux server did not start for workspace %q", session)
 }
 
 // prepareRunningServerReplacement decides whether a running helper should be
@@ -2816,7 +2815,7 @@ func prepareRunningServerReplacement(
 	if restore == nil || len(restore.Windows) == 0 {
 		fmt.Fprintf(
 			os.Stderr,
-			"monkeymux: could not snapshot session %q; keeping helper %s\r\n",
+			"monkeymux: could not snapshot workspace %q; keeping helper %s\r\n",
 			session,
 			status.displayVersion(),
 		)
@@ -2831,7 +2830,7 @@ func prepareRunningServerReplacement(
 		if err := requestNativeAcpUpgradeHandoff(session, restore); err != nil {
 			fmt.Fprintf(
 				os.Stderr,
-				"monkeymux: could not preserve native agent windows for session %q; keeping helper %s\r\n",
+				"monkeymux: could not preserve native agent windows for workspace %q; keeping helper %s\r\n",
 				session,
 				status.displayVersion(),
 			)
@@ -2882,7 +2881,7 @@ func prepareRunningServerReplacement(
 		if err != nil {
 			fmt.Fprintf(
 				os.Stderr,
-				"monkeymux: running session did not exit after forced stop; continuing with helper %s\r\n",
+				"monkeymux: running workspace did not exit after forced stop; continuing with helper %s\r\n",
 				status.displayVersion(),
 			)
 			return nil, err
@@ -3087,7 +3086,7 @@ func acquireSessionLock(session string) (func(), error) {
 		}
 		if time.Now().After(deadline) {
 			return nil, fmt.Errorf(
-				"timeout waiting for MonkeyMux session %q lock",
+				"timeout waiting for MonkeyMux workspace %q lock",
 				session,
 			)
 		}
@@ -5049,7 +5048,7 @@ func serveSession(
 	// bridge-only workspace.
 	replacing := restore != nil && len(restore.Windows) > 0
 	if _, err := queryRunningServerStatus(session); err == nil && !replacing {
-		return fmt.Errorf("MonkeyMux session %q is already running", session)
+		return fmt.Errorf("MonkeyMux workspace %q is already running", session)
 	}
 	var listener net.Listener
 	for attempt := 0; attempt < 5; attempt++ {
@@ -5897,6 +5896,7 @@ func (s *muxServer) createWindowWithStarter(
 
 	env = withoutEnvironmentKeys(
 		env,
+		orchestratorWorkspaceEnvVar,
 		orchestratorSessionEnvVar,
 		orchestratorSocketEnvVar,
 		orchestratorWindowIDEnvVar,
@@ -5918,6 +5918,7 @@ func (s *muxServer) createWindowWithStarter(
 		env = withAgentLaunchEnvironment(env, orchestratorMcpEnableEnvVar, "0")
 	}
 	if sessionName != "" {
+		env = withAgentLaunchEnvironment(env, orchestratorWorkspaceEnvVar, sessionName)
 		env = withAgentLaunchEnvironment(env, orchestratorSessionEnvVar, sessionName)
 	}
 	if serverSocketPath != "" {
@@ -11745,7 +11746,7 @@ func (s *muxServer) resizeOrchestratorWindow(
 	hasClients := len(s.attachClients) > 0
 	if hasClients {
 		if targetID == "" || targetID == s.activeID {
-			return nil, errors.New("cannot resize the active window while an interactive client is attached; resize a detached session or background window instead")
+			return nil, errors.New("cannot resize the active window while an interactive client is attached; resize a detached workspace or background window instead")
 		}
 		window := s.windowByIDLocked(targetID)
 		if window == nil || window.closed {
@@ -20438,7 +20439,7 @@ func promptForServerUpdate(
 ) bool {
 	fmt.Fprintf(
 		writer,
-		"\r\nMonkeyMux session %q is running with helper %s; this app includes helper %s.\r\n",
+		"\r\nMonkeyMux workspace %q is running with helper %s; this app includes helper %s.\r\n",
 		session,
 		status.displayVersion(),
 		monkeyMuxVersion,
@@ -20456,14 +20457,14 @@ func promptForServerUpdate(
 	}
 	answer, err := bufio.NewReader(reader).ReadString('\n')
 	if err != nil {
-		fmt.Fprint(writer, "\r\nmonkeymux: update skipped; continuing existing session.\r\n")
+		fmt.Fprint(writer, "\r\nmonkeymux: update skipped; continuing existing workspace.\r\n")
 		return false
 	}
 	answer = strings.ToLower(strings.TrimSpace(answer))
 	if answer == "y" || answer == "yes" {
 		return true
 	}
-	fmt.Fprint(writer, "monkeymux: update skipped; continuing existing session.\r\n")
+	fmt.Fprint(writer, "monkeymux: update skipped; continuing existing workspace.\r\n")
 	return false
 }
 
@@ -20480,7 +20481,7 @@ func shouldUpdateRunningServer(
 	case serverUpdatePolicyAlways:
 		return true
 	case serverUpdatePolicyForce:
-		fmt.Fprintf(writer, "monkeymux: forcing reload of session %q on helper %s\r\n", session, status.displayVersion())
+		fmt.Fprintf(writer, "monkeymux: forcing reload of workspace %q on helper %s\r\n", session, status.displayVersion())
 		return true
 	default:
 		return promptForServerUpdate(reader, writer, session, status)

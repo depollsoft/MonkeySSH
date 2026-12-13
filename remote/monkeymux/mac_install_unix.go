@@ -350,7 +350,7 @@ func (s buildStore) downgrade(args []string, in io.Reader, out io.Writer) error 
 	if err = s.verifyRetained(target); err != nil {
 		return err
 	}
-	fmt.Fprintf(out, "Switch MonkeyMux from %s to %s (%s) for new sessions? Running workspaces will stay on their current versions. Type yes to confirm: ", before.version, target.version, target.digest)
+	fmt.Fprintf(out, "Switch MonkeyMux from %s to %s (%s) for new workspaces? Running workspaces will stay on their current versions. Type yes to confirm: ", before.version, target.version, target.digest)
 	reply, err := bufio.NewReader(in).ReadString('\n')
 	if err != nil || strings.TrimSpace(reply) != "yes" {
 		return errors.New("downgrade cancelled")

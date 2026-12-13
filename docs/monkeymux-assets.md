@@ -144,7 +144,7 @@ codesign --display --verbose=2 -r- "$helper"
 Repeat after a second signed release. Check that `Identifier` stays
 `xyz.depollsoft.monkeyssh.monkeymux`, `TeamIdentifier` stays `43AWMS3YJX`
 and the [designated requirement](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements/)
-stays compatible. Test the same protected operation in a new session for
+stays compatible. Test the same protected operation in a new workspace for
 each version.
 
 ## Cleanup on SSH hosts

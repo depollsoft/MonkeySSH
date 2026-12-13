@@ -584,7 +584,7 @@ func acpStartCommand(args []string) {
 		Provider:        *provider,
 		Command:         *command,
 		Cwd:             *cwd,
-		MuxSession:      strings.TrimSpace(os.Getenv(orchestratorSessionEnvVar)),
+		MuxSession:      firstNonEmptyString(os.Getenv(orchestratorWorkspaceEnvVar), os.Getenv(orchestratorSessionEnvVar)),
 		MuxSocket:       strings.TrimSpace(os.Getenv(orchestratorSocketEnvVar)),
 		MuxWindowID:     strings.TrimSpace(os.Getenv(orchestratorWindowIDEnvVar)),
 		ResumeSessionID: *resumeSession,
