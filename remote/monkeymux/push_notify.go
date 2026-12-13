@@ -263,6 +263,8 @@ type pushControlRequest struct {
 	Ticket    string `json:"ticket,omitempty"`
 	PublicKey string `json:"publicKey,omitempty"`
 	HostRef   string `json:"hostRef,omitempty"`
+	// A targeted push_test identifies the registration without repeating its ticket.
+	TicketHash string `json:"ticketHash,omitempty"`
 	// Events lists the categories push_register asks for
 	// (pushEventCategories); absent means all of them.
 	Events     *[]string `json:"events,omitempty"`
@@ -520,7 +522,7 @@ func (s *muxServer) pushNotifier() *pushNotifier {
 // handlePushControl answers the push_* control operations.
 func (s *muxServer) handlePushControl(client *controlClient, request controlMessage) {
 	switch request.Type {
-	case "push_test":
+	case "push_test", "push_test_targeted":
 		go func() { client.send(s.pushControlResponse(request)) }()
 		return
 	case "push_orchestrator_notify":
@@ -604,11 +606,18 @@ func (s *muxServer) pushControlResponse(request controlMessage) controlResponse 
 		view := s.pushView([]string{clientID})
 		notifier.recordPresence(deviceID, clientID, push, view)
 		return controlResponse{ID: request.ID, Type: "push_presence_ack", Status: "ok"}
-	case "push_test":
+	case "push_test", "push_test_targeted":
 		if !pushDeviceIDPattern.MatchString(deviceID) {
 			return fail(errPushInvalidDeviceID)
 		}
-		result := notifier.sendTest(deviceID, s.session)
+		// Old helpers reject the distinct command instead of silently
+		// sending through a different registration for the same device.
+		result := pushResultNotRegistered
+		if request.Type == "push_test" {
+			result = notifier.sendTest(deviceID, s.session, "", "")
+		} else if push.HostRef != "" && push.TicketHash != "" {
+			result = notifier.sendTest(deviceID, s.session, push.HostRef, push.TicketHash)
+		}
 		return controlResponse{
 			ID:     request.ID,
 			Type:   "push_test_result",
@@ -1925,14 +1934,25 @@ func (n *pushNotifier) post(job pushJob, done func(string)) {
 }
 
 // sendTest posts a test event to one device and waits for the outcome.
-func (n *pushNotifier) sendTest(deviceID string, session string) string {
+func (n *pushNotifier) sendTest(deviceID, session, hostRef, ticketHash string) string {
 	devices, salt := n.store.snapshotFor(session)
+	// Older clients name just the device. Newer clients test one saved
+	// host, even when aliases share this workspace. Match in the same
+	// snapshot that supplies the delivery job, before spending any budget.
+	targeted := hostRef != "" || ticketHash != ""
+	if !targeted {
+		devices = pushDevicesByID(devices)
+	}
 	var device *pushDeviceRecord
-	for _, candidate := range pushDevicesByID(devices) {
-		if candidate.DeviceID == deviceID {
-			device = &candidate
-			break
+	for _, candidate := range devices {
+		if candidate.DeviceID != deviceID {
+			continue
 		}
+		if targeted && (candidate.HostRef != hostRef || pushTicketHash(candidate.Ticket) != ticketHash) {
+			continue
+		}
+		device = &candidate
+		break
 	}
 	if device == nil {
 		return pushResultNotRegistered

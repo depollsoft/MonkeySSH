@@ -3282,7 +3282,11 @@ exit 17
           (type) => 'unsupported command "$type"',
         ]) {
           helperError = error;
-          for (final type in ['push_register', 'push_test']) {
+          for (final type in [
+            'push_register',
+            'push_test',
+            'push_test_targeted',
+          ]) {
             final result = await service.runPushControl(session, 'work', {
               'type': type,
             });

@@ -159,7 +159,7 @@ func TestPushEmptyEventsListWantsNothingButTheTest(t *testing.T) {
 		t.Fatalf("an empty list was not stored as one: %s", data)
 	}
 	// Send test still reaches the device: it checks the path, not a preference.
-	if result := h.notifier.sendTest(device.id, "work"); result != pushResultSent {
+	if result := h.notifier.sendTest(device.id, "work", "", ""); result != pushResultSent {
 		t.Fatalf("test = %q, want %q", result, pushResultSent)
 	}
 }

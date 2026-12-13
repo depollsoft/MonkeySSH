@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
 import '../../data/database/database.dart';
+import '../../domain/services/auth_service.dart';
 import '../../domain/services/push/push_messaging_gateway.dart';
 import '../../domain/services/push/push_notification_service.dart';
 import '../providers/entity_list_providers.dart';
@@ -148,49 +149,102 @@ class PushNotificationSettingsSection extends ConsumerWidget {
 }
 
 /// "Send test notification", disabled while a test is on its way.
-class _SendTestTile extends StatefulWidget {
+class _SendTestTile extends ConsumerStatefulWidget {
   const _SendTestTile({required this.enabled, required this.controller});
 
   final bool enabled;
   final PushNotificationController controller;
 
   @override
-  State<_SendTestTile> createState() => _SendTestTileState();
+  ConsumerState<_SendTestTile> createState() => _SendTestTileState();
 }
 
-class _SendTestTileState extends State<_SendTestTile> {
+class _SendTestTileState extends ConsumerState<_SendTestTile> {
   bool _sending = false;
+  PushTestResult? _result;
+
+  @override
+  void didUpdateWidget(_SendTestTile oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!widget.enabled || widget.controller != oldWidget.controller) {
+      _result = null;
+    }
+  }
 
   Future<void> _send() async {
-    setState(() => _sending = true);
-    final messenger = ScaffoldMessenger.of(context)
-      ..showSnackBar(
-        const SnackBar(content: Text('Sending test notification…')),
-      );
-    final PushTestOutcome outcome;
+    if (_sending || !widget.enabled) return;
+    setState(() {
+      _sending = true;
+      _result = null;
+    });
+    final controller = widget.controller;
+    PushTestResult result;
     try {
-      outcome = await widget.controller.sendTest();
-    } finally {
-      if (mounted) setState(() => _sending = false);
+      result = await controller.sendTestWithResult();
+    } on Object {
+      result = const PushTestResult(PushTestOutcome.failed);
     }
-    messenger
-      ..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(content: Text(pushTestOutcomeMessage(outcome))));
+    if (!mounted) return;
+    setState(() {
+      _sending = false;
+      if (widget.enabled && controller == widget.controller) _result = result;
+    });
   }
 
   @override
-  Widget build(BuildContext context) => ListTile(
-    key: const ValueKey('push-settings-test'),
-    leading: const Icon(Icons.send_outlined),
-    title: const Text('Send test notification'),
-    subtitle: Text(
-      _sending
-          ? 'Sending…'
-          : 'Goes through a connected host and back to this device',
-    ),
-    enabled: widget.enabled && !_sending,
-    onTap: () => unawaited(_send()),
-  );
+  Widget build(BuildContext context) {
+    final result = widget.enabled ? _result : null;
+    final hostId = result?.hostId;
+    String? label;
+    // Keep host names on this screen only. A snackbar could outlive it or
+    // appear over the lock screen after an in-flight test completes.
+    if (hostId != null &&
+        switch (ref.watch(authStateProvider)) {
+          AuthState.unlocked || AuthState.notConfigured => true,
+          _ => false,
+        }) {
+      final hosts = ref.watch(allHostsProvider).asData?.value;
+      label = hosts
+          ?.where((host) => host.id == hostId)
+          .firstOrNull
+          ?.label
+          .trim();
+    }
+    final theme = Theme.of(context);
+    return ListTile(
+      key: const ValueKey('push-settings-test'),
+      leading: const Icon(Icons.send_outlined),
+      title: const Text('Send test notification'),
+      subtitle: Semantics(
+        liveRegion: true,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (label != null && label.isNotEmpty)
+              Text(
+                'Via $label',
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: FluttyTheme.displayMono(
+                  fontSize: 14,
+                  letterSpacing: 0,
+                  color: theme.colorScheme.onSurface,
+                ),
+              ),
+            Text(
+              _sending
+                  ? 'Sending…'
+                  : result == null
+                  ? 'Send to this device through a connected MonkeyMux host.'
+                  : pushTestOutcomeMessage(result.outcome),
+            ),
+          ],
+        ),
+      ),
+      enabled: widget.enabled && !_sending,
+      onTap: () => unawaited(_send()),
+    );
+  }
 }
 
 /// Status line for one host: whether it will alert this device yet. A host
@@ -206,19 +260,23 @@ String pushHostStatus(PushNotificationState state, int hostId) {
 /// User-facing text for a test notification outcome.
 String pushTestOutcomeMessage(PushTestOutcome outcome) => switch (outcome) {
   PushTestOutcome.sent =>
-    'Test sent. Lock your phone or switch apps to see it arrive.',
+    'Test accepted for delivery. Check this device for the notification.',
   PushTestOutcome.noConnectedHost =>
     'Connect to a host that uses MonkeyMux, then try again.',
   PushTestOutcome.noEnabledHost =>
     'Push is off for every connected host. Turn one on, then try again.',
   PushTestOutcome.hostNeedsUpdate =>
-    "This host's MonkeyMux is too old for push. Update it, then try again.",
+    'Update MonkeyMux on this host to test this device’s registration.',
   PushTestOutcome.rateLimited =>
     'Too many notifications recently. Try again in a few minutes.',
   PushTestOutcome.registrationRejected =>
-    'The host had an expired registration. It is being renewed; try again '
-        'in a minute.',
-  PushTestOutcome.failed => 'The test notification could not be sent.',
+    'Registration retry scheduled. The test won’t resend automatically.',
+  PushTestOutcome.registrationChanged =>
+    'The connection or registration changed. Send a new test when ready.',
+  PushTestOutcome.registrationUnavailable =>
+    'Could not confirm registration. Reconnect to MonkeyMux and try again.',
+  PushTestOutcome.failed =>
+    'Could not confirm submission. Check your connection and try again.',
 };
 
 /// User-facing text for an opt-in failure.

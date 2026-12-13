@@ -302,7 +302,7 @@ class _SshPushHostLink implements PushHostLink {
 
 /// Outcome of "Send test notification".
 enum PushTestOutcome {
-  /// The function accepted the test; it should arrive shortly.
+  /// The relay accepted the submission. Receipt is unconfirmed.
   sent,
 
   /// No host is connected through MonkeyMux.
@@ -311,17 +311,36 @@ enum PushTestOutcome {
   /// Hosts are connected, but push is off for each of them.
   noEnabledHost,
 
-  /// The connected host's MonkeyMux predates push support.
+  /// This MonkeyMux cannot test the selected registration.
   hostNeedsUpdate,
 
   /// The device is rate limited or over its hourly cap.
   rateLimited,
 
-  /// The registration was rejected; turning push off and on fixes it.
+  /// Registration recovery was requested. The test itself is never replayed.
   registrationRejected,
+
+  /// The tested registration or destination is no longer current.
+  registrationChanged,
+
+  /// The selected link could not register this device.
+  registrationUnavailable,
 
   /// Anything else.
   failed,
+}
+
+/// The result of one test. Only the unlocked UI resolves the saved label.
+@immutable
+class PushTestResult {
+  /// Creates a result without retaining any registration credentials.
+  const PushTestResult(this.outcome, {this.hostId});
+
+  /// The relay response or the reason no submission could be made.
+  final PushTestOutcome outcome;
+
+  /// The saved host selected for this test, when available.
+  final int? hostId;
 }
 
 /// Push notification settings and status.
@@ -379,7 +398,15 @@ class PushNotificationState {
   );
 }
 
-typedef _LinkKey = ({int connectionId, String sessionName});
+typedef _LinkKey = ({int connectionId, int hostId, String sessionName});
+
+/// The registration acknowledged by this link, independent of later renewals.
+typedef _LinkRegistration = ({
+  String deviceId,
+  String ticket,
+  String hostRef,
+  String events,
+});
 
 /// What a link last told its host about this device.
 enum _Presence { idle, viewing, local }
@@ -417,7 +444,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
   late List<String> Function(int) _localBridges;
 
   PushDeviceSecrets? _secrets;
-  final _registered = <_LinkKey, String>{};
+  final _registered = <_LinkKey, _LinkRegistration>{};
   final _lastPresence = <_LinkKey, _Presence>{};
   final _unsupported = <_LinkKey, DateTime>{};
   Set<int> _registeredHostIds = <int>{};
@@ -1061,71 +1088,153 @@ class PushNotificationController extends Notifier<PushNotificationState> {
     return reached;
   }
 
-  /// Sends a test notification through the first connected host.
-  Future<PushTestOutcome> sendTest() async {
-    final secrets = _secrets;
-    if (!state.enabled || secrets == null || !secrets.isRegistered) {
-      return PushTestOutcome.failed;
+  /// Sends a test and reports only its outcome.
+  Future<PushTestOutcome> sendTest() async =>
+      (await sendTestWithResult()).outcome;
+
+  /// Selects the actual registration after sync, including after a single
+  /// not_registered retry. Never move a retry to a different saved host.
+  Future<PushTestResult> sendTestWithResult() async {
+    final optIn = _secrets?.keyPair;
+    if (_disposed || !state.enabled || optIn == null) {
+      return const PushTestResult(PushTestOutcome.failed);
     }
-    await syncNow();
-    final all = _links();
-    if (all.isEmpty) return PushTestOutcome.noConnectedHost;
-    final links = all
-        .where((link) => !state.disabledHostIds.contains(link.hostId))
-        .toList();
-    if (links.isEmpty) return PushTestOutcome.noEnabledHost;
-    final link = links.firstWhere(
-      (candidate) => _registered.containsKey(_keyOf(candidate)),
-      orElse: () => links.first,
-    );
-    if (_unsupported.containsKey(_keyOf(link))) {
-      return PushTestOutcome.hostNeedsUpdate;
-    }
-    final testedTicket = secrets.ticket;
-    try {
-      final command = <String, Object?>{
-        'type': 'push_test',
-        'push': {'deviceId': secrets.deviceId},
-      };
-      var result = await link.send(command);
-      if (result.result == 'not_registered') {
-        // The machine holds no registration for this saved host's session:
-        // it moved to another session, or the helper started a fresh file.
-        // The ticket is fine, so register again rather than renew it.
-        _registered.remove(_keyOf(link));
-        await syncNow();
-        result = await link.send(command);
+    int? hostId;
+    for (var attempt = 0; attempt < 2; attempt++) {
+      await syncNow();
+      final current = _secrets;
+      if (_disposed ||
+          _optingOut ||
+          !state.enabled ||
+          state.failure == PushSetupFailure.permissionDenied ||
+          current == null ||
+          !current.isRegistered ||
+          !identical(optIn, current.keyPair)) {
+        return const PushTestResult(PushTestOutcome.registrationChanged);
       }
-      if (result.unsupported) return PushTestOutcome.hostNeedsUpdate;
+      final all = _links();
+      final links = all
+          .where(
+            (link) =>
+                (hostId == null || hostId == link.hostId) &&
+                !state.disabledHostIds.contains(link.hostId),
+          )
+          .toList();
+      if (links.isEmpty) {
+        if (hostId != null) {
+          return PushTestResult(
+            PushTestOutcome.registrationChanged,
+            hostId: hostId,
+          );
+        }
+        return PushTestResult(
+          all.isEmpty
+              ? PushTestOutcome.noConnectedHost
+              : PushTestOutcome.noEnabledHost,
+        );
+      }
+      final oneHost = links.every((l) => l.hostId == links.first.hostId);
+      final destination = oneHost ? links.first.hostId : null;
+      if (current.ticket == _refusedTicket && _refreshNeeded) {
+        return PushTestResult(
+          PushTestOutcome.registrationRejected,
+          hostId: destination,
+        );
+      }
+      final link = links.where((candidate) {
+        final key = _keyOf(candidate);
+        final registration = _registered[key];
+        return !_unsupported.containsKey(key) &&
+            registration != null &&
+            registration.ticket == current.ticket &&
+            registration.deviceId == current.deviceId;
+      }).firstOrNull;
+      if (link == null) {
+        final outdated = links.every(
+          (candidate) => _unsupported.containsKey(_keyOf(candidate)),
+        );
+        return PushTestResult(
+          outdated
+              ? PushTestOutcome.hostNeedsUpdate
+              : PushTestOutcome.registrationUnavailable,
+          hostId: destination,
+        );
+      }
+      hostId = link.hostId;
+      final key = _keyOf(link);
+      final registration = _registered[key]!;
+      final MonkeyMuxPushControlResult result;
+      try {
+        result = await link.send({
+          'type': 'push_test_targeted',
+          'push': {
+            'deviceId': registration.deviceId,
+            'hostRef': registration.hostRef,
+            // Matches MonkeyMux pushTicketHash. Never send the ticket again.
+            'ticketHash': _fingerprint(registration.ticket).substring(0, 32),
+          },
+        });
+      } on Object catch (error) {
+        _log.warning(
+          _diagnosticsCategory,
+          'test_failed',
+          fields: {'errorType': error.runtimeType},
+        );
+        return PushTestResult(PushTestOutcome.failed, hostId: hostId);
+      }
+      if (result.unsupported) {
+        return PushTestResult(PushTestOutcome.hostNeedsUpdate, hostId: hostId);
+      }
+      if (_disposed ||
+          _optingOut ||
+          !state.enabled ||
+          !identical(optIn, _secrets?.keyPair)) {
+        return const PushTestResult(PushTestOutcome.registrationChanged);
+      }
+      // A missing registration is specific to a link. By contrast the
+      // relay rejects a ticket for the device, even if a link disconnected
+      // or re-registered with different event filters during the test.
+      final sameTicket =
+          _secrets?.deviceId == registration.deviceId &&
+          _secrets?.ticket == registration.ticket;
+      if (result.result == 'not_registered') {
+        final sameLink =
+            sameTicket &&
+            _registered[key] == registration &&
+            !state.disabledHostIds.contains(hostId);
+        if (sameLink) _registered.remove(key);
+        if (attempt == 0) continue;
+        return PushTestResult(
+          sameLink
+              ? PushTestOutcome.registrationUnavailable
+              : PushTestOutcome.registrationChanged,
+          hostId: hostId,
+        );
+      }
       final outcome = switch (result.result) {
         'sent' => PushTestOutcome.sent,
         'rate_limited' || 'capped' => PushTestOutcome.rateLimited,
-        'bad_ticket' || 'unregistered' => PushTestOutcome.registrationRejected,
+        'bad_ticket' || 'unregistered' =>
+          sameTicket
+              ? PushTestOutcome.registrationRejected
+              : PushTestOutcome.registrationChanged,
         _ => PushTestOutcome.failed,
       };
+      if (outcome == PushTestOutcome.registrationRejected) {
+        _refusedTicket = registration.ticket;
+        _registered.removeWhere(
+          (_, value) => value.ticket == registration.ticket,
+        );
+        _requestRefresh(reregister: result.result == 'unregistered');
+      }
       _log.info(
         _diagnosticsCategory,
         'test_sent',
-        fields: {'connectionId': link.connectionId, 'outcome': outcome.name},
+        fields: {'connectionId': key.connectionId, 'outcome': outcome.name},
       );
-      if (outcome == PushTestOutcome.registrationRejected &&
-          testedTicket != null &&
-          testedTicket == _secrets?.ticket &&
-          !_optingOut) {
-        // A delayed refusal of an old ticket cannot invalidate a newer one.
-        _refusedTicket = testedTicket;
-        _registered.remove(_keyOf(link));
-        _requestRefresh(reregister: result.result == 'unregistered');
-      }
-      return outcome;
-    } on Object catch (error) {
-      _log.warning(
-        _diagnosticsCategory,
-        'test_failed',
-        fields: {'errorType': error.runtimeType},
-      );
-      return PushTestOutcome.failed;
+      return PushTestResult(outcome, hostId: hostId);
     }
+    return PushTestResult(PushTestOutcome.failed, hostId: hostId);
   }
 
   /// Records app lifecycle and which terminal is on screen. The route names
@@ -1491,16 +1600,25 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       final events = _pushEventsFor(prefs);
       // The registration carries the host's notification kinds, so a change
       // to them registers again.
-      final registration = '${secrets.ticket}#${events.join(',')}';
+      final previous = _registered[key];
+      final eventList = events.join(',');
       if (canRegister &&
-          _registered[key] != registration &&
+          (previous?.ticket != secrets.ticket ||
+              previous?.events != eventList) &&
           registrants.contains(link.connectionId)) {
         if (secrets.ticket == _refusedTicket) continue;
-        if (!await _registerLink(link, secrets, events)) continue;
-        if (_optingOut || state.disabledHostIds.contains(link.hostId)) {
+        final hostRef = await _registerLink(link, secrets, events);
+        if (hostRef == null ||
+            _optingOut ||
+            state.disabledHostIds.contains(link.hostId)) {
           continue;
         }
-        _registered[key] = registration;
+        _registered[key] = (
+          ticket: secrets.ticket!,
+          deviceId: secrets.deviceId!,
+          hostRef: hostRef,
+          events: eventList,
+        );
         if (_registeredHostIds.add(link.hostId)) bookkeepingChanged = true;
       }
       await _sendPresence(link, links, secrets, prefs);
@@ -1622,7 +1740,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       if (event != 'notice' || _terminalNotificationsEnabled()) event,
   ];
 
-  Future<bool> _registerLink(
+  Future<String?> _registerLink(
     PushHostLink link,
     PushDeviceSecrets secrets,
     List<String> events,
@@ -1661,11 +1779,11 @@ class PushNotificationController extends Notifier<PushNotificationState> {
         },
       );
       if (stale) {
-        if (secrets.ticket != _secrets?.ticket || _optingOut) return false;
+        if (secrets.ticket != _secrets?.ticket || _optingOut) return null;
         // The host remembers that the function refused this ticket.
         _refusedTicket = secrets.ticket;
         _requestRefresh(reregister: result.result == 'token_unregistered');
-        return false;
+        return null;
       }
       final deviceId = secrets.deviceId;
       if (result.ok &&
@@ -1696,9 +1814,9 @@ class PushNotificationController extends Notifier<PushNotificationState> {
               .add(entry);
           await _persistHostBookkeeping();
         }
-        return false;
+        return null;
       }
-      return result.ok;
+      return result.ok ? hostRef : null;
     } on Object catch (error) {
       _log.debug(
         _diagnosticsCategory,
@@ -1708,7 +1826,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
           'errorType': error.runtimeType,
         },
       );
-      return false;
+      return null;
     }
   }
 
@@ -1901,8 +2019,11 @@ class PushNotificationController extends Notifier<PushNotificationState> {
     return false;
   }
 
-  _LinkKey _keyOf(PushHostLink link) =>
-      (connectionId: link.connectionId, sessionName: link.sessionName);
+  _LinkKey _keyOf(PushHostLink link) => (
+    connectionId: link.connectionId,
+    hostId: link.hostId,
+    sessionName: link.sessionName,
+  );
 
   static String _fingerprint(String fid) =>
       crypto.sha256.convert(utf8.encode(fid)).toString();

@@ -2775,7 +2775,7 @@ class MonkeyMuxService
   }
 
   /// Sends a push notification control operation (`push_register`,
-  /// `push_unregister`, `push_presence` or `push_test`; see
+  /// `push_unregister`, `push_presence` or `push_test_targeted`; see
   /// docs/push-notifications.md).
   Future<MonkeyMuxPushControlResult> runPushControl(
     SshSession session,
@@ -3766,7 +3766,8 @@ Duration _oneShotResponseTimeout(Map<String, Object?> request) {
     return _oneShotRunCommandResponseTimeout;
   }
   return _asyncControlCommands.contains(request['type']) ||
-          request['type'] == 'push_test'
+          request['type'] == 'push_test' ||
+          request['type'] == 'push_test_targeted'
       ? _oneShotRunCommandResponseTimeout
       : _oneShotControlResponseTimeout;
 }

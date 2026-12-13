@@ -170,8 +170,11 @@ class _FakeLink implements PushHostLink {
   List<bool>? presenceReports;
   bool unsupported = false;
   String testResult = 'sent';
+  Completer<void>? testGate;
+  Completer<void>? retryGate;
+  bool legacyTest = false;
 
-  /// Answers to the next push_test commands, before [testResult].
+  /// Answers to the next targeted tests, before [testResult].
   final testResults = <String>[];
   String? registerResult;
   Completer<void>? registerGate;
@@ -202,6 +205,13 @@ class _FakeLink implements PushHostLink {
         unsupported: command['type'] != 'push_unregister',
       );
     }
+    if (command['type'] == 'push_test_targeted') {
+      if (legacyTest) {
+        return const MonkeyMuxPushControlResult(ok: false, unsupported: true);
+      }
+      await testGate?.future;
+      if (testResults.isEmpty) await retryGate?.future;
+    }
     if (command['type'] == 'push_unregister' && failUnregister) {
       return const MonkeyMuxPushControlResult(ok: false);
     }
@@ -221,7 +231,7 @@ class _FakeLink implements PushHostLink {
     }
     return MonkeyMuxPushControlResult(
       ok: true,
-      result: command['type'] == 'push_test'
+      result: command['type'] == 'push_test_targeted'
           ? (testResults.isEmpty ? testResult : testResults.removeAt(0))
           : null,
     );
@@ -1095,6 +1105,233 @@ void registerDomainServicesPushPushNotificationServiceTests() {
       });
     });
 
+    for (final platform in [TargetPlatform.android, TargetPlatform.iOS]) {
+      group('test registration snapshot on ${platform.name}', () {
+        setUp(() => debugDefaultTargetPlatformOverride = platform);
+        tearDown(() => debugDefaultTargetPlatformOverride = null);
+        Future<void> rotate() async {
+          h.gateway
+            ..fid = 'rotated'
+            ..registered.add('rotated');
+          await pumpEventQueue();
+          expect(h.gateway.ticketGeneration, 2);
+        }
+
+        test(
+          'a renewal during the first sync repairs the ticket tested',
+          () async {
+            await h.start();
+            await h.controller.enable();
+            await h.controller.syncNow();
+            final gate = Completer<void>();
+            final link = _FakeLink(connectionId: 10, hostId: 1)
+              ..registerGate = gate
+              ..testResult = 'unregistered';
+            h.links.add(link);
+
+            final sending = h.controller.sendTest();
+            await pumpEventQueue();
+            expect(link.types, ['push_register']);
+            await rotate();
+            gate.complete();
+            expect(await sending, PushTestOutcome.registrationRejected);
+            await pumpEventQueue();
+            expect(h.gateway.calls, contains('unregisterInstallation'));
+            expect(h.gateway.ticketGeneration, 3);
+            expect(h.state.registeredHostIds, {1});
+            h.expectLogsClean();
+          },
+        );
+
+        test(
+          'not_registered retries the new link and repairs its ticket',
+          () async {
+            final first = _FakeLink(connectionId: 10, hostId: 1)
+              ..testGate = Completer<void>()
+              ..testResults.add('not_registered');
+            h.links.add(first);
+            await h.start();
+            await h.controller.enable();
+            final sending = h.controller.sendTest();
+            await pumpEventQueue();
+            expect(first.types.last, 'push_test_targeted');
+            final next = _FakeLink(
+              connectionId: 11,
+              hostId: 1,
+              sessionName: 'new',
+            )..testResult = 'bad_ticket';
+            h.links
+              ..clear()
+              ..add(next);
+            await rotate();
+            first.testGate!.complete();
+            expect(await sending, PushTestOutcome.registrationRejected);
+            await pumpEventQueue();
+            expect(
+              first.types.where((type) => type == 'push_test_targeted'),
+              hasLength(1),
+            );
+            expect(next.types, contains('push_test_targeted'));
+            expect(h.gateway.calls, isNot(contains('unregisterInstallation')));
+            expect(h.gateway.ticketGeneration, 3);
+            h.expectLogsClean();
+          },
+        );
+
+        for (final disconnect in [false, true]) {
+          test(
+            'ticket refusal after ${disconnect ? "disconnect" : "filter change"} still repairs the device',
+            () async {
+              final link = _FakeLink(connectionId: 10, hostId: 1)
+                ..testGate = Completer<void>()
+                ..testResult = 'unregistered';
+              final other = _FakeLink(connectionId: 11, hostId: 2);
+              h.links.addAll([link, other]);
+              await h.start();
+              await h.controller.enable();
+              final sending = h.controller.sendTest();
+              await pumpEventQueue();
+              if (disconnect) {
+                h.links.remove(link);
+              } else {
+                h.terminalNotifications = false;
+              }
+              await h.controller.syncNow();
+              link.testGate!.complete();
+              expect(await sending, PushTestOutcome.registrationRejected);
+              await pumpEventQueue();
+              expect(h.gateway.calls, contains('unregisterInstallation'));
+              expect(h.gateway.ticketGeneration, 2);
+              final last = other.commands.lastWhere(
+                (c) => c['type'] == 'push_register',
+              );
+              expect((last['push']! as Map)['ticket'], '$_ticket-2');
+            },
+          );
+        }
+
+        test('late refusal cannot invalidate a replacement', () async {
+          final link = _FakeLink(connectionId: 10, hostId: 1)
+            ..testGate = Completer<void>()
+            ..testResult = 'unregistered';
+          h.links.add(link);
+          await h.start();
+          await h.controller.enable();
+          final sending = h.controller.sendTest();
+          await pumpEventQueue();
+          expect(link.types.last, 'push_test_targeted');
+          await rotate();
+          await h.controller.syncNow();
+          link.commands.clear();
+          link.testGate!.complete();
+          expect(await sending, PushTestOutcome.registrationChanged);
+          await pumpEventQueue();
+          await h.controller.syncNow();
+          expect(link.commands, isEmpty);
+          expect(h.gateway.calls, isNot(contains('unregisterInstallation')));
+          expect(h.gateway.ticketGeneration, 2);
+        });
+        test(
+          'a late missing result on retry leaves its replacement intact',
+          () async {
+            final link = _FakeLink(connectionId: 10, hostId: 1)
+              ..testResults.add('not_registered')
+              ..testResult = 'not_registered'
+              ..retryGate = Completer<void>();
+            h.links.add(link);
+            await h.start();
+            await h.controller.enable();
+            final sending = h.controller.sendTest();
+            await pumpEventQueue();
+            expect(
+              link.types.where((type) => type == 'push_test_targeted'),
+              hasLength(2),
+            );
+            await rotate();
+            await h.controller.syncNow();
+            link.commands.clear();
+            link.retryGate!.complete();
+            expect(await sending, PushTestOutcome.registrationChanged);
+            await h.controller.syncNow();
+            expect(link.commands, isEmpty);
+            expect(h.gateway.ticketGeneration, 2);
+          },
+        );
+
+        test('a retry cannot move to another saved host', () async {
+          final link = _FakeLink(connectionId: 10, hostId: 1)
+            ..testGate = Completer<void>()
+            ..testResults.add('not_registered');
+          h.links.add(link);
+          await h.start();
+          await h.controller.enable();
+          final sending = h.controller.sendTestWithResult();
+          await pumpEventQueue();
+          final other = _FakeLink(connectionId: 11, hostId: 2);
+          h.links
+            ..clear()
+            ..add(other);
+          link.testGate!.complete();
+          final result = await sending;
+          expect(result.outcome, PushTestOutcome.registrationChanged);
+          expect(result.hostId, 1);
+          expect(other.types, isNot(contains('push_test_targeted')));
+          expect(
+            link.types.where((type) => type == 'push_test_targeted'),
+            hasLength(1),
+          );
+        });
+
+        test('a test cannot retry across opt-out and a new opt-in', () async {
+          final link = _FakeLink(connectionId: 10, hostId: 1)
+            ..testGate = Completer<void>()
+            ..testResults.add('not_registered');
+          h.links.add(link);
+          await h.start();
+          await h.controller.enable();
+          final sending = h.controller.sendTest();
+          await pumpEventQueue();
+          await h.controller.disable();
+          await h.controller.enable();
+          link.testGate!.complete();
+          expect(await sending, PushTestOutcome.registrationChanged);
+          expect(
+            link.types.where((type) => type == 'push_test_targeted'),
+            hasLength(1),
+          );
+        });
+      });
+    }
+
+    test(
+      'legacy helper never gets an ambiguous device-only fallback',
+      () async {
+        final link = _FakeLink(connectionId: 10, hostId: 1)..legacyTest = true;
+        h.links.add(link);
+        await h.start();
+        await h.controller.enable();
+        final result = await h.controller.sendTestWithResult();
+        expect(result.outcome, PushTestOutcome.hostNeedsUpdate);
+        expect(result.hostId, 1);
+        expect(link.types, isNot(contains('push_test')));
+        expect(h.state.registeredHostIds, {1});
+      },
+    );
+
+    test('a second missing registration stops without attesting', () async {
+      final link = _FakeLink(connectionId: 10, hostId: 1)
+        ..testResult = 'not_registered';
+      h.links.add(link);
+      await h.start();
+      await h.controller.enable();
+      expect(
+        await h.controller.sendTest(),
+        PushTestOutcome.registrationUnavailable,
+      );
+      expect(link.types.where((t) => t == 'push_test_targeted'), hasLength(2));
+      expect(h.gateway.ticketGeneration, 1);
+    });
+
     test('sendTest reports what happened', () async {
       await h.start();
       await h.controller.enable();
@@ -1102,14 +1339,20 @@ void registerDomainServicesPushPushNotificationServiceTests() {
 
       final link = _FakeLink(connectionId: 10, hostId: 1);
       h.links.add(link);
-      expect(await h.controller.sendTest(), PushTestOutcome.sent);
-      expect(
-        (link.commands.lastWhere(
-              (command) => command['type'] == 'push_test',
-            )['push']!
-            as Map)['deviceId'],
-        _deviceId,
-      );
+      final result = await h.controller.sendTestWithResult();
+      expect(result.outcome, PushTestOutcome.sent);
+      expect(result.hostId, link.hostId);
+      final registered =
+          link.commands.firstWhere((c) => c['type'] == 'push_register')['push']!
+              as Map;
+      final testPush = link.commands.lastWhere(
+        (c) => c['type'] == 'push_test_targeted',
+      )['push'];
+      expect(testPush, {
+        'deviceId': _deviceId,
+        'hostRef': registered['hostRef'],
+        'ticketHash': '2b294fec70b5795caf79feaface14483',
+      });
       link.testResult = 'rate_limited';
       expect(await h.controller.sendTest(), PushTestOutcome.rateLimited);
       link.testResult = 'unregistered';
@@ -1231,7 +1474,11 @@ void registerDomainServicesPushPushNotificationServiceTests() {
       expect(await h.controller.sendTest(), PushTestOutcome.sent);
       expect(
         link.types,
-        containsAllInOrder(['push_test', 'push_register', 'push_test']),
+        containsAllInOrder([
+          'push_test_targeted',
+          'push_register',
+          'push_test_targeted',
+        ]),
       );
       expect(h.gateway.registrations, hasLength(renewals));
     });

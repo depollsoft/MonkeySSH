@@ -426,7 +426,7 @@ The helper advertises the `push-v1` capability. Push fields travel in a nested
 {"id": "1", "type": "push_register",   "push": {"deviceId": "...", "ticket": "v1....", "publicKey": "<32 bytes>", "hostRef": "...", "events": ["attention", "finished", "bell", "notice"]}}
 {"id": "2", "type": "push_unregister", "push": {"deviceId": "...", "hostRef": "<optional>"}}
 {"id": "3", "type": "push_presence",   "clientId": "<attach client id>", "push": {"deviceId": "...", "foreground": false, "local": true, "alerts": true, "notices": true, "bridges": ["<bridge id>"]}}
-{"id": "4", "type": "push_test",       "push": {"deviceId": "..."}}
+{"id": "4", "type": "push_test_targeted", "push": {"deviceId": "...", "hostRef": "...", "ticketHash": "..."}}
 ```
 
 - `push_register` answers `push_registered` with `{"push": {"result":
@@ -461,13 +461,20 @@ The helper advertises the `push-v1` capability. Push fields travel in a nested
   registration; without one it removes every registration of the device. It
   answers `push_unregistered`.
 - `push_presence` answers `push_presence_ack`.
-- `push_test` answers `push_test_result` with `{"push": {"result":
-  "<result>"}}`: `sent`, `not_registered`, `bad_ticket`, `unregistered`,
-  `rate_limited`, `capped` or `failed`. A test is sent once, without retries,
-  because the app waits for the answer. It only finds a registration for this
-  server's workspace; `not_registered` means the device has none here (another
-  connection of the same saved host may have moved it to its workspace), so the
-  app registers through that connection again and retries once.
+- `push_test_targeted` answers `push_test_result` with `{"push":{"result":"<result>"}}`.
+  Results are `sent`, `not_registered`, `bad_ticket`, `unregistered`,
+  `rate_limited`, `capped` or `failed`. `sent` means the relay accepted the
+  submission. Receipt on the device remains unconfirmed.
+  Since 0.1.317, the helper tests the named registration in this workspace.
+  `ticketHash` is the first 16 bytes of SHA-256 of the ticket, in lowercase
+  hex. A mismatched or partial selector returns `not_registered` before
+  sending. Older clients still use `push_test`, which selects the newest
+  registration for that device. Older helpers reject the new command, so
+  the app asks for a helper update instead of guessing which alias was tested.
+  The app selects an acknowledged link after sync. On `not_registered`
+  it syncs once more and reselects a link for the same saved host. A
+  refusal of the current ticket requests renewal under the usual backoff.
+  A late response cannot retire a replacement. Renewal never resends a test.
 - A helper older than the registration file answers with an error that names
   a newer MonkeyMux (see Storage). The app treats it like a helper without
   `push-v1`, which answers `unsupported command`: it skips that connection

@@ -4,10 +4,16 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/data/database/database.dart';
+import 'package:monkeyssh/domain/services/auth_service.dart';
 import 'package:monkeyssh/domain/services/push/push_messaging_gateway.dart';
 import 'package:monkeyssh/domain/services/push/push_notification_service.dart';
 import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
 import 'package:monkeyssh/presentation/widgets/push_notification_settings_section.dart';
+
+class _TestAuth extends AuthStateNotifier {
+  @override
+  AuthState build() => AuthState.unlocked;
+}
 
 class _FakeController extends PushNotificationController {
   _FakeController(this.initial);
@@ -42,10 +48,13 @@ class _FakeController extends PushNotificationController {
   }
 
   @override
-  Future<PushTestOutcome> sendTest() async {
+  Future<PushTestResult> sendTestWithResult() async {
     calls.add('test');
     await testGate?.future;
-    return testOutcome;
+    return PushTestResult(
+      testOutcome,
+      hostId: testOutcome == PushTestOutcome.noConnectedHost ? null : 2,
+    );
   }
 }
 
@@ -82,6 +91,7 @@ Future<_FakeController> _pump(
   await tester.pumpWidget(
     ProviderScope(
       overrides: [
+        authStateProvider.overrideWith(_TestAuth.new),
         pushNotificationsAvailableProvider.overrideWithValue(available),
         pushNotificationControllerProvider.overrideWith(() => controller),
         allHostsProvider.overrideWith(
@@ -250,6 +260,85 @@ void registerPresentationWidgetsPushNotificationSettingsSectionTests() {
       controller.testGate!.complete();
       await tester.pumpAndSettle();
       expect(tester.widget<ListTile>(tile).enabled, isTrue);
+    });
+
+    testWidgets(
+      'test feedback stays on screen and hides its destination on lock',
+      (tester) async {
+        await _pump(
+          tester,
+          available: true,
+          state: const PushNotificationState(
+            available: true,
+            loaded: true,
+            enabled: true,
+          ),
+        );
+        final tile = find.byKey(const ValueKey('push-settings-test'));
+        await tester.tap(tile);
+        await tester.pumpAndSettle();
+        expect(find.text('Via gpu-rig'), findsOneWidget);
+        expect(find.textContaining('accepted for delivery'), findsOneWidget);
+        expect(find.byType(SnackBar), findsNothing);
+        final container = ProviderScope.containerOf(
+          tester.element(tile),
+          listen: false,
+        );
+        container.read(authStateProvider.notifier).lockForAutoLock();
+        await tester.pumpAndSettle();
+        expect(find.text('Via gpu-rig'), findsNothing);
+      },
+    );
+
+    testWidgets('lock during a pending test never announces the host', (
+      tester,
+    ) async {
+      final controller = await _pump(
+        tester,
+        available: true,
+        state: const PushNotificationState(
+          available: true,
+          loaded: true,
+          enabled: true,
+        ),
+      );
+      controller.testGate = Completer<void>();
+      final tile = find.byKey(const ValueKey('push-settings-test'));
+      await tester.tap(tile);
+      await tester.pump();
+      final container = ProviderScope.containerOf(
+        tester.element(tile),
+        listen: false,
+      );
+      container.read(authStateProvider.notifier).lockForAutoLock();
+      controller.testGate!.complete();
+      await tester.pumpAndSettle();
+      expect(find.text('Via gpu-rig'), findsNothing);
+      expect(find.byType(SnackBar), findsNothing);
+    });
+
+    testWidgets('renewal feedback distinguishes registration from resending', (
+      tester,
+    ) async {
+      final controller = await _pump(
+        tester,
+        available: true,
+        state: const PushNotificationState(
+          available: true,
+          loaded: true,
+          enabled: true,
+        ),
+      );
+      controller.testOutcome = PushTestOutcome.registrationRejected;
+      final tile = find.byKey(const ValueKey('push-settings-test'));
+      await tester.tap(tile);
+      await tester.pumpAndSettle();
+      expect(find.text('Via gpu-rig'), findsOneWidget);
+      expect(
+        find.textContaining('Registration retry scheduled'),
+        findsOneWidget,
+      );
+      expect(find.textContaining('resend automatically'), findsOneWidget);
     });
 
     testWidgets('targets are large enough and labelled', (tester) async {

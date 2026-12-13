@@ -566,6 +566,51 @@ func TestPushRetriesServerErrorsTwice(t *testing.T) {
 	}
 }
 
+func TestPushTestUsesOnlyTheRequestedHostAndTicket(t *testing.T) {
+	h := newPushTestHarness(t)
+	phone := newPushTestDevice(t, 1)
+	h.register(t, phone)
+	alias := phone
+	alias.record.HostRef = "another"
+	h.clock.Advance(time.Second)
+	h.register(t, alias)
+
+	send := func(ref, hash string) string {
+		result := h.control(t, controlMessage{Type: "push_test_targeted", Push: &pushControlRequest{
+			DeviceID: phone.id, HostRef: ref, TicketHash: hash,
+		}})
+		return result.Push.Result
+	}
+	hash := pushTicketHash(phone.record.Ticket)
+	if send("missing", hash) != pushResultNotRegistered || send(phone.record.HostRef, "") != pushResultNotRegistered ||
+		send("", hash) != pushResultNotRegistered || send("", "") != pushResultNotRegistered {
+		t.Fatal("partial or unmatched selector sent a test")
+	}
+	if send(phone.record.HostRef, hash) != pushResultSent {
+		t.Fatal("the selected host could not send a test")
+	}
+	var event struct {
+		HostRef string `json:"hostRef"`
+	}
+	body := openPushPayloadForTest(t, phone.private, h.endpoint.received()[0].Payload)
+	if json.Unmarshal(body, &event) != nil || event.HostRef != phone.record.HostRef {
+		t.Fatal("a newer alias captured the selected host's test")
+	}
+	legacy := h.control(t, controlMessage{Type: "push_test", Push: &pushControlRequest{DeviceID: phone.id}})
+	if legacy.Push.Result != pushResultSent {
+		t.Fatal("legacy device-only test failed")
+	}
+	body = openPushPayloadForTest(t, phone.private, h.endpoint.received()[1].Payload)
+	if json.Unmarshal(body, &event) != nil || event.HostRef != alias.record.HostRef {
+		t.Fatal("legacy test did not select the newest registration")
+	}
+	phone.record.Ticket = "v1.k1.replacement"
+	h.register(t, phone)
+	if send(phone.record.HostRef, hash) != pushResultNotRegistered || len(h.endpoint.received()) != 2 {
+		t.Fatal("a stale request posted with a replacement ticket")
+	}
+}
+
 func TestPushTestControlReportsTheOutcome(t *testing.T) {
 	h := newPushTestHarness(t)
 	phone := newPushTestDevice(t, 1)
