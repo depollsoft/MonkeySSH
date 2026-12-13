@@ -522,7 +522,7 @@ void registerPresentationViewModelsHostEditViewModelTests() {
                 .having(
                   (issue) => issue.message,
                   'message',
-                  'Fix MonkeyMux session name to save this host',
+                  'Fix MonkeyMux workspace name to save this host',
                 ),
           );
           expect(

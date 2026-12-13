@@ -33,7 +33,7 @@ const (
 // acpOpenURLCommandSpec returns the executable and leading arguments used by
 // generated browser shims. Tests override it to invoke the test binary helper.
 var acpOpenURLCommandSpec = func(socketPath, token, fallback string) (string, []string, error) {
-	exe, err := os.Executable()
+	exe, err := helperExecutable()
 	if err != nil {
 		return "", nil, err
 	}

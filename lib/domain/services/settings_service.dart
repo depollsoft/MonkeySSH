@@ -60,6 +60,9 @@ abstract final class SettingKeys {
   /// Show underlines for clickable terminal file paths.
   static const terminalPathLinkUnderlines = 'terminal_path_link_badges';
 
+  /// Open SFTP HTML files in preview instead of the source editor.
+  static const sftpPreviewHtmlByDefault = 'sftp_preview_html_by_default';
+
   /// Open forwarded localhost links in the embedded browser.
   static const portForwardBrowserLinks = 'port_forward_browser_links';
 
@@ -974,6 +977,12 @@ final terminalPathLinksNotifierProvider = _booleanSettingsProvider(
 final terminalPathLinkUnderlinesNotifierProvider = _booleanSettingsProvider(
   SettingKeys.terminalPathLinkUnderlines,
   defaultValue: true,
+);
+
+/// Whether an ordinary SFTP HTML open starts in the embedded browser.
+final sftpPreviewHtmlByDefaultNotifierProvider = _booleanSettingsProvider(
+  SettingKeys.sftpPreviewHtmlByDefault,
+  defaultValue: false,
 );
 
 /// Provider for forwarded localhost links with write capability.

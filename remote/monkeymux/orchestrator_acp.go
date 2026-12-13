@@ -343,7 +343,7 @@ func (b *acpBridge) offersOrchestratorMcp() bool {
 
 // injectOrchestratorMcpServer adds the built-in "monkeymux" stdio MCP server
 // entry into ACP session setup requests when the bridge belongs to a MonkeyMux
-// session and no "monkeymux" entry is already present.
+// workspace and no "monkeymux" entry is already present.
 func (b *acpBridge) injectOrchestratorMcpServer(raw json.RawMessage) json.RawMessage {
 	return b.injectOrchestratorMcpServerForRequest(raw, "", "")
 }

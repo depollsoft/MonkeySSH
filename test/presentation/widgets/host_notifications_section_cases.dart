@@ -62,6 +62,13 @@ void registerPresentationWidgetsHostNotificationsSectionTests() {
         const PushNotificationState(available: true, loaded: true),
       );
 
+      expect(
+        find.textContaining(
+          'From MonkeyMux workspace build-box',
+          findRichText: true,
+        ),
+        findsOneWidget,
+      );
       expect(find.text('Push is off on this device'), findsOneWidget);
       await tester.tap(find.text('Turn on'));
       await tester.pump();
