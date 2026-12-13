@@ -12185,6 +12185,9 @@ void registerTerminalScreenTests({required int partIndex}) {
       for (final scenario in [
         'cached window',
         'second tap during selection',
+        'second tap before reconnect',
+        'exit before selection',
+        'exit before selection timeout',
         'close before selection reply',
         'close before selection timeout',
         'selection timeout',
@@ -12444,7 +12447,37 @@ void registerTerminalScreenTests({required int partIndex}) {
             expect(visibleChat(), waiting.acpSessionId);
             expect(session.activeNativeAcpSessionKey, waiting);
             verify(selectWaiting).called(1);
-            if (scenario == 'second tap during selection') {
+            final selected = TmuxWindowListEvent([
+              for (final window in windows)
+                window.copyWith(isActive: window.id == '@5'),
+            ]);
+            if (scenario.startsWith('exit before selection')) {
+              tester
+                  .widget<AgentChatScreen>(find.byType(AgentChatScreen))
+                  .onExitEmbedded!();
+              await tester.pump();
+              reload.complete([...snapshot]);
+              await tester.pump();
+              expect(find.byType(AgentChatScreen), findsNothing);
+              final timeout = scenario == 'exit before selection timeout';
+              if (timeout) {
+                selection.completeError(TimeoutException('no reply'));
+                await tester.pump();
+              }
+              fixture.windowEvents.add(selected);
+              await tester.pump();
+              if (!timeout) selection.complete();
+              await _settle(tester);
+              expect(find.byType(AgentChatScreen), findsNothing);
+              expect(session.activeNativeAcpSessionKey, isNull);
+              verifyNever(selectWaiting);
+              // A later actual change of window still takes effect.
+              fixture.windowEvents.add(TmuxWindowListEvent(windows));
+              await _settle(tester);
+              expect(visibleChat(), current.acpSessionId);
+              return;
+            }
+            if (scenario.startsWith('second tap')) {
               // A new request takes us back to the original conversation
               // before the server has even acknowledged the first tap.
               controller.target = PushNavigationTarget(
@@ -12468,24 +12501,36 @@ void registerTerminalScreenTests({required int partIndex}) {
                 suppressReplay: true,
               );
               clearInteractions(mux);
+              final secondSelection = Completer<void>();
+              when(selectCurrent).thenAnswer((_) => secondSelection.future);
               await tapOpen('second');
               expect(visibleChat(), current.acpSessionId);
               expect(session.activeNativeAcpSessionKey, current);
               verifyNever(selectCurrent);
 
-              // MonkeyMux broadcasts its selection before replying. The
-              // superseded window must not take back the viewport.
-              fixture.windowEvents.add(
-                TmuxWindowListEvent([
-                  for (final window in windows)
-                    window.copyWith(isActive: window.id == '@5'),
-                ]),
-              );
-              await tester.pump();
-              expect(visibleChat(), current.acpSessionId);
-              selection.complete();
+              // The old selection can arrive before the first reply or,
+              // on reconnect, after the second selection has started.
+              final reconnect = scenario == 'second tap before reconnect';
+              if (reconnect) {
+                selection.completeError(TimeoutException('no reply'));
+              } else {
+                fixture.windowEvents.add(selected);
+                await tester.pump();
+                expect(visibleChat(), current.acpSessionId);
+                selection.complete();
+              }
               await tester.pump();
               verify(selectCurrent).called(1);
+              if (reconnect) {
+                fixture.windowEvents.add(selected);
+                await tester.pump();
+                expect(visibleChat(), current.acpSessionId);
+              }
+              secondSelection.complete();
+              await tester.pump();
+              await tester.pump(const Duration(milliseconds: 400));
+              verifyNever(selectWaiting);
+              expect(visibleChat(), current.acpSessionId);
               reload.complete(snapshot);
               fixture.windowEvents.add(TmuxWindowListEvent(windows));
               await _settle(tester);
@@ -12555,12 +12600,7 @@ void registerTerminalScreenTests({required int partIndex}) {
             reload.complete([...snapshot]);
             await tester.pump();
             expect(visibleChat(), waiting.acpSessionId);
-            fixture.windowEvents.add(
-              TmuxWindowListEvent([
-                for (final window in windows)
-                  window.copyWith(isActive: window.id == '@5'),
-              ]),
-            );
+            fixture.windowEvents.add(selected);
             selection.complete();
             await tester.pump();
             expect(visibleChat(), waiting.acpSessionId);
