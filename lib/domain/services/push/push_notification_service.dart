@@ -916,15 +916,17 @@ class PushNotificationController extends Notifier<PushNotificationState> {
   /// Applies host changes made elsewhere, such as the host edit screen:
   /// push turned off or on, and notification kinds, which a registration
   /// carries (the next sync registers again when they change).
-  Future<void> _reconcileHostPush() async {
+  Future<void> _reconcileHostPush({bool onlyDisable = false}) async {
     final disabled = await _readDisabledHosts();
     if (disabled == null || _disposed) return;
     final current = state.disabledHostIds;
     for (final hostId in disabled.difference(current)) {
       await _applyHostEnabled(hostId, enabled: false);
     }
-    for (final hostId in current.difference(disabled)) {
-      await _applyHostEnabled(hostId, enabled: true);
+    if (!onlyDisable) {
+      for (final hostId in current.difference(disabled)) {
+        await _applyHostEnabled(hostId, enabled: true);
+      }
     }
     scheduleSync();
   }
@@ -1029,24 +1031,34 @@ class PushNotificationController extends Notifier<PushNotificationState> {
 
   // A slow sync can outlast a change to the saved host. Check the current
   // choices before each test, including a retry after a lost registration.
-  Future<Set<int>?> _syncTestHosts() async {
+  Future<Map<int, bool>?> _syncTestChoices() async {
     await syncNow();
     try {
       final hosts = await _hostSettings();
       if (_disposed || _optingOut || !state.enabled) return null;
-      return {
-        for (final MapEntry(:key, :value) in hosts.entries)
-          if (state.isHostSelected(
-            key,
-            pushWhenClosed: value.prefs.pushWhenClosed,
-          ))
-            key,
-      };
+      final choices = <int, bool>{};
+      for (final MapEntry(:key, :value) in hosts.entries) {
+        final saved = value.prefs.pushWhenClosed;
+        // A pending disable blocks a test but cannot confirm the saved
+        // switch is off. Leave conflicting choices unknown like missing rows.
+        if (saved && state.disabledHostIds.contains(key)) continue;
+        choices[key] = saved;
+      }
+      return choices;
     } on Object {
       // An unreadable choice is neither consent nor a confirmed opt-out.
       return null;
     }
   }
+
+  // The off message refers to every connected host. An unknown choice or
+  // a different enabled host that cannot take over a retry rules it out.
+  PushTestOutcome _noTestTarget(
+    List<PushHostLink> links,
+    Map<int, bool> choices,
+  ) => links.every((link) => choices[link.hostId] == false)
+      ? PushTestOutcome.noEnabledHost
+      : PushTestOutcome.failed;
 
   /// Sends a test notification through the first connected host.
   Future<PushTestOutcome> sendTest() async {
@@ -1054,19 +1066,19 @@ class PushNotificationController extends Notifier<PushNotificationState> {
     if (!state.enabled || secrets == null || !secrets.isRegistered) {
       return PushTestOutcome.failed;
     }
-    final selected = await _syncTestHosts();
-    if (selected == null) return PushTestOutcome.failed;
+    final choices = await _syncTestChoices();
+    if (choices == null) return PushTestOutcome.failed;
     final all = _links();
     if (all.isEmpty) return PushTestOutcome.noConnectedHost;
-    final links = all.where((link) => selected.contains(link.hostId)).toList();
-    if (links.isEmpty) return PushTestOutcome.noEnabledHost;
+    final links = all.where((link) => choices[link.hostId] == true).toList();
+    if (links.isEmpty) return _noTestTarget(all, choices);
     final link = links.firstWhere(
       (candidate) => _registered.containsKey(_keyOf(candidate)),
       orElse: () => links.first,
     );
-    if (_unsupported.containsKey(_keyOf(link))) {
-      return PushTestOutcome.hostNeedsUpdate;
-    }
+    final hostId = link.hostId;
+    final key = _keyOf(link);
+    if (_unsupported.containsKey(key)) return PushTestOutcome.hostNeedsUpdate;
     try {
       final command = <String, Object?>{
         'type': 'push_test',
@@ -1077,13 +1089,21 @@ class PushNotificationController extends Notifier<PushNotificationState> {
         // The machine holds no registration for this saved host's session:
         // it moved to another session, or the helper started a fresh file.
         // The ticket is fine, so register again rather than renew it.
-        _registered.remove(_keyOf(link));
-        final retryHosts = await _syncTestHosts();
-        if (retryHosts == null) return PushTestOutcome.failed;
-        if (!retryHosts.contains(link.hostId)) {
-          return PushTestOutcome.noEnabledHost;
+        _registered.remove(key);
+        final retryChoices = await _syncTestChoices();
+        if (retryChoices == null) return PushTestOutcome.failed;
+        final current = _links();
+        final retry = current
+            .where(
+              (candidate) =>
+                  candidate.hostId == hostId && _keyOf(candidate) == key,
+            )
+            .firstOrNull;
+        if (retry == null) return PushTestOutcome.failed;
+        if (retryChoices[hostId] != true) {
+          return _noTestTarget(current, retryChoices);
         }
-        result = await link.send(command);
+        result = await retry.send(command);
       }
       if (result.unsupported) return PushTestOutcome.hostNeedsUpdate;
       final outcome = switch (result.result) {
@@ -1099,7 +1119,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       );
       if (outcome == PushTestOutcome.registrationRejected) {
         // The host dropped the ticket; fetch a new one and register again.
-        _registered.remove(_keyOf(link));
+        _registered.remove(key);
         _requestRefresh(reregister: result.result == 'unregistered');
       }
       return outcome;
@@ -1386,16 +1406,18 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       hostSettings = await _hostSettings();
       _lastHostSettings = hostSettings;
       // A failed startup read or missed host change can leave both the
-      // controller and a remote registration stale. Reconcile from a fresh
-      // read outside this sync: disabling a host waits for sync to finish.
+      // controller and a remote registration stale. Recover missed opt-outs
+      // outside this sync, since disabling waits for sync to finish. Only
+      // the host watcher or an explicit edit can lift a controller disable.
       if (!_disposed &&
           state.enabled &&
           !_optingOut &&
-          hostSettings.entries.any((entry) {
-            final selected = !state.disabledHostIds.contains(entry.key);
-            return selected != entry.value.prefs.pushWhenClosed;
-          })) {
-        unawaited(_reconcileHostPush());
+          hostSettings.entries.any(
+            (entry) =>
+                !entry.value.prefs.pushWhenClosed &&
+                !state.disabledHostIds.contains(entry.key),
+          )) {
+        unawaited(_reconcileHostPush(onlyDisable: true));
       }
     } on Object {
       // Keep presence for existing listeners, but do not install a new

@@ -1395,6 +1395,99 @@ void registerDomainServicesPushPushNotificationServiceTests() {
       expect(h.gateway.registrations, hasLength(renewals));
     });
 
+    for (final withDisabledPeer in [false, true]) {
+      test(
+        'missing saved choice is unknown (disabled peer: $withDisabledPeer)',
+        () async {
+          h.hostPrefs[2] = const HostNotificationPrefs(pushWhenClosed: false);
+          await h.start();
+          await h.controller.enable();
+          await h.controller.syncNow();
+          h.hostIds = () => [2];
+          final missing = _FakeLink(connectionId: 10, hostId: 1);
+          h.links.add(missing);
+          if (withDisabledPeer) {
+            h.links.add(_FakeLink(connectionId: 11, hostId: 2));
+          }
+          expect(await h.controller.sendTest(), PushTestOutcome.failed);
+          for (final link in h.links) {
+            expect(link.types, isNot(contains('push_register')));
+            expect(link.types, isNot(contains('push_test')));
+          }
+        },
+      );
+    }
+
+    test('an unknown peer does not block a verified test host', () async {
+      h.hostIds = () => [2];
+      final missing = _FakeLink(connectionId: 10, hostId: 1);
+      final enabled = _FakeLink(connectionId: 11, hostId: 2);
+      h.links.addAll([missing, enabled]);
+      await h.start();
+      await h.controller.enable();
+      expect(await h.controller.sendTest(), PushTestOutcome.sent);
+      expect(missing.commands, isEmpty);
+      expect(enabled.types, contains('push_test'));
+    });
+
+    test('a pending controller opt-out blocks an unconfirmed edit', () async {
+      h.hostPrefs[1] = const HostNotificationPrefs(pushWhenClosed: false);
+      await h.start();
+      await h.controller.enable();
+      final link = _FakeLink(connectionId: 10, hostId: 1);
+      h.links.add(link);
+      expect(await h.controller.sendTest(), PushTestOutcome.noEnabledHost);
+
+      // No host watcher event yet. Recovering another host's missed opt-out
+      // must not clear the pending disable for this one.
+      h.hostPrefs[1] = const HostNotificationPrefs();
+      h.hostSettingsFail = true;
+      expect(await h.controller.sendTest(), PushTestOutcome.failed);
+      h.hostSettingsFail = false;
+      expect(await h.controller.sendTest(), PushTestOutcome.failed);
+      h.hostPrefs[2] = const HostNotificationPrefs(pushWhenClosed: false);
+      await h.controller.syncNow();
+      await pumpEventQueue();
+      expect(h.state.disabledHostIds, {1, 2});
+      expect(await h.controller.sendTest(), PushTestOutcome.failed);
+      expect(link.types, isNot(contains('push_register')));
+      expect(link.types, isNot(contains('push_test')));
+
+      await h.editHost(1, const HostNotificationPrefs());
+      expect(await h.controller.sendTest(), PushTestOutcome.sent);
+    });
+
+    for (final change in [
+      'missing row',
+      'read failure',
+      'disconnected',
+      'opt-out',
+    ]) {
+      test('a test retry cannot switch aliases after $change', () async {
+        final link = _FakeLink(connectionId: 10, hostId: 1);
+        final peer = _FakeLink(connectionId: 11, hostId: 2);
+        h.links.add(link);
+        await h.start();
+        await h.controller.enable();
+        await h.controller.syncNow();
+        link.commands.clear();
+        link.testResults.add('not_registered');
+        link.onTest = () {
+          h.links.add(peer);
+          if (change == 'missing row') h.hostIds = () => [2];
+          if (change == 'read failure') h.hostSettingsFail = true;
+          if (change == 'disconnected') h.links.remove(link);
+          if (change == 'opt-out') {
+            h.hostPrefs[1] = const HostNotificationPrefs(pushWhenClosed: false);
+          }
+        };
+        expect(await h.controller.sendTest(), PushTestOutcome.failed);
+        expect(link.types.where((type) => type == 'push_test'), hasLength(1));
+        expect(link.types, isNot(contains('push_register')));
+        expect(peer.types, isNot(contains('push_test')));
+      });
+    }
+
     test('test delivery rechecks saved opt-outs before retrying', () async {
       final link = _FakeLink(connectionId: 10, hostId: 1);
       h.links.add(link);
