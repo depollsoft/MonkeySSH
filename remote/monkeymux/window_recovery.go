@@ -182,11 +182,27 @@ func (s *muxServer) startRecoveryWriter() {
 				}
 				return
 			case <-ticker.C:
+				// A detached agent can exit and print its final prompt inside
+				// the output refresh throttle. Recheck quiet agent panes and
+				// windows with unexamined activity, without scanning idle shells.
+				var due []*muxWindow
 				s.mu.Lock()
-				if !s.closed && s.pendingWindowStartCount == 0 {
+				if !s.closed && s.pendingWindowStartCount == 0 && writer.handoff == nil {
 					state.Windows = s.recoveryWindowsLocked()
+					for _, w := range s.windows {
+						if w.pty != nil && !w.closed && !w.closing && w.nativeAcpBridgeID == "" &&
+							time.Since(w.lastProcessMetadataRefresh) >= detachedProcessMetadataInterval &&
+							(w.lastActivity.After(w.lastProcessMetadataRefresh) || w.liveAgentToolForRestartLocked() != "") {
+							due = append(due, w)
+						}
+					}
+				} else if writer.handoff != nil {
+					state.Windows = writer.handoff
 				}
 				s.mu.Unlock()
+				for _, w := range due {
+					s.scheduleProcessMetadataRefresh(w)
+				}
 			}
 		}
 	}()

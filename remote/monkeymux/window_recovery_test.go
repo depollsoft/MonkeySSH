@@ -263,3 +263,26 @@ func TestWindowRecoveryNativeHandoffKeepsTerminalLayout(t *testing.T) {
 		t.Fatalf("handoff lost terminals: %+v", r)
 	}
 }
+
+func TestWindowRecoveryFinalCloseAfterFailedNativeHandoff(t *testing.T) {
+	for _, watcher := range []bool{false, true} {
+		isolateTestRuntime(t)
+		s := newMuxServer("work")
+		if err := writeSessionPIDFile(s.session, os.Getpid()); err != nil {
+			t.Fatal(err)
+		}
+		s.windows = []*muxWindow{{id: "@1", name: "terminal"}, {id: "@2", name: "chat"}}
+		s.activeID = "@2"
+		s.startRecoveryWriter()
+		s.handleControlRequest(&controlClient{}, controlMessage{Type: "close_window", WindowID: "@1", KeepRecovery: true})
+		if watcher {
+			s.markWindowClosed("@2")
+		} else {
+			s.handleControlRequest(&controlClient{}, controlMessage{Type: "close_window", WindowID: "@2"})
+		}
+		s.close()
+		if r, _ := readWindowRecovery(recoveryDirectory(), recoveryFilename(s.session)); r != nil {
+			t.Fatalf("final close kept the frozen layout (watcher=%t)", watcher)
+		}
+	}
+}

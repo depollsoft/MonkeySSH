@@ -106,3 +106,28 @@ func TestWindowRecoveryWrappedAgentTermination(t *testing.T) {
 		t.Fatalf("lost terminated wrapper: %+v", r)
 	}
 }
+
+func TestWindowRecoveryRechecksDetachedAgentAfterFinalOutput(t *testing.T) {
+	isolateTestRuntime(t)
+	s := newMuxServer("work")
+	if err := writeSessionPIDFile(s.session, os.Getpid()); err != nil {
+		t.Fatal(err)
+	}
+	defer s.close()
+	w, err := s.createWindow(createWindowOptions{args: []string{"/bin/sleep", "60"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The foreground process is now quiet. Its last output arrived before
+	// the previous metadata probe was due to run again.
+	s.mu.Lock()
+	w.foregroundCommand = "claude"
+	w.lastProcessMetadataRefresh = time.Now().Add(-detachedProcessMetadataInterval)
+	w.lastForegroundCommandRefresh = w.lastProcessMetadataRefresh
+	s.mu.Unlock()
+	s.startRecoveryWriter()
+	waitUntil(t, 8*time.Second, 25*time.Millisecond, func() bool {
+		r, _ := readWindowRecovery(recoveryDirectory(), recoveryFilename(s.session))
+		return r != nil && len(r.Windows) == 1 && r.Windows[0].AgentTool == ""
+	}, func() { t.Fatal("quiet window still offered an exited agent") })
+}

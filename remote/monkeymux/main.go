@@ -6115,6 +6115,8 @@ func (s *muxServer) createWindowWithStarter(
 	}
 	s.normalizeWindowPartitionLocked()
 	if s.recovery != nil {
+		// A new window here means this server is serving the workspace again.
+		s.recovery.handoff = nil
 		s.recovery.beforeInterrupt = nil
 	}
 	// The pty started with the cell size known then; a client may have
@@ -7270,6 +7272,11 @@ func (s *muxServer) markWindowClosedForWindow(target *muxWindow, windowID string
 		return
 	}
 	s.retireWindowLocked(window)
+	if s.recovery != nil && len(s.windows) == 0 {
+		// A native bridge watcher can finish the last close before the
+		// control handler. An interrupted exit still has beforeInterrupt.
+		s.recovery.handoff = nil
+	}
 	if s.lastActiveID == windowID {
 		s.lastActiveID = ""
 	}
@@ -11584,6 +11591,9 @@ func (s *muxServer) closeWindowWithHandoff(windowID string, handoff bool) (bool,
 	if s.recovery != nil {
 		// Explicitly closing a window supersedes a recent process exit.
 		s.recovery.beforeInterrupt = nil
+		if !handoff && len(s.windows) == 0 {
+			s.recovery.handoff = nil
+		}
 	}
 	if s.lastActiveID == windowID {
 		s.lastActiveID = ""
