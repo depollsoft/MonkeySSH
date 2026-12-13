@@ -12200,6 +12200,7 @@ void registerTerminalScreenTests({required int partIndex}) {
         'cached window',
         'second tap during selection',
         'second tap before reconnect',
+        'second tap during detached lookup',
         'second tap then exit',
         'second tap succeeds on already active window',
         'second tap then repeated bridge across timeouts',
@@ -12249,12 +12250,20 @@ void registerTerminalScreenTests({required int partIndex}) {
               acpSessionId: id,
             );
             final waiting = chat('waiting');
-            final manager = FakeAcpSessionManager(
-              sessions: [
-                for (final key in [current, chat('sibling'), waiting])
-                  fakeAcpSession(key: key, providerLabel: 'Pi'),
-              ],
-            );
+            final detached = scenario == 'second tap during detached lookup';
+            final sessions = [
+              for (final key in [current, chat('sibling'), waiting])
+                fakeAcpSession(
+                  key: key,
+                  providerLabel: 'Pi',
+                  status: detached && key == waiting
+                      ? AcpConnectionStatus.detached
+                      : AcpConnectionStatus.ready,
+                ),
+            ];
+            final manager = detached
+                ? _GatedRemoteBridgesAcpSessionManager(sessions: sessions)
+                : FakeAcpSessionManager(sessions: sessions);
             addTearDown(manager.dispose);
             session
               ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
@@ -12468,11 +12477,16 @@ void registerTerminalScreenTests({required int partIndex}) {
             } else {
               verifyNever(() => mux.refreshWindows(session, 'work'));
             }
-            // Neither an outstanding select nor the earlier list's late
-            // response should hide the live chat or reopen its sibling.
-            expect(visibleChat(), waiting.acpSessionId);
-            expect(session.activeNativeAcpSessionKey, waiting);
-            verify(viewWaiting).called(1);
+            if (manager is _GatedRemoteBridgesAcpSessionManager) {
+              expect(manager.remoteBridgeLookups, 1);
+              expect(find.byType(AgentChatScreen), findsNothing);
+              verifyNever(viewWaiting);
+            } else {
+              // A late window list must not reopen a sibling of the live chat.
+              expect(visibleChat(), waiting.acpSessionId);
+              expect(session.activeNativeAcpSessionKey, waiting);
+              verify(viewWaiting).called(1);
+            }
             final selected = TmuxWindowListEvent([
               for (final window in windows)
                 window.copyWith(isActive: window.id == '@5'),
@@ -12555,9 +12569,21 @@ void registerTerminalScreenTests({required int partIndex}) {
               final secondSelection = Completer<void>();
               when(viewCurrent).thenAnswer((_) => secondSelection.future);
               await tapOpen('second');
+              expect(router.state.pageKey, page);
+              expect(tester.state(find.byType(TerminalScreen)), same(terminal));
               expect(visibleChat(), current.acpSessionId);
               expect(session.activeNativeAcpSessionKey, current);
               verifyNever(viewCurrent);
+              if (manager is _GatedRemoteBridgesAcpSessionManager) {
+                manager.remoteBridgesGate.complete();
+                reload.complete(snapshot);
+                secondSelection.complete();
+                await _settle(tester);
+                verifyNever(viewWaiting);
+                expect(manager.reconnects, isEmpty);
+                expect(visibleChat(), current.acpSessionId);
+                return;
+              }
               if (scenario == 'second tap then exit') {
                 tester
                     .widget<AgentChatScreen>(find.byType(AgentChatScreen))

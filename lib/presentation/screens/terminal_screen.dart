@@ -7897,17 +7897,23 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     final monkeyMux = session?.remoteMuxBackend == RemoteMuxBackend.monkeyMux;
     // During lookup or setup the starting view covers both the previous
     // chat and the terminal. Neither should have its notifications cleared.
+    // The connected page can still handle a newer tap during lookup.
     if (_nativeAcpLaunchState != null ||
         _pendingInitialNativeAcpSessionKey != null ||
         _pendingInitialNativeAcpBridgeId != null) {
-      _pushFocus?.report((
-        hostId: widget.hostId,
-        connectionId: null,
-        sessionName: null,
-        windowId: null,
-        bridgeId: null,
-        acpSessionId: null,
-      ));
+      _pushFocus?.report(
+        (
+          hostId: widget.hostId,
+          connectionId: null,
+          sessionName: null,
+          windowId: null,
+          bridgeId: null,
+          acpSessionId: null,
+        ),
+        onOpen: _pendingNativeAcpOpenTarget == null
+            ? null
+            : _tryOpenForegroundPush,
+      );
       return;
     }
     _pushFocus?.report((
