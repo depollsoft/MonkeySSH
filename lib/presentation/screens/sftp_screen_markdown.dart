@@ -8,6 +8,12 @@ const _markdownRepositoryRootSearchDepth = 16;
 /// slot, so a stalled read cannot hold back the images after it.
 const _markdownImageReadTimeout = Duration(seconds: 30);
 
+/// On initial open we can fall back to source. Refreshing an existing
+/// rendered view instead reports the limit and preserves the previous view.
+class _MarkdownTooLarge extends RemoteMarkdownReadException {
+  const _MarkdownTooLarge(super.message);
+}
+
 /// Rendered Markdown documents: opening one, following its links, loading its
 /// images, and the editor's preview of one.
 extension _SftpScreenMarkdown on _SftpScreenState {
@@ -54,14 +60,17 @@ extension _SftpScreenMarkdown on _SftpScreenState {
       byteCount: knownSize ?? 0,
     );
     if (preflight != null) {
-      throw RemoteMarkdownReadException(preflight);
+      throw _MarkdownTooLarge(preflight);
     }
-    final bytes = await _readFileBytes(remotePath, maxSftpEditableBytes + 1);
+    final bytes = await _readFileBytes(remotePath, maxSftpWholeTextBytes + 1);
     final blocked = resolveSftpMarkdownViewBlockMessage(
       byteCount: bytes.length,
       loadedBytes: bytes,
     );
     if (blocked != null) {
+      if (bytes.length > maxSftpWholeTextBytes) {
+        throw _MarkdownTooLarge(blocked);
+      }
       throw RemoteMarkdownReadException(blocked);
     }
     return utf8.decode(bytes, allowMalformed: true);
@@ -83,6 +92,11 @@ extension _SftpScreenMarkdown on _SftpScreenState {
     final String text;
     try {
       text = await _readMarkdownText(remotePath, knownSize: file.attr.size);
+    } on _MarkdownTooLarge {
+      if (mounted) {
+        await _editTextFile(file, directory: folder);
+      }
+      return;
     } on RemoteMarkdownReadException catch (error) {
       _showMessage(error.message);
       return;
@@ -118,13 +132,13 @@ extension _SftpScreenMarkdown on _SftpScreenState {
           },
           // The size the listing reported goes stale once the file is
           // edited; the editor checks what it reads.
-          edit: () => _editFromDocument(
+          edit: () => _editTextFile(
             SftpName(
               filename: file.filename,
               longname: '',
               attr: SftpFileAttrs(),
             ),
-            folder,
+            directory: folder,
           ),
           initialFragment: fragment,
           closeButton: !fromLink,
@@ -141,27 +155,6 @@ extension _SftpScreenMarkdown on _SftpScreenState {
       _markdownSessionCount = 0;
       _markdownImageCache.clear();
     }
-  }
-
-  /// Opens the editor from a rendered document. Returns whether it saved.
-  Future<bool> _editFromDocument(
-    SftpName file,
-    String directory, {
-    RemoteEditorPreviewBuilder? previewBuilder,
-  }) async {
-    // Saving could collide with a running batch, as in the browser.
-    if (_batchProgress case final progress?) {
-      _showMessage(
-        'Files open for editing once ${progress.verb.toLowerCase()} '
-        'finishes.',
-      );
-      return false;
-    }
-    return _editTextFile(
-      file,
-      directory: directory,
-      previewBuilder: previewBuilder,
-    );
   }
 
   /// Follows a link from [documentPath] to a file or folder on the host.
@@ -240,13 +233,10 @@ extension _SftpScreenMarkdown on _SftpScreenState {
           fromLink: true,
         );
       case SftpFileTapIntent.edit:
-        await _editFromDocument(
+        await _openTextFile(
           file,
-          directory,
-          previewBuilder: _htmlPreviewBuilder(
-            remotePath,
-            fragment: target.fragment,
-          ),
+          directory: directory,
+          fragment: target.fragment,
         );
     }
   }

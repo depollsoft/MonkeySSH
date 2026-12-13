@@ -224,6 +224,159 @@ void registerWidgetAcpComposerTests() {
       expect(manager.promptCount, 1);
     });
 
+    InlineSpan draftSpan(WidgetTester tester) => tester
+        .state<EditableTextState>(find.byType(EditableText))
+        .renderEditable
+        .text!;
+
+    TextStyle? styleOf(InlineSpan span, String word) {
+      final start = span.toPlainText().indexOf(word);
+      expect(start, isNonNegative, reason: word);
+      return span.getSpanForPosition(TextPosition(offset: start))?.style;
+    }
+
+    testWidgets(
+      'Markdown hints leave the prompt editable and send its source',
+      (tester) async {
+        final manager = _RecordingManager();
+        final controller = _makeController(manager);
+        addTearDown(controller.dispose);
+        await _pump(tester, controller);
+        const source =
+            '## Review\n🙂 **bold** _italic_ ~~retired~~ `code` [docs](a.md)';
+        await tester.enterText(find.byType(TextField), source);
+        await tester.pump();
+        final span = draftSpan(tester);
+        expect(span.toPlainText(), source);
+        expect(styleOf(span, 'Review')?.fontWeight, FontWeight.bold);
+        expect(styleOf(span, 'bold')?.fontWeight, FontWeight.bold);
+        expect(styleOf(span, 'italic')?.fontStyle, FontStyle.italic);
+        expect(
+          styleOf(span, 'retired')?.decoration,
+          TextDecoration.lineThrough,
+        );
+        expect(
+          styleOf(span, 'code')?.fontFamily,
+          FluttyTheme.monoStyle.fontFamily,
+        );
+        expect(
+          styleOf(span, 'docs')?.color,
+          Theme.of(tester.element(find.byType(TextField))).colorScheme.primary,
+        );
+
+        final field = tester
+            .widget<TextField>(find.byType(TextField))
+            .controller!;
+        final start = source.indexOf('bold');
+        field.selection = TextSelection(
+          baseOffset: start,
+          extentOffset: start + 4,
+        );
+        await tester.pump();
+        expect(field.selection.textInside(field.text), 'bold');
+        expect(controller.text, source);
+        await tester.tap(find.bySemanticsLabel('Send'));
+        await tester.pumpAndSettle();
+        expect((manager.lastPrompt!.single as AcpTextContent).text, source);
+      },
+    );
+
+    testWidgets('Markdown keeps composing text underlined while editing', (
+      tester,
+    ) async {
+      final controller = _makeController(_RecordingManager());
+      addTearDown(controller.dispose);
+      await _pump(tester, controller);
+      await tester.enterText(find.byType(TextField), '**typing');
+      await tester.pump();
+      expect(
+        styleOf(draftSpan(tester), 'typing')?.fontWeight,
+        isNot(FontWeight.bold),
+      );
+      const value = TextEditingValue(
+        text: '**typing**',
+        selection: TextSelection.collapsed(offset: 8),
+        composing: TextRange(start: 5, end: 8),
+      );
+      tester.testTextInput.updateEditingValue(value);
+      await tester.pump();
+      final span = draftSpan(tester);
+      expect(span.toPlainText(), value.text);
+      expect(styleOf(span, 'typ')?.fontWeight, FontWeight.bold);
+      expect(styleOf(span, 'typ')?.decoration, isNot(TextDecoration.underline));
+      expect(styleOf(span, 'ing')?.decoration, TextDecoration.underline);
+      expect(
+        tester.widget<TextField>(find.byType(TextField)).controller!.value,
+        value,
+      );
+      tester.testTextInput.updateEditingValue(
+        value.copyWith(composing: TextRange.empty),
+      );
+      await tester.pump();
+      expect(
+        styleOf(draftSpan(tester), 'ing')?.decoration,
+        isNot(TextDecoration.underline),
+      );
+    });
+
+    testWidgets(
+      'Markdown ignores escapes, identifiers, code and shell commands',
+      (tester) async {
+        final controller = _makeController(_RecordingManager())
+          ..setShellCommandHandler((_) => true);
+        addTearDown(controller.dispose);
+        await _pump(tester, controller);
+        const source =
+            r'\*literal\* foo_bar_baz `**raw**`'
+            '\n'
+            '```dart\n**fenced**\n````\n__strong__';
+        await tester.enterText(find.byType(TextField), source);
+        await tester.pump();
+        final span = draftSpan(tester);
+        expect(span.toPlainText(), source);
+        expect(styleOf(span, 'literal')?.fontStyle, isNot(FontStyle.italic));
+        expect(styleOf(span, 'bar')?.fontStyle, isNot(FontStyle.italic));
+        for (final word in ['raw', 'fenced']) {
+          expect(styleOf(span, word)?.fontWeight, isNot(FontWeight.bold));
+          expect(
+            styleOf(span, word)?.fontFamily,
+            FluttyTheme.monoStyle.fontFamily,
+          );
+        }
+        expect(styleOf(span, 'strong')?.fontWeight, FontWeight.bold);
+        controller.setText('!echo **literal**');
+        await tester.pump();
+        expect(controller.isShellCommandMode, isTrue);
+        expect(
+          styleOf(draftSpan(tester), 'literal')?.fontWeight,
+          isNot(FontWeight.bold),
+        );
+      },
+    );
+
+    testWidgets(
+      'Markdown preserves blank lines, nested styles and very long drafts',
+      (tester) async {
+        const draft = '\n\n***nested***\r\n\n` &amp; `\n';
+        final controller = _makeController(_RecordingManager())..setText(draft);
+        addTearDown(controller.dispose);
+        await _pump(tester, controller);
+        final span = draftSpan(tester);
+        expect(span.toPlainText(), draft);
+        expect(styleOf(span, 'nested')?.fontStyle, FontStyle.italic);
+        expect(styleOf(span, 'nested')?.fontWeight, FontWeight.bold);
+
+        final long = '**huge** ${'word ' * 2000}';
+        controller.setText(long);
+        await tester.pump();
+        expect(draftSpan(tester).toPlainText(), long);
+        expect(
+          styleOf(draftSpan(tester), 'huge')?.fontWeight,
+          isNot(FontWeight.bold),
+        );
+      },
+    );
+
     for (final oversizedImage in [false, true]) {
       testWidgets(
         '${oversizedImage ? 'oversized image' : 'unsupported arbitrary file'} '

@@ -54,20 +54,22 @@ func TestUnixPtyCloseUnblocksReadAfterIoctls(t *testing.T) {
 
 func TestOpenPollablePtyFallbackRestoresBlockingMode(t *testing.T) {
 	t.Parallel()
-	// Regular files are not supported by the OS netpoller, so SetReadDeadline
-	// fails and openPollablePty exercises its fallback path.
-	f, err := os.CreateTemp(t.TempDir(), "non-pollable-*")
+	// Darwin's kqueue accepts regular files wrapped by os.NewFile. A
+	// directory rejects deadlines on both Darwin and Linux. Start with
+	// O_NONBLOCK set so an early return before restoring it also fails.
+	f, err := os.OpenFile(t.TempDir(), os.O_RDONLY|unix.O_NONBLOCK, 0)
 	if err != nil {
-		t.Fatalf("CreateTemp: %v", err)
+		t.Fatalf("open directory: %v", err)
 	}
 	defer f.Close()
+	fd := f.Fd()
 
 	got := openPollablePty(f)
 	if got != f {
 		_ = got.Close()
-		t.Fatalf("expected fallback to original file for non-pollable regular file")
+		t.Fatal("expected fallback to the original non-pollable file")
 	}
-	flags, err := unix.FcntlInt(f.Fd(), unix.F_GETFL, 0)
+	flags, err := unix.FcntlInt(fd, unix.F_GETFL, 0)
 	if err != nil {
 		t.Fatalf("F_GETFL: %v", err)
 	}

@@ -58,17 +58,13 @@ final class TerminalAgentWorktreeLaunch {
 
 /// Creates the worktree [preset] asks for before its agent starts.
 ///
-/// Worktree presets need a MonkeyMux or tmux session: the session is what
-/// lets a reconnect return to the same worktree instead of making another,
-/// and what lets the app check that the agent really started there.
+/// A MonkeyMux workspace or tmux session lets the app check that the agent
+/// started in its worktree and return to it on reconnect.
 ///
-/// [sessionExists] reports whether that session is already running.
-/// Attaching to a running session does not start the agent again, so no
-/// worktree is created then and the launch is [TerminalAgentWorktreeLaunch.attachOnly];
-/// the session keeps the windows (and worktrees) it already has, which is
-/// also how a MonkeyMux update restore returns to a recorded worktree without
-/// recreating it. When [sessionExists] cannot answer, the launch stops rather
-/// than guess.
+/// When [sessionExists] finds the workspace or tmux session running, the
+/// launch is [TerminalAgentWorktreeLaunch.attachOnly]. It keeps the existing
+/// windows and worktrees, including those restored after a MonkeyMux update.
+/// If the check fails, the launch stops.
 ///
 /// Returns null when the launch must not go ahead; the user has been told
 /// why. Starting the agent in the shared checkout instead would silently
@@ -112,8 +108,9 @@ Future<TerminalAgentWorktreeLaunch?> prepareTerminalAgentWorktreeLaunch({
           'errorType': error.runtimeType,
         },
       );
+      final target = preset.usesMonkeyMuxSession ? 'workspace' : 'session';
       explain(
-        'MonkeySSH could not check whether the session is running, so it '
+        'MonkeySSH could not check whether the $target is running, so it '
         'made no worktree.',
       );
       return null;
@@ -204,5 +201,5 @@ String buildAgentWorktreeTmuxReattachCommand(String sessionName) =>
 
 /// Why a worktree preset without a remote window session cannot launch.
 const agentWorktreeNeedsSessionMessage =
-    'Worktree launches need a MonkeyMux or tmux session in the host’s '
+    'Worktree launches need a MonkeyMux workspace or tmux session in the host’s '
     'preset.';

@@ -31,30 +31,154 @@ source and toolchain produce the same payloads on every supported build host.
 
 CI builds `assets/monkeymux/` once per workflow run and uploads it as a
 short-lived workflow artifact. Flutter analysis, tests, and platform package
-jobs download that artifact before running `flutter pub get`. The reusable
-build-and-deploy workflow follows the same process for release and preview
-source builds; jobs that reuse an already packaged AAB or IPA do not regenerate
-MonkeyMux.
+jobs download that artifact before running `flutter pub get`. Private and
+production builds share a separate packaging workflow for the release commit. Jobs that reuse an
+already packaged AAB or IPA do not regenerate MonkeyMux.
 
 The workflow artifact is only an internal build handoff. The final Flutter
 application still contains all six helpers, preserving installation on remote
 hosts without a separate web download.
 
-## Windows host cleanup
+### Signed helpers in PR previews
 
-Windows helpers install under
-`~/.monkeyssh/bin/monkeymux/<version>/<platform>/<sha256>/monkeymux.exe`, so
-updating does not require deleting an executable used by a running helper.
-After a verified install or reuse updates the managed command launcher, the
-installer records the build's use in `.last-used` and prunes older builds for
-that Windows platform, including the legacy layout without a checksum folder.
+A same-repository PR preview can reuse the signed Mac helpers from its
+`main` base. Both preview workflows compare the PR head and base using the
+packaging fingerprint and signer script. An app-only change or a helper
+test change qualifies. A change to the packaged Go sources, toolchain or
+signing policy does not, even if the version string stayed the same.
 
-Cleanup keeps the current build, builds installed or used within seven days,
-and executables Windows refuses to delete because they are running or locked.
-Locked copies are retried on a later connection. It skips linked paths and
-unrecognized files, removes only empty directories, and never blocks a
-connection if cleanup fails. Custom launchers are preserved and skip cleanup.
-This policy applies to Windows hosts; POSIX version directories are retained.
+On an exact match with a warm main cache, the packaging job uses a Mac
+runner to verify the cached signatures and package the same executables.
+Each cached file is looked up by the SHA-256 of the corresponding unsigned
+binary. The job uses `--reuse` without match credentials, a signing key or
+a cache write. Changed inputs and cache misses keep the ordinary preview
+helpers. A cache hit that fails verification stops the build.
+
+## Mac helper identity
+
+For a Mac host, a signed release installs a regular executable at
+`~/.monkeyssh/bin/monkeymux/current/<platform>/monkeymux`. The platform is
+`darwin-arm64` or `darwin-amd64`. The managed `~/.local/bin/monkeymux` launcher
+points there. Local builds and previews without a matching signed helper
+use separate versioned paths.
+Both kinds of install update the launcher under the same host lock as
+promotion. A preview rechecks the signed default before changing a link.
+Custom launchers are preserved.
+
+An approved install verifies the upload and keeps an immutable hard link
+under `signed-<version>-<sha256>/<platform>/`. The installer locks the
+install root, checks the active helper's signature and version, and
+atomically promotes a newer release. A verified upload can also repair a
+damaged default after approval. Equal-version rebuilds coexist by hash.
+A newer signed helper can serve an older client when both support the same
+CLI, control and ACP protocol generation. Otherwise the client uses its exact
+archive. Keep `mac-info` and `mac-select` compatible across releases and bump
+`macClientProtocol` and the matching Dart request for breaking changes.
+
+Each SSH connection pins the selected archive. For a foreground `attach`
+with a signed Mac helper starting at 0.1.312,
+MonkeySSH uses the Mac's `/bin/zsh` to take a shared lock on the install
+root and compare the two files just before launch. It executes `current`
+only when it is a hard link to that exact archive. The helper inherits
+the lock across exec, checks the selected version and digest, and releases
+the lock after pinning its archive. Upgrades and rollbacks can proceed
+while the terminal stays open. Older helpers, a changed default, or an
+unavailable lock cause MonkeySSH to launch the pinned archive directly.
+
+Workspace servers and ACP bridges make the same file comparison and hold
+the shared lock through daemon startup. The daemon remembers its archive
+for future subprocesses. The [downgrade command](../remote/monkeymux/README.md#downgrade-the-signed-mac-helper)
+uses the same exclusive lock as promotion and requires explicit confirmation.
+
+macOS can report either hard-link name for a running process, even when
+both `attach` and `serve` launched via `current`. A path in a process
+listing alone cannot establish that a privacy grant changed.
+
+macOS may ask for access again when switching from an unsigned or ad hoc
+build. Grant only the access you need, and only if macOS identifies the
+helper as the responsible process. No installer step changes privacy settings.
+A timeout in a child process alone does not establish a privacy denial.
+
+### Enable Developer ID signing
+
+1. Use the existing encrypted Fastlane match repository. The Apple Account
+   Holder can [create a Developer ID Application certificate](https://developer.apple.com/help/account/certificates/create-developer-id-certificates)
+   for team `43AWMS3YJX` if the team has no usable one. The iOS distribution
+   certificate and Developer ID Installer certificate cannot sign this helper.
+2. On a trusted Mac with write access to match, use the team's usual
+   `MATCH_GIT_URL`, `MATCH_PASSWORD` and Git authentication. If the certificate
+   is missing from `certs/developer_id_application`, run
+   `cd ios` and `bundle exec fastlane match import --type developer_id --platform macos`.
+   Supply the certificate and matching private key in
+   [match's import format](https://docs.fastlane.tools/actions/match/#importing-existing-certificates).
+   Leave the provisioning profile blank. Keep key material out of the app
+   repository. Check the import with `bundle exec fastlane setup_monkeymux_signing`
+   and `security find-identity -v -p codesigning`.
+3. Set the MonkeySSH Actions repository variable `MONKEYMUX_DEVELOPER_ID` to
+   `true` before the next main build or release. While unset, builds emit a
+   warning and keep the original packaging. Once enabled, missing credentials
+   on a cache miss or a failed signature check stops distribution.
+
+The private and production workflows share `monkeymux-release-assets.yml`.
+On a cache miss, the Fastlane lane uses read-only match in the runner's
+temporary keychain. The packager signs both Mac targets with a secure
+timestamp, hardened runtime, and the same identifier. It checks the Apple
+certificate chain, team and identifier on every build, including cache hits,
+before updating the manifest sizes and SHA-256 digests. The separate signed
+cache preserves timestamped bytes across app-only updates. Only main pushes
+write it. Changing the signer script invalidates the cache.
+
+### Check an upgrade
+
+After approving the install, start a new workspace. An already running server
+with the same helper version retains its original identity until restarted.
+Check the actual executable on the Mac, substituting `darwin-amd64` on Intel.
+
+```sh
+helper="$HOME/.monkeyssh/bin/monkeymux/current/darwin-arm64/monkeymux"
+codesign --verify --strict "$helper"
+codesign --display --verbose=2 -r- "$helper"
+"$helper" version
+```
+
+Repeat after a second signed release. Check that `Identifier` stays
+`xyz.depollsoft.monkeyssh.monkeymux`, `TeamIdentifier` stays `43AWMS3YJX`
+and the [designated requirement](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements/)
+stays compatible. Test the same protected operation in a new workspace for
+each version.
+
+## Cleanup on SSH hosts
+
+After verifying an install or reuse and updating the managed launcher,
+MonkeySSH queues cleanup as a low-priority SSH command. Attaching does
+not wait for cleanup. A failed or interrupted pass can retry on a later
+connection. Custom launchers skip cleanup.
+
+For each platform and architecture the installer keeps the current build,
+the two previous distinct versions, and any build installed or used in the
+last seven days. It also protects the build selected for this connection
+and versions newer than the default, so reconnecting an older device or
+rolling back does not remove a newer release. Rebuilds of a retained
+previous version share a rollback slot. These exceptions can leave more
+than three files on disk.
+
+On macOS and Linux the helper checks executable metadata before unlinking
+anything. It skips linked paths, other platforms and unrecognized files.
+Workspace servers and ACP bridges hold a shared lock on their build for
+their lifetime. The helper checks running executables by device and inode
+for older processes that predate the lock. If it cannot determine what is
+running, it leaves the files alone. A Mac with a signed default gives
+signed rollback targets priority over previews. Cleanup rechecks the
+launcher and default under the same lock used for Mac upgrades and downgrades.
+
+Windows installs builds side by side under
+`~/.monkeyssh/bin/monkeymux/<version>/<platform>/<sha256>/monkeymux.exe`.
+The cleanup command also recognizes the legacy layout without the hash.
+It checks the managed launcher pointer again before deleting, skips reparse
+points and leaves locked or running executables for a later connection.
+
+All platforms record reuse in `.last-used` files. Only managed executables,
+their markers and empty directories are removed.
 
 ## One-time Git history cleanup
 
