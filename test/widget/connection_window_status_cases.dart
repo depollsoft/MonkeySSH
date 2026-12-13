@@ -715,26 +715,20 @@ void registerWidgetConnectionWindowStatusTests() {
         expect(
           fill(tester, find.byKey(const ValueKey('connections'))),
           fill(tester, find.byKey(const ValueKey('navigator'))),
-          reason: 'A native agent blocked on a permission is red on both.',
+          reason:
+              'Native approval requests use the same tone on both surfaces.',
         );
       });
 
-      test('no reason is louder than one that sorts above it', () {
-        int loudness(AcpStatusTone tone) => switch (tone) {
-          AcpStatusTone.error => 3,
-          AcpStatusTone.warning => 2,
-          AcpStatusTone.active => 1,
-          AcpStatusTone.neutral => 0,
-        };
-        for (final upper in AttentionReason.values) {
-          for (final lower in AttentionReason.values) {
-            if (upper.tier >= lower.tier) continue;
-            expect(
-              loudness(upper.tone),
-              greaterThanOrEqualTo(loudness(lower.tone)),
-              reason: '${upper.name} sorts above ${lower.name}.',
-            );
-          }
+      test('only reported errors use failure colors', () {
+        for (final reason in AttentionReason.values) {
+          expect(
+            reason.tone,
+            reason == AttentionReason.progressError
+                ? AcpStatusTone.error
+                : AcpStatusTone.warning,
+            reason: reason.name,
+          );
         }
       });
 

@@ -530,8 +530,13 @@ final class WaitingOnYouItem extends WaitingEntry {
   Object get identity => (key, request, reason, reported);
 
   @override
-  Object get _signature =>
-      (super._signature, cwdSummary, tracked, alsoNeedsInput);
+  Object get _signature => (
+    super._signature,
+    cwdSummary,
+    tracked,
+    alsoNeedsInput,
+    request?.toolAction,
+  );
 
   @override
   AgentLaunchTool? get tool =>
@@ -855,23 +860,37 @@ Map<AcpSessionKey, Set<AttentionReason>> _hostRequests(
     bool writes = false,
   }) {
     if (count <= 0) return;
-    final owner = ownerRef == null ? null : resolve(ownerRef);
-    final seen = <String>{};
+    final live = <String>{};
+    final shared = <String>{};
     final retained = <AcpSessionKey, int>{};
-    var remaining = count;
-    // Live cards already have rows. Count mirrored questions only once.
+    final seen = <String>{};
     for (final session in candidates) {
-      final requests = keys(session);
-      final held = requests.where(seen.add).length;
       if (session.isLive) {
-        remaining -= held;
-        // A missing live card is already resolved locally. A shared card
-        // mirrored by this fork was already counted under its sibling.
-        if (session.key == owner && requests.isEmpty) remaining--;
-      } else if (held > 0) {
-        retained[session.key] = held;
+        live.addAll(keys(session));
+        if (kind == AttentionReason.input) {
+          shared.addAll(
+            session.pendingElicitations
+                .where((e) => e.isRequestScoped)
+                .map((e) => e.requestKey),
+          );
+        }
+      } else {
+        final held = keys(session)
+            .where((key) => !live.contains(key) && seen.add(key))
+            .length;
+        if (held > 0) retained[session.key] = held;
       }
     }
+    var remaining = count - live.length;
+    // A shared question can be live here while its origin is detached.
+    // A session-scoped card, in contrast, cannot cover another named fork.
+    if (remaining <= 0 && (shared.isNotEmpty || ownerRef == null)) return;
+    final owner = ownerRef == null ? null : resolve(ownerRef);
+    final origin = candidates.where((s) => s.key == owner).firstOrNull;
+    final mirrored =
+        origin != null &&
+        shared.isNotEmpty &&
+        keys(origin).any(shared.contains);
 
     void assign(AcpSessionKey key) {
       final session = candidates.where((s) => s.key == key).firstOrNull;
@@ -884,23 +903,47 @@ Map<AcpSessionKey, Set<AttentionReason>> _hostRequests(
       report(key, interactions ? AttentionReason.input : kind);
     }
 
+    // A reference confirms just the oldest decision. If its question was
+    // already mirrored live, leave the remainder for the other forks.
     if (ownerRef != null && owner == null) {
-      onUnknownOwner();
-      remaining--;
-    } else if (owner != null &&
-        !candidates.any((s) => s.isLive && s.key == owner)) {
-      assign(owner);
-      remaining -= retained.remove(owner) ?? 1;
+      if (remaining <= 0) return;
+      // Without a known origin the host may be referring to the shared
+      // card already on screen. Never take a sibling's slot for that card.
+      if (shared.isEmpty) {
+        onUnknownOwner();
+        remaining--;
+      }
+    } else if (owner != null && !mirrored) {
+      if (origin == null || !origin.isLive) {
+        assign(owner);
+        final held = retained[owner] ?? 0;
+        if (held <= 1) {
+          retained.remove(owner);
+        } else {
+          retained[owner] = held - 1;
+        }
+        remaining--;
+      } else if (keys(origin).isEmpty) {
+        // A card already resolved on this client can still be in the poll.
+        remaining--;
+      }
     }
     if (remaining <= 0) return;
+    // Only treat a retained count as complete when it agrees exactly
+    // with the host. Stale extra cards must not consume a sibling's slot.
+    final exact =
+        retained.values.fold<int>(0, (total, held) => total + held) ==
+        remaining;
+    if (!exact && owner != null && !mirrored) retained.remove(owner);
     if (retained.length > remaining) {
       onUnknownOwner();
       return;
     }
-    for (final entry in retained.entries) {
-      assign(entry.key);
-      remaining -= entry.value;
+    for (final key in retained.keys) {
+      assign(key);
+      remaining--;
     }
+    if (exact) return;
     // File reads and terminal calls share the untyped count with writes.
     // Only a retained write can turn that count into a second approval.
     if (remaining <= 0 || writes) return;
@@ -962,7 +1005,7 @@ final class AcpSessionsDigest {
           ),
         for (final session in sessions)
           for (final request in AcpRequestFocus.pending(session))
-            (session.key, request),
+            (session.key, request, request.toolAction),
       ]);
 
   /// Digest of open MonkeyMux native windows on [hostId] for home connection

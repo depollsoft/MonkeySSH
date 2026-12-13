@@ -2381,7 +2381,7 @@ void main() {
     await tester.pump();
     await tester.pumpAndSettle();
 
-    expect(find.text('wrong-session · 1 windows'), findsOneWidget);
+    expect(find.text('wrong-session · 1 window'), findsOneWidget);
 
     hostsController.add([
       _buildHost(
@@ -2395,8 +2395,8 @@ void main() {
     await tester.pump();
     await tester.pumpAndSettle();
 
-    expect(find.text('correct-session · 1 windows'), findsOneWidget);
-    expect(find.text('wrong-session · 1 windows'), findsNothing);
+    expect(find.text('correct-session · 1 window'), findsOneWidget);
+    expect(find.text('wrong-session · 1 window'), findsNothing);
   });
 
   for (final backend in [RemoteMuxBackend.tmux, RemoteMuxBackend.monkeyMux]) {
@@ -2468,7 +2468,7 @@ void main() {
       await tester.pump(const Duration(seconds: 10));
       await tester.pumpAndSettle();
       expect(queries, 2);
-      expect(find.text('work · 1 windows'), findsOneWidget);
+      expect(find.text('work · 1 window'), findsOneWidget);
       await tester.pumpWidget(const SizedBox.shrink());
     });
 
@@ -2526,7 +2526,7 @@ void main() {
           ),
         );
         await tester.pumpAndSettle();
-        expect(find.text('shell · 1 windows'), findsOneWidget);
+        expect(find.text('shell · 1 window'), findsOneWidget);
         expect(queries, 1);
         expect(settings.preferenceReads, 0);
         expect(settings.presetSubscriptions, 1);
@@ -2552,7 +2552,7 @@ void main() {
         );
         await presets.setPresetForHost(1, preset);
         await tester.pumpAndSettle();
-        expect(find.text('saved-session · 1 windows'), findsOneWidget);
+        expect(find.text('saved-session · 1 window'), findsOneWidget);
         expect(queries, 2);
         if (backend == RemoteMuxBackend.monkeyMux) {
           verify(() => monkeyMux.listWindows(session, 'saved-session'))
@@ -2575,7 +2575,7 @@ void main() {
         expect(settings.presetSubscriptions, 1);
         await presets.deletePresetForHost(1);
         await tester.pumpAndSettle();
-        expect(find.text('shell · 1 windows'), findsOneWidget);
+        expect(find.text('shell · 1 window'), findsOneWidget);
         expect(queries, 3);
         await tester.pumpWidget(const SizedBox.shrink());
         // Cancelling the real settings stream schedules Drift's zero-duration
@@ -3060,9 +3060,9 @@ void main() {
         await tester.pump();
         await tester.pump();
         verify(() => tmuxService.listWindows(session, 'new-session')).called(1);
-        expect(find.text('new-session · 1 windows'), findsOneWidget);
-        expect(find.text('old-session · 1 windows'), findsNothing);
-        await tester.tap(find.text('new-session · 1 windows'));
+        expect(find.text('new-session · 1 window'), findsOneWidget);
+        expect(find.text('old-session · 1 window'), findsNothing);
+        await tester.tap(find.text('new-session · 1 window'));
         await tester.pump();
         expect(find.text('current-window'), findsOneWidget);
         expect(find.text('stale-window'), findsNothing);
@@ -3434,7 +3434,7 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 100));
 
-      expect(find.text('correct-session · 1 windows'), findsOneWidget);
+      expect(find.text('correct-session · 1 window'), findsOneWidget);
       verifyNever(() => tmuxService.currentSessionName(session));
       verify(() => tmuxService.listWindows(session, 'correct-session'))
           .called(1);
@@ -3502,8 +3502,8 @@ void main() {
     await tester.pump();
     await tester.pumpAndSettle();
 
-    expect(find.text('work · 1 windows'), findsOneWidget);
-    await tester.tap(find.text('work · 1 windows'));
+    expect(find.text('work · 1 window'), findsOneWidget);
+    await tester.tap(find.text('work · 1 window'));
     await tester.pump();
     await tester.pumpAndSettle();
     expect(find.text('old-server'), findsOneWidget);
@@ -3640,21 +3640,21 @@ void main() {
       await tester.pump();
       await tester.pumpAndSettle();
 
-      expect(find.text('work · 1 windows'), findsOneWidget);
+      expect(find.text('work · 1 window'), findsOneWidget);
 
       await cliLaunchPreferencesService.setPreferencesForHost(
         host.id,
         const HostCliLaunchPreferences(startInYoloMode: true),
       );
 
-      await tester.tap(find.text('work · 1 windows'));
+      await tester.tap(find.text('work · 1 window'));
       await tester.pump();
       await tester.pumpAndSettle();
       await tester.tap(find.text('AI Sessions'));
       await tester.pump();
       await tester.pumpAndSettle();
       expect(find.text('Claude Code'), findsNothing);
-      await tester.drag(find.text('work · 1 windows'), const Offset(0, -120));
+      await tester.drag(find.text('work · 1 window'), const Offset(0, -120));
       await tester.pump();
       await tester.tap(find.text('Codex'));
       await tester.pump();
@@ -3801,13 +3801,13 @@ void main() {
     await tester.pump();
     await tester.pumpAndSettle();
 
-    await tester.tap(find.text('work · 1 windows'));
+    await tester.tap(find.text('work · 1 window'));
     await tester.pump();
     await tester.pumpAndSettle();
     await tester.tap(find.text('AI Sessions'));
     await tester.pump();
     await tester.pumpAndSettle();
-    await tester.drag(find.text('work · 1 windows'), const Offset(0, -120));
+    await tester.drag(find.text('work · 1 window'), const Offset(0, -120));
     await tester.pump();
     await tester.tap(find.text('Codex'));
     await tester.pump();
@@ -3940,7 +3940,7 @@ void main() {
 
       await tester.tap(find.text('Connections').first);
       await tester.pumpAndSettle();
-      await tester.tap(find.text('work · 1 windows'));
+      await tester.tap(find.text('work · 1 window'));
       await tester.pumpAndSettle();
 
       verifyNever(() => tmuxService.detectInstalledAgentTools(session));
@@ -4096,7 +4096,7 @@ void main() {
 
       await tester.tap(find.text('Connections').first);
       await tester.pumpAndSettle();
-      await tester.tap(find.text('work · 1 windows'));
+      await tester.tap(find.text('work · 1 window'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('AI Sessions'));
       await tester.pumpAndSettle();

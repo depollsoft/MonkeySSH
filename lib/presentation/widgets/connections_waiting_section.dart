@@ -21,7 +21,6 @@ import '../providers/connection_attention_provider.dart';
 import 'acp_session_presentation.dart';
 import 'agent_tool_icon.dart';
 import 'attention_presentation.dart';
-import 'mux_window_status_badge.dart';
 
 /// Opens a route for a waiting row.
 typedef WaitingOnYouOpener = void Function(
@@ -46,12 +45,67 @@ class ConnectionsWaitingSection extends ConsumerStatefulWidget {
       _ConnectionsWaitingSectionState();
 }
 
+// Native forks are separate conversations even when they share a bridge.
+// A terminal's window index may change as its neighbours close.
+Object _conversationKey(WaitingEntry item) => switch (item) {
+  WaitingOnYouItem(:final key) => key,
+  WaitingTerminal(:final target) => (
+    target.hostId,
+    target.connectionId,
+    target.tmuxSessionName,
+    target.tmuxWindowId ?? target.tmuxWindowIndex,
+  ),
+};
+
+int _hostId(WaitingEntry item) => switch (item) {
+  WaitingOnYouItem(:final key) => key.hostId,
+  WaitingTerminal(:final target) => target.hostId,
+};
+
+/// Local disclosure and numbering state for one conversation. Keep the
+/// surviving numbers when a request is answered or a new one arrives.
+class _Conversation {
+  bool expanded = false;
+  bool disclosure = false;
+  int? ordinal;
+
+  String get title =>
+      ordinal == null ? summary.title : '${summary.title} · $ordinal';
+  int _next = 0;
+  final numbers = <Object, int>{};
+  late List<WaitingEntry> requests;
+  late WaitingEntry summary;
+  late DateTime? oldest;
+
+  void update(List<WaitingEntry> items) {
+    summary = items.first;
+    // Keep a disclosure a disclosure if the list shrinks under a finger.
+    disclosure |= items.length > 1;
+    final pending = {for (final item in items) item.identity};
+    numbers.removeWhere((key, _) => !pending.contains(key));
+    for (final item in items) {
+      numbers.putIfAbsent(item.identity, () => ++_next);
+    }
+    requests = items
+      ..sort((a, b) => numbers[a.identity]!.compareTo(numbers[b.identity]!));
+    oldest = summary.since;
+    for (final item in items) {
+      if (item.since case final since?
+          when oldest == null || since.isBefore(oldest!)) {
+        oldest = since;
+      }
+    }
+  }
+}
+
 class _ConnectionsWaitingSectionState
     extends ConsumerState<ConnectionsWaitingSection> {
   Timer? _ageTicker;
   WaitingOnYouSnapshot _snapshot = WaitingOnYouSnapshot.empty;
   Object? _opening;
-  bool _expanded = false;
+  final _conversations = <Object, _Conversation>{};
+  bool _showAll = false;
+  int _lastOrdinal = 0;
   static const _previewLimit = 3;
 
   void _navigate(String location, {Object? extra}) {
@@ -135,6 +189,84 @@ class _ConnectionsWaitingSectionState
     });
   }
 
+  // Preserve positions across metadata updates. Give each host its first
+  // turn in the preview before filling remaining slots with its other chats.
+  List<_Conversation> _group(List<WaitingEntry> items) {
+    final groups = <Object, List<WaitingEntry>>{};
+    for (final item in items) {
+      (groups[_conversationKey(item)] ??= []).add(item);
+    }
+    _conversations.removeWhere((key, _) => !groups.containsKey(key));
+    for (final entry in groups.entries) {
+      _conversations
+          .putIfAbsent(entry.key, _Conversation.new)
+          .update(entry.value);
+    }
+    final names = <(String, String, String), _Conversation>{};
+    final byReason = <AttentionReason, List<_Conversation>>{};
+    for (final group in _conversations.values) {
+      final item = group.summary;
+      (byReason[item.reason] ??= []).add(group);
+      final name = (item.title, item.hostLabel, item.providerLabel);
+      final previous = names[name];
+      if (previous != null) {
+        previous.ordinal ??= ++_lastOrdinal;
+        group.ordinal ??= ++_lastOrdinal;
+      }
+      names[name] = group;
+    }
+    final hosts = <int>{};
+    final first = <_Conversation>[];
+    final others = <_Conversation>[];
+    // Preserve first-seen order within an urgency level, even when the
+    // newest card resolves. A newly blocked conversation can still surface.
+    for (final reason in AttentionReason.values) {
+      for (final group in byReason[reason] ?? const <_Conversation>[]) {
+        if (first.length < _previewLimit && hosts.add(_hostId(group.summary))) {
+          first.add(group);
+        } else {
+          others.add(group);
+        }
+      }
+    }
+    return [...first, ...others];
+  }
+
+  Widget _conversation(_Conversation group, DateTime now) {
+    final item = group.summary;
+    final count = group.requests.length;
+    final disclosure = group.disclosure;
+    return Column(
+      key: ValueKey(_conversationKey(item)),
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        WaitingOnYouRow(
+          item: item,
+          now: now,
+          since: group.oldest,
+          conversationTitle: group.title,
+          count: count,
+          expanded: disclosure ? group.expanded : null,
+          opening: !disclosure && _opening == item.identity,
+          onOpen: disclosure
+              ? () => setState(() => group.expanded = !group.expanded)
+              : () => unawaited(_open(item)),
+        ),
+        if (group.expanded)
+          for (final request in group.requests)
+            _DecisionRow(
+              key: ValueKey(request.identity),
+              item: request,
+              title: group.title,
+              number: group.numbers[request.identity]!,
+              opening: _opening == request.identity,
+              now: now,
+              onOpen: () => unawaited(_open(request)),
+            ),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     // Under a dialog or a covering route, keep the last rows without polling
@@ -143,29 +275,13 @@ class _ConnectionsWaitingSectionState
     if (visible) _snapshot = ref.watch(waitingOnYouProvider);
     final items = _snapshot.items;
     final unavailable = _snapshot.unavailable;
-    if (items.length <= _previewLimit) _expanded = false;
-    final shown = _expanded || items.length <= _previewLimit
-        ? items.length
+    final groups = _group(items);
+    if (groups.length <= _previewLimit) _showAll = false;
+    final shown = _showAll || groups.length <= _previewLimit
+        ? groups.length
         : _previewLimit;
     _syncAgeTicker(active: visible && items.any((item) => item.since != null));
     if (items.isEmpty && unavailable.isEmpty) return const SizedBox.shrink();
-    // Number otherwise identical simultaneous decisions without revealing
-    // commands, paths, questions or approval text.
-    final counts = <Object, int>{};
-    final ordinals = <Object, int>{};
-    for (final item in items.whereType<WaitingOnYouItem>()) {
-      final group = (item.key, item.request?.kind);
-      ordinals[item.identity] = counts.update(
-        group,
-        (n) => n + 1,
-        ifAbsent: () => 1,
-      );
-    }
-    String? position(WaitingEntry item) {
-      if (item is! WaitingOnYouItem) return null;
-      final count = counts[(item.key, item.request?.kind)]!;
-      return count > 1 ? '${ordinals[item.identity]} of $count' : null;
-    }
 
     final scheme = Theme.of(context).colorScheme;
     final now = widget.now?.call() ?? DateTime.now();
@@ -244,20 +360,15 @@ class _ConnectionsWaitingSectionState
                   endIndent: 14,
                   color: scheme.outline,
                 ),
-              WaitingOnYouRow(
-                key: ValueKey(items[index].identity),
-                position: position(items[index]),
-                item: items[index],
-                now: now,
-                opening: _opening == items[index].identity,
-                onOpen: () => unawaited(_open(items[index])),
-              ),
+              _conversation(groups[index], now),
             ],
-            if (items.length > _previewLimit)
+            if (groups.length > _previewLimit)
               TextButton(
-                onPressed: () => setState(() => _expanded = !_expanded),
+                onPressed: () => setState(() => _showAll = !_showAll),
                 child: Text(
-                  _expanded ? 'Show fewer' : 'Show all ${items.length}',
+                  _showAll
+                      ? 'Show fewer conversations'
+                      : 'Show all ${groups.length} conversations',
                 ),
               ),
             if (unavailable.isNotEmpty)
@@ -289,200 +400,288 @@ class _ConnectionsWaitingSectionState
   }
 }
 
-/// One waiting session. The whole row is the Open action.
+String _status(WaitingEntry item) => switch (item) {
+  WaitingOnYouItem(alsoNeedsInput: true) => 'Review and answer',
+  WaitingOnYouItem(request: AcpRequestFocus(kind: AcpDecisionKind.browser)) =>
+    'Continue in browser',
+  WaitingOnYouItem(reason: AttentionReason.blocked) => 'Subagent needs input',
+  _ => switch (item.reason) {
+    AttentionReason.permission || AttentionReason.hostRequest => 'Needs review',
+    AttentionReason.input => 'Question',
+    AttentionReason.signIn => 'Sign in',
+    AttentionReason.blocked => 'Needs input',
+    _ => item.reason.label,
+  },
+};
+
+String _action(WaitingEntry item) {
+  if (item case WaitingOnYouItem(request: final request?)) {
+    return switch (request.kind) {
+      AcpDecisionKind.permission => request.toolAction ?? 'Tool approval',
+      AcpDecisionKind.write => 'Write file',
+      AcpDecisionKind.question => 'Answer question',
+      AcpDecisionKind.browser => 'Continue in browser',
+    };
+  }
+  return _status(item);
+}
+
+/// A single conversation. Open the only request directly, or disclose the
+/// individual decisions without navigating or answering anything.
 class WaitingOnYouRow extends StatelessWidget {
-  /// Creates a row.
+  /// Creates a conversation summary.
   const WaitingOnYouRow({
     required this.item,
     required this.now,
     required this.onOpen,
+    this.since,
+    this.conversationTitle,
+    this.count = 1,
+    this.expanded,
     this.opening = false,
-    this.position,
     super.key,
   });
 
-  /// Whether Open is resolving this session's workspace.
-  final bool opening;
+  /// Title with a stable local number for otherwise identical conversations.
+  final String? conversationTitle;
 
-  /// Session to show.
+  /// Highest-priority pending item.
   final WaitingEntry item;
 
-  /// Ordinal among similar requests in this session.
-  final String? position;
+  /// Time the oldest outstanding request was seen.
+  final DateTime? since;
+
+  /// Number of distinct inbox targets in this conversation.
+  final int count;
+
+  /// Disclosure state, or null for direct navigation.
+  final bool? expanded;
 
   /// Reference time for the age label.
   final DateTime now;
 
-  /// Opens the session.
+  /// Whether the owning workspace is being located.
+  final bool opening;
+
+  /// Opens or expands the conversation.
   final VoidCallback onOpen;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
-    final reason = item.reason;
-    final (reasonForeground, reasonBackground) = attentionToneColors(
-      scheme,
-      reason.tone,
-    );
     final native = item is WaitingOnYouItem ? item as WaitingOnYouItem : null;
-    final age = item.since == null
-        ? null
-        : acpRelativeTime(item.since!, now: now);
-    final (label, description) = switch (native?.request?.kind) {
-      AcpDecisionKind.write => ('file write', 'needs file write approval'),
-      AcpDecisionKind.browser => (
-        'browser',
-        'needs you to finish in the browser',
-      ),
-      _ when native?.alsoNeedsInput ?? false => (
-        'permission + input',
-        'needs permission and input',
-      ),
-      _ when native != null && reason == AttentionReason.blocked => (
-        'subagent',
-        'has a subagent waiting for input',
-      ),
-      _ when reason == AttentionReason.input => (
-        'question',
-        reason.description,
-      ),
-      _ => (reason.label, reason.description),
-    };
-    final pillLabel = [label, ?position].join(' ');
-    // Host and age first: they decide which to open, and long lines elide
-    // from the end.
+    final title = conversationTitle ?? item.title;
+    final date = since ?? item.since;
+    final age = date == null ? null : acpRelativeTime(date, now: now);
+    final status = count > 1 ? 'Needs review' : _status(item);
+    final countText = count == 1 ? '1 request' : '$count requests';
     final details = [
       item.hostLabel,
-      ?age,
       if (native?.reported ?? false) 'reported by host',
       if (item.providerLabel != item.title) item.providerLabel,
       ?native?.cwdSummary,
     ].join(' · ');
-    final reasonPill = DecoratedBox(
-      key: ValueKey('waiting-reason-${reason.name}'),
-      decoration: BoxDecoration(
-        color: reasonBackground,
-        borderRadius: BorderRadius.circular(999),
+    final action = switch (expanded) {
+      true => 'Hide $countText for',
+      false => 'Show $countText for',
+      null => opening ? 'Opening' : 'Open',
+    };
+    final label =
+        '$action $title. ${item.providerLabel} on ${item.hostLabel}. '
+        '$status${native?.reported ?? false ? ', reported by host' : ''}'
+        '${age == null ? '' : ', $age'}.';
+    return _InboxButton(
+      label: label,
+      expanded: expanded,
+      opening: opening,
+      onTap: onOpen,
+      leading: AgentToolIcon(
+        tool: item.tool,
+        color: scheme.onSurfaceVariant,
+        fallbackIcon: item is WaitingTerminal
+            ? Icons.terminal
+            : Icons.smart_toy_outlined,
       ),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(
-              reason.icon,
-              size: statusPillIconSize(context),
-              color: reasonForeground,
-            ),
-            const SizedBox(width: 3),
-            Flexible(
-              child: Text(
-                pillLabel,
-                maxLines: 1,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: FluttyTheme.spacingSm,
+            children: [
+              Text(
+                title,
+                maxLines: 2,
                 overflow: TextOverflow.ellipsis,
-                style: FluttyTheme.monoStyle.copyWith(
-                  fontSize: 11,
-                  height: 1.2,
+                style: theme.textTheme.titleMedium?.copyWith(
                   fontWeight: FontWeight.w600,
-                  color: reasonForeground,
                 ),
               ),
+              if (age != null) Text(age, style: theme.textTheme.bodySmall),
+            ],
+          ),
+          const SizedBox(height: FluttyTheme.spacingXs),
+          Text(
+            details,
+            style: FluttyTheme.monoStyle.copyWith(
+              fontSize: 12,
+              height: 1.35,
+              color: scheme.onSurfaceVariant,
             ),
-          ],
-        ),
+          ),
+          const SizedBox(height: FluttyTheme.spacingXs),
+          Row(
+            children: [
+              Icon(
+                count > 1 ? Icons.pending_actions : item.reason.icon,
+                size: 16,
+                color: acpStatusColor(
+                  scheme,
+                  AcpStatusTone.warning,
+                  background: scheme.surfaceContainerHighest,
+                ),
+              ),
+              const SizedBox(width: 6),
+              Flexible(
+                child: Text(
+                  expanded != null ? '$status · $countText' : status,
+                  style: theme.textTheme.labelMedium?.copyWith(
+                    color: scheme.onSurface,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ],
       ),
     );
-    final content = Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Text(
-          item.title,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: theme.textTheme.bodyMedium?.copyWith(
-            color: scheme.onSurface,
-            fontWeight: FontWeight.w600,
+  }
+}
+
+class _DecisionRow extends StatelessWidget {
+  const _DecisionRow({
+    required this.item,
+    required this.number,
+    required this.title,
+    required this.now,
+    required this.onOpen,
+    required this.opening,
+    super.key,
+  });
+
+  final WaitingEntry item;
+  final int number;
+  final String title;
+  final DateTime now;
+  final VoidCallback onOpen;
+  final bool opening;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final action = _action(item);
+    final age = item.since == null
+        ? null
+        : acpRelativeTime(item.since!, now: now);
+    return Ink(
+      color: scheme.surfaceContainerLow,
+      child: _InboxButton(
+        label:
+            '${opening ? 'Opening' : 'Open'} request $number, $action. '
+            '$title, ${item.providerLabel} on ${item.hostLabel}.',
+        opening: opening,
+        onTap: onOpen,
+        leading: Text(
+          '$number',
+          style: FluttyTheme.displayMono(
+            fontSize: 13,
+            color: scheme.onSurfaceVariant,
           ),
         ),
-        const SizedBox(height: 4),
-        // Wraps under large text instead of pushing the row past its width.
-        Wrap(
-          spacing: 6,
-          runSpacing: 4,
+        child: Wrap(
+          spacing: FluttyTheme.spacingSm,
+          runSpacing: FluttyTheme.spacingXs,
           crossAxisAlignment: WrapCrossAlignment.center,
           children: [
-            reasonPill,
-            // Two lines, so the working directory, often the only thing
-            // that tells two sessions of one agent apart, is not elided.
-            Text(
-              details,
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              style: FluttyTheme.monoStyle.copyWith(
-                fontSize: 11,
-                height: 1.2,
-                color: scheme.onSurfaceVariant,
-              ),
-            ),
+            Text(action, style: theme.textTheme.labelLarge),
+            if (age != null) Text(age, style: theme.textTheme.bodySmall),
           ],
-        ),
-      ],
-    );
-    // The whole row opens the session; the chevron marks it as a way in
-    // without spending a third of a phone row on a button.
-    final trailing = opening
-        ? const Padding(
-            padding: EdgeInsets.all(4),
-            child: SizedBox.square(
-              key: ValueKey('waiting-on-you-opening'),
-              dimension: 16,
-              child: CircularProgressIndicator(strokeWidth: 2),
-            ),
-          )
-        : Icon(
-            Icons.chevron_right,
-            key: const ValueKey('waiting-on-you-chevron'),
-            size: 24,
-            color: scheme.onSurfaceVariant,
-          );
-    final icon = AgentToolIcon(
-      tool: item.tool,
-      color: scheme.onSurfaceVariant,
-      fallbackIcon: item is WaitingTerminal
-          ? Icons.terminal
-          : Icons.smart_toy_outlined,
-    );
-    return Semantics(
-      container: true,
-      button: true,
-      label:
-          '${opening ? 'Opening' : 'Open'} ${item.title}. ${item.providerLabel} '
-          'on ${item.hostLabel} $description'
-          '${position == null ? '' : ', $position'}'
-          '${native?.reported ?? false ? ', reported by host' : ''}'
-          '${age == null ? '' : ', $age'}.',
-      excludeSemantics: true,
-      onTap: onOpen,
-      child: InkWell(
-        onTap: onOpen,
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(minHeight: 56),
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(14, 8, 10, 8),
-            child: Row(
-              children: [
-                icon,
-                const SizedBox(width: 12),
-                Expanded(child: content),
-                const SizedBox(width: 8),
-                trailing,
-              ],
-            ),
-          ),
         ),
       ),
     );
   }
+}
+
+class _InboxButton extends StatelessWidget {
+  const _InboxButton({
+    required this.label,
+    required this.leading,
+    required this.child,
+    required this.opening,
+    required this.onTap,
+    this.expanded,
+  });
+
+  final String label;
+  final Widget leading;
+  final Widget child;
+  final bool opening;
+  final bool? expanded;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+    container: true,
+    button: true,
+    expanded: expanded,
+    label: label,
+    excludeSemantics: true,
+    onTap: onTap,
+    child: InkWell(
+      onTap: onTap,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(minHeight: 56),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(
+            horizontal: FluttyTheme.spacingMd,
+            vertical: 12,
+          ),
+          child: Row(
+            children: [
+              ConstrainedBox(
+                constraints: const BoxConstraints(minWidth: 20),
+                child: leading,
+              ),
+              const SizedBox(width: 12),
+              Expanded(child: child),
+              const SizedBox(width: FluttyTheme.spacingSm),
+              if (opening)
+                const SizedBox.square(
+                  key: ValueKey('waiting-on-you-opening'),
+                  dimension: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              else
+                Icon(
+                  switch (expanded) {
+                    null => Icons.chevron_right,
+                    true => Icons.expand_less,
+                    false => Icons.expand_more,
+                  },
+                  key: expanded == null
+                      ? const ValueKey('waiting-on-you-chevron')
+                      : null,
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                ),
+            ],
+          ),
+        ),
+      ),
+    ),
+  );
 }

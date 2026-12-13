@@ -54,24 +54,10 @@ extension AttentionReasonPresentation on AttentionReason {
     AttentionReason.lowQuota => Icons.data_usage,
   };
 
-  /// Semantic tone used to resolve theme colors.
-  ///
-  /// The terminal window navigator uses the same rule (see DESIGN.md, Status
-  /// & Badges): red when the user must act (an agent blocked on them, a bell
-  /// or notification, an error), amber for a warning or a finished turn, teal
-  /// while it works. Red never sits on a row that sorts below an amber one.
-  AcpStatusTone get tone => switch (this) {
-    AttentionReason.permission ||
-    AttentionReason.input ||
-    AttentionReason.signIn ||
-    AttentionReason.hostRequest ||
-    AttentionReason.blocked ||
-    AttentionReason.alert ||
-    AttentionReason.notification ||
-    AttentionReason.progressError => AcpStatusTone.error,
-    AttentionReason.progressPaused ||
-    AttentionReason.lowQuota => AcpStatusTone.warning,
-  };
+  /// Requests need a decision. Reserve error treatment for a reported failure.
+  AcpStatusTone get tone => this == AttentionReason.progressError
+      ? AcpStatusTone.error
+      : AcpStatusTone.warning;
 }
 
 /// Foreground and background colors for a filled status pill, with the

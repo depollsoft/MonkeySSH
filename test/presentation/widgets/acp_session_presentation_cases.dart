@@ -136,7 +136,7 @@ void registerPresentationWidgetsAcpSessionPresentationTests() {
         );
 
         expect(display.label, 'waiting for input');
-        expect(display.tone, AcpStatusTone.error);
+        expect(display.tone, AcpStatusTone.warning);
         expect(display.needsInput, isTrue);
         expect(display.indeterminate, isFalse);
       });
@@ -248,7 +248,7 @@ void registerPresentationWidgetsAcpSessionPresentationTests() {
         final mux = acpSessionMuxStatusDisplay(session);
         expect(mux.label, 'waiting');
         expect(mux.needsInput, isTrue);
-        expect(mux.tone, AcpStatusTone.error);
+        expect(mux.tone, AcpStatusTone.warning);
         expect(acpSessionActivityDisplay(session).needsInput, isTrue);
       });
 

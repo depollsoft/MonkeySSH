@@ -303,8 +303,8 @@ void registerTmuxWindowNavigatorTests() {
         tester,
       ) async {
         const scheme = ColorScheme.light(
-          errorContainer: Color(0xFF112233),
-          onErrorContainer: Color(0xFFF1E2D3),
+          tertiaryContainer: Color(0xFF112233),
+          onTertiaryContainer: Color(0xFFF1E2D3),
         );
         const window = TmuxWindow(
           index: 2,
@@ -331,9 +331,9 @@ void registerTmuxWindowNavigatorTests() {
         );
         final text = tester.widget<Text>(find.text('alert'));
 
-        expect(decoration.color, scheme.errorContainer);
-        expect(icon.color, scheme.onErrorContainer);
-        expect(text.style?.color, scheme.onErrorContainer);
+        expect(decoration.color, scheme.tertiaryContainer);
+        expect(icon.color, scheme.onTertiaryContainer);
+        expect(text.style?.color, scheme.onTertiaryContainer);
       });
     });
 

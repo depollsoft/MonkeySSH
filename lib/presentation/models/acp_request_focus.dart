@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 
 import '../../domain/models/acp_elicitation.dart';
 import '../../domain/models/acp_session_state.dart';
+import '../../domain/models/acp_updates.dart';
 import '../../domain/models/connection_attention.dart';
 
 /// Kind of decision shown above the chat composer.
@@ -34,6 +35,7 @@ final class AcpRequestFocus {
     this.since,
     this.kind, {
     this.shared = false,
+    this.toolAction,
   });
 
   /// A permission can also be a single-choice interaction.
@@ -44,6 +46,19 @@ final class AcpRequestFocus {
         request.isInteraction
             ? AcpDecisionKind.question
             : AcpDecisionKind.permission,
+        toolAction: request.isInteraction
+            ? null
+            : switch (request.toolKind) {
+                AcpToolKind.read => 'Read file',
+                AcpToolKind.edit => 'Edit file',
+                AcpToolKind.delete => 'Delete',
+                AcpToolKind.move => 'Move file',
+                AcpToolKind.search => 'Search',
+                AcpToolKind.execute => 'Run command',
+                AcpToolKind.fetch => 'Fetch data',
+                AcpToolKind.switchMode => 'Change mode',
+                _ => null,
+              },
       );
 
   /// A file write, without the path or contents.
@@ -79,6 +94,9 @@ final class AcpRequestFocus {
 
   /// What the user needs to do.
   final AcpDecisionKind kind;
+
+  /// Fixed vocabulary only. Never show a tool title, subject or unknown kind.
+  final String? toolAction;
 
   /// Whether every fork on the bridge shows this request-scoped card.
   final bool shared;

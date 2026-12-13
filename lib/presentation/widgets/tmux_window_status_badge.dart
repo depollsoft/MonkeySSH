@@ -27,8 +27,8 @@ class TmuxWindowStatusBadge extends StatefulWidget {
     if (window.hasAlert) {
       return _TmuxWindowStatusVisual(
         icon: Icons.notifications_active,
-        foregroundColor: theme.colorScheme.onErrorContainer,
-        backgroundColor: theme.colorScheme.errorContainer,
+        foregroundColor: theme.colorScheme.onTertiaryContainer,
+        backgroundColor: theme.colorScheme.tertiaryContainer,
       );
     }
     // The program reports its own status and currently reports none, so
@@ -54,8 +54,7 @@ class TmuxWindowStatusBadge extends StatefulWidget {
     );
   }
 
-  /// Matches the rest of the mux list: red when the user must act now, yellow
-  /// when the program waits for its next instruction, teal while it works.
+  /// Match the waiting, working and failure tones in Connections.
   static _TmuxWindowStatusVisual _programStatusVisual(
     ColorScheme scheme,
     TerminalProgramStatus status,
@@ -72,8 +71,8 @@ class TmuxWindowStatusBadge extends StatefulWidget {
         TerminalProgramBlockedKind.auth => Icons.key,
         null => Icons.front_hand_outlined,
       },
-      foregroundColor: scheme.onErrorContainer,
-      backgroundColor: scheme.errorContainer,
+      foregroundColor: scheme.onTertiaryContainer,
+      backgroundColor: scheme.tertiaryContainer,
     ),
     TerminalProgramState.done => _TmuxWindowStatusVisual(
       icon: Icons.check_circle_outline,

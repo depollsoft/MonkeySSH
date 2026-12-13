@@ -48,17 +48,19 @@ class _Sessions extends ActiveSessionsNotifier {
 WaitingOnYouItem _item({
   AttentionReason reason = AttentionReason.permission,
   String bridgeId = 'bridge-1',
+  int hostId = 2,
+  String? sessionId,
   String title = 'Fix the flaky test',
   bool tracked = true,
 }) => WaitingOnYouItem(
   reason: reason,
   key: AcpSessionKey.of(
-    hostId: 2,
+    hostId: hostId,
     providerId: 'builtin:claude-code',
     bridgeId: bridgeId,
-    acpSessionId: 'session-$bridgeId',
+    acpSessionId: sessionId ?? 'session-$bridgeId',
   ),
-  hostLabel: 'Beta',
+  hostLabel: hostId == 2 ? 'Beta' : 'Alpha',
   title: title,
   providerLabel: 'Claude Code',
   cwdSummary: '…/api',
@@ -136,13 +138,14 @@ void registerWidgetConnectionsWaitingSectionTests() {
       expect(find.text('2'), findsOneWidget);
       expect(find.text('Fix the flaky test'), findsOneWidget);
       // Reasons carry an icon and a word, never color alone.
-      expect(find.text('permission'), findsOneWidget);
+      expect(find.text('Needs review'), findsOneWidget);
       expect(find.byIcon(Icons.pending_actions), findsOneWidget);
-      expect(find.text('sign-in'), findsOneWidget);
+      expect(find.text('Sign in'), findsOneWidget);
       expect(find.byIcon(Icons.key), findsOneWidget);
-      expect(find.text('Beta · 5m ago · Claude Code · …/api'), findsOneWidget);
+      expect(find.text('Beta · Claude Code · …/api'), findsOneWidget);
+      expect(find.text('5m ago'), findsNWidgets(2));
       // The provider is not repeated when it is already the title.
-      expect(find.text('Beta · 5m ago · …/api'), findsOneWidget);
+      expect(find.text('Beta · …/api'), findsOneWidget);
       expect(_chevron, findsNWidgets(2));
 
       await tester.tap(find.text('Fix the flaky test'));
@@ -151,19 +154,52 @@ void registerWidgetConnectionsWaitingSectionTests() {
       expect(opened, [permission.chatLocation, signIn.chatLocation]);
     });
 
-    testWidgets('each row is one accessible Open button at least 44pt tall', (
+    testWidgets(
+      'preview keeps a second host visible and never combines sibling forks',
+      (tester) async {
+        final siblings = [
+          for (var i = 0; i < 3; i++)
+            _item(sessionId: 'fork-$i', title: 'Same title'),
+        ];
+        final question = _item(
+          hostId: 1,
+          title: 'Release',
+          reason: AttentionReason.input,
+        );
+        await tester.pumpWidget(
+          _harness(items: [...siblings, question], opened: []),
+        );
+        expect(find.text('Release'), findsOneWidget);
+        expect(find.textContaining('Same title'), findsNWidgets(2));
+        await tester.tap(find.text('Show all 4 conversations'));
+        await tester.pump();
+        expect(find.textContaining('Same title'), findsNWidgets(3));
+        for (var n = 1; n <= 3; n++) {
+          expect(
+            find.bySemanticsLabel(RegExp('Open Same title · $n')),
+            findsOneWidget,
+          );
+        }
+        await tester.tap(find.text('Show fewer conversations'));
+        await tester.pump();
+        expect(find.text('Release'), findsOneWidget);
+        expect(find.textContaining('Same title'), findsNWidgets(2));
+      },
+    );
+
+    testWidgets('each row is one accessible Open button at least 56pt tall', (
       tester,
     ) async {
       final semantics = tester.ensureSemantics();
       await tester.pumpWidget(_harness(items: [_item()], opened: []));
 
       final row = find.byType(WaitingOnYouRow);
-      expect(tester.getSize(row).height, greaterThanOrEqualTo(44));
+      expect(tester.getSize(row).height, greaterThanOrEqualTo(56));
       expect(
         tester.getSemantics(row),
         matchesSemantics(
           label:
-              'Open Fix the flaky test. Claude Code on Beta needs permission, '
+              'Open Fix the flaky test. Claude Code on Beta. Needs review, '
               '5m ago.',
           isButton: true,
           hasTapAction: true,
@@ -249,7 +285,7 @@ void registerWidgetConnectionsWaitingSectionTests() {
           ),
         );
         final details = tester.renderObject<RenderParagraph>(
-          find.text('Beta · 4m ago · …/billing-service'),
+          find.text('Beta · …/billing-service'),
         );
         expect(
           details.didExceedMaxLines,

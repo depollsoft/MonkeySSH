@@ -3611,6 +3611,9 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
       ref.watch(monetizationStateProvider),
     );
     final totalWindowCount = entries.length;
+    final windowCountLabel = totalWindowCount == 1
+        ? '1 window'
+        : '$totalWindowCount windows';
     // Blocked agents and program-reported alerts; warnings stay in the rows.
     final alerts = [
       for (final entry in entries)
@@ -3623,31 +3626,30 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           // Collapsed summary row — tap to expand/collapse.
-          GestureDetector(
-            behavior: HitTestBehavior.opaque,
+          InkWell(
             onTap: () {
               setState(() => _expanded = !_expanded);
               _persistUiState();
             },
-            child: Padding(
+            child: Container(
+              constraints: const BoxConstraints(minHeight: 48),
               padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 2),
               child: Row(
                 children: [
                   _buildMuxSummaryIcon(theme),
                   const SizedBox(width: 4),
-                  Text(
-                    _badge.sessionName != null
-                        ? '${_badge.sessionName} · $totalWindowCount windows'
-                        : '${_badge.muxBackend.label} · $totalWindowCount windows',
-                    style: theme.textTheme.labelSmall?.copyWith(
-                      color: theme.colorScheme.onSurfaceVariant,
+                  Expanded(
+                    child: Text(
+                      '${_badge.sessionName ?? _badge.muxBackend.label} · $windowCountLabel',
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
                     ),
                   ),
                   if (alerts.isNotEmpty) ...[
                     const SizedBox(width: 6),
                     _buildAttentionCount(theme, alerts),
                   ],
-                  const Spacer(),
                   Icon(
                     _expanded ? Icons.expand_less : Icons.expand_more,
                     size: 16,

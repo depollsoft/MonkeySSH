@@ -474,6 +474,156 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
         );
 
         test(
+          'a live mirrored question exhausts the report before owner lookup',
+          () {
+            final question = AcpSessionElicitation(
+              requestKey: 'shared',
+              requestedAt: DateTime(2026),
+              request: AcpElicitationRequest.parse(
+                const {
+                  'requestId': 1,
+                  'mode': 'form',
+                  'message': 'Choose',
+                  'requestedSchema': {
+                    'type': 'object',
+                    'properties': <String, Object?>{},
+                  },
+                },
+                formSupported: true,
+                urlSupported: true,
+              ),
+            );
+            final a = fakeAcpSession(
+              key: fakeAcpKey(acpSessionId: 'a'),
+              status: AcpConnectionStatus.detached,
+              pendingElicitations: [question],
+            );
+            final b = fakeAcpSession(
+              key: fakeAcpKey(acpSessionId: 'b'),
+              pendingElicitations: [question],
+            );
+            for (final id in ['a', 'unknown']) {
+              final result = buildWaitingOnYouItems(
+                sessions: [a, b],
+                connectedHosts: const {1},
+                hostLabels: const {},
+                bridges: reporting(
+                  _bridge(
+                    pending: 1,
+                    permissions: 0,
+                    inputs: 1,
+                    clients: 1,
+                    inputRef: MonkeyMuxAcpBridgeMetadata.sessionRef(id),
+                  ),
+                ),
+                onUnknownOwner: (_) => fail('already shown on the live fork'),
+                recentKeys: () => fail('no unmatched request to look up'),
+              );
+              expect(result.single.key, b.key);
+              expect(result.single.request, AcpRequestFocus.question(question));
+            }
+            final c = fakeAcpSession(
+              key: fakeAcpKey(acpSessionId: 'c'),
+              status: AcpConnectionStatus.detached,
+              pendingElicitations: [
+                AcpSessionElicitation(
+                  requestKey: 'private-c',
+                  requestedAt: DateTime(2026),
+                  request: AcpElicitationRequest.parse(
+                    const {
+                      'sessionId': 'c',
+                      'mode': 'form',
+                      'message': 'Choose',
+                      'requestedSchema': {
+                        'type': 'object',
+                        'properties': <String, Object?>{},
+                      },
+                    },
+                    formSupported: true,
+                    urlSupported: true,
+                  ),
+                ),
+              ],
+            );
+            for (final id in ['a', 'unknown']) {
+              final two = items(
+                [a, b, c],
+                _bridge(
+                  pending: 2,
+                  permissions: 0,
+                  inputs: 2,
+                  clients: 1,
+                  inputRef: MonkeyMuxAcpBridgeMetadata.sessionRef(id),
+                ),
+              );
+              expect(
+                two.map((item) => item.key),
+                unorderedEquals([b.key, c.key]),
+              );
+            }
+          },
+        );
+
+        test(
+          'stale retained card counts cannot consume a sibling approval',
+          () {
+            AcpSessionState detached(String id, int count) => fakeAcpSession(
+              key: fakeAcpKey(acpSessionId: id),
+              status: AcpConnectionStatus.detached,
+              pendingPermissions: [
+                for (var i = 0; i < count; i++)
+                  _permission(DateTime(2026), key: '$id-$i'),
+              ],
+            );
+            final a = detached('a', 3);
+            final b = detached('b', 1);
+            final report = _bridge(
+              pending: 2,
+              permissions: 2,
+              inputs: 0,
+              permissionRef: MonkeyMuxAcpBridgeMetadata.sessionRef('a'),
+            );
+            final missing = <int>[];
+            List<WaitingOnYouItem> rows(List<AcpSessionState> sessions) =>
+                buildWaitingOnYouItems(
+                  sessions: sessions,
+                  bridges: reporting(report),
+                  connectedHosts: const {1},
+                  hostLabels: const {},
+                  onUnknownOwner: missing.add,
+                );
+            expect(
+              rows([a, b]).map((item) => item.key),
+              unorderedEquals([a.key, b.key]),
+            );
+            expect(rows([a]).single.key, a.key);
+            expect(missing, [1]);
+            missing.clear();
+            final exact = detached('a', 2);
+            expect(rows([exact]).single.key, exact.key);
+            expect(missing, isEmpty);
+            final live = fakeAcpSession(
+              key: fakeAcpKey(acpSessionId: 'live'),
+              pendingPermissions: [_permission(DateTime(2026), key: 'later')],
+            );
+            final reported = items(
+              [live, a],
+              _bridge(
+                pending: 1,
+                permissions: 1,
+                inputs: 0,
+                clients: 1,
+                permissionRef: MonkeyMuxAcpBridgeMetadata.sessionRef('a'),
+              ),
+            );
+            expect(
+              reported.map((item) => item.key),
+              unorderedEquals([live.key, a.key]),
+            );
+          },
+        );
+
+        test(
           'a live question and detached permission resolve independently',
           () {
             final question = AcpSessionElicitation(

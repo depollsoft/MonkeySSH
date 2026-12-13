@@ -11,6 +11,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
+import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
@@ -323,7 +324,7 @@ void registerWidgetHomeScreenAttentionTests() {
         await tester.pump();
 
         expect(find.text('waiting on you'), findsOneWidget);
-        expect(find.text('request'), findsOneWidget);
+        expect(find.text('Needs review'), findsOneWidget);
         expect(
           tester.getTopLeft(find.text('waiting on you')).dy,
           lessThan(tester.getTopLeft(find.text('Alpha')).dy),
@@ -377,7 +378,7 @@ void registerWidgetHomeScreenAttentionTests() {
         await tester.pump();
 
         expect(find.text('Ship the fix'), findsWidgets);
-        expect(find.text('permission'), findsWidgets);
+        expect(find.text('Needs review'), findsWidgets);
 
         await tester.tap(find.text('Ship the fix').first);
         await tester.pump();
@@ -409,49 +410,244 @@ void registerWidgetHomeScreenAttentionTests() {
             sessionId: 'session-1',
             toolCallId: 'tool-$key',
             title: 'Private command',
+            toolKind: switch (key) {
+              'r-a' => AcpToolKind.read,
+              'r-b' => AcpToolKind.execute,
+              'r-c' => const AcpToolKind('private-extension'),
+              _ => null,
+            },
             options: const [],
-            requestedAt: DateTime(2026),
+            requestedAt: key == 'r-new' ? DateTime(2027) : DateTime(2026),
           ),
       ],
     );
 
-    testWidgets('shows all decisions, opens the selected one privately and '
-        'drops resolved work on return', (tester) async {
-      final waiting = decisions(['r-a', 'r-b', 'r-c', 'r-d']);
-      manager.emit(AcpSessionManagerState(sessions: [waiting]));
-      await pumpHome(tester);
-      expect(find.byType(WaitingOnYouRow), findsNWidgets(3));
-      await tester.tap(find.text('Show all 4'));
-      await tester.pump();
-      expect(find.byType(WaitingOnYouRow), findsNWidgets(4));
-      expect(find.textContaining('Private command'), findsNothing);
-      await tester.tap(find.text('permission 4 of 4'));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 50));
-      expect(
-        extras.single,
-        AcpRequestFocus.permission(waiting.pendingPermissions.last),
-      );
-      expect(opened.single, isNot(contains('r-d')));
-      expect(Uri.parse(opened.single).queryParameters['connectionId'], '9');
-
-      manager.emit(
-        AcpSessionManagerState(
-          sessions: [
-            decisions(['r-a']),
+    testWidgets(
+      'conversations share the preview and surviving decisions keep their cards',
+      (tester) async {
+        final waiting = decisions(['r-a', 'r-b', 'r-c', 'r-d']);
+        final question = fakeAcpSession(
+          title: 'Choose a release',
+          pendingPermissions: [
+            AcpPendingPermission(
+              requestKey: 'choice',
+              sessionId: 'session-1',
+              toolCallId: 'choose',
+              isInteraction: true,
+              options: const [],
+              requestedAt: DateTime(2026),
+              title: 'Private question',
+            ),
           ],
-        ),
+        );
+        void show(AcpSessionState review) =>
+            manager.emit(AcpSessionManagerState(sessions: [review, question]));
+        show(waiting);
+        await pumpHome(tester);
+        expect(find.byType(WaitingOnYouRow), findsNWidgets(2));
+        expect(find.text('Fix build'), findsOneWidget);
+        expect(find.text('Choose a release'), findsOneWidget);
+        expect(find.text('Needs review · 4 requests'), findsOneWidget);
+        expect(find.text('Question'), findsOneWidget);
+        expect(find.text('Read file'), findsNothing);
+        await tester.tap(find.text('Fix build'));
+        await tester.pump();
+        expect(find.text('Fix build'), findsOneWidget);
+        expect(find.text('Read file'), findsOneWidget);
+        expect(find.text('Run command'), findsOneWidget);
+        expect(find.text('Tool approval'), findsNWidgets(2));
+        expect(find.textContaining('Private'), findsNothing);
+        expect(find.textContaining('private-extension'), findsNothing);
+        Finder request(int number) =>
+            find.bySemanticsLabel(RegExp('^Open request $number, '));
+        final semantics = tester.ensureSemantics();
+        for (var i = 1; i <= 4; i++) {
+          expect(request(i), findsOneWidget);
+          expect(tester.getSize(request(i)).height, greaterThanOrEqualTo(56));
+        }
+        await tester.tap(find.text('Fix build'));
+        await tester.pump();
+        expect(request(1), findsNothing);
+        await tester.tap(find.text('Fix build'));
+        await tester.pump();
+        show(decisions(['r-d', 'r-a', 'r-c']));
+        await tester.pump();
+        await tester.pump();
+        expect(request(2), findsNothing);
+        expect(find.text('Needs review · 3 requests'), findsOneWidget);
+        show(decisions(['r-new', 'r-c', 'r-d', 'r-a']));
+        await tester.pump();
+        await tester.pump();
+        expect(request(5), findsOneWidget);
+        expect(
+          tester.getTopLeft(request(5)).dy,
+          greaterThan(tester.getTopLeft(request(4)).dy),
+        );
+        for (final number in [1, 3, 4]) {
+          await tester.tap(request(number));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 50));
+          expect(
+            extras.last,
+            AcpRequestFocus.permission(waiting.pendingPermissions[number - 1]),
+          );
+          expect(opened.last, isNot(contains('r-')));
+          expect(Uri.parse(opened.last).queryParameters['connectionId'], '9');
+          router.pop();
+          await tester.pump();
+          await tester.pump();
+        }
+        await tester.tap(find.text('Choose a release'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(
+          extras.last,
+          AcpRequestFocus.permission(question.pendingPermissions.single),
+        );
+        expect(Uri.parse(opened.last).path, '/terminal/1');
+        router.pop();
+        await tester.pump();
+        manager.emit(AcpSessionManagerState());
+        await tester.pump();
+        await tester.pump();
+        expect(find.text('waiting on you'), findsNothing);
+        semantics.dispose();
+      },
+    );
+
+    testWidgets(
+      'identical forks keep distinct decision labels when the first closes',
+      (tester) async {
+        final a = decisions(['a', 'b']);
+        final b = decisions(['c', 'd']).copyWith(
+          key: fakeAcpKey(
+            hostId: 2,
+            providerId: a.key.providerId,
+            bridgeId: a.key.bridgeId,
+            acpSessionId: 'sibling',
+          ),
+        );
+        manager.emit(AcpSessionManagerState(sessions: [a, b]));
+        await pumpHome(tester);
+        for (var n = 1; n <= 2; n++) {
+          await tester.tap(find.text('Fix build · $n'));
+          await tester.pump();
+        }
+        final semantics = tester.ensureSemantics();
+        Finder firstFor(int n) => find.bySemanticsLabel(
+          RegExp('Open request 1, Tool approval. Fix build · $n,'),
+        );
+        expect(firstFor(1), findsOneWidget);
+        expect(firstFor(2), findsOneWidget);
+        manager.emit(AcpSessionManagerState(sessions: [b]));
+        await tester.pump();
+        await tester.pump();
+        expect(firstFor(1), findsNothing);
+        await tester.tap(firstFor(2));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(Uri.parse(opened.single).queryParameters['s'], 'sibling');
+        expect(
+          extras.single,
+          AcpRequestFocus.permission(b.pendingPermissions.first),
+        );
+        semantics.dispose();
+      },
+    );
+
+    testWidgets(
+      'a late approval takes priority over three less urgent blocks',
+      (tester) async {
+        final pending = [
+          for (var i = 0; i < 3; i++)
+            fakeAcpSession(
+              key: fakeAcpKey(bridgeId: 'auth-$i'),
+              title: 'Sign in $i',
+              status: AcpConnectionStatus.authenticationRequired,
+            ),
+        ];
+        manager.emit(AcpSessionManagerState(sessions: pending));
+        await pumpHome(tester);
+        manager.emit(
+          AcpSessionManagerState(
+            sessions: [
+              ...pending,
+              decisions(['r-a']),
+            ],
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+        expect(find.text('Fix build'), findsOneWidget);
+        expect(find.byType(WaitingOnYouRow), findsNWidgets(3));
+        expect(find.text('Show all 4 conversations'), findsOneWidget);
+      },
+    );
+
+    testWidgets('keyboard focus survives gaining and losing a second request', (
+      tester,
+    ) async {
+      void show(List<String> ids) =>
+          manager.emit(AcpSessionManagerState(sessions: [decisions(ids)]));
+      show(['r-a']);
+      await pumpHome(tester);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.pump();
+      final focus = FocusManager.instance.primaryFocus;
+      show(['r-a', 'r-b']);
+      await tester.pump();
+      await tester.pump();
+      expect(FocusManager.instance.primaryFocus, same(focus));
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pump();
+      expect(find.text('Run command'), findsOneWidget);
+      show(['r-b']);
+      await tester.pump();
+      await tester.pump();
+      final survivor = find.bySemanticsLabel(
+        RegExp('Open request 2, Run command'),
       );
-      router.pop();
+      expect(survivor, findsOneWidget);
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
       await tester.pump();
-      await tester.pump();
-      expect(find.byType(WaitingOnYouRow), findsOneWidget);
-      expect(find.text('Show all 4'), findsNothing);
-      manager.emit(AcpSessionManagerState(sessions: [decisions([])]));
-      await tester.pump();
-      await tester.pump();
-      expect(find.text('waiting on you'), findsNothing);
+      expect(survivor, findsNothing);
+      expect(opened, isEmpty);
+      expect(FocusManager.instance.primaryFocus, same(focus));
     });
+
+    testWidgets(
+      'keyboard expands the summary and opens the first exact request',
+      (tester) async {
+        final waiting = decisions(['r-a', 'r-b']);
+        manager.emit(AcpSessionManagerState(sessions: [waiting]));
+        await pumpHome(tester);
+        final summary = find.byType(WaitingOnYouRow);
+        final semantics = tester.ensureSemantics();
+        expect(
+          tester.getSemantics(summary),
+          isSemantics(isButton: true, isExpanded: false, hasTapAction: true),
+        );
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+        await tester.pump();
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        await tester.pump();
+        expect(
+          tester.getSemantics(summary),
+          isSemantics(isButton: true, isExpanded: true, hasTapAction: true),
+        );
+        expect(opened, isEmpty);
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+        await tester.pump();
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(
+          extras.single,
+          AcpRequestFocus.permission(waiting.pendingPermissions.first),
+        );
+        semantics.dispose();
+      },
+    );
 
     testWidgets('a replacement during workspace lookup cancels the tap', (
       tester,
@@ -467,7 +663,9 @@ void registerWidgetHomeScreenAttentionTests() {
       final gate = Completer<List<TmuxWindow>>();
       when(() => monkeyMux.listWindows(sessions.last, 'side'))
           .thenAnswer((_) => gate.future);
-      await tester.tap(find.text('permission 2 of 2'));
+      await tester.tap(find.text('Fix build'));
+      await tester.pump();
+      await tester.tap(find.text('Tool approval').last);
       await tester.pump();
       expect(
         find.byKey(const ValueKey('waiting-on-you-opening')),
@@ -489,7 +687,8 @@ void registerWidgetHomeScreenAttentionTests() {
         find.byKey(const ValueKey('waiting-on-you-opening')),
         findsNothing,
       );
-      expect(find.byType(WaitingOnYouRow), findsNWidgets(2));
+      expect(find.byType(WaitingOnYouRow), findsOneWidget);
+      expect(find.text('Tool approval'), findsNWidgets(2));
     });
 
     testWidgets(
