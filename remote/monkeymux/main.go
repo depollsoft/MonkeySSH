@@ -2718,13 +2718,7 @@ func ensureServerWithCreateOnly(
 			orchestratorMcpFlagValue(*initialWindow.orchestratorMcp),
 		)
 	}
-	daemonEnv := withoutEnvironmentKeys(
-		os.Environ(),
-		orchestratorWorkspaceEnvVar,
-		orchestratorSocketEnvVar,
-		orchestratorWindowIDEnvVar,
-		orchestratorWindowTokenEnvVar,
-	)
+	daemonEnv := withoutWorkspaceIdentity(os.Environ())
 	buildServeCmd := func() *exec.Cmd {
 		c := exec.Command(exe, serveArgs...)
 		c.Stdin = nil
@@ -5274,14 +5268,25 @@ func writeInitialEnvFile(session string, env []string) (string, error) {
 	}
 }
 
+func withoutWorkspaceIdentity(env []string) []string {
+	return withoutEnvironmentKeys(env,
+		retiredSessionEnvVar,
+		orchestratorWorkspaceEnvVar,
+		orchestratorSocketEnvVar,
+		orchestratorWindowIDEnvVar,
+		orchestratorWindowTokenEnvVar,
+	)
+}
+
 func withoutEnvironmentKeys(env []string, keys ...string) []string {
 	if len(env) == 0 || len(keys) == 0 {
 		return slices.Clone(env)
 	}
 	out := make([]string, 0, len(env))
 	for _, entry := range env {
-		entryKey, _, ok := strings.Cut(entry, "=")
-		if ok && slices.Contains(keys, entryKey) {
+		if slices.ContainsFunc(keys, func(key string) bool {
+			return envEntryMatchesKey(entry, key, runtime.GOOS == "windows")
+		}) {
 			continue
 		}
 		out = append(out, entry)
@@ -5893,18 +5898,14 @@ func (s *muxServer) createWindowWithStarter(
 	cols, rows := s.publishedWidth, s.publishedHeight
 	s.mu.Unlock()
 
-	env = withoutEnvironmentKeys(
-		env,
-		orchestratorWorkspaceEnvVar,
-		orchestratorSocketEnvVar,
-		orchestratorWindowIDEnvVar,
-		orchestratorWindowTokenEnvVar,
-	)
 	for _, entry := range options.env {
 		if key, value, ok := strings.Cut(entry, "="); ok && key != "" {
 			env = withAgentLaunchEnvironment(env, key, value)
 		}
 	}
+	// Clear both inherited and caller-supplied identity before setting this
+	// window's own values. This also drops the retired session variable.
+	env = withoutWorkspaceIdentity(env)
 	// Only write MONKEYMUX_ORCHESTRATOR_MCP into a window's environment for an
 	// explicit per-window override (such as leaf workers opting out with
 	// orchestrator_mcp=false). Ordinary windows consult the host policy file
@@ -5924,7 +5925,6 @@ func (s *muxServer) createWindowWithStarter(
 	if windowEnvToken != "" {
 		env = withAgentLaunchEnvironment(env, orchestratorWindowTokenEnvVar, windowEnvToken)
 	}
-	env = withoutEnvironmentKeys(env, orchestratorWindowIDEnvVar)
 	cmd.Env = env
 
 	sessionWatch, finishSessionWatch := s.prepareAgentSessionWatch(agentTool, cwd, options)

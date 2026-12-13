@@ -36,7 +36,8 @@ monkeymux list-workspaces           # aliases: ls, workspaces
 monkeymux kill-workspace -t review
 ```
 
-The control protocol keeps its `session` field for the workspace name.
+`attach-workspace` is an alias for `attach`. The control protocol keeps its
+`session` field for the workspace name.
 
 Every attached terminal remains connected. The active window is shared, as it
 is for clients attached to the same tmux session, so a switch made on the phone
@@ -555,6 +556,9 @@ reports none in flight:
 `monkeymux mcp` runs a stdio MCP server (server name `monkeymux`) that lets any
 agent inspect and control MonkeyMux workspaces and their windows on the same
 host. Omit `workspace` to target the current workspace.
+
+A request for a new session explicitly asks for a window. The delegation
+guidance below applies when assigning work to another agent.
 
 - For “open a new Codex session”, call `create_window` with `{"agent":"codex"}`.
   Add `"kind":"acp"` for native chat. This starts a fresh agent session in a

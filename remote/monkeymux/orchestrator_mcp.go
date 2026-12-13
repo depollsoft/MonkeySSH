@@ -27,6 +27,9 @@ const (
 	orchestratorMcpCapability      = "orchestrator-mcp-v1"
 	orchestratorMcpServerName      = "monkeymux"
 
+	// Strip this retired key when launching children of older workspaces.
+	retiredSessionEnvVar = "MONKEYMUX_SESSION"
+
 	orchestratorWorkspaceEnvVar   = "MONKEYMUX_WORKSPACE"
 	orchestratorSocketEnvVar      = "MONKEYMUX_SOCKET"
 	orchestratorWindowIDEnvVar    = "MONKEYMUX_WINDOW_ID"
@@ -999,9 +1002,10 @@ type orchestratorToolOutcome struct {
 }
 
 const orchestratorDelegationGuidance = agentDelegationGuidance +
-	" Open a separate MonkeyMux window or workspace only as a last resort or when the user explicitly requests one."
+	" For delegated work, open a separate MonkeyMux window or workspace only as a last resort or when the user explicitly requests one."
 
-const orchestratorNewSessionGuidance = "For a “new session”, use `create_window` with `agent` in the current workspace. " +
+const orchestratorNewSessionGuidance = "A request for a “new session” is an explicit request for a new window. " +
+	"Use `create_window` with `agent` in the current workspace. " +
 	"Omit `workspace`, `create_workspace`, `resume_session` and `continue_last` to start a fresh agent session. "
 
 const orchestratorMcpInstructions = "A MonkeyMux workspace holds terminal and native chat windows. An agent session is a conversation in a window. " +
@@ -1073,7 +1077,8 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 		Name:  "create_workspace",
 		Title: "Create a MonkeyMux workspace",
 		Description: "Create a separate, detached group of windows only when the user wants a new workspace. " +
-			"Optionally launch an agent or command in its first window. " + orchestratorNewSessionGuidance + orchestratorDelegationGuidance,
+			"Optionally launch an agent or command in its first window. " +
+			"For a new session with an agent, use `create_window` in the current workspace. " + orchestratorDelegationGuidance,
 		InputSchema: orchestratorObjectSchema([]string{"workspace"}, map[string]any{
 			"workspace": map[string]any{
 				"type":        "string",

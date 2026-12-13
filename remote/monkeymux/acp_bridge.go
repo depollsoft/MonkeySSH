@@ -1441,7 +1441,7 @@ func newAcpBridge(
 		}
 	}
 	cmd.Dir = expandedCwd
-	cmdEnv := withForwardedAgentSocket(slices.Clone(os.Environ()))
+	cmdEnv := withForwardedAgentSocket(withoutEnvironmentKeys(os.Environ(), retiredSessionEnvVar))
 	cmdEnv, customInstructionsViaEnv := withAcpBridgeCustomInstructionsEnv(providerID, expandedCwd, cmdEnv)
 	var browserToken, browserShimDir string
 	if socketPath, sockErr := acpSocketPath(id); sockErr == nil {

@@ -1350,7 +1350,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
                   ? 'Required for worktree launches, so reconnecting returns '
                         'to the same worktree.'
                   : isAgentTmuxBackend
-                  ? 'Add a tmux session to keep agent workspaces visible in the window bar.'
+                  ? 'Name a tmux session to show the agent in the window bar.'
                   : 'Name a MonkeyMux workspace to show the agent in the window bar.',
               helperMaxLines: _hostFieldHelperMaxLines,
               errorMaxLines: _hostFieldHelperMaxLines,

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -90,6 +91,78 @@ func callOrchestratorToolJSON(t *testing.T, client *orchestratorClient, tool str
 	return decoded
 }
 
+func setupWorkspaceCLI(t *testing.T) {
+	t.Helper()
+	setTestHomeDir(t, t.TempDir())
+	t.Setenv("XDG_RUNTIME_DIR", shortTempDir(t))
+	t.Setenv("SSH_AUTH_SOCK", "")
+	t.Setenv("SHELL", "/bin/sh")
+	t.Setenv(orchestratorMcpEnableEnvVar, "1")
+	t.Setenv("MONKEYMUX_TEST_CLI", "1")
+}
+
+func TestWorkspaceCLI(t *testing.T) {
+	setupWorkspaceCLI(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	run := func(want int, args ...string) string {
+		t.Helper()
+		cmd := exec.CommandContext(ctx, os.Args[0], args...)
+		out, err := cmd.CombinedOutput()
+		if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != want {
+			t.Fatalf("monkeymux %v: %v, want exit %d: %s", args, err, want, out)
+		}
+		return string(out)
+	}
+	for _, old := range []string{"attach-session", "new-session", "list-sessions", "sessions", "kill-session"} {
+		run(2, old, "--help") // A recognized command would exit 0 for --help.
+	}
+	run(2, "mcp", "--session", "old")
+	run(0, "mcp", "--workspace", "work")
+	t.Cleanup(func() { _ = requestServerShutdown("work") })
+	run(0, "new-workspace", "-d", "-s", "work", "/bin/sh")
+	if out := run(0, "list-workspaces"); !strings.Contains(out, "work: 1 window") {
+		t.Fatalf("unexpected workspace list: %s", out)
+	}
+	run(0, "kill-workspace", "-t", "work")
+}
+
+func TestOrchestratorWorkspaceLifecycle(t *testing.T) {
+	setupWorkspaceCLI(t)
+	orig := orchestratorAcpLaunchOverride
+	t.Cleanup(func() { orchestratorAcpLaunchOverride = orig })
+	orchestratorAcpLaunchOverride = func(string, bool, []string, map[string]string) (string, string, string, bool, error) {
+		cmd := "MONKEYMUX_TEST_ORCH_ACP_PROVIDER=1 exec " + shellQuote(os.Args[0]) + " -test.run='^TestOrchestratorEndToEndNativeAcpWindow$'"
+		return "builtin:test-agent", "Test Agent", cmd, true, nil
+	}
+
+	client := newOrchestratorClient("", "", "", "")
+	for _, tc := range []struct {
+		name, tool string
+		args       map[string]any
+	}{
+		{"direct", "create_workspace", map[string]any{"args": []string{"/bin/sh"}}},
+		{"terminal", "create_window", map[string]any{"create_workspace": true, "args": []string{"/bin/sh"}}},
+		{"native", "create_window", map[string]any{"create_workspace": true, "kind": "acp", "agent": "claude"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Cleanup(func() { _ = requestServerShutdown(tc.name) })
+			tc.args["workspace"] = tc.name
+			created := callOrchestratorToolJSON(t, client, tc.tool, tc.args)
+			if created["workspace"] != tc.name || created["session"] != nil ||
+				(tc.tool == "create_window" && created["workspaceCreated"] != true) ||
+				(tc.tool == "create_workspace" && created["created"] != true) ||
+				(tc.name == "native" && created["sessionId"] != "acp-sess-1") {
+				t.Fatalf("unexpected %s response: %+v", tc.tool, created)
+			}
+			stopped := callOrchestratorToolJSON(t, client, "kill_workspace", map[string]any{"workspace": tc.name})
+			if stopped["workspace"] != tc.name || stopped["stopped"] != true || stopped["session"] != nil {
+				t.Fatalf("unexpected kill_workspace response: %+v", stopped)
+			}
+		})
+	}
+}
+
 func TestOrchestratorEndToEndTerminalWorkspace(t *testing.T) {
 	server, sock := startOrchestratorTestServer(t, "orch-e2e")
 	initial, err := server.createWindow(createWindowOptions{
@@ -109,6 +182,11 @@ func TestOrchestratorEndToEndTerminalWorkspace(t *testing.T) {
 	}
 
 	client := newOrchestratorClient(sock, "orch-e2e", "", primaryToken)
+
+	unknown := client.callTool(t.Context(), "create_session", json.RawMessage(`{"session":"ignored"}`))
+	if !unknown.IsError || !strings.Contains(unknown.Text, "unknown tool") {
+		t.Fatalf("expected removed tool to be rejected before argument validation: %+v", unknown)
+	}
 
 	// Workspace discovery lists containers, independently of agent history.
 	workspaces := callOrchestratorToolJSON(t, client, "list_workspaces", map[string]any{})
@@ -486,7 +564,7 @@ func TestOrchestratorSocketOnlyClientAndEnvSanitization(t *testing.T) {
 	// Seed a stale MONKEYMUX_WINDOW_ID in the process environment so we verify
 	// new windows strip it and never allow custom env to spoof identity vars.
 	t.Setenv(orchestratorWindowIDEnvVar, "@999")
-	t.Setenv("MONKEYMUX_SESSION", "")
+	t.Setenv("MONKEYMUX_SESSION", "stale-parent")
 
 	if _, err := server.createWindow(createWindowOptions{
 		name: "primary",
@@ -505,6 +583,7 @@ func TestOrchestratorSocketOnlyClientAndEnvSanitization(t *testing.T) {
 		"env": map[string]string{
 			"CUSTOM_WORKER":               "ok",
 			orchestratorWorkspaceEnvVar:   "spoofed-workspace",
+			"MONKEYMUX_SESSION":           "spoofed-session",
 			orchestratorWindowIDEnvVar:    "@777",
 			orchestratorWindowTokenEnvVar: "spoofed-token",
 		},
@@ -1534,6 +1613,26 @@ for line in sys.stdin:
 	orchClient := newOrchestratorClient(socket, "acp-orch-full", orchCreated.Window.ID, "")
 	orchClient.bridgeID = orchCreated.Window.Acp.BridgeID
 
+	// Use a watch that cannot fire while we inspect the list and cancel it.
+	pending := callOrchestratorToolJSON(t, orchClient, "watch_windows", map[string]any{
+		"windows": []string{created.Window.ID}, "condition": "closed",
+	})
+	watchID := pending["watch"].(map[string]any)["watchId"]
+	listed := callOrchestratorToolJSON(t, orchClient, "watch_windows", map[string]any{"action": "list"})
+	cancelled := callOrchestratorToolJSON(t, orchClient, "watch_windows", map[string]any{
+		"action": "cancel", "watch_id": watchID,
+	})
+	watches := listed["watches"].([]any)
+	if len(watches) != 1 || cancelled["cancelled"] != true {
+		t.Fatalf("unexpected watch list or cancellation: %+v, %+v", listed, cancelled)
+	}
+	for _, raw := range []any{watches[0], cancelled["watch"]} {
+		w := raw.(map[string]any)
+		if w["watchId"] != watchID || w["workspace"] != "acp-orch-full" || w["session"] != nil || w["sessionId"] != "acp-s1" {
+			t.Fatalf("unexpected watch identity: %+v", w)
+		}
+	}
+
 	// Create a short-lived terminal worker that prints a marker after 200ms.
 	termWin, err := server.createWindow(createWindowOptions{
 		name: "quick-worker",
@@ -1553,6 +1652,10 @@ for line in sys.stdin:
 		t.Fatalf("watch_windows start failed: %s", watchOut.Text)
 	}
 
+	var active acpOrchestratorWatchResponse
+	if err := json.Unmarshal([]byte(watchOut.Text), &active); err != nil || active.Watch == nil || active.Watch.WatchID == "" {
+		t.Fatalf("missing watch ID: %s", watchOut.Text)
+	}
 	// Poll the orchestrator ACP window's transcript until the watch wakes it.
 	wakeDeadline := time.Now().Add(6 * time.Second)
 	woke := false
@@ -1561,7 +1664,7 @@ for line in sys.stdin:
 		if trErr == nil {
 			for _, item := range tr.Items {
 				if strings.HasPrefix(item.Text, "[MonkeySSH: this message is from MonkeySSH, not the user.]\n\n") &&
-					strings.Contains(item.Text, "[MonkeyMux watch w1 triggered | workspace=acp-orch-full ") &&
+					strings.Contains(item.Text, "[MonkeyMux watch "+active.Watch.WatchID+" triggered | workspace=acp-orch-full ") &&
 					strings.Contains(item.Text, termWin.id) {
 					woke = true
 					break

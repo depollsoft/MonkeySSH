@@ -95,6 +95,10 @@ func (c *orchestratorClient) callTool(
 	if err := c.ensureHomeSessionOrchestratorEnabled(ctx); err != nil {
 		return orchestratorErrorOutcome("%v", err)
 	}
+	properties := orchestratorToolProperties(tool)
+	if properties == nil {
+		return orchestratorErrorOutcome("unknown tool %q", tool)
+	}
 	// Enforce additionalProperties: false before dispatch. Ignoring an
 	// unrecognized selector could run a command in the current workspace.
 	if len(rawArgs) > 0 {
@@ -102,7 +106,6 @@ func (c *orchestratorClient) callTool(
 		if json.Unmarshal(rawArgs, &args) != nil {
 			return orchestratorErrorOutcome("invalid arguments")
 		}
-		properties := orchestratorToolProperties(tool)
 		for key := range args {
 			if _, ok := properties[key]; !ok {
 				return orchestratorErrorOutcome("unknown argument %q for %s", key, tool)

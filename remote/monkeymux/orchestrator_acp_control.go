@@ -1563,6 +1563,9 @@ func (spec orchestratorBuiltinAcpSpec) shellCommandForOS(goos string, argv []str
 		if !isValidOrchestratorEnvKey(k) || strings.ContainsRune(v, 0) {
 			return "", fmt.Errorf("invalid environment variable %q", k)
 		}
+		if k == retiredSessionEnvVar || (goos == "windows" && strings.EqualFold(k, retiredSessionEnvVar)) {
+			continue
+		}
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)

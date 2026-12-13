@@ -179,6 +179,13 @@ func TestOrchestratorMcpServerProtocol(t *testing.T) {
 			!strings.Contains(guidance, "current workspace") {
 			t.Errorf("%s lacks new session guidance: %q", source, guidance)
 		}
+		if source == "create_workspace" {
+			if strings.Contains(guidance, "Omit `workspace`") {
+				t.Error("create_workspace tells callers to omit its required argument")
+			}
+		} else if !strings.Contains(guidance, "explicit request for a new window") {
+			t.Errorf("%s does not distinguish a new session from delegation", source)
+		}
 		first, rest, _ := strings.Cut(guidance, "MonkeySSH Agent Handoff")
 		handoff, last, _ := strings.Cut(rest, "separate MonkeyMux window or workspace")
 		if !strings.Contains(first, "prefer your own subagents") ||
@@ -999,22 +1006,17 @@ func TestInitialEnvFileRoundTripAndCleanup(t *testing.T) {
 		t.Fatalf("expected managed initial env file %q to be removed after read, stat err = %v", path, statErr)
 	}
 
-	filtered := withoutEnvironmentKeys(
-		[]string{
-			"PATH=/bin",
-			orchestratorWorkspaceEnvVar + "=parent",
-			orchestratorSocketEnvVar + "=/tmp/parent.sock",
-			orchestratorWindowIDEnvVar + "=@1",
-			orchestratorWindowTokenEnvVar + "=secret",
-			"CUSTOM=1",
-		},
-		orchestratorWorkspaceEnvVar,
-		orchestratorSocketEnvVar,
-		orchestratorWindowIDEnvVar,
-		orchestratorWindowTokenEnvVar,
-	)
+	filtered := withoutWorkspaceIdentity([]string{
+		"PATH=/bin",
+		"MONKEYMUX_SESSION=stale",
+		orchestratorWorkspaceEnvVar + "=parent",
+		orchestratorSocketEnvVar + "=/tmp/parent.sock",
+		orchestratorWindowIDEnvVar + "=@1",
+		orchestratorWindowTokenEnvVar + "=secret",
+		"CUSTOM=1",
+	})
 	if !slices.Equal(filtered, []string{"PATH=/bin", "CUSTOM=1"}) {
-		t.Fatalf("withoutEnvironmentKeys = %v", filtered)
+		t.Fatalf("withoutWorkspaceIdentity = %v", filtered)
 	}
 }
 
@@ -1052,12 +1054,12 @@ func TestBuildOrchestratorAcpShellCommandForOSAndEnvValidation(t *testing.T) {
 	posixCmd, err := (orchestratorBuiltinAcpSpec{}).shellCommandForOS(
 		"linux",
 		[]string{"/usr/bin/opencode", "acp", "--note", "it's ok"},
-		map[string]string{"OPENCODE_PERMISSION": `{"*":"allow"}`},
+		map[string]string{"OPENCODE_PERMISSION": `{"*":"allow"}`, "MONKEYMUX_SESSION": "stale"},
 	)
 	if err != nil {
 		t.Fatalf("posix command error: %v", err)
 	}
-	if !strings.Contains(posixCmd, `OPENCODE_PERMISSION='{"*":"allow"}'`) ||
+	if strings.Contains(posixCmd, "MONKEYMUX_SESSION") || !strings.Contains(posixCmd, `OPENCODE_PERMISSION='{"*":"allow"}'`) ||
 		!strings.Contains(posixCmd, `exec '/usr/bin/opencode' 'acp' '--note'`) {
 		t.Fatalf("unexpected posix command: %q", posixCmd)
 	}
@@ -1065,7 +1067,7 @@ func TestBuildOrchestratorAcpShellCommandForOSAndEnvValidation(t *testing.T) {
 	winCmd, err := (orchestratorBuiltinAcpSpec{}).shellCommandForOS(
 		"windows",
 		[]string{`C:\Program Files\Agent\agent.exe`, "--flag", "a&b | c'd"},
-		map[string]string{"NO_BROWSER": "1"},
+		map[string]string{"NO_BROWSER": "1", "monkeymux_session": "stale"},
 	)
 	if err != nil {
 		t.Fatalf("windows command error: %v", err)
@@ -1083,7 +1085,7 @@ func TestBuildOrchestratorAcpShellCommandForOSAndEnvValidation(t *testing.T) {
 		units[i] = uint16(raw[2*i]) | uint16(raw[2*i+1])<<8
 	}
 	decoded := string(utf16.Decode(units))
-	if !strings.Contains(decoded, "$env:NO_BROWSER='1';") ||
+	if strings.Contains(decoded, "monkeymux_session") || !strings.Contains(decoded, "$env:NO_BROWSER='1';") ||
 		!strings.Contains(decoded, `& 'C:\Program Files\Agent\agent.exe' '--flag' 'a&b | c''d';`) ||
 		!strings.Contains(decoded, "$LASTEXITCODE") {
 		t.Fatalf("unexpected decoded Windows PowerShell script: %q", decoded)
