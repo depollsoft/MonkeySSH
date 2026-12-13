@@ -12187,6 +12187,8 @@ void registerTerminalScreenTests({required int partIndex}) {
         'second tap during selection',
         'second tap before reconnect',
         'second tap then exit',
+        'second tap succeeds on already active window',
+        'second tap then repeated bridge across timeouts',
         'exit after timeout then switch through terminal',
         'exit before selection',
         'exit before selection timeout',
@@ -12371,8 +12373,7 @@ void registerTerminalScreenTests({required int partIndex}) {
             expect(overlay, findsOneWidget);
             Future<void> tapOpen(String payload) async {
               messages.add(PushRemoteMessage(data: {'v': '1', 'p': payload}));
-              await tester.pump();
-              await tester.pump(const Duration(milliseconds: 400));
+              await _settle(tester);
               await tester.tap(find.text('Open'));
               await tester.pump();
               await tester.pump(const Duration(milliseconds: 400));
@@ -12558,6 +12559,63 @@ void registerTerminalScreenTests({required int partIndex}) {
                 verifyNever(selectCurrent);
                 expect(find.byType(AgentChatScreen), findsNothing);
                 expect(session.activeNativeAcpSessionKey, isNull);
+                return;
+              }
+
+              if (scenario == 'second tap succeeds on already active window' ||
+                  scenario ==
+                      'second tap then repeated bridge across timeouts') {
+                selection.completeError(TimeoutException('no reply'));
+                reload.complete(snapshot);
+                await tester.pump();
+                verify(selectCurrent).called(1);
+                if (scenario ==
+                    'second tap succeeds on already active window') {
+                  // The server stayed on A, so confirming A need not change
+                  // the active window in the watcher's snapshot.
+                  secondSelection.complete();
+                  await tester.pump();
+                  tester
+                      .widget<AgentChatScreen>(find.byType(AgentChatScreen))
+                      .onExitEmbedded!();
+                  await tester.pump();
+                  when(selectWaiting).thenAnswer((_) async {});
+                  fixture.windowEvents.add(selected);
+                  await _settle(tester);
+                  verify(selectWaiting).called(1);
+                  expect(
+                    tester
+                        .widget<AgentChatScreen>(find.byType(AgentChatScreen))
+                        .bridgeId,
+                    bridge,
+                  );
+                  return;
+                }
+
+                secondSelection.completeError(TimeoutException('no reply'));
+                await tester.pump();
+                ScaffoldMessenger.of(
+                  tester.element(find.byType(TerminalScreen)),
+                ).clearSnackBars();
+                await _settle(tester);
+                controller.target = target;
+                final thirdSelection = Completer<void>();
+                when(selectWaiting).thenAnswer((_) => thirdSelection.future);
+                await tapOpen('third');
+                verify(selectWaiting).called(1);
+                thirdSelection.completeError(TimeoutException('no reply'));
+                await tester.pump();
+                // Deliver B, A, B in dispatch order after all three timeouts.
+                for (final event in [
+                  selected,
+                  TmuxWindowListEvent(windows),
+                  selected,
+                ]) {
+                  fixture.windowEvents.add(event);
+                  await _settle(tester);
+                  expect(visibleChat(), waiting.acpSessionId);
+                }
+                verifyNever(selectCurrent);
                 return;
               }
 

@@ -1082,7 +1082,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   String? _autoOpenedNativeAcpBridgeId;
   // In dispatch order. Several selections can still be awaiting a watch
   // update after a timeout, a later tap, or a return to the terminal.
-  final _unconfirmedPushBridgeIds = <String>{};
+  final _unconfirmedPushSelections = <({int generation, String bridgeId})>[];
   NativeAcpWindowPreloader? _nativeAcpWindowPreloader;
   String? _openingNativeAcpBridgeId;
   String? _openingNativeAcpSessionId;
@@ -7992,7 +7992,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _tmuxOwnershipConfirmed = false;
     _tmuxSessionName = null;
     _autoOpenedNativeAcpBridgeId = null;
-    _unconfirmedPushBridgeIds.clear();
+    _unconfirmedPushSelections.clear();
     _monkeyMuxAttachEstablished = false;
     _pendingMonkeyMuxServerReplacement = null;
     _monkeyMuxForegroundFalseProbeCount = 0;
@@ -9636,20 +9636,22 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   /// Recognizes a delayed selection even if its chat has been dismissed.
   /// The session still holds the previous snapshot at this point.
   bool _acknowledgePushSelection(SshSession session, TmuxWindow? active) {
-    if (active == null || _unconfirmedPushBridgeIds.isEmpty) return false;
-    final bridgeId = active.nativeAcpBridgeId;
-    final matches = _unconfirmedPushBridgeIds.contains(bridgeId);
+    if (active == null || _unconfirmedPushSelections.isEmpty) return false;
+    // Consume the first match. The same bridge can be selected several
+    // times before the watch catches up (for example B, A, B).
+    final index = _unconfirmedPushSelections.indexWhere(
+      (selection) => selection.bridgeId == active.nativeAcpBridgeId,
+    );
     if (active.id != session.activeMuxWindowId) {
       // A confirmed change retires selections through the one observed.
       // An unrelated window (including a shell) supersedes all of them.
       // Metadata updates for the same window don't confirm a switch.
-      while (_unconfirmedPushBridgeIds.isNotEmpty) {
-        final first = _unconfirmedPushBridgeIds.first;
-        _unconfirmedPushBridgeIds.remove(first);
-        if (first == bridgeId) break;
-      }
+      _unconfirmedPushSelections.removeRange(
+        0,
+        index < 0 ? _unconfirmedPushSelections.length : index + 1,
+      );
     }
-    return matches;
+    return index >= 0;
   }
 
   void _syncActiveNativeAcpMuxWindow(
@@ -11302,18 +11304,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       if (tracked.status == AcpConnectionStatus.reconnecting) {
         manager.retryReconnect(tracked.key);
       }
-      if (alreadyShown) {
-        // A queued request can be superseded before it runs. Only a
-        // dispatched selection can produce a late acknowledgement.
-        _unconfirmedPushBridgeIds
-          ..remove(bridgeId)
-          ..add(bridgeId);
-      }
       await _switchTmuxWindow(
         sshSession,
         windowIndex,
         windowId: windowId,
         suppressTerminalReplay: true,
+        shownPushBridgeId: alreadyShown ? bridgeId : null,
       );
       if (!alreadyShown && requestIsCurrent()) {
         _openNativeAcpSession(tracked.key, preserveNavigationGeneration: true);
@@ -12469,10 +12465,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     bool forceVisibleTmux = false,
     bool deferPostSwitchExec = true,
     bool suppressTerminalReplay = false,
+    String? shownPushBridgeId,
   }) async {
     final sessionName = _tmuxSessionName;
     if (sessionName == null) return;
-    _muxWindowChangeGeneration++;
+    final generation = ++_muxWindowChangeGeneration;
 
     // Input still held back belongs to the window it was typed in.
     final heldInput = _terminalEnterPacer?.idle;
@@ -12491,6 +12488,14 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         ..clearTerminalProgress()
         ..synchronizeProgramStatus(null);
     }
+    // A queued request can be superseded before it runs. Only a
+    // dispatched selection can produce a late acknowledgement.
+    if (shownPushBridgeId != null) {
+      _unconfirmedPushSelections.add((
+        generation: generation,
+        bridgeId: shownPushBridgeId,
+      ));
+    }
     final activeWindowEventsBeforeSelect = _monkeyMuxActiveWindowChangeEvents;
     if (targetWindowId == null) {
       await backend.selectWindow(
@@ -12507,6 +12512,15 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       );
     }
     if (!mounted) return;
+    // Any successful selection supersedes earlier timeouts. Selecting the
+    // already active window may produce no observable snapshot change.
+    _unconfirmedPushSelections.removeWhere(
+      (selection) =>
+          selection.generation < generation ||
+          (selection.generation == generation &&
+              targetWindowId != null &&
+              session.activeMuxWindowId == targetWindowId),
+    );
     final activeTool =
         targetWindow?.foregroundAgentTool ?? targetWindow?.agentTool;
     if (activeTool != null) {
