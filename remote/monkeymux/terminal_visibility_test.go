@@ -85,6 +85,29 @@ func TestChatYieldsTerminalQueriesAndSize(t *testing.T) {
 	}
 }
 
+func TestSplitQueryAcrossChatResume(t *testing.T) {
+	t.Parallel()
+	s, _, _, phone := newVisibilityTestServer(t)
+	tablet := &recordingConn{}
+	registerTestAttachClient(t, s, tablet, "tablet", s.width, s.height)
+	for _, id := range []string{"tablet", "phone"} {
+		s.handleControlRequest(newControlClient(nil), controlMessage{
+			Type: "client_visibility", ClientID: id, Hidden: true, ParsingPaused: true,
+		})
+	}
+	s.handleWindowOutput("@1", []byte("before\x1b[1"))
+	setClientVisibility(s, "phone", false)
+	s.handleWindowOutput("@1", []byte("4"))
+	s.handleWindowOutput("@1", []byte("tafter"))
+	waitForTestAttachWrites(t, s)
+	if got := phone.String(); got != "before\x1b[14tafter" {
+		t.Fatalf("resumed terminal received %q, want one complete query", got)
+	}
+	if got := tablet.String(); got != "beforeafter" {
+		t.Fatalf("paused client received %q, want ordinary output only", got)
+	}
+}
+
 func TestVisibilityReportsAreAnsweredByMonkeyMux(t *testing.T) {
 	t.Parallel()
 	server, ptys, _, attach := newVisibilityTestServer(t)

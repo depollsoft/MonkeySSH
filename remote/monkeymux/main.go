@@ -6905,7 +6905,10 @@ func (s *muxServer) handleWindowOutputForWindow(target *muxWindow, windowID stri
 			queryCarry = append([]byte(nil), window.secondaryQueryCarry...)
 		}
 		queryPrimaryMissing := false
-		if hadQueryCarry && window.secondaryQueryPrimary != nil {
+		// A prefix observed while every parser was paused has no owner.
+		// The first parser to resume needs the whole sequence, just like
+		// a replacement for a disconnected primary.
+		if hadQueryCarry {
 			if previous := s.attachClients[window.secondaryQueryPrimary]; previous != nil && !s.hiddenClientIDs[previous.id].paused {
 				attach = window.secondaryQueryPrimary
 			} else {
@@ -7312,8 +7315,7 @@ func (s *muxServer) markWindowClosedForWindow(target *muxWindow, windowID string
 		s.pendingFocusRefreshConn = nil
 		if candidate := s.replacementWindowForClosedLocked(nil); candidate != nil {
 			s.activeID = candidate.id
-			candidate.alert = false
-			candidate.notificationOscs = nil
+			candidate.clearTerminalAlertsLocked()
 			s.pendingResizeWidth = 0
 			s.pendingResizeHeight = 0
 			s.pendingResizeRedraw = false
@@ -11412,7 +11414,8 @@ func (s *muxServer) selectWindowWithSkip(
 	var primary net.Conn
 	s.attachMu.Lock()
 	s.mu.Lock()
-	if windowID == "" {
+	replayOnly := windowID == ""
+	if replayOnly {
 		windowID = s.activeID
 	}
 	window := s.windowByIDLocked(windowID)
@@ -11429,8 +11432,12 @@ func (s *muxServer) selectWindowWithSkip(
 		s.activeID = windowID
 		s.refreshWindowVisibilityLocked()
 	}
-	window.alert = false
-	window.notificationOscs = nil
+	if replayOnly {
+		window.clearTerminalAlertsLocked()
+	} else {
+		window.alert = false
+		window.notificationOscs = nil
+	}
 	s.bumpStateRevisionLocked()
 	s.pendingFocusRefreshConn = nil
 	s.pendingResizeWidth = 0
@@ -11611,7 +11618,7 @@ func (s *muxServer) closeWindowWithHandoff(windowID string, handoff bool) (bool,
 		if replacement != nil {
 			s.activeID = replacement.id
 			s.pendingFocusRefreshConn = nil
-			replacement.alert = false
+			replacement.clearTerminalAlertsLocked()
 			s.pendingResizeWidth = 0
 			s.pendingResizeHeight = 0
 			s.pendingResizeRedraw = false
@@ -11714,6 +11721,15 @@ func (s *muxServer) closeWindowWithHandoff(windowID string, handoff bool) (bool,
 	}
 	startBackgroundBridgeWait()
 	return shouldShutdown, nil
+}
+
+// Falling back to a native placeholder or repainting it does not mean a
+// device opened that chat. Only a chat view or explicit selection clears it.
+func (w *muxWindow) clearTerminalAlertsLocked() {
+	if w.nativeAcpBridgeID == "" {
+		w.alert = false
+		w.notificationOscs = nil
+	}
 }
 
 // Keep a shared terminal on screen whenever one remains. For an explicit

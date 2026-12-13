@@ -11396,6 +11396,41 @@ func TestCloseActiveWindowSelectsNextWindowImmediately(t *testing.T) {
 	waitForRecordedOutput(t, attach, want)
 }
 
+func TestNativeFallbackKeepsAlertsUntilViewed(t *testing.T) {
+	for _, way := range []string{"exit", "close", "failed replacement"} {
+		t.Run(way, func(t *testing.T) {
+			s := newMuxServer("test")
+			chat := &muxWindow{id: "@2", index: 1, nativeAcpBridgeID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", alert: true,
+				notificationOscs: []pendingWindowOscNotification{{Seq: 1}}}
+			s.windows = []*muxWindow{{id: "@1"}, chat}
+			s.activeID = "@1"
+			switch way {
+			case "exit":
+				s.markWindowClosed("@1")
+			case "close":
+				if _, err := s.closeWindow("@1"); err != nil {
+					t.Fatal(err)
+				}
+			case "failed replacement":
+				s.windows = s.windows[1:]
+				s.activateFallbackAfterFailedReplace("@1", true)
+			}
+			if s.activeID != chat.id || !chat.alert || len(chat.notificationOscs) != 1 {
+				t.Fatal("falling back to a placeholder acknowledged an unseen chat")
+			}
+			if err := s.selectWindowWithSkip("", nil); err != nil {
+				t.Fatal(err)
+			}
+			if !chat.alert || len(chat.notificationOscs) != 1 {
+				t.Fatal("replaying the terminal acknowledged an unseen chat")
+			}
+			if !s.viewAcpWindow(chat.nativeAcpBridgeID) || chat.alert || len(chat.notificationOscs) != 0 {
+				t.Fatal("viewing the chat should acknowledge both alerts")
+			}
+		})
+	}
+}
+
 func TestClosingSharedTerminalSkipsNativePlaceholders(t *testing.T) {
 	t.Parallel()
 	for _, exit := range []bool{false, true} {

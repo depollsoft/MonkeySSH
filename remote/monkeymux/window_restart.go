@@ -150,8 +150,7 @@ func (s *muxServer) activateFallbackAfterFailedReplace(removedWindowID string, w
 		s.activeID = ""
 		if candidate := s.replacementWindowForClosedLocked(nil); candidate != nil {
 			s.activeID = candidate.id
-			candidate.alert = false
-			candidate.notificationOscs = nil
+			candidate.clearTerminalAlertsLocked()
 			s.resizeActiveLocked(s.width, s.height)
 			replay, imageFollowUp = s.replayBytesWithImageFollowUpLocked(candidate, nil)
 			foregroundProcessGroup = candidate.foregroundProcessGroupLocked()
