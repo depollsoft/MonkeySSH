@@ -274,7 +274,7 @@ String pushTestOutcomeMessage(PushTestOutcome outcome) => switch (outcome) {
   PushTestOutcome.registrationChanged =>
     'The connection or registration changed. Send a new test when ready.',
   PushTestOutcome.registrationUnavailable =>
-    'Could not confirm registration. Reconnect to MonkeyMux and try again.',
+    'Could not confirm push registration. Try again in a moment.',
   PushTestOutcome.failed =>
     'Could not confirm submission. Check your connection and try again.',
 };

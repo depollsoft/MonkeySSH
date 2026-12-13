@@ -1157,13 +1157,46 @@ void registerDomainServicesPushPushNotificationServiceTests() {
           },
         );
 
+        test(
+          'a remembered opt-out cannot confirm an unreadable choice',
+          () async {
+            h.hostPrefs[1] = const HostNotificationPrefs(pushWhenClosed: false);
+            await h.start();
+            await h.controller.enable();
+            final link = _FakeLink(connectionId: 10, hostId: 1);
+            h.links.add(link);
+            expect(
+              await h.controller.sendTest(),
+              PushTestOutcome.noEnabledHost,
+            );
+
+            // The host watcher has not reconciled an external change yet.
+            h.hostPrefs[1] = const HostNotificationPrefs();
+            h.hostSettingsFail = true;
+            final unknown = await h.controller.sendTestWithResult();
+            expect(unknown.outcome, PushTestOutcome.registrationUnavailable);
+            expect(unknown.hostId, isNull);
+            h.hostSettingsFail = false;
+            expect(
+              await h.controller.sendTest(),
+              PushTestOutcome.registrationUnavailable,
+            );
+            expect(link.types, isNot(contains('push_register')));
+            expect(link.types, isNot(contains('push_test_targeted')));
+            expect(h.gateway.calls, isNot(contains('unregisterInstallation')));
+
+            await h.editHost(1, const HostNotificationPrefs());
+            expect(await h.controller.sendTest(), PushTestOutcome.sent);
+            expect(h.gateway.ticketGeneration, 1);
+          },
+        );
+
         for (final withDisabled in [false, true]) {
           test(
             'a missing host cannot register (disabled peer: $withDisabled)',
             () async {
               final missing = _FakeLink(connectionId: 10, hostId: 1);
               h.hostIds = () => [2];
-              h.links.add(missing);
               if (withDisabled) {
                 h.hostPrefs[2] = const HostNotificationPrefs(
                   pushWhenClosed: false,
@@ -1172,6 +1205,8 @@ void registerDomainServicesPushPushNotificationServiceTests() {
               }
               await h.start();
               await h.controller.enable();
+              await h.controller.syncNow();
+              h.links.add(missing);
               final result = await h.controller.sendTestWithResult();
               expect(result.outcome, PushTestOutcome.registrationUnavailable);
               expect(result.hostId, isNull);

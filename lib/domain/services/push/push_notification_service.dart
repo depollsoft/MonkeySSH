@@ -1131,8 +1131,13 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       // Treat unknown, enabled and explicitly disabled as distinct states
       // on the initial send and on a not_registered retry.
       bool? enabled(PushHostLink link) {
-        if (state.disabledHostIds.contains(link.hostId)) return false;
-        return settings?[link.hostId]?.prefs.pushWhenClosed;
+        final choice = settings?[link.hostId]?.prefs.pushWhenClosed;
+        // A pending opt-out blocks sending, but only a fresh off row can
+        // justify telling the user that the switch is off.
+        if (choice == true && state.disabledHostIds.contains(link.hostId)) {
+          return null;
+        }
+        return choice;
       }
 
       final links = candidates.where((link) => enabled(link) == true).toList();

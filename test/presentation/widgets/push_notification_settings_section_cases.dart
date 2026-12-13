@@ -345,7 +345,7 @@ void registerPresentationWidgetsPushNotificationSettingsSectionTests() {
     });
 
     testWidgets(
-      'an unverified reply or legacy helper clears prior attribution',
+      'an unavailable or unverified test clears the previous host label',
       (tester) async {
         final controller = await _pump(
           tester,
@@ -361,6 +361,7 @@ void registerPresentationWidgetsPushNotificationSettingsSectionTests() {
         await tester.pumpAndSettle();
         expect(find.text('Via gpu-rig'), findsOneWidget);
         for (final outcome in [
+          PushTestOutcome.registrationUnavailable,
           PushTestOutcome.targetUnverified,
           PushTestOutcome.hostNeedsUpdate,
         ]) {
