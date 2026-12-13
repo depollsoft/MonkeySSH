@@ -9,7 +9,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/data/security/secret_encryption_service.dart';
-import 'package:monkeyssh/domain/models/acp_content.dart' show AcpTextContent;
+import 'package:monkeyssh/domain/models/acp_content.dart';
+import 'package:monkeyssh/domain/models/acp_protocol.dart' show AcpPromptResult;
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/services/acp_inline_transcript_store.dart';
@@ -31,6 +32,20 @@ final class _RekeyableFakeManager extends FakeAcpSessionManager {
 
   @override
   Stream<AcpSessionRekey> get sessionRekeys => rekeys;
+}
+
+final class _TranscriptManager extends FakeAcpSessionManager {
+  bool tracked = true;
+
+  @override
+  Future<AcpPromptResult> prompt(
+    AcpSessionKey key,
+    List<AcpContentBlock> content, {
+    void Function(String localMessageId)? onQueued,
+  }) {
+    if (!tracked) throw StateError('Session no longer tracked');
+    return super.prompt(key, content, onQueued: onQueued);
+  }
 }
 
 final class _FakeInlineProcess implements AcpInlineTerminalProcess {
@@ -288,7 +303,7 @@ void registerPresentationControllersAcpInlineTerminalControllerTests() {
       late SettingsService settings;
       late SecretEncryptionService secrets;
       late AcpInlineTranscriptStore store;
-      late FakeAcpSessionManager manager;
+      late _TranscriptManager manager;
       late AcpInlineTerminalRegistry registry;
       late List<_FakeInlineProcess> processes;
       final key = _sessionKey();
@@ -307,7 +322,7 @@ void registerPresentationControllersAcpInlineTerminalControllerTests() {
         settings = MemorySettingsService();
         secrets = SecretEncryptionService.forTesting();
         store = AcpInlineTranscriptStore(settings, secrets);
-        manager = FakeAcpSessionManager();
+        manager = _TranscriptManager();
         processes = [];
         registry = open();
       });
@@ -587,6 +602,68 @@ void registerPresentationControllersAcpInlineTerminalControllerTests() {
           (await store.read(key)).single['output'],
           terminal.toTimelineEntry().output,
         );
+      });
+
+      test(
+        'a synchronous failure before submission allows retry after reconnect',
+        () async {
+          final run = await launch(share: true);
+          manager.tracked = false;
+          await finish('send this later');
+          expect(run.delivery, AcpTranscriptDelivery.failed);
+          expect(manager.sentPrompts, isEmpty);
+          registry.disposeSession(key);
+          await registry.restore(key);
+          manager.tracked = true;
+          final restored = registry.sessionsFor(key).single..retrySend();
+          await pumpEventQueue();
+          expect(restored.delivery, AcpTranscriptDelivery.sent);
+          expect(manager.sentPromptKeys, [key]);
+          expect(processes, hasLength(1));
+        },
+      );
+
+      test(
+        'a transcript still queued on the host cannot be sent twice',
+        () async {
+          manager.promptError = const AcpPromptStaysQueuedException();
+          final run = await launch(share: true);
+          await finish('host queued');
+          expect(run.delivery, AcpTranscriptDelivery.unconfirmed);
+          run.retrySend();
+          expect(manager.sentPromptKeys, [key]);
+          expect((await store.read(key)).single['delivery'], 'unconfirmed');
+        },
+      );
+
+      test('a changed streaming predecessor preserves shared and chat-only run order', () async {
+        final shared = await launch(share: true);
+        await finish('shared');
+        final local = await launch(share: false);
+        await finish('private');
+        final text = (manager.sentPrompts.single.single as AcpTextContent).text;
+        registry.disposeSession(key);
+        await registry.restore(key);
+        final replay = [
+          base.first,
+          const AcpAssistantMessageEntry(
+            id: 'msg-1',
+            markdown: 'first reply completed',
+          ),
+          AcpUserPromptEntry(id: 'echo', parts: [AcpTextPart(text)]),
+          const AcpAssistantMessageEntry(id: 'reply', markdown: 'next'),
+        ];
+        final merged = mergeAcpInlineTerminals(
+          replay,
+          registry.sessionsFor(key),
+        );
+        expect(merged.map((e) => e.id), [
+          'local',
+          'msg-1',
+          shared.id,
+          local.id,
+          'reply',
+        ]);
       });
 
       test(

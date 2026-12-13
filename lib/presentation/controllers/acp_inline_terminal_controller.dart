@@ -996,19 +996,29 @@ class AcpInlineTerminalRegistry extends ChangeNotifier {
       ..notifyListeners();
     notifyListeners();
     AcpTranscriptDelivery delivery;
+    var submitted = false;
     try {
       final manager = _manager;
       if (manager == null) throw const AcpPromptNotSentException();
-      await manager.prompt(item._key!, [AcpTextContent(item._prompt)]);
+      // Session lookup can throw before the queue sees the transcript.
+      // Once accepted, an unknown failure may mean a lost response.
+      final response = manager.prompt(item._key!, [
+        AcpTextContent(item._prompt),
+      ], onQueued: (_) => submitted = true);
+      submitted = true;
+      await response;
       delivery = AcpTranscriptDelivery.sent;
     } on Object catch (error) {
       if (error is AcpPromptReturnedException) error.claim();
       delivery = switch (error) {
-        AcpPromptStaysQueuedException() => AcpTranscriptDelivery.sending,
+        // The host owns the queued turn now. No further acknowledgement
+        // will arrive on this future, and retrying might send it twice.
+        AcpPromptStaysQueuedException() => AcpTranscriptDelivery.unconfirmed,
         AcpInputHeldElsewhereException(delivered: true) ||
         AcpPromptFailedMidTurnException() => AcpTranscriptDelivery.sent,
         AcpInputHeldElsewhereException(delivery: AcpInputDelivery.notSent) =>
           AcpTranscriptDelivery.failed,
+        _ when !submitted => AcpTranscriptDelivery.failed,
         _ =>
           classifyAcpPromptFailure(error) == AcpPromptFailure.refused
               ? AcpTranscriptDelivery.failed
@@ -1288,6 +1298,7 @@ List<AcpTimelineEntry> mergeAcpInlineTerminals(
   final echoes = <String>{};
   final leading = <AcpInlineTerminalEntry>[];
   final afterAnchor = <String, List<AcpInlineTerminalEntry>>{};
+  var lastPosition = -1;
 
   for (final terminal in terminals) {
     final entry = terminal.toTimelineEntry();
@@ -1315,11 +1326,18 @@ List<AcpTimelineEntry> mergeAcpInlineTerminals(
     if (anchor == null && index != null && conversation.isNotEmpty) {
       anchor = conversation[index.clamp(0, conversation.length - 1)].id;
     }
-    if (anchor == null || !positions.containsKey(anchor)) {
+    // A streaming predecessor can change before replay. A later local run
+    // using its old ordinal must never jump above a run placed by its echo.
+    final position = positions[anchor] ?? -1;
+    if (position > lastPosition) lastPosition = position;
+    if (lastPosition < 0) {
       leading.add(entry);
     } else {
       afterAnchor
-          .putIfAbsent(anchor, () => <AcpInlineTerminalEntry>[])
+          .putIfAbsent(
+            conversation[lastPosition].id,
+            () => <AcpInlineTerminalEntry>[],
+          )
           .add(entry);
     }
   }
