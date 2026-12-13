@@ -71,6 +71,18 @@ bool attentionSurfaceVisible(BuildContext context) =>
     TickerMode.valuesOf(context).enabled &&
     (ModalRoute.isCurrentOf(context) ?? true);
 
+// Request-scoped questions are mirrored across forks and have no child owner.
+Iterable<String> _decisionSessions(
+  AcpSessionState session,
+  AttentionReason kind,
+) => kind == AttentionReason.permission
+    ? session.pendingPermissions.map((p) => p.sessionId)
+    : session.pendingElicitations
+          .map((e) => e.request.scope.sessionId)
+          .whereType<String>();
+
+typedef _ChildDecision = (AcpSessionKey, AttentionReason, String);
+
 /// Bridges reported by one connected host.
 @immutable
 final class HostBridges {
@@ -79,9 +91,17 @@ final class HostBridges {
     required this.connectionId,
     required Iterable<MonkeyMuxAcpBridgeMetadata> bridges,
     this.generation = 0,
-  }) : byId = Map.unmodifiable({
+    Iterable<(AcpSessionKey, AttentionReason, String)> childDecisions =
+        const [],
+  }) : _childDecisions = Set.unmodifiable(childDecisions),
+       byId = Map.unmodifiable({
          for (final bridge in bridges) bridge.id: bridge,
        });
+
+  // An idle child alone cannot prove that a report is stale. Remember only
+  // the parent, wire kind and hashed owner observed during this particular
+  // read. A later identical report without that evidence must be rechecked.
+  final Set<_ChildDecision> _childDecisions;
 
   /// Poll generation that confirmed this host. The inbox requires a fresh
   /// read on return even if another consumer kept the shared cache alive.
@@ -118,6 +138,7 @@ final class HostBridges {
       other is HostBridges &&
           generation == other.generation &&
           connectionId == other.connectionId &&
+          setEquals(_childDecisions, other._childDecisions) &&
           setEquals(
             byId.values.map(_signature).toSet(),
             other.byId.values.map(_signature).toSet(),
@@ -127,6 +148,7 @@ final class HostBridges {
   int get hashCode => Object.hash(
     connectionId,
     generation,
+    Object.hashAllUnordered(_childDecisions),
     Object.hashAllUnordered(byId.values.map(_signature)),
   );
 }
@@ -385,6 +407,20 @@ class ConnectionBridgeMetadataNotifier extends Notifier<HostBridgeMetadata> {
   bool _stillTarget(int hostId, SshSession session) =>
       ref.mounted && !_backgrounded && identical(_targets()[hostId], session);
 
+  Set<_ChildDecision> _liveChildDecisions(int hostId) => {
+    for (final session in ref.read(acpSessionManagerProvider).state.sessions)
+      if (session.key.hostId == hostId &&
+          session.isLive &&
+          session.remoteWriter == null)
+        for (final kind in const [
+          AttentionReason.permission,
+          AttentionReason.input,
+        ])
+          for (final id in _decisionSessions(session, kind))
+            if (id.isNotEmpty && id != session.key.acpSessionId)
+              (session.key, kind, MonkeyMuxAcpBridgeMetadata.sessionRef(id)),
+  };
+
   Future<void> _pollHost(
     ConnectionBridgeLister lister,
     int hostId,
@@ -393,6 +429,8 @@ class ConnectionBridgeMetadataNotifier extends Notifier<HostBridgeMetadata> {
     if (!_inFlight.add(session.connectionId)) return;
     final generation = _generation;
     try {
+      // An answer can arrive while the list is in flight.
+      final children = _liveChildDecisions(hostId);
       final bridges = await lister(session);
       // The host may have disconnected, or the app gone to the background,
       // while the list was in flight; never resurrect it.
@@ -405,6 +443,7 @@ class ConnectionBridgeMetadataNotifier extends Notifier<HostBridgeMetadata> {
           connectionId: session.connectionId,
           bridges: bridges,
           generation: generation,
+          childDecisions: children..addAll(_liveChildDecisions(hostId)),
         ),
       );
     } on Object catch (error) {
@@ -629,13 +668,14 @@ final class WaitingOnYouSnapshot {
 /// the session the bridge names, when it names its provider and session, so
 /// it can be opened: one this app does not track (another device's fork, or
 /// any session after an app restart), or a tracked one whose transport
-/// failed.
+/// failed. A null result from [recentKeys] means saved IDs are not yet
+/// available to rule out a direct match before following a child association.
 List<WaitingOnYouItem> buildWaitingOnYouItems({
   required List<AcpSessionState> sessions,
   required HostBridgeMetadata bridges,
   required Set<int> connectedHosts,
   required Map<int, String> hostLabels,
-  Iterable<AcpSessionKey> Function()? recentKeys,
+  Iterable<AcpSessionKey>? Function()? recentKeys,
   void Function(int hostId)? onUnknownOwner,
 }) {
   String hostLabel(int hostId) => hostLabels[hostId] ?? 'Host $hostId';
@@ -707,6 +747,7 @@ List<WaitingOnYouItem> buildWaitingOnYouItems({
         bridge,
         forks[bridgeKey] ?? const [],
         reason,
+        childDecisions: host._childDecisions,
         recentKeys: recentKeys,
         onUnknownOwner: () => onUnknownOwner?.call(hostId),
       );
@@ -775,7 +816,8 @@ Map<AcpSessionKey, Set<AttentionReason>> _hostRequests(
   MonkeyMuxAcpBridgeMetadata bridge,
   List<AcpSessionState> forks,
   AttentionReason reason, {
-  required Iterable<AcpSessionKey> Function()? recentKeys,
+  required Set<_ChildDecision> childDecisions,
+  required Iterable<AcpSessionKey>? Function()? recentKeys,
   required VoidCallback onUnknownOwner,
 }) {
   final provider = bridge.providerId?.trim();
@@ -793,6 +835,9 @@ Map<AcpSessionKey, Set<AttentionReason>> _hostRequests(
     for (final live in [true, false])
       for (final session in forks)
         if (session.isLive == live &&
+            (provider == null ||
+                provider.isEmpty ||
+                session.key.providerId == provider) &&
             (session.isOpenMuxWindow ||
                 session.status == AcpConnectionStatus.failed))
           session,
@@ -835,26 +880,59 @@ Map<AcpSessionKey, Set<AttentionReason>> _hostRequests(
     return reports;
   }
 
-  // Only the oldest request of each kind carries an owner reference.
-  // Consult saved navigation keys only when the live registry and default
-  // session cannot resolve that reference. Recency never implies a request.
-  AcpSessionKey? resolve(String ref) {
-    bool matches(AcpSessionKey key) =>
-        MonkeyMuxAcpBridgeMetadata.sessionRef(key.acpSessionId) == ref;
+  // A real session ID always outranks a child association, including a
+  // saved fork. Wait for that lookup before making a child route actionable.
+  ({AcpSessionKey key, bool answeredChild})? resolve(
+    String ref,
+    AttentionReason kind,
+  ) {
+    bool matches(String id) =>
+        id.isNotEmpty && MonkeyMuxAcpBridgeMetadata.sessionRef(id) == ref;
     for (final session in candidates) {
-      if (matches(session.key)) return session.key;
+      if (matches(session.key.acpSessionId)) {
+        return (key: session.key, answeredChild: false);
+      }
     }
-    if (fallback != null && matches(fallback)) return fallback;
-    return recentKeys
-        ?.call()
+    if (fallback != null && matches(fallback.acpSessionId)) {
+      return (key: fallback, answeredChild: false);
+    }
+    if (provider == null || provider.isEmpty) return null;
+    if (recentKeys != null) {
+      final saved = recentKeys();
+      if (saved == null) return null;
+      for (final key in saved) {
+        if (key.hostId == hostId &&
+            key.bridgeId == bridge.id &&
+            key.providerId == provider &&
+            matches(key.acpSessionId)) {
+          return (key: key, answeredChild: false);
+        }
+      }
+    }
+
+    // The helper normally reports the root. A request received before the
+    // child association can still name the child. Detaching clears activity
+    // but can leave its session-scoped card on the parent.
+    final parent = candidates
         .where(
-          (key) =>
-              key.hostId == hostId &&
-              key.bridgeId == bridge.id &&
-              key.providerId == provider &&
-              matches(key),
+          (session) =>
+              session.childStates.keys.any(matches) ||
+              _decisionSessions(session, kind).any(matches) ||
+              childDecisions.contains((session.key, kind, ref)),
         )
-        .firstOrNull;
+        .singleOrNull;
+    if (parent == null ||
+        parent.key.acpSessionId.isEmpty ||
+        parent.remoteWriter != null) {
+      return null;
+    }
+    if (!parent.isLive || _decisionSessions(parent, kind).any(matches)) {
+      return (key: parent.key, answeredChild: false);
+    }
+    // Only a matching live card from this read can account for an answer.
+    // Its parent may still have other cards of the same kind.
+    if (!childDecisions.contains((parent.key, kind, ref))) return null;
+    return (key: parent.key, answeredChild: true);
   }
 
   void allocate({
@@ -887,13 +965,6 @@ Map<AcpSessionKey, Set<AttentionReason>> _hostRequests(
     // A shared question can be live here while its origin is detached.
     // A session-scoped card, in contrast, cannot cover another named fork.
     if (remaining <= 0 && (shared.isNotEmpty || ownerRef == null)) return;
-    final owner = ownerRef == null ? null : resolve(ownerRef);
-    final origin = candidates.where((s) => s.key == owner).firstOrNull;
-    final mirrored =
-        origin != null &&
-        shared.isNotEmpty &&
-        keys(origin).any(shared.contains);
-
     void assign(AcpSessionKey key) {
       final session = candidates.where((s) => s.key == key).firstOrNull;
       final interactions =
@@ -908,15 +979,17 @@ Map<AcpSessionKey, Set<AttentionReason>> _hostRequests(
     // Only the oldest owner is confirmed. Even an exact count match
     // cannot tell whether another fork's request was replaced remotely.
     if (ownerRef != null) {
+      final owner = resolve(ownerRef, kind);
       if (owner == null) {
         if (remaining > 0) onUnknownOwner();
         return;
       }
-      if (!mirrored && (origin == null || !origin.isLive)) {
-        assign(owner);
-        remaining--;
-      } else if (origin.isLive && keys(origin).isEmpty) {
+      final origin = candidates.where((s) => s.key == owner.key).firstOrNull;
+      if (origin != null && origin.isLive) {
         // The older poll can still include a locally resolved card.
+        if (owner.answeredChild || keys(origin).isEmpty) remaining--;
+      } else if (origin == null || !keys(origin).any(shared.contains)) {
+        assign(owner.key);
         remaining--;
       }
       if (remaining > 0) onUnknownOwner();
@@ -989,9 +1062,19 @@ final class AcpSessionsDigest {
                 ? session.lastActivityAt
                 : null,
           ),
-        for (final session in sessions)
+        for (final session in sessions) ...[
           for (final request in AcpRequestFocus.pending(session))
             (session.key, request, request.toolAction),
+          // A child can move without changing counts or activity. Permission
+          // anchors already include the owner, question anchors do not.
+          for (final id in session.childStates.keys) (session.key, id),
+          for (final question in session.pendingElicitations)
+            (
+              session.key,
+              question.requestKey,
+              question.request.scope.sessionId,
+            ),
+        ],
       ]);
 
   /// Digest of open MonkeyMux native windows on [hostId] for home connection
@@ -1223,8 +1306,7 @@ final waitingOnYouProvider = Provider.autoDispose<WaitingOnYouSnapshot>((ref) {
   final hosts = ref.watch(allHostsProvider).asData?.value ?? const <Host>[];
   final hostLabels = {for (final host in hosts) host.id: host.label};
   final unavailable = <int, String>{};
-  late final recentKeys =
-      ref.watch(_recentInboxKeys).asData?.value ?? const <AcpSessionKey>[];
+  late final recentKeys = ref.watch(_recentInboxKeys).asData?.value;
   final native = buildWaitingOnYouItems(
     sessions: sessions,
     bridges: bridges,

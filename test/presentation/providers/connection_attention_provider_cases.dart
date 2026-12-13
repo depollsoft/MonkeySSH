@@ -147,11 +147,12 @@ MonkeyMuxAcpBridgeMetadata _bridge({
 AcpPendingPermission _permission(
   DateTime at, {
   String key = 'r1',
+  String sessionId = 'session-1',
   bool interaction = false,
 }) => AcpPendingPermission(
   requestKey: key,
   isInteraction: interaction,
-  sessionId: 'session-1',
+  sessionId: sessionId,
   toolCallId: 't1',
   options: const [],
   requestedAt: at,
@@ -472,6 +473,285 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
           connectedHosts: const {1},
           hostLabels: const {},
         );
+
+        group('child owners', () {
+          const child = (
+            status: 'idle',
+            title: null,
+            description: null,
+            canCancel: false,
+            stopping: false,
+          );
+          final ref = MonkeyMuxAcpBridgeMetadata.sessionRef('child');
+          final parent = fakeAcpSession().copyWith(
+            childStates: {'child': child},
+          );
+          final detached = parent.copyWith(
+            status: AcpConnectionStatus.detached,
+            attached: false,
+          );
+          final sibling = fakeAcpSession(
+            key: fakeAcpKey(acpSessionId: 'fork'),
+            status: AcpConnectionStatus.detached,
+          );
+
+          AcpSessionState withCard(
+            AcpSessionState session,
+            bool question, {
+            String id = 'child',
+          }) => question
+              ? session.copyWith(
+                  pendingElicitations: [
+                    AcpSessionElicitation(
+                      requestKey: 'ask',
+                      requestedAt: DateTime(2026),
+                      request: AcpFormElicitation(
+                        scope: AcpElicitationScope.session(id),
+                        message: 'Choose',
+                        schema: AcpElicitationSchema(fields: const []),
+                      ),
+                    ),
+                  ],
+                )
+              : session.copyWith(
+                  pendingPermissions: [
+                    _permission(DateTime(2026), sessionId: id),
+                  ],
+                );
+
+          MonkeyMuxAcpBridgeMetadata report(bool question, {int count = 1}) =>
+              _bridge(
+                sessionId: 'fork',
+                pending: count,
+                permissions: question ? 0 : count,
+                inputs: question ? count : 0,
+                permissionRef: question ? null : ref,
+                inputRef: question ? ref : null,
+              );
+
+          for (final question in [false, true]) {
+            final kind = question ? 'question' : 'permission';
+            test('answering a live child $kind clears the old poll only', () {
+              fakeAsync((async) {
+                final pending = withCard(parent, question);
+                final manager = FakeAcpSessionManager(
+                  sessions: [pending, sibling],
+                );
+                var calls = 0;
+                final container = _container(
+                  sessions: _Sessions([_session(connectionId: 10, hostId: 1)]),
+                  manager: manager,
+                  lister: (_) async {
+                    calls++;
+                    return [report(question)];
+                  },
+                );
+                final inbox = container.listen(waitingOnYouProvider, (_, _) {});
+                async.elapse(Duration.zero);
+                expect(
+                  (inbox.read().items.single as WaitingOnYouItem).request,
+                  AcpRequestFocus.pending(pending).single,
+                );
+                expect(inbox.read().unavailable, isEmpty);
+                manager.emit(
+                  AcpSessionManagerState(sessions: [parent, sibling]),
+                );
+                async.elapse(Duration.zero);
+                expect(inbox.read().items, isEmpty);
+                expect(inbox.read().unavailable, isEmpty);
+                expect(calls, 1);
+
+                // A fresh poll may represent another request even when every
+                // wire field matches. An idle child alone cannot dismiss it.
+                async.elapse(connectionAttentionPollInterval);
+                expect(calls, 2);
+                expect(inbox.read().unavailable, [
+                  'Host 1 · requests unverified',
+                ]);
+                inbox.close();
+                container.dispose();
+                unawaited(manager.dispose());
+              });
+            });
+
+            test('a detached child $kind routes only to its known parent', () {
+              for (final owner in [
+                detached,
+                withCard(detached.copyWith(childStates: const {}), question),
+              ]) {
+                for (final sessions in [
+                  [sibling, owner],
+                  [owner, sibling],
+                ]) {
+                  final missing = <int>[];
+                  final rows = buildWaitingOnYouItems(
+                    sessions: sessions,
+                    connectedHosts: const {1},
+                    hostLabels: const {},
+                    bridges: reporting(report(question, count: 2)),
+                    onUnknownOwner: missing.add,
+                  );
+                  final row = rows.single;
+                  expect(row.key, owner.key);
+                  expect(row.reported, isTrue);
+                  expect(row.request, isNull);
+                  expect(
+                    Uri.parse(row.chatLocation).queryParameters['s'],
+                    'session-1',
+                  );
+                  expect(
+                    row.reason,
+                    question
+                        ? AttentionReason.input
+                        : AttentionReason.permission,
+                  );
+                  expect(missing, [
+                    1,
+                  ], reason: 'Only the oldest owner is confirmed.');
+                }
+              }
+            });
+          }
+
+          test(
+            'a child answered during a read leaves other work on the parent',
+            () {
+              fakeAsync((async) {
+                final other = _permission(DateTime(2026), key: 'other');
+                final owner = parent.copyWith(pendingPermissions: [other]);
+                final pending = owner.copyWith(
+                  pendingPermissions: [
+                    ...withCard(parent, false).pendingPermissions,
+                    other,
+                  ],
+                );
+                final result = Completer<List<MonkeyMuxAcpBridgeMetadata>>();
+                final manager = FakeAcpSessionManager(sessions: [pending]);
+                final container = _container(
+                  sessions: _Sessions([_session(connectionId: 10, hostId: 1)]),
+                  manager: manager,
+                  lister: (_) => result.future,
+                );
+                final inbox = container.listen(waitingOnYouProvider, (_, _) {});
+                async.elapse(Duration.zero);
+                expect(inbox.read().items, hasLength(2));
+                manager.emit(AcpSessionManagerState(sessions: [owner]));
+                async.elapse(Duration.zero);
+                result.complete([report(false, count: 2)]);
+                async.elapse(Duration.zero);
+                expect(
+                  (inbox.read().items.single as WaitingOnYouItem).request,
+                  AcpRequestFocus.permission(other),
+                );
+                expect(inbox.read().unavailable, isEmpty);
+                inbox.close();
+                container.dispose();
+                unawaited(manager.dispose());
+              });
+            },
+          );
+
+          test('explicit session IDs outrank stale child associations', () {
+            final direct = fakeAcpKey(acpSessionId: 'child');
+            final explicit = sibling.copyWith(key: direct);
+            for (final rows in [
+              items([parent, explicit], report(false)),
+              items(
+                [parent, sibling],
+                _bridge(
+                  sessionId: 'child',
+                  pending: 1,
+                  permissions: 1,
+                  permissionRef: ref,
+                ),
+              ),
+              buildWaitingOnYouItems(
+                sessions: [detached, sibling],
+                connectedHosts: const {1},
+                hostLabels: const {},
+                bridges: reporting(report(true)),
+                recentKeys: () => [direct],
+              ),
+            ]) {
+              expect(rows.single.key, direct);
+            }
+          });
+
+          test(
+            'ambiguous and out-of-scope children leave other work intact',
+            () {
+              final other = sibling.copyWith(childStates: {'child': child});
+              final live = fakeAcpSession(
+                key: fakeAcpKey(acpSessionId: 'live'),
+                pendingPermissions: [
+                  _permission(DateTime(2026), sessionId: 'live'),
+                ],
+              );
+              for (final forks in [
+                [detached, other],
+                [other, detached],
+                [parent, other],
+                [sibling],
+                [detached.copyWith(key: fakeAcpKey(hostId: 2))],
+                [detached.copyWith(key: fakeAcpKey(bridgeId: 'other'))],
+                [detached.copyWith(key: fakeAcpKey(providerId: 'other'))],
+              ]) {
+                final missing = <int>[];
+                final rows = buildWaitingOnYouItems(
+                  sessions: [live, ...forks],
+                  connectedHosts: const {1, 2},
+                  hostLabels: const {},
+                  bridges: reporting(report(false, count: 2)),
+                  onUnknownOwner: missing.add,
+                );
+                expect(rows.single.key, live.key);
+                expect(missing, [1]);
+              }
+            },
+          );
+
+          test(
+            'a change of child identity invalidates the inbox without a poll',
+            () {
+              fakeAsync((async) {
+                final manager = FakeAcpSessionManager(
+                  sessions: [detached, sibling],
+                );
+                var calls = 0;
+                final container = _container(
+                  sessions: _Sessions([_session(connectionId: 10, hostId: 1)]),
+                  manager: manager,
+                  lister: (_) async {
+                    calls++;
+                    return [report(true)];
+                  },
+                );
+                final inbox = container.listen(waitingOnYouProvider, (_, _) {});
+                void check(AcpSessionState owner, {required bool known}) {
+                  manager.emit(
+                    AcpSessionManagerState(sessions: [owner, sibling]),
+                  );
+                  async.elapse(Duration.zero);
+                  expect(inbox.read().items, hasLength(known ? 1 : 0));
+                  expect(inbox.read().unavailable, hasLength(known ? 0 : 1));
+                  expect(calls, 1);
+                }
+
+                async.elapse(Duration.zero);
+                check(detached, known: true);
+                final changed = detached.copyWith(
+                  childStates: {'another': child},
+                );
+                check(changed, known: false);
+                check(withCard(changed, true), known: true);
+                check(withCard(changed, true, id: 'another'), known: false);
+                inbox.close();
+                container.dispose();
+                unawaited(manager.dispose());
+              });
+            },
+          );
+        });
 
         test(
           'a live mirrored question exhausts the report before owner lookup',
