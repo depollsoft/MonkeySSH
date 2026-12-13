@@ -610,6 +610,27 @@ second notification beside the status one. From 0.1.243:
   queued with what raised it (64 deep, dropped when full, and only while a
   device is registered) for the notifier goroutine.
 
+### Integrating encrypted question previews (#1209)
+
+In `deliverWithRetriesContext`, finish every blocking question lookup,
+including `pushBridgeStatus`, **before** the final `attemptTarget` check.
+Run that check immediately before **each** HTTP POST, including every retry.
+A mute, event change or registration replacement can land during the lookup.
+An earlier check cannot authorize the send.
+
+Re-read the current per-host registration for the device, host reference and
+workspace. If the target is muted, the event is disabled or the registration
+is no longer eligible, skip the entire POST, including the generic alert.
+Preserve the separate preview grant check for the exact recipient, ticket and
+public key. Without a valid grant, only an otherwise eligible generic alert
+may be sent. If any further blocking lookup is needed, repeat the final checks
+after it. Release the registration lock before network I/O.
+
+For the combined regression, apply a mute inside `pushBridgeStatus` on the
+first attempt and again in a separate case on retry after a 503. Assert that
+no POST follows the mute in either case. Also revoke only the preview grant
+during the lookup and verify that no question content is sent.
+
 ### Native agent signals
 
 The ACP bridge reports monotonic counters of permission requests, input
