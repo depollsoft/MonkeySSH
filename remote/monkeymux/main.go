@@ -6923,7 +6923,7 @@ func (s *muxServer) handleWindowOutputForWindow(target *muxWindow, windowID stri
 			}
 		}
 		paused := owner != nil && s.hiddenClientIDs[owner.id].paused
-		buildSecondary := paused || s.attachCountLocked() > 1 || window.redrawForwardingPaused
+		buildSecondary := paused || s.attachCountLocked() > 1 || window.redrawForwardingPaused || len(clipboardDelivery.packets) > 0
 		var hasQuery bool
 		secondaryForwarded, hasQuery = window.secondaryAttachOutputForLocked(forwarded, buildSecondary)
 		if !computedLeftQuery {
@@ -12465,9 +12465,16 @@ func (s *muxServer) resumePausedAttachForwarding(
 		s.pendingResizeWidth > 0 &&
 			s.pendingResizeHeight > 0 &&
 			terminalViewportTransitionSafe(window)
+	// A client may have opened a chat while the redraw was buffered.
+	// It still gets the frame, but cannot answer queries or clipboard requests.
+	var pausedClients []*attachClient
 	if s.activeID == windowID {
 		clients = make([]*attachClient, 0, len(s.attachClients))
 		for _, client := range s.attachClients {
+			if (len(queryData) > 0 || len(clipboard.packets) > 0) && s.hiddenClientIDs[client.id].paused {
+				pausedClients = append(pausedClients, client)
+				continue
+			}
 			clients = append(clients, client)
 		}
 	}
@@ -12485,6 +12492,9 @@ func (s *muxServer) resumePausedAttachForwarding(
 	primaryOutput := formatOutput(replay, buffered)
 	failoverOutput := formatOutput(replay, failoverBuffered)
 	secondaryOutput := formatOutput(replay, secondaryBuffered)
+	for _, client := range pausedClients {
+		client.enqueue(secondaryOutput, false)
+	}
 	var primaryClient *attachClient
 	for _, client := range clients {
 		if client.conn == primary {
@@ -13597,7 +13607,7 @@ func (s *muxServer) writeAttachOutputIfActiveForWindow(
 	clients := make([]*attachClient, 0, len(s.attachClients))
 	allClients := make([]*attachClient, 0, len(s.attachClients))
 	for _, client := range s.attachClients {
-		if len(queryData) > 0 && s.hiddenClientIDs[client.id].paused {
+		if (len(queryData) > 0 || len(clipboard.packets) > 0) && s.hiddenClientIDs[client.id].paused {
 			if client.sequence <= maxAttachSequence && len(secondaryData) > 0 &&
 				!client.suppressesReplayedOutput(windowID, outputGeneration) {
 				client.enqueue(secondaryData, false)
