@@ -15,8 +15,9 @@ import 'settings_service.dart';
 const kAcpInlineTranscriptLimit = 20;
 
 /// Each run has its own row so a checkpoint doesn't rewrite old scrollback.
-/// A provider session can return on a different bridge after window recovery.
-/// Until setup assigns an id, the registry keeps the run in memory.
+/// A window's full ACP key includes its bridge. Independent agent profiles
+/// can reuse a session id on the same host, so neither reads nor deletions
+/// may match on the provider session id alone.
 class AcpInlineTranscriptStore {
   /// Creates an encrypted transcript store.
   AcpInlineTranscriptStore(this._settings, this._secrets);
@@ -28,8 +29,7 @@ class AcpInlineTranscriptStore {
   static const _prefix = SettingKeys.acpInlineTranscriptPrefix;
   static const _maxRuns = 200;
 
-  String _sessionPrefix(AcpSessionKey key) =>
-      '$_prefix${jsonEncode([key.hostId, key.providerId, key.acpSessionId])}:';
+  String _sessionPrefix(AcpSessionKey key) => '$_prefix${key.value}:';
 
   /// Reads this session's runs in launch order, skipping damaged records.
   Future<List<Map<String, Object?>>> read(AcpSessionKey key) =>

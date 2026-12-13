@@ -453,10 +453,13 @@ class AcpInlineTerminalSession extends ChangeNotifier {
 
   // Rebuild only the viewports the user actually scrolls into.
   Terminal _createTerminal() {
-    final view = Terminal(maxLines: 2000);
-    if (_start == null) {
+    // Even a one-column reflow can keep every character of the bounded
+    // snapshot. Leave the live scrollback budget as room for the viewport.
+    final replay = _start == null ? _snapshot : null;
+    final view = Terminal(maxLines: 2000 + (replay?.length ?? 0));
+    if (replay != null) {
       view
-        ..write(_snapshot!.replaceAll('\n', '\r\n'))
+        ..write(replay.replaceAll('\n', '\r\n'))
         ..setCursorVisibleMode(false);
     } else {
       view.onOutput = _sendText;
@@ -1080,13 +1083,12 @@ class AcpInlineTerminalRegistry extends ChangeNotifier {
 
   /// Moves inline terminals from a temporary setup key [from] to [to].
   void rekey(AcpSessionKey from, AcpSessionKey to) {
-    // A new conversation on the same screen must never receive an older
-    // command's output. Only setup and same-session bridge changes follow.
-    if (from == to ||
-        from.host != to.host ||
-        from.provider != to.provider ||
-        (from.acpSessionId.isNotEmpty &&
-            from.acpSessionId != to.acpSessionId)) {
+    // Only a provisional key becoming named on its own bridge can carry
+    // live terminals (and their pending sends) into another key.
+    if (from.acpSessionId.isNotEmpty ||
+        to.acpSessionId.isEmpty ||
+        from.bridge != to.bridge ||
+        from.provider != to.provider) {
       return;
     }
     _opened.remove(from.value);
@@ -1094,7 +1096,7 @@ class AcpInlineTerminalRegistry extends ChangeNotifier {
     if (moved == null || moved.isEmpty) return;
     for (final item in moved) {
       item._key = to;
-      if (from.acpSessionId.isEmpty) _save(item);
+      _save(item);
     }
     final target = _bySession.putIfAbsent(
       to.value,
@@ -1242,7 +1244,7 @@ String _signature(AcpTimelineEntry entry) => _signatures[entry] ??= () {
       .toString();
 }();
 
-String? _resolveAnchor(
+String? _matchedAnchor(
   AcpInlineTerminalSession terminal,
   List<AcpTimelineEntry> conversation,
 ) {
@@ -1266,7 +1268,7 @@ String? _resolveAnchor(
       return conversation[after].id;
     }
   }
-  return conversation[nearest].id;
+  return null;
 }
 
 /// Interleaves [terminals] into [baseEntries] right after each terminal's
@@ -1289,7 +1291,7 @@ List<AcpTimelineEntry> mergeAcpInlineTerminals(
 
   for (final terminal in terminals) {
     final entry = terminal.toTimelineEntry();
-    final anchor = _resolveAnchor(terminal, conversation);
+    var anchor = _matchedAnchor(terminal, conversation);
     // The card already shows the complete prompt. Leave queued prompts in
     // place so their edit/cancel controls continue to work.
     if (terminal.sendToAgent &&
@@ -1300,9 +1302,18 @@ List<AcpTimelineEntry> mergeAcpInlineTerminals(
         if (row case AcpUserPromptEntry(parts: [AcpTextPart(:final text)])
             when text == prompt && !echoes.contains(row.id)) {
           echoes.add(row.id);
+          // If replay dropped the predecessor, the echo itself is a better
+          // insertion point than an ordinal from a longer history.
+          if (terminal.anchorEntryId != null) anchor ??= row.id;
           break;
         }
       }
+    }
+    // Only approximate placement after matching. An old ordinal can now
+    // point at or past the very echo we need to fold into this card.
+    final index = terminal._anchorIndex;
+    if (anchor == null && index != null && conversation.isNotEmpty) {
+      anchor = conversation[index.clamp(0, conversation.length - 1)].id;
     }
     if (anchor == null || !positions.containsKey(anchor)) {
       leading.add(entry);

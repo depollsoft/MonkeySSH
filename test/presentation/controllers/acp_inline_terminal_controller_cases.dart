@@ -349,7 +349,7 @@ void registerPresentationControllersAcpInlineTerminalControllerTests() {
       }
 
       test(
-        'restores encrypted runs in launch order across a bridge replacement '
+        'restores encrypted runs in launch order when the same window reopens '
         'and folds only the matching dispatched echo',
         () async {
           final shared = await launch(share: true);
@@ -372,15 +372,9 @@ void registerPresentationControllersAcpInlineTerminalControllerTests() {
           registry.dispose();
           store = AcpInlineTranscriptStore(settings, secrets);
           registry = open();
-          final next = AcpSessionKey.of(
-            hostId: key.hostId,
-            providerId: key.providerId,
-            bridgeId: 'replacement',
-            acpSessionId: key.acpSessionId,
-          );
-          await registry.restore(next);
-          await registry.restore(next);
-          final runs = registry.sessionsFor(next);
+          await registry.restore(key);
+          await registry.restore(key);
+          final runs = registry.sessionsFor(key);
           expect(runs.map((item) => item.id), [shared.id, local.id]);
           expect(runs.first.exitCode, 7);
           expect(runs.first.delivery, AcpTranscriptDelivery.sent);
@@ -439,6 +433,91 @@ void registerPresentationControllersAcpInlineTerminalControllerTests() {
           );
         },
       );
+
+      test(
+        'bridges reusing a session id keep reads and deletions independent',
+        () async {
+          final other = AcpSessionKey.of(
+            hostId: key.hostId,
+            providerId: key.providerId,
+            bridgeId: 'independent',
+            acpSessionId: key.acpSessionId,
+          );
+          await launch(share: false);
+          await finish('first private output');
+          expect(await store.read(other), isEmpty);
+          registry.rekey(key, other);
+          expect(registry.sessionsFor(other), isEmpty);
+          await launch(share: false, session: other);
+          await finish('other private output');
+          registry.dispose();
+          registry = open();
+          await registry.restore(other);
+          expect(
+            registry.sessionsFor(other).single.plainTextSnapshot(),
+            'other private output',
+          );
+          await registry.forgetSession(other);
+          await registry.restore(key);
+          expect(
+            registry.sessionsFor(key).single.plainTextSnapshot(),
+            'first private output',
+          );
+          expect(await store.read(other), isEmpty);
+        },
+      );
+
+      test(
+        'a restored viewport retains the whole snapshot through narrow reflow',
+        () async {
+          final live = await launch(share: false);
+          expect(live.terminal.maxLines, 2000);
+          final lines = List.generate(1500, (i) => 'row-$i'.padRight(42, 'x'));
+          await finish(lines.join('\r\n'));
+          registry.disposeSession(key);
+          await registry.restore(key);
+          final view = registry.sessionsFor(key).single.terminal
+            ..resize(30, 14);
+          // Inspect real rendered rows, not the separate copy/search snapshot.
+          expect(view.buffer.lines[0].getText(), startsWith('row-0x'));
+          expect(view.buffer.lines.length, greaterThanOrEqualTo(3000));
+          view.resize(80, 14);
+          expect(view.buffer.lines[0].getText(), lines.first);
+          expect(view.buffer.lines[1499].getText(), lines.last);
+        },
+      );
+
+      test('missing anchor folds one dispatched echo even before the fallback '
+          'position, leaving repeated and queued prompts visible', () async {
+        final run = await launch(share: true);
+        await finish('result');
+        final text = (manager.sentPrompts.single.single as AcpTextContent).text;
+        registry.disposeSession(key);
+        await registry.restore(key);
+        final runs = registry.sessionsFor(key);
+        AcpUserPromptEntry prompt(String id, {bool queued = false}) =>
+            AcpUserPromptEntry(
+              id: id,
+              parts: [AcpTextPart(text)],
+              queued: queued,
+            );
+        expect(
+          mergeAcpInlineTerminals([prompt('echo')], runs).map((e) => e.id),
+          [run.id],
+        );
+        final replay = [
+          prompt('echo'),
+          const AcpAssistantMessageEntry(id: 'reply', markdown: 'got it'),
+          prompt('repeated'),
+          prompt('waiting', queued: true),
+        ];
+        expect(mergeAcpInlineTerminals(replay, runs).map((e) => e.id), [
+          run.id,
+          'reply',
+          'repeated',
+          'waiting',
+        ]);
+      });
 
       test(
         'interrupted commands reopen inert with their last checkpoint',
