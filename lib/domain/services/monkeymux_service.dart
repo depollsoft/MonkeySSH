@@ -357,6 +357,66 @@ String _attachExecutable(String path, {required bool windows}) {
       '${shellEscapePosix(path)} ${shellEscapePosix(current)}';
 }
 
+/// Display metadata for a saved terminal window.
+typedef MonkeyMuxRecoveryWindow = ({
+  String name,
+  bool active,
+  AgentLaunchTool? tool,
+});
+
+/// A preview of the window names in their saved order. Paths, agent session
+/// IDs and commands stay on the host.
+typedef MonkeyMuxRecoveryOffer = ({
+  String token,
+  int windows,
+  int agents,
+  List<MonkeyMuxRecoveryWindow> preview,
+});
+
+MonkeyMuxRecoveryOffer? _parseRecoveryOffer(String line) {
+  if (!line.startsWith('{')) return null;
+  try {
+    if (jsonDecode(line)
+        case {
+          'token': final String token,
+          'windows': final int count,
+          'agents': final int agents,
+          'preview': final List<Object?> rows,
+        }
+        when _recoveryToken.hasMatch(token) &&
+            count > 0 &&
+            agents >= 0 &&
+            agents <= count &&
+            rows.length == count) {
+      final preview = <MonkeyMuxRecoveryWindow>[];
+      for (final row in rows) {
+        if (row case {
+          'name': final String name,
+          'active': final bool active,
+          'tool': final String tool,
+        }) {
+          preview.add((
+            name: name,
+            active: active,
+            tool: _agentToolFromMonkeyMuxMetadata(tool),
+          ));
+        } else {
+          return null;
+        }
+      }
+      return (token: token, windows: count, agents: agents, preview: preview);
+    }
+  } on FormatException {
+    // A login banner can precede the helper's JSON.
+  }
+  return null;
+}
+
+/// A decision applies only to the snapshot the user saw.
+typedef MonkeyMuxRecoveryChoice = ({String token, bool restore});
+
+final _recoveryToken = RegExp(r'^[a-f0-9]{24}$');
+
 /// Builds the foreground attach command for an installed MonkeyMux helper.
 String buildMonkeyMuxAttachCommand({
   required String executablePath,
@@ -374,8 +434,13 @@ String buildMonkeyMuxAttachCommand({
   bool? orchestratorMcp,
   bool clipViewport = false,
   bool existingOnly = false,
+  MonkeyMuxRecoveryChoice? recovery,
   bool windows = false,
 }) {
+  if (recovery != null &&
+      (existingOnly || !_recoveryToken.hasMatch(recovery.token))) {
+    throw const FormatException('Invalid MonkeyMux recovery choice');
+  }
   final themeHint = terminalThemeReports?.trim();
   final capabilityHint = terminalCapabilityReports?.trim();
   final parts = <String>[
@@ -388,6 +453,10 @@ String buildMonkeyMuxAttachCommand({
     ],
     if (clipViewport) '--clip-viewport',
     if (existingOnly) '--existing',
+    if (recovery != null) ...[
+      '--recovery',
+      "${recovery.restore ? 'restore' : 'fresh'}-${recovery.token}",
+    ],
     if (terminalColumns != null && terminalColumns > 0)
       '--width $terminalColumns',
     if (terminalRows != null && terminalRows > 0) '--height $terminalRows',
@@ -2781,6 +2850,38 @@ class MonkeyMuxService
       );
       return null;
     }
+  }
+
+  /// Checks for saved windows after the live-server probe found no session.
+  Future<MonkeyMuxRecoveryOffer?> recoveryOffer(
+    SshSession session,
+    MonkeyMuxInstallation installation,
+    String sessionName,
+  ) async {
+    final version = _parseMonkeyMuxSemver(installation.version);
+    if (version == null || _compareMonkeyMuxSemver(version, (0, 1, 316)) < 0) {
+      return null;
+    }
+    final windows = installation.isWindows;
+    final command =
+        '${_monkeyMuxQuoteArg(installation.executablePath, windows: windows)} '
+        'recovery-info ${_monkeyMuxQuoteArg(sessionName, windows: windows)}';
+    // Only an explicit null means it is safe to start fresh. A banner,
+    // malformed output, or a lost channel says nothing about saved windows.
+    return session.runQueuedExec(
+      () => _readHelperLines<MonkeyMuxRecoveryOffer>(
+        session,
+        command,
+        operation: 'recovery_info',
+        onLine: (line) {
+          final offer = _parseRecoveryOffer(line);
+          return (done: offer != null || line == 'null', value: offer);
+        },
+        onIncomplete: () => throw const MonkeyMuxInstallException(
+          'Could not check for saved MonkeyMux windows.',
+        ),
+      ),
+    );
   }
 
   /// Returns the version the installed helper binary reports for itself.

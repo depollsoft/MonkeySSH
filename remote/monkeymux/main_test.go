@@ -9648,7 +9648,7 @@ func TestNativeAcpUpgradeHandoffClosesOnlyTerminalWindows(t *testing.T) {
 				serverDone <- err
 				return
 			}
-			if request.Type != "close_window" || request.WindowID != expectedID {
+			if request.Type != "close_window" || request.WindowID != expectedID || !request.KeepRecovery {
 				serverDone <- fmt.Errorf("handoff request = %#v, want close %s", request, expectedID)
 				return
 			}

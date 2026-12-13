@@ -17,7 +17,7 @@ directory to `PATH` once if the host does not already include it:
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-Running `monkeymux` with no arguments creates `main` when nothing is running,
+Running `monkeymux` with no arguments creates `main` when no workspaces exist,
 attaches immediately when there is one workspace, or shows a numbered chooser
 when several workspaces are available.
 
@@ -47,6 +47,37 @@ window becomes primary, and MonkeyMux resizes the shared PTY to that client's
 viewport. Other clients stay attached and follow the same window; interacting
 with one immediately makes its screen size authoritative. A stalled client is
 disconnected instead of blocking the others.
+
+### Restore windows after a reboot
+
+When a host reboots or the helper stops unexpectedly, reconnect to the same
+workspace in MonkeySSH or run `monkeymux attach work` on the host. With no live
+workspaces, interactive `monkeymux` also finds saved workspaces by name. Check the
+preview for the last active window. With more than four windows, tap **Show all**
+or type `all` at the CLI prompt to see every name in order. Choose **Restore**
+or **Start fresh**.
+Closing the last window or using `kill-workspace` clears the saved workspace.
+Reattaching to a live server leaves it running.
+
+Restore reopens the windows in order with their names, IDs, pins, last reported
+directories and active selection. It restarts recognized CLI agents with their
+normal permissions and tries to resume known exact conversation IDs. Native
+chat bridges and other programs come back as shells. Running processes and
+scrollback do not survive a reboot.
+
+Each server checks the layout once a second and saves changes atomically in a
+private file under `~/.monkeyssh/state/workspaces/`. After a sudden power loss
+the most recent second of changes may be missing. The file excludes terminal
+output, command lines, environment variables and program-supplied resume commands.
+
+For a client without a terminal prompt, `monkeymux recovery-info work` returns
+`null` or a JSON summary with a snapshot token, window and agent counts, and
+the window names with their active state and agent type. Pass the
+choice to `attach --recovery restore-TOKEN work` or
+`attach --recovery fresh-TOKEN work`. A changed snapshot requires a new
+decision. Quiet and noninteractive attaches never prompt. If a saved workspace
+exists, they leave it untouched and fail without a decision. `--existing`
+always requires a live workspace. Explicit `new-workspace` starts fresh.
 
 ### Downgrade the signed Mac helper
 
