@@ -212,6 +212,7 @@ class MonkeyMuxPushControlResult {
     this.unsupported = false,
     this.result,
     this.events,
+    this.testTarget,
   });
 
   /// Whether the helper accepted the operation.
@@ -226,6 +227,9 @@ class MonkeyMuxPushControlResult {
   /// On `push_registered`, the event categories the helper will send. Null
   /// from a helper that ignores them (before 0.1.233) and sends everything.
   final List<String>? events;
+
+  /// Digest of the exact registration checked, absent on legacy helpers.
+  final String? testTarget;
 }
 
 /// Version metadata for an already-running MonkeyMux server.
@@ -2814,6 +2818,15 @@ class MonkeyMuxService
       ok: true,
       result: response.pushResult,
       events: response.pushEvents,
+      testTarget: switch ((command['type'], response.type, response.status)) {
+        ('push_register', 'push_registered', 'ok') ||
+        (
+          'push_test_targeted',
+          'push_test_result',
+          'ok',
+        ) => response.pushTestTarget,
+        _ => null,
+      },
     );
   }
 
@@ -4800,6 +4813,7 @@ class _MonkeyMuxControlResponse {
     this.imagesAcknowledged = false,
     this.focusChanged = false,
     this.pushResult,
+    this.pushTestTarget,
     this.pushEvents,
     this.stream,
     this.bytes,
@@ -4856,6 +4870,11 @@ class _MonkeyMuxControlResponse {
           {'result': final String result} => result,
           _ => null,
         },
+        pushTestTarget: switch (json['push']) {
+          {'testTarget': final String digest} when digest.length == 32 =>
+            digest,
+          _ => null,
+        },
         pushEvents: switch (json['push']) {
           {'events': final List<Object?> events} =>
             events.whereType<String>().toList(growable: false),
@@ -4903,6 +4922,7 @@ class _MonkeyMuxControlResponse {
   final bool imagesAcknowledged;
   final bool focusChanged;
   final String? pushResult;
+  final String? pushTestTarget;
   final List<String>? pushEvents;
   final String? stream;
   final int? bytes;
@@ -4941,6 +4961,7 @@ class _MonkeyMuxControlResponse {
     imagesAcknowledged: imagesAcknowledged,
     focusChanged: focusChanged,
     pushResult: pushResult,
+    pushTestTarget: pushTestTarget,
     pushEvents: pushEvents,
     stream: stream,
     bytes: bytes,

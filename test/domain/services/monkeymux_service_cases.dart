@@ -3228,13 +3228,14 @@ exit 17
     group('MonkeyMux push control', () {
       setUpAll(() => registerFallbackValue(Uint8List(0)));
 
-      test('an older helper is unsupported, except for an unregister, which '
-          'stays pending', () async {
+      test('only matching push replies acknowledge a targeted test and '
+          'older helpers keep unregister pending', () async {
         final client = MockSshClient();
         final installer = _MockMonkeyMuxInstaller();
         final session = _buildSession(client);
         final outputs = <StreamController<Uint8List>>[];
         late String Function(Object? type) helperError;
+        Map<String, Object?>? success;
         // Each command runs in its own one-shot exec.
         SSHSession answeringControl() {
           final output = StreamController<Uint8List>();
@@ -3246,9 +3247,12 @@ exit 17
                 jsonDecode(utf8.decode(data)) as Map<String, Object?>;
             final response = jsonEncode({
               'id': request['id'],
-              'type': 'error',
-              'status': 'error',
-              'error': helperError(request['type']),
+              ...?success,
+              if (success == null) ...{
+                'type': 'error',
+                'status': 'error',
+                'error': helperError(request['type']),
+              },
             });
             scheduleMicrotask(
               () => output.add(Uint8List.fromList(utf8.encode('$response\n'))),
@@ -3276,6 +3280,26 @@ exit 17
           }
         });
 
+        const digest = '16eb81459f6652d118873a16034f23fb';
+        for (final (command, reply, value, expected) in [
+          ('push_register', 'push_registered', digest, digest),
+          ('push_test_targeted', 'push_test_result', digest, digest),
+          ('push_test_targeted', 'push_registered', digest, null),
+          ('push_register', 'push_test_result', digest, null),
+          ('push_test_targeted', 'push_test_result', 'malformed', null),
+          ('push_test_targeted', 'push_test_result', null, null),
+        ]) {
+          success = {
+            'type': reply,
+            'status': 'ok',
+            'push': {'result': 'sent', 'testTarget': ?value},
+          };
+          final result = await service.runPushControl(session, 'work', {
+            'type': command,
+          });
+          expect(result.testTarget, expected);
+        }
+        success = null;
         // A helper older than the registration file, then one without push.
         for (final error in <String Function(Object? type)>[
           (_) => 'push registrations were written by a newer MonkeyMux',

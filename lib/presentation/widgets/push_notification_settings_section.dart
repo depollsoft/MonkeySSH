@@ -265,8 +265,8 @@ String pushTestOutcomeMessage(PushTestOutcome outcome) => switch (outcome) {
     'Connect to a host that uses MonkeyMux, then try again.',
   PushTestOutcome.noEnabledHost =>
     'Push is off for every connected host. Turn one on, then try again.',
-  PushTestOutcome.hostNeedsUpdate =>
-    'Update MonkeyMux on this host to test this device’s registration.',
+  PushTestOutcome.hostNeedsUpdate => 'Update MonkeyMux on the connected host, then reconnect to test notifications.',
+  PushTestOutcome.targetUnverified => 'Could not verify the test destination. Reconnect to MonkeyMux before trying again.',
   PushTestOutcome.rateLimited =>
     'Too many notifications recently. Try again in a few minutes.',
   PushTestOutcome.registrationRejected =>

@@ -461,16 +461,26 @@ The helper advertises the `push-v1` capability. Push fields travel in a nested
   registration; without one it removes every registration of the device. It
   answers `push_unregistered`.
 - `push_presence` answers `push_presence_ack`.
-- `push_test_targeted` answers `push_test_result` with `{"push":{"result":"<result>"}}`.
+- `push_test_targeted` answers `push_test_result` with
+  `{"push":{"result":"<result>","testTarget":"<digest>"}}` for a valid selector.
   Results are `sent`, `not_registered`, `bad_ticket`, `unregistered`,
   `rate_limited`, `capped` or `failed`. `sent` means the relay accepted the
   submission. Receipt on the device remains unconfirmed.
-  Since 0.1.317, the helper tests the named registration in this workspace.
-  `ticketHash` is the first 16 bytes of SHA-256 of the ticket, in lowercase
-  hex. A mismatched or partial selector returns `not_registered` before
-  sending. Older clients still use `push_test`, which selects the newest
-  registration for that device. Older helpers reject the new command, so
-  the app asks for a helper update instead of guessing which alias was tested.
+  Starting with 0.1.321, the helper acknowledges the exact test selector
+  in `push.testTarget` on both `push_registered` and `push_test_result`.
+  Write `H(s)` for the first 16 bytes of SHA-256 of the UTF-8 string `s`,
+  encoded as lowercase hex. The ticket selector is `ticketHash = H(ticket)`.
+  The acknowledgment is
+  `H("push-test-v1\n" + session + "\n" + deviceId + "\n" + hostRef + "\n" + ticketHash)`,
+  using the helper's workspace name and LF separators. The app compares it
+  locally. Neither the digest nor the saved label belongs in diagnostics.
+
+  The helper checks the selector and builds the test from one snapshot.
+  A valid selector with no matching registration yields `not_registered`
+  and acknowledges the lookup only. The app skips helpers that did not
+  acknowledge the registration. An absent or mismatched test acknowledgment cannot name a
+  host, trigger a retry or invalidate a ticket. The legacy `push_test`
+  remains available to older clients and is never a fallback for this app.
   The app selects an acknowledged link after sync. On `not_registered`
   it syncs once more and reselects a link for the same saved host. A
   refusal of the current ticket requests renewal under the usual backoff.

@@ -569,7 +569,11 @@ func TestPushRetriesServerErrorsTwice(t *testing.T) {
 func TestPushTestUsesOnlyTheRequestedHostAndTicket(t *testing.T) {
 	h := newPushTestHarness(t)
 	phone := newPushTestDevice(t, 1)
-	h.register(t, phone)
+	registered := h.control(t, pushTestRegisterRequest(phone))
+	target := pushTestTarget("work", phone.id, phone.record.HostRef, pushTicketHash(phone.record.Ticket))
+	if target != "16eb81459f6652d118873a16034f23fb" || registered.Push == nil || registered.Push.TestTarget != target {
+		t.Fatal("registration did not acknowledge its test target")
+	}
 	alias := phone
 	alias.record.HostRef = "another"
 	h.clock.Advance(time.Second)
@@ -579,6 +583,15 @@ func TestPushTestUsesOnlyTheRequestedHostAndTicket(t *testing.T) {
 		result := h.control(t, controlMessage{Type: "push_test_targeted", Push: &pushControlRequest{
 			DeviceID: phone.id, HostRef: ref, TicketHash: hash,
 		}})
+		if result.Push == nil {
+			t.Fatal("missing test response")
+		}
+		if ref == phone.record.HostRef && hash != "" && result.Push.TestTarget != target {
+			t.Fatal("test did not acknowledge the checked target")
+		}
+		if (ref == "" || hash == "") && result.Push.TestTarget != "" {
+			t.Fatal("acknowledged a partial selector")
+		}
 		return result.Push.Result
 	}
 	hash := pushTicketHash(phone.record.Ticket)
@@ -597,12 +610,20 @@ func TestPushTestUsesOnlyTheRequestedHostAndTicket(t *testing.T) {
 		t.Fatal("a newer alias captured the selected host's test")
 	}
 	legacy := h.control(t, controlMessage{Type: "push_test", Push: &pushControlRequest{DeviceID: phone.id}})
-	if legacy.Push.Result != pushResultSent {
+	if legacy.Push.Result != pushResultSent || legacy.Push.TestTarget != "" {
 		t.Fatal("legacy device-only test failed")
 	}
 	body = openPushPayloadForTest(t, phone.private, h.endpoint.received()[1].Payload)
 	if json.Unmarshal(body, &event) != nil || event.HostRef != alias.record.HostRef {
 		t.Fatal("legacy test did not select the newest registration")
+	}
+	// A disabled alias is removed. A stale test for that alias must not
+	// fall through to the remaining registration for the same device.
+	if err := h.notifier.unregister(phone.id, alias.record.HostRef); err != nil {
+		t.Fatal(err)
+	}
+	if send(alias.record.HostRef, hash) != pushResultNotRegistered || len(h.endpoint.received()) != 2 {
+		t.Fatal("disabled alias posted through the remaining host")
 	}
 	phone.record.Ticket = "v1.k1.replacement"
 	h.register(t, phone)

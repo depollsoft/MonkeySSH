@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:crypto/crypto.dart' as crypto;
 import 'package:drift/native.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart' show appFlavor;
@@ -173,6 +174,10 @@ class _FakeLink implements PushHostLink {
   Completer<void>? testGate;
   Completer<void>? retryGate;
   bool legacyTest = false;
+  bool omitReplyTarget = false;
+  String? registeredTarget;
+  String? wrongTarget;
+  String? wrongRegistration;
 
   /// Answers to the next targeted tests, before [testResult].
   final testResults = <String>[];
@@ -205,6 +210,9 @@ class _FakeLink implements PushHostLink {
         unsupported: command['type'] != 'push_unregister',
       );
     }
+    final replyTarget = omitReplyTarget
+        ? null
+        : wrongTarget ?? registeredTarget;
     if (command['type'] == 'push_test_targeted') {
       if (legacyTest) {
         return const MonkeyMuxPushControlResult(ok: false, unsupported: true);
@@ -223,14 +231,22 @@ class _FakeLink implements PushHostLink {
         return MonkeyMuxPushControlResult(ok: true, result: result);
       }
       final push = command['push']! as Map<String, Object?>;
+      String digest(String value) =>
+          crypto.sha256.convert(utf8.encode(value)).toString().substring(0, 32);
+      final hash = digest(push['ticket']! as String);
+      registeredTarget = digest(
+        'push-test-v1\n$sessionName\n${push['deviceId']}\n${push['hostRef']}\n$hash',
+      );
       return MonkeyMuxPushControlResult(
         ok: true,
         result: 'registered',
+        testTarget: legacyTest ? null : wrongRegistration ?? registeredTarget,
         events: filtersEvents ? (push['events']! as List<String>) : null,
       );
     }
     return MonkeyMuxPushControlResult(
       ok: true,
+      testTarget: command['type'] == 'push_test_targeted' ? replyTarget : null,
       result: command['type'] == 'push_test_targeted'
           ? (testResults.isEmpty ? testResult : testResults.removeAt(0))
           : null,
@@ -1274,7 +1290,7 @@ void registerDomainServicesPushPushNotificationServiceTests() {
           link.testGate!.complete();
           final result = await sending;
           expect(result.outcome, PushTestOutcome.registrationChanged);
-          expect(result.hostId, 1);
+          expect(result.hostId, isNull);
           expect(other.types, isNot(contains('push_test_targeted')));
           expect(
             link.types.where((type) => type == 'push_test_targeted'),
@@ -1312,9 +1328,119 @@ void registerDomainServicesPushPushNotificationServiceTests() {
         await h.controller.enable();
         final result = await h.controller.sendTestWithResult();
         expect(result.outcome, PushTestOutcome.hostNeedsUpdate);
-        expect(result.hostId, 1);
+        expect(result.hostId, isNull);
+        expect(link.types, isNot(contains('push_test_targeted')));
         expect(link.types, isNot(contains('push_test')));
         expect(h.state.registeredHostIds, {1});
+      },
+    );
+
+    test(
+      'only a capable enabled alias can be tested on a shared workspace',
+      () async {
+        final legacy = _FakeLink(connectionId: 10, hostId: 1)
+          ..legacyTest = true;
+        final current = _FakeLink(connectionId: 11, hostId: 2);
+        h.links.addAll([legacy, current]);
+        await h.start();
+        await h.controller.enable();
+        final result = await h.controller.sendTestWithResult();
+        expect(result.outcome, PushTestOutcome.sent);
+        expect(result.hostId, 2);
+        expect(legacy.types, isNot(contains('push_test_targeted')));
+        expect(current.types.last, 'push_test_targeted');
+
+        await h.controller.setHostEnabled(2, enabled: false);
+        current.commands.clear();
+        final blocked = await h.controller.sendTestWithResult();
+        expect(blocked.outcome, PushTestOutcome.hostNeedsUpdate);
+        expect(blocked.hostId, isNull);
+        expect(current.types, isNot(contains('push_test_targeted')));
+        expect(legacy.types, isNot(contains('push_test')));
+        expect(h.gateway.ticketGeneration, 1);
+      },
+    );
+
+    test('a wrong registration acknowledgment never enables a test', () async {
+      final link = _FakeLink(connectionId: 10, hostId: 1)
+        ..wrongRegistration = '00000000000000000000000000000000';
+      h.links.add(link);
+      await h.start();
+      await h.controller.enable();
+      final result = await h.controller.sendTestWithResult();
+      expect(result.hostId, isNull);
+      expect(result.outcome, PushTestOutcome.hostNeedsUpdate);
+      expect(link.types, isNot(contains('push_test_targeted')));
+    });
+
+    test('a disabled alias or missing acknowledgment cannot attribute or repair a test', () async {
+      final active = _FakeLink(connectionId: 10, hostId: 1);
+      final disabled = _FakeLink(connectionId: 11, hostId: 2);
+      h.links.addAll([active, disabled]);
+      await h.start();
+      await h.controller.enable();
+      await h.controller.syncNow();
+      expect(active.registeredTarget, isNotNull);
+      expect(disabled.registeredTarget, isNotNull);
+      expect(active.registeredTarget, isNot(disabled.registeredTarget));
+      await h.controller.setHostEnabled(2, enabled: false);
+      active.wrongTarget = disabled.registeredTarget;
+      for (final missing in [false, true]) {
+        active.omitReplyTarget = missing;
+        for (final response in [
+          'sent',
+          'unregistered',
+          'bad_ticket',
+          'not_registered',
+        ]) {
+          active
+            ..testResult = response
+            ..commands.clear();
+          final result = await h.controller.sendTestWithResult();
+          expect(result.hostId, isNull);
+          expect(result.outcome, PushTestOutcome.targetUnverified);
+          expect(active.types, ['push_test_targeted']);
+        }
+      }
+      await pumpEventQueue();
+      expect(disabled.types, isNot(contains('push_test_targeted')));
+      expect(h.gateway.ticketGeneration, 1);
+      expect(h.gateway.calls, isNot(contains('unregisterInstallation')));
+      expect(h.state.registeredHostIds, {1});
+      h.expectLogsClean();
+      for (final event in h.logger.events) {
+        expect(event.searchableText, isNot(contains(active.registeredTarget)));
+        expect(
+          event.searchableText,
+          isNot(contains(disabled.registeredTarget)),
+        );
+      }
+    });
+
+    test(
+      'a previous ticket acknowledgment cannot reject its replacement',
+      () async {
+        final link = _FakeLink(connectionId: 10, hostId: 1);
+        h.links.add(link);
+        await h.start();
+        await h.controller.enable();
+        await h.controller.syncNow();
+        final old = link.registeredTarget;
+        h.gateway
+          ..fid = 'rotated'
+          ..registered.add('rotated');
+        await pumpEventQueue();
+        await h.controller.syncNow();
+        expect(link.registeredTarget, isNot(old));
+        link
+          ..wrongTarget = old
+          ..testResult = 'unregistered';
+        final result = await h.controller.sendTestWithResult();
+        await pumpEventQueue();
+        expect(result.hostId, isNull);
+        expect(result.outcome, PushTestOutcome.targetUnverified);
+        expect(h.gateway.ticketGeneration, 2);
+        expect(h.gateway.calls, isNot(contains('unregisterInstallation')));
       },
     );
 

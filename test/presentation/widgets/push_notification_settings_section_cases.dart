@@ -53,7 +53,10 @@ class _FakeController extends PushNotificationController {
     await testGate?.future;
     return PushTestResult(
       testOutcome,
-      hostId: testOutcome == PushTestOutcome.noConnectedHost ? null : 2,
+      hostId: switch (testOutcome) {
+        PushTestOutcome.sent || PushTestOutcome.registrationRejected => 2,
+        _ => null,
+      },
     );
   }
 }
@@ -340,6 +343,37 @@ void registerPresentationWidgetsPushNotificationSettingsSectionTests() {
       );
       expect(find.textContaining('resend automatically'), findsOneWidget);
     });
+
+    testWidgets(
+      'an unverified reply or legacy helper clears prior attribution',
+      (tester) async {
+        final controller = await _pump(
+          tester,
+          available: true,
+          state: const PushNotificationState(
+            available: true,
+            loaded: true,
+            enabled: true,
+          ),
+        );
+        final tile = find.byKey(const ValueKey('push-settings-test'));
+        await tester.tap(tile);
+        await tester.pumpAndSettle();
+        expect(find.text('Via gpu-rig'), findsOneWidget);
+        for (final outcome in [
+          PushTestOutcome.targetUnverified,
+          PushTestOutcome.hostNeedsUpdate,
+        ]) {
+          controller.testOutcome = outcome;
+          await tester.tap(tile);
+          await tester.pumpAndSettle();
+          expect(find.text(pushTestOutcomeMessage(outcome)), findsOneWidget);
+          expect(find.textContaining('Via '), findsNothing);
+          expect(find.textContaining('accepted for delivery'), findsNothing);
+          expect(find.textContaining('retry scheduled'), findsNothing);
+        }
+      },
+    );
 
     testWidgets('targets are large enough and labelled', (tester) async {
       final semantics = tester.ensureSemantics();

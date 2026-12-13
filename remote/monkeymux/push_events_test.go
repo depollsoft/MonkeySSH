@@ -347,20 +347,24 @@ func TestPushRegisteredEchoesTheEventsItWillSend(t *testing.T) {
 		if response.Type != "push_registered" {
 			t.Fatalf("register response = %+v", response)
 		}
-		data, err := json.Marshal(response.Push)
+		if response.Push == nil || response.Push.Result != pushResultRegistered ||
+			response.Push.TestTarget != pushTestTarget(h.server.session, device.id, device.record.HostRef, pushTicketHash(device.record.Ticket)) {
+			t.Fatal("missing registration or test target")
+		}
+		data, err := json.Marshal(response.Push.Events)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return string(data)
 	}
 	// The app reads the echo to know this helper can filter.
-	if got := echo(nil); got != `{"result":"registered","events":["attention","finished","bell","notice"]}` {
+	if got := echo(nil); got != `["attention","finished","bell","notice"]` {
 		t.Fatalf("echo without events = %s", got)
 	}
-	if got := echo(pushTestEvents(pushEventNotice, "bogus")); got != `{"result":"registered","events":["notice"]}` {
+	if got := echo(pushTestEvents(pushEventNotice, "bogus")); got != `["notice"]` {
 		t.Fatalf("echo with events = %s", got)
 	}
-	if got := echo(pushTestEvents()); got != `{"result":"registered","events":[]}` {
+	if got := echo(pushTestEvents()); got != `[]` {
 		t.Fatalf("echo with no events = %s", got)
 	}
 }

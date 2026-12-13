@@ -287,6 +287,9 @@ type pushControlRequest struct {
 // pushControlResult carries push fields on a control response.
 type pushControlResult struct {
 	Result string `json:"result,omitempty"`
+	// TestTarget acknowledges the exact workspace, device, alias and ticket
+	// checked by push_register or push_test_targeted. Absent on legacy tests.
+	TestTarget string `json:"testTarget,omitempty"`
 	// Events echoes, on push_registered, the categories the registration
 	// will receive. Helpers before 0.1.233 ignore the request's events and
 	// echo nothing, which tells the app they cannot filter.
@@ -584,7 +587,11 @@ func (s *muxServer) pushControlResponse(request controlMessage) controlResponse 
 			ID:     request.ID,
 			Type:   "push_registered",
 			Status: "ok",
-			Push:   &pushControlResult{Result: result, Events: &events},
+			Push: &pushControlResult{
+				Result:     result,
+				Events:     &events,
+				TestTarget: pushTestTarget(s.session, deviceID, record.HostRef, pushTicketHash(record.Ticket)),
+			},
 		}
 	case "push_unregister":
 		if !pushDeviceIDPattern.MatchString(deviceID) {
@@ -612,18 +619,16 @@ func (s *muxServer) pushControlResponse(request controlMessage) controlResponse 
 		}
 		// Old helpers reject the distinct command instead of silently
 		// sending through a different registration for the same device.
-		result := pushResultNotRegistered
+		reply := &pushControlResult{Result: pushResultNotRegistered}
 		if request.Type == "push_test" {
-			result = notifier.sendTest(deviceID, s.session, "", "")
-		} else if push.HostRef != "" && push.TicketHash != "" {
-			result = notifier.sendTest(deviceID, s.session, push.HostRef, push.TicketHash)
+			reply.Result = notifier.sendTest(deviceID, s.session, "", "")
+		} else if pushHostRefPattern.MatchString(push.HostRef) && pushTicketHashPattern.MatchString(push.TicketHash) {
+			reply.Result = notifier.sendTest(deviceID, s.session, push.HostRef, push.TicketHash)
+			// sendTest uses this exact selector for its snapshot lookup.
+			// A miss acknowledges the lookup only and never posts a test.
+			reply.TestTarget = pushTestTarget(s.session, deviceID, push.HostRef, push.TicketHash)
 		}
-		return controlResponse{
-			ID:     request.ID,
-			Type:   "push_test_result",
-			Status: "ok",
-			Push:   &pushControlResult{Result: result},
-		}
+		return controlResponse{ID: request.ID, Type: "push_test_result", Status: "ok", Push: reply}
 	case "push_orchestrator_notify":
 		return s.sendOrchestratorPushNotify(request)
 	default:
@@ -1931,6 +1936,14 @@ func (n *pushNotifier) post(job pushJob, done func(string)) {
 			done(result)
 		}
 	}()
+}
+
+var pushTicketHashPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
+
+// pushTestTarget binds the acknowledgment to this server's workspace.
+// Only the digest travels back to the app, never the ticket or session name.
+func pushTestTarget(session, deviceID, hostRef, ticketHash string) string {
+	return pushTicketHash("push-test-v1\n" + session + "\n" + deviceID + "\n" + hostRef + "\n" + ticketHash)
 }
 
 // sendTest posts a test event to one device and waits for the outcome.

@@ -314,6 +314,9 @@ enum PushTestOutcome {
   /// This MonkeyMux cannot test the selected registration.
   hostNeedsUpdate,
 
+  /// The helper did not confirm the selector used for this attempt.
+  targetUnverified,
+
   /// The device is rate limited or over its hourly cap.
   rateLimited,
 
@@ -339,7 +342,7 @@ class PushTestResult {
   /// The relay response or the reason no submission could be made.
   final PushTestOutcome outcome;
 
-  /// The saved host selected for this test, when available.
+  /// The saved host confirmed by the helper for this test, when available.
   final int? hostId;
 }
 
@@ -406,6 +409,7 @@ typedef _LinkRegistration = ({
   String ticket,
   String hostRef,
   String events,
+  String? testTarget,
 });
 
 /// What a link last told its host about this device.
@@ -1119,15 +1123,13 @@ class PushNotificationController extends Notifier<PushNotificationState> {
           .where(
             (link) =>
                 (hostId == null || hostId == link.hostId) &&
-                !state.disabledHostIds.contains(link.hostId),
+                !state.disabledHostIds.contains(link.hostId) &&
+                _lastHostSettings?[link.hostId]?.prefs.pushWhenClosed == true,
           )
           .toList();
       if (links.isEmpty) {
         if (hostId != null) {
-          return PushTestResult(
-            PushTestOutcome.registrationChanged,
-            hostId: hostId,
-          );
+          return const PushTestResult(PushTestOutcome.registrationChanged);
         }
         return PushTestResult(
           all.isEmpty
@@ -1135,31 +1137,34 @@ class PushNotificationController extends Notifier<PushNotificationState> {
               : PushTestOutcome.noEnabledHost,
         );
       }
-      final oneHost = links.every((l) => l.hostId == links.first.hostId);
-      final destination = oneHost ? links.first.hostId : null;
       if (current.ticket == _refusedTicket && _refreshNeeded) {
-        return PushTestResult(
-          PushTestOutcome.registrationRejected,
-          hostId: destination,
-        );
+        return const PushTestResult(PushTestOutcome.registrationRejected);
       }
-      final link = links.where((candidate) {
+      // A legacy link can still receive normal pushes. Tests need the
+      // selector acknowledgment from this registration on this link.
+      final registered = links.where((candidate) {
         final key = _keyOf(candidate);
         final registration = _registered[key];
         return !_unsupported.containsKey(key) &&
             registration != null &&
             registration.ticket == current.ticket &&
             registration.deviceId == current.deviceId;
-      }).firstOrNull;
+      });
+      final link = registered
+          .where(
+            (candidate) => _registered[_keyOf(candidate)]?.testTarget != null,
+          )
+          .firstOrNull;
       if (link == null) {
-        final outdated = links.every(
-          (candidate) => _unsupported.containsKey(_keyOf(candidate)),
-        );
+        final outdated =
+            registered.isNotEmpty ||
+            links.every(
+              (candidate) => _unsupported.containsKey(_keyOf(candidate)),
+            );
         return PushTestResult(
           outdated
               ? PushTestOutcome.hostNeedsUpdate
               : PushTestOutcome.registrationUnavailable,
-          hostId: destination,
         );
       }
       hostId = link.hostId;
@@ -1182,10 +1187,16 @@ class PushNotificationController extends Notifier<PushNotificationState> {
           'test_failed',
           fields: {'errorType': error.runtimeType},
         );
-        return PushTestResult(PushTestOutcome.failed, hostId: hostId);
+        return const PushTestResult(PushTestOutcome.failed);
       }
       if (result.unsupported) {
-        return PushTestResult(PushTestOutcome.hostNeedsUpdate, hostId: hostId);
+        return const PushTestResult(PushTestOutcome.hostNeedsUpdate);
+      }
+      if (!result.ok ||
+          result.testTarget == null ||
+          result.testTarget != registration.testTarget) {
+        // A downgrade or ambiguous reply cannot authorize even a resync.
+        return const PushTestResult(PushTestOutcome.targetUnverified);
       }
       if (_disposed ||
           _optingOut ||
@@ -1210,7 +1221,6 @@ class PushNotificationController extends Notifier<PushNotificationState> {
           sameLink
               ? PushTestOutcome.registrationUnavailable
               : PushTestOutcome.registrationChanged,
-          hostId: hostId,
         );
       }
       final outcome = switch (result.result) {
@@ -1231,12 +1241,17 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       }
       _log.info(
         _diagnosticsCategory,
-        'test_sent',
+        'test_result',
         fields: {'connectionId': key.connectionId, 'outcome': outcome.name},
       );
-      return PushTestResult(outcome, hostId: hostId);
+      return PushTestResult(
+        outcome,
+        hostId: sameTicket && !state.disabledHostIds.contains(hostId)
+            ? hostId
+            : null,
+      );
     }
-    return PushTestResult(PushTestOutcome.failed, hostId: hostId);
+    return const PushTestResult(PushTestOutcome.failed);
   }
 
   /// Records app lifecycle and which terminal is on screen. The route names
@@ -1612,8 +1627,8 @@ class PushNotificationController extends Notifier<PushNotificationState> {
               previous?.events != eventList) &&
           registrants.contains(link.connectionId)) {
         if (secrets.ticket == _refusedTicket) continue;
-        final hostRef = await _registerLink(link, secrets, events);
-        if (hostRef == null ||
+        final accepted = await _registerLink(link, secrets, events);
+        if (accepted == null ||
             _optingOut ||
             state.disabledHostIds.contains(link.hostId)) {
           continue;
@@ -1621,8 +1636,9 @@ class PushNotificationController extends Notifier<PushNotificationState> {
         _registered[key] = (
           ticket: secrets.ticket!,
           deviceId: secrets.deviceId!,
-          hostRef: hostRef,
+          hostRef: accepted.hostRef,
           events: eventList,
+          testTarget: accepted.testTarget,
         );
         if (_registeredHostIds.add(link.hostId)) bookkeepingChanged = true;
       }
@@ -1745,7 +1761,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       if (event != 'notice' || _terminalNotificationsEnabled()) event,
   ];
 
-  Future<String?> _registerLink(
+  Future<({String hostRef, String? testTarget})?> _registerLink(
     PushHostLink link,
     PushDeviceSecrets secrets,
     List<String> events,
@@ -1821,7 +1837,19 @@ class PushNotificationController extends Notifier<PushNotificationState> {
         }
         return null;
       }
-      return result.ok ? hostRef : null;
+      if (!result.ok) return null;
+      final ticketHash = _fingerprint(secrets.ticket!).substring(0, 32);
+      // Match pushTestTarget on the server. Never log this digest.
+      final expected = _fingerprint(
+        'push-test-v1\n${link.sessionName}\n$deviceId\n$hostRef\n$ticketHash',
+      ).substring(0, 32);
+      return (
+        hostRef: hostRef,
+        testTarget:
+            result.result == 'registered' && result.testTarget == expected
+            ? expected
+            : null,
+      );
     } on Object catch (error) {
       _log.debug(
         _diagnosticsCategory,
