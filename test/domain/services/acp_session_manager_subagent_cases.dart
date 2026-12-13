@@ -253,6 +253,45 @@ void registerDomainServicesAcpSessionManagerSubagentTests() {
     );
 
     test(
+      'only live output from a running child confirms continued work',
+      () async {
+        var now = DateTime.utc(2026);
+        final (:manager, :wire, connector: _) = build(clock: () => now);
+        final key = await start(manager);
+        final transport = wire(key.bridgeId);
+        AcpSessionState state() => manager.state.byKeyValue(key.value)!;
+        Future<void> output(String child, {bool replay = false}) async {
+          transport
+            ..replaying = replay
+            ..notify('session/update', {
+              'sessionId': child,
+              'update': {
+                'sessionUpdate': 'agent_message_chunk',
+                'content': {'type': 'text', 'text': 'step'},
+              },
+            });
+          await _pump();
+        }
+
+        for (final status in ['running', 'idle']) {
+          announce(transport, key.acpSessionId, status, {
+            'state': {'state': status},
+          });
+        }
+        await _pump();
+        expect(state().promptStatus, AcpPromptStatus.idle);
+        final before = state().workObservedAt;
+        now = now.add(const Duration(minutes: 3));
+        await output('running', replay: true);
+        expect(state().workObservedAt, before);
+        await output('idle');
+        expect(state().workObservedAt, before);
+        await output('running');
+        expect(state().workObservedAt, now);
+      },
+    );
+
+    test(
       'only explicit live child state refreshes a blocked observation',
       () async {
         var now = DateTime.utc(2026);

@@ -10948,18 +10948,15 @@ class _SessionController {
     _state = _state.copyWith(liveTools: tools..[id] = next);
   }
 
-  bool _isRootOutputNotification(AcpSessionNotification notification) {
-    final update = notification.update;
-    return notification.sessionId == _key.acpSessionId &&
-        (update is AcpToolCallUpdate ||
-            update is AcpToolCallContentChunkUpdate ||
-            update is AcpTerminalUpdate ||
-            update is AcpTerminalOutputChunkUpdate ||
-            update.kind == 'agent_message_chunk' ||
-            update.kind == 'agent_thought_chunk' ||
-            update.kind == 'agent_message' ||
-            update.kind == 'agent_thought');
-  }
+  static bool _isAgentOutput(AcpSessionUpdate update) =>
+      update is AcpToolCallUpdate ||
+      update is AcpToolCallContentChunkUpdate ||
+      update is AcpTerminalUpdate ||
+      update is AcpTerminalOutputChunkUpdate ||
+      update.kind == 'agent_message_chunk' ||
+      update.kind == 'agent_thought_chunk' ||
+      update.kind == 'agent_message' ||
+      update.kind == 'agent_thought';
 
   void _enqueueTimelineUpdate(AcpSessionNotification notification) {
     // Judged on arrival: publication may be held for other reasons, such as
@@ -10969,7 +10966,8 @@ class _SessionController {
         _isActivelyLoadingSession) {
       _historicalNotifications[notification] = true;
     }
-    if (_isRootOutputNotification(notification)) {
+    if (notification.sessionId == _key.acpSessionId &&
+        _isAgentOutput(notification.update)) {
       _rootOutputRevision++;
     }
     _pendingSessionUpdates.addLast(notification);
@@ -11327,11 +11325,16 @@ class _SessionController {
         final live =
             _historicalNotifications[notification] != true &&
             !notification.isReplay;
+        // A child can keep working after its parent's prompt returns.
+        // Its output confirms an existing run, never a blocked decision.
+        final confirmsWork =
+            live &&
+            _isAgentOutput(update) &&
+            (notification.sessionId == _key.acpSessionId ||
+                s.childStates[notification.sessionId]?.status == 'running');
         var next = s.copyWith(
           lastActivityAt: now,
-          workObservedAt: live && _isRootOutputNotification(notification)
-              ? now
-              : null,
+          workObservedAt: confirmsWork ? now : null,
         );
         if (update is AcpNoticeUpdate) {
           if (update.title.trim().isNotEmpty) {
