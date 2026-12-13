@@ -1,8 +1,10 @@
 import 'dart:async';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/services/push/push_messaging_gateway.dart';
 import 'package:monkeyssh/domain/services/push/push_notification_service.dart';
@@ -81,6 +83,9 @@ Host _host(int id, String label) => Host(
 Future<_FakeController> _pump(
   WidgetTester tester, {
   required bool available,
+  bool embedded = false,
+  double textScale = 1,
+  ThemeData? theme,
   PushNotificationState state = const PushNotificationState(
     available: true,
     loaded: true,
@@ -97,9 +102,18 @@ Future<_FakeController> _pump(
         ),
       ],
       child: MaterialApp(
-        theme: ThemeData.dark(),
-        home: Scaffold(
-          body: ListView(children: const [PushNotificationSettingsSection()]),
+        theme: theme ?? ThemeData.dark(),
+        home: Builder(
+          builder: (context) => MediaQuery(
+            data: MediaQuery.of(context)
+                .copyWith(textScaler: TextScaler.linear(textScale)),
+            child: Scaffold(
+              body: ListView(
+                padding: embedded ? const EdgeInsets.all(16) : EdgeInsets.zero,
+                children: [PushNotificationSettingsSection(embedded: embedded)],
+              ),
+            ),
+          ),
         ),
       ),
     ),
@@ -196,7 +210,32 @@ void registerPresentationWidgetsPushNotificationSettingsSectionTests() {
             ),
           );
           expect(calls, isEmpty);
+          expect(
+            find.widgetWithText(FilledButton, 'Open Settings'),
+            findsOneWidget,
+          );
+          final heading = find.text('Blocked by iOS');
+          expect(
+            tester.getTopLeft(heading).dy,
+            lessThan(
+              tester
+                  .getTopLeft(
+                    find.byKey(const ValueKey('push-settings-enabled')),
+                  )
+                  .dy,
+            ),
+          );
           if (enabled) {
+            expect(find.text('Saved choices'), findsOneWidget);
+            expect(find.textContaining('workspace to register'), findsNothing);
+            expect(
+              find.textContaining('Registered with this host'),
+              findsNothing,
+            );
+            expect(
+              find.widgetWithText(TextButton, 'Check again'),
+              findsOneWidget,
+            );
             final testTile = find.byKey(const ValueKey('push-settings-test'));
             expect(tester.widget<ListTile>(testTile).enabled, isFalse);
           }
@@ -211,15 +250,88 @@ void registerPresentationWidgetsPushNotificationSettingsSectionTests() {
             await tester.pumpAndSettle();
             expect(controller.calls, ['recheckPermission']);
             expect(find.text('Open Settings'), findsNothing);
+            expect(find.text('Saved choices'), findsNothing);
+            expect(find.text('Waiting for a workspace'), findsOneWidget);
             final testTile = find.byKey(const ValueKey('push-settings-test'));
             expect(tester.widget<ListTile>(testTile).enabled, isTrue);
           } else {
-            expect(find.text('Check again'), findsNothing);
+            await tester.tap(find.text('Check again'));
+            await tester.pumpAndSettle();
+            expect(controller.calls, ['recheckPermission']);
+            expect(find.text('Push is off'), findsOneWidget);
+            expect(tester.widget<SwitchListTile>(tile).value, isFalse);
           }
         },
         variant: TargetPlatformVariant.only(TargetPlatform.iOS),
       );
     }
+
+    testWidgets(
+      'blocked iOS on narrow screens keeps saved switches and keyboard focus',
+      (tester) async {
+        tester.view
+          ..devicePixelRatio = 1
+          ..physicalSize = const Size(320, 810);
+        addTearDown(tester.view.reset);
+        final calls = answerPermissionChannel((_) async => false);
+        final controller = await _pump(
+          tester,
+          available: true,
+          textScale: 1.6,
+          embedded: true,
+          theme: FluttyTheme.light,
+          state: const PushNotificationState(
+            available: true,
+            loaded: true,
+            enabled: true,
+            registeredHostIds: {1},
+            disabledHostIds: {2},
+            failure: PushSetupFailure.permissionDenied,
+          ),
+        );
+        expect(tester.takeException(), isNull);
+        for (final id in [1, 2]) {
+          final host = find.byKey(ValueKey('push-settings-host-$id'));
+          expect(tester.widget<SwitchListTile>(host).value, id == 1);
+        }
+        expect(find.textContaining('Registered with this host'), findsNothing);
+        await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+        await tester.pumpAndSettle();
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        await tester.pumpAndSettle();
+        expect(calls.single.method, 'openAppSettings');
+        expect(find.textContaining('Couldn’t open Settings'), findsOneWidget);
+        expect(controller.calls, isEmpty);
+        expect(tester.takeException(), isNull);
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+    );
+
+    testWidgets(
+      'blocked status and both controls are accessible in dark mode',
+      (tester) async {
+        final semantics = tester.ensureSemantics();
+        try {
+          await _pump(
+            tester,
+            available: true,
+            theme: FluttyTheme.dark,
+            state: const PushNotificationState(
+              available: true,
+              loaded: true,
+              enabled: true,
+              failure: PushSetupFailure.permissionDenied,
+            ),
+          );
+          await expectLater(tester, meetsGuideline(iOSTapTargetGuideline));
+          await expectLater(tester, meetsGuideline(labeledTapTargetGuideline));
+          await expectLater(tester, meetsGuideline(textContrastGuideline));
+        } finally {
+          semantics.dispose();
+        }
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+    );
 
     testWidgets('an enabled device explains which step is retrying', (
       tester,
@@ -251,6 +363,7 @@ void registerPresentationWidgetsPushNotificationSettingsSectionTests() {
           registeredHostIds: {1},
         ),
       );
+      expect(find.text('Device registered'), findsOneWidget);
       final first = find.byKey(const ValueKey('push-settings-host-1'));
       final second = find.byKey(const ValueKey('push-settings-host-2'));
       expect(tester.widget<SwitchListTile>(first).value, isTrue);
@@ -263,7 +376,9 @@ void registerPresentationWidgetsPushNotificationSettingsSectionTests() {
       expect(
         find.descendant(
           of: first,
-          matching: find.text('On for the MonkeyMux workspace this host opens'),
+          matching: find.text(
+            'Registered with this host’s MonkeyMux workspace',
+          ),
         ),
         findsOneWidget,
       );
@@ -271,6 +386,7 @@ void registerPresentationWidgetsPushNotificationSettingsSectionTests() {
       await tester.tap(first);
       await tester.pumpAndSettle();
       expect(controller.calls, ['host:1:false']);
+      expect(find.text('No hosts selected'), findsOneWidget);
       expect(tester.widget<SwitchListTile>(first).value, isFalse);
     });
 
@@ -345,11 +461,11 @@ void registerPresentationWidgetsPushNotificationSettingsSectionTests() {
       );
       expect(
         pushHostStatus(state, 1),
-        'On for the MonkeyMux workspace this host opens',
+        'Registered with this host’s MonkeyMux workspace',
       );
       expect(
         pushHostStatus(state, 2),
-        'On once this host opens a MonkeyMux workspace',
+        'Open this host’s MonkeyMux workspace to register',
       );
       expect(pushHostStatus(state, 3), 'Off');
     });

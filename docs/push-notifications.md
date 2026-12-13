@@ -721,8 +721,8 @@ The endpoint is `https://us-central1-monkeyssh.cloudfunctions.net/pushNotify`.
   every start and resume. A failed opt-in only schedules cleanup for a
   confirmed FCM registration. If native registration succeeds after the iOS
   timeout, cleanup runs in the same queue and checks for a newer opt-in first.
-  A new opt-in
-  cancels a pending auto-init change but finishes a pending deletion before it
+  A new opt-in cancels a pending auto-init change but finishes a pending
+  deletion before it
   registers, and fails (to be retried) if the deletion fails again, so the old
   FID never comes back with a new device key.
 - **Per host:** turning a saved host off takes effect for a sync already
@@ -894,8 +894,15 @@ Local alerts use the same system permission, so a previous denial can block
 push without another prompt. Opening iOS Settings does not opt the user in.
 After allowing notifications, retry the switch if it was off. For an existing
 opt-in, returning to MonkeySSH checks permission without prompting, even
-during renewal backoff. Use **Check again** if Settings is open beside
-MonkeySSH and the app never went into the background.
+during registration backoff. An overdue ticket can renew on this first return.
+Use **Check again** if Settings is open beside MonkeySSH and the app never
+went into the background.
+
+**Blocked by iOS** takes precedence over the switches under **Saved choices**.
+Changing a saved choice does not grant system permission. **Device registered**
+reports device setup, not receipt of a notification. When a host rejects its
+ticket, the app waits for that host to accept a replacement before reporting
+it registered again. The host stays on the cleanup list during this wait.
 
 In a diagnostics-enabled build, look for these `push` events in Settings →
 Diagnostics. Use the stage and status fields only. Never collect tokens, IDs,

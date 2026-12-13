@@ -16,6 +16,11 @@ class _FakeController extends PushNotificationController {
   int enableCalls = 0;
 
   @override
+  Future<void> recheckPermission() async {
+    state = state.copyWith(clearFailure: true);
+  }
+
+  @override
   PushNotificationState build() => initial;
 
   @override
@@ -80,6 +85,12 @@ void registerPresentationWidgetsHostNotificationsSectionTests() {
     testWidgets('iOS can open Settings and retry from the host editor', (
       tester,
     ) async {
+      tester.view
+        ..devicePixelRatio = 1
+        ..physicalSize = const Size(320, 760);
+      addTearDown(tester.view.reset);
+      tester.platformDispatcher.textScaleFactorTestValue = 1.6;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
       final calls = answerPermissionChannel((_) async => true);
       final controller = await _pump(
         tester,
@@ -90,11 +101,20 @@ void registerPresentationWidgetsHostNotificationsSectionTests() {
         ),
       );
       await tester.ensureVisible(find.text('Open Settings'));
+      await tester.pumpAndSettle();
       await tester.tap(find.text('Open Settings'));
       await tester.pump();
       expect(calls.single.method, 'openAppSettings');
       expect(controller.enableCalls, 0);
-      await tester.tap(find.text('Try again'));
+      expect(tester.takeException(), isNull);
+      await tester.ensureVisible(find.text('Check again'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Check again'));
+      await tester.pumpAndSettle();
+      expect(controller.enableCalls, 0);
+      await tester.ensureVisible(find.text('Turn on'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Turn on'));
       await tester.pump();
       expect(controller.enableCalls, 1);
     }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
@@ -117,7 +137,15 @@ void registerPresentationWidgetsHostNotificationsSectionTests() {
         findsNothing,
       );
       expect(find.text('Check again'), findsOneWidget);
+      expect(
+        tester.getTopLeft(find.text('Open Settings')).dy,
+        lessThan(
+          tester.getTopLeft(find.byKey(const ValueKey('host-notify-push'))).dy,
+        ),
+      );
+      expect(find.textContaining('Saved choice'), findsOneWidget);
       await tester.ensureVisible(find.text('Open Settings'));
+      await tester.pumpAndSettle();
       await tester.tap(find.text('Open Settings'));
       await tester.pump();
       expect(calls.single.method, 'openAppSettings');

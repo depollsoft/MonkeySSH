@@ -613,8 +613,9 @@ class _HubCategories extends ConsumerWidget {
       terminalNotificationsNotifierProvider,
     );
     final pushAvailable = ref.watch(pushNotificationsAvailableProvider);
-    final pushEnabled =
-        pushAvailable && ref.watch(pushNotificationControllerProvider).enabled;
+    final push = pushAvailable
+        ? ref.watch(pushNotificationControllerProvider)
+        : null;
     final authState = ref.watch(authStateProvider);
     final telemetryService = ref.watch(telemetryServiceProvider);
     final telemetryEnabled = ref.watch(telemetryCollectionNotifierProvider);
@@ -677,7 +678,8 @@ class _HubCategories extends ConsumerWidget {
                 bellSound: bellSound,
                 desktopNotifications: desktopNotifications,
                 pushAvailable: pushAvailable,
-                pushEnabled: pushEnabled,
+                pushEnabled: push?.enabled ?? false,
+                pushFailure: push?.failure,
               ),
             ),
           ],

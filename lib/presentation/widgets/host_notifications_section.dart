@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -85,17 +86,17 @@ class HostNotificationsSection extends ConsumerWidget {
                 ),
               if (offersPush) ...[
                 const Divider(height: 17),
+                if (blocked)
+                  const PushSetupFailureText(
+                    PushSetupFailure.permissionDenied,
+                    enabled: true,
+                  ),
                 _WhenClosedRow(
                   prefs: prefs,
                   push: push,
                   onChanged: (enabled) =>
                       onChanged(prefs.withPushWhenClosed(enabled: enabled)),
                 ),
-                if (blocked)
-                  const PushSetupFailureText(
-                    PushSetupFailure.permissionDenied,
-                    enabled: true,
-                  ),
               ],
               if (sessionKind != HostSessionKind.monkeyMux) ...[
                 const SizedBox(height: 12),
@@ -307,7 +308,9 @@ class _WhenClosedRow extends ConsumerWidget {
         secondary: icon,
         title: title,
         subtitle: Text(
-          nothingToSend && prefs.pushWhenClosed
+          push.failure == PushSetupFailure.permissionDenied
+              ? 'Saved choice · Notifications blocked'
+              : nothingToSend && prefs.pushWhenClosed
               ? 'Nothing to send: every kind above is off'
               : 'Encrypted push through the MonkeySSH relay',
         ),
@@ -317,6 +320,18 @@ class _WhenClosedRow extends ConsumerWidget {
     }
     final controller = ref.read(pushNotificationControllerProvider.notifier);
     final failure = push.failure;
+    if (failure == PushSetupFailure.permissionDenied &&
+        defaultTargetPlatform == TargetPlatform.iOS) {
+      return const Column(
+        key: ValueKey('host-notify-push-setup'),
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          title,
+          SizedBox(height: FluttyTheme.spacingSm),
+          PushSetupFailureText(PushSetupFailure.permissionDenied),
+        ],
+      );
+    }
     return ListTile(
       key: const ValueKey('host-notify-push-setup'),
       contentPadding: EdgeInsets.zero,
