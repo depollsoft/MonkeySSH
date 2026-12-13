@@ -257,7 +257,7 @@ func (s *muxServer) promoteWindowToAcp(
 
 func (c *controlClient) promoteWindowToAcpAsync(s *muxServer, request controlMessage) {
 	if !request.Orchestrator && request.OrchestratorMcp != nil {
-		if err := s.setOrchestratorMcpEnabled(*request.OrchestratorMcp); err != nil {
+		if err := s.setOrchestratorPolicy(*request.OrchestratorMcp, request.McpUnverified); err != nil {
 			c.sendError(request, fmt.Errorf("failed to persist orchestrator policy: %w", err))
 			return
 		}

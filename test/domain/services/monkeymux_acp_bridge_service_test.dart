@@ -6,7 +6,8 @@ import 'dart:typed_data';
 // ignore_for_file: public_member_api_docs
 
 import 'package:dartssh2/dartssh2.dart';
-import 'package:flutter_riverpod/flutter_riverpod.dart' show AsyncData;
+import 'package:flutter_riverpod/flutter_riverpod.dart'
+    show AsyncData, AsyncError;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/domain/models/acp_authentication.dart';
@@ -4552,12 +4553,19 @@ touch "$HOME/installed"
     await channels.last.stdout.close();
     await _waitUntil(() => hellos.length == 2);
     expect(hellos[1]['orchestratorMcp'], isFalse);
+    expect(hellos[1], isNot(contains('orchestratorMcpUnverified')));
 
     // Simulate storage read error before reconnect -> must fail closed (false).
     readFlag = () async => throw StateError('db unavailable');
     await channels.last.stdout.close();
     await _waitUntil(() => hellos.length == 3);
     expect(hellos[2]['orchestratorMcp'], isFalse);
+    expect(hellos[2]['orchestratorMcpUnverified'], isTrue);
+    readFlag = () async => true;
+    await channels.last.stdout.close();
+    await _waitUntil(() => hellos.length == 4);
+    expect(hellos[3]['orchestratorMcp'], isTrue);
+    expect(hellos[3], isNot(contains('orchestratorMcpUnverified')));
   });
 
   test('reads orchestratorMcp after channel establishment and completes '
@@ -6704,6 +6712,7 @@ touch "$HOME/installed"
         )
         verifyOutcome,
         bool enabledAtPing = false,
+        bool streamError = false,
       }) async {
         final client = MockSshClient();
         final session = _sshSession(client, connectionId: connectionId)
@@ -6740,7 +6749,9 @@ touch "$HOME/installed"
                 enabled = enabledAtPing;
                 coordinator.handleFeaturesUpdate(
                   null,
-                  AsyncData({session.hostId: features()}),
+                  streamError
+                      ? AsyncError(StateError('unavailable'), StackTrace.empty)
+                      : AsyncData({session.hostId: features()}),
                 );
               }
               if (detachDuringPing) {
@@ -6851,10 +6862,15 @@ touch "$HOME/installed"
         },
       );
 
-      for (final enabled in [false, true]) {
+      for (final (enabled, unverified, id) in [
+        (false, false, 1713),
+        (true, false, 1715),
+        (false, true, 1716),
+      ]) {
         await runScenario(
-          connectionId: enabled ? 1715 : 1713,
+          connectionId: id,
           enabledAtPing: enabled,
+          streamError: unverified,
           capabilities: const [
             monkeyMuxWindowRestartCapability,
             monkeyMuxOrchestratorMcpCapability,
@@ -6876,6 +6892,12 @@ touch "$HOME/installed"
             ]);
             expect(requests[1]['orchestratorMcp'], enabled);
             expect(startRequest['orchestratorMcp'], enabled);
+            for (final request in [requests[1], startRequest]) {
+              expect(
+                request['orchestratorMcpUnverified'],
+                unverified ? isTrue : isNull,
+              );
+            }
           },
         );
       }

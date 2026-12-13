@@ -105,6 +105,17 @@ bool monkeyMuxVersionSupportsOrchestratorMcp(String? version) {
       0;
 }
 
+/// The boolean remains false for older peers when a preference read fails.
+typedef MonkeyMuxOrchestratorPolicy = ({bool? enabled, bool unverified});
+
+String _orchestratorMode(bool enabled, bool unverified, String? version) {
+  if (!unverified) return enabled ? 'on' : 'off';
+  final parsed = _parseMonkeyMuxSemver(version);
+  return parsed != null && _compareMonkeyMuxSemver(parsed, (0, 1, 317)) >= 0
+      ? 'unverified'
+      : 'off';
+}
+
 /// Capability advertised by MonkeyMux servers that support atomic in-place
 /// terminal window restarts (`restart_window`) and in-place ACP bridge
 /// replacement (`replaceBridgeId` on `start_acp_bridge`).
@@ -432,6 +443,8 @@ String buildMonkeyMuxAttachCommand({
   MonkeyMuxServerUpdatePolicy? serverUpdatePolicy,
   bool startInYoloMode = false,
   bool? orchestratorMcp,
+  bool orchestratorUnverified = false,
+  String? helperVersion,
   bool clipViewport = false,
   bool existingOnly = false,
   MonkeyMuxRecoveryChoice? recovery,
@@ -467,7 +480,7 @@ String buildMonkeyMuxAttachCommand({
     if (startInYoloMode) '--restore-yolo',
     if (orchestratorMcp != null) ...[
       '--orchestrator-mcp',
-      if (orchestratorMcp) 'on' else 'off',
+      _orchestratorMode(orchestratorMcp, orchestratorUnverified, helperVersion),
     ],
     if (themeHint != null && themeHint.isNotEmpty) ...[
       '--theme-hint-base64',
@@ -2217,6 +2230,7 @@ class MonkeyMuxService
     required String command,
     String? cwd,
     bool? orchestratorMcp,
+    bool unverified = false,
     SshExecPriority priority = SshExecPriority.normal,
   }) async {
     if (isAppReviewDemoSession(session)) {
@@ -2264,7 +2278,8 @@ class MonkeyMuxService
       'provider': provider,
       'command': command,
       if (trimmedCwd != null && trimmedCwd.isNotEmpty) 'cwd': trimmedCwd,
-      'orchestratorMcp': ?orchestratorMcp,
+      'orchestratorMcp': ?(unverified ? false : orchestratorMcp),
+      if (unverified) 'orchestratorMcpUnverified': true,
     }, priority: priority);
     final rawData = response.data?.trim();
     String? bridgeId;
@@ -2417,7 +2432,8 @@ class MonkeyMuxService
     required String command,
     required String cwd,
     bool? orchestratorMcp,
-    Future<bool?> Function()? replacementPolicy,
+    bool unverified = false,
+    Future<MonkeyMuxOrchestratorPolicy> Function()? replacementPolicy,
     String? replaceBridgeId,
     String? resumeSessionId,
     SshExecPriority priority = SshExecPriority.normal,
@@ -2455,7 +2471,7 @@ class MonkeyMuxService
       // A live revoke can be queued during the initial ping. Read the
       // replacement policy after it and check the same channel is still live.
       final policy = replacementPolicy == null
-          ? orchestratorMcp
+          ? (enabled: orchestratorMcp, unverified: unverified)
           : await replacementPolicy();
       if (observer.isDisposed ||
           !observer.isControlChannelReady ||
@@ -2483,7 +2499,8 @@ class MonkeyMuxService
           'provider': provider,
           'command': command,
           'cwd': cwd,
-          'orchestratorMcp': ?policy,
+          'orchestratorMcp': ?(policy.unverified ? false : policy.enabled),
+          if (policy.unverified) 'orchestratorMcpUnverified': true,
           'replaceBridgeId': normalizedReplaceBridgeId,
           'resumeSessionId': ?resumeSessionId,
         }, priority: priority);
@@ -2508,7 +2525,8 @@ class MonkeyMuxService
           'provider': provider,
           'command': command,
           'cwd': cwd,
-          'orchestratorMcp': ?orchestratorMcp,
+          'orchestratorMcp': ?(unverified ? false : orchestratorMcp),
+          if (unverified) 'orchestratorMcpUnverified': true,
           'resumeSessionId': ?resumeSessionId,
         },
         priority: priority,
@@ -2537,6 +2555,7 @@ class MonkeyMuxService
     SshSession session,
     String sessionName, {
     required bool enabled,
+    bool unverified = false,
     SshExecPriority priority = SshExecPriority.normal,
   }) async {
     if (isAppReviewDemoSession(session)) return false;
@@ -2546,7 +2565,8 @@ class MonkeyMuxService
     try {
       await _runControlCommand(session, sessionName, {
         'type': 'set_orchestrator_mcp',
-        'orchestratorMcp': enabled,
+        'orchestratorMcp': enabled && !unverified,
+        if (unverified) 'orchestratorMcpUnverified': true,
       }, priority: priority);
       return true;
     } on _MonkeyMuxControlCommandException catch (error) {
@@ -2567,6 +2587,7 @@ class MonkeyMuxService
   Future<bool> setHostOrchestratorMcp(
     SshSession session, {
     required bool enabled,
+    bool unverified = false,
     SshExecPriority priority = SshExecPriority.normal,
   }) async {
     if (isAppReviewDemoSession(session)) return false;
@@ -2591,7 +2612,7 @@ class MonkeyMuxService
     }
     final command =
         '${_monkeyMuxQuoteArg(installation.executablePath, windows: installation.isWindows)} '
-        'set-orchestrator-mcp ${enabled ? 'on' : 'off'}';
+        'set-orchestrator-mcp ${_orchestratorMode(enabled, unverified, installation.version)}';
     final exitCode = await session.runQueuedExec(() async {
       final channel = await openSshExec(
         session.execute(command),

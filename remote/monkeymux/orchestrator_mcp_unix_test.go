@@ -889,8 +889,17 @@ func TestOrchestratorLiveToggleDisablesAndReenablesSession(t *testing.T) {
 }
 
 func TestOrchestratorDelayedHostSyncAfterNativeAttach(t *testing.T) {
-	for _, enabled := range []bool{true, false} {
-		t.Run(fmt.Sprintf("attach_enabled_%t", enabled), func(t *testing.T) {
+	for _, tc := range []struct {
+		name                           string
+		enabled, failedRevoke, corrupt bool
+	}{
+		{name: "enable", enabled: true},
+		{name: "disable"},
+		{name: "enable after failed revoke", enabled: true, failedRevoke: true},
+		{name: "enable after corrupt policy and failed revoke", enabled: true, failedRevoke: true, corrupt: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			enabled := tc.enabled
 			t.Setenv(orchestratorMcpEnableEnvVar, "")
 			server, sock := startOrchestratorTestServer(t, "workspace")
 			t.Setenv("SHELL", "/bin/sh")
@@ -905,13 +914,35 @@ func TestOrchestratorDelayedHostSyncAfterNativeAttach(t *testing.T) {
 			client := newOrchestratorClient(sock, server.session, "@1", "")
 			client.bridgeID = bridge.id
 
-			// Let the writer reattach during discovery, after the SSH helper
-			// saved the old value but before it notified servers and bridges.
+			dir := filepath.Dir(sock)
+			if tc.failedRevoke {
+				if os.Geteuid() == 0 {
+					t.Skip("requires an unwritable directory")
+				}
+				if err := writeOrchestratorMcpPolicy(dir, true); err != nil {
+					t.Fatal(err)
+				}
+				if tc.corrupt {
+					if err := os.WriteFile(filepath.Join(dir, orchestratorMcpPolicyFileName), []byte("{"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.Chmod(dir, 0o500); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+			}
+			// Attach between the initial write attempt and peer notification.
+			var confirmed orchestratorMcpPolicyFile
 			list := orchestratorListSessions
 			t.Cleanup(func() { orchestratorListSessions = list })
 			orchestratorListSessions = func() ([]runningSessionInfo, error) {
 				orchestratorListSessions = list
-				if got, ok := readOrchestratorMcpPolicy(filepath.Dir(sock)); !ok || got == enabled {
+				if tc.failedRevoke {
+					if err := os.Chmod(dir, 0o700); err != nil {
+						t.Fatal(err)
+					}
+				} else if got, ok := readOrchestratorMcpPolicy(dir); !ok || got == enabled {
 					t.Fatal("expected the earlier policy to have been persisted")
 				}
 				conn, reader := attachTestClient(t, bridge, acpWireMessage{
@@ -922,10 +953,17 @@ func TestOrchestratorDelayedHostSyncAfterNativeAttach(t *testing.T) {
 				if hello := readTestAcpFrame(t, reader, conn); !hello.CanSend {
 					t.Fatal("expected an accepted writer attach")
 				}
+				confirmed, err = loadOrchestratorMcpPolicy(dir)
+				if err != nil || confirmed.Enabled != enabled {
+					t.Fatal("attach did not persist the new policy")
+				}
 				return list()
 			}
-			if err := setHostOrchestratorMcpPolicy(!enabled); err != nil {
-				t.Fatal(err)
+			if err := setHostOrchestratorMcpPolicy(!enabled); (err != nil) != tc.failedRevoke {
+				t.Fatalf("unexpected sync result: %v", err)
+			}
+			if got, err := loadOrchestratorMcpPolicy(dir); err != nil || got != confirmed {
+				t.Error("late notification replaced the writer's confirmed revision")
 			}
 
 			for _, tool := range []string{"list_windows", "list_workspaces"} {
@@ -947,6 +985,60 @@ func TestOrchestratorDelayedHostSyncAfterNativeAttach(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestOrchestratorAccessMessages(t *testing.T) {
+	t.Setenv(orchestratorMcpEnableEnvVar, "")
+	server, sock := startOrchestratorTestServer(t, "messages")
+	client := newOrchestratorClient(sock, server.session, "@1", "")
+	const off = "Workspace controls are off for this host."
+	const unavailable = "Couldn’t verify workspace access. Try again."
+	check := func(want string) {
+		t.Helper()
+		for _, tool := range []string{"list_windows", "list_workspaces"} {
+			out := client.callTool(t.Context(), tool, json.RawMessage(`{}`))
+			if out.IsError != (want != "") || (want != "" && out.Text != want) {
+				t.Errorf("%s: got error=%t %q, want %q", tool, out.IsError, out.Text, want)
+			}
+		}
+	}
+	if err := server.setOrchestratorMcpEnabled(false); err != nil {
+		t.Fatal(err)
+	}
+	check(off)
+	if err := syncHostOrchestratorPolicy(false, true); err != nil {
+		t.Fatal(err)
+	}
+	check(unavailable)
+	file := filepath.Join(filepath.Dir(sock), orchestratorMcpPolicyFileName)
+	for _, bad := range []string{"{", "null", "{}", `{"enabled":null}`, `{"enabled":"true"}`, `{"enabled":true,"unverified":true}`} {
+		if err := os.WriteFile(file, []byte(bad), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		check(unavailable)
+	}
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	check(unavailable)
+	if err := server.setOrchestratorMcpEnabled(true); err != nil {
+		t.Fatal(err)
+	}
+	check("")
+	offFlag := false
+	resp := sendControlRequestAndWait(t, sock, controlMessage{
+		Type: orchestratorSetPolicyCommand, OrchestratorMcp: &offFlag, McpUnverified: true,
+	})
+	if resp.Status != "ok" {
+		t.Fatal("unverified control policy was not accepted")
+	}
+	check(unavailable)
+	if err := server.setOrchestratorMcpEnabled(true); err != nil {
+		t.Fatal(err)
+	}
+	check("")
+	t.Setenv(orchestratorMcpEnableEnvVar, "0")
+	check("Workspace controls are off for this session.")
 }
 
 func TestOrchestratorHostEnableAfterFailedRevoke(t *testing.T) {
@@ -983,11 +1075,56 @@ func TestOrchestratorHostEnableAfterFailedRevoke(t *testing.T) {
 	if server.isOrchestratorMcpEnabled() || bridge.isOrchestratorMcpEnabled() {
 		t.Fatal("reload of the old grant released a failed revoke")
 	}
+	client := newOrchestratorClient(sock, server.session, "@1", "")
+	if got := client.callTool(t.Context(), "list_windows", nil); !got.IsError || got.Text != "Couldn’t verify workspace access. Try again." {
+		t.Fatalf("failed revoke: %q", got.Text)
+	}
 	if err := setHostOrchestratorMcpPolicy(true); err != nil {
 		t.Fatal(err)
 	}
+	if got := client.callTool(t.Context(), "list_windows", nil); got.IsError {
+		t.Fatalf("retry: %s", got.Text)
+	}
 	if !server.isOrchestratorMcpEnabled() || !bridge.offersOrchestratorMcp() {
 		t.Fatal("fresh host enable left a failed revoke latched")
+	}
+}
+
+func TestOrchestratorLateDenyCannotReplaceAnotherRevoke(t *testing.T) {
+	t.Setenv(orchestratorMcpEnableEnvVar, "")
+	server, sock := startOrchestratorTestServer(t, "denials")
+	bridge := newTestAcpBridge()
+	bridge.setOrchestratorContext(server.session, sock, "@1")
+	dir := filepath.Dir(sock)
+	file := filepath.Join(dir, orchestratorMcpPolicyFileName)
+	grant := func() *orchestratorMcpDeny {
+		t.Helper()
+		if err := writeOrchestratorMcpPolicy(dir, true); err != nil {
+			t.Fatal(err)
+		}
+		return denyOrchestratorMcp(dir)
+	}
+	notify := func(deny *orchestratorMcpDeny) {
+		t.Helper()
+		sendControlRequestAndWait(t, sock, controlMessage{Type: orchestratorReloadPolicyCommand, FailedRevoke: deny})
+		bridge.handleCommand(&recordingConn{}, acpWireMessage{Command: orchestratorReloadPolicyCommand, FailedRevoke: deny})
+	}
+	a := grant()
+	b := grant()
+	notify(b)
+	if err := os.Rename(file, file+".held"); err != nil {
+		t.Fatal(err)
+	}
+	notify(a)
+	if err := os.Rename(file+".held", file); err != nil {
+		t.Fatal(err)
+	}
+	if server.isOrchestratorMcpEnabled() || bridge.isOrchestratorMcpEnabled() {
+		t.Fatal("late notification released the newer revoke")
+	}
+	grant()
+	if !server.isOrchestratorMcpEnabled() || !bridge.isOrchestratorMcpEnabled() {
+		t.Fatal("fresh grant should recover both peers")
 	}
 }
 
@@ -1043,6 +1180,21 @@ func TestOrchestratorLegacyBridgeRevoke(t *testing.T) {
 			t.Fatalf("legacy revokes = %d, want only the current revoke", revokes.Load())
 		}
 	}
+
+	// An older workspace bridge already reads the file on each access.
+	// Replaying false there would replace an unverified denial with "off".
+	replace.Store(false)
+	list := orchestratorListSessions
+	t.Cleanup(func() { orchestratorListSessions = list })
+	orchestratorListSessions = func() ([]runningSessionInfo, error) {
+		return []runningSessionInfo{{windows: []windowSnapshot{{NativeAcpBridgeID: "0123456789abcdef0123456789abcdef"}}}}, nil
+	}
+	if err := syncHostOrchestratorPolicy(false, true); err != nil {
+		t.Fatal(err)
+	}
+	if revokes.Load() != 1 || checkOrchestratorPolicy(sock, nil, false) != errOrchestratorUnverified {
+		t.Fatal("legacy workspace fallback lost the unverified reason")
+	}
 }
 
 func TestOrchestratorReloadRequiresValidGrant(t *testing.T) {
@@ -1073,7 +1225,19 @@ func TestOrchestratorReloadRequiresValidGrant(t *testing.T) {
 		t.Fatal("did not pick up a fresh grant")
 	}
 	standalone := newTestAcpBridge()
-	if err := standalone.applyOrchestratorMcpPolicyLocked(false); err != nil {
+	if err := standalone.applyOrchestratorMcpPolicyLocked(false, true); err != nil {
+		t.Fatal(err)
+	}
+	reply := &recordingConn{}
+	standalone.handleCommand(reply, acpWireMessage{Command: acpOrchestratorTranscriptCommand})
+	if !strings.Contains(reply.String(), errOrchestratorUnverified.Error()) {
+		t.Fatal("unverified standalone policy returned the wrong refusal")
+	}
+	standalone.setOrchestratorMcpEnabled(true)
+	if !standalone.isOrchestratorMcpEnabled() {
+		t.Fatal("new setting did not clear the unverified reason")
+	}
+	if err := standalone.applyOrchestratorMcpPolicyLocked(false, false); err != nil {
 		t.Fatal(err)
 	}
 	standalone.handleCommand(&recordingConn{}, acpWireMessage{Command: orchestratorReloadPolicyCommand})

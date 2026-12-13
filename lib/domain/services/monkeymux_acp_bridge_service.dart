@@ -42,11 +42,20 @@ export '../models/monkeymux_acp_bridge.dart' show isValidMonkeyMuxAcpBridgeId;
 final class OrchestratorMcpHandshakeLease {
   /// Creates a policy handshake lease.
   OrchestratorMcpHandshakeLease({
-    required this.enabled,
+    required bool? enabled,
+    this.unverified = false,
     void Function()? onComplete,
     void Function()? onCancel,
-  }) : _onComplete = onComplete,
+  }) : enabled = unverified ? false : enabled,
+       _onComplete = onComplete,
        _onCancel = onCancel;
+
+  /// A failed check denies access even on peers that only read the boolean.
+  OrchestratorMcpHandshakeLease.unverified()
+    : this(enabled: false, unverified: true);
+
+  /// Whether the saved preference could not be verified.
+  final bool unverified;
 
   /// Resolved per-host workspace orchestrator policy to include in the frame,
   /// or `null` when the frame should omit `orchestratorMcp`.
@@ -1120,16 +1129,20 @@ final class MonkeyMuxAcpBridgeService {
     );
     final startedAt = DateTime.now();
     OrchestratorMcpHandshakeLease? orchestratorLease;
-    Future<bool?> acquirePolicy() async {
+    Future<MonkeyMuxOrchestratorPolicy> acquirePolicy() async {
       try {
         orchestratorLease = await orchestratorMcpHandshake!();
       } on Object {
-        orchestratorLease = OrchestratorMcpHandshakeLease(enabled: false);
+        orchestratorLease = OrchestratorMcpHandshakeLease.unverified();
       }
-      return orchestratorLease!.enabled;
+      final lease = orchestratorLease!;
+      return (enabled: lease.enabled, unverified: lease.unverified);
     }
 
     try {
+      final policy = orchestratorMcpHandshake != null && replaceBridgeId == null
+          ? await acquirePolicy()
+          : (enabled: orchestratorMcp, unverified: false);
       final message = await _runStartHelper(
         session,
         installation,
@@ -1137,10 +1150,7 @@ final class MonkeyMuxAcpBridgeService {
         providerLabel: providerLabel,
         providerCommand: providerCommand,
         cwd: cwd,
-        orchestratorMcp:
-            orchestratorMcpHandshake != null && replaceBridgeId == null
-            ? await acquirePolicy()
-            : orchestratorMcp,
+        policy: policy,
         replacementPolicy:
             replaceBridgeId != null && orchestratorMcpHandshake != null
             ? acquirePolicy
@@ -1241,7 +1251,7 @@ final class MonkeyMuxAcpBridgeService {
       try {
         orchestratorLease = await orchestratorMcpHandshake();
       } on Object {
-        orchestratorLease = OrchestratorMcpHandshakeLease(enabled: false);
+        orchestratorLease = OrchestratorMcpHandshakeLease.unverified();
       }
     }
     try {
@@ -1256,6 +1266,7 @@ final class MonkeyMuxAcpBridgeService {
         orchestratorMcp: orchestratorLease != null
             ? orchestratorLease.enabled
             : orchestratorMcp,
+        unverified: orchestratorLease?.unverified ?? false,
       );
       _diagnostics.info(
         'terminal_chat_bridge',
@@ -1294,8 +1305,8 @@ final class MonkeyMuxAcpBridgeService {
     required String providerLabel,
     required String providerCommand,
     required String cwd,
-    bool? orchestratorMcp,
-    Future<bool?> Function()? replacementPolicy,
+    required MonkeyMuxOrchestratorPolicy policy,
+    Future<MonkeyMuxOrchestratorPolicy> Function()? replacementPolicy,
     String? replaceBridgeId,
     String? resumeSessionId,
   }) async {
@@ -1343,7 +1354,8 @@ final class MonkeyMuxAcpBridgeService {
         provider: providerLabel,
         command: providerCommand,
         cwd: cwd,
-        orchestratorMcp: orchestratorMcp,
+        orchestratorMcp: policy.enabled,
+        unverified: policy.unverified,
         replacementPolicy: replacementPolicy,
         replaceBridgeId: replaceBridgeId,
         resumeSessionId: resumeSessionId,
@@ -2593,7 +2605,7 @@ final class MonkeyMuxAcpTransport
       } on Object {
         // Fail closed when acquiring the per-host workspace orchestrator
         // policy fails so a reconnect never leaves orchestration enabled.
-        return OrchestratorMcpHandshakeLease(enabled: false);
+        return OrchestratorMcpHandshakeLease.unverified();
       }
     }
     final provider = _orchestratorMcpProvider;
@@ -2603,7 +2615,7 @@ final class MonkeyMuxAcpTransport
     } on Object {
       // Fail closed when reading the per-host workspace orchestrator flag
       // fails so a reconnect never leaves orchestration enabled unexpectedly.
-      return OrchestratorMcpHandshakeLease(enabled: false);
+      return OrchestratorMcpHandshakeLease.unverified();
     }
   }
 
@@ -2720,6 +2732,8 @@ final class MonkeyMuxAcpTransport
         if (_takeOverRequested) 'takeover': true,
         'previousClientId': ?_lastWriterClientId,
         'orchestratorMcp': ?orchestratorMcp,
+        if (orchestratorLease?.unverified ?? false)
+          'orchestratorMcpUnverified': true,
       });
       _helloSessions = _openSessions;
       _declaredSessions = null;

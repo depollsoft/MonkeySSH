@@ -160,6 +160,7 @@ func (b *acpBridge) setOrchestratorMcpEnabled(enabled bool) {
 	v := enabled
 	b.mu.Lock()
 	b.orchestratorMcpForceDeny = nil
+	b.orchestratorUnverified = false
 	b.orchestratorMcp = &v
 	b.mu.Unlock()
 }
@@ -174,23 +175,30 @@ func (b *acpBridge) setDisableChildOrchestratorMcp(disabled bool) {
 // MCP policy under b.mu. When the bridge belongs to a MonkeyMux server socket,
 // the host-wide policy file is persisted atomically before reporting success;
 // on a write failure for a deny, the bridge still fails closed in memory.
-func (b *acpBridge) applyOrchestratorMcpPolicyLocked(enabled bool) error {
+func (b *acpBridge) applyOrchestratorMcpPolicyLocked(enabled, unverified bool) error {
+	enabled = enabled && !unverified
 	if b.muxSocket != "" {
 		dir, err := orchestratorPolicyDirForSocket(b.muxSocket)
+		var deny *orchestratorMcpDeny
+		if !enabled {
+			deny = denyOrchestratorMcp(dir)
+		}
 		if err == nil {
-			err = writeOrchestratorMcpPolicy(dir, enabled)
+			err = persistOrchestratorPolicy(dir, enabled, unverified)
 		}
 		if err != nil {
 			if !enabled {
 				b.orchestratorMcp = nil
-				b.orchestratorMcpForceDeny = denyOrchestratorMcp(dir)
+				b.orchestratorMcpForceDeny = b.orchestratorMcpForceDeny.including(deny)
 			}
 			return err
 		}
 		b.orchestratorMcp = nil
+		b.orchestratorPolicyRequired = true
 		b.orchestratorMcpForceDeny = nil
 		return nil
 	}
+	b.orchestratorUnverified = unverified
 	v := enabled
 	b.orchestratorMcpForceDeny = nil
 	if !enabled {
@@ -221,9 +229,10 @@ func (b *acpBridge) handleOrchestratorSetPolicyCommand(conn net.Conn, message ac
 		// restore the default used by an unconfigured CLI workspace.
 		b.orchestratorMcp = nil
 		b.orchestratorPolicyRequired = true
+		b.orchestratorMcpForceDeny = b.orchestratorMcpForceDeny.including(message.FailedRevoke)
 	} else {
-		enabled = *message.OrchestratorMcp
-		err = b.applyOrchestratorMcpPolicyLocked(enabled)
+		enabled = *message.OrchestratorMcp && !message.McpUnverified
+		err = b.applyOrchestratorMcpPolicyLocked(enabled, message.McpUnverified)
 	}
 	b.mu.Unlock()
 	if reload {
@@ -248,19 +257,30 @@ func (b *acpBridge) handleOrchestratorSetPolicyCommand(conn net.Conn, message ac
 }
 
 func (b *acpBridge) isOrchestratorMcpEnabled() bool {
+	return b.orchestratorAccess() == nil
+}
+
+func (b *acpBridge) orchestratorAccess() error {
 	b.mu.Lock()
 	forceDeny := b.orchestratorMcpForceDeny
 	override := b.orchestratorMcp
+	unverified := b.orchestratorUnverified
 	sock := b.muxSocket
 	required := b.orchestratorPolicyRequired
 	b.mu.Unlock()
 	if !orchestratorMcpEnabled(osEnvironSlice()) {
-		return false
+		return errOrchestratorSessionOff
 	}
 	if override != nil {
-		return *override
+		if unverified {
+			return errOrchestratorUnverified
+		}
+		if !*override {
+			return errOrchestratorOff
+		}
+		return nil
 	}
-	return orchestratorPolicyAllows(sock, forceDeny, !required)
+	return checkOrchestratorPolicy(sock, forceDeny, !required)
 }
 
 func (b *acpBridge) orchestratorContext() (session, socket, windowID, bridgeID string) {
@@ -429,11 +449,11 @@ func (b *acpBridge) injectOrchestratorMcpServerForRequest(
 }
 
 func (b *acpBridge) handleOrchestratorTranscriptCommand(conn net.Conn, message acpWireMessage) {
-	if !b.isOrchestratorMcpEnabled() {
+	if err := b.orchestratorAccess(); err != nil {
 		_ = writeAcpWireFrame(conn, acpWireMessage{
 			Version: acpBridgeProtocolVersion,
 			Type:    "error",
-			Error:   orchestratorMcpDisabledErrMsg,
+			Error:   err.Error(),
 		})
 		return
 	}
@@ -1216,11 +1236,11 @@ func extractAcpEntryText(entry *acpTranscriptEntry) string {
 }
 
 func (b *acpBridge) handleOrchestratorPromptCommand(conn net.Conn, message acpWireMessage) {
-	if !b.isOrchestratorMcpEnabled() {
+	if err := b.orchestratorAccess(); err != nil {
 		_ = writeAcpWireFrame(conn, acpWireMessage{
 			Version: acpBridgeProtocolVersion,
 			Type:    "error",
-			Error:   orchestratorMcpDisabledErrMsg,
+			Error:   err.Error(),
 		})
 		return
 	}
@@ -1294,16 +1314,18 @@ func (b *acpBridge) handleOrchestratorPromptCommand(conn net.Conn, message acpWi
 			case <-turnCtx.Done():
 			}
 		}()
+		var accessErr error
 		beforeSend := func() bool {
-			return !peerCancelled.Load() && b.isOrchestratorMcpEnabled()
+			accessErr = b.orchestratorAccess()
+			return !peerCancelled.Load() && accessErr == nil
 		}
 		res, err := b.hostPromptWithDispatchContext(dispatchCtx, turnCtx, sessionID, req.Text, beforeSend, func() {
 			if dispatchedFlag.CompareAndSwap(false, true) {
 				close(dispatched)
 			}
 		})
-		if errors.Is(err, errAcpHostPromptAborted) && !peerCancelled.Load() {
-			err = errors.New(orchestratorMcpDisabledErrMsg)
+		if errors.Is(err, errAcpHostPromptAborted) && !peerCancelled.Load() && accessErr != nil {
+			err = accessErr
 		}
 		done <- promptOutcome{res: res, err: err}
 	}()
@@ -1404,11 +1426,11 @@ func (b *acpBridge) handleOrchestratorPromptCommand(conn net.Conn, message acpWi
 }
 
 func (b *acpBridge) handleOrchestratorCancelCommand(conn net.Conn, message acpWireMessage) {
-	if !b.isOrchestratorMcpEnabled() {
+	if err := b.orchestratorAccess(); err != nil {
 		_ = writeAcpWireFrame(conn, acpWireMessage{
 			Version: acpBridgeProtocolVersion,
 			Type:    "error",
-			Error:   orchestratorMcpDisabledErrMsg,
+			Error:   err.Error(),
 		})
 		return
 	}

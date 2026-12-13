@@ -39,7 +39,7 @@ const (
 	orchestratorWindowTokenEnvVar = "MONKEYMUX_WINDOW_TOKEN"
 	orchestratorMcpEnableEnvVar   = "MONKEYMUX_ORCHESTRATOR_MCP"
 	orchestratorMcpPolicyFileName = "orchestrator-mcp-policy.json"
-	orchestratorMcpDisabledErrMsg = "MonkeyMux orchestration is disabled for this workspace"
+	orchestratorMcpDisabledErrMsg = "Workspace controls are off for this host."
 
 	orchestratorMcpMaxLineBytes = 4 * 1024 * 1024
 	orchestratorMaxReadLines    = 1000
@@ -47,6 +47,10 @@ const (
 )
 
 var (
+	errOrchestratorOff        = errors.New(orchestratorMcpDisabledErrMsg)
+	errOrchestratorSessionOff = errors.New("Workspace controls are off for this session.")
+	errOrchestratorUnverified = errors.New("Couldn’t verify workspace access. Try again.")
+
 	osEnvironSlice = os.Environ
 
 	// orchestratorMcpCommandSpec returns the executable and argv for launching
@@ -300,15 +304,18 @@ func boundReadWindowControlResponse(resp controlResponse, maxBytes int) controlR
 }
 
 type orchestratorMcpPolicyFile struct {
-	Enabled  bool   `json:"enabled"`
-	Revision string `json:"revision,omitempty"`
+	Enabled    bool   `json:"enabled"`
+	Unverified bool   `json:"unverified,omitempty"`
+	Revision   string `json:"revision,omitempty"`
 }
 
 // A failed revoke must survive a delayed reload of the old grant. Remember
 // which file we distrusted so a subsequent successful write can recover.
 type orchestratorMcpDeny struct {
-	revision string
-	known    bool
+	Revision string `json:"revision,omitempty"`
+	Known    bool   `json:"known"`
+	// Local only. Out-of-order failure notices cannot replace one another.
+	other []string
 }
 
 func orchestratorPolicyDirForSocket(socketPath string) (string, error) {
@@ -327,8 +334,17 @@ func loadOrchestratorMcpPolicy(dir string) (orchestratorMcpPolicyFile, error) {
 	if err != nil {
 		return policy, err
 	}
-	err = json.Unmarshal(data, &policy)
-	return policy, err
+	// Older files have only "enabled". Its absence or null is not an
+	// explicit choice, and an unreadable value must never grant access.
+	var saved struct {
+		Enabled    *bool  `json:"enabled"`
+		Unverified bool   `json:"unverified"`
+		Revision   string `json:"revision"`
+	}
+	if json.Unmarshal(data, &saved) != nil || saved.Enabled == nil || (saved.Unverified && *saved.Enabled) {
+		return policy, errOrchestratorUnverified
+	}
+	return orchestratorMcpPolicyFile{Enabled: *saved.Enabled, Unverified: saved.Unverified, Revision: saved.Revision}, nil
 }
 
 func readOrchestratorMcpPolicy(dir string) (enabled bool, exists bool) {
@@ -339,24 +355,50 @@ func readOrchestratorMcpPolicy(dir string) (enabled bool, exists bool) {
 func denyOrchestratorMcp(dir string) *orchestratorMcpDeny {
 	policy, err := loadOrchestratorMcpPolicy(dir)
 	return &orchestratorMcpDeny{
-		revision: policy.Revision,
-		known:    err == nil || errors.Is(err, os.ErrNotExist),
+		Revision: policy.Revision,
+		// A malformed file has no usable grant. A later valid versioned
+		// write is distinguishable from it. An I/O error is ambiguous.
+		Known: err == nil || errors.Is(err, os.ErrNotExist) || errors.Is(err, errOrchestratorUnverified),
 	}
 }
 
 // An unreadable previous policy gives us no way to prove that a grant is
 // fresh. Only an explicit direct update can clear that failed revoke.
 func (deny *orchestratorMcpDeny) blocks(policy orchestratorMcpPolicyFile) bool {
-	return deny != nil && (!deny.known || policy.Revision == "" || policy.Revision == deny.revision)
+	return deny != nil && (!deny.Known || policy.Revision == "" ||
+		policy.Revision == deny.Revision || slices.Contains(deny.other, policy.Revision))
+}
+
+// Combine under the peer lock, never by sampling the file before taking it.
+// Readers keep immutable snapshots. In the exceptional case of many distinct
+// failures without a direct write, require a verified direct update.
+func (deny *orchestratorMcpDeny) including(next *orchestratorMcpDeny) *orchestratorMcpDeny {
+	if deny == nil || (next != nil && !next.Known) {
+		return next
+	}
+	if next == nil || !deny.Known || next.Revision == "" || next.Revision == deny.Revision ||
+		slices.Contains(deny.other, next.Revision) {
+		return deny
+	}
+	if len(deny.other) >= 63 {
+		return &orchestratorMcpDeny{}
+	}
+	combined := *deny
+	combined.other = append(slices.Clone(deny.other), next.Revision)
+	return &combined
 }
 
 func writeOrchestratorMcpPolicy(dir string, enabled bool) error {
+	return persistOrchestratorPolicy(dir, enabled, false)
+}
+
+func persistOrchestratorPolicy(dir string, enabled, unverified bool) error {
 	if strings.TrimSpace(dir) == "" {
 		return errors.New("missing policy directory")
 	}
 	// A successful re-enable can have exactly the same value as the grant
 	// still on disk after a failed revoke. Older readers ignore revision.
-	data, err := json.Marshal(orchestratorMcpPolicyFile{Enabled: enabled, Revision: rand.Text()})
+	data, err := json.Marshal(orchestratorMcpPolicyFile{Enabled: enabled && !unverified, Unverified: unverified, Revision: rand.Text()})
 	if err != nil {
 		return err
 	}
@@ -364,22 +406,38 @@ func writeOrchestratorMcpPolicy(dir string, enabled bool) error {
 	return err
 }
 
-// isOrchestratorMcpEnabledForSocket resolves the effective orchestrator MCP
-// policy for socketPath: an explicit MONKEYMUX_ORCHESTRATOR_MCP=0 opt-out in
-// env wins first (used for leaf worker windows), then the host-wide policy
-// file beside socketPath (or in runtimeDirectory), and finally the process
-// environment default (enabled unless explicitly disabled).
-func isOrchestratorMcpEnabledForSocket(socketPath string, env []string) bool {
-	return orchestratorMcpEnabled(env) && orchestratorPolicyAllows(socketPath, nil, true)
+func isOrchestratorMcpEnabledForSocket(socket string, env []string) bool {
+	return orchestratorAccessForSocket(socket, env) == nil
 }
 
-func orchestratorPolicyAllows(socket string, deny *orchestratorMcpDeny, fallback bool) bool {
-	if dir, err := orchestratorPolicyDirForSocket(socket); err == nil {
-		if policy, err := loadOrchestratorMcpPolicy(dir); err == nil {
-			return policy.Enabled && !deny.blocks(policy)
-		}
+func orchestratorAccessForSocket(socket string, env []string) error {
+	if !orchestratorMcpEnabled(env) {
+		return errOrchestratorSessionOff
 	}
-	return fallback && deny == nil
+	return checkOrchestratorPolicy(socket, nil, true)
+}
+
+func checkOrchestratorPolicy(socket string, deny *orchestratorMcpDeny, allowMissing bool) error {
+	dir, err := orchestratorPolicyDirForSocket(socket)
+	if err != nil {
+		return errOrchestratorUnverified
+	}
+	policy, err := loadOrchestratorMcpPolicy(dir)
+	// Standalone CLI workspaces without any configured policy retain their
+	// legacy default. Never apply that default to a damaged or unreadable file.
+	if allowMissing && deny == nil && errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil || policy.Unverified {
+		return errOrchestratorUnverified
+	}
+	if !policy.Enabled {
+		return errOrchestratorOff
+	}
+	if deny.blocks(policy) {
+		return errOrchestratorUnverified
+	}
+	return nil
 }
 
 func trimUTF8Prefix(value string, maxBytes int) string {
@@ -446,7 +504,7 @@ func parseOrchestratorMcpFlag(raw string) (*bool, error) {
 	case "on", "1", "true", "yes":
 		v := true
 		return &v, nil
-	case "off", "0", "false", "no":
+	case "off", "0", "false", "no", "unverified":
 		v := false
 		return &v, nil
 	default:
@@ -454,7 +512,10 @@ func parseOrchestratorMcpFlag(raw string) (*bool, error) {
 	}
 }
 
-func orchestratorMcpFlagValue(enabled bool) string {
+func orchestratorMcpFlagValue(enabled, unverified bool) string {
+	if unverified {
+		return "unverified"
+	}
 	if enabled {
 		return "on"
 	}
@@ -1763,32 +1824,49 @@ func orchestratorMcpCommand(args []string) {
 }
 
 func setHostOrchestratorMcpPolicy(enabled bool) error {
-	dir, dirErr := runtimeDirectory()
-	var writeErr error
-	if dirErr != nil {
-		writeErr = dirErr
-	} else {
-		writeErr = writeOrchestratorMcpPolicy(dir, enabled)
+	return syncHostOrchestratorPolicy(enabled, false)
+}
+
+func syncHostOrchestratorPolicy(enabled, unverified bool) error {
+	dir, writeErr := runtimeDirectory()
+	var failed *orchestratorMcpDeny
+	if !enabled {
+		// Bind a possible failure before the write. A later writer can
+		// succeed even before we discover the first peer.
+		failed = denyOrchestratorMcp(dir)
 	}
-	// Never enable live servers/bridges if persisting the host policy failed;
-	// on a failed deny, still propagate fail-closed state to running processes.
+	if writeErr == nil {
+		writeErr = persistOrchestratorPolicy(dir, enabled, unverified)
+	}
 	if writeErr != nil && enabled {
 		return writeErr
 	}
-	// Discovery and notification can outlive the SSH command's caller. A
-	// newer attach or setting change may already have replaced the file.
-	// Tell peers to reload it, never to persist this snapshot a second time.
-	// Older workspace peers already consult the file on each tool call.
-	command := orchestratorReloadPolicyCommand
-	var value *bool
-	if writeErr != nil {
-		// A failed revoke cannot be recovered from the file. Explicitly
-		// deny on every reachable peer, including older helpers.
-		command = orchestratorSetPolicyCommand
-		value = &enabled
+	if writeErr == nil {
+		failed = nil
 	}
+	// Older peers can only persist a value. Recheck the file immediately
+	// before sending a fallback revoke and never replay a grant.
+	legacyDeny := func() bool {
+		if enabled {
+			return false
+		}
+		current, err := loadOrchestratorMcpPolicy(dir)
+		if failed == nil {
+			return err == nil && !current.Enabled
+		}
+		// A legacy peer would write to disk. Never send it a stale
+		// persistent deny over a different, confirmed grant.
+		return err != nil || !current.Enabled || current.Revision == "" ||
+			(failed.Known && failed.Revision == current.Revision)
+	}
+	workspaceBridges := make(map[string]bool)
 	if sessions, err := orchestratorListSessions(); err == nil {
 		for _, info := range sessions {
+			for _, window := range info.windows {
+				if window.NativeAcpBridgeID != "" {
+					workspaceBridges[window.NativeAcpBridgeID] = true
+				}
+			}
 			if info.name == "" {
 				continue
 			}
@@ -1797,44 +1875,49 @@ func setHostOrchestratorMcpPolicy(enabled bool) error {
 				continue
 			}
 			_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
-			_, _ = sendControlRequest(enc, dec, controlMessage{
-				ID:              "set-policy",
-				Type:            command,
-				OrchestratorMcp: value,
-			}, "failed to update orchestrator policy")
+			_, err = sendControlRequest(enc, dec, controlMessage{
+				ID: "reload-policy", Type: orchestratorReloadPolicyCommand,
+				FailedRevoke: failed,
+			}, "failed to reload orchestrator policy")
+			if failed != nil && err != nil && strings.HasPrefix(err.Error(), "unsupported command") && legacyDeny() {
+				_, _ = sendControlRequest(enc, dec, controlMessage{
+					ID: "set-policy", Type: orchestratorSetPolicyCommand, OrchestratorMcp: &enabled,
+				}, "failed to revoke orchestrator policy")
+			}
 			_ = conn.Close()
 		}
 	}
 	if bridgeIDs, err := listAcpBridgeIDs(); err == nil {
 		for _, id := range bridgeIDs {
-			reply := notifyOrchestratorBridgePolicy(id, command, value)
-			// Pre-reload bridges can retain an in-memory grant or an active
-			// watch. Fall back only for a revoke that is still current. Never
-			// replay an enable to an old peer.
-			if command == orchestratorReloadPolicyCommand && !enabled &&
-				reply.Type == "error" && reply.Error == "unknown ACP bridge command" {
-				if current, ok := readOrchestratorMcpPolicy(dir); ok && !current {
-					notifyOrchestratorBridgePolicy(id, orchestratorSetPolicyCommand, &enabled)
-				}
+			reply := notifyOrchestratorBridgePolicy(id, acpWireMessage{
+				Command: orchestratorReloadPolicyCommand, FailedRevoke: failed,
+			})
+			// Legacy workspace bridges read the file. Asking them to persist
+			// false would erase the unverified reason. Standalone bridges
+			// still need a direct revoke of their in-memory grant.
+			if unverified && failed == nil && workspaceBridges[id] {
+				continue
+			}
+			if reply.Type == "error" && reply.Error == "unknown ACP bridge command" && legacyDeny() {
+				notifyOrchestratorBridgePolicy(id, acpWireMessage{
+					Command: orchestratorSetPolicyCommand, OrchestratorMcp: &enabled,
+				})
 			}
 		}
 	}
 	return writeErr
 }
 
-func notifyOrchestratorBridgePolicy(id, command string, value *bool) acpWireMessage {
+func notifyOrchestratorBridgePolicy(id string, message acpWireMessage) acpWireMessage {
 	conn, err := dialAcpBridge(id)
 	if err != nil {
 		return acpWireMessage{}
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
-	if err := writeAcpWireFrame(conn, acpWireMessage{
-		Version:         acpBridgeProtocolVersion,
-		Type:            "command",
-		Command:         command,
-		OrchestratorMcp: value,
-	}); err != nil {
+	message.Version = acpBridgeProtocolVersion
+	message.Type = "command"
+	if err := writeAcpWireFrame(conn, message); err != nil {
 		return acpWireMessage{}
 	}
 	reply, _ := readAcpWireFrame(bufio.NewReader(conn))
@@ -1851,7 +1934,7 @@ func setOrchestratorMcpCommand(args []string) {
 		fmt.Fprintf(os.Stderr, "invalid orchestrator policy value %q (expected on or off)\n", args[0])
 		os.Exit(2)
 	}
-	if err := setHostOrchestratorMcpPolicy(*parsed); err != nil {
+	if err := syncHostOrchestratorPolicy(*parsed, strings.EqualFold(strings.TrimSpace(args[0]), "unverified")); err != nil {
 		fmt.Fprintf(os.Stderr, "failed to update orchestrator policy: %v\n", err)
 		os.Exit(1)
 	}

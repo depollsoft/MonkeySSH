@@ -543,6 +543,7 @@ void registerDomainServicesAcpHandoffServiceTests() {
           mockSession,
           'work',
           enabled: any(named: 'enabled'),
+          unverified: any(named: 'unverified'),
         ),
       ).thenAnswer((_) async => true);
 
@@ -609,6 +610,7 @@ void registerDomainServicesAcpHandoffServiceTests() {
         () => mockMux.setHostOrchestratorMcp(
           detachedSession,
           enabled: any(named: 'enabled'),
+          unverified: any(named: 'unverified'),
         ),
       ).thenAnswer((_) async => true);
 
@@ -650,7 +652,11 @@ void registerDomainServicesAcpHandoffServiceTests() {
       controller.addError(StateError('db read failed'));
       await _pump();
       verify(
-        () => mockMux.setHostOrchestratorMcp(detachedSession, enabled: false),
+        () => mockMux.setHostOrchestratorMcp(
+          detachedSession,
+          enabled: false,
+          unverified: true,
+        ),
       ).called(1);
 
       controller.add(const {1: HostAgentFeatures(agentOrchestrator: true)});
@@ -693,6 +699,7 @@ void registerDomainServicesAcpHandoffServiceTests() {
           attachedSession,
           'work',
           enabled: any(named: 'enabled'),
+          unverified: any(named: 'unverified'),
         ),
       ).thenAnswer((invocation) async {
         final enabled = invocation.namedArguments[#enabled] as bool;
@@ -711,6 +718,7 @@ void registerDomainServicesAcpHandoffServiceTests() {
           () => mockMux.setHostOrchestratorMcp(
             session,
             enabled: any(named: 'enabled'),
+            unverified: any(named: 'unverified'),
           ),
         ).thenAnswer((invocation) async {
           final enabled = invocation.namedArguments[#enabled] as bool;
@@ -811,6 +819,7 @@ void registerDomainServicesAcpHandoffServiceTests() {
           () => mockMux.setHostOrchestratorMcp(
             plainSession,
             enabled: any(named: 'enabled'),
+            unverified: any(named: 'unverified'),
           ),
         ).thenAnswer((_) async => true);
 
@@ -865,7 +874,11 @@ void registerDomainServicesAcpHandoffServiceTests() {
         activeSessions.states = const {42: SshConnectionState.connected};
         await _pump();
         verify(
-          () => mockMux.setHostOrchestratorMcp(plainSession, enabled: false),
+          () => mockMux.setHostOrchestratorMcp(
+            plainSession,
+            enabled: false,
+            unverified: true,
+          ),
         ).called(1);
       },
     );
@@ -892,6 +905,7 @@ void registerDomainServicesAcpHandoffServiceTests() {
         () => mockMux.setHostOrchestratorMcp(
           plainSession,
           enabled: any(named: 'enabled'),
+          unverified: any(named: 'unverified'),
         ),
       ).thenAnswer((_) async => true);
 
@@ -951,8 +965,9 @@ void registerDomainServicesAcpHandoffServiceTests() {
       await container.read(allHostAgentFeaturesProvider.future);
       final coordinator = subscription.read();
 
-      Future<bool?> handshake() async {
+      Future<bool?> handshake({bool unverified = false}) async {
         final lease = await coordinator.acquirePolicyHandshake(1);
+        expect(lease.unverified, unverified);
         lease.complete();
         return lease.enabled;
       }
@@ -961,7 +976,7 @@ void registerDomainServicesAcpHandoffServiceTests() {
       expect(attempts, 2);
       attempts = 0;
       failures = 2;
-      expect(await handshake(), isFalse);
+      expect(await handshake(unverified: true), isFalse);
       expect(attempts, 2);
       saved = const HostAgentFeatures();
       expect(await handshake(), isFalse);
@@ -969,6 +984,45 @@ void registerDomainServicesAcpHandoffServiceTests() {
       expect(await handshake(), isFalse);
       expect(attempts, 4);
     });
+
+    testWidgets(
+      'unverified denial rechecks once without reconnect or a stream event',
+      (tester) async {
+        final ssh = MockSshService();
+        final session = MockSshSession();
+        when(() => ssh.getSessionsForHost(1)).thenReturn([session]);
+        when(() => session.isClosing).thenReturn(false);
+        when(() => session.remoteMuxBackend)
+            .thenReturn(RemoteMuxBackend.monkeyMux);
+        when(() => session.remoteMuxSessionName).thenReturn('work');
+        final mux = MockMonkeyMuxService();
+        when(() => mux.setOrchestratorMcp(session, 'work', enabled: true))
+            .thenAnswer((_) async => true);
+        const enabled = HostAgentFeatures(agentOrchestrator: true);
+        var reads = 0;
+        final coordinator = HostOrchestratorPolicyCoordinator(
+          sshService: ssh,
+          monkeyMux: mux,
+          initialFeatures: const {1: enabled},
+          readHostFeatures: (_) async {
+            if (++reads <= 2) throw StateError('temporary read failure');
+            return enabled;
+          },
+        );
+        addTearDown(coordinator.dispose);
+        final lease = await coordinator.acquirePolicyHandshake(1);
+        expect(lease.enabled, isFalse);
+        expect(lease.unverified, isTrue);
+        lease.complete();
+        verifyZeroInteractions(mux);
+        await tester.pump(const Duration(seconds: 1));
+        verify(() => mux.setOrchestratorMcp(session, 'work', enabled: true))
+            .called(1);
+        await tester.pump(const Duration(seconds: 5));
+        expect(reads, 3);
+        verifyNoMoreInteractions(mux);
+      },
+    );
 
     test('hostOrchestratorPolicyCoordinatorProvider coordinates policy-bearing '
         'handshakes with live revocations and stream errors', () async {
@@ -999,6 +1053,7 @@ void registerDomainServicesAcpHandoffServiceTests() {
           session,
           'work',
           enabled: any(named: 'enabled'),
+          unverified: any(named: 'unverified'),
         ),
       ).thenAnswer((invocation) async {
         final enabled = invocation.namedArguments[#enabled] as bool;
@@ -1119,6 +1174,18 @@ void registerDomainServicesAcpHandoffServiceTests() {
       grantBeforeError.complete();
       await _pump();
       expect(synced, [true, false, false]);
+
+      // A pending unverified denial must not outlive recovery to a known off.
+      final late = await coordinator.acquirePolicyHandshake(1);
+      expect(late.unverified, isTrue);
+      savedEnabled = false;
+      controller.add(const {1: HostAgentFeatures()});
+      await _pump();
+      clearInteractions(mockMux);
+      late.complete();
+      await _pump();
+      verify(() => mockMux.setOrchestratorMcp(session, 'work', enabled: false))
+          .called(1);
     });
 
     test('acpHandoffServiceProvider invalidates cached grants and refreshes '

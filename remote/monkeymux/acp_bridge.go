@@ -144,7 +144,9 @@ type acpWireMessage struct {
 	// OrchestratorMcp optionally carries the host's per-host workspace
 	// orchestrator setting in an attach hello so reconnecting clients sync the
 	// host-wide policy even when no terminal session is opened.
-	OrchestratorMcp *bool `json:"orchestratorMcp,omitempty"`
+	OrchestratorMcp *bool                `json:"orchestratorMcp,omitempty"`
+	McpUnverified   bool                 `json:"orchestratorMcpUnverified,omitempty"`
+	FailedRevoke    *orchestratorMcpDeny `json:"orchestratorFailedRevoke,omitempty"`
 	// Passive marks an output frame sent for its sequence alone, to a client
 	// sharing the chat that has nothing to do with the event; see
 	// acp_shared_attach.go.
@@ -469,6 +471,7 @@ type acpBridge struct {
 	orchestratorMcp             *bool
 	orchestratorMcpForceDeny    *orchestratorMcpDeny
 	orchestratorPolicyRequired  bool
+	orchestratorUnverified      bool
 	disableChildOrchestratorMcp bool
 	sessionOptions              map[string]handoffSessionOptions
 	sessionSetups               map[string]*acpStoredSessionSetup
@@ -3730,7 +3733,7 @@ func (b *acpBridge) handleAttach(
 	wouldSend := !freshAttachRequired &&
 		(b.wouldClaimWriterOnAttachLocked(client, lease, now) || b.sharesInputLocked(client))
 	if wouldSend && hello.OrchestratorMcp != nil {
-		if err := b.applyOrchestratorMcpPolicyLocked(*hello.OrchestratorMcp); err != nil {
+		if err := b.applyOrchestratorMcpPolicyLocked(*hello.OrchestratorMcp, hello.McpUnverified); err != nil {
 			var detachedMcpResponses []json.RawMessage
 			if len(disconnect) > 0 && len(b.clients) == 0 {
 				detachedMcpResponses = b.failPendingMcpRequestsLocked()

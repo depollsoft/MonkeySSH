@@ -742,9 +742,11 @@ type controlMessage struct {
 	// explicitly turns workspace orchestrator MCP on or off host-wide;
 	// WindowOrchestratorMcp opts a single spawned native ACP window out of
 	// receiving the orchestrator MCP server without changing host policy.
-	Orchestrator          bool  `json:"orchestrator,omitempty"`
-	OrchestratorMcp       *bool `json:"orchestratorMcp,omitempty"`
-	WindowOrchestratorMcp *bool `json:"windowOrchestratorMcp,omitempty"`
+	Orchestrator          bool                 `json:"orchestrator,omitempty"`
+	OrchestratorMcp       *bool                `json:"orchestratorMcp,omitempty"`
+	WindowOrchestratorMcp *bool                `json:"windowOrchestratorMcp,omitempty"`
+	McpUnverified         bool                 `json:"orchestratorMcpUnverified,omitempty"`
+	FailedRevoke          *orchestratorMcpDeny `json:"orchestratorFailedRevoke,omitempty"`
 
 	// StartInYoloMode applies YOLO flags when restarting a terminal agent
 	// window (window-restart). ReplaceBridgeID swaps an existing native ACP
@@ -994,6 +996,7 @@ type muxServer struct {
 	// A failed revoke also blocks the old grant still on disk.
 	orchestratorMcpOverride  *bool
 	orchestratorMcpForceDeny *orchestratorMcpDeny
+	orchestratorWriteMu      sync.Mutex
 	// pendingResizeSyntheticRedraw preserves, across a viewport-transition
 	// deferral, whether a deferred forced redraw needs the synthetic one-cell
 	// resize dance (e.g. a theme change, whose SIGWINCH at an unchanged size
@@ -1803,6 +1806,7 @@ func attachCommand(args []string) {
 			cellWidth:       cellWidth,
 			cellHeight:      cellHeight,
 			orchestratorMcp: orchestratorMcpOverride,
+			mcpUnverified:   strings.EqualFold(strings.TrimSpace(*orchestratorMcpFlag), "unverified"),
 		},
 		policy,
 		*restoreYolo,
@@ -1850,6 +1854,7 @@ func attachCommand(args []string) {
 		ClipViewport:    *clipViewport,
 		AttachToken:     attachToken,
 		OrchestratorMcp: orchestratorMcpOverride,
+		McpUnverified:   strings.EqualFold(strings.TrimSpace(*orchestratorMcpFlag), "unverified"),
 	}
 	if !*quiet {
 		fmt.Fprintf(
@@ -2385,6 +2390,7 @@ func serveCommand(args []string) {
 		cellWidth:       *cellWidth,
 		cellHeight:      *cellHeight,
 		orchestratorMcp: orchestratorMcpOverride,
+		mcpUnverified:   strings.EqualFold(strings.TrimSpace(*orchestratorMcpFlag), "unverified"),
 	}, restore, *width, *height); err != nil {
 		fatal(err)
 	}
@@ -2761,7 +2767,7 @@ func ensureServerWithCreateOnly(
 		serveArgs = append(
 			serveArgs,
 			"--orchestrator-mcp",
-			orchestratorMcpFlagValue(*initialWindow.orchestratorMcp),
+			orchestratorMcpFlagValue(*initialWindow.orchestratorMcp, initialWindow.mcpUnverified),
 		)
 	}
 	daemonEnv := withoutWorkspaceIdentity(os.Environ())
@@ -5129,7 +5135,7 @@ func serveSession(
 	server.socketPath = socket
 	server.socketIdentity = identity
 	if initialWindow.orchestratorMcp != nil {
-		if err := server.setOrchestratorMcpEnabled(*initialWindow.orchestratorMcp); err != nil {
+		if err := server.setOrchestratorPolicy(*initialWindow.orchestratorMcp, initialWindow.mcpUnverified); err != nil {
 			return err
 		}
 		// Clear the server-level policy flag before creating the initial
@@ -5190,37 +5196,53 @@ func newMuxServerWithSize(session string, width int, height int) *muxServer {
 }
 
 func (s *muxServer) isOrchestratorMcpEnabled() bool {
+	return s.orchestratorAccess() == nil
+}
+
+func (s *muxServer) orchestratorAccess() error {
 	s.mu.Lock()
 	sock := s.socketPath
 	override := s.orchestratorMcpOverride
 	forceDeny := s.orchestratorMcpForceDeny
 	s.mu.Unlock()
 	// Only unconfigured command-line sessions have an environment default.
-	fallback := override == nil && orchestratorMcpEnabled(osEnvironSlice())
 	if sock != "" {
-		return orchestratorPolicyAllows(sock, forceDeny, fallback)
+		return checkOrchestratorPolicy(sock, forceDeny, override == nil && orchestratorMcpEnabled(osEnvironSlice()))
 	}
-	if override != nil {
-		return *override
+	if override != nil && !*override {
+		return errOrchestratorOff
 	}
-	return fallback
+	if override == nil && !orchestratorMcpEnabled(osEnvironSlice()) {
+		return errOrchestratorSessionOff
+	}
+	return nil
 }
 
 func (s *muxServer) setOrchestratorMcpEnabled(enabled bool) error {
+	return s.setOrchestratorPolicy(enabled, false)
+}
+
+func (s *muxServer) setOrchestratorPolicy(enabled, unverified bool) error {
+	s.orchestratorWriteMu.Lock()
+	defer s.orchestratorWriteMu.Unlock()
+	enabled = enabled && !unverified
 	s.mu.Lock()
 	sock := s.socketPath
 	s.mu.Unlock()
 	if sock != "" {
 		dir, err := orchestratorPolicyDirForSocket(sock)
+		var deny *orchestratorMcpDeny
+		if !enabled {
+			deny = denyOrchestratorMcp(dir)
+		}
 		if err == nil {
-			err = writeOrchestratorMcpPolicy(dir, enabled)
+			err = persistOrchestratorPolicy(dir, enabled, unverified)
 		}
 		if err != nil {
 			if !enabled {
 				v := false
-				deny := denyOrchestratorMcp(dir)
 				s.mu.Lock()
-				s.orchestratorMcpForceDeny = deny
+				s.orchestratorMcpForceDeny = s.orchestratorMcpForceDeny.including(deny)
 				s.orchestratorMcpOverride = &v
 				s.mu.Unlock()
 			}
@@ -5787,6 +5809,7 @@ type createWindowOptions struct {
 	nativeAcpBridgeID         string
 	nativeAcpProviderID       string
 	orchestratorMcp           *bool
+	mcpUnverified             bool
 	cursorVisible             bool
 	cursorVisibilityKnown     bool
 	privateModes              map[string]bool
@@ -6463,18 +6486,20 @@ func (s *muxServer) drainWindowInjectedInput(window *muxWindow) {
 		q.pendingBytes -= len(item.data)
 		q.mu.Unlock()
 		var err error
-		if item.orchestrator && !s.isOrchestratorMcpEnabled() {
-			err = errors.New(orchestratorMcpDisabledErrMsg)
-		} else if len(item.data) > 0 {
+		if item.orchestrator {
+			err = s.orchestratorAccess()
+		}
+		if err == nil && len(item.data) > 0 {
 			err = s.writeWindowInput(window.id, item.data, item.bracketedPaste)
 		}
 		if err == nil && item.submit {
 			if item.submitDelay > 0 {
 				time.Sleep(item.submitDelay)
 			}
-			if item.orchestrator && !s.isOrchestratorMcpEnabled() {
-				err = errors.New(orchestratorMcpDisabledErrMsg)
-			} else {
+			if item.orchestrator {
+				err = s.orchestratorAccess()
+			}
+			if err == nil {
 				err = s.writeWindowInput(window.id, []byte("\r"), false)
 			}
 		}
@@ -9368,7 +9393,7 @@ func (s *muxServer) removeAttachClient(client *attachClient) {
 
 func (s *muxServer) handleAttach(conn net.Conn, reader *bufio.Reader, hello controlMessage) {
 	if hello.OrchestratorMcp != nil {
-		if err := s.setOrchestratorMcpEnabled(*hello.OrchestratorMcp); err != nil {
+		if err := s.setOrchestratorPolicy(*hello.OrchestratorMcp, hello.McpUnverified); err != nil {
 			_ = conn.Close()
 			return
 		}
@@ -9691,9 +9716,11 @@ func (s *muxServer) handleControl(conn net.Conn, reader *bufio.Reader) {
 }
 
 func (s *muxServer) handleControlRequest(client *controlClient, request controlMessage) {
-	if request.Orchestrator && !s.isOrchestratorMcpEnabled() {
-		client.sendError(request, errors.New(orchestratorMcpDisabledErrMsg))
-		return
+	if request.Orchestrator {
+		if err := s.orchestratorAccess(); err != nil {
+			client.sendError(request, err)
+			return
+		}
 	}
 	switch request.Type {
 	case "ping":
@@ -9702,9 +9729,12 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 		// Real servers consult the file on every request. Drop any cached
 		// fallback grant without reading the file under the server lock.
 		disabled := false
+		s.orchestratorWriteMu.Lock()
 		s.mu.Lock()
+		s.orchestratorMcpForceDeny = s.orchestratorMcpForceDeny.including(request.FailedRevoke)
 		s.orchestratorMcpOverride = &disabled
 		s.mu.Unlock()
+		s.orchestratorWriteMu.Unlock()
 		client.send(controlResponse{
 			ID:      request.ID,
 			Type:    "orchestrator_mcp_updated",
@@ -9716,7 +9746,7 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 			client.sendError(request, errors.New("missing orchestratorMcp flag"))
 			return
 		}
-		if err := s.setOrchestratorMcpEnabled(*request.OrchestratorMcp); err != nil {
+		if err := s.setOrchestratorPolicy(*request.OrchestratorMcp, request.McpUnverified); err != nil {
 			client.sendError(request, fmt.Errorf("failed to persist orchestrator policy: %w", err))
 			return
 		}
@@ -10474,7 +10504,7 @@ func offerAgentHandoff(bridge *acpBridge) {
 
 func (c *controlClient) startAcpBridgeAsync(s *muxServer, request controlMessage) {
 	if !request.Orchestrator && request.OrchestratorMcp != nil {
-		if err := s.setOrchestratorMcpEnabled(*request.OrchestratorMcp); err != nil {
+		if err := s.setOrchestratorPolicy(*request.OrchestratorMcp, request.McpUnverified); err != nil {
 			c.sendError(request, fmt.Errorf("failed to persist orchestrator policy: %w", err))
 			return
 		}
