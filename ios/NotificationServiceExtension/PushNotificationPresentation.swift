@@ -181,8 +181,24 @@ struct PushPayloadEvent {
     windowTitle = (root["title"] as? String).flatMap(PushPayloadEvent.cleanTitle)
   }
 
-  private static let vocabulary = Set("a an the this that new next first second last main default current other preferred newest I we you it do does would should can is are be to as for from in on or and with of like want prefer choose pick select call use name label start keep try continue go proceed called named best more less long short light dark red green blue branch color colour theme project feature page button style language framework library approach option version format title design layout size direction test tests example examples section heading release milestone task plan priority target platform component module package order step summary detail details documentation interface screen view mode display font spacing icon variant draft build change changes before after update review add include show here instead".split(separator: " "))
-  private static let starters = Set("What Which How Where When".split(separator: " "))
+  private static let subject = #"(?:(?:new|next|first|default|current|preferred|main|other|target) )?(?:branch|colou?r|theme|project|feature|page|button|style|language|framework|library|approach|version|format|title|design|layout|size|test|tests|section|heading|release|milestone|task|priority|platform|component|module|package|summary|documentation|interface|screen|font|spacing|icon|draft|build|environment|deployment|store|database|migration|strategy|name|label|direction|mode|directory|target|workspace|repository|region|time zone|template|architecture|pattern|service|plan|order|scope|destination|endpoint|table|model|implementation|configuration|path|file|folder|output format|test suite|testing framework)"#
+  private static let questionPatterns: [String] = [
+    "^" + #"(?:What|Which) (?:is (?:the |your )?)?"# + subject + #"(?: (?:do you (?:want|prefer|like)|would you (?:like|prefer)|should (?:I|we) (?:use|choose|pick|select|keep|test|build|update|deploy to|start with|work on)))?(?: (?:for|on|in) (?:the |this )?"# + subject + #")?\?"# + "$",
+    "^" + #"(?:How|What|When|Where) (?:should|can|do) (?:I|we) (?:run|name|call|label|test|build|start|use|order|format|organize|deploy|update|design) (?:the |a |our |this |my )?"# + subject + #"\?"# + "$",
+    "^" + #"¿(?:Qué|Cuál|Cuáles) (?:es (?:el |la )?)?(?:rama|nombre|color|tema|estilo|versión|entorno|formato|plataforma|idioma|proyecto|opción|tamaño|diseño|base de datos)(?: (?:prefieres|quieres|te gusta|debo usar|usamos|uso|elegimos|quieres usar|elegir))?\?"# + "$",
+    "^" + #"(?:Quel|Quelle) (?:nom|branche|couleur|version|thème|langue|style|format|environnement)(?: (?:préférez-vous|choisir|utiliser|dois-je utiliser))? ?\?"# + "$",
+    "^" + #"(?:Welche|Welchen|Welches) (?:Farbe|Version|Sprache|Design|Namen|Branch|Format|Umgebung)(?: (?:soll ich (?:verwenden|wählen)|bevorzugst du|möchtest du))?\?"# + "$",
+    "^" + #"(?:Qual|Que) (?:cor|nome|ramo|versão|idioma|tema|formato|ambiente)(?: (?:você prefere|devo usar|usar))?\?"# + "$",
+    "^" + #"(?:どの|どんな)(?:色|テーマ|名前|言語|ブランチ|環境|バージョン)(?:を使いますか|を使用しますか|にしますか|がいいですか|にします|を選びますか)[？?]"# + "$",
+    "^" + #"(?:你想|你希望|您希望|应该|要|你|请)?(?:选择|使用|用|喜欢|想用|選擇|喜歡)?(?:哪个|哪种|哪個|哪種|什么|什麼)(?:分支|颜色|顏色|主题|主題|版本|环境|環境|名字|名称|语言|語言|格式)[？?]"# + "$",
+  ]
+
+  // Require the entire original question, including the final punctuation.
+  private static func isPlainQuestion(_ text: String) -> Bool {
+    text.unicodeScalars.count <= 96 && questionPatterns.contains {
+      text.range(of: $0, options: .regularExpression) == text.startIndex..<text.endIndex
+    }
+  }
 
   func preview(context: PushNotificationContext, choice: String?, now: Int64) -> String? {
     guard kind == .input, let question, let sequence, sequence > 0, window != nil,
@@ -195,11 +211,8 @@ struct PushPayloadEvent {
       context.allowed[hostRef]?.contains("attention") == true,
       let device = context.deviceId, !device.isEmpty, let choice, choice.utf8.count == 41,
       choice.range(of: "^v1:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}:[01]$", options: .regularExpression) != nil,
-      question.utf8.count <= 96, question.hasSuffix("?")
+      Self.isPlainQuestion(question)
     else { return nil }
-    let words = question.dropLast().split(separator: " ", omittingEmptySubsequences: false)
-    guard words.count >= 3, Self.starters.contains(words[0]),
-      words.dropFirst().allSatisfy(Self.vocabulary.contains) else { return nil }
     let epoch = choice.split(separator: ":")[1]
     let mac = HMAC<SHA256>.authenticationCode(
       for: Data("question-v1\n\(device)\n\(hostRef)\n\(sessionId)".utf8),

@@ -55,6 +55,7 @@ import 'acp_mcp_over_acp_bridge.dart';
 import 'acp_mcp_server_service.dart';
 import 'acp_model_provider_store.dart';
 import 'acp_provider_service.dart';
+import 'acp_question_preview.dart';
 import 'acp_recent_sessions_service.dart';
 import 'acp_session_page_cache.dart';
 import 'acp_telemetry.dart';
@@ -1852,7 +1853,11 @@ class AcpSessionManager {
     )) {
       return false;
     }
-    if (pending is! cap.AcpPendingElicitation || content == null) return false;
+    if (pending is! cap.AcpPendingElicitation ||
+        content == null ||
+        acpQuestionPreview(pending)?.canReply != true) {
+      return false;
+    }
     final form = pending.elicitation;
     if (form is! AcpFormElicitation ||
         !form.canSubmit ||

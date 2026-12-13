@@ -948,7 +948,31 @@ Preview questions and Quick replies start off separately on every device. Ordina
 
 A fresh push_register for a saved host and workspace can include questionGrant, a lowercase hex HMAC-SHA256 under a device-only, rotating UUID epoch. Its UTF-8 input is question-v1, device id, host reference and exact workspace name joined by newlines. No fallback from general opt-in, a missing category list, failed preference reads or legacy helpers is allowed. The device checks the current protected choice again on presentation. PIN setup revokes it. Enrollment changes rotate it. The shared iOS consent item is accessible only while unlocked. The Android background engine checks keyguard independently.
 
-Only an unambiguous native `elicitation/create` with one required plain string and a complete question of at most 96 characters from the supported English vocabulary qualifies. Questions must begin with What, Which, How, Where or When. Yes-or-no prompts can resemble permission requests and stay private. The bridge checks the original event sequence, generation, fork reference, age, pending status and enrolled recipient, then seals the event directly to the registered public key. The workspace process gets ciphertext, never question text in status, metadata, diagnostic output or persistent registration records. The v1 envelope can carry requestSequence for navigation, and for eligible input events only, question, asked (original Unix seconds) and questionGrant. No partial or truncated questions. Devices fall back to private presentation after five minutes. The existing 3072-character payload and 4096-byte request limits stand. Relay configuration and generic alert text are unchanged.
+A supported native `elicitation/create` can preview one complete question,
+up to 96 Unicode scalar values. The clients and bridge recognize a limited
+set of question patterns in English, Spanish, French, German, Portuguese,
+Japanese and Chinese. Unknown wording, partial questions, unsafe fields,
+control characters, permissions and multi-question forms stay private.
+
+- For a plain field or simple choice, the question comes from the message.
+  A short field label and description can provide context inside the app
+  but are never appended to the notification.
+- For a single Claude Code choice with its optional custom answer, use the
+  message. For a single Codex choice with a linked user note, use the
+  primary title that the answer sheet shows, never the generic introduction.
+  The app checks the questionnaire interpretation against the raw form.
+  Missing or conflicting signals require private review.
+- The encrypted preview contains only the selected question alongside
+  the existing event identifiers and consent fields. Option labels and IDs,
+  notes, defaults, descriptions and raw schema data stay out. Choices always
+  open in the app. Only an eligible plain required text field can offer Reply.
+
+The shared `questionCases` in `push-notification-vectors.json` contain
+synthetic test inputs and ciphertext. Test keys and nonces use the public
+labels `monkeyssh example preview <case>` and
+`monkeyssh example preview nonce <case>` with the existing vector derivation.
+
+The bridge checks the original event sequence, generation, fork reference, age, pending status and enrolled recipient, then seals the event directly to the registered public key. The workspace process gets ciphertext, never question text in status, metadata, diagnostic output or persistent registration records. The v1 envelope can carry requestSequence for navigation, and for eligible input events only, question, asked (original Unix seconds) and questionGrant. No partial or truncated questions. Devices fall back to private presentation after five minutes. The existing 3072-character payload and 4096-byte request limits stand. Relay configuration and generic alert text are unchanged.
 
 For each native question delivery attempt, including retries, finish any
 blocking bridge lookup before reading the registration again without the

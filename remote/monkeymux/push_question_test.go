@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/ecdh"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"os"
 	"strings"
@@ -86,8 +87,138 @@ func TestEncryptedQuestionForExactPendingEvent(t *testing.T) {
 	}
 }
 
+// The fixtures are also opened by Android and the iOS extension. Compare
+// the whole decrypted event so even a hidden schema field fails the test.
+func TestEncryptedQuestionProviderForms(t *testing.T) {
+	vector := loadPushVectors(t).Payload
+	key, err := ecdh.X25519().NewPrivateKey(pushVectorBytes(vector.DeviceLabel, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile("../../docs/push-notification-vectors.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var vectors struct {
+		QuestionFixture string
+		QuestionCases   map[string]struct {
+			Form     map[string]any
+			Question string
+			Payload  string
+		}
+		PrivateQuestions []string
+	}
+	if json.Unmarshal(raw, &vectors) != nil || len(vectors.QuestionCases) < 6 {
+		t.Fatal("missing preview cases")
+	}
+	var base map[string]any
+	if json.Unmarshal(openPushPayloadForTest(t, key, vectors.QuestionFixture), &base) != nil {
+		t.Fatal("missing base event")
+	}
+	for _, text := range vectors.PrivateQuestions {
+		if plainQuestion(text) {
+			t.Fatal("unsafe question was eligible")
+		}
+	}
+	for name, tc := range vectors.QuestionCases {
+		t.Run(name, func(t *testing.T) {
+			bridge := newTestAcpBridge()
+			clock := newTestLeaseClock(bridge)
+			bridge.setOrchestratorContext("main", "", "@7")
+			tc.Form["sessionId"] = "s"
+			frame, err := json.Marshal(map[string]any{
+				"jsonrpc": "2.0", "id": 13, "method": acpElicitationMethod, "params": tc.Form,
+			})
+			if err != nil || !bridge.publish("output", frame, "", nil) {
+				t.Fatal("provider fixture failed")
+			}
+			grant := base["questionGrant"].(string)
+			record := pushDeviceRecord{
+				QuestionSince: clock.Now().Add(-time.Nanosecond).UnixNano(),
+				DeviceID:      "fixture-device-000001", HostRef: "fixture-host",
+				PublicKey: vector.DevicePublic, Events: pushTestEvents(pushEventAttention),
+			}
+			target := pushQuestionTarget{record.DeviceID, record.HostRef, grant, "main", "@7", acpPushSessionIDRef("s"), 1, 1}
+			if bridge.sealQuestion(target, record) != "" {
+				t.Fatal("preview without consent")
+			}
+			record.QuestionGrant = grant
+			sealed := bridge.sealQuestion(target, record)
+			status, _ := json.Marshal(bridge.snapshot())
+			if sealed == "" || len(sealed) > 3072 || strings.Contains(sealed, tc.Question) || strings.Contains(string(status), tc.Question) {
+				t.Fatal("missing ciphertext or exposed prompt")
+			}
+			expected := maps.Clone(base)
+			expected["question"] = tc.Question
+			for _, payload := range []string{tc.Payload, sealed} {
+				var actual map[string]any
+				if json.Unmarshal(openPushPayloadForTest(t, key, payload), &actual) != nil || !maps.Equal(actual, expected) {
+					t.Fatal("only the displayed question may differ from the base event")
+				}
+			}
+		})
+	}
+}
+
+func TestQuestionPreviewRejectsAmbiguousChoices(t *testing.T) {
+	data, err := os.ReadFile("../../docs/push-notification-vectors.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var vectors struct {
+		QuestionCases map[string]struct{ Form json.RawMessage }
+	}
+	if json.Unmarshal(data, &vectors) != nil {
+		t.Fatal("unreadable cases")
+	}
+	for _, change := range []string{"wrong link", "role", "other metadata", "title absent", "extra question", "secret format", "default", "permission", "different intro", "description"} {
+		t.Run(change, func(t *testing.T) {
+			var request map[string]any
+			if json.Unmarshal(vectors.QuestionCases["codex"].Form, &request) != nil {
+				t.Fatal("missing codex fixture")
+			}
+			request["sessionId"] = "s"
+			fields := request["requestedSchema"].(map[string]any)["properties"].(map[string]any)
+			primary := fields["migration"].(map[string]any)
+			note := fields["migration_note"].(map[string]any)
+			link := note["_meta"].(map[string]any)["codex"].(map[string]any)
+			switch change {
+			case "wrong link":
+				link["questionId"] = "other"
+			case "role":
+				link["role"] = "other"
+			case "other metadata":
+				request["_meta"] = true
+			case "title absent":
+				primary["description"] = primary["title"]
+				delete(primary, "title")
+			case "extra question":
+				fields["second"] = map[string]string{"type": "string"}
+			case "secret format":
+				note["format"] = "password"
+			case "default":
+				primary["default"] = "Online"
+			case "permission":
+				primary["oneOf"].([]any)[0].(map[string]any)["title"] = "Allow once"
+			case "different intro":
+				request["message"] = "Which store?"
+			case "description":
+				primary["description"] = "What is your password?"
+			}
+			params, _ := json.Marshal(request)
+			if previewableQuestion(params) != "" {
+				t.Fatal("unsafe choice preview")
+			}
+		})
+	}
+}
+
 func TestQuestionPreviewRejectsSensitiveOrUnsupportedForms(t *testing.T) {
 	const valid = `{"sessionId":"s","mode":"form","message":"Which color should I use?","requestedSchema":{"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]}}`
+	enum := strings.Replace(valid, `"type":"string"`, `"type":"string","enum":["Blue","Green"]`, 1)
+	if previewableQuestion(json.RawMessage(enum)) != "Which color should I use?" {
+		t.Fatal("safe enum question unavailable")
+	}
 	for _, change := range [][2]string{
 		{"Which color should I use?", "What is your password?"},
 		{"Which color should I use?", "Run a command?"},

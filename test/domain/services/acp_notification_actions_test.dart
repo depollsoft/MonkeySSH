@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:clock/clock.dart' as time;
+import 'package:collection/collection.dart';
 import 'package:drift/native.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -812,42 +813,179 @@ void main() {
         });
       }
 
-      for (final (provider, params) in [
-        ('Claude', claudeStoreQuestion),
-        ('Codex', codexMigrationQuestion),
+      for (final name in [
+        'claude',
+        'codex',
+        'environment',
+        'choice',
+        'spanish',
+        'japanese',
       ]) {
-        test(
-          '$provider choices and companion notes stay in-app only',
-          () async {
-            agent.request('choices', 'elicitation/create', {
-              ...params,
-              'sessionId': key.acpSessionId,
-            });
-            await pumpAcpEventLoop();
-            expect(
-              manager.state.byKeyValue(key.value)!.pendingElicitations,
-              hasLength(1),
-            );
-            expectButtons(AcpNotificationButtons.review);
-            final encoded = jsonEncode(shown.single);
-            for (final text in [
-              params['message']! as String,
-              'Sessions',
-              'Redis',
-              'migration',
-              'Online',
-              'user_note',
-              'question_0',
-              'requestedSchema',
-            ]) {
-              expect(encoded.contains(text), isFalse);
-            }
-            await tap('acp.reply', input: 'blue');
-            expect(agent.responses, isEmpty);
-            expect(answers(key), isEmpty);
-          },
-        );
+        for (final enabled in [false, true]) {
+          test(
+            '$name shows only the question with previews = $enabled',
+            () async {
+              final vectors = jsonDecode(
+                File('docs/push-notification-vectors.json').readAsStringSync(),
+              ) as Map;
+              final fixture = (vectors['questionCases'] as Map)[name] as Map;
+              final expected = fixture['question']! as String;
+              final raw = fixture['form']! as Map<String, Object?>;
+              if (name == 'claude' || name == 'codex') {
+                (agent, key) = await startSecondChat(
+                  name == 'claude'
+                      ? AcpBuiltinProviderIds.claudeAgent
+                      : AcpBuiltinProviderIds.codex,
+                );
+              }
+              final params = switch (name) {
+                'claude' => claudeStoreQuestion,
+                'codex' => codexMigrationQuestion,
+                _ => raw,
+              };
+              expect(
+                const DeepCollectionEquality().equals(raw, params),
+                isTrue,
+              );
+              options = enabled
+                  ? const AgentAlertOptions(
+                      epoch: 'test-epoch',
+                      quickReply: true,
+                    )
+                  : const AgentAlertOptions();
+              agent.request('choices', 'elicitation/create', {
+                ...params,
+                'sessionId': key.acpSessionId,
+              });
+              await pumpAcpEventLoop();
+              expect(
+                manager.state.byKeyValue(key.value)!.pendingElicitations,
+                hasLength(1),
+              );
+              final display = android ? 'question' : 'body';
+              final posted = Map<Object?, Object?>.of(shown.single);
+              final text = posted.remove(display);
+              expect(text == expected, enabled);
+              if (!enabled) {
+                expect(
+                  text == null || text == 'Open the app to review and respond.',
+                  isTrue,
+                );
+              }
+              final encoded = jsonEncode(posted);
+              for (final hidden in [
+                expected,
+                'Codex needs your input to continue.',
+                'Sessions',
+                'Redis',
+                'migration',
+                'Migration',
+                'Online',
+                'user_note',
+                'question_0',
+                'requestedSchema',
+                'Additional answer or note',
+                'staging or prod',
+                'Environment',
+              ]) {
+                expect(encoded.contains(hidden), isFalse);
+              }
+              final direct = enabled && name == 'spanish';
+              expectButtons(
+                direct
+                    ? AcpNotificationButtons.input
+                    : AcpNotificationButtons.review,
+              );
+              await tap('acp.reply', input: 'blue');
+              expect(agent.replyCount, direct ? 1 : 0);
+              if (!direct) expect(answers(key), isEmpty);
+            },
+          );
+        }
       }
+
+      test(
+        'a single enumerated choice can preview but never send free text',
+        () async {
+          await question(
+            fields: const {
+              'answer': {
+                'type': 'string',
+                'enum': ['Blue', 'Green'],
+              },
+            },
+          );
+          expectButtons(AcpNotificationButtons.review);
+          expect(
+            shown.single[android ? 'question' : 'body'] ==
+                'Which color should I use?',
+            isTrue,
+          );
+          await tap('acp.reply', input: 'Blue');
+          expect(agent.replyCount, 0);
+        },
+      );
+
+      test('ambiguous and sensitive schema changes stay private', () async {
+        for (final alter in [
+          'link',
+          'role',
+          'companion',
+          'description',
+          'default',
+          'private',
+          'extra',
+          'multi',
+          'conflict',
+          'option',
+        ]) {
+          final params = jsonDecode(
+            jsonEncode(codexMigrationQuestion),
+          ) as Map<String, dynamic>;
+          final schema = params['requestedSchema'] as Map;
+          final fields = schema['properties'] as Map;
+          final field = fields['migration'] as Map;
+          final note = fields['migration_note'] as Map;
+          final meta = (note['_meta'] as Map)['codex'] as Map;
+          switch (alter) {
+            case 'link':
+              meta['questionId'] = 'second';
+            case 'role':
+              meta['role'] = 'other';
+            case 'companion':
+              note['format'] = 'password';
+            case 'description':
+              field['description'] = field.remove('title');
+            case 'default':
+              field['default'] = 'Online';
+            case 'private':
+              field['title'] = 'What is your password?';
+            case 'extra':
+              params['_meta'] = {'tool': 'secret'};
+            case 'multi':
+              fields['next'] = {'type': 'string'};
+            case 'conflict':
+              params['message'] = 'Which store?';
+            case 'option':
+              ((field['oneOf'] as List).first as Map)['title'] = 'Allow once';
+          }
+          agent.request(alter, 'elicitation/create', {
+            ...params,
+            'sessionId': key.acpSessionId,
+          });
+          await pumpAcpEventLoop();
+          expectButtons(AcpNotificationButtons.review);
+          expect(shown.last['question'], isNull);
+          expect(
+            shown.last['body'] == 'Open the app to review and respond.',
+            isTrue,
+          );
+          await tap('acp.reply', input: 'Online');
+          expect(agent.responses, isEmpty);
+          agent.notify(kAcpPeerRequestResolvedMethod, {'requestId': alter});
+          await pumpAcpEventLoop();
+        }
+      });
 
       test('Reply submits only the expected, validated text field', () async {
         await question();

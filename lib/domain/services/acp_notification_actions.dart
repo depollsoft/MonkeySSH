@@ -1,12 +1,10 @@
-import 'package:clock/clock.dart';
-
 import '../models/acp_client_capabilities.dart';
 import '../models/acp_elicitation.dart';
-import '../models/acp_json.dart';
 import '../models/acp_session_keys.dart';
 import '../models/acp_updates.dart';
 import 'acp_json_rpc_connection.dart';
 import 'acp_notification_buttons.dart';
+import 'acp_question_preview.dart';
 import 'acp_session_manager.dart';
 import 'agent_notification_privacy.dart';
 import 'local_notification_service.dart';
@@ -36,35 +34,29 @@ final class AcpNotificationDecision {
     required AcpPendingClientRequest? pending,
     required this.options,
     required this.revision,
-  }) : _responder = pending == null ? null : WeakReference(pending.request),
-       _eligible = options.previews && _eligibleQuestion(pending),
-       _selfContained =
-           pending is AcpPendingElicitation &&
-           _replySubject.hasMatch(pending.elicitation.message);
-
-  // A harmless preview can still be too vague for an answer outside the chat.
-  static final _replySubject = RegExp(
-    r'\b(branch|color|colour|theme|project|feature|page|button|style|language|framework|library|approach|version|format|title|design|layout|size|test|tests|section|heading|release|milestone|task|priority|platform|component|module|package|summary|documentation|interface|screen|font|spacing|icon|draft|build)\b',
-  );
-  final bool _selfContained;
+  }) : _responder = pending == null ? null : WeakReference(pending.request) {
+    final preview = options.previews ? acpQuestionPreview(pending) : null;
+    _eligible = preview != null;
+    _canReply = preview?.canReply == true;
+  }
 
   /// Only the device choice and identity are retained, never the question.
   final AgentAlertOptions options;
 
   /// Mutation generation at posting, checked again after device unlock.
   final int revision;
-  final bool _eligible;
+  late final bool _eligible;
+  late final bool _canReply;
 
   /// Read the exact pending question only while building the notification.
   String? preview(AcpSessionManager manager) {
     if (!_eligible || _consumed) return null;
     final pending = manager.liveNotificationRequest(key, requestKey);
     if (pending is! AcpPendingElicitation ||
-        !identical(pending.request, _responder?.target) ||
-        !_eligibleQuestion(pending)) {
+        !identical(pending.request, _responder?.target)) {
       return null;
     }
-    return pending.elicitation.message;
+    return acpQuestionPreview(pending)?.question;
   }
 
   /// Session, window, kind and one-off reference posted to the OS.
@@ -81,7 +73,7 @@ final class AcpNotificationDecision {
 
   /// Buttons offered at posting time.
   AcpNotificationButtons get buttons =>
-      _eligible && options.quickReply && !_consumed && _selfContained
+      _eligible && options.quickReply && !_consumed && _canReply
       ? AcpNotificationButtons.input
       : AcpNotificationButtons.review;
   final WeakReference<AcpJsonRpcServerRequest>? _responder;
@@ -117,7 +109,7 @@ final class AcpNotificationDecision {
     final pending = manager.liveNotificationRequest(key, requestKey);
     if (pending == null ||
         !identical(pending.request, _responder?.target) ||
-        !_eligibleQuestion(pending)) {
+        acpQuestionPreview(pending)?.canReply != true) {
       return false;
     }
     switch (pending) {
@@ -138,76 +130,4 @@ final class AcpNotificationDecision {
         return false;
     }
   }
-
-  static bool _eligibleQuestion(AcpPendingClientRequest? pending) {
-    if (pending is! AcpPendingElicitation || pending.isRequestScoped) {
-      return false;
-    }
-    final age = clock.now().difference(pending.requestedAt);
-    if (age.isNegative || age > const Duration(minutes: 5)) return false;
-    final params = AcpJson.object(pending.request.params);
-    final elicitation = pending.elicitation;
-    if (params == null ||
-        params.keys.any(
-          (k) => !const {
-            'sessionId',
-            'mode',
-            'message',
-            'requestedSchema',
-          }.contains(k),
-        ) ||
-        elicitation is! AcpFormElicitation ||
-        !isPlainAgentQuestion(elicitation.message) ||
-        !elicitation.canSubmit ||
-        elicitation.schema.fields.length != 1) {
-      return false;
-    }
-    final field = elicitation.schema.fields.single;
-    final schema = AcpJson.object(params['requestedSchema']);
-    final requiredNames = schema?['required'];
-    final properties = AcpJson.object(schema?['properties']);
-    final raw = AcpJson.object(properties?[field.name]);
-    if (field is! AcpStringElicitationField ||
-        !const {
-          'answer',
-          'response',
-          'note',
-          'text',
-          'name',
-        }.contains(field.name) ||
-        schema == null ||
-        schema['type'] != 'object' ||
-        schema.keys.any(
-          (key) => !const {
-            'type',
-            'properties',
-            'required',
-            'additionalProperties',
-          }.contains(key),
-        ) ||
-        (schema.containsKey('additionalProperties') &&
-            schema['additionalProperties'] != false) ||
-        requiredNames is! List ||
-        requiredNames.length != 1 ||
-        requiredNames.single != field.name ||
-        properties?.length != 1 ||
-        !field.isRequired ||
-        field.companionOf != null ||
-        field.options != null ||
-        raw == null ||
-        !_validBound(raw, 'minLength', field.minLength) ||
-        !_validBound(raw, 'maxLength', field.maxLength) ||
-        (field.minLength ?? 0) > field.inputLimit ||
-        field.inputLimit < 1 ||
-        raw.keys.any(
-          (key) => !const {'type', 'minLength', 'maxLength'}.contains(key),
-        )) {
-      return false;
-    }
-    return true;
-  }
-
-  static bool _validBound(AcpJsonMap raw, String key, int? parsed) =>
-      !raw.containsKey(key) ||
-      (raw[key] is int && parsed != null && parsed >= 0 && raw[key] == parsed);
 }

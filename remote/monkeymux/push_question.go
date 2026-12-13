@@ -2,11 +2,14 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"net"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const pushQuestionCommand = "push_question_v1"
@@ -161,78 +164,191 @@ func (b *acpBridge) sealQuestion(t pushQuestionTarget, record pushDeviceRecord) 
 	return ""
 }
 
-// Positive vocabulary shared with the clients. Unknown words, code, paths,
-// values, control characters and partial questions all require private review.
-const questionWords = "a an the this that new next first second last main default current other preferred newest I we you it do does would should can is are be to as for from in on or and with of like want prefer choose pick select call use name label start keep try continue go proceed called named best more less long short light dark red green blue branch color colour theme project feature page button style language framework library approach option version format title design layout size direction test tests example examples section heading release milestone task plan priority target platform component module package order step summary detail details documentation interface screen view mode display font spacing icon variant draft build change changes before after update review add include show here instead"
+// Only complete, bounded questions. Keep these expressions in sync with
+// Dart and the extension. No prefix, field label or truncated fallback.
+const questionSubject = `(?:(?:new|next|first|default|current|preferred|main|other|target) )?(?:branch|colou?r|theme|project|feature|page|button|style|language|framework|library|approach|version|format|title|design|layout|size|test|tests|section|heading|release|milestone|task|priority|platform|component|module|package|summary|documentation|interface|screen|font|spacing|icon|draft|build|environment|deployment|store|database|migration|strategy|name|label|direction|mode|directory|target|workspace|repository|region|time zone|template|architecture|pattern|service|plan|order|scope|destination|endpoint|table|model|implementation|configuration|path|file|folder|output format|test suite|testing framework)`
 
-func previewableQuestion(params json.RawMessage) string {
-	var p struct {
-		Session string `json:"sessionId"`
-		Mode    string `json:"mode"`
-		Message string `json:"message"`
-		Schema  struct {
-			Type       string                    `json:"type"`
-			Properties map[string]map[string]any `json:"properties"`
-			Required   []string                  `json:"required"`
-			Additional bool                      `json:"additionalProperties"`
-		} `json:"requestedSchema"`
+var questionPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`^(?:What|Which) (?:is (?:the |your )?)?` + questionSubject + `(?: (?:do you (?:want|prefer|like)|would you (?:like|prefer)|should (?:I|we) (?:use|choose|pick|select|keep|test|build|update|deploy to|start with|work on)))?(?: (?:for|on|in) (?:the |this )?` + questionSubject + `)?\?$`),
+	regexp.MustCompile(`^(?:How|What|When|Where) (?:should|can|do) (?:I|we) (?:run|name|call|label|test|build|start|use|order|format|organize|deploy|update|design) (?:the |a |our |this |my )?` + questionSubject + `\?$`),
+	regexp.MustCompile(`^¿(?:Qué|Cuál|Cuáles) (?:es (?:el |la )?)?(?:rama|nombre|color|tema|estilo|versión|entorno|formato|plataforma|idioma|proyecto|opción|tamaño|diseño|base de datos)(?: (?:prefieres|quieres|te gusta|debo usar|usamos|uso|elegimos|quieres usar|elegir))?\?$`),
+	regexp.MustCompile(`^(?:Quel|Quelle) (?:nom|branche|couleur|version|thème|langue|style|format|environnement)(?: (?:préférez-vous|choisir|utiliser|dois-je utiliser))? ?\?$`),
+	regexp.MustCompile(`^(?:Welche|Welchen|Welches) (?:Farbe|Version|Sprache|Design|Namen|Branch|Format|Umgebung)(?: (?:soll ich (?:verwenden|wählen)|bevorzugst du|möchtest du))?\?$`),
+	regexp.MustCompile(`^(?:Qual|Que) (?:cor|nome|ramo|versão|idioma|tema|formato|ambiente)(?: (?:você prefere|devo usar|usar))?\?$`),
+	regexp.MustCompile(`^(?:どの|どんな)(?:色|テーマ|名前|言語|ブランチ|環境|バージョン)(?:を使いますか|を使用しますか|にしますか|がいいですか|にします|を選びますか)[？?]$`),
+	regexp.MustCompile(`^(?:你想|你希望|您希望|应该|要|你|请)?(?:选择|使用|用|喜欢|想用|選擇|喜歡)?(?:哪个|哪种|哪個|哪種|什么|什麼)(?:分支|颜色|顏色|主题|主題|版本|环境|環境|名字|名称|语言|語言|格式)[？?]$`),
+}
+
+var (
+	questionFieldName = regexp.MustCompile(`^[a-z][a-z0-9_]{0,39}$`)
+	questionHeader    = regexp.MustCompile(`^[\p{L}][\p{L} -]{0,63}$`)
+	questionChoice    = regexp.MustCompile(`^[\p{L}\p{N}][\p{L}\p{N} _-]{0,79}$`)
+	questionSensitive = regexp.MustCompile(`(?i)passw|passcode|passphrase|credential|secret|token|private|auth|pwd|key|ssh|otp|pin|mfa|login|sign[ -]?in|security|verification|recovery|challenge|certificate|username|account|credit|card|email|payment|wallet|identity|signature|biometric|contraseña|mot de passe|密码|密碼|パスワード|permission|approv|allow|den(y|ial)|grant|reject|execute|command|delete|destructive|terminal|shell|^yes$|^no$`)
+	claudeQuestionID  = regexp.MustCompile(`^question_[0-9]+$`)
+)
+
+func plainQuestion(value string) bool {
+	if utf8.RuneCountInString(value) > 96 {
+		return false
 	}
-	// encoding/json matches struct fields case-insensitively. Insist on
-	// the exact ACP keys before interpreting them, including nested schemas.
-	var raw map[string]json.RawMessage
-	if json.Unmarshal(params, &raw) != nil || len(raw) != 4 || raw["message"] == nil || raw["sessionId"] == nil || raw["mode"] == nil {
-		return ""
+	for _, pattern := range questionPatterns {
+		if pattern.MatchString(value) {
+			return true
+		}
 	}
-	var schema map[string]json.RawMessage
-	if json.Unmarshal(raw["requestedSchema"], &schema) != nil || schema["type"] == nil || schema["properties"] == nil || schema["required"] == nil {
-		return ""
+	return false
+}
+
+func onlyQuestionKeys(value map[string]any, keys ...string) bool {
+	for key := range value {
+		if !slices.Contains(keys, key) {
+			return false
+		}
 	}
-	if len(schema) != 3 && (len(schema) != 4 || string(schema["additionalProperties"]) != "false") {
-		return ""
+	return true
+}
+
+func questionLabel(value any, shape *regexp.Regexp) bool {
+	s, ok := value.(string)
+	return ok && s == strings.TrimSpace(s) && shape.MatchString(s) && !questionSensitive.MatchString(s)
+}
+
+func validQuestionChoices(raw any, titled bool) bool {
+	choices, ok := raw.([]any)
+	if !ok || len(choices) < 2 || len(choices) > 100 {
+		return false
 	}
-	dec := json.NewDecoder(strings.NewReader(string(params)))
-	dec.DisallowUnknownFields()
-	if dec.Decode(&p) != nil || p.Mode != "form" || p.Session == "" || p.Schema.Type != "object" || p.Schema.Additional ||
-		len(p.Schema.Properties) != 1 || len(p.Schema.Required) != 1 {
-		return ""
-	}
-	field := p.Schema.Required[0]
-	if field != "answer" && field != "response" && field != "note" && field != "text" && field != "name" {
-		return ""
-	}
-	spec := p.Schema.Properties[field]
-	if spec["type"] != "string" {
-		return ""
-	}
-	minLen, maxLen := 0, 4000
-	for k, v := range spec {
-		if k == "type" {
+	seen := make(map[any]bool)
+	for _, choice := range choices {
+		if !titled {
+			if !questionLabel(choice, questionChoice) || seen[choice] {
+				return false
+			}
+			seen[choice] = true
 			continue
 		}
-		n, ok := v.(float64)
-		if !ok || (k != "minLength" && k != "maxLength") || n < 0 || n > 4000 || n != float64(int(n)) || (k == "maxLength" && n < 1) {
+		entry, ok := choice.(map[string]any)
+		if !ok || len(entry) != 2 || !questionLabel(entry["const"], questionChoice) ||
+			!questionLabel(entry["title"], questionChoice) || seen[entry["const"]] {
+			return false
+		}
+		seen[entry["const"]] = true
+	}
+	return true
+}
+
+// Match the single displayed question from AcpElicitationQuestionnaire.
+// Only the Claude message or the primary title of a linked Codex question
+// can be released. A description is never an alternate source of text.
+func providerChoicePrompt(message string, properties map[string]any, required []any) string {
+	for name, value := range properties {
+		field, _ := value.(map[string]any)
+		if _, primary := field["oneOf"]; !primary {
+			continue
+		}
+		if !questionLabel(name, questionFieldName) || field["type"] != "string" ||
+			!validQuestionChoices(field["oneOf"], true) {
 			return ""
 		}
-		if k == "minLength" {
-			minLen = int(n)
-		} else {
-			maxLen = int(n)
+		if claudeQuestionID.MatchString(name) && len(required) == 0 {
+			custom, _ := properties[name+"_custom"].(map[string]any)
+			if len(custom) != 2 || custom["type"] != "string" || custom["title"] != "Other" ||
+				len(field) != 3 || !questionLabel(field["title"], questionHeader) {
+				return ""
+			}
+			return message
 		}
+		note, _ := properties[name+"_note"].(map[string]any)
+		meta, _ := note["_meta"].(map[string]any)
+		link, _ := meta["codex"].(map[string]any)
+		title, _ := field["title"].(string)
+		if len(required) != 1 || required[0] != name || !onlyQuestionKeys(field, "type", "title", "description", "oneOf") ||
+			len(note) != 3 || note["type"] != "string" || note["title"] != "Additional answer or note" ||
+			len(meta) != 1 || len(link) != 2 || link["role"] != "user_note" || link["questionId"] != name ||
+			(message != "Codex needs your input to continue." && message != title) {
+			return ""
+		}
+		if label, exists := field["description"]; exists && !questionLabel(label, questionHeader) {
+			return ""
+		}
+		return title
 	}
-	if minLen > maxLen {
+	return ""
+}
+
+func previewableQuestion(params json.RawMessage) string {
+	// Maps enforce exact key spelling, unlike encoding/json struct matching.
+	var raw map[string]any
+	if len(params) > 65536 || !json.Valid(params) {
 		return ""
 	}
-	if len(p.Message) > 96 || !strings.HasSuffix(p.Message, "?") {
+	dec := json.NewDecoder(bytes.NewReader(params))
+	dec.UseNumber()
+	if dec.Decode(&raw) != nil || len(raw) != 4 || raw["mode"] != "form" {
 		return ""
 	}
-	words := strings.Split(strings.TrimSuffix(p.Message, "?"), " ")
-	if len(words) < 3 || !strings.Contains(" What Which How Where When ", " "+words[0]+" ") {
+	session, _ := raw["sessionId"].(string)
+	message, _ := raw["message"].(string)
+	schema, _ := raw["requestedSchema"].(map[string]any)
+	properties, _ := schema["properties"].(map[string]any)
+	required, ok := schema["required"].([]any)
+	if session == "" || message == "" || !ok || schema["type"] != "object" ||
+		!onlyQuestionKeys(schema, "type", "properties", "required", "additionalProperties") {
 		return ""
 	}
-	for _, word := range words[1:] {
-		if word == "" || !strings.Contains(" "+questionWords+" ", " "+word+" ") {
+	if extra, exists := schema["additionalProperties"]; exists && extra != false {
+		return ""
+	}
+	if len(properties) == 2 {
+		question := providerChoicePrompt(message, properties, required)
+		if plainQuestion(question) {
+			return question
+		}
+		return ""
+	}
+	if len(properties) != 1 || len(required) != 1 || !plainQuestion(message) {
+		return ""
+	}
+	name, _ := required[0].(string)
+	spec, _ := properties[name].(map[string]any)
+	if !questionLabel(name, questionFieldName) || spec["type"] != "string" ||
+		!onlyQuestionKeys(spec, "type", "title", "description", "minLength", "maxLength", "oneOf", "enum") {
+		return ""
+	}
+	for _, key := range []string{"title", "description"} {
+		if label, exists := spec[key]; exists && !questionLabel(label, questionHeader) {
 			return ""
 		}
 	}
-	return p.Message
+	if choices, exists := spec["oneOf"]; exists {
+		if !validQuestionChoices(choices, true) || !onlyQuestionKeys(spec, "type", "title", "description", "oneOf") {
+			return ""
+		}
+		return message
+	}
+	if choices, exists := spec["enum"]; exists {
+		if !validQuestionChoices(choices, false) || !onlyQuestionKeys(spec, "type", "title", "description", "enum") {
+			return ""
+		}
+		return message
+	}
+	minLen, maxLen := int64(0), int64(4000)
+	for _, key := range []string{"minLength", "maxLength"} {
+		if value, exists := spec[key]; exists {
+			n, ok := value.(json.Number)
+			bound, err := n.Int64()
+			if !ok || err != nil || bound < 0 || bound > 4000 {
+				return ""
+			}
+			if key == "minLength" {
+				minLen = bound
+			} else {
+				maxLen = bound
+			}
+		}
+	}
+	if maxLen < 1 || minLen > maxLen {
+		return ""
+	}
+	return message
 }

@@ -66,6 +66,41 @@ void registerDomainServicesPushPushBackgroundMessageTests() {
           },
         ).encode();
         final store = _MemoryContextStore(context());
+        for (final sample
+            in (vectors['questionCases'] as Map).values.cast<Map>()) {
+          final question = sample['question']! as String;
+          final sealed = sample['payload']! as String;
+          late PushNotificationPost item;
+          options = const AgentAlertOptions();
+          await showPushNotificationFromData(
+            {'v': '1', 'p': sealed, 'k': 'input'},
+            store: store,
+            post: (value) async {
+              item = value;
+            },
+            readOptions: () async => options,
+            now: () => DateTime.fromMillisecondsSinceEpoch(
+              seconds * 1000,
+              isUtc: true,
+            ),
+          );
+          expect(await item.preview!() == null, isTrue);
+          options = consent;
+          expect(await item.preview!() == question, isTrue);
+          expect(
+            item.body.contains(question) ||
+                item.title.contains(question) ||
+                item.tapPayload.contains(question),
+            isFalse,
+          );
+          options = const AgentAlertOptions();
+          expect(await item.preview!() == null, isTrue);
+        }
+        for (final text
+            in (vectors['privateQuestions'] as List).cast<String>()) {
+          expect(isPlainAgentQuestion(text), isFalse);
+        }
+        options = consent;
         late PushNotificationPost notification;
         await showPushNotificationFromData(
           {'v': '1', 'p': payload, 'k': 'input'},

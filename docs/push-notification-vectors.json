@@ -1,4 +1,188 @@
 {
+  "questionCases": {
+    "claude": {
+      "form": {
+        "mode": "form",
+        "message": "Which store?",
+        "requestedSchema": {
+          "type": "object",
+          "properties": {
+            "question_0": {
+              "type": "string",
+              "title": "Sessions",
+              "oneOf": [
+                {
+                  "const": "Redis",
+                  "title": "Redis"
+                },
+                {
+                  "const": "Postgres",
+                  "title": "Postgres"
+                }
+              ]
+            },
+            "question_0_custom": {
+              "type": "string",
+              "title": "Other"
+            }
+          },
+          "required": []
+        }
+      },
+      "question": "Which store?",
+      "payload": "g-Br_2N-u3RM2LnPHFHQxlTQRx8mg6pPN7AQzM_5mwymdI6-Lk3U9PoRq8u1oNR4yJwzqMIZT-ta7L_cP9522ekz5T8Ws_gDKzy_Hng18j-BvLz8_7_jIdnDQ3xV_Rszuuv5cLN6zOtx-p0WsDvTq0q7MoybaExmhUWJl8JMBVpA01txWVT5L8aNaQ9PLHU2mcvcaMGfD8czKqdxIAvPYaH5rbnKpWLEuNxo1cjdNBxs3o1j4Pv_k8iDAqWv3pzJ1Xcr0dtrKd3D52s_9Ry0GafSne8EHJOv1M6F7ByNrXFOSLjoujdxSQRHy_gbXDhJCq611SuH3Fftv09ELwzlynMaD2qHbESOyNSUhDepFtjhfdKcVSza6voiyDgYTbovPz5YAuhpVPScyq13d-npKs9p7BK2XX7mSm50XZHNy_OkOsvNKHcEhehTdO_eRbSdo3mH1j66RSdlcJzgJbQn0ICGydk5TFU2yot5MgzdeOvY34M6sWjAFg2KisPpIEmV5v6If47qHMpLWlkWYACvFP8Pw2Ptydbz8WvTkw4Qo8cNIo9eO58tKZabRgT2JsmVRg"
+    },
+    "codex": {
+      "form": {
+        "mode": "form",
+        "message": "Codex needs your input to continue.",
+        "requestedSchema": {
+          "type": "object",
+          "properties": {
+            "migration": {
+              "type": "string",
+              "title": "How should I run the migration?",
+              "description": "Migration",
+              "oneOf": [
+                {
+                  "const": "Online",
+                  "title": "Online"
+                },
+                {
+                  "const": "None of the above",
+                  "title": "None of the above"
+                }
+              ]
+            },
+            "migration_note": {
+              "type": "string",
+              "title": "Additional answer or note",
+              "_meta": {
+                "codex": {
+                  "questionId": "migration",
+                  "role": "user_note"
+                }
+              }
+            }
+          },
+          "required": [
+            "migration"
+          ]
+        }
+      },
+      "question": "How should I run the migration?",
+      "payload": "UEVud8MlXhUAFxrpzXLx33Znolx-CldRrpFuRBLNTSAv2tJKpDZlHY8RG_kAvxu3BhO1EtmzcbtvT7N_oQBTd34ZvSRhC0CKcsqRAgrJrG7FYdSO0PiCBcbJUx9SCngyuXcUSJjGPw2Bz1ulyEJb0vQsyTkhRzVAjb6PBYusLmBOEkJJj_tp7VIGyNbK7TuQmKs0X2E1tqJLXOR5FJ6M8mn46GkgYdb8wjqHC3qvW3TJnKkl-Njdgpuva8Yn-tLo_CCFoyR4w--ikWcoQpHH8jbl8LOQ6c9IbLe-qPKO6QNzmTlgiuJzuAW8D5I7plyC56HlYEqlF6CcS--Cbp0abIljhDWe0lJ--fo0pYK_JgqXxBc1nrQM6lp8mT00qcr73js5hc-VSuckEIfIQ-cU8M9PI8RZCnA-6pERwexe47Espi26BEiGFZc5jJ46qdSB1DP5fYlLkilIqB_SZbalfrpT_FVfMijCsUya2jYbY2SC0OF7rkdvON7m_ODhJvdwduK4ug1JahppUY6S7a3HIRIQq9vLDDnE5Y_N-LlsC90pP9XYfTjA6NEzZi1DhQUk4WRnx50V8WRAtZado_MAkomLzJU"
+    },
+    "environment": {
+      "form": {
+        "mode": "form",
+        "message": "Which environment should I deploy to?",
+        "requestedSchema": {
+          "type": "object",
+          "properties": {
+            "env": {
+              "type": "string",
+              "title": "Environment",
+              "description": "staging or prod"
+            }
+          },
+          "required": [
+            "env"
+          ]
+        }
+      },
+      "question": "Which environment should I deploy to?",
+      "payload": "BTGcvu4YnrPd2vvS6KH2DLFKCVkg7LLGsYbHCnMCqxuNcXu6e8DyeLxUvCQFB8BKbti3xPnB3olebuw7TNNCxi-1-Kb8ffEHGc7gayLRVQ3uX1jpKInTNLDPCNPX7kshS7akKNoK3LJopgqAMab--Z_tp8fDxtZJcF4T3uI77BCaQxXHYHvDHOVFTHuh89M6H0hE9P7vHjIJQQCrICBprzrNOTqHfVsWYGyUjB4BnPumvVKfKmivfl34twqPt_ZS0skcNdd1BMajPguH7t_POTVa_zlxB_9S_08jL5kpZnrdmu4dUcbEnhTYmtyYLpl70CwOd4xMfRhGBj-3_iyHO_O2SFhuyWG8IFfL6_qAEjVB6x8uKyng2DxU_k3vz8F-ntk72CGE_ECzY3zcNelJFce-_A0QhEnj9npvzkQdzWm3vQBgufWV6KhvVU2_thmydcmxYV4e8kZsEpfJz5LuTh9HX_1ZMqAKjMFyNJGhYvRyU4vHbkUPlDZbx4LQb7a49LLjap-C38YmmP3rI8RJSrHQejtwMwSR67PoO0Sgc87vhwLlu4tikpgsaFohjxceB2HyA91qdBVl0M4r46XR5Zp0UOOccbQ9Y-s"
+    },
+    "spanish": {
+      "form": {
+        "mode": "form",
+        "message": "¿Qué rama prefieres?",
+        "requestedSchema": {
+          "type": "object",
+          "properties": {
+            "answer": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "answer"
+          ]
+        }
+      },
+      "question": "¿Qué rama prefieres?",
+      "payload": "hnO50RG21XgQg8nuWJMbCmhxMWCrFCqvWtECdEDtEHjPOui8nvOitC7k03bcVjMUt2fZ50l6bASBwBgFQvQElcF0KDlGGs54-HqIkvy6lfe1rttaX30K9_MbdCMtOIr8HikTZ8ZbYZYY-jQen_vKvSuuvByTQg4y27YJN2RjYh2It-Q-hSaqNAdtWfdtxn6SxDbTS1kdQAgEQ6XXKpDiGPyWEEwm0tYHo5B8G21P4FRBgpi2pBz2BV5ejWOfSN8at8D_KFtNPMtcA4swuV1JveXfxqjQO7EolmvitOxYbSMjkB2_cBvpSWXdZZ-OWEx4uIdcBAJtz1NDPjd5TcNWZXZ07bxo_SgSYe0cCCprBzhgc0dt8108nD7FEizM8ZthFQv-fr7MCplgiDljLXgzRXZ4_kBE4MI6aFy74eXQLLMF9-XPnWj2mLUVWFaRTTiOW2FP9ouq978uv1BmLU0iORug4RT1HnR75lqoQdVK2PTpK3-S9cUoqkl0vfVkxEdYwjYlYy0u2Q5KmiDxCTMoe3E_S2uI4Jyvix-IoQfQAZu5mnFCiPx4ZG2SGVROmToCerLwqISd8MWQ2ls"
+    },
+    "japanese": {
+      "form": {
+        "mode": "form",
+        "message": "どのブランチを使いますか？",
+        "requestedSchema": {
+          "type": "object",
+          "properties": {
+            "answer": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "answer"
+          ]
+        }
+      },
+      "question": "どのブランチを使いますか？",
+      "payload": "UKtMWk5rmuIZ4OzRy4XjIp9xXDuNZM27GL3YxvTLYgub0T7ECBm7REN8UKz_n7JWgn9yq6qqapJWGRyZIvQp0-pHAyhtogu9vZ4eK-MnqEn5UrUh74A7nlXLsf4ngZKkhhVVfIXDfqSBE00RD7JGvZN9NnFGPK66sLhyCErenx3C9H9y4kxSolpZh5M79TlAzZ-zo-FDCz1Asqwap19hib-3B0YDvZ1d0czkJewuHSLC29evxVwIYM4-TPqZQq_SwKdJ1CvxKBte6mVgHMJibX1E6SaVm1tDmBpZOOa14ygXh1nHlyQVsRsONb46cJgRQ0QuXJA3SHUTD6Ge0hiAAfBFhHHq1DUDy_JRsPSYntGk32IklrneHPN2gfyFj3Wmfw5tTnUunT6TVkd-bGebNS6ZBbREC1pWR12_NOqYeOvcGZ5bGG0M_I8Rz2zMhEK8MX2Sfxgh5YInvf-dSHYUIi0IRIkFTIkcMeWVJ9wl15_TolG-E8-fauYrIBkJusYxa_Z7zQPvX0ryGwNXzfxcNw6zBkxQuOU90FUJ1SZ1sWShBoKe89eZulWHVzmDZF2Q0aRqHlHMMJmUooaTOv8QH42RfRgNmH0eYUcGMw"
+    },
+    "choice": {
+      "form": {
+        "mode": "form",
+        "message": "Which theme should I use?",
+        "requestedSchema": {
+          "type": "object",
+          "properties": {
+            "theme": {
+              "type": "string",
+              "oneOf": [
+                {
+                  "const": "Blue",
+                  "title": "Blue"
+                },
+                {
+                  "const": "Green",
+                  "title": "Green"
+                }
+              ]
+            }
+          },
+          "required": [
+            "theme"
+          ]
+        }
+      },
+      "question": "Which theme should I use?",
+      "payload": "-hjLiWVHdUNAblU3MrKHEK8UjjyBM6NJfqqO1fXIcmV7DiOZxgVKS71W55CmovHZvggHbdv7iliwsjSRobsIDwuOp6Xi9le7XCArFMCbS5KL2jW_EkzJY5MPnbQ1y_YJcsAh79sIS0164_nrnSjbaDlbL2_n8gi_bseICjbPE_tJ_YLECydu5PzVCLdCtsrxC1krMo3S-EmuI-BTIBTfFJujQEIWnA9sxHoX0b7vtDeymZtDZDcMnMJ4LnG07G7Qwe1LO3LqkkyEtJQWHdz_xtjXF14Y7bZ4gtREnNUZKKIS9cyJ9yTDjU0gNQCzuXZyx09hRwXHaM4RevkETd-HH5_e50umi6Y-cudYKroll6gfkrEdl93XmO_xG7gwZ_wagfGLg0OM28vZjNUy-XZniIPgMnOi26fI89cvi5C4BKurwCnHavWyO52STKJJaCWAIc7tt2yvw2wdCJJCGtIBHSELnajaERdIwVd1B03kq279qwfG1xLJIGLrEgnIIWFJ29KfqcmE95uoZyPHR1sx4qWvHpif0jIbcM0God2uJRHMw043TXfSbCsVQhiuyV4hUNBa1TDKK1WVc7yHwjs"
+    }
+  },
+  "privateQuestions": [
+    "What is your password?",
+    "¿Cuál es tu contraseña?",
+    "哪个密码？",
+    "Which store? Which color?",
+    "Which store?\n",
+    "Which \u202estore?",
+    "Which https://example.org should I use?",
+    "Which /tmp/file?",
+    "What should I do next?",
+    "Can I update the project?",
+    "Which environment should I",
+    "How should I run the migration",
+    "How should I run the migration? ",
+    "Codex needs your input to continue.",
+    "How should I run sudo?",
+    "Which branch should I use; echo?",
+    "Which store?\u200b",
+    "Approve the migration?",
+    "Which migration do you want to authorize?"
+  ],
   "questionFixture": "KTBz4S7IKwMveLCCpil7K31Ehds1aI7VpCu_1cNJQBq_QO7MLgbAHG7FU9cO1OBq9MchXBXbqfLK91tG3dfWa3MZc6YVBllfojI5f9PL3OsSyixnjO1oDvOBipVqskVFWUa3iX5A0n_9WIFiVP1XvEysk9pRuS7N99v0kAmNFkEQPQqkQU2AUrLW3wFnucNemVrMwqSjdD_DbNKoYLY6VPNo-ouFRDcf-NCovJiivNKYei5pHNRps0u3Mhga1Hn8_r41ZvJbyCFjHA_YuGSeAf7f-XjxBjPURwwO2du_t58j5VhpUunLpTJjbzkQFfvNK8qFJOueLGN4qMokYZnAA0dJxuZwvrDVFRN04tlUA3Krqy7EPTZQLZevDRmbNt4usB0uEYF60KZaNXgcuobA4n0Iwo6kBeRVSeaYqA19qiEyhbmNjhI_4e5jlyfhklRRwjiLh0wLns7-m0Qlykml4Lg7of-BfvLRxD4GcLD2CZr3ZUVgIUnZ2GXpC2TGyHpq1ZWBhQErkJ8DkXC3fZINEJYRgLsYPrV6oh2Qp7lziYVF5_h7dKNLnP424ViVdEA_VNdtDzKkHZ3tRhV5KjA",
   "description": "Shared test vectors for docs/push-notifications.md. Every key and nonce is derived at test time as SHA-256 of a public label (nonces take the first 12 bytes), so this file holds no key material. Binary values are unpadded base64url; *Digest values are hex SHA-256 of an intermediate result. Consumed by the Go (remote/monkeymux), TypeScript (functions/) and Dart (test/) suites; regenerate all three together if this file changes.",
   "payload": {

@@ -83,6 +83,33 @@ check(!visibleQuestion(fixtureConsent, allowed: false), "muted host")
 check(!visibleQuestion(fixtureConsent, now: 1800000301), "stale question")
 check(!visibleQuestion("v1:aaaaaaaa-2222-4333-8444-555555555555:1"), "replaced consent")
 
+// The bridge has already reduced each form to one encrypted prompt. Verify
+// both display decisions without printing that prompt on failure.
+let samples = vectors["questionCases"] as! [String: [String: Any]]
+check(samples.count >= 6, "missing question samples")
+let questionContext = PushNotificationContext(seed: deviceSeed, hosts: [fixtureHost: "Box"],
+  hostIds: [fixtureHost: 7], deviceId: fixtureDevice, allowed: [fixtureHost: ["attention"]])
+func presentQuestion(_ payload: String, _ consent: String?) -> PushNotificationPresentation? {
+  PushNotificationPresentation.make(payload: payload, context: questionContext,
+    originalBody: "Private", consent: { consent }, now: 1800000000)
+}
+for sample in samples.values {
+  let sealed = sample["payload"] as! String
+  let prompt = sample["question"] as! String
+  let shown = presentQuestion(sealed, fixtureConsent)
+  check(shown?.body == prompt && shown?.title == "Input needed" && shown?.threadIdentifier == fixtureHost,
+        "unexpected provider preview or metadata")
+  check(presentQuestion(sealed, nil)?.body == "Private", "opted-out recipient saw a preview")
+}
+let plainFixture = PushPayloadCipher.open(payload: questionFixture, seed: deviceSeed)!
+var privateEvent = try JSONSerialization.jsonObject(with: plainFixture) as! [String: Any]
+for text in vectors["privateQuestions"] as! [String] {
+  privateEvent["question"] = text
+  let message = try JSONSerialization.data(withJSONObject: privateEvent)
+  let sealed = seal(String(decoding: message, as: UTF8.self), to: device.publicKey)
+  check(presentQuestion(sealed, fixtureConsent)?.body == "Private", "unsafe preview")
+}
+
 // Key derivation matches the other implementations.
 equal(encode(device.publicKey.rawRepresentation), string("devicePublic"), "device public key")
 equal(encode(ephemeral.publicKey.rawRepresentation), string("ephemeralPublic"), "ephemeral public key")
