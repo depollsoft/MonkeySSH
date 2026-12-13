@@ -264,7 +264,7 @@ class _IncomingSharePickerState extends ConsumerState<IncomingSharePicker> {
           FilledButton.icon(
             onPressed: widget.onAddHost,
             icon: const Icon(Icons.add),
-            label: const Text('Add host'),
+            label: const Text('Add Host'),
           ),
         ],
       );

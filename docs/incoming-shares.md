@@ -6,7 +6,7 @@ same edition of MonkeySSH within an hour. The [Share extension](https://develope
 finishes in the source app. It never opens a connection or shows account data.
 
 After unlocking, review the item and its expiry time. If you have no saved
-SSH host, tap **Add host**. Saving a host or cancelling the editor returns you
+SSH host, tap **Add Host**. Saving a host or cancelling the editor returns you
 to the same item. **Discard** removes it. Demo hosts are excluded.
 
 Choose an active or recent agent, or start a new session. Host preset

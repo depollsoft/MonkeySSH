@@ -209,7 +209,7 @@ void main() {
       expect(find.text('New session'), findsNothing);
       expect(find.textContaining('SFTP'), findsNothing);
       expect(find.text('Deleted host session'), findsNothing);
-      await tester.tap(find.text('Add host'));
+      await tester.tap(find.text('Add Host'));
       await _transition(tester);
       expect(find.byType(HostEditScreen), findsOneWidget);
       expect(find.text('Add a host to continue').hitTestable(), findsNothing);
@@ -221,7 +221,7 @@ void main() {
       expect(find.byType(IncomingSharePicker), findsNothing);
       flow.auth.unlock();
       await _transition(tester);
-      await tester.tap(find.text('Add host'));
+      await tester.tap(find.text('Add Host'));
       await _transition(tester);
       await tester.enterText(
         find.byKey(const Key('host-label-field')),
@@ -294,7 +294,7 @@ void main() {
       expect(find.text('example.org'), findsOneWidget);
       expect(find.textContaining('private'), findsNothing);
       expect(find.textContaining('terminal'), findsNothing);
-      await tester.tap(find.text('Add host'));
+      await tester.tap(find.text('Add Host'));
       await _transition(tester);
       await tester.pump(const Duration(seconds: 16));
       await _transition(tester);
