@@ -12187,6 +12187,7 @@ void registerTerminalScreenTests({required int partIndex}) {
         'second tap during selection',
         'selection timeout',
         'new window',
+        'active window before refresh reply',
         'recycled window id',
         'another connection',
         'another workspace',
@@ -12200,6 +12201,7 @@ void registerTerminalScreenTests({required int partIndex}) {
                 scenario == 'another workspace';
             final needsRefresh = const {
               'new window',
+              'active window before refresh reply',
               'recycled window id',
               'left during refresh',
             }.contains(scenario);
@@ -12416,7 +12418,21 @@ void registerTerminalScreenTests({required int partIndex}) {
                 verifyNever(selectWaiting);
                 return;
               }
-              refresh.complete(windows);
+              if (scenario == 'active window before refresh reply') {
+                // The observer can receive the new active bridge first.
+                // Only the notification identifies which fork to show.
+                final active = [
+                  for (final window in windows)
+                    window.copyWith(isActive: window.id == '@5'),
+                ];
+                fixture.windowEvents.add(TmuxWindowListEvent(active));
+                await tester.pump();
+                verifyNever(selectWaiting);
+                expect(visibleChat(), current.acpSessionId);
+                refresh.complete(active);
+              } else {
+                refresh.complete(windows);
+              }
               await tester.pump();
             } else {
               verifyNever(() => mux.refreshWindows(session, 'work'));

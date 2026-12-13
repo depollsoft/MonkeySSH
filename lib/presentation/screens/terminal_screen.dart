@@ -1105,6 +1105,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   var _nativeAcpLaunchGeneration = 0;
   var _nativeAcpWindowRequestGeneration = 0;
   var _nativeAcpNavigationGeneration = 0;
+  int? _foregroundPushLookupGeneration;
   Completer<void>? _nativeAcpWindowCancellation;
   final Map<String, AcpChatScrollState> _nativeAcpScrollStates = {};
   String? _connectionOpenedWorkingDirectory;
@@ -7881,7 +7882,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (window == null) {
       // The push can beat the new window's first snapshot. Keep the current
       // viewport until we know where to go, and let newer navigation win.
-      final generation = ++_nativeAcpNavigationGeneration;
+      final generation = _beginNativeAcpNavigation();
+      _foregroundPushLookupGeneration = generation;
       bool stillCurrent() =>
           generation == _nativeAcpNavigationGeneration &&
           identical(session, _foregroundPushSession(target));
@@ -7902,6 +7904,14 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           );
         }
         return;
+      } finally {
+        if (_foregroundPushLookupGeneration == generation) {
+          _foregroundPushLookupGeneration = null;
+        }
+        _nativeAcpPendingNavigationGenerations.remove(generation);
+        if (mounted && window == null) {
+          unawaited(_retryPendingNativeAcpCloseRecovery());
+        }
       }
       if (window == null) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -9675,6 +9685,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
     if (requestedWindow == null) {
       if (_nativeAcpLaunchState != null) return;
+      // refreshWindows can broadcast its result before returning it.
+      // Only the pending push knows which fork of the bridge to open.
+      if (_foregroundPushLookupGeneration == _nativeAcpNavigationGeneration) {
+        return;
+      }
       // MonkeyMux broadcasts a selection before replying. While a newer
       // choice is queued, the older broadcast must not take back the view.
       final pending = _pendingNativeAcpOpenTarget;
