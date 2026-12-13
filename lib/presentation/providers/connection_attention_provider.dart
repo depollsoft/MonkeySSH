@@ -69,6 +69,18 @@ bool attentionSurfaceVisible(BuildContext context) =>
     TickerMode.valuesOf(context).enabled &&
     (ModalRoute.isCurrentOf(context) ?? true);
 
+// Request-scoped questions are mirrored across forks and have no child owner.
+Iterable<String> _decisionSessions(
+  AcpSessionState session,
+  AttentionReason kind,
+) => kind == AttentionReason.permission
+    ? session.pendingPermissions.map((p) => p.sessionId)
+    : session.pendingElicitations
+          .map((e) => e.request.scope.sessionId)
+          .whereType<String>();
+
+typedef _ChildDecision = (AcpSessionKey, AttentionReason, String);
+
 /// Bridges reported by one connected host.
 @immutable
 final class HostBridges {
@@ -76,9 +88,17 @@ final class HostBridges {
   HostBridges({
     required this.connectionId,
     required Iterable<MonkeyMuxAcpBridgeMetadata> bridges,
-  }) : byId = Map.unmodifiable({
+    Iterable<(AcpSessionKey, AttentionReason, String)> childDecisions =
+        const [],
+  }) : _childDecisions = Set.unmodifiable(childDecisions),
+       byId = Map.unmodifiable({
          for (final bridge in bridges) bridge.id: bridge,
        });
+
+  // An idle child alone cannot prove that a report is stale. Remember only
+  // the parent, wire kind and hashed owner observed during this particular
+  // read. A later identical report without that evidence must be rechecked.
+  final Set<_ChildDecision> _childDecisions;
 
   /// Connection the metadata was read over.
   final int connectionId;
@@ -88,6 +108,40 @@ final class HostBridges {
 
   /// Local observation time. Excluded from equality for the visible lists.
   final DateTime observedAt = clock.now();
+
+  /// Whether a unique writable parent showed this child decision during
+  /// the read and no longer has it. An idle child alone is insufficient.
+  bool answeredChildDecision(
+    Iterable<AcpSessionState> forks,
+    String? providerId,
+    AttentionReason kind,
+    String ownerRef,
+  ) {
+    if (_childDecisions.isEmpty || providerId == null || providerId.isEmpty) {
+      return false;
+    }
+    final parent = forks
+        .where(
+          (session) =>
+              session.key.providerId == providerId &&
+              _childDecisions.contains((session.key, kind, ownerRef)),
+        )
+        .singleOrNull;
+    if (parent == null || !parent.isLive || parent.remoteWriter != null) {
+      return false;
+    }
+    bool matches(String? id) =>
+        id != null &&
+        id.isNotEmpty &&
+        MonkeyMuxAcpBridgeMetadata.sessionRef(id) == ownerRef;
+    // Explicit session IDs take precedence over a child association.
+    // Only a still-open card of the same kind can account for this slot.
+    return !matches(byId[parent.key.bridgeId]?.sessionId?.trim()) &&
+        !forks.any(
+          (s) => s.key.providerId == providerId && matches(s.key.acpSessionId),
+        ) &&
+        !_decisionSessions(parent, kind).any(matches);
+  }
 
   static Object _signature(MonkeyMuxAcpBridgeMetadata bridge) => (
     bridge.id,
@@ -115,6 +169,7 @@ final class HostBridges {
       identical(this, other) ||
       other is HostBridges &&
           connectionId == other.connectionId &&
+          setEquals(_childDecisions, other._childDecisions) &&
           setEquals(
             byId.values.map(_signature).toSet(),
             other.byId.values.map(_signature).toSet(),
@@ -123,6 +178,7 @@ final class HostBridges {
   @override
   int get hashCode => Object.hash(
     connectionId,
+    Object.hashAllUnordered(_childDecisions),
     Object.hashAllUnordered(byId.values.map(_signature)),
   );
 }
@@ -437,6 +493,20 @@ class ConnectionBridgeMetadataNotifier extends Notifier<HostBridgeMetadata> {
   bool _stillTarget(int hostId, SshSession session) =>
       ref.mounted && !_backgrounded && identical(_targets()[hostId], session);
 
+  Set<_ChildDecision> _liveChildDecisions(int hostId) => {
+    for (final session in ref.read(acpSessionManagerProvider).state.sessions)
+      if (session.key.hostId == hostId &&
+          session.isLive &&
+          session.remoteWriter == null)
+        for (final kind in const [
+          AttentionReason.permission,
+          AttentionReason.input,
+        ])
+          for (final id in _decisionSessions(session, kind))
+            if (id.isNotEmpty && id != session.key.acpSessionId)
+              (session.key, kind, MonkeyMuxAcpBridgeMetadata.sessionRef(id)),
+  };
+
   Future<void> _pollHost(
     ConnectionBridgeLister lister,
     int hostId,
@@ -445,6 +515,8 @@ class ConnectionBridgeMetadataNotifier extends Notifier<HostBridgeMetadata> {
     if (!_inFlight.add(session.connectionId)) return;
     final generation = _generation;
     try {
+      // An answer can arrive while the list is in flight.
+      final children = _liveChildDecisions(hostId);
       final bridges = await lister(session);
       // The host may have disconnected, or the app gone to the background,
       // while the list was in flight; never resurrect it.
@@ -454,6 +526,7 @@ class ConnectionBridgeMetadataNotifier extends Notifier<HostBridgeMetadata> {
       final report = HostBridges(
         connectionId: session.connectionId,
         bridges: bridges,
+        childDecisions: children..addAll(_liveChildDecisions(hostId)),
       );
       if (!_activityOnly) state = state.withHost(hostId, report);
       _onReport?.call(hostId, report);

@@ -21,7 +21,6 @@ import '../domain/services/background_ssh_service.dart';
 import '../domain/services/host_notification_prefs_reader.dart';
 import '../domain/services/local_notification_service.dart';
 import '../domain/services/monkeymux_service.dart';
-import '../domain/services/push/push_event.dart';
 import '../domain/services/settings_service.dart';
 import '../domain/services/ssh_service.dart';
 import '../presentation/providers/connection_attention_provider.dart';
@@ -157,7 +156,7 @@ AgentActivitySummary summarizeAgentActivity({
     final detached = <String, AcpSessionKey>{};
     final questions = <String>{};
     final browserSteps = <String>{};
-    var localDecisions = 0;
+    var localPermissions = 0;
     var localWrites = 0;
     for (final session in forks) {
       final key = session.key;
@@ -205,7 +204,7 @@ AgentActivitySummary summarizeAgentActivity({
       if (reason != null ||
           blocked ||
           session.awaitingElicitations.isNotEmpty) {
-        localDecisions += session.pendingPermissions.length;
+        localPermissions += session.pendingPermissions.length;
         localWrites += session.pendingWrites.length;
         var count =
             session.pendingPermissions.length + session.pendingWrites.length;
@@ -218,7 +217,6 @@ AgentActivitySummary summarizeAgentActivity({
             if (canShowRequests) mirroredRequest = true;
             continue;
           }
-          localDecisions++;
           final urlId = _urlId(question.request);
           if (urlId != null && !browserSteps.add(urlId)) {
             continue;
@@ -295,23 +293,59 @@ AgentActivitySummary summarizeAgentActivity({
     final busy = bridge.inFlightSessionRefs;
     final localRefs = {
       for (final sessionId in local)
-        pushNativeChat(bridgeId, sessionId)?.sessionRef,
+        if (sessionId.isNotEmpty)
+          MonkeyMuxAcpBridgeMetadata.sessionRef(sessionId),
     };
     final byRef = {
       for (final entry in candidates.entries)
-        pushNativeChat(bridgeId, entry.key)?.sessionRef: entry.value,
+        if (entry.key.isNotEmpty)
+          MonkeyMuxAcpBridgeMetadata.sessionRef(entry.key): entry.value,
     };
     if (bridgeWaitingReason(bridge, attachedHere: attached) != null) {
-      // The aggregate includes attached decisions already counted above.
-      // Typed helpers distinguish these from transient protocol requests.
-      final decisions =
-          (bridge.pendingPermissionCount ?? 0) +
-          (bridge.pendingInputCount ?? 0);
-      // A write is a file request in the aggregate, never a typed decision.
-      final missing = decisions > 0
-          ? decisions - localDecisions
-          : bridge.pendingRequestCount - localDecisions - localWrites;
-      final owner = _singleDecisionOwner(bridge);
+      final permissions = bridge.pendingPermissionCount ?? 0;
+      final inputs = bridge.pendingInputCount ?? 0;
+      final owners = <String>[];
+      final answered = <String>[];
+      var missing = 0;
+
+      // Only the oldest owner of each kind is known. An answer during
+      // this read retires one slot, never the other decisions of that kind.
+      void account(AttentionReason kind, int count, int here, String? owner) {
+        if (count == 0) return;
+        var unaccounted = count - here;
+        if (owner != null) {
+          if (host.answeredChildDecision(forks, provider, kind, owner)) {
+            answered.add(owner);
+            unaccounted--;
+          } else {
+            owners.add(owner);
+          }
+        }
+        missing += max(0, unaccounted);
+      }
+
+      account(
+        AttentionReason.permission,
+        permissions,
+        localPermissions,
+        bridge.permissionSessionRef,
+      );
+      account(
+        AttentionReason.input,
+        inputs,
+        questions.length,
+        bridge.inputSessionRef,
+      );
+      if (permissions + inputs == 0) {
+        // Legacy totals include writes as well as permissions and inputs.
+        missing =
+            bridge.pendingRequestCount -
+            localPermissions -
+            questions.length -
+            localWrites;
+      }
+      final remaining = permissions + inputs - answered.length;
+      final owner = remaining == 1 ? owners.singleOrNull : null;
       if (owner != null) {
         // A locally answered card can outlive its response in the last
         // host poll. Do not reassign it to an unrelated busy fork.
@@ -323,12 +357,9 @@ AgentActivitySummary summarizeAgentActivity({
       } else {
         // The helper identifies only the oldest decision of each kind.
         // Those on other forks are a lower bound, even without busy turns.
-        final remoteMinimum = [
-          if ((bridge.pendingPermissionCount ?? 0) > 0)
-            ?bridge.permissionSessionRef,
-          if ((bridge.pendingInputCount ?? 0) > 0) ?bridge.inputSessionRef,
-        ].whereNot(localRefs.contains).length;
+        final remoteMinimum = owners.whereNot(localRefs.contains).length;
         final otherFork =
+            answered.isNotEmpty ||
             local.isEmpty ||
             candidates.isNotEmpty ||
             (busy?.any((ref) => !localRefs.contains(ref)) ?? false);
@@ -338,6 +369,7 @@ AgentActivitySummary summarizeAgentActivity({
           continue;
         }
       }
+      localRefs.addAll(answered);
     }
     if (nativeTurnState(bridge: bridge) != NativeTurnState.running) continue;
     if (busy != null && busy.isNotEmpty) {
@@ -414,10 +446,10 @@ DateTime _sessionReportTime(
   // MonkeyMux attributes a known child's decision to its root chat.
   // A card borrowed from a replacement session has no such association.
   final confirmed =
-      owner == pushNativeChat(bridge.id, cardSession)?.sessionRef ||
+      owner == MonkeyMuxAcpBridgeMetadata.sessionRef(cardSession) ||
       (session.childStates.containsKey(cardSession) &&
           owner ==
-              pushNativeChat(bridge.id, session.key.acpSessionId)?.sessionRef);
+              MonkeyMuxAcpBridgeMetadata.sessionRef(session.key.acpSessionId));
   return confirmed ? polledAt : received;
 }
 
@@ -540,8 +572,14 @@ AgentActivityReport _observe(Ref ref, AgentActivityReport? previous) {
           ),
           // Equal-length replacements can change cross-fork deduplication.
           // Only compare opaque identities, never URLs or prompt contents.
+          for (final permission in session.pendingPermissions)
+            (permission.requestKey, permission.sessionId),
           for (final question in session.pendingElicitations)
-            (question.requestKey, _urlId(question.request)),
+            (
+              question.requestKey,
+              question.request.scope.sessionId,
+              _urlId(question.request),
+            ),
           for (final step in session.awaitingElicitations) step.elicitationId,
         ],
       ]),

@@ -12,6 +12,7 @@ import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/app/agent_live_activity.dart';
 import 'package:monkeyssh/domain/models/acp_elicitation.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
+import 'package:monkeyssh/domain/models/connection_attention.dart';
 import 'package:monkeyssh/domain/models/host_notifications.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
@@ -117,13 +118,14 @@ class _Connections extends ActiveSessionsNotifier {
   void dropConnection() => state = {};
 }
 
-AcpPendingPermission _permission(String id) => AcpPendingPermission(
-  requestKey: id,
-  sessionId: 'private',
-  toolCallId: 'call',
-  options: const [],
-  requestedAt: clock.now(),
-);
+AcpPendingPermission _permission(String id, {String sessionId = 'private'}) =>
+    AcpPendingPermission(
+      requestKey: id,
+      sessionId: sessionId,
+      toolCallId: 'call',
+      options: const [],
+      requestedAt: clock.now(),
+    );
 
 MonkeyMuxAcpBridgeMetadata _bridge(
   String id, {
@@ -134,6 +136,7 @@ MonkeyMuxAcpBridgeMetadata _bridge(
   int? decisions,
   String? owner,
   bool question = false,
+  String? additionalQuestion,
   Set<String>? busy,
 }) => MonkeyMuxAcpBridgeMetadata(
   id: id,
@@ -145,12 +148,15 @@ MonkeyMuxAcpBridgeMetadata _bridge(
   clientCount: clients,
   pendingPermissionCount: question ? 0 : decisions,
   permissionSessionRef: question ? null : pushNativeChat(id, owner)?.sessionRef,
-  pendingInputCount: question
+  pendingInputCount: question || decisions == null
       ? decisions
-      : decisions == null
-      ? null
-      : 0,
-  inputSessionRef: question ? pushNativeChat(id, owner)?.sessionRef : null,
+      : additionalQuestion == null
+      ? 0
+      : 1,
+  inputSessionRef: pushNativeChat(
+    id,
+    question ? owner : additionalQuestion,
+  )?.sessionRef,
   inFlightSessionRefs: busy
       ?.map((s) => pushNativeChat(id, s)!.sessionRef)
       .toSet(),
@@ -631,6 +637,218 @@ void main() {
       onObservation: times.add,
     );
     expect(times, [old]);
+  });
+
+  group('child decisions during a host read', () {
+    final parent = fakeAcpSession(key: fakeAcpKey(providerId: 'custom'));
+    AcpSessionState withCard({required bool question}) => parent.copyWith(
+      pendingPermissions: [
+        if (!question) _permission('child-permission', sessionId: 'child'),
+      ],
+      pendingElicitations: [
+        if (question)
+          AcpSessionElicitation(
+            requestKey: 'child-question',
+            requestedAt: clock.now(),
+            request: AcpFormElicitation(
+              scope: const AcpElicitationScope.session('child'),
+              message: 'Choose',
+              schema: AcpElicitationSchema(fields: const []),
+            ),
+          ),
+      ],
+    );
+
+    final childRef = MonkeyMuxAcpBridgeMetadata.sessionRef('child');
+    AgentActivitySummary answered({
+      required List<AcpSessionState> sessions,
+      int count = 1,
+      bool question = false,
+      String primary = 'session-1',
+      MonkeyMuxAcpBridgeMetadata? bridge,
+    }) => summarizeAgentActivity(
+      sessions: sessions,
+      bridges: HostBridgeMetadata({
+        1: HostBridges(
+          connectionId: 42,
+          childDecisions: [(parent.key, AttentionReason.permission, childRef)],
+          bridges: [
+            bridge ??
+                _bridge(
+                  'bridge-1',
+                  clients: sessions.any((s) => s.isLive) ? 1 : 0,
+                  pending: count,
+                  decisions: count,
+                  owner: 'child',
+                  primary: primary,
+                  question: question,
+                ),
+          ],
+        ),
+      }),
+      connectedHosts: const {1: HostNotificationPrefs()},
+      workspaces: const [],
+    );
+
+    test(
+      'retire only the oldest answered slot and keep the other decision',
+      () {
+        final other = parent.copyWith(
+          pendingPermissions: [_permission('other', sessionId: 'session-1')],
+        );
+        final report = answered(sessions: [other], count: 2);
+        expect(report.requests, 1);
+        expect(Uri.parse(report.location!).queryParameters['s'], 'session-1');
+        // Without a second local card, that remaining slot is unowned.
+        expect(answered(sessions: [parent], count: 2), (
+          running: 0,
+          requests: 1,
+          location: null,
+        ));
+        // The same child may still have a question after permission was given.
+        expect(answered(sessions: [parent], question: true), (
+          running: 0,
+          requests: 1,
+          location: null,
+        ));
+      },
+    );
+
+    test('an answer leaves the same child’s question and a busy sibling', () {
+      final report = answered(
+        sessions: [withCard(question: true)],
+        bridge: _bridge(
+          'bridge-1',
+          clients: 1,
+          pending: 2,
+          decisions: 1,
+          owner: 'child',
+          additionalQuestion: 'child',
+          turns: 1,
+          busy: {'other'},
+        ),
+      );
+      expect(report.requests, 1);
+      expect(report.running, 1);
+      expect(Uri.parse(report.location!).queryParameters['s'], 'session-1');
+    });
+
+    test('a tracked or setup session with the same ID outranks a child', () {
+      final direct = fakeAcpSession(
+        key: fakeAcpKey(providerId: 'custom', acpSessionId: 'child'),
+        status: AcpConnectionStatus.detached,
+      );
+      for (final report in [
+        answered(sessions: [parent, direct]),
+        answered(sessions: [direct, parent]),
+        answered(sessions: [parent], primary: 'child'),
+      ]) {
+        expect(report.requests, 1);
+        expect(Uri.parse(report.location!).queryParameters['s'], 'child');
+      }
+    });
+
+    test(
+      'a read does not retire a decision after the parent detaches or changes',
+      () {
+        for (final session in [
+          parent.copyWith(status: AcpConnectionStatus.detached),
+          parent.copyWith(
+            key: fakeAcpKey(providerId: 'custom', acpSessionId: 'replacement'),
+          ),
+          parent.copyWith(key: fakeAcpKey(providerId: 'different')),
+        ]) {
+          expect(answered(sessions: [session]), (
+            running: 0,
+            requests: 1,
+            location: null,
+          ));
+        }
+      },
+    );
+
+    for (final question in [false, true]) {
+      for (final sibling in [false, true]) {
+        test('a local answer clears just this poll '
+            '(question: $question, running sibling: $sibling)', () {
+          fakeAsync((time) {
+            final auth = _Auth();
+            final enabled = _Enabled();
+            final manager = FakeAcpSessionManager(
+              sessions: [withCard(question: question)],
+            );
+            final first = Completer<List<MonkeyMuxAcpBridgeMetadata>>();
+            final response = [
+              _bridge(
+                'bridge-1',
+                clients: 1,
+                pending: 1,
+                decisions: 1,
+                owner: 'child',
+                question: question,
+                turns: sibling ? 1 : 0,
+                busy: {if (sibling) 'other'},
+              ),
+            ];
+            var calls = 0;
+            final container =
+                ProviderContainer(
+                    overrides: [
+                      authStateProvider.overrideWith(() => auth),
+                      agentLiveActivityEnabledProvider.overrideWith(
+                        () => enabled,
+                      ),
+                      liveActivitiesAvailableProvider.overrideWith(
+                        (_) async => true,
+                      ),
+                      activeSessionsProvider.overrideWith(_Connections.new),
+                      acpSessionManagerProvider.overrideWithValue(manager),
+                      hostNotificationPrefsProvider(1).overrideWith(
+                        (_) => Stream.value(const HostNotificationPrefs()),
+                      ),
+                      connectionBridgeListerProvider.overrideWithValue(
+                        (_) async => ++calls == 1 ? first.future : response,
+                      ),
+                    ],
+                  )
+                  ..read(authStateProvider)
+                  ..read(agentLiveActivityEnabledProvider);
+            auth.current = AuthState.notConfigured;
+            enabled.current = true;
+            final activity = container.listen(
+              agentActivityReportProvider,
+              (_, _) {},
+            );
+            time.elapse(Duration.zero);
+            expect(calls, 1);
+            final original = activity.read();
+            expect(original.summary.requests, 1);
+            expect(original.tapId, isNotNull);
+            manager.emit(AcpSessionManagerState(sessions: [parent]));
+            time.elapse(Duration.zero);
+            first.complete(response);
+            time.elapse(Duration.zero);
+            expect(activity.read().summary, (
+              running: sibling ? 1 : 0,
+              requests: 0,
+              location: null,
+            ));
+            expect(activity.read().resolve(original.tapId), isNull);
+            expect(calls, 1);
+            // Identical metadata on the next read is new evidence.
+            time.elapse(const Duration(seconds: 30));
+            expect(calls, 2);
+            expect(activity.read().summary, (
+              running: sibling ? 1 : 0,
+              requests: 1,
+              location: null,
+            ));
+            container.dispose();
+            unawaited(manager.dispose());
+          });
+        });
+      }
+    }
   });
 
   test('an answered local card does not migrate to a busy sibling', () {

@@ -126,11 +126,16 @@ final class MonkeyMuxAcpBridgeMetadata {
   /// when the helper reports request kinds.
   final int? pendingInputCount;
 
-  /// Hashed session ID for the oldest pending permission, when known.
+  /// Session references for the oldest permission and question. Each is the
+  /// SHA-256 of the owning session ID, when known to the helper.
   final String? permissionSessionRef;
 
-  /// Hashed session ID for the oldest pending question, when known.
+  /// Owner of the oldest pending question.
   final String? inputSessionRef;
+
+  /// Opaque reference used for decisions and in-flight turns on a bridge.
+  static String sessionRef(String id) =>
+      sha256.convert(utf8.encode(id)).toString();
 
   /// Number of in-flight client-to-provider requests.
   final int inFlightTurnCount;
@@ -146,7 +151,7 @@ final class MonkeyMuxAcpBridgeMetadata {
   bool hasTurnInFlightFor(String sessionId) {
     final refs = inFlightSessionRefs;
     if (refs == null) return inFlightTurnCount > 0;
-    return refs.contains(sha256.convert(utf8.encode(sessionId)).toString());
+    return refs.contains(sessionRef(sessionId));
   }
 
   /// Number of child sessions the agent last reported `running` or
