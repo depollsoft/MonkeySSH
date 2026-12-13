@@ -9,6 +9,7 @@ import '../../data/database/database.dart';
 import '../../data/repositories/host_repository.dart';
 import '../../domain/models/acp_provider.dart';
 import '../../domain/models/acp_session_keys.dart';
+import '../../domain/models/acp_session_state.dart';
 import '../../domain/models/monkeymux_acp_bridge.dart';
 import '../../domain/models/remote_multiplexer.dart';
 import '../../domain/models/tmux_state.dart';
@@ -65,11 +66,25 @@ bool matchesContinueHost(Host host, SshSession session) =>
     session.config.username == host.username &&
     !session.isClosing;
 
+// The window reports the bridge's latest setup, which can be a fork
+// selected on another device. Only the manager can verify the conversation.
 bool _matchesChatWindow(TmuxWindow window, AcpSessionKey key) =>
     window.nativeAcpBridgeId == key.bridgeId &&
-    window.nativeAcpProviderId == key.providerId &&
-    (window.nativeAcpSessionId == null ||
-        window.nativeAcpSessionId == key.acpSessionId);
+    window.nativeAcpProviderId == key.providerId;
+
+/// A failed transport does not prove that the remote agent window closed.
+bool canContinueChat(AcpSessionState? chat) {
+  if (chat == null) return true;
+  if (chat.status == AcpConnectionStatus.detached &&
+      chat.detachReason == AcpDetachReason.user) {
+    return false;
+  }
+  return chat.isOpenMuxWindow ||
+      (chat.status == AcpConnectionStatus.failed &&
+          (chat.error?.retryable == true ||
+              chat.error?.kind == AcpSessionErrorKind.transport ||
+              chat.error?.kind == AcpSessionErrorKind.timeout));
+}
 
 /// Identity checks shared by Home and the terminal after the liveness probe.
 extension ContinueIdentity on ContinueTarget {
@@ -148,18 +163,18 @@ class LastSession extends Notifier<ContinueTarget?> {
   int _revision = 0;
   SshSession? _observed;
   StreamSubscription<void>? _shellDone;
-  ProviderSubscription<bool?>? _chatStatus;
+  ProviderSubscription<bool>? _chatStatus;
 
   void _observeChat(AcpSessionKey? key) {
     _chatStatus?.close();
     if (key == null) return;
     _chatStatus = ref.listen(
       acpSessionManagerStateProvider.select(
-        (value) => value.asData?.value.byKeyValue(key.value)?.isOpenMuxWindow,
+        (value) => canContinueChat(value.asData?.value.byKeyValue(key.value)),
       ),
       (_, open) {
         final current = state;
-        if (open == false && current != null && current.chat == key) {
+        if (!open && current != null && current.chat == key) {
           forget(current);
         }
       },
@@ -215,10 +230,14 @@ class LastSession extends Notifier<ContinueTarget?> {
         if (current != null &&
             mux?.backend == RemoteMuxBackend.monkeyMux &&
             current.hostId == event.hostId &&
-            mux!.workspace == event.sessionName &&
-            (event.isWindowClosed(mux.id) ||
-                event.closedBridgeIds.contains(current.chat?.bridgeId))) {
-          forget(current);
+            mux!.workspace == event.sessionName) {
+          if (event.isWindowClosed(mux.id) ||
+              event.closedBridgeIds.contains(current.chat?.bridgeId)) {
+            forget(current);
+          } else {
+            // Closing a different window may have renumbered this one.
+            ref.notifyListeners();
+          }
         }
       },
     );
@@ -256,10 +275,10 @@ class LastSession extends Notifier<ContinueTarget?> {
         final confirmed = ref
             .read(monkeyMuxServiceProvider)
             .confirmedWindowSnapshot(session, workspace);
-        id = confirmed?.windows
+        final local = confirmed?.windows
             .where((candidate) => _matchesChatWindow(candidate, chat))
-            .singleOrNull
-            ?.id;
+            .singleOrNull;
+        id = local?.id;
       } else {
         if (session.activeMuxWindowSessionName != workspace) return;
         id = session.activeMuxWindowId;
@@ -288,7 +307,13 @@ class LastSession extends Notifier<ContinueTarget?> {
         if (current != null &&
             current.connection == target.connection &&
             !session.isClosing) {
-          forget(current);
+          // Channel EOF can beat the transport's disconnect callback. A
+          // live daemon or bridge is only retired by a confirmed close.
+          if (current.durable) {
+            ref.notifyListeners();
+          } else {
+            forget(current);
+          }
         }
       }
 
@@ -439,8 +464,41 @@ final _recentKeyProvider = FutureProvider.autoDispose
       return (await recents.list()).any((item) => item.key == key);
     });
 
-/// Returns nothing while locked or whenever the exact target is unavailable.
-final continueSessionProvider = Provider.autoDispose<ContinueTarget?>((ref) {
+/// A known target can be resumed directly. With conflicting transports the
+/// action leads to the existing Connections picker and never guesses a shell.
+typedef ContinueRow = ({
+  ContinueTarget target,
+  String hostLabel,
+  bool choose,
+  int? number,
+});
+
+/// A window number can be reassigned. Never persist it or use it to route.
+int? _windowNumber(
+  ContinueTarget target,
+  SshSession session,
+  MonkeyMuxService mux,
+) {
+  final window = target.window;
+  if (window == null) return null;
+  if (window.backend == RemoteMuxBackend.tmux) {
+    return session.activeMuxWindowId == window.id &&
+            session.activeMuxWindowSessionName == window.workspace
+        ? session.activeMuxWindowIndex
+        : null;
+  }
+  final server = mux.windowServerId(session, window.workspace);
+  if (server == null || window.server == null) return null;
+  return mux
+      .confirmedWindowSnapshot(session, window.workspace)
+      ?.windows
+      .where((candidate) => target.matchesWindow(candidate, server))
+      .singleOrNull
+      ?.index;
+}
+
+/// Never reveals a target behind the app lock or for a missing host.
+final continueSessionProvider = Provider.autoDispose<ContinueRow?>((ref) {
   final target = ref.watch(lastSessionProvider);
   if (target == null) return null;
   final auth = ref.watch(authStateProvider);
@@ -453,27 +511,42 @@ final continueSessionProvider = Provider.autoDispose<ContinueTarget?>((ref) {
   );
   if (host == null || !target.matchesHost(host)) return null;
   final sessions = ref.watch(activeSessionsProvider.notifier);
+  final mux = ref.watch(monkeyMuxServiceProvider);
   final availability = ref.watch(
     activeSessionsProvider.select((states) {
       var count = 0;
-      var matches = false;
+      var matches = 0;
+      int? number;
+      var hasLive = false;
       for (final id in states.keys) {
         final session = sessions.getSession(id);
         if (session == null || session.hostId != host.id) continue;
         count++;
-        if (states[id] == SshConnectionState.connected &&
-            target.matchesConnection(host, session)) {
-          matches = true;
+        if (states[id] != SshConnectionState.connected || session.isClosing) {
+          continue;
+        }
+        hasLive = true;
+        if (target.matchesConnection(host, session)) {
+          matches++;
+          number = _windowNumber(target, session, mux);
         }
       }
       final canConnect =
           target.connection == null &&
           count == 0 &&
           sessions.getConnectionAttempt(host.id)?.isInProgress != true;
-      return (canOpen: matches || canConnect, multiple: count > 1);
+      return (
+        canOpen: matches == 1 || canConnect,
+        number: number,
+        multiple: count > 1,
+        hasLive: hasLive,
+      );
     }),
   );
-  if (!availability.canOpen) return null;
+  var choose = !availability.canOpen;
+  if (choose && (target.connection != null || !availability.hasLive)) {
+    return null;
+  }
   if (target.chat case final chat?) {
     final manager = ref.watch(acpSessionManagerProvider);
     final eligible = ref.watch(
@@ -481,16 +554,24 @@ final continueSessionProvider = Provider.autoDispose<ContinueTarget?>((ref) {
         final tracked = (value.asData?.value ?? manager.state).byKeyValue(
           chat.value,
         );
-        if (tracked?.isLive == true) return true;
-        // Detached bridge discovery needs an unambiguous host transport.
-        return tracked?.isOpenMuxWindow != false &&
-            !availability.multiple &&
-            isAcpAppDefinedProviderId(chat.providerId);
+        return (
+          live: tracked?.isLive == true,
+          available: canContinueChat(tracked),
+        );
       }),
     );
-    if (!eligible) return null;
+    if (!eligible.available) return null;
+    if (!eligible.live) {
+      if (!isAcpAppDefinedProviderId(chat.providerId)) return null;
+      choose = choose || availability.multiple;
+    }
     final recent = ref.watch(_recentKeyProvider(chat));
     if (recent.hasError || recent.value != true) return null;
   }
-  return target;
+  return (
+    target: target,
+    hostLabel: host.label,
+    choose: choose,
+    number: choose ? null : availability.number,
+  );
 });

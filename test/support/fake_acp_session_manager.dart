@@ -308,6 +308,7 @@ class FakeAcpSessionManager extends AcpSessionManager {
 
   /// MCP servers returned by [loadMcpServers].
   List<AcpMcpServerConfig> mcpServers = const <AcpMcpServerConfig>[];
+  final List<bool> reconnectUserInitiated = [];
   final List<bool> reconnectSelectOnSuccess = <bool>[];
   final List<List<AcpSessionKey>> reconnectReplaceKeys =
       <List<AcpSessionKey>>[];
@@ -794,6 +795,7 @@ class FakeAcpSessionManager extends AcpSessionManager {
     bool autoApprovePermissions = false,
     AcpPermissionPolicy? permissionPolicy,
     bool selectOnSuccess = true,
+    Future<bool> Function()? verifyResume,
     MonkeyMuxAcpBridgeMetadata? knownRemoteBridge,
     List<AcpSessionKey> replace = const <AcpSessionKey>[],
     AcpSessionWorkspaceOptions? workspace,
@@ -813,6 +815,7 @@ class FakeAcpSessionManager extends AcpSessionManager {
     reconnectChoosers.add(chooseAuthentication);
     await _askChooser(chooseAuthentication);
     reconnectSelectOnSuccess.add(selectOnSuccess);
+    reconnectUserInitiated.add(verifyResume != null);
     reconnectReplaceKeys.add(List<AcpSessionKey>.unmodifiable(replace));
     reconnectKnownBridges.add(knownRemoteBridge);
     reconnects.add((

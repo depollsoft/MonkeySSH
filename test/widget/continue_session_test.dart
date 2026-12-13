@@ -1,13 +1,15 @@
 import 'dart:async';
-import 'dart:typed_data';
+import 'dart:ui' show Tristate;
 
 import 'package:dartssh2/dartssh2.dart';
 import 'package:drift/native.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/app/router.dart';
+import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/data/repositories/host_repository.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
@@ -35,6 +37,7 @@ import 'package:monkeyssh/presentation/screens/agent_chat_screen.dart';
 import 'package:monkeyssh/presentation/screens/terminal_screen.dart';
 import 'package:monkeyssh/presentation/widgets/continue_session_tile.dart';
 import 'package:monkeyssh/presentation/widgets/monkey_terminal_view.dart';
+import 'package:monkeyssh/presentation/widgets/panel_header.dart';
 
 import '../helpers/mocks.dart';
 import '../helpers/test_fixtures.dart';
@@ -156,6 +159,7 @@ class _Terminal extends SshSession {
 
   final shell = MockSSHSession();
   final commands = <String?>[];
+  final loginFallbacks = <bool>[];
 
   @override
   ({Object id, SSHSession channel})? get resumableShell =>
@@ -180,6 +184,7 @@ class _Terminal extends SshSession {
     bool returnToLoginShell = false,
   }) async {
     commands.add(command);
+    loginFallbacks.add(returnToLoginShell);
     await shellGate?.future;
     return shell;
   }
@@ -248,6 +253,13 @@ void main() {
   setUpAll(() {
     registerFallbackValue(Uint8List(0));
     registerFallbackValue(SshExecPriority.normal);
+    registerFallbackValue(
+      const MonkeyMuxInstallation(
+        executablePath: '/helper',
+        platform: 'linux-amd64',
+        version: '0.1.316',
+      ),
+    );
   });
   setUp(() {
     db = AppDatabase.forTesting(NativeDatabase.memory());
@@ -313,7 +325,8 @@ void main() {
       ..remember(host, second)
       ..remember(host, first);
     await tester.pumpAndSettle();
-    expect(find.text('Terminal · Alpha'), findsOneWidget);
+    expect(find.text('Alpha'), findsOneWidget);
+    expect(find.text('Terminal'), findsOneWidget);
     expect(container.read(lastSessionProvider)?.connection?.id, 4);
     for (final value in [
       AuthState.locked,
@@ -368,13 +381,64 @@ void main() {
       final target = container.read(lastSessionProvider)!;
       expect(target.connection, isNull);
       expect(target.chat, selected.key);
-      expect(find.textContaining('chat · Alpha'), findsOneWidget);
+      expect(find.text('Alpha'), findsOneWidget);
+      expect(find.text('Codex chat'), findsOneWidget);
       expect(find.textContaining(selected.title!), findsNothing);
       await container
           .read(acpRecentSessionsServiceProvider)
           .remove(selected.key);
       await tester.pumpAndSettle();
       expect(find.text(_title), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'a retryable chat failure preserves the bookmark for a later exact retry',
+    (tester) async {
+      final parent = _chat();
+      container.read(activeSessionsProvider);
+      sessions.close(second.connectionId);
+      await container.read(acpRecentSessionsServiceProvider).record(parent);
+      first.activeNativeAcpSessionKey = parent.key;
+      final ready = fakeAcpSession(key: parent.key);
+      manager.emit(AcpSessionManagerState(sessions: [ready]));
+      container
+          .read(lastSessionProvider.notifier)
+          .remember(host, first, chat: parent.key);
+      await pumpTile(tester);
+      manager.emit(
+        AcpSessionManagerState(
+          sessions: [
+            ready.copyWith(
+              status: AcpConnectionStatus.failed,
+              attached: false,
+              error: const AcpSessionError(
+                kind: AcpSessionErrorKind.timeout,
+                message: 'Timed out',
+                retryable: true,
+              ),
+            ),
+          ],
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text(_title), findsOneWidget);
+      expect(await settings.getString(SettingKeys.lastSession), isNotNull);
+      expect(container.read(lastSessionProvider)?.chat, parent.key);
+      manager.emit(
+        AcpSessionManagerState(
+          sessions: [
+            ready.copyWith(
+              status: AcpConnectionStatus.detached,
+              attached: false,
+              detachReason: AcpDetachReason.user,
+            ),
+          ],
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text(_title), findsNothing);
+      expect(await settings.getString(SettingKeys.lastSession), isNull);
     },
   );
 
@@ -632,6 +696,23 @@ void main() {
     );
   }
 
+  testWidgets('two matching workspace channels require an explicit choice', (
+    tester,
+  ) async {
+    rememberWindow();
+    await tester.pump();
+    container = makeContainer();
+    second
+      ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+      ..remoteMuxSessionName = _workspace;
+    await pumpHome(tester);
+    expect(find.text(_title), findsNothing);
+    expect(find.text('Choose a connection'), findsOneWidget);
+    expect(sessions.attempts, 0);
+    expect(first.commands, isEmpty);
+    expect(second.commands, isEmpty);
+  });
+
   testWidgets('Cancel during the probe never cancels another host attempt', (
     tester,
   ) async {
@@ -674,7 +755,7 @@ void main() {
     expect(first.commands, isEmpty);
   });
 
-  void prepareRemoteChat(AcpRecentSessionRef selected) {
+  void prepareRemoteChat(AcpRecentSessionRef selected, {String? latest}) {
     manager
       ..recents = [selected]
       ..remoteBridges = [
@@ -682,7 +763,7 @@ void main() {
           id: selected.bridgeId,
           provider: 'Codex',
           providerId: selected.providerId,
-          sessionId: selected.acpSessionId,
+          sessionId: latest ?? selected.acpSessionId,
           commandHash: 'hash',
           state: MonkeyMuxAcpProviderState.running,
           clientCount: 0,
@@ -696,6 +777,38 @@ void main() {
       ..reconnectSessionResult = AcpSessionLaunchStarted(selected.key)
       ..reconnectSessionState = fakeAcpSession(key: selected.key);
   }
+
+  testWidgets(
+    'a permanent cold chat failure clears the target without launching a sibling',
+    (tester) async {
+      final selected = _chat();
+      await container.read(acpRecentSessionsServiceProvider).record(selected);
+      container
+          .read(lastSessionProvider.notifier)
+          .remember(host, first, chat: selected.key);
+      await tester.pump();
+      prepareRemoteChat(selected, latest: 'fork');
+      manager.reconnectSessionResult = AcpSessionLaunchFailed(
+        selected.key,
+        const AcpSessionError(
+          kind: AcpSessionErrorKind.unsupportedCapability,
+          message: 'Cannot load this session',
+        ),
+      );
+      container = makeContainer(cold: true);
+      sessions.nextConnection = _Terminal(host, 19, cold: true);
+      await pumpHome(tester);
+      await tester.tap(find.text(_title));
+      for (var i = 0; i < 12; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      expect(manager.reconnects.single.acpSessionId, selected.acpSessionId);
+      expect(sessions.disconnected, [19]);
+      expect(sessions.forwardingReleases, 0);
+      expect(find.text(_title), findsNothing);
+      expect(find.text('That chat is no longer available.'), findsOneWidget);
+    },
+  );
 
   for (final cancel in [false, true]) {
     testWidgets(
@@ -759,6 +872,8 @@ void main() {
         .thenAnswer((_) async => _workspace);
     when(() => tmux.detectedVersion(first, _workspace))
         .thenAnswer((_) async => null);
+    when(() => tmux.freshWindows(first, _workspace))
+        .thenAnswer((_) => tmux.listWindows(first, _workspace));
     when(() => tmux.listWindows(first, _workspace)).thenAnswer(
       (_) async => const [
         TmuxWindow(index: 0, id: '@1', name: '', isActive: true),
@@ -906,7 +1021,7 @@ void main() {
     'removed',
     'window reused',
     'provider changed',
-    'session changed',
+    'fork on another device',
   ]) {
     testWidgets(
       'Continue keeps shared terminal A active while restoring local chat B ($scenario)',
@@ -947,7 +1062,8 @@ void main() {
           ..activeMuxWindowSessionName = _workspace
           ..activeMuxWindowId = terminalA.id
           ..activeNativeAcpSessionKey = selected.key;
-        final displayed = [terminalA, chatB()];
+        final fork = scenario == 'fork on another device';
+        final displayed = [terminalA, chatB(sessionId: fork ? 'fork' : null)];
         var confirmed = displayed;
         stubMux(mux, first, displayed);
         when(() => mux.confirmedWindowSnapshot(first, _workspace))
@@ -980,7 +1096,6 @@ void main() {
             terminalA,
             chatB(provider: AcpBuiltinProviderIds.copilotCli),
           ],
-          'session changed' => [terminalA, chatB(sessionId: 'other')],
           _ => displayed,
         };
         final cold =
@@ -1008,6 +1123,26 @@ void main() {
           await pumpHome(tester);
           expect(container.read(lastSessionProvider)?.window?.id, '@2');
         }
+        if (fork) {
+          sessions.close(second.connectionId);
+          auth.current = AuthState.locked;
+          manager.emit(
+            AcpSessionManagerState(
+              sessions: [
+                fakeAcpSession(key: selected.key).copyWith(
+                  attached: false,
+                  status: AcpConnectionStatus.detached,
+                  detachReason: AcpDetachReason.authLock,
+                ),
+              ],
+            ),
+          );
+          await tester.pumpAndSettle();
+          expect(find.text(_title), findsNothing);
+          prepareRemoteChat(selected, latest: 'fork');
+          auth.current = AuthState.unlocked;
+          await tester.pumpAndSettle();
+        }
         await tester.tap(find.text(_title));
         for (var i = 0; i < 10; i++) {
           await tester.pump(const Duration(milliseconds: 100));
@@ -1024,8 +1159,13 @@ void main() {
         );
         expect(first.activeMuxWindowId, '@1');
         expect(sessions.attempts, cold ? 1 : 0);
-        if (cold) expect(manager.reconnects.single.bridgeId, selected.bridgeId);
-        if (scenario == 'present' || scenario == 'cold start') {
+        if (cold || fork) {
+          expect(manager.reconnects.single.bridgeId, selected.bridgeId);
+          expect(manager.reconnects.single.acpSessionId, selected.acpSessionId);
+          expect(manager.reconnectUserInitiated, [true]);
+          expect(manager.reconnectSelectOnSuccess, [false]);
+        }
+        if (scenario == 'present' || scenario == 'cold start' || fork) {
           final chat = tester.widget<AgentChatScreen>(
             find.byType(AgentChatScreen),
           );
@@ -1033,7 +1173,7 @@ void main() {
           expect(chat.acpSessionId, selected.acpSessionId);
           expect(container.read(lastSessionProvider)?.window?.id, '@2');
           expect(remote.activeMuxWindowId, '@1');
-          container.read(routerProvider).pop();
+          Navigator.of(tester.element(find.byType(AgentChatScreen))).pop();
           await tester.pumpAndSettle();
         } else {
           expect(find.byType(TerminalScreen), findsNothing);
@@ -1068,6 +1208,9 @@ void main() {
           await tester.pump(const Duration(milliseconds: 100));
         }
         expect(remote.commands.single, contains('--existing'));
+        expect(remote.loginFallbacks, [false]);
+        verifyNever(() => mux.recoveryOffer(remote, any(), _workspace));
+
         expect(remote.commands.single, isNot(contains('unsafe-command')));
         verify(() => mux.refreshWindows(remote, _workspace))
             .called(replaced ? 2 : 3);
@@ -1095,6 +1238,159 @@ void main() {
       },
     );
   }
+
+  testWidgets(
+    'a narrow Continue row names this device’s chat and accepts Return',
+    (tester) async {
+      final mux = MockMonkeyMuxService();
+      container = makeContainer(mux: mux);
+      final other = _chat(bridge: '2' * 32);
+      final selected = _chat();
+      final recents = container.read(acpRecentSessionsServiceProvider);
+      await recents.record(selected);
+      await recents.record(other);
+      manager.emit(
+        AcpSessionManagerState(
+          sessions: [
+            fakeAcpSession(key: selected.key),
+            fakeAcpSession(key: other.key),
+          ],
+        ),
+      );
+      first
+        ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+        ..remoteMuxSessionName = _workspace
+        ..activeMuxWindowSessionName = _workspace
+        ..activeMuxWindowId = '@10'
+        ..activeMuxWindowIndex = 0
+        ..activeNativeAcpSessionKey = selected.key;
+      when(() => mux.windowServerId(first, _workspace)).thenReturn('daemon');
+      when(() => mux.confirmedWindowSnapshot(first, _workspace)).thenReturn((
+        version: 1,
+        windows: [
+          const TmuxWindow(
+            index: 0,
+            id: '@10',
+            name: 'private terminal',
+            isActive: true,
+          ),
+          for (final (index, chat) in [(3, selected), (7, other)])
+            TmuxWindow(
+              index: index,
+              id: '@$index',
+              name: 'private title',
+              isActive: false,
+              nativeAcpBridgeId: chat.bridgeId,
+              nativeAcpProviderId: chat.providerId,
+              nativeAcpSessionId: chat.acpSessionId,
+            ),
+        ],
+      ));
+      final last = container.read(lastSessionProvider.notifier)
+        ..remember(host, first, chat: selected.key, serverId: 'daemon');
+      final opened = <ContinueTarget>[];
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: MaterialApp(
+            theme: FluttyTheme.dark,
+            home: Scaffold(
+              body: MediaQuery(
+                data: const MediaQueryData(
+                  textScaler: TextScaler.linear(1.6),
+                  padding: EdgeInsets.only(right: 32),
+                ),
+                child: SizedBox(
+                  width: 320,
+                  child: SafeArea(
+                    child: ContinueSessionTile(onOpen: opened.add),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Alpha'), findsOneWidget);
+      expect(find.text('Codex chat'), findsOneWidget);
+      expect(find.text('3'), findsOneWidget);
+      expect(find.text('0'), findsNothing);
+      expect(find.textContaining('private'), findsNothing);
+      expect(
+        find.bySemanticsLabel(
+          RegExp('Alpha, Codex chat, Window 3, Last viewed on this device'),
+        ),
+        findsOneWidget,
+      );
+      expect(tester.getRect(find.text('Alpha')).right, lessThanOrEqualTo(288));
+      await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+      await tester.pump();
+      final semantics = tester
+          .getSemantics(
+            find.bySemanticsLabel(RegExp('Alpha, Codex chat, Window 3')),
+          )
+          .getSemanticsData();
+      expect(semantics.flagsCollection.isFocused, Tristate.isTrue);
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      expect(opened.single.chat, selected.key);
+      last.remember(host, first, chat: other.key, serverId: 'daemon');
+      await tester.pumpAndSettle();
+      expect(find.text('7'), findsOneWidget);
+      expect(find.text('3'), findsNothing);
+      when(() => mux.confirmedWindowSnapshot(first, _workspace)).thenReturn((
+        version: 2,
+        windows: [
+          TmuxWindow(
+            index: 5,
+            id: '@7',
+            name: 'private title',
+            isActive: false,
+            nativeAcpBridgeId: other.bridgeId,
+            nativeAcpProviderId: other.providerId,
+          ),
+        ],
+      ));
+      changes.add(
+        MonkeyMuxSessionWindowState(
+          hostId: host.id,
+          sessionName: _workspace,
+          liveWindowIds: const {'@7'},
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('7'), findsNothing);
+      expect(find.text('5'), findsOneWidget);
+      auth.current = AuthState.locked;
+      await tester.pumpAndSettle();
+      expect(find.text('Alpha'), findsNothing);
+      expect(find.bySemanticsLabel(RegExp('Window 5')), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'an ambiguous transport offers Connections without opening a sibling',
+    (tester) async {
+      rememberWindow();
+      await pumpHome(tester);
+      first.lost = true;
+      sessions.close(first.connectionId);
+      await tester.pumpAndSettle();
+      expect(find.text(_title), findsNothing);
+      await tester.tap(find.text('Choose a connection'));
+      await tester.pumpAndSettle();
+      expect(
+        find.byWidgetPredicate(
+          (widget) => widget is PanelHeader && widget.title == 'connections',
+        ),
+        findsOneWidget,
+      );
+      expect(find.byType(TerminalScreen), findsNothing);
+      expect(second.commands, isEmpty);
+      expect(sessions.attempts, 0);
+    },
+  );
 
   testWidgets(
     'offline cold start attempts once and leaves Continue available',

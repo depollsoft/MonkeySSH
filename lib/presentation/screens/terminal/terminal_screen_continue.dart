@@ -86,15 +86,12 @@ extension _TerminalContinuation on _TerminalScreenState {
       return;
     }
     _leaveContinueWhenVisible = false;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          ref.read(lastSessionProvider) == null
-              ? 'That session is no longer available.'
-              : 'Couldn’t reach this session. Try again from Home.',
-        ),
-      ),
-    );
+    final kind = widget.continueTarget?.chat != null ? 'chat' : 'terminal';
+    final message = ref.read(lastSessionProvider) == null
+        ? 'That $kind is no longer available.'
+        : 'Couldn’t reconnect to the $kind. Try Continue again.';
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(message)));
     Navigator.of(context).pop();
   }
 
@@ -131,7 +128,7 @@ extension _TerminalContinuation on _TerminalScreenState {
           windows = confirmed.windows;
         }
       } else {
-        windows = await _tmuxService.listWindows(
+        windows = await _tmuxService.freshWindows(
           session,
           mux.workspace,
           extraFlags: _host?.tmuxExtraFlags,
@@ -169,10 +166,11 @@ extension _TerminalContinuation on _TerminalScreenState {
         .firstOrNull;
     if (!_continuationCurrent) return false;
     final tracked = manager.state.byKeyValue(key.value);
-    if (recent == null || tracked?.isOpenMuxWindow == false) {
+    if (recent == null || !canContinueChat(tracked)) {
       ref.read(lastSessionProvider.notifier).forget(target);
       return false;
     }
+    var verified = false;
     if (tracked?.isLive != true) {
       if (!isAcpAppDefinedProviderId(key.providerId)) return false;
       // Detached bridge discovery resolves a host-wide SSH client. Don't
@@ -190,15 +188,17 @@ extension _TerminalContinuation on _TerminalScreenState {
             (candidate) =>
                 candidate.id == key.bridgeId &&
                 candidate.providerId == key.providerId &&
-                candidate.sessionId == key.acpSessionId &&
-                candidate.state == MonkeyMuxAcpProviderState.running,
+                candidate.state != MonkeyMuxAcpProviderState.exited &&
+                candidate.state != MonkeyMuxAcpProviderState.stopped,
           )
-          .firstOrNull;
+          .singleOrNull;
       if (bridge == null) {
         ref.read(lastSessionProvider.notifier).forget(target);
         return false;
       }
-      if (!mounted) return false;
+      if (!mounted || bridge.state != MonkeyMuxAcpProviderState.running) {
+        return false;
+      }
       final result = await runAcpLaunchWithConcurrencyResolution(
         context,
         ref,
@@ -210,23 +210,42 @@ extension _TerminalContinuation on _TerminalScreenState {
           cwd: tracked?.cwd ?? recent.cwd ?? '~',
           workspace: recent.workspace,
           permissionPolicy: tracked?.permissionPolicy,
-          knownRemoteBridge: bridge,
+          // A concurrency decision may have waited on a dialog. Re-read
+          // the bridge before stopping any other session.
+          knownRemoteBridge: replace.isEmpty ? bridge : null,
           selectOnSuccess: false,
+          verifyResume: () async {
+            if (!_continuationCurrent) return false;
+            final found =
+                target.window == null ||
+                await _findContinueWindow(target, session) != null;
+            return verified =
+                found &&
+                _continuationCurrent &&
+                identical(_shell, session.resumableShell?.channel);
+          },
           stillWanted: () =>
               _continuationCurrent && ref.read(lastSessionProvider) == target,
           replace: replace,
         ),
         isCurrent: () => _continuationCurrent,
       );
-      if (!_continuationCurrent ||
-          result is! AcpSessionLaunchStarted ||
-          result.key != key) {
-        return false;
+      if (!_continuationCurrent) return false;
+      if (result is AcpSessionLaunchFailed &&
+          !result.error.retryable &&
+          const {
+            AcpSessionErrorKind.bridgeExpired,
+            AcpSessionErrorKind.providerExited,
+            AcpSessionErrorKind.unsupportedCapability,
+          }.contains(result.error.kind)) {
+        ref.read(lastSessionProvider.notifier).forget(target);
       }
+      if (result is! AcpSessionLaunchStarted || result.key != key) return false;
     }
     // A bridge can close or move while its history loads. Recheck the
     // original id, daemon and chat key without selecting the placeholder.
-    if (target.window != null &&
+    if (!verified &&
+        target.window != null &&
         await _findContinueWindow(target, session) == null) {
       return false;
     }
@@ -340,7 +359,7 @@ extension _TerminalContinuation on _TerminalScreenState {
                     SshConnectionState.connected &&
                 target.matchesConnection(host, s),
           )
-          .firstOrNull;
+          .singleOrNull;
       if (session == null) {
         if (target.connection != null ||
             candidates.isNotEmpty ||

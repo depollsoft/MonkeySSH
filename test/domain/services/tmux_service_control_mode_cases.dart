@@ -1075,6 +1075,11 @@ void registerDomainServicesTmuxServiceControlModeTests() {
         expect(cached, initial);
         expect(cached.single.name, 'shell');
         expect(cached.single.id, '@4');
+        // Continue cannot use the same cached active flag as evidence.
+        await expectLater(
+          service.freshWindows(session, 'main'),
+          throwsA(anything),
+        );
         verify(() => client.execute(any(), pty: any(named: 'pty'))).called(2);
       });
 

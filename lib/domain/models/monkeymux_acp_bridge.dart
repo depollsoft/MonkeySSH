@@ -73,6 +73,7 @@ final class MonkeyMuxAcpBridgeMetadata {
     required this.nextSequence,
     this.providerId,
     this.sessionId,
+    this.openSessionIds = const {},
     this.sessionTitle,
     this.cwd,
     this.pendingPermissionCount,
@@ -88,8 +89,23 @@ final class MonkeyMuxAcpBridgeMetadata {
   /// Stable ACP provider identifier, when supplied by a current helper.
   final String? providerId;
 
-  /// Remote ACP session identifier captured from setup traffic.
+  /// Most recent setup on the bridge. It can belong to a sibling fork.
   final String? sessionId;
+
+  /// Bounded additional session references reported by MonkeyMux. This list
+  /// is not exhaustive, especially when every client has disconnected.
+  final Set<String> openSessionIds;
+
+  /// Evidence for joining a running turn without asking the agent to load it.
+  bool reportsSession(String id) {
+    if (sessionId == id) return true;
+    final bytes = utf8.encode(id);
+    final digest = sha256.convert(bytes).toString();
+    return openSessionIds.contains(
+          bytes.length > 256 ? 'sha256:$digest' : id,
+        ) ||
+        (inFlightSessionRefs?.contains(digest) ?? false);
+  }
 
   /// Latest bounded ACP session title captured from session info or rename
   /// traffic, when reported by a current helper.

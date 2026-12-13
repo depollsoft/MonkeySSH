@@ -753,7 +753,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
         onDestinationSelected: (tab) =>
             setState(() => _selectedIndex = indexes[tab]),
         labelBehavior: NavigationDestinationLabelBehavior.alwaysShow,
-        height: 65,
+        // Leave room when a destination wraps at larger system type sizes.
+        height:
+            65 + max(0, MediaQuery.textScalerOf(context).scale(12) - 12) * 4,
         destinations: [
           for (final index in indexes)
             NavigationDestination(
@@ -1178,23 +1180,40 @@ class HostsPanel extends ConsumerWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        // Header bar
-        PanelHeader(
-          title: 'hosts',
-          actions: [
-            _SmallIconButton(
-              icon: Icons.upload_file_outlined,
-              tooltip: 'Import ssh_config',
-              onTap: () => context.push('/hosts/import-ssh-config'),
-            ),
-            if (showsAddButton)
-              _ActionButton(
-                icon: Icons.add,
-                label: 'Add Host',
-                onTap: () => _addHost(context),
-                primary: true,
-              ),
-          ],
+        LayoutBuilder(
+          builder: (context, constraints) {
+            // Keep the same Add Host action beside the title at large text.
+            final compact =
+                constraints.maxWidth <
+                112 + MediaQuery.textScalerOf(context).scale(148);
+            return PanelHeader(
+              title: 'hosts',
+              actions: [
+                _SmallIconButton(
+                  icon: Icons.upload_file_outlined,
+                  tooltip: 'Import ssh_config',
+                  onTap: () => context.push('/hosts/import-ssh-config'),
+                ),
+                if (showsAddButton)
+                  if (compact)
+                    IconButton.filled(
+                      tooltip: 'Add Host',
+                      icon: Icon(
+                        Icons.add,
+                        color: Theme.of(context).colorScheme.onPrimary,
+                      ),
+                      onPressed: () => _addHost(context),
+                    )
+                  else
+                    _ActionButton(
+                      icon: Icons.add,
+                      label: 'Add Host',
+                      onTap: () => _addHost(context),
+                      primary: true,
+                    ),
+              ],
+            );
+          },
         ),
 
         Expanded(child: _buildHostsBody(context, ref, hostsAsync)),
@@ -1290,6 +1309,14 @@ class HostsPanel extends ConsumerWidget {
     // Keeps its place when home changes layout or tab and builds it anew.
     key: const PageStorageKey('home-hosts'),
     header: ContinueSessionTile(
+      onChoose: () {
+        final home = context.findAncestorStateOfType<_HomeScreenState>();
+        if (home == null) {
+          context.go('/?tab=connections');
+        } else {
+          home.switchToConnectionsTab();
+        }
+      },
       onOpen: (target) => _openTerminalRoute(
         context,
         '/terminal/${target.hostId}?continue=1',
@@ -2298,7 +2325,8 @@ class _ActionButton extends StatelessWidget {
         label: Text(label),
         style: FilledButton.styleFrom(
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-          textStyle: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+          textStyle: Theme.of(context).textTheme.labelMedium
+              ?.copyWith(fontSize: 13, fontWeight: FontWeight.w600),
         ),
       );
     }

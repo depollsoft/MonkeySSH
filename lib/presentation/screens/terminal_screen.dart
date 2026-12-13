@@ -4452,7 +4452,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
               !(session.remoteIsWindows &&
                   startupCommand?.backend == RemoteMuxBackend.monkeyMux),
           command: startupCommand?.command,
-          returnToLoginShell: startupCommand != null,
+          // If an exact attach loses its workspace, a fresh login shell is
+          // a different destination. Let Continue reject the failed attach.
+          returnToLoginShell:
+              startupCommand != null && _continuationTarget == null,
         );
       } on Object {
         startupOrchestratorLease?.complete();
