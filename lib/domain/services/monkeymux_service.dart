@@ -2859,7 +2859,7 @@ class MonkeyMuxService
     String sessionName,
   ) async {
     final version = _parseMonkeyMuxSemver(installation.version);
-    if (version == null || _compareMonkeyMuxSemver(version, (0, 1, 314)) < 0) {
+    if (version == null || _compareMonkeyMuxSemver(version, (0, 1, 316)) < 0) {
       return null;
     }
     final windows = installation.isWindows;
@@ -3723,6 +3723,30 @@ Future<_MonkeyMuxControlResponse> _runOneShotControlCommand(
   }
 }
 
+// These operations run outside the helper's control reader. Give them the
+// longer deadline and let other traffic establish that the channel is live.
+const _asyncControlCommands = {
+  'run_command',
+  'create_window',
+  'start_acp_bridge',
+  'restart_window',
+  'promote_window_to_acp',
+  'demote_acp_window_to_terminal',
+};
+
+// The helper serializes these edits behind a pending create_window. Outside
+// a launch they still use the ordinary control deadline.
+const _windowEdits = {
+  'select_window',
+  'close_window',
+  'kill_window',
+  'rename_window',
+  'inject_input',
+  'replay_active_window',
+  'pin_window',
+  'move_window',
+};
+
 Duration _oneShotResponseTimeout(Map<String, Object?> request) {
   if (request['type'] == 'run_command') {
     final timeoutMs = request['timeoutMs'];
@@ -3741,10 +3765,7 @@ Duration _oneShotResponseTimeout(Map<String, Object?> request) {
     }
     return _oneShotRunCommandResponseTimeout;
   }
-  return request['type'] == 'start_acp_bridge' ||
-          request['type'] == 'restart_window' ||
-          request['type'] == 'promote_window_to_acp' ||
-          request['type'] == 'demote_acp_window_to_terminal' ||
+  return _asyncControlCommands.contains(request['type']) ||
           request['type'] == 'push_test'
       ? _oneShotRunCommandResponseTimeout
       : _oneShotControlResponseTimeout;
@@ -4025,6 +4046,10 @@ class _MonkeyMuxWindowChangeObserver {
   final _normalCommandQueue = Queue<_MonkeyMuxControlRequest>();
   final _lowCommandQueue = Queue<_MonkeyMuxControlRequest>();
   final _pendingCommands = <String, _MonkeyMuxControlRequest>{};
+
+  // The helper can still be draining its window queue after a caller times
+  // out. Keep only request IDs until the replies arrive or the channel ends.
+  final _unansweredWindowOps = <String>{};
   final _acpStreams = <String, _MonkeyMuxAcpControlStream>{};
   var _nextAcpStreamId = 0;
   // The current control connection's own hello. The service-wide status can
@@ -4119,7 +4144,9 @@ class _MonkeyMuxWindowChangeObserver {
           ? lowPriorityControlResponseTimeoutOverride
           : null) ??
       controlResponseTimeoutOverride ??
-      _oneShotResponseTimeout(request.payload);
+      (request.queuedBehindLaunch
+          ? _oneShotRunCommandResponseTimeout
+          : _oneShotResponseTimeout(request.payload));
 
   Future<_MonkeyMuxControlResponse> runCommand(
     Map<String, Object?> command, {
@@ -4327,6 +4354,12 @@ class _MonkeyMuxWindowChangeObserver {
       final request = _normalCommandQueue.isNotEmpty
           ? _normalCommandQueue.removeFirst()
           : _lowCommandQueue.removeFirst();
+      final type = request.payload['type'];
+      request.queuedBehindLaunch =
+          _windowEdits.contains(type) && _unansweredWindowOps.isNotEmpty;
+      if (type == 'create_window' || request.queuedBehindLaunch) {
+        _unansweredWindowOps.add(request.id);
+      }
       _pendingCommands[request.id] = request;
       request.rescheduleTimeout(
         _responseTimeoutFor(request),
@@ -4352,19 +4385,12 @@ class _MonkeyMuxWindowChangeObserver {
     final lastLineAt = _lastLineAt;
     final channelSilent =
         armedAt == null || lastLineAt == null || lastLineAt.isBefore(armedAt);
-    // The server runs `run_command` and `start_acp_bridge` asynchronously, so a
-    // slow command proves nothing about the channel while other lines keep
-    // arriving. A synchronous normal-priority stall, an unsent request, or a
-    // channel that stayed silent for the whole window means it is wedged: fail
-    // the in-flight requests and recycle it so the next command runs on a fresh
-    // session instead of leaving the UI stuck on a perpetual spinner.
+    // A synchronous normal-priority stall, an unsent request, or a channel
+    // that stayed silent for the whole deadline still warrants a reconnect.
     final requestType = request.payload['type'];
     final isAsyncServerCommand =
-        requestType == 'run_command' ||
-        requestType == 'start_acp_bridge' ||
-        requestType == 'restart_window' ||
-        requestType == 'promote_window_to_acp' ||
-        requestType == 'demote_acp_window_to_terminal';
+        request.queuedBehindLaunch ||
+        _asyncControlCommands.contains(requestType);
     final recycle =
         (!isAsyncServerCommand && request.priority == SshExecPriority.normal) ||
         !sent ||
@@ -4376,6 +4402,9 @@ class _MonkeyMuxWindowChangeObserver {
         'connectionId': session.connectionId,
         'sent': sent,
         'disposed': _disposed,
+        'windowLaunch': requestType == 'create_window',
+        'queuedBehindLaunch': request.queuedBehindLaunch,
+        'channelSilent': channelSilent,
         'recycle': recycle,
       },
     );
@@ -4423,6 +4452,7 @@ class _MonkeyMuxWindowChangeObserver {
       }
       return;
     }
+    if (response.id != null) _unansweredWindowOps.remove(response.id);
     final pendingCommand = _pendingCommands.remove(response.id);
     if (pendingCommand != null) {
       if (response.isError) {
@@ -4586,6 +4616,7 @@ class _MonkeyMuxWindowChangeObserver {
   }
 
   Future<void> _cleanup() async {
+    _unansweredWindowOps.clear();
     _endAcpStreams();
     _connectionStatus = null;
     _connectionEpoch = null;
@@ -4694,6 +4725,7 @@ class _MonkeyMuxControlRequest {
   final void Function(String stream, String data)? onChunk;
   final _completer = Completer<_MonkeyMuxControlResponse>();
   Timer? _timeoutTimer;
+  bool queuedBehindLaunch = false;
 
   /// When the response deadline was armed; lines received after this point
   /// prove the channel is alive even if this request never completes.

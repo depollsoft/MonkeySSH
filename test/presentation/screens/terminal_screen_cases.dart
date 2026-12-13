@@ -24425,7 +24425,7 @@ void registerTerminalScreenTests({required int partIndex}) {
               (_) async => const MonkeyMuxInstallation(
                 executablePath: '/tmp/monkeymux',
                 platform: 'darwin-arm64',
-                version: '0.1.314',
+                version: '0.1.316',
               ),
             );
             when(() => mux.hasForegroundClientOrThrow(session, sessionName))

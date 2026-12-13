@@ -869,7 +869,9 @@ func holdAgentWindowCommand(shell string, command string) string {
 		strconv.Itoa(agentWindowHoldThresholdSeconds) + " ]; then " +
 		"stty sane 2>/dev/null; " +
 		"printf '\\r\\n" + notice + "\\r\\n' \"$__mm_rc\"; " +
-		"exec " + shellQuote(shell) + " -i; fi"
+		// Preserve the foreground program's exit status for the recovery
+		// watcher. Falling through a false if would turn SIGTERM into success.
+		"exec " + shellQuote(shell) + " -i; fi; exit \"$__mm_rc\""
 }
 
 func isPosixShell(shell string) bool {

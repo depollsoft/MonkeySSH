@@ -219,3 +219,47 @@ func TestWindowRecoveryPreviewIncludesLastActiveWithoutPrivateMetadata(t *testin
 		t.Fatal("leaked private metadata in preview")
 	}
 }
+
+func TestWindowRecoveryFastInitialExitRetiresPreviousCheckpoint(t *testing.T) {
+	isolateTestRuntime(t)
+	s := newMuxServer("work")
+	if err := writeSessionPIDFile(s.session, os.Getpid()); err != nil {
+		t.Fatal(err)
+	}
+	old := windowRecovery{Version: 1, Session: s.session, ServerID: "previous", Windows: []recoveryWindow{{ID: "@1", Name: "old"}}}
+	if err := old.save(recoveryDirectory()); err != nil {
+		t.Fatal(err)
+	}
+	s.closeIfIdle()
+	s.startRecoveryWriter()
+	if r, _ := readWindowRecovery(recoveryDirectory(), recoveryFilename(s.session)); r != nil {
+		t.Fatal("fast exit left the previous workspace available")
+	}
+}
+
+func TestWindowRecoveryNativeHandoffKeepsTerminalLayout(t *testing.T) {
+	isolateTestRuntime(t)
+	s := newMuxServer("work")
+	if err := writeSessionPIDFile(s.session, os.Getpid()); err != nil {
+		t.Fatal(err)
+	}
+	s.windows = []*muxWindow{{id: "@1", name: "terminal"}, {id: "@2", name: "chat"}, {id: "@3", name: "second"}}
+	s.activeID = "@2"
+	s.startRecoveryWriter()
+	defer s.close()
+	for _, id := range []string{"@1", "@3"} {
+		s.handleControlRequest(&controlClient{}, controlMessage{Type: "close_window", WindowID: id, KeepRecovery: true})
+	}
+	s.mu.Lock()
+	live := s.snapshotsLocked()
+	sampled := s.recoveryWindowsLocked()
+	s.mu.Unlock()
+	if len(live) != 1 || len(sampled) != 3 {
+		t.Fatalf("handoff kept %d live, %d sampled", len(live), len(sampled))
+	}
+	s.close()
+	r, _ := readWindowRecovery(recoveryDirectory(), recoveryFilename(s.session))
+	if r == nil || len(r.Windows) != 3 || !r.Windows[1].Active {
+		t.Fatalf("handoff lost terminals: %+v", r)
+	}
+}

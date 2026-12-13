@@ -37,6 +37,9 @@ type recoveryWindow struct {
 }
 
 func (s *muxServer) recoveryWindowsLocked() []recoveryWindow {
+	if r := s.recovery; r != nil && r.handoff != nil {
+		return r.handoff
+	}
 	if r := s.recovery; r != nil && r.beforeInterrupt != nil {
 		if time.Now().Before(r.interruptDeadline) {
 			return r.beforeInterrupt
@@ -113,7 +116,8 @@ type recoveryWriter struct {
 	final chan []recoveryWindow
 	done  chan struct{}
 
-	// Protected by muxServer.mu. The slice is immutable once captured.
+	// Protected by muxServer.mu. These slices are immutable once captured.
+	handoff           []recoveryWindow
 	beforeInterrupt   []recoveryWindow
 	interruptDeadline time.Time
 }
@@ -124,11 +128,17 @@ type recoveryWriter struct {
 // server stays up, resume normal sampling after two checkpoint intervals.
 func (s *muxServer) noteInterruptedWindow(w *muxWindow, err error) {
 	var exit *exec.ExitError
-	if !errors.As(err, &exit) || exit.ExitCode() != -1 {
+	if !errors.As(err, &exit) {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// POSIX wrapper shells return 128 + signal for their child. Do not
+	// mistake a user typing "exit 143" in an ordinary shell for a reboot.
+	if exit.ExitCode() != -1 && !(launchedWindowOutlivesProgram && !w.interactiveShell &&
+		!w.directProcess && w.agentTool != "" && (exit.ExitCode() == 143 || exit.ExitCode() == 129 || exit.ExitCode() == 137)) {
+		return
+	}
 	r := s.recovery
 	if r == nil || s.closed || w.closed || w.closing || w.restarting ||
 		s.windowByIDLocked(w.id) != w || (r.beforeInterrupt != nil && time.Now().Before(r.interruptDeadline)) {
@@ -145,7 +155,11 @@ func (s *muxServer) startRecoveryWriter() {
 	}
 	s.mu.Lock()
 	if s.closed {
+		// A fast initial command can finish idle shutdown before registration.
+		// Startup succeeded and ended normally, so retire the old layout too.
+		state := windowRecovery{Session: s.session}
 		s.mu.Unlock()
+		_ = state.save(dir)
 		return
 	}
 	writer := &recoveryWriter{final: make(chan []recoveryWindow, 1), done: make(chan struct{})}

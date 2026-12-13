@@ -530,10 +530,16 @@ exit 17
         );
       });
 
-      test('allows one-shot run_command responses to reach server timeout', () {
+      test('gives slow commands and window launches longer deadlines', () {
         expect(
           monkeyMuxOneShotResponseTimeoutForTesting(const <String, Object?>{
             'type': 'run_command',
+          }),
+          const Duration(seconds: 25),
+        );
+        expect(
+          monkeyMuxOneShotResponseTimeoutForTesting(const <String, Object?>{
+            'type': 'create_window',
           }),
           const Duration(seconds: 25),
         );
@@ -2585,9 +2591,105 @@ exit 17
         },
       );
 
+      testWidgets('window edits wait until the helper replies to a launch', (
+        tester,
+      ) async {
+        final client = MockSshClient();
+        final installer = _MockMonkeyMuxInstaller();
+        final session = _buildSession(client, connectionId: 910);
+        final output = StreamController<Uint8List>();
+        final control = _buildSilentControlSession(output);
+        final requests = <String, Object?>{};
+        when(() => installer.ensureInstalled(session))
+            .thenAnswer((_) async => _fakeInstallation);
+        when(() => client.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((_) async => control);
+        when(() => control.write(any())).thenAnswer((invocation) {
+          final data = invocation.positionalArguments.single as List<int>;
+          final request = jsonDecode(utf8.decode(data)) as Map<String, Object?>;
+          requests[request['type']! as String] = request['id'];
+        });
+        final service = MonkeyMuxService(
+          installer: installer,
+          agentSessionMetadataPeriodicRefreshInterval: Duration.zero,
+        )..watchWindowChanges(session, 'work');
+
+        void respond(String command, String type) {
+          expect(requests, contains(command));
+          final line = jsonEncode({'id': requests[command], 'type': type});
+          output.add(utf8.encode('$line\n'));
+        }
+
+        final launch = service.createWindow(session, 'work');
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 1));
+        final selection = service.selectWindow(session, 'work', 0);
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 8));
+        final check = service.listWindows(session, 'work');
+        await tester.pump();
+        respond('list_windows', 'window_list');
+        await tester.pump();
+        await check;
+        await tester.pump(const Duration(seconds: 3));
+        respond('create_window', 'window_created');
+        await tester.pump();
+        await launch;
+        respond('select_window', 'window_selected');
+        await tester.pump();
+        await selection;
+        verifyNever(control.close);
+
+        // A caller giving up on a second launch doesn't cancel the helper's
+        // work. The next edit may still queue behind it on the live channel.
+        final timeout = expectLater(
+          service.createWindow(session, 'work'),
+          throwsA(isA<TimeoutException>()),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 20));
+        final refresh = service.listWindows(session, 'work');
+        await tester.pump();
+        respond('list_windows', 'window_list');
+        await tester.pump();
+        await refresh;
+        await tester.pump(const Duration(seconds: 5));
+        await timeout;
+        final lateEdit = service.selectWindow(session, 'work', 0);
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 11));
+        respond('create_window', 'window_created');
+        await tester.pump();
+        // The helper can still have the selection queued after acknowledging
+        // creation. Requests behind that edit also need the launch deadline.
+        final replay = service.replayActiveWindow(session, 'work');
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 11));
+        respond('select_window', 'window_selected');
+        respond('replay_active_window', 'window_replayed');
+        await tester.pump();
+        await lateEdit;
+        expect(await replay, isTrue);
+        verifyNever(control.close);
+
+        // Once every reply arrives, new edits use ten seconds again.
+        final ordinaryEdit = expectLater(
+          service.selectWindow(session, 'work', 0),
+          throwsA(isA<TimeoutException>()),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 10));
+        await ordinaryEdit;
+
+        await tester.runAsync(() async {
+          await output.close();
+          await service.clearCache(910);
+        });
+      });
+
       test(
-        'normal-priority run_command timeout keeps a live control channel and '
-        'active ACP streams',
+        'normal-priority commands, launches and queued edits preserve active '
+        'ACP streams on timeout',
         () async {
           final client = MockSshClient();
           final installer = _MockMonkeyMuxInstaller();
@@ -2652,15 +2754,22 @@ exit 17
             isTrue,
           );
 
-          // Normal-priority run_command stalls while the channel keeps
-          // receiving other traffic.
-          final slowCommand = service.runClientCommand(
-            session,
-            'work',
-            'pbpaste',
+          // An edit can time out after its launch has already timed out.
+          // Window lists and the native chat still share a live channel.
+          final commandTimeout = expectLater(
+            service.runClientCommand(session, 'work', 'pbpaste'),
+            throwsA(isA<TimeoutException>()),
+          );
+          final createTimeout = expectLater(
+            service.createWindow(session, 'work'),
+            throwsA(isA<TimeoutException>()),
+          );
+          final editTimeout = expectLater(
+            service.selectWindow(session, 'work', 0),
+            throwsA(isA<TimeoutException>()),
           );
           final listFuture = service.listWindows(session, 'work');
-          for (var turn = 0; turn < 100 && requests.length < 4; turn++) {
+          for (var turn = 0; turn < 100 && requests.length < 6; turn++) {
             await Future<void>.value();
           }
           _respondToWindowListRequest(
@@ -2670,7 +2779,15 @@ exit 17
           );
           expect(await listFuture, hasLength(1));
 
-          await expectLater(slowCommand, throwsA(isA<TimeoutException>()));
+          await commandTimeout;
+          await createTimeout;
+          await editTimeout;
+          // Let a recycled channel deliver onDone to the chat listener.
+          await Future<void>.delayed(Duration.zero);
+          expect(
+            requests.where((r) => r['type'] == 'create_window'),
+            hasLength(1),
+          );
           expect(acpClosed, isFalse);
           verifyNever(controlSession.close);
 
@@ -3561,7 +3678,7 @@ exit 17
       const installation = MonkeyMuxInstallation(
         executablePath: '/tmp/monkey mux',
         platform: 'linux-amd64',
-        version: '0.1.314',
+        version: '0.1.316',
       );
 
       test('probes only new helpers and ignores profile output', () async {
@@ -3579,7 +3696,15 @@ exit 17
           );
         });
         expect(
-          await service.recoveryOffer(session, _fakeInstallation, 'work'),
+          await service.recoveryOffer(
+            session,
+            const MonkeyMuxInstallation(
+              executablePath: '/tmp/monkeymux',
+              platform: 'linux-amd64',
+              version: '0.1.315',
+            ),
+            'work',
+          ),
           isNull,
         );
         expect(commands, isEmpty);

@@ -74,3 +74,35 @@ func TestWindowRecoveryPreservesLiteralDirectory(t *testing.T) {
 		t.Fatalf("missing directory fallback = %q, want %q", got, base)
 	}
 }
+
+func TestWindowRecoveryWrappedAgentTermination(t *testing.T) {
+	isolateTestRuntime(t)
+	t.Setenv("SHELL", "/bin/sh")
+	t.Setenv("ENV", "")
+	s := newMuxServer("work")
+	if err := writeSessionPIDFile(s.session, os.Getpid()); err != nil {
+		t.Fatal(err)
+	}
+	defer s.close()
+	// Reset the wrapper's start time to exercise the end of the hold period
+	// without sleeping. The inner shell receives the foreground signal.
+	w, err := s.createWindow(createWindowOptions{
+		agentTool: "claude", agentToolConfirmed: true, name: "agent",
+		command: `__mm_t0=0; read ready; /bin/sh -c 'kill -TERM $$'`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.startRecoveryWriter()
+	if _, err := w.pty.Write([]byte("ready\n")); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, 5*time.Second, 10*time.Millisecond, func() bool {
+		return s.isClosed()
+	}, func() { t.Fatal("wrapped window did not exit") })
+	s.close()
+	r, _ := readWindowRecovery(recoveryDirectory(), recoveryFilename(s.session))
+	if r == nil || len(r.Windows) != 1 || r.Windows[0].Name != "agent" {
+		t.Fatalf("lost terminated wrapper: %+v", r)
+	}
+}
