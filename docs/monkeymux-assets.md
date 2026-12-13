@@ -75,12 +75,24 @@ CLI, control and ACP protocol generation. Otherwise the client uses its exact
 archive. Keep `mac-info` and `mac-select` compatible across releases and bump
 `macClientProtocol` and the matching Dart request for breaking changes.
 
-Each SSH connection pins the selected archive. To start a workspace server
-or ACP bridge, the client holds a shared lock and launches via `current`
-when it still refers to that archive. A deferred client uses its own archive
-if another build has since become current. The daemon remembers its archive
+Each SSH connection pins the selected archive. For a foreground `attach`
+with a signed Mac helper starting at 0.1.312,
+MonkeySSH uses the Mac's `/bin/zsh` to take a shared lock on the install
+root and compare the two files just before launch. It executes `current`
+only when it is a hard link to that exact archive. The helper inherits
+the lock across exec, checks the selected version and digest, and releases
+the lock after pinning its archive. Upgrades and rollbacks can proceed
+while the terminal stays open. Older helpers, a changed default, or an
+unavailable lock cause MonkeySSH to launch the pinned archive directly.
+
+Workspace servers and ACP bridges make the same file comparison and hold
+the shared lock through daemon startup. The daemon remembers its archive
 for future subprocesses. The [downgrade command](../remote/monkeymux/README.md#downgrade-the-signed-mac-helper)
-uses the same exclusive lock and requires explicit confirmation.
+uses the same exclusive lock as promotion and requires explicit confirmation.
+
+macOS can report either hard-link name for a running process, even when
+both `attach` and `serve` launched via `current`. A path in a process
+listing alone cannot establish that a privacy grant changed.
 
 macOS may ask for access again when switching from an unsigned or ad hoc
 build. Grant only the access you need, and only if macOS identifies the

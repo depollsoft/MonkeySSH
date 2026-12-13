@@ -69,33 +69,42 @@ func macManagementCommand(args []string) error {
 	return nil
 }
 
-// The operator's launcher and the long-lived daemons use the real current
-// path. Record its immutable hard link at process startup, before any other
-// installation can change which executable a later self-launch would run.
+// Record the immutable hard link at process startup. Daemons inherit
+// protection from their parent, and a foreground attach via current
+// inherits the launcher's lock descriptor across exec.
 func init() {
+	var lock string
+	var lockedAttach bool
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
 		case "mac-info", "mac-select", "mac-install", "downgrade", "version", "--version", "-v":
 			return
+		case "attach":
+			lock, lockedAttach = os.LookupEnv("MONKEYMUX_ATTACH_LOCK")
+			os.Unsetenv("MONKEYMUX_ATTACH_LOCK")
 		}
 	}
-	exe, err := os.Executable()
-	if err != nil {
+	exe, exeErr := os.Executable()
+	store, storeErr := managedMacStore()
+	if err := errors.Join(exeErr, storeErr); err != nil {
+		if lockedAttach {
+			fatal(err)
+		}
 		return
 	}
-	store, err := managedMacStore()
-	if err != nil {
-		return
+
+	var path string
+	var err error
+	if lockedAttach {
+		path, err = store.pinLockedAttach(exe, monkeyMuxVersion, lock)
+	} else {
+		resolved, resolveErr := filepath.EvalSymlinks(exe)
+		current, currentErr := filepath.EvalSymlinks(store.path("current"))
+		if resolveErr != nil || currentErr != nil || current != resolved {
+			return
+		}
+		path, err = store.pinCurrent(monkeyMuxVersion)
 	}
-	resolved, err := filepath.EvalSymlinks(exe)
-	if err != nil {
-		return
-	}
-	current, err := filepath.EvalSymlinks(store.path("current"))
-	if err != nil || current != resolved {
-		return
-	}
-	path, err := store.pinCurrent(monkeyMuxVersion)
 	if err != nil {
 		// Stop before attach can shut down an existing workspace.
 		fatal(err)
