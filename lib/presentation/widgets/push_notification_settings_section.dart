@@ -33,6 +33,11 @@ class PushNotificationSettingsSection extends ConsumerWidget {
     final state = ref.watch(pushNotificationControllerProvider);
     final controller = ref.read(pushNotificationControllerProvider.notifier);
     final theme = Theme.of(context);
+    // Keep usable text width beside the switch on small, scaled displays.
+    final compact =
+        MediaQuery.sizeOf(context).width <
+        MediaQuery.textScalerOf(context).scale(360);
+    final hostInset = compact ? FluttyTheme.spacingMd : 72.0;
     final hosts = state.enabled
         ? ref.watch(allHostsProvider).asData?.value ?? const <Host>[]
         : const <Host>[];
@@ -66,7 +71,9 @@ class PushNotificationSettingsSection extends ConsumerWidget {
           ),
         SwitchListTile(
           key: const ValueKey('push-settings-enabled'),
-          secondary: const Icon(Icons.notifications_active_outlined),
+          secondary: compact
+              ? null
+              : const Icon(Icons.notifications_active_outlined),
           title: const Text('Notify me when the app is closed'),
           subtitle: Text(_subtitle(state)),
           value: state.enabled,
@@ -89,8 +96,8 @@ class PushNotificationSettingsSection extends ConsumerWidget {
           for (final host in hosts)
             SwitchListTile(
               key: ValueKey('push-settings-host-${host.id}'),
-              contentPadding: const EdgeInsetsDirectional.only(
-                start: 72,
+              contentPadding: EdgeInsetsDirectional.only(
+                start: hostInset,
                 end: 16,
               ),
               title: Text(
@@ -114,7 +121,7 @@ class PushNotificationSettingsSection extends ConsumerWidget {
             ),
           if (hosts.isNotEmpty)
             Padding(
-              padding: const EdgeInsetsDirectional.fromSTEB(72, 4, 16, 8),
+              padding: EdgeInsetsDirectional.fromSTEB(hostInset, 4, 16, 8),
               child: Text(
                 "Each host's own settings choose which notifications it "
                 'sends.',

@@ -21,6 +21,7 @@ import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
 import 'package:monkeyssh/presentation/providers/host_setup_checklist_providers.dart';
 import 'package:monkeyssh/presentation/widgets/host_setup_checklist.dart';
+import 'package:monkeyssh/presentation/widgets/key_install_sheet.dart';
 
 import '../helpers/mocks.dart';
 
@@ -28,6 +29,11 @@ class _Sessions extends ActiveSessionsNotifier {
   _Sessions(this.connected);
 
   Map<int, int> connected;
+
+  void dropConnections() {
+    connected = {};
+    state = {};
+  }
 
   /// Replaces every connection with [connectionId] for [hostId].
   void reconnect(int connectionId, int hostId) {
@@ -192,10 +198,10 @@ void registerWidgetHostSetupChecklistTests() {
       expect(find.text('Set Up Key Login'), findsOneWidget);
       expect(find.bySemanticsLabel('Key login: next'), findsOneWidget);
       expect(
-        find.bySemanticsLabel('MonkeyMux installed: connect to check'),
+        find.bySemanticsLabel('MonkeyMux: connect to check'),
         findsOneWidget,
       );
-      expect(find.bySemanticsLabel('Agent signed in: to do'), findsOneWidget);
+      expect(find.bySemanticsLabel('Agent sign-in: to do'), findsOneWidget);
     });
 
     testWidgets('a host hidden by an older version opens and probes', (
@@ -244,6 +250,7 @@ void registerWidgetHostSetupChecklistTests() {
       await pump(
         tester,
         host: host,
+        connected: {7: host.id},
         probes: probes,
         child: const HostSetupChecklistSheet(hostId: 3),
       );
@@ -257,6 +264,7 @@ void registerWidgetHostSetupChecklistTests() {
       await pump(
         tester,
         host: host,
+        connected: {7: host.id},
         probes: const {
           3: HostSetupProbeResult(
             connectionId: 7,
@@ -289,6 +297,10 @@ void registerWidgetHostSetupChecklistTests() {
           ),
         },
         installer: _FailingInstaller(),
+        prober: HostSetupProber(
+          probeMonkeyMux: (_) async => true,
+          probeAgents: (_) async => true,
+        ),
         child: const HostSetupChecklistSheet(hostId: 3),
       );
 
@@ -302,6 +314,16 @@ void registerWidgetHostSetupChecklistTests() {
         findsOneWidget,
       );
       expect(tester.takeException(), isNull);
+      final container = ProviderScope.containerOf(
+        tester.element(find.byType(HostSetupChecklistSheet)),
+      );
+      (container.read(activeSessionsProvider.notifier) as _Sessions).reconnect(
+        8,
+        host.id,
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Couldn’t install'), findsNothing);
+      expect(find.text('Start Agent Chat'), findsOneWidget);
     });
 
     testWidgets('an agent chat started anywhere completes the sign-in step', (
@@ -317,7 +339,7 @@ void registerWidgetHostSetupChecklistTests() {
         host: host,
         child: const HostSetupChecklistSheet(hostId: 3),
       );
-      expect(find.bySemanticsLabel('Agent signed in: next'), findsOneWidget);
+      expect(find.bySemanticsLabel('Agent sign-in: next'), findsOneWidget);
 
       final container = ProviderScope.containerOf(
         tester.element(find.byType(HostSetupChecklistSheet)),
@@ -371,12 +393,12 @@ void registerWidgetHostSetupChecklistTests() {
         expect(ready, findsNothing);
         expect(find.text('Checking this host…'), findsOneWidget);
         expect(find.text('gpu-box · 1 of 3 done'), findsOneWidget);
-        expect(find.bySemanticsLabel('Key login: optional'), findsOneWidget);
+        expect(find.text('Set up SSH key (optional)'), findsOneWidget);
         initial.complete(null);
         await tester.pumpAndSettle();
         expect(ready, findsNothing);
         expect(
-          find.text('Couldn’t verify the remaining steps.'),
+          find.text('Couldn’t check installed agents. Try again.'),
           findsOneWidget,
         );
         expect(find.text('gpu-box · 2 of 3 done'), findsOneWidget);
@@ -390,7 +412,7 @@ void registerWidgetHostSetupChecklistTests() {
         expect(ready, findsOneWidget);
         expect(find.text('gpu-box · 3 of 3 done'), findsOneWidget);
         expect(find.text('Check again'), findsNothing);
-        expect(find.bySemanticsLabel('Key login: optional'), findsOneWidget);
+        expect(find.text('Set up SSH key (optional)'), findsOneWidget);
       },
     );
 
@@ -416,13 +438,60 @@ void registerWidgetHostSetupChecklistTests() {
           },
           child: HostSetupChecklistSheet(hostId: host.id, forAgentChat: true),
         );
-        expect(find.bySemanticsLabel('Key login: done'), findsOneWidget);
+        expect(find.text('Set up SSH key (optional)'), findsNothing);
         expect(find.text('gpu-box · 2 of 3 done'), findsOneWidget);
+        expect(
+          find.text('Couldn’t check MonkeyMux. Try again.'),
+          findsOneWidget,
+        );
         expect(find.text('Check again'), findsOneWidget);
         expect(
           find.text('All set. This host is ready for agents.'),
           findsNothing,
         );
+      },
+    );
+
+    testWidgets(
+      'a password login keeps the chat action above the safe area at large text',
+      (tester) async {
+        tester.view.physicalSize = const Size(320, 548);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        final host = _host();
+        await pump(
+          tester,
+          host: host,
+          connected: {7: host.id},
+          probes: {
+            host.id: const HostSetupProbeResult(
+              connectionId: 7,
+              agentsDetected: true,
+              monkeyMuxInstalled: true,
+            ),
+          },
+          child: const MediaQuery(
+            data: MediaQueryData(
+              textScaler: TextScaler.linear(1.8),
+              padding: EdgeInsets.only(bottom: 34),
+            ),
+            child: HostSetupChecklistSheet(hostId: 3, forAgentChat: true),
+          ),
+        );
+        expect(find.text('Sign in to an agent'), findsOneWidget);
+        expect(find.text('gpu-box · 2 of 3 done'), findsOneWidget);
+        final start = find.text('Start Agent Chat');
+        expect(start.hitTestable(), findsOneWidget);
+        expect(tester.getBottomLeft(start).dy, lessThan(548 - 34));
+        final key = find.text('Set up SSH key (optional)');
+        await tester.ensureVisible(key);
+        await tester.pumpAndSettle();
+        expect(start.hitTestable(), findsOneWidget);
+        expect(tester.takeException(), isNull);
+        await tester.tap(key);
+        await tester.pumpAndSettle();
+        expect(find.byType(KeyInstallSheet), findsOneWidget);
       },
     );
 
@@ -473,6 +542,48 @@ void registerWidgetHostSetupChecklistTests() {
       await tester.pump();
       await tester.pumpAndSettle();
       expect(probes, 1);
+    });
+
+    testWidgets('a free user can retry a missing agent after reconnecting', (
+      tester,
+    ) async {
+      final host = _host();
+      final reconnect = Completer<bool?>();
+      var probes = 0;
+      await pump(
+        tester,
+        host: host,
+        connected: {7: host.id},
+        prober: HostSetupProber(
+          probeMonkeyMux: (_) async => true,
+          probeAgents: (_) async {
+            probes++;
+            if (probes == 2) return reconnect.future;
+            return probes > 2;
+          },
+        ),
+        child: HostSetupChecklistSheet(hostId: host.id, forAgentChat: true),
+      );
+      final retry = find.text('Check again');
+      expect(retry, findsOneWidget);
+      final container = ProviderScope.containerOf(tester.element(retry));
+      final sessions =
+          (container.read(activeSessionsProvider.notifier) as _Sessions)
+            ..dropConnections();
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Connect to this host'), findsOneWidget);
+      expect(find.textContaining('Agent Management'), findsNothing);
+      expect(retry, findsNothing);
+      sessions.reconnect(8, host.id);
+      await tester.pumpAndSettle();
+      expect(find.text('Checking this host…'), findsOneWidget);
+      expect(find.textContaining('Agent Management'), findsNothing);
+      reconnect.complete(false);
+      await tester.pumpAndSettle();
+      await tester.tap(retry);
+      await tester.pumpAndSettle();
+      expect(find.text('Start Agent Chat'), findsOneWidget);
+      expect(probes, 3);
     });
 
     testWidgets('a reconnect probes again after a negative result', (

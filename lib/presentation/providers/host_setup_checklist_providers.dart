@@ -115,7 +115,10 @@ class HostSetupProbeResultsNotifier
       final session = ref.read(sshServiceProvider).getSession(connectionId);
       if (session == null) return;
       final result = await ref.read(hostSetupProberProvider).probe(session);
-      if (!ref.mounted) return;
+      if (!ref.mounted ||
+          ref.read(hostConnectedConnectionIdProvider(hostId)) != connectionId) {
+        return;
+      }
       state = {...state, hostId: result};
       ref.invalidate(hostIdsWithAgentSessionsProvider);
       await ref.read(hostSetupPersistedStateProvider.notifier).markDone(
@@ -157,12 +160,16 @@ final hostSetupChecklistProvider = Provider.autoDispose
         hostIdsWithAgentSessionsProvider.select((value) => value.hasValue),
       );
       if (!persisted.hasValue || !recentsLoaded) return null;
+      // Only completed steps survive a disconnect. A negative probe belongs
+      // to its SSH connection, even while the next probe is still pending.
+      final connectionId = ref.watch(hostConnectedConnectionIdProvider(hostId));
+      final probe = ref.watch(
+        hostSetupProbeResultsProvider.select((results) => results[hostId]),
+      );
       return computeHostSetupChecklist(
         host: host,
         persisted: persisted.value ?? const HostSetupPersistedState(),
-        probe: ref.watch(
-          hostSetupProbeResultsProvider.select((results) => results[hostId]),
-        ),
+        probe: probe?.connectionId == connectionId ? probe : null,
         hasAgentSession: ref.watch(
           hostIdsWithAgentSessionsProvider.select(
             (ids) => ids.value?.contains(hostId) ?? false,

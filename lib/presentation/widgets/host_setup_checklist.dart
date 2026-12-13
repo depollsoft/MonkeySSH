@@ -32,27 +32,37 @@ import 'acp_new_session_sheet.dart';
 import 'key_install_sheet.dart';
 import 'premium_access.dart';
 
-/// Title of a step in the checklist sheet.
-String hostSetupStepTitle(HostSetupStep step) => switch (step) {
-  HostSetupStep.keyLogin => 'Key login',
-  HostSetupStep.monkeyMux => 'MonkeyMux installed',
-  HostSetupStep.agents => 'Coding agent detected',
-  HostSetupStep.agentSignIn => 'Agent signed in',
+/// The next task, before a check or a successful sign-in confirms it.
+String _task(HostSetupStep step) => switch (step) {
+  HostSetupStep.keyLogin => 'Set up key login',
+  HostSetupStep.monkeyMux => 'Install MonkeyMux',
+  HostSetupStep.agents => 'Install a coding agent',
+  HostSetupStep.agentSignIn => 'Sign in to an agent',
 };
 
-/// What a missing step needs, shown under its title.
-String hostSetupStepHint(HostSetupStep step) => switch (step) {
+String _hint(HostSetupStep step, Host host) => switch (step) {
   HostSetupStep.keyLogin =>
-    'This host still signs in with a saved password. Install a key and '
-        'check it works on its own.',
+    'Install an SSH key and verify it before removing your saved password.',
   HostSetupStep.monkeyMux =>
-    'MonkeyMux keeps agent sessions and windows alive across reconnects.',
+    'MonkeyMux keeps your workspace running on the host if SSH disconnects.',
   HostSetupStep.agents =>
-    'No coding agent found. Install a supported CLI in the terminal, '
-        'then check again. Agent Management can also install it.',
+    'No supported agent found. Install one in the terminal, then check again.',
+  HostSetupStep.agentSignIn when hostUsesPasswordOnly(host) =>
+    'You can start a chat now. Your SSH login stays the same.',
   HostSetupStep.agentSignIn =>
-    'Choose an agent and sign in if needed. One connected native chat is free.',
+    'Choose an agent to start a chat. Sign in if prompted.',
 };
+
+String _probeIssue(HostSetupChecklist checklist) {
+  final missing = [
+    if (checklist.statusOf(HostSetupStep.monkeyMux) ==
+        HostSetupStepStatus.unknown)
+      'MonkeyMux',
+    if (checklist.statusOf(HostSetupStep.agents) == HostSetupStepStatus.unknown)
+      'installed agents',
+  ];
+  return 'Couldn’t check ${missing.join(' or ')}. Try again.';
+}
 
 /// Label of the button that runs a step. Agent Management says "(Pro)" only
 /// to users who don't have it, like other Pro actions.
@@ -118,6 +128,7 @@ class HostSetupChecklistSheet extends ConsumerStatefulWidget {
 class _HostSetupChecklistSheetState
     extends ConsumerState<HostSetupChecklistSheet> {
   var _running = false;
+  ({HostSetupStep step, int? connectionId, String message})? _error;
 
   @override
   void initState() {
@@ -172,97 +183,187 @@ class _HostSetupChecklistSheetState
       ),
     );
 
-    return SingleChildScrollView(
-      padding: const EdgeInsets.fromLTRB(
-        FluttyTheme.spacingMd,
-        0,
-        FluttyTheme.spacingMd,
-        FluttyTheme.spacingLg,
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Text(
-            'Host Setup',
-            style: FluttyTheme.displayMono(color: colorScheme.onSurface),
-          ),
-          const SizedBox(height: FluttyTheme.spacingXs),
-          Text(
-            '${host.label} · $done of ${requiredSteps.length} done',
-            style: FluttyTheme.monoStyle.copyWith(
-              color: colorScheme.onSurfaceVariant,
-            ),
-          ),
-          const SizedBox(height: FluttyTheme.spacingMd),
-          for (final step in HostSetupStep.values)
-            _StepTile(
-              step: step,
-              status: checklist.statusOf(step),
-              isNext: step == next,
-              optional: !requiredSteps.contains(step),
-              connected: connected,
-              checked: checked,
-            ),
-          const SizedBox(height: FluttyTheme.spacingMd),
-          if (checked &&
-              (next == HostSetupStep.agents ||
-                  (next == null && checklist.needsProbe)))
-            OutlinedButton(
-              onPressed: _running
-                  ? null
-                  : () {
-                      ref
-                          .read(tmuxServiceProvider)
-                          .invalidateInstalledAgentTools(connectionId);
-                      ref
-                          .read(hostSetupProbeResultsProvider.notifier)
-                          .forget(host.id);
-                    },
-              child: const Text('Check again'),
-            ),
-          if (next != null)
-            _stepButton(host, next, hasAgentManagement: hasAgentManagement)
-          else if (done == requiredSteps.length)
-            Text(
-              'All set. This host is ready for agents.',
-              textAlign: TextAlign.center,
-              style: theme.textTheme.bodyMedium,
-            )
-          else
-            Text(
-              !connected
-                  ? 'Connect to this host to check the remaining steps.'
-                  : checked
-                  ? 'Couldn’t verify the remaining steps.'
-                  : 'Checking this host…',
-              textAlign: TextAlign.center,
-              style: theme.textTheme.bodyMedium?.copyWith(
-                color: colorScheme.onSurfaceVariant,
+    final complete = done == requiredSteps.length;
+    final failedCheck = next == null && !complete && checked;
+    final retry = checked && (next == HostSetupStep.agents || failedCheck);
+    final manualInstall = next == HostSetupStep.agents && !hasAgentManagement;
+    final title = !widget.forAgentChat
+        ? 'Host Setup'
+        : next != null
+        ? _task(next)
+        : 'Agent chat setup';
+    final failure = _error;
+    final showError =
+        failure != null &&
+        failure.connectionId == connectionId &&
+        (failure.step == next ||
+            (widget.forAgentChat &&
+                failure.step == HostSetupStep.keyLogin &&
+                hostUsesPasswordOnly(host)));
+    final message = showError
+        ? failure.message
+        : (next != null
+              ? _hint(next, host)
+              : complete
+              ? 'All set. This host is ready for agents.'
+              : !connected
+              ? 'Connect to this host to check the remaining steps.'
+              : failedCheck
+              ? _probeIssue(checklist)
+              : 'Checking this host…');
+
+    return SafeArea(
+      top: false,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(
+          FluttyTheme.spacingMd,
+          0,
+          FluttyTheme.spacingMd,
+          FluttyTheme.spacingMd,
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Flexible(
+              child: SingleChildScrollView(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Semantics(
+                      header: true,
+                      child: Text(
+                        title,
+                        style: FluttyTheme.displayMono(
+                          color: colorScheme.onSurface,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: FluttyTheme.spacingXs),
+                    Text(
+                      '${host.label} · $done of ${requiredSteps.length} done',
+                      style: FluttyTheme.monoStyle.copyWith(
+                        color: colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                    const SizedBox(height: FluttyTheme.spacingMd),
+                    Semantics(
+                      liveRegion: true,
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          if (showError || failedCheck) ...[
+                            Icon(
+                              Icons.error_outline,
+                              size: 20,
+                              color: colorScheme.error,
+                            ),
+                            const SizedBox(width: FluttyTheme.spacingSm),
+                          ],
+                          Expanded(
+                            child: Text(
+                              message,
+                              style: theme.textTheme.bodyMedium,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: FluttyTheme.spacingSm),
+                    for (final step in requiredSteps)
+                      _StepTile(
+                        step: step,
+                        status: checklist.statusOf(step),
+                        isNext: step == next,
+                        connected: connected,
+                        checked: checked,
+                      ),
+                    if (widget.forAgentChat && hostUsesPasswordOnly(host)) ...[
+                      const Divider(height: FluttyTheme.spacingMd),
+                      TextButton.icon(
+                        onPressed: _running
+                            ? null
+                            : () => _run(host, HostSetupStep.keyLogin),
+                        style: TextButton.styleFrom(
+                          foregroundColor: colorScheme.onSurfaceVariant,
+                        ),
+                        icon: const Icon(Icons.key_outlined, size: 18),
+                        label: const Text(
+                          'Set up SSH key (optional)',
+                          textAlign: TextAlign.center,
+                        ),
+                      ),
+                    ],
+                    if (manualInstall)
+                      TextButton(
+                        onPressed: _running
+                            ? null
+                            : () => _run(host, HostSetupStep.agents),
+                        child: Text(
+                          hostSetupStepActionLabel(HostSetupStep.agents),
+                          textAlign: TextAlign.center,
+                        ),
+                      ),
+                    if (retry && !manualInstall && next != null)
+                      TextButton(
+                        onPressed: _running
+                            ? null
+                            : () => _retryCheck(connectionId),
+                        child: const Text('Check again'),
+                      ),
+                  ],
+                ),
               ),
             ),
-        ],
+            if (next != null && !manualInstall) ...[
+              const SizedBox(height: FluttyTheme.spacingSm),
+              FilledButton(
+                onPressed: _running ? null : () => _run(host, next),
+                child: Text(
+                  hostSetupStepActionLabel(
+                    next,
+                    hasAgentManagement: hasAgentManagement,
+                  ),
+                  textAlign: TextAlign.center,
+                ),
+              ),
+            ] else if (retry) ...[
+              const SizedBox(height: FluttyTheme.spacingSm),
+              FilledButton(
+                onPressed: _running ? null : () => _retryCheck(connectionId),
+                child: const Text('Check again'),
+              ),
+            ],
+          ],
+        ),
       ),
     );
   }
 
-  Widget _stepButton(
-    Host host,
-    HostSetupStep step, {
-    required bool hasAgentManagement,
-  }) {
-    final label = Text(
-      hostSetupStepActionLabel(step, hasAgentManagement: hasAgentManagement),
-    );
-    final onPressed = _running ? null : () => _run(host, step);
-    if (step == HostSetupStep.agents && !hasAgentManagement) {
-      return TextButton(onPressed: onPressed, child: label);
-    }
-    return FilledButton(onPressed: onPressed, child: label);
+  void _retryCheck(int connectionId) {
+    setState(() => _error = null);
+    ref.read(tmuxServiceProvider).invalidateInstalledAgentTools(connectionId);
+    ref.read(hostSetupProbeResultsProvider.notifier).forget(widget.hostId);
   }
 
   Future<void> _run(Host host, HostSetupStep step) async {
-    setState(() => _running = true);
-    final messenger = ScaffoldMessenger.maybeOf(context);
+    final connectionId = ref.read(hostConnectedConnectionIdProvider(host.id));
+    void fail(String message) {
+      if (mounted) {
+        setState(
+          () => _error = (
+            step: step,
+            connectionId: connectionId,
+            message: message,
+          ),
+        );
+      }
+    }
+
+    setState(() {
+      _running = true;
+      _error = null;
+    });
     DiagnosticsLogService.instance.info(
       'onboarding.checklist',
       'step_started',
@@ -270,8 +371,8 @@ class _HostSetupChecklistSheetState
     );
     try {
       await runHostSetupStep(context, ref, host, step);
-      // Each step reports its own expected failures; anything else (an SSH
-      // error, a timeout) still ends in a message rather than nothing.
+    } on _StepFailure catch (error) {
+      fail(error.message);
     } on Object catch (error) {
       DiagnosticsLogService.instance.warning(
         'onboarding.checklist',
@@ -282,14 +383,14 @@ class _HostSetupChecklistSheetState
           'errorType': error.runtimeType,
         },
       );
-      messenger?.showSnackBar(
-        const SnackBar(
-          content: Text(
-            'That step didn’t finish. Check the connection and '
-            'try again.',
-          ),
-        ),
-      );
+      fail(switch (step) {
+        HostSetupStep.keyLogin => 'Couldn’t open SSH key setup. Try again.',
+        HostSetupStep.monkeyMux =>
+          'Couldn’t install MonkeyMux. Check the connection and try again.',
+        HostSetupStep.agents => 'Couldn’t open Agent Management. Try again.',
+        HostSetupStep.agentSignIn =>
+          'Couldn’t start the chat. Check your connection and try again.',
+      });
     } finally {
       if (mounted) setState(() => _running = false);
     }
@@ -301,7 +402,6 @@ class _StepTile extends StatelessWidget {
     required this.step,
     required this.status,
     required this.isNext,
-    required this.optional,
     required this.connected,
     required this.checked,
   });
@@ -309,34 +409,29 @@ class _StepTile extends StatelessWidget {
   final HostSetupStep step;
   final HostSetupStepStatus status;
   final bool isNext;
-  final bool optional;
   final bool connected;
   final bool checked;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final colorScheme = theme.colorScheme;
-    final (icon, color, label) = switch (status) {
-      HostSetupStepStatus.done => (
-        Icons.check_circle,
-        colorScheme.onSurfaceVariant,
-        'done',
+    final muted = theme.colorScheme.onSurfaceVariant;
+    final done = status == HostSetupStepStatus.done;
+    final title = switch (step) {
+      HostSetupStep.keyLogin => 'Key login',
+      HostSetupStep.monkeyMux => done ? 'MonkeyMux installed' : 'MonkeyMux',
+      HostSetupStep.agents => done ? 'Coding agent detected' : 'Coding agent',
+      HostSetupStep.agentSignIn => done ? 'Agent signed in' : 'Agent sign-in',
+    };
+    final (icon, label) = switch (status) {
+      HostSetupStepStatus.done => (Icons.check_circle, 'done'),
+      HostSetupStepStatus.missing when isNext => (
+        Icons.arrow_circle_right_outlined,
+        'next',
       ),
-      HostSetupStepStatus.missing => (
-        isNext
-            ? Icons.arrow_circle_right_outlined
-            : Icons.radio_button_unchecked,
-        colorScheme.onSurface,
-        isNext
-            ? 'next'
-            : optional
-            ? 'optional'
-            : 'to do',
-      ),
+      HostSetupStepStatus.missing => (Icons.radio_button_unchecked, 'to do'),
       HostSetupStepStatus.unknown => (
         Icons.help_outline,
-        colorScheme.onSurfaceVariant,
         !connected
             ? 'connect to check'
             : checked
@@ -345,44 +440,39 @@ class _StepTile extends StatelessWidget {
       ),
     };
     return Semantics(
-      label: '${hostSetupStepTitle(step)}: $label',
+      label: '$title: $label',
       excludeSemantics: true,
       child: Padding(
         padding: const EdgeInsets.symmetric(vertical: FluttyTheme.spacingSm),
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Icon(icon, size: 22, color: color),
+            Icon(
+              icon,
+              size: 22,
+              color: isNext ? theme.colorScheme.onSurface : muted,
+            ),
             const SizedBox(width: 12),
             Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
+              child: Wrap(
+                alignment: WrapAlignment.spaceBetween,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                spacing: FluttyTheme.spacingSm,
                 children: [
                   Text(
-                    hostSetupStepTitle(step),
+                    title,
                     style: theme.textTheme.bodyLarge?.copyWith(
+                      color: isNext ? theme.colorScheme.onSurface : muted,
                       fontWeight: isNext ? FontWeight.w600 : null,
                     ),
                   ),
-                  if (isNext)
-                    Padding(
-                      padding: const EdgeInsets.only(top: 2),
-                      child: Text(
-                        hostSetupStepHint(step),
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color: colorScheme.onSurfaceVariant,
-                        ),
-                      ),
+                  if (isNext ||
+                      (status == HostSetupStepStatus.unknown && connected))
+                    Text(
+                      label,
+                      style: FluttyTheme.monoStyle.copyWith(color: muted),
                     ),
                 ],
-              ),
-            ),
-            const SizedBox(width: FluttyTheme.spacingSm),
-            Text(
-              label,
-              style: FluttyTheme.monoStyle.copyWith(
-                fontSize: 12,
-                color: colorScheme.onSurfaceVariant,
               ),
             ),
           ],
@@ -390,6 +480,11 @@ class _StepTile extends StatelessWidget {
       ),
     );
   }
+}
+
+class _StepFailure implements Exception {
+  const _StepFailure(this.message);
+  final String message;
 }
 
 /// Runs [step] for [host] through the flow the app already has for it.
@@ -424,16 +519,19 @@ Future<SshSession?> _connectedSession(
   );
   final connectionId = connection.connectionId;
   if (!connection.success || connectionId == null) {
-    if (context.mounted && !connection.cancelled) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(connection.error ?? 'Couldn’t connect to this host.'),
-        ),
+    if (!connection.cancelled) {
+      throw _StepFailure(
+        connection.error ?? 'Couldn’t connect to this host. Try again.',
       );
     }
     return null;
   }
-  return ref.read(sshServiceProvider).getSession(connectionId);
+  if (!context.mounted) return null;
+  final session = ref.read(sshServiceProvider).getSession(connectionId);
+  if (session == null) {
+    throw const _StepFailure('SSH disconnected. Reconnect and try again.');
+  }
+  return session;
 }
 
 Future<void> _installMonkeyMux(
@@ -446,7 +544,6 @@ Future<void> _installMonkeyMux(
   final installer = ref.read(monkeyMuxInstallerServiceProvider);
   final store = ref.read(hostSetupPersistedStateProvider.notifier);
   final probes = ref.read(hostSetupProbeResultsProvider.notifier);
-  final messenger = ScaffoldMessenger.of(context);
   NavigatorState? progressNavigator;
   var progressOpen = false;
   try {
@@ -475,13 +572,10 @@ Future<void> _installMonkeyMux(
     );
     await store.markDone(host.id, {HostSetupStep.monkeyMux});
     probes.forget(host.id);
-    messenger.showSnackBar(
-      const SnackBar(content: Text('MonkeyMux is installed on this host.')),
-    );
   } on MonkeyMuxInstallDeclinedException {
     // The user chose "Not now".
   } on MonkeyMuxInstallException catch (error) {
-    messenger.showSnackBar(SnackBar(content: Text(error.message)));
+    throw _StepFailure(error.message);
     // SSH, SFTP and timeout errors from the platform probe or the upload.
   } on Object catch (error) {
     DiagnosticsLogService.instance.warning(
@@ -489,12 +583,8 @@ Future<void> _installMonkeyMux(
       'monkeymux_install_failed',
       fields: {'hostId': host.id, 'errorType': error.runtimeType},
     );
-    messenger.showSnackBar(
-      const SnackBar(
-        content: Text(
-          'Couldn’t install MonkeyMux. Check the connection and try again.',
-        ),
-      ),
+    throw const _StepFailure(
+      'Couldn’t install MonkeyMux. Check the connection and try again.',
     );
   } finally {
     if (progressOpen) progressNavigator?.pop();

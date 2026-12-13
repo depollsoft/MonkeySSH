@@ -4,6 +4,7 @@ import 'package:collection/collection.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../app/theme.dart';
 import '../../data/database/database.dart';
 import '../../domain/models/acp_session_state.dart';
 import '../../domain/models/host_cli_launch_preferences.dart';
@@ -20,6 +21,7 @@ import '../../domain/services/ssh_service.dart';
 import '../providers/entity_list_providers.dart';
 import '../providers/host_row_providers.dart';
 import '../providers/host_setup_checklist_providers.dart';
+import '../screens/settings/settings_components.dart' show SettingsGroupCard;
 import 'connection_window_status.dart';
 import 'host_setup_checklist.dart';
 import 'push_notification_settings_section.dart';
@@ -116,6 +118,11 @@ final _suggestChatProvider = FutureProvider.autoDispose.family<bool, int>((
   hostId,
 ) async {
   ref.watch(settingsGenerationProvider);
+  // Host edits invalidate the host list after saving CLI defaults. A change
+  // to those defaults alone need not change the host row or launch preset.
+  if (ref.watch(allHostsProvider.select((hosts) => hosts.isLoading))) {
+    return false;
+  }
   final preferences = ref.watch(hostCliLaunchPreferencesServiceProvider);
   await ref
       .watch(agentWindowModePreferenceNotifierProvider.notifier)
@@ -163,8 +170,8 @@ class _SetupSuggestion extends ConsumerWidget {
     return _Suggestion(
       title: 'Set up agent chat',
       detail:
-          'One native chat is free. MonkeyMux keeps your agent running '
-          'on the host if you disconnect.',
+          'One native chat is free. Your agent keeps working in this '
+          'workspace if you disconnect.',
       dismissLabel: 'Hide agent setup for this host',
       onDismiss: () =>
           ref.read(hostSetupPersistedStateProvider.notifier).dismiss(hostId),
@@ -273,30 +280,62 @@ class _AlertSuggestion extends ConsumerWidget {
 
 // Give the existing test action a visible Scaffold for its status and result.
 // A modal sheet would obscure the snack bars on the Connections page.
-class _AlertSettings extends StatelessWidget {
+class _AlertSettings extends ConsumerWidget {
   const _AlertSettings();
 
   @override
-  Widget build(BuildContext context) => Scaffold(
-    appBar: VerticalBarAppBar(AppBar(title: const Text('Background alerts'))),
-    body: SafeArea(
-      top: false,
-      child: ListView(
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-            child: Text(
-              'Turning this on may ask for notification permission. It applies '
-              'to all eligible hosts on this device. You can turn off individual '
-              'hosts and send a test below.',
-              style: Theme.of(context).textTheme.bodySmall,
+  Widget build(BuildContext context, WidgetRef ref) {
+    final available = ref.watch(pushNotificationsAvailableProvider);
+    final enabled =
+        available &&
+        ref.watch(
+          pushNotificationControllerProvider.select((state) => state.enabled),
+        );
+    final theme = Theme.of(context);
+    return Scaffold(
+      appBar: VerticalBarAppBar(
+        AppBar(
+          title: LayoutBuilder(
+            builder: (context, constraints) => Text(
+              constraints.maxWidth < MediaQuery.textScalerOf(context).scale(224)
+                  ? 'Alerts'
+                  : 'Background alerts',
             ),
           ),
-          const PushNotificationSettingsSection(embedded: true),
-        ],
+        ),
       ),
-    ),
-  );
+      body: SafeArea(
+        top: false,
+        child: Align(
+          alignment: Alignment.topCenter,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 640),
+            child: ListView(
+              padding: const EdgeInsets.all(FluttyTheme.spacingMd),
+              children: [
+                Text(
+                  !available
+                      ? 'Background alerts aren’t available on this device.'
+                      : enabled
+                      ? 'Choose which hosts can send alerts to this device.'
+                      : 'Alerts apply to all eligible hosts on this device. You may need to allow notifications.',
+                  style: theme.textTheme.bodyMedium?.copyWith(
+                    color: theme.colorScheme.onSurfaceVariant,
+                  ),
+                ),
+                if (available) ...[
+                  const SizedBox(height: FluttyTheme.spacingMd),
+                  const SettingsGroupCard(
+                    children: [PushNotificationSettingsSection(embedded: true)],
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 class _Suggestion extends StatelessWidget {

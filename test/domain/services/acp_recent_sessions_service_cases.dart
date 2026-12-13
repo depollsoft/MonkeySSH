@@ -1,11 +1,13 @@
 // ignore_for_file: public_member_api_docs
 
 import 'package:drift/native.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/models/acp_recent_session.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
+import 'package:monkeyssh/domain/services/host_setup_checklist_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 
 /// Registers tests from acp_recent_sessions_service_test.dart.
@@ -69,6 +71,39 @@ void registerDomainServicesAcpRecentSessionsServiceTests() {
         expect(hosts, [1, 2]);
       },
     );
+
+    test('an upgrade preserves prior sign-ins through updates, removal and eviction', () async {
+      // The old service recorded chats without updating the checklist.
+      await service.record(ref(1, 'old'));
+      await service.record(ref(2, 'old'));
+      final container = ProviderContainer(
+        overrides: [settingsServiceProvider.overrideWithValue(settings)],
+      );
+      addTearDown(container.dispose);
+      final store = container.read(hostSetupChecklistStoreProvider);
+      await store.dismiss(1);
+      await store.markDone(1, {HostSetupStep.agents});
+      final upgraded = container.read(acpRecentSessionsServiceProvider);
+      await upgraded.record(ref(1, 'new'));
+      expect(
+        (await store.load())[1]?.done,
+        contains(HostSetupStep.agentSignIn),
+      );
+      await upgraded.remove(ref(1, 'old').key);
+      await upgraded.remove(ref(1, 'new').key);
+      for (var i = 0; i < AcpRecentSessionsService.defaultMaxEntries; i++) {
+        await upgraded.record(ref(3, 'chat-$i'));
+      }
+      expect(
+        (await upgraded.list()).every((entry) => entry.hostId == 3),
+        isTrue,
+      );
+      final saved = await store.load();
+      expect(saved[1]?.dismissed, isTrue);
+      expect(saved[1]?.done, {HostSetupStep.agents, HostSetupStep.agentSignIn});
+      expect(saved[2]?.done, {HostSetupStep.agentSignIn});
+      expect(saved[3]?.done, {HostSetupStep.agentSignIn});
+    });
 
     test('bounds the retained list', () async {
       for (var i = 1; i <= 5; i++) {

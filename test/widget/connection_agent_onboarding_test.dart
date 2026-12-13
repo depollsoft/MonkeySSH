@@ -22,6 +22,7 @@ import 'package:monkeyssh/domain/services/acp_provider_service.dart';
 import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/app_review_demo_service.dart';
+import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
 import 'package:monkeyssh/domain/services/host_setup_checklist_service.dart';
 import 'package:monkeyssh/domain/services/monetization_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_service.dart';
@@ -322,12 +323,26 @@ void main() {
       await tester.tap(setup);
       await tester.pumpAndSettle();
       expect(probes, 1);
-      expect(find.bySemanticsLabel('Key login: optional'), findsOneWidget);
+      expect(find.text('Install a coding agent'), findsOneWidget);
+      expect(find.text('Set up SSH key (optional)'), findsOneWidget);
       expect(find.text('Open Agent Management (Pro)'), findsOneWidget);
       installed = true;
       await tester.tap(find.text('Check again'));
       await tester.pumpAndSettle();
       expect(probes, 2);
+      expect(find.text('Sign in to an agent'), findsOneWidget);
+      expect(find.textContaining('start a chat now'), findsOneWidget);
+      expect(find.text('Agent signed in'), findsNothing);
+      final required = find.text('Agent sign-in');
+      final optional = find.text('Set up SSH key (optional)');
+      expect(
+        tester.getTopLeft(required).dy,
+        lessThan(tester.getTopLeft(optional).dy),
+      );
+      expect(
+        tester.getTopLeft(optional).dy,
+        lessThan(tester.getTopLeft(find.text('Start Agent Chat')).dy),
+      );
       await tester.tap(find.text('Start Agent Chat'));
       await tester.pumpAndSettle();
       expect(find.text('new agent session'), findsOneWidget);
@@ -365,6 +380,31 @@ void main() {
       await pump(tester);
       expect(setup, findsNothing);
       expect(probes, 0);
+    },
+  );
+
+  testWidgets(
+    'a mounted setup suggestion tracks CLI preferences on host save',
+    (tester) async {
+      await pump(tester);
+      final container = ProviderScope.containerOf(
+        tester.element(setup),
+        listen: false,
+      );
+      final cli = container.read(hostCliLaunchPreferencesServiceProvider);
+      for (final enabled in [true, false]) {
+        await tester.runAsync(
+          () => cli.setPreferencesForHost(
+            host.id,
+            HostCliLaunchPreferences(startInYoloMode: enabled),
+          ),
+        );
+        container.invalidate(allHostsProvider);
+        await tester.pumpAndSettle();
+        expect(setup, enabled ? findsNothing : findsOneWidget);
+      }
+      expect(probes, 0);
+      expect(permissionCalls, isEmpty);
     },
   );
 
@@ -543,12 +583,24 @@ void main() {
       await tester.pumpAndSettle();
       final toggle = find.byKey(const ValueKey('push-settings-enabled'));
       expect(find.textContaining('all eligible hosts'), findsOneWidget);
+      expect(
+        find.textContaining('You may need to allow notifications'),
+        findsOneWidget,
+      );
+      expect(find.textContaining('Choose which hosts'), findsNothing);
+      expect(find.textContaining('send a test'), findsNothing);
+      expect(find.byKey(const ValueKey('push-settings-test')), findsNothing);
       expect(tester.widget<SwitchListTile>(toggle).value, isFalse);
       expect(push.calls, 0);
       await tester.tap(toggle);
       await tester.pumpAndSettle();
       expect(push.calls, 1);
       expect(push.snapshot.enabled, isTrue);
+      expect(find.textContaining('Choose which hosts'), findsOneWidget);
+      expect(
+        find.textContaining('You may need to allow notifications'),
+        findsNothing,
+      );
       final test = find.byKey(const ValueKey('push-settings-test'));
       await tester.ensureVisible(test);
       await tester.pumpAndSettle();
