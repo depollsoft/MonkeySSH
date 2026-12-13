@@ -55,8 +55,11 @@ type agentSessionCandidate struct {
 // A store scan publishes its candidates and the index of pre-existing
 // sessions together. Both are immutable once ready closes.
 type agentSessionStoreSnapshot struct {
-	ready      chan struct{}
-	deadline   time.Time
+	ready    chan struct{}
+	deadline time.Time
+	// Only retained while a refresh is in flight. A watch that missed the
+	// last scan can consume it once, but a launch must never use it.
+	previous   *agentSessionStoreSnapshot
 	at         time.Time
 	candidates []agentSessionCandidate
 	baseline   map[string]bool
@@ -427,14 +430,11 @@ func (s *muxServer) agentSessionStore(tool string, now time.Time) agentSessionSt
 	}
 	stores := s.agentSessionBindings.stores
 	snapshot := stores[tool]
-	if snapshot != nil && !snapshot.at.IsZero() {
-		if now.Sub(snapshot.at) < agentSessionStorePollInterval {
-			s.mu.Unlock()
-			return *snapshot
-		}
-		snapshot = nil
+	if snapshot != nil && !snapshot.at.IsZero() && now.Sub(snapshot.at) < agentSessionStorePollInterval {
+		s.mu.Unlock()
+		return *snapshot
 	}
-	if snapshot == nil {
+	if snapshot == nil || !snapshot.at.IsZero() {
 		if stores == nil {
 			stores = make(map[string]*agentSessionStoreSnapshot)
 			s.agentSessionBindings.stores = stores
@@ -442,6 +442,7 @@ func (s *muxServer) agentSessionStore(tool string, now time.Time) agentSessionSt
 		snapshot = &agentSessionStoreSnapshot{
 			ready:    make(chan struct{}),
 			deadline: time.Now().Add(agentSessionStoreWait),
+			previous: snapshot,
 		}
 		stores[tool] = snapshot
 		s.windowWatchers.Go(func() {
@@ -456,10 +457,12 @@ func (s *muxServer) agentSessionStore(tool string, now time.Time) agentSessionSt
 			snapshot.at = now.Add(agentSessionStoreClock().Sub(started))
 			snapshot.candidates = candidates
 			snapshot.baseline = baseline
+			snapshot.previous = nil
 			close(snapshot.ready)
 			s.mu.Unlock()
 		})
 	}
+	previous := snapshot.previous
 	s.mu.Unlock()
 
 	if remaining := time.Until(snapshot.deadline); remaining > 0 {
@@ -469,7 +472,7 @@ func (s *muxServer) agentSessionStore(tool string, now time.Time) agentSessionSt
 		case <-time.After(remaining):
 		}
 	}
-	return agentSessionStoreSnapshot{}
+	return agentSessionStoreSnapshot{previous: previous}
 }
 
 func (s *muxServer) refreshAgentSessionBinding(windowID string) {
@@ -493,7 +496,9 @@ func (s *muxServer) refreshAgentSessionBinding(windowID string) {
 		s.mu.Unlock()
 		return
 	}
+	var previousPoll time.Time
 	if watch != nil {
+		previousPoll = watch.lastPoll
 		interval := agentSessionStorePollInterval
 		if !exact {
 			interval = watch.pollInterval()
@@ -613,6 +618,13 @@ func (s *muxServer) refreshAgentSessionBinding(windowID string) {
 	}
 	store := s.agentSessionStore(tool, now)
 	candidates := store.candidates
+	// Backoff can outlast the store cache. If this poll also times out,
+	// use a scan completed since the same process's previous poll. Never
+	// reuse an expired scan to seed a new or replacement watch.
+	if prior := store.previous; prior != nil && !needsBaseline && !previousPoll.IsZero() &&
+		prior.at.After(previousPoll) {
+		candidates = prior.candidates
+	}
 	matchCwd := cwd
 	if fallbackWatch != nil {
 		matchCwd = fallbackWatch.cwd

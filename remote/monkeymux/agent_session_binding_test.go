@@ -975,6 +975,45 @@ func TestSlowLaunchSharesScanAndRequiresExactSession(t *testing.T) {
 	})
 }
 
+func TestBackedOffWatchConsumesSlowScanWithoutReusingLaunchBaseline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const tool, cwd, id = "opencode", "/project", "ses_slow"
+		started := time.Now().Add(-time.Minute)
+		original := openCodeSessionEntriesReader
+		defer func() { openCodeSessionEntriesReader = original }()
+		openCodeSessionEntriesReader = func() []openCodeSessionEntry {
+			time.Sleep(2 * agentSessionStoreWait)
+			return []openCodeSessionEntry{{sessionID: id, directory: cwd, createdAt: started.Add(time.Second)}}
+		}
+		bindingTestProcesses(t, cwd, started, map[int]processInfo{
+			100: {pid: 100, comm: "zsh"},
+			101: {pid: 101, ppid: 100, comm: tool, args: tool},
+		}, nil)
+		watch := newAgentSessionWatch(tool, cwd, started, map[string]bool{})
+		watch.unresolvedPolls = 8
+		w := &muxWindow{id: "@1", cwd: cwd, agentTool: tool, agentToolConfirmed: true,
+			proc: bindingTestProcess{pid: 100}, agentSessionWatch: watch}
+		s := &muxServer{windows: []*muxWindow{w}}
+		s.refreshAgentSessionBinding(w.id)
+		if w.agentSessionID != "" {
+			t.Fatal("scan should still be pending")
+		}
+
+		// The scan completes while the only watch is backed off for 30s.
+		time.Sleep(watch.pollInterval())
+		s.refreshAgentSessionBinding(w.id)
+		if w.agentSessionID != id || !w.agentSessionIdentityExact {
+			t.Errorf("watch lost completed scan while refreshing: %q", w.agentSessionID)
+		}
+		next, finish := s.prepareAgentSessionWatch(tool, cwd, createWindowOptions{})
+		finish()
+		if next.baseline != nil {
+			t.Error("an expired result became the baseline for a new launch")
+		}
+		s.windowWatchers.Wait()
+	})
+}
+
 func TestAgentSessionBindingSharedStorePoll(t *testing.T) {
 	cwd, write := bindingTestStore(t, "codex")
 	now := time.Now()
