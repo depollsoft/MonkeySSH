@@ -64,10 +64,21 @@ struct ConnectionStatusLiveActivityWidget: Widget {
   private func compact(
     _ state: ConnectionStatusAttributes.ContentState, stale: Bool
   ) -> some View {
-    if let agents = state.agents {
+    if let agents = state.agents, stale {
+      let clock = signal(agents, stale: true)
+      ViewThatFits(in: .horizontal) {
+        HStack(spacing: 2) {
+          clock
+          Text("Stale").accessibilityHidden(true)
+        }
+        .fixedSize(horizontal: true, vertical: false)
+        clock
+      }
+      .font(.caption2.bold())
+    } else if let agents = state.agents {
       HStack(spacing: 2) {
-        signal(agents, stale: stale)
-        Text(stale ? "Stale" : agents.compactCount)
+        signal(agents, stale: false)
+        Text(agents.compactCount)
           .monospacedDigit().accessibilityHidden(true)
       }
       .font(.caption2.bold())
