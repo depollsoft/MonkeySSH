@@ -95,6 +95,7 @@ import 'package:monkeyssh/presentation/widgets/display_fold.dart'
     show displayFoldContentGutter;
 import 'package:monkeyssh/presentation/widgets/keyboard_toolbar.dart';
 import 'package:monkeyssh/presentation/widgets/monkey_terminal_view.dart';
+import 'package:monkeyssh/presentation/widgets/monkeymux_recovery_dialog.dart';
 import 'package:monkeyssh/presentation/widgets/snippet_key_sender.dart';
 import 'package:monkeyssh/presentation/widgets/system_vertical_bar.dart';
 import 'package:monkeyssh/presentation/widgets/terminal_key_input.dart';
@@ -582,6 +583,19 @@ class _MockMonkeyMuxService extends Mock implements MonkeyMuxService {
         clientImageSignatures: any(named: 'clientImageSignatures'),
       ),
     ).thenAnswer((_) async => true);
+  }
+
+  MonkeyMuxRecoveryOffer? savedWindows;
+  int recoveryProbes = 0;
+
+  @override
+  Future<MonkeyMuxRecoveryOffer?> recoveryOffer(
+    SshSession session,
+    MonkeyMuxInstallation installation,
+    String sessionName,
+  ) async {
+    recoveryProbes++;
+    return savedWindows;
   }
 
   MonkeyMuxServerStatus? runningStatus;
@@ -22125,9 +22139,19 @@ void registerTerminalScreenTests({required int partIndex}) {
         await tester.pump(const Duration(seconds: 2));
       }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
-      for (final windowOpens in [true, false]) {
+      for (final (windowOpens, recoveryChoice) in [
+        (true, null),
+        (false, null),
+        (true, 'Start fresh'),
+        (true, 'Restore'),
+      ]) {
+        final hasRecovery = recoveryChoice != null;
         testWidgets(
-          windowOpens
+          recoveryChoice == 'Restore'
+              ? 'a confirmed worktree preset opens its agent once after restoring saved windows'
+              : hasRecovery
+              ? 'a confirmed worktree preset keeps its deferred window when another client starts during recovery'
+              : windowOpens
               ? 'a confirmed worktree preset opens its agent window in a new '
                     'worktree of a running workspace'
               : 'a confirmed worktree preset rolls back when its agent window '
@@ -22142,8 +22166,16 @@ void registerTerminalScreenTests({required int partIndex}) {
             final presetService = AgentLaunchPresetService(settingsService);
             final installer = _MockMonkeyMuxInstallerService();
             final monkeyMuxService = _MockMonkeyMuxService()
-              ..installedHelpersStatus = running
-              ..runningStatus = running;
+              ..installedHelpersStatus = hasRecovery ? null : running
+              ..runningStatus = hasRecovery ? null : running;
+            if (hasRecovery) {
+              monkeyMuxService.savedWindows = (
+                token: 'a' * 24,
+                windows: 1,
+                agents: 0,
+                preview: const [(name: 'shell', active: true, tool: null)],
+              );
+            }
             final tmuxService = _MockTmuxService();
             final worktrees = FakeAgentWorktreeService(path: worktreePath);
             session = SshSession(
@@ -22278,14 +22310,29 @@ void registerTerminalScreenTests({required int partIndex}) {
             );
             await tester.pump();
             await tester.pump();
+            if (hasRecovery) {
+              await tester.pump(const Duration(milliseconds: 300));
+              expect(worktrees.created, hasLength(1));
+              expect(find.text('Restore 1 window?'), findsOneWidget);
+              if (recoveryChoice == 'Start fresh') {
+                monkeyMuxService.runningStatus = running;
+              }
+              await tester.tap(find.text(recoveryChoice));
+              await tester.pump();
+            }
             await tester.pump(const Duration(milliseconds: 500));
             await tester.pump();
 
             final attach = executedCommands
                 .where((command) => command.contains(' attach'))
                 .single;
-            // The running workspace ignores an attach-time agent.
-            expect(attach, contains('--existing'));
+            if (recoveryChoice == 'Restore') {
+              expect(attach, contains('--recovery restore-'));
+              expect(attach, isNot(contains('--existing')));
+            } else {
+              expect(attach, contains('--existing'));
+              expect(attach, isNot(contains('--recovery')));
+            }
             expect(attach, isNot(contains('--command')));
             // The agent never starts in the shared checkout.
             expect(worktrees.created, hasLength(1));
@@ -24276,6 +24323,181 @@ void registerTerminalScreenTests({required int partIndex}) {
         );
       }
 
+      testWidgets(
+        'expanded recovery keeps actions visible at large text sizes',
+        (tester) async {
+          tester.view.physicalSize = const Size(320, 520);
+          tester.view.devicePixelRatio = 1;
+          addTearDown(tester.view.resetPhysicalSize);
+          addTearDown(tester.view.resetDevicePixelRatio);
+          await tester.pumpWidget(
+            MaterialApp(
+              home: MediaQuery(
+                data: const MediaQueryData(
+                  size: Size(320, 520),
+                  textScaler: TextScaler.linear(1.4),
+                ),
+                child: MonkeyMuxRecoveryDialog(
+                  sessionName: 'work',
+                  offer: (
+                    token: 'b' * 24,
+                    windows: 25,
+                    agents: 0,
+                    preview: [
+                      for (var i = 1; i <= 25; i++)
+                        (
+                          name: 'window $i with a long descriptive name',
+                          active: i == 20,
+                          tool: null,
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          );
+          final expand = find.text('Show all 25 windows');
+          await tester.ensureVisible(expand);
+          await tester.pumpAndSettle();
+          await tester.tap(expand);
+          await tester.pumpAndSettle();
+          final last = find.text('window 25 with a long descriptive name');
+          await tester.ensureVisible(last);
+          await tester.pumpAndSettle();
+          expect(last.hitTestable(), findsOneWidget);
+          expect(find.text('Start fresh').hitTestable(), findsOneWidget);
+          expect(find.text('Restore').hitTestable(), findsOneWidget);
+          expect(tester.takeException(), isNull);
+        },
+      );
+
+      for (final choice in ['Restore', 'Start fresh']) {
+        testWidgets(
+          'offers stopped MonkeyMux windows before attach and honors $choice',
+          (tester) async {
+            final token = 'a' * 24;
+            const sessionName = 'work';
+            final installer = _MockMonkeyMuxInstallerService();
+            final mux = _MockMonkeyMuxService()
+              ..savedWindows = (
+                token: token,
+                windows: 6,
+                agents: 1,
+                preview: const [
+                  (name: 'build', active: false, tool: null),
+                  (name: 'client', active: false, tool: null),
+                  (name: 'test', active: false, tool: null),
+                  (name: 'server', active: false, tool: null),
+                  (
+                    name: 'reviews',
+                    active: true,
+                    tool: AgentLaunchTool.claudeCode,
+                  ),
+                  (name: 'logs', active: false, tool: null),
+                ],
+              );
+            final tmux = _MockTmuxService();
+            session = SshSession(
+              connectionId: 7,
+              hostId: host.id,
+              client: sshClient,
+              config: session.config,
+            );
+            host = _buildHost(
+              id: host.id,
+              tmuxSessionName: sessionName,
+              remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+            );
+            final commands = <String>[];
+            when(() => sshClient.execute(any(), pty: _interactivePty()))
+                .thenAnswer((invocation) async {
+                  commands.add(invocation.positionalArguments.single as String);
+                  return shellChannel;
+                });
+            when(
+              () => installer.ensureInstalled(
+                session,
+                priority: any(named: 'priority'),
+                confirmInstall: any(named: 'confirmInstall'),
+                reuseInstallation: any(named: 'reuseInstallation'),
+              ),
+            ).thenAnswer(
+              (_) async => const MonkeyMuxInstallation(
+                executablePath: '/tmp/monkeymux',
+                platform: 'darwin-arm64',
+                version: '0.1.313',
+              ),
+            );
+            when(() => mux.hasForegroundClientOrThrow(session, sessionName))
+                .thenAnswer((_) async => true);
+            when(() => mux.listWindows(session, sessionName)).thenAnswer(
+              (_) async => const [
+                TmuxWindow(index: 0, name: 'shell', isActive: true),
+              ],
+            );
+            when(() => mux.watchWindowChanges(session, sessionName))
+                .thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
+            when(() => tmux.prefetchInstalledAgentTools(session))
+                .thenAnswer((_) async {});
+
+            await tester.pumpWidget(
+              buildScreen(
+                overrides: [
+                  monkeyMuxInstallerServiceProvider.overrideWithValue(
+                    installer,
+                  ),
+                  tmuxServiceProvider.overrideWithValue(tmux),
+                  monkeyMuxServiceProvider.overrideWithValue(mux),
+                ],
+              ),
+            );
+            await tester.pump();
+            await tester.pump(const Duration(milliseconds: 300));
+
+            expect(find.text('Restore 6 windows?'), findsOneWidget);
+            await tester.binding.handlePopRoute();
+            await tester.pump(const Duration(milliseconds: 300));
+            expect(find.text('Restore 6 windows?'), findsOneWidget);
+            expect(find.text('reviews'), findsOneWidget);
+            expect(find.text('Last active'), findsOneWidget);
+            expect(find.text('logs'), findsNothing);
+            expect(find.textContaining('1 CLI agent'), findsOneWidget);
+            await tester.tap(find.text('Show all 6 windows'));
+            await tester.pump();
+            expect(find.text('logs'), findsOneWidget);
+            expect(
+              tester.getTopLeft(find.text('server')).dy,
+              lessThan(tester.getTopLeft(find.text('reviews')).dy),
+            );
+            expect(
+              tester.getTopLeft(find.text('reviews')).dy,
+              lessThan(tester.getTopLeft(find.text('logs')).dy),
+            );
+            if (choice == 'Start fresh') {
+              await tester.tap(find.text('Show fewer'));
+              await tester.pump();
+              expect(find.text('logs'), findsNothing);
+            }
+            expect(commands, isEmpty);
+
+            await tester.tap(find.text(choice));
+            await tester.pump();
+            await tester.pump(const Duration(milliseconds: 300));
+            expect(mux.recoveryProbes, 1);
+            final command = commands.singleWhere(
+              (line) => line.contains(' attach'),
+            );
+            final action = choice == 'Restore' ? 'restore' : 'fresh';
+            expect(command, contains('--recovery $action-$token'));
+            expect(command, isNot(contains('--existing')));
+            expect(find.text('Restore 6 windows?'), findsNothing);
+            await tester.pumpWidget(const SizedBox.shrink());
+            await tester.pump();
+          },
+          variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+        );
+      }
+
       // The bundled manifest version is only a packaging label. `attach` decides
       // whether to restart a running server by comparing it against the version
       // compiled into the helper binary, so when the two drift the update dialog
@@ -24366,6 +24588,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           await tester.pump(const Duration(milliseconds: 300));
 
           expect(find.text('Update running MonkeyMux?'), findsNothing);
+          expect(monkeyMuxService.recoveryProbes, 0);
           expect(monkeyMuxService.installedHelperVersionCalls, 1);
           // ACP executable discovery can run on a second SSH channel once the
           // terminal opens. Assert the attach count independently of that probe.

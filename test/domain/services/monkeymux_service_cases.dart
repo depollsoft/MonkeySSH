@@ -3556,6 +3556,98 @@ exit 17
       });
     });
 
+    group('MonkeyMux window recovery', () {
+      final token = 'a' * 24;
+      const installation = MonkeyMuxInstallation(
+        executablePath: '/tmp/monkey mux',
+        platform: 'linux-amd64',
+        version: '0.1.313',
+      );
+
+      test('probes only new helpers and ignores profile output', () async {
+        final client = MockSshClient();
+        final session = _buildSession(client, connectionId: 930);
+        final service = MonkeyMuxService(installer: _MockMonkeyMuxInstaller());
+        final commands = <String>[];
+        when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
+          invocation,
+        ) async {
+          commands.add(invocation.positionalArguments.single as String);
+          return _buildOutputSession(
+            'welcome\n{banner}\n{"token":"$token","windows":1,"agents":1, '
+            '"preview":[{"name":"work","active":true,"tool":"claude"}]}\r\n',
+          );
+        });
+        expect(
+          await service.recoveryOffer(session, _fakeInstallation, 'work'),
+          isNull,
+        );
+        expect(commands, isEmpty);
+        final offer = await service.recoveryOffer(
+          session,
+          installation,
+          'my work',
+        );
+        expect(offer?.token, token);
+        expect(offer?.windows, 1);
+        expect(offer?.agents, 1);
+        expect(offer?.preview.single, (
+          name: 'work',
+          active: true,
+          tool: AgentLaunchTool.claudeCode,
+        ));
+        expect(commands.single, "'/tmp/monkey mux' recovery-info 'my work'");
+      });
+
+      test(
+        'distinguishes no recovery from incomplete or invalid offers',
+        () async {
+          final client = MockSshClient();
+          final session = _buildSession(client, connectionId: 931);
+          final service = MonkeyMuxService(
+            installer: _MockMonkeyMuxInstaller(),
+          );
+          const row = '"preview":[{"name":"work","active":true,"tool":""}]';
+          when(() => client.execute(any(), pty: any(named: 'pty')))
+              .thenAnswer((_) async => _buildOutputSession('null\n'));
+          expect(
+            await service.recoveryOffer(session, installation, 'work'),
+            isNull,
+          );
+          for (final response in [
+            '',
+            'banner only',
+            '{"token":"$token","windows":0,"agents":0,$row}',
+            '{"token":"$token","windows":1,"agents":2,$row}',
+            '{"token":"unsafe&","windows":1,"agents":0,$row}',
+            '{"token":"$token","windows":1,"agents":0,"preview":[{}]}',
+          ]) {
+            when(() => client.execute(any(), pty: any(named: 'pty')))
+                .thenAnswer((_) async => _buildOutputSession(response));
+            await expectLater(
+              service.recoveryOffer(session, installation, 'work'),
+              throwsA(isA<MonkeyMuxInstallException>()),
+            );
+          }
+          when(() => client.execute(any(), pty: any(named: 'pty')))
+              .thenThrow(const SocketException('closed'));
+          await expectLater(
+            service.recoveryOffer(session, installation, 'work'),
+            throwsA(isA<SocketException>()),
+          );
+          expect(
+            () => buildMonkeyMuxAttachCommand(
+              executablePath: 'monkeymux',
+              sessionName: 'work',
+              recovery: (token: 'unsafe&', restore: true),
+              windows: true,
+            ),
+            throwsFormatException,
+          );
+        },
+      );
+    });
+
     group('MonkeyMuxService.installedHelperVersion', () {
       setUpAll(() => registerFallbackValue(Uint8List(0)));
 

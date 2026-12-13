@@ -542,16 +542,20 @@ func (st *pushStore) mutate(change func(state *pushStateFile, now time.Time) boo
 }
 
 func writePushStateFile(path string, state pushStateFile) error {
+	data, err := json.MarshalIndent(state, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writePrivateStateFile(path, ".push-devices-*.json", data)
+}
+
+func writePrivateStateFile(path, pattern string, data []byte) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, pushStateDirMode); err != nil {
 		return err
 	}
 	_ = os.Chmod(dir, pushStateDirMode)
-	data, err := json.MarshalIndent(state, "", "  ")
-	if err != nil {
-		return err
-	}
-	temp, err := os.CreateTemp(dir, ".push-devices-*.json")
+	temp, err := os.CreateTemp(dir, pattern)
 	if err != nil {
 		return err
 	}

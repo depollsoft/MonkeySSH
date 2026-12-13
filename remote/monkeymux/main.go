@@ -78,7 +78,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.312"
+	monkeyMuxVersion                  = "0.1.313"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -661,6 +661,7 @@ type controlMessage struct {
 	Cwd            string   `json:"cwd,omitempty"`
 	Command        string   `json:"command,omitempty"`
 	RestoreCommand string   `json:"restoreCommand,omitempty"`
+	KeepRecovery   bool     `json:"keepRecovery,omitempty"`
 	ProviderID     string   `json:"providerId,omitempty"`
 	Provider       string   `json:"provider,omitempty"`
 	Args           []string `json:"args,omitempty"`
@@ -884,6 +885,7 @@ func copyPendingWindowOscNotifications(in []pendingWindowOscNotification) []pend
 }
 
 type serverRestore struct {
+	Recovery        bool                 `json:"recovery,omitempty"`
 	SchemaVersion   int                  `json:"schemaVersion"`
 	Windows         []restoreWindowState `json:"windows,omitempty"`
 	StartInYoloMode bool                 `json:"startInYoloMode,omitempty"`
@@ -936,6 +938,8 @@ type restoreWindowState struct {
 }
 
 type muxServer struct {
+	recovery             *recoveryWriter
+	discardRecovery      bool
 	agentSessionBindings agentSessionBindingState
 
 	session         string
@@ -1617,6 +1621,11 @@ func main() {
 		listSessionsCommand(os.Args[2:])
 	case "kill-session":
 		killSessionCommand(os.Args[2:])
+	case "recovery-info":
+		if len(os.Args) != 3 || validateSessionName(os.Args[2]) != nil {
+			usageAndExit()
+		}
+		_ = json.NewEncoder(os.Stdout).Encode(availableRecovery(os.Args[2]))
 	case "control":
 		controlCommand(os.Args[2:])
 	case "serve":
@@ -1718,6 +1727,7 @@ func attachCommand(args []string) {
 	clientID := fs.String("client-id", "", "stable foreground client identifier")
 	clipViewport := fs.Bool("clip-viewport", false, "clip a shared terminal grid to this client's viewport")
 	existingOnly := fs.Bool("existing", false, "fail instead of creating a missing session")
+	recovery := fs.String("recovery", "", "restore- or fresh- followed by the recovery-info token")
 	widthFlag := fs.Int("width", 0, "terminal columns when stdout has no PTY")
 	heightFlag := fs.Int("height", 0, "terminal rows when stdout has no PTY")
 	noPrefix := fs.Bool("no-prefix", false, "disable Ctrl-B window commands")
@@ -1744,18 +1754,30 @@ func attachCommand(args []string) {
 	if err != nil {
 		fatal(err)
 	}
+	interactiveRecovery := !*existingOnly && !*quiet && *recovery == "" && term.IsTerminal(int(os.Stdin.Fd()))
 	session := strings.TrimSpace(*target)
 	if fs.NArg() == 1 {
 		session = strings.TrimSpace(fs.Arg(0))
 	}
 	if session == "" {
-		session, err = defaultAttachSession(os.Stdin, os.Stderr)
+		session, err = defaultAttachSession(os.Stdin, os.Stderr, interactiveRecovery)
 		if err != nil {
 			fatal(err)
 		}
 	}
 	if err := validateSessionName(session); err != nil {
 		fatal(err)
+	}
+	if *existingOnly && *recovery != "" {
+		fatal(errors.New("--existing cannot be combined with --recovery"))
+	}
+	if interactiveRecovery {
+		if offer := availableRecovery(session); offer != nil {
+			*recovery, err = promptForRecovery(os.Stdin, os.Stderr, session, *offer)
+			if err != nil {
+				fatal(err)
+			}
+		}
 	}
 	resolvedClientID := strings.TrimSpace(*clientID)
 	if resolvedClientID == "" {
@@ -1773,7 +1795,7 @@ func attachCommand(args []string) {
 		height = *heightFlag
 	}
 	cellWidth, cellHeight := terminalCellPixelSize()
-	if err := ensureServer(
+	if _, err := ensureServerWithCreateOnly(
 		session,
 		createWindowOptions{
 			cwd:             *cwd,
@@ -1790,6 +1812,8 @@ func attachCommand(args []string) {
 		width,
 		height,
 		*existingOnly,
+		false,
+		recovery,
 	); err != nil {
 		fatal(err)
 	}
@@ -1967,10 +1991,11 @@ func (w *firstWriteNotifier) Flush() error {
 }
 
 type runningSessionInfo struct {
-	name        string
-	windows     []windowSnapshot
-	attachCount int
-	lastActive  int64
+	name             string
+	windows          []windowSnapshot
+	savedWindowCount int
+	attachCount      int
+	lastActive       int64
 }
 
 func newSessionCommand(args []string) {
@@ -2105,7 +2130,7 @@ func killSessionCommand(args []string) {
 	if _, err := queryRunningServerStatus(session); err != nil {
 		fatal(fmt.Errorf("session %q is not running", session))
 	}
-	if err := requestServerShutdown(session); err != nil {
+	if err := requestServerShutdown(session, false); err != nil {
 		fatal(err)
 	}
 	if !waitForServerExit(session, serverExitWaitTimeout) {
@@ -2114,10 +2139,14 @@ func killSessionCommand(args []string) {
 	fmt.Fprintf(os.Stdout, "monkeymux: session %s stopped\r\n", safeDisplayText(session))
 }
 
-func defaultAttachSession(reader io.Reader, writer io.Writer) (string, error) {
+func defaultAttachSession(reader io.Reader, writer io.Writer, offerRecovery bool) (string, error) {
 	sessions, err := listRunningSessions()
 	if err != nil {
 		return "", err
+	}
+	saved := len(sessions) == 0 && offerRecovery
+	if saved {
+		sessions = savedSessions()
 	}
 	if len(sessions) == 0 {
 		return "main", nil
@@ -2132,8 +2161,16 @@ func defaultAttachSession(reader io.Reader, writer io.Writer) (string, error) {
 		return "", errors.New("multiple sessions are running; specify one with -t")
 	}
 
-	fmt.Fprintln(writer, "MonkeyMux sessions:")
+	if saved {
+		fmt.Fprintln(writer, "Saved MonkeyMux sessions:")
+	} else {
+		fmt.Fprintln(writer, "MonkeyMux sessions:")
+	}
 	for index, session := range sessions {
+		if saved {
+			fmt.Fprintf(writer, "  %d. %s  %d windows\r\n", index+1, safeDisplayText(session.name), session.savedWindowCount)
+			continue
+		}
 		fmt.Fprintf(
 			writer,
 			"  %d. %s  %d windows, %d clients\r\n",
@@ -2502,6 +2539,7 @@ func ensureServer(
 		height,
 		existingOnly,
 		false,
+		nil,
 	)
 	return err
 }
@@ -2521,6 +2559,7 @@ func ensureServerCreateOnly(
 		height,
 		false,
 		true,
+		nil,
 	)
 }
 
@@ -2533,6 +2572,7 @@ func ensureServerWithCreateOnly(
 	height int,
 	existingOnly bool,
 	createOnly bool,
+	recoveryChoice *string,
 ) (bool, error) {
 	unlock, err := acquireSessionLock(session)
 	if err != nil {
@@ -2652,6 +2692,13 @@ func ensureServerWithCreateOnly(
 		restore = replacement.restore
 		if !replacement.keepOldProcess {
 			previousPID = replacement.oldPID
+		}
+	} else if recoveryChoice != nil {
+		// Every attach checks under the lock, even after a failed or empty
+		// probe. Explicit new-session requests bypass recovery.
+		restore, err = resolveRecovery(session, *recoveryChoice)
+		if err != nil {
+			return false, err
 		}
 	}
 	if restore != nil && len(restore.Windows) > 0 {
@@ -2862,7 +2909,9 @@ func prepareRunningServerReplacement(
 				panes = nil
 			}
 		}
-		if err := requestServerShutdown(session); err != nil {
+		// Keep the last durable checkpoint until the replacement publishes
+		// its own. The transfer snapshot only lives in the runtime directory.
+		if err := requestServerShutdown(session, true); err != nil {
 			// An unresponsive helper may never acknowledge shutdown. Preserve
 			// the error while still attempting identity-checked forced recovery.
 			fmt.Fprintf(os.Stderr, "monkeymux: shutdown request failed: %v; waiting for helper exit\r\n", err)
@@ -5043,11 +5092,12 @@ func serveSession(
 		return err
 	}
 	// Refuse to steal a socket for a fresh direct `serve` invocation. A
-	// restore process is an already-approved replacement: the outgoing native
+	// cold recovery also starts a new session. Only a live upgrade is an
+	// already-approved replacement: the outgoing native
 	// bridge host can republish its old socket during process startup, so remove
 	// that race winner and retry the bind instead of silently attaching the old
 	// bridge-only workspace.
-	replacing := restore != nil && len(restore.Windows) > 0
+	replacing := restore != nil && !restore.Recovery && len(restore.Windows) > 0
 	if _, err := queryRunningServerStatus(session); err == nil && !replacing {
 		return fmt.Errorf("MonkeyMux session %q is already running", session)
 	}
@@ -5110,6 +5160,7 @@ func serveSession(
 		<-signals
 		server.close()
 	}()
+	server.startRecoveryWriter()
 	server.startSocketRepublisher()
 	server.startAgentSessionTitleRefresher()
 	server.startPushLoop()
@@ -6065,6 +6116,9 @@ func (s *muxServer) createWindowWithStarter(
 		s.windows = append(s.windows, window)
 	}
 	s.normalizeWindowPartitionLocked()
+	if s.recovery != nil {
+		s.recovery.beforeInterrupt = nil
+	}
 	// The pty started with the cell size known then; a client may have
 	// reported another one while the program was starting.
 	if window.setCellPixelSize(s.cellWidthPx, s.cellHeightPx) {
@@ -6127,7 +6181,9 @@ func (s *muxServer) createWindowWithStarter(
 	}()
 	go func() {
 		defer s.windowWatchers.Done()
-		_ = proc.Wait()
+		if err := proc.Wait(); err != nil {
+			s.noteInterruptedWindow(window, err)
+		}
 		// Output the child wrote before exiting may still be buffered in the
 		// terminal. Keep the window registered until its reader has drained it.
 		drainExitedWindowOutput(window, readerDone)
@@ -10069,6 +10125,9 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 			respond()
 		}
 	case "shutdown":
+		s.mu.Lock()
+		s.discardRecovery = !request.KeepRecovery
+		s.mu.Unlock()
 		client.send(controlResponse{ID: request.ID, Type: "shutdown", Status: "ok"})
 		go s.close()
 	case "push_register", "push_unregister", "push_presence", "push_test", "push_orchestrator_notify":
@@ -11479,6 +11538,10 @@ func (s *muxServer) closeWindow(windowID string) (bool, error) {
 		}
 	}
 	s.retireWindowLocked(window)
+	if s.recovery != nil {
+		// Explicitly closing a window supersedes a recent process exit.
+		s.recovery.beforeInterrupt = nil
+	}
 	if s.lastActiveID == windowID {
 		s.lastActiveID = ""
 	}
@@ -20000,6 +20063,17 @@ func (s *muxServer) beginIdleShutdownLocked() func() {
 // because its last window did.
 func (s *muxServer) beginShutdownLocked(flushAttach bool) func() {
 	s.closed = true
+	// A reboot may deliver SIGTERM before taking down the PTYs. Capture
+	// their final state before teardown marks them all closed. Explicit
+	// shutdown and the natural end of the last window retire the file.
+	recovery := s.recovery
+	if recovery != nil {
+		var final []recoveryWindow
+		if !s.discardRecovery {
+			final = s.recoveryWindowsLocked()
+		}
+		recovery.final <- final
+	}
 	s.themeWork.close()
 	s.closeDone = make(chan struct{})
 	closeDone := s.closeDone
@@ -20050,6 +20124,9 @@ func (s *muxServer) beginShutdownLocked(flushAttach bool) func() {
 			<-drained
 			close(closeDone)
 		}()
+		if recovery != nil {
+			<-recovery.done
+		}
 		if listener != nil {
 			_ = listener.Close()
 		}
@@ -20584,28 +20661,25 @@ func closeOutgoingTerminalWindows(
 	return nil
 }
 
-func requestServerShutdown(session string) error {
+func requestServerShutdown(session string, keepRecovery bool) error {
 	conn, err := dialSession(session)
 	if err != nil {
 		return err
 	}
-	return requestServerShutdownOnConnection(conn, session)
-}
-
-func requestServerShutdownOnConnection(conn net.Conn, session string) error {
-	return requestServerShutdownOnConnectionWithTimeout(conn, session, socketTimeout)
+	defer conn.Close()
+	return sendServerShutdownWithTimeout(conn, session, socketTimeout, keepRecovery)
 }
 
 func requestServerShutdownOnConnectionWithTimeout(conn net.Conn, session string, timeout time.Duration) error {
 	defer conn.Close()
-	return sendServerShutdownWithTimeout(conn, session, timeout)
+	return sendServerShutdownWithTimeout(conn, session, timeout, false)
 }
 
 func sendServerShutdown(conn net.Conn, session string) error {
-	return sendServerShutdownWithTimeout(conn, session, socketTimeout)
+	return sendServerShutdownWithTimeout(conn, session, socketTimeout, false)
 }
 
-func sendServerShutdownWithTimeout(conn net.Conn, session string, timeout time.Duration) error {
+func sendServerShutdownWithTimeout(conn net.Conn, session string, timeout time.Duration, keepRecovery bool) error {
 	_ = conn.SetDeadline(time.Now().Add(timeout))
 
 	enc, dec, _, err := handshakeControlClient(conn, session)
@@ -20617,8 +20691,9 @@ func sendServerShutdownWithTimeout(conn net.Conn, session string, timeout time.D
 	// before its scanner consumes shutdown. Drain greetings/events and wait for
 	// our acknowledgement so a buffered write cannot masquerade as a shutdown.
 	response, err := sendControlRequest(enc, dec, controlMessage{
-		Type:    "shutdown",
-		Session: session,
+		Type:         "shutdown",
+		Session:      session,
+		KeepRecovery: keepRecovery,
 	}, "server rejected shutdown")
 	if err != nil {
 		return err

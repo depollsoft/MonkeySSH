@@ -145,6 +145,7 @@ import '../widgets/keyboard_list_navigation.dart';
 import '../widgets/keyboard_toolbar.dart';
 import '../widgets/monkey_terminal_view.dart';
 import '../widgets/monkeymux_offer_sheet.dart';
+import '../widgets/monkeymux_recovery_dialog.dart';
 import '../widgets/mux_window_layout_controls.dart';
 import '../widgets/premium_access.dart';
 import '../widgets/premium_badge.dart';
@@ -6580,12 +6581,14 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     ({
       MonkeyMuxInstallation installation,
       MonkeyMuxServerUpdatePolicy updatePolicy,
+      MonkeyMuxRecoveryChoice? recovery,
     })?
   >
   _prepareMonkeyMuxInstallation(
     SshSession session,
     String sessionName, {
     required String unavailableEvent,
+    required bool allowRecovery,
     String? declinedEvent,
     RemoteMuxBackend? telemetryBackend,
     void Function(MonkeyMuxInstallation installation)? onInstalled,
@@ -6610,13 +6613,58 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         reuseInstallation: () => deferredInstallation,
       );
       onInstalled?.call(installation);
+      session.monkeyMuxViewportClippingEnabled = false;
+      session.terminal?.resetHostResizeState();
+      final status = await _monkeyMuxService.runningServerStatus(
+        session,
+        installation,
+        sessionName,
+      );
       final updatePolicy = await _resolveMonkeyMuxServerUpdatePolicy(
         session,
         installation,
         sessionName,
+        status,
         preferredUpdatePolicy: requestedUpdatePolicy,
       );
-      return (installation: installation, updatePolicy: updatePolicy);
+      bool isCurrent() =>
+          mounted &&
+          !_connectionCancelled &&
+          _connectionId == session.connectionId;
+      MonkeyMuxRecoveryChoice? recovery;
+      if (isCurrent() &&
+          allowRecovery &&
+          status == null &&
+          !widget.openedFromLink) {
+        final offer = await _monkeyMuxService.recoveryOffer(
+          session,
+          installation,
+          sessionName,
+        );
+        if (!mounted || !isCurrent()) return null;
+        if (offer != null) {
+          final restore = await showDialog<bool>(
+            context: context,
+            barrierDismissible: false,
+            requestFocus: terminalOverlayRouteRequestFocus(context),
+            // Back or Escape must not silently drop into a login shell.
+            builder: (context) => PopScope<bool>(
+              canPop: false,
+              child: MonkeyMuxRecoveryDialog(
+                sessionName: sessionName,
+                offer: offer,
+              ),
+            ),
+          );
+          if (!isCurrent() || restore == null) return null;
+          recovery = (token: offer.token, restore: restore);
+        }
+      }
+      return (
+        installation: installation,
+        updatePolicy: updatePolicy,
+        recovery: recovery,
+      );
     } on MonkeyMuxInstallDeclinedException {
       _suppressRemoteMuxDetectionConnectionId = session.connectionId;
       if (telemetryBackend != null) {
@@ -6702,6 +6750,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       final prepared = await _prepareMonkeyMuxInstallation(
         session,
         sessionName,
+        // A lost connection may reconnect to a stopped workspace. A
+        // targeted switch to an existing window still requires a live one.
+        allowRecovery:
+            !existingOnly || _monkeyMuxReconnectSessionName == sessionName,
         declinedEvent: 'attach_declined',
         unavailableEvent: 'attach_unavailable',
         telemetryBackend: configuredBackend,
@@ -6731,7 +6783,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           sessionName: sessionName,
           clientId: session.monkeyMuxClientId,
           clipViewport: true,
-          existingOnly: existingOnly,
+          existingOnly: existingOnly && prepared.recovery == null,
+          recovery: prepared.recovery,
           terminalColumns: viewportCellSize.columns,
           terminalRows: viewportCellSize.rows,
           workingDirectory: host.tmuxWorkingDirectory,
@@ -6760,16 +6813,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   Future<MonkeyMuxServerUpdatePolicy> _resolveMonkeyMuxServerUpdatePolicy(
     SshSession session,
     MonkeyMuxInstallation installation,
-    String sessionName, {
+    String sessionName,
+    MonkeyMuxServerStatus? status, {
     MonkeyMuxServerUpdatePolicy? preferredUpdatePolicy,
   }) async {
-    session.monkeyMuxViewportClippingEnabled = false;
-    session.terminal?.resetHostResizeState();
-    final status = await _monkeyMuxService.runningServerStatus(
-      session,
-      installation,
-      sessionName,
-    );
     if (!mounted ||
         _connectionCancelled ||
         _connectionId != session.connectionId) {
@@ -7461,7 +7508,16 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         existingOnly: worktreeLaunch.attachOnly,
       );
     } finally {
-      if (command == null) {
+      // Another client may have started the workspace after we made the
+      // worktree. The deferred window still needs it even though the attach
+      // itself has no agent command. A restore leaves the worktree unused.
+      final pending = _pendingPresetAgentWindow;
+      final deferred =
+          pending != null &&
+          pending.connectionId == session.connectionId &&
+          pending.sessionName == sessionName &&
+          pending.workingDirectory == worktreeLaunch.preset.workingDirectory;
+      if (command == null || (command.tool == null && !deferred)) {
         worktreeLaunch.abandon();
       } else if (worktreeLaunch.worktree != null) {
         // The caller settles it once it has used the command or given up.
@@ -7570,6 +7626,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     final prepared = await _prepareMonkeyMuxInstallation(
       session,
       sessionName,
+      allowRecovery: launchesAgent && !existingOnly,
       unavailableEvent: 'agent_launch_unavailable',
       onInstalled: (installation) {
         DiagnosticsLogService.instance.info(
@@ -7588,37 +7645,27 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
     final installation = prepared.installation;
     final updatePolicy = prepared.updatePolicy;
+    final restoring = prepared.recovery?.restore ?? false;
     var agentInNewWindow = false;
     var confirmedLaunch = false;
     OrchestratorMcpHandshakeLease? orchestratorLease;
     late String attachCommand;
     try {
-      // A running workspace ignores the attach-time command, so a confirmed
-      // preset launch attaches to it with --existing and no command, then
-      // opens its agent in a new window. If the workspace stops before the
-      // attach, the attach fails rather than starting the agent twice.
+      // A restored or already running workspace ignores the attach-time
+      // agent. Honor an explicit preset launch once, in a new window.
       confirmedLaunch = launchesAgent && _takeConfirmedPresetLaunch();
       if (confirmedLaunch) {
-        final running = await _monkeyMuxService.runningServerStatus(
-          session,
-          installation,
-          sessionName,
-        );
-        agentInNewWindow = running != null;
-        _pendingPresetAgentWindow = agentInNewWindow
-            ? (
-                connectionId: session.connectionId,
-                sessionName: sessionName,
-                command: launchCommand,
-                name: preset.tool.label,
-                workingDirectory: preset.workingDirectory,
-                // A worktree preset that found its workspace running made no
-                // worktree yet; the new window still needs one.
-                worktreePreset: preset.launchesInNewWorktree ? preset : null,
-              )
-            : null;
+        agentInNewWindow =
+            restoring ||
+            await _monkeyMuxService.runningServerStatus(
+                  session,
+                  installation,
+                  sessionName,
+                ) !=
+                null;
       }
-      final attachStartsAgent = launchesAgent && !agentInNewWindow;
+      final attachStartsAgent =
+          launchesAgent && !agentInNewWindow && !restoring;
       final terminalThemeReports = buildTerminalThemeHintReports(
         session.terminalTheme ?? _resolveEffectiveTerminalTheme(),
       );
@@ -7632,6 +7679,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           return null;
         }
       }
+      // A live workspace found on the second probe wins over Start fresh.
+      // A link also requires a live workspace and never starts an agent.
+      final attachExistingOnly =
+          existingOnly || (!attachStartsAgent && !restoring);
       attachCommand = buildMonkeyMuxAttachCommand(
         executablePath: installation.executablePath,
         sessionName: sessionName,
@@ -7642,9 +7693,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         workingDirectory: preset.workingDirectory,
         windowName: attachStartsAgent ? preset.tool.label : null,
         launchCommand: attachStartsAgent ? launchCommand : null,
-        // A link never creates a workspace, which would then ignore the
-        // preset's agent on every later connect.
-        existingOnly: existingOnly || !attachStartsAgent,
+        existingOnly: attachExistingOnly,
+        recovery: attachExistingOnly ? null : prepared.recovery,
         terminalThemeReports: terminalThemeReports,
         terminalCapabilityReports: buildTerminalCapabilityHintReports(),
         serverUpdatePolicy: updatePolicy,
@@ -7682,7 +7732,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     // neither ask about nor clear the host's imported-command review. A
     // confirmed preset's agent was just reviewed in the link's sheet, which
     // never offers Always run, so it is not asked about again either.
-    final attachStartsAgent = launchesAgent && !agentInNewWindow;
+    final attachStartsAgent = launchesAgent && !agentInNewWindow && !restoring;
     final review = assessAutoConnectCommandExecution(
       attachCommand,
       importedNeedsReview:
@@ -7696,6 +7746,20 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       return null;
     }
 
+    // Publish only after the command and its review succeeded. Otherwise
+    // a later attach could launch a deferred agent from a failed attempt.
+    _pendingPresetAgentWindow = agentInNewWindow
+        ? (
+            connectionId: session.connectionId,
+            sessionName: sessionName,
+            command: launchCommand,
+            name: preset.tool.label,
+            workingDirectory: preset.workingDirectory,
+            // A worktree preset that found its workspace running made no
+            // worktree yet; the new window still needs one.
+            worktreePreset: preset.launchesInNewWorktree ? preset : null,
+          )
+        : null;
     return (
       backend: RemoteMuxBackend.monkeyMux,
       command: attachCommand,
