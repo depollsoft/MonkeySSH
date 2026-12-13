@@ -584,7 +584,7 @@ func acpStartCommand(args []string) {
 		Provider:        *provider,
 		Command:         *command,
 		Cwd:             *cwd,
-		MuxSession:      strings.TrimSpace(os.Getenv(orchestratorSessionEnvVar)),
+		MuxSession:      strings.TrimSpace(os.Getenv(orchestratorWorkspaceEnvVar)),
 		MuxSocket:       strings.TrimSpace(os.Getenv(orchestratorSocketEnvVar)),
 		MuxWindowID:     strings.TrimSpace(os.Getenv(orchestratorWindowIDEnvVar)),
 		ResumeSessionID: *resumeSession,
@@ -1441,7 +1441,7 @@ func newAcpBridge(
 		}
 	}
 	cmd.Dir = expandedCwd
-	cmdEnv := withForwardedAgentSocket(slices.Clone(os.Environ()))
+	cmdEnv := withForwardedAgentSocket(withoutEnvironmentKeys(os.Environ(), retiredSessionEnvVar))
 	cmdEnv, customInstructionsViaEnv := withAcpBridgeCustomInstructionsEnv(providerID, expandedCwd, cmdEnv)
 	var browserToken, browserShimDir string
 	if socketPath, sockErr := acpSocketPath(id); sockErr == nil {

@@ -213,12 +213,12 @@ func TestWindowsKeepReachingTheAgentAcrossReconnects(t *testing.T) {
 
 func TestOnlyConnectionClientsRepointTheAgent(t *testing.T) {
 	t.Parallel()
-	for _, command := range []string{"attach", "a", "at", "attach-session", "new", "new-session", "control", "acp"} {
+	for _, command := range []string{"attach", "a", "at", "attach-workspace", "new", "new-workspace", "control", "acp"} {
 		if !commandRepointsForwardedAgent(command) {
 			t.Fatalf("%s should repoint the agent link", command)
 		}
 	}
-	for _, command := range []string{"serve", "agent-launch", "agent-identity-hook", "pi-agent", "version", "gc"} {
+	for _, command := range []string{"attach-session", "new-session", "serve", "agent-launch", "agent-identity-hook", "pi-agent", "version", "gc"} {
 		if commandRepointsForwardedAgent(command) {
 			t.Fatalf("%s must not repoint the agent link", command)
 		}
