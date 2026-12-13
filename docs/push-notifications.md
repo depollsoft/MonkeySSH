@@ -528,8 +528,12 @@ connection's attach client id, and one of three states.
   whose events it is receiving. A local report includes `hostRef`. While that
   registration is muted, its listener cannot cover another saved host for
   the same workspace, even if the listener registered on another workspace.
-  The claim applies again at expiry, even before the next heartbeat. A background bell sequence (`bellSeq`) distinguishes a new bell
-  from a muted bell whose window still has an alert flag.
+  The claim applies again at expiry, even before the next heartbeat.
+  The background bell sequence (`bellSeq`) distinguishes a new bell from a
+  muted bell whose window still has an alert flag. When integrating #1200,
+  keep `window.bellSeq++` next to `window.alert = true` inside `if terminalBell`
+  under `shouldForwardWindowAlertsLocked`. A desktop notice alone must not
+  advance the bell sequence.
   Repeated every 20 seconds. iOS suspends a backgrounded app, so iOS reports
   idle instead.
 - **Idle**: neither. Sent once.

@@ -692,8 +692,12 @@ func TestPushMuteRechecksBeforeEveryAttempt(t *testing.T) {
 			h.endpoint.mu.Lock()
 			h.endpoint.statuses = nil
 			h.endpoint.mu.Unlock()
-			if result := n.sendTest(phone.id, h.server.session); result != pushResultSent {
-				t.Fatalf("explicit test was filtered: %s", result)
+			result := h.control(t, controlMessage{
+				Type: "push_test",
+				Push: &pushControlRequest{DeviceID: phone.id},
+			})
+			if result.Type != "push_test_result" || result.Push == nil || result.Push.Result != pushResultSent {
+				t.Fatalf("explicit test while muted = %+v", result)
 			}
 			h.clock.Advance(time.Minute)
 			h.server.raisePushAttention("@2", chat, pushKindPermission, 1, nil)
