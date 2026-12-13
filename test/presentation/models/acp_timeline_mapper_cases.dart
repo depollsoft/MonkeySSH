@@ -398,6 +398,85 @@ void registerAcpTimelineMapperTests() {
       expect(identical(first, afterNavigation), isTrue);
     });
 
+    group('browser completion', () {
+      const title = 'Opened Flutter documentation in Chrome';
+      const directive = '::browser-complete{title="$title"}';
+
+      test('shows the title as a status without flashing streamed markup', () {
+        final builder = AcpTimelineBuilder();
+        List<p.AcpTimelineEntry> rows() => mapAcpSessionTimeline(
+          _state(
+            timeline: builder.snapshot(),
+            providerId: AcpBuiltinProviderIds.codex,
+            promptStatus: AcpPromptStatus.streaming,
+          ),
+        );
+
+        void chunk(String id, String text) => builder.apply(
+          AcpContentChunkUpdate(
+            kind: 'agent_message_chunk',
+            messageId: id,
+            content: AcpTextContent(text),
+          ),
+        );
+
+        for (final part in ['::browser-', 'complete{title="', title, '"']) {
+          chunk('activity', part);
+          expect(rows(), isEmpty);
+        }
+        chunk('activity', '}');
+        expect((rows().single as p.AcpStatusEntry).message, title);
+
+        chunk('answer', 'The docs are open.');
+        final entries = rows();
+        expect(entries.map((entry) => entry.id), ['msg-0', 'msg-1']);
+        expect((entries.first as p.AcpStatusEntry).message, title);
+        expect(
+          (entries.last as p.AcpAssistantMessageEntry).markdown,
+          'The docs are open.',
+        );
+        expect(
+          buildAcpConversationPreview(entries),
+          '$title\nAgent: The docs are open.',
+        );
+      });
+
+      test('keeps literal examples, unfinished messages and attachments', () {
+        p.AcpTimelineEntry map(
+          AcpMessageRole role,
+          List<AcpContentBlock> content,
+        ) {
+          final entry = AcpMessageEntry(role: role, order: 0, content: content);
+          return mapAcpSessionTimeline(
+            _state(timeline: AcpTimeline(entries: [entry])),
+          ).single;
+        }
+
+        final prompt = map(AcpMessageRole.user, const [
+          AcpTextContent(directive),
+        ]) as p.AcpUserPromptEntry;
+        expect((prompt.parts.single as p.AcpTextPart).text, directive);
+        for (final text in const [
+          'Example: $directive',
+          '~~~\n$directive\n~~~',
+          '$directive\nMore text',
+          '::browser-complete{title="Unfinished',
+          '::browser-complete{title=""}',
+          '::browser-complete{title="Docs" other="extra"}',
+        ]) {
+          final reply = map(AcpMessageRole.agent, [
+            AcpTextContent(text),
+          ]) as p.AcpAssistantMessageEntry;
+          expect(reply.markdown, text);
+        }
+        final mixed = map(AcpMessageRole.agent, const [
+          AcpTextContent(directive),
+          AcpAudioContent(data: 'AAAA', mimeType: 'audio/wav'),
+        ]) as p.AcpAssistantMessageEntry;
+        expect(mixed.audio, hasLength(1));
+      });
+    });
+
     test('maps ordered user content, assistant markdown, and tool calls', () {
       final timeline = AcpTimeline(
         entries: [

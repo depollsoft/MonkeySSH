@@ -162,6 +162,49 @@ void registerAgentChatTranscriptToolsTests() {
       expect(manager.resumesInPlace.single.acpSessionId, 'stored-1');
     });
 
+    testWidgets('browser completion shows one status before the reply', (
+      tester,
+    ) async {
+      final timeline = AcpTimeline(
+        entries: [
+          AcpToolCallEntry(
+            toolCallId: 'js',
+            order: 0,
+            title: 'Open page',
+            status: AcpToolStatus.completed,
+          ),
+          AcpMessageEntry(
+            order: 1,
+            role: AcpMessageRole.agent,
+            content: const [
+              AcpTextContent('::browser-complete{title="Opened '),
+              AcpTextContent(r'\"Docs\" in Chrome"}'),
+            ],
+          ),
+          AcpMessageEntry(
+            order: 2,
+            role: AcpMessageRole.agent,
+            content: const [AcpTextContent('The docs are open.')],
+          ),
+        ],
+      );
+      final manager = FakeAcpSessionManager(
+        sessions: [fakeAcpSession(timeline: timeline)],
+      );
+      await tester.pumpWidget(_chat(manager));
+      await tester.pumpAndSettle();
+
+      expect(
+        find.textContaining('::browser-', findRichText: true),
+        findsNothing,
+      );
+      expect(find.text('Opened "Docs" in Chrome'), findsOneWidget);
+      expect(
+        find.text('The docs are open.', findRichText: true),
+        findsOneWidget,
+      );
+    });
+
     testWidgets('search finds tool output and reveals the tool call', (
       tester,
     ) async {

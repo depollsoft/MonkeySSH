@@ -1670,6 +1670,11 @@ int? _streamingTailOrder(
   return null;
 }
 
+// Browser activity ends with a standalone ::browser-complete{title="…"}.
+// A title can contain escaped quotes and backslashes, but no line breaks.
+const _browserCompletePrefix = '::browser-complete{title="';
+final _browserTitle = RegExp(r'(?:[^"\\\r\n]|\\["\\])*');
+
 AcpTimelineEntry? _mapMessage(
   d.AcpMessageEntry entry, {
   required bool streaming,
@@ -1710,6 +1715,33 @@ AcpTimelineEntry? _mapMessage(
         for (final block in entry.content)
           if (_isForUser(block)) block,
       ];
+      final markdown = _markdownFromContent(userVisibleBlocks);
+      if (markdown.startsWith(':') &&
+          userVisibleBlocks.every((block) => block is d.AcpTextContent)) {
+        // Hold only possible prefixes while chunks arrive. Once the message
+        // diverges or the stream stops, an incomplete example reads literally.
+        if (streaming && _browserCompletePrefix.startsWith(markdown)) {
+          return null;
+        }
+        if (markdown.startsWith(_browserCompletePrefix)) {
+          final match = _browserTitle.matchAsPrefix(
+            markdown,
+            _browserCompletePrefix.length,
+          )!;
+          final rest = markdown.substring(match.end);
+          if (streaming && (rest.isEmpty || rest == '"' || rest == r'\')) {
+            return null;
+          }
+          final title = match[0]!.trim();
+          if (rest.trimRight() == '"}' && title.isNotEmpty) {
+            return AcpStatusEntry(
+              id: entryId,
+              parentToolCallId: entry.parentToolCallId,
+              message: title.replaceAll(r'\"', '"').replaceAll(r'\\', r'\'),
+            );
+          }
+        }
+      }
       final mcpUiAttachments = List<McpUiAttachment>.unmodifiable(
         <McpUiAttachment>[
           for (final attachment in extractMcpUiAttachmentsFromContentBlocks(
@@ -1721,7 +1753,7 @@ AcpTimelineEntry? _mapMessage(
       );
       return AcpAssistantMessageEntry(
         id: entryId,
-        markdown: _markdownFromContent(entry.content),
+        markdown: markdown,
         parentToolCallId: entry.parentToolCallId,
         status: status,
         audio: _audioFromContent(entry.content),
