@@ -4744,6 +4744,49 @@ if(-not \$watcher.HasExited){& taskkill.exe /PID \$watcher.Id /T /F *> \$null}
       },
     );
 
+    for (final phase in ['queued', 'synchronized', 'in flight']) {
+      test(
+        'opening chat answers one $phase window query without painting',
+        () async {
+          final shell = await openShell();
+          final session = shell.session
+            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+            ..updateTerminalWindowMetrics(
+              columns: 80,
+              rows: 24,
+              pixelWidth: 800,
+              pixelHeight: 480,
+            )
+            ..debugTerminalOutputFlushInterval = const Duration(minutes: 5);
+          Future<void> receive(String data) async {
+            shell.stdout.add(Uint8List.fromList(utf8.encode(data)));
+            await pumpEventQueue();
+          }
+
+          if (phase == 'queued') {
+            await receive('hidden\x1b[14t');
+          } else if (phase == 'synchronized') {
+            await receive('\x1b[?2026hhidden\x1b[14t');
+            session.debugFlushPendingTerminalOutput();
+          }
+          session.setTerminalParsingPaused(paused: true);
+          if (phase == 'in flight') {
+            await receive('hidden\x1b[1');
+            session.debugFlushPendingTerminalOutput();
+            await receive('4t');
+          }
+          session.debugFlushPendingTerminalOutput();
+          expect(firstLineText(session.terminal!), isEmpty);
+          expect(shell.shellWrites.map(utf8.decode), ['\x1b[4;480;800t']);
+          expect(session.setTerminalParsingPaused(paused: false), isTrue);
+          await receive('abc');
+          session.debugFlushPendingTerminalOutput();
+          expect(firstLineText(session.terminal!), 'abc');
+          expect(shell.shellWrites, hasLength(1));
+        },
+      );
+    }
+
     test('resuming reports output only when some was dropped', () async {
       final shell = await openShell();
       final session = shell.session
