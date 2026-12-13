@@ -28,7 +28,7 @@ enum HostStartupMode {
   /// Legacy automatic remote-window backend selection.
   muxAuto,
 
-  /// Open or attach to a MonkeyMux session after connecting.
+  /// Open or attach to a MonkeyMux workspace after connecting.
   monkeyMux,
 
   /// Open or attach to a tmux session after connecting.
@@ -419,7 +419,7 @@ class HostEditViewModel extends Notifier<HostEditState> {
             target: HostEditValidationTarget.tmuxSession,
             message: draft.selectedStartupMode == HostStartupMode.tmux
                 ? 'Fix tmux session name to save this host'
-                : 'Fix MonkeyMux session name to save this host',
+                : 'Fix MonkeyMux workspace name to save this host',
           );
         }
         return null;
@@ -435,7 +435,8 @@ class HostEditViewModel extends Notifier<HostEditState> {
           if (draft.agentTmuxSession.trim().isEmpty) {
             return const HostEditValidationIssue(
               target: HostEditValidationTarget.agentSession,
-              message: 'Add a MonkeyMux or tmux session to use worktrees',
+              message:
+                  'Add a MonkeyMux workspace or tmux session to use worktrees',
             );
           }
           if (worktree.problem(workingDirectory: draft.agentWorkingDirectory)

@@ -35,7 +35,7 @@ Future<void> launchAcpLink(String? href) async {
   }
 }
 
-/// Renders assistant Markdown with selectable text, safe links, tables, lists,
+/// Renders chat Markdown with selectable text, safe links, tables, lists,
 /// blockquotes, inline images, and syntax-highlighted code blocks that expose a
 /// copy action.
 ///
@@ -48,6 +48,7 @@ class AcpMarkdown extends StatefulWidget {
   const AcpMarkdown({
     required this.data,
     super.key,
+    this.proseStyle,
     this.onTapLink,
     this.imageResolver,
     this.onTapImage,
@@ -58,6 +59,9 @@ class AcpMarkdown extends StatefulWidget {
 
   /// The Markdown source to render.
   final String data;
+
+  /// Optional body style for prompt bubbles and compact queued messages.
+  final TextStyle? proseStyle;
 
   /// Custom link tap handler; defaults to [launchAcpLink].
   final MarkdownTapLinkCallback? onTapLink;
@@ -90,6 +94,7 @@ class _AcpMarkdownState extends State<AcpMarkdown> {
   ({
     ThemeData theme,
     TextStyle monoStyle,
+    TextStyle? proseStyle,
     bool machineContent,
     MarkdownStyleSheet sheet,
   })?
@@ -118,6 +123,7 @@ class _AcpMarkdownState extends State<AcpMarkdown> {
     // presence (which decides path detection and image wiring) re-parses.
     if (oldWidget.data != widget.data ||
         oldWidget.machineContent != widget.machineContent ||
+        oldWidget.proseStyle != widget.proseStyle ||
         (oldWidget.onTapLink == null) != (widget.onTapLink == null) ||
         (oldWidget.imageResolver == null) != (widget.imageResolver == null) ||
         (oldWidget.onTapImage == null) != (widget.onTapImage == null)) {
@@ -133,6 +139,7 @@ class _AcpMarkdownState extends State<AcpMarkdown> {
     if (cached != null &&
         cached.theme == theme &&
         cached.monoStyle == baseMono &&
+        cached.proseStyle == widget.proseStyle &&
         cached.machineContent == machineContent) {
       return cached.sheet;
     }
@@ -141,32 +148,20 @@ class _AcpMarkdownState extends State<AcpMarkdown> {
     TextStyle mono({
       double fontSize = 13,
       FontWeight fontWeight = FontWeight.w400,
-      Color? color,
-      FontStyle? fontStyle,
-      TextDecoration? decoration,
     }) => baseMono.copyWith(
       fontSize: fontSize,
       fontWeight: fontWeight,
-      color: color ?? scheme.onSurface,
-      fontStyle: fontStyle,
-      decoration: decoration,
+      color: scheme.onSurface,
       height: 1.4,
     );
-    TextStyle prose({
-      double fontSize = 15,
-      FontWeight? fontWeight,
-      Color? color,
-      FontStyle? fontStyle,
-      TextDecoration? decoration,
-    }) => (theme.textTheme.bodyMedium ?? const TextStyle()).copyWith(
-      fontSize: fontSize,
-      fontWeight: fontWeight,
-      color: color ?? scheme.onSurface,
-      fontStyle: fontStyle,
-      decoration: decoration,
-      height: 1.45,
-    );
-    final body = machineContent ? mono() : prose();
+    final prose =
+        widget.proseStyle ??
+        (theme.textTheme.bodyMedium ?? const TextStyle()).copyWith(
+          fontSize: 15,
+          color: scheme.onSurface,
+          height: 1.45,
+        );
+    final body = machineContent ? mono() : prose;
     // Links inherit the surrounding prose/code face and lift to WCAG AA
     // against dark cards and inline-code fills while keeping underline cues.
     final linkSurface = theme.brightness == Brightness.dark
@@ -198,18 +193,10 @@ class _AcpMarkdownState extends State<AcpMarkdown> {
       h4: mono(fontWeight: FontWeight.w600),
       h5: mono(fontWeight: FontWeight.w600),
       h6: mono(fontWeight: FontWeight.w600),
-      em: machineContent
-          ? mono(fontStyle: FontStyle.italic)
-          : prose(fontStyle: FontStyle.italic),
-      strong: machineContent
-          ? mono(fontWeight: FontWeight.w700)
-          : prose(fontWeight: FontWeight.w700),
-      del: machineContent
-          ? mono(decoration: TextDecoration.lineThrough)
-          : prose(decoration: TextDecoration.lineThrough),
-      blockquote: machineContent
-          ? mono(color: scheme.onSurfaceVariant)
-          : prose(color: scheme.onSurfaceVariant),
+      em: body.copyWith(fontStyle: FontStyle.italic),
+      strong: body.copyWith(fontWeight: FontWeight.w700),
+      del: body.copyWith(decoration: TextDecoration.lineThrough),
+      blockquote: body.copyWith(color: scheme.onSurfaceVariant),
       img: body,
       checkbox: body.copyWith(color: scheme.primary),
       blockquoteDecoration: BoxDecoration(
@@ -226,7 +213,7 @@ class _AcpMarkdownState extends State<AcpMarkdown> {
       listBullet: body,
       tableBorder: TableBorder.all(color: scheme.outline),
       tableHead: mono(fontWeight: FontWeight.w600),
-      tableBody: machineContent ? mono() : prose(fontSize: 14),
+      tableBody: machineContent ? mono() : prose.copyWith(fontSize: 14),
       horizontalRuleDecoration: BoxDecoration(
         border: Border(top: BorderSide(color: scheme.outline)),
       ),
@@ -234,6 +221,7 @@ class _AcpMarkdownState extends State<AcpMarkdown> {
     _cachedStyleSheet = (
       theme: theme,
       monoStyle: baseMono,
+      proseStyle: widget.proseStyle,
       machineContent: machineContent,
       sheet: styleSheet,
     );

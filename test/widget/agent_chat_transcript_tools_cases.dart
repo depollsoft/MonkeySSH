@@ -23,6 +23,7 @@ import 'package:monkeyssh/presentation/screens/agent_chat_screen.dart';
 import 'package:monkeyssh/presentation/shortcuts/app_shortcut_scope.dart';
 import 'package:monkeyssh/presentation/widgets/acp_composer.dart';
 import 'package:monkeyssh/presentation/widgets/acp_message_thread.dart';
+import 'package:monkeyssh/presentation/widgets/acp_tool_chrome.dart';
 import 'package:monkeyssh/presentation/widgets/acp_transcript_search_bar.dart';
 
 import '../helpers/tooltip_finder.dart';
@@ -201,10 +202,10 @@ void registerAgentChatTranscriptToolsTests() {
 
       expect(find.text('1/1'), findsOneWidget);
       expect(find.text('tool'), findsOneWidget);
-      expect(
-        find.byKey(const ValueKey('acp-search-match-highlight')),
-        findsOneWidget,
+      final highlightedCard = find.byWidgetPredicate(
+        (widget) => widget is AcpCardFrame && widget.highlighted,
       );
+      expect(highlightedCard, findsOneWidget);
       expect(
         find.textContaining('haystack-needle', findRichText: true),
         findsWidgets,
@@ -214,10 +215,7 @@ void registerAgentChatTranscriptToolsTests() {
       await tester.pumpAndSettle();
       expect(find.byType(AcpTranscriptSearchBar), findsNothing);
       expect(find.text('half-written draft'), findsOneWidget);
-      expect(
-        find.byKey(const ValueKey('acp-search-match-highlight')),
-        findsNothing,
-      );
+      expect(highlightedCard, findsNothing);
     });
 
     testWidgets('search fits phone landscape with the keyboard up', (

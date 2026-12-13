@@ -324,6 +324,99 @@ class MonkeyMuxServerStatus {
   }
 }
 
+final _signedMacArchive = RegExp(
+  r'^(/(?:.*/)?\.monkeyssh/bin/monkeymux)/signed-(\d+\.\d+\.\d+)-[a-f0-9]{64}'
+  r'/(darwin-(?:arm64|amd64))/monkeymux$',
+);
+
+// Hold the install-root lock across exec (-e). Starting with 0.1.312 the
+// helper validates the inherited descriptor and selected archive, then
+// closes the descriptor as soon as it has pinned itself. Older builds would
+// hold the lock for the lifetime of the terminal, so launch those directly.
+const _macAttachScript =
+    r'pin=$1; current=$2; shift 2; exe=$pin; '
+    'unset MONKEYMUX_ATTACH_LOCK; '
+    'if zmodload zsh/system 2>/dev/null && '
+    r'zsystem flock -r -e -f lockfd -t 2 "${pin:h:h:h}" 2>/dev/null; then '
+    r'if [[ ! -L $current && $current -ef $pin ]]; then '
+    r'export MONKEYMUX_ATTACH_LOCK="$lockfd:${pin:h:h:t}"; exe=$current; '
+    r'else zsystem flock -u "$lockfd" || exit 126; fi; fi; '
+    r'[[ -f $pin && ! -L $pin ]] || exit 126; '
+    r'exec "$exe" "$@"';
+
+String _attachExecutable(String path, {required bool windows}) {
+  final match = windows ? null : _signedMacArchive.firstMatch(path);
+  final version = _parseMonkeyMuxSemver(match?[2]);
+  if (match == null ||
+      version == null ||
+      _compareMonkeyMuxSemver(version, (0, 1, 312)) < 0) {
+    return _monkeyMuxQuoteArg(path, windows: windows);
+  }
+  final current = '${match[1]}/current/${match[3]}/monkeymux';
+  return '/bin/zsh -fc ${shellEscapePosix(_macAttachScript)} monkeymux '
+      '${shellEscapePosix(path)} ${shellEscapePosix(current)}';
+}
+
+/// Display metadata for a saved terminal window.
+typedef MonkeyMuxRecoveryWindow = ({
+  String name,
+  bool active,
+  AgentLaunchTool? tool,
+});
+
+/// A preview of the window names in their saved order. Paths, agent session
+/// IDs and commands stay on the host.
+typedef MonkeyMuxRecoveryOffer = ({
+  String token,
+  int windows,
+  int agents,
+  List<MonkeyMuxRecoveryWindow> preview,
+});
+
+MonkeyMuxRecoveryOffer? _parseRecoveryOffer(String line) {
+  if (!line.startsWith('{')) return null;
+  try {
+    if (jsonDecode(line)
+        case {
+          'token': final String token,
+          'windows': final int count,
+          'agents': final int agents,
+          'preview': final List<Object?> rows,
+        }
+        when _recoveryToken.hasMatch(token) &&
+            count > 0 &&
+            agents >= 0 &&
+            agents <= count &&
+            rows.length == count) {
+      final preview = <MonkeyMuxRecoveryWindow>[];
+      for (final row in rows) {
+        if (row case {
+          'name': final String name,
+          'active': final bool active,
+          'tool': final String tool,
+        }) {
+          preview.add((
+            name: name,
+            active: active,
+            tool: _agentToolFromMonkeyMuxMetadata(tool),
+          ));
+        } else {
+          return null;
+        }
+      }
+      return (token: token, windows: count, agents: agents, preview: preview);
+    }
+  } on FormatException {
+    // A login banner can precede the helper's JSON.
+  }
+  return null;
+}
+
+/// A decision applies only to the snapshot the user saw.
+typedef MonkeyMuxRecoveryChoice = ({String token, bool restore});
+
+final _recoveryToken = RegExp(r'^[a-f0-9]{24}$');
+
 /// Builds the foreground attach command for an installed MonkeyMux helper.
 String buildMonkeyMuxAttachCommand({
   required String executablePath,
@@ -341,12 +434,17 @@ String buildMonkeyMuxAttachCommand({
   bool? orchestratorMcp,
   bool clipViewport = false,
   bool existingOnly = false,
+  MonkeyMuxRecoveryChoice? recovery,
   bool windows = false,
 }) {
+  if (recovery != null &&
+      (existingOnly || !_recoveryToken.hasMatch(recovery.token))) {
+    throw const FormatException('Invalid MonkeyMux recovery choice');
+  }
   final themeHint = terminalThemeReports?.trim();
   final capabilityHint = terminalCapabilityReports?.trim();
   final parts = <String>[
-    _monkeyMuxQuoteArg(executablePath, windows: windows),
+    _attachExecutable(executablePath, windows: windows),
     'attach',
     '--quiet',
     if (clientId != null && clientId.trim().isNotEmpty) ...[
@@ -355,6 +453,10 @@ String buildMonkeyMuxAttachCommand({
     ],
     if (clipViewport) '--clip-viewport',
     if (existingOnly) '--existing',
+    if (recovery != null) ...[
+      '--recovery',
+      "${recovery.restore ? 'restore' : 'fresh'}-${recovery.token}",
+    ],
     if (terminalColumns != null && terminalColumns > 0)
       '--width $terminalColumns',
     if (terminalRows != null && terminalRows > 0) '--height $terminalRows',
@@ -1794,18 +1896,24 @@ class MonkeyMuxService
     }
   }
 
-  /// Queries attach ownership through a fresh control process after a server
-  /// replacement, bypassing any watcher still connected to the outgoing host.
-  Future<bool> hasForegroundClientAfterServerReplacement(
+  /// Reads the version and attach ownership from the same fresh connection.
+  /// The cached version and watcher can still belong to the outgoing helper
+  /// while it hosts native agent sessions.
+  Future<({String? version, bool hasForegroundClient})> probeServerReplacement(
     SshSession session,
     String sessionName,
   ) async {
-    if (isAppReviewDemoSession(session)) return true;
+    if (isAppReviewDemoSession(session)) {
+      return (version: null, hasForegroundClient: true);
+    }
     final response = await _runControlCommand(session, sessionName, {
       'type': 'query_attach_state',
       'clientId': session.monkeyMuxClientId,
     }, forceOneShot: true);
-    return response.hasForegroundClient;
+    return (
+      version: response.version,
+      hasForegroundClient: response.hasForegroundClient,
+    );
   }
 
   @override
@@ -2556,6 +2664,7 @@ class MonkeyMuxService
               r'plat=${helper%/*}; verdir=${plat%/*}; '
               r'[ -f "$helper" ] && [ -x "$helper" ] && [ ! -L "$helper" ] '
               r'&& [ ! -L "$plat" ] && [ ! -L "$verdir" ] || continue; '
+              '$monkeyMuxCheckDiscoveredMacHelper'
               r'ver=$("$helper" version 2>/dev/null | head -n 1); '
               r'[ -n "$ver" ] || continue; '
               r'''printf '__monkeymux_orch_helper__:%s\t%s\n' "$ver" "$helper"; '''
@@ -2750,6 +2859,38 @@ class MonkeyMuxService
     }
   }
 
+  /// Checks for saved windows after the live-server probe found no session.
+  Future<MonkeyMuxRecoveryOffer?> recoveryOffer(
+    SshSession session,
+    MonkeyMuxInstallation installation,
+    String sessionName,
+  ) async {
+    final version = _parseMonkeyMuxSemver(installation.version);
+    if (version == null || _compareMonkeyMuxSemver(version, (0, 1, 316)) < 0) {
+      return null;
+    }
+    final windows = installation.isWindows;
+    final command =
+        '${_monkeyMuxQuoteArg(installation.executablePath, windows: windows)} '
+        'recovery-info ${_monkeyMuxQuoteArg(sessionName, windows: windows)}';
+    // Only an explicit null means it is safe to start fresh. A banner,
+    // malformed output, or a lost channel says nothing about saved windows.
+    return session.runQueuedExec(
+      () => _readHelperLines<MonkeyMuxRecoveryOffer>(
+        session,
+        command,
+        operation: 'recovery_info',
+        onLine: (line) {
+          final offer = _parseRecoveryOffer(line);
+          return (done: offer != null || line == 'null', value: offer);
+        },
+        onIncomplete: () => throw const MonkeyMuxInstallException(
+          'Could not check for saved MonkeyMux windows.',
+        ),
+      ),
+    );
+  }
+
   /// Returns the version the installed helper binary reports for itself.
   ///
   /// [MonkeyMuxInstallation.version] is only the packaging label taken from the
@@ -2808,6 +2949,7 @@ class MonkeyMuxService
     final command =
         r'for helper in "$HOME"/.monkeyssh/bin/monkeymux/*/*/monkeymux; do '
         r'[ -x "$helper" ] || continue; '
+        '$monkeyMuxCheckDiscoveredMacHelper'
         r'"$helper" control --json '
         '${shellEscapePosix(sessionName)}'
         ' 2>/dev/null && exit 0; done; exit 1';
@@ -2863,6 +3005,7 @@ class MonkeyMuxService
     final command =
         r'for helper in "$HOME"/.monkeyssh/bin/monkeymux/*/*/monkeymux; do '
         r'[ -x "$helper" ] || continue; '
+        '$monkeyMuxCheckDiscoveredMacHelper'
         r'[ "$("$helper" version 2>/dev/null)" = '
         '${shellEscapePosix(runningVersion)} ] || continue; '
         r'''printf '__monkeymux_helper__:%s\n' "$helper"; '''
@@ -3561,6 +3704,7 @@ Future<_MonkeyMuxControlResponse> _runOneShotControlCommand(
     if (missingWorkspace == null) execSession.stderr.drain<void>().ignore();
     final requestId = request['id'] as String?;
     String? helloServerId;
+    String? helloVersion;
     execSession.write(utf8.encode('${jsonEncode(request)}\n'));
     return await (() async {
       while (await lines.moveNext()) {
@@ -3571,6 +3715,7 @@ Future<_MonkeyMuxControlResponse> _runOneShotControlCommand(
         }
         if (response.type == 'hello') {
           helloServerId = response.serverId;
+          helloVersion = response.version;
           onServerStatus?.call(
             MonkeyMuxServerStatus(
               version: response.version,
@@ -3594,6 +3739,7 @@ Future<_MonkeyMuxControlResponse> _runOneShotControlCommand(
         }
         return response.copyWithTransport(
           serverId: response.serverId ?? helloServerId,
+          version: response.version ?? helloVersion,
           connectionEpoch: connectionEpoch,
         );
       }
@@ -3616,6 +3762,30 @@ Future<_MonkeyMuxControlResponse> _runOneShotControlCommand(
   }
 }
 
+// These operations run outside the helper's control reader. Give them the
+// longer deadline and let other traffic establish that the channel is live.
+const _asyncControlCommands = {
+  'run_command',
+  'create_window',
+  'start_acp_bridge',
+  'restart_window',
+  'promote_window_to_acp',
+  'demote_acp_window_to_terminal',
+};
+
+// The helper serializes these edits behind a pending create_window. Outside
+// a launch they still use the ordinary control deadline.
+const _windowEdits = {
+  'select_window',
+  'close_window',
+  'kill_window',
+  'rename_window',
+  'inject_input',
+  'replay_active_window',
+  'pin_window',
+  'move_window',
+};
+
 Duration _oneShotResponseTimeout(Map<String, Object?> request) {
   if (request['type'] == 'run_command') {
     final timeoutMs = request['timeoutMs'];
@@ -3634,10 +3804,7 @@ Duration _oneShotResponseTimeout(Map<String, Object?> request) {
     }
     return _oneShotRunCommandResponseTimeout;
   }
-  return request['type'] == 'start_acp_bridge' ||
-          request['type'] == 'restart_window' ||
-          request['type'] == 'promote_window_to_acp' ||
-          request['type'] == 'demote_acp_window_to_terminal' ||
+  return _asyncControlCommands.contains(request['type']) ||
           request['type'] == 'push_test'
       ? _oneShotRunCommandResponseTimeout
       : _oneShotControlResponseTimeout;
@@ -3918,6 +4085,10 @@ class _MonkeyMuxWindowChangeObserver {
   final _normalCommandQueue = Queue<_MonkeyMuxControlRequest>();
   final _lowCommandQueue = Queue<_MonkeyMuxControlRequest>();
   final _pendingCommands = <String, _MonkeyMuxControlRequest>{};
+
+  // The helper can still be draining its window queue after a caller times
+  // out. Keep only request IDs until the replies arrive or the channel ends.
+  final _unansweredWindowOps = <String>{};
   final _acpStreams = <String, _MonkeyMuxAcpControlStream>{};
   var _nextAcpStreamId = 0;
   // The current control connection's own hello. The service-wide status can
@@ -4012,7 +4183,9 @@ class _MonkeyMuxWindowChangeObserver {
           ? lowPriorityControlResponseTimeoutOverride
           : null) ??
       controlResponseTimeoutOverride ??
-      _oneShotResponseTimeout(request.payload);
+      (request.queuedBehindLaunch
+          ? _oneShotRunCommandResponseTimeout
+          : _oneShotResponseTimeout(request.payload));
 
   Future<_MonkeyMuxControlResponse> runCommand(
     Map<String, Object?> command, {
@@ -4220,6 +4393,12 @@ class _MonkeyMuxWindowChangeObserver {
       final request = _normalCommandQueue.isNotEmpty
           ? _normalCommandQueue.removeFirst()
           : _lowCommandQueue.removeFirst();
+      final type = request.payload['type'];
+      request.queuedBehindLaunch =
+          _windowEdits.contains(type) && _unansweredWindowOps.isNotEmpty;
+      if (type == 'create_window' || request.queuedBehindLaunch) {
+        _unansweredWindowOps.add(request.id);
+      }
       _pendingCommands[request.id] = request;
       request.rescheduleTimeout(
         _responseTimeoutFor(request),
@@ -4245,19 +4424,12 @@ class _MonkeyMuxWindowChangeObserver {
     final lastLineAt = _lastLineAt;
     final channelSilent =
         armedAt == null || lastLineAt == null || lastLineAt.isBefore(armedAt);
-    // The server runs `run_command` and `start_acp_bridge` asynchronously, so a
-    // slow command proves nothing about the channel while other lines keep
-    // arriving. A synchronous normal-priority stall, an unsent request, or a
-    // channel that stayed silent for the whole window means it is wedged: fail
-    // the in-flight requests and recycle it so the next command runs on a fresh
-    // session instead of leaving the UI stuck on a perpetual spinner.
+    // A synchronous normal-priority stall, an unsent request, or a channel
+    // that stayed silent for the whole deadline still warrants a reconnect.
     final requestType = request.payload['type'];
     final isAsyncServerCommand =
-        requestType == 'run_command' ||
-        requestType == 'start_acp_bridge' ||
-        requestType == 'restart_window' ||
-        requestType == 'promote_window_to_acp' ||
-        requestType == 'demote_acp_window_to_terminal';
+        request.queuedBehindLaunch ||
+        _asyncControlCommands.contains(requestType);
     final recycle =
         (!isAsyncServerCommand && request.priority == SshExecPriority.normal) ||
         !sent ||
@@ -4269,6 +4441,9 @@ class _MonkeyMuxWindowChangeObserver {
         'connectionId': session.connectionId,
         'sent': sent,
         'disposed': _disposed,
+        'windowLaunch': requestType == 'create_window',
+        'queuedBehindLaunch': request.queuedBehindLaunch,
+        'channelSilent': channelSilent,
         'recycle': recycle,
       },
     );
@@ -4316,6 +4491,7 @@ class _MonkeyMuxWindowChangeObserver {
       }
       return;
     }
+    if (response.id != null) _unansweredWindowOps.remove(response.id);
     final pendingCommand = _pendingCommands.remove(response.id);
     if (pendingCommand != null) {
       if (response.isError) {
@@ -4479,6 +4655,7 @@ class _MonkeyMuxWindowChangeObserver {
   }
 
   Future<void> _cleanup() async {
+    _unansweredWindowOps.clear();
     _endAcpStreams();
     _connectionStatus = null;
     _connectionEpoch = null;
@@ -4587,6 +4764,7 @@ class _MonkeyMuxControlRequest {
   final void Function(String stream, String data)? onChunk;
   final _completer = Completer<_MonkeyMuxControlResponse>();
   Timer? _timeoutTimer;
+  bool queuedBehindLaunch = false;
 
   /// When the response deadline was armed; lines received after this point
   /// prove the channel is alive even if this request never completes.
@@ -4773,6 +4951,7 @@ class _MonkeyMuxControlResponse {
 
   _MonkeyMuxControlResponse copyWithTransport({
     String? serverId,
+    String? version,
     int? connectionEpoch,
     bool? alreadyReconciled,
   }) => _MonkeyMuxControlResponse(
@@ -4793,7 +4972,7 @@ class _MonkeyMuxControlResponse {
     data: data,
     exitCode: exitCode,
     timedOut: timedOut,
-    version: version,
+    version: version ?? this.version,
     capabilities: capabilities,
     hasForegroundClient: hasForegroundClient,
     imageIds: imageIds,

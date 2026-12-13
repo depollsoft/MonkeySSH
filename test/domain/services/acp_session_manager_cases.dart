@@ -20,6 +20,7 @@ import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
+import 'package:monkeyssh/domain/models/acp_usage_limit.dart';
 import 'package:monkeyssh/domain/models/acp_writer_lease.dart';
 import 'package:monkeyssh/domain/models/agent_catalog.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
@@ -4802,6 +4803,87 @@ void registerDomainServicesAcpSessionManagerTests() {
             .whereType<AcpMessageEntry>()
             .singleWhere((entry) => entry.role == AcpMessageRole.user);
         expect((userMessage.content.single as AcpTextContent).text, 'Hi there');
+      });
+
+      test(
+        'a failed prompt records a reset target only for a quota refusal',
+        () async {
+          final server = _FakeAcpServer(
+            promptErrorMessage: 'You’ve hit your usage limit.',
+          );
+          final target = buildManagerWith(
+            _FakeConnector(serverFactory: (_, _) => server),
+          );
+          final started = await target.startNewSession(
+            hostId: 1,
+            providerId: AcpBuiltinProviderIds.codex,
+            cwd: '/repo',
+          );
+          final key = (started as AcpSessionLaunchStarted).key;
+          Future<AcpResetTarget?> send() async {
+            await expectLater(
+              target.prompt(key, const [AcpTextContent('hello')]),
+              throwsA(isA<AcpRemoteException>()),
+            );
+            return target.state.byKeyValue(key.value)!.error?.resetTarget;
+          }
+
+          expect(await send(), (
+            tool: AgentLaunchTool.codex,
+            account: 'Codex',
+            limit: AcpUsageLimit.account,
+            fableVersion: null,
+          ));
+          server.promptErrorMessage = 'Rate limited — retrying';
+          expect(await send(), isNull);
+        },
+      );
+
+      test('a bridge-queued usage refusal keeps the failed model scope through rollback', () async {
+        final started = await manager.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.claudeAgent,
+          cwd: '/repo',
+        );
+        final key = (started as AcpSessionLaunchStarted).key;
+        final server = connector.servers[key.bridgeId]!;
+        AcpSessionState current() => manager.state.byKeyValue(key.value)!;
+        server.pushUpdate(key.acpSessionId, {
+          'sessionUpdate': 'config_option_update',
+          'configOptions': [
+            {
+              'type': 'select',
+              'id': 'model',
+              'category': 'model',
+              'name': 'Model',
+              'currentValue': 'claude-fable-5-2',
+              'options': [
+                {'value': 'claude-fable-5-2', 'name': 'Fable 5.2'},
+              ],
+            },
+          ],
+        });
+        await _pump();
+        server.pushNotification(kAcpPeerPromptMethod, {
+          'sessionId': key.acpSessionId,
+          'requestId': 'quota-request',
+          'queueId': 'quota-queued',
+          'prompt': [
+            {'type': 'text', 'text': 'Queued prompt'},
+          ],
+        });
+        await _pump();
+        expect(current().activeModel?.id, 'claude-fable-5-2');
+        server.pushNotification(kAcpQueueDoneMethod, {
+          'sessionId': key.acpSessionId,
+          'id': 'quota-queued',
+          'requestId': 'quota-request',
+          'error': {'code': -32000, 'message': 'Weekly Fable limit reached'},
+        });
+        await _pump();
+        expect(current().promptStatus, AcpPromptStatus.idle);
+        expect(current().error?.resetTarget?.limit, AcpUsageLimit.fable);
+        expect(current().error?.resetTarget?.fableVersion, '5.2');
       });
 
       test('clears a stale prompt error when the next prompt starts', () async {

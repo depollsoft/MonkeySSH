@@ -95,13 +95,30 @@ func (c *orchestratorClient) callTool(
 	if err := c.ensureHomeSessionOrchestratorEnabled(ctx); err != nil {
 		return orchestratorErrorOutcome("%v", err)
 	}
+	properties := orchestratorToolProperties(tool)
+	if properties == nil {
+		return orchestratorErrorOutcome("unknown tool %q", tool)
+	}
+	// Enforce additionalProperties: false before dispatch. Ignoring an
+	// unrecognized selector could run a command in the current workspace.
+	if len(rawArgs) > 0 {
+		var args map[string]json.RawMessage
+		if json.Unmarshal(rawArgs, &args) != nil {
+			return orchestratorErrorOutcome("invalid arguments")
+		}
+		for key := range args {
+			if _, ok := properties[key]; !ok {
+				return orchestratorErrorOutcome("unknown argument %q for %s", key, tool)
+			}
+		}
+	}
 	switch tool {
-	case "list_sessions":
-		return c.toolListSessions(ctx, rawArgs)
-	case "create_session":
-		return c.toolCreateSession(ctx, rawArgs)
-	case "kill_session":
-		return c.toolKillSession(ctx, rawArgs)
+	case "list_workspaces":
+		return c.toolListWorkspaces(ctx, rawArgs)
+	case "create_workspace":
+		return c.toolCreateWorkspace(ctx, rawArgs)
+	case "kill_workspace":
+		return c.toolKillWorkspace(ctx, rawArgs)
 	case "list_available_agents":
 		return c.toolListAvailableAgents(ctx)
 	case "list_recent_sessions":
@@ -171,7 +188,7 @@ func (c *orchestratorClient) resolveTargetSession(requested string) (sessionName
 		return "", "", err
 	}
 	if len(sessions) == 0 {
-		return "", "", errors.New("no MonkeyMux sessions are running; call create_session first")
+		return "", "", errors.New("no MonkeyMux workspaces are running; call create_workspace first")
 	}
 	if len(sessions) == 1 {
 		path, err := socketPath(sessions[0].name)
@@ -185,7 +202,7 @@ func (c *orchestratorClient) resolveTargetSession(requested string) (sessionName
 		names[i] = s.name
 	}
 	slices.Sort(names)
-	return "", "", fmt.Errorf("multiple MonkeyMux sessions are running (%s); pass the `session` parameter", strings.Join(names, ", "))
+	return "", "", fmt.Errorf("multiple MonkeyMux workspaces are running (%s); pass the `workspace` parameter", strings.Join(names, ", "))
 }
 
 func (c *orchestratorClient) ensureHomeSessionOrchestratorEnabled(ctx context.Context) error {
@@ -200,7 +217,7 @@ func (c *orchestratorClient) ensureHomeSessionOrchestratorEnabled(ctx context.Co
 		return err
 	}
 	if socket == "" {
-		return errors.New("MonkeyMux home session socket is unavailable")
+		return errors.New("MonkeyMux home workspace socket is unavailable")
 	}
 	if !isOrchestratorMcpEnabledForSocket(socket, osEnvironSlice()) {
 		return errors.New(orchestratorMcpDisabledErrMsg)
@@ -235,9 +252,9 @@ func (c *orchestratorClient) controlRoundTripSocket(
 	conn, err := dialer.DialContext(ctx, "unix", socket)
 	if err != nil {
 		if sessionName != "" {
-			return controlResponse{}, fmt.Errorf("MonkeyMux session %q is not reachable: %w", sessionName, err)
+			return controlResponse{}, fmt.Errorf("MonkeyMux workspace %q is not reachable: %w", sessionName, err)
 		}
-		return controlResponse{}, fmt.Errorf("MonkeyMux session is not reachable: %w", err)
+		return controlResponse{}, fmt.Errorf("MonkeyMux workspace is not reachable: %w", err)
 	}
 	defer conn.Close()
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
@@ -287,9 +304,9 @@ func (c *orchestratorClient) controlRoundTripSocket(
 	}
 	if !slices.Contains(hello.Capabilities, orchestratorMcpCapability) {
 		if sessionName != "" {
-			return controlResponse{}, fmt.Errorf("MonkeyMux session %q does not support workspace orchestration; upgrade MonkeyMux", sessionName)
+			return controlResponse{}, fmt.Errorf("MonkeyMux workspace %q does not support workspace orchestration; upgrade MonkeyMux", sessionName)
 		}
-		return controlResponse{}, errors.New("MonkeyMux session does not support workspace orchestration; upgrade MonkeyMux")
+		return controlResponse{}, errors.New("MonkeyMux workspace does not support workspace orchestration; upgrade MonkeyMux")
 	}
 
 	reqID := fmt.Sprintf("orch-%d", c.nextReqID.Add(1))
@@ -321,10 +338,10 @@ func (c *orchestratorClient) controlRoundTripSocket(
 	return controlResponse{}, errors.New("MonkeyMux closed the control connection before answering")
 }
 
-// --- Session & Window state models ---
+// --- Workspace & Window state models ---
 
-type orchestratorSessionSummary struct {
-	Session      string `json:"session"`
+type orchestratorWorkspaceSummary struct {
+	Workspace    string `json:"workspace"`
 	Current      bool   `json:"current,omitempty"`
 	WindowCount  int    `json:"windowCount"`
 	AttachCount  int    `json:"attachedClients"`
@@ -444,7 +461,7 @@ func (c *orchestratorClient) fetchWindowsAtSocket(
 	socket string,
 ) (session string, windows []windowSnapshot, callerWindowID string, err error) {
 	req := controlMessage{Type: "list_windows"}
-	// Only send WindowToken when querying the caller's own session.
+	// Only send WindowToken when querying the caller's own workspace.
 	if c.isHomeSession(requestedSession) {
 		req.WindowToken = c.windowToken
 	}
@@ -762,7 +779,7 @@ func resolveWindowTarget(
 	target string,
 ) (windowSnapshot, error) {
 	if len(windows) == 0 {
-		return windowSnapshot{}, errors.New("session has no open windows")
+		return windowSnapshot{}, errors.New("workspace has no open windows")
 	}
 	trimmed := strings.TrimSpace(target)
 	lower := strings.ToLower(trimmed)
@@ -1041,7 +1058,7 @@ func resolveOrchestratorCwd(rawCwd, fallbackCwd string) (string, error) {
 
 // --- Tool implementations ---
 
-func (c *orchestratorClient) toolListSessions(ctx context.Context, rawArgs json.RawMessage) orchestratorToolOutcome {
+func (c *orchestratorClient) toolListWorkspaces(ctx context.Context, rawArgs json.RawMessage) orchestratorToolOutcome {
 	var args struct {
 		IncludeAgents bool `json:"include_agents"`
 	}
@@ -1050,16 +1067,16 @@ func (c *orchestratorClient) toolListSessions(ctx context.Context, rawArgs json.
 	}
 	sessions, err := orchestratorListSessions()
 	if err != nil {
-		return orchestratorErrorOutcome("failed to list MonkeyMux sessions: %v", err)
+		return orchestratorErrorOutcome("failed to list MonkeyMux workspaces: %v", err)
 	}
 	slices.SortFunc(sessions, func(a, b runningSessionInfo) int {
 		return cmp.Compare(a.name, b.name)
 	})
 	now := orchestratorNow()
-	summaries := make([]orchestratorSessionSummary, 0, len(sessions))
+	summaries := make([]orchestratorWorkspaceSummary, 0, len(sessions))
 	for _, s := range sessions {
-		// Authorize each target session through the orchestrator control path
-		// so older daemons or sessions with orchestration disabled are never
+		// Authorize each target workspace through the orchestrator control path
+		// so older daemons or workspaces with orchestration disabled are never
 		// exposed in discovery.
 		_, windows, _, err := c.fetchWindows(ctx, s.name)
 		if err != nil {
@@ -1091,8 +1108,8 @@ func (c *orchestratorClient) toolListSessions(ctx context.Context, rawArgs json.
 		if lastActive > 0 {
 			idleSec = max(now.Unix()-lastActive, 0)
 		}
-		summaries = append(summaries, orchestratorSessionSummary{
-			Session:      s.name,
+		summaries = append(summaries, orchestratorWorkspaceSummary{
+			Workspace:    s.name,
 			Current:      c.defaultSession != "" && s.name == c.defaultSession,
 			WindowCount:  len(windows),
 			AttachCount:  s.attachCount,
@@ -1104,8 +1121,8 @@ func (c *orchestratorClient) toolListSessions(ctx context.Context, rawArgs json.
 		})
 	}
 	payload := map[string]any{
-		"currentSession": c.defaultSession,
-		"sessions":       summaries,
+		"currentWorkspace": c.defaultSession,
+		"workspaces":       summaries,
 	}
 	if args.IncludeAgents {
 		payload["availableAgents"] = listAvailableOrchestratorAgents()
@@ -1221,9 +1238,9 @@ func prepareOrchestratorLaunchSpec(req orchestratorLaunchRequest) (preparedOrche
 	return spec, nil
 }
 
-// createSessionWithInitialWindow atomically creates a new MonkeyMux session
-// under the session lock, returning created=false with errSessionAlreadyExists
-// if another caller already created the session.
+// createSessionWithInitialWindow atomically creates a new MonkeyMux workspace
+// under the workspace lock, returning created=false with errSessionAlreadyExists
+// if another caller already created the workspace.
 func (c *orchestratorClient) createSessionWithInitialWindow(
 	ctx context.Context,
 	session string,
@@ -1262,9 +1279,9 @@ func (c *orchestratorClient) createSessionWithInitialWindow(
 	return created, resolvedSession, windows, nil
 }
 
-func (c *orchestratorClient) toolCreateSession(ctx context.Context, rawArgs json.RawMessage) orchestratorToolOutcome {
+func (c *orchestratorClient) toolCreateWorkspace(ctx context.Context, rawArgs json.RawMessage) orchestratorToolOutcome {
 	var args struct {
-		Session            string            `json:"session"`
+		Workspace          string            `json:"workspace"`
 		Name               string            `json:"name"`
 		Cwd                string            `json:"cwd"`
 		Agent              string            `json:"agent"`
@@ -1284,7 +1301,7 @@ func (c *orchestratorClient) toolCreateSession(ctx context.Context, rawArgs json
 	if len(rawArgs) == 0 || json.Unmarshal(rawArgs, &args) != nil {
 		return orchestratorErrorOutcome("invalid arguments")
 	}
-	session := strings.TrimSpace(args.Session)
+	session := strings.TrimSpace(args.Workspace)
 	spec, err := prepareOrchestratorLaunchSpec(orchestratorLaunchRequest{
 		Name:            args.Name,
 		Cwd:             args.Cwd,
@@ -1306,16 +1323,16 @@ func (c *orchestratorClient) toolCreateSession(ctx context.Context, rawArgs json
 	_, resolvedSession, windows, err := c.createSessionWithInitialWindow(ctx, session, args.Cwd, spec, width, height)
 	if err != nil {
 		if errors.Is(err, errSessionAlreadyExists) {
-			return orchestratorErrorOutcome("session %q already exists", session)
+			return orchestratorErrorOutcome("workspace %q already exists", session)
 		}
-		return orchestratorErrorOutcome("failed to create session %q: %v", session, err)
+		return orchestratorErrorOutcome("failed to create workspace %q: %v", session, err)
 	}
 	result := map[string]any{
-		"created": true,
-		"session": firstNonEmptyString(resolvedSession, session),
-		"cols":    width,
-		"rows":    height,
-		"windows": c.buildWindowInfos(ctx, windows, "", false, 0, session),
+		"created":   true,
+		"workspace": firstNonEmptyString(resolvedSession, session),
+		"cols":      width,
+		"rows":      height,
+		"windows":   c.buildWindowInfos(ctx, windows, "", false, 0, session),
 	}
 	if len(spec.warnings) > 0 {
 		result["warnings"] = spec.warnings
@@ -1332,23 +1349,23 @@ func (c *orchestratorClient) toolCreateSession(ctx context.Context, rawArgs json
 	return orchestratorJSONOutcome(result)
 }
 
-func (c *orchestratorClient) toolKillSession(ctx context.Context, rawArgs json.RawMessage) orchestratorToolOutcome {
+func (c *orchestratorClient) toolKillWorkspace(ctx context.Context, rawArgs json.RawMessage) orchestratorToolOutcome {
 	var args struct {
-		Session   string `json:"session"`
+		Workspace string `json:"workspace"`
 		AllowSelf bool   `json:"allow_self"`
 	}
 	if len(rawArgs) == 0 || json.Unmarshal(rawArgs, &args) != nil {
 		return orchestratorErrorOutcome("invalid arguments")
 	}
-	session := strings.TrimSpace(args.Session)
+	session := strings.TrimSpace(args.Workspace)
 	if err := validateSessionName(session); err != nil {
 		return orchestratorErrorOutcome("%v", err)
 	}
 	if c.defaultSession != "" && session == c.defaultSession && !args.AllowSelf {
-		return orchestratorErrorOutcome("refusing to kill your own session %q without `allow_self: true`", session)
+		return orchestratorErrorOutcome("refusing to kill your own workspace %q without `allow_self: true`", session)
 	}
 	if _, err := c.controlRoundTrip(ctx, session, controlMessage{Type: "shutdown"}); err != nil {
-		return orchestratorErrorOutcome("failed to stop session %q: %v", session, err)
+		return orchestratorErrorOutcome("failed to stop workspace %q: %v", session, err)
 	}
 	stopped := false
 	if _, sock, err := c.resolveTargetSession(session); err == nil && sock != "" {
@@ -1357,8 +1374,8 @@ func (c *orchestratorClient) toolKillSession(ctx context.Context, rawArgs json.R
 		stopped = waitForServerExit(session, serverExitWaitTimeout)
 	}
 	return orchestratorJSONOutcome(map[string]any{
-		"session": session,
-		"stopped": stopped,
+		"workspace": session,
+		"stopped":   stopped,
 	})
 }
 
@@ -1383,7 +1400,7 @@ func (c *orchestratorClient) toolListAvailableAgents(ctx context.Context) orches
 
 func (c *orchestratorClient) toolListWindows(ctx context.Context, rawArgs json.RawMessage) orchestratorToolOutcome {
 	var args struct {
-		Session        string `json:"session"`
+		Workspace      string `json:"workspace"`
 		IncludePreview bool   `json:"include_preview"`
 		PreviewLines   int    `json:"preview_lines"`
 	}
@@ -1397,13 +1414,13 @@ func (c *orchestratorClient) toolListWindows(ctx context.Context, rawArgs json.R
 	if previewLines > orchestratorMaxPreviewLines {
 		previewLines = orchestratorMaxPreviewLines
 	}
-	session, windows, callerID, err := c.fetchWindows(ctx, args.Session)
+	session, windows, callerID, err := c.fetchWindows(ctx, args.Workspace)
 	if err != nil {
 		return orchestratorErrorOutcome("%v", err)
 	}
-	infos := c.buildWindowInfos(ctx, windows, callerID, args.IncludePreview, previewLines, args.Session)
+	infos := c.buildWindowInfos(ctx, windows, callerID, args.IncludePreview, previewLines, args.Workspace)
 	return orchestratorJSONOutcome(map[string]any{
-		"session":        session,
+		"workspace":      session,
 		"callerWindowId": callerID,
 		"windows":        infos,
 	})
@@ -1431,8 +1448,8 @@ func (c *orchestratorClient) callerFallbackCwd(ctx context.Context, session stri
 
 func (c *orchestratorClient) toolCreateWindow(ctx context.Context, rawArgs json.RawMessage) orchestratorToolOutcome {
 	var args struct {
-		Session            string                     `json:"session"`
-		CreateSession      bool                       `json:"create_session"`
+		Workspace          string                     `json:"workspace"`
+		CreateWorkspace    bool                       `json:"create_workspace"`
 		Kind               string                     `json:"kind"`
 		Name               string                     `json:"name"`
 		Cwd                string                     `json:"cwd"`
@@ -1472,11 +1489,11 @@ func (c *orchestratorClient) toolCreateWindow(ctx context.Context, rawArgs json.
 		background = *args.Background
 	}
 
-	targetSession := strings.TrimSpace(args.Session)
+	targetWorkspace := strings.TrimSpace(args.Workspace)
 	if kind == "acp" {
 		return c.toolCreateNativeAcpWindow(ctx, createNativeAcpWindowArgs{
-			Session:         targetSession,
-			CreateSession:   args.CreateSession,
+			Workspace:       targetWorkspace,
+			CreateWorkspace: args.CreateWorkspace,
 			Name:            args.Name,
 			Cwd:             args.Cwd,
 			Agent:           args.Agent,
@@ -1522,27 +1539,27 @@ func (c *orchestratorClient) toolCreateWindow(ctx context.Context, rawArgs json.
 	}
 	bootTimeout := resolveOrchestratorBootTimeout(args.BootTimeoutSeconds)
 
-	// Optionally bootstrap a missing target session when create_session is set.
-	// If another caller already created the session concurrently, fall through
-	// and open a fresh window in that session instead of hijacking windows[0].
-	if args.CreateSession && targetSession != "" {
-		created, session, windows, createErr := c.createSessionWithInitialWindow(ctx, targetSession, args.Cwd, spec, args.Cols, args.Rows)
+	// Optionally bootstrap a missing target workspace when create_workspace is set.
+	// If another caller already created the workspace concurrently, fall through
+	// and open a fresh window in that workspace instead of hijacking windows[0].
+	if args.CreateWorkspace && targetWorkspace != "" {
+		created, session, windows, createErr := c.createSessionWithInitialWindow(ctx, targetWorkspace, args.Cwd, spec, args.Cols, args.Rows)
 		switch {
 		case createErr == nil && created:
 			if len(windows) == 0 {
-				return orchestratorErrorOutcome("created session %q, but server reported no initial window", targetSession)
+				return orchestratorErrorOutcome("created workspace %q, but server reported no initial window", targetWorkspace)
 			}
 			initial := windows[0]
 			result := map[string]any{
-				"session":        session,
-				"sessionCreated": true,
-				"window":         classifyOrchestratorWindowLive(ctx, initial, "", orchestratorNow()),
+				"workspace":        session,
+				"workspaceCreated": true,
+				"window":           classifyOrchestratorWindowLive(ctx, initial, "", orchestratorNow()),
 			}
 			if len(spec.warnings) > 0 {
 				result["warnings"] = spec.warnings
 			}
 			if args.Prompt != "" {
-				if sendErr := c.deliverInitialPromptWithTimeout(ctx, targetSession, initial.ID, spec.expectedAgentTool, args.Prompt, bootTimeout); sendErr != nil {
+				if sendErr := c.deliverInitialPromptWithTimeout(ctx, targetWorkspace, initial.ID, spec.expectedAgentTool, args.Prompt, bootTimeout); sendErr != nil {
 					result["promptSent"] = false
 					result["promptError"] = sendErr.Error()
 				} else {
@@ -1551,18 +1568,18 @@ func (c *orchestratorClient) toolCreateWindow(ctx context.Context, rawArgs json.
 			}
 			return orchestratorJSONOutcome(result)
 		case errors.Is(createErr, errSessionAlreadyExists):
-			// Session already exists; proceed to create a new window inside it.
+			// Workspace already exists; proceed to create a new window inside it.
 		default:
-			return orchestratorErrorOutcome("failed to start session %q: %v", targetSession, createErr)
+			return orchestratorErrorOutcome("failed to start workspace %q: %v", targetWorkspace, createErr)
 		}
 	}
 
-	fallbackCwd := c.callerFallbackCwd(ctx, targetSession)
+	fallbackCwd := c.callerFallbackCwd(ctx, targetWorkspace)
 	cwd, err := resolveOrchestratorCwd(args.Cwd, fallbackCwd)
 	if err != nil {
 		return orchestratorErrorOutcome("%v", err)
 	}
-	resp, err := c.controlRoundTrip(ctx, targetSession, controlMessage{
+	resp, err := c.controlRoundTrip(ctx, targetWorkspace, controlMessage{
 		Type:       "create_window",
 		Name:       spec.windowName,
 		Cwd:        cwd,
@@ -1580,15 +1597,15 @@ func (c *orchestratorClient) toolCreateWindow(ctx context.Context, rawArgs json.
 	promptSent := false
 	promptErr := ""
 	if args.Prompt != "" {
-		if err := c.deliverInitialPromptWithTimeout(ctx, targetSession, resp.Window.ID, spec.expectedAgentTool, args.Prompt, bootTimeout); err != nil {
+		if err := c.deliverInitialPromptWithTimeout(ctx, targetWorkspace, resp.Window.ID, spec.expectedAgentTool, args.Prompt, bootTimeout); err != nil {
 			promptErr = err.Error()
 		} else {
 			promptSent = true
 		}
 	}
 	result := map[string]any{
-		"session": resp.Session,
-		"window":  classifyOrchestratorWindowLive(ctx, *resp.Window, "", orchestratorNow()),
+		"workspace": resp.Session,
+		"window":    classifyOrchestratorWindowLive(ctx, *resp.Window, "", orchestratorNow()),
 	}
 	if len(spec.warnings) > 0 {
 		result["warnings"] = spec.warnings
@@ -1603,8 +1620,8 @@ func (c *orchestratorClient) toolCreateWindow(ctx context.Context, rawArgs json.
 }
 
 type createNativeAcpWindowArgs struct {
-	Session         string
-	CreateSession   bool
+	Workspace       string
+	CreateWorkspace bool
 	Name            string
 	Cwd             string
 	Agent           string
@@ -1652,23 +1669,23 @@ func (c *orchestratorClient) toolCreateNativeAcpWindow(ctx context.Context, args
 		return orchestratorErrorOutcome("%v", err)
 	}
 
-	sessionCreated := false
-	if args.CreateSession && args.Session != "" {
+	workspaceCreated := false
+	if args.CreateWorkspace && args.Workspace != "" {
 		created, _, _, createErr := c.createSessionWithInitialWindow(
 			ctx,
-			args.Session,
+			args.Workspace,
 			args.Cwd,
 			preparedOrchestratorLaunch{},
 			args.Cols,
 			args.Rows,
 		)
 		if createErr != nil && !errors.Is(createErr, errSessionAlreadyExists) {
-			return orchestratorErrorOutcome("failed to start session %q: %v", args.Session, createErr)
+			return orchestratorErrorOutcome("failed to start workspace %q: %v", args.Workspace, createErr)
 		}
-		sessionCreated = created
+		workspaceCreated = created
 	}
 
-	fallbackCwd := c.callerFallbackCwd(ctx, args.Session)
+	fallbackCwd := c.callerFallbackCwd(ctx, args.Workspace)
 	cwd, err := resolveOrchestratorCwd(args.Cwd, fallbackCwd)
 	if err != nil {
 		return orchestratorErrorOutcome("%v", err)
@@ -1683,7 +1700,7 @@ func (c *orchestratorClient) toolCreateNativeAcpWindow(ctx context.Context, args
 	if windowName == "" {
 		windowName = providerLabel
 	}
-	resp, err := c.controlRoundTrip(ctx, args.Session, controlMessage{
+	resp, err := c.controlRoundTrip(ctx, args.Workspace, controlMessage{
 		Type:                  "start_acp_bridge",
 		Name:                  windowName,
 		ProviderID:            providerID,
@@ -1710,7 +1727,7 @@ func (c *orchestratorClient) toolCreateNativeAcpWindow(ctx context.Context, args
 		ConfigOptions:   args.ConfigOptions,
 	})
 	if initErr != nil {
-		_, _ = c.controlRoundTrip(ctx, args.Session, controlMessage{
+		_, _ = c.controlRoundTrip(ctx, args.Workspace, controlMessage{
 			Type:     "close_window",
 			WindowID: started.WindowID,
 		})
@@ -1730,7 +1747,7 @@ func (c *orchestratorClient) toolCreateNativeAcpWindow(ctx context.Context, args
 		}
 	}
 
-	sessionName, windows, callerID, listErr := c.fetchWindows(ctx, args.Session)
+	sessionName, windows, callerID, listErr := c.fetchWindows(ctx, args.Workspace)
 	var windowInfo orchestratorWindowInfo
 	if listErr == nil {
 		for _, w := range windows {
@@ -1751,12 +1768,12 @@ func (c *orchestratorClient) toolCreateNativeAcpWindow(ctx context.Context, args
 	}
 
 	result := map[string]any{
-		"session":   cmp.Or(sessionName, resp.Session),
+		"workspace": cmp.Or(sessionName, resp.Session),
 		"window":    windowInfo,
 		"sessionId": initResp.SessionID,
 	}
-	if sessionCreated {
-		result["sessionCreated"] = true
+	if workspaceCreated {
+		result["workspaceCreated"] = true
 	}
 	if initResp.Options != nil {
 		result["options"] = initResp.Options
@@ -1876,8 +1893,8 @@ func (c *orchestratorClient) deliverInitialPromptWithTimeout(
 
 func (c *orchestratorClient) toolSelectWindow(ctx context.Context, rawArgs json.RawMessage) orchestratorToolOutcome {
 	var args struct {
-		Session string `json:"session"`
-		Window  string `json:"window"`
+		Workspace string `json:"workspace"`
+		Window    string `json:"window"`
 	}
 	if len(rawArgs) == 0 || json.Unmarshal(rawArgs, &args) != nil {
 		return orchestratorErrorOutcome("invalid arguments")
@@ -1891,7 +1908,7 @@ func (c *orchestratorClient) toolSelectWindow(ctx context.Context, rawArgs json.
 	if lower == "next" || lower == "previous" || lower == "prev" || lower == "last" {
 		req.WindowID = lower
 	} else {
-		_, windows, callerID, err := c.fetchWindows(ctx, args.Session)
+		_, windows, callerID, err := c.fetchWindows(ctx, args.Workspace)
 		if err != nil {
 			return orchestratorErrorOutcome("%v", err)
 		}
@@ -1901,10 +1918,10 @@ func (c *orchestratorClient) toolSelectWindow(ctx context.Context, rawArgs json.
 		}
 		req.WindowID = resolved.ID
 	}
-	if _, err := c.controlRoundTrip(ctx, args.Session, req); err != nil {
+	if _, err := c.controlRoundTrip(ctx, args.Workspace, req); err != nil {
 		return orchestratorErrorOutcome("failed to select window: %v", err)
 	}
-	session, windows, callerID, err := c.fetchWindows(ctx, args.Session)
+	session, windows, callerID, err := c.fetchWindows(ctx, args.Workspace)
 	if err != nil {
 		return orchestratorJSONOutcome(map[string]any{"selected": true})
 	}
@@ -1917,16 +1934,16 @@ func (c *orchestratorClient) toolSelectWindow(ctx context.Context, rawArgs json.
 		}
 	}
 	return orchestratorJSONOutcome(map[string]any{
-		"session":      session,
+		"workspace":    session,
 		"activeWindow": active,
 	})
 }
 
 func (c *orchestratorClient) toolRenameWindow(ctx context.Context, rawArgs json.RawMessage) orchestratorToolOutcome {
 	var args struct {
-		Session string `json:"session"`
-		Window  string `json:"window"`
-		Name    string `json:"name"`
+		Workspace string `json:"workspace"`
+		Window    string `json:"window"`
+		Name      string `json:"name"`
 	}
 	if len(rawArgs) == 0 || json.Unmarshal(rawArgs, &args) != nil {
 		return orchestratorErrorOutcome("invalid arguments")
@@ -1934,7 +1951,7 @@ func (c *orchestratorClient) toolRenameWindow(ctx context.Context, rawArgs json.
 	if strings.TrimSpace(args.Name) == "" {
 		return orchestratorErrorOutcome("`name` is required")
 	}
-	_, windows, callerID, err := c.fetchWindows(ctx, args.Session)
+	_, windows, callerID, err := c.fetchWindows(ctx, args.Workspace)
 	if err != nil {
 		return orchestratorErrorOutcome("%v", err)
 	}
@@ -1946,7 +1963,7 @@ func (c *orchestratorClient) toolRenameWindow(ctx context.Context, rawArgs json.
 	if err != nil {
 		return orchestratorErrorOutcome("%v", err)
 	}
-	resp, err := c.controlRoundTrip(ctx, args.Session, controlMessage{
+	resp, err := c.controlRoundTrip(ctx, args.Workspace, controlMessage{
 		Type:     "rename_window",
 		WindowID: resolved.ID,
 		Name:     args.Name,
@@ -1960,14 +1977,14 @@ func (c *orchestratorClient) toolRenameWindow(ctx context.Context, rawArgs json.
 		info = &classified
 	}
 	return orchestratorJSONOutcome(map[string]any{
-		"session": resp.Session,
-		"window":  info,
+		"workspace": resp.Session,
+		"window":    info,
 	})
 }
 
 func (c *orchestratorClient) toolCloseWindow(ctx context.Context, rawArgs json.RawMessage) orchestratorToolOutcome {
 	var args struct {
-		Session   string `json:"session"`
+		Workspace string `json:"workspace"`
 		Window    string `json:"window"`
 		AllowSelf bool   `json:"allow_self"`
 	}
@@ -1977,7 +1994,7 @@ func (c *orchestratorClient) toolCloseWindow(ctx context.Context, rawArgs json.R
 	if strings.TrimSpace(args.Window) == "" {
 		return orchestratorErrorOutcome("`window` is required")
 	}
-	session, windows, callerID, err := c.fetchWindows(ctx, args.Session)
+	session, windows, callerID, err := c.fetchWindows(ctx, args.Workspace)
 	if err != nil {
 		return orchestratorErrorOutcome("%v", err)
 	}
@@ -1988,18 +2005,18 @@ func (c *orchestratorClient) toolCloseWindow(ctx context.Context, rawArgs json.R
 	if callerID != "" && resolved.ID == callerID && !args.AllowSelf {
 		return orchestratorErrorOutcome("refusing to close your own window %s without `allow_self: true`", resolved.ID)
 	}
-	if _, err := c.controlRoundTrip(ctx, args.Session, controlMessage{
+	if _, err := c.controlRoundTrip(ctx, args.Workspace, controlMessage{
 		Type:     "close_window",
 		WindowID: resolved.ID,
 	}); err != nil {
 		return orchestratorErrorOutcome("failed to close window %s: %v", resolved.ID, err)
 	}
 	result := map[string]any{
-		"session":      session,
+		"workspace":    session,
 		"closedWindow": resolved.ID,
 		"closedName":   resolved.Name,
 	}
-	if _, remaining, _, listErr := c.fetchWindows(ctx, args.Session); listErr == nil {
+	if _, remaining, _, listErr := c.fetchWindows(ctx, args.Workspace); listErr == nil {
 		result["remainingWindows"] = len(remaining)
 		for _, w := range remaining {
 			if w.Active {
@@ -2079,7 +2096,7 @@ func filterTerminalLinesByPattern(lines []string, re *regexp.Regexp, contextLine
 
 func (c *orchestratorClient) toolReadWindow(ctx context.Context, rawArgs json.RawMessage) orchestratorToolOutcome {
 	var args struct {
-		Session           string `json:"session"`
+		Workspace         string `json:"workspace"`
 		Window            string `json:"window"`
 		Lines             int    `json:"lines"`
 		IncludeScrollback *bool  `json:"include_scrollback"`
@@ -2126,7 +2143,7 @@ func (c *orchestratorClient) toolReadWindow(ctx context.Context, rawArgs json.Ra
 	}
 	contextLines := min(max(args.ContextLines, 0), 5)
 
-	session, windows, callerID, err := c.fetchWindows(ctx, args.Session)
+	session, windows, callerID, err := c.fetchWindows(ctx, args.Workspace)
 	if err != nil {
 		return orchestratorErrorOutcome("%v", err)
 	}
@@ -2169,7 +2186,7 @@ func (c *orchestratorClient) toolReadWindow(ctx context.Context, rawArgs json.Ra
 		cursor := fmt.Sprintf("acp:%d:%d", tr.LastSeq, tr.LastSerial)
 		unchanged := req.HasSince && len(tr.Items) == 0 && tr.LastSeq == req.SinceSeq && tr.LastSerial == req.SinceSerial
 		result := map[string]any{
-			"session":    session,
+			"workspace":  session,
 			"window":     info,
 			"transcript": items,
 			"truncated":  tr.Truncated,
@@ -2202,7 +2219,7 @@ func (c *orchestratorClient) toolReadWindow(ctx context.Context, rawArgs json.Ra
 		hasSince = true
 	}
 
-	resp, err := c.controlRoundTrip(ctx, args.Session, controlMessage{
+	resp, err := c.controlRoundTrip(ctx, args.Workspace, controlMessage{
 		Type:       "read_window",
 		WindowID:   resolved.ID,
 		Lines:      lines,
@@ -2223,7 +2240,7 @@ func (c *orchestratorClient) toolReadWindow(ctx context.Context, rawArgs json.Ra
 	cursor := fmt.Sprintf("term:%d", content.WrittenBytes)
 	if hasSince && content.WrittenBytes == sinceBytes && compiled == nil {
 		return orchestratorJSONOutcome(map[string]any{
-			"session":         session,
+			"workspace":       session,
 			"window":          info,
 			"cursor":          cursor,
 			"writtenBytes":    content.WrittenBytes,
@@ -2252,7 +2269,7 @@ func (c *orchestratorClient) toolReadWindow(ctx context.Context, rawArgs json.Ra
 		truncated = true
 	}
 	result := map[string]any{
-		"session":         session,
+		"workspace":       session,
 		"window":          info,
 		"screen":          text,
 		"cursor":          cursor,
@@ -2279,7 +2296,7 @@ func (c *orchestratorClient) toolReadWindow(ctx context.Context, rawArgs json.Ra
 
 func (c *orchestratorClient) toolConfigureWindow(ctx context.Context, rawArgs json.RawMessage) orchestratorToolOutcome {
 	var args struct {
-		Session       string                     `json:"session"`
+		Workspace     string                     `json:"workspace"`
 		Window        string                     `json:"window"`
 		Model         string                     `json:"model"`
 		Mode          string                     `json:"mode"`
@@ -2292,7 +2309,7 @@ func (c *orchestratorClient) toolConfigureWindow(ctx context.Context, rawArgs js
 	if strings.TrimSpace(args.Window) == "" {
 		return orchestratorErrorOutcome("`window` is required")
 	}
-	session, windows, callerID, err := c.fetchWindows(ctx, args.Session)
+	session, windows, callerID, err := c.fetchWindows(ctx, args.Workspace)
 	if err != nil {
 		return orchestratorErrorOutcome("%v", err)
 	}
@@ -2313,7 +2330,7 @@ func (c *orchestratorClient) toolConfigureWindow(ctx context.Context, rawArgs js
 		return orchestratorErrorOutcome("failed to configure window %s: %v", resolved.ID, err)
 	}
 	return orchestratorJSONOutcome(map[string]any{
-		"session":   session,
+		"workspace": session,
 		"windowId":  resolved.ID,
 		"sessionId": resp.SessionID,
 		"options":   resp.Options,
@@ -2322,10 +2339,10 @@ func (c *orchestratorClient) toolConfigureWindow(ctx context.Context, rawArgs js
 
 func (c *orchestratorClient) toolResizeWindow(ctx context.Context, rawArgs json.RawMessage) orchestratorToolOutcome {
 	var args struct {
-		Session string `json:"session"`
-		Window  string `json:"window"`
-		Cols    int    `json:"cols"`
-		Rows    int    `json:"rows"`
+		Workspace string `json:"workspace"`
+		Window    string `json:"window"`
+		Cols      int    `json:"cols"`
+		Rows      int    `json:"rows"`
 	}
 	if len(rawArgs) == 0 || json.Unmarshal(rawArgs, &args) != nil {
 		return orchestratorErrorOutcome("invalid arguments")
@@ -2335,7 +2352,7 @@ func (c *orchestratorClient) toolResizeWindow(ctx context.Context, rawArgs json.
 	}
 	targetWindowID := ""
 	if strings.TrimSpace(args.Window) != "" {
-		_, windows, callerID, err := c.fetchWindows(ctx, args.Session)
+		_, windows, callerID, err := c.fetchWindows(ctx, args.Workspace)
 		if err != nil {
 			return orchestratorErrorOutcome("%v", err)
 		}
@@ -2345,7 +2362,7 @@ func (c *orchestratorClient) toolResizeWindow(ctx context.Context, rawArgs json.
 		}
 		targetWindowID = resolved.ID
 	}
-	resp, err := c.controlRoundTrip(ctx, args.Session, controlMessage{
+	resp, err := c.controlRoundTrip(ctx, args.Workspace, controlMessage{
 		Type:     "resize_window",
 		WindowID: targetWindowID,
 		Width:    args.Cols,
@@ -2355,9 +2372,9 @@ func (c *orchestratorClient) toolResizeWindow(ctx context.Context, rawArgs json.
 		return orchestratorErrorOutcome("failed to resize: %v", err)
 	}
 	result := map[string]any{
-		"session": resp.Session,
-		"cols":    args.Cols,
-		"rows":    args.Rows,
+		"workspace": resp.Session,
+		"cols":      args.Cols,
+		"rows":      args.Rows,
 	}
 	if resp.Window != nil {
 		result["window"] = classifyOrchestratorWindowLive(ctx, *resp.Window, "", orchestratorNow())
@@ -2454,6 +2471,19 @@ func (c *orchestratorClient) toolListRecentSessions(ctx context.Context, rawArgs
 	})
 }
 
+// The private bridge protocol still calls the workspace "session". Keep
+// sessionId for the agent conversation that receives the wakeup.
+func orchestratorWatchOutcome(resp acpOrchestratorWatchResponse) orchestratorToolOutcome {
+	if w := resp.Watch; w != nil {
+		w.Workspace, w.Session = w.Session, ""
+	}
+	for i := range resp.Watches {
+		w := &resp.Watches[i]
+		w.Workspace, w.Session = w.Session, ""
+	}
+	return orchestratorJSONOutcome(resp)
+}
+
 func (c *orchestratorClient) toolWatchWindows(ctx context.Context, rawArgs json.RawMessage) orchestratorToolOutcome {
 	if c.bridgeID == "" {
 		return orchestratorErrorOutcome("`watch_windows` async wakeup is supported for native ACP orchestrators; in a terminal window use `wait_for_windows`")
@@ -2461,7 +2491,7 @@ func (c *orchestratorClient) toolWatchWindows(ctx context.Context, rawArgs json.
 	var args struct {
 		Action         string   `json:"action"`
 		WatchID        string   `json:"watch_id"`
-		Session        string   `json:"session"`
+		Workspace      string   `json:"workspace"`
 		Windows        []string `json:"windows"`
 		Mode           string   `json:"mode"`
 		Condition      string   `json:"condition"`
@@ -2486,7 +2516,7 @@ func (c *orchestratorClient) toolWatchWindows(ctx context.Context, rawArgs json.
 		if err != nil {
 			return orchestratorErrorOutcome("failed to list watches: %v", err)
 		}
-		return orchestratorJSONOutcome(resp)
+		return orchestratorWatchOutcome(resp)
 	case "cancel":
 		if strings.TrimSpace(args.WatchID) == "" {
 			return orchestratorErrorOutcome("`watch_id` is required when `action` is \"cancel\"")
@@ -2499,7 +2529,7 @@ func (c *orchestratorClient) toolWatchWindows(ctx context.Context, rawArgs json.
 		if err != nil {
 			return orchestratorErrorOutcome("failed to cancel watch: %v", err)
 		}
-		return orchestratorJSONOutcome(resp)
+		return orchestratorWatchOutcome(resp)
 	case "start":
 		mode := strings.ToLower(strings.TrimSpace(args.Mode))
 		if mode == "" {
@@ -2536,7 +2566,7 @@ func (c *orchestratorClient) toolWatchWindows(ctx context.Context, rawArgs json.
 		if args.TimeoutSeconds != nil {
 			timeoutSec = min(max(*args.TimeoutSeconds, 5), orchestratorMaxWatchTimeout)
 		}
-		session, windows, callerID, err := c.fetchWindows(ctx, args.Session)
+		session, windows, callerID, err := c.fetchWindows(ctx, args.Workspace)
 		if err != nil {
 			return orchestratorErrorOutcome("%v", err)
 		}
@@ -2566,7 +2596,7 @@ func (c *orchestratorClient) toolWatchWindows(ctx context.Context, rawArgs json.
 		if err != nil {
 			return orchestratorErrorOutcome("failed to start watch: %v", err)
 		}
-		return orchestratorJSONOutcome(resp)
+		return orchestratorWatchOutcome(resp)
 	default:
 		return orchestratorErrorOutcome("`action` must be \"start\", \"list\", or \"cancel\"")
 	}
@@ -2574,11 +2604,11 @@ func (c *orchestratorClient) toolWatchWindows(ctx context.Context, rawArgs json.
 
 func (c *orchestratorClient) toolNotifyUser(ctx context.Context, rawArgs json.RawMessage) orchestratorToolOutcome {
 	var args struct {
-		Message string `json:"message"`
-		Kind    string `json:"kind"`
-		Session string `json:"session"`
-		Window  string `json:"window"`
-		Force   bool   `json:"force"`
+		Message   string `json:"message"`
+		Kind      string `json:"kind"`
+		Workspace string `json:"workspace"`
+		Window    string `json:"window"`
+		Force     bool   `json:"force"`
 	}
 	if len(rawArgs) == 0 || json.Unmarshal(rawArgs, &args) != nil {
 		return orchestratorErrorOutcome("invalid arguments")
@@ -2597,7 +2627,7 @@ func (c *orchestratorClient) toolNotifyUser(ctx context.Context, rawArgs json.Ra
 		return orchestratorErrorOutcome("`kind` must be \"alert\", \"finished\", or \"input\"")
 	}
 
-	session, windows, callerID, err := c.fetchWindows(ctx, args.Session)
+	session, windows, callerID, err := c.fetchWindows(ctx, args.Workspace)
 	if err != nil {
 		return orchestratorErrorOutcome("%v", err)
 	}
@@ -2622,7 +2652,7 @@ func (c *orchestratorClient) toolNotifyUser(ctx context.Context, rawArgs json.Ra
 		targetWindowID = resolved.ID
 	}
 
-	resp, err := c.controlRoundTrip(ctx, args.Session, controlMessage{
+	resp, err := c.controlRoundTrip(ctx, args.Workspace, controlMessage{
 		Type:     "push_orchestrator_notify",
 		WindowID: targetWindowID,
 		Push: &pushControlRequest{
@@ -2639,7 +2669,7 @@ func (c *orchestratorClient) toolNotifyUser(ctx context.Context, rawArgs json.Ra
 		pushRes = &pushControlResult{}
 	}
 	return orchestratorJSONOutcome(map[string]any{
-		"session":           cmp.Or(resp.Session, session),
+		"workspace":         cmp.Or(resp.Session, session),
 		"windowId":          targetWindowID,
 		"kind":              kind,
 		"message":           cleanOrchestratorPushMessage(msg),
@@ -2708,7 +2738,7 @@ func (c *orchestratorClient) injectTerminalPrompt(
 
 func (c *orchestratorClient) toolSendPrompt(ctx context.Context, rawArgs json.RawMessage) orchestratorToolOutcome {
 	var args struct {
-		Session        string `json:"session"`
+		Workspace      string `json:"workspace"`
 		Window         string `json:"window"`
 		Text           string `json:"text"`
 		Submit         *bool  `json:"submit"`
@@ -2730,7 +2760,7 @@ func (c *orchestratorClient) toolSendPrompt(ctx context.Context, rawArgs json.Ra
 	}
 	waitSeconds := min(max(args.WaitSeconds, 0), orchestratorAcpMaxPromptWaitSeconds)
 
-	session, windows, callerID, err := c.fetchWindows(ctx, args.Session)
+	session, windows, callerID, err := c.fetchWindows(ctx, args.Workspace)
 	if err != nil {
 		return orchestratorErrorOutcome("%v", err)
 	}
@@ -2745,7 +2775,7 @@ func (c *orchestratorClient) toolSendPrompt(ctx context.Context, rawArgs json.Ra
 			return orchestratorErrorOutcome("failed to prompt native ACP window %s: %v", resolved.ID, err)
 		}
 		return orchestratorJSONOutcome(map[string]any{
-			"session":    session,
+			"workspace":  session,
 			"windowId":   resolved.ID,
 			"kind":       "native_acp",
 			"status":     acpResp.Status,
@@ -2758,7 +2788,7 @@ func (c *orchestratorClient) toolSendPrompt(ctx context.Context, rawArgs json.Ra
 
 	var preInputWritten *int64
 	if waitSeconds > 0 {
-		if resp, readErr := c.controlRoundTrip(ctx, args.Session, controlMessage{
+		if resp, readErr := c.controlRoundTrip(ctx, args.Workspace, controlMessage{
 			Type:       "read_window",
 			WindowID:   resolved.ID,
 			Lines:      1,
@@ -2768,12 +2798,12 @@ func (c *orchestratorClient) toolSendPrompt(ctx context.Context, rawArgs json.Ra
 			preInputWritten = &w
 		}
 	}
-	usedPaste, err := c.injectTerminalPrompt(ctx, args.Session, resolved.ID, args.Text, submit, args.BracketedPaste)
+	usedPaste, err := c.injectTerminalPrompt(ctx, args.Workspace, resolved.ID, args.Text, submit, args.BracketedPaste)
 	if err != nil {
 		return orchestratorErrorOutcome("failed to inject prompt into window %s: %v", resolved.ID, err)
 	}
 	result := map[string]any{
-		"session":        session,
+		"workspace":      session,
 		"windowId":       resolved.ID,
 		"kind":           "terminal",
 		"sent":           true,
@@ -2781,7 +2811,7 @@ func (c *orchestratorClient) toolSendPrompt(ctx context.Context, rawArgs json.Ra
 		"bracketedPaste": usedPaste,
 	}
 	if waitSeconds > 0 {
-		waitRes := c.waitForWindowsInternal(ctx, args.Session, []string{resolved.ID}, "any", "idle_or_blocked", "", 1.0, float64(waitSeconds), true, true, preInputWritten)
+		waitRes := c.waitForWindowsInternal(ctx, args.Workspace, []string{resolved.ID}, "any", "idle_or_blocked", "", 1.0, float64(waitSeconds), true, true, preInputWritten)
 		result["wait"] = waitRes
 	}
 	return orchestratorJSONOutcome(result)
@@ -2789,10 +2819,10 @@ func (c *orchestratorClient) toolSendPrompt(ctx context.Context, rawArgs json.Ra
 
 func (c *orchestratorClient) toolSendKeys(ctx context.Context, rawArgs json.RawMessage) orchestratorToolOutcome {
 	var args struct {
-		Session string   `json:"session"`
-		Window  string   `json:"window"`
-		Keys    []string `json:"keys"`
-		DelayMs *int     `json:"delay_ms"`
+		Workspace string   `json:"workspace"`
+		Window    string   `json:"window"`
+		Keys      []string `json:"keys"`
+		DelayMs   *int     `json:"delay_ms"`
 	}
 	if len(rawArgs) == 0 || json.Unmarshal(rawArgs, &args) != nil {
 		return orchestratorErrorOutcome("invalid arguments")
@@ -2809,7 +2839,7 @@ func (c *orchestratorClient) toolSendKeys(ctx context.Context, rawArgs json.RawM
 		delayMs = min(max(*args.DelayMs, 0), 2000)
 	}
 
-	session, windows, callerID, err := c.fetchWindows(ctx, args.Session)
+	session, windows, callerID, err := c.fetchWindows(ctx, args.Workspace)
 	if err != nil {
 		return orchestratorErrorOutcome("%v", err)
 	}
@@ -2834,7 +2864,7 @@ func (c *orchestratorClient) toolSendKeys(ctx context.Context, rawArgs json.RawM
 			return orchestratorErrorOutcome("failed to cancel native ACP window %s: %v", resolved.ID, err)
 		}
 		return orchestratorJSONOutcome(map[string]any{
-			"session":   session,
+			"workspace": session,
 			"windowId":  resolved.ID,
 			"kind":      "native_acp",
 			"status":    cancelResp.Status,
@@ -2843,7 +2873,7 @@ func (c *orchestratorClient) toolSendKeys(ctx context.Context, rawArgs json.RawM
 	}
 
 	for i, seq := range parsed {
-		if _, err := c.controlRoundTrip(ctx, args.Session, controlMessage{
+		if _, err := c.controlRoundTrip(ctx, args.Workspace, controlMessage{
 			Type:     "inject_input",
 			WindowID: resolved.ID,
 			Data:     string(seq),
@@ -2861,15 +2891,15 @@ func (c *orchestratorClient) toolSendKeys(ctx context.Context, rawArgs json.RawM
 		}
 	}
 	return orchestratorJSONOutcome(map[string]any{
-		"session":  session,
-		"windowId": resolved.ID,
-		"keysSent": len(parsed),
+		"workspace": session,
+		"windowId":  resolved.ID,
+		"keysSent":  len(parsed),
 	})
 }
 
 func (c *orchestratorClient) toolBroadcastPrompt(ctx context.Context, rawArgs json.RawMessage) orchestratorToolOutcome {
 	var args struct {
-		Session        string   `json:"session"`
+		Workspace      string   `json:"workspace"`
 		Windows        []string `json:"windows"`
 		Text           string   `json:"text"`
 		Submit         *bool    `json:"submit"`
@@ -2889,7 +2919,7 @@ func (c *orchestratorClient) toolBroadcastPrompt(ctx context.Context, rawArgs js
 		submit = *args.Submit
 	}
 
-	session, windows, callerID, err := c.fetchWindows(ctx, args.Session)
+	session, windows, callerID, err := c.fetchWindows(ctx, args.Workspace)
 	if err != nil {
 		return orchestratorErrorOutcome("%v", err)
 	}
@@ -2926,7 +2956,7 @@ func (c *orchestratorClient) toolBroadcastPrompt(ctx context.Context, rawArgs js
 					d.OK = true
 				}
 			} else {
-				if _, err := c.injectTerminalPrompt(ctx, args.Session, w.ID, args.Text, submit, args.BracketedPaste); err != nil {
+				if _, err := c.injectTerminalPrompt(ctx, args.Workspace, w.ID, args.Text, submit, args.BracketedPaste); err != nil {
 					d.Error = err.Error()
 				} else {
 					d.OK = true
@@ -2937,8 +2967,8 @@ func (c *orchestratorClient) toolBroadcastPrompt(ctx context.Context, rawArgs js
 	}
 	wg.Wait()
 	return orchestratorJSONOutcome(map[string]any{
-		"session": session,
-		"results": results,
+		"workspace": session,
+		"results":   results,
 	})
 }
 
@@ -2993,7 +3023,7 @@ type orchestratorWaitMatch struct {
 }
 
 type orchestratorWaitResult struct {
-	Session   string                  `json:"session"`
+	Workspace string                  `json:"workspace"`
 	Condition string                  `json:"condition"`
 	Mode      string                  `json:"mode"`
 	TimedOut  bool                    `json:"timedOut"`
@@ -3003,7 +3033,7 @@ type orchestratorWaitResult struct {
 
 func (c *orchestratorClient) toolWaitForWindows(ctx context.Context, rawArgs json.RawMessage) orchestratorToolOutcome {
 	var args struct {
-		Session        string   `json:"session"`
+		Workspace      string   `json:"workspace"`
 		Windows        []string `json:"windows"`
 		Mode           string   `json:"mode"`
 		Condition      string   `json:"condition"`
@@ -3052,7 +3082,7 @@ func (c *orchestratorClient) toolWaitForWindows(ctx context.Context, rawArgs jso
 		includePreview = *args.IncludePreview
 	}
 
-	_, windows, callerID, err := c.fetchWindows(ctx, args.Session)
+	_, windows, callerID, err := c.fetchWindows(ctx, args.Workspace)
 	if err != nil {
 		return orchestratorErrorOutcome("%v", err)
 	}
@@ -3067,7 +3097,7 @@ func (c *orchestratorClient) toolWaitForWindows(ctx context.Context, rawArgs jso
 	for i, t := range targets {
 		ids[i] = t.ID
 	}
-	res := c.waitForWindowsInternal(ctx, args.Session, ids, mode, condition, args.Pattern, quietSec, timeoutSec, includePreview, false, nil)
+	res := c.waitForWindowsInternal(ctx, args.Workspace, ids, mode, condition, args.Pattern, quietSec, timeoutSec, includePreview, false, nil)
 	return orchestratorJSONOutcome(res)
 }
 
@@ -3388,7 +3418,7 @@ func (c *orchestratorClient) waitForWindowsInternal(
 	}
 
 	return orchestratorWaitResult{
-		Session:   sessionName,
+		Workspace: sessionName,
 		Condition: condition,
 		Mode:      mode,
 		TimedOut:  timedOut,

@@ -18,6 +18,7 @@ const testAcpStreamBridgeID = "0123456789abcdef0123456789abcdef"
 
 type acpStreamTestHarness struct {
 	t       *testing.T
+	server  *muxServer
 	client  net.Conn
 	decoder *json.Decoder
 	done    chan struct{}
@@ -44,6 +45,7 @@ func newAcpStreamTestHarness(t *testing.T) *acpStreamTestHarness {
 	serverConn, clientConn := net.Pipe()
 	h := &acpStreamTestHarness{
 		t:       t,
+		server:  server,
 		client:  clientConn,
 		decoder: json.NewDecoder(clientConn),
 		done:    make(chan struct{}),

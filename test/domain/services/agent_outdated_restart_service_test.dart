@@ -3302,22 +3302,25 @@ void main() {
       addTearDown(() => tempDir.delete(recursive: true));
       final fakeBin = await Directory('${tempDir.path}/bin').create();
 
+      // Use synthetic IDs above Linux's PID range. The probe prefers
+      // /proc/<pid>/cmdline and environ to ps, so a matching real runner
+      // process would override this fixture even with a fake ps on PATH.
       final psLines = [
-        '100 1 zsh /bin/zsh -l',
-        '101 100 python3 /home/demo/.hermes/venv/bin/python3 /home/demo/.local/bin/hermes --profile work --resume 20250305_091523_work',
-        '102 101 node /home/demo/hermes/tui/dist/index.js --resume wrong-child',
-        '200 1 zsh /bin/zsh -l',
-        '201 200 python3.12 /opt/homebrew/bin/python3.12 -m hermes_cli.main -p default -r 20250305_091523_def0',
-        '300 1 zsh /bin/zsh -l',
-        '301 300 python3 /home/demo/.local/bin/hermes --resume 20250305_091523_implicit',
-        '400 1 zsh /bin/zsh -l',
-        '401 400 node /opt/homebrew/bin/openclaw --profile ops tui --session main-ops',
-        '500 1 zsh /bin/zsh -l',
-        '501 500 node /opt/homebrew/bin/openclaw tui --session main-default',
-        '600 1 zsh /bin/zsh -l',
-        '601 600 node /opt/homebrew/bin/openclaw --dev tui --session main-dev',
-        '700 1 zsh /bin/zsh -l',
-        '701 700 grep grep hermes --profile work --resume fake-grep',
+        '5000100 1 zsh /bin/zsh -l',
+        '5000101 5000100 python3 /home/demo/.hermes/venv/bin/python3 /home/demo/.local/bin/hermes --profile work --resume 20250305_091523_work',
+        '5000102 5000101 node /home/demo/hermes/tui/dist/index.js --resume wrong-child',
+        '5000200 1 zsh /bin/zsh -l',
+        '5000201 5000200 python3.12 /opt/homebrew/bin/python3.12 -m hermes_cli.main -p default -r 20250305_091523_def0',
+        '5000300 1 zsh /bin/zsh -l',
+        '5000301 5000300 python3 /home/demo/.local/bin/hermes --resume 20250305_091523_implicit',
+        '5000400 1 zsh /bin/zsh -l',
+        '5000401 5000400 node /opt/homebrew/bin/openclaw --profile ops tui --session main-ops',
+        '5000500 1 zsh /bin/zsh -l',
+        '5000501 5000500 node /opt/homebrew/bin/openclaw tui --session main-default',
+        '5000600 1 zsh /bin/zsh -l',
+        '5000601 5000600 node /opt/homebrew/bin/openclaw --dev tui --session main-dev',
+        '5000700 1 zsh /bin/zsh -l',
+        '5000701 5000700 grep grep hermes --profile work --resume fake-grep',
       ].join('\n');
 
       final fakePs = File('${fakeBin.path}/ps');
@@ -3335,7 +3338,15 @@ void main() {
       await fakeLsof.writeAsString('#!/bin/sh\nexit 0\n');
       await Process.run('chmod', ['+x', fakeLsof.path]);
 
-      const panePids = {100, 200, 300, 400, 500, 600, 700};
+      const panePids = {
+        5000100,
+        5000200,
+        5000300,
+        5000400,
+        5000500,
+        5000600,
+        5000700,
+      };
       final command = buildAgentActiveSessionMetadataCommand(panePids);
       final result = await Process.run(
         '/bin/sh',
@@ -3352,22 +3363,22 @@ void main() {
         panePids,
       );
 
-      expect(metadata[100]?.tool, AgentLaunchTool.hermes);
-      expect(metadata[100]?.processPid, 101);
-      expect(metadata[100]?.sessionId, '20250305_091523_work');
+      expect(metadata[5000100]?.tool, AgentLaunchTool.hermes);
+      expect(metadata[5000100]?.processPid, 5000101);
+      expect(metadata[5000100]?.sessionId, '20250305_091523_work');
       expect(
-        metadata[100]?.launchProfile,
+        metadata[5000100]?.launchProfile,
         const TmuxAgentLaunchProfile(
           tool: AgentLaunchTool.hermes,
           profile: 'work',
         ),
       );
 
-      expect(metadata[200]?.tool, AgentLaunchTool.hermes);
-      expect(metadata[200]?.processPid, 201);
-      expect(metadata[200]?.sessionId, '20250305_091523_def0');
+      expect(metadata[5000200]?.tool, AgentLaunchTool.hermes);
+      expect(metadata[5000200]?.processPid, 5000201);
+      expect(metadata[5000200]?.sessionId, '20250305_091523_def0');
       expect(
-        metadata[200]?.launchProfile,
+        metadata[5000200]?.launchProfile,
         const TmuxAgentLaunchProfile(
           tool: AgentLaunchTool.hermes,
           profile: 'default',
@@ -3375,38 +3386,38 @@ void main() {
       );
 
       // Implicit Hermes profile (no --profile/-p) must yield null profile.
-      expect(metadata[300]?.tool, AgentLaunchTool.hermes);
-      expect(metadata[300]?.processPid, 301);
-      expect(metadata[300]?.sessionId, '20250305_091523_implicit');
-      expect(metadata[300]?.launchProfile, isNull);
+      expect(metadata[5000300]?.tool, AgentLaunchTool.hermes);
+      expect(metadata[5000300]?.processPid, 5000301);
+      expect(metadata[5000300]?.sessionId, '20250305_091523_implicit');
+      expect(metadata[5000300]?.launchProfile, isNull);
 
-      expect(metadata[400]?.tool, AgentLaunchTool.openclaw);
-      expect(metadata[400]?.processPid, 401);
-      expect(metadata[400]?.sessionId, 'main-ops');
+      expect(metadata[5000400]?.tool, AgentLaunchTool.openclaw);
+      expect(metadata[5000400]?.processPid, 5000401);
+      expect(metadata[5000400]?.sessionId, 'main-ops');
       expect(
-        metadata[400]?.launchProfile,
+        metadata[5000400]?.launchProfile,
         const TmuxAgentLaunchProfile(
           tool: AgentLaunchTool.openclaw,
           profile: 'ops',
         ),
       );
 
-      expect(metadata[500]?.tool, AgentLaunchTool.openclaw);
-      expect(metadata[500]?.processPid, 501);
-      expect(metadata[500]?.sessionId, 'main-default');
+      expect(metadata[5000500]?.tool, AgentLaunchTool.openclaw);
+      expect(metadata[5000500]?.processPid, 5000501);
+      expect(metadata[5000500]?.sessionId, 'main-default');
       expect(
-        metadata[500]?.launchProfile,
+        metadata[5000500]?.launchProfile,
         const TmuxAgentLaunchProfile(tool: AgentLaunchTool.openclaw),
       );
 
       // OpenClaw --dev must yield null profile.
-      expect(metadata[600]?.tool, AgentLaunchTool.openclaw);
-      expect(metadata[600]?.processPid, 601);
-      expect(metadata[600]?.sessionId, 'main-dev');
-      expect(metadata[600]?.launchProfile, isNull);
+      expect(metadata[5000600]?.tool, AgentLaunchTool.openclaw);
+      expect(metadata[5000600]?.processPid, 5000601);
+      expect(metadata[5000600]?.sessionId, 'main-dev');
+      expect(metadata[5000600]?.launchProfile, isNull);
 
       // `grep hermes --resume ...` must not match Hermes.
-      expect(metadata[700], isNull);
+      expect(metadata[5000700], isNull);
     }, skip: Platform.isWindows);
 
     test('buildAgentActiveSessionMetadataCommand detects live env overrides for Hermes and OpenClaw', () async {

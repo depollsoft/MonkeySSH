@@ -9,6 +9,7 @@ import (
 )
 
 const (
+	agentSessionStoreWait            = 250 * time.Millisecond
 	agentSessionStorePollInterval    = 2 * time.Second
 	agentSessionStoreMaxPollInterval = 30 * time.Second
 )
@@ -23,10 +24,12 @@ type agentSessionWatch struct {
 	pid, registryPID              int
 	started, pidStarted, lastPoll time.Time
 	unresolvedPolls               int
-	baseline                      map[string]bool
-	firstSeen                     map[string]time.Time
-	processPIDs, toolPIDs         map[int]bool
-	done, exited                  bool
+	// A nil baseline disables time-based matching. An empty, completed
+	// baseline allows it because we know the store was empty at launch.
+	baseline              map[string]bool
+	firstSeen             map[string]time.Time
+	processPIDs, toolPIDs map[int]bool
+	done, exited          bool
 }
 
 func (w *agentSessionWatch) pollInterval() time.Duration {
@@ -49,30 +52,46 @@ type agentSessionCandidate struct {
 	registry         bool
 }
 
+// A store scan publishes its candidates and the index of pre-existing
+// sessions together. Both are immutable once ready closes.
 type agentSessionStoreSnapshot struct {
+	ready    chan struct{}
+	deadline time.Time
+	// Only retained while a refresh is in flight. A watch that missed the
+	// last scan can consume it once, but a launch must never use it.
+	previous   *agentSessionStoreSnapshot
 	at         time.Time
 	candidates []agentSessionCandidate
-	loading    chan struct{}
+	baseline   map[string]bool
 }
 
 type agentSessionBindingState struct {
 	pending int
-	stores  map[string]agentSessionStoreSnapshot
+	stores  map[string]*agentSessionStoreSnapshot
 }
 
-func newAgentSessionWatch(tool, cwd string, started time.Time, baseline []agentSessionCandidate) *agentSessionWatch {
+func agentSessionBaseline(candidates []agentSessionCandidate) map[string]bool {
+	baseline := make(map[string]bool, len(candidates))
+	for _, candidate := range candidates {
+		baseline[candidate.id] = true
+		if candidate.path != "" {
+			baseline[candidate.path] = true
+		}
+	}
+	return baseline
+}
+
+func newAgentSessionWatch(tool, cwd string, started time.Time, baseline map[string]bool) *agentSessionWatch {
 	if !fileBackedAgent(tool) {
 		return nil
 	}
-	watch := &agentSessionWatch{tool: tool, cwd: normalizedMetadataPath(cwd), started: started,
-		baseline: map[string]bool{}, firstSeen: map[string]time.Time{}}
-	for _, candidate := range baseline {
-		watch.baseline[candidate.id] = true
-		if candidate.path != "" {
-			watch.baseline[candidate.path] = true
-		}
+	return &agentSessionWatch{
+		tool:      tool,
+		cwd:       normalizedMetadataPath(cwd),
+		started:   started,
+		baseline:  baseline,
+		firstSeen: map[string]time.Time{},
 	}
-	return watch
 }
 
 // Register the pending launch before taking the baseline. A concurrent launch
@@ -84,7 +103,10 @@ func (s *muxServer) prepareAgentSessionWatch(tool, cwd string, options createWin
 	s.mu.Lock()
 	s.agentSessionBindings.pending++
 	s.mu.Unlock()
-	baseline := s.agentSessionStore(tool, time.Now())
+	var baseline map[string]bool
+	if !agentRegistry[tool].sessions.exactOwnershipOnly {
+		baseline = s.agentSessionStore(tool, time.Now()).baseline
+	}
 	watch := newAgentSessionWatch(tool, cwd, time.Now(), baseline)
 	return watch, func() {
 		s.mu.Lock()
@@ -252,7 +274,7 @@ func excludeForeignAgentSessions(tool string, candidates []agentSessionCandidate
 	for _, candidate := range candidates {
 		// Only inferred or provisionally assigned identities need an exclusion
 		// probe. Do not scan every process for old, unrelated baseline files.
-		fallback := watch != nil && !candidate.registry && candidate.ownerPID == 0 &&
+		fallback := watch != nil && watch.baseline != nil && !candidate.registry && candidate.ownerPID == 0 &&
 			watch.cwd != "" && normalizedMetadataPath(candidate.cwd) == watch.cwd &&
 			!watch.started.IsZero() && !candidate.created.IsZero() && !candidate.created.Before(watch.started) &&
 			!watch.baseline[candidate.id] && !watch.baseline[candidate.path]
@@ -272,7 +294,7 @@ func excludeForeignAgentSessions(tool string, candidates []agentSessionCandidate
 }
 
 // Snapshot discovery shares the watcher's exact-signal precedence and parsers.
-// Seeding every candidate into the baseline disables its creation-time fallback.
+// No pre-launch baseline is available, so only exact evidence can bind.
 func exactAgentSessionForProcess(tool, cwd string, process processInfo, processes map[int]processInfo) *muxWindow {
 	var candidates []agentSessionCandidate
 	home, _ := os.UserHomeDir()
@@ -281,7 +303,7 @@ func exactAgentSessionForProcess(tool, cwd string, process processInfo, processe
 		candidates = sessions.readExactCandidates(home)
 	}
 	pids := agentProcessTree(processes, process.pid)
-	watch := newAgentSessionWatch(tool, cwd, processStartedAtForMetadata(process.pid), candidates)
+	watch := newAgentSessionWatch(tool, cwd, processStartedAtForMetadata(process.pid), nil)
 	w := &muxWindow{agentTool: tool, cwd: cwd, agentSessionWatch: watch}
 	if watch == nil || len(pids) == 0 {
 		return w
@@ -398,37 +420,64 @@ func readAgentSessionCandidates(tool string) []agentSessionCandidate {
 	return sessions.readCandidates(home)
 }
 
-// Concurrent window refreshes share one read, including the first cache miss.
-func (s *muxServer) agentSessionStore(tool string, now time.Time) []agentSessionCandidate {
-	for {
-		s.mu.Lock()
-		cached := s.agentSessionBindings.stores[tool]
-		if cached.loading != nil {
-			s.mu.Unlock()
-			<-cached.loading
-			continue
-		}
-		if !cached.at.IsZero() && now.Sub(cached.at) < agentSessionStorePollInterval {
-			s.mu.Unlock()
-			return cached.candidates
-		}
-		if s.agentSessionBindings.stores == nil {
-			s.agentSessionBindings.stores = map[string]agentSessionStoreSnapshot{}
-		}
-		loading := make(chan struct{})
-		s.agentSessionBindings.stores[tool] = agentSessionStoreSnapshot{loading: loading}
+// Launches and refreshes share one scan and one wait budget per tool.
+// A late result can warm the cache, never backfill a launch's baseline.
+func (s *muxServer) agentSessionStore(tool string, now time.Time) agentSessionStoreSnapshot {
+	s.mu.Lock()
+	if s.closed {
 		s.mu.Unlock()
-		started := agentSessionStoreClock()
-		candidates := readAgentSessionCandidates(tool)
-		// Stamp the snapshot when the read completes, so a slow walk is not
-		// already expired and rescanned by the next caller.
-		at := now.Add(agentSessionStoreClock().Sub(started))
-		s.mu.Lock()
-		s.agentSessionBindings.stores[tool] = agentSessionStoreSnapshot{at: at, candidates: candidates}
-		close(loading)
-		s.mu.Unlock()
-		return candidates
+		return agentSessionStoreSnapshot{}
 	}
+	stores := s.agentSessionBindings.stores
+	snapshot := stores[tool]
+	if snapshot != nil && !snapshot.at.IsZero() && now.Sub(snapshot.at) < agentSessionStorePollInterval {
+		s.mu.Unlock()
+		return *snapshot
+	}
+	if snapshot == nil || !snapshot.at.IsZero() {
+		if stores == nil {
+			stores = make(map[string]*agentSessionStoreSnapshot)
+			s.agentSessionBindings.stores = stores
+		}
+		snapshot = &agentSessionStoreSnapshot{
+			ready:    make(chan struct{}),
+			deadline: time.Now().Add(agentSessionStoreWait),
+			previous: snapshot,
+		}
+		stores[tool] = snapshot
+		// This read owns no child or PTY. An uninterruptible filesystem
+		// read must not consume the shutdown budget for window watchers.
+		clock := agentSessionStoreClock
+		go func() {
+			started := clock()
+			candidates := readAgentSessionCandidates(tool)
+			var baseline map[string]bool
+			if sessions := agentRegistry[tool].sessions; sessions != nil && !sessions.exactOwnershipOnly {
+				baseline = agentSessionBaseline(candidates)
+			}
+			s.mu.Lock()
+			if !s.closed {
+				// Count the reuse interval from completion, even for slow stores.
+				snapshot.at = now.Add(clock().Sub(started))
+				snapshot.candidates = candidates
+				snapshot.baseline = baseline
+			}
+			snapshot.previous = nil
+			close(snapshot.ready)
+			s.mu.Unlock()
+		}()
+	}
+	previous := snapshot.previous
+	s.mu.Unlock()
+
+	if remaining := time.Until(snapshot.deadline); remaining > 0 {
+		select {
+		case <-snapshot.ready:
+			return *snapshot
+		case <-time.After(remaining):
+		}
+	}
+	return agentSessionStoreSnapshot{previous: previous}
 }
 
 func (s *muxServer) refreshAgentSessionBinding(windowID string) {
@@ -452,7 +501,9 @@ func (s *muxServer) refreshAgentSessionBinding(windowID string) {
 		s.mu.Unlock()
 		return
 	}
+	var previousPoll time.Time
 	if watch != nil {
+		previousPoll = watch.lastPoll
 		interval := agentSessionStorePollInterval
 		if !exact {
 			interval = watch.pollInterval()
@@ -570,8 +621,15 @@ func (s *muxServer) refreshAgentSessionBinding(windowID string) {
 	if directory := processWorkingDirectoryForMetadata(process.pid); directory != "" {
 		cwd = directory
 	}
-	candidates := s.agentSessionStore(tool, now)
-	baseline := candidates
+	store := s.agentSessionStore(tool, now)
+	candidates := store.candidates
+	// Backoff can outlast the store cache. If this poll also times out,
+	// use a scan completed since the same process's previous poll. Never
+	// reuse an expired scan to seed a new or replacement watch.
+	if prior := store.previous; prior != nil && !needsBaseline && !previousPoll.IsZero() &&
+		prior.at.After(previousPoll) {
+		candidates = prior.candidates
+	}
 	matchCwd := cwd
 	if fallbackWatch != nil {
 		matchCwd = fallbackWatch.cwd
@@ -611,7 +669,7 @@ func (s *muxServer) refreshAgentSessionBinding(windowID string) {
 		}
 		// Late discovery must not mistake existing files for fresh sessions. Exact
 		// process signals and wrapper-assigned IDs can still confirm baseline IDs.
-		watch = newAgentSessionWatch(tool, cwd, started, baseline)
+		watch = newAgentSessionWatch(tool, cwd, started, store.baseline)
 		if watch == nil {
 			return
 		}
@@ -735,7 +793,7 @@ func (s *muxServer) bindAgentSessionCandidatesLocked(w *muxWindow, watch *agentS
 		if w.agentSessionAssigned && candidate.id == w.agentSessionID {
 			confirmed = candidate
 		}
-		if !sameCwd || candidate.registry || candidate.ownerPID > 0 {
+		if watch.baseline == nil || !sameCwd || candidate.registry || candidate.ownerPID > 0 {
 			continue
 		}
 		first, seen := watch.firstSeen[candidate.id]

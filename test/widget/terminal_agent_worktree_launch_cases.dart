@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/models/agent_worktree.dart';
+import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/services/agent_worktree_launcher.dart';
 import 'package:monkeyssh/domain/services/agent_worktree_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
@@ -197,21 +198,33 @@ void registerWidgetTerminalAgentWorktreeLaunchTests() {
       semantics.dispose();
     });
 
-    testWidgets('stops when it cannot tell whether the session runs', (
-      tester,
-    ) async {
-      final launch = await prepare(
+    for (final (backend, target) in const [
+      (RemoteMuxBackend.monkeyMux, 'workspace'),
+      (null, 'session'), // Older presets with a name default to tmux.
+    ]) {
+      testWidgets('stops when it cannot tell whether the $target runs', (
         tester,
-        sessionExists: () async => throw StateError('probe failed'),
-      );
+      ) async {
+        final launch = await prepare(
+          tester,
+          preset: AgentLaunchPreset(
+            tool: _preset.tool,
+            workingDirectory: _preset.workingDirectory,
+            tmuxSessionName: _preset.tmuxSessionName,
+            worktree: _preset.worktree,
+            remoteMuxBackend: backend,
+          ),
+          sessionExists: () async => throw StateError('probe failed'),
+        );
 
-      expect(launch, isNull);
-      expect(service.created, isEmpty);
-      expect(
-        find.textContaining('could not check whether the session'),
-        findsOneWidget,
-      );
-    });
+        expect(launch, isNull);
+        expect(service.created, isEmpty);
+        expect(
+          find.textContaining('could not check whether the $target is running'),
+          findsOneWidget,
+        );
+      });
+    }
 
     testWidgets('refuses a worktree preset without a session', (tester) async {
       final launch = await prepare(

@@ -1,0 +1,388 @@
+package main
+
+import (
+	"bufio"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+)
+
+// Unlike the short-lived upgrade snapshot, this file survives a reboot.
+// Keep an allowlist in both directions. In particular, never persist or run
+// shell commands, argv, program-reported resume commands, or terminal output.
+type windowRecovery struct {
+	Version  int              `json:"version"`
+	Session  string           `json:"session"`
+	ServerID string           `json:"serverId"`
+	Windows  []recoveryWindow `json:"windows"`
+}
+
+type recoveryWindow struct {
+	ID                      string `json:"id"`
+	Name                    string `json:"name"`
+	Cwd                     string `json:"cwd"`
+	Pinned                  bool   `json:"pinned,omitempty"`
+	Active                  bool   `json:"active,omitempty"`
+	OrchestratorMcpDisabled bool   `json:"orchestratorMcpDisabled,omitempty"`
+	AgentTool               string `json:"agentTool,omitempty"`
+	AgentSessionID          string `json:"agentSessionId,omitempty"`
+	AgentSessionPath        string `json:"agentSessionPath,omitempty"`
+}
+
+func (s *muxServer) recoveryWindowsLocked() []recoveryWindow {
+	if r := s.recovery; r != nil && r.handoff != nil {
+		return r.handoff
+	}
+	if r := s.recovery; r != nil && r.beforeInterrupt != nil {
+		if time.Now().Before(r.interruptDeadline) {
+			return r.beforeInterrupt
+		}
+		r.beforeInterrupt = nil
+	}
+	windows := make([]recoveryWindow, 0, len(s.windows))
+	for _, w := range s.windows {
+		if w.closed || w.closing {
+			continue
+		}
+		window := recoveryWindow{
+			ID: w.id, Name: w.name, Cwd: w.cwd, Active: s.activeID == w.id, Pinned: w.pinned,
+			OrchestratorMcpDisabled: w.orchestratorMcpDisabled,
+		}
+		// A title, a user-chosen name or a dead native bridge is never
+		// authority to launch a program. Only resume an exact conversation.
+		if tool := w.liveAgentToolForRestartLocked(); w.agentToolConfirmedLocked() && agentToolRelaunchable(tool) {
+			window.AgentTool = tool
+			if w.agentSessionIdentityExact && agentSessionIDValid(tool, w.agentSessionID) {
+				window.AgentSessionID = w.agentSessionID
+				if tool == "pi" {
+					window.AgentSessionPath = w.agentSessionPath
+				}
+			}
+		}
+		windows = append(windows, window)
+	}
+	return windows
+}
+
+func (r windowRecovery) restore() *serverRestore {
+	restore := &serverRestore{SchemaVersion: restoreSchemaVersion, Recovery: true}
+	for _, saved := range r.Windows {
+		state := restoreWindowState{
+			ID: saved.ID, Name: saved.Name, Cwd: saved.Cwd, Pinned: saved.Pinned, Active: saved.Active,
+			OrchestratorMcpDisabled: saved.OrchestratorMcpDisabled,
+			// Only suppress name-based agent inference where it could turn a
+			// shell into an agent. Other shells still learn from later titles.
+			AgentToolConfirmed: agentToolFromCommandName(saved.Name) != "" ||
+				agentToolFromTerminalTitle(saved.Name) != "",
+		}
+		if tool := saved.AgentTool; agentToolRelaunchable(tool) {
+			state.AgentTool = tool
+			if agentToolResumable(tool) && agentSessionIDValid(tool, saved.AgentSessionID) {
+				state.AgentSessionID = saved.AgentSessionID
+				state.AgentSessionIdentityExact = true
+				if tool == "pi" && filepath.IsAbs(saved.AgentSessionPath) && strings.HasSuffix(saved.AgentSessionPath, ".jsonl") {
+					state.AgentSessionPath = saved.AgentSessionPath
+				}
+			}
+		}
+		restore.Windows = append(restore.Windows, state)
+	}
+	return restore
+}
+
+func recoveryDirectory() string {
+	home, err := os.UserHomeDir()
+	if err != nil || !filepath.IsAbs(home) {
+		return ""
+	}
+	return filepath.Join(home, ".monkeyssh", "state", "workspaces")
+}
+
+func recoveryFilename(session string) string {
+	return sessionToken(session) + ".json"
+}
+
+// One writer serializes the initial checkpoint, coalesced edits and shutdown.
+// No disk I/O runs with the terminal mutex held. A periodic sample also sees
+// changes made without a control client (e.g. OSC 7 in a detached shell).
+type recoveryWriter struct {
+	final chan []recoveryWindow
+	done  chan struct{}
+
+	// Protected by muxServer.mu. These slices are immutable once captured.
+	handoff           []recoveryWindow
+	beforeInterrupt   []recoveryWindow
+	interruptDeadline time.Time
+}
+
+// A shutdown can signal the entire login session. If Wait observes the
+// signal before the server handles its own SIGTERM, keep the complete
+// layout through that burst of exits, including an idle shutdown. If the
+// server stays up, resume normal sampling after two checkpoint intervals.
+func (s *muxServer) noteInterruptedWindow(w *muxWindow, err error) {
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// POSIX wrapper shells return 128 + signal for their child. Do not
+	// mistake a user typing "exit 143" in an ordinary shell for a reboot.
+	if exit.ExitCode() != -1 && !(launchedWindowOutlivesProgram && !w.interactiveShell &&
+		!w.directProcess && w.agentTool != "" && (exit.ExitCode() == 143 || exit.ExitCode() == 129 || exit.ExitCode() == 137)) {
+		return
+	}
+	r := s.recovery
+	if r == nil || s.closed || w.closed || w.closing || w.restarting ||
+		s.windowByIDLocked(w.id) != w || (r.beforeInterrupt != nil && time.Now().Before(r.interruptDeadline)) {
+		return
+	}
+	r.beforeInterrupt = s.recoveryWindowsLocked()
+	r.interruptDeadline = time.Now().Add(2 * time.Second)
+}
+
+func (s *muxServer) startRecoveryWriter() {
+	dir := recoveryDirectory()
+	if dir == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.closed {
+		// A fast initial command can finish idle shutdown before registration.
+		// Startup succeeded and ended normally, so retire the old layout too.
+		state := windowRecovery{Session: s.session}
+		s.mu.Unlock()
+		_ = state.save(dir)
+		return
+	}
+	writer := &recoveryWriter{final: make(chan []recoveryWindow, 1), done: make(chan struct{})}
+	s.recovery = writer
+	state := windowRecovery{Version: 1, Session: s.session, ServerID: s.serverIDLocked(), Windows: s.recoveryWindowsLocked()}
+	s.mu.Unlock()
+	go func() {
+		defer close(writer.done)
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		var saved []recoveryWindow
+		for {
+			if len(state.Windows) > 0 && !slices.Equal(saved, state.Windows) && state.save(dir) == nil {
+				saved = state.Windows
+			}
+			select {
+			case state.Windows = <-writer.final:
+				if len(state.Windows) == 0 || !slices.Equal(saved, state.Windows) {
+					_ = state.save(dir)
+				}
+				return
+			case <-ticker.C:
+				// A detached agent can exit and print its final prompt inside
+				// the output refresh throttle. Recheck quiet agent panes and
+				// windows with unexamined activity, without scanning idle shells.
+				var due []*muxWindow
+				s.mu.Lock()
+				if !s.closed && s.pendingWindowStartCount == 0 && writer.handoff == nil {
+					state.Windows = s.recoveryWindowsLocked()
+					for _, w := range s.windows {
+						if w.pty != nil && !w.closed && !w.closing && w.nativeAcpBridgeID == "" &&
+							time.Since(w.lastProcessMetadataRefresh) >= detachedProcessMetadataInterval &&
+							(w.lastActivity.After(w.lastProcessMetadataRefresh) || w.liveAgentToolForRestartLocked() != "") {
+							due = append(due, w)
+						}
+					}
+				} else if writer.handoff != nil {
+					state.Windows = writer.handoff
+				}
+				s.mu.Unlock()
+				for _, w := range due {
+					s.scheduleProcessMetadataRefresh(w)
+				}
+			}
+		}
+	}()
+}
+
+func (r windowRecovery) save(dir string) error {
+	// A native bridge can outlive an upgrade. Serialize the ownership check
+	// with publication so its old helper can never clobber the new one.
+	unlock, err := lockPushState(filepath.Join(dir, ".writer"))
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	pidPath, err := sessionPIDPath(r.Session)
+	if err != nil {
+		return err
+	}
+	if pid, err := readPIDFile(pidPath); err != nil || pid != os.Getpid() {
+		return errors.New("workspace no longer owned by this server")
+	}
+	path := filepath.Join(dir, recoveryFilename(r.Session))
+	if len(r.Windows) == 0 {
+		return removeRecoveryFile(path)
+	}
+	data, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	return writePrivateStateFile(path, ".workspace-*", data, publishRecoveryFile)
+}
+
+func readWindowRecovery(dir, filename string) (*windowRecovery, string) {
+	if dir == "" {
+		return nil, ""
+	}
+	path := filepath.Join(dir, filename)
+	const maxBytes = 4 << 20
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > maxBytes {
+		return nil, ""
+	}
+	data, err := os.ReadFile(path)
+	var r windowRecovery
+	if err != nil || json.Unmarshal(data, &r) != nil || r.Version != 1 || r.ServerID == "" ||
+		validateSessionName(r.Session) != nil || recoveryFilename(r.Session) != filename || len(r.Windows) == 0 {
+		return nil, ""
+	}
+	// Bind the user's answer to exactly the file they were offered.
+	return &r, sessionToken(string(data))
+}
+
+type recoveryPreview struct {
+	Name   string `json:"name"`
+	Active bool   `json:"active"`
+	Tool   string `json:"tool"`
+}
+
+type recoveryOffer struct {
+	Preview []recoveryPreview `json:"preview"`
+	Token   string            `json:"token"`
+	Windows int               `json:"windows"`
+	Agents  int               `json:"agents"`
+}
+
+func availableRecovery(session string) *recoveryOffer {
+	r, token := readWindowRecovery(recoveryDirectory(), recoveryFilename(session))
+	if r == nil {
+		return nil
+	}
+	if _, ownership := sessionServerOwner(session); ownership != pidOwnershipGone {
+		return nil
+	}
+	if _, err := queryRunningServerStatus(session); err == nil {
+		return nil
+	}
+	offer := &recoveryOffer{Token: token, Windows: len(r.Windows)}
+	for _, w := range r.Windows {
+		item := recoveryPreview{Name: firstNonEmptyString(cleanTerminalTitle(w.Name), "shell"), Active: w.Active}
+		if agentToolRelaunchable(w.AgentTool) {
+			offer.Agents++
+			item.Tool = w.AgentTool
+		}
+		offer.Preview = append(offer.Preview, item)
+	}
+	return offer
+}
+
+func promptForRecovery(in io.Reader, out io.Writer, session string, offer recoveryOffer) (string, error) {
+	unit := "windows"
+	if offer.Windows == 1 {
+		unit = "window"
+	}
+	fmt.Fprintf(out, "MonkeyMux workspace %q stopped with %d %s open.\r\n", session, offer.Windows, unit)
+	preview := offer.Preview
+	if len(preview) > 4 {
+		preview = slices.Clone(preview[:4])
+		for _, w := range offer.Preview[4:] {
+			if w.Active {
+				preview[3] = w
+				break
+			}
+		}
+	}
+	reader := bufio.NewReader(in)
+	for {
+		for _, window := range preview {
+			label := ""
+			if window.Active {
+				label = " (last active)"
+			}
+			fmt.Fprintf(out, "  %q%s\r\n", window.Name, label)
+		}
+		if more := offer.Windows - len(preview); more > 0 {
+			fmt.Fprintf(out, "  + %d more (type all to see every window)\r\n", more)
+		}
+		fmt.Fprint(out, "Restore windows in their last directories")
+		if offer.Agents > 0 {
+			fmt.Fprint(out, " and restart supported CLI agents")
+		}
+		fmt.Fprint(out, "? [y/N] ")
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			return "", err
+		}
+		switch strings.ToLower(strings.TrimSpace(line)) {
+		case "all":
+			preview = offer.Preview
+		case "y", "yes":
+			return "restore-" + offer.Token, nil
+		case "", "n", "no":
+			return "fresh-" + offer.Token, nil
+		default:
+			fmt.Fprint(out, "Please enter y, n or all.\r\n")
+		}
+	}
+}
+
+// Called under the session startup lock, only after ruling out a live owner.
+func resolveRecovery(session, choice string) (*serverRestore, error) {
+	r, token := readWindowRecovery(recoveryDirectory(), recoveryFilename(session))
+	if choice == "" {
+		if r == nil {
+			return nil, nil
+		}
+		// A quiet attach can follow a timed-out SSH probe or a helper that
+		// died between the probe and the attach. Don't erase its checkpoint.
+		return nil, errors.New("saved MonkeyMux windows need a decision; attach interactively or use recovery-info")
+	}
+	if r != nil {
+		switch choice {
+		case "restore-" + token:
+			return r.restore(), nil
+		case "fresh-" + token:
+			return nil, nil
+		}
+	}
+	return nil, errors.New("saved MonkeyMux windows changed; attach again to review them")
+}
+
+// With no live sessions, bare interactive "monkeymux" also finds named
+// workspaces. Keep list-workspaces and --existing strictly live-only.
+func savedSessions() []runningSessionInfo {
+	dir := recoveryDirectory()
+	entries, _ := os.ReadDir(dir)
+	var sessions []runningSessionInfo
+	for _, entry := range entries {
+		if !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		r, _ := readWindowRecovery(dir, entry.Name())
+		if r == nil {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		sessions = append(sessions, runningSessionInfo{
+			name: r.Session, savedWindowCount: len(r.Windows), lastActive: info.ModTime().Unix(),
+		})
+	}
+	return sessions
+}
