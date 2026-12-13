@@ -11,6 +11,7 @@ import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/data/database/database.dart';
+import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_peer.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
@@ -147,6 +148,7 @@ void main() {
       late LocalNotificationService service;
       late AcpSessionKey key;
       late _Agent agent;
+      late DateTime now;
       late List<Map<Object?, Object?>> shown;
       late List<AcpNotificationPayload> opened;
       late List<MethodCall> updates;
@@ -218,7 +220,9 @@ void main() {
           transportFactory: (host, _, _, {required takeOver}) =>
               host == 7 ? agent : _Agent(),
         );
+        now = DateTime.now();
         manager = AcpSessionManager(
+          clock: () => now,
           connector: connector,
           recentSessions: AcpRecentSessionsService(SettingsService(database)),
           isProUnlocked: () => allowSecondChat,
@@ -460,6 +464,25 @@ void main() {
         await tap('acp.reply', input: 'yes');
         expect(agent.replyCount, 0);
       });
+
+      for (final (caseName, prompt) in [
+        (
+          'deployment context',
+          'Which environment should I deploy to for the project?',
+        ),
+        ('deployment verb', 'Which project should I deploy to?'),
+        ('trailing verb', 'Which store should I build?'),
+        ('leading verb', 'How should I build the store?'),
+        ('secondary subject', 'Which store do you prefer for this project?'),
+      ]) {
+        test('$caseName cannot unlock a direct answer', () async {
+          await question(message: prompt);
+          expect(shown.single[android ? 'question' : 'body'] == prompt, isTrue);
+          expectButtons(AcpNotificationButtons.review);
+          await tap('acp.reply', input: 'blue');
+          expect(agent.replyCount, 0);
+        });
+      }
 
       test('only a complete plain question may be displayed', () async {
         for (final text in [
@@ -795,6 +818,46 @@ void main() {
         expect(agent.replyCount, 2);
         expect(agent.methods, isNot(contains('session/prompt')));
       });
+
+      test(
+        'a delayed receipt places the reply at send time before later output',
+        () async {
+          void output(String text) => agent.notify('session/update', {
+            'sessionId': key.acpSessionId,
+            'update': {
+              'sessionUpdate': 'agent_message_chunk',
+              'messageId': 'same-message',
+              'content': {'type': 'text', 'text': text},
+            },
+          });
+          output('Before');
+          await question();
+          agent.holdReceipt = true;
+          final sent = now;
+          await tap('acp.reply', input: 'blue');
+          now = now.add(const Duration(seconds: 7));
+          output('After');
+          await pumpAcpEventLoop();
+          expect(answers(key), isEmpty);
+          agent.receipt!();
+          await pumpAcpEventLoop();
+          final chat = manager.state.byKeyValue(key.value)!;
+          final entries = chat.timeline.entries;
+          expect(entries, hasLength(3));
+          expect((entries[1] as AcpQuestionResponseEntry).sentAt, sent);
+          expect(
+            entries.whereType<AcpMessageEntry>().map(
+              (m) => (m.content.single as AcpTextContent).text,
+            ),
+            ['Before', 'After'],
+          );
+          expect(
+            entries.map((entry) => entry.order),
+            orderedEquals(entries.map((entry) => entry.order).toList()..sort()),
+          );
+          expect(agent.replyCount, 1);
+        },
+      );
 
       for (final failure in ['refusal', 'lost receipt', 'unconfirmed']) {
         test('no response history after $failure', () async {

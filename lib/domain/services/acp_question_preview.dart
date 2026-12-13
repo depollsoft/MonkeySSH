@@ -205,11 +205,25 @@ AcpQuestionPreview? acpQuestionPreview(AcpPendingClientRequest? pending) {
       !raw.containsKey('title') &&
       !raw.containsKey('description') &&
       form.message.split(' ').length > 2 &&
-      _replySubject.hasMatch(form.message);
+      _canReplyToPrompt(form.message);
   return (question: form.message, canReply: direct);
 }
 
-// Short prompts and deployment decisions need the rest of the conversation.
+// Only the primary subject can qualify a reply. Context appended after
+// "for", "on" or "in" must not upgrade a review-only decision.
+bool _canReplyToPrompt(String prompt) {
+  if (_deployment.hasMatch(prompt)) return false;
+  // In "How should I build the store?" the subject follows the verb.
+  // In "Which store should I build?" it precedes it.
+  final primary = _verbFirst.hasMatch(prompt)
+      ? prompt.split(' ').last
+      : prompt.split(_context).first;
+  return _replySubject.hasMatch(primary);
+}
+
+final _deployment = RegExp(r'\b(deploy|deployment|environment|migration)\b');
+final _verbFirst = RegExp('^(?:How|What|Where|When) (?:should|can|do) ');
+final _context = RegExp(' (?:for|on|in|should|do|would) ');
 final _replySubject = RegExp(
   r'\b(branch|color|colour|theme|project|feature|page|button|style|language|framework|library|approach|version|format|title|design|layout|size|test|tests|section|heading|release|milestone|task|priority|platform|component|module|package|summary|documentation|interface|screen|font|spacing|icon|draft|build|rama|nombre|tema|branche|couleur)\b',
 );

@@ -2009,6 +2009,39 @@ void registerDomainModelsAcpTimelineTests() {
         );
       });
 
+      test('out-of-order receipts preserve submission order and belong to one history', () {
+        final timeline = AcpTimelineBuilder();
+        final first = timeline.prepareQuestionReply();
+        timeline
+          ..markQuestionSent(first)
+          ..apply(_chunk('agent_message_chunk', 'Middle', messageId: 'm'));
+        final second = timeline.prepareQuestionReply();
+        timeline
+          ..markQuestionSent(second)
+          ..apply(_chunk('agent_message_chunk', 'After', messageId: 'm'));
+        const answers = [
+          (question: 'Which theme?', answer: 'Light', note: null),
+        ];
+        final unrelated = AcpTimelineBuilder()
+          ..appendQuestionResponse(answers, position: first);
+        expect(unrelated.snapshot().entries, isEmpty);
+        timeline
+          ..appendQuestionResponse(answers, position: second)
+          ..appendQuestionResponse(answers, position: first)
+          ..appendQuestionResponse(answers, position: first)
+          ..apply(_chunk('agent_message_chunk', ' more', messageId: 'm'));
+        final entries = timeline.snapshot().entries;
+        expect(entries.map((entry) => entry.order), [0, 1, 2, 3]);
+        expect(entries.whereType<AcpQuestionResponseEntry>(), hasLength(2));
+        expect(
+          (entries.last as AcpMessageEntry).content
+              .whereType<AcpTextContent>()
+              .map((block) => block.text)
+              .join(),
+          'After more',
+        );
+      });
+
       test(
         'editing a message before an answer leaves the next chunk after it',
         () {

@@ -1869,6 +1869,9 @@ class AcpSessionManager {
     if (owner == null || !identical(owner, controller)) return false;
     final attachment = controller.attachment;
     final submitted = AcpJson.immutableObject(content);
+    owner._applyReceivedSessionUpdates();
+    final timeline = owner._loadingTimelineBuilder ?? owner._timelineBuilder;
+    final position = timeline.prepareQuestionReply();
     if (!attachment.client.connection.tryRespondImmediately(
       pending.request,
       {'action': 'accept', 'content': submitted},
@@ -1881,12 +1884,13 @@ class AcpSessionManager {
             owner.state.key == key &&
             owner._holdsAttachment &&
             attachment.isTransportConnected) {
-          owner._recordFormResponse(form, submitted);
+          owner._recordFormResponse(form, submitted, position: position);
         }
       },
     )) {
       return false;
     }
+    timeline.markQuestionSent(position);
     final registry = attachment.capabilityService!.registry;
     if (identical(registry.forDecision(pending.decisionKey), pending)) {
       registry.remove(pending.id);
@@ -11875,11 +11879,16 @@ class _SessionController {
     }
   }
 
-  void _recordFormResponse(AcpFormElicitation form, AcpJsonMap submitted) {
+  void _recordFormResponse(
+    AcpFormElicitation form,
+    AcpJsonMap submitted, {
+    AcpQuestionPosition? position,
+  }) {
     _recordQuestionResponse(
       form.scope.sessionId,
       AcpElicitationQuestionnaire.of(form).answers(submitted),
       toolCallId: form.scope.toolCallId,
+      position: position,
     );
   }
 
@@ -11899,6 +11908,7 @@ class _SessionController {
     List<AcpQuestionAnswer> answers, {
     String? toolCallId,
     String? parentToolCallId,
+    AcpQuestionPosition? position,
   }) {
     if (_disposed ||
         answers.isEmpty ||
@@ -11907,10 +11917,11 @@ class _SessionController {
     }
     final child = sessionId == null ? null : _childScope(sessionId);
     _applyReceivedSessionUpdates();
-    final sentAt = _clock();
+    final sentAt = position?.sentAt ?? _clock();
     void append(AcpTimelineBuilder timeline) => timeline.appendQuestionResponse(
       answers,
       sentAt: sentAt,
+      position: position,
       childSessionId: child,
       toolCallId: toolCallId,
       parentToolCallId: parentToolCallId,
@@ -11919,7 +11930,9 @@ class _SessionController {
     append(_loadingTimelineBuilder ?? _timelineBuilder);
     _update(
       (s) => s.copyWith(
-        lastActivityAt: sentAt,
+        lastActivityAt: position != null && s.lastActivityAt.isAfter(sentAt)
+            ? s.lastActivityAt
+            : sentAt,
         timeline: _timelineBuilder.snapshot(),
       ),
     );

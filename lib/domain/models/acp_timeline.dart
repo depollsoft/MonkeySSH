@@ -1656,6 +1656,18 @@ final class _DisplacedRemoteUserEcho {
   int get retainedBytes => binding.retainedBytes + (partialEcho?.bytes ?? 0);
 }
 
+/// A content-free position for a synchronous submission awaiting confirmation.
+final class AcpQuestionPosition {
+  AcpQuestionPosition._(this._source, this._order, this.sentAt);
+
+  final Object _source;
+  final int _order;
+  bool _pending = false;
+
+  /// Local send time, independent of when the receipt arrives.
+  final DateTime sentAt;
+}
+
 /// Incrementally builds an [AcpTimeline] from streamed ACP session updates.
 ///
 /// The builder groups user/agent/thought content chunks by message identifier
@@ -1687,6 +1699,7 @@ class AcpTimelineBuilder {
   int _nextOrder = 0;
   // Avoid scanning the history for local answers during ordinary replays.
   int _lastResponseOrder = -1;
+  int _lastSubmittedReplyOrder = -1;
   int _nextActivityUpdateSequence = 0;
   int _legacyPlanUpdateSequence = 0;
   final _openMessages = <String?, ({int index, int order, bool plain})>{};
@@ -1807,6 +1820,22 @@ class AcpTimelineBuilder {
     return messageId;
   }
 
+  /// Capture the insertion point without changing the transcript on refusal.
+  AcpQuestionPosition prepareQuestionReply() =>
+      AcpQuestionPosition._(_source, _nextOrder, _clock());
+
+  /// A synchronous write succeeded. Keep subsequent root output separate
+  /// even if the provider reuses a message ID before the receipt arrives.
+  /// There is no visible entry until [appendQuestionResponse] confirms it.
+  void markQuestionSent(AcpQuestionPosition position) {
+    if (!identical(position._source, _source) ||
+        position._order != _nextOrder) {
+      return;
+    }
+    position._pending = true;
+    _lastSubmittedReplyOrder = _nextOrder++;
+  }
+
   /// Records a delivered reply between the agent's preceding and following
   /// output. The prompt queue and the current turn are unaffected.
   void appendQuestionResponse(
@@ -1815,8 +1844,13 @@ class AcpTimelineBuilder {
     String? toolCallId,
     String? parentToolCallId,
     DateTime? sentAt,
+    AcpQuestionPosition? position,
   }) {
     if (answers.isEmpty) return;
+    if (position != null) {
+      if (!position._pending || !identical(position._source, _source)) return;
+      position._pending = false;
+    }
     // A legacy subagent shares the root session. The agent can name its
     // parent on the initial tool call and omit it on the question itself.
     var parent = parentToolCallId;
@@ -1826,23 +1860,34 @@ class AcpTimelineBuilder {
       parent ??= (_entries[index] as AcpToolCallEntry).parentToolCallId;
     }
     final entry = AcpQuestionResponseEntry(
-      order: _nextOrder++,
+      order: position?._order ?? _nextOrder++,
       answers: answers,
       toolCallId: toolCallId,
       parentToolCallId: parent,
-      sentAt: sentAt ?? _clock(),
+      sentAt: position?.sentAt ?? sentAt ?? _clock(),
     );
     final bytes = approximateTimelineEntryBytes(entry);
     if (bytes > _limits.maxEntryBytes) {
       _overflowed = true;
       return;
     }
-    _entries.add(entry);
+    if (position != null &&
+        _entries.isNotEmpty &&
+        _entries.last.order > entry.order) {
+      final index = _entries.lastIndexWhere(
+        (prior) => prior.order < entry.order,
+      );
+      _entries.insert(index + 1, entry);
+      _rebuildIndexes();
+    } else {
+      _entries.add(entry);
+    }
     _totalBytes += bytes;
-    _lastResponseOrder = entry.order;
+    _lastResponseOrder = math.max(_lastResponseOrder, entry.order);
     if (_openMessages[childSessionId] case final open?
-        when (_entries[open.index] as AcpMessageEntry).parentToolCallId ==
-            parent) {
+        when open.order < entry.order &&
+            (_entries[open.index] as AcpMessageEntry).parentToolCallId ==
+                parent) {
       _openMessages.remove(childSessionId);
     }
     _enforceLimits();
@@ -2995,6 +3040,9 @@ class AcpTimelineBuilder {
     if (tail != null) {
       final open = _entries[tail.index];
       if (open is AcpMessageEntry &&
+          (open.order > _lastSubmittedReplyOrder ||
+              open.parentToolCallId != null ||
+              role == AcpMessageRole.user) &&
           open.role == role &&
           open.messageId == messageId &&
           ((messageId != null &&
@@ -3046,7 +3094,12 @@ class AcpTimelineBuilder {
             (entry.parentToolCallId == parentToolCallId ||
                 (parentToolCallId == null &&
                     acpChildSessionId(entry.parentToolCallId) == null))) {
-          if (crossedLocalPrompt && entry.parentToolCallId == null) break;
+          if (entry.parentToolCallId == null &&
+              (crossedLocalPrompt ||
+                  entry.order < _lastSubmittedReplyOrder &&
+                      role != AcpMessageRole.user)) {
+            break;
+          }
           if (answered?.contains(entry.parentToolCallId) ?? false) {
             // The continuation still belongs to the same legacy subagent
             // when it omits its parent after the user's answer.
