@@ -324,15 +324,16 @@ AgentActivitySummary summarizeAgentActivity({
           ? !localRefs.contains(owner)
           : unknownFork || local.isEmpty || candidates.isNotEmpty;
       if (outstanding && (owner != null || missing > 0)) {
-        final target = owner != null
-            ? byRef[owner]
-            : unknownFork
-            ? null
-            : candidates.values.singleOrNull;
-        addRemote(target, pending: owner == null ? missing : 1);
+        // A setup session alone cannot establish ownership, even when
+        // it is the only known fork. Keep unowned requests anonymous.
+        if (owner == null) {
+          addRemote(null, pending: missing);
+          continue;
+        }
+        addRemote(byRef[owner], pending: 1);
         // A known waiting fork cannot also be running, but independent
         // busy references on the same bridge are still useful.
-        if (owner == null || busy == null || busy.isEmpty) continue;
+        if (busy == null || busy.isEmpty) continue;
         localRefs.add(owner);
       }
     }

@@ -224,6 +224,35 @@ void registerDomainServicesAcpSessionManagerSubagentTests() {
     );
 
     test(
+      'repeated live root running reports renew work, replay does not',
+      () async {
+        var now = DateTime.utc(2026);
+        final (:manager, :wire, connector: _) = build(clock: () => now);
+        final key = await start(manager);
+        final transport = wire(key.bridgeId);
+        DateTime observed() =>
+            manager.state.byKeyValue(key.value)!.workObservedAt;
+        Future<void> running({required bool replay}) async {
+          transport
+            ..replaying = replay
+            ..notify('session/update', {
+              'sessionId': key.acpSessionId,
+              'update': {'sessionUpdate': 'state_update', 'state': 'running'},
+            });
+          await _pump();
+        }
+
+        await running(replay: false);
+        final first = observed();
+        now = now.add(const Duration(minutes: 3));
+        await running(replay: true);
+        expect(observed(), first);
+        await running(replay: false);
+        expect(observed(), now);
+      },
+    );
+
+    test(
       'only explicit live child state refreshes a blocked observation',
       () async {
         var now = DateTime.utc(2026);

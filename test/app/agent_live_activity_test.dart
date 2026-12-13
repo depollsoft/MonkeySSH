@@ -599,6 +599,28 @@ void main() {
     expect(summary, (running: 1, requests: 0, location: null));
   });
 
+  test('multiple detached decisions cannot target the setup fork', () {
+    for (final bridge in [
+      _bridge('bridge-1', primary: 'a', pending: 2, decisions: 2, owner: 'b'),
+      // Even a match only identifies the oldest decision of that kind.
+      _bridge(
+        'bridge-1',
+        primary: 'a',
+        pending: 2,
+        decisions: 2,
+        owner: 'a',
+        question: true,
+      ),
+      _bridge('bridge-1', primary: 'a', pending: 2),
+    ]) {
+      expect(_summary(bridges: [bridge]), (
+        running: 0,
+        requests: 2,
+        location: null,
+      ));
+    }
+  });
+
   test('a confirmed waiting fork leaves another busy fork running', () {
     final summary = _summary(
       sessions: [fakeAcpSession()],
@@ -713,7 +735,8 @@ void main() {
         ],
       );
       expect(sibling.requests, 1);
-      expect(Uri.parse(sibling.location!).queryParameters['s'], 'b');
+      // No owner was reported. The setup session could be an idle sibling.
+      expect(sibling.location, isNull);
     },
   );
 
@@ -1050,7 +1073,9 @@ void main() {
           connectionBridgeListerProvider.overrideWithValue((_) async {
             polls++;
             if (polls > 1) return resumed.future;
-            return [_bridge('detached', pending: 1)];
+            return [
+              _bridge('detached', pending: 1, decisions: 1, owner: 'session-1'),
+            ];
           }),
         ],
       );
@@ -1221,7 +1246,9 @@ void main() {
               .overrideWith((_) => Stream.value(const HostNotificationPrefs())),
           connectionBridgeListerProvider.overrideWithValue((_) async {
             polls++;
-            return [_bridge('other', pending: 1)];
+            return [
+              _bridge('other', pending: 1, decisions: 1, owner: 'session-1'),
+            ];
           }),
         ],
       );
@@ -1238,6 +1265,7 @@ void main() {
       await tester.pump(Duration.zero);
       final initial = subscription.read();
       expect(initial.summary.requests, 1);
+      expect(initial.tapId, isNotNull);
       await tester.pump(const Duration(seconds: 30));
       expect(polls, 2);
       expect(subscription.read(), same(initial));
@@ -1421,7 +1449,15 @@ void main() {
                 hostNotificationPrefsProvider(1)
                     .overrideWith((_) => Stream.value(prefs)),
                 connectionBridgeListerProvider.overrideWithValue(
-                  (_) async => [_bridge('bridge-1', pending: 1)],
+                  (_) async => [
+                    _bridge(
+                      'bridge-1',
+                      pending: 1,
+                      decisions: 1,
+                      owner: 'session-1',
+                      question: true,
+                    ),
+                  ],
                 ),
               ],
             )

@@ -11324,13 +11324,14 @@ class _SessionController {
     _update(
       (s) {
         final now = _clock();
-        final liveWork =
+        final live =
             _historicalNotifications[notification] != true &&
-            !notification.isReplay &&
-            _isRootOutputNotification(notification);
+            !notification.isReplay;
         var next = s.copyWith(
           lastActivityAt: now,
-          workObservedAt: liveWork ? now : null,
+          workObservedAt: live && _isRootOutputNotification(notification)
+              ? now
+              : null,
         );
         if (update is AcpNoticeUpdate) {
           if (update.title.trim().isNotEmpty) {
@@ -11474,8 +11475,7 @@ class _SessionController {
             final previousApplied = _appliedRootExecutionState;
             _appliedRootExecutionState = state;
             final distinctTurnCompletedWithoutUsage =
-                !notification.isReplay &&
-                _historicalNotifications[notification] != true &&
+                live &&
                 state == AcpSessionExecutionState.idle &&
                 usage == null &&
                 (previousApplied == AcpSessionExecutionState.running ||
@@ -11484,6 +11484,11 @@ class _SessionController {
               _hadCompletedTurn = true;
             }
             next = next.copyWith(
+              // A repeated running report confirms the same turn even
+              // when neither its token nor background work changes.
+              workObservedAt: live && state == AcpSessionExecutionState.running
+                  ? now
+                  : null,
               lastTurnUsage: usage,
               clearLastTurnUsage: distinctTurnCompletedWithoutUsage,
               v2BackgroundWork: background == null
