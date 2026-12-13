@@ -249,6 +249,48 @@ void registerWidgetConnectionPreviewSnippetTests() {
       );
     });
 
+    testWidgets(
+      'narrow Home wraps the full scaled waiting status inside the card',
+      (tester) async {
+        final entry = buildConnectionPreviewStackEntry(
+          connectionId: 4,
+          state: SshConnectionState.connected,
+          brightness: Brightness.dark,
+          themeSettings: const TerminalThemeSettings(
+            lightThemeId: TerminalThemes.defaultLightThemeId,
+            darkThemeId: TerminalThemes.defaultDarkThemeId,
+          ),
+          availableThemes: TerminalThemes.all,
+        );
+        await tester.pumpWidget(
+          MaterialApp(
+            home: MediaQuery(
+              data: const MediaQueryData(textScaler: TextScaler.linear(1.45)),
+              child: Scaffold(
+                body: SizedBox(
+                  width: 260,
+                  child: ConnectionPreviewStack(entries: [entry]),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        final status = find.text('Waiting for terminal output…');
+        final paragraph = tester.renderObject<RenderParagraph>(status);
+        final lines = paragraph.getBoxesForSelection(
+          TextSelection(baseOffset: 0, extentOffset: entry.body.length),
+        );
+        expect(lines.last.top, greaterThan(lines.first.top));
+        for (final line in lines) {
+          expect(line.right, lessThanOrEqualTo(paragraph.size.width));
+          expect(line.bottom, lessThanOrEqualTo(paragraph.size.height));
+        }
+        expect(paragraph.didExceedMaxLines, isFalse);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
     testWidgets('renders extra rows in stacked previews', (tester) async {
       final preview = previewLines(19);
 

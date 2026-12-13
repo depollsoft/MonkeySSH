@@ -753,15 +753,19 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
         onDestinationSelected: (tab) =>
             setState(() => _selectedIndex = indexes[tab]),
         labelBehavior: NavigationDestinationLabelBehavior.alwaysShow,
-        // Leave room when a destination wraps at larger system type sizes.
-        height:
-            65 + max(0, MediaQuery.textScalerOf(context).scale(12) - 12) * 4,
+        height: 65,
         destinations: [
           for (final index in indexes)
-            NavigationDestination(
-              icon: Icon(_homeTabs[index].icon),
-              selectedIcon: Icon(_homeTabs[index].selectedIcon),
-              label: _homeTabs[index].label,
+            // Keep icons aligned on narrow screens. The destination retains
+            // its full name for semantics and the long-press tooltip.
+            DefaultTextStyle.merge(
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              child: NavigationDestination(
+                icon: Icon(_homeTabs[index].icon),
+                selectedIcon: Icon(_homeTabs[index].selectedIcon),
+                label: _homeTabs[index].label,
+              ),
             ),
         ],
       ),

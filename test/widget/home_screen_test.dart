@@ -5,6 +5,7 @@ import 'dart:ui' show DisplayFeature, DisplayFeatureState, DisplayFeatureType;
 
 import 'package:drift/native.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -681,6 +682,68 @@ void main() {
         ..devicePixelRatio = 1;
       addTearDown(tester.view.reset);
     }
+
+    testWidgets('narrow Home keeps large tab labels on one accessible line', (
+      tester,
+    ) async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      const size = Size(320, 740);
+      useViewSize(tester, size);
+      // Ahem makes every glyph a full em wide, including the panel headings.
+      await tester.runAsync(() async {
+        for (final (name, file) in const [
+          ('JetBrains Mono', 'JetBrainsMono'),
+          ('Inter', 'Inter'),
+        ]) {
+          final loader = FontLoader(name)
+            ..addFont(rootBundle.load('assets/fonts/$file.ttf'));
+          await loader.load();
+        }
+      });
+      await tester.pumpWidget(
+        buildMobileHomeScreen(
+          db: db,
+          size: size,
+          child: MaterialApp(theme: FluttyTheme.dark, home: const HomeScreen()),
+          mediaQueryData: const MediaQueryData(
+            textScaler: TextScaler.linear(1.45),
+          ),
+          overrides: [
+            activeSessionsProvider.overrideWith(
+              _TestActiveSessionsNotifier.new,
+            ),
+            allHostsProvider.overrideWith(
+              (ref) => Stream.value(const <Host>[]),
+            ),
+          ],
+        ),
+      );
+      await tester.pump();
+
+      final bar = find.byType(NavigationBar);
+      final label = find.descendant(
+        of: bar,
+        matching: find.text('Connections'),
+      );
+      final target = findTooltip('Connections');
+      void checkLabel() {
+        final paragraph = tester.renderObject<RenderParagraph>(label);
+        expect(paragraph.maxLines, 1);
+        expect(paragraph.didExceedMaxLines, isTrue);
+        expect(paragraph.overflow, TextOverflow.ellipsis);
+        expect(paragraph.textScaler.scale(12), greaterThan(12));
+        expect(tester.getSemantics(label).label, contains('Connections'));
+        expect(tester.getSize(target).shortestSide, greaterThanOrEqualTo(48));
+      }
+
+      checkLabel();
+      await tester.tap(target);
+      await tester.pumpAndSettle();
+      expect(tester.widget<NavigationBar>(bar).selectedIndex, 1);
+      checkLabel();
+      expect(tester.takeException(), isNull);
+    });
 
     testWidgets('keeps rows clear of a side status bar strip', (tester) async {
       final db = AppDatabase.forTesting(NativeDatabase.memory());

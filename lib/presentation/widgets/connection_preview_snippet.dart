@@ -145,13 +145,12 @@ ConnectionPreviewStackEntry buildConnectionPreviewStackEntry({
   if ((shellStatusLabel ?? '').isNotEmpty) {
     metadataSegments.add(shellStatusLabel!);
   }
-  final body = resolvedPreview == null || resolvedPreview.isEmpty
-      ? fallbackConnectionPreviewStatus(state)
-      : resolvedPreview;
+  final hasPreview = resolvedPreview != null && resolvedPreview.isNotEmpty;
 
   return ConnectionPreviewStackEntry(
     title: titleSegments.join(' • '),
-    body: body,
+    body: hasPreview ? resolvedPreview : fallbackConnectionPreviewStatus(state),
+    isStatus: !hasPreview,
     previewSnapshot: previewSnapshot,
     nativeAcpPreviewSnapshot: nativeAcpPreviewSnapshot,
     metadata: metadataSegments.isEmpty ? null : metadataSegments.join(' • '),
@@ -319,6 +318,7 @@ class ConnectionPreviewStackEntry {
   const ConnectionPreviewStackEntry({
     required this.title,
     required this.body,
+    this.isStatus = false,
     this.previewSnapshot,
     this.nativeAcpPreviewSnapshot,
     this.metadata,
@@ -330,6 +330,9 @@ class ConnectionPreviewStackEntry {
 
   /// Main preview or status text shown inside the card.
   final String body;
+
+  /// A fallback message can wrap at words. Terminal lines keep their columns.
+  final bool isStatus;
 
   /// Styled preview cell data shown inside the card, when available.
   final TerminalPreviewSnapshot? previewSnapshot;
@@ -349,6 +352,7 @@ class ConnectionPreviewStackEntry {
       other is ConnectionPreviewStackEntry &&
           other.title == title &&
           other.body == body &&
+          other.isStatus == isStatus &&
           other.previewSnapshot == previewSnapshot &&
           other.nativeAcpPreviewSnapshot == nativeAcpPreviewSnapshot &&
           other.metadata == metadata &&
@@ -358,6 +362,7 @@ class ConnectionPreviewStackEntry {
   int get hashCode => Object.hash(
     title,
     body,
+    isStatus,
     previewSnapshot,
     nativeAcpPreviewSnapshot,
     metadata,
@@ -549,6 +554,7 @@ class _ConnectionPreviewStackCard extends StatelessWidget {
                 child: entry.nativeAcpPreviewSnapshot == null
                     ? _AdaptiveTerminalPreviewText(
                         text: entry.body,
+                        isStatus: entry.isStatus,
                         styledMeasurement: styledMeasurement,
                         previewSnapshot: entry.previewSnapshot,
                         terminalTheme: entry.terminalTheme,
@@ -770,6 +776,7 @@ _StackCardLayout _measureStackPreviewCard({
     previewHeight =
         _previewTextHeight(
           text: entry.body,
+          wrapWidth: entry.isStatus ? previewTextMaxWidth : null,
           maxLines: _previewMaxLines,
           style: baseStyle.copyWith(fontSize: fontSize),
           textDirection: textDirection,
@@ -810,8 +817,10 @@ class _AdaptiveTerminalPreviewText extends StatelessWidget {
     required this.color,
     required this.maxLines,
     this.styledMeasurement,
+    this.isStatus = false,
   });
 
+  final bool isStatus;
   final String text;
   final _StyledPreviewMeasurement? styledMeasurement;
   final TerminalPreviewSnapshot? previewSnapshot;
@@ -856,8 +865,8 @@ class _AdaptiveTerminalPreviewText extends StatelessWidget {
       return Text(
         text,
         maxLines: maxLines,
-        overflow: TextOverflow.clip,
-        softWrap: false,
+        overflow: isStatus ? TextOverflow.ellipsis : TextOverflow.clip,
+        softWrap: isStatus,
         style: style.copyWith(fontSize: fontSize),
       );
     },
@@ -1259,19 +1268,29 @@ double _fitPreviewFontSize({
 
 double _previewTextHeight({
   required String text,
+  required double? wrapWidth,
   required int maxLines,
   required TextStyle style,
   required TextDirection textDirection,
   required TextScaler textScaler,
 }) {
-  final lineCount = math.max(text.split('\n').take(maxLines).length, 1);
-  final linePainter = TextPainter(
-    text: TextSpan(text: 'Hg', style: style),
+  if (wrapWidth == null) {
+    final lineCount = math.max(text.split('\n').take(maxLines).length, 1);
+    return _singleLineTextHeight(
+          style: style,
+          textDirection: textDirection,
+          textScaler: textScaler,
+        ) *
+        lineCount;
+  }
+  final painter = TextPainter(
+    text: TextSpan(text: text, style: style),
     textDirection: textDirection,
     textScaler: textScaler,
-    maxLines: 1,
-  )..layout();
-  final height = linePainter.height * lineCount;
-  linePainter.dispose();
+    maxLines: maxLines,
+  )..layout(maxWidth: wrapWidth);
+  // Include the 1px card border above and below the wrapped message.
+  final height = painter.height + 2;
+  painter.dispose();
   return height;
 }
