@@ -4518,7 +4518,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       if (!stillOwnsSession()) return false;
       setState(() {
         _isConnecting = false;
-        _error = 'Could not reconnect to the MonkeyMux session. Try again.';
+        _error = 'Could not reconnect to the MonkeyMux workspace. Try again.';
       });
       return true;
     } on Object catch (e) {
@@ -4813,8 +4813,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       _error = failedBeforeWindowState
           ? null
           : reconnectAttempt
-          ? 'The MonkeyMux session is no longer available. Reconnect to start '
-                'the configured session.'
+          ? 'The MonkeyMux workspace is no longer available. Reconnect to '
+                'start it again.'
           : 'MonkeyMux disconnected. Reconnect to continue.';
     });
     if (!failedBeforeWindowState) {
