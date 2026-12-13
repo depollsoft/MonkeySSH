@@ -11184,7 +11184,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         if (identical(_nativeAcpWindowCancellation, cancellation)) {
           _nativeAcpWindowCancellation = null;
         }
-        _finishNativeAcpLaunch(sshSession, generation);
+        if (showNow) {
+          // No launch overlay will finish for an already visible chat.
+          // Its close may have deferred recovery until this select settled.
+          if (mounted) unawaited(_retryPendingNativeAcpCloseRecovery());
+        } else {
+          _finishNativeAcpLaunch(sshSession, generation);
+        }
       }
     }());
     return completer.future;

@@ -12185,6 +12185,8 @@ void registerTerminalScreenTests({required int partIndex}) {
       for (final scenario in [
         'cached window',
         'second tap during selection',
+        'close before selection reply',
+        'close before selection timeout',
         'selection timeout',
         'new window',
         'active window before refresh reply',
@@ -12489,6 +12491,48 @@ void registerTerminalScreenTests({required int partIndex}) {
               await _settle(tester);
               expect(visibleChat(), current.acpSessionId);
               expect(tester.state(find.byType(TerminalScreen)), same(terminal));
+              return;
+            }
+            if (scenario.startsWith('close before selection')) {
+              reload.complete(snapshot);
+              final remaining = [windows.first];
+              refresh.complete(remaining);
+              when(
+                () => mux.killWindow(
+                  session,
+                  'work',
+                  2,
+                  windowId: '@5',
+                  extraFlags: any(named: 'extraFlags'),
+                ),
+              ).thenAnswer((_) async {});
+              await tester.tap(find.byKey(const ValueKey('tmux-handle-bar')));
+              await _settle(tester);
+              await tester.tap(
+                find.descendant(
+                  of: find.byKey(const ValueKey('monkeymux-window-2')),
+                  matching: findTooltip('Close window'),
+                ),
+              );
+              await _settle(tester);
+              if (find.text('Close window?').evaluate().isNotEmpty) {
+                await tester.tap(
+                  find.widgetWithText(FilledButton, 'Close window'),
+                );
+                await _settle(tester);
+              }
+              expect(
+                manager.releasedMuxBridges,
+                contains((hostId: host.id, bridgeId: bridge)),
+              );
+              if (scenario == 'close before selection timeout') {
+                selection.completeError(TimeoutException('no reply'));
+              } else {
+                selection.complete();
+              }
+              await _settle(tester);
+              expect(visibleChat(), current.acpSessionId);
+              expect(session.activeNativeAcpSessionKey, current);
               return;
             }
             if (scenario == 'selection timeout') {
