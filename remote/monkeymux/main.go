@@ -6899,6 +6899,13 @@ func (s *muxServer) handleWindowOutputForWindow(target *muxWindow, windowID stri
 		window.lastBroadcast = now
 	}
 	if shouldWrite {
+		// A visibility change can pause the primary before the resize
+		// handoff publishes its successor. Route this read using the
+		// parser state under mu, even during that transition.
+		owner := s.terminalOwnerLocked(s.primaryAttachClientLocked())
+		if owner != nil {
+			attach = owner.conn
+		}
 		hadQueryCarry := len(window.secondaryQueryCarry) > 0
 		var queryCarry []byte
 		if hadQueryCarry {
@@ -6915,8 +6922,7 @@ func (s *muxServer) handleWindowOutputForWindow(target *muxWindow, windowID stri
 				queryPrimaryMissing = true
 			}
 		}
-		primary := s.primaryAttachClientLocked()
-		paused := primary != nil && s.hiddenClientIDs[primary.id].paused
+		paused := owner != nil && s.hiddenClientIDs[owner.id].paused
 		buildSecondary := paused || s.attachCountLocked() > 1 || window.redrawForwardingPaused
 		var hasQuery bool
 		secondaryForwarded, hasQuery = window.secondaryAttachOutputForLocked(forwarded, buildSecondary)
@@ -6936,7 +6942,6 @@ func (s *muxServer) handleWindowOutputForWindow(target *muxWindow, windowID stri
 		if queryPrimaryMissing && !window.redrawForwardingPaused {
 			forwarded = append(queryCarry, forwarded...)
 		} else if queryPrimaryMissing {
-			attach = s.attachConn
 			window.redrawForwardingPrimaryConn = attach
 			window.redrawForwardingPrimaryNeedsFailover = true
 		} else if window.redrawForwardingPaused &&

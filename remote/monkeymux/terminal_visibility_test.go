@@ -85,26 +85,56 @@ func TestChatYieldsTerminalQueriesAndSize(t *testing.T) {
 	}
 }
 
-func TestSplitQueryAcrossChatResume(t *testing.T) {
+func TestSplitQueryWhileChatYieldsPrimary(t *testing.T) {
 	t.Parallel()
 	s, _, _, phone := newVisibilityTestServer(t)
 	tablet := &recordingConn{}
 	registerTestAttachClient(t, s, tablet, "tablet", s.width, s.height)
-	for _, id := range []string{"tablet", "phone"} {
-		s.handleControlRequest(newControlClient(nil), controlMessage{
-			Type: "client_visibility", ClientID: id, Hidden: true, ParsingPaused: true,
-		})
-	}
-	s.handleWindowOutput("@1", []byte("before\x1b[1"))
-	setClientVisibility(s, "phone", false)
-	s.handleWindowOutput("@1", []byte("4"))
-	s.handleWindowOutput("@1", []byte("tafter"))
+	s.handleWindowOutput("@1", []byte("\x1b[1"))
 	waitForTestAttachWrites(t, s)
-	if got := phone.String(); got != "before\x1b[14tafter" {
-		t.Fatalf("resumed terminal received %q, want one complete query", got)
+	// Visibility has been recorded under mu, but the viewport handoff
+	// under resizeMu has not yet published the phone as primary.
+	s.mu.Lock()
+	s.hiddenClientIDs = map[string]hiddenClientState{"tablet": {paused: true}}
+	s.mu.Unlock()
+	s.handleWindowOutput("@1", []byte("4t"))
+	waitForTestAttachWrites(t, s)
+	if got := phone.String(); got != "\x1b[14t" {
+		t.Fatalf("visible phone received %q during handoff, want one complete query", got)
 	}
-	if got := tablet.String(); got != "beforeafter" {
-		t.Fatalf("paused client received %q, want ordinary output only", got)
+	if got := tablet.String(); got != "\x1b[1" {
+		t.Fatalf("tablet received %q, want only the prefix it received before pausing", got)
+	}
+}
+
+func TestSplitQueryAcrossChatResume(t *testing.T) {
+	t.Parallel()
+	for _, clients := range []string{"one", "two"} {
+		t.Run(clients, func(t *testing.T) {
+			s, _, _, phone := newVisibilityTestServer(t)
+			tablet := &recordingConn{}
+			ids := []string{"phone"}
+			if clients == "two" {
+				registerTestAttachClient(t, s, tablet, "tablet", s.width, s.height)
+				ids = append(ids, "tablet")
+			}
+			for _, id := range ids {
+				s.handleControlRequest(newControlClient(nil), controlMessage{
+					Type: "client_visibility", ClientID: id, Hidden: true, ParsingPaused: true,
+				})
+			}
+			s.handleWindowOutput("@1", []byte("before\x1b[1"))
+			setClientVisibility(s, "phone", false)
+			s.handleWindowOutput("@1", []byte("4"))
+			s.handleWindowOutput("@1", []byte("tafter"))
+			waitForTestAttachWrites(t, s)
+			if got := phone.String(); got != "before\x1b[14tafter" {
+				t.Fatalf("resumed terminal received %q, want one complete query", got)
+			}
+			if got := tablet.String(); clients == "two" && got != "beforeafter" {
+				t.Fatalf("paused client received %q, want ordinary output only", got)
+			}
+		})
 	}
 }
 
