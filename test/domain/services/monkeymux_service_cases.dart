@@ -3561,7 +3561,7 @@ exit 17
       const installation = MonkeyMuxInstallation(
         executablePath: '/tmp/monkey mux',
         platform: 'linux-amd64',
-        version: '0.1.313',
+        version: '0.1.314',
       );
 
       test('probes only new helpers and ignores profile output', () async {

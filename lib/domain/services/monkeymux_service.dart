@@ -2859,7 +2859,7 @@ class MonkeyMuxService
     String sessionName,
   ) async {
     final version = _parseMonkeyMuxSemver(installation.version);
-    if (version == null || _compareMonkeyMuxSemver(version, (0, 1, 313)) < 0) {
+    if (version == null || _compareMonkeyMuxSemver(version, (0, 1, 314)) < 0) {
       return null;
     }
     final windows = installation.isWindows;

@@ -195,13 +195,13 @@ func (r windowRecovery) save(dir string) error {
 	}
 	path := filepath.Join(dir, recoveryFilename(r.Session))
 	if len(r.Windows) == 0 {
-		return os.Remove(path)
+		return removeRecoveryFile(path)
 	}
 	data, err := json.Marshal(r)
 	if err != nil {
 		return err
 	}
-	return writePrivateStateFile(path, ".workspace-*", data)
+	return writePrivateStateFile(path, ".workspace-*", data, publishRecoveryFile)
 }
 
 func readWindowRecovery(dir, filename string) (*windowRecovery, string) {
@@ -265,7 +265,7 @@ func promptForRecovery(in io.Reader, out io.Writer, session string, offer recove
 	if offer.Windows == 1 {
 		unit = "window"
 	}
-	fmt.Fprintf(out, "MonkeyMux session %q stopped with %d %s open.\r\n", session, offer.Windows, unit)
+	fmt.Fprintf(out, "MonkeyMux workspace %q stopped with %d %s open.\r\n", session, offer.Windows, unit)
 	preview := offer.Preview
 	if len(preview) > 4 {
 		preview = slices.Clone(preview[:4])
@@ -333,7 +333,7 @@ func resolveRecovery(session, choice string) (*serverRestore, error) {
 }
 
 // With no live sessions, bare interactive "monkeymux" also finds named
-// workspaces. Keep list-sessions and --existing strictly live-only.
+// workspaces. Keep list-workspaces and --existing strictly live-only.
 func savedSessions() []runningSessionInfo {
 	dir := recoveryDirectory()
 	entries, _ := os.ReadDir(dir)

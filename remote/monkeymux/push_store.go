@@ -546,10 +546,10 @@ func writePushStateFile(path string, state pushStateFile) error {
 	if err != nil {
 		return err
 	}
-	return writePrivateStateFile(path, ".push-devices-*.json", data)
+	return writePrivateStateFile(path, ".push-devices-*.json", data, os.Rename)
 }
 
-func writePrivateStateFile(path, pattern string, data []byte) error {
+func writePrivateStateFile(path, pattern string, data []byte, publish func(string, string) error) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, pushStateDirMode); err != nil {
 		return err
@@ -576,5 +576,5 @@ func writePrivateStateFile(path, pattern string, data []byte) error {
 	if err := temp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tempPath, path)
+	return publish(tempPath, path)
 }

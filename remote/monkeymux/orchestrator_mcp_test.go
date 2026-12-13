@@ -131,17 +131,63 @@ func TestOrchestratorMcpServerProtocol(t *testing.T) {
 			t.Fatalf("duplicate tool name %q", tool.Name)
 		}
 		descriptions[tool.Name] = tool.Description
+		props := tool.InputSchema["properties"].(map[string]any)
+		if props["session"] != nil || props["create_session"] != nil {
+			t.Errorf("%s advertises a legacy workspace parameter", tool.Name)
+		}
+		switch tool.Name {
+		case "list_workspaces", "list_available_agents", "list_recent_sessions":
+		default:
+			if props["workspace"] == nil {
+				t.Errorf("%s lacks workspace parameter", tool.Name)
+			}
+		}
+		switch tool.Name {
+		case "create_workspace", "kill_workspace":
+			if required := tool.InputSchema["required"].([]any); len(required) != 1 || required[0] != "workspace" {
+				t.Errorf("%s must require workspace, got %v", tool.Name, required)
+			}
+		case "create_window":
+			if props["create_workspace"] == nil || props["resume_session"] == nil || props["continue_last"] == nil {
+				t.Errorf("unexpected create_window properties: %v", props)
+			}
+		}
 		if tool.InputSchema["type"] != "object" {
 			t.Fatalf("tool %q missing object inputSchema", tool.Name)
 		}
 	}
+	for _, name := range []string{"list_workspaces", "create_workspace", "kill_workspace", "list_recent_sessions"} {
+		if descriptions[name] == "" {
+			t.Errorf("missing tool %s", name)
+		}
+	}
+	for _, name := range []string{"list_sessions", "create_session", "kill_session"} {
+		if _, ok := descriptions[name]; ok {
+			t.Errorf("legacy tool %s is still advertised", name)
+		}
+		send(fmt.Sprintf(`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":%q,"arguments":{}}}`, name))
+		if resp := readResp(); resp["error"] == nil {
+			t.Errorf("legacy tool %s still resolves: %v", name, resp)
+		}
+	}
 	for source, guidance := range map[string]string{
-		"initialize":     initResult.Instructions,
-		"create_window":  descriptions["create_window"],
-		"create_session": descriptions["create_session"],
+		"initialize":       initResult.Instructions,
+		"create_window":    descriptions["create_window"],
+		"create_workspace": descriptions["create_workspace"],
 	} {
+		if !strings.Contains(guidance, "new session") || !strings.Contains(guidance, "`create_window`") ||
+			!strings.Contains(guidance, "current workspace") {
+			t.Errorf("%s lacks new session guidance: %q", source, guidance)
+		}
+		if source == "create_workspace" {
+			if strings.Contains(guidance, "Omit `workspace`") {
+				t.Error("create_workspace tells callers to omit its required argument")
+			}
+		} else if !strings.Contains(guidance, "explicit request for a new window") {
+			t.Errorf("%s does not distinguish a new session from delegation", source)
+		}
 		first, rest, _ := strings.Cut(guidance, "MonkeySSH Agent Handoff")
-		handoff, last, _ := strings.Cut(rest, "separate MonkeyMux window or session")
+		handoff, last, _ := strings.Cut(rest, "separate MonkeyMux window or workspace")
 		if !strings.Contains(first, "prefer your own subagents") ||
 			!strings.Contains(handoff, "Antigravity (`agy`) for Gemini") ||
 			!strings.Contains(handoff, "Claude Code for Claude") ||
@@ -219,7 +265,7 @@ func TestOrchestratorAgentLaunchMcpInjection(t *testing.T) {
 	exe := filepath.Join(t.TempDir(), "monkeymux")
 	env := []string{
 		"A=1",
-		orchestratorSessionEnvVar + "=work",
+		orchestratorWorkspaceEnvVar + "=work",
 		orchestratorSocketEnvVar + "=/tmp/monkeymux-test.sock",
 		orchestratorWindowTokenEnvVar + "=tok123",
 	}
@@ -253,6 +299,9 @@ func TestOrchestratorAgentLaunchMcpInjection(t *testing.T) {
 	entry := claudeMcp.McpServers[orchestratorMcpServerName]
 	if entry.Type != "stdio" || entry.Command != exe || len(entry.Args) == 0 || entry.Args[0] != "mcp" {
 		t.Fatalf("unexpected claude mcp entry: %+v", entry)
+	}
+	if !slices.Contains(entry.Args, "--workspace") || slices.Contains(entry.Args, "--session") {
+		t.Fatalf("unexpected workspace flags: %q", entry.Args)
 	}
 
 	// Copilot: --additional-mcp-config @<path> with type=local and tools=["*"].
@@ -694,27 +743,27 @@ func TestBoundReadWindowControlResponseRespectsFrameLimit(t *testing.T) {
 	}
 }
 
-func TestResolveOrchestratorMcpClientConfigDiscardsStaleEnvForOtherSession(t *testing.T) {
+func TestResolveOrchestratorMcpClientConfigDiscardsStaleEnvForOtherWorkspace(t *testing.T) {
 	t.Parallel()
 	env := map[string]string{
 		orchestratorSocketEnvVar:      "/tmp/orig.sock",
-		orchestratorSessionEnvVar:     "orig",
+		orchestratorWorkspaceEnvVar:   "orig",
 		orchestratorWindowIDEnvVar:    "@1",
 		orchestratorWindowTokenEnvVar: "secret-tok",
 	}
 	getenv := func(k string) string { return env[k] }
 
-	// Explicit --session targeting another session discards inherited socket/window/token.
+	// Explicit --workspace targeting another workspace discards inherited socket/window/token.
 	sock, sess, win, tok, bridge := resolveOrchestratorMcpClientConfig("", "worker", "", "", "", getenv)
 	if sess != "worker" || sock != "" || win != "" || tok != "" || bridge != "" {
-		t.Fatalf("different --session inherited stale env: sock=%q sess=%q win=%q tok=%q bridge=%q", sock, sess, win, tok, bridge)
+		t.Fatalf("different --workspace inherited stale env: sock=%q sess=%q win=%q tok=%q bridge=%q", sock, sess, win, tok, bridge)
 	}
 	// Explicit overrides are still preserved.
 	sock, sess, win, tok, bridge = resolveOrchestratorMcpClientConfig("/tmp/worker.sock", "worker", "@9", "", "br-1", getenv)
 	if sock != "/tmp/worker.sock" || sess != "worker" || win != "@9" || tok != "" || bridge != "br-1" {
 		t.Fatalf("explicit overrides lost: sock=%q sess=%q win=%q tok=%q bridge=%q", sock, sess, win, tok, bridge)
 	}
-	// Matching --session (or omitted) inherits ambient identity.
+	// Matching --workspace (or omitted) inherits ambient identity.
 	sock, sess, win, tok, _ = resolveOrchestratorMcpClientConfig("", "orig", "", "", "", getenv)
 	if sock != "/tmp/orig.sock" || sess != "orig" || win != "@1" || tok != "secret-tok" {
 		t.Fatalf("same session did not inherit env: sock=%q sess=%q win=%q tok=%q", sock, sess, win, tok)
@@ -957,22 +1006,17 @@ func TestInitialEnvFileRoundTripAndCleanup(t *testing.T) {
 		t.Fatalf("expected managed initial env file %q to be removed after read, stat err = %v", path, statErr)
 	}
 
-	filtered := withoutEnvironmentKeys(
-		[]string{
-			"PATH=/bin",
-			orchestratorSessionEnvVar + "=parent",
-			orchestratorSocketEnvVar + "=/tmp/parent.sock",
-			orchestratorWindowIDEnvVar + "=@1",
-			orchestratorWindowTokenEnvVar + "=secret",
-			"CUSTOM=1",
-		},
-		orchestratorSessionEnvVar,
-		orchestratorSocketEnvVar,
-		orchestratorWindowIDEnvVar,
-		orchestratorWindowTokenEnvVar,
-	)
+	filtered := withoutWorkspaceIdentity([]string{
+		"PATH=/bin",
+		"MONKEYMUX_SESSION=stale",
+		orchestratorWorkspaceEnvVar + "=parent",
+		orchestratorSocketEnvVar + "=/tmp/parent.sock",
+		orchestratorWindowIDEnvVar + "=@1",
+		orchestratorWindowTokenEnvVar + "=secret",
+		"CUSTOM=1",
+	})
 	if !slices.Equal(filtered, []string{"PATH=/bin", "CUSTOM=1"}) {
-		t.Fatalf("withoutEnvironmentKeys = %v", filtered)
+		t.Fatalf("withoutWorkspaceIdentity = %v", filtered)
 	}
 }
 
@@ -1010,12 +1054,12 @@ func TestBuildOrchestratorAcpShellCommandForOSAndEnvValidation(t *testing.T) {
 	posixCmd, err := (orchestratorBuiltinAcpSpec{}).shellCommandForOS(
 		"linux",
 		[]string{"/usr/bin/opencode", "acp", "--note", "it's ok"},
-		map[string]string{"OPENCODE_PERMISSION": `{"*":"allow"}`},
+		map[string]string{"OPENCODE_PERMISSION": `{"*":"allow"}`, "MONKEYMUX_SESSION": "stale"},
 	)
 	if err != nil {
 		t.Fatalf("posix command error: %v", err)
 	}
-	if !strings.Contains(posixCmd, `OPENCODE_PERMISSION='{"*":"allow"}'`) ||
+	if strings.Contains(posixCmd, "MONKEYMUX_SESSION") || !strings.Contains(posixCmd, `OPENCODE_PERMISSION='{"*":"allow"}'`) ||
 		!strings.Contains(posixCmd, `exec '/usr/bin/opencode' 'acp' '--note'`) {
 		t.Fatalf("unexpected posix command: %q", posixCmd)
 	}
@@ -1023,7 +1067,7 @@ func TestBuildOrchestratorAcpShellCommandForOSAndEnvValidation(t *testing.T) {
 	winCmd, err := (orchestratorBuiltinAcpSpec{}).shellCommandForOS(
 		"windows",
 		[]string{`C:\Program Files\Agent\agent.exe`, "--flag", "a&b | c'd"},
-		map[string]string{"NO_BROWSER": "1"},
+		map[string]string{"NO_BROWSER": "1", "monkeymux_session": "stale"},
 	)
 	if err != nil {
 		t.Fatalf("windows command error: %v", err)
@@ -1041,7 +1085,7 @@ func TestBuildOrchestratorAcpShellCommandForOSAndEnvValidation(t *testing.T) {
 		units[i] = uint16(raw[2*i]) | uint16(raw[2*i+1])<<8
 	}
 	decoded := string(utf16.Decode(units))
-	if !strings.Contains(decoded, "$env:NO_BROWSER='1';") ||
+	if strings.Contains(decoded, "monkeymux_session") || !strings.Contains(decoded, "$env:NO_BROWSER='1';") ||
 		!strings.Contains(decoded, `& 'C:\Program Files\Agent\agent.exe' '--flag' 'a&b | c''d';`) ||
 		!strings.Contains(decoded, "$LASTEXITCODE") {
 		t.Fatalf("unexpected decoded Windows PowerShell script: %q", decoded)

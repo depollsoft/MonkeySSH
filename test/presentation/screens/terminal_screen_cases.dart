@@ -1299,7 +1299,7 @@ void registerTerminalScreenTests({required int partIndex}) {
         }
       });
 
-      test('requires a connected MonkeyMux session with live control', () {
+      test('requires a connected MonkeyMux workspace with live control', () {
         for (final backend in RemoteMuxBackend.values) {
           for (final connected in [false, true]) {
             for (final liveControl in [false, true]) {
@@ -19375,7 +19375,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           expect(find.text('Close window?'), findsNothing);
         }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
-        /// MonkeyMux session "work" with windows build (0, active) and logs
+        /// MonkeyMux workspace "work" with windows build (0, active) and logs
         /// (1), plus a native session with no server window, numbered 2.
         Future<
           ({
@@ -22688,7 +22688,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           await tester.pump(const Duration(milliseconds: 250));
           expect(
             find.text(
-              'Could not reconnect to the MonkeyMux session. Try again.',
+              'Could not reconnect to the MonkeyMux workspace. Try again.',
             ),
             findsOneWidget,
           );
@@ -22717,7 +22717,7 @@ void registerTerminalScreenTests({required int partIndex}) {
       );
 
       testWidgets(
-        'reconnects a lost MonkeyMux session without launching a new agent',
+        'reconnects a lost MonkeyMux workspace without launching a new agent',
         (tester) async {
           final settingsService = SettingsService(db);
           final presetService = AgentLaunchPresetService(settingsService);
@@ -24425,7 +24425,7 @@ void registerTerminalScreenTests({required int partIndex}) {
               (_) async => const MonkeyMuxInstallation(
                 executablePath: '/tmp/monkeymux',
                 platform: 'darwin-arm64',
-                version: '0.1.313',
+                version: '0.1.314',
               ),
             );
             when(() => mux.hasForegroundClientOrThrow(session, sessionName))

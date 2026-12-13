@@ -25,7 +25,7 @@ Future<bool> showMonkeyMuxOfferSheet(
 
 /// The body of [showMonkeyMuxOfferSheet]; pops true when MonkeyMux is chosen.
 class MonkeyMuxOfferSheet extends StatelessWidget {
-  /// Creates the sheet for the session it would open.
+  /// Creates the sheet for the workspace it would open.
   const MonkeyMuxOfferSheet({
     required this.hostLabel,
     required this.sessionName,
@@ -35,7 +35,7 @@ class MonkeyMuxOfferSheet extends StatelessWidget {
   /// The saved host being offered MonkeyMux.
   final String hostLabel;
 
-  /// The MonkeyMux session the host would open.
+  /// The MonkeyMux workspace the host would open.
   final String sessionName;
 
   @override
@@ -88,7 +88,7 @@ class MonkeyMuxOfferSheet extends StatelessWidget {
               children: [
                 const TextSpan(text: 'Uploads the MonkeyMux helper to '),
                 TextSpan(text: '~/.monkeyssh', style: literal),
-                const TextSpan(text: ' on the host and opens session '),
+                const TextSpan(text: ' on the host and opens workspace '),
                 TextSpan(text: sessionName, style: literal),
                 const TextSpan(
                   text:

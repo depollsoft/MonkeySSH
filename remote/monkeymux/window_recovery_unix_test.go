@@ -4,6 +4,7 @@ package main
 
 import (
 	"os"
+	"path/filepath"
 	"syscall"
 	"testing"
 	"time"
@@ -43,5 +44,33 @@ func TestWindowRecoveryPaneSignalledBeforeServer(t *testing.T) {
 				t.Fatalf("signal lost windows or active selection: %+v", r)
 			}
 		})
+	}
+}
+
+func TestWindowRecoveryPreservesLiteralDirectory(t *testing.T) {
+	isolateTestRuntime(t)
+	base := t.TempDir()
+	literal := filepath.Join(base, "project ")
+	trimmed := filepath.Join(base, "project")
+	for _, path := range []string{literal, trimmed} {
+		if err := os.Mkdir(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := windowRecovery{Windows: []recoveryWindow{{ID: "@1", Cwd: literal, Name: "work", Active: true}}}
+	s := newMuxServer("work")
+	defer s.close()
+	if err := s.restoreOrCreateInitialWindow(r.restore(), createWindowOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	windows := s.recoveryWindowsLocked()
+	s.mu.Unlock()
+	if len(windows) != 1 || windows[0].Cwd != literal {
+		t.Fatalf("lost literal directory during recovery: %+v", windows)
+	}
+	// A missing literal path must not select its trimmed sibling.
+	if got := resolveStartupDirectory(trimmed + "  "); got != base {
+		t.Fatalf("missing directory fallback = %q, want %q", got, base)
 	}
 }

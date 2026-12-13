@@ -69,7 +69,7 @@ class _MonkeyMuxRecoveryDialogState extends State<MonkeyMuxRecoveryDialog> {
           mainAxisSize: MainAxisSize.min,
           children: [
             Text(
-              'MonkeyMux session “${widget.sessionName}” ended.',
+              'MonkeyMux workspace “${widget.sessionName}” ended.',
               style: muted,
             ),
             const SizedBox(height: 16),
