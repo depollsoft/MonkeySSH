@@ -14,6 +14,7 @@ import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/services/monetization_service.dart';
 import 'package:monkeyssh/domain/services/remote_file_service.dart';
+import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/models/app_platform_file.dart';
 import 'package:monkeyssh/presentation/models/incoming_share.dart';
@@ -378,6 +379,9 @@ Future<_MarkdownHost> _pumpMarkdownBrowser(
   WidgetTester tester, {
   String readme = _markdownReadme,
   bool includeHtml = false,
+  String html = '<p>Hello</p>',
+  bool previewHtmlByDefault = false,
+  bool openInEditor = false,
   String? initialPath,
 }) async {
   final sshClient = ClosableMockSshClient();
@@ -387,18 +391,23 @@ Future<_MarkdownHost> _pumpMarkdownBrowser(
   // The editor reads the host's font and theme settings.
   final db = AppDatabase.forTesting(NativeDatabase.memory());
   addTearDown(db.close);
+  if (previewHtmlByDefault) {
+    await SettingsService(db)
+        .setBool(SettingKeys.sftpPreviewHtmlByDefault, value: true);
+  }
   when(sshClient.sftp).thenAnswer((_) async => host.sftp);
   when(() => host.sftp.absolute('.')).thenAnswer((_) async => '/home/demo');
   final readmeBytes = utf8.encode(readme);
+  final htmlBytes = utf8.encode(html);
   host
     ..directory('/home/demo', [
       _directoryEntry('docs'),
       _fileEntry('README.md', size: readmeBytes.length),
-      if (includeHtml) _fileEntry('index.html', size: 12),
+      if (includeHtml) _fileEntry('index.html', size: htmlBytes.length),
       _fileEntry('notes.txt', size: 5),
     ])
     ..file('/home/demo/README.md', readmeBytes)
-    ..file('/home/demo/index.html', utf8.encode('<p>Hello</p>'))
+    ..file('/home/demo/index.html', htmlBytes)
     ..file('/home/demo/notes.txt', utf8.encode('notes'))
     ..directory('/home/demo/docs', [
       _fileEntry('guide.md', size: 30),
@@ -414,7 +423,12 @@ Future<_MarkdownHost> _pumpMarkdownBrowser(
     _buildSftpTestApp(
       session: session,
       overrides: [databaseProvider.overrideWithValue(db)],
-      child: SftpScreen(hostId: 1, connectionId: 7, initialPath: initialPath),
+      child: SftpScreen(
+        hostId: 1,
+        connectionId: 7,
+        initialPath: initialPath,
+        openInEditor: openInEditor,
+      ),
     ),
   );
   await tester.pumpAndSettle();
@@ -2123,6 +2137,148 @@ void main() {
 
   group('SFTP HTML documents', () {
     testWidgets(
+      'accepting the preview offer changes later opens but keeps Edit available',
+      (tester) async {
+        final platform = PreviewWebView();
+        await platform.run(() async {
+          final host = await _pumpMarkdownBrowser(tester, includeHtml: true);
+          await tester.tap(find.text('index.html'));
+          await tester.pumpAndSettle();
+          expect(find.text('Preview HTML by default?'), findsNothing);
+          await tester.tap(findTooltip('Preview'));
+          await tester.pumpAndSettle();
+          expect(find.text('Preview HTML by default?'), findsOneWidget);
+          await tester.tap(find.text('Enable'));
+          await tester.pumpAndSettle();
+          expect(find.text('Preview HTML by default?'), findsNothing);
+          expect(platform.controllers, hasLength(1));
+          final container = ProviderScope.containerOf(
+            tester.element(find.byType(SftpScreen, skipOffstage: false)),
+          );
+          expect(
+            await container
+                .read(settingsServiceProvider)
+                .getBool(SettingKeys.sftpPreviewHtmlByDefault),
+            isTrue,
+          );
+          await tester.tap(findTooltip('Close editor'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('index.html'));
+          await tester.pumpAndSettle();
+          expect(find.byType(RemoteTextEditorScreen), findsNothing);
+          expect(find.byType(RemoteHtmlPreview), findsOneWidget);
+          expect(find.text('Preview HTML by default?'), findsNothing);
+          expect(platform.controllers, hasLength(2));
+          expect(host.opened, ['/home/demo/index.html']);
+          await tester.tap(findTooltip('Close'));
+          await tester.pumpAndSettle();
+          await tester.tap(findTooltip('More actions for index.html'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Edit'));
+          await tester.pumpAndSettle();
+          expect(find.byType(RemoteTextEditorScreen), findsOneWidget);
+          expect(platform.controllers, hasLength(2));
+          await _tearDownMarkdownBrowser(tester);
+        });
+      },
+    );
+
+    testWidgets('dismissing the file menu preview offer keeps source first', (
+      tester,
+    ) async {
+      await PreviewWebView().run(() async {
+        await _pumpMarkdownBrowser(tester, includeHtml: true);
+        await tester.tap(findTooltip('More actions for index.html'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Preview HTML'));
+        await tester.pumpAndSettle();
+        await tester.tap(findTooltip('Dismiss offer'));
+        await tester.pumpAndSettle();
+        await tester.tap(findTooltip('Reload'));
+        await tester.pumpAndSettle();
+        expect(find.text('Preview HTML by default?'), findsNothing);
+        await tester.tap(findTooltip('Close'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('index.html'));
+        await tester.pumpAndSettle();
+        expect(find.byType(RemoteTextEditorScreen), findsOneWidget);
+        await _tearDownMarkdownBrowser(tester);
+      });
+    });
+
+    testWidgets(
+      'a saved HTML preview default still opens source without a WebView',
+      (tester) async {
+        await _pumpMarkdownBrowser(
+          tester,
+          includeHtml: true,
+          previewHtmlByDefault: true,
+          initialPath: '/home/demo/index.html',
+        );
+        expect(find.byType(RemoteTextEditorScreen), findsOneWidget);
+        expect(findTooltip('Preview'), findsNothing);
+        expect(find.byType(RemoteHtmlPreview), findsNothing);
+        await _tearDownMarkdownBrowser(tester);
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.windows),
+    );
+
+    for (final forceEdit in [false, true]) {
+      testWidgets(
+        'requested HTML honors the saved default with openInEditor=$forceEdit',
+        (tester) async {
+          final platform = PreviewWebView();
+          await platform.run(() async {
+            await _pumpMarkdownBrowser(
+              tester,
+              includeHtml: true,
+              initialPath: '/home/demo/index.html',
+              previewHtmlByDefault: true,
+              openInEditor: forceEdit,
+            );
+            expect(
+              find.byType(RemoteTextEditorScreen),
+              forceEdit ? findsOneWidget : findsNothing,
+            );
+            expect(
+              find.byType(RemoteHtmlPreview),
+              forceEdit ? findsNothing : findsOneWidget,
+            );
+            expect(find.text('Preview HTML by default?'), findsNothing);
+            await _tearDownMarkdownBrowser(tester);
+          });
+        },
+      );
+    }
+
+    testWidgets(
+      'HTML links from Markdown use the saved default and keep the anchor',
+      (tester) async {
+        final platform = PreviewWebView();
+        await platform.run(() async {
+          final host = await _pumpMarkdownBrowser(
+            tester,
+            readme: '[Guide](docs/page.HTM#intro)',
+            previewHtmlByDefault: true,
+          );
+          host.file('/home/demo/docs/page.HTM', utf8.encode('<p>Guide</p>'));
+          await _openReadme(tester);
+          await _tapLink(tester, 'Guide');
+          final page = platform.controllers.single.requests.single;
+          expect(page.fragment, 'intro');
+          expect(
+            tester
+                .widget<RemoteHtmlPreview>(find.byType(RemoteHtmlPreview))
+                .remotePath,
+            '/home/demo/docs/page.HTM',
+          );
+          expect(find.text('Preview HTML by default?'), findsNothing);
+          await _tearDownMarkdownBrowser(tester);
+        });
+      },
+    );
+
+    testWidgets(
       'Preview HTML supports scripts and editing linked pages in the same site',
       (tester) async {
         final platform = PreviewWebView();
@@ -2177,6 +2333,64 @@ void main() {
           await tester.tap(findTooltip('Close'));
           await tester.pumpAndSettle();
           expect(browser.requests.last.toString(), 'about:blank');
+          await _tearDownMarkdownBrowser(tester);
+        });
+      },
+    );
+
+    testWidgets(
+      'paged HTML previews the full draft and restores the current page',
+      (tester) async {
+        final platform = PreviewWebView();
+        await platform.run(() async {
+          final original =
+              '<html>\r\n${'<p>Large document</p>\r\n' * 50000}</html>';
+          final host = await _pumpMarkdownBrowser(
+            tester,
+            includeHtml: true,
+            html: original,
+          );
+
+          await tester.tap(find.text('index.html'));
+          await tester.pumpAndSettle();
+          expect(findTooltip('Next page'), findsOneWidget);
+          expect(findTooltip('Preview'), findsOneWidget);
+          expect(platform.controllers, isEmpty);
+
+          final editor = tester.widget<RemoteTextEditorScreen>(
+            find.byType(RemoteTextEditorScreen),
+          );
+          final first = editor.controller.text;
+          editor.controller.text = '<!-- first -->$first';
+          await tester.tap(findTooltip('Next page'));
+          await tester.pumpAndSettle();
+          final second = editor.controller.text;
+          editor.controller.text = '<!-- second -->$second';
+          await tester.pump();
+          await tester.tap(findTooltip('Preview'));
+          await tester.pumpAndSettle();
+
+          final preview = tester.widget<RemoteHtmlPreview>(
+            find.byType(RemoteHtmlPreview),
+          );
+          expect(
+            preview.draft,
+            '<!-- first -->$first<!-- second -->${original.substring(first.length)}',
+          );
+          expect(host.opened, ['/home/demo/index.html']);
+
+          // A selection-only rebuild must not remount the keyed browser.
+          editor.controller.selection = const TextSelection.collapsed(
+            offset: 3,
+          );
+          await tester.pumpAndSettle();
+          expect(platform.controllers, hasLength(1));
+          await tester.tap(findTooltip('Show source'));
+          await tester.pumpAndSettle();
+          expect(find.textContaining('Page 2 of'), findsOneWidget);
+          expect(editor.controller.text, '<!-- second -->$second');
+          expect(editor.controller.selection.extentOffset, 3);
+
           await _tearDownMarkdownBrowser(tester);
         });
       },
@@ -2308,6 +2522,23 @@ void main() {
         await _tearDownMarkdownBrowser(tester);
       },
     );
+
+    testWidgets('opens large Markdown as paged source without rendering it', (
+      tester,
+    ) async {
+      final host = await _pumpMarkdownBrowser(
+        tester,
+        readme: '# Heading\n' * 110000,
+      );
+      await tester.tap(find.text('README.md'));
+      await tester.pumpAndSettle();
+      expect(host.opened, ['/home/demo/README.md']);
+      expect(find.byType(RemoteTextEditorScreen), findsOneWidget);
+      expect(find.byType(RemoteMarkdownViewerScreen), findsNothing);
+      expect(findTooltip('Preview'), findsNothing);
+      expect(findTooltip('Next page'), findsOneWidget);
+      await _tearDownMarkdownBrowser(tester);
+    });
 
     testWidgets('the options sheet offers View for Markdown files only', (
       tester,

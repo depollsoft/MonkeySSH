@@ -79,7 +79,7 @@ func TestMuseSessionStoreAndExactBinding(t *testing.T) {
 	if len(candidates) != 1 || candidates[0].id != id || candidates[0].cwd != normalizedMetadataPath(cwd) {
 		t.Fatalf("%+v", candidates)
 	}
-	watch := newAgentSessionWatch("muse", cwd, time.Now(), candidates)
+	watch := newAgentSessionWatch("muse", cwd, time.Now(), agentSessionBaseline(candidates))
 	w := &muxWindow{agentTool: "muse", agentToolConfirmed: true, cwd: cwd, agentSessionWatch: watch}
 	s := &muxServer{windows: []*muxWindow{w}}
 	s.bindAgentSessionCandidatesLocked(w, watch, candidates, "", decodeOpenPathEvidence("muse", []string{path}), time.Now())

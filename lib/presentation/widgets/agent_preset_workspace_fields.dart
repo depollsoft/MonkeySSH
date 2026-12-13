@@ -132,7 +132,7 @@ class AgentPresetWorkspaceFields extends StatelessWidget {
             secondary: const Icon(Icons.account_tree_outlined),
             title: const Text('Start in a new git worktree'),
             subtitle: const Text(
-              'Each new session starts on its own branch, in its own folder.',
+              'Each new agent session starts on its own branch, in its own folder.',
             ),
             onChanged: enabled
                 ? (value) {
@@ -216,9 +216,8 @@ class AgentPresetWorkspaceFields extends StatelessWidget {
           ),
           const SizedBox(height: 8),
           Text(
-            'Uses the session above, so reconnecting returns to the same '
-            'worktree. Closing the agent’s window offers to remove a clean '
-            'worktree.',
+            'Reconnecting returns to the same worktree. Closing the agent’s '
+            'window offers to remove a clean worktree.',
             style: helperStyle,
           ),
         ],

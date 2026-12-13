@@ -193,6 +193,7 @@ class AcpCardFrame extends StatelessWidget {
     required this.color,
     required this.borderColor,
     required this.child,
+    this.highlighted = false,
     super.key,
   });
 
@@ -201,6 +202,9 @@ class AcpCardFrame extends StatelessWidget {
 
   /// Hairline border color.
   final Color borderColor;
+
+  /// Whether this frame marks the current search or activity target.
+  final bool highlighted;
 
   /// Card contents.
   final Widget child;
@@ -212,7 +216,12 @@ class AcpCardFrame extends StatelessWidget {
       position: DecorationPosition.foreground,
       decoration: BoxDecoration(
         borderRadius: radius,
-        border: Border.all(color: borderColor),
+        border: highlighted
+            ? Border.all(
+                color: Theme.of(context).colorScheme.primary,
+                width: 1.5,
+              )
+            : Border.all(color: borderColor),
       ),
       child: DecoratedBox(
         decoration: BoxDecoration(color: color, borderRadius: radius),

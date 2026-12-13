@@ -369,15 +369,28 @@ List<_EntryText> _buildEntryTexts(List<AcpThreadChild> children) {
     final keys = <String>[];
     final first = index;
     while (index < children.length && identical(children[index].entry, entry)) {
+      // A prompt can mix attachments and several independently split parts.
+      // Index each split part once, without the extra fences used for display.
+      final child = children[index];
+      if (entry is AcpUserPromptEntry && child.userTextChunkIndex == 0) {
+        final part = entry.parts[child.userPartSourceIndex!] as AcpTextPart;
+        final split = acpUserTextPartSplit(part);
+        for (final start in split.sourceStarts) {
+          starts.add(buffer.length + start);
+          keys.add(children[index++].keyValue);
+        }
+        buffer.write(
+          _withoutDataUris(normalizeAcpMarkdownDataImages(part.text)),
+        );
+        continue;
+      }
       starts.add(buffer.length);
-      keys.add(children[index].keyValue);
+      keys.add(child.keyValue);
       // A wrapped image is joined as the thread joins it to render, so its
       // payload is masked whole. Every segment starts at its own offset in
       // the buffer, so the shorter text still maps to the right child.
       buffer.write(
-        _withoutDataUris(
-          normalizeAcpMarkdownDataImages(_segmentText(children[index])),
-        ),
+        _withoutDataUris(normalizeAcpMarkdownDataImages(_segmentText(child))),
       );
       index++;
     }

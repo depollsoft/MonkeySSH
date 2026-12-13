@@ -1,4 +1,6 @@
-/// Normalizes line-wrapped base64 image destinations in assistant Markdown.
+import 'acp_markdown_source.dart';
+
+/// Normalizes line-wrapped base64 image destinations in chat Markdown.
 ///
 /// Models commonly wrap long `data:image/...;base64,...` destinations across
 /// display lines. CommonMark treats those newlines as syntax boundaries, so the
@@ -19,19 +21,10 @@ String normalizeAcpMarkdownDataImages(String source) {
     while (fenceScanFrom < limit) {
       final lineEnd = source.indexOf('\n', fenceScanFrom);
       if (lineEnd < 0 || lineEnd >= limit) return;
-      final line = source.substring(fenceScanFrom, lineEnd).trimLeft();
-      final marker = line.startsWith('```')
-          ? '```'
-          : line.startsWith('~~~')
-          ? '~~~'
-          : null;
-      if (marker != null) {
-        if (fenceMarker == null) {
-          fenceMarker = marker;
-        } else if (fenceMarker == marker) {
-          fenceMarker = null;
-        }
-      }
+      fenceMarker = acpMarkdownFenceAfterLine(
+        source.substring(fenceScanFrom, lineEnd),
+        fenceMarker,
+      );
       fenceScanFrom = lineEnd + 1;
     }
   }

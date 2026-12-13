@@ -1,8 +1,10 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:dartssh2/dartssh2.dart';
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:material_ui/material_ui.dart';
 
 import '../../domain/models/terminal_theme.dart';
@@ -14,6 +16,9 @@ import '../widgets/terminal_pinch_zoom_gesture_handler.dart';
 import '../widgets/terminal_text_style.dart';
 import '../widgets/unsaved_changes_guard.dart';
 import 'remote_text_editor_conflict.dart';
+import 'sftp_browser_logic.dart' show isHtmlFileName, maxSftpWholeTextBytes;
+
+part 'remote_text_editor_pages.dart';
 
 const _unwrappedEditorTrailingSlack = 24.0;
 const _minRemoteEditorFontSize = 8.0;
@@ -209,7 +214,7 @@ class RemoteTextEditorScreen extends StatefulWidget {
   /// Whether this file is being created and has not been saved to the host yet.
   final bool isNewFile;
 
-  /// Text controller for the editable content.
+  /// Holds the text being edited, limited to the visible page for large files.
   final TextEditingController controller;
 
   /// Persists the edited text before the editor closes.
@@ -241,7 +246,9 @@ class RemoteTextEditorScreen extends StatefulWidget {
 
 class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
   bool _wrapLines = false;
-  bool _previewing = false;
+  // Keep the same draft across rebuilds. The HTML WebView is keyed by the
+  // text object, so joining pages in build would reset its navigation.
+  String? _previewText;
   bool _saving = false;
   late bool _isNewFile;
   late FocusNode _editorFocusNode;
@@ -300,7 +307,11 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
   double? _cachedCaretXTextScale;
   int? _cachedCaretXExtentOffset;
   double? _cachedCaretX;
-  late String _initialText;
+  late List<String> _pages;
+  late List<String> _savedPages;
+  int _pageIndex = 0;
+  int _lineOffset = 0;
+  int _columnOffset = 0;
 
   @override
   void initState() {
@@ -311,8 +322,7 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
     _horizontalScrollController =
         widget.horizontalScrollController ?? ScrollController();
     _ownsHorizontalScrollController = widget.horizontalScrollController == null;
-    _ensureInitialSelectionIsVisibleFromStart(widget.controller);
-    _initialText = widget.controller.text;
+    _loadDocument(widget.controller.text);
     widget.controller.addListener(_handleControllerChanged);
     _editorScrollController.addListener(_syncLineNumberScrollOffset);
     _refreshCachedMetrics();
@@ -333,8 +343,7 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.controller != widget.controller) {
       oldWidget.controller.removeListener(_handleControllerChanged);
-      _ensureInitialSelectionIsVisibleFromStart(widget.controller);
-      _initialText = widget.controller.text;
+      _loadDocument(widget.controller.text);
       _isNewFile = widget.isNewFile;
       widget.controller.addListener(_handleControllerChanged);
       _cachedText = null;
@@ -366,13 +375,41 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
     }
   }
 
-  void _ensureInitialSelectionIsVisibleFromStart(
-    TextEditingController controller,
-  ) {
-    if (controller.selection.isValid) {
-      return;
+  void _loadDocument(String text, {bool reload = false}) {
+    _pages = _splitEditorText(text);
+    _savedPages = List.of(_pages);
+    if (_previewText != null) {
+      _previewText = _previewBuilder == null ? null : text;
     }
-    controller.selection = const TextSelection.collapsed(offset: 0);
+    final controller = widget.controller;
+    if (_paged || _pageIndex != 0) {
+      _showPage(0);
+    } else if (reload || !controller.selection.isValid) {
+      final offset = controller.selection.isValid
+          ? math.min(controller.selection.extentOffset, text.length)
+          : 0;
+      controller.value = TextEditingValue(
+        text: text,
+        selection: TextSelection.collapsed(offset: offset),
+      );
+    }
+  }
+
+  void _showPage(int index) {
+    _pageIndex = index;
+    final start = _editorPageStart(_pages, index);
+    _lineOffset = start.line;
+    _columnOffset = start.column;
+    if (_editorScrollController.hasClients) {
+      _editorScrollController.jumpTo(0);
+    }
+    if (_horizontalScrollController.hasClients) {
+      _horizontalScrollController.jumpTo(0);
+    }
+    widget.controller.value = TextEditingValue(
+      text: _pages[index],
+      selection: const TextSelection.collapsed(offset: 0),
+    );
   }
 
   @override
@@ -389,11 +426,25 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
     super.dispose();
   }
 
+  bool get _paged => _pages.length > 1;
+
+  // The embedded browser accepts the whole HTML draft up to the file limit.
+  // Markdown still needs the smaller, single-page rendering limit.
+  RemoteEditorPreviewBuilder? get _previewBuilder =>
+      _paged && !isHtmlFileName(widget.fileName) ? null : widget.previewBuilder;
+
+  String get _documentText => _paged ? _pages.join() : _pages.single;
+
   int get _lineCount => _cachedLineStartOffsets.length;
 
-  ({int line, int column}) get _caretPosition => _cachedCaretPosition;
+  ({int line, int column}) get _caretPosition => (
+    line: _lineOffset + _cachedCaretPosition.line,
+    column:
+        _cachedCaretPosition.column +
+        (_cachedCaretPosition.line == 1 ? _columnOffset : 0),
+  );
 
-  bool get _hasUnsavedChanges => widget.controller.text != _initialText;
+  bool get _hasUnsavedChanges => !listEquals(_pages, _savedPages);
 
   void _refreshCachedMetrics() {
     final text = widget.controller.text;
@@ -481,13 +532,18 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
     if (!mounted) {
       return;
     }
+    final text = widget.controller.text;
+    if (_pages[_pageIndex] != text) {
+      _pages[_pageIndex] = text;
+      if (_previewText != null) _previewText = _documentText;
+    }
     _refreshCachedMetrics();
     final unsaved = _hasUnsavedChanges;
     final lineCount = _lineCount;
     final longestLine = _cachedLongestLine;
     final longestNonAsciiLine = _cachedLongestNonAsciiLine;
     final needsScreenRebuild =
-        _previewing ||
+        _previewText != null ||
         unsaved != _lastHasUnsavedChanges ||
         lineCount != _lastLineCount ||
         (!_wrapLines &&
@@ -507,20 +563,21 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
     if (_saving) {
       return;
     }
-    final savedText = widget.controller.text;
+    // Freeze the page references before the asynchronous conflict check.
+    final savedPages = List.of(_pages);
     setState(() => _saving = true);
     try {
       final conflictHandler = widget.conflictHandler;
       if (conflictHandler == null) {
-        await widget.onSave(savedText);
-      } else if (!await _saveChecked(conflictHandler, savedText)) {
+        await widget.onSave(savedPages.join());
+      } else if (!await _saveChecked(conflictHandler, savedPages)) {
         return;
       }
       if (!mounted) {
         return;
       }
       setState(() {
-        _initialText = savedText;
+        _savedPages = savedPages;
         _lastHasUnsavedChanges = _hasUnsavedChanges;
         _saving = false;
       });
@@ -544,7 +601,7 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
   /// first otherwise. Returns whether the original file was written.
   Future<bool> _saveChecked(
     RemoteEditorConflictHandler handler,
-    String text,
+    List<String> pages,
   ) async {
     for (var attempt = 1; ; attempt++) {
       final checked = await handler.checkForChanges();
@@ -559,16 +616,16 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
           : checked;
       try {
         if (change == RemoteFileChange.unchanged) {
-          await widget.onSave(text);
+          await widget.onSave(pages.join());
           return true;
         }
-        if (!await _resolveRemoteChange(handler, change, text)) {
+        if (!await _resolveRemoteChange(handler, change, pages)) {
           return false;
         }
         if (change == RemoteFileChange.deleted) {
-          await handler.recreate(text);
+          await handler.recreate(pages.join());
         } else {
-          await handler.overwrite(text);
+          await handler.overwrite(pages.join());
         }
         return true;
       } on RemoteFileChangedDuringSaveException {
@@ -609,7 +666,7 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
   Future<bool> _resolveRemoteChange(
     RemoteEditorConflictHandler handler,
     RemoteFileChange change,
-    String text,
+    List<String> pages,
   ) async {
     final choice = await showRemoteEditorConflictDialog(
       context,
@@ -628,7 +685,7 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
       case RemoteEditorConflictChoice.overwrite:
         return true;
       case RemoteEditorConflictChoice.saveCopy:
-        await _saveCopy(handler, text);
+        await _saveCopy(handler, pages);
       case RemoteEditorConflictChoice.reload:
         await _reload(handler);
       case null:
@@ -639,16 +696,16 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
 
   Future<void> _saveCopy(
     RemoteEditorConflictHandler handler,
-    String text,
+    List<String> pages,
   ) async {
     try {
-      final copyName = await handler.saveCopy(text);
+      final copyName = await handler.saveCopy(pages.join());
       if (!mounted) {
         return;
       }
       // The edits are safe in the copy, so leaving needs no confirmation.
       setState(() {
-        _initialText = text;
+        _savedPages = pages;
         _lastHasUnsavedChanges = _hasUnsavedChanges;
         _saving = false;
       });
@@ -680,15 +737,8 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
       if (!mounted) {
         return;
       }
-      final offset = widget.controller.selection.isValid
-          ? math.min(widget.controller.selection.extentOffset, text.length)
-          : 0;
-      widget.controller.value = TextEditingValue(
-        text: text,
-        selection: TextSelection.collapsed(offset: offset),
-      );
+      _loadDocument(text, reload: true);
       setState(() {
-        _initialText = text;
         _isNewFile = false;
         _lastHasUnsavedChanges = _hasUnsavedChanges;
         _saving = false;
@@ -848,11 +898,11 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
   }
 
   void _togglePreview() {
-    final previewing = !_previewing;
+    final previewing = _previewText == null;
     if (previewing) {
       _editorFocusNode.unfocus();
     }
-    setState(() => _previewing = previewing);
+    setState(() => _previewText = previewing ? _documentText : null);
     if (!previewing) {
       _scheduleSelectionVisibilityUpdate();
     }
@@ -916,7 +966,9 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
   }
 
   double _resolveGutterWidth(BuildContext context, TextStyle style) {
-    final digits = resolveRemoteEditorGutterDigitSlots(_lineCount);
+    final digits = resolveRemoteEditorGutterDigitSlots(
+      _lineOffset + _lineCount,
+    );
     final textDirection = Directionality.of(context);
     final textScaler = MediaQuery.textScalerOf(context);
     final cached = _cachedGutterWidth;
@@ -1125,8 +1177,9 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
       pinchFontSize: _pinchFontSize,
     );
     final lineHeight = _measureLineHeight(context, editorTextStyle);
-    final previewBuilder = widget.previewBuilder;
-    final previewing = _previewing && previewBuilder != null;
+    final previewBuilder = _previewBuilder;
+    final previewText = _previewText;
+    final previewing = previewText != null && previewBuilder != null;
     // One title for both modes; the toggle says which one is showing.
     final title =
         '${_isNewFile ? 'New' : 'Edit'} ${widget.filePath ?? widget.fileName}';
@@ -1234,7 +1287,7 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
                   Positioned.fill(
                     child: ColoredBox(
                       color: theme.colorScheme.surface,
-                      child: previewBuilder(context, widget.controller.text),
+                      child: previewBuilder(context, previewText),
                     ),
                   ),
               ],
@@ -1277,6 +1330,8 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
                       _updateEditorViewportWidth(viewportWidth);
 
                       final editor = TextField(
+                        // A reload or page change starts a fresh undo history.
+                        key: ValueKey((_pages, _pageIndex)),
                         controller: widget.controller,
                         readOnly: _saving,
                         focusNode: _editorFocusNode,
@@ -1339,7 +1394,7 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
                                         itemBuilder: (context, index) => Align(
                                           alignment: Alignment.centerRight,
                                           child: Text(
-                                            '${index + 1}',
+                                            '${_lineOffset + index + 1}',
                                             style: editorTextStyle.copyWith(
                                               color: colors.gutterForeground,
                                             ),
@@ -1365,16 +1420,26 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
                 Container(
                   key: _remoteTextEditorStatusKey,
                   width: double.infinity,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 16,
-                    vertical: 12,
+                  padding: EdgeInsets.symmetric(
+                    horizontal: _paged ? 4 : 16,
+                    vertical: _paged ? 0 : 12,
                   ),
                   color: colors.statusBackground,
                   child: Wrap(
                     alignment: WrapAlignment.spaceBetween,
                     runSpacing: 8,
                     spacing: 16,
+                    crossAxisAlignment: WrapCrossAlignment.center,
                     children: [
+                      if (_paged)
+                        _EditorPageControls(
+                          index: _pageIndex,
+                          count: _pages.length,
+                          foreground: colors.statusForeground,
+                          onChanged: _saving
+                              ? null
+                              : (index) => setState(() => _showPage(index)),
+                        ),
                       ValueListenableBuilder<TextEditingValue>(
                         valueListenable: widget.controller,
                         builder: (context, _, _) {
@@ -1388,18 +1453,20 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
                           );
                         },
                       ),
-                      Text(
-                        _wrapLines ? 'Wrap on' : 'Wrap off',
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color: colors.statusForeground,
+                      if (!_paged)
+                        Text(
+                          _wrapLines ? 'Wrap on' : 'Wrap off',
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: colors.statusForeground,
+                          ),
                         ),
-                      ),
-                      Text(
-                        '${displayedFontSize.toStringAsFixed(0)} pt',
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color: colors.statusForeground,
+                      if (!_paged)
+                        Text(
+                          '${displayedFontSize.toStringAsFixed(0)} pt',
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: colors.statusForeground,
+                          ),
                         ),
-                      ),
                     ],
                   ),
                 ),

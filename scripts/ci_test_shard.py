@@ -3,16 +3,19 @@
 
 Discovers every ``*_test.dart`` file under ``test/`` (matching ``flutter test``
 default discovery) and assigns each file to exactly one shard using greedy
-Longest Processing Time (LPT) bin-packing over a static structural weight.
+Longest Processing Time (LPT) bin-packing. Start long suites first on each
+runner so they overlap with smaller ones on the other Flutter workers.
 
-The weight accounts for per-file isolate compile/load overhead, relative
-``*_cases.dart`` imports (bundled suites), widget tests, and subprocess-heavy
-shell/git tests so shards stay balanced as tests are added, bundled, or split.
+Use median pass-to-pass spans from scripts/ci_test_timings.json (refresh
+with scripts/ci_test_timings.py). For new and unmeasured suites, estimate
+weight from relative ``*_cases.dart`` imports (bundled suites), widget tests,
+and subprocess-heavy shell/git tests.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 import re
 import subprocess
@@ -23,6 +26,13 @@ UNIT_TEST_WEIGHT = 2
 WIDGET_TEST_WEIGHT = 12
 PROCESS_CALL_WEIGHT = 25
 BYTES_PER_WEIGHT = 2000
+
+# The initial Linux profile has ~57k structural points for ~820 seconds of
+# observed work. Keep new files on that scale. Reserve five seconds per file
+# for isolate startup and teardown outside the measured span, so one worker
+# doesn't collect a disproportionate number of very short suites.
+POINTS_PER_SECOND = 70
+SUITE_OVERHEAD = 5 * POINTS_PER_SECOND
 
 _TEST_RE = re.compile(r'\btest\s*\(')
 _TEST_WIDGETS_RE = re.compile(r'\btestWidgets\s*\(')
@@ -134,6 +144,8 @@ def partition_shards(
     total_shards: int,
     test_root: Path,
     base_dir: Path | None = None,
+    *,
+    timings: dict[str, float] | None = None,
 ) -> list[tuple[int, list[str]]]:
     """Partition ``files`` into ``total_shards`` balanced buckets.
 
@@ -152,15 +164,18 @@ def partition_shards(
     weighted: list[tuple[int, str]] = []
     for path in files:
         rel = path.relative_to(base_dir).as_posix() if base_dir else path.as_posix()
-        weighted.append((
-            estimate_weight(
+        if timings and rel in timings:
+            weight = round(timings[rel] * POINTS_PER_SECOND)
+        else:
+            weight = estimate_weight(
                 path,
                 test_root,
                 source_importers=source_importers,
                 source_weights=source_weights,
-            ),
-            rel,
-        ))
+            )
+        if timings:
+            weight += SUITE_OVERHEAD
+        weighted.append((weight, rel))
 
     # Deterministic LPT order: heaviest first, alphabetical tie-break.
     weighted.sort(key=lambda item: (-item[0], item[1]))
@@ -172,7 +187,7 @@ def partition_shards(
         buckets[target].append(rel)
         loads[target] += weight
 
-    return [(loads[i], sorted(buckets[i])) for i in range(total_shards)]
+    return list(zip(loads, buckets))
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -199,7 +214,9 @@ def main(argv: list[str] | None = None) -> int:
     base_dir = Path.cwd().resolve()
     test_root = (base_dir / args.test_dir).resolve()
     files = discover_test_files(test_root)
-    shards = partition_shards(files, args.total_shards, test_root, base_dir=base_dir)
+    profile = base_dir / 'scripts/ci_test_timings.json'
+    timings = json.loads(profile.read_text(encoding='utf-8')) if profile.is_file() else {}
+    shards = partition_shards(files, args.total_shards, test_root, base_dir, timings=timings)
 
     if args.summary:
         total_weight = sum(load for load, _ in shards)

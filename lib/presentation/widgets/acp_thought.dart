@@ -412,6 +412,7 @@ class _AcpThoughtViewState extends State<AcpThoughtView> {
       // The same outline as the tool cards around it, in their quieter
       // divider tone, so the transcript's cards share one silhouette.
       child: AcpCardFrame(
+        highlighted: widget.revealToken != null,
         color: background,
         borderColor: AcpToolSurfaces.of(context).divider,
         child: Column(

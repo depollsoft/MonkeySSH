@@ -14,6 +14,7 @@ import 'package:monkeyssh/presentation/widgets/acp_message_thread.dart';
 import 'package:monkeyssh/presentation/widgets/acp_thought.dart';
 import 'package:monkeyssh/presentation/widgets/acp_tool_call.dart';
 import 'package:monkeyssh/presentation/widgets/acp_tool_call_group.dart';
+import 'package:monkeyssh/presentation/widgets/acp_tool_chrome.dart';
 import 'package:monkeyssh/presentation/widgets/acp_transcript_export_sheet.dart';
 import 'package:monkeyssh/presentation/widgets/acp_transcript_search_bar.dart';
 
@@ -494,7 +495,16 @@ void registerAcpTranscriptToolsTests() {
         find.textContaining('needle in the output', findRichText: true),
         findsWidgets,
       );
-      expect(find.byType(AcpToolCallView), findsOneWidget);
+      final highlightedCard = find.byWidgetPredicate(
+        (widget) => widget is AcpCardFrame && widget.highlighted,
+      );
+      expect(
+        find.descendant(
+          of: find.byType(AcpToolCallView),
+          matching: highlightedCard,
+        ),
+        findsOneWidget,
+      );
 
       await tester.pumpWidget(
         thread(
@@ -507,7 +517,14 @@ void registerAcpTranscriptToolsTests() {
         ),
       );
       await tester.pumpAndSettle();
-      expect(find.byType(AcpThoughtView), findsOneWidget);
+      expect(highlightedCard, findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byType(AcpThoughtView),
+          matching: highlightedCard,
+        ),
+        findsOneWidget,
+      );
       expect(
         find.textContaining('needle in reasoning', findRichText: true),
         findsWidgets,
@@ -546,6 +563,16 @@ void registerAcpTranscriptToolsTests() {
       expect(find.byType(AcpToolCallGroupView), findsOneWidget);
       expect(find.textContaining('needle inside grouped tool'), findsNothing);
 
+      BorderSide frameBorder() {
+        final frame = find.byType(AcpCardFrame);
+        final outline = tester.widget<DecoratedBox>(
+          find.descendant(of: frame, matching: find.byType(DecoratedBox)).first,
+        );
+        return ((outline.decoration as BoxDecoration).border! as Border).top;
+      }
+
+      final normalBorder = frameBorder();
+
       await tester.pumpWidget(
         thread(
           const AcpThreadSearchFocus(
@@ -562,9 +589,24 @@ void registerAcpTranscriptToolsTests() {
         findsWidgets,
       );
       expect(find.textContaining('ordinary output'), findsNothing);
+      // Focus replaces the card hairline without outlining the whole row.
+      expect(
+        frameBorder(),
+        BorderSide(color: FluttyTheme.dark.colorScheme.primary, width: 1.5),
+      );
       expect(
         find.byKey(const ValueKey('acp-search-match-highlight')),
-        findsOneWidget,
+        findsNothing,
+      );
+
+      final expanded = tester.getRect(find.byType(AcpCardFrame));
+      await tester.pumpWidget(thread(null));
+      await tester.pumpAndSettle();
+      expect(frameBorder(), normalBorder);
+      expect(tester.getRect(find.byType(AcpCardFrame)), expanded);
+      expect(
+        find.textContaining('needle inside grouped tool', findRichText: true),
+        findsWidgets,
       );
     });
 

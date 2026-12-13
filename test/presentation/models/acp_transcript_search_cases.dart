@@ -313,6 +313,25 @@ void registerAcpTranscriptSearchTests() {
       expect(result.matches.last.childKey, startsWith('code-markdown-part-'));
     });
 
+    test('indexes only original prompt fences across virtual segments', () {
+      final line = 'x' * 1100;
+      final entries = [
+        AcpUserPromptEntry(
+          id: 'prompt',
+          parts: [
+            const AcpTextPart('Review this'),
+            AcpTextPart('```text\n$line\n$line\n```'),
+          ],
+        ),
+      ];
+      final matches = searchAcpTranscript(entries, '```').matches;
+      expect(matches.map((match) => match.childKey), [
+        'prompt-user-p1',
+        'prompt-user-p1-1',
+      ]);
+      expect(matches.last.start, 'Review this```text\n$line\n$line\n'.length);
+    });
+
     test('ignores blank queries', () {
       expect(searchAcpTranscript(_transcript(), '   ').matches, isEmpty);
     });
