@@ -529,6 +529,12 @@ class PushNotificationController extends Notifier<PushNotificationState> {
     _registeredHostIds = _decodeIds(
       await _settings.getString(_registeredHostsSettingKey),
     );
+    _awaitingHostRegistration
+      ..clear()
+      ..addAll(
+        _decodeIds(await _settings.getString(SettingKeys.pushAwaitingHosts)),
+      )
+      ..retainAll(_registeredHostIds);
     _pendingUnregister = _decodePending(
       await _settings.getString(_pendingUnregisterSettingKey),
     );
@@ -1123,7 +1129,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
         // it moved to another session, or the helper started a fresh file.
         // The ticket is fine, so register again rather than renew it.
         _registered.remove(_keyOf(link));
-        _hostNeedsRegistration(link.hostId);
+        await _hostNeedsRegistration(link.hostId);
         await syncNow();
         result = await link.send(command);
       }
@@ -1142,7 +1148,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       if (outcome == PushTestOutcome.registrationRejected) {
         // The host dropped the ticket; fetch a new one and register again.
         _registered.remove(_keyOf(link));
-        _hostNeedsRegistration(link.hostId);
+        await _hostNeedsRegistration(link.hostId);
         _requestRefresh(reregister: result.result == 'unregistered');
       }
       return outcome;
@@ -1275,6 +1281,15 @@ class PushNotificationController extends Notifier<PushNotificationState> {
     }
   }
 
+  // A deadline farther away than the original delay means the wall clock
+  // moved backwards. Both foreground sync and resume can recover immediately.
+  bool _waitingToCheckFcm(DateTime now) {
+    final retryAt = _retryFcmCheckAt;
+    return retryAt != null &&
+        now.isBefore(retryAt) &&
+        retryAt.difference(now) <= _retryDelay(_checkFailures);
+  }
+
   Future<void> _checkRegistration({required bool queuedDuringCheck}) async {
     // A resume and a rotation during the same renewal need one check. Once
     // it starts, a later resume must be able to queue a fresh check.
@@ -1291,16 +1306,10 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       }
       return;
     }
-    final retryAt = _retryFcmCheckAt;
-    final now = _now();
     // Let one return that preceded the first failure recover immediately.
     // Further overlapping resumes must not sustain an unbounded retry loop.
     final retryQueued = queuedDuringCheck && _checkFailures == 1;
-    if (ios &&
-        !retryQueued &&
-        retryAt != null &&
-        now.isBefore(retryAt) &&
-        retryAt.difference(now) <= _retryDelay(_checkFailures)) {
+    if (ios && !retryQueued && _waitingToCheckFcm(_now())) {
       await _readPermission(_lastCheckError);
       return;
     }
@@ -1556,7 +1565,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
     } else if (_foreground &&
         state.failure != PushSetupFailure.permissionDenied &&
         _retryFcmCheckAt != null &&
-        !now.isBefore(_retryFcmCheckAt!)) {
+        !_waitingToCheckFcm(now)) {
       _retryFcmCheckAt = null;
       unawaited(_reconcileRegistration());
     }
@@ -1813,7 +1822,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       );
       if (stale) {
         // The host remembers that the function refused this ticket.
-        _hostNeedsRegistration(link.hostId);
+        await _hostNeedsRegistration(link.hostId);
         _refusedTicket = secrets.ticket;
         _requestRefresh(reregister: result.result == 'token_unregistered');
         return false;
@@ -1953,29 +1962,45 @@ class PushNotificationController extends Notifier<PushNotificationState> {
     _registeredHostIds.difference(_awaitingHostRegistration),
   );
 
-  void _hostNeedsRegistration(int id) {
-    if (!_disposed &&
-        _registeredHostIds.contains(id) &&
-        _awaitingHostRegistration.add(id)) {
-      state = state.copyWith(registeredHostIds: _acceptedHostIds);
+  Future<void> _hostNeedsRegistration(int id) async {
+    if (_disposed ||
+        !_registeredHostIds.contains(id) ||
+        !_awaitingHostRegistration.add(id)) {
+      return;
+    }
+    state = state.copyWith(registeredHostIds: _acceptedHostIds);
+    try {
+      await _settings.setString(
+        SettingKeys.pushAwaitingHosts,
+        jsonEncode(_awaitingHostRegistration.toList()..sort()),
+      );
+    } on Object catch (error) {
+      // A failed local write must not prevent the host from getting a repair.
+      _log.warning(
+        _diagnosticsCategory,
+        'host_status_save_failed',
+        fields: {'errorType': error.runtimeType},
+      );
     }
   }
 
   Future<void> _persistHostBookkeeping() async {
+    _awaitingHostRegistration.retainAll(_registeredHostIds);
     if (!_disposed) {
       state = state.copyWith(registeredHostIds: _acceptedHostIds);
     }
-    await _settings.setString(
-      _registeredHostsSettingKey,
-      jsonEncode(_registeredHostIds.toList()..sort()),
-    );
-    await _settings.setString(
-      _pendingUnregisterSettingKey,
-      jsonEncode({
+    await _settings.setStrings({
+      _registeredHostsSettingKey: jsonEncode(
+        _registeredHostIds.toList()..sort(),
+      ),
+      SettingKeys.pushAwaitingHosts: jsonEncode(
+        _awaitingHostRegistration.toList()..sort(),
+      ),
+      _pendingUnregisterSettingKey: jsonEncode({
         for (final entry in _pendingUnregister.entries)
           '${entry.key}': entry.value.toList()..sort(),
       }),
-    );
+    });
   }
 
   /// Decrypts a message and works out where its tap should go. Returns null

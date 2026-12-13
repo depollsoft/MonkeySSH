@@ -760,8 +760,13 @@ void registerDomainServicesPushPushNotificationServiceTests() {
           await h.controller.syncNow();
           expect(h.state.registeredHostIds, isEmpty);
           expect(h.state.failure, isNull);
+          await h.restart();
+          expect(h.state.registeredHostIds, isEmpty);
           h.links.add(_FakeLink(connectionId: 11, hostId: 1));
           await h.controller.syncNow();
+          expect(h.state.registeredHostIds, {1});
+          h.links.clear();
+          await h.restart();
           expect(h.state.registeredHostIds, {1});
         },
       );
@@ -916,6 +921,32 @@ void registerDomainServicesPushPushNotificationServiceTests() {
           h.gateway.calls.clear();
           await afterMinutes(60);
           expect(h.gateway.calls, isEmpty);
+        },
+      );
+
+      test(
+        'correcting a fast clock lets a foreground sync retry FCM',
+        () async {
+          await h.start();
+          await h.controller.enable();
+          h.now = h.now.add(const Duration(days: 1));
+          h.gateway
+            ..calls.clear()
+            ..installationError = const PushSetupException(
+              PushSetupFailure.apnsUnavailable,
+            );
+          resume();
+          await pumpEventQueue();
+          expect(h.state.failure, PushSetupFailure.apnsUnavailable);
+          h.now = h.now.subtract(const Duration(days: 1));
+          h.gateway.installationError = null;
+          await afterMinutes(0);
+          expect(h.gateway.calls, [
+            'registerInstallation',
+            'registerInstallation',
+          ]);
+          expect(h.state.failure, isNull);
+          expect(h.gateway.registrations, hasLength(1));
         },
       );
 
