@@ -755,12 +755,25 @@ final class AcpJsonRpcConnection {
 
   /// Answer without waiting behind another write or entering a reconnect
   /// queue. On refusal the request remains available for in-app review.
-  bool tryRespondImmediately(AcpJsonRpcServerRequest request, Object result) {
+  bool tryRespondImmediately(
+    AcpJsonRpcServerRequest request,
+    Object result, {
+    void Function()? onAccepted,
+  }) {
     if (_writesPending != 0 || !canRespondImmediately(request)) return false;
-    final sent = (_transport as AcpLiveResponseTransport).tryWriteResponse(
+    final transport = _transport as AcpLiveResponseTransport;
+    final live = request._liveRequest!;
+    final sent = transport.tryWriteResponse(
       {'jsonrpc': '2.0', 'id': request.id, 'result': result},
-      request: request._liveRequest!,
+      request: live,
       maxPayloadBytes: maxFrameSize,
+      onAccepted: onAccepted == null
+          ? null
+          : () {
+              if (!_closed && transport.responseGeneration == live.generation) {
+                onAccepted();
+              }
+            },
     );
     if (sent) request._markAnswered();
     return sent;

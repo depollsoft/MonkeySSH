@@ -70,11 +70,14 @@ abstract interface class AcpLiveResponseTransport implements AcpTransport {
   /// Changes on every reattachment. Null while detached or replaying.
   int? get responseGeneration;
 
-  /// Returns false if this response cannot be sent immediately.
+  /// Returns false if this response cannot be sent immediately. After a
+  /// successful write, call [onAccepted] once only if the original channel
+  /// confirms that the bridge forwarded this answer to the provider.
   bool tryWriteResponse(
     AcpJsonMap response, {
     required AcpLiveRequest request,
     required int maxPayloadBytes,
+    void Function()? onAccepted,
   });
 }
 

@@ -32,6 +32,9 @@ const monkeyMuxAcpSharedQueueCapability = 'shared_queue';
 /// with its JSON-RPC id before letting it through to the provider.
 const monkeyMuxAcpSequencedAnswerCapability = 'sequenced_answer';
 
+/// Both peers support private confirmation of a forwarded answer.
+const monkeyMuxAcpAnswerReceiptCapability = 'answer_receipt';
+
 /// Helper failure message for a locked Cursor Agent login keychain.
 ///
 /// Mirrors `errCursorAgentKeychainLocked` in `remote/monkeymux/acp_bridge.go`;

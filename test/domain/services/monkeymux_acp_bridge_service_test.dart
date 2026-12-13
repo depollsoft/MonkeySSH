@@ -75,6 +75,7 @@ MonkeyMuxAcpBridgeService _bridgeService({DiagnosticsLogger? diagnostics}) =>
 Future<({MonkeyMuxAcpTransport transport, _TestChannel channel})>
 _openHistoryTransport(
   _DecodeDiagnostics diagnostics, {
+  List<String> capabilities = const [],
   int maxFrameBytes = monkeyMuxAcpBridgeMaxFrameBytes,
 }) async {
   late _TestChannel channel;
@@ -88,6 +89,7 @@ _openHistoryTransport(
           'bridgeId': _bridgeId,
           'clientId': _otherBridgeId,
           'canSend': true,
+          if (capabilities.isNotEmpty) 'capabilities': capabilities,
           'bridge': _metadata(),
         }),
       );
@@ -4768,32 +4770,38 @@ touch "$HOME/installed"
     expect(events, ['acquire', 'start:false', 'complete']);
   });
 
-  test(
-    'an older bridge cannot send notification answers as ordinary input',
-    () async {
-      final (:transport, :channel) = await _openHistoryTransport(
-        _DecodeDiagnostics(),
-      );
-      final connection = AcpJsonRpcConnection(transport: transport);
-      addTearDown(connection.close);
-      final pending = connection.serverRequests.first;
-      channel.addText(
-        _historyOutput(1, {
-          'jsonrpc': '2.0',
-          'method': 'session/request_permission',
-          'id': 1,
-        }),
-      );
-      final request = await pending;
-      expect(connection.canRespondImmediately(request), isFalse);
-      expect(connection.tryRespondImmediately(request, const {}), isFalse);
-      expect(request.isAnswered, isFalse);
-      expect(
-        channel.writes.map(_decodeFrame).map((m) => m['type']),
-        isNot(contains(anyOf('input', 'answer'))),
-      );
-    },
-  );
+  for (final capabilities in [
+    const <String>[],
+    const ['sequenced_answer'],
+  ]) {
+    test(
+      'an older bridge with $capabilities cannot send unconfirmed answers',
+      () async {
+        final (:transport, :channel) = await _openHistoryTransport(
+          _DecodeDiagnostics(),
+          capabilities: capabilities,
+        );
+        final connection = AcpJsonRpcConnection(transport: transport);
+        addTearDown(connection.close);
+        final pending = connection.serverRequests.first;
+        channel.addText(
+          _historyOutput(1, {
+            'jsonrpc': '2.0',
+            'method': 'session/request_permission',
+            'id': 1,
+          }),
+        );
+        final request = await pending;
+        expect(connection.canRespondImmediately(request), isFalse);
+        expect(connection.tryRespondImmediately(request, const {}), isFalse);
+        expect(request.isAnswered, isFalse);
+        expect(
+          channel.writes.map(_decodeFrame).map((m) => m['type']),
+          isNot(contains(anyOf('input', 'answer'))),
+        );
+      },
+    );
+  }
 
   for (final (method, result) in [
     (
@@ -4815,32 +4823,34 @@ touch "$HOME/installed"
       () async {
         final channels = <_TestChannel>[];
         final client = MockSshClient();
-        when(() => client.execute(any(), pty: any(named: 'pty')))
-            .thenAnswer((_) async {
-              late _TestChannel channel;
-              channel = _TestChannel(
-                onWrite: (text) {
-                  final message = _decodeFrame(utf8.encode(text));
-                  if (message['type'] == 'answer' && channels.length == 1) {
-                    throw StateError('write failed');
-                  }
-                  if (message['type'] != 'hello') return;
-                  channel.addText(
-                    _frame({
-                      'version': 1,
-                      'type': 'hello',
-                      'bridgeId': _bridgeId,
-                      'clientId': _otherBridgeId,
-                      'canSend': true,
-                      'capabilities': ['sequenced_answer'],
-                      'bridge': _metadata(nextSequence: channels.length - 1),
-                    }),
-                  );
-                },
+        when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
+          _,
+        ) async {
+          late _TestChannel channel;
+          channel = _TestChannel(
+            onWrite: (text) {
+              final message = _decodeFrame(utf8.encode(text));
+              if (message['type'] == 'answer' && channels.length == 1) {
+                throw StateError('write failed');
+              }
+              if (message['type'] != 'hello') return;
+              channel.addText(
+                _frame({
+                  'version': 1,
+                  'type': 'hello',
+                  'bridgeId': _bridgeId,
+                  'clientId': _otherBridgeId,
+                  'canSend': true,
+                  'capabilities': ['sequenced_answer', 'answer_receipt'],
+                  // This bridge has no extra replay beyond the client's last ACK.
+                  'bridge': _metadata(nextSequence: message['lastAck']! as int),
+                }),
               );
-              channels.add(channel);
-              return channel.session;
-            });
+            },
+          );
+          channels.add(channel);
+          return channel.session;
+        });
         final transport = _bridgeService().connect(
           sessionProvider: () async => _sshSession(client),
           bridgeId: _bridgeId,
@@ -4858,7 +4868,19 @@ touch "$HOME/installed"
         await _waitUntil(() => received.isNotEmpty);
         final original = received.single;
         expect(connection.canRespondImmediately(original), isTrue);
-        expect(connection.tryRespondImmediately(original, result), isFalse);
+        var receipts = 0;
+        void confirm() {
+          receipts++;
+        }
+
+        expect(
+          connection.tryRespondImmediately(
+            original,
+            result,
+            onAccepted: confirm,
+          ),
+          isFalse,
+        );
         expect(original.isAnswered, isFalse);
         final attempted = channels.first.writes
             .map(_decodeFrame)
@@ -4889,10 +4911,57 @@ touch "$HOME/installed"
         await busy;
         expect(inputs, hasLength(1));
         expect(received.last.isAnswered, isFalse);
-        expect(connection.tryRespondImmediately(received.last, result), isTrue);
+        expect(
+          connection.tryRespondImmediately(
+            received.last,
+            result,
+            onAccepted: confirm,
+          ),
+          isTrue,
+        );
         expect(inputs.last['type'], 'answer');
         expect(inputs.last['sequence'], 2);
         expect(inputs.last['data'], containsPair('result', result));
+        expect(
+          _decodeFrame(channels.last.writes.first)['capabilities'],
+          contains('answer_receipt'),
+        );
+        expect(receipts, 0);
+        void receipt(int sequence) => channels.last.addText(
+          _frame({
+            'version': 1,
+            'type': 'answer_receipt',
+            'bridgeId': _bridgeId,
+            'requestSequence': sequence,
+          }),
+        );
+        receipt(1);
+        receipt(2);
+        receipt(2);
+        channels.last.addText(_historyOutput(3, {...request, 'id': 2}));
+        await _waitUntil(() => received.length == 3);
+        expect(receipts, 1);
+        // A local write followed by transport loss is not confirmation.
+        expect(
+          connection.tryRespondImmediately(
+            received.last,
+            result,
+            onAccepted: confirm,
+          ),
+          isTrue,
+        );
+        await channels.last.remoteClose();
+        await _waitUntil(() => channels.length == 3 && transport.isConnected);
+        receipt(3);
+        channels.last.addText(_historyOutput(4, {...request, 'id': 3}));
+        await _waitUntil(() => received.length == 4);
+        expect(receipts, 1);
+        expect(
+          channels.last.writes
+              .map(_decodeFrame)
+              .where((m) => m['type'] == 'answer'),
+          isEmpty,
+        );
       },
     );
   }

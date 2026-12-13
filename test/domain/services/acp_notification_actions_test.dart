@@ -13,7 +13,9 @@ import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/models/acp_peer.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
+import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/models/host_notifications.dart';
+import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/services/acp_lifecycle_service.dart';
 import 'package:monkeyssh/domain/services/acp_notification_buttons.dart';
 import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
@@ -26,6 +28,7 @@ import 'package:monkeyssh/domain/services/monkeymux_service.dart';
 import 'package:monkeyssh/domain/services/push/push_background_message.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 
+import '../../helpers/acp_elicitation_fixtures.dart';
 import '../../helpers/acp_test_fakes.dart';
 import '../../helpers/permission_channel_test_helper.dart';
 
@@ -48,6 +51,9 @@ const _text = {'type': 'string', 'minLength': 2, 'maxLength': 12};
 
 class _Agent extends FakeAcpTransport
     implements AcpLiveResponseTransport, AcpDecodedTransport {
+  bool refuseWrite = false;
+  bool holdReceipt = false;
+  void Function()? receipt;
   int replyCount = 0;
   int sequence = 0;
 
@@ -70,8 +76,15 @@ class _Agent extends FakeAcpTransport
     Map<String, Object?> response, {
     required AcpLiveRequest request,
     required int maxPayloadBytes,
+    void Function()? onAccepted,
   }) {
+    if (refuseWrite) return false;
     unawaited(write(utf8.encode(jsonEncode(response))));
+    if (holdReceipt) {
+      receipt = onAccepted;
+    } else if (onAccepted != null) {
+      scheduleMicrotask(onAccepted);
+    }
     return true;
   }
 
@@ -705,6 +718,137 @@ void main() {
         },
       );
 
+      List<AcpQuestionResponseEntry> answers(AcpSessionKey session) => manager
+          .state
+          .byKeyValue(session.value)!
+          .timeline
+          .entries
+          .whereType<AcpQuestionResponseEntry>()
+          .toList();
+
+      Future<void> reconnect() async {
+        for (final status in [
+          MonkeyMuxAcpTransportStatus.reconnecting,
+          MonkeyMuxAcpTransportStatus.connected,
+        ]) {
+          final live = status == MonkeyMuxAcpTransportStatus.connected;
+          connector.isTransportConnectedByBridge[key.bridgeId] = live;
+          agent.responseGeneration = live ? 2 : null;
+          connector.stateControllers.first.add(
+            MonkeyMuxAcpTransportState(
+              status: status,
+              bridgeId: key.bridgeId,
+              lastDeliveredSequence: agent.sequence,
+            ),
+          );
+          await pumpAcpEventLoop();
+        }
+      }
+
+      test('a confirmed reply has in-app parity once in its own history across reconnect', () async {
+        final (_, other) = await startSecondChat(
+          AcpBuiltinProviderIds.openCode,
+        );
+        agent.notify('session/update', {
+          'sessionId': key.acpSessionId,
+          'update': {
+            'sessionUpdate': 'agent_message_chunk',
+            'content': {'type': 'text', 'text': 'Earlier history'},
+          },
+        });
+        await question(id: 'in-app');
+        final pending = manager.state
+            .byKeyValue(key.value)!
+            .pendingElicitations
+            .single;
+        await manager.acceptElicitation(
+          key,
+          pending.requestKey,
+          content: {'note': '  blue  '},
+        );
+        await pumpAcpEventLoop();
+        final inApp = answers(key).single;
+        agent.holdReceipt = true;
+        await question();
+        final notification = latest();
+        expectButtons(AcpNotificationButtons.input);
+        await tap('acp.reply', target: notification, input: '  blue  ');
+        expect(answers(key), hasLength(1));
+        agent.receipt!();
+        await pumpAcpEventLoop();
+        await tap('acp.reply', target: notification, input: 'different');
+        await reconnect();
+        final entries = answers(key);
+        expect(entries, hasLength(2));
+        expect(entries.last.answers.single == inApp.answers.single, isTrue);
+        expect(entries.last.answers.single.answer == 'blue', isTrue);
+        expect(
+          entries.last.answers.single.question == 'Which color should I use?',
+          isTrue,
+        );
+        expect(
+          manager.state.byKeyValue(key.value)!.timeline.entries.first,
+          isA<AcpMessageEntry>(),
+        );
+        expect(answers(other), isEmpty);
+        expect(agent.replyCount, 2);
+        expect(agent.methods, isNot(contains('session/prompt')));
+      });
+
+      for (final failure in ['refusal', 'lost receipt', 'unconfirmed']) {
+        test('no response history after $failure', () async {
+          agent
+            ..refuseWrite = failure == 'refusal'
+            ..holdReceipt = true;
+          await question();
+          await tap('acp.reply', input: 'blue');
+          if (failure == 'lost receipt') {
+            await reconnect();
+            agent.receipt!();
+          }
+          await pumpAcpEventLoop();
+          expect(answers(key), isEmpty);
+          expect(agent.replyCount, failure == 'refusal' ? 0 : 1);
+        });
+      }
+
+      for (final (provider, params) in [
+        ('Claude', claudeStoreQuestion),
+        ('Codex', codexMigrationQuestion),
+      ]) {
+        test(
+          '$provider choices and companion notes stay in-app only',
+          () async {
+            agent.request('choices', 'elicitation/create', {
+              ...params,
+              'sessionId': key.acpSessionId,
+            });
+            await pumpAcpEventLoop();
+            expect(
+              manager.state.byKeyValue(key.value)!.pendingElicitations,
+              hasLength(1),
+            );
+            expectButtons(AcpNotificationButtons.review);
+            final encoded = jsonEncode(shown.single);
+            for (final text in [
+              params['message']! as String,
+              'Sessions',
+              'Redis',
+              'migration',
+              'Online',
+              'user_note',
+              'question_0',
+              'requestedSchema',
+            ]) {
+              expect(encoded.contains(text), isFalse);
+            }
+            await tap('acp.reply', input: 'blue');
+            expect(agent.responses, isEmpty);
+            expect(answers(key), isEmpty);
+          },
+        );
+      }
+
       test('Reply submits only the expected, validated text field', () async {
         await question();
         expectButtons(AcpNotificationButtons.input);
@@ -914,6 +1058,8 @@ void main() {
           ]);
           expect(agent.replyCount, 1);
           expect(agent.responses.keys, ['1']);
+          await pumpAcpEventLoop();
+          expect(answers(key), hasLength(1));
         },
       );
 

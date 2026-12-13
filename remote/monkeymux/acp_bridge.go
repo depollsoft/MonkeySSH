@@ -4078,6 +4078,14 @@ func (b *acpBridge) handleAttach(
 				})
 				continue
 			}
+			if requestSequence != 0 && slices.Contains(hello.Capabilities, acpAnswerReceiptCapability) {
+				// A connection-local receipt, never replayed or sent to peers.
+				// No client gets one for a failed, cancelled or duplicate answer.
+				b.enqueue(client, acpWireMessage{
+					Version: acpBridgeProtocolVersion, Type: acpAnswerReceiptCapability,
+					BridgeID: b.id, RequestSequence: requestSequence,
+				})
+			}
 			b.observeHandoffClientInput(message.Data)
 			if broadcastAnswer {
 				// The other devices were asked too, and need not answer.

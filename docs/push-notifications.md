@@ -962,7 +962,16 @@ When integrating #1204, evaluate the current host mute in this final check
 as well. A mute can start during bridge I/O, after the poller admitted
 the job. Exercise that transition on the first attempt and on retry.
 
-A push never answers. A tap routes to the exact bridge, fork and original sequence after authentication. Replayed sequences support review only. Quick replies additionally require an unlocked device, no app lock, the current host preference, the original live responder and a sequenced_answer writer. The bridge checks the output sequence and ID under the request claim lock. A lost connection never retries the answer. Permissions always require in-app review.
+A push never answers. A tap routes to the exact bridge, fork and original sequence after authentication. Replayed sequences support review only. Quick replies additionally require an unlocked device, no app lock, the current host preference, the original live responder and a writer supporting both `sequenced_answer` and `answer_receipt`. The bridge checks the output sequence and ID under the request claim lock. A lost connection never retries the answer. Permissions always require in-app review.
+
+The client claims and sends a live answer synchronously. After forwarding it
+to the provider, the bridge sends only that connection an `answer_receipt`
+with the original request sequence. Both peers must advertise support. The
+receipt contains no question, field names or answer. It is never replayed.
+Only a matching receipt on that live connection appends the same in-memory
+question and answer as an in-app submission, in the owning session. If the
+connection drops or confirmation times out, the app cannot know whether
+delivery succeeded. It neither retries the answer nor adds a transcript entry.
 
 On Android the OS notification tag is the opaque request reference. The app
 keeps the matching navigation identifiers in encrypted device storage so the

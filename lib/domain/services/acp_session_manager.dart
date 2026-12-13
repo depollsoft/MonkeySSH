@@ -1823,25 +1823,33 @@ class AcpSessionManager {
     )) {
       return false;
     }
-    final attachment = _controllers[key.value]!.attachment;
-    final AcpJsonMap result;
-    switch (pending) {
-      case cap.AcpPendingPermission():
-        return false;
-      case cap.AcpPendingElicitation(:final elicitation):
-        if (content == null ||
-            elicitation is! AcpFormElicitation ||
-            !elicitation.canSubmit ||
-            elicitation.validateContent(content).isNotEmpty) {
-          return false;
-        }
-        result = {'action': 'accept', 'content': content};
-      case cap.AcpPendingFileWrite():
-        return false;
+    if (pending is! cap.AcpPendingElicitation || content == null) return false;
+    final form = pending.elicitation;
+    if (form is! AcpFormElicitation ||
+        !form.canSubmit ||
+        form.validateContent(content).isNotEmpty) {
+      return false;
     }
+    final controller = _controllers[key.value]!;
+    final owner = controller._responseOwner(pending.sessionId);
+    if (owner == null || !identical(owner, controller)) return false;
+    final attachment = controller.attachment;
+    final submitted = AcpJson.immutableObject(content);
     if (!attachment.client.connection.tryRespondImmediately(
       pending.request,
-      result,
+      {'action': 'accept', 'content': submitted},
+      onAccepted: () {
+        // A successful local write alone cannot tell us who won a race with
+        // a peer. The receipt records history only and never resends input.
+        if (!_disposed &&
+            !_appLocked &&
+            identical(_controllers[key.value], owner) &&
+            owner.state.key == key &&
+            owner._holdsAttachment &&
+            attachment.isTransportConnected) {
+          owner._recordFormResponse(form, submitted);
+        }
+      },
     )) {
       return false;
     }
@@ -11829,12 +11837,16 @@ class _SessionController {
           elicitation: final AcpFormElicitation form,
         )
         when submitted != null) {
-      owner?._recordQuestionResponse(
-        form.scope.sessionId,
-        AcpElicitationQuestionnaire.of(form).answers(submitted),
-        toolCallId: form.scope.toolCallId,
-      );
+      owner?._recordFormResponse(form, submitted);
     }
+  }
+
+  void _recordFormResponse(AcpFormElicitation form, AcpJsonMap submitted) {
+    _recordQuestionResponse(
+      form.scope.sessionId,
+      AcpElicitationQuestionnaire.of(form).answers(submitted),
+      toolCallId: form.scope.toolCallId,
+    );
   }
 
   // Resolve before sending. In-place resume can retire this controller

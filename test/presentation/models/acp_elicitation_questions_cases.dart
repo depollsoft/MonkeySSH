@@ -5,6 +5,8 @@ import 'package:monkeyssh/domain/models/acp_elicitation.dart';
 import 'package:monkeyssh/domain/models/acp_elicitation_questions.dart';
 import 'package:monkeyssh/presentation/models/acp_elicitation_draft.dart';
 
+import '../../helpers/acp_elicitation_fixtures.dart';
+
 AcpFormElicitation _form(
   Map<String, Object?> properties, {
   String message = 'Please answer the following questions.',
@@ -32,15 +34,14 @@ Map<String, Object?> _oneOf(List<String> values) => {
 
 const _custom = {'type': 'string', 'title': 'Other'};
 
-/// Claude Code's AskUserQuestion with one question.
-AcpFormElicitation _claudeSingle() => _form(message: 'Which store?', {
-  'question_0': {
-    'type': 'string',
-    'title': 'Sessions',
-    ..._oneOf(['Redis', 'Postgres']),
-  },
-  'question_0_custom': _custom,
-});
+AcpFormElicitation _fixture(Map<String, Object?> params) =>
+    AcpElicitationRequest.parse(
+      {'sessionId': 's', ...params},
+      formSupported: true,
+      urlSupported: false,
+    ) as AcpFormElicitation;
+
+AcpFormElicitation _claudeSingle() => _fixture(claudeStoreQuestion);
 
 /// Claude Code's AskUserQuestion with two questions.
 AcpFormElicitation _claudeMulti() => _form({
@@ -65,26 +66,7 @@ AcpFormElicitation _claudeMulti() => _form({
   'question_1_custom': _custom,
 });
 
-/// Codex's request_user_input.
-AcpFormElicitation _codex() => _form(
-  message: 'Codex needs your input to continue.',
-  required: ['migration'],
-  {
-    'migration': {
-      'type': 'string',
-      'title': 'How should I run the migration?',
-      'description': 'Migration',
-      ..._oneOf(['Online', 'None of the above']),
-    },
-    'migration_note': {
-      'type': 'string',
-      'title': 'Additional answer or note',
-      '_meta': {
-        'codex': {'questionId': 'migration', 'role': 'user_note'},
-      },
-    },
-  },
-);
+AcpFormElicitation _codex() => _fixture(codexMigrationQuestion);
 
 /// Registers tests from acp_elicitation_questions_test.dart.
 void registerAcpElicitationQuestionsTests() {
