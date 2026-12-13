@@ -1872,25 +1872,37 @@ class AcpSessionManager {
     owner._applyReceivedSessionUpdates();
     final timeline = owner._loadingTimelineBuilder ?? owner._timelineBuilder;
     final position = timeline.prepareQuestionReply();
-    if (!attachment.client.connection.tryRespondImmediately(
-      pending.request,
-      {'action': 'accept', 'content': submitted},
-      onAccepted: () {
-        // A successful local write alone cannot tell us who won a race with
-        // a peer. The receipt records history only and never resends input.
-        if (!_disposed &&
-            !_appLocked &&
-            identical(_controllers[key.value], owner) &&
-            owner.state.key == key &&
-            owner._holdsAttachment &&
-            attachment.isTransportConnected) {
-          owner._recordFormResponse(form, submitted, position: position);
-        }
-      },
-    )) {
+    final lease = owner._replyLease;
+    var sent = false;
+    var confirmed = false;
+    void record() {
+      if (!_disposed &&
+          !_appLocked &&
+          identical(_controllers[key.value], owner) &&
+          identical(owner._replyLease, lease) &&
+          identical(owner.attachment, attachment) &&
+          owner.state.key == key &&
+          owner._holdsAttachment &&
+          attachment.isTransportConnected) {
+        owner._recordFormResponse(form, submitted, position: position);
+      }
+    }
+
+    void confirm() {
+      if (confirmed) return;
+      confirmed = true;
+      if (sent) record();
+    }
+
+    if (!attachment.client.connection.tryRespondImmediately(pending.request, {
+      'action': 'accept',
+      'content': submitted,
+    }, onAccepted: confirm)) {
       return false;
     }
-    timeline.markQuestionSent(position);
+    timeline.markQuestionSent(position, history: lease);
+    sent = true;
+    if (confirmed) record();
     final registry = attachment.capabilityService!.registry;
     if (identical(registry.forDecision(pending.decisionKey), pending)) {
       registry.remove(pending.id);
@@ -7476,13 +7488,16 @@ class _SessionController {
           if (!_disposed) _syncBackgroundWork();
         },
       );
+  // A new lease cannot claim a pending receipt or transfer responses from
+  // the previous attachment, even when the session key is reused.
+  var _replyLease = AcpQuestionHistory();
   AcpTimelineBuilder? _loadingTimelineBuilder;
   // What this isolate wrote to its own loading timeline while a worker
   // isolate was building the real one, or `null` when none is. The worker
   // stops before anything that writes there, so these are stragglers from
   // before it started; they are written again to the worker's timeline when
   // it arrives.
-  List<_TimelineWrite>? _historyLoadLateWrites;
+  List<({int order, _TimelineWrite apply})>? _historyLoadLateWrites;
   // The attachment whose notifications currently confirm live activity.
   _BridgeAttachment? _liveActivityAttachment;
   final Queue<AcpSessionNotification> _pendingSessionUpdates =
@@ -8728,6 +8743,7 @@ class _SessionController {
       _lastAcknowledgedBridgeSequence = deliveredSequence;
     }
     _holdsAttachment = false;
+    _replyLease = AcpQuestionHistory();
     return _manager._releaseAttachment(
       attachment,
       permanent: permanent,
@@ -9770,6 +9786,12 @@ class _SessionController {
     // session/load replays the whole conversation, including messages already
     // retained locally or delivered by the bridge. Pi's chunks have no message
     // IDs, so appending this replay duplicates old turns at the transcript tail.
+    final lease = _replyLease;
+    bool sameChat() =>
+        !_disposed &&
+        _holdsAttachment &&
+        identical(_replyLease, lease) &&
+        _key.acpSessionId == sessionId;
     final wasPublicationHeld = _historyReplayPublicationHeld;
     _holdHistoryReplayPublication();
     AcpTimelineBuilder? loadingTimeline;
@@ -9848,6 +9870,12 @@ class _SessionController {
         clock: _clock,
         toolCallDefaults: toolCallDefaults,
       );
+      if (sameChat()) {
+        ownTimeline.retainQuestionResponsesFrom(
+          _timelineBuilder,
+          history: lease,
+        );
+      }
       loadingTimeline = ownTimeline;
       _loadingTimelineBuilder = ownTimeline;
       _reseedActiveModelFromRemote = true;
@@ -9866,7 +9894,7 @@ class _SessionController {
       // The replay is most of what a load costs, and nothing reads the
       // timeline until it ends: a worker isolate decodes the replay and
       // builds the timeline where the transport supports it. `ownTimeline`
-      // then stays empty until the worker's replaces it.
+      // holds local replies and the worker supplies the replayed transcript.
       final connection = attachment.client.connection;
       final loadRequestId = connection.loadRequestId(sessionId);
       if (loadRequestId != null) {
@@ -9894,7 +9922,8 @@ class _SessionController {
             return true;
           },
           onTimeline: (timeline, absorbedCount) {
-            final late = _historyLoadLateWrites;
+            if (!identical(_loadingTimelineBuilder, ownTimeline)) return;
+            final late = _historyLoadLateWrites ?? const [];
             _historyLoadLateWrites = null;
             if (timeline == null) {
               // The worker died with the replay it had read, and the
@@ -9902,11 +9931,25 @@ class _SessionController {
               historyLost = true;
               return;
             }
-            if (!identical(_loadingTimelineBuilder, ownTimeline)) return;
             timeline.rebindClock(_clock);
-            for (final write in late ?? const <_TimelineWrite>[]) {
-              write(timeline);
+            // Arrival order is independent of receipt order. Apply the
+            // stragglers on each side of the original submission boundary.
+            var next = 0;
+            void flush([int? through]) {
+              while (next < late.length &&
+                  (through == null || late[next].order <= through)) {
+                late[next++].apply(timeline);
+              }
             }
+
+            if (sameChat()) {
+              timeline.retainQuestionResponsesFrom(
+                ownTimeline,
+                history: lease,
+                beforeReply: flush,
+              );
+            }
+            flush();
             loadingTimeline = timeline;
             _loadingTimelineBuilder = timeline;
             if (absorbedCount > 0) _rootOutputRevision++;
@@ -10024,6 +10067,7 @@ class _SessionController {
       }
       if (loaded &&
           !historyLost &&
+          sameChat() &&
           replayed != null &&
           (hasHistory || _timelineBuilder.isEmpty)) {
         final loadedLabels = <String, AcpChildLabel>{
@@ -10078,10 +10122,8 @@ class _SessionController {
               for (final prompt in _promptQueue) prompt.localMessageId,
             },
           );
-      } else if (replayed != null) {
-        // Only the local answers survive a discarded replay. An adopted
-        // replay already has them in order among the provider's messages.
-        _timelineBuilder.retainQuestionResponsesFrom(replayed);
+      } else if (replayed != null && sameChat()) {
+        _timelineBuilder.retainQuestionResponsesFrom(replayed, history: lease);
       }
       _loadingTimelineBuilder = null;
       _loadingChildLabels = null;
@@ -10374,9 +10416,11 @@ class _SessionController {
   void _onMcpUiToolEvent(McpUiToolEvent event) {
     if (_disposed || !_manager._shouldHandleMcpUiEvent(this, event)) return;
     _applyReceivedSessionUpdates();
-    _historyLoadLateWrites?.add(
-      (timeline) => timeline.applyMcpUiToolEvent(event, createSnapshot: false),
-    );
+    _historyLoadLateWrites?.add((
+      order: _loadingTimelineBuilder!.nextHistoryOrder,
+      apply: (timeline) =>
+          timeline.applyMcpUiToolEvent(event, createSnapshot: false),
+    ));
     (_loadingTimelineBuilder ?? _timelineBuilder).applyMcpUiToolEvent(
       event,
       createSnapshot: false,
@@ -11431,7 +11475,10 @@ class _SessionController {
                 AcpPlanUpdate() => notification.sessionId != _key.acpSessionId,
                 _ => false,
               }) {
-        late.add((timeline) => _applyUpdateToTimeline(notification, timeline));
+        late.add((
+          order: _loadingTimelineBuilder!.nextHistoryOrder,
+          apply: (timeline) => _applyUpdateToTimeline(notification, timeline),
+        ));
       }
       _applyUpdateToTimeline(
         notification,
@@ -11868,14 +11915,16 @@ class _SessionController {
     if (service == null) return;
     final pending = _decidedRequest(service, requestKey);
     final owner = _responseOwner(pending.sessionId);
+    final lease = owner?._replyLease;
+    final sentAt = owner?._clock();
     final submitted = content == null ? null : AcpJson.immutableObject(content);
     await service.acceptElicitation(pending.id, content: submitted);
     if (pending
         case cap.AcpPendingElicitation(
           elicitation: final AcpFormElicitation form,
         )
-        when submitted != null) {
-      owner?._recordFormResponse(form, submitted);
+        when submitted != null && identical(owner?._replyLease, lease)) {
+      owner?._recordFormResponse(form, submitted, sentAt: sentAt);
     }
   }
 
@@ -11883,12 +11932,14 @@ class _SessionController {
     AcpFormElicitation form,
     AcpJsonMap submitted, {
     AcpQuestionPosition? position,
+    DateTime? sentAt,
   }) {
     _recordQuestionResponse(
       form.scope.sessionId,
       AcpElicitationQuestionnaire.of(form).answers(submitted),
       toolCallId: form.scope.toolCallId,
       position: position,
+      submittedAt: sentAt,
     );
   }
 
@@ -11909,6 +11960,7 @@ class _SessionController {
     String? toolCallId,
     String? parentToolCallId,
     AcpQuestionPosition? position,
+    DateTime? submittedAt,
   }) {
     if (_disposed ||
         answers.isEmpty ||
@@ -11917,20 +11969,21 @@ class _SessionController {
     }
     final child = sessionId == null ? null : _childScope(sessionId);
     _applyReceivedSessionUpdates();
-    final sentAt = position?.sentAt ?? _clock();
+    final sentAt = position?.sentAt ?? submittedAt ?? _clock();
     void append(AcpTimelineBuilder timeline) => timeline.appendQuestionResponse(
       answers,
       sentAt: sentAt,
+      history: _replyLease,
       position: position,
       childSessionId: child,
       toolCallId: toolCallId,
       parentToolCallId: parentToolCallId,
     );
-    _historyLoadLateWrites?.add(append);
+    // A worker takes the confirmed entry, never this single-use callback.
     append(_loadingTimelineBuilder ?? _timelineBuilder);
     _update(
       (s) => s.copyWith(
-        lastActivityAt: position != null && s.lastActivityAt.isAfter(sentAt)
+        lastActivityAt: s.lastActivityAt.isAfter(sentAt)
             ? s.lastActivityAt
             : sentAt,
         timeline: _timelineBuilder.snapshot(),

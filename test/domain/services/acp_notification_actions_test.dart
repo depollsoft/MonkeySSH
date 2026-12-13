@@ -16,8 +16,10 @@ import 'package:monkeyssh/domain/models/acp_peer.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
+import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/domain/models/host_notifications.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
+import 'package:monkeyssh/domain/services/acp_history_load_worker.dart';
 import 'package:monkeyssh/domain/services/acp_lifecycle_service.dart';
 import 'package:monkeyssh/domain/services/acp_notification_buttons.dart';
 import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
@@ -55,6 +57,7 @@ class _Agent extends FakeAcpTransport
     implements AcpLiveResponseTransport, AcpDecodedTransport {
   bool refuseWrite = false;
   bool holdReceipt = false;
+  bool inlineReceipt = false;
   void Function()? receipt;
   int replyCount = 0;
   int sequence = 0;
@@ -84,6 +87,8 @@ class _Agent extends FakeAcpTransport
     unawaited(write(utf8.encode(jsonEncode(response))));
     if (holdReceipt) {
       receipt = onAccepted;
+    } else if (inlineReceipt) {
+      onAccepted?.call();
     } else if (onAccepted != null) {
       scheduleMicrotask(onAccepted);
     }
@@ -94,6 +99,48 @@ class _Agent extends FakeAcpTransport
   Future<void> write(List<int> bytes) {
     if (jsonDecode(utf8.decode(bytes)) case {'result': _}) replyCount++;
     return super.write(bytes);
+  }
+}
+
+// Exercise the real detached-turn monitor. Only the worker handoff is
+// controlled, without depending on the speed of a provider or SSH server.
+class _PausedHistory implements AcpHistoryLoad {
+  final started = Completer<void>();
+  final resume = Completer<void>();
+  bool running = true;
+  bool empty = false;
+  late AcpHistoryTimelineHandler deliver;
+  Future<void>? _completion;
+
+  @override
+  Future<void> finish() => _completion ??= _finish();
+
+  Future<void> _finish() async {
+    started.complete();
+    await resume.future;
+    final history = AcpTimelineBuilder(recordTimestamps: false);
+    if (!empty) {
+      history.apply(
+        const AcpContentChunkUpdate(
+          kind: 'agent_message_chunk',
+          content: AcpTextContent('Provider history'),
+        ),
+        createSnapshot: false,
+      );
+    }
+    deliver(history, empty ? 0 : 1);
+  }
+
+  Future<void> start() async {
+    running = false;
+    await started.future.timeout(const Duration(seconds: 5));
+  }
+
+  Future<void> handOver() async {
+    resume.complete();
+    await finish();
+    await pumpAcpEventLoop();
+    await pumpAcpEventLoop();
   }
 }
 
@@ -148,6 +195,7 @@ void main() {
       late LocalNotificationService service;
       late AcpSessionKey key;
       late _Agent agent;
+      _PausedHistory? history;
       late DateTime now;
       late List<Map<Object?, Object?>> shown;
       late List<AcpNotificationPayload> opened;
@@ -216,12 +264,22 @@ void main() {
           });
         final database = AppDatabase.forTesting(NativeDatabase.memory());
         agent = _Agent();
+        history = null;
         connector = FakeAcpBridgeConnector(
+          metadataBuilder: (id) => fakeAcpBridgeMetadata(
+            id,
+            provider:
+                connector.runningLabels[id] ?? connector.defaultProviderLabel,
+            inFlightTurnCount: id == 'worker-test' && history?.running == true
+                ? 1
+                : 0,
+          ),
           transportFactory: (host, _, _, {required takeOver}) =>
               host == 7 ? agent : _Agent(),
         );
         now = DateTime.now();
         manager = AcpSessionManager(
+          detachedTurnPollInterval: const Duration(milliseconds: 20),
           clock: () => now,
           connector: connector,
           recentSessions: AcpRecentSessionsService(SettingsService(database)),
@@ -768,6 +826,218 @@ void main() {
           await pumpAcpEventLoop();
         }
       }
+
+      test('an inline receipt records once after a successful write', () async {
+        agent.inlineReceipt = true;
+        await question();
+        await tap('acp.reply', input: 'blue');
+        expect(agent.replyCount, 1);
+        expect(answers(key), hasLength(1));
+      });
+
+      group('history handoff', () {
+        late _PausedHistory worker;
+        late AcpSessionKey other;
+        setUp(() async {
+          other = key;
+          allowSecondChat = true;
+          agent = _Agent()..holdReceipt = true;
+          worker = _PausedHistory();
+          history = worker;
+          addTearDown(() {
+            if (!worker.resume.isCompleted) worker.resume.complete();
+          });
+          connector.availableBridges.add('worker-test');
+          connector.beginHistoryLoad = ({
+            required sessionId,
+            required loadRequestId,
+            required maxFrameBytes,
+            required childParents,
+            required toolCallDefaults,
+            required onTimeline,
+            required onChildSession,
+          }) => worker..deliver = onTimeline;
+          final joined = await manager.reconnectSession(
+            hostId: 7,
+            providerId: AcpBuiltinProviderIds.codex,
+            bridgeId: 'worker-test',
+            acpSessionId: 'running-chat',
+            cwd: '/private',
+            knownRemoteBridge: fakeAcpBridgeMetadata(
+              'worker-test',
+              inFlightTurnCount: 1,
+            ),
+          ) as AcpSessionLaunchStarted;
+          key = joined.key;
+          connector.isTransportConnectedByBridge[key.bridgeId] = true;
+          await pumpAcpEventLoop();
+        });
+
+        Future<void> replyInApp() async {
+          final request = manager.state
+              .byKeyValue(key.value)!
+              .pendingElicitations
+              .single;
+          await manager.acceptElicitation(
+            key,
+            request.requestKey,
+            content: {'note': 'blue'},
+          );
+          await pumpAcpEventLoop();
+        }
+
+        for (final timing in [
+          'before',
+          'during',
+          'after',
+          'send during',
+          'unconfirmed',
+          'stale',
+        ]) {
+          test('notification receipt $timing', () async {
+            await question();
+            if (timing == 'send during') await worker.start();
+            final sent = now;
+            await tap('acp.reply', input: 'blue');
+            final receipt = agent.receipt!;
+            now = now.add(const Duration(seconds: 5));
+            if (timing == 'before') receipt();
+            if (timing != 'send during') await worker.start();
+            if (timing == 'during' || timing == 'send during') receipt();
+            await worker.handOver();
+            if (timing == 'stale') agent.responseGeneration = 2;
+            if (timing != 'unconfirmed') {
+              receipt();
+              receipt();
+            }
+            await pumpAcpEventLoop();
+            final entries = manager.state
+                .byKeyValue(key.value)!
+                .timeline
+                .entries;
+            expect(entries.whereType<AcpMessageEntry>(), hasLength(1));
+            if (timing == 'unconfirmed' || timing == 'stale') {
+              expect(answers(key), isEmpty);
+            } else {
+              expect(answers(key).single.sentAt, sent);
+              expect(
+                answers(key).single.answers.single.answer == 'blue',
+                isTrue,
+              );
+            }
+            expect(answers(other), isEmpty);
+            expect(agent.replyCount, 1);
+          });
+        }
+
+        for (final timing in ['before', 'during', 'after']) {
+          test('in-app answer $timing load', () async {
+            if (timing != 'after') await question();
+            final sent = now;
+            if (timing == 'before') await replyInApp();
+            await worker.start();
+            if (timing == 'during') await replyInApp();
+            await worker.handOver();
+            if (timing == 'after') {
+              await question();
+              await replyInApp();
+            }
+            expect(answers(key).single.sentAt, sent);
+            expect(answers(other), isEmpty);
+            expect(agent.replyCount, 1);
+          });
+        }
+
+        for (final reverse in [false, true]) {
+          test(
+            'preserves send order through reversed receipts = $reverse',
+            () async {
+              await question(id: 1);
+              await tap('acp.reply', input: 'blue');
+              final first = agent.receipt!;
+              await question(id: 2);
+              await tap('acp.reply', input: 'green');
+              final second = agent.receipt!;
+              (reverse ? second : first)();
+              await worker.start();
+              await worker.handOver();
+              first();
+              second();
+              first();
+              await pumpAcpEventLoop();
+              expect(answers(key).map((e) => e.answers.single.answer), [
+                'blue',
+                'green',
+              ]);
+              expect(agent.replyCount, 2);
+            },
+          );
+        }
+
+        for (final early in [false, true]) {
+          test(
+            'keeps late output around a reply confirmed before handoff = $early',
+            () async {
+              await question();
+              await worker.start();
+              void output(String text) => agent.notify('session/update', {
+                'sessionId': key.acpSessionId,
+                'update': {
+                  'sessionUpdate': 'agent_message_chunk',
+                  'messageId': 'live',
+                  'content': {'type': 'text', 'text': text},
+                },
+              });
+              output('Before');
+              await pumpAcpEventLoop();
+              await tap('acp.reply', input: 'blue');
+              final receipt = agent.receipt!;
+              if (early) receipt();
+              output('After');
+              await pumpAcpEventLoop();
+              await worker.handOver();
+              if (!early) receipt();
+              await pumpAcpEventLoop();
+              final entries = manager.state
+                  .byKeyValue(key.value)!
+                  .timeline
+                  .entries;
+              expect(
+                entries.map((entry) => entry is AcpQuestionResponseEntry),
+                [false, false, true, false],
+              );
+              expect(agent.replyCount, 1);
+            },
+          );
+        }
+
+        test('a detached owner cannot accept a delayed receipt', () async {
+          await question();
+          await tap('acp.reply', input: 'blue');
+          final receipt = agent.receipt!;
+          await worker.start();
+          await worker.handOver();
+          await manager.detachSession(key);
+          receipt();
+          await pumpAcpEventLoop();
+          expect(answers(key), isEmpty);
+          expect(answers(other), isEmpty);
+          expect(agent.replyCount, 1);
+        });
+
+        test(
+          'a discarded load keeps a prior in-app answer exactly once',
+          () async {
+            worker.empty = true;
+            await question();
+            await replyInApp();
+            await worker.start();
+            await worker.handOver();
+            expect(answers(key), hasLength(1));
+            expect(agent.replyCount, 1);
+          },
+        );
+      });
 
       test('a confirmed reply has in-app parity once in its own history across reconnect', () async {
         final (_, other) = await startSecondChat(

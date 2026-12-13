@@ -1656,13 +1656,28 @@ final class _DisplacedRemoteUserEcho {
   int get retainedBytes => binding.retainedBytes + (partialEcho?.bytes ?? 0);
 }
 
+/// Identity of the answers owned by a single chat attachment lease.
+/// Neither entries nor outstanding receipts are kept alive by this index.
+final class AcpQuestionHistory {
+  final _confirmed = Expando<Object>();
+  final _pending = <WeakReference<AcpQuestionPosition>>[];
+
+  void _track(AcpQuestionPosition position) {
+    _pending.removeWhere((ref) => ref.target?._pending != true);
+    _pending.add(WeakReference(position));
+  }
+}
+
 /// A content-free position for a synchronous submission awaiting confirmation.
 final class AcpQuestionPosition {
   AcpQuestionPosition._(this._source, this._order, this.sentAt);
 
-  final Object _source;
-  final int _order;
+  Object _source;
+  int _order;
   bool _pending = false;
+  // On a discarded load the original timeline still owns a reserved slot.
+  // Weak keys avoid retaining past builders or snapshots.
+  final _priorOrders = Expando<int>();
 
   /// Local send time, independent of when the receipt arrives.
   final DateTime sentAt;
@@ -1820,6 +1835,9 @@ class AcpTimelineBuilder {
     return messageId;
   }
 
+  /// Location of a write queued while the worker builds this history.
+  int get nextHistoryOrder => _nextOrder;
+
   /// Capture the insertion point without changing the transcript on refusal.
   AcpQuestionPosition prepareQuestionReply() =>
       AcpQuestionPosition._(_source, _nextOrder, _clock());
@@ -1827,12 +1845,16 @@ class AcpTimelineBuilder {
   /// A synchronous write succeeded. Keep subsequent root output separate
   /// even if the provider reuses a message ID before the receipt arrives.
   /// There is no visible entry until [appendQuestionResponse] confirms it.
-  void markQuestionSent(AcpQuestionPosition position) {
+  void markQuestionSent(
+    AcpQuestionPosition position, {
+    AcpQuestionHistory? history,
+  }) {
     if (!identical(position._source, _source) ||
         position._order != _nextOrder) {
       return;
     }
     position._pending = true;
+    history?._track(position);
     _lastSubmittedReplyOrder = _nextOrder++;
   }
 
@@ -1845,6 +1867,8 @@ class AcpTimelineBuilder {
     String? parentToolCallId,
     DateTime? sentAt,
     AcpQuestionPosition? position,
+    AcpQuestionHistory? history,
+    AcpQuestionResponseEntry? retainedFrom,
   }) {
     if (answers.isEmpty) return;
     if (position != null) {
@@ -1859,8 +1883,16 @@ class AcpTimelineBuilder {
     } else if (_toolCallIndex[toolCallId] case final index?) {
       parent ??= (_entries[index] as AcpToolCallEntry).parentToolCallId;
     }
+    final delivery = retainedFrom == null
+        ? position
+        : history?._confirmed[retainedFrom];
+    final reserved =
+        position?._order ??
+        (delivery is AcpQuestionPosition
+            ? delivery._priorOrders[_source]
+            : null);
     final entry = AcpQuestionResponseEntry(
-      order: position?._order ?? _nextOrder++,
+      order: reserved ?? _nextOrder++,
       answers: answers,
       toolCallId: toolCallId,
       parentToolCallId: parent,
@@ -1871,7 +1903,12 @@ class AcpTimelineBuilder {
       _overflowed = true;
       return;
     }
-    if (position != null &&
+    if (history != null) {
+      // A load that is discarded returns to the existing history. Match by
+      // delivery identity, never question text, timestamps or reusable IDs.
+      history._confirmed[entry] = delivery ?? Object();
+    }
+    if (reserved != null &&
         _entries.isNotEmpty &&
         _entries.last.order > entry.order) {
       final index = _entries.lastIndexWhere(
@@ -2927,18 +2964,61 @@ class AcpTimelineBuilder {
     legacyPlanUpdateSequence: _legacyPlanUpdateSequence,
   );
 
-  /// Keeps replies sent during a load whose replay we did not adopt.
-  void retainQuestionResponsesFrom(AcpTimelineBuilder loading) {
+  /// Transfer only local answers and outstanding positions from the same
+  /// chat. Keep submission order even if confirmations arrive out of order.
+  /// A discarded load can return to a builder already holding some answers.
+  void retainQuestionResponsesFrom(
+    AcpTimelineBuilder previous, {
+    required AcpQuestionHistory history,
+    void Function(int order)? beforeReply,
+  }) {
+    if (identical(this, previous)) return;
+    final existing = {
+      for (final entry in _entries.whereType<AcpQuestionResponseEntry>())
+        ?history._confirmed[entry],
+    };
+    final positions =
+        history._pending
+            .map((ref) => ref.target)
+            .nonNulls
+            .where(
+              (position) =>
+                  position._pending &&
+                  identical(position._source, previous._source),
+            )
+            .toList()
+          ..sort((a, b) => a._order.compareTo(b._order));
+    var next = 0;
+    void transferBefore(int limit) {
+      while (next < positions.length && positions[next]._order < limit) {
+        final position = positions[next++];
+        beforeReply?.call(position._order);
+        position._priorOrders[previous._source] = position._order;
+        final reserved = position._priorOrders[_source];
+        position
+          .._source = _source
+          .._order = reserved ?? _nextOrder;
+        if (reserved == null) markQuestionSent(position);
+      }
+    }
+
     for (final entry
-        in loading._entries.whereType<AcpQuestionResponseEntry>()) {
+        in previous._entries.whereType<AcpQuestionResponseEntry>()) {
+      transferBefore(entry.order);
+      final id = history._confirmed[entry];
+      if (id == null || !existing.add(id)) continue;
+      beforeReply?.call(entry.order);
       appendQuestionResponse(
         entry.answers,
+        history: history,
+        retainedFrom: entry,
         childSessionId: acpChildSessionId(entry.parentToolCallId),
         toolCallId: entry.toolCallId,
         parentToolCallId: entry.parentToolCallId,
         sentAt: entry.sentAt,
       );
     }
+    transferBefore(previous._nextOrder);
   }
 
   /// Carries unsent local prompts into a replacement history after a reload.

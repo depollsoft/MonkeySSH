@@ -2009,6 +2009,61 @@ void registerDomainModelsAcpTimelineTests() {
         );
       });
 
+      for (final confirmBeforeReturn in [true, false]) {
+        test(
+          'a discarded load restores the original slot, early receipt = $confirmBeforeReturn',
+          () {
+            final lease = AcpQuestionHistory();
+            final original = AcpTimelineBuilder(clock: () => DateTime(2026));
+            const answers = [
+              (question: 'Which theme?', answer: 'Light', note: null),
+            ];
+            final first = original.prepareQuestionReply();
+            original
+              ..markQuestionSent(first, history: lease)
+              ..apply(_chunk('agent_message_chunk', 'Between', messageId: 'm'))
+              ..appendQuestionResponse(
+                answers,
+                history: lease,
+                sentAt: first.sentAt,
+              );
+
+            // Matching text and times do not establish identity. A different
+            // lease gets neither the confirmed answer nor its pending sibling.
+            final unrelated = AcpTimelineBuilder()
+              ..retainQuestionResponsesFrom(
+                original,
+                history: AcpQuestionHistory(),
+              )
+              ..appendQuestionResponse(answers, position: first);
+            expect(unrelated.snapshot().entries, isEmpty);
+            final temporary = AcpTimelineBuilder()
+              ..retainQuestionResponsesFrom(original, history: lease);
+            final worker = AcpTimelineBuilder()
+              ..retainQuestionResponsesFrom(temporary, history: lease);
+            if (confirmBeforeReturn) {
+              worker.appendQuestionResponse(
+                answers,
+                position: first,
+                history: lease,
+              );
+            }
+            original
+              ..retainQuestionResponsesFrom(worker, history: lease)
+              ..appendQuestionResponse(answers, position: first, history: lease)
+              ..retainQuestionResponsesFrom(worker, history: lease);
+            final entries = original.snapshot().entries;
+            expect(entries.map((e) => e.order), [0, 1, 2]);
+            expect(
+              entries.whereType<AcpQuestionResponseEntry>().map(
+                (e) => e.sentAt,
+              ),
+              [first.sentAt, first.sentAt],
+            );
+          },
+        );
+      }
+
       test('out-of-order receipts preserve submission order and belong to one history', () {
         final timeline = AcpTimelineBuilder();
         final first = timeline.prepareQuestionReply();
