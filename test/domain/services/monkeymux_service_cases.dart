@@ -1313,6 +1313,70 @@ void registerDomainServicesMonkeymuxServiceTests() {
         );
       }
 
+      test('replacement probe reads the new hello and attach together', () async {
+        final client = MockSshClient();
+        final installer = _MockMonkeyMuxInstaller();
+        final session = _buildSession(client, connectionId: 8991);
+        final oldOutput = StreamController<Uint8List>();
+        final oldControl = _buildRespondingControlSession(
+          oldOutput,
+          window: _fakeWindowJson,
+        );
+        oldOutput.add(
+          Uint8List.fromList(
+            utf8.encode('{"type":"hello","status":"ok","version":"0.1.13"}\n'),
+          ),
+        );
+        final newOutput = StreamController<Uint8List>();
+        final newControl = _buildSilentControlSession(newOutput);
+        when(() => newControl.write(any())).thenAnswer((invocation) {
+          final data = invocation.positionalArguments.single as List<int>;
+          final request = jsonDecode(utf8.decode(data)) as Map<String, Object?>;
+          expect(request['type'], 'query_attach_state');
+          expect(request['clientId'], session.monkeyMuxClientId);
+          final response = jsonEncode({
+            'id': request['id'],
+            'type': 'attach_state',
+            'status': 'ok',
+            'hasForegroundClient': true,
+          });
+          newOutput.add(
+            Uint8List.fromList(
+              utf8.encode(
+                '{"type":"hello","status":"ok","version":"0.1.14"}\n$response\n',
+              ),
+            ),
+          );
+        });
+        for (final priority in [SshExecPriority.low, SshExecPriority.normal]) {
+          when(() => installer.ensureInstalled(session, priority: priority))
+              .thenAnswer((_) async => _fakeInstallation);
+        }
+        var opens = 0;
+        when(() => client.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((_) async => opens++ == 0 ? oldControl : newControl);
+        final service = MonkeyMuxService(
+          installer: installer,
+          agentSessionMetadataPeriodicRefreshInterval: Duration.zero,
+        );
+        final subscription = service
+            .watchWindowChanges(session, 'work')
+            .listen((_) {});
+        addTearDown(() async {
+          await subscription.cancel();
+          await service.clearCache(session.connectionId);
+          await oldOutput.close();
+          await newOutput.close();
+        });
+        await service.listWindows(session, 'work');
+        expect(await service.detectedVersion(session, 'work'), '0.1.13');
+        expect(await service.probeServerReplacement(session, 'work'), (
+          version: '0.1.14',
+          hasForegroundClient: true,
+        ));
+        expect(opens, 2);
+      });
+
       test('recycles a watcher without closing existing consumers', () async {
         final client = MockSshClient();
         final installer = _MockMonkeyMuxInstaller();
