@@ -190,6 +190,7 @@ class _FakeLink implements PushHostLink {
   List<bool>? presenceReports;
   bool unsupported = false;
   String testResult = 'sent';
+  void Function()? onTest;
 
   /// Answers to the next push_test commands, before [testResult].
   final testResults = <String>[];
@@ -213,6 +214,7 @@ class _FakeLink implements PushHostLink {
     bool lowPriority = false,
   }) async {
     commands.add(command);
+    if (command['type'] == 'push_test') onTest?.call();
     if (command['type'] == 'push_presence') {
       presenceReports?.add((command['push']! as Map)['foreground'] as bool);
     }
@@ -1124,6 +1126,45 @@ void registerDomainServicesPushPushNotificationServiceTests() {
         expect(h.state.registeredHostIds, isEmpty);
       });
 
+      test(
+        'a failed startup host lookup recovers an opt-out without another edit',
+        () async {
+          final link = _FakeLink(connectionId: 10, hostId: 1);
+          h.links.add(link);
+          await h.start();
+          await h.controller.enable();
+          await h.controller.syncNow();
+          expect(h.state.registeredHostIds, {1});
+
+          h.hostPrefs[1] = const HostNotificationPrefs(pushWhenClosed: false);
+          h.hostSettingsFail = true;
+          link.commands.clear();
+          await h.restart();
+          await h.controller.syncNow();
+          final cached = PushNotificationContext.decode(h.context.stored)!;
+          final hostRef = cached.hostIds.keys.singleWhere(
+            (ref) => cached.hostIds[ref] == 1,
+          );
+          expect(cached.allowed[hostRef], isEmpty);
+          expect(await h.controller.sendTest(), PushTestOutcome.failed);
+          expect(link.commands, isEmpty);
+
+          h.hostSettingsFail = false;
+          await h.controller.syncNow();
+          await pumpEventQueue();
+          expect(h.state.disabledHostIds, {1});
+          expect(link.types, contains('push_unregister'));
+          expect(h.state.registeredHostIds, isEmpty);
+          expect(await h.controller.sendTest(), PushTestOutcome.noEnabledHost);
+          expect(link.types, isNot(contains('push_test')));
+          expect(link.types, isNot(contains('push_register')));
+          await h.editHost(1, const HostNotificationPrefs());
+          await h.controller.syncNow();
+          expect(h.state.disabledHostIds, isEmpty);
+          expect(link.types, contains('push_register'));
+        },
+      );
+
       test('program notifications are left out of every registration while '
           'the app-wide switch is off', () async {
         final link = _FakeLink(connectionId: 10, hostId: 1);
@@ -1353,6 +1394,43 @@ void registerDomainServicesPushPushNotificationServiceTests() {
       );
       expect(h.gateway.registrations, hasLength(renewals));
     });
+
+    test('test delivery rechecks saved opt-outs before retrying', () async {
+      final link = _FakeLink(connectionId: 10, hostId: 1);
+      h.links.add(link);
+      await h.start();
+      await h.controller.enable();
+      await h.controller.syncNow();
+      link.commands.clear();
+      link.testResults.add('not_registered');
+      link.onTest = () {
+        h.hostPrefs[1] = const HostNotificationPrefs(pushWhenClosed: false);
+      };
+
+      expect(await h.controller.sendTest(), PushTestOutcome.noEnabledHost);
+      await pumpEventQueue();
+      expect(link.types.where((type) => type == 'push_test'), hasLength(1));
+      expect(link.types, isNot(contains('push_register')));
+      expect(link.types, contains('push_unregister'));
+    });
+
+    test(
+      'unreadable preferences cannot authorize a new registration or test',
+      () async {
+        await h.start();
+        await h.controller.enable();
+        await h.controller.syncNow();
+        h.hostSettingsFail = true;
+        final link = _FakeLink(connectionId: 10, hostId: 1);
+        h.links.add(link);
+        expect(await h.controller.sendTest(), PushTestOutcome.failed);
+        expect(link.types, isNot(contains('push_register')));
+        expect(link.types, isNot(contains('push_test')));
+        h.hostSettingsFail = false;
+        expect(await h.controller.sendTest(), PushTestOutcome.sent);
+        expect(link.types, containsAllInOrder(['push_register', 'push_test']));
+      },
+    );
 
     group('review round 1', () {
       test('an offline opt-out still turns auto-init off and retries the '

@@ -145,6 +145,9 @@ class _HostAlertTileState extends ConsumerState<_HostAlertTile> {
     final push = ref.watch(pushNotificationsAvailableProvider)
         ? ref.watch(pushNotificationControllerProvider)
         : null;
+    final selected =
+        push?.isHostSelected(host.id, pushWhenClosed: prefs.pushWhenClosed) ??
+        false;
     final muted = until == null ? null : hostMuteLabel(context, until);
     final scheme = Theme.of(context).colorScheme;
     return ExpansionTile(
@@ -201,8 +204,10 @@ class _HostAlertTileState extends ConsumerState<_HostAlertTile> {
                     semanticsLabel:
                         'Push notifications for ${host.label} when MonkeySSH is closed',
                   ),
-                  subtitle: Text(_pushStatus(push, sessionKind)),
-                  value: !push.disabledHostIds.contains(host.id),
+                  subtitle: Text(
+                    _pushStatus(push, sessionKind, selected: selected),
+                  ),
+                  value: selected,
                   onChanged: push.busy
                       ? null
                       : (enabled) => unawaited(_setPush(enabled: enabled)),
@@ -213,17 +218,20 @@ class _HostAlertTileState extends ConsumerState<_HostAlertTile> {
     );
   }
 
-  String _pushStatus(PushNotificationState push, HostSessionKind kind) {
+  String _pushStatus(
+    PushNotificationState push,
+    HostSessionKind kind, {
+    required bool selected,
+  }) {
     if (push.failure == PushSetupFailure.permissionDenied) {
       return Theme.of(context).platform == TargetPlatform.iOS
           ? 'Saved choice · Blocked by iOS'
           : 'Saved choice · Notifications blocked';
     }
     if (push.failure != null) return 'Saved choice · Delivery unconfirmed';
+    if (!selected) return 'Push off for this host';
     if (!kind.canPushWhenClosed) return 'Requires a MonkeyMux workspace';
-    return push.disabledHostIds.contains(host.id)
-        ? 'Push off for this host'
-        : 'Applies to this MonkeyMux workspace';
+    return 'Applies to this MonkeyMux workspace';
   }
 
   Future<void> _setPush({required bool enabled}) async {

@@ -30,9 +30,14 @@ class _SavedChoices extends PushNotificationController {
     loaded: true,
     enabled: true,
     registeredHostIds: const {1},
-    disabledHostIds: const {2},
+    // Leave disabledHostIds empty as on a failed startup read. The
+    // watched row for the second host is already off.
     failure: blocked ? PushSetupFailure.permissionDenied : null,
   );
+
+  void reconcile({required Set<int> disabled, bool busy = false}) {
+    state = state.copyWith(disabledHostIds: disabled, busy: busy);
+  }
 
   @override
   Future<void> setHostEnabled(int hostId, {required bool enabled}) async {
@@ -106,7 +111,27 @@ Future<AppDatabase> _pump(
 
 Finder _choice(int id) => find.byKey(ValueKey('push-settings-host-$id'));
 
-Future<void> _checkChoices(WidgetTester tester, AppDatabase db) async {
+Future<void> _checkChoices(
+  WidgetTester tester,
+  AppDatabase db, {
+  String? offLabel,
+}) async {
+  void expectOff() {
+    final choice = _choice(2);
+    expect(tester.widget<SwitchListTile>(choice).value, isFalse);
+    expect(
+      find.descendant(of: choice, matching: find.textContaining('On ')),
+      findsNothing,
+    );
+    if (offLabel != null) {
+      expect(
+        find.descendant(of: choice, matching: find.text(offLabel)),
+        findsOneWidget,
+      );
+    }
+  }
+
+  expectOff();
   for (final id in [1, 2]) {
     final choice = _choice(id);
     expect(choice, findsOneWidget);
@@ -123,6 +148,38 @@ Future<void> _checkChoices(WidgetTester tester, AppDatabase db) async {
     )..where((h) => h.id.equals(id))).getSingle();
     expect(host.pushWhenClosed, id == 2);
   }
+  // External changes arrive independently of the controller. A saved
+  // opt-out must take effect without waiting for a new controller value.
+  final container = ProviderScope.containerOf(tester.element(_choice(2)));
+  final controller = container.read(
+    pushNotificationControllerProvider.notifier,
+  ) as _SavedChoices;
+  Future<void> external(bool value) async {
+    await (db.update(db.hosts)..where((h) => h.id.equals(2))).write(
+      HostsCompanion(pushWhenClosed: Value(value)),
+    );
+    await tester.pumpAndSettle();
+  }
+
+  await external(false);
+  expectOff();
+  await external(true);
+  expect(tester.widget<SwitchListTile>(_choice(2)).value, isTrue);
+  // An outstanding controller opt-out is also respected until reconciled.
+  controller.reconcile(disabled: {2}, busy: true);
+  await tester.pumpAndSettle();
+  expectOff();
+  expect(tester.widget<SwitchListTile>(_choice(2)).onChanged, isNull);
+  controller.reconcile(disabled: {});
+  await tester.pumpAndSettle();
+  final recovered = tester.widget<SwitchListTile>(_choice(2));
+  expect(recovered.value, isTrue);
+  expect(recovered.onChanged, isNotNull);
+  await tester.ensureVisible(_choice(2));
+  await tester.pumpAndSettle();
+  await tester.tap(_choice(2));
+  await tester.pumpAndSettle();
+  expectOff();
   expect(tester.takeException(), isNull);
 }
 
@@ -142,7 +199,7 @@ void main() {
           ),
           blocked: embedded,
         );
-        await _checkChoices(tester, db);
+        await _checkChoices(tester, db, offLabel: embedded ? null : 'Off');
       },
       variant: TargetPlatformVariant.only(TargetPlatform.iOS),
     );
@@ -196,7 +253,13 @@ void main() {
             blocked ? findsOneWidget : findsNothing,
           );
         }
-        await _checkChoices(tester, db);
+        await _checkChoices(
+          tester,
+          db,
+          offLabel: blocked
+              ? 'Saved choice · Blocked by iOS'
+              : 'Push off for this host',
+        );
       },
       variant: TargetPlatformVariant.only(TargetPlatform.iOS),
     );

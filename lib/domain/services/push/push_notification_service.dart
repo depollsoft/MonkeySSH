@@ -368,6 +368,11 @@ class PushNotificationState {
   /// Why the last opt-in failed, if it did.
   final PushSetupFailure? failure;
 
+  /// A saved opt-out is effective even if the controller's initial read
+  /// failed. Keep a controller opt-out in force until it reconciles too.
+  bool isHostSelected(int hostId, {required bool pushWhenClosed}) =>
+      pushWhenClosed && !disabledHostIds.contains(hostId);
+
   /// Returns a copy with the given fields replaced.
   PushNotificationState copyWith({
     bool? loaded,
@@ -941,6 +946,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       disabled.add(hostId);
       // Visible to a running sync before it reaches this host's links.
       state = state.copyWith(disabledHostIds: disabled);
+      _invalidateNotificationContext();
       await _quiesceSync();
       final secrets = _secrets;
       final deviceId = secrets?.deviceId;
@@ -1021,18 +1027,38 @@ class PushNotificationController extends Notifier<PushNotificationState> {
     return reached;
   }
 
+  // A slow sync can outlast a change to the saved host. Check the current
+  // choices before each test, including a retry after a lost registration.
+  Future<Set<int>?> _syncTestHosts() async {
+    await syncNow();
+    try {
+      final hosts = await _hostSettings();
+      if (_disposed || _optingOut || !state.enabled) return null;
+      return {
+        for (final MapEntry(:key, :value) in hosts.entries)
+          if (state.isHostSelected(
+            key,
+            pushWhenClosed: value.prefs.pushWhenClosed,
+          ))
+            key,
+      };
+    } on Object {
+      // An unreadable choice is neither consent nor a confirmed opt-out.
+      return null;
+    }
+  }
+
   /// Sends a test notification through the first connected host.
   Future<PushTestOutcome> sendTest() async {
     final secrets = _secrets;
     if (!state.enabled || secrets == null || !secrets.isRegistered) {
       return PushTestOutcome.failed;
     }
-    await syncNow();
+    final selected = await _syncTestHosts();
+    if (selected == null) return PushTestOutcome.failed;
     final all = _links();
     if (all.isEmpty) return PushTestOutcome.noConnectedHost;
-    final links = all
-        .where((link) => !state.disabledHostIds.contains(link.hostId))
-        .toList();
+    final links = all.where((link) => selected.contains(link.hostId)).toList();
     if (links.isEmpty) return PushTestOutcome.noEnabledHost;
     final link = links.firstWhere(
       (candidate) => _registered.containsKey(_keyOf(candidate)),
@@ -1052,7 +1078,11 @@ class PushNotificationController extends Notifier<PushNotificationState> {
         // it moved to another session, or the helper started a fresh file.
         // The ticket is fine, so register again rather than renew it.
         _registered.remove(_keyOf(link));
-        await syncNow();
+        final retryHosts = await _syncTestHosts();
+        if (retryHosts == null) return PushTestOutcome.failed;
+        if (!retryHosts.contains(link.hostId)) {
+          return PushTestOutcome.noEnabledHost;
+        }
         result = await link.send(command);
       }
       if (result.unsupported) return PushTestOutcome.hostNeedsUpdate;
@@ -1355,13 +1385,24 @@ class PushNotificationController extends Notifier<PushNotificationState> {
     try {
       hostSettings = await _hostSettings();
       _lastHostSettings = hostSettings;
+      // A failed startup read or missed host change can leave both the
+      // controller and a remote registration stale. Reconcile from a fresh
+      // read outside this sync: disabling a host waits for sync to finish.
+      if (!_disposed &&
+          state.enabled &&
+          !_optingOut &&
+          hostSettings.entries.any((entry) {
+            final selected = !state.disabledHostIds.contains(entry.key);
+            return selected != entry.value.prefs.pushWhenClosed;
+          })) {
+        unawaited(_reconcileHostPush());
+      }
     } on Object {
-      // Registering from defaults would turn kinds and hosts back on; keep
-      // the last good read, and register nothing until there is one.
-      hostSettings = _lastHostSettings;
+      // Keep presence for existing listeners, but do not install a new
+      // registration from a snapshot that may predate a saved opt-out.
     }
     final canRegister = hostSettings != null;
-    hostSettings ??= const {};
+    hostSettings ??= _lastHostSettings ?? const {};
     final configuredSessions = {
       for (final MapEntry(:key, :value) in hostSettings.entries)
         key: value.sessionName,
@@ -1393,12 +1434,16 @@ class PushNotificationController extends Notifier<PushNotificationState> {
         break;
       }
       // Re-read per link: a host turned off mid-sync is skipped from here on.
-      if (state.disabledHostIds.contains(link.hostId)) continue;
+      final prefs = hostSettings[link.hostId]?.prefs;
+      if (prefs == null ||
+          !state.isHostSelected(
+            link.hostId,
+            pushWhenClosed: prefs.pushWhenClosed,
+          )) {
+        continue;
+      }
       final key = _keyOf(link);
       if (_unsupported.containsKey(key)) continue;
-      final prefs =
-          hostSettings[link.hostId]?.prefs ?? const HostNotificationPrefs();
-      if (!prefs.pushWhenClosed) continue;
       final events = _pushEventsFor(prefs);
       // Include both the deadline and the choices to resume. A changed
       // preset during a mute must reach the helper before the app closes.
@@ -1473,16 +1518,18 @@ class PushNotificationController extends Notifier<PushNotificationState> {
         );
         hosts[hostRef] = label;
         hostIds[hostRef] = hostId;
-        // What the host's registration would ask for now; without a good
-        // read of the settings the host is not filtered.
+        // A missing preference read must not turn on a saved-off host.
+        // Keep the context restrictive until we have a good read.
         if (settings?[hostId] case (:final prefs, sessionName: _)) {
           if (prefs.isMuted(now: _now())) {
             mutedUntilMs[hostRef] = prefs.mutedUntilMs!;
           }
           allowed[hostRef] =
-              prefs.pushWhenClosed && !state.disabledHostIds.contains(hostId)
+              state.isHostSelected(hostId, pushWhenClosed: prefs.pushWhenClosed)
               ? {..._pushEventsFor(prefs)}
               : const <String>{};
+        } else {
+          allowed[hostRef] = const <String>{};
         }
       }
       final encoded = PushNotificationContext(

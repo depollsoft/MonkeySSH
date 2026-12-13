@@ -112,8 +112,17 @@ class PushNotificationSettingsSection extends ConsumerWidget {
                   color: theme.colorScheme.onSurface,
                 ),
               ),
-              subtitle: Text(pushHostStatus(state, host.id)),
-              value: !state.disabledHostIds.contains(host.id),
+              subtitle: Text(
+                pushHostStatus(
+                  state,
+                  host.id,
+                  pushWhenClosed: host.pushWhenClosed,
+                ),
+              ),
+              value: state.isHostSelected(
+                host.id,
+                pushWhenClosed: host.pushWhenClosed,
+              ),
               onChanged: state.busy
                   ? null
                   : (value) => unawaited(
@@ -205,8 +214,14 @@ class _SendTestTileState extends State<_SendTestTile> {
 
 /// Status line for one host: whether it will alert this device yet. A host
 /// alerts only from the MonkeyMux workspaces this device opened on it.
-String pushHostStatus(PushNotificationState state, int hostId) {
-  if (state.disabledHostIds.contains(hostId)) return 'Off';
+String pushHostStatus(
+  PushNotificationState state,
+  int hostId, {
+  bool pushWhenClosed = true,
+}) {
+  if (!state.isHostSelected(hostId, pushWhenClosed: pushWhenClosed)) {
+    return 'Off';
+  }
   if (state.registeredHostIds.contains(hostId)) {
     return 'On for the MonkeyMux workspace this host opens';
   }
