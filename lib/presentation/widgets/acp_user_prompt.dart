@@ -56,6 +56,95 @@ String _displaySegmentText(
   return text;
 }
 
+/// A submitted set of answers, using the same surface and time as a prompt.
+/// Both the question and the reply are plain text, including any Markdown.
+class AcpQuestionResponseView extends StatelessWidget {
+  /// Creates a response bubble.
+  const AcpQuestionResponseView({
+    required this.entry,
+    this.trailing,
+    this.trailingActions,
+    super.key,
+  });
+
+  /// The submitted questions and answers.
+  final AcpQuestionResponseEntry entry;
+
+  /// The time that opens the copy action.
+  final Widget? trailing;
+
+  /// The action shown beside [trailing].
+  final Widget? trailingActions;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final muted = theme.textTheme.bodyMedium?.copyWith(
+      color: scheme.onSurfaceVariant,
+    );
+    final answerStyle = theme.textTheme.bodyLarge?.copyWith(
+      color: scheme.onSurface,
+      fontWeight: FontWeight.w600,
+    );
+    const inset = AcpUserPromptView._inset;
+    return Semantics(
+      container: true,
+      label: entry.answers.length == 1 ? 'Your answer' : 'Your answers',
+      child: DecoratedBox(
+        decoration: ShapeDecoration(
+          color: scheme.surfaceContainerHighest,
+          shape: AcpUserPromptBubbleShape(
+            radius: const Radius.circular(FluttyTheme.radiusMd),
+            side: BorderSide(color: scheme.outline),
+            paintTop: true,
+            paintBottom: true,
+          ),
+        ),
+        child: Padding(
+          padding: EdgeInsets.fromLTRB(
+            inset,
+            inset,
+            inset,
+            trailing == null ? inset : FluttyTheme.spacingXs,
+          ),
+          child: AcpTrailingCorner(
+            corner: trailing,
+            actions: trailingActions,
+            reserveTapArea: true,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              spacing: FluttyTheme.spacingMd,
+              children: [
+                for (final reply in entry.answers)
+                  Semantics(
+                    container: true,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      spacing: FluttyTheme.spacingXs,
+                      children: [
+                        Text(reply.question, style: muted),
+                        if (reply.answer case final answer?)
+                          Text(answer, style: answerStyle),
+                        if (reply.note case final note?)
+                          Text(
+                            note,
+                            style: reply.answer == null ? answerStyle : muted,
+                            semanticsLabel: 'Note: $note',
+                          ),
+                      ],
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 /// Border shape for one virtual segment of a user prompt bubble.
 ///
 /// Omits the horizontal stroke on touching segment edges while keeping rounded

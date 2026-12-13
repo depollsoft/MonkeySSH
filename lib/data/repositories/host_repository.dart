@@ -399,9 +399,10 @@ class HostRepository {
       await (_db.delete(
         _db.portForwards,
       )..where((portForward) => portForward.hostId.equals(id))).go();
-      // Unsent native chat drafts for this host's sessions go with it.
+      // Device-local chat data for this host goes with it.
       for (final prefix in [
         ...SettingKeys.acpComposerDraftHostPrefixes(id),
+        '${SettingKeys.acpInlineTranscriptPrefix}[$id,',
         '${SettingKeys.acpWorkspaceInstructionsPrefix}[$id,',
         '${SettingKeys.acpModelProvidersPrefix}[$id,',
       ]) {

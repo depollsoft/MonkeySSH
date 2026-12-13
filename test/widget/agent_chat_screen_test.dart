@@ -2242,7 +2242,11 @@ void main() {
 
     expect(findTooltip('Switch agent session'), findsOneWidget);
     expect(find.textContaining('Type / for commands'), findsOneWidget);
-    expect(find.textContaining('! to run a shell command'), findsOneWidget);
+    expect(find.textContaining('! runs a command and sends'), findsOneWidget);
+    expect(
+      find.textContaining('!! keeps it in this chat only'),
+      findsOneWidget,
+    );
     expect(find.textContaining('pinch to resize'), findsOneWidget);
     expect(
       find.textContaining('Tap the title to switch sessions'),

@@ -85,6 +85,77 @@ p.AcpImageContent _mapUserImage(AcpImageContent block) {
 
 void registerAcpTimelineMapperTests() {
   group('acp_timeline_mapper', () {
+    test('a response separates streamed chunks without opening a new turn', () {
+      final builder = AcpTimelineBuilder();
+      void reply(String text) => builder.apply(
+        AcpContentChunkUpdate(
+          kind: 'agent_message_chunk',
+          messageId: 'same-reply',
+          content: AcpTextContent(text),
+        ),
+      );
+      reply('Before');
+      builder.appendQuestionResponse([
+        (question: 'Which store?', answer: 'Postgres', note: 'One cluster'),
+      ]);
+      reply('After');
+      final rows = mapAcpSessionTimeline(_state(timeline: builder.snapshot()));
+      expect(rows, hasLength(3));
+      expect((rows.first as p.AcpAssistantMessageEntry).markdown, 'Before');
+      expect(
+        (rows[1] as p.AcpQuestionResponseEntry).displayText,
+        'Which store?\nPostgres\nOne cluster',
+      );
+      expect((rows.last as p.AcpAssistantMessageEntry).markdown, 'After');
+      expect(buildAcpConversationPreview(rows), isNot(contains('Postgres')));
+    });
+
+    test('a legacy subagent continuation stays with its answer when it omits its parent', () {
+      final builder = AcpTimelineBuilder()
+        ..apply(
+          const AcpToolCallUpdate(
+            toolCallId: 'launch',
+            title: 'Worker',
+            meta: {'subagent': true},
+          ),
+        )
+        ..apply(
+          const AcpContentChunkUpdate(
+            kind: 'agent_message_chunk',
+            messageId: 'nested',
+            content: AcpTextContent('Before'),
+            meta: {'parentToolCallId': 'launch'},
+          ),
+        )
+        ..appendQuestionResponse([
+          (question: 'Which store?', answer: 'Postgres', note: null),
+        ], parentToolCallId: 'launch')
+        ..apply(
+          const AcpContentChunkUpdate(
+            kind: 'agent_message_chunk',
+            messageId: 'nested',
+            content: AcpTextContent('After'),
+          ),
+        );
+      final rows = mapAcpSessionTimeline(_state(timeline: builder.snapshot()));
+      final worker = rows.single as p.AcpSubagentTranscriptEntry;
+      expect(worker.entries, [
+        isA<p.AcpAssistantMessageEntry>(),
+        isA<p.AcpQuestionResponseEntry>(),
+        isA<p.AcpAssistantMessageEntry>(),
+      ]);
+    });
+
+    test('a subagent answer stays inside its own transcript', () {
+      final builder = AcpTimelineBuilder()
+        ..appendQuestionResponse([
+          (question: 'Which store?', answer: 'Postgres', note: null),
+        ], childSessionId: 'worker');
+      final rows = mapAcpSessionTimeline(_state(timeline: builder.snapshot()));
+      final worker = rows.single as p.AcpSubagentTranscriptEntry;
+      expect(worker.entries.single, isA<p.AcpQuestionResponseEntry>());
+    });
+
     test('pending prompts follow live output until dispatch or steer', () {
       final builder = AcpTimelineBuilder();
       void reply(String text) => builder.apply(
