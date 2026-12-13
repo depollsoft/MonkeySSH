@@ -1607,13 +1607,13 @@ func main() {
 		linkForwardedAgent()
 	}
 	switch os.Args[1] {
-	case "attach", "attach-workspace", "attach-session", "a", "at":
+	case "attach", "attach-workspace", "a", "at":
 		attachCommand(os.Args[2:])
-	case "new-workspace", "new-session", "new":
+	case "new-workspace", "new":
 		newSessionCommand(os.Args[2:])
-	case "list-workspaces", "workspaces", "list-sessions", "ls", "sessions":
+	case "list-workspaces", "workspaces", "ls":
 		listSessionsCommand(os.Args[2:])
-	case "kill-workspace", "kill-session":
+	case "kill-workspace":
 		killSessionCommand(os.Args[2:])
 	case "control":
 		controlCommand(os.Args[2:])
@@ -1668,7 +1668,7 @@ func main() {
 // environment is a window's or the server's, not a live connection's.
 func commandRepointsForwardedAgent(command string) bool {
 	switch command {
-	case "attach", "attach-workspace", "attach-session", "a", "at", "new-workspace", "new-session", "new", "control", "acp":
+	case "attach", "attach-workspace", "a", "at", "new-workspace", "new", "control", "acp":
 		return true
 	default:
 		return false
@@ -2721,7 +2721,6 @@ func ensureServerWithCreateOnly(
 	daemonEnv := withoutEnvironmentKeys(
 		os.Environ(),
 		orchestratorWorkspaceEnvVar,
-		orchestratorSessionEnvVar,
 		orchestratorSocketEnvVar,
 		orchestratorWindowIDEnvVar,
 		orchestratorWindowTokenEnvVar,
@@ -5897,7 +5896,6 @@ func (s *muxServer) createWindowWithStarter(
 	env = withoutEnvironmentKeys(
 		env,
 		orchestratorWorkspaceEnvVar,
-		orchestratorSessionEnvVar,
 		orchestratorSocketEnvVar,
 		orchestratorWindowIDEnvVar,
 		orchestratorWindowTokenEnvVar,
@@ -5919,7 +5917,6 @@ func (s *muxServer) createWindowWithStarter(
 	}
 	if sessionName != "" {
 		env = withAgentLaunchEnvironment(env, orchestratorWorkspaceEnvVar, sessionName)
-		env = withAgentLaunchEnvironment(env, orchestratorSessionEnvVar, sessionName)
 	}
 	if serverSocketPath != "" {
 		env = withAgentLaunchEnvironment(env, orchestratorSocketEnvVar, serverSocketPath)

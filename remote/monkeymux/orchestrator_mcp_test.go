@@ -165,6 +165,10 @@ func TestOrchestratorMcpServerProtocol(t *testing.T) {
 		if _, ok := descriptions[name]; ok {
 			t.Errorf("legacy tool %s is still advertised", name)
 		}
+		send(fmt.Sprintf(`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":%q,"arguments":{}}}`, name))
+		if resp := readResp(); resp["error"] == nil {
+			t.Errorf("legacy tool %s still resolves: %v", name, resp)
+		}
 	}
 	for source, guidance := range map[string]string{
 		"initialize":       initResult.Instructions,
@@ -184,12 +188,6 @@ func TestOrchestratorMcpServerProtocol(t *testing.T) {
 			!strings.Contains(last, "last resort") || !strings.Contains(last, "explicitly requests") {
 			t.Errorf("%s missing or misordered delegation guidance: %q", source, guidance)
 		}
-	}
-
-	// Cached tool names still reach dispatch without appearing in tools/list.
-	send(`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"list_sessions","arguments":{}}}`)
-	if resp := readResp(); !strings.Contains(string(resp["result"]), "ok:list_workspaces") {
-		t.Fatalf("legacy list_sessions did not resolve: %v", resp)
 	}
 
 	// Unknown tool and unknown method return JSON-RPC errors.
@@ -221,18 +219,6 @@ func TestOrchestratorMcpServerProtocol(t *testing.T) {
 	_ = inWriter.Close()
 	if err := <-done; err != nil {
 		t.Fatalf("server returned error: %v", err)
-	}
-}
-
-func TestNormalizeWorkspaceArgs(t *testing.T) {
-	t.Parallel()
-	raw := json.RawMessage(`{"session":"work","create_session":true,"resume_session":"chat","env":{"session":"value"}}`)
-	got, err := normalizeWorkspaceArgs(raw)
-	if err != nil || string(got) != `{"create_workspace":true,"env":{"session":"value"},"resume_session":"chat","workspace":"work"}` {
-		t.Fatalf("unexpected normalized arguments %s, %v", got, err)
-	}
-	if _, err := normalizeWorkspaceArgs(json.RawMessage(`{"create_session":true,"create_workspace":false}`)); err == nil {
-		t.Fatal("accepted conflicting workspace creation flags")
 	}
 }
 
@@ -272,7 +258,7 @@ func TestOrchestratorAgentLaunchMcpInjection(t *testing.T) {
 	exe := filepath.Join(t.TempDir(), "monkeymux")
 	env := []string{
 		"A=1",
-		orchestratorSessionEnvVar + "=work",
+		orchestratorWorkspaceEnvVar + "=work",
 		orchestratorSocketEnvVar + "=/tmp/monkeymux-test.sock",
 		orchestratorWindowTokenEnvVar + "=tok123",
 	}
@@ -755,7 +741,6 @@ func TestResolveOrchestratorMcpClientConfigDiscardsStaleEnvForOtherWorkspace(t *
 	env := map[string]string{
 		orchestratorSocketEnvVar:      "/tmp/orig.sock",
 		orchestratorWorkspaceEnvVar:   "orig",
-		orchestratorSessionEnvVar:     "stale",
 		orchestratorWindowIDEnvVar:    "@1",
 		orchestratorWindowTokenEnvVar: "secret-tok",
 	}
@@ -1018,14 +1003,12 @@ func TestInitialEnvFileRoundTripAndCleanup(t *testing.T) {
 		[]string{
 			"PATH=/bin",
 			orchestratorWorkspaceEnvVar + "=parent",
-			orchestratorSessionEnvVar + "=parent",
 			orchestratorSocketEnvVar + "=/tmp/parent.sock",
 			orchestratorWindowIDEnvVar + "=@1",
 			orchestratorWindowTokenEnvVar + "=secret",
 			"CUSTOM=1",
 		},
 		orchestratorWorkspaceEnvVar,
-		orchestratorSessionEnvVar,
 		orchestratorSocketEnvVar,
 		orchestratorWindowIDEnvVar,
 		orchestratorWindowTokenEnvVar,

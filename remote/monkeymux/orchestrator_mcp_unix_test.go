@@ -117,17 +117,19 @@ func TestOrchestratorEndToEndTerminalWorkspace(t *testing.T) {
 		items[0].(map[string]any)["workspace"] != "orch-e2e" || workspaces["sessions"] != nil {
 		t.Fatalf("unexpected workspace list: %+v", workspaces)
 	}
-	for _, args := range []string{`{"workspace":"missing"}`, `{"session":"missing"}`,
-		`{"workspace":"orch-e2e","session":"missing"}`} {
-		if result := client.callTool(t.Context(), "list_windows", json.RawMessage(args)); !result.IsError {
-			t.Fatalf("list_windows(%s) silently targeted home: %+v", args, result)
+	if result := client.callTool(t.Context(), "list_windows", json.RawMessage(`{"workspace":"missing"}`)); !result.IsError {
+		t.Fatalf("missing workspace silently targeted home: %+v", result)
+	}
+	// Unknown selectors must fail before a window can be opened in the wrong workspace.
+	for _, args := range []string{`{"session":"orch-e2e"}`, `{"workspace":"orch-e2e","session":"missing"}`, `{"create_session":true}`} {
+		result := client.callTool(t.Context(), "create_window", json.RawMessage(args))
+		if !result.IsError || !strings.Contains(result.Text, "unknown argument") {
+			t.Fatalf("create_window(%s) should reject obsolete arguments: %+v", args, result)
 		}
 	}
-	for _, name := range []string{"kill_workspace", "kill_session"} {
-		result := client.callTool(t.Context(), name, json.RawMessage(`{"workspace":"orch-e2e"}`))
-		if !result.IsError || !strings.Contains(result.Text, "allow_self") {
-			t.Fatalf("%s did not protect the caller: %+v", name, result)
-		}
+	result := client.callTool(t.Context(), "kill_workspace", json.RawMessage(`{"workspace":"orch-e2e"}`))
+	if !result.IsError || !strings.Contains(result.Text, "allow_self") {
+		t.Fatalf("kill_workspace did not protect the caller: %+v", result)
 	}
 
 	// 1. list_windows resolves caller self identity via WindowToken.
@@ -484,6 +486,7 @@ func TestOrchestratorSocketOnlyClientAndEnvSanitization(t *testing.T) {
 	// Seed a stale MONKEYMUX_WINDOW_ID in the process environment so we verify
 	// new windows strip it and never allow custom env to spoof identity vars.
 	t.Setenv(orchestratorWindowIDEnvVar, "@999")
+	t.Setenv("MONKEYMUX_SESSION", "")
 
 	if _, err := server.createWindow(createWindowOptions{
 		name: "primary",
@@ -502,7 +505,6 @@ func TestOrchestratorSocketOnlyClientAndEnvSanitization(t *testing.T) {
 		"env": map[string]string{
 			"CUSTOM_WORKER":               "ok",
 			orchestratorWorkspaceEnvVar:   "spoofed-workspace",
-			orchestratorSessionEnvVar:     "spoofed-session",
 			orchestratorWindowIDEnvVar:    "@777",
 			orchestratorWindowTokenEnvVar: "spoofed-token",
 		},
@@ -515,7 +517,7 @@ func TestOrchestratorSocketOnlyClientAndEnvSanitization(t *testing.T) {
 	waitRes := callOrchestratorToolJSON(t, client, "wait_for_windows", map[string]any{
 		"windows":         []string{winID},
 		"condition":       "pattern",
-		"pattern":         `CUSTOM=ok WS=orch-sock-only SESS=orch-sock-only WID= TOK=[0-9a-f]{32}`,
+		"pattern":         `CUSTOM=ok WS=orch-sock-only SESS= WID= TOK=[0-9a-f]{32}`,
 		"timeout_seconds": 10,
 		"include_preview": true,
 	})
@@ -732,7 +734,7 @@ func TestOrchestratorLiveToggleDisablesAndReenablesSession(t *testing.T) {
 		t.Fatalf("createWindow while disabled: %v", err)
 	}
 	existingWinEnv := []string{
-		orchestratorSessionEnvVar + "=toggle-orch",
+		orchestratorWorkspaceEnvVar + "=toggle-orch",
 		orchestratorSocketEnvVar + "=" + socket,
 		orchestratorWindowTokenEnvVar + "=" + win.envToken,
 	}
@@ -1202,7 +1204,7 @@ func TestServeSessionOffDoesNotPinInitialWindowEnv(t *testing.T) {
 	// see orchestration disabled.
 	initialEnv := []string{
 		orchestratorSocketEnvVar + "=" + sock,
-		orchestratorSessionEnvVar + "=" + session,
+		orchestratorWorkspaceEnvVar + "=" + session,
 	}
 	if _, ok := orchestratorMcpArgsFromEnv(initialEnv); ok {
 		t.Fatal("expected orchestrator MCP to be disabled while host policy is off")

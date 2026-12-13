@@ -28,7 +28,6 @@ const (
 	orchestratorMcpServerName      = "monkeymux"
 
 	orchestratorWorkspaceEnvVar   = "MONKEYMUX_WORKSPACE"
-	orchestratorSessionEnvVar     = "MONKEYMUX_SESSION" // Legacy name for the same workspace.
 	orchestratorSocketEnvVar      = "MONKEYMUX_SOCKET"
 	orchestratorWindowIDEnvVar    = "MONKEYMUX_WINDOW_ID"
 	orchestratorWindowTokenEnvVar = "MONKEYMUX_WINDOW_TOKEN"
@@ -455,9 +454,6 @@ func buildOrchestratorMcpArgs(socketPath, session, windowID, windowToken, bridge
 func orchestratorMcpArgsFromEnv(env []string) ([]string, bool) {
 	socketPath, _ := envLookupValue(env, orchestratorSocketEnvVar)
 	session, _ := envLookupValue(env, orchestratorWorkspaceEnvVar)
-	if strings.TrimSpace(session) == "" {
-		session, _ = envLookupValue(env, orchestratorSessionEnvVar)
-	}
 	windowID, _ := envLookupValue(env, orchestratorWindowIDEnvVar)
 	windowToken, _ := envLookupValue(env, orchestratorWindowTokenEnvVar)
 	socketPath = strings.TrimSpace(socketPath)
@@ -1036,6 +1032,17 @@ func orchestratorObjectSchema(required []string, properties map[string]any) map[
 		"required":             required,
 		"additionalProperties": false,
 	}
+}
+
+// Each tool declares an object schema, including an empty properties map
+// for tools with no arguments. A nil result means the tool is unknown.
+func orchestratorToolProperties(name string) map[string]any {
+	for _, tool := range orchestratorMcpTools {
+		if tool.Name == name {
+			return tool.InputSchema["properties"].(map[string]any)
+		}
+	}
+	return nil
 }
 
 var orchestratorWorkspaceParamSchema = map[string]any{
@@ -1677,7 +1684,7 @@ func resolveOrchestratorMcpClientConfig(
 	explicitWindow = strings.TrimSpace(explicitWindow)
 	explicitToken = strings.TrimSpace(explicitToken)
 	explicitBridgeID = strings.TrimSpace(explicitBridgeID)
-	envSession := firstNonEmptyString(getenv(orchestratorWorkspaceEnvVar), getenv(orchestratorSessionEnvVar))
+	envSession := strings.TrimSpace(getenv(orchestratorWorkspaceEnvVar))
 	// Only inherit ambient workspace/socket/window identity from the environment
 	// when --workspace was omitted or matches the caller's own workspace.
 	inheritEnv := explicitSession == "" || (envSession != "" && explicitSession == envSession)
@@ -1695,18 +1702,17 @@ func orchestratorMcpCommand(args []string) {
 	fs := flag.NewFlagSet(orchestratorMcpSubcommand, flag.ExitOnError)
 	socket := fs.String("socket", "", "MonkeyMux workspace socket path")
 	workspace := fs.String("workspace", "", "MonkeyMux workspace name")
-	legacy := fs.String("session", "", "alias for --workspace")
 	windowID := fs.String("window", "", "Caller window ID")
 	windowToken := fs.String("window-token", "", "Caller window identity token")
 	bridgeID := fs.String("bridge-id", "", "Caller native ACP bridge ID")
 	sessionScope := fs.String("session-scope", "", "Caller ACP session scope token")
 	_ = fs.Parse(args)
-	if fs.NArg() != 0 || (*workspace != "" && *legacy != "" && *workspace != *legacy) {
+	if fs.NArg() != 0 {
 		os.Exit(2)
 	}
 	sock, sess, win, tok, bridge := resolveOrchestratorMcpClientConfig(
 		*socket,
-		firstNonEmptyString(*workspace, *legacy),
+		*workspace,
 		*windowID,
 		*windowToken,
 		*bridgeID,
@@ -1875,11 +1881,7 @@ func runOrchestratorMcpServer(
 				Name      string          `json:"name"`
 				Arguments json.RawMessage `json:"arguments"`
 			}
-			err := json.Unmarshal(message.Params, &params)
-			params.Name = canonicalOrchestratorTool(params.Name)
-			if err != nil || !slices.ContainsFunc(orchestratorMcpTools, func(tool orchestratorMcpTool) bool {
-				return tool.Name == params.Name
-			}) {
+			if json.Unmarshal(message.Params, &params) != nil || orchestratorToolProperties(params.Name) == nil {
 				if hasID {
 					fail(message.ID, -32602, "unknown tool")
 				}

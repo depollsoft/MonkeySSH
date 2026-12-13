@@ -36,9 +36,7 @@ monkeymux list-workspaces           # aliases: ls, workspaces
 monkeymux kill-workspace -t review
 ```
 
-The tmux-style aliases `attach-session`, `new-session`, `list-sessions` and
-`kill-session` still work. The control protocol keeps its `session` field for
-the workspace name.
+The control protocol keeps its `session` field for the workspace name.
 
 Every attached terminal remains connected. The active window is shared, as it
 is for clients attached to the same tmux session, so a switch made on the phone
@@ -590,7 +588,7 @@ wrapped terminal agent launches:
   reads `MONKEYMUX_SOCKET`, `MONKEYMUX_WORKSPACE`, `MONKEYMUX_WINDOW_ID`, and
   `MONKEYMUX_WINDOW_TOKEN` from the environment, accepts explicit `--socket`,
   `--workspace`, and `--window` flags, and falls back to the sole running
-  workspace. `--session` and `MONKEYMUX_SESSION` remain supported aliases.
+  workspace.
 - **Opt-in / per-host control.** MonkeySSH configures this per host (off by
   default) via `monkeymux attach --orchestrator-mcp on|off`, ACP attach `hello`
   handshakes (`orchestratorMcp`), and live `set_orchestrator_mcp` control
@@ -639,11 +637,9 @@ Tools exposed by `monkeymux mcp`:
   notification to registered MonkeySSH devices, respecting per-device
   preferences, attendance suppression, and rate budgets).
 
-Clients with cached tool definitions can still call `list_sessions`,
-`create_session` and `kill_session` and pass `session` or `create_session`
-as workspace arguments. MCP results now use `workspace`, `workspaces`,
-`currentWorkspace` and `workspaceCreated`. Agent fields such as `sessionId`
-and the `sessions` array from `list_recent_sessions` are unchanged.
+MCP results identify workspaces with `workspace`, `workspaces`,
+`currentWorkspace` and `workspaceCreated`. The `sessionId` field and the
+`sessions` array from `list_recent_sessions` refer to agent conversations.
 
 ### Custom instructions
 

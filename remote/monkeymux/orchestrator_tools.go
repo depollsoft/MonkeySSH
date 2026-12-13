@@ -87,49 +87,6 @@ func orchestratorErrorOutcome(format string, args ...any) orchestratorToolOutcom
 	}
 }
 
-// Existing clients may have cached the old tools/list. Accept their calls
-// without putting the ambiguous names back in discovery.
-func canonicalOrchestratorTool(name string) string {
-	switch name {
-	case "list_sessions":
-		return "list_workspaces"
-	case "create_session":
-		return "create_workspace"
-	case "kill_session":
-		return "kill_workspace"
-	default:
-		return name
-	}
-}
-
-// Translate only top-level selectors. Ignoring an old selector could silently
-// send a command to the current workspace instead of the intended one.
-func normalizeWorkspaceArgs(raw json.RawMessage) (json.RawMessage, error) {
-	if len(raw) == 0 {
-		return raw, nil
-	}
-	var args map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &args); err != nil {
-		return nil, errors.New("invalid arguments")
-	}
-	changed := false
-	for _, alias := range [][2]string{{"session", "workspace"}, {"create_session", "create_workspace"}} {
-		old, current := alias[0], alias[1]
-		if v, ok := args[old]; ok {
-			if _, exists := args[current]; exists {
-				return nil, fmt.Errorf("specify only `%s`", current)
-			}
-			args[current] = v
-			delete(args, old)
-			changed = true
-		}
-	}
-	if changed {
-		return json.Marshal(args)
-	}
-	return raw, nil
-}
-
 func (c *orchestratorClient) callTool(
 	ctx context.Context,
 	tool string,
@@ -138,11 +95,21 @@ func (c *orchestratorClient) callTool(
 	if err := c.ensureHomeSessionOrchestratorEnabled(ctx); err != nil {
 		return orchestratorErrorOutcome("%v", err)
 	}
-	rawArgs, err := normalizeWorkspaceArgs(rawArgs)
-	if err != nil {
-		return orchestratorErrorOutcome("%v", err)
+	// Enforce additionalProperties: false before dispatch. Ignoring an
+	// unrecognized selector could run a command in the current workspace.
+	if len(rawArgs) > 0 {
+		var args map[string]json.RawMessage
+		if json.Unmarshal(rawArgs, &args) != nil {
+			return orchestratorErrorOutcome("invalid arguments")
+		}
+		properties := orchestratorToolProperties(tool)
+		for key := range args {
+			if _, ok := properties[key]; !ok {
+				return orchestratorErrorOutcome("unknown argument %q for %s", key, tool)
+			}
+		}
 	}
-	switch canonicalOrchestratorTool(tool) {
+	switch tool {
 	case "list_workspaces":
 		return c.toolListWorkspaces(ctx, rawArgs)
 	case "create_workspace":
