@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:flutter/widgets.dart' show StringCharacters;
 import 'package:mime/mime.dart';
 
 import '../../domain/models/acp_attachment.dart';
@@ -64,6 +65,42 @@ final class IncomingShare {
   // Matches the native inboxes independently of chat display limits.
   static const _maxFileBytes = 10 * 1024 * 1024;
 
+  /// A link preview never exposes a password, path, query or fragment.
+  late final String? linkHost = _linkHost();
+
+  String? _linkHost() {
+    if (attachment != null) return null;
+    for (final line in text.split('\n')) {
+      final uri = Uri.tryParse(line.trim());
+      if (uri != null &&
+          (uri.isScheme('https') || uri.isScheme('http')) &&
+          uri.host.isNotEmpty) {
+        return uri.host;
+      }
+    }
+    return null;
+  }
+
+  /// Limit the actual label, including what a screen reader announces.
+  /// Non-web links (such as mailto: and data:) have no safe host summary.
+  late final String summary = _summary();
+
+  String _summary() {
+    final label =
+        attachment?.name ??
+        linkHost ??
+        (RegExp(r'(?:^|\s)[a-zA-Z][a-zA-Z0-9+.\-]*:').hasMatch(text)
+            ? 'Shared link'
+            : text);
+    final visible = label
+        .trim()
+        .replaceAll(RegExp(r'[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]+'), ' ')
+        .trim();
+    if (visible.isEmpty) return 'Shared text';
+    final clipped = visible.characters.take(80).toString();
+    return clipped.length == visible.length ? clipped : '$clipped…';
+  }
+
   /// Shared text, link, or optional caption.
   final String text;
 
@@ -74,14 +111,20 @@ final class IncomingShare {
 /// A user-selected destination. Shared content never travels in a route.
 final class ShareDestination {
   /// A live, recent, or newly launched native agent.
-  ShareDestination.agent(AcpSessionKey key)
+  ShareDestination.agent(AcpSessionKey key, {this.hostLabel})
     : session = key,
       hostId = key.hostId,
       upload = false;
 
   /// A terminal or SFTP browser on a saved host.
-  const ShareDestination.host(this.hostId, {required this.upload})
-    : session = null;
+  const ShareDestination.host(
+    this.hostId, {
+    required this.upload,
+    this.hostLabel,
+  }) : session = null;
+
+  /// Local display label, never included in navigation or logs.
+  final String? hostLabel;
 
   /// Saved host chosen in the picker.
   final int hostId;
@@ -103,6 +146,6 @@ final class ShareDestination {
           to.hostId == from.hostId &&
           to.providerId == from.providerId &&
           to.acpSessionId == from.acpSessionId
-      ? ShareDestination.agent(to)
+      ? ShareDestination.agent(to, hostLabel: hostLabel)
       : null;
 }

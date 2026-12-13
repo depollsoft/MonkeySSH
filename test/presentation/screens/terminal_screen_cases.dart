@@ -10017,6 +10017,16 @@ void registerTerminalScreenTests({required int partIndex}) {
             ),
           );
           await _settle(tester);
+          tester.view.viewInsets = const FakeViewPadding(bottom: 180);
+          addTearDown(tester.view.resetViewInsets);
+          await _settle(tester);
+          expect(
+            tester.getBottomRight(find.text('Review paste')).dy,
+            lessThanOrEqualTo(
+              (tester.view.physicalSize.height - 180) /
+                  tester.view.devicePixelRatio,
+            ),
+          );
           shellWrites.clear();
           for (final choice in ['Cancel', 'Paste']) {
             await tester.tap(find.text('Review paste'));

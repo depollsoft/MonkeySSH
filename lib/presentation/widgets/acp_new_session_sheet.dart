@@ -73,18 +73,24 @@ Future<AcpNativeLaunch?> showAcpNewSessionSheet(
   String? initialWorkingDirectory,
   bool lockHost = false,
   bool lockProvider = false,
+  bool allowPresetPrompt = true,
+  ValueChanged<ModalRoute<Object?>>? onSheetOpened,
 }) => showModalBottomSheet<AcpNativeLaunch>(
   context: context,
   isScrollControlled: true,
   useSafeArea: true,
   showDragHandle: true,
-  builder: (context) => _NewSessionSheet(
-    initialHostId: initialHostId,
-    initialProviderId: initialProviderId,
-    initialWorkingDirectory: initialWorkingDirectory,
-    lockHost: lockHost,
-    lockProvider: lockProvider,
-  ),
+  builder: (context) {
+    onSheetOpened?.call(ModalRoute.of(context)!);
+    return _NewSessionSheet(
+      initialHostId: initialHostId,
+      initialProviderId: initialProviderId,
+      initialWorkingDirectory: initialWorkingDirectory,
+      lockHost: lockHost,
+      lockProvider: lockProvider,
+      allowPresetPrompt: allowPresetPrompt,
+    );
+  },
 );
 
 /// A native session started from the sheet, whose chat opens at once.
@@ -225,6 +231,7 @@ class _NewSessionSheet extends ConsumerStatefulWidget {
     this.initialWorkingDirectory,
     this.lockHost = false,
     this.lockProvider = false,
+    this.allowPresetPrompt = true,
   });
 
   final int? initialHostId;
@@ -232,6 +239,7 @@ class _NewSessionSheet extends ConsumerStatefulWidget {
   final String? initialWorkingDirectory;
   final bool lockHost;
   final bool lockProvider;
+  final bool allowPresetPrompt;
 
   @override
   ConsumerState<_NewSessionSheet> createState() => _NewSessionSheetState();
@@ -500,6 +508,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
 
   /// The preset prompt a new session sends once, if any.
   String? get _initialPrompt {
+    if (!widget.allowPresetPrompt) return null;
     final prompt = _selectedPreset?.initialPrompt?.trim();
     return _sendInitialPrompt &&
             !_resuming &&
@@ -1651,7 +1660,9 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
       return const SizedBox.shrink();
     }
     final worktree = preset.worktree;
-    final prompt = preset.initialPrompt?.trim() ?? '';
+    final prompt = widget.allowPresetPrompt
+        ? preset.initialPrompt?.trim() ?? ''
+        : '';
     if (worktree == null && prompt.isEmpty) {
       return const SizedBox.shrink();
     }

@@ -16,25 +16,55 @@ final class ShareViewController: UIViewController {
     let title = UILabel()
     title.font = .preferredFont(forTextStyle: .headline)
     let app = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "MonkeySSH"
-    title.text = "Share with \(app)"
-    message.text = "Save on this device, then open \(app) within an hour to choose a destination. Nothing is sent automatically."
+    title.text = "Save for \(app)"
+    title.numberOfLines = 0
+    title.textAlignment = .center
+    title.accessibilityTraits = .header
+    title.adjustsFontForContentSizeCategory = true
+    message.font = .preferredFont(forTextStyle: .body)
+    message.adjustsFontForContentSizeCategory = true
+    message.text = "After saving, open \(app) within an hour to choose a destination. Nothing is sent until you confirm."
     message.numberOfLines = 0
     message.textAlignment = .center
     save.configuration = .filled()
-    save.setTitle("Save for \(app)", for: .normal)
+    save.setTitle("Save on this device", for: .normal)
     save.addTarget(self, action: #selector(saveShare), for: .touchUpInside)
+    cancel.configuration = .plain()
+    for button in [save, cancel] {
+      button.titleLabel?.adjustsFontForContentSizeCategory = true
+      button.titleLabel?.numberOfLines = 0
+      button.titleLabel?.textAlignment = .center
+    }
     cancel.setTitle("Cancel", for: .normal)
     cancel.addTarget(self, action: #selector(cancelShare), for: .touchUpInside)
     let stack = UIStackView(arrangedSubviews: [title, message, save, cancel])
     stack.axis = .vertical
     stack.spacing = 16
     stack.alignment = .center
+    let scroll = UIScrollView()
+    scroll.translatesAutoresizingMaskIntoConstraints = false
     stack.translatesAutoresizingMaskIntoConstraints = false
-    view.addSubview(stack)
+    view.addSubview(scroll)
+    scroll.addSubview(stack)
+    let frame = scroll.frameLayoutGuide
+    let content = scroll.contentLayoutGuide
+    let fit = content.heightAnchor.constraint(equalTo: frame.heightAnchor)
+    fit.priority = .defaultLow
     NSLayoutConstraint.activate([
-      stack.leadingAnchor.constraint(equalTo: view.layoutMarginsGuide.leadingAnchor),
-      stack.trailingAnchor.constraint(equalTo: view.layoutMarginsGuide.trailingAnchor),
-      stack.centerYAnchor.constraint(equalTo: view.safeAreaLayoutGuide.centerYAnchor)
+      scroll.leadingAnchor.constraint(equalTo: view.layoutMarginsGuide.leadingAnchor),
+      scroll.trailingAnchor.constraint(equalTo: view.layoutMarginsGuide.trailingAnchor),
+      scroll.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+      scroll.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor),
+      stack.widthAnchor.constraint(equalTo: frame.widthAnchor),
+      stack.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+      stack.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+      content.heightAnchor.constraint(greaterThanOrEqualTo: frame.heightAnchor),
+      stack.centerYAnchor.constraint(equalTo: content.centerYAnchor),
+      stack.topAnchor.constraint(greaterThanOrEqualTo: content.topAnchor, constant: 16),
+      stack.bottomAnchor.constraint(lessThanOrEqualTo: content.bottomAnchor, constant: -16),
+      save.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
+      cancel.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
+      fit
     ])
   }
 

@@ -11,8 +11,12 @@ enum ShareSource: Equatable {
     if let image = types.first(where: { $0.conforms(to: .image) }) { return .file(image) }
     let data = types.first { $0.conforms(to: .data) && !$0.conforms(to: .url) }
     if isFile { return data.map(Self.file) ?? .fileURL }
-    if let data, hasExtension && !data.conforms(to: .html) { return .file(data) }
-    if types.contains(where: { $0.conforms(to: .url) }) { return .link }
+    // A link title such as example.com is not evidence of a text file.
+    let hasLink = types.contains { $0.conforms(to: .url) }
+    if let data, hasExtension && !data.conforms(to: .html),
+      !hasLink || (!data.conforms(to: .text) && !data.conforms(to: .propertyList)
+        && !data.conforms(to: .rtf)) { return .file(data) }
+    if hasLink { return .link }
     if types.contains(where: { $0.conforms(to: .plainText) }) { return .text }
     return data.map(Self.file)
   }
@@ -122,7 +126,14 @@ struct ShareInbox {
       for index in 0..<3 {
         let url = directory.appendingPathComponent("share-\(index)")
         if !FileManager.default.fileExists(atPath: url.path) {
+          #if os(macOS)
+          // The standalone macOS fixture can run while the Mac is locked.
+          // Protected writes are unavailable there. Both iOS targets, including
+          // simulator builds, always use complete protection.
+          try record.write(to: url, options: .atomic)
+          #else
           try record.write(to: url, options: [.atomic, .completeFileProtection])
+          #endif
           return
         }
       }

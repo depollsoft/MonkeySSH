@@ -2,15 +2,15 @@ import 'dart:async';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../domain/services/auth_service.dart';
 import '../domain/services/local_notification_service.dart';
 import '../presentation/controllers/acp_open_chats.dart';
 import '../presentation/models/incoming_share.dart';
-import '../presentation/providers/entity_list_providers.dart';
-import '../presentation/widgets/acp_session_switcher.dart';
 import '../presentation/widgets/incoming_share.dart';
+import '../presentation/widgets/incoming_share_picker.dart';
 import 'app_link_navigation.dart';
 import 'auth_lifecycle_controller.dart';
 import 'router.dart';
@@ -40,6 +40,12 @@ class _IncomingShareBridgeState extends ConsumerState<IncomingShareBridge> {
   ModalBottomSheetRoute<ShareDestination>? _picker;
   DialogRoute<bool>? _review;
   ModalRoute<Object?>? _owner;
+  // Only the operation authorized for this item may acknowledge a write.
+  // A lock revokes the UI while the already authorized upload may still finish.
+  Object? _upload;
+  GoRouter? _setupRouter;
+  bool _returnedFromSetup = false;
+  ModalRoute<Object?>? _sessionSheet;
   bool _busy = false;
   bool _requested = false;
   Timer? _expiry;
@@ -96,6 +102,9 @@ class _IncomingShareBridgeState extends ConsumerState<IncomingShareBridge> {
     final picker = _picker;
     if (picker == null) return;
     _picker = null;
+    final sessionSheet = _sessionSheet;
+    _sessionSheet = null;
+    if (sessionSheet != null) _removeRoute(sessionSheet);
     _removeRoute(picker);
   }
 
@@ -121,6 +130,8 @@ class _IncomingShareBridgeState extends ConsumerState<IncomingShareBridge> {
   void _clear() {
     _expiry?.cancel();
     _deadline = null;
+    _upload = null;
+    _returnedFromSetup = false;
     _dismissPicker();
     setState(() {
       _item = null;
@@ -129,13 +140,42 @@ class _IncomingShareBridgeState extends ConsumerState<IncomingShareBridge> {
     _schedule();
   }
 
+  Future<void> _addHost() async {
+    if (!_allowed || _expired || _setupRouter != null) return;
+    final router = ref.read(routerProvider);
+    _setupRouter = router;
+    try {
+      await router.pushNamed<void>(Routes.hostAdd);
+    } finally {
+      if (mounted && _setupRouter == router) {
+        _returnedFromSetup = _item != null;
+        _setupRouter = null;
+        _schedule();
+      }
+    }
+  }
+
   Future<void> _check() async {
     if (mounted && _expired) {
       _clear();
       return;
     }
-    if (!_allowed ||
-        _busy ||
+    if (!_allowed) return;
+    if (_setupRouter != null) {
+      // Usually lock replaces the protected router. If a navigator kept
+      // the editor, wait for that editor to finish before showing a picker.
+      if (_setupRouter == ref.read(routerProvider) &&
+          _setupRouter!.routerDelegate.currentConfiguration.matches.any(
+            (match) =>
+                match.route is GoRoute &&
+                (match.route as GoRoute).name == Routes.hostAdd,
+          )) {
+        return;
+      }
+      _setupRouter = null;
+    }
+    if (_busy ||
+        _upload != null ||
         _picker != null ||
         _destination != null ||
         !_requested) {
@@ -192,7 +232,9 @@ class _IncomingShareBridgeState extends ConsumerState<IncomingShareBridge> {
     final localizations = MaterialLocalizations.of(navigator.context);
     // Own the route before its first build so even a lock between frames
     // can dismiss it without popping an unrelated route.
-    final picker = ModalBottomSheetRoute<ShareDestination>(
+    final expiresAt = _deadline!;
+    late final ModalBottomSheetRoute<ShareDestination> picker;
+    picker = ModalBottomSheetRoute<ShareDestination>(
       useSafeArea: true,
       isScrollControlled: true,
       showDragHandle: true,
@@ -203,16 +245,30 @@ class _IncomingShareBridgeState extends ConsumerState<IncomingShareBridge> {
       modalBarrierColor: Theme.of(navigator.context)
           .bottomSheetTheme
           .modalBarrierColor,
-      builder: (_) => _SharePicker(item: item),
+      builder: (_) => IncomingSharePicker(
+        item: item,
+        expiresAt: expiresAt,
+        onAddHost: _addHost,
+        onSessionSheet: (route) {
+          if (_picker == picker) _sessionSheet = route;
+        },
+      ),
     );
     _picker = picker;
     final target = await navigator.push(picker);
     if (!mounted || _picker != picker) return;
     _picker = null;
+    _sessionSheet = null;
     if (!_allowed || _item != item || _expired) return;
     if (target == null) {
       _clear();
       return;
+    }
+    // The host editor confirms Save on the shared messenger. Don't carry
+    // that snackbar over the next page's Send or Upload action.
+    if (_returnedFromSetup) {
+      _returnedFromSetup = false;
+      ScaffoldMessenger.maybeOf(context)?.hideCurrentSnackBar();
     }
     setState(() => _destination = target);
     final session = target.session;
@@ -235,9 +291,53 @@ class _IncomingShareBridgeState extends ConsumerState<IncomingShareBridge> {
     // A chat already on screen was handled above without duplicating it.
     unawaited(
       router.push<Object?>(location).then((_) {
-        if (mounted && _destination == target) _clear();
+        if (mounted && _destination == target) _leaveDestination();
       }),
     );
+  }
+
+  void _leaveDestination() {
+    if (_upload == null) {
+      _clear();
+    } else {
+      setState(_releaseDestination);
+    }
+  }
+
+  Future<bool> _uploadFile(
+    ShareDestination? target,
+    Future<void> Function() write,
+  ) async {
+    if (!_allowed ||
+        _expired ||
+        _upload != null ||
+        target == null ||
+        _destination != target ||
+        !target.upload) {
+      return false;
+    }
+    final attempt = Object();
+    _upload = attempt;
+    try {
+      await write();
+    } on Object {
+      if (mounted && _upload == attempt) {
+        _upload = null;
+        // Keep the item available for retry after an error, even if auth
+        // replaced the original folder browser while the request was running.
+        if (_destination == null) _schedule();
+      }
+      rethrow;
+    }
+    if (!mounted || _upload != attempt) return false;
+    // A still-authorized browser can refresh on resume. Clearing the item
+    // must not wait for foreground UI, nor acknowledge another attempt.
+    final sameBrowser =
+        _destination == target &&
+        !_expired &&
+        appLinkNavigationAllowed(ref.read(authStateProvider));
+    _clear();
+    return sameBrowser;
   }
 
   void _showReadFailure() {
@@ -262,6 +362,27 @@ class _IncomingShareBridgeState extends ConsumerState<IncomingShareBridge> {
       item: unlocked ? _item : null,
       destination: unlocked ? target : null,
       isCurrent: current,
+      upload: (write) => _uploadFile(target, write),
+      onAgentExit: () {
+        // An embedded chat may be replaced without the terminal page
+        // popping. Give a reparented composer a frame to register first.
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted ||
+              target == null ||
+              target != _destination ||
+              target.session == null ||
+              ref.read(acpOpenChatsProvider).contains(target.session!)) {
+            return;
+          }
+          if (_owner?.isActive == false) {
+            _leaveDestination();
+          } else {
+            setState(_releaseDestination);
+            _schedule();
+          }
+        });
+        WidgetsBinding.instance.ensureVisualUpdate();
+      },
       onVisible: (route) {
         if (_owner != null || target == null || _destination != target) return;
         _owner = route;
@@ -269,7 +390,9 @@ class _IncomingShareBridgeState extends ConsumerState<IncomingShareBridge> {
         // where a push result or an embedded chat's PopScope may never run.
         unawaited(
           route.completed.then((_) {
-            if (mounted && _owner == route && _destination == target) _clear();
+            if (mounted && _owner == route && _destination == target) {
+              _leaveDestination();
+            }
           }),
         );
       },
@@ -290,117 +413,16 @@ class _IncomingShareBridgeState extends ConsumerState<IncomingShareBridge> {
         return current() && result == true;
       },
       finish: () {
-        if (!current()) return false;
+        if (!current() || _upload != null) return false;
         _clear();
         return true;
       },
       chooseAgain: () {
-        if (!current()) return;
+        if (!current() || _upload != null) return;
         setState(_releaseDestination);
         _schedule();
       },
       child: widget.child,
-    );
-  }
-}
-
-class _SharePicker extends ConsumerStatefulWidget {
-  const _SharePicker({required this.item});
-
-  final IncomingShare item;
-
-  @override
-  ConsumerState<_SharePicker> createState() => _SharePickerState();
-}
-
-class _SharePickerState extends ConsumerState<_SharePicker> {
-  bool _chooseHost = false;
-
-  @override
-  Widget build(BuildContext context) {
-    if (!appLinkNavigationAllowed(ref.watch(authStateProvider))) {
-      return const SizedBox.shrink();
-    }
-    final item = widget.item;
-    final upload = item.attachment != null;
-    final hosts = _chooseHost ? ref.watch(allHostsProvider) : null;
-    return SafeArea(
-      top: false,
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ListTile(
-              contentPadding: EdgeInsets.zero,
-              leading: Icon(upload ? Icons.attach_file : Icons.short_text),
-              title: Text(
-                item.attachment?.name ?? item.text,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-              ),
-              subtitle: upload && item.text.isNotEmpty
-                  ? Text(
-                      item.text,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                    )
-                  : null,
-              trailing: TextButton(
-                onPressed: () => Navigator.pop(context),
-                child: const Text('Cancel'),
-              ),
-            ),
-            if (hosts == null) ...[
-              Flexible(
-                child: buildShareSessionPicker(
-                  (key) => Navigator.pop(context, ShareDestination.agent(key)),
-                ),
-              ),
-              TextButton.icon(
-                onPressed: () => setState(() => _chooseHost = true),
-                icon: Icon(upload ? Icons.folder_outlined : Icons.terminal),
-                label: Text(
-                  upload ? 'Upload file with SFTP…' : 'Review in terminal…',
-                ),
-              ),
-            ] else ...[
-              Text(
-                upload ? 'Choose a host and folder' : 'Choose a terminal host',
-                style: Theme.of(context).textTheme.titleMedium,
-              ),
-              Flexible(
-                child: hosts.when(
-                  loading: () => const CircularProgressIndicator(),
-                  error: (_, _) => const Text('Couldn’t load hosts.'),
-                  data: (list) => list.isEmpty
-                      ? const Text('Add a host before sharing.')
-                      : ListView(
-                          shrinkWrap: true,
-                          children: [
-                            for (final host in list)
-                              ListTile(
-                                title: Text(host.label),
-                                onTap: () => Navigator.pop(
-                                  context,
-                                  ShareDestination.host(
-                                    host.id,
-                                    upload: upload,
-                                  ),
-                                ),
-                              ),
-                          ],
-                        ),
-                ),
-              ),
-              TextButton(
-                onPressed: () => setState(() => _chooseHost = false),
-                child: const Text('Back to agents'),
-              ),
-            ],
-          ],
-        ),
-      ),
     );
   }
 }

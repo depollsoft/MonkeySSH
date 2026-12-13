@@ -12,6 +12,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/data/database/database.dart';
+import 'package:monkeyssh/domain/services/auth_service.dart';
 import 'package:monkeyssh/domain/services/monetization_service.dart';
 import 'package:monkeyssh/domain/services/remote_file_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
@@ -54,6 +55,11 @@ class _LinkLauncher extends UrlLauncherPlatform {
     opened.add(url);
     return true;
   }
+}
+
+class _UnlockedForShare extends AuthStateNotifier {
+  @override
+  AuthState build() => AuthState.unlocked;
 }
 
 class _MockSftpClient extends Mock implements SftpClient {
@@ -1355,6 +1361,7 @@ void main() {
         _buildSftpTestApp(
           session: session,
           remoteFileService: files,
+          overrides: [authStateProvider.overrideWith(_UnlockedForShare.new)],
           child: IncomingShareScope(
             item: item,
             destination: const ShareDestination.host(1, upload: true),
@@ -1383,17 +1390,32 @@ void main() {
       }
       verify(create).called(1);
       expect(
-        find.text('A file with that name already exists.'),
+        find.text(
+          'A file with that name already exists. Choose another folder.',
+        ),
         findsOneWidget,
       );
       expect(finished, 0);
-      when(create).thenAnswer((_) async {});
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      final written = Completer<void>();
+      when(create).thenAnswer((_) => written.future);
       await tester.tap(find.text('Upload here'));
       await tester.pumpAndSettle();
       await tester.tap(find.widgetWithText(FilledButton, 'Upload'));
-      await tester.pumpAndSettle();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
       verify(create).called(1);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      when(() => sftp.listdir(any()))
+          .thenAnswer((_) async => [_fileEntry('shot.png')]);
+      written.complete();
+      await tester.pump();
       expect(finished, 1);
+      expect(find.text('File uploaded'), findsNothing);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+      expect(find.text('shot.png'), findsNWidgets(2));
+      verifyNever(create);
     });
 
     testWidgets('upload picker platform failure returns with feedback', (

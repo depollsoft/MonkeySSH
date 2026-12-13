@@ -290,26 +290,50 @@ final class AcpAttachmentPreparationService {
   /// Safe diagnostics sink.
   final DiagnosticsLogger diagnostics;
 
-  /// Whether a share can be added without requiring a remote upload.
-  /// Sending rechecks the same rules against the then-current capabilities.
+  // Memory candidates are immutable. Do not re-decode a multi-megabyte
+  // text file on every composer keystroke while the user decides.
+  static final _validText = Expando<bool>();
+
+  /// Checks the same representation that Send would construct. A rejected
+  /// share stays available for SFTP, including malformed text resources.
+  AcpAttachmentFailure? embedFailure(
+    AcpMemoryAttachmentCandidate file,
+    AcpPromptCapabilities capabilities,
+  ) {
+    final mimeType = _inlineMimeType(
+      name: file.name,
+      resolved: _resolveMimeType(
+        name: file.name,
+        supplied: file.mimeType,
+        headerBytes: file.bytes.take(limits.mimeSniffBytes).toList(),
+      ),
+      capabilities: capabilities,
+    );
+    final kind = _inlineKind(
+      mimeType: mimeType,
+      sizeBytes: file.bytes.length,
+      capabilities: capabilities,
+    );
+    if (kind == null) return AcpAttachmentFailure.unsupportedCapability;
+    if (kind == _AcpInlineKind.textResource) {
+      if (_validText[file] == null) {
+        try {
+          _decodeUtf8(file.bytes);
+          _validText[file] = true;
+        } on AcpAttachmentException {
+          _validText[file] = false;
+        }
+      }
+      if (_validText[file] == false) return AcpAttachmentFailure.invalidUtf8;
+    }
+    return null;
+  }
+
+  /// Whether this candidate can be embedded without a remote upload.
   bool canEmbed(
     AcpMemoryAttachmentCandidate file,
     AcpPromptCapabilities capabilities,
-  ) =>
-      _inlineKind(
-        mimeType: _inlineMimeType(
-          name: file.name,
-          resolved: _resolveMimeType(
-            name: file.name,
-            supplied: file.mimeType,
-            headerBytes: file.bytes.take(limits.mimeSniffBytes).toList(),
-          ),
-          capabilities: capabilities,
-        ),
-        sizeBytes: file.bytes.length,
-        capabilities: capabilities,
-      ) !=
-      null;
+  ) => embedFailure(file, capabilities) == null;
 
   /// Prepares an ordered ACP prompt.
   Future<List<AcpContentBlock>> prepare({

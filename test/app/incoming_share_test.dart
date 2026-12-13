@@ -46,6 +46,19 @@ void main() {
       expect(item.attachment!.isPastedText, isFalse);
     });
 
+    test('summaries bound spoken text and hide private URL components', () {
+      String preview(String text) =>
+          IncomingShare.decode({'text': text}).summary;
+      expect(
+        preview('https://example.org/private?code=demo#test'),
+        'example.org',
+      );
+      expect(preview('mailto:demo@example.org?body=private'), 'Shared link');
+      expect(preview('data:text/plain,private'), 'Shared link');
+      expect(preview('春' * 6000), '${'春' * 80}…');
+      expect(preview('\u202eabc\u2067'), 'abc');
+    });
+
     test('normalizes screenshot times to portable file names', () {
       expect(
         IncomingShare.decode({
@@ -125,6 +138,30 @@ void main() {
         expect(composer.text, 'draft');
       },
     );
+
+    test('a non-UTF-8 text share stays available for SFTP without editing the draft', () {
+      final manager = FakeAcpSessionManager();
+      addTearDown(manager.dispose);
+      final composer = AcpComposerController(
+        manager: manager,
+        sessionKey: fakeAcpKey(),
+        initialSession: fakeAcpSession(
+          capabilities: const AcpAgentCapabilities(
+            prompt: AcpPromptCapabilities(embeddedContext: true),
+          ),
+        ),
+      )..setText('original');
+      addTearDown(composer.dispose);
+      final file = IncomingShare.decode({
+        'name': 'legacy.txt',
+        'bytes': Uint8List.fromList([0x61, 0xff]),
+      }).attachment!;
+      expect(composer.sharedDraftProblem(file), contains('UTF-8'));
+      expect(composer.appendShare('caption', file), isFalse);
+      expect(composer.text, 'original');
+      expect(composer.attachments, isEmpty);
+      expect(file.bytes, [0x61, 0xff]);
+    });
 
     test('shared commands stay literal in the draft', () {
       final manager = FakeAcpSessionManager();

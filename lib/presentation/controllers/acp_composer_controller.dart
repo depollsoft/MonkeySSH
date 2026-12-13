@@ -750,10 +750,12 @@ class AcpComposerController extends ChangeNotifier {
         used + file.bytes.length > limits.maxTotalBytes) {
       return 'Remove an attachment to make room.';
     }
-    if (!_preparationService.canEmbed(file, promptCapabilities)) {
-      return 'This agent can’t accept this file. Try another agent or SFTP.';
-    }
-    return null;
+    return switch (_preparationService.embedFailure(file, promptCapabilities)) {
+      null => null,
+      AcpAttachmentFailure.invalidUtf8 =>
+        'This file isn’t UTF-8. Upload it with SFTP.',
+      _ => 'This agent can’t embed the file. Choose another agent or SFTP.',
+    };
   }
 
   /// Appends an external share verbatim, keeping it out of shell and slash

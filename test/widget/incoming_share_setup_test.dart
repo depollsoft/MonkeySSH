@@ -1,0 +1,398 @@
+import 'dart:async';
+
+import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:go_router/go_router.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:monkeyssh/app/incoming_share_bridge.dart';
+import 'package:monkeyssh/app/router.dart';
+import 'package:monkeyssh/app/routes.dart';
+import 'package:monkeyssh/app/theme.dart';
+import 'package:monkeyssh/data/database/database.dart';
+import 'package:monkeyssh/data/repositories/host_repository.dart';
+import 'package:monkeyssh/data/repositories/key_repository.dart';
+import 'package:monkeyssh/data/repositories/port_forward_repository.dart';
+import 'package:monkeyssh/data/repositories/snippet_repository.dart';
+import 'package:monkeyssh/domain/models/acp_content.dart';
+import 'package:monkeyssh/domain/models/acp_protocol.dart';
+import 'package:monkeyssh/domain/models/acp_recent_session.dart';
+import 'package:monkeyssh/domain/services/acp_session_manager.dart';
+import 'package:monkeyssh/domain/services/auth_service.dart';
+import 'package:monkeyssh/domain/services/monetization_service.dart';
+import 'package:monkeyssh/domain/services/settings_service.dart';
+import 'package:monkeyssh/presentation/screens/agent_chat_screen.dart';
+import 'package:monkeyssh/presentation/screens/host_edit_screen.dart';
+import 'package:monkeyssh/presentation/widgets/acp_composer.dart';
+import 'package:monkeyssh/presentation/widgets/incoming_share.dart';
+import 'package:monkeyssh/presentation/widgets/incoming_share_picker.dart';
+
+import '../helpers/host_edit_fixture.dart';
+import '../helpers/test_fixtures.dart';
+import '../support/fake_acp_session_manager.dart';
+import '../support/memory_settings_service.dart';
+
+class _Auth extends AuthStateNotifier {
+  @override
+  AuthState build() => AuthState.unlocked;
+
+  void unlock() => state = AuthState.unlocked;
+}
+
+class _Hosts extends FakeHostRepository {
+  _Hosts(HostEditFixture fixture, this.hosts)
+    : super(
+        host: fixture.host,
+        database: fixture.database,
+        encryptionService: fixture.encryptionService,
+      );
+
+  final List<Host> hosts;
+  final updates = StreamController<List<Host>>.broadcast();
+
+  @override
+  Stream<List<Host>> watchAll() async* {
+    yield List.of(hosts);
+    yield* updates.stream;
+  }
+
+  @override
+  Future<int> insert(HostsCompanion host) async {
+    final id = await super.insert(host);
+    hosts.add(
+      testHost(id: id, label: host.label.value, hostname: host.hostname.value),
+    );
+    updates.add(List.of(hosts));
+    return id;
+  }
+}
+
+class _Flow {
+  _Flow({this.withHost = false, this.recents = const []});
+  final List<AcpRecentSessionRef> recents;
+  late final FakeAcpSessionManager manager;
+  final bool withHost;
+  final auth = _Auth();
+  final items = <Map<String, Object>>[];
+  int pulls = 0;
+  late final _Hosts hosts;
+  late final GoRouter router;
+
+  Future<void> pump(WidgetTester tester) async {
+    final fixture = HostEditFixture(host: testHost());
+    hosts = _Hosts(fixture, [if (withHost) testHost(id: 2, label: 'Orchard')]);
+    // A failed navigation assertion can leave a covered route's stream
+    // paused until the widget binding tears it down.
+    addTearDown(() {
+      unawaited(hosts.updates.close());
+    });
+    manager = FakeAcpSessionManager(
+      recents: recents,
+      sessions: [
+        fakeAcpSession(
+          key: fakeAcpKey(hostId: 2),
+          title: 'Repair the build',
+          capabilities: const AcpAgentCapabilities(
+            prompt: AcpPromptCapabilities(image: true),
+          ),
+        ),
+        fakeAcpSession(
+          key: fakeAcpKey(hostId: 99),
+          title: 'Deleted host session',
+        ),
+      ],
+    );
+    addTearDown(manager.dispose);
+    const channel = MethodChannel('xyz.depollsoft.monkeyssh/incoming_share');
+    final messenger = tester.binding.defaultBinaryMessenger
+      ..setMockMethodCallHandler(channel, (_) async {
+        pulls++;
+        return items.isEmpty ? null : items.removeAt(0);
+      });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    router = GoRouter(
+      navigatorKey: appNavigatorKey,
+      routes: [
+        GoRoute(path: '/', builder: (_, _) => const Scaffold()),
+        GoRoute(
+          path: '/hosts/add',
+          name: Routes.hostAdd,
+          builder: (_, _) => const HostEditScreen(),
+        ),
+        GoRoute(
+          path: '/sftp/:hostId',
+          name: Routes.sftp,
+          builder: (_, _) => const Scaffold(),
+        ),
+        GoRoute(
+          path: '/terminal/:hostId',
+          name: Routes.terminal,
+          builder: (_, state) {
+            final key = fakeAcpKey(
+              hostId: int.parse(state.pathParameters['hostId']!),
+            );
+            return AgentChatScreen(
+              hostId: key.hostId,
+              bridgeId: key.bridgeId,
+              acpSessionId: key.acpSessionId,
+              providerId: key.providerId,
+              connectOnMount: false,
+              attachmentActionsBuilder: (_, _) =>
+                  const AcpComposerAttachmentActions(),
+            );
+          },
+        ),
+      ],
+    );
+    addTearDown(router.dispose);
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          authStateProvider.overrideWith(() => auth),
+          routerProvider.overrideWithValue(router),
+          databaseProvider.overrideWithValue(fixture.database),
+          hostRepositoryProvider.overrideWithValue(hosts),
+          settingsServiceProvider.overrideWithValue(MemorySettingsService()),
+          acpSessionManagerProvider.overrideWithValue(manager),
+          monetizationServiceProvider.overrideWithValue(
+            createMockMonetizationService(),
+          ),
+          monetizationStateProvider.overrideWith(
+            (_) => Stream.value(freeMonetizationState),
+          ),
+          keyRepositoryProvider.overrideWithValue(
+            FakeKeyRepository(
+              database: fixture.database,
+              encryptionService: fixture.encryptionService,
+            ),
+          ),
+          snippetRepositoryProvider.overrideWithValue(
+            FakeSnippetRepository(snippets: [], database: fixture.database),
+          ),
+          portForwardRepositoryProvider.overrideWithValue(
+            FakePortForwardRepository(database: fixture.database),
+          ),
+        ],
+        child: MaterialApp.router(
+          theme: FluttyTheme.light,
+          routerConfig: router,
+          builder: (_, child) => IncomingShareBridge(child: child!),
+        ),
+      ),
+    );
+    await _transition(tester);
+  }
+}
+
+// HostEditScreen has ongoing animations. Advance the navigation transition
+// without waiting for the entire app to stop painting.
+Future<void> _transition(WidgetTester tester) async {
+  for (var frame = 0; frame < 8; frame++) {
+    await tester.pump(const Duration(milliseconds: 100));
+  }
+}
+
+Map<String, Object> _photo() => {'name': 'Orchard.png', 'bytes': Uint8List(3)};
+
+void main() {
+  setUp(() => FluttyTheme.debugUseSystemFonts = true);
+  tearDown(() => FluttyTheme.debugUseSystemFonts = false);
+
+  testWidgets(
+    'a staged photo survives host setup cancellation, lock and save exactly once',
+    (tester) async {
+      final flow = _Flow()..items.add(_photo());
+      await flow.pump(tester);
+      expect(find.text('Add a host to continue'), findsOneWidget);
+      expect(find.text('Orchard.png'), findsOneWidget);
+      expect(find.text('New session'), findsNothing);
+      expect(find.textContaining('SFTP'), findsNothing);
+      expect(find.text('Deleted host session'), findsNothing);
+      await tester.tap(find.text('Add host'));
+      await _transition(tester);
+      expect(find.byType(HostEditScreen), findsOneWidget);
+      expect(find.text('Add a host to continue').hitTestable(), findsNothing);
+      await tester.binding.handlePopRoute();
+      await _transition(tester);
+      expect(find.text('Orchard.png'), findsOneWidget);
+      flow.auth.lockForAutoLock();
+      await _transition(tester);
+      expect(find.byType(IncomingSharePicker), findsNothing);
+      flow.auth.unlock();
+      await _transition(tester);
+      await tester.tap(find.text('Add host'));
+      await _transition(tester);
+      await tester.enterText(
+        find.byKey(const Key('host-label-field')),
+        'Orchard',
+      );
+      flow.auth.lockForAutoLock();
+      await _transition(tester);
+      flow.auth.unlock();
+      await _transition(tester);
+      expect(find.byType(HostEditScreen), findsOneWidget);
+      expect(find.byType(IncomingSharePicker), findsNothing);
+      await tester.enterText(
+        find.byKey(const Key('host-hostname-field')),
+        'orchard.example.org',
+      );
+      await tester.enterText(
+        find.byKey(const Key('host-username-field')),
+        'demo',
+      );
+      final save = find.byKey(
+        const Key('host-save-button'),
+        skipOffstage: false,
+      );
+      await tester.scrollUntilVisible(
+        save,
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.ensureVisible(save);
+      await tester.tap(save);
+      await _transition(tester);
+      expect(flow.hosts.insertedHost, isNotNull);
+      expect(flow.pulls, 1);
+      expect(find.byType(IncomingSharePicker), findsOneWidget);
+      expect(find.text('Orchard.png'), findsOneWidget);
+      expect(find.text('Repair the build'), findsOneWidget);
+      expect(find.textContaining('Orchard · '), findsOneWidget);
+      expect(find.text('Deleted host session'), findsNothing);
+      await tester.tap(find.text('Repair the build'));
+      await _transition(tester);
+      final composer = tester
+          .widget<AcpComposer>(find.byType(AcpComposer))
+          .controller;
+      expect(composer.attachments, isEmpty);
+      await tester.tap(find.text('Add to draft'));
+      await _transition(tester);
+      expect(composer.attachments.single.candidate.name, 'Orchard.png');
+      expect(flow.manager.sentPrompts, isEmpty);
+      expect(find.text('Host added'), findsNothing);
+      expect(find.bySemanticsLabel('Send').hitTestable(), findsOneWidget);
+      await tester.tap(find.bySemanticsLabel('Send'));
+      await _transition(tester);
+      expect(flow.manager.sentPrompts.single.single, isA<AcpImageContent>());
+      expect(flow.manager.sentPromptKeys.single, fakeAcpKey(hostId: 2));
+      await tester.pumpWidget(const SizedBox.shrink());
+      expect(flow.pulls, 2);
+      expect(find.byType(IncomingSharePicker), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'no-host link hides private URL components and expires during setup',
+    (tester) async {
+      final flow = _Flow()
+        ..items.add({
+          'text': 'https://demo@example.org/path?q=private#fragment',
+          'remainingMs': 15000,
+        });
+      await flow.pump(tester);
+      expect(find.text('example.org'), findsOneWidget);
+      expect(find.textContaining('private'), findsNothing);
+      expect(find.textContaining('terminal'), findsNothing);
+      await tester.tap(find.text('Add host'));
+      await _transition(tester);
+      await tester.pump(const Duration(seconds: 16));
+      await _transition(tester);
+      expect(find.byType(HostEditScreen), findsOneWidget);
+      await tester.binding.handlePopRoute();
+      await _transition(tester);
+      expect(find.byType(IncomingSharePicker), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'identical recent titles expose distinct activity and host identity',
+    (tester) async {
+      final flow = _Flow(
+        withHost: true,
+        recents: [
+          for (final hour in [8, 9])
+            AcpRecentSessionRef(
+              hostId: 2,
+              providerId: 'builtin:copilot-cli',
+              bridgeId: 'old-$hour',
+              acpSessionId: 'session-$hour',
+              title: 'Review checkout',
+              createdAt: DateTime(2026),
+              lastActivityAt: DateTime(2026, 12, 13, hour),
+            ),
+        ],
+      )..items.add(_photo());
+      await flow.pump(tester);
+      expect(find.text('Review checkout'), findsNWidgets(2));
+      final times = tester
+          .widgetList<Text>(find.textContaining('Recent · '))
+          .map((text) => text.data)
+          .toSet();
+      expect(times, hasLength(2));
+      expect(find.textContaining('Orchard · '), findsNWidgets(3));
+      await tester.ensureVisible(find.text('Discard'));
+      await tester.tap(find.text('Discard'));
+      await _transition(tester);
+    },
+  );
+
+  for (final locked in [false, true]) {
+    testWidgets(
+      'upload finishes once while ${locked ? "locked" : "inactive"}',
+      (tester) async {
+        final flow = _Flow(withHost: true)
+          ..items.addAll([
+            _photo(),
+            {'text': 'next item'},
+          ]);
+        await flow.pump(tester);
+        await tester.tap(find.text('Upload file with SFTP…'));
+        await _transition(tester);
+        await tester.tap(find.text('Orchard'));
+        await _transition(tester);
+        final share = tester.widget<IncomingShareScope>(
+          find.byType(IncomingShareScope),
+        );
+        final pending = Completer<void>();
+        var writes = 0;
+        final result = share.upload!(() {
+          writes++;
+          return pending.future;
+        });
+        expect(
+          await share.upload!(() async {
+            writes++;
+          }),
+          isFalse,
+        );
+        if (locked) {
+          flow.auth.lockForAutoLock();
+        } else {
+          tester.binding.handleAppLifecycleStateChanged(
+            AppLifecycleState.inactive,
+          );
+        }
+        await _transition(tester);
+        pending.complete();
+        await _transition(tester);
+        expect(await result, !locked);
+        expect(flow.pulls, 1);
+        expect(writes, 1);
+        if (locked) {
+          flow.auth.unlock();
+        } else {
+          tester.binding.handleAppLifecycleStateChanged(
+            AppLifecycleState.resumed,
+          );
+        }
+        await _transition(tester);
+        expect(find.text('Orchard.png'), findsNothing);
+        expect(find.text('next item'), findsOneWidget);
+        expect(flow.pulls, 2);
+        await tester.tap(find.text('Discard'));
+        await _transition(tester);
+      },
+    );
+  }
+}

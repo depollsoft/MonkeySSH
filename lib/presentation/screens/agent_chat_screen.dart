@@ -579,6 +579,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     );
   }
 
+  VoidCallback? _leaveSharedChat;
+
   Widget _sharedDraft(BuildContext context) {
     final share = IncomingShareScope.maybeOf(context);
     if (share == null || share.destination?.matches(_key) != true) {
@@ -1097,6 +1099,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
 
   @override
   void dispose() {
+    _leaveSharedChat?.call();
     _openChats.remove(_key, _isOnScreen);
     _inlineTerminals.removeListener(_onInlineTerminalsChanged);
     _returnedPrompts.removeListener(_takeReturnedPromptsLater);
@@ -2409,6 +2412,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     // An already visible chat receives the share without pushing a route,
     // so the bridge has no navigation future to discard it on Back.
     final share = IncomingShareScope.maybeOf(context);
+    final previousExit = _leaveSharedChat;
+    _leaveSharedChat = share?.destination?.matches(_key) == true
+        ? share?.onAgentExit
+        : null;
+    if (_leaveSharedChat == null) previousExit?.call();
     // Android's back closes the find bar first, as find in page does. Apple
     // platforms keep their back swipe; the bar has its own close button.
     return PopScope(

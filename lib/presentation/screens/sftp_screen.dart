@@ -21,6 +21,7 @@ import '../../app/theme.dart';
 import '../../data/repositories/host_repository.dart';
 import '../../domain/models/monetization.dart';
 import '../../domain/models/terminal_themes.dart';
+import '../../domain/services/auth_service.dart';
 import '../../domain/services/diagnostics_log_service.dart';
 import '../../domain/services/monetization_service.dart';
 import '../../domain/services/remote_archive_service.dart';
@@ -369,6 +370,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
   void dispose() {
     // Work started here stops with the browser rather than running on with
     // no progress, Cancel or results.
+    _shareReceipt?.dispose();
     _batchProgress?.cancel();
     _flushPendingFilterSave();
     _breadcrumbScrollController.dispose();
@@ -2629,6 +2631,30 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
   }
 
   bool _uploadingShare = false;
+  AppLifecycleListener? _shareReceipt;
+
+  Future<void> _uploadedShare(SftpClient sftp, String directory) async {
+    if (!mounted || _sftp != sftp || _currentPath != directory) return;
+    if (WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
+      _shareReceipt?.dispose();
+      _shareReceipt = AppLifecycleListener(
+        onResume: () {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted) return;
+            _shareReceipt?.dispose();
+            _shareReceipt = null;
+            final auth = ref.read(authStateProvider);
+            if (auth == AuthState.unlocked || auth == AuthState.notConfigured) {
+              unawaited(_uploadedShare(sftp, directory));
+            }
+          });
+        },
+      );
+      return;
+    }
+    if (ModalRoute.isCurrentOf(context) == true) _showMessage('File uploaded');
+    await _loadDirectory(directory);
+  }
 
   Widget _sharedUpload(BuildContext context) {
     final share = IncomingShareScope.maybeOf(context);
@@ -2659,13 +2685,23 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       return;
     }
     final path = joinRemotePath(directory, file.name);
+    final session = ref
+        .read(activeSessionsProvider.notifier)
+        .getSession(_connectionId!);
+    final endpoint = session == null || _redactStoreScreenshotIdentities
+        ? _hostLabel
+        : '${session.config.username}@${session.config.hostname}:${session.config.port}';
+    final destination = {
+      share.destination?.hostLabel,
+      endpoint,
+    }.nonNulls.join('\n');
     final confirmed = await share.confirm(
       context,
       (context) => AlertDialog(
         title: const Text('Upload shared file?'),
         content: SingleChildScrollView(
           child: Text(
-            '$_hostLabel\n$path\n\nExisting files won’t be replaced.',
+            '$destination\n$path\n\nExisting files won’t be replaced.',
           ),
         ),
         actions: [
@@ -2691,17 +2727,24 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     }
     setState(() => _uploadingShare = true);
     try {
-      await ref
+      Future<void> write() => ref
           .read(remoteFileServiceProvider)
           .createFileBytes(sftp: sftp, remotePath: path, bytes: file.bytes);
-      share.finish();
-      if (!mounted || _sftp != sftp) return;
-      _showMessage('File uploaded');
-      if (_currentPath == directory) await _loadDirectory(directory);
+      final upload = share.upload;
+      final showReceipt = upload != null
+          ? await upload(write)
+          : await write().then((_) => share.finish());
+      if (showReceipt) await _uploadedShare(sftp, directory);
     } on RemoteFileAlreadyExistsException {
-      if (mounted) _showMessage('A file with that name already exists.');
+      if (mounted && share.isCurrent?.call() != false) {
+        _showMessage(
+          'A file with that name already exists. Choose another folder.',
+        );
+      }
     } on Object {
-      if (mounted) _showMessage('Couldn’t upload the shared file.');
+      if (mounted && share.isCurrent?.call() != false) {
+        _showMessage('Upload failed. Check the connection and try again.');
+      }
     } finally {
       if (mounted) setState(() => _uploadingShare = false);
     }

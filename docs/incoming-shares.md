@@ -1,11 +1,16 @@
 # Sharing to MonkeySSH
 
 Share one screenshot, file, link or text selection. On Android choose MonkeySSH
-in the system share sheet. On iOS tap **Save for MonkeySSH**, then open the
+in the system share sheet. On iOS tap **Save on this device**, then open the
 same edition of MonkeySSH within an hour. The [Share extension](https://developer.apple.com/library/archive/documentation/General/Conceptual/ExtensibilityPG/ExtensionOverview.html)
 finishes in the source app. It never opens a connection or shows account data.
 
-After unlocking, choose an active or recent agent, or start a new session.
+After unlocking, review the item and its expiry time. If you have no saved
+SSH host, tap **Add host**. Saving a host or cancelling the editor returns you
+to the same item. **Discard** removes it. Demo hosts are excluded.
+
+Choose an active or recent agent, or start a new session. Host preset
+prompts are skipped when starting a session from a share.
 For a new chat, wait for the agent to assign its session ID. If the chat
 becomes unavailable, use **Choose agent** to select a different destination.
 **Add to draft** appends to the existing composer. Review it and tap **Send**
@@ -14,7 +19,10 @@ doesn't start a remote upload as a fallback. A text share can also go through
 **Review in terminal**. Check the active pane and command before pasting.
 For a file, **Upload file with SFTP** opens a folder browser. Confirm the
 remote path with **Upload here** and **Upload**. Existing files are preserved.
-If a file with that name already exists, choose another folder and retry.
+If the file isn’t valid UTF-8 text or the agent can’t embed it, you can still
+upload the original bytes with SFTP. If a file with that name already exists,
+choose another folder and retry. A successful upload is never offered again,
+even if the app locked during the transfer.
 
 ## Storage and expiry
 
@@ -32,7 +40,7 @@ If a file with that name already exists, choose another folder and retry.
   reviews and requires a fresh destination choice after unlock.
 - Discarding a pending share leaves the composer untouched. Accepted drafts
   follow normal chat persistence rules. In-memory file bytes do not survive
-  process termination. No shared content is put into deep links or analytics.
+  process termination, including during setup. No shared content is put into deep links or analytics.
 
 ## Signing follow-up for maintainers
 
@@ -65,6 +73,9 @@ mkdir -p build/share-tests
 xcrun swiftc ios/ShareExtension/ShareInbox.swift ios/ShareExtensionTests/main.swift -o build/share-tests/inbox
 build/share-tests/inbox
 ```
+
+The standalone macOS test exercises the inbox with normal macOS temporary
+file protection. Runner and the extension use Complete Protection on iOS.
 
 For each platform, test once from a terminated app and again while it is in
 the background. Share a screenshot from Photos into an image-capable chat

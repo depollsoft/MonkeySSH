@@ -15001,7 +15001,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             ),
       bottomNavigationBar: shareBar == null
           ? null
-          : SafeArea(top: false, child: shareBar),
+          : Padding(
+              padding: EdgeInsets.only(
+                bottom: MediaQuery.viewInsetsOf(context).bottom,
+              ),
+              child: SafeArea(top: false, child: shareBar),
+            ),
       body: verticalBar == null
           ? terminalBody
           : SafeArea(

@@ -29,6 +29,7 @@ import 'package:monkeyssh/presentation/screens/agent_chat_screen.dart';
 import 'package:monkeyssh/presentation/widgets/acp_composer.dart';
 import 'package:monkeyssh/presentation/widgets/incoming_share.dart';
 
+import '../helpers/test_fixtures.dart';
 import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
 import '../support/memory_settings_service.dart';
@@ -82,7 +83,7 @@ ProviderContainer _container(
       if (now != null) dateTimeNowProvider.overrideWithValue(now),
       if (auth != null) ...[
         authStateProvider.overrideWith(() => auth),
-        allHostsProvider.overrideWith((_) => Stream.value([])),
+        allHostsProvider.overrideWith((_) => Stream.value([testHost()])),
         connectionBridgeMetadataProvider.overrideWith(_NoBridges.new),
       ],
       settingsServiceProvider.overrideWithValue(settings),
@@ -322,11 +323,11 @@ void registerWidgetAgentChatScreenDraftTests() {
         expect(pulls, 1);
         expect(find.text('pending link'), findsOneWidget);
         expect(find.byType(BottomSheet, skipOffstage: false), findsOneWidget);
-        await tester.tap(find.text('Cancel'));
+        await tester.tap(find.text('Discard'));
         await tester.pumpAndSettle();
         expect(find.text('next item'), findsOneWidget);
         expect(find.text('pending link'), findsNothing);
-        await tester.tap(find.text('Cancel'));
+        await tester.tap(find.text('Discard'));
         await tester.pumpAndSettle();
         auth.lockForAutoLock();
         await tester.pumpAndSettle();
@@ -453,8 +454,83 @@ void registerWidgetAgentChatScreenDraftTests() {
         await tester.pumpAndSettle();
         expect(find.text('two'), findsOneWidget);
         expect(manager.prompts, isEmpty);
-        await tester.tap(find.text('Cancel'));
+        await tester.tap(find.text('Discard'));
         await tester.pumpAndSettle();
+      },
+    );
+
+    testWidgets(
+      'leaving an embedded destination reoffers the same share without a route pop',
+      (tester) async {
+        final auth = _ShareAuth();
+        final manager = _PromptRecordingManager(
+          sessions: [fakeAcpSession(title: 'Embedded agent')],
+        );
+        addTearDown(manager.dispose);
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+        const channel = MethodChannel(
+          'xyz.depollsoft.monkeyssh/incoming_share',
+        );
+        final messenger = tester.binding.defaultBinaryMessenger;
+        var pulls = 0;
+        messenger.setMockMethodCallHandler(
+          channel,
+          (_) async => switch (++pulls) {
+            1 => {'text': 'first item'},
+            2 => {'text': 'second item'},
+            _ => null,
+          },
+        );
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+        final visible = ValueNotifier(true);
+        addTearDown(visible.dispose);
+        final key = fakeAcpKey();
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: _container(MemorySettingsService(), manager, auth: auth),
+            child: MaterialApp(
+              navigatorKey: appNavigatorKey,
+              builder: (_, child) => IncomingShareBridge(child: child!),
+              home: Scaffold(
+                body: ValueListenableBuilder(
+                  valueListenable: visible,
+                  builder: (_, showing, _) => showing
+                      ? AgentChatScreen(
+                          hostId: key.hostId,
+                          providerId: key.providerId,
+                          bridgeId: key.bridgeId,
+                          acpSessionId: key.acpSessionId,
+                          connectOnMount: false,
+                          embedded: true,
+                          onExitEmbedded: () => visible.value = false,
+                          attachmentActionsBuilder: (_, _) =>
+                              const AcpComposerAttachmentActions(),
+                        )
+                      : const SizedBox.shrink(),
+                ),
+              ),
+            ),
+          ),
+        );
+        auth.unlock();
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Embedded agent').last);
+        await tester.pumpAndSettle();
+        expect(find.text('Add to draft'), findsOneWidget);
+        tester
+            .widget<AgentChatScreen>(find.byType(AgentChatScreen))
+            .onExitEmbedded!();
+        await tester.pumpAndSettle();
+        expect(pulls, 1);
+        expect(find.text('first item'), findsOneWidget);
+        await tester.tap(find.text('Discard'));
+        await tester.pumpAndSettle();
+        expect(find.text('second item'), findsOneWidget);
+        await tester.tap(find.text('Discard'));
+        await tester.pumpAndSettle();
+        expect(manager.prompts, isEmpty);
       },
     );
 
@@ -514,7 +590,7 @@ void registerWidgetAgentChatScreenDraftTests() {
         expect(find.text('discard this'), findsNothing);
         expect(find.text('next share'), findsOneWidget);
         expect(manager.prompts, isEmpty);
-        await tester.tap(find.text('Cancel'));
+        await tester.tap(find.text('Discard'));
         await tester.pumpAndSettle();
       },
     );
