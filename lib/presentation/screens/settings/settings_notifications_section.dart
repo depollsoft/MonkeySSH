@@ -3,7 +3,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../../app/agent_live_activity.dart';
-import '../../../app/app_metadata.dart';
 import '../../../app/theme.dart';
 import '../../../domain/services/auth_service.dart';
 import '../../../domain/services/push/push_notification_service.dart';
@@ -20,8 +19,7 @@ class NotificationsSettingsBody extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final pushAvailable = ref.watch(pushNotificationsAvailableProvider);
-    final liveAvailable =
-        agentActivityTrial && defaultTargetPlatform == TargetPlatform.iOS
+    final liveAvailable = defaultTargetPlatform == TargetPlatform.iOS
         ? ref.watch(liveActivitiesAvailableProvider).value
         : null;
 

@@ -1,6 +1,5 @@
 import 'dart:convert';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:package_info_plus/package_info_plus.dart';
@@ -18,9 +17,6 @@ Future<Map<int, String>>? _versionCodenameLookup;
 
 /// Whether this binary was produced from a pull-request preview build.
 const isPreviewBuild = _pullRequestNumber != '';
-
-/// Hold agent snapshots out of regular releases until the device trial.
-const agentActivityTrial = kDebugMode || isPreviewBuild;
 
 /// Whether this binary should retain and expose diagnostics logs.
 const isDiagnosticsLoggingEnabled = isPreviewBuild || _diagnosticsBuildEnabled;

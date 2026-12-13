@@ -248,7 +248,7 @@ List<SettingsSearchEntry> buildSettingsSearchIndex({
     ),
 
     // Notifications
-    if (agentActivityTrial && defaultTargetPlatform == TargetPlatform.iOS)
+    if (defaultTargetPlatform == TargetPlatform.iOS)
       const SettingsSearchEntry(
         title: 'Show agent activity',
         subtitle: 'Show the last reported counts in the SSH Live Activity',

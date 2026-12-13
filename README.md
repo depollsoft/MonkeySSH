@@ -47,9 +47,9 @@ MonkeySSH supports Claude Code, Copilot CLI, Codex, OpenCode, Antigravity, Pi, H
 
 Native Codex chats use the host's `codex` executable so they can use the same models as the terminal. Set `CODEX_PATH` in your host's shell profile to select a specific executable. If the variable is unset and MonkeySSH can't find `codex`, the `codex-acp` adapter uses its bundled copy. Open a new native window to pick up a change.
 
-### Agent counts on iPhone (device trial)
+### Agent counts on iPhone
 
-In debug and PR preview builds on iOS 16.1 or later, turn on **Settings → Notifications → Show agent activity** to add counts to the SSH Live Activity. The Lock Screen and Dynamic Island show running agents and pending requests without host names, prompts or session content. A fresh tap opens a single waiting session or, if nothing is waiting, a single running session.
+Agent counts are off by default. On iOS 16.1 or later, turn on **Settings → Notifications → Show agent activity** to add counts to the SSH Live Activity. The Lock Screen and Dynamic Island show running agents and pending requests without host names, prompts or session content. A fresh tap opens a single waiting session or, if nothing is waiting, a single running session.
 
 Updates pause when iOS suspends MonkeySSH. After two minutes without confirmation, **Status out of date** puts the last report in context. Tap to open Connections and check current work. iOS 16.2 and later can mark the snapshot stale while suspended. On iOS 16.1 the display changes on redraw and the app checks expiry on every tap. Auto-lock hides counts as soon as you leave MonkeySSH. Closing the last SSH connection ends the activity.
 

@@ -1078,6 +1078,13 @@ void main() {
         findsOneWidget,
       );
       expect(find.textContaining('After 2 minutes'), findsOneWidget);
+      expect(
+        buildSettingsSearchIndex(pushAvailable: false)
+            .where((entry) => entry.title == 'Show agent activity')
+            .single
+            .category,
+        SettingsCategory.notifications,
+      );
       final tile = find.widgetWithText(SwitchListTile, 'Show agent activity');
       expect(tester.widget<SwitchListTile>(tile).value, isFalse);
       await tester.tap(tile);
