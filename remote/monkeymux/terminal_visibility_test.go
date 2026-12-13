@@ -107,6 +107,50 @@ func TestSplitQueryWhileChatYieldsPrimary(t *testing.T) {
 	}
 }
 
+func TestChatPausesOriginalQueryParser(t *testing.T) {
+	s, _, _, phone := newVisibilityTestServer(t)
+	s.handleWindowOutput("@1", []byte("\x1b[1"))
+	waitForTestAttachWrites(t, s)
+	phone.Reset()
+	s.setClientVisibility(controlMessage{ClientID: "phone", Hidden: true, ParsingPaused: true}, nil)
+	setClientVisibility(s, "phone", false)
+	s.handleWindowOutput("@1", []byte("4t"))
+	waitForTestAttachWrites(t, s)
+	if got := phone.String(); got != "\x1b[14t" {
+		t.Fatalf("reset parser received %q, want one complete query", got)
+	}
+}
+
+func TestCursorReportWhileChatPausesTerminal(t *testing.T) {
+	s, ptys, _, phone := newVisibilityTestServer(t)
+	s.setClientVisibility(controlMessage{ClientID: "phone", Hidden: true, ParsingPaused: true}, nil)
+	s.handleWindowOutput("@1", []byte("\x1b[5;10H"+cursorPositionQuery+"\x1b[1;1H"))
+	if got := windowReplies(t, s, 0, ptys[0]); got != "\x1b[5;10R" {
+		t.Fatalf("cursor reply = %q, want the position at the query", got)
+	}
+	setClientVisibility(s, "phone", false)
+	waitForTestAttachWrites(t, s)
+	if strings.Contains(phone.String(), cursorPositionQuery) {
+		t.Fatal("resuming the terminal forwarded a locally answered cursor query")
+	}
+}
+
+func TestDeferredCursorQueryFollowsFrameOnChatResume(t *testing.T) {
+	s, _, _, phone := newVisibilityTestServer(t)
+	s.setClientVisibility(controlMessage{ClientID: "phone", Hidden: true, ParsingPaused: true}, nil)
+	s.handleWindowOutput("@1", []byte("updated\x1b[6"))
+	s.handleWindowOutput("@1", []byte("n"))
+	waitForTestAttachWrites(t, s)
+	phone.Reset()
+	setClientVisibility(s, "phone", false)
+	waitForTestAttachWrites(t, s)
+	got := phone.String()
+	frame := strings.Index(got, "updated")
+	if frame < 0 || strings.Index(got, cursorPositionQuery) < frame || strings.Count(got, cursorPositionQuery) != 1 {
+		t.Fatalf("want a current frame before a single deferred query, got %q", got)
+	}
+}
+
 func TestSplitQueryAcrossChatResume(t *testing.T) {
 	t.Parallel()
 	for _, clients := range []string{"one", "two"} {

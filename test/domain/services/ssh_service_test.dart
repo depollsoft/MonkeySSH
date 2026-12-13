@@ -4722,6 +4722,28 @@ if(-not \$watcher.HasExited){& taskkill.exe /PID \$watcher.Id /T /F *> \$null}
       },
     );
 
+    test(
+      'a chat can leave a split terminal query for another device',
+      () async {
+        final shell = await openShell();
+        final session = shell.session
+          ..debugTerminalOutputFlushInterval = const Duration(minutes: 5);
+        shell.stdout.add(Uint8List.fromList(utf8.encode('\x1b[1')));
+        await pumpEventQueue();
+        session
+          ..debugFlushPendingTerminalOutput()
+          ..setTerminalParsingPaused(paused: true);
+        // Only the other terminal sees the rest of the query. No bytes
+        // arrive here during the pause or before the replay is available.
+        final needsReplay = session.setTerminalParsingPaused(paused: false);
+        shell.stdout.add(Uint8List.fromList(utf8.encode('abc')));
+        await pumpEventQueue();
+        session.debugFlushPendingTerminalOutput();
+        expect(firstLineText(session.terminal!), 'abc');
+        expect(needsReplay, isTrue);
+      },
+    );
+
     test('resuming reports output only when some was dropped', () async {
       final shell = await openShell();
       final session = shell.session

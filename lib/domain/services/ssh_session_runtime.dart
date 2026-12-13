@@ -1418,9 +1418,16 @@ if(!$__flResolved){$__flResolved='cmd'}
       // The native viewport has no use for hidden terminal replay. Retaining
       // megabytes here would only risk a large catch-up drain; the caller asks
       // MonkeyMux to replay the active window when terminal mode returns.
+      // MonkeyMux can send the rest of a split query to another parser.
+      // Drop the prefix now so it cannot consume the first text on resume,
+      // even if no bytes arrive here during the pause.
       _terminalOutputDroppedWhilePaused =
           _terminalParseBacklog.isNotEmpty ||
-          _synchronizedOutputHold.isNotEmpty;
+          _synchronizedOutputHold.isNotEmpty ||
+          _terminalOutputDecoder.pendingCodeUnits != 0;
+      _terminalOutputDecoder.reset();
+      _terminalControlModeUpdatePendingInput = '';
+      _terminalWindowQueryPendingInput = '';
       _terminalParseBacklog.clear();
       _terminalParsePendingChars = 0;
       _terminalParseOffset = 0;

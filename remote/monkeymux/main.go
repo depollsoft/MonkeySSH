@@ -6743,6 +6743,13 @@ func (s *muxServer) handleWindowOutputForWindow(target *muxWindow, windowID stri
 	window.programStatusStepping = true
 	window.terminalOutputForwarding =
 		s.activeID == windowID && s.attachCountLocked() > 0
+	// A primary may have paused before the resize handoff completes.
+	// Use the same parser for this read's cursor and query decisions.
+	var owner *attachClient
+	if window.terminalOutputForwarding {
+		owner = s.terminalOwnerLocked(s.primaryAttachClientLocked())
+	}
+	paused := owner != nil && s.hiddenClientIDs[owner.id].paused
 	window.visibility.potentiallyVisible = s.windowPotentiallyVisibleLocked(window)
 	window.kittyClipboard.route = s.kittyClipboardRouteLocked(window)
 	wasAlert := window.alert
@@ -6774,8 +6781,8 @@ func (s *muxServer) handleWindowOutputForWindow(target *muxWindow, windowID stri
 		if len(cursorQueries) > 0 && cursorQueries[0][0] < conPtyFrom {
 			cursorQueries = nil
 		}
-	} else if conPtyFrom < 0 && heldByRedraw && !s.terminalOwesRepliesLocked(windowID) {
-		cursorQueries = window.redrawHeldCursorQueriesLocked(chunk)
+	} else if conPtyFrom < 0 && (heldByRedraw || paused) && !s.terminalOwesRepliesLocked(windowID) {
+		cursorQueries = window.heldCursorQueriesLocked(chunk)
 	}
 	// Modes are observed before metadata so a `CSI ? 9001 h` arriving in the
 	// same chunk as a colour query is already reflected when the query is
@@ -6899,10 +6906,6 @@ func (s *muxServer) handleWindowOutputForWindow(target *muxWindow, windowID stri
 		window.lastBroadcast = now
 	}
 	if shouldWrite {
-		// A visibility change can pause the primary before the resize
-		// handoff publishes its successor. Route this read using the
-		// parser state under mu, even during that transition.
-		owner := s.terminalOwnerLocked(s.primaryAttachClientLocked())
 		if owner != nil {
 			attach = owner.conn
 		}
@@ -6922,7 +6925,6 @@ func (s *muxServer) handleWindowOutputForWindow(target *muxWindow, windowID stri
 				queryPrimaryMissing = true
 			}
 		}
-		paused := owner != nil && s.hiddenClientIDs[owner.id].paused
 		buildSecondary := paused || s.attachCountLocked() > 1 || window.redrawForwardingPaused || len(clipboardDelivery.packets) > 0
 		var hasQuery bool
 		secondaryForwarded, hasQuery = window.secondaryAttachOutputForLocked(forwarded, buildSecondary)
@@ -16161,9 +16163,9 @@ const cursorPositionQuery = "\x1b[6n"
 // extendedCursorPositionQuery is DECXCPR, answered as CSI ? row ; col R.
 const extendedCursorPositionQuery = "\x1b[?6n"
 
-// redrawHeldCursorQueriesLocked returns the byte ranges of the cursor position
+// heldCursorQueriesLocked returns the byte ranges of the cursor position
 // queries in chunk that MonkeyMux answers itself from the screen model, because
-// a redraw pause is holding this window's output from the attached terminal.
+// a redraw or a chat is holding output from every attached terminal.
 //
 // Held, such a query reaches the terminal only when the pause ends, so the
 // program cannot draw the temporary size until then and its frame arrives
@@ -16178,8 +16180,8 @@ const extendedCursorPositionQuery = "\x1b[?6n"
 // window is active and attached, that no attached terminal still owes it a
 // reply (terminalOwesRepliesLocked), and call this before the chunk is
 // observed.
-func (w *muxWindow) redrawHeldCursorQueriesLocked(chunk []byte) [][2]int {
-	if !w.redrawForwardingPaused || w.holdsTerminalQueriesLocked() {
+func (w *muxWindow) heldCursorQueriesLocked(chunk []byte) [][2]int {
+	if w.holdsTerminalQueriesLocked() {
 		return nil
 	}
 	return w.leadingCursorQueriesLocked(chunk, true, false)

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"strings"
 )
 
@@ -147,6 +148,15 @@ func (s *muxServer) setClientVisibility(request controlMessage, owner *controlCl
 			s.hiddenClientIDs = map[string]hiddenClientState{}
 		}
 		s.hiddenClientIDs[id] = hiddenClientState{owner: owner, paused: request.ParsingPaused}
+		if request.ParsingPaused && !wasPaused {
+			// A paused parser discards any prefix. Even if this client is
+			// first to resume, it needs the complete sequence next time.
+			for _, window := range s.windows {
+				if previous := s.attachClients[window.secondaryQueryPrimary]; previous != nil && previous.id == id {
+					window.secondaryQueryPrimary = nil
+				}
+			}
+		}
 	} else {
 		delete(s.hiddenClientIDs, id)
 		if window := s.windowByIDLocked(s.activeID); window != nil && window.nativeAcpBridgeID == "" && s.windowPotentiallyVisibleLocked(window) {
@@ -158,11 +168,25 @@ func (s *muxServer) setClientVisibility(request controlMessage, owner *controlCl
 	next := s.terminalOwnerLocked(current)
 	resumed := wasPaused && !s.hiddenClientIDs[id].paused
 	activeID := s.activeID
+	window := s.windowByIDLocked(activeID)
+	// A split cursor query, or one queued behind another query, cannot
+	// always be answered from the model. Restore the responding client's
+	// frame before it receives those queries in their original order.
+	restoreFrame := resumed && window != nil &&
+		(bytes.Contains(window.pendingTerminalQueries, []byte(cursorPositionQuery)) ||
+			bytes.Contains(window.pendingTerminalQueries, []byte(extendedCursorPositionQuery)))
 	s.mu.Unlock()
 	if next != nil && next != current {
 		s.focusAttachClientLocked(next, 0, 0, false, nil)
 	}
 	if resumed && next != nil {
+		if restoreFrame {
+			s.mu.Lock()
+			width, height := s.primaryAttachSizeLocked()
+			s.mu.Unlock()
+			s.replayFocusedWindowToClient(next, width, height)
+			return
+		}
 		s.attachMu.Lock()
 		s.flushPendingTerminalQueriesLocked(next.conn, activeID)
 		s.attachMu.Unlock()
