@@ -1119,22 +1119,32 @@ class PushNotificationController extends Notifier<PushNotificationState> {
         return const PushTestResult(PushTestOutcome.registrationChanged);
       }
       final all = _links();
+      final settings = _lastHostSettings;
       final links = all
           .where(
             (link) =>
                 (hostId == null || hostId == link.hostId) &&
                 !state.disabledHostIds.contains(link.hostId) &&
-                _lastHostSettings?[link.hostId]?.prefs.pushWhenClosed == true,
+                settings?[link.hostId]?.prefs.pushWhenClosed == true,
           )
           .toList();
       if (links.isEmpty) {
         if (hostId != null) {
           return const PushTestResult(PushTestOutcome.registrationChanged);
         }
+        if (all.isEmpty) {
+          return const PushTestResult(PushTestOutcome.noConnectedHost);
+        }
+        // Missing preferences cannot authorize a test or prove a switch is off.
+        final allDisabled = all.every(
+          (link) =>
+              state.disabledHostIds.contains(link.hostId) ||
+              settings?[link.hostId]?.prefs.pushWhenClosed == false,
+        );
         return PushTestResult(
-          all.isEmpty
-              ? PushTestOutcome.noConnectedHost
-              : PushTestOutcome.noEnabledHost,
+          allDisabled
+              ? PushTestOutcome.noEnabledHost
+              : PushTestOutcome.registrationUnavailable,
         );
       }
       if (current.ticket == _refusedTicket && _refreshNeeded) {

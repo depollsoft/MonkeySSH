@@ -1444,6 +1444,24 @@ void registerDomainServicesPushPushNotificationServiceTests() {
       },
     );
 
+    test('unknown host settings do not imply that push is off', () async {
+      final link = _FakeLink(connectionId: 10, hostId: 1);
+      h.links.add(link);
+      h.hostSettingsFail = true;
+      await h.start();
+      await h.controller.enable();
+      final unavailable = await h.controller.sendTestWithResult();
+      expect(unavailable.outcome, PushTestOutcome.registrationUnavailable);
+      expect(unavailable.hostId, isNull);
+      expect(link.types, isNot(contains('push_test_targeted')));
+
+      h.hostSettingsFail = false;
+      final recovered = await h.controller.sendTestWithResult();
+      expect(recovered.outcome, PushTestOutcome.sent);
+      expect(recovered.hostId, 1);
+      expect(h.gateway.ticketGeneration, 1);
+    });
+
     test('a second missing registration stops without attesting', () async {
       final link = _FakeLink(connectionId: 10, hostId: 1)
         ..testResult = 'not_registered';
