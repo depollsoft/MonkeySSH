@@ -502,6 +502,15 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
               key: fakeAcpKey(acpSessionId: 'b'),
               pendingElicitations: [question],
             );
+            final legacy = buildWaitingOnYouItems(
+              sessions: [a, b],
+              connectedHosts: const {1},
+              hostLabels: const {},
+              bridges: reporting(_bridge(pending: 1, clients: 1)),
+              onUnknownOwner: (_) =>
+                  fail('the legacy report is already covered'),
+            );
+            expect(legacy.single.key, b.key);
             for (final id in ['a', 'unknown']) {
               final result = buildWaitingOnYouItems(
                 sessions: [a, b],
@@ -545,21 +554,35 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
                 ),
               ],
             );
-            for (final id in ['a', 'unknown']) {
-              final two = items(
-                [a, b, c],
-                _bridge(
-                  pending: 2,
-                  permissions: 0,
-                  inputs: 2,
-                  clients: 1,
-                  inputRef: MonkeyMuxAcpBridgeMetadata.sessionRef(id),
+            for (final id in ['a', 'unknown', 'c']) {
+              final missing = <int>[];
+              final two = buildWaitingOnYouItems(
+                sessions: [a, b, c],
+                connectedHosts: const {1},
+                hostLabels: const {},
+                bridges: reporting(
+                  _bridge(
+                    pending: 2,
+                    permissions: 0,
+                    inputs: 2,
+                    clients: 1,
+                    inputRef: MonkeyMuxAcpBridgeMetadata.sessionRef(id),
+                  ),
                 ),
+                onUnknownOwner: missing.add,
               );
-              expect(
-                two.map((item) => item.key),
-                unorderedEquals([b.key, c.key]),
-              );
+              // A mirrored card never opens A twice. C only becomes a safe
+              // tap when the report names it. Otherwise show the remainder.
+              if (id == 'c') {
+                expect(
+                  two.map((item) => item.key),
+                  unorderedEquals([b.key, c.key]),
+                );
+                expect(missing, isEmpty);
+              } else {
+                expect(two.single.key, b.key);
+                expect(missing, [1]);
+              }
             }
           },
         );
@@ -592,16 +615,17 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
                   hostLabels: const {},
                   onUnknownOwner: missing.add,
                 );
-            expect(
-              rows([a, b]).map((item) => item.key),
-              unorderedEquals([a.key, b.key]),
-            );
-            expect(rows([a]).single.key, a.key);
-            expect(missing, [1]);
-            missing.clear();
-            final exact = detached('a', 2);
-            expect(rows([exact]).single.key, exact.key);
-            expect(missing, isEmpty);
+            for (final sessions in [
+              [a, b],
+              [a],
+              [detached('a', 2)],
+            ]) {
+              missing.clear();
+              expect(rows(sessions).single.key, a.key);
+              expect(missing, [
+                1,
+              ], reason: 'The second owner cannot be inferred from counts.');
+            }
             final live = fakeAcpSession(
               key: fakeAcpKey(acpSessionId: 'live'),
               pendingPermissions: [_permission(DateTime(2026), key: 'later')],
@@ -733,25 +757,120 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
                 );
             final live = fork('live', AcpConnectionStatus.ready);
             final detached = fork('detached', AcpConnectionStatus.detached);
-            final ref = MonkeyMuxAcpBridgeMetadata.sessionRef('live');
-            MonkeyMuxAcpBridgeMetadata report(int count) => _bridge(
-              sessionId: 'live',
-              clients: 1,
-              pending: count,
-              permissions: question ? 0 : count,
-              inputs: question ? count : 0,
-              permissionRef: question ? null : ref,
-              inputRef: question ? ref : null,
-            );
-            final both = items([live, detached], report(2));
+            final missing = <int>[];
+            List<WaitingOnYouItem> rows(String owner, int count) {
+              final ref = MonkeyMuxAcpBridgeMetadata.sessionRef(owner);
+              missing.clear();
+              return buildWaitingOnYouItems(
+                sessions: [live, detached],
+                connectedHosts: const {1},
+                hostLabels: const {},
+                bridges: reporting(
+                  _bridge(
+                    sessionId: 'live',
+                    clients: 1,
+                    pending: count,
+                    permissions: question ? 0 : count,
+                    inputs: question ? count : 0,
+                    permissionRef: question ? null : ref,
+                    inputRef: question ? ref : null,
+                  ),
+                ),
+                onUnknownOwner: missing.add,
+              );
+            }
+
+            expect(rows('live', 2).single.key, live.key);
+            expect(missing, [1]);
+            final both = rows('detached', 2);
             expect(
               both.map((item) => item.key),
               unorderedEquals([live.key, detached.key]),
             );
             expect(both.singleWhere((item) => item.reported).key, detached.key);
-            expect(items([live, detached], report(1)).single.key, live.key);
+            expect(missing, isEmpty);
+            expect(rows('live', 1).single.key, live.key);
+            expect(missing, isEmpty);
           });
         }
+
+        test(
+          'a file-only report never chooses an arbitrary retained write',
+          () {
+            AcpSessionState writer(String id) => fakeAcpSession(
+              key: fakeAcpKey(acpSessionId: id),
+              status: AcpConnectionStatus.detached,
+              pendingWrites: [
+                AcpPendingWrite(
+                  requestKey: id,
+                  sessionId: id,
+                  path: 'private',
+                  contentByteLength: 1,
+                  requestedAt: DateTime(2026),
+                ),
+              ],
+            );
+            final a = writer('a');
+            final b = writer('b');
+            for (final sessions in [
+              [a, b],
+              [b, a],
+            ]) {
+              final missing = <int>[];
+              final listed = buildWaitingOnYouItems(
+                sessions: sessions,
+                bridges: reporting(
+                  _bridge(pending: 2, permissions: 0, inputs: 0),
+                ),
+                connectedHosts: const {1},
+                hostLabels: const {},
+                onUnknownOwner: missing.add,
+              );
+              expect(listed, isEmpty);
+              expect(missing, [1]);
+            }
+          },
+        );
+
+        test(
+          'same count and oldest owner cannot certify a replaced sibling',
+          () {
+            final a = fakeAcpSession(
+              key: fakeAcpKey(acpSessionId: 'a'),
+              status: AcpConnectionStatus.detached,
+              pendingPermissions: [_permission(DateTime(2026), key: 'a')],
+            );
+            final b = fakeAcpSession(
+              key: fakeAcpKey(acpSessionId: 'b'),
+              status: AcpConnectionStatus.detached,
+              pendingPermissions: [_permission(DateTime(2026), key: 'b')],
+            );
+            // The second request might now be on C. Only A is confirmed.
+            for (final sessions in [
+              [a, b],
+              [b, a],
+            ]) {
+              final missing = <int>[];
+              final listed = buildWaitingOnYouItems(
+                sessions: sessions,
+                bridges: reporting(
+                  _bridge(
+                    sessionId: 'a',
+                    pending: 2,
+                    permissions: 2,
+                    inputs: 0,
+                    permissionRef: MonkeyMuxAcpBridgeMetadata.sessionRef('a'),
+                  ),
+                ),
+                connectedHosts: const {1},
+                hostLabels: const {},
+                onUnknownOwner: missing.add,
+              );
+              expect(listed.single.key, a.key);
+              expect(missing, [1]);
+            }
+          },
+        );
 
         test(
           'a typed host permission leaves room for a detached file write',

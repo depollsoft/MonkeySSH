@@ -803,29 +803,35 @@ Map<AcpSessionKey, Set<AttentionReason>> _hostRequests(
   }
 
   if (reason == AttentionReason.hostRequest) {
-    // Untyped legacy counts or file requests.
+    // A file-only or legacy report does not identify its owner. Never pick
+    // the first of several retained forks merely because it was seen first.
+    final live = <String>{};
+    final matches = <AcpSessionKey, AttentionReason>{};
     for (final session in candidates) {
-      if (session.pendingWrites.isNotEmpty) {
-        report(session.key, AttentionReason.permission);
-        return reports;
-      }
-      if (bridge.pendingPermissionCount == null &&
-          session.pendingPermissions.isNotEmpty) {
-        report(
-          session.key,
-          session.pendingPermissions.every((p) => p.isInteraction)
-              ? AttentionReason.input
-              : AttentionReason.permission,
-        );
-        return reports;
-      }
-      if (bridge.pendingInputCount == null &&
-          session.pendingElicitations.isNotEmpty) {
-        report(session.key, AttentionReason.input);
-        return reports;
+      for (final request in AcpRequestFocus.pending(session)) {
+        if (request.kind == AcpDecisionKind.browser) continue;
+        if (bridge.pendingPermissionCount != null &&
+            request.kind != AcpDecisionKind.write) {
+          continue;
+        }
+        if (session.isLive) {
+          live.add(request.anchor);
+        } else if (!live.contains(request.anchor)) {
+          matches.putIfAbsent(session.key, () => request.kind.reason);
+        }
       }
     }
-    report(fallback, reason);
+    if (live.length >= bridge.pendingRequestCount) return reports;
+    if (live.isNotEmpty || matches.length > 1) {
+      onUnknownOwner();
+    } else if (matches.isNotEmpty) {
+      report(matches.keys.single, matches.values.single);
+      if (bridge.pendingRequestCount > 1) onUnknownOwner();
+    } else if (fallback != null) {
+      report(fallback, reason);
+    } else {
+      onUnknownOwner();
+    }
     return reports;
   }
 
@@ -862,8 +868,7 @@ Map<AcpSessionKey, Set<AttentionReason>> _hostRequests(
     if (count <= 0) return;
     final live = <String>{};
     final shared = <String>{};
-    final retained = <AcpSessionKey, int>{};
-    final seen = <String>{};
+    final retained = <AcpSessionKey>{};
     for (final session in candidates) {
       if (session.isLive) {
         live.addAll(keys(session));
@@ -874,11 +879,8 @@ Map<AcpSessionKey, Set<AttentionReason>> _hostRequests(
                 .map((e) => e.requestKey),
           );
         }
-      } else {
-        final held = keys(session)
-            .where((key) => !live.contains(key) && seen.add(key))
-            .length;
-        if (held > 0) retained[session.key] = held;
+      } else if (keys(session).any((key) => !live.contains(key))) {
+        retained.add(session.key);
       }
     }
     var remaining = count - live.length;
@@ -903,54 +905,38 @@ Map<AcpSessionKey, Set<AttentionReason>> _hostRequests(
       report(key, interactions ? AttentionReason.input : kind);
     }
 
-    // A reference confirms just the oldest decision. If its question was
-    // already mirrored live, leave the remainder for the other forks.
-    if (ownerRef != null && owner == null) {
-      if (remaining <= 0) return;
-      // Without a known origin the host may be referring to the shared
-      // card already on screen. Never take a sibling's slot for that card.
-      if (shared.isEmpty) {
-        onUnknownOwner();
-        remaining--;
+    // Only the oldest owner is confirmed. Even an exact count match
+    // cannot tell whether another fork's request was replaced remotely.
+    if (ownerRef != null) {
+      if (owner == null) {
+        if (remaining > 0) onUnknownOwner();
+        return;
       }
-    } else if (owner != null && !mirrored) {
-      if (origin == null || !origin.isLive) {
+      if (!mirrored && (origin == null || !origin.isLive)) {
         assign(owner);
-        final held = retained[owner] ?? 0;
-        if (held <= 1) {
-          retained.remove(owner);
-        } else {
-          retained[owner] = held - 1;
-        }
         remaining--;
-      } else if (keys(origin).isEmpty) {
-        // A card already resolved on this client can still be in the poll.
+      } else if (origin.isLive && keys(origin).isEmpty) {
+        // The older poll can still include a locally resolved card.
         remaining--;
       }
-    }
-    if (remaining <= 0) return;
-    // Only treat a retained count as complete when it agrees exactly
-    // with the host. Stale extra cards must not consume a sibling's slot.
-    final exact =
-        retained.values.fold<int>(0, (total, held) => total + held) ==
-        remaining;
-    if (!exact && owner != null && !mirrored) retained.remove(owner);
-    if (retained.length > remaining) {
-      onUnknownOwner();
+      if (remaining > 0) onUnknownOwner();
       return;
     }
-    for (final key in retained.keys) {
-      assign(key);
-      remaining--;
-    }
-    if (exact) return;
-    // File reads and terminal calls share the untyped count with writes.
-    // Only a retained write can turn that count into a second approval.
-    if (remaining <= 0 || writes) return;
-    if (ownerRef == null && remaining == count && defaultOwner != null) {
-      assign(defaultOwner);
-    } else {
+
+    // Older helpers and file requests lack owner references. Keep a
+    // single candidate only when no other fork competes for that slot.
+    if (retained.length > 1 || live.isNotEmpty) {
       onUnknownOwner();
+    } else if (retained.isNotEmpty) {
+      assign(retained.single);
+      if (remaining > 1) onUnknownOwner();
+    } else if (!writes) {
+      // Untyped file reads and terminal calls do not imply approvals.
+      if (defaultOwner != null) {
+        assign(defaultOwner);
+      } else {
+        onUnknownOwner();
+      }
     }
   }
 
