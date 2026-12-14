@@ -23,7 +23,6 @@ import '../../domain/models/connection_attention.dart';
 import '../../domain/models/monetization.dart';
 import '../../domain/models/remote_multiplexer.dart';
 import '../../domain/models/snippet_key_tokens.dart';
-import '../../domain/models/terminal_themes.dart';
 import '../../domain/models/tmux_state.dart';
 import '../../domain/services/acp_composer_draft_store.dart';
 import '../../domain/services/acp_inline_transcript_store.dart';
@@ -39,7 +38,6 @@ import '../../domain/services/monkeymux_service.dart';
 import '../../domain/services/mux_session_end_holds.dart';
 import '../../domain/services/remote_multiplexer_service.dart';
 import '../../domain/services/secure_transfer_service.dart';
-import '../../domain/services/settings_service.dart';
 import '../../domain/services/socks_browser_store_service.dart';
 import '../../domain/services/ssh_service.dart';
 import '../../domain/services/telemetry_service.dart';
@@ -1710,11 +1708,8 @@ class _HostRow extends ConsumerWidget {
       return;
     }
 
-    // The sheet can rebuild after this host row has been removed.
-    final connectionStates = ref.read(activeSessionsProvider);
-    final terminalThemeSettings = ref.read(terminalThemeSettingsProvider);
-    final terminalThemes =
-        ref.read(allTerminalThemesProvider).asData?.value ?? TerminalThemes.all;
+    // The sheet can rebuild after this host row has been removed, so each tile
+    // uses its own ConsumerWidget ref instead of capturing the row's ref.
     final selection = await showModalBottomSheet<String>(
       context: context,
       builder: (context) => SafeArea(
@@ -1736,79 +1731,9 @@ class _HostRow extends ConsumerWidget {
               );
             }
             final connectionId = connectionIds[connectionIds.length - index];
-            final connection = sessionsNotifier.getActiveConnection(
-              connectionId,
-            );
-            final createdAt = sessionsNotifier
-                .getSession(connectionId)
-                ?.createdAt;
-            final endpoint = _redactStoreScreenshotIdentities
-                ? 'store@local-demo'
-                : '${host.username}@${host.hostname}:${host.port}';
-            final subtitle = createdAt == null
-                ? endpoint
-                : '$endpoint\nOpened ${createdAt.hour.toString().padLeft(2, '0')}:${createdAt.minute.toString().padLeft(2, '0')}';
-            final terminalTheme =
-                connection?.terminalTheme ??
-                resolveConnectionPreviewTheme(
-                  brightness: Theme.of(context).brightness,
-                  themeSettings: terminalThemeSettings,
-                  availableThemes: terminalThemes,
-                  lightThemeId:
-                      connection?.terminalThemeLightId ??
-                      host.terminalThemeLightId,
-                  darkThemeId:
-                      connection?.terminalThemeDarkId ??
-                      host.terminalThemeDarkId,
-                );
-            return ListTile(
-              contentPadding: const EdgeInsets.symmetric(
-                horizontal: 16,
-                vertical: 8,
-              ),
-              minTileHeight: 64,
-              minVerticalPadding: 10,
-              leading: const Icon(Icons.terminal),
-              title: Text(
-                'Connection #$connectionId',
-                style: FluttyTheme.displayMono(
-                  fontSize: 15,
-                  color: Theme.of(context).colorScheme.onSurface,
-                ),
-              ),
-              subtitle: ConnectionPreviewSnippet(
-                endpoint: subtitle,
-                endpointStyle: FluttyTheme.monoStyle.copyWith(
-                  fontSize: 12,
-                  color: Theme.of(context).colorScheme.onSurfaceVariant,
-                ),
-                preview: connection?.preview,
-                previewSnapshot: connection?.previewSnapshot,
-                nativeAcpPreviewSnapshot: connection?.nativeAcpPreviewSnapshot,
-                sessionTitle: connection?.sessionTitle,
-                windowTitle: connection?.windowTitle,
-                iconName: connection?.iconName,
-                workingDirectory: connection?.workingDirectory,
-                shellStatus: connection?.shellStatus,
-                lastExitCode: connection?.lastExitCode,
-                terminalTheme: terminalTheme,
-              ),
-              isThreeLine: connection?.preview?.trim().isNotEmpty ?? false,
-              trailing: Text(
-                switch (connectionStates[connectionId] ??
-                    SshConnectionState.disconnected) {
-                  SshConnectionState.connected => 'Connected',
-                  SshConnectionState.connecting => 'Connecting',
-                  SshConnectionState.authenticating => 'Auth',
-                  SshConnectionState.reconnecting => 'Reconnecting',
-                  SshConnectionState.error => 'Error',
-                  SshConnectionState.disconnected => 'Disconnected',
-                },
-                style: FluttyTheme.monoStyle.copyWith(
-                  fontSize: 12,
-                  color: Theme.of(context).colorScheme.onSurfaceVariant,
-                ),
-              ),
+            return _ConnectionChooserTile(
+              connectionId: connectionId,
+              host: host,
               onTap: () => Navigator.pop(context, 'connection:$connectionId'),
             );
           },
@@ -2258,6 +2183,89 @@ class _ConnectionRow extends ConsumerWidget {
             onTap: openConnection,
           ),
       ],
+    );
+  }
+}
+
+class _ConnectionChooserTile extends ConsumerWidget {
+  const _ConnectionChooserTile({
+    required this.connectionId,
+    required this.host,
+    required this.onTap,
+  });
+
+  final int connectionId;
+  final Host host;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final theme = Theme.of(context);
+    final connection = ref.watch(activeConnectionProvider(connectionId));
+    final previewEntry = ref.watch(
+      connectionPreviewProvider((
+        connectionId: connectionId,
+        lightThemeId: host.terminalThemeLightId,
+        darkThemeId: host.terminalThemeDarkId,
+        isDark: theme.brightness == Brightness.dark,
+      )),
+    );
+    final createdAt = ref
+        .read(activeSessionsProvider.notifier)
+        .getSession(connectionId)
+        ?.createdAt;
+    final endpoint = _redactStoreScreenshotIdentities
+        ? 'store@local-demo'
+        : '${host.username}@${host.hostname}:${host.port}';
+    final subtitle = createdAt == null
+        ? endpoint
+        : '$endpoint\nOpened ${createdAt.hour.toString().padLeft(2, '0')}:${createdAt.minute.toString().padLeft(2, '0')}';
+
+    return ListTile(
+      contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+      minTileHeight: 64,
+      minVerticalPadding: 10,
+      leading: const Icon(Icons.terminal),
+      title: Text(
+        'Connection #$connectionId',
+        style: FluttyTheme.displayMono(
+          fontSize: 15,
+          color: theme.colorScheme.onSurface,
+        ),
+      ),
+      subtitle: ConnectionPreviewSnippet(
+        endpoint: subtitle,
+        endpointStyle: FluttyTheme.monoStyle.copyWith(
+          fontSize: 12,
+          color: theme.colorScheme.onSurfaceVariant,
+        ),
+        preview: connection?.preview,
+        previewSnapshot: connection?.previewSnapshot,
+        nativeAcpPreviewSnapshot: connection?.nativeAcpPreviewSnapshot,
+        sessionTitle: connection?.sessionTitle,
+        windowTitle: connection?.windowTitle,
+        iconName: connection?.iconName,
+        workingDirectory: connection?.workingDirectory,
+        shellStatus: connection?.shellStatus,
+        lastExitCode: connection?.lastExitCode,
+        terminalTheme: previewEntry.terminalTheme,
+      ),
+      isThreeLine: connection?.preview?.trim().isNotEmpty ?? false,
+      trailing: Text(
+        switch (connection?.state ?? SshConnectionState.disconnected) {
+          SshConnectionState.connected => 'Connected',
+          SshConnectionState.connecting => 'Connecting',
+          SshConnectionState.authenticating => 'Auth',
+          SshConnectionState.reconnecting => 'Reconnecting',
+          SshConnectionState.error => 'Error',
+          SshConnectionState.disconnected => 'Disconnected',
+        },
+        style: FluttyTheme.monoStyle.copyWith(
+          fontSize: 12,
+          color: theme.colorScheme.onSurfaceVariant,
+        ),
+      ),
+      onTap: onTap,
     );
   }
 }

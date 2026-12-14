@@ -3426,19 +3426,18 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         MonetizationFeature.hostSpecificThemes,
       );
       final terminalThemeSettings = ref.read(terminalThemeSettingsProvider);
+      final terminalThemesAsync = ref.read(allTerminalThemesProvider);
       final terminalThemes =
-          ref.read(allTerminalThemesProvider).asData?.value ??
-          TerminalThemes.all;
+          terminalThemesAsync.asData?.value ?? TerminalThemes.all;
       final editorTheme = resolveConnectionPreviewTheme(
         brightness: brightness,
         themeSettings: terminalThemeSettings,
         availableThemes: terminalThemes,
-        lightThemeId:
-            session?.terminalThemeLightId ??
-            (useHostThemeOverrides ? host?.terminalThemeLightId : null),
-        darkThemeId:
-            session?.terminalThemeDarkId ??
-            (useHostThemeOverrides ? host?.terminalThemeDarkId : null),
+        availableThemesLoaded: terminalThemesAsync.hasValue,
+        connectionLightThemeId: session?.terminalThemeLightId,
+        connectionDarkThemeId: session?.terminalThemeDarkId,
+        lightThemeId: useHostThemeOverrides ? host?.terminalThemeLightId : null,
+        darkThemeId: useHostThemeOverrides ? host?.terminalThemeDarkId : null,
       );
       final defaultFontFamily = ref.read(fontFamilyNotifierProvider);
       final defaultFontSize = ref.read(fontSizeNotifierProvider);
