@@ -959,11 +959,20 @@ according to OS settings. Unlocking does not replay a suppressed preview.
 
 Turning off previews or closed-app push, or enabling app lock, disarms
 local replies and revokes the device choice. The app records a pending reset
-before deleting protected consent during push opt-out. If deletion fails,
-startup and re-enrollment retry it. Ordinary push re-enrollment cannot
-restore a grant or publish a preview-capable delivery context while a
-reset is pending. The marker is local to the installation and excluded from
-settings transfer.
+before deleting protected consent, including when the user turns off only
+question previews. If protected deletion fails, the app also tries to remove
+the delivery context. Local alerts check outstanding resets even before push
+starts and in builds without Firebase. A fresh explicit choice creates a new
+epoch. It cannot cancel a pending push opt-out. Push startup and re-enrollment
+retry outstanding cleanup before issuing grants.
+
+A destination or notification-policy edit can still be saved if protected
+storage is locked. The app records the affected host IDs for rotation and
+drops the closed-app delivery context. It rotates those grants before they
+can be used again after unlock. This does not change the other hosts’ epochs.
+The reset markers stay on this installation. Neither a merge nor a replacement
+import can supply, erase or complete them. App lock also redacts local
+questions when Firebase is unavailable.
 
 The app tries to remove displayed questions on revocation. On Android,
 where the notification list can omit the tap payload, an opaque group

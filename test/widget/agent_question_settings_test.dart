@@ -2,17 +2,21 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:ui' as ui;
 
+import 'package:drift/native.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/app/theme.dart';
+import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/models/acp_elicitation.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/domain/services/agent_notification_privacy.dart';
 import 'package:monkeyssh/domain/services/auth_service.dart';
+import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/presentation/screens/settings/agent_question_settings.dart';
 import 'package:monkeyssh/presentation/widgets/acp_elicitation_surface.dart';
 import 'package:monkeyssh/presentation/widgets/acp_permission_surface.dart';
@@ -44,49 +48,70 @@ void main() {
       FluttyTheme.debugUseSystemFonts = false;
     });
   }
-  test(
-    'a protected enrollment cannot clear unrelated consent while locked',
-    () async {
-      final events = <String>[];
-      final messenger =
-          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-            ..setMockMethodCallHandler(notificationPrivacyChannel, (
-              call,
-            ) async {
-              if (call.method == 'read') {
-                throw PlatformException(code: 'locked');
-              }
-              events.add(call.method);
-              return true;
-            });
-      addTearDown(
-        () => messenger.setMockMethodCallHandler(
-          notificationPrivacyChannel,
-          null,
-        ),
-      );
-      final container = ProviderContainer();
-      addTearDown(container.dispose);
-      final privacy = container.read(agentAlertOptionsProvider.notifier);
-      final revision = privacy.revision;
-      final update = privacy.changeEnrollment(
-        7,
-        () async => events.add('mute'),
-      );
-      expect(privacy.revision, isNot(revision));
-      await expectLater(update, throwsA(isA<PlatformException>()));
-      expect((await privacy.read()).previews, isFalse);
-      expect(events, isEmpty);
-      expect(container.read(agentAlertOptionsProvider).previews, isFalse);
-    },
-  );
+  for (final os in [TargetPlatform.android, TargetPlatform.iOS]) {
+    test(
+      'a locked edit rotates just its host on recovery after restart on $os',
+      () async {
+        debugDefaultTargetPlatformOverride = os;
+        final db = AppDatabase.forTesting(NativeDatabase.memory());
+        addTearDown(db.close);
+        const original = AgentAlertOptions(
+          epoch: 'aaaaaaaa-2222-4333-8444-555555555555',
+          quickReply: true,
+        );
+        var stored = original.encoded;
+        var locked = true;
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+              ..setMockMethodCallHandler(notificationPrivacyChannel, (
+                call,
+              ) async {
+                if (locked) throw PlatformException(code: 'locked');
+                if (call.method == 'write') stored = call.arguments as String;
+                return call.method == 'read' ? stored : true;
+              });
+        addTearDown(() {
+          debugDefaultTargetPlatformOverride = null;
+          messenger.setMockMethodCallHandler(notificationPrivacyChannel, null);
+        });
+        ProviderContainer open() => ProviderContainer(
+          overrides: [databaseProvider.overrideWithValue(db)],
+        );
+        final container = open();
+        final privacy = container.read(agentAlertOptionsProvider.notifier);
+        var changed = false;
+        await privacy.changeEnrollment(7, () async => changed = true);
+        expect(changed, isTrue);
+        expect((await privacy.read(7)).previews, isFalse);
+        expect(stored == original.encoded, isTrue);
+        container.dispose();
+        locked = false;
+        final reopened = open();
+        addTearDown(reopened.dispose);
+        final restored = reopened.read(agentAlertOptionsProvider.notifier);
+        await restored.refresh();
+        final rotated = await restored.read(7);
+        expect(rotated.previews, isTrue);
+        expect(rotated.epoch == original.epoch, isFalse);
+        expect((await restored.read(8)).encoded == original.encoded, isTrue);
+        expect(
+          await SettingsService(db)
+              .getString(SettingKeys.pushPreviewHostResets),
+          isNull,
+        );
+      },
+    );
+  }
 
   test(
     'PIN setup invalidates a pending read even if storage later fails',
     () async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
       final deferred = Completer<AgentAlertOptions>();
       final container = ProviderContainer(
         overrides: [
+          databaseProvider.overrideWithValue(db),
           agentAlertReaderProvider.overrideWithValue(() => deferred.future),
         ],
       );
@@ -127,6 +152,10 @@ void main() {
       tester.view.devicePixelRatio = 1;
       addTearDown(tester.view.resetPhysicalSize);
       addTearDown(tester.view.resetDevicePixelRatio);
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      final settings = SettingsService(db);
+      await tester.runAsync(settings.preload);
+      addTearDown(db.close);
       final boundary = GlobalKey();
       String? stored;
       final messenger =
@@ -164,6 +193,7 @@ void main() {
         await tester.pumpWidget(
           ProviderScope(
             overrides: [
+              settingsServiceProvider.overrideWithValue(settings),
               authStateProvider.overrideWith(_NoPin.new),
               authServiceProvider.overrideWithValue(_Auth()),
             ],

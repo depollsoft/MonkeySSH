@@ -626,6 +626,114 @@ void registerDomainServicesPushPushNotificationServiceTests() {
     );
 
     for (final platform in [TargetPlatform.android, TargetPlatform.iOS]) {
+      for (final marker in [
+        SettingKeys.pushPreviewResetPending,
+        SettingKeys.pushOptOutPending,
+      ]) {
+        test(
+          'local consent waits for $marker before push startup on $platform',
+          () async {
+            await h.settings.setBool(marker, value: true);
+            await h.settings.preload();
+            h.options = const AgentAlertOptions(epoch: 'old', quickReply: true);
+            final privacy = h.container.read(
+              agentAlertOptionsProvider.notifier,
+            );
+            await privacy.refresh();
+            expect(
+              h.container.read(agentAlertOptionsProvider).previews,
+              isFalse,
+            );
+            expect((await privacy.read(1)).quickReply, isFalse);
+            expect(
+              h.container.read(pushNotificationControllerProvider.exists),
+              isFalse,
+            );
+            expect(h.gateway.calls, isEmpty);
+          },
+        );
+      }
+
+      test(
+        'a failed direct revoke stays private across restart before push on $platform',
+        () async {
+          TestWidgetsFlutterBinding.ensureInitialized();
+          debugDefaultTargetPlatformOverride = platform;
+          var refuse = false;
+          String? stored;
+          final messenger =
+              TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+                ..setMockMethodCallHandler(notificationPrivacyChannel, (
+                  call,
+                ) async {
+                  if (call.method == 'read') return stored;
+                  if (refuse) throw PlatformException(code: 'unavailable');
+                  stored = call.method == 'disable'
+                      ? null
+                      : call.arguments as String;
+                  return true;
+                });
+          addTearDown(() {
+            messenger.setMockMethodCallHandler(
+              notificationPrivacyChannel,
+              null,
+            );
+            debugDefaultTargetPlatformOverride = null;
+          });
+          h.nativeConsent = true;
+          await h.settings.preload();
+          final privacy = h.container.read(agentAlertOptionsProvider.notifier);
+          await privacy.set(previews: true, quickReply: true);
+          final old = stored;
+          expect(old != null, isTrue);
+          h.context.stored = 'existing-context';
+          refuse = true;
+          final revoked = privacy.revoke();
+          expect(
+            h.container.read(agentAlertOptionsProvider).quickReply,
+            isFalse,
+          );
+          await expectLater(revoked, throwsA(isA<PlatformException>()));
+          expect(stored == old, isTrue);
+          expect(h.context.stored, isNull);
+          expect(
+            await h.settings.getBool(SettingKeys.pushPreviewResetPending),
+            isTrue,
+          );
+          final settings = SettingsService(h.database);
+          await settings.preload();
+          final reopened = ProviderContainer(
+            overrides: [
+              settingsServiceProvider.overrideWithValue(settings),
+              authServiceProvider.overrideWithValue(_UnlockedDevice()),
+            ],
+          );
+          addTearDown(reopened.dispose);
+          final fresh = reopened.read(agentAlertOptionsProvider.notifier);
+          await fresh.refresh();
+          expect((await fresh.read(1)).previews, isFalse);
+          expect(
+            reopened.read(pushNotificationControllerProvider.exists),
+            isFalse,
+          );
+          refuse = false;
+          await fresh.set(previews: true, quickReply: false);
+          expect(stored != old, isTrue);
+          expect(
+            await settings.getBool(SettingKeys.pushPreviewResetPending),
+            isFalse,
+          );
+          h.settings.clearCache();
+          await h.restart();
+          expect(
+            (await h.container.read(agentAlertOptionsProvider.notifier).read(1))
+                .previews,
+            isTrue,
+          );
+          expect(h.gateway.calls, isEmpty);
+        },
+      );
+
       for (final step in [
         'complete',
         'pending',

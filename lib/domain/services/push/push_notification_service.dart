@@ -71,7 +71,7 @@ const _registeredHostsSettingKey = 'push_notifications_registered_hosts';
 const _pendingUnregisterSettingKey = 'push_notifications_pending_unregister';
 // Named for the FCM token deletion it replaced, so a pending one carries over.
 const _unregisterPendingKey = 'push_notifications_token_delete_pending';
-const _optOutPendingKey = 'push_notifications_opt_out_pending';
+const _optOutPendingKey = SettingKeys.pushOptOutPending;
 const _autoInitDisablePendingKey =
     'push_notifications_auto_init_disable_pending';
 const _diagnosticsCategory = 'push';
@@ -503,6 +503,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
     });
     if (available) {
       ref.listen(agentAlertOptionsProvider, (_, _) {
+        _lastContext = null;
         _contextDirty = true;
         if (state.loaded && state.enabled) scheduleSync();
       });
@@ -861,9 +862,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
   // marker set. Ordinary opt-in must not be able to forget the obligation.
   Future<bool> _revokePreviewConsent() async {
     try {
-      await ref
-          .read(agentAlertOptionsProvider.notifier)
-          .revokeForPush(_settings);
+      await ref.read(agentAlertOptionsProvider.notifier).revoke();
       return true;
     } on Object {
       // A protected store can be unavailable. The durable reset obligation

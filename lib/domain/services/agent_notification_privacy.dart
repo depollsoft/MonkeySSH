@@ -9,6 +9,7 @@ import 'package:notification_privacy/notification_privacy.dart';
 import 'package:uuid/uuid.dart';
 
 import 'auth_service.dart';
+import 'push/push_notification_context.dart';
 import 'serial_task_queue.dart';
 import 'settings_service.dart';
 
@@ -123,7 +124,9 @@ class AgentAlertPreferences extends Notifier<AgentAlertOptions> {
   final _enrollmentRevisions = <int, int>{};
   final _changingHosts = <int, int>{};
   bool _revoked = false;
-  SettingsService? _pendingReset;
+  // A new local choice may be made before an interrupted push opt-out
+  // finishes. It cannot clear that opt-out or authorize push enrollment.
+  String? _localChoiceDuringOptOut;
 
   /// Invoked while the app can still decrypt delivered push identifiers.
   Future<void> Function(int? hostId)? clearDelivered;
@@ -165,14 +168,39 @@ class AgentAlertPreferences extends Notifier<AgentAlertOptions> {
     int current() => hostId == null ? _deviceRevision : revisionFor(hostId);
     bool busy() =>
         _revoked ||
-        _pendingReset != null ||
         _changing > 0 ||
         (hostId != null && _changingHosts.containsKey(hostId));
     if (busy()) return const AgentAlertOptions();
     final start = current();
     try {
-      final value = await ref.read(agentAlertReaderProvider)();
-      if (!busy() && current() == start) {
+      var value = await ref.read(agentAlertReaderProvider)();
+      if (!value.previews || !ref.mounted || busy() || current() != start) {
+        return const AgentAlertOptions();
+      }
+      // Local alerts can start before the push controller or without FCM.
+      final settings = ref.read(settingsServiceProvider);
+      if (await _resetPending(settings, value)) {
+        return const AgentAlertOptions();
+      }
+      final pending = await _pendingHosts(settings);
+      if (pending.isNotEmpty && (hostId == null || pending.contains(hostId))) {
+        value = await _writes.run(() async {
+          if (!ref.mounted || busy() || current() != start) {
+            return const AgentAlertOptions();
+          }
+          final latest = await ref.read(agentAlertReaderProvider)();
+          if (!latest.previews || await _resetPending(settings, latest)) {
+            return const AgentAlertOptions();
+          }
+          final hosts = await _pendingHosts(settings);
+          if (hosts.isEmpty) return latest;
+          final rotated = _rotate(latest, hosts);
+          await _save(rotated);
+          await settings.delete(SettingKeys.pushPreviewHostResets);
+          return rotated;
+        });
+      }
+      if (ref.mounted && !busy() && current() == start) {
         return hostId == null ? value : value.forHost(hostId);
       }
     } on PlatformException catch (error) {
@@ -181,6 +209,30 @@ class AgentAlertPreferences extends Notifier<AgentAlertOptions> {
       // An unreadable preference grants nothing.
     }
     return const AgentAlertOptions();
+  }
+
+  Future<bool> _resetPending(
+    SettingsService settings,
+    AgentAlertOptions value,
+  ) async =>
+      await settings.getBool(SettingKeys.pushPreviewResetPending) ||
+      (await settings.getBool(SettingKeys.pushOptOutPending) &&
+          value.epoch != _localChoiceDuringOptOut);
+
+  Future<Set<int>> _pendingHosts(SettingsService settings) async {
+    final raw = await settings.getString(SettingKeys.pushPreviewHostResets);
+    if (raw == null) return {};
+    return (jsonDecode(raw) as List).cast<int>().toSet();
+  }
+
+  // A closed app cannot consult SQLite. Drop its decryption context when
+  // a platform failure prevents immediate invalidation of protected consent.
+  Future<void> _forgetContext() async {
+    try {
+      await ref.read(pushNotificationContextStoreProvider).delete();
+    } on Object {
+      // The pending reset continues to block local replies and registration.
+    }
   }
 
   Future<void> _clearVisible(int? hostId) async {
@@ -194,6 +246,7 @@ class AgentAlertPreferences extends Notifier<AgentAlertOptions> {
   /// Close the dispatch gate immediately, before queued push work, DB
   /// writes or native unlock callbacks can complete.
   void disarm() {
+    _localChoiceDuringOptOut = null;
     _deviceRevision = ++_revision;
     _hostRevisions.clear();
     _enrollmentRevisions.clear();
@@ -202,14 +255,7 @@ class AgentAlertPreferences extends Notifier<AgentAlertOptions> {
   }
 
   /// Saves an explicit choice, replacing all prior grants.
-  Future<void> set({required bool previews, required bool quickReply}) =>
-      _set(previews: previews, quickReply: quickReply);
-
-  Future<void> _set({
-    required bool previews,
-    required bool quickReply,
-    SettingsService? revokePush,
-  }) {
+  Future<void> set({required bool previews, required bool quickReply}) {
     _changing++;
     if (previews) {
       _deviceRevision = ++_revision;
@@ -218,54 +264,62 @@ class AgentAlertPreferences extends Notifier<AgentAlertOptions> {
     } else {
       disarm();
     }
-    return _writes.run(() async {
-      try {
-        if (revokePush != null) {
-          _pendingReset = revokePush;
-          await revokePush.setBool(
-            SettingKeys.pushPreviewResetPending,
-            value: true,
-          );
-        }
-        if (previews) {
-          final auth = ref.read(authServiceProvider);
-          if (await auth.isAuthEnabled() || auth.configuringPin) {
-            throw StateError('App lock keeps questions private');
+    return _writes
+        .run(() async {
+          try {
+            final settings = ref.read(settingsServiceProvider);
+            if (!previews) {
+              // Mark first, even when only the preview switch changed. If the
+              // DB write fails, still try to remove the protected choice.
+              try {
+                await settings.setBool(
+                  SettingKeys.pushPreviewResetPending,
+                  value: true,
+                );
+              } finally {
+                await _save(const AgentAlertOptions());
+              }
+            } else {
+              final interrupted = await settings.getBool(
+                SettingKeys.pushOptOutPending,
+              );
+              final auth = ref.read(authServiceProvider);
+              if (await auth.isAuthEnabled() || auth.configuringPin) {
+                throw StateError('App lock keeps questions private');
+              }
+              final next = AgentAlertOptions(
+                epoch: const Uuid().v4(),
+                quickReply: quickReply,
+              );
+              await _save(next);
+              _localChoiceDuringOptOut = interrupted ? next.epoch : null;
+            }
+            // A successful deletion or a fresh explicit epoch supersedes every
+            // old host grant. Ordinary push opt-in never writes an affirmative choice.
+            await settings.delete(SettingKeys.pushPreviewHostResets);
+            await settings.setBool(
+              SettingKeys.pushPreviewResetPending,
+              value: false,
+            );
+            if (_changing == 1 || !previews) _revoked = !previews;
+          } on Object {
+            if (!previews) await _forgetContext();
+            rethrow;
+          } finally {
+            if (!previews) await _clearVisible(null);
+            _changing--;
+            _deviceRevision = ++_revision;
+            _hostRevisions.clear();
+            _enrollmentRevisions.clear();
           }
-        }
-        await _save(
-          previews
-              ? AgentAlertOptions(
-                  epoch: const Uuid().v4(),
-                  quickReply: quickReply,
-                )
-              : const AgentAlertOptions(),
-        );
-        await _pendingReset?.setBool(
-          SettingKeys.pushPreviewResetPending,
-          value: false,
-        );
-        _pendingReset = null;
-        if (_changing == 1 || !previews) _revoked = !previews;
-      } finally {
-        if (!previews) await _clearVisible(null);
-        _changing--;
-        _deviceRevision = ++_revision;
-        _hostRevisions.clear();
-        _enrollmentRevisions.clear();
-        if (ref.mounted && _changing == 0) await refresh();
-      }
-    });
+        })
+        .whenComplete(() async {
+          if (ref.mounted && _changing == 0) await refresh();
+        });
   }
 
-  /// Called before enabling a PIN. An old device choice must not survive.
+  /// A failed protected deletion leaves a durable reset for the next start.
   Future<void> revoke() => set(previews: false, quickReply: false);
-
-  /// Persist the obligation before clearing the protected choice. If a key
-  /// store is unavailable only an explicit fresh choice or a successful
-  /// deletion can clear the marker, including after a restart.
-  Future<void> revokeForPush(SettingsService settings) =>
-      _set(previews: false, quickReply: false, revokePush: settings);
 
   /// Only the owner of an outstanding edit loses permission to answer.
   void invalidateHost(int id) => _hostRevisions[id] = ++_revision;
@@ -282,24 +336,23 @@ class AgentAlertPreferences extends Notifier<AgentAlertOptions> {
     _changingHosts.update(hostId, (n) => n + 1, ifAbsent: () => 1);
     return _writes.run(() async {
       try {
-        AgentAlertOptions old;
+        final settings = ref.read(settingsServiceProvider);
         try {
-          old = await ref.read(agentAlertReaderProvider)();
+          final old = await ref.read(agentAlertReaderProvider)();
+          if (old.previews &&
+              !_revoked &&
+              !await _resetPending(settings, old)) {
+            final rotated = _rotate(old, {hostId});
+            if (await _trySave(rotated)) {
+              if (ref.mounted && !_revoked) state = rotated;
+            } else {
+              await _deferRotation(settings, hostId);
+            }
+          }
         } on MissingPluginException {
-          if (state.previews) rethrow;
-          old = const AgentAlertOptions();
-        }
-        if (old.previews && !_revoked) {
-          final rotated = AgentAlertOptions(
-            epoch: old.epoch,
-            quickReply: old.quickReply,
-            hostEpochs: Map.unmodifiable({
-              ...old.hostEpochs,
-              hostId: const Uuid().v4(),
-            }),
-          );
-          await _save(rotated);
-          if (ref.mounted && !_revoked) state = rotated;
+          await _deferRotation(settings, hostId);
+        } on PlatformException {
+          await _deferRotation(settings, hostId);
         }
         await _clearVisible(hostId);
         return await change();
@@ -314,19 +367,41 @@ class AgentAlertPreferences extends Notifier<AgentAlertOptions> {
     });
   }
 
+  AgentAlertOptions _rotate(AgentAlertOptions old, Set<int> hostIds) =>
+      AgentAlertOptions(
+        epoch: old.epoch,
+        quickReply: old.quickReply,
+        hostEpochs: Map.unmodifiable({
+          ...old.hostEpochs,
+          for (final id in hostIds) id: const Uuid().v4(),
+        }),
+      );
+
+  Future<void> _deferRotation(SettingsService settings, int hostId) async {
+    final hosts = await _pendingHosts(settings)
+      ..add(hostId);
+    await settings.setString(
+      SettingKeys.pushPreviewHostResets,
+      jsonEncode(hosts.toList()),
+    );
+    await _forgetContext();
+  }
+
   Future<void> _save(AgentAlertOptions options) async {
+    if (!await _trySave(options)) {
+      throw StateError('Notification preference not saved');
+    }
+  }
+
+  Future<bool> _trySave(AgentAlertOptions options) async {
     if (defaultTargetPlatform != TargetPlatform.android &&
         defaultTargetPlatform != TargetPlatform.iOS) {
-      return;
+      return true;
     }
-    try {
-      final saved = await notificationPrivacyChannel.invokeMethod<bool>(
-        options.previews ? 'write' : 'disable',
-        options.previews ? options.encoded : null,
-      );
-      if (saved != true) throw StateError('Notification preference not saved');
-    } on MissingPluginException {
-      if (options.previews || _pendingReset != null) rethrow;
-    }
+    final saved = await notificationPrivacyChannel.invokeMethod<bool>(
+      options.previews ? 'write' : 'disable',
+      options.previews ? options.encoded : null,
+    );
+    return saved == true;
   }
 }

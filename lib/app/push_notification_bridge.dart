@@ -307,10 +307,18 @@ class _PushNotificationBridgeState
     final privacy = ref.read(agentAlertOptionsProvider.notifier)
       ..clearDelivered = _clearDeliveredQuestions;
     _privacy = privacy;
-    if (!ref.read(pushNotificationsAvailableProvider)) return;
-    _active = true;
-    // Builds the controller, which loads settings and starts host sync.
-    ref.read(pushNotificationControllerProvider);
+    // A locked startup must inspect remote alerts too, but local cleanup
+    // must never initialize push on a build without Firebase.
+    _active = ref.read(pushNotificationsAvailableProvider);
+    if (_active) ref.read(pushNotificationControllerProvider);
+    _authSubscription = ref.listenManual<AuthState>(authStateProvider, (
+      _,
+      next,
+    ) {
+      if (_active) _navigation.flush();
+      if (next == AuthState.locked) unawaited(_clearDeliveredQuestions(null));
+    }, fireImmediately: true);
+    if (!_active) return;
     final gateway = ref.read(pushMessagingGatewayProvider);
     _foregroundMessages = gateway.onMessage.listen(_handleForegroundMessage);
     _openedMessages = gateway.onMessageOpenedApp.listen(_handleOpenedMessage);
@@ -322,13 +330,6 @@ class _PushNotificationBridgeState
       (payload) => unawaited(_handleOpenedMessage(_localPushMessage(payload))),
     );
     unawaited(_handleLaunchPush(notifications));
-    _authSubscription = ref.listenManual<AuthState>(authStateProvider, (
-      _,
-      next,
-    ) {
-      _navigation.flush();
-      if (next == AuthState.locked) unawaited(_clearDeliveredQuestions(null));
-    });
   }
 
   @override
@@ -341,11 +342,11 @@ class _PushNotificationBridgeState
     if (_privacy?.clearDelivered == _clearDeliveredQuestions) {
       _privacy?.clearDelivered = null;
     }
+    _authSubscription?.close();
     if (_active) {
       unawaited(_foregroundMessages?.cancel());
       unawaited(_openedMessages?.cancel());
       unawaited(_localPushTaps?.cancel());
-      _authSubscription?.close();
     }
     super.dispose();
   }

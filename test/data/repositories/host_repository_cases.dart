@@ -73,7 +73,9 @@ void registerHostRepositoryTests() {
             null,
           ),
         );
-        final container = ProviderContainer();
+        final container = ProviderContainer(
+          overrides: [databaseProvider.overrideWithValue(db)],
+        );
         addTearDown(container.dispose);
         final privacy = container.read(agentAlertOptionsProvider.notifier);
         await privacy.refresh();

@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:drift/native.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -8,6 +9,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/app/push_notification_bridge.dart';
 import 'package:monkeyssh/app/router.dart';
 import 'package:monkeyssh/app/swipe_snack_bar_messenger.dart';
+import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/models/host_notifications.dart';
 import 'package:monkeyssh/domain/services/agent_notification_privacy.dart';
 import 'package:monkeyssh/domain/services/auth_service.dart';
@@ -76,9 +78,14 @@ class _ActivityNotifications extends LocalNotificationService {
   }
 }
 
-class _UnlockedAuth extends AuthStateNotifier {
+class _TestAuth extends AuthStateNotifier {
+  _TestAuth({this.initiallyLocked = false});
+
+  final bool initiallyLocked;
+
   @override
-  AuthState build() => AuthState.notConfigured;
+  AuthState build() =>
+      initiallyLocked ? AuthState.locked : AuthState.notConfigured;
 }
 
 class _Gateway implements PushMessagingGateway {
@@ -214,6 +221,8 @@ final _routerHolder = NotifierProvider<_RouterHolder, GoRouter>(
 Future<(_Gateway, _Controller, GoRouter)> _pump(
   WidgetTester tester, {
   bool available = true,
+  bool initiallyLocked = false,
+  SettingsService? settings,
   PushRemoteMessage? initial,
   PushNavigationTarget? target,
   HostNotificationPrefs prefs = const HostNotificationPrefs(),
@@ -229,11 +238,15 @@ Future<(_Gateway, _Controller, GoRouter)> _pump(
   await tester.pumpWidget(
     ProviderScope(
       overrides: [
+        if (settings != null)
+          settingsServiceProvider.overrideWithValue(settings),
         pushNotificationsAvailableProvider.overrideWithValue(available),
         pushMessagingGatewayProvider.overrideWithValue(gateway),
         pushNotificationControllerProvider.overrideWith(() => controller),
         routerProvider.overrideWithValue(router),
-        authStateProvider.overrideWith(_UnlockedAuth.new),
+        authStateProvider.overrideWith(
+          () => _TestAuth(initiallyLocked: initiallyLocked),
+        ),
         hostNotificationPrefsReaderProvider.overrideWithValue(
           readPrefs ?? (_) async => prefs,
         ),
@@ -415,7 +428,7 @@ void registerAppPushNotificationBridgeTests() {
             pushMessagingGatewayProvider.overrideWithValue(gateway),
             pushNotificationControllerProvider.overrideWith(() => controller),
             routerProvider.overrideWith((ref) => ref.watch(_routerHolder)),
-            authStateProvider.overrideWith(_UnlockedAuth.new),
+            authStateProvider.overrideWith(_TestAuth.new),
             hostNotificationPrefsReaderProvider.overrideWithValue(
               (_) async => const HostNotificationPrefs(),
             ),
@@ -811,6 +824,58 @@ void registerAppPushNotificationBridgeTests() {
         acpSessionId: chat,
       );
 
+      for (final (initiallyLocked, available) in [
+        (false, false),
+        (true, false),
+        (false, true),
+        (true, true),
+      ]) {
+        testWidgets(
+          'app lock redacts old questions, push = $available, locked at start = $initiallyLocked',
+          (tester) async {
+            final notifications = _ActivityNotifications();
+            addTearDown(notifications.dispose);
+            const input = AcpNotificationPayload(
+              kind: AcpNotificationKind.input,
+              hostId: 4,
+              providerId: 'claude',
+              bridgeId: bridge,
+              acpSessionId: 'chat-a',
+              requestRef: '11111111-2222-4333-8444-555555555555',
+            );
+            const remote = DeliveredNotification.remote('previous', 'question');
+            notifications.delivered = [
+              if (available) remote,
+              DeliveredNotification.local(21, payload: input.encode()),
+              chat,
+              bell,
+            ];
+            final (gateway, controller, _) = await _pump(
+              tester,
+              available: available,
+              initiallyLocked: initiallyLocked,
+              notifications: notifications,
+            );
+            if (!initiallyLocked) {
+              final container = ProviderScope.containerOf(
+                tester.element(find.byType(PushNotificationBridge)),
+              );
+              container.read(authStateProvider.notifier).lockForAutoLock();
+            }
+            await tester.pumpAndSettle();
+            expect(notifications.reviewed.single.encode(), input.encode());
+            expect(notifications.removed, [if (available) remote]);
+            expect(gateway.messages.hasListener, available);
+            expect(gateway.opened.hasListener, available);
+            if (!available) expect(controller.visibility, isEmpty);
+          },
+          variant: const TargetPlatformVariant({
+            TargetPlatform.android,
+            TargetPlatform.iOS,
+          }),
+        );
+      }
+
       for (final (available, replaced) in [
         (false, false),
         (true, false),
@@ -847,8 +912,13 @@ void registerAppPushNotificationBridgeTests() {
               acpSessionId: 'chat-a',
               requestRef: '11111111-2222-4333-8444-555555555555',
             );
+            final db = AppDatabase.forTesting(NativeDatabase.memory());
+            final settings = SettingsService(db);
+            await tester.runAsync(settings.preload);
+            addTearDown(db.close);
             final (gateway, _, _) = await _pump(
               tester,
+              settings: settings,
               available: available,
               notifications: notifications,
             );

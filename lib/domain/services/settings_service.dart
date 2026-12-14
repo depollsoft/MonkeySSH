@@ -21,6 +21,12 @@ import 'settings_json_list.dart';
 
 /// Keys for app settings.
 abstract final class SettingKeys {
+  /// A local opt-out must finish even after a replacement import.
+  static const pushOptOutPending = 'push_notifications_opt_out_pending';
+
+  /// Saved hosts whose protected registration must rotate after unlock.
+  static const pushPreviewHostResets = 'push_notifications_preview_host_resets';
+
   /// A device opt-out must finish revoking protected preview consent.
   static const pushPreviewResetPending =
       'push_notifications_preview_reset_pending';
