@@ -857,6 +857,29 @@ void main() {
         }
       }
 
+      for (final (kind, message) in [
+        ('restart', 'Should I restart the service?'),
+        ('stop', 'Should I stop the server?'),
+        ('reboot', 'May I reboot the server?'),
+        ('rollback', 'Roll back the upgrade now'),
+        ('shutdown', 'Ready to shut down the cluster'),
+        ('restart in Spanish', '¿Reinicio el servicio ahora?'),
+        ('stop in French', 'Arrêter le serveur maintenant'),
+        ('restart in Japanese', 'サービスを再起動しますか'),
+      ]) {
+        test('operational confirmation requires review, $kind', () async {
+          await question(message: message);
+          expect(
+            shown.single[android ? 'question' : 'body'] == message,
+            isTrue,
+          );
+          expectButtons(AcpNotificationButtons.review);
+          await tap('acp.reply', input: 'yes');
+          expect(agent.replyCount, 0);
+          expect(answers(key), isEmpty);
+        });
+      }
+
       test('an inline receipt records once after a successful write', () async {
         agent.inlineReceipt = true;
         await question();

@@ -247,7 +247,9 @@ AcpQuestionPreview? acpQuestionPreview(AcpPendingClientRequest? pending) {
 // A property ID can signal a risk but cannot grant a reply. For very brief
 // prompts, require enough context even in scripts without word separators.
 bool _canReplyToPrompt(String prompt, String name) {
-  if (_reviewOnly.hasMatch(prompt) || _reviewOnly.hasMatch(name)) return false;
+  // A short free-text field can be a request to authorize an operation.
+  // The amount of visible text never overrides a risk signal.
+  if (_requiresReview(prompt) || _requiresReview(name)) return false;
   final words = _word.allMatches(prompt);
   if (words.length >= 3) return true;
   return words.length == 1 && _unspaced.allMatches(prompt).length >= 6;
@@ -258,6 +260,18 @@ final _unspaced = RegExp(
   r'[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]',
   unicode: true,
 );
+bool _requiresReview(String text) =>
+    _reviewOnly.hasMatch(text) || _operational.hasMatch(text);
+
+// These are vetoes for the local Reply action only. Keep a complete preview
+// available for in-app review irrespective of how the provider phrases it.
+final _operational = RegExp(
+  r'(?:^|[^a-z])(?:restart|start|stop|reboot|reset|power|shut[ -]?down|terminate|kill|pause|resume|reload|enable|disable|roll[ -]?back|revert|restore|upgrade|update|apply|merge|commit|disconnect|connect|erase|destroy|wipe|server|service|cluster)(?:$|[^a-z])|'
+  'reinici|detener|apagar|arrêter|redémarr|neustart|stoppen|ausschalten|перезапус|останов|выключ|再起動|再启动|重启|停止|关机|終了|재시작|중지',
+  caseSensitive: false,
+  unicode: true,
+);
+
 final _reviewOnly = RegExp(
   r'(?:^|[^a-z])(?:deploy[a-z]*|environment|migration|port|listen|bind|run|nombre|name|store|database|backup|release|production|publish|push|install|remove|write|overwrite|send|replace|purchase|pay|confirm|option|options|one|these|those|above|below|it|them|continue|proceed|next|sure|agree|okay|ok|yes|no)(?:$|[^a-z])|'
   r'(?:^|[^a-z])(?:this|that|esto|eso|entorno|desplegar|producción|confirma|continuar|bestätigen|freigeben|confirmer|déployer|подтвердить)(?:$|[^a-z])|'
