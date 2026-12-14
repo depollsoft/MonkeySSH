@@ -429,6 +429,7 @@ Future<_MarkdownHost> _pumpMarkdownBrowser(
   String readme = _markdownReadme,
   bool includeHtml = false,
   String html = '<p>Hello</p>',
+  int? htmlListingSize,
   bool previewHtmlByDefault = false,
   bool openInEditor = false,
   String? initialPath,
@@ -452,7 +453,8 @@ Future<_MarkdownHost> _pumpMarkdownBrowser(
     ..directory('/home/demo', [
       _directoryEntry('docs'),
       _fileEntry('README.md', size: readmeBytes.length),
-      if (includeHtml) _fileEntry('index.html', size: htmlBytes.length),
+      if (includeHtml)
+        _fileEntry('index.html', size: htmlListingSize ?? htmlBytes.length),
       _fileEntry('notes.txt', size: 5),
     ])
     ..file('/home/demo/README.md', readmeBytes)
@@ -2330,6 +2332,106 @@ void main() {
   });
 
   group('SFTP HTML documents', () {
+    testWidgets(
+      'large HTML file links offer a one-time preview before running scripts',
+      (tester) async {
+        final platform = PreviewWebView();
+        await platform.run(() async {
+          final host = await _pumpMarkdownBrowser(
+            tester,
+            includeHtml: true,
+            htmlListingSize: 18197054,
+            initialPath: '/home/demo/index.html',
+          );
+          expect(find.textContaining('JavaScript'), findsOneWidget);
+          expect(platform.controllers, isEmpty);
+          expect(host.opened, isEmpty);
+          await tester.tap(find.text('Cancel'));
+          await tester.pumpAndSettle();
+          expect(platform.controllers, isEmpty);
+
+          await tester.tap(find.text('index.html'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Preview HTML'));
+          await tester.pumpAndSettle();
+          expect(
+            platform.controllers.single.requests.single.pathSegments.last,
+            'index.html',
+          );
+          expect(find.text('Preview HTML by default?'), findsOneWidget);
+          expect(find.byType(RemoteTextEditorScreen), findsNothing);
+          expect(host.opened, isEmpty);
+          await _tearDownMarkdownBrowser(tester);
+        });
+      },
+    );
+
+    testWidgets('large HTML respects an enabled preview default', (
+      tester,
+    ) async {
+      final platform = PreviewWebView();
+      await platform.run(() async {
+        final host = await _pumpMarkdownBrowser(
+          tester,
+          includeHtml: true,
+          htmlListingSize: 18197054,
+          initialPath: '/home/demo/index.html',
+          previewHtmlByDefault: true,
+        );
+        expect(find.byType(RemoteHtmlPreview), findsOneWidget);
+        expect(find.byType(AlertDialog), findsNothing);
+        expect(host.opened, isEmpty);
+        await _tearDownMarkdownBrowser(tester);
+      });
+    });
+
+    testWidgets('a stale HTML size still offers preview after a bounded read', (
+      tester,
+    ) async {
+      final platform = PreviewWebView();
+      await platform.run(() async {
+        final host = await _pumpMarkdownBrowser(
+          tester,
+          readme: '[Open gallery](index.html#gallery)',
+        );
+        const path = '/home/demo/index.html';
+        host.file(path, Uint8List(maxSftpEditableBytes + 1));
+        when(() => host.sftp.stat(path))
+            .thenAnswer((_) async => _fileAttrs(size: 5));
+        await _openReadme(tester);
+        // Markdown's progress indicator runs until the dialog is answered.
+        await tester.tapOnText(find.textRange.ofSubstring('Open gallery'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(platform.controllers, isEmpty);
+        await tester.tap(find.text('Preview HTML'));
+        await tester.pumpAndSettle();
+        expect(platform.controllers.single.requests.single.fragment, 'gallery');
+        expect(host.opened, ['/home/demo/README.md', path]);
+        await _tearDownMarkdownBrowser(tester);
+      });
+    });
+
+    testWidgets(
+      'HTML beyond the preview limit stops before opening a WebView',
+      (tester) async {
+        final platform = PreviewWebView();
+        await platform.run(() async {
+          final host = await _pumpMarkdownBrowser(
+            tester,
+            includeHtml: true,
+            htmlListingSize: maxSftpHtmlPreviewBytes + 1,
+            initialPath: '/home/demo/index.html',
+            previewHtmlByDefault: true,
+          );
+          expect(find.textContaining('too large to preview'), findsOneWidget);
+          expect(platform.controllers, isEmpty);
+          expect(host.opened, isEmpty);
+          await _tearDownMarkdownBrowser(tester);
+        });
+      },
+    );
+
     testWidgets(
       'accepting the preview offer changes later opens but keeps Edit available',
       (tester) async {
