@@ -32,7 +32,7 @@ struct PushNotificationPresentation: Equatable {
       return nil
     }
     if event.sequence != nil || event.question != nil {
-      let text = event.preview(context: context, choice: consent(), now: now)
+      let text = event.preview(context: context, consent: consent, now: now)
       return PushNotificationPresentation(
         title: PushNotificationText.title(kind: event.kind, agent: event.agent),
         body: text ?? PushNotificationText.body(
@@ -244,7 +244,7 @@ struct PushPayloadEvent {
     return epoch
   }
 
-  func preview(context: PushNotificationContext, choice: String?, now: Int64) -> String? {
+  func preview(context: PushNotificationContext, consent: () -> String?, now: Int64) -> String? {
     guard kind == .input, let question, let sequence, sequence > 0, window != nil,
       let sessionId, let bridgeId, let sessionRef,
       bridgeId.utf8.count == 32, sessionRef.utf8.count == 64,
@@ -253,14 +253,20 @@ struct PushPayloadEvent {
       let asked, asked <= ts, ts <= now + 30, asked >= now - 300,
       let host = context.hostIds[hostRef], context.hosts[hostRef] != nil,
       context.allowed[hostRef]?.contains("attention") == true,
-      let device = context.deviceId, !device.isEmpty, let choice,
+      let device = context.deviceId, !device.isEmpty, let choice = consent(),
       let epoch = Self.epoch(choice, host: host),
       Self.isPlainQuestion(question)
     else { return nil }
     let mac = HMAC<SHA256>.authenticationCode(
       for: Data("question-v1\n\(device)\n\(hostRef)\n\(sessionId)".utf8),
       using: SymmetricKey(data: Data(epoch.utf8)))
-    return mac.map { String(format: "%02x", $0) }.joined() == grant ? question : nil
+    // Recheck the protected choice and context after validation. A change
+    // to a different host's epoch cannot revoke this one.
+    let expected = mac.map { String(format: "%02x", $0) }.joined()
+    guard expected == grant, let current = consent(),
+      Self.epoch(current, host: host) == epoch
+    else { return nil }
+    return question
   }
 
   private static func isValidWindowId(_ value: String) -> Bool {

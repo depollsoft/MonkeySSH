@@ -120,6 +120,7 @@ class AgentAlertPreferences extends Notifier<AgentAlertOptions> {
   int _deviceRevision = 0;
   int _changing = 0;
   final _hostRevisions = <int, int>{};
+  final _enrollmentRevisions = <int, int>{};
   final _changingHosts = <int, int>{};
   bool _revoked = false;
   SettingsService? _pendingReset;
@@ -132,6 +133,11 @@ class AgentAlertPreferences extends Notifier<AgentAlertOptions> {
 
   /// A reply for one host is independent of another host's enrollment.
   int revisionFor(int hostId) => _hostRevisions[hostId] ?? _deviceRevision;
+
+  /// An edit disarms an in-flight answer before the DB read. Only an
+  /// actual change of destination or consent invalidates a registration.
+  int enrollmentRevisionFor(int hostId) =>
+      _enrollmentRevisions[hostId] ?? _deviceRevision;
 
   @override
   AgentAlertOptions build() {
@@ -190,6 +196,7 @@ class AgentAlertPreferences extends Notifier<AgentAlertOptions> {
   void disarm() {
     _deviceRevision = ++_revision;
     _hostRevisions.clear();
+    _enrollmentRevisions.clear();
     _revoked = true;
     state = const AgentAlertOptions();
   }
@@ -207,6 +214,7 @@ class AgentAlertPreferences extends Notifier<AgentAlertOptions> {
     if (previews) {
       _deviceRevision = ++_revision;
       _hostRevisions.clear();
+      _enrollmentRevisions.clear();
     } else {
       disarm();
     }
@@ -244,6 +252,7 @@ class AgentAlertPreferences extends Notifier<AgentAlertOptions> {
         _changing--;
         _deviceRevision = ++_revision;
         _hostRevisions.clear();
+        _enrollmentRevisions.clear();
         if (ref.mounted && _changing == 0) await refresh();
       }
     });
@@ -261,10 +270,15 @@ class AgentAlertPreferences extends Notifier<AgentAlertOptions> {
   /// Only the owner of an outstanding edit loses permission to answer.
   void invalidateHost(int id) => _hostRevisions[id] = ++_revision;
 
+  void _invalidateEnrollment(int id) {
+    invalidateHost(id);
+    _enrollmentRevisions[id] = _revision;
+  }
+
   /// Rotate the affected host before changing its saved enrollment. A failed
   /// protected read cannot justify deleting consent for unrelated hosts.
   Future<T> changeEnrollment<T>(int hostId, Future<T> Function() change) {
-    _hostRevisions[hostId] = ++_revision;
+    _invalidateEnrollment(hostId);
     _changingHosts.update(hostId, (n) => n + 1, ifAbsent: () => 1);
     return _writes.run(() async {
       try {
@@ -290,7 +304,7 @@ class AgentAlertPreferences extends Notifier<AgentAlertOptions> {
         await _clearVisible(hostId);
         return await change();
       } finally {
-        _hostRevisions[hostId] = ++_revision;
+        _invalidateEnrollment(hostId);
         if (_changingHosts[hostId] == 1) {
           _changingHosts.remove(hostId);
         } else {

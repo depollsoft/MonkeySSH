@@ -218,17 +218,24 @@ Future<void> showPushNotificationFromData(
           ? null
           : () async {
               try {
+                // A background engine has no live app state. Bracket the
+                // final context read with fresh protected consent for this
+                // host. Revocation, a PIN or a lock can race decryption.
+                final hostId = opened?.hostId;
+                if (hostId == null) return null;
+                final before = (await readOptions()).forHost(hostId);
+                if (!before.previews) return null;
                 final current = await _openPayload(store, payload);
                 if (current == null ||
                     !current.allowed ||
-                    current.hostId == null ||
-                    current.hostId != opened?.hostId ||
+                    current.hostId != hostId ||
                     !current.previewAllowed) {
                   return null;
                 }
-                final options = await readOptions();
+                final after = (await readOptions()).forHost(hostId);
+                if (before.epoch != after.epoch) return null;
                 return current.event.preview(
-                  options.forHost(current.hostId!),
+                  after,
                   current.deviceId,
                   (now ?? DateTime.now)(),
                 );

@@ -1132,7 +1132,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
           scope.revision ==
               ref
                   .read(agentAlertOptionsProvider.notifier)
-                  .revisionFor(key.hostId);
+                  .enrollmentRevisionFor(key.hostId);
     }
 
     final link = links.where(registered).firstOrNull;
@@ -1538,7 +1538,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
         deviceId: secrets.deviceId!,
         ticket: secrets.ticket!,
         events: events.join(','),
-        revision: privacy.revisionFor(link.hostId),
+        revision: privacy.enrollmentRevisionFor(link.hostId),
       );
       final registration = (scope: scope, grant: grant);
       // A rename can trigger sync while protected data is locked. Never

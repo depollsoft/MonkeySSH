@@ -22,7 +22,8 @@ func TestEncryptedQuestionForExactPendingEvent(t *testing.T) {
 		t.Fatal(err)
 	}
 	var vectors struct {
-		Payload string `json:"questionFixture"`
+		Payload                   string `json:"questionFixture"`
+		AttributedQuestionFixture string
 	}
 	if json.Unmarshal(fixture, &vectors) != nil {
 		t.Fatal("fixture unreadable")
@@ -50,6 +51,29 @@ func TestEncryptedQuestionForExactPendingEvent(t *testing.T) {
 	for k, v := range event {
 		if actual[k] != v {
 			t.Fatal("encrypted event differed from shared fixture")
+		}
+	}
+	// The fixture is also decrypted at presentation on Android and iOS.
+	// Nothing about the raw provider label, executable or window title is safe.
+	attributed := maps.Clone(event)
+	attributed["agent"] = "codex"
+	var fromFixture map[string]any
+	if json.Unmarshal(openPushPayloadForTest(t, key, vectors.AttributedQuestionFixture), &fromFixture) != nil ||
+		!maps.Equal(attributed, fromFixture) {
+		t.Fatal("invalid attributed fixture")
+	}
+	for _, id := range []string{"builtin:codex-acp", "custom:untrusted", "custom-name"} {
+		bridge.providerID = id
+		bridge.provider = "Untrusted label"
+		expected := event
+		if id == "builtin:codex-acp" {
+			expected = attributed
+		}
+		var opened map[string]any
+		ciphertext := bridge.sealQuestion(target, record)
+		if ciphertext == "" || json.Unmarshal(openPushPayloadForTest(t, key, ciphertext), &opened) != nil ||
+			!maps.Equal(opened, expected) {
+			t.Fatal("attribution must contain only the registered agent identifier")
 		}
 	}
 	meta, _ := json.Marshal(bridge.snapshot())
@@ -296,6 +320,20 @@ func TestQuestionPreviewRejectsHiddenRisksAndMalformedSelections(t *testing.T) {
 	}
 }
 
+func testQuestionJob(record pushDeviceRecord) pushJob {
+	return pushJob{
+		deviceID: record.DeviceID, ticket: record.Ticket, hostRef: record.HostRef, session: "work", kind: pushKindInput,
+		payload: "generic", questionPayload: "sealed", questionKey: record.PublicKey,
+		questionGrant: record.QuestionGrant, questionSince: record.QuestionSince,
+		questionBridge: pushTestBridgeID, questionSessionRef: acpPushSessionIDRef("chat"), questionGeneration: 2, questionSequence: 3,
+	}
+}
+
+func testQuestionStatus() acpBridgeInfo {
+	return acpBridgeInfo{ID: pushTestBridgeID, State: "running", PendingInput: 1, InputSequence: 3,
+		InputSessionRef: acpPushSessionIDRef("chat"), OldestPendingInput: 2}
+}
+
 func TestQuestionGrantScopedToExactSavedAlias(t *testing.T) {
 	h := newPushTestHarness(t)
 	h.clock.now = time.Now()
@@ -334,15 +372,55 @@ func TestQuestionGrantScopedToExactSavedAlias(t *testing.T) {
 	}
 	old := pushBridgeStatus
 	t.Cleanup(func() { pushBridgeStatus = old })
-	pushBridgeStatus = func(string) (acpBridgeInfo, error) { return acpBridgeInfo{PendingInput: 1, InputSequence: 3}, nil }
-	job := pushJob{deviceID: device.id, ticket: first.Push.Ticket, hostRef: first.Push.HostRef, session: "work", kind: pushKindInput,
-		payload: "generic", questionPayload: "sealed", questionKey: first.Push.PublicKey, questionGrant: first.Push.QuestionGrant, questionSequence: 3}
+	pushBridgeStatus = func(string) (acpBridgeInfo, error) { return testQuestionStatus(), nil }
+	record, _ := currentQuestionRecipient("work", device.id, first.Push.HostRef, first.Push.QuestionGrant)
+	job := testQuestionJob(record)
 	if h.notifier.deliver(job) != pushResultSent || h.endpoint.received()[0].Payload != job.questionPayload {
 		t.Fatal("delivery lost the exact host grant")
 	}
 	job.hostRef = second.Push.HostRef
 	if h.notifier.deliver(job) == pushResultSent || len(h.endpoint.received()) != 1 {
 		t.Fatal("muted alias borrowed another registration")
+	}
+}
+
+func TestQuestionGrantRejectsConflictingEnrollment(t *testing.T) {
+	h := newPushTestHarness(t)
+	h.clock.now = time.Now()
+	d := newPushTestDevice(t, 13)
+	r := pushTestRegisterRequest(d)
+	r.Push.Events = pushTestEvents(pushEventAttention)
+	r.Push.QuestionGrant = strings.Repeat("e", 64)
+	if h.control(t, r).Type != "push_registered" {
+		t.Fatal("registration failed")
+	}
+	if _, ok := currentQuestionRecipient("elsewhere", d.id, r.Push.HostRef, r.Push.QuestionGrant); ok {
+		t.Fatal("foreign workspace")
+	}
+	if _, ok := currentQuestionRecipient("work", newPushTestDevice(t, 14).id, r.Push.HostRef, r.Push.QuestionGrant); ok {
+		t.Fatal("foreign device")
+	}
+	conflict := pushTestRegisterRequest(d)
+	conflict.Push.Events = r.Push.Events
+	conflict.Push.HostRef = "second-alias"
+	conflict.Push.QuestionGrant = r.Push.QuestionGrant
+	if h.control(t, conflict).Type != "push_registered" {
+		t.Fatal("alias registration failed")
+	}
+	for _, alias := range []string{r.Push.HostRef, conflict.Push.HostRef} {
+		if _, ok := currentQuestionRecipient("work", d.id, alias, r.Push.QuestionGrant); ok {
+			t.Fatal("one grant authorized two different aliases")
+		}
+	}
+	if err := h.notifier.store.mutate(func(state *pushStateFile, _ time.Time) bool {
+		state.Devices[1].HostRef = state.Devices[0].HostRef
+		state.Devices[1].QuestionGrant = strings.Repeat("f", 64)
+		return true
+	}); err != nil {
+		t.Fatal("state setup failed")
+	}
+	if _, ok := currentAttentionRecipient("work", d.id, r.Push.HostRef, h.clock.Now); ok {
+		t.Fatal("duplicate exact recipient accepted")
 	}
 }
 
@@ -366,9 +444,8 @@ func TestQuestionGrantDeliveryRechecksRecipient(t *testing.T) {
 	}
 	old := pushBridgeStatus
 	t.Cleanup(func() { pushBridgeStatus = old })
-	pushBridgeStatus = func(id string) (acpBridgeInfo, error) { return acpBridgeInfo{PendingInput: 1, InputSequence: 3}, nil }
-	job := pushJob{deviceID: record.DeviceID, ticket: record.Ticket, hostRef: record.HostRef, session: "work", kind: pushKindInput,
-		payload: "private-ciphertext", questionPayload: "question-ciphertext", questionKey: record.PublicKey, questionGrant: grant, questionSequence: 3}
+	pushBridgeStatus = func(id string) (acpBridgeInfo, error) { return testQuestionStatus(), nil }
+	job := testQuestionJob(record)
 	if h.notifier.deliver(job) != pushResultSent || h.endpoint.received()[0].Payload != job.questionPayload {
 		t.Fatal("eligible preview not delivered")
 	}
@@ -385,7 +462,7 @@ func TestQuestionGrantDeliveryRechecksRecipient(t *testing.T) {
 // A second server can change the shared registration while a bridge status
 // request is blocked. Exercise that gap synchronously, including on retry.
 func TestQuestionGrantDeliveryChangesDuringBridgeRead(t *testing.T) {
-	for _, change := range []string{"disable", "other events only", "unregister", "ticket", "key", "preview off", "preview rotated"} {
+	for _, change := range []string{"disable", "other events only", "unregister", "ticket", "key", "preview off", "preview rotated", "re-enrolled", "workspace moved", "wrong fork", "wrong generation"} {
 		for _, retry := range []bool{false, true} {
 			name := change
 			var statuses []int
@@ -403,11 +480,11 @@ func TestQuestionGrantDeliveryChangesDuringBridgeRead(t *testing.T) {
 				if h.control(t, request).Type != "push_registered" {
 					t.Fatal("initial registration failed")
 				}
-				job := pushJob{
-					deviceID: device.id, session: "work", hostRef: device.record.HostRef, ticket: device.record.Ticket,
-					kind: pushKindInput, payload: "generic", questionPayload: "sealed", questionKey: device.record.PublicKey,
-					questionGrant: request.Push.QuestionGrant, questionSequence: 3,
+				record, ok := currentQuestionRecipient("work", device.id, request.Push.HostRef, request.Push.QuestionGrant)
+				if !ok {
+					t.Fatal("missing original recipient")
 				}
+				job := testQuestionJob(record)
 
 				// Use an independent store. The sending notifier's cache must
 				// not observe the change without an uncached read.
@@ -417,7 +494,7 @@ func TestQuestionGrantDeliveryChangesDuringBridgeRead(t *testing.T) {
 				reads := 0
 				pushBridgeStatus = func(string) (acpBridgeInfo, error) {
 					reads++
-					info := acpBridgeInfo{PendingInput: 1, InputSequence: job.questionSequence}
+					info := testQuestionStatus()
 					if retry && reads == 1 {
 						return info, nil
 					}
@@ -433,6 +510,19 @@ func TestQuestionGrantDeliveryChangesDuringBridgeRead(t *testing.T) {
 						request.Push.Ticket = "v1.k2.fresh"
 					case "key":
 						request.Push.PublicKey = newPushTestDevice(t, 10).record.PublicKey
+					case "re-enrolled":
+						if err := other.pushNotifier().unregister(device.id, device.record.HostRef); err != nil {
+							t.Fatal("could not remove registration")
+						}
+						h.clock.Advance(time.Second)
+					case "workspace moved":
+						other, _ = newPushTestSessionServer(t, h, "elsewhere")
+					case "wrong fork":
+						info.InputSessionRef = acpPushSessionIDRef("a different fork")
+						return info, nil
+					case "wrong generation":
+						info.OldestPendingInput++
+						return info, nil
 					case "preview off":
 						request.Push.QuestionGrant = ""
 					case "preview rotated":
@@ -453,7 +543,11 @@ func TestQuestionGrantDeliveryChangesDuringBridgeRead(t *testing.T) {
 				} else if reads != 1 {
 					t.Fatal("bridge check was not exercised")
 				}
-				if change == "preview off" || change == "preview rotated" {
+				if change == "wrong fork" || change == "wrong generation" {
+					if len(got) != 0 || result != pushResultRejected {
+						t.Fatal("a different pending input inherited an earlier preview")
+					}
+				} else if change == "preview off" || change == "preview rotated" || change == "re-enrolled" {
 					if result != pushResultSent || len(got) != 1 || got[0].Payload != job.payload {
 						t.Fatal("expected only a generic alert after preview revocation")
 					}

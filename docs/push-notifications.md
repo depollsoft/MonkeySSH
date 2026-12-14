@@ -948,6 +948,15 @@ Preview questions and Quick replies start off separately on every device. Ordina
 
 A fresh push_register for a saved host and workspace can include questionGrant, a lowercase hex HMAC-SHA256 under a device-only, rotating UUID epoch. Its UTF-8 input is question-v1, device id, host reference and exact workspace name joined by newlines. No fallback from general opt-in, a missing category list, failed preference reads or legacy helpers is allowed. The device checks the current protected choice again on presentation. Each saved host has an independent grant, even when two aliases share a server and device. A change to the host identity, configured workspace or attention enrollment rotates only that host’s epoch. Editing labels or notes does not require access to the protected choice. The shared iOS consent item is accessible only while unlocked. The Android background engine checks keyguard independently.
 
+An app that is closed can still show an eligible question when the device is
+unlocked. A protected preference must be accessible and current at delivery.
+The Android background engine and iOS extension verify the effective host
+epoch again before releasing text. Device lock, app lock, a missing key or
+changed consent leaves the question private. Opening an alert can still
+take the user through authentication to review the pending request.
+A previously displayed notification can remain visible on system surfaces
+according to OS settings. Unlocking does not replay a suppressed preview.
+
 Turning off previews or closed-app push, or enabling app lock, disarms
 local replies and revokes the device choice. The app records a pending reset
 before deleting protected consent during push opt-out. If deletion fails,
@@ -986,8 +995,12 @@ the encrypted event and repeats the text checks after decryption.
   primary title that the answer sheet shows, never the generic introduction.
   The app checks the questionnaire interpretation against the raw form.
   Missing or conflicting signals require private review.
-- The encrypted preview contains only the selected question alongside
-  the existing event identifiers and consent fields. Option labels and IDs,
+- The encrypted preview contains the selected question, the existing event
+  identifiers, consent fields and the canonical agent ID when the bridge
+  identifies a known built-in provider. The app and extension map that ID
+  to a fixed name. Custom labels, commands and titles are never used for
+  attribution. No preview text is copied into the transcript, diagnostics,
+  tap payload or generic alert. Option labels and IDs,
   notes, defaults, descriptions and raw schema data stay out. Choices always
   open in the app. Optional fields, hidden guidance, operational decisions
   and questions without enough context also require review. A local alert
@@ -1004,6 +1017,8 @@ The shared `questionCases` in `push-notification-vectors.json` contain
 synthetic test inputs and ciphertext. Test keys and nonces use the public
 labels `monkeyssh example preview <case>` and
 `monkeyssh example preview nonce <case>` with the existing vector derivation.
+`attributedQuestionFixture` uses the same procedure with case
+`attributed-v1` and includes the canonical Codex ID.
 
 The bridge checks the original event sequence, generation, fork reference, age, pending status and enrolled recipient, then seals the event directly to the registered public key. The workspace process gets ciphertext, never question text in status, metadata, diagnostic output or persistent registration records. The v1 envelope can carry requestSequence for navigation, and for eligible input events only, question, asked (original Unix seconds) and questionGrant. No partial or truncated questions. Devices fall back to private presentation after five minutes. The existing 3072-character payload and 4096-byte request limits stand. Relay configuration and generic alert text are unchanged.
 
@@ -1023,13 +1038,21 @@ For each native question delivery attempt, including retries, finish any
 blocking bridge lookup before reading the registration again without the
 poller's cache. The same snapshot must still allow attention for this
 workspace, saved host, device, ticket and public key before either payload
-can be posted. If only the preview grant changed, send the generic alert.
-A disabled, missing or replaced recipient receives neither. No registration
-lock spans a bridge lookup or HTTP request.
+can be posted. A preview additionally requires the original running bridge,
+fork, request generation, sequence, grant and enrollment time. Removing and
+recreating a registration with the same grant cannot revive an older preview.
+An alias with its own valid grant has no effect. Duplicate exact recipients
+are rejected. A grant reused by two different registrations cannot release
+the question. If only the preview authorization changed, send the generic
+alert. A disabled, missing or replaced recipient receives neither. No
+registration lock spans a bridge lookup or HTTP request.
 
 When integrating #1204, evaluate the current host mute in this final check
 as well. A mute can start during bridge I/O, after the poller admitted
-the job. Exercise that transition on the first attempt and on retry.
+the job. Run the fresh attempt-target check after the bridge lookup, then
+check the mute deadline in the exact recipient snapshot as well. Never use
+the alternate-alias delivery path for an encrypted question. Exercise the
+transition on the first attempt and on retry.
 
 A push never answers. A tap routes to the exact bridge, fork and original sequence after authentication. Replayed sequences support review only. Quick replies additionally require an unlocked device, no app lock, the current host preference, the original live responder and a writer supporting both `sequenced_answer` and `answer_receipt`. The bridge checks the output sequence and ID under the request claim lock. A lost connection never retries the answer. Permissions always require in-app review.
 

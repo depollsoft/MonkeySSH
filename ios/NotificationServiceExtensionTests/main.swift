@@ -97,6 +97,27 @@ func presentQuestion(_ payload: String, _ consent: String?) -> PushNotificationP
   PushNotificationPresentation.make(payload: payload, context: questionContext,
     originalBody: "Private", consent: { consent }, now: 1800000000)
 }
+// The service extension starts with no app process. Device lock makes
+// the protected item unavailable. PIN setup removes the choice entirely.
+let attributed = vectors["attributedQuestionFixture"] as! String
+for state in ["unlocked", "locked", "PIN", "revoked", "other alias", "same alias"] {
+  var reads = 0
+  let item = PushNotificationPresentation.make(payload: attributed, context: questionContext,
+    originalBody: "Private", consent: {
+      reads += 1
+      if state == "locked" || state == "PIN" { return nil }
+      if reads > 1 {
+        if state == "revoked" { return nil }
+        if state == "same alias" { return fixtureConsent + ",7:" + otherEpoch }
+        if state == "other alias" { return fixtureConsent + ",8:" + otherEpoch }
+      }
+      return fixtureConsent
+    }, now: 1800000000)
+  let eligible = state == "unlocked" || state == "other alias"
+  check(item?.title == "Codex has a question", "lost safe agent identifier")
+  check(item?.body == (eligible ? "Which color should I use?" : "Box · main"),
+        "closed-app privacy mismatch for \(state)")
+}
 for sample in samples.values {
   let sealed = sample["payload"] as! String
   let prompt = sample["question"] as! String

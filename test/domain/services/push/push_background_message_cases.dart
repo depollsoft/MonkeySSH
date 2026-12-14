@@ -1,8 +1,9 @@
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/services/agent_notification_privacy.dart';
@@ -13,6 +14,7 @@ import 'package:monkeyssh/domain/services/push/push_event.dart';
 import 'package:monkeyssh/domain/services/push/push_notification_context.dart';
 import 'package:monkeyssh/domain/services/push/push_notification_text.dart';
 import 'package:monkeyssh/domain/services/push/push_tap_payload.dart';
+import 'package:notification_privacy/notification_privacy.dart';
 
 class _MemoryContextStore implements PushNotificationContextStore {
   _MemoryContextStore([this.stored]);
@@ -34,6 +36,93 @@ void registerDomainServicesPushPushBackgroundMessageTests() {
   group('push_background_message', () {
     final seed = List<int>.generate(32, (index) => index + 1);
     late PushDeviceKeyPair device;
+
+    for (final state in [
+      'closed and unlocked',
+      'device locked',
+      'PIN enabled',
+      'opt out during read',
+      'other alias changed',
+      'this alias changed',
+      'muted during read',
+      'context removed',
+    ]) {
+      test('closed Android question delivery, $state', () async {
+        TestWidgetsFlutterBinding.ensureInitialized();
+        debugDefaultTargetPlatformOverride = TargetPlatform.android;
+        final vectors = jsonDecode(
+          File('docs/push-notification-vectors.json').readAsStringSync(),
+        ) as Map;
+        final sealed = vectors['attributedQuestionFixture']! as String;
+        const host = 'fixture-host';
+        const consent = 'v1:11111111-2222-4333-8444-555555555555:0';
+        const changed = 'aaaaaaaa-2222-4333-8444-555555555555';
+        String context({bool muted = false}) => PushNotificationContext(
+          seed: Uint8List.fromList(
+            sha256
+                .convert(utf8.encode('monkeyssh push vector device key'))
+                .bytes,
+          ),
+          deviceId: 'fixture-device-000001',
+          hosts: const {host: 'Box', 'other': 'Alias'},
+          hostIds: const {host: 7, 'other': 8},
+          allowed: {
+            host: {if (!muted) 'attention'},
+            'other': const {'attention'},
+          },
+        ).encode();
+        final store = _MemoryContextStore(context());
+        var stored = state == 'PIN enabled' ? null : consent;
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+              ..setMockMethodCallHandler(notificationPrivacyChannel, (
+                call,
+              ) async {
+                if (call.method != 'read') throw MissingPluginException();
+                if (state == 'device locked') {
+                  throw PlatformException(code: 'locked');
+                }
+                final before = stored;
+                switch (state) {
+                  case 'opt out during read':
+                    stored = null;
+                  case 'this alias changed':
+                    stored = '$consent,7:$changed';
+                  case 'other alias changed':
+                    stored = '$consent,8:$changed';
+                  case 'muted during read':
+                    store.stored = context(muted: true);
+                  case 'context removed':
+                    store.stored = null;
+                }
+                return before;
+              });
+        addTearDown(() {
+          messenger.setMockMethodCallHandler(notificationPrivacyChannel, null);
+          debugDefaultTargetPlatformOverride = null;
+        });
+        // No running session, app controller or in-memory consent. The
+        // background entry point must consult the platform's protected item.
+        late PushNotificationPost notification;
+        await showPushNotificationFromData(
+          {'v': '1', 'p': sealed, 'k': 'input'},
+          store: store,
+          now: () =>
+              DateTime.fromMillisecondsSinceEpoch(1800000000000, isUtc: true),
+          post: (item) async {
+            notification = item;
+          },
+        );
+        final visible = await notification.preview?.call();
+        final eligible =
+            state == 'closed and unlocked' || state == 'other alias changed';
+        expect(visible != null, eligible);
+        if (eligible) expect(visible == 'Which color should I use?', isTrue);
+        expect(notification.title == 'Codex has a question', isTrue);
+        expect(notification.body == 'Box · main', isTrue);
+        expect(decodePushTapPayload(notification.tapPayload) == sealed, isTrue);
+      });
+    }
 
     test(
       'encrypted question requires current recipient consent at posting',

@@ -385,17 +385,20 @@ type pushServerView struct {
 type pushJob struct {
 	// Both alternatives are sealed. Only the current matching enrollment
 	// may receive the question, including on a retry.
-	questionPayload  string
-	questionKey      string
-	questionBridge   string
-	questionSequence uint64
-	questionGrant    string
-	deviceID         string
-	hostRef          string
-	ticket           string
-	kind             string
-	collapse         string
-	payload          string
+	questionPayload    string
+	questionKey        string
+	questionBridge     string
+	questionSequence   uint64
+	questionSessionRef string
+	questionGeneration uint64
+	questionSince      int64
+	questionGrant      string
+	deviceID           string
+	hostRef            string
+	ticket             string
+	kind               string
+	collapse           string
+	payload            string
 	// session and windowID name the window the push is for.
 	session  string
 	windowID string
@@ -1869,6 +1872,9 @@ func (s *muxServer) raisePushAttention(
 				job.questionGrant = entry.record.QuestionGrant
 				job.questionBridge = chat.BridgeID
 				job.questionSequence = requestSequence[0]
+				job.questionSessionRef = chat.SessionRef
+				job.questionGeneration = generation
+				job.questionSince = entry.record.QuestionSince
 			}
 		}
 		key, previous := entry.key, entry.previous
@@ -2216,10 +2222,13 @@ func (n *pushNotifier) deliverWithRetriesContext(ctx context.Context, job pushJo
 		preview := false
 		if job.questionPayload != "" {
 			info, err := pushBridgeStatus(job.questionBridge)
-			if err == nil && info.InputSequence != job.questionSequence {
+			if err == nil && (info.ID != job.questionBridge || info.State != "running" ||
+				info.InputSequence != job.questionSequence || info.InputSessionRef != job.questionSessionRef ||
+				info.OldestPendingInput != job.questionGeneration) {
 				return pushResultRejected
 			}
-			preview = err == nil && info.PendingInput == 1
+			preview = err == nil && info.PendingInput == 1 && job.questionSequence != 0 &&
+				job.questionGeneration != 0 && pushSessionRefPattern.MatchString(job.questionSessionRef)
 		}
 		if job.questionKey != "" || job.questionPayload != "" {
 			// Bridge I/O can block while a different server revokes this
@@ -2230,7 +2239,10 @@ func (n *pushNotifier) deliverWithRetriesContext(ctx context.Context, job pushJo
 				// Roll back admission so a new registration can be considered.
 				return pushResultFailed
 			}
-			if preview && validQuestionGrant.MatchString(job.questionGrant) && record.QuestionGrant == job.questionGrant {
+			// Opt-out followed by re-enrollment can restore the same grant.
+			// Only the enrollment that admitted this event can release it.
+			if preview && job.questionSince > 0 && record.QuestionSince == job.questionSince &&
+				validQuestionGrant.MatchString(job.questionGrant) && record.QuestionGrant == job.questionGrant {
 				enriched, _ := json.Marshal(map[string]string{"ticket": job.ticket, "kind": job.kind, "collapse": job.collapse, "payload": job.questionPayload})
 				if len(enriched) > 0 && len(enriched) <= 4096 && len(job.questionPayload) <= 3072 {
 					delivery = enriched

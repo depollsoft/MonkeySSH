@@ -51,9 +51,18 @@ func currentAttentionRecipient(session, device, host string, now func() time.Tim
 		}
 		match = r
 	}
-	// A legacy registration can permit a generic alert only.
-	if match.Events == nil {
+	// A grant is a MAC of the saved host, device and workspace. Another
+	// alias is normal, but a copied grant cannot identify its owner.
+	if match.Events == nil || match.QuestionSince <= 0 {
 		match.QuestionGrant = ""
+	} else if match.QuestionGrant != "" {
+		for _, other := range records {
+			if other.QuestionGrant == match.QuestionGrant &&
+				(other.HostRef != host || other.DeviceID != device) {
+				match.QuestionGrant = ""
+				break
+			}
+		}
 	}
 	return match, match.DeviceID != ""
 }
@@ -113,6 +122,7 @@ func (b *acpBridge) handlePushQuestion(conn net.Conn, message acpWireMessage) {
 
 func (b *acpBridge) sealQuestion(t pushQuestionTarget, record pushDeviceRecord) string {
 	if record.DeviceID != t.DeviceID || record.HostRef != t.HostRef || record.QuestionGrant != t.Grant || !validQuestionGrant.MatchString(t.Grant) ||
+		record.Events == nil || !record.wants(pushEventAttention) ||
 		!pushSessionRefPattern.MatchString(t.SessionRef) || t.Generation == 0 || t.Sequence == 0 {
 		return ""
 	}
@@ -146,10 +156,16 @@ func (b *acpBridge) sealQuestion(t pushQuestionTarget, record pushDeviceRecord) 
 		if question == "" {
 			return ""
 		}
-		data, err := json.Marshal(map[string]any{
+		payload := map[string]any{
 			"v": 1, "hostRef": t.HostRef, "window": t.Window, "sessionId": t.Session, "bridgeId": b.id, "acpSessionRef": t.SessionRef,
 			"kind": pushKindInput, "ts": now.Unix(), "requestSequence": t.Sequence, "question": question, "questionGrant": t.Grant, "asked": req.requestedAt.Unix(),
-		})
+		}
+		// Only the registered built-in identifier of this exact bridge.
+		// Never copy the provider display label, command or chat title.
+		if agent := pushAgentName(nativeAgentToolForProvider(b.providerID)); agent != "" {
+			payload["agent"] = agent
+		}
+		data, err := json.Marshal(payload)
 		if err != nil {
 			return ""
 		}

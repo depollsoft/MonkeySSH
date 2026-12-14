@@ -489,6 +489,88 @@ void registerDomainServicesPushPushNotificationServiceTests() {
       },
     );
 
+    for (final os in [TargetPlatform.android, TargetPlatform.iOS]) {
+      test(
+        'two enrolled aliases keep independent grants during a locked edit on $os',
+        () async {
+          TestWidgetsFlutterBinding.ensureInitialized();
+          debugDefaultTargetPlatformOverride = os;
+          addTearDown(() => debugDefaultTargetPlatformOverride = null);
+          h
+            ..options = const AgentAlertOptions(
+              epoch: 'aaaaaaaa-2222-4333-8444-555555555555',
+              quickReply: true,
+            )
+            ..useHostDatabase = true;
+          final privacy = h.container.read(agentAlertOptionsProvider.notifier);
+          final repo = HostRepository(
+            h.database,
+            SecretEncryptionService.forTesting(),
+            alertPreferences: privacy,
+          );
+          Future<int> add(String label) => repo.insert(
+            HostsCompanion.insert(
+              label: label,
+              hostname: 'one.example',
+              username: 'demo',
+              remoteMuxBackend: const Value('monkeyMux'),
+              tmuxSessionName: const Value('main'),
+            ),
+          );
+          final first = _FakeLink(connectionId: 9, hostId: await add('First'));
+          final alias = _FakeLink(connectionId: 10, hostId: await add('Alias'));
+          final prior = (await repo.getById(alias.hostId))!;
+          h.links.addAll([first, alias]);
+          await h.start();
+          await h.controller.enable();
+          await h.controller.syncNow();
+          Object? grant(_FakeLink link) =>
+              (link.commands.lastWhere(
+                    (e) => e['type'] == 'push_register',
+                  )['push']!
+                  as Map)['questionGrant'];
+          final firstGrant = grant(first);
+          final aliasGrant = grant(alias);
+          expect(
+            firstGrant != null &&
+                aliasGrant != null &&
+                firstGrant != aliasGrant,
+            isTrue,
+          );
+          first.commands.clear();
+          alias.commands.clear();
+          h.readFailure = 'locked';
+          expect(await repo.update(prior.copyWith(label: 'Edited')), isTrue);
+          expect(
+            await repo.updateFields(
+              alias.hostId,
+              const HostsCompanion(notes: Value('Edited')),
+            ),
+            isTrue,
+          );
+          h.hostChanges.add(null);
+          await pumpEventQueue();
+          await h.controller.syncNow();
+          expect(first.types, isNot(contains('push_register')));
+          expect(alias.types, isNot(contains('push_register')));
+          expect(
+            PushNotificationContext.decode(h.context.stored)?.deviceId,
+            isNull,
+          );
+          h.readFailure = null;
+          await h.controller.syncNow();
+          expect(first.types, isNot(contains('push_register')));
+          expect(alias.types, isNot(contains('push_register')));
+          expect(
+            PushNotificationContext.decode(h.context.stored)?.deviceId ==
+                _deviceId,
+            isTrue,
+          );
+          h.expectLogsClean();
+        },
+      );
+    }
+
     test(
       'a locked alias rename leaves an unchanged registration alone',
       () async {
