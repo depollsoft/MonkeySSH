@@ -444,6 +444,51 @@ void registerTmuxWindowNavigatorTests() {
       expect(tester.takeException(), isNull);
     });
 
+    testWidgets('the native badge and number share a single folder hint', (
+      tester,
+    ) async {
+      final session = fakeAcpSession(
+        title: 'Review changes',
+        cwd: r'C:\work\project',
+      );
+      final hint = '${session.providerLabel} · ${session.cwd}';
+      var taps = 0;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Align(
+              alignment: Alignment.topLeft,
+              child: MuxWindowRow(
+                presentation: MuxWindowPresentation.session(
+                  session,
+                  index: 3,
+                  isActive: false,
+                ),
+                onTap: () => taps++,
+                onClose: () {},
+              ),
+            ),
+          ),
+        ),
+      );
+      final icon = find.byType(AgentToolIcon);
+      expect(find.text(hint), findsNothing);
+      for (final point in [
+        tester.getCenter(icon),
+        tester.getCenter(find.text('3')),
+      ]) {
+        await tester.longPressAt(point);
+        await tester.pump(const Duration(milliseconds: 200));
+        expect(find.text(hint, findRichText: true), findsOneWidget);
+        expect(find.text('Native agent', findRichText: true), findsNothing);
+        await tester.pump(const Duration(seconds: 3));
+        await tester.pump(const Duration(milliseconds: 300));
+      }
+      expect(taps, 0);
+      await tester.tapAt(tester.getCenter(icon));
+      expect(taps, 1);
+    });
+
     testWidgets('two-digit indices stay whole at large text sizes', (
       tester,
     ) async {

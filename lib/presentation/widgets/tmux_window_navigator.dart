@@ -2907,22 +2907,13 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
         : theme.colorScheme.surfaceContainerHighest;
     final numberSize = widget.inBar ? 22.0 : 24.0;
     final iconSize = widget.inBar && orphan ? 17.0 : 16.0;
-    final mark = AgentToolIcon(
+    final icon = AgentToolIcon(
       key: ValueKey('$prefix-agent-icon-$identity'),
       tool: p.tool,
       size: iconSize,
       color: iconColor,
       fallbackIcon: p.isNative ? Icons.smart_toy_outlined : Icons.terminal,
     );
-    // Keep provider and full path available to screen readers and on
-    // long press or hover without printing them below every title.
-    final icon = switch (p.session) {
-      final session? => Tooltip(
-        message: '${session.providerLabel} · ${session.cwd}',
-        child: mark,
-      ),
-      null => mark,
-    };
     final badgeKey = switch ((connection, orphan)) {
       (true, _) when connectionSession => '$prefix-indicator-$identity',
       (true, _) => 'connection-native-acp-window-indicator-$identity',
@@ -3013,7 +3004,19 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
               ),
             ),
           )
-        : identitySlot;
+        : switch (p.session) {
+            // The small native badge overlaps the center of the agent icon.
+            // Give the whole leading slot one tooltip, keeping the native
+            // badge's semantics and the rest of the row's long-press menu.
+            final session? => Tooltip(
+              message: '${session.providerLabel} · ${session.cwd}',
+              child: TooltipVisibility(
+                visible: false,
+                child: SizedBox(height: minTouchTarget, child: identitySlot),
+              ),
+            ),
+            null => identitySlot,
+          };
     final Widget trailing;
     if (widget.arranging) {
       if (orphan) {
