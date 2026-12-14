@@ -15,45 +15,56 @@ void main() {
     messenger.setMockMethodCallHandler(channel, null);
   });
 
-  test('copyFilesToTree forwards tree URI and file specs', () async {
-    final calls = <MethodCall>[];
-    messenger.setMockMethodCallHandler(channel, (call) async {
-      calls.add(call);
-      return null;
-    });
+  test(
+    'copyFilesToTree forwards tree URI and parses per-file outcomes',
+    () async {
+      final calls = <MethodCall>[];
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        calls.add(call);
+        return [
+          {'saved': true},
+          {'saved': false, 'errorCode': 'write_failed'},
+        ];
+      });
 
-    final treeUri = Uri.parse(
-      'content://com.android.externalstorage.documents/tree/primary%3ADocuments',
-    );
-    const service = AndroidSafExportService();
-    await service.copyFilesToTree(
-      treeUri: treeUri,
-      files: [
-        File('/cache/sftp-export-1/a.txt'),
-        File('/cache/sftp-export-1/b.pdf'),
-      ],
-    );
+      final treeUri = Uri.parse(
+        'content://com.android.externalstorage.documents/tree/primary%3ADocuments',
+      );
+      const service = AndroidSafExportService();
+      final outcomes = await service.copyFilesToTree(
+        treeUri: treeUri,
+        files: [
+          File('/cache/sftp-export-1/a.txt'),
+          File('/cache/sftp-export-1/b.pdf'),
+        ],
+      );
 
-    expect(calls, hasLength(1));
-    expect(calls.single.method, 'copyFilesToTree');
-    expect(calls.single.arguments, {
-      'treeUri': treeUri.toString(),
-      'files': [
-        {'sourcePath': '/cache/sftp-export-1/a.txt', 'fileName': 'a.txt'},
-        {'sourcePath': '/cache/sftp-export-1/b.pdf', 'fileName': 'b.pdf'},
-      ],
-    });
-  });
+      expect(calls, hasLength(1));
+      expect(calls.single.method, 'copyFilesToTree');
+      expect(calls.single.arguments, {
+        'treeUri': treeUri.toString(),
+        'files': [
+          {'sourcePath': '/cache/sftp-export-1/a.txt', 'fileName': 'a.txt'},
+          {'sourcePath': '/cache/sftp-export-1/b.pdf', 'fileName': 'b.pdf'},
+        ],
+      });
+      expect(outcomes, hasLength(2));
+      expect(outcomes[0].saved, isTrue);
+      expect(outcomes[0].errorCode, isNull);
+      expect(outcomes[1].saved, isFalse);
+      expect(outcomes[1].errorCode, 'write_failed');
+    },
+  );
 
   test('copyFilesToTree skips channel call when files is empty', () async {
     var called = false;
     messenger.setMockMethodCallHandler(channel, (_) async {
       called = true;
-      return null;
+      return const <Object?>[];
     });
 
     const service = AndroidSafExportService();
-    await service.copyFilesToTree(
+    final outcomes = await service.copyFilesToTree(
       treeUri: Uri.parse(
         'content://com.android.externalstorage.documents/tree/primary%3ADocuments',
       ),
@@ -61,6 +72,28 @@ void main() {
     );
 
     expect(called, isFalse);
+    expect(outcomes, isEmpty);
+  });
+
+  test('copyFilesToTree rejects malformed native responses', () async {
+    messenger.setMockMethodCallHandler(channel, (_) async => null);
+
+    const service = AndroidSafExportService();
+    await expectLater(
+      service.copyFilesToTree(
+        treeUri: Uri.parse(
+          'content://com.android.externalstorage.documents/tree/primary%3ADocuments',
+        ),
+        files: [File('/cache/sftp-export-1/a.txt')],
+      ),
+      throwsA(
+        isA<PlatformException>().having(
+          (error) => error.code,
+          'code',
+          'invalid_saf_export_result',
+        ),
+      ),
+    );
   });
 
   test('copyFilesToTree propagates platform errors', () async {

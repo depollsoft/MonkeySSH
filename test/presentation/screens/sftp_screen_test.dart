@@ -107,6 +107,7 @@ class _SftpFilePicker extends FilePickerPlatform {
   String? savedMimeType;
   bool supportsStreamSave = false;
   bool failSave = false;
+  Completer<void>? streamOpenGate;
   Exception? pickError;
   Exception? saveError;
 
@@ -142,6 +143,7 @@ class _SftpFilePicker extends FilePickerPlatform {
     String? initialDirectory,
     List<String>? allowedExtensions,
     Function(FilePickerStatus)? onFileSaving,
+    DarwinOptions darwinOptions = const DarwinOptions(),
     WindowsOptions windowsOptions = const WindowsOptions(),
     LinuxOptions linuxOptions = const LinuxOptions(),
     WebOptions webOptions = const WebOptions(),
@@ -169,6 +171,7 @@ class _SftpFilePicker extends FilePickerPlatform {
     String? dialogTitle,
     String? initialDirectory,
     Function(FilePickerStatus)? onFileSaving,
+    DarwinOptions darwinOptions = const DarwinOptions(),
     WindowsOptions windowsOptions = const WindowsOptions(),
     LinuxOptions linuxOptions = const LinuxOptions(),
     WebOptions webOptions = const WebOptions(),
@@ -181,6 +184,7 @@ class _SftpFilePicker extends FilePickerPlatform {
     if (failSave) {
       throw const FileSystemException('provider rejected save');
     }
+    await streamOpenGate?.future;
     if (saveDestination == null) {
       return null;
     }
@@ -2261,6 +2265,66 @@ void main() {
         expect(picker.streamSavedBytes, isNull);
         await tester.pumpWidget(const SizedBox.shrink());
         expect(cachedFile.existsSync(), isTrue);
+      },
+    );
+
+    testWidgets(
+      'video preview defers cache cleanup until in-flight streamed save finishes',
+      (tester) async {
+        final cacheDirectory = Directory.systemTemp.createTempSync(
+          'sftp-dispose-export-test-',
+        );
+        addTearDown(() => cacheDirectory.deleteSync(recursive: true));
+        final cachedFile = File('${cacheDirectory.path}/cached-preview.mp4')
+          ..writeAsBytesSync([9, 8, 7, 6]);
+        final streamGate = Completer<void>();
+        final picker = _SftpFilePicker()
+          ..supportsStreamSave = true
+          ..streamOpenGate = streamGate
+          ..saveDestination = Uri.parse(
+            'content://documents/primary/cached-preview.mp4',
+          );
+        final previous = FilePickerPlatform.instance;
+        FilePickerPlatform.instance = picker;
+        addTearDown(() => FilePickerPlatform.instance = previous);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: ThemeData(platform: TargetPlatform.android),
+            home: buildRemoteVideoPreviewErrorForTesting(
+              fileName: 'cached-preview.mp4',
+              remotePath: '/home/depoll/cached-preview.mp4',
+              localPath: cachedFile.path,
+              errorMessage: 'Unsupported codec',
+              sizeBytes: 4,
+              mimeType: 'video/mp4',
+            ),
+          ),
+        );
+        final saveButton = tester.widget<OutlinedButton>(
+          find.widgetWithText(OutlinedButton, 'Save copy'),
+        );
+        late final Future<void> exportFuture;
+        await tester.runAsync(() async {
+          exportFuture = (saveButton.onPressed! as Future<void> Function())();
+          await Future<void>.delayed(Duration.zero);
+        });
+
+        // Dispose the preview screen while the system document picker is open.
+        await tester.pumpWidget(const SizedBox.shrink());
+        expect(cachedFile.existsSync(), isTrue);
+
+        // Once the picker returns, the stream still reads the cached file and
+        // deletes it afterward.
+        await tester.runAsync(() async {
+          streamGate.complete();
+          await exportFuture;
+          for (var i = 0; i < 100 && cachedFile.existsSync(); i++) {
+            await Future<void>.delayed(const Duration(milliseconds: 10));
+          }
+        });
+        expect(picker.streamSavedBytes, [9, 8, 7, 6]);
+        expect(cachedFile.existsSync(), isFalse);
       },
     );
   });

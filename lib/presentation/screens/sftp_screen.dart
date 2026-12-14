@@ -4298,6 +4298,8 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen> {
   VideoPlayerController? _controller;
   String? _error;
   var _keepCachedFile = false;
+  var _activeExports = 0;
+  var _deleteCachedFileOnExportComplete = false;
 
   @override
   void initState() {
@@ -4363,7 +4365,11 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen> {
       controller.removeListener(_handleVideoValueChanged);
       unawaited(_disposeControllerAndCachedFile(controller));
     } else if (!_keepCachedFile) {
-      _deleteCachedRemoteVideoFileSync(widget.localFile);
+      if (_activeExports > 0) {
+        _deleteCachedFileOnExportComplete = true;
+      } else {
+        _deleteCachedRemoteVideoFileSync(widget.localFile);
+      }
     }
     super.dispose();
   }
@@ -4373,7 +4379,11 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen> {
   ) async {
     await controller.dispose();
     if (!_keepCachedFile) {
-      await _deleteCachedRemoteVideoFile(widget.localFile);
+      if (_activeExports > 0) {
+        _deleteCachedFileOnExportComplete = true;
+      } else {
+        await _deleteCachedRemoteVideoFile(widget.localFile);
+      }
     }
   }
 
@@ -4567,6 +4577,7 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen> {
   );
 
   Future<void> _exportCachedCopy({bool share = false}) async {
+    _activeExports++;
     try {
       final result = await _exportLocalFile(
         context,
@@ -4597,6 +4608,13 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen> {
             content: Text('Could not export the file. Try again.'),
           ),
         );
+      }
+    } finally {
+      _activeExports--;
+      if (_activeExports == 0 &&
+          _deleteCachedFileOnExportComplete &&
+          !_keepCachedFile) {
+        unawaited(_deleteCachedRemoteVideoFile(widget.localFile));
       }
     }
   }

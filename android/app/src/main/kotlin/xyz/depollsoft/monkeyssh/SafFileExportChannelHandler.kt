@@ -4,6 +4,7 @@ import android.content.ContentResolver
 import android.content.Context
 import android.net.Uri
 import android.provider.DocumentsContract
+import android.provider.OpenableColumns
 import android.util.Log
 import android.webkit.MimeTypeMap
 import io.flutter.embedding.engine.FlutterEngine
@@ -16,9 +17,23 @@ import java.util.Locale
 
 private val UNSAFE_LOCAL_NAME_CHARS = Regex("[\\\\/:*?\"<>|\\x00-\\x1F]")
 private val TRAILING_DOTS_AND_SPACES = Regex("[. ]+$")
-private const val GENERIC_SAF_MIME_TYPE = "*/*"
-private const val FALLBACK_SAF_MIME_TYPE = "application/octet-stream"
+internal const val DEFAULT_SAF_MIME_TYPE = "application/octet-stream"
 private const val COPY_BUFFER_SIZE_BYTES = 64 * 1024
+
+/**
+ * Outcome of exporting a single file into a SAF folder.
+ */
+internal data class SafFileExportOutcome(
+    val saved: Boolean,
+    val errorCode: String? = null,
+) {
+    fun toMap(): Map<String, Any?> =
+        if (saved) {
+            mapOf("saved" to true)
+        } else {
+            mapOf("saved" to false, "errorCode" to errorCode)
+        }
+}
 
 /**
  * Sanitizes a display name for a single file entry inside a SAF folder.
@@ -60,11 +75,12 @@ internal fun chooseUniqueSafFileName(
 }
 
 /**
- * Resolves the MIME type to pass to [DocumentsContract.createDocument].
+ * Resolves the concrete MIME type to pass to [DocumentsContract.createDocument].
  *
- * Uses the concrete MIME type for extensions Android recognizes, and falls back
- * to the wildcard MIME type for unknown or missing extensions so providers do
- * not append `.bin`.
+ * Android's `DocumentsProvider.createDocument` requires a concrete MIME type
+ * rather than a wildcard. Known extensions resolve through `MimeTypeMap`
+ * (normalizing `csv` to `text/csv`); unknown or missing extensions fall back
+ * to `application/octet-stream`.
  */
 internal fun resolveSafMimeType(
     fileName: String,
@@ -72,14 +88,14 @@ internal fun resolveSafMimeType(
 ): String {
     val lastDot = fileName.lastIndexOf('.')
     if (lastDot <= 0 || lastDot >= fileName.length - 1) {
-        return GENERIC_SAF_MIME_TYPE
+        return DEFAULT_SAF_MIME_TYPE
     }
     val extension = fileName.substring(lastDot + 1).lowercase(Locale.ROOT)
     if (extension == "csv") {
         return "text/csv"
     }
     val resolved = lookupMimeTypeForExtension(extension)
-    return if (resolved.isNullOrBlank()) GENERIC_SAF_MIME_TYPE else resolved
+    return if (resolved.isNullOrBlank()) DEFAULT_SAF_MIME_TYPE else resolved
 }
 
 /**
@@ -90,6 +106,40 @@ internal fun isFileWithinRoot(file: File, root: File): Boolean {
     val filePath = file.canonicalFile.path
     val prefix = if (rootPath.endsWith(File.separator)) rootPath else rootPath + File.separator
     return filePath.startsWith(prefix)
+}
+
+/**
+ * Runs per-file SAF exports so partial failures report every file's outcome
+ * instead of discarding earlier successes.
+ */
+internal fun <T> runSafBatchExport(
+    items: List<T>,
+    fileNameOf: (T) -> String,
+    takenNames: MutableSet<String>,
+    lookupMimeTypeForExtension: (String) -> String?,
+    exportOne: (item: T, targetName: String, mimeType: String) -> Unit,
+): List<SafFileExportOutcome> {
+    val outcomes = ArrayList<SafFileExportOutcome>(items.size)
+    var permissionDenied = false
+    for (item in items) {
+        if (permissionDenied) {
+            outcomes.add(SafFileExportOutcome(saved = false, errorCode = "permission_denied"))
+            continue
+        }
+        val targetName = chooseUniqueSafFileName(fileNameOf(item), takenNames)
+        val mimeType = resolveSafMimeType(targetName, lookupMimeTypeForExtension)
+        try {
+            exportOne(item, targetName, mimeType)
+            takenNames.add(targetName.lowercase(Locale.ROOT))
+            outcomes.add(SafFileExportOutcome(saved = true))
+        } catch (_: SecurityException) {
+            permissionDenied = true
+            outcomes.add(SafFileExportOutcome(saved = false, errorCode = "permission_denied"))
+        } catch (_: Exception) {
+            outcomes.add(SafFileExportOutcome(saved = false, errorCode = "write_failed"))
+        }
+    }
+    return outcomes
 }
 
 /**
@@ -148,7 +198,7 @@ object SafFileExportChannelHandler {
         }
 
         if (rawFiles.isEmpty()) {
-            result.success(null)
+            result.success(emptyList<Map<String, Any?>>())
             return
         }
 
@@ -163,7 +213,12 @@ object SafFileExportChannelHandler {
                 return
             }
             val sourceFile = File(sourcePath)
-            val withinCache = runCatching { isFileWithinRoot(sourceFile, cacheRoot) }.getOrDefault(false)
+            val withinCache =
+                try {
+                    isFileWithinRoot(sourceFile, cacheRoot)
+                } catch (_: Exception) {
+                    false
+                }
             if (!withinCache || !sourceFile.isFile) {
                 result.error("invalid_source", "Source file is missing or outside cache", null)
                 return
@@ -177,27 +232,38 @@ object SafFileExportChannelHandler {
             val parentDocumentUri =
                 DocumentsContract.buildDocumentUriUsingTree(treeUri, treeDocumentId)
             val takenNames = queryExistingChildNames(resolver, treeUri, treeDocumentId)
+            val mimeTypeMap = MimeTypeMap.getSingleton()
 
-            for (spec in specs) {
-                val targetName = chooseUniqueSafFileName(spec.fileName, takenNames)
-                takenNames.add(targetName.lowercase(Locale.ROOT))
-                val mimeType =
-                    resolveSafMimeType(targetName) { extension ->
-                        MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension)
-                    }
-                val createdUri = createDocument(resolver, parentDocumentUri, targetName, mimeType)
-                try {
-                    copyFileToUri(resolver, spec.sourceFile, createdUri)
-                } catch (error: Exception) {
+            val outcomes =
+                runSafBatchExport(
+                    items = specs,
+                    fileNameOf = { it.fileName },
+                    takenNames = takenNames,
+                    lookupMimeTypeForExtension = { ext -> mimeTypeMap.getMimeTypeFromExtension(ext) },
+                ) { spec, targetName, mimeType ->
+                    val createdUri =
+                        DocumentsContract.createDocument(
+                            resolver,
+                            parentDocumentUri,
+                            mimeType,
+                            targetName,
+                        ) ?: throw IOException("Document provider did not create the destination file")
                     try {
-                        DocumentsContract.deleteDocument(resolver, createdUri)
-                    } catch (_: Exception) {
-                        // Best-effort cleanup for a failed export.
+                        copyFileToUri(resolver, spec.sourceFile, createdUri)
+                        if (mimeType == DEFAULT_SAF_MIME_TYPE) {
+                            maybeStripAppendedBinSuffix(resolver, createdUri, targetName)
+                        }
+                    } catch (error: Exception) {
+                        Log.w(TAG, "SAF export item failed: ${error.javaClass.simpleName}")
+                        try {
+                            DocumentsContract.deleteDocument(resolver, createdUri)
+                        } catch (_: Exception) {
+                            // Best-effort cleanup for a failed export.
+                        }
+                        throw error
                     }
-                    throw error
                 }
-            }
-            result.success(null)
+            result.success(outcomes.map { it.toMap() })
         } catch (error: SecurityException) {
             Log.w(TAG, "SAF export permission failure: ${error.javaClass.simpleName}")
             result.error("permission_denied", "Cannot write to the selected folder", null)
@@ -233,42 +299,42 @@ object SafFileExportChannelHandler {
         return names
     }
 
-    private fun createDocument(
+    private fun maybeStripAppendedBinSuffix(
         resolver: ContentResolver,
-        parentDocumentUri: Uri,
-        displayName: String,
-        mimeType: String,
-    ): Uri {
-        val created =
-            try {
-                DocumentsContract.createDocument(resolver, parentDocumentUri, mimeType, displayName)
-            } catch (error: IllegalArgumentException) {
-                if (mimeType == FALLBACK_SAF_MIME_TYPE) throw error
-                null
-            }
-        if (created != null) {
-            return created
+        documentUri: Uri,
+        targetName: String,
+    ) {
+        if (targetName.lowercase(Locale.ROOT).endsWith(".bin")) {
+            return
         }
-        if (mimeType != FALLBACK_SAF_MIME_TYPE) {
-            val fallback =
-                DocumentsContract.createDocument(
-                    resolver,
-                    parentDocumentUri,
-                    FALLBACK_SAF_MIME_TYPE,
-                    displayName,
-                )
-            if (fallback != null) {
-                return fallback
+        try {
+            val actualName = queryDisplayName(resolver, documentUri) ?: return
+            if (actualName.equals("$targetName.bin", ignoreCase = true)) {
+                DocumentsContract.renameDocument(resolver, documentUri, targetName)
+            }
+        } catch (_: Exception) {
+            // Best-effort: some providers do not support renaming created documents.
+        }
+    }
+
+    private fun queryDisplayName(resolver: ContentResolver, uri: Uri): String? {
+        val projection = arrayOf(OpenableColumns.DISPLAY_NAME)
+        resolver.query(uri, projection, null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val column = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (column >= 0) {
+                    return cursor.getString(column)
+                }
             }
         }
-        throw IOException("Document provider did not create the destination file")
+        return null
     }
 
     private fun copyFileToUri(resolver: ContentResolver, sourceFile: File, targetUri: Uri) {
-        val outputStream =
-            resolver.openOutputStream(targetUri)
-                ?: throw IOException("Document provider did not return a writable output stream")
         sourceFile.inputStream().use { input ->
+            val outputStream =
+                resolver.openOutputStream(targetUri)
+                    ?: throw IOException("Document provider did not return a writable output stream")
             outputStream.use { output ->
                 input.copyTo(output, bufferSize = COPY_BUFFER_SIZE_BYTES)
                 output.flush()

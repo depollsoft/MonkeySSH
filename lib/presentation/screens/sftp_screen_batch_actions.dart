@@ -427,51 +427,62 @@ extension _SftpScreenBatchActions on _SftpScreenState {
     );
     // Take the batch before the first await so a second tap cannot start
     // another one.
-    final progress = SftpBatchProgress(
+    SftpBatchProgress? activeProgress = SftpBatchProgress(
       verb: 'Downloading',
       total: files.length,
     );
-    _beginBatch(progress);
+    _beginBatch(activeProgress);
+    void finishActiveBatch() {
+      final current = activeProgress;
+      if (current == null) return;
+      activeProgress = null;
+      _endBatch(current);
+    }
+
     Directory? staging;
     var keepStaging = false;
-    final downloaded = <(File, String)>[];
+    final downloaded = <({int index, File file, String displayName})>[];
     try {
-      final SftpBatchReport report;
-      try {
-        final stagingFolder = staging = await (await getTemporaryDirectory())
-            .createTemp('sftp-export-');
-        report = await runSftpBatch<RemoteFileSelection>(
-          items: files,
-          nameOf: (file) => file.displayName,
-          progress: progress,
-          run: (file, index) async {
-            progress.start(index, file.displayName, totalBytes: file.sizeBytes);
-            // Unique, platform-safe names in one folder: same-named files
-            // from two remote folders stay apart (the iOS share sheet and
-            // destination folders identify files by base name), and names
-            // holding `\\` or `:` cannot point outside it.
-            final local = File(
-              freeLocalExportPath(stagingFolder.path, file.displayName),
+      final stagingFolder = staging = await (await getTemporaryDirectory())
+          .createTemp('sftp-export-');
+      final downloadProgress = activeProgress!;
+      final report = await runSftpBatch<RemoteFileSelection>(
+        items: files,
+        nameOf: (file) => file.displayName,
+        progress: downloadProgress,
+        run: (file, index) async {
+          downloadProgress.start(
+            index,
+            file.displayName,
+            totalBytes: file.sizeBytes,
+          );
+          // Unique, platform-safe names in one folder: same-named files
+          // from two remote folders stay apart (the iOS share sheet and
+          // destination folders identify files by base name), and names
+          // holding `\\` or `:` cannot point outside it.
+          final local = File(
+            freeLocalExportPath(stagingFolder.path, file.displayName),
+          );
+          final cancelToken = RemoteFileDownloadCancelToken();
+          final removeCancel = downloadProgress.onCancel(cancelToken.cancel);
+          try {
+            await remoteFileService.downloadFile(
+              sftp: sftp,
+              remotePath: file.remotePath,
+              localPath: local.path,
+              onProgress: downloadProgress.updateBytes,
+              cancelToken: cancelToken,
             );
-            final cancelToken = RemoteFileDownloadCancelToken();
-            final removeCancel = progress.onCancel(cancelToken.cancel);
-            try {
-              await remoteFileService.downloadFile(
-                sftp: sftp,
-                remotePath: file.remotePath,
-                localPath: local.path,
-                onProgress: progress.updateBytes,
-                cancelToken: cancelToken,
-              );
-            } finally {
-              removeCancel();
-            }
-            downloaded.add((local, file.displayName));
-          },
-        );
-      } finally {
-        _endBatch(progress);
-      }
+          } finally {
+            removeCancel();
+          }
+          downloaded.add((
+            index: index,
+            file: local,
+            displayName: file.displayName,
+          ));
+        },
+      );
       if (report.firstError case final error?) {
         unawaited(
           telemetryService.logSftpTransferFailed(
@@ -486,21 +497,80 @@ extension _SftpScreenBatchActions on _SftpScreenState {
       _logBatch('download', report);
       if (!mounted) return;
       if (downloaded.isEmpty) {
+        finishActiveBatch();
         _reportBatch(report, title: 'Download results', pastVerb: 'Downloaded');
         return;
       }
+      // Keep a non-cancellable Saving lock active across the picker and any
+      // SAF/disk writes so another batch cannot start and Back waits for it.
+      final saveProgress =
+          SftpBatchProgress(
+            verb: 'Saving',
+            total: 1,
+            cancellable: false,
+            indeterminate: true,
+          )..start(
+            0,
+            downloaded.length == 1
+                ? downloaded.single.displayName
+                : '${downloaded.length} files',
+          );
+      activeProgress = saveProgress;
+      _beginBatch(saveProgress);
+      WidgetsBinding.instance.addPostFrameCallback(
+        (_) => downloadProgress.dispose(),
+      );
       // One file gets the same save dialog or share sheet as a download
       // from the file's own menu.
-      final exported = downloaded.length == 1
-          ? await _exportLocalFile(
-              context,
-              file: downloaded.single.$1,
-              fileName: downloaded.single.$2,
-            )
-          : await _exportLocalFiles([for (final (file, _) in downloaded) file]);
+      final _LocalFileExport exported;
+      final Map<int, String> exportFailureDetails;
+      if (downloaded.length == 1) {
+        exported = await _exportLocalFile(
+          context,
+          file: downloaded.single.file,
+          fileName: downloaded.single.displayName,
+        );
+        exportFailureDetails = const {};
+      } else {
+        final multiExport = await _exportLocalFiles([
+          for (final entry in downloaded) entry.file,
+        ]);
+        exported = multiExport.outcome;
+        exportFailureDetails = {
+          for (final entry in multiExport.failureDetails.entries)
+            downloaded[entry.key].index: entry.value,
+        };
+      }
       keepStaging = exported == _LocalFileExport.shared;
       if (exported == _LocalFileExport.cancelled) return;
-      if (report.allDone) {
+      final finalReport = exportFailureDetails.isEmpty
+          ? report
+          : SftpBatchReport(
+              [
+                for (final (index, item) in report.results.indexed)
+                  if (exportFailureDetails[index] case final detail?)
+                    SftpBatchItemResult(
+                      item.name,
+                      SftpBatchOutcome.failed,
+                      detail: detail,
+                    )
+                  else
+                    item,
+              ],
+              firstError: report.firstError,
+              cancelled: report.cancelled,
+            );
+      if (exportFailureDetails.isNotEmpty) {
+        DiagnosticsLogService.instance.warning(
+          'sftp.batch',
+          'batch_export_partial_failure',
+          fields: {
+            'failedCount': exportFailureDetails.length,
+            'savedCount': downloaded.length - exportFailureDetails.length,
+          },
+        );
+      }
+      if (finalReport.allDone) {
         unawaited(
           telemetryService.logSftpTransferCompleted(
             direction: 'download',
@@ -510,11 +580,12 @@ extension _SftpScreenBatchActions on _SftpScreenState {
           ),
         );
       }
+      finishActiveBatch();
       _reportBatch(
-        report,
+        finalReport,
         title: 'Download results',
         pastVerb: 'Downloaded',
-        message: files.length == 1 && report.allDone
+        message: files.length == 1 && finalReport.allDone
             ? 'Downloaded "${files.single.displayName}"'
             : null,
       );
@@ -526,6 +597,7 @@ extension _SftpScreenBatchActions on _SftpScreenState {
         error: error,
       );
     } finally {
+      finishActiveBatch();
       if (!keepStaging && staging != null) {
         try {
           await staging.delete(recursive: true);
@@ -539,7 +611,8 @@ extension _SftpScreenBatchActions on _SftpScreenState {
   /// Hands several downloaded files to the user: the share sheet on iOS
   /// (where Save to Files is a share target), or a chosen folder in Files on
   /// Android and on desktops, where existing files are never replaced.
-  Future<_LocalFileExport> _exportLocalFiles(List<File> files) async {
+  Future<({_LocalFileExport outcome, Map<int, String> failureDetails})>
+  _exportLocalFiles(List<File> files) async {
     if (Theme.of(context).platform == TargetPlatform.iOS) {
       final box = context.findRenderObject() as RenderBox?;
       final result = await SharePlus.instance.share(
@@ -557,41 +630,57 @@ extension _SftpScreenBatchActions on _SftpScreenState {
               : null,
         ),
       );
-      return result.status == ShareResultStatus.dismissed
-          ? _LocalFileExport.cancelled
-          : _LocalFileExport.shared;
+      return (
+        outcome: result.status == ShareResultStatus.dismissed
+            ? _LocalFileExport.cancelled
+            : _LocalFileExport.shared,
+        failureDetails: const <int, String>{},
+      );
     }
     final safExportService = ref.read(androidSafExportServiceProvider);
     final directoryUri = await FilePicker.pickDirectory(
       dialogTitle: 'Save ${files.length} files',
     );
-    if (directoryUri == null) return _LocalFileExport.cancelled;
+    if (directoryUri == null) {
+      return (
+        outcome: _LocalFileExport.cancelled,
+        failureDetails: const <int, String>{},
+      );
+    }
     if (directoryUri.scheme == 'content') {
-      await safExportService.copyFilesToTree(
+      final outcomes = await safExportService.copyFilesToTree(
         treeUri: directoryUri,
         files: files,
       );
-      return _LocalFileExport.saved;
+      final failures = <int, String>{
+        for (final (index, result) in outcomes.indexed)
+          if (!result.saved)
+            index: result.errorCode == 'permission_denied'
+                ? 'Permission denied'
+                : 'Could not save it on this device',
+      };
+      return (outcome: _LocalFileExport.saved, failureDetails: failures);
     }
     final directory = directoryUri.toFilePath();
-    for (final file in files) {
-      final target = reserveLocalExportPath(
-        directory,
-        path.basename(file.path),
-      );
+    final failures = <int, String>{};
+    for (final (index, file) in files.indexed) {
+      String? target;
       try {
+        target = reserveLocalExportPath(directory, path.basename(file.path));
         await file.copy(target);
-      } on Object {
+      } on FileSystemException {
         // Leave no empty or partial file behind under the reserved name.
-        try {
-          await File(target).delete();
-        } on FileSystemException {
-          // Already gone.
+        if (target != null) {
+          try {
+            await File(target).delete();
+          } on FileSystemException {
+            // Already gone.
+          }
         }
-        rethrow;
+        failures[index] = 'Could not save it on this device';
       }
     }
-    return _LocalFileExport.saved;
+    return (outcome: _LocalFileExport.saved, failureDetails: failures);
   }
 
   /// Whether "Extract here" applies to [file] on this host.

@@ -205,6 +205,7 @@ class _Picker extends FilePickerPlatform {
     String? initialDirectory,
     List<String>? allowedExtensions,
     Function(FilePickerStatus)? onFileSaving,
+    DarwinOptions darwinOptions = const DarwinOptions(),
     WindowsOptions windowsOptions = const WindowsOptions(),
     LinuxOptions linuxOptions = const LinuxOptions(),
     WebOptions webOptions = const WebOptions(),
@@ -221,6 +222,7 @@ class _Picker extends FilePickerPlatform {
     String? dialogTitle,
     String? initialDirectory,
     Function(FilePickerStatus)? onFileSaving,
+    DarwinOptions darwinOptions = const DarwinOptions(),
     WindowsOptions windowsOptions = const WindowsOptions(),
     LinuxOptions linuxOptions = const LinuxOptions(),
     WebOptions webOptions = const WebOptions(),
@@ -872,7 +874,9 @@ void main() {
           final fileName = map['fileName']! as String;
           exportedFiles.add((fileName, File(sourcePath).readAsStringSync()));
         }
-        return null;
+        return [
+          for (var i = 0; i < exportedFiles.length; i++) {'saved': true},
+        ];
       });
       addTearDown(() {
         messenger
@@ -1068,6 +1072,90 @@ void main() {
       expect(picker.streamSavedNames, ['archive.tar.gz']);
       expect(picker.streamSavedLengths, [largeSize]);
       expect(find.text('Downloaded "archive.tar.gz"'), findsOneWidget);
+      expect(temp.listSync(), isEmpty);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'android multi-file download reports partial SAF failures and keeps batch lock while saving',
+    (tester) async {
+      final temp = Directory.systemTemp.createTempSync('sftp-android-partial-');
+      addTearDown(() => temp.deleteSync(recursive: true));
+      const pathProvider = MethodChannel('plugins.flutter.io/path_provider');
+      const safExport = MethodChannel('xyz.depollsoft.monkeyssh/saf_export');
+      final picker = _Picker()
+        ..directoryUri = Uri.parse(
+          'content://com.android.externalstorage.documents/tree/primary%3ADocuments',
+        );
+      _usePicker(picker);
+      final safStarted = Completer<void>();
+      final safGate = Completer<void>();
+      final messenger = tester.binding.defaultBinaryMessenger
+        ..setMockMethodCallHandler(pathProvider, (_) async => temp.path)
+        ..setMockMethodCallHandler(safExport, (call) async {
+          if (!safStarted.isCompleted) safStarted.complete();
+          await safGate.future;
+          return [
+            {'saved': true},
+            {'saved': false, 'errorCode': 'write_failed'},
+          ];
+        });
+      addTearDown(() {
+        messenger
+          ..setMockMethodCallHandler(pathProvider, null)
+          ..setMockMethodCallHandler(safExport, null);
+      });
+      final sftp = _HostSftp(files: {'$_home/a.txt': 1, '$_home/b.txt': 2});
+      final transfers = _TransferService();
+      await _pumpBrowser(
+        tester,
+        _container(sftp, store: MemorySftpBrowserViewStore(), files: transfers),
+      );
+
+      await _selectFiles(tester, ['a.txt', 'b.txt']);
+      await tester.runAsync(() async {
+        await tester.tap(_barAction('Download'));
+        for (var i = 0; i < 200 && !safStarted.isCompleted; i++) {
+          await tester.pump();
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
+        await tester.pump();
+      });
+      expect(safStarted.isCompleted, isTrue);
+
+      // The batch lock stays active with a non-cancellable Saving bar while
+      // SAF copies are still running.
+      expect(find.text('saving'), findsOneWidget);
+      expect(_barAction('Download'), findsNothing);
+      expect(_barAction('Delete'), findsNothing);
+      expect(find.text('Cancel'), findsNothing);
+
+      await tester.runAsync(() async {
+        safGate.complete();
+        for (var i = 0; i < 200; i++) {
+          await tester.pump();
+          if (find.text('Download results').evaluate().isNotEmpty) break;
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
+      });
+      await tester.pumpAndSettle();
+
+      expect(find.text('Download results'), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byType(AlertDialog),
+          matching: find.text('Done'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byType(AlertDialog),
+          matching: find.text('Failed: Could not save it on this device'),
+        ),
+        findsOneWidget,
+      );
       expect(temp.listSync(), isEmpty);
       await tester.pumpWidget(const SizedBox.shrink());
     },
