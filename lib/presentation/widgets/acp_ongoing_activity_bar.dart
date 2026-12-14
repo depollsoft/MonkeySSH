@@ -91,7 +91,7 @@ class AcpDebouncedOngoingActivity extends StatefulWidget {
   /// Current ongoing activity items.
   final List<AcpOngoingItem> items;
 
-  /// Retained child conversations.
+  /// Active child conversations.
   final List<AcpSubagentTranscriptEntry> agents;
 
   /// Current session task board.
@@ -673,7 +673,7 @@ class AcpOngoingActivityList extends StatefulWidget {
     super.key,
   });
 
-  /// Retained child conversations, including finished work.
+  /// Active child conversations.
   final List<AcpSubagentTranscriptEntry> agents;
 
   /// Optional per-child task progress counters (`done/total`) shown inline on
@@ -1881,7 +1881,7 @@ class AcpOngoingActivityBar extends StatefulWidget {
     super.key,
   });
 
-  /// Retained child conversations, including finished work.
+  /// Active child conversations.
   final List<AcpSubagentTranscriptEntry> agents;
 
   /// Current session task board.

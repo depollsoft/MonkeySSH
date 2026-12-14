@@ -58,6 +58,7 @@ import 'package:monkeyssh/presentation/controllers/system_keyboard_visibility_co
 import 'package:monkeyssh/presentation/models/acp_ongoing_activity.dart';
 import 'package:monkeyssh/presentation/models/acp_timeline_mapper.dart';
 import 'package:monkeyssh/presentation/screens/agent_chat_screen.dart';
+import 'package:monkeyssh/presentation/widgets/acp_agent_work_sheet.dart';
 import 'package:monkeyssh/presentation/widgets/acp_auth_method_sheet.dart';
 import 'package:monkeyssh/presentation/widgets/acp_chat_typography.dart';
 import 'package:monkeyssh/presentation/widgets/acp_composer.dart';
@@ -922,6 +923,10 @@ void main() {
         matching: find.text('Watch CI'),
       );
       expect(panelWatch, findsOneWidget);
+      expect(
+        find.descendant(of: panel, matching: find.text('Old monitor')),
+        findsNothing,
+      );
       final panelAgent = find.descendant(
         of: panel,
         matching: find.text('Reconnect review'),
@@ -1007,15 +1012,10 @@ void main() {
       await settleLayout();
       expect(find.text('Review complete'), findsNothing);
       expect(find.text('Watch CI'), findsNothing);
-      await tester.tap(find.text('1 subagent'));
-      await settleLayout();
-      expect(
-        find.descendant(of: panel, matching: find.text('Old monitor')),
-        findsNothing,
-      );
-      await tester.tap(
-        find.descendant(of: panel, matching: find.text('Reconnect review')),
-      );
+      // Once idle with no active tools, the subagent leaves the ongoing
+      // activity list and remains openable from its inline row in chat.
+      expect(panel, findsNothing);
+      await tester.tap(find.text('Reconnect review'));
       await settleLayout();
       expect(find.text('Copilot CLI · '), findsOneWidget);
       expect(
@@ -1264,6 +1264,145 @@ void main() {
     expect(find.text('Codex · '), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets(
+    'handed-off subagents leave the ongoing subagent list when idle and stay '
+    'openable inline in chat',
+    (tester) async {
+      FluttyTheme.debugUseSystemFonts = true;
+      addTearDown(() => FluttyTheme.debugUseSystemFonts = false);
+      final key = fakeAcpKey();
+      final actions = AcpChatActionsController();
+      addTearDown(actions.dispose);
+      final timeline = AcpTimelineBuilder();
+      void add(Map<String, Object?> update, [String? child]) {
+        timeline.apply(
+          AcpSessionUpdate.fromJson(update),
+          childSessionId: child,
+        );
+      }
+
+      add({
+        'sessionUpdate': 'subagent_update',
+        'sessionId': 'handoff-12345678-t1',
+        'title': 'Codex · Review calc.py',
+        'description': 'Security review',
+        '_meta': {
+          'monkeyssh': {
+            'agent': 'Codex',
+            'agentId': 'codex',
+            'providerId': AcpBuiltinProviderIds.codex,
+            'model': 'GPT-5.4',
+          },
+        },
+      });
+      add({
+        'sessionUpdate': 'agent_message_chunk',
+        'content': {'type': 'text', 'text': 'Checked arithmetic overflow.'},
+      }, 'handoff-12345678-t1');
+
+      final runningSession =
+          fakeAcpSession(key: key, timeline: timeline.snapshot()).copyWith(
+            childStates: const {
+              'handoff-12345678-t1': (
+                status: 'running',
+                title: 'Codex · Review calc.py',
+                description: 'Security review',
+                canCancel: true,
+                stopping: false,
+              ),
+            },
+          );
+      final manager = FakeAcpSessionManager(sessions: [runningSession]);
+      addTearDown(manager.dispose);
+
+      await tester.pumpWidget(
+        _wrap(
+          manager,
+          size: const Size(427, 800),
+          embedded: true,
+          connectOnMount: false,
+          chatActions: actions,
+          hostsActivityInBottomBar: true,
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+
+      // While running, the handoff subagent appears in the bottom-bar activity
+      // chip and work sheet as well as inline in chat.
+      final runningChip = actions.activityChip.value;
+      expect(runningChip, isNotNull);
+      expect(runningChip!.label, '1 subagent · 1 running');
+
+      runningChip.onTap();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.byType(AcpAgentWorkSheet), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byType(AcpAgentWorkSheet),
+          matching: find.text('Review calc.py'),
+        ),
+        findsOneWidget,
+      );
+
+      // Once the handoff finishes and transitions to idle, it drops out of the
+      // open work sheet and clears the bottom-bar activity chip.
+      final idleSession = runningSession.copyWith(
+        childStates: const {
+          'handoff-12345678-t1': (
+            status: 'idle',
+            title: 'Codex · Review calc.py',
+            description: 'Security review',
+            canCancel: false,
+            stopping: false,
+          ),
+        },
+      );
+      manager.emit(AcpSessionManagerState(sessions: [idleSession]));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+
+      expect(actions.activityChip.value, isNull);
+      expect(
+        find.descendant(
+          of: find.byType(AcpAgentWorkSheet),
+          matching: find.text('No ongoing activity'),
+        ),
+        findsOneWidget,
+      );
+
+      // Close the sheet and open the finished handoff from its inline row in
+      // the chat transcript.
+      Navigator.of(tester.element(find.byType(AcpAgentWorkSheet))).pop();
+      await tester.pumpAndSettle();
+
+      expect(find.text('Review calc.py'), findsOneWidget);
+      await tester.tap(find.text('Review calc.py'));
+      await tester.pumpAndSettle();
+      expect(find.text('Codex · GPT-5.4 · '), findsOneWidget);
+      expect(
+        find.descendant(of: find.byType(AppBar), matching: find.text('Idle')),
+        findsOneWidget,
+      );
+      expect(find.text('Checked arithmetic overflow.'), findsOneWidget);
+
+      // Returning to chat and starting a follow-up turn brings the handoff
+      // subagent back into the live subagent list until it finishes again.
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      manager.emit(AcpSessionManagerState(sessions: [runningSession]));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(actions.activityChip.value?.label, '1 subagent · 1 running');
+
+      manager.emit(AcpSessionManagerState(sessions: [idleSession]));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(actions.activityChip.value, isNull);
+      expect(tester.takeException(), isNull);
+    },
+  );
 
   testWidgets('subagent windows display their prompt as the first message for '
       'both RFD session_message and Copilot task subagents', (tester) async {
@@ -1849,7 +1988,8 @@ void main() {
       await tester.pageBack();
       await tester.pumpAndSettle();
       expect(find.byType(AcpComposer), findsOneWidget);
-      expect(find.text('2 subagents'), findsOneWidget);
+      expect(find.byType(AcpOngoingActivityBar), findsNothing);
+      expect(find.text('Scout'), findsOneWidget);
 
       await tester.tap(findTooltip('Search chat'));
       await tester.pumpAndSettle();

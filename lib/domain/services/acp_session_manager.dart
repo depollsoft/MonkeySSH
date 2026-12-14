@@ -10573,9 +10573,19 @@ class _SessionController {
           nextChildUsages = Map<String, AcpTokenUsage>.of(_state.childUsages)
             ..remove(child);
         }
+        Map<String, AcpLiveTool>? nextLiveTools;
+        if (hasStateField &&
+            status == 'idle' &&
+            _state.liveTools.values.any((tool) => tool.sessionId == child)) {
+          nextLiveTools = {
+            for (final entry in _state.liveTools.entries)
+              if (entry.value.sessionId != child) entry.key: entry.value,
+          };
+        }
         _state = _state.copyWith(
           childStates: nextChildStates,
           childUsages: nextChildUsages,
+          liveTools: nextLiveTools,
         );
       }
       if (!historical && fields.containsKey('cwd')) {

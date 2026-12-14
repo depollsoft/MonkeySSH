@@ -3600,11 +3600,15 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                       _timelineMapperCache.map(session),
                       _inlineTerminals.sessionsFor(_key),
                     );
-              final agents = acpSessionSubagents(session, entries);
               final items = acpOngoingActivity(
                 session,
                 entries,
                 manager.runningTerminals(session.key),
+              );
+              final agents = acpOngoingSubagents(
+                session,
+                entries,
+                items: items,
               );
               final board = acpTaskBoard(session, entries);
               final turnActive =
@@ -3680,12 +3684,12 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     final hostedInBottomBar =
         widget.hostsActivityInBottomBar && widget.chatActions != null;
     Widget buildBar() {
-      final agents = acpSessionSubagents(session, entries);
       final items = acpOngoingActivity(
         session,
         entries,
         manager.runningTerminals(session.key),
       );
+      final agents = acpOngoingSubagents(session, entries, items: items);
       final board = acpTaskBoard(session, entries);
       final turnActive =
           session.promptStatus != AcpPromptStatus.idle || session.hasActiveWork;
