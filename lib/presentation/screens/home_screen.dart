@@ -1715,6 +1715,12 @@ class _HostRow extends ConsumerWidget {
     final terminalThemeSettings = ref.read(terminalThemeSettingsProvider);
     final terminalThemes =
         ref.read(allTerminalThemesProvider).asData?.value ?? TerminalThemes.all;
+    final monetizationState =
+        ref.read(monetizationStateProvider).asData?.value ??
+        ref.read(monetizationServiceProvider).currentState;
+    final hasHostThemeAccess = monetizationState.allowsFeature(
+      MonetizationFeature.hostSpecificThemes,
+    );
     final selection = await showModalBottomSheet<String>(
       context: context,
       builder: (context) => SafeArea(
@@ -1748,19 +1754,19 @@ class _HostRow extends ConsumerWidget {
             final subtitle = createdAt == null
                 ? endpoint
                 : '$endpoint\nOpened ${createdAt.hour.toString().padLeft(2, '0')}:${createdAt.minute.toString().padLeft(2, '0')}';
-            final terminalTheme =
-                connection?.terminalTheme ??
-                resolveConnectionPreviewTheme(
-                  brightness: Theme.of(context).brightness,
-                  themeSettings: terminalThemeSettings,
-                  availableThemes: terminalThemes,
-                  lightThemeId:
-                      connection?.terminalThemeLightId ??
-                      host.terminalThemeLightId,
-                  darkThemeId:
-                      connection?.terminalThemeDarkId ??
-                      host.terminalThemeDarkId,
-                );
+            final terminalTheme = resolveConnectionPreviewTheme(
+              brightness: Theme.of(context).brightness,
+              themeSettings: terminalThemeSettings,
+              availableThemes: terminalThemes,
+              lightThemeId:
+                  connection?.terminalThemeLightId ??
+                  (hasHostThemeAccess ? host.terminalThemeLightId : null),
+              darkThemeId:
+                  connection?.terminalThemeDarkId ??
+                  (hasHostThemeAccess ? host.terminalThemeDarkId : null),
+              activeTerminalTheme: connection?.terminalTheme,
+              terminalColorOverrides: connection?.terminalColorOverrides,
+            );
             return ListTile(
               contentPadding: const EdgeInsets.symmetric(
                 horizontal: 16,

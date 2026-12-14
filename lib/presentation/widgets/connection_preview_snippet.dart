@@ -10,6 +10,7 @@ import '../../domain/models/terminal_theme.dart';
 import '../../domain/models/terminal_themes.dart';
 import '../../domain/services/settings_service.dart';
 import '../../domain/services/ssh_service.dart';
+import '../../domain/services/terminal_osc_color_overrides.dart';
 import 'monkey_terminal_view.dart';
 
 /// Called once per styled-preview fitting search for measurement tests.
@@ -62,17 +63,32 @@ TerminalThemeData resolveConnectionPreviewTheme({
   required Iterable<TerminalThemeData> availableThemes,
   String? lightThemeId,
   String? darkThemeId,
+  TerminalThemeData? activeTerminalTheme,
+  TerminalOscColorOverridesSnapshot? terminalColorOverrides,
 }) {
   final isDark = brightness == Brightness.dark;
   final preferredThemeId = isDark
       ? darkThemeId ?? themeSettings.darkThemeId
       : lightThemeId ?? themeSettings.lightThemeId;
 
-  return TerminalThemes.resolveById(
-    brightness: brightness,
-    themeId: preferredThemeId,
+  final matchedTheme = TerminalThemes.getById(
+    preferredThemeId,
     additionalThemes: availableThemes,
   );
+  final TerminalThemeData baseTheme;
+  if (matchedTheme != null) {
+    baseTheme = matchedTheme;
+  } else if (activeTerminalTheme != null &&
+      activeTerminalTheme.id == preferredThemeId) {
+    baseTheme = activeTerminalTheme;
+  } else {
+    baseTheme = TerminalThemes.defaultThemeForBrightness(brightness);
+  }
+
+  if (terminalColorOverrides != null) {
+    return terminalColorOverrides.applyTo(baseTheme);
+  }
+  return baseTheme;
 }
 
 /// Fallback status text for a connection preview with no terminal output yet.
@@ -110,6 +126,7 @@ ConnectionPreviewStackEntry buildConnectionPreviewStackEntry({
   TerminalPreviewSnapshot? previewSnapshot,
   AcpNativePreviewSnapshot? nativeAcpPreviewSnapshot,
   TerminalThemeData? activeTerminalTheme,
+  TerminalOscColorOverridesSnapshot? terminalColorOverrides,
   String? sessionTitle,
   String? windowTitle,
   String? iconName,
@@ -155,15 +172,15 @@ ConnectionPreviewStackEntry buildConnectionPreviewStackEntry({
     previewSnapshot: previewSnapshot,
     nativeAcpPreviewSnapshot: nativeAcpPreviewSnapshot,
     metadata: metadataSegments.isEmpty ? null : metadataSegments.join(' • '),
-    terminalTheme:
-        activeTerminalTheme ??
-        resolveConnectionPreviewTheme(
-          brightness: brightness,
-          themeSettings: themeSettings,
-          availableThemes: availableThemes,
-          lightThemeId: connectionLightThemeId ?? hostLightThemeId,
-          darkThemeId: connectionDarkThemeId ?? hostDarkThemeId,
-        ),
+    terminalTheme: resolveConnectionPreviewTheme(
+      brightness: brightness,
+      themeSettings: themeSettings,
+      availableThemes: availableThemes,
+      lightThemeId: connectionLightThemeId ?? hostLightThemeId,
+      darkThemeId: connectionDarkThemeId ?? hostDarkThemeId,
+      activeTerminalTheme: activeTerminalTheme,
+      terminalColorOverrides: terminalColorOverrides,
+    ),
   );
 }
 
@@ -304,6 +321,7 @@ class ConnectionPreviewSnippet extends StatelessWidget {
                   )
                 : _NativeAcpConnectionPreview(
                     snapshot: nativeAcpPreviewSnapshot!,
+                    terminalTheme: previewTheme,
                   ),
           ),
         ],
@@ -557,6 +575,7 @@ class _ConnectionPreviewStackCard extends StatelessWidget {
                       )
                     : _NativeAcpConnectionPreview(
                         snapshot: entry.nativeAcpPreviewSnapshot!,
+                        terminalTheme: previewTheme,
                       ),
               ),
             ),
@@ -587,15 +606,27 @@ class _ConnectionPreviewStackCard extends StatelessWidget {
 }
 
 class _NativeAcpConnectionPreview extends StatelessWidget {
-  const _NativeAcpConnectionPreview({required this.snapshot});
+  const _NativeAcpConnectionPreview({
+    required this.snapshot,
+    this.terminalTheme,
+  });
 
   final AcpNativePreviewSnapshot snapshot;
+  final TerminalThemeData? terminalTheme;
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    return Column(
+    final previewTheme = terminalTheme;
+    final effectiveTheme = previewTheme == null
+        ? Theme.of(context)
+        : FluttyTheme.fromTerminalTheme(
+            previewTheme,
+            brightness: previewTheme.isDark
+                ? Brightness.dark
+                : Brightness.light,
+          );
+    final scheme = effectiveTheme.colorScheme;
+    final content = Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -669,6 +700,10 @@ class _NativeAcpConnectionPreview extends StatelessWidget {
         ],
       ],
     );
+    if (previewTheme == null) {
+      return content;
+    }
+    return Theme(data: effectiveTheme, child: content);
   }
 }
 

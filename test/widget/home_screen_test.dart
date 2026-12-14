@@ -13,6 +13,7 @@ import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/data/repositories/snippet_repository.dart';
+import 'package:monkeyssh/domain/models/acp_native_preview.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/models/agent_worktree.dart';
 import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
@@ -392,6 +393,7 @@ ActiveConnection _buildActiveConnection({
   SshConnectionState state = SshConnectionState.connected,
   String? preview,
   TerminalPreviewSnapshot? previewSnapshot,
+  AcpNativePreviewSnapshot? nativeAcpPreviewSnapshot,
   TerminalThemeData? terminalTheme,
   String? sessionTitle,
   String? windowTitle,
@@ -410,6 +412,7 @@ ActiveConnection _buildActiveConnection({
   ),
   preview: preview,
   previewSnapshot: previewSnapshot,
+  nativeAcpPreviewSnapshot: nativeAcpPreviewSnapshot,
   terminalTheme: terminalTheme,
   sessionTitle: sessionTitle,
   windowTitle: windowTitle,
@@ -4389,6 +4392,168 @@ void main() {
 
         // Both hosts should now show a connection count badge.
         expect(find.text('1'), findsNWidgets(2));
+      },
+    );
+
+    testWidgets(
+      'host, connections, and chooser previews switch immediately between light and dark mode',
+      (tester) async {
+        final db = AppDatabase.forTesting(NativeDatabase.memory());
+        addTearDown(db.close);
+
+        // Both connections still carry stale themes from the opposite mode,
+        // as happens after switching appearance without re-entering them.
+        final sessionsNotifier = _MutableActiveSessionsNotifier(
+          initialConnections: [
+            _buildActiveConnection(
+              connectionId: 1,
+              hostId: 1,
+              preview: 'ready',
+              previewSnapshot: _buildStyledPreviewSnapshot(),
+              terminalTheme: TerminalThemes.defaultLightTheme,
+            ),
+            _buildActiveConnection(
+              connectionId: 2,
+              hostId: 1,
+              preview: 'native output',
+              nativeAcpPreviewSnapshot: AcpNativePreviewSnapshot(
+                lines: const [
+                  AcpNativePreviewLine(
+                    kind: AcpNativePreviewKind.agent,
+                    text: 'Native preview line',
+                  ),
+                ],
+              ),
+              terminalTheme: TerminalThemes.defaultLightTheme,
+            ),
+          ],
+        );
+
+        Widget buildApp({
+          required ThemeMode themeMode,
+          required HomeScreenTab initialTab,
+        }) => buildMobileHomeScreen(
+          db: db,
+          overrides: [
+            activeSessionsProvider.overrideWith(() => sessionsNotifier),
+            allHostsProvider.overrideWith(
+              (ref) => Stream.value([
+                _buildHost(id: 1, label: 'Alpha', sortOrder: 0),
+              ]),
+            ),
+          ],
+          child: MaterialApp(
+            theme: FluttyTheme.light,
+            darkTheme: FluttyTheme.dark,
+            themeMode: themeMode,
+            home: HomeScreen(initialTab: initialTab),
+          ),
+        );
+
+        List<Color?> previewCardBackgrounds() => tester
+            .widgetList<Container>(
+              find.descendant(
+                of: find.byType(ConnectionPreviewStack),
+                matching: find.byType(Container),
+              ),
+            )
+            .map((container) => container.decoration)
+            .whereType<BoxDecoration>()
+            .map((decoration) => decoration.color)
+            .where((color) => color != null)
+            .toList(growable: false);
+
+        // 1. Hosts tab: start in light mode, then switch to dark mode.
+        await tester.pumpWidget(
+          buildApp(themeMode: ThemeMode.light, initialTab: HomeScreenTab.hosts),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(
+          previewCardBackgrounds(),
+          everyElement(TerminalThemes.defaultLightTheme.background),
+        );
+
+        await tester.pumpWidget(
+          buildApp(themeMode: ThemeMode.dark, initialTab: HomeScreenTab.hosts),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          previewCardBackgrounds(),
+          everyElement(TerminalThemes.defaultDarkTheme.background),
+        );
+
+        // 2. Multi-connection chooser sheet from Hosts tab in dark mode.
+        await tester.tap(find.text('Alpha'));
+        await tester.pumpAndSettle();
+        final sheetBackgrounds = tester
+            .widgetList<Container>(
+              find.descendant(
+                of: find.byType(ConnectionPreviewSnippet),
+                matching: find.byType(Container),
+              ),
+            )
+            .map((container) => container.decoration)
+            .whereType<BoxDecoration>()
+            .map((decoration) => decoration.color)
+            .where((color) => color != null)
+            .toList(growable: false);
+        expect(sheetBackgrounds, hasLength(2));
+        expect(
+          sheetBackgrounds,
+          everyElement(TerminalThemes.defaultDarkTheme.background),
+        );
+        await tester.tapAt(const Offset(10, 10));
+        await tester.pumpAndSettle();
+
+        // 3. Connections tab: dark mode, then switch back to light mode even
+        // when connections carry a stale dark theme.
+        sessionsNotifier.setActiveConnections([
+          _buildActiveConnection(
+            connectionId: 1,
+            hostId: 1,
+            preview: 'ready',
+            previewSnapshot: _buildStyledPreviewSnapshot(),
+            terminalTheme: TerminalThemes.defaultDarkTheme,
+          ),
+          _buildActiveConnection(
+            connectionId: 2,
+            hostId: 1,
+            preview: 'native output',
+            nativeAcpPreviewSnapshot: AcpNativePreviewSnapshot(
+              lines: const [
+                AcpNativePreviewLine(
+                  kind: AcpNativePreviewKind.agent,
+                  text: 'Native preview line',
+                ),
+              ],
+            ),
+            terminalTheme: TerminalThemes.defaultDarkTheme,
+          ),
+        ]);
+        await tester.pumpWidget(
+          buildApp(
+            themeMode: ThemeMode.dark,
+            initialTab: HomeScreenTab.connections,
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          previewCardBackgrounds(),
+          everyElement(TerminalThemes.defaultDarkTheme.background),
+        );
+
+        await tester.pumpWidget(
+          buildApp(
+            themeMode: ThemeMode.light,
+            initialTab: HomeScreenTab.connections,
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          previewCardBackgrounds(),
+          everyElement(TerminalThemes.defaultLightTheme.background),
+        );
       },
     );
   });

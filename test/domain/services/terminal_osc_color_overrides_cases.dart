@@ -143,5 +143,42 @@ void registerTerminalOscColorOverridesTests() {
         changed: false,
       ));
     });
+
+    test('snapshots active overrides as immutable value-equal objects', () {
+      final overrides = TerminalOscColorOverrides();
+      expect(overrides.snapshot(), isNull);
+
+      overrides
+        ..handle('11', const ['#112233'])
+        ..handle('4', const ['1', '#abcdef']);
+      final first = overrides.snapshot();
+      final second = overrides.snapshot();
+      expect(first, isNotNull);
+      expect(identical(first, second), isTrue);
+
+      final other = TerminalOscColorOverrides()
+        ..handle('4', const ['1', '#abcdef'])
+        ..handle('11', const ['#112233']);
+      expect(first, other.snapshot());
+      expect(first.hashCode, other.snapshot().hashCode);
+
+      final appliedLight = first!.applyTo(TerminalThemes.defaultLightTheme);
+      final appliedDark = first.applyTo(TerminalThemes.defaultDarkTheme);
+      expect(appliedLight.background, const Color(0xFF112233));
+      expect(appliedLight.red, const Color(0xFFABCDEF));
+      expect(
+        appliedLight.foreground,
+        TerminalThemes.defaultLightTheme.foreground,
+      );
+      expect(appliedDark.background, const Color(0xFF112233));
+      expect(appliedDark.red, const Color(0xFFABCDEF));
+      expect(
+        appliedDark.foreground,
+        TerminalThemes.defaultDarkTheme.foreground,
+      );
+
+      overrides.clear();
+      expect(overrides.snapshot(), isNull);
+    });
   });
 }
