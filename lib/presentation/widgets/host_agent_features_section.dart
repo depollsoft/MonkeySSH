@@ -35,6 +35,11 @@ class HostAgentFeaturesSection extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final usesMonkeyMux = sessionKind == HostSessionKind.monkeyMux;
+    const capabilities =
+        'Let agents use MCP to create, read, prompt, and close windows';
+    const scope =
+        'All workspaces on this remote account use the setting from the '
+        'last device or app installation to connect.';
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -48,8 +53,7 @@ class HostAgentFeaturesSection extends StatelessWidget {
         ),
         const SizedBox(height: 6),
         Text(
-          'Controls what coding agents running in this host’s MonkeyMux '
-          'workspace may do on the host.',
+          'Choose what agents can do in MonkeyMux workspaces.',
           style: theme.textTheme.bodySmall?.copyWith(
             color: theme.colorScheme.onSurfaceVariant,
           ),
@@ -80,12 +84,21 @@ class HostAgentFeaturesSection extends StatelessWidget {
           secondary: const Icon(Icons.hub_outlined),
           title: const Text('Workspace orchestrator'),
           subtitle: const Text(
-            'Expose MonkeyMux MCP tools so agents can create, read, prompt, '
-            'and close windows on this host',
+            capabilities,
+            semanticsLabel: '$capabilities. $scope',
           ),
           value: features.agentOrchestrator,
           onChanged: (enabled) =>
               onChanged(features.copyWith(agentOrchestrator: enabled)),
+        ),
+        // Read the full-width note once, after the switch description.
+        ExcludeSemantics(
+          child: Text(
+            scope,
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: theme.colorScheme.onSurfaceVariant,
+            ),
+          ),
         ),
         if (!usesMonkeyMux) ...[
           const SizedBox(height: 12),

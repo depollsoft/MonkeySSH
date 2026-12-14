@@ -925,11 +925,34 @@ void main() {
         await tester.pump();
         expect(tester.widget<SwitchListTile>(orchestrator).value, isFalse);
         expect(
+          find.descendant(
+            of: orchestrator,
+            matching: find.textContaining(
+              'create, read, prompt, and close windows',
+            ),
+          ),
+          findsOneWidget,
+        );
+        const scope =
+            'All workspaces on this remote account use the setting from the '
+            'last device or app installation to connect.';
+        expect(find.text(scope), findsOneWidget);
+        expect(
+          tester.getSemantics(orchestrator).getSemanticsData().label,
+          allOf(
+            startsWith('Workspace orchestrator'),
+            contains('create, read, prompt, and close windows'),
+            endsWith(scope),
+          ),
+        );
+        expect(
           find.byKey(const ValueKey('host-agents-monkeymux-note')),
           findsNothing,
         );
         await tester.tap(orchestrator);
         await tester.pump();
+        expect(tester.widget<SwitchListTile>(orchestrator).value, isTrue);
+        expect(find.text(scope), findsOneWidget);
 
         await _tapBottomSave(tester);
         final inserted = harness.hostRepository.insertedHost!;
