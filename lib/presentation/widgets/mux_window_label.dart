@@ -3,6 +3,13 @@ import 'package:material_ui/material_ui.dart';
 import '../../app/theme.dart';
 import '../../domain/models/terminal_theme.dart' show legibleColor;
 
+/// Shared minimum for a normal row in both window lists. Long names and
+/// large text can still increase the height.
+const muxWindowRowMinHeight = 64.0;
+
+/// Leaves room for a 48 dp action in the standard row.
+const muxWindowRowVerticalPadding = 8.0;
+
 /// A scalable, single-line window number. Give two digits enough space at
 /// large text sizes, and shrink exceptionally long indices as a last resort.
 class MuxWindowNumber extends StatelessWidget {
@@ -77,6 +84,7 @@ class MuxWindowLabel extends StatelessWidget {
     this.subtitle,
     this.status,
     this.progress,
+    this.showPinIndicator = true,
     this.pinKey,
     this.subtitleKey,
     super.key,
@@ -102,6 +110,9 @@ class MuxWindowLabel extends StatelessWidget {
 
   /// Progress supplied by the terminal or agent.
   final Widget? progress;
+
+  /// Reserve the indicator's space while its control is in the leading slot.
+  final bool showPinIndicator;
 
   /// The caller's identity for the pin indicator.
   final Key? pinKey;
@@ -151,18 +162,21 @@ class MuxWindowLabel extends StatelessWidget {
             ),
             if (pinned) ...[
               const SizedBox(width: 5),
-              Icon(
-                Icons.push_pin,
-                key: pinKey,
-                size: 12,
-                color: secondary,
-                semanticLabel: 'Pinned',
-              ),
+              if (!showPinIndicator)
+                const SizedBox.square(dimension: 12)
+              else
+                Icon(
+                  Icons.push_pin,
+                  key: pinKey,
+                  size: 12,
+                  color: secondary,
+                  semanticLabel: 'Pinned',
+                ),
             ],
           ],
         ),
         if (status != null || detail != null) ...[
-          const SizedBox(height: 5),
+          const SizedBox(height: 4),
           if (status == null || detail == null)
             status ?? detail!
           else

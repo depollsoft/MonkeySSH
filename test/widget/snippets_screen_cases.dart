@@ -312,6 +312,51 @@ void registerWidgetSnippetsScreenTests() {
         );
       }
 
+      for (final editing in [false, true]) {
+        testWidgets(
+          '${editing ? 'Edit' : 'Add'} Snippet has one command label and grows with the text',
+          (tester) async {
+            final repository = MockSnippetRepository();
+            when(repository.keyTokensReady).thenAnswer((_) async => true);
+            when(repository.getAllFolders).thenAnswer((_) async => []);
+            when(() => repository.getById(7)).thenAnswer(
+              (_) async => _buildSnippet(id: 7, name: 'Build', sortOrder: 0),
+            );
+            await tester.pumpWidget(
+              ProviderScope(
+                overrides: [
+                  snippetRepositoryProvider.overrideWithValue(repository),
+                ],
+                child: MaterialApp(
+                  home: SnippetEditScreen(snippetId: editing ? 7 : null),
+                ),
+              ),
+            );
+            await tester.pumpAndSettle();
+            final label = find.textContaining(
+              RegExp(r'^command$', caseSensitive: false),
+            );
+            expect(label, findsOneWidget);
+            final field = find.widgetWithText(TextFormField, 'Command');
+            final initialHeight = tester.getSize(field).height;
+            final script = List.generate(
+              8,
+              (index) => 'echo $index',
+            ).join('\n');
+            await tester.enterText(field, script);
+            await tester.pumpAndSettle();
+            expect(label, findsOneWidget);
+            expect(tester.getSize(field).height, greaterThan(initialHeight));
+            final editor = tester.widget<EditableText>(
+              find.descendant(of: field, matching: find.byType(EditableText)),
+            );
+            expect(editor.controller.text, script);
+            expect(editor.maxLines, 6);
+            expect(tester.takeException(), isNull);
+          },
+        );
+      }
+
       testWidgets('full editor updates variable preview as command changes', (
         tester,
       ) async {

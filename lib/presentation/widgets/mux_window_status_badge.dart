@@ -76,6 +76,11 @@ class MuxWindowStatusBadge extends StatelessWidget {
       child: DecoratedBox(
         decoration: BoxDecoration(
           color: background,
+          // The switcher can have the same fill as a neutral badge. Keep
+          // its leading edge visible where it lines up with the title.
+          border: backgroundColor == theme.colorScheme.surfaceContainerHighest
+              ? Border.all(color: foreground.withValues(alpha: 0.22))
+              : null,
           borderRadius: BorderRadius.circular(999),
         ),
         child: Padding(

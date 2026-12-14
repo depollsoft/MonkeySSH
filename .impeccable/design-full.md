@@ -353,6 +353,8 @@ A card groups related work on Raised Slate or white with a 1px outline,
   680px wide. The primary action comes last. When height permits, the
   action row stays above the keyboard. It scrolls with the form in short
   windows so the focused field has room.
+- The snippet editor labels Command once, inside the field. Let the field
+  grow from three lines to six, then scroll longer commands in place.
 
 ### Navigation
 - **Home** keeps Hosts, Connections, Keys and Snippets in order. On phones
@@ -374,10 +376,20 @@ A card groups related work on Raised Slate or white with a 1px outline,
 - **Remote windows** keep the switcher’s order and pinned section. Activity
   changes update status in place. Urgent requests also appear in the waiting
   section. Give the window name up to two lines, then show status with the
-  provider and path. Keep the index, icon and close action in stable columns.
+  provider and path. Use a 64px minimum height for standard rows. In Arrange,
+  swap the agent icon for a pin and Close for a drag handle. Preserve the
+  title width, status, scroll offset and row height. Give hints the space
+  normally occupied by the footer actions.
 - **App bars and tabs** use a flat scaffold-colored bar and left-aligned mono
   title. Selected tabs use the adjusted accent for both text and the
   label-width indicator. Other tabs use Muted Steel.
+
+### Chat alignment
+Fit sent messages to their text and attachments at the trailing margin.
+Start a caption and its image at the same inset. Keep the timestamp inside
+the bubble and keep split messages a consistent width. Clip the transcript
+above the composer. Center Jump to latest in the dock while reading history
+so every visible line stays clear of the control.
 
 ### Requests and approvals
 Hosts can show the first waiting request and a link to the rest. Connections

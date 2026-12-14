@@ -4848,7 +4848,7 @@ void registerTmuxWindowNavigatorTests() {
         );
         final scheme = Theme.of(tester.element(nativeRow)).colorScheme;
         final tile = tester.widget<ListTile>(nativeRow);
-        expect(tile.minTileHeight, greaterThanOrEqualTo(68));
+        expect(tile.minTileHeight, 64);
         expect(tile.visualDensity, VisualDensity.standard);
         final close = find.descendant(
           of: nativeRow,

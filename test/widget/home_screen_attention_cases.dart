@@ -505,7 +505,8 @@ void registerWidgetHomeScreenAttentionTests() {
         final start = tester.getTopLeft(find.text('Task 0')).dy;
         expect(
           tester.getTopLeft(find.text('Task 1')).dy - start,
-          greaterThanOrEqualTo(64),
+          closeTo(64, 1),
+          reason: 'Short windows should use the standard row height.',
         );
         expect(tester.getTopLeft(find.text('Task 9')).dy, greaterThan(start));
         final list = find.byKey(const PageStorageKey('home-connections'));

@@ -1798,7 +1798,6 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
                             theme: theme,
                             windows: windows,
                             arranging: _arranging,
-                            horizontalPadding: 16,
                             rowBuilder: _buildWindowTile,
                             onReorderStart: _reorderCoordinator.onReorderStart,
                             onReorder:
@@ -1817,44 +1816,52 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
                                 ),
                           ),
                         ],
-                        if (!_arranging &&
-                            widget.remoteMuxBackend ==
-                                RemoteMuxBackend.monkeyMux &&
-                            windows.isNotEmpty)
-                          SliverToBoxAdapter(
-                            child: _buildMonkeyMuxShortcutHint(theme),
-                          ),
                         if (widget.remoteMuxBackend ==
                             RemoteMuxBackend.monkeyMux)
                           SliverToBoxAdapter(
+                            key: const ValueKey('mux-navigator-native-rows'),
                             child: _buildNativeAcpSessionSection(theme),
                           ),
-                        if (!_arranging) ...[
-                          const SliverToBoxAdapter(child: Divider(height: 1)),
-                          SliverToBoxAdapter(
-                            child: ListTile(
-                              visualDensity: _tmuxNavigatorDenseVisualDensity,
-                              minTileHeight: 42,
-                              contentPadding: _tmuxNavigatorTilePadding,
-                              horizontalTitleGap: 12,
-                              minLeadingWidth: 20,
-                              leading: Icon(
-                                Icons.add_circle_outline,
-                                color: theme.colorScheme.primary,
-                                size: 18,
-                              ),
-                              title: const Text('New window'),
-                              dense: true,
-                              onTap: () => unawaited(_showNewWindowPicker()),
+                        SliverToBoxAdapter(
+                          key: const ValueKey('mux-navigator-footer'),
+                          child: buildMuxWindowFooter(
+                            theme: theme,
+                            windows: windows,
+                            arranging: _arranging,
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                if (widget.remoteMuxBackend ==
+                                        RemoteMuxBackend.monkeyMux &&
+                                    windows.isNotEmpty)
+                                  _buildMonkeyMuxShortcutHint(theme),
+                                const Divider(height: 1),
+                                ListTile(
+                                  visualDensity:
+                                      _tmuxNavigatorDenseVisualDensity,
+                                  minTileHeight: 42,
+                                  contentPadding: _tmuxNavigatorTilePadding,
+                                  horizontalTitleGap: 12,
+                                  minLeadingWidth: 20,
+                                  leading: Icon(
+                                    Icons.add_circle_outline,
+                                    color: theme.colorScheme.primary,
+                                    size: 18,
+                                  ),
+                                  title: const Text('New window'),
+                                  dense: true,
+                                  onTap: () =>
+                                      unawaited(_showNewWindowPicker()),
+                                ),
+                                const Divider(height: 1),
+                                if (widget.isProUser)
+                                  _buildRecentSessionsSection(theme)
+                                else
+                                  _buildRecentSessionsUpgrade(theme),
+                              ],
                             ),
                           ),
-                          const SliverToBoxAdapter(child: Divider(height: 1)),
-                          SliverToBoxAdapter(
-                            child: widget.isProUser
-                                ? _buildRecentSessionsSection(theme)
-                                : _buildRecentSessionsUpgrade(theme),
-                          ),
-                        ],
+                        ),
                         const SliverToBoxAdapter(child: SizedBox(height: 8)),
                       ],
                     ),
@@ -2853,9 +2860,7 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
   }
 
   @override
-  Widget build(BuildContext context) => LayoutBuilder(builder: _buildRow);
-
-  Widget _buildRow(BuildContext context, BoxConstraints constraints) {
+  Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final p = widget.presentation;
     final orphan = p.window == null;
@@ -2891,7 +2896,6 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
     final fill = p.isActive
         ? scheme.primaryContainer
         : scheme.surfaceContainerHighest;
-    final arrangeControlSize = minTouchTarget;
     final showContextMenu =
         !orphan &&
         !widget.arranging &&
@@ -2907,10 +2911,66 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
                 : AcpMuxWindowFallback.native,
           )
         : TmuxWindowStatusBadge(window: p.window!);
-    Widget? trailing;
+    // Only the controls change in Arrange. The number, title, status and
+    // progress keep their original columns, including at large text sizes.
+    final showPin = widget.arranging && !orphan;
+    final identitySlot = Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        MuxWindowNumber(
+          key: orphan ? ValueKey('$prefix-number-slot-$identity') : null,
+          index: p.index,
+          minimumSize: numberSize,
+          background: !orphan && p.isActive
+              ? theme.colorScheme.primary
+              : surface,
+          foreground: !orphan && p.isActive
+              ? theme.colorScheme.onPrimary
+              : widget.inBar && orphan
+              ? iconColor
+              : secondaryColor,
+        ),
+        SizedBox(width: widget.inBar ? 10 : 12),
+        SizedBox.square(
+          dimension: iconSize,
+          child: showPin
+              ? Icon(
+                  p.isPinned ? Icons.push_pin : Icons.push_pin_outlined,
+                  size: iconSize,
+                  color: p.isPinned
+                      ? scheme.onPrimaryContainer
+                      : secondaryColor,
+                )
+              : p.isNative
+              ? AcpNativeBadgeOverlay(
+                  size: iconSize,
+                  color: iconColor,
+                  badgeKey: ValueKey(badgeKey),
+                  child: icon,
+                )
+              : icon,
+        ),
+      ],
+    );
+    final leading = showPin
+        ? Tooltip(
+            message: p.isPinned ? 'Unpin' : 'Pin to top',
+            child: Semantics(
+              button: true,
+              toggled: p.isPinned,
+              child: InkWell(
+                key: ValueKey('mux-arrange-pin-${p.window!.stableKey}'),
+                onTap: widget.onTogglePin,
+                borderRadius: BorderRadius.circular(8),
+                child: SizedBox(height: minTouchTarget, child: identitySlot),
+              ),
+            ),
+          )
+        : identitySlot;
+    final Widget trailing;
     if (widget.arranging) {
       if (orphan) {
-        trailing = null;
+        trailing = SizedBox.square(dimension: minTouchTarget);
       } else {
         final stableKey = p.window!.stableKey;
         final dragGlyph = Icon(
@@ -2920,45 +2980,14 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
               ? secondaryColor
               : secondaryColor.withAlpha(64),
         );
-        final dragHandle = SizedBox(
+        final dragHandle = SizedBox.square(
           key: ValueKey('mux-arrange-drag-$stableKey'),
-          width: arrangeControlSize,
-          height: arrangeControlSize,
+          dimension: minTouchTarget,
           child: Center(child: dragGlyph),
         );
-        trailing = Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            IconButton(
-              key: ValueKey('mux-arrange-pin-$stableKey'),
-              icon: Container(
-                width: 28,
-                height: 28,
-                decoration: p.isPinned
-                    ? BoxDecoration(
-                        color: theme.colorScheme.surfaceContainerHigh,
-                        borderRadius: BorderRadius.circular(8),
-                      )
-                    : null,
-                alignment: Alignment.center,
-                child: Icon(
-                  p.isPinned ? Icons.push_pin : Icons.push_pin_outlined,
-                  size: 16,
-                  color: p.isPinned
-                      ? theme.colorScheme.onSurface
-                      : secondaryColor,
-                ),
-              ),
-              constraints: BoxConstraints.tightFor(
-                width: arrangeControlSize,
-                height: arrangeControlSize,
-              ),
-              padding: EdgeInsets.zero,
-              tooltip: p.isPinned ? 'Unpin' : 'Pin to top',
-              onPressed: widget.onTogglePin,
-            ),
-            if (widget.reorderIndex != null)
-              ReorderableDragStartListener(
+        trailing = widget.reorderIndex == null
+            ? ExcludeSemantics(child: dragHandle)
+            : ReorderableDragStartListener(
                 index: widget.reorderIndex!,
                 child: MouseRegion(
                   cursor: SystemMouseCursors.grab,
@@ -2970,11 +2999,7 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
                     ),
                   ),
                 ),
-              )
-            else
-              ExcludeSemantics(child: dragHandle),
-          ],
-        );
+              );
       }
     } else {
       trailing = IconButton(
@@ -3006,81 +3031,45 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
         focusNode: rowOwnsFocusNode ? null : _tileFocusNode,
         autofocus: !rowOwnsFocusNode && widget.autofocus,
         visualDensity: VisualDensity.standard,
-        // In Arrange the pin and drag targets replace the status. Keep
-        // enough adjacent rows visible to drag between them on a phone.
-        minVerticalPadding: widget.arranging
-            ? 4
-            : widget.comfortable
-            ? 12
-            : 10,
-        minTileHeight: widget.arranging
-            ? 56
-            : widget.comfortable
-            ? 76
-            : 72,
+        minVerticalPadding:
+            muxWindowRowVerticalPadding + (widget.comfortable ? 2 : 0),
+        minTileHeight: muxWindowRowMinHeight + (widget.comfortable ? 4 : 0),
         titleAlignment: ListTileTitleAlignment.center,
         selected: p.isActive,
         selectedTileColor: scheme.primaryContainer,
         contentPadding: EdgeInsets.only(left: widget.inBar ? 12 : 16, right: 4),
-        horizontalTitleGap: 10,
-        minLeadingWidth: widget.inBar ? 24 : 28,
+        horizontalTitleGap: 8,
+        minLeadingWidth: 48,
 
         shape: orphan
             ? null
             : RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-        leading: MuxWindowNumber(
-          key: orphan ? ValueKey('$prefix-number-slot-$identity') : null,
-          index: p.index,
-          minimumSize: numberSize,
-          background: !orphan && p.isActive
-              ? theme.colorScheme.primary
-              : surface,
-          foreground: !orphan && p.isActive
-              ? theme.colorScheme.onPrimary
-              : widget.inBar && orphan
-              ? iconColor
-              : secondaryColor,
-        ),
-        title: Row(
-          children: [
-            if (p.isNative)
-              AcpNativeBadgeOverlay(
-                size: iconSize,
-                color: iconColor,
-                badgeKey: ValueKey(badgeKey),
-                child: icon,
-              )
-            else
-              icon,
-            const SizedBox(width: 8),
-            Expanded(
-              child: MuxWindowLabel(
-                title: p.title,
-                subtitle: p.subtitle,
-                subtitleKey: !widget.inBar
-                    ? ValueKey('$prefix-subtitle-$identity')
-                    : null,
-                pinned: !widget.arranging && p.isPinned,
-                pinKey: p.window == null
-                    ? null
-                    : ValueKey('$prefix-pin-indicator-${p.window!.stableKey}'),
-                active: p.isActive,
-                background: fill,
-                status: widget.arranging ? null : status,
-                progress: p.progress == null
-                    ? null
-                    : MuxWindowProgressIndicator(
-                        key: ValueKey(progressKey),
-                        progress: p.progress!,
-                        semanticsWindowLabel: orphan
-                            ? 'Native agent window: ${p.title}'
-                            : p.isActive
-                            ? null
-                            : '${widget.inBar ? 'MonkeyMux' : 'Terminal'} window ${p.index}: ${p.title}',
-                      ),
-              ),
-            ),
-          ],
+        leading: leading,
+        title: MuxWindowLabel(
+          title: p.title,
+          subtitle: p.subtitle,
+          subtitleKey: !widget.inBar
+              ? ValueKey('$prefix-subtitle-$identity')
+              : null,
+          pinned: p.isPinned,
+          showPinIndicator: !widget.arranging,
+          pinKey: p.window == null
+              ? null
+              : ValueKey('$prefix-pin-indicator-${p.window!.stableKey}'),
+          active: p.isActive,
+          background: fill,
+          status: status,
+          progress: p.progress == null
+              ? null
+              : MuxWindowProgressIndicator(
+                  key: ValueKey(progressKey),
+                  progress: p.progress!,
+                  semanticsWindowLabel: orphan
+                      ? 'Native agent window: ${p.title}'
+                      : p.isActive
+                      ? null
+                      : '${widget.inBar ? 'MonkeyMux' : 'Terminal'} window ${p.index}: ${p.title}',
+                ),
         ),
         trailing: trailing,
         onTap: widget.arranging ? null : widget.onTap,

@@ -21000,11 +21000,16 @@ void registerTerminalScreenTests({required int partIndex}) {
           // The list scrolls its last rows clear of the home indicator.
           expect(
             tester
-                .widget<SingleChildScrollView>(
-                  find.byKey(const ValueKey('tmux-window-list')),
+                .getSize(
+                  find.descendant(
+                    of: find.byKey(const ValueKey('tmux-window-list')),
+                    matching: find.byKey(
+                      const ValueKey('tmux-window-bottom-inset'),
+                    ),
+                  ),
                 )
-                .padding,
-            const EdgeInsets.only(bottom: 20),
+                .height,
+            20,
           );
           await tester.pump(const Duration(seconds: 3));
         },

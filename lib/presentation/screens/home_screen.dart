@@ -4654,9 +4654,14 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
       onLongPress: onLongPress,
       borderRadius: BorderRadius.circular(8),
       child: ConstrainedBox(
-        constraints: const BoxConstraints(minHeight: 72),
+        constraints: const BoxConstraints(minHeight: muxWindowRowMinHeight),
         child: Padding(
-          padding: const EdgeInsetsDirectional.fromSTEB(6, 10, 0, 10),
+          padding: const EdgeInsetsDirectional.fromSTEB(
+            6,
+            muxWindowRowVerticalPadding,
+            0,
+            muxWindowRowVerticalPadding,
+          ),
           child: Row(
             children: [
               MuxWindowNumber(

@@ -6729,7 +6729,25 @@ void main() {
 
           expect(tester.getRect(newest).bottom, greaterThan(activityRect.top));
           final jumpRect = tester.getRect(findTooltip('Jump to latest'));
+          final inset = tester
+              .widget<AcpMessageThread>(find.byType(AcpMessageThread))
+              .bottomOverlayInset;
+          final viewportBottom = tester
+              .getBottomLeft(find.byType(CustomScrollView))
+              .dy;
+          expect(
+            jumpRect.top,
+            greaterThanOrEqualTo(viewportBottom - inset - .5),
+          );
+          expect(jumpRect.center.dx, closeTo(composerRect.center.dx, .5));
           expect(jumpRect.bottom, lessThanOrEqualTo(activityRect.top));
+          await tester.tap(findTooltip('Jump to latest'));
+          await tester.pumpAndSettle();
+          expect(findTooltip('Jump to latest'), findsNothing);
+          expect(
+            tester.getRect(newest).bottom,
+            lessThanOrEqualTo(activityRect.top),
+          );
         },
       );
     }
@@ -6863,6 +6881,20 @@ void main() {
         // surface, then tap empty space inside the composer surface and verify
         // the hidden tool card does not expand.
         final hiddenTool = find.text('Tool action 24').last;
+        // The gap beside Jump to latest accepts drags but cannot activate
+        // a tool row that was clipped out of the transcript.
+        final jump = tester.getRect(findTooltip('Jump to latest'));
+        position.jumpTo(
+          position.pixels + tester.getCenter(hiddenTool).dy - jump.center.dy,
+        );
+        await tester.pump();
+        final covered = tester.getCenter(hiddenTool);
+        expect(covered.dx, lessThan(jump.left));
+        expect(covered.dy, closeTo(jump.center.dy, 1));
+        await tester.tapAt(covered);
+        await tester.pumpAndSettle();
+        expect(find.text('Hidden tool output 24'), findsNothing);
+
         final hiddenRect = tester.getRect(hiddenTool);
         position.jumpTo(
           (position.pixels + (hiddenRect.center.dy - composerSurface.center.dy))
@@ -7100,10 +7132,13 @@ void main() {
         bool hidden(Finder finder) =>
             tester.semantics.find(finder).flagsCollection.isHidden;
 
-        // Scroll up until the last card sits wholly behind the dock.
-        await tester.drag(
-          find.byType(CustomScrollView),
-          Offset(0, dockTop() + 40 - tester.getRect(card(24)).top),
+        // Leave the tail first, then align the last card just behind the
+        // dock with the Jump to latest control in its measured position.
+        await tester.drag(find.byType(CustomScrollView), const Offset(0, 80));
+        await tester.pumpAndSettle();
+        final position = Scrollable.of(tester.element(card(24))).position;
+        position.jumpTo(
+          position.pixels + tester.getRect(card(24)).top - dockTop() - 16,
         );
         await tester.pumpAndSettle();
         expect(tester.getRect(card(24)).top, greaterThan(dockTop()));

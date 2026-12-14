@@ -2640,6 +2640,14 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                           mainAxisSize: MainAxisSize.min,
                           crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [
+                            // Measure the jump action with the dock so it cannot
+                            // cover the reply or intercept taps on a tool row.
+                            Visibility(
+                              visible: _showJumpToLatest && !_search.isOpen,
+                              child: _JumpToLatestButton(
+                                onPressed: _jumpToLatest,
+                              ),
+                            ),
                             // Mounted even when empty (it then has no
                             // height): the elicitation surface must outlive its
                             // last request to report how that request ended.
@@ -3414,22 +3422,6 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
               state: unread,
               onJump: () => setState(_unread.jumpToDivider),
               onDismiss: () => setState(_unread.dismissDigest),
-            ),
-          ),
-        ),
-      // Search steers the scroll position while it is open, and the button
-      // would sit over the newest match.
-      if (_showJumpToLatest && !_search.isOpen)
-        Positioned(
-          right: FluttyTheme.spacingMd + gutter,
-          bottom: bottomInset + FluttyTheme.spacingMd,
-          child: SizedBox.square(
-            dimension: 44,
-            child: FloatingActionButton.small(
-              heroTag: 'acp-jump-latest',
-              tooltip: 'Jump to latest',
-              onPressed: _jumpToLatest,
-              child: const Icon(Icons.arrow_downward),
             ),
           ),
         ),
@@ -6678,6 +6670,45 @@ class _ResumeProgressBar extends StatelessWidget {
   }
 }
 
+class _JumpToLatestButton extends StatelessWidget {
+  const _JumpToLatestButton({required this.onPressed});
+
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        border: Border(top: BorderSide(color: scheme.outlineVariant)),
+      ),
+      child: Center(
+        child: Tooltip(
+          message: 'Jump to latest',
+          excludeFromSemantics: true,
+          child: FilledButton.icon(
+            onPressed: onPressed,
+            style: FilledButton.styleFrom(
+              backgroundColor: scheme.primaryContainer,
+              foregroundColor: legibleColor(
+                scheme.onPrimaryContainer,
+                background: scheme.primaryContainer,
+              ),
+              minimumSize: const Size(0, 32),
+              padding: const EdgeInsets.symmetric(horizontal: 14),
+              visualDensity: VisualDensity.standard,
+              tapTargetSize: MaterialTapTargetSize.padded,
+              shape: const StadiumBorder(),
+            ),
+            icon: const Icon(Icons.arrow_downward_rounded, size: 17),
+            label: const Text('Jump to latest'),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 enum _FloatingBottomOverlaySlot { content, overlay }
 
 /// Lays out [overlay] anchored to the bottom over [contentBuilder] and passes
@@ -6731,15 +6762,24 @@ class _RenderFloatingBottomOverlayHost extends RenderBox
     }
   }
 
-  // The content paints behind the overlay, but a screen reader should not
-  // land there. Reporting the uncovered area as the content's clip trims a
-  // partly covered row's semantics to what shows, and marks a wholly covered
-  // one hidden, like a row past the viewport's end.
+  // The viewport still runs to the bottom for scroll anchoring and drags
+  // in the gutters. Painting and accessibility end just above the controls.
+  Rect get _visibleContent =>
+      Rect.fromLTRB(0, 0, size.width, size.height - _overlayHeight);
+
   @override
   Rect? describeApproximatePaintClip(RenderObject child) =>
       identical(child, childForSlot(_FloatingBottomOverlaySlot.content))
-      ? Rect.fromLTRB(0, 0, size.width, size.height - _overlayHeight)
+      ? _visibleContent
       : null;
+
+  final _clip = LayerHandle<ClipRectLayer>();
+
+  @override
+  void dispose() {
+    _clip.layer = null;
+    super.dispose();
+  }
 
   @override
   void performLayout() {
@@ -6784,9 +6824,12 @@ class _RenderFloatingBottomOverlayHost extends RenderBox
   void paint(PaintingContext context, Offset offset) {
     final contentChild = childForSlot(_FloatingBottomOverlaySlot.content);
     if (contentChild != null) {
-      context.paintChild(
-        contentChild,
-        offset + (contentChild.parentData! as BoxParentData).offset,
+      _clip.layer = context.pushClipRect(
+        needsCompositing,
+        offset,
+        _visibleContent,
+        (context, offset) => context.paintChild(contentChild, offset),
+        oldLayer: _clip.layer,
       );
     }
     final overlayChild = childForSlot(_FloatingBottomOverlaySlot.overlay);

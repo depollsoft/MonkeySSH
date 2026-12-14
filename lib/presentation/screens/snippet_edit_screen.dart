@@ -211,7 +211,6 @@ class _SnippetEditScreenState extends ConsumerState<SnippetEditScreen> {
                       ),
                     ],
                     children: [
-                      const FormSectionTitle('snippet'),
                       WorkspaceFieldGroup(
                         children: [
                           TextFormField(
@@ -272,27 +271,33 @@ class _SnippetEditScreenState extends ConsumerState<SnippetEditScreen> {
                           ),
                         ],
                       ),
-                      const SizedBox(height: 24),
-                      const FormSectionTitle('command'),
-                      TextFormField(
-                        controller: _contentController,
-                        decoration: const InputDecoration(
-                          labelText: 'Command',
-                          hintText: 'docker restart {{container}}',
-                          alignLabelWithHint: true,
-                        ),
-                        maxLines: 6,
-                        style: FluttyTheme.monoStyle.copyWith(fontSize: 14),
-                        // Token errors show as the command is typed, like the
-                        // notes under it, not only on Save.
-                        autovalidateMode: AutovalidateMode.onUserInteraction,
-                        validator: (value) {
-                          if (value == null || value.isEmpty) {
-                            return 'Please enter a command';
-                          }
-                          final errors = parseSnippetKeySequence(value).errors;
-                          return errors.isEmpty ? null : errors.first;
-                        },
+                      const SizedBox(height: 16),
+                      WorkspaceFieldGroup(
+                        children: [
+                          TextFormField(
+                            controller: _contentController,
+                            decoration: const InputDecoration(
+                              labelText: 'Command',
+                              hintText: 'docker restart {{container}}',
+                              alignLabelWithHint: true,
+                            ),
+                            minLines: 3,
+                            maxLines: 6,
+                            style: FluttyTheme.monoStyle.copyWith(fontSize: 14),
+                            // Token errors show as the command is typed, like the
+                            // notes under it, not only on Save.
+                            autovalidateMode:
+                                AutovalidateMode.onUserInteraction,
+                            validator: (value) {
+                              if (value == null || value.isEmpty) {
+                                return 'Please enter a command';
+                              }
+                              final errors = parseSnippetKeySequence(value)
+                                  .errors;
+                              return errors.isEmpty ? null : errors.first;
+                            },
+                          ),
+                        ],
                       ),
                       const SizedBox(height: 8),
                       Text.rich(

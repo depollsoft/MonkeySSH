@@ -446,10 +446,13 @@ class AcpUserPromptParts extends StatelessWidget {
         stripSingleTrailingNewline: continuesIntoNextText,
       );
       if (!mayContainAcpPromptMarkdown(text)) {
-        return AcpPathText(
-          text: text,
-          onTapPath: acpPathTapHandler(onTapLink),
-          style: textStyle,
+        return DefaultTextStyle.merge(
+          textWidthBasis: TextWidthBasis.longestLine,
+          child: AcpPathText(
+            text: text,
+            onTapPath: acpPathTapHandler(onTapLink),
+            style: textStyle,
+          ),
         );
       }
       return AcpMarkdown(
@@ -542,7 +545,8 @@ class AcpUserPromptParts extends StatelessWidget {
         return _buildTextPart(context, part, sourceIndex: sourceIndex);
       case AcpImagePart(:final image):
         return Align(
-          alignment: Alignment.centerLeft,
+          alignment: AlignmentDirectional.centerStart,
+          widthFactor: stretch ? null : 1,
           child: AcpInlineImage(
             image: image,
             resolver: imageResolver,
@@ -551,12 +555,14 @@ class AcpUserPromptParts extends StatelessWidget {
         );
       case AcpAudioPart(:final clip):
         return Align(
-          alignment: Alignment.centerLeft,
+          alignment: AlignmentDirectional.centerStart,
+          widthFactor: stretch ? null : 1,
           child: AcpAudioPlayer(clip: clip),
         );
       case AcpResourcePart(:final resource):
         return Align(
-          alignment: Alignment.centerLeft,
+          alignment: AlignmentDirectional.centerStart,
+          widthFactor: stretch ? null : 1,
           child: compact
               ? _CompactResourceChip(
                   resource: resource,
@@ -1135,6 +1141,7 @@ class AcpUserPromptView extends StatelessWidget {
                 actions: trailingActions,
                 // Keeps the bubble's bottom inset and the corner inside it.
                 reserveTapArea: true,
+                shrinkWrap: !isSegmented && !entry.queued,
                 child: AcpUserPromptParts(
                   entry: entry,
                   parts: parts,
