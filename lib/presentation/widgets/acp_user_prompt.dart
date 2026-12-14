@@ -1045,11 +1045,15 @@ class AcpUserPromptView extends StatelessWidget {
           : 'Your message$segmentDescription',
       child: DecoratedBox(
         decoration: ShapeDecoration(
-          color: scheme.surfaceContainerHighest,
+          color: entry.queued
+              ? scheme.surfaceContainerHighest
+              : scheme.primaryContainer,
           shape: AcpUserPromptBubbleShape(
             radius: radius,
             side: BorderSide(
-              color: editing && entry.queued ? scheme.primary : scheme.outline,
+              color: editing && entry.queued
+                  ? scheme.primary
+                  : (entry.queued ? scheme.outline : scheme.primaryContainer),
             ),
             paintTop: isFirstSegment,
             paintBottom: isLastSegment,

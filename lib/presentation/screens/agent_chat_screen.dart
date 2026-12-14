@@ -257,7 +257,10 @@ double resolveFloatingChatBottomSafeInset(
       platform == TargetPlatform.android &&
       (gestureInsets.left > 0 || gestureInsets.right > 0) &&
       fullBottom <= _kFloatingGestureBarMaxInset;
-  if (!isIosHomeIndicator && !isAndroidGestureBar) {
+  // Android tablets can put the gesture pill above the phone's 16 dp
+  // clearance. Respect the reported inset there, including during IME motion.
+  if (!isIosHomeIndicator &&
+      (!isAndroidGestureBar || mediaQuery.size.shortestSide >= 600)) {
     return safeBottom;
   }
 
@@ -3016,6 +3019,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
     final canTapTitle = !widget.embedded && !isWide;
+    final scaler = MediaQuery.textScalerOf(context);
+    final titleHeight = scaler.scale(15) * 1.3;
+    final subtitleHeight = scaler.scale(12) * 1.3;
     final statusColor = acpStatusColor(
       colorScheme,
       activity.isReady && !activity.needsInput
@@ -3025,6 +3031,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     );
     return AppBar(
       automaticallyImplyLeading: showBack,
+      toolbarHeight: math.max(
+        kToolbarHeight,
+        titleHeight + subtitleHeight + 14,
+      ),
+      leadingWidth: showBack ? 48 : null,
       titleSpacing: 0,
       title: Tooltip(
         message: canTapTitle ? 'Switch agent session' : '',
@@ -3034,7 +3045,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
               : null,
           child: Padding(
             padding: const EdgeInsets.symmetric(
-              horizontal: FluttyTheme.spacingSm,
+              horizontal: 4,
               vertical: FluttyTheme.spacingXs,
             ),
             child: Row(
@@ -3047,40 +3058,66 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                     children: [
                       Text(
                         acpSessionDisplayTitle(session),
-                        style: FluttyTheme.displayMono(fontSize: 16),
+                        style: FluttyTheme.displayMono(
+                          fontSize: 15,
+                          color: colorScheme.onSurface,
+                        ).copyWith(height: 1.3),
+                        maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                       ),
                       LayoutBuilder(
                         builder: (context, subtitleConstraints) {
-                          final maxWidth = subtitleConstraints.maxWidth;
+                          final style = FluttyTheme.monoStyle.copyWith(
+                            height: 1.3,
+                            fontSize: 12,
+                            color: colorScheme.onSurfaceVariant,
+                          );
+                          final status = style.copyWith(
+                            color: statusColor,
+                            fontWeight: activity.isReady
+                                ? FontWeight.w400
+                                : FontWeight.w600,
+                          );
+                          // Drop whole context segments before shortening the
+                          // activity. Never put an ellipsis against the status.
+                          final prefix = '${session.providerLabel} · ';
+                          final full =
+                              '$prefix${acpCwdSummary(session.cwd)} · ';
+                          bool fits(String text) {
+                            final painter = TextPainter(
+                              text: TextSpan(
+                                style: style,
+                                children: [
+                                  TextSpan(text: text),
+                                  TextSpan(text: activity.label, style: status),
+                                ],
+                              ),
+                              textScaler: scaler,
+                              textDirection: Directionality.of(context),
+                              maxLines: 1,
+                            )..layout();
+                            final fits =
+                                painter.width <= subtitleConstraints.maxWidth;
+                            painter.dispose();
+                            return fits;
+                          }
+
+                          final contextLabel = fits(full)
+                              ? full
+                              : fits(prefix)
+                              ? prefix
+                              : null;
                           return Row(
                             mainAxisSize: MainAxisSize.min,
                             children: [
+                              if (contextLabel != null)
+                                Text(contextLabel, style: style, maxLines: 1),
                               Flexible(
                                 child: Text(
-                                  '${session.providerLabel} · '
-                                  '${acpCwdSummary(session.cwd)} · ',
-                                  style: FluttyTheme.monoStyle.copyWith(
-                                    color: colorScheme.onSurfaceVariant,
-                                    fontSize: 12,
-                                  ),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                ),
-                              ),
-                              ConstrainedBox(
-                                constraints: BoxConstraints(maxWidth: maxWidth),
-                                child: Text(
                                   activity.label,
+                                  style: status,
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
-                                  style: FluttyTheme.monoStyle.copyWith(
-                                    color: statusColor,
-                                    fontSize: 12,
-                                    fontWeight: activity.isReady
-                                        ? FontWeight.w400
-                                        : FontWeight.w600,
-                                  ),
                                 ),
                               ),
                             ],

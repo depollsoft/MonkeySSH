@@ -7,6 +7,7 @@ import '../../domain/models/acp_updates.dart';
 import '../../domain/models/terminal_theme.dart' show legibleColor;
 import 'acp_chat_typography.dart';
 import 'acp_floating_surface.dart';
+import 'adaptive_button_row.dart';
 import 'terminal_menu_style.dart';
 
 /// A user-decision surface abstracting both the session-manager permission
@@ -401,9 +402,12 @@ class _PermissionCardState extends State<_PermissionCard> {
     final scheme = theme.colorScheme;
     final mono = AcpChatTypography.monoStyleOf(context);
     final iconColor = legibleColor(
-      scheme.primary,
+      scheme.onErrorContainer,
       background: resolveAcpFloatingSurfaceColor(scheme),
       minimumContrast: 3,
+    );
+    final titleStyle = theme.textTheme.titleMedium?.copyWith(
+      fontWeight: FontWeight.w600,
     );
     final previewStyle = mono.copyWith(
       color: scheme.onSurfaceVariant,
@@ -452,7 +456,7 @@ class _PermissionCardState extends State<_PermissionCard> {
                   : fullText.length > kAcpPermissionTitleMaxCharacters ||
                         _exceedsMaxLines(
                           prompt.title,
-                          style: theme.textTheme.titleSmall,
+                          style: titleStyle,
                           maxLines: 3,
                           maxWidth: maxWidth - 28,
                           textScaler: textScaler,
@@ -475,20 +479,20 @@ class _PermissionCardState extends State<_PermissionCard> {
                     prompt.title,
                     maxLines: 3,
                     overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.titleSmall,
+                    style: titleStyle,
                   ),
                 ),
               ],
             ),
             if (prompt.locationLine case final location?) ...[
-              const SizedBox(height: 2),
+              const SizedBox(height: 6),
               Text(
                 location,
-                maxLines: 1,
+                maxLines: 2,
                 overflow: TextOverflow.ellipsis,
                 style: mono.copyWith(
                   color: scheme.onSurfaceVariant,
-                  fontSize: 11.5,
+                  fontSize: 12.5,
                 ),
               ),
             ],
@@ -557,20 +561,29 @@ class _PermissionCardState extends State<_PermissionCard> {
                   ),
                 ),
               ),
-            const SizedBox(height: FluttyTheme.spacingSm),
-            Wrap(
-              spacing: FluttyTheme.spacingSm,
-              runSpacing: FluttyTheme.spacingXs,
-              crossAxisAlignment: WrapCrossAlignment.center,
+            const SizedBox(height: 12),
+            // Keep the actual provider labels, with room for a safe tap
+            // between actions. Never truncate a permission decision.
+            Row(
               children: [
-                for (final option in primaryOptions)
-                  _optionButton(
-                    context,
-                    option: option,
-                    onPressed: busy
-                        ? null
-                        : () => onResolve(() => prompt.onSelect(option.id)),
+                if (primaryOptions.isNotEmpty)
+                  Expanded(
+                    child: AdaptiveButtonRow(
+                      children: [
+                        for (final option in primaryOptions)
+                          _optionButton(
+                            context,
+                            option: option,
+                            onPressed: busy
+                                ? null
+                                : () => onResolve(
+                                    () => prompt.onSelect(option.id),
+                                  ),
+                          ),
+                      ],
+                    ),
                   ),
+                if (primaryOptions.isNotEmpty) const SizedBox(width: 8),
                 _buildOverflowMenu(context, prompt, overflowOptions),
               ],
             ),
@@ -874,22 +887,29 @@ class _PermissionCardState extends State<_PermissionCard> {
           ),
         ),
       ],
-      builder: (context, controller, child) => OutlinedButton.icon(
-        style: OutlinedButton.styleFrom(
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-          minimumSize: const Size(44, 44),
+      builder: (context, controller, child) => PopScope(
+        // System Back dismisses persistent choices before leaving the chat.
+        canPop: !controller.isOpen,
+        onPopInvokedWithResult: (didPop, _) {
+          if (!didPop && controller.isOpen) controller.close();
+        },
+        child: OutlinedButton.icon(
+          style: OutlinedButton.styleFrom(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
+            minimumSize: const Size(48, 48),
+          ),
+          onPressed: busy
+              ? null
+              : () {
+                  if (controller.isOpen) {
+                    controller.close();
+                  } else {
+                    controller.open();
+                  }
+                },
+          icon: const Icon(Icons.more_horiz, size: 18),
+          label: const Text('More'),
         ),
-        onPressed: busy
-            ? null
-            : () {
-                if (controller.isOpen) {
-                  controller.close();
-                } else {
-                  controller.open();
-                }
-              },
-        icon: const Icon(Icons.more_horiz, size: 18),
-        label: const Text('More'),
       ),
     );
   }
@@ -904,8 +924,8 @@ class _PermissionCardState extends State<_PermissionCard> {
     if (option.kind == AcpPermissionOptionKind.allowOnce) {
       return FilledButton(
         style: FilledButton.styleFrom(
-          padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
-          minimumSize: const Size(44, 44),
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
+          minimumSize: const Size(48, 48),
         ),
         onPressed: onPressed,
         child: label,
@@ -915,10 +935,12 @@ class _PermissionCardState extends State<_PermissionCard> {
         option.kind == AcpPermissionOptionKind.rejectAlways) {
       return OutlinedButton(
         style: OutlinedButton.styleFrom(
-          foregroundColor: scheme.error,
-          side: BorderSide(color: scheme.error.withValues(alpha: 0.6)),
-          padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
-          minimumSize: const Size(44, 44),
+          foregroundColor: scheme.onSurface,
+          side: BorderSide(
+            color: scheme.onSurfaceVariant.withValues(alpha: 0.60),
+          ),
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
+          minimumSize: const Size(48, 48),
         ),
         onPressed: onPressed,
         child: label,
@@ -983,9 +1005,7 @@ class _PermissionCardState extends State<_PermissionCard> {
         if (prompt.revealContent != null)
           _WriteContentReview(reveal: prompt.revealContent!),
         const SizedBox(height: FluttyTheme.spacingSm),
-        Wrap(
-          spacing: FluttyTheme.spacingSm,
-          runSpacing: FluttyTheme.spacingXs,
+        AdaptiveButtonRow(
           children: [
             FilledButton(
               onPressed: busy ? null : () => onResolve(prompt.onApprove),

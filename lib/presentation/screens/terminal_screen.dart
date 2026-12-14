@@ -6655,6 +6655,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             builder: (context) => PopScope<bool>(
               canPop: false,
               child: MonkeyMuxRecoveryDialog(
+                hostLabel: _redactStoreScreenshotIdentities
+                    ? 'local-demo'
+                    : _host?.label ??
+                          session.config.hostLabel ??
+                          session.config.hostname,
                 sessionName: sessionName,
                 offer: offer,
               ),
@@ -14080,35 +14085,112 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           forwarding: connectionState == SshConnectionState.connected
               ? (_observedSession ?? activeSession)?.config.agentForwarding
               : null,
-          title: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text(
-                _host?.label ?? 'Terminal',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: FluttyTheme.displayMono(
-                  fontSize: 16,
-                  color: theme.colorScheme.onSurface,
+          title: Semantics(
+            button: true,
+            hint: 'Show connection details',
+            child: InkWell(
+              borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
+              onTap: () => unawaited(
+                _showConnectionDetails(connectionLabel, titleSubtitle),
+              ),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 48),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Flexible(
+                          child: Text(
+                            _host?.label ?? 'Terminal',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: FluttyTheme.displayMono(
+                              fontSize: 16,
+                              color: theme.colorScheme.onSurface,
+                            ),
+                          ),
+                        ),
+                        Icon(
+                          Icons.expand_more_rounded,
+                          size: 16,
+                          color: theme.colorScheme.onSurfaceVariant,
+                        ),
+                      ],
+                    ),
+                    if (titleSubtitle.isNotEmpty)
+                      Text(
+                        titleSubtitle,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: FluttyTheme.monoStyle.copyWith(
+                          fontSize: 12,
+                          color: theme.colorScheme.onSurfaceVariant,
+                        ),
+                      ),
+                  ],
                 ),
               ),
-              if (titleSubtitle.isNotEmpty)
-                Text(
-                  titleSubtitle,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: FluttyTheme.monoStyle.copyWith(
-                    fontSize: 11,
-                    color: theme.colorScheme.onSurfaceVariant,
-                  ),
-                ),
-            ],
+            ),
           ),
         ),
       ),
     ],
   );
+
+  /// The compact title elides long account, session and program names.
+  /// Reveal the same identity without taking a row away from the terminal.
+  Future<void> _showConnectionDetails(String status, String subtitle) =>
+      showModalBottomSheet<void>(
+        context: context,
+        requestFocus: terminalOverlayRouteRequestFocus(context),
+        showDragHandle: true,
+        builder: (context) {
+          final theme = Theme.of(context);
+          return SafeArea(
+            top: false,
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.fromLTRB(20, 0, 20, 24),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          _host?.label ?? 'Terminal',
+                          style: FluttyTheme.displayMono(
+                            color: theme.colorScheme.onSurface,
+                          ),
+                        ),
+                      ),
+                      IconButton(
+                        tooltip: 'Close connection details',
+                        icon: const Icon(Icons.close),
+                        onPressed: () => Navigator.pop(context),
+                      ),
+                    ],
+                  ),
+                  Text(status, style: theme.textTheme.bodyMedium),
+                  if (subtitle.isNotEmpty) ...[
+                    const SizedBox(height: 16),
+                    SelectableText(
+                      subtitle,
+                      style: FluttyTheme.monoStyle.copyWith(
+                        color: theme.colorScheme.onSurface,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          );
+        },
+      );
 
   PreferredSizeWidget? _buildTerminalAppBarBottom({
     required bool showsNativeAgent,
@@ -14917,7 +14999,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       appBar: verticalBar != null
           ? null
           : AppBar(
-              titleSpacing: 8,
+              titleSpacing: 4,
+              toolbarHeight: max(
+                kToolbarHeight,
+                MediaQuery.textScalerOf(context).scale(30) * 1.4 + 8,
+              ),
               // Propped up, Back stands in the row of keys with the actions.
               automaticallyImplyLeading: !showsProppedControls,
               title: terminalFoldLayout == TerminalFoldLayout.book
@@ -17087,6 +17173,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       MaterialPageRoute<void>(
         builder: (context) => AgentManagementScreen(
           session: session,
+          hostLabel: _redactStoreScreenshotIdentities
+              ? 'local-demo'
+              : _host?.label ??
+                    session.config.hostLabel ??
+                    session.config.hostname,
           onRuntimesRefreshed: (runtimes) =>
               _syncAgentUpdateStatus(session, runtimes),
           onProvidersRefreshed: () {
@@ -18142,7 +18233,7 @@ class _TerminalConnectionStatusIcon extends StatelessWidget {
 
     switch (state) {
       case SshConnectionState.connected:
-        return colorScheme.primary;
+        return colorScheme.onPrimaryContainer;
       case SshConnectionState.connecting:
       case SshConnectionState.authenticating:
       case SshConnectionState.reconnecting:

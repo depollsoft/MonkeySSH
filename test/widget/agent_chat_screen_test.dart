@@ -7319,6 +7319,20 @@ void main() {
           8,
         );
 
+        // The Android tablet handle can sit higher than on a phone.
+        expect(
+          resolveFloatingChatBottomSafeInset(
+            const MediaQueryData(
+              size: Size(1200, 853),
+              padding: EdgeInsets.only(bottom: 24),
+              viewPadding: EdgeInsets.only(bottom: 24),
+              systemGestureInsets: EdgeInsets.fromLTRB(24, 0, 24, 32),
+            ),
+            platform: TargetPlatform.android,
+          ),
+          24,
+        );
+
         // A short bottom inset with no back-gesture insets may be a compact
         // button bar, so it keeps its full clearance too.
         expect(

@@ -1215,6 +1215,7 @@ class SshConnectionConfig {
     required this.hostname,
     required this.port,
     required this.username,
+    this.hostLabel,
     this.password,
     this.privateKey,
     this.passphrase,
@@ -1234,6 +1235,7 @@ class SshConnectionConfig {
     SshAgentForwarding? agentForwarding,
   }) => SshConnectionConfig(
     hostname: host.hostname,
+    hostLabel: host.label,
     port: host.port,
     username: host.username,
     password: host.password,
@@ -1246,6 +1248,10 @@ class SshConnectionConfig {
 
   /// Hostname or IP address.
   final String hostname;
+
+  /// Display name at connection time for views such as the file browser.
+  /// Never used to identify the server or in diagnostics.
+  final String? hostLabel;
 
   /// SSH port.
   final int port;
