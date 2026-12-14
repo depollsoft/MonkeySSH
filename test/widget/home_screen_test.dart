@@ -13,6 +13,7 @@ import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/data/repositories/snippet_repository.dart';
+import 'package:monkeyssh/domain/models/acp_native_preview.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/models/agent_worktree.dart';
 import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
@@ -36,6 +37,7 @@ import 'package:monkeyssh/domain/services/monkeymux_service.dart';
 import 'package:monkeyssh/domain/services/secure_transfer_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
+import 'package:monkeyssh/domain/services/terminal_osc_color_overrides.dart';
 import 'package:monkeyssh/domain/services/terminal_theme_service.dart';
 import 'package:monkeyssh/domain/services/tmux_service.dart';
 import 'package:monkeyssh/domain/services/transfer_intent_service.dart';
@@ -323,6 +325,8 @@ Host _buildHost({
   String? tmuxExtraFlags,
   RemoteMuxBackend? remoteMuxBackend,
   String? tags,
+  String? terminalThemeLightId,
+  String? terminalThemeDarkId,
 }) => Host(
   id: id,
   label: label,
@@ -341,8 +345,8 @@ Host _buildHost({
   updatedAt: DateTime(2026),
   autoForwardPorts: false,
   lastConnectedAt: null,
-  terminalThemeLightId: null,
-  terminalThemeDarkId: null,
+  terminalThemeLightId: terminalThemeLightId,
+  terminalThemeDarkId: terminalThemeDarkId,
   terminalFontFamily: null,
   autoConnectCommand: autoConnectCommand,
   autoConnectSnippetId: null,
@@ -392,7 +396,9 @@ ActiveConnection _buildActiveConnection({
   SshConnectionState state = SshConnectionState.connected,
   String? preview,
   TerminalPreviewSnapshot? previewSnapshot,
+  AcpNativePreviewSnapshot? nativeAcpPreviewSnapshot,
   TerminalThemeData? terminalTheme,
+  TerminalOscColorOverridesSnapshot? terminalColorOverrides,
   String? sessionTitle,
   String? windowTitle,
   String? iconName,
@@ -410,7 +416,9 @@ ActiveConnection _buildActiveConnection({
   ),
   preview: preview,
   previewSnapshot: previewSnapshot,
+  nativeAcpPreviewSnapshot: nativeAcpPreviewSnapshot,
   terminalTheme: terminalTheme,
+  terminalColorOverrides: terminalColorOverrides,
   sessionTitle: sessionTitle,
   windowTitle: windowTitle,
   iconName: iconName,
@@ -4442,6 +4450,336 @@ void main() {
 
         // Both hosts should now show a connection count badge.
         expect(find.text('1'), findsNWidgets(2));
+      },
+    );
+
+    testWidgets(
+      'host, connections, and chooser previews switch immediately between light and dark mode',
+      (tester) async {
+        final db = AppDatabase.forTesting(NativeDatabase.memory());
+        addTearDown(db.close);
+
+        // Both connections still carry stale themes from the opposite mode,
+        // as happens after switching appearance without re-entering them.
+        final sessionsNotifier = _MutableActiveSessionsNotifier(
+          initialConnections: [
+            _buildActiveConnection(
+              connectionId: 1,
+              hostId: 1,
+              preview: 'ready',
+              previewSnapshot: _buildStyledPreviewSnapshot(),
+              terminalTheme: TerminalThemes.defaultLightTheme,
+            ),
+            _buildActiveConnection(
+              connectionId: 2,
+              hostId: 1,
+              preview: 'native output',
+              nativeAcpPreviewSnapshot: AcpNativePreviewSnapshot(
+                lines: const [
+                  AcpNativePreviewLine(
+                    kind: AcpNativePreviewKind.agent,
+                    text: 'Native preview line',
+                  ),
+                ],
+              ),
+              terminalTheme: TerminalThemes.defaultLightTheme,
+            ),
+          ],
+        );
+
+        Widget buildApp({
+          required ThemeMode themeMode,
+          required HomeScreenTab initialTab,
+        }) => buildMobileHomeScreen(
+          db: db,
+          overrides: [
+            activeSessionsProvider.overrideWith(() => sessionsNotifier),
+            allHostsProvider.overrideWith(
+              (ref) => Stream.value([
+                _buildHost(id: 1, label: 'Alpha', sortOrder: 0),
+              ]),
+            ),
+          ],
+          child: MaterialApp(
+            theme: FluttyTheme.light,
+            darkTheme: FluttyTheme.dark,
+            themeMode: themeMode,
+            home: HomeScreen(initialTab: initialTab),
+          ),
+        );
+
+        List<Color?> previewCardBackgrounds() => tester
+            .widgetList<Container>(
+              find.descendant(
+                of: find.byType(ConnectionPreviewStack),
+                matching: find.byType(Container),
+              ),
+            )
+            .map((container) => container.decoration)
+            .whereType<BoxDecoration>()
+            .map((decoration) => decoration.color)
+            .where((color) => color != null)
+            .toList(growable: false);
+
+        List<Color?> sheetCardBackgrounds() => tester
+            .widgetList<Container>(
+              find.descendant(
+                of: find.byType(ConnectionPreviewSnippet),
+                matching: find.byType(Container),
+              ),
+            )
+            .map((container) => container.decoration)
+            .whereType<BoxDecoration>()
+            .map((decoration) => decoration.color)
+            .where((color) => color != null)
+            .toList(growable: false);
+
+        Color styledPainterBackground() {
+          final finder = find.byWidgetPredicate(
+            (widget) =>
+                widget is CustomPaint &&
+                widget.painter.runtimeType.toString().contains(
+                  '_TerminalPreviewPainter',
+                ),
+          );
+          expect(finder, findsOneWidget);
+          // ignore: avoid_dynamic_calls, the preview painter class is private.
+          final dynamic previewPainter = tester
+              .widget<CustomPaint>(finder)
+              .painter;
+          // ignore: avoid_dynamic_calls
+          return previewPainter.painter.theme.background as Color;
+        }
+
+        // 1. Hosts tab: start in light mode, then switch to dark mode.
+        await tester.pumpWidget(
+          buildApp(themeMode: ThemeMode.light, initialTab: HomeScreenTab.hosts),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+        final hostsLightBackgrounds = previewCardBackgrounds();
+        expect(hostsLightBackgrounds, hasLength(2));
+        expect(
+          hostsLightBackgrounds,
+          everyElement(TerminalThemes.defaultLightTheme.background),
+        );
+        expect(
+          styledPainterBackground(),
+          TerminalThemes.defaultLightTheme.background,
+        );
+
+        await tester.pumpWidget(
+          buildApp(themeMode: ThemeMode.dark, initialTab: HomeScreenTab.hosts),
+        );
+        await tester.pumpAndSettle();
+        final hostsDarkBackgrounds = previewCardBackgrounds();
+        expect(hostsDarkBackgrounds, hasLength(2));
+        expect(
+          hostsDarkBackgrounds,
+          everyElement(TerminalThemes.defaultDarkTheme.background),
+        );
+        expect(
+          styledPainterBackground(),
+          TerminalThemes.defaultDarkTheme.background,
+        );
+
+        // 2. Multi-connection chooser sheet from Hosts tab: starts dark, then
+        // switches to light while the sheet remains open.
+        await tester.tap(find.text('Alpha'));
+        await tester.pumpAndSettle();
+        final sheetDarkBackgrounds = sheetCardBackgrounds();
+        expect(sheetDarkBackgrounds, hasLength(2));
+        expect(
+          sheetDarkBackgrounds,
+          everyElement(TerminalThemes.defaultDarkTheme.background),
+        );
+
+        await tester.pumpWidget(
+          buildApp(themeMode: ThemeMode.light, initialTab: HomeScreenTab.hosts),
+        );
+        await tester.pumpAndSettle();
+        final sheetLightBackgrounds = sheetCardBackgrounds();
+        expect(sheetLightBackgrounds, hasLength(2));
+        expect(
+          sheetLightBackgrounds,
+          everyElement(TerminalThemes.defaultLightTheme.background),
+        );
+        await tester.tapAt(const Offset(10, 10));
+        await tester.pumpAndSettle();
+
+        // 3. Connections tab: dark mode, then switch back to light mode even
+        // when connections carry a stale dark theme.
+        sessionsNotifier.setActiveConnections([
+          _buildActiveConnection(
+            connectionId: 1,
+            hostId: 1,
+            preview: 'ready',
+            previewSnapshot: _buildStyledPreviewSnapshot(),
+            terminalTheme: TerminalThemes.defaultDarkTheme,
+          ),
+          _buildActiveConnection(
+            connectionId: 2,
+            hostId: 1,
+            preview: 'native output',
+            nativeAcpPreviewSnapshot: AcpNativePreviewSnapshot(
+              lines: const [
+                AcpNativePreviewLine(
+                  kind: AcpNativePreviewKind.agent,
+                  text: 'Native preview line',
+                ),
+              ],
+            ),
+            terminalTheme: TerminalThemes.defaultDarkTheme,
+          ),
+        ]);
+        await tester.pumpWidget(
+          buildApp(
+            themeMode: ThemeMode.dark,
+            initialTab: HomeScreenTab.connections,
+          ),
+        );
+        await tester.pumpAndSettle();
+        final connectionsDarkBackgrounds = previewCardBackgrounds();
+        expect(connectionsDarkBackgrounds, hasLength(2));
+        expect(
+          connectionsDarkBackgrounds,
+          everyElement(TerminalThemes.defaultDarkTheme.background),
+        );
+        expect(
+          styledPainterBackground(),
+          TerminalThemes.defaultDarkTheme.background,
+        );
+
+        await tester.pumpWidget(
+          buildApp(
+            themeMode: ThemeMode.light,
+            initialTab: HomeScreenTab.connections,
+          ),
+        );
+        await tester.pumpAndSettle();
+        final connectionsLightBackgrounds = previewCardBackgrounds();
+        expect(connectionsLightBackgrounds, hasLength(2));
+        expect(
+          connectionsLightBackgrounds,
+          everyElement(TerminalThemes.defaultLightTheme.background),
+        );
+        expect(
+          styledPainterBackground(),
+          TerminalThemes.defaultLightTheme.background,
+        );
+      },
+    );
+
+    testWidgets(
+      'chooser sheet reacts to custom themes loading, applies OSC overrides, and gates host themes by Pro',
+      (tester) async {
+        final db = AppDatabase.forTesting(NativeDatabase.memory());
+        addTearDown(db.close);
+        final customDark = TerminalThemes.defaultDarkTheme.copyWith(
+          id: 'custom-sheet-dark',
+          name: 'Custom Sheet Dark',
+          background: const Color(0xFF101828),
+          isCustom: true,
+        );
+        final themesCompleter = Completer<List<TerminalThemeData>>();
+        final monetizationController = StreamController<MonetizationState>();
+        addTearDown(monetizationController.close);
+        final oscOverrides = TerminalOscColorOverrides()
+          ..handle('11', const ['#223344']);
+
+        final sessionsNotifier = _MutableActiveSessionsNotifier(
+          initialConnections: [
+            _buildActiveConnection(
+              connectionId: 1,
+              hostId: 1,
+              preview: 'plain terminal',
+              terminalTheme: TerminalThemes.defaultLightTheme,
+            ),
+            _buildActiveConnection(
+              connectionId: 2,
+              hostId: 1,
+              preview: 'osc terminal',
+              terminalTheme: TerminalThemes.defaultLightTheme,
+              terminalColorOverrides: oscOverrides.snapshot(),
+            ),
+          ],
+        );
+
+        await tester.pumpWidget(
+          buildMobileHomeScreen(
+            db: db,
+            overrides: [
+              activeSessionsProvider.overrideWith(() => sessionsNotifier),
+              allTerminalThemesProvider.overrideWith(
+                (ref) => themesCompleter.future,
+              ),
+              monetizationStateProvider.overrideWith(
+                (ref) => monetizationController.stream,
+              ),
+              allHostsProvider.overrideWith(
+                (ref) => Stream.value([
+                  _buildHost(
+                    id: 1,
+                    label: 'Alpha',
+                    sortOrder: 0,
+                    terminalThemeDarkId: customDark.id,
+                  ),
+                ]),
+              ),
+            ],
+            child: MaterialApp(
+              theme: FluttyTheme.light,
+              darkTheme: FluttyTheme.dark,
+              themeMode: ThemeMode.dark,
+              home: const HomeScreen(),
+            ),
+          ),
+        );
+        monetizationController.add(_proMonetizationState);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+
+        List<Color?> sheetCardBackgrounds() => tester
+            .widgetList<Container>(
+              find.descendant(
+                of: find.byType(ConnectionPreviewSnippet),
+                matching: find.byType(Container),
+              ),
+            )
+            .map((container) => container.decoration)
+            .whereType<BoxDecoration>()
+            .map((decoration) => decoration.color)
+            .where((color) => color != null)
+            .toList(growable: false);
+
+        // Open sheet while custom themes are still loading.
+        await tester.tap(find.text('Alpha'));
+        await tester.pumpAndSettle();
+
+        // Connection #2 has OSC 11 (#223344); Connection #1 falls back to the
+        // built-in dark theme while the custom theme catalog is pending.
+        expect(sheetCardBackgrounds(), [
+          const Color(0xFF223344),
+          TerminalThemes.defaultDarkTheme.background,
+        ]);
+
+        // Finish loading the custom theme catalog while the sheet stays open.
+        themesCompleter.complete([...TerminalThemes.all, customDark]);
+        await tester.pumpAndSettle();
+        expect(sheetCardBackgrounds(), [
+          const Color(0xFF223344),
+          customDark.background,
+        ]);
+
+        // Without Pro entitlement, the host dark override is ignored.
+        monetizationController.add(
+          MonetizationState.initial(debugUnlockAvailable: false),
+        );
+        await tester.pumpAndSettle();
+        expect(sheetCardBackgrounds(), [
+          const Color(0xFF223344),
+          TerminalThemes.defaultDarkTheme.background,
+        ]);
       },
     );
   });
