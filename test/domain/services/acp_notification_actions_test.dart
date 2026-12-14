@@ -859,6 +859,36 @@ void main() {
 
       for (final (kind, message) in [
         ('restart', 'Should I restart the service?'),
+        ('restart choice', 'Which service should I restart?'),
+        ('merge destination', 'Which branch should I merge into main?'),
+        ('commit', 'Which commit should we revert?'),
+        ('environments', 'Which environments should I update?'),
+        ('databases', 'Which databases should I migrate?'),
+        (
+          'Spanish deployment',
+          '¿En qué entorno debería desplegar la aplicación?',
+        ),
+        ('German deployment', 'Welche Version soll ich bereitstellen?'),
+        ('Japanese deployment', 'どの環境にデプロイしますか？'),
+        ('Chinese deployment', '该部署到哪个环境？'),
+        (
+          'unidentified consequence',
+          'Which route would work best for everyone?',
+        ),
+        ('unknown operation', 'Which shard should I rebalance?'),
+        ('unseen subject', 'Would you prefer the other approach?'),
+        (
+          'secondary style reference',
+          'Which endpoint should I use for the color theme?',
+        ),
+        (
+          'style with additional instruction',
+          'Which color should I use to reroute traffic?',
+        ),
+        (
+          'translated operation with style',
+          'Welche Farbe soll ich bereitstellen?',
+        ),
         ('stop', 'Should I stop the server?'),
         ('reboot', 'May I reboot the server?'),
         ('rollback', 'Roll back the upgrade now'),
@@ -1532,11 +1562,50 @@ void main() {
       });
 
       test(
-        'actual PIN field, header and option still require private review',
+        'operational field names veto an otherwise eligible preference',
+        () async {
+          for (final name in [
+            'mergeTarget',
+            'targetDatabases',
+            'restart_service',
+          ]) {
+            final id = shown.length;
+            await question(id: id, fields: {name: _text});
+            expectButtons(AcpNotificationButtons.review);
+            expect(jsonEncode(shown.last).contains(name), isFalse);
+            await tap('acp.reply', input: 'blue');
+            expect(agent.replyCount, 0);
+            agent.notify(kAcpPeerRequestResolvedMethod, {'requestId': id});
+            await pumpAcpEventLoop();
+          }
+        },
+      );
+
+      test(
+        'credentials and cards in form metadata keep alerts private',
         () async {
           for (final field in [
             {'pin': _text},
             {'device_pin': _text},
+            {'access_keys': _text},
+            {'cardnumber': _text},
+            {'cardNumber': _text},
+            {'licenseKeys': _text},
+            {
+              'answer': {..._text, 'title': 'Gift cards'},
+            },
+            {
+              'answer': {..._text, 'title': 'License keys'},
+            },
+            {
+              'answer': {..._text, 'description': 'Signing keys'},
+            },
+            {
+              'answer': {
+                'type': 'string',
+                'enum': ['Gift cards', 'Other'],
+              },
+            },
             {'senha': _text},
             {
               'answer': {
@@ -1564,6 +1633,8 @@ void main() {
             await question(id: id, fields: field);
             expectButtons(AcpNotificationButtons.review);
             expect(jsonEncode(shown.last).contains('Which color'), isFalse);
+            await tap('acp.reply', input: 'blue');
+            expect(agent.replyCount, 0);
             agent.notify(kAcpPeerRequestResolvedMethod, {'requestId': id});
             await pumpAcpEventLoop();
           }

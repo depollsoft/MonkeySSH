@@ -992,8 +992,13 @@ the encrypted event and repeats the text checks after decryption.
   open in the app. Optional fields, hidden guidance, operational decisions
   and questions without enough context also require review. A local alert
   can offer Reply only for one required text field with its full prompt
-  visible. Its original property name is used only to return the validated
-  answer to that same live request.
+  visible. The prompt must clearly ask for a supported low-impact preference,
+  such as a color or a caption for a screen. Length alone never authorizes
+  a reply. Unrecognized wording, branch selection and operational decisions
+  keep the preview when eligible and open the exact request in the app.
+  Property names can veto a reply and identify the field for submission.
+  They never grant permission. Sensitive key and card indicators in the
+  prompt, property, label or option keep the entire preview private.
 
 The shared `questionCases` in `push-notification-vectors.json` contain
 synthetic test inputs and ciphertext. Test keys and nonces use the public

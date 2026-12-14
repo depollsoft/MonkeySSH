@@ -112,7 +112,7 @@
       },
       "question": "¿Qué rama prefieres?",
       "payload": "hnO50RG21XgQg8nuWJMbCmhxMWCrFCqvWtECdEDtEHjPOui8nvOitC7k03bcVjMUt2fZ50l6bASBwBgFQvQElcF0KDlGGs54-HqIkvy6lfe1rttaX30K9_MbdCMtOIr8HikTZ8ZbYZYY-jQen_vKvSuuvByTQg4y27YJN2RjYh2It-Q-hSaqNAdtWfdtxn6SxDbTS1kdQAgEQ6XXKpDiGPyWEEwm0tYHo5B8G21P4FRBgpi2pBz2BV5ejWOfSN8at8D_KFtNPMtcA4swuV1JveXfxqjQO7EolmvitOxYbSMjkB2_cBvpSWXdZZ-OWEx4uIdcBAJtz1NDPjd5TcNWZXZ07bxo_SgSYe0cCCprBzhgc0dt8108nD7FEizM8ZthFQv-fr7MCplgiDljLXgzRXZ4_kBE4MI6aFy74eXQLLMF9-XPnWj2mLUVWFaRTTiOW2FP9ouq978uv1BmLU0iORug4RT1HnR75lqoQdVK2PTpK3-S9cUoqkl0vfVkxEdYwjYlYy0u2Q5KmiDxCTMoe3E_S2uI4Jyvix-IoQfQAZu5mnFCiPx4ZG2SGVROmToCerLwqISd8MWQ2ls",
-      "reply": true
+      "reply": false
     },
     "japanese": {
       "form": {
@@ -132,7 +132,7 @@
       },
       "question": "どのブランチを使いますか？",
       "payload": "UKtMWk5rmuIZ4OzRy4XjIp9xXDuNZM27GL3YxvTLYgub0T7ECBm7REN8UKz_n7JWgn9yq6qqapJWGRyZIvQp0-pHAyhtogu9vZ4eK-MnqEn5UrUh74A7nlXLsf4ngZKkhhVVfIXDfqSBE00RD7JGvZN9NnFGPK66sLhyCErenx3C9H9y4kxSolpZh5M79TlAzZ-zo-FDCz1Asqwap19hib-3B0YDvZ1d0czkJewuHSLC29evxVwIYM4-TPqZQq_SwKdJ1CvxKBte6mVgHMJibX1E6SaVm1tDmBpZOOa14ygXh1nHlyQVsRsONb46cJgRQ0QuXJA3SHUTD6Ge0hiAAfBFhHHq1DUDy_JRsPSYntGk32IklrneHPN2gfyFj3Wmfw5tTnUunT6TVkd-bGebNS6ZBbREC1pWR12_NOqYeOvcGZ5bGG0M_I8Rz2zMhEK8MX2Sfxgh5YInvf-dSHYUIi0IRIkFTIkcMeWVJ9wl15_TolG-E8-fauYrIBkJusYxa_Z7zQPvX0ryGwNXzfxcNw6zBkxQuOU90FUJ1SZ1sWShBoKe89eZulWHVzmDZF2Q0aRqHlHMMJmUooaTOv8QH42RfRgNmH0eYUcGMw",
-      "reply": true
+      "reply": false
     },
     "choice": {
       "form": {
@@ -207,7 +207,7 @@
         }
       },
       "question": "첫 화면에 어떤 문구를 넣을까요",
-      "reply": true,
+      "reply": false,
       "payload": "4gWXGe42pnkc7VllBmRlvqLs2MZo02IV0CVEvNkASCSOaeawxAQPmETDlIaHsJCEC6RkJppfGSDjKeyC9Wb5e1uUafow4lpD2HF36z1oPOse9LVyKeFJ7sdecRuerdV8n38JP7H0M6lEb_y5MSnXUWLR7vzJvGHkAH1YfuJA_HZWEyFOPHRhYui73PkWIVfftD7hMOQoXBq2I4wDsLmqyJz51Rs1c2aAHkdHKKIC8XE4waAP-t4cX58kMPc9CyyKNGx8dxk7PscvoE2Ab8s2xNB46AO8JTkcuJglbcm1aCAt-aEPcKBZb_rZTRfu0M5oY8BFOEWlYeVT0DrvEVqNpAnBXCZgtJFfhgfw0t_MP5e8S1RHEgoOZd1ZwIaUXFpfC8KOAFGENUsAua3E7cT9Uk00aS7umE9zWfoH84q2dPTe8Rox5P8UmBEPm_0oSiKn5ZMoggDki7zKE4uGwKw2PclLOJBZ4-Ao-ibhRNGb87dQT7jHvuILUIljkbA5hsTlGXQyXF7qc6ef6OSn905O7lyu6lDP3iZl9qvAa1WIUpixvtdMcs5Helsj5CQBuctSi689ArJye0k_rcW2IppjsKF5LvcqwVNkBtyi533t7HQ"
     },
     "hindi": {
@@ -280,7 +280,7 @@
         }
       },
       "question": "Vilken rubrik passar bäst för startsidan",
-      "reply": true,
+      "reply": false,
       "payload": "bPteh5rx4_S5GoONpXXs90a76cYqr-aDe6TtkLfVaGgR_20xkL8wir3D1FOY9aAaPkbFkCT2kMR96t8_uVsuDoLIop22_1PY8422hVvzhtpQqqzgQgiVSdp5MdkcTLzUd3TX2jXYNQ_rKTtz5fSzUYt20TWrw_iaG2glfUU6pm1TPRr2oHBg7FzEpAmML85mAqQHiuMO-m6_-o7SjM0liZUH9LKQyWeCUEzbSAIPmOjjLamHj6WK_gTnYlL0VSgwcUntL-hci88f84QEsqNauWD9k5uCwSSlEuBxnXQ6pdRE2WctpX47Bs-NY0l4zN4x8Lkp3O7xcm-g72liA4CNznGO6fBEEs-PTQM__7bhTsNra4KApmdzs7IXnb63ixz5cFzk6-2C6HJ8PDS187rpF4bDE8HwxYq6-AyRytBQCzSFx1zqXQYUrxAgUft1CSS1UEDvoTnAnlLVsk8YDVgcnSLipeJosv_Zo1h9YOeuNv_06cOgfAxwBlGpfIGnDWOR_hGwXPJEBuwqgZ8je6M1fEa31ZR8DovCfMwHBYiRLOpMuXVeTySUxfs-RKv252AX5sn9t-68MSdR1J8ZkVMbrYDn3_OZuhSX7gwNiHysJg"
     },
     "optional": {
@@ -341,7 +341,7 @@
         }
       },
       "question": "Как назвать раздел отчёта",
-      "reply": true,
+      "reply": false,
       "payload": "oVj762jH3qEXRDCEFiRuvDduRQPAc3LewDgcyY12_Q9jmcgmKCDCybU5iU3esNcVq9NtNXIHoaLtjoXo72KlFHFBkNcQShtsLRPu7VZKgPzMq322YBUK--QWiqSO5jNXJv-QuKKtBThBbzD8mSyQsWQgmgK5AUbF14Xs-qVfXrpRnphRNn6DN6havpZdFhBctjn3a-cAXgLCGtTcGENGaRrXNvdiX5T8Yg6NurAUlEVqvFL4LW1CL65ju8TW5gMNHOoQWJ0SXcHWBJLAuMfuNtVFz9FbF8WjvQHdw8ZV508bJajxjyY-3oocv-3_v4pJ5wqDFFz4AKwLMJHoOSNVYDApG3fHmuDEexok9PQPx-YLxBCKNXeBJ2LAMf6BYs2levT1QvFEVtbcaw27W6afNDGojmhF8XCVSTDYWEimBsxZ9YvU1Kq5qW-9ywmzBn2IWLddjRmyfWnmmBXrvyD5qAPXPkMOG5nuwJj7qumluLvWmLVQSlHD0TjtQNU0M73SAJMT_wlwWaU_eBS4K0RUK_Esz7grTJKW0QBE3TBh9G-U9unfDDzN3M0AnfdgA7sPsFkIEOr3yvDWE0qjdZSPAPHIbDSkI31ExsKMRx9qMafrphia"
     },
     "multiSelect": {
@@ -378,7 +378,7 @@
   },
   "plainQuestionCases": [
     {"text": "Which port should the server listen on?", "reply": false},
-    {"text": "Qué rama prefieres?", "reply": true},
+    {"text": "Qué rama prefieres?", "reply": false},
     {"text": "Welche Farbe soll ich verwenden?", "reply": true},
     {"text": "どの色を使いますか？", "reply": true},
     {"text": "Quelle couleur préférez-vous\u00a0?", "reply": true},
@@ -388,16 +388,21 @@
     {"text": "哪种颜色？", "reply": false},
     {"text": "How should I run the migration", "reply": false},
     {"text": "Choose a caption for the welcome panel.", "reply": true},
-    {"text": "Какой оттенок выбрать для обложки", "reply": true},
-    {"text": "Escribe una breve descripción del prototipo", "reply": true},
-    {"text": "新しい提案の見出しを入力してください", "reply": true},
-    {"text": "Quale titolo preferisci per il riepilogo", "reply": true},
-    {"text": "Café claro ou escuro", "reply": true},
+    {"text": "Какой оттенок выбрать для обложки", "reply": false},
+    {"text": "Escribe una breve descripción del prototipo", "reply": false},
+    {"text": "新しい提案の見出しを入力してください", "reply": false},
+    {"text": "Quale titolo preferisci per il riepilogo", "reply": false},
+    {"text": "Café claro ou escuro", "reply": false},
     {"text": "Which option should I choose?", "reply": false},
     {"text": "Pick a location for the database backup", "reply": false},
     {"text": "Pick the tone for the welcome message", "reply": true}
   ],
   "privateQuestions": [
+    "Enter the access keys",
+    "Which gift cards should I use?",
+    "Share both license keys",
+    "Send cardNumber to the agent",
+    "Which signing keys should I use?",
     "Quelle couleur préférez-vous\u200b?",
     "Which port should the server listen on? What is your password?",
     "What is your password?",

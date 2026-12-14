@@ -243,23 +243,46 @@ AcpQuestionPreview? acpQuestionPreview(AcpPendingClientRequest? pending) {
   return (question: form.message, canReply: direct);
 }
 
-// Veto operational decisions, confirmations and references to unseen options.
-// A property ID can signal a risk but cannot grant a reply. For very brief
-// prompts, require enough context even in scripts without word separators.
+// A form's free-text type says nothing about the consequence of an answer.
+// A property ID can veto a reply but can never prove its purpose. Restrict
+// direct answers to a self-contained presentation choice or display wording.
+// Unrecognized requests still use the ordinary preview and exact review route.
 bool _canReplyToPrompt(String prompt, String name) {
-  // A short free-text field can be a request to authorize an operation.
-  // The amount of visible text never overrides a risk signal.
-  if (_requiresReview(prompt) || _requiresReview(name)) return false;
-  final words = _word.allMatches(prompt);
-  if (words.length >= 3) return true;
-  return words.length == 1 && _unspaced.allMatches(prompt).length >= 6;
+  final field = name.replaceAllMapped(
+    _fieldBoundary,
+    (match) => '${match[1]} ${match[2]}',
+  );
+  if (_requiresReview(prompt) || _requiresReview(field)) return false;
+  // Compare only for local action eligibility. Never change the displayed
+  // prompt, infer a subject from metadata or accept an extra instruction.
+  final intent = prompt.toLowerCase().replaceAll(_spacing, ' ').trim();
+  return _appearancePreference.hasMatch(intent) ||
+      _displayCopyPreference.hasMatch(intent);
 }
 
-final _word = RegExp(r'[\p{L}\p{M}]+', unicode: true);
-final _unspaced = RegExp(
-  r'[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]',
+final _fieldBoundary = RegExp('([a-z0-9])([A-Z])');
+final _spacing = RegExp(r'[\p{Z}¿?？؟.。]+', unicode: true);
+
+// Match the scope and purpose together. A color mentioned as secondary
+// context for a deployment, for example, cannot enable the reply action.
+final _appearancePreference = RegExp(
+  '^(?:'
+  r'(?:[\p{L}\p{M}]+ )?(?:colou?r|theme|style) (?:should (?:i|we) (?:use|choose|pick)|do you (?:prefer|want)|would you (?:like|prefer))|'
+  r'(?:[\p{L}\p{M}]+ )?(?:color|tema|cor|couleur|thème|farbe) (?:prefieres|você prefere|préférez-vous|soll ich verwenden)|'
+  '(?:どの|どんな)(?:色|テーマ)を(?:使いますか|選びますか)|'
+  '(?:你|您)?(?:喜欢|喜歡|想用)(?:哪种|哪種|什么|什麼)(?:颜色|顏色|主题|主題)'
+  r')$',
   unicode: true,
 );
+
+// Require an explicit selection of display copy for a UI surface. A
+// generic request for text may require project details that are not visible.
+final _displayCopyPreference = RegExp(
+  '^(?:pick|choose|suggest) (?:a |the )?(?:caption|tone|title|label|heading|nickname) '
+  'for (?:the |a )?(?:home |welcome |demo |landing )?'
+  r'(?:page|screen|message|panel|button|workspace)$',
+);
+
 bool _requiresReview(String text) =>
     _reviewOnly.hasMatch(text) || _operational.hasMatch(text);
 
@@ -273,7 +296,7 @@ final _operational = RegExp(
 );
 
 final _reviewOnly = RegExp(
-  r'(?:^|[^a-z])(?:deploy[a-z]*|environment|migration|port|listen|bind|run|nombre|name|store|database|backup|release|production|publish|push|install|remove|write|overwrite|send|replace|purchase|pay|confirm|option|options|one|these|those|above|below|it|them|continue|proceed|next|sure|agree|okay|ok|yes|no)(?:$|[^a-z])|'
+  r'(?:^|[^a-z])(?:deploy[a-z]*|environments?|migrat[a-z]*|port|listen|bind|run|nombre|name|store|databases?|backup|release|production|publish|push|install|remove|write|overwrite|send|replace|purchase|pay|confirm|option|options|one|these|those|above|below|it|them|continue|proceed|next|sure|agree|okay|ok|yes|no)(?:$|[^a-z])|'
   r'(?:^|[^a-z])(?:this|that|esto|eso|entorno|desplegar|producción|confirma|continuar|bestätigen|freigeben|confirmer|déployer|подтвердить)(?:$|[^a-z])|'
   '本番|確認|承認|同意|确认|生产环境|批准|배포|승인',
   caseSensitive: false,
