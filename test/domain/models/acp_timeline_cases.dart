@@ -2009,6 +2009,135 @@ void registerDomainModelsAcpTimelineTests() {
         );
       });
 
+      for (final worker in [false, true]) {
+        test('held receipt survives two replay handoffs, worker = $worker', () {
+          final lease = AcpQuestionHistory();
+          final a = _chunk('agent_message_chunk', 'Before', messageId: 'a');
+          final b = _chunk('agent_message_chunk', 'After', messageId: 'b');
+          var source = AcpTimelineBuilder()..apply(a);
+          final pending = source.prepareQuestionReply();
+          source
+            ..markQuestionSent(pending, history: lease)
+            ..apply(b);
+          for (var i = 0; i < 2; i++) {
+            final handoff = worker
+                ? (AcpTimelineBuilder()
+                    ..retainQuestionResponsesFrom(source, history: lease))
+                : source;
+            source = AcpTimelineBuilder()
+              ..apply(a)
+              ..apply(b)
+              ..retainQuestionResponsesFrom(
+                handoff,
+                history: lease,
+                replaySource: source,
+              );
+          }
+          for (var i = 0; i < 2; i++) {
+            source.appendQuestionResponse(
+              const [(question: 'Which theme?', answer: 'Light', note: null)],
+              position: pending,
+              history: lease,
+            );
+          }
+          final entries = source.snapshot().entries;
+          expect(
+            entries.map((e) => e is AcpMessageEntry ? e.messageId : 'reply'),
+            ['a', 'reply', 'b'],
+          );
+          expect(entries.map((e) => e.order), [0, 1, 2]);
+          expect(
+            (entries[1] as AcpQuestionResponseEntry).sentAt,
+            pending.sentAt,
+          );
+        });
+      }
+
+      test('two pending answers share a replay boundary and the message stays open', () {
+        final lease = AcpQuestionHistory();
+        final before = _chunk('agent_message_chunk', 'Before', messageId: 'a');
+        final after = _chunk('agent_message_chunk', 'After', messageId: 'b');
+        final source = AcpTimelineBuilder()..apply(before);
+        final first = source.prepareQuestionReply();
+        source.markQuestionSent(first, history: lease);
+        final second = source.prepareQuestionReply();
+        source
+          ..markQuestionSent(second, history: lease)
+          ..apply(after);
+        final provisional = AcpTimelineBuilder()
+          ..retainQuestionResponsesFrom(source, history: lease);
+        final replay = AcpTimelineBuilder()
+          ..apply(before)
+          ..apply(after)
+          ..retainQuestionResponsesFrom(
+            provisional,
+            history: lease,
+            replaySource: source,
+          );
+        for (final position in [second, first]) {
+          replay.appendQuestionResponse(
+            [
+              (
+                question: 'Which theme?',
+                answer: position == first ? 'Light' : 'Dark',
+                note: null,
+              ),
+            ],
+            history: lease,
+            position: position,
+          );
+        }
+        replay.apply(_chunk('agent_message_chunk', 'wards', messageId: 'b'));
+        final entries = replay.snapshot().entries;
+        expect(entries.map((e) => e.order), [0, 1, 2, 3]);
+        expect(
+          entries.whereType<AcpQuestionResponseEntry>().map(
+            (e) => e.answers.single.answer,
+          ),
+          ['Light', 'Dark'],
+        );
+        expect(
+          ((entries.last as AcpMessageEntry).content.single as AcpTextContent)
+              .text,
+          'Afterwards',
+        );
+      });
+
+      test('merged message identity never anchors a replayed answer before its prompt', () {
+        final lease = AcpQuestionHistory();
+        final before = _chunk('agent_message_chunk', 'Before', messageId: 'm');
+        final after = _chunk('agent_message_chunk', 'After', messageId: 'm');
+        final source = AcpTimelineBuilder()..apply(before);
+        final pending = source.prepareQuestionReply();
+        source
+          ..markQuestionSent(pending, history: lease)
+          ..appendQuestionResponse(
+            const [(question: 'Which theme?', answer: 'Light', note: null)],
+            position: pending,
+            history: lease,
+          )
+          ..apply(after);
+        expect(source.snapshot().entries, hasLength(3));
+        final replay = AcpTimelineBuilder()
+          ..apply(before)
+          ..apply(after)
+          ..retainQuestionResponsesFrom(
+            source,
+            history: lease,
+            replaySource: source,
+          );
+        final entries = replay.snapshot().entries;
+        expect(entries, [
+          isA<AcpMessageEntry>(),
+          isA<AcpQuestionResponseEntry>(),
+        ]);
+        expect(
+          ((entries.first as AcpMessageEntry).content.single as AcpTextContent)
+              .text,
+          'BeforeAfter',
+        );
+      });
+
       for (final confirmBeforeReturn in [true, false]) {
         test(
           'a discarded load restores the original slot, early receipt = $confirmBeforeReturn',
