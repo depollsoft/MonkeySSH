@@ -269,7 +269,9 @@ void registerWidgetSnippetsScreenTests() {
 
         verify(() => snippetRepository.deleteFolder(10)).called(1);
         expect(find.text('Deploy (1)'), findsNothing);
-        expect(find.text('No folder (1)'), findsOneWidget);
+        // All remaining snippets are unfiled. Both filters would be identical.
+        expect(find.text('No folder (1)'), findsNothing);
+        expect(find.text('All (1)'), findsNothing);
         expect(find.text('Deleted folder "Deploy"'), findsOneWidget);
       });
 
@@ -740,6 +742,9 @@ void registerWidgetSnippetsScreenTests() {
         );
         await tester.pumpAndSettle();
 
+        expect(findTooltip('Reorder'), findsNothing);
+        await tester.tap(find.text('Arrange'));
+        await tester.pumpAndSettle();
         expect(findTooltip('Reorder'), findsNWidgets(2));
 
         final list = tester.widget<ReorderableListView>(

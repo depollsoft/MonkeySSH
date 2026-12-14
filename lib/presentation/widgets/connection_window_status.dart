@@ -627,7 +627,11 @@ class _ConnectionWindowStatusChipState
   @override
   Widget build(BuildContext context) {
     final now = _now();
-    _scheduleRefresh(now);
+    if (TickerMode.valuesOf(context).enabled) {
+      _scheduleRefresh(now);
+    } else {
+      _refresh?.cancel();
+    }
     final status = connectionWindowStatus(widget.entry, now: now);
     final scheme = Theme.of(context).colorScheme;
     if (status.reported) {
@@ -689,12 +693,16 @@ class InferredActivityChip extends StatelessWidget {
             children: [
               Icon(icon, size: statusPillIconSize(context), color: color),
               const SizedBox(width: 3),
-              Text(
-                label,
-                style: theme.textTheme.labelSmall?.copyWith(
-                  fontSize: 10,
-                  color: color,
-                  fontWeight: FontWeight.w600,
+              Flexible(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    fontSize: 11,
+                    color: color,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
               ),
             ],

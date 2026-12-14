@@ -2670,7 +2670,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
         : nativeSession == null
         ? (window.agentSessionDisplayTitle ??
               _recentNativeWindowTitle(window) ??
-              window.displayTitle)
+              window.listTitle)
         : acpSessionDisplayTitle(
             nativeSession,
             windowTitle: window.agentSessionDisplayTitle,
@@ -3144,7 +3144,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
   Future<void> _confirmCloseWindow(TmuxWindow window) async {
     final title = _redactStoreScreenshotIdentities
         ? storeScreenshotWindowTitle(window)
-        : window.displayTitle;
+        : window.listTitle;
     final confirmed = await confirmMuxWindowClose(
       context: context,
       ref: widget.ref,

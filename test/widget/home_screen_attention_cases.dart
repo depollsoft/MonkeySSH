@@ -334,49 +334,55 @@ void registerWidgetHomeScreenAttentionTests() {
       },
     );
 
-    testWidgets(
-      'a tracked permission request opens inside its owning MonkeyMux workspace and window',
-      (tester) async {
-        await pumpHome(tester);
-        final waiting = fakeAcpSession(
-          key: fakeAcpKey(
-            hostId: 2,
-            providerId: 'builtin:claude-code',
-            bridgeId: 'bridge-b',
-          ),
-          title: 'Ship the fix',
-          pendingPermissions: [
-            AcpPendingPermission(
-              requestKey: 'r1',
-              sessionId: 'session-1',
-              toolCallId: 't1',
-              options: const [],
-              requestedAt: DateTime.now(),
+    for (final tab in ['Hosts', 'Connections']) {
+      testWidgets(
+        '$tab opens a request in its owning MonkeyMux workspace and window',
+        (tester) async {
+          await pumpHome(tester);
+          if (tab == 'Hosts') {
+            await tester.tap(find.text('Hosts'));
+            await tester.pump();
+          }
+          final waiting = fakeAcpSession(
+            key: fakeAcpKey(
+              hostId: 2,
+              providerId: 'builtin:claude-code',
+              bridgeId: 'bridge-b',
             ),
-          ],
-        );
-        manager.emit(AcpSessionManagerState(sessions: [waiting]));
-        await tester.pump();
-        await tester.pump();
+            title: 'Ship the fix',
+            pendingPermissions: [
+              AcpPendingPermission(
+                requestKey: 'r1',
+                sessionId: 'session-1',
+                toolCallId: 't1',
+                options: const [],
+                requestedAt: DateTime.now(),
+              ),
+            ],
+          );
+          manager.emit(AcpSessionManagerState(sessions: [waiting]));
+          await tester.pump();
+          await tester.pump();
 
-        expect(find.text('Ship the fix'), findsWidgets);
-        expect(find.text('permission'), findsWidgets);
+          expect(find.text('Ship the fix'), findsWidgets);
+          expect(find.text('permission'), findsWidgets);
 
-        await tester.tap(find.text('Ship the fix').first);
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 50));
-        final location = Uri.parse(opened.single);
-        expect(location.path, '/terminal/2');
-        expect(location.queryParameters, {
-          'connectionId': '9',
-          'tmuxSession': 'side',
-          'tmuxWindow': '1',
-          'p': waiting.key.providerId,
-          'b': 'bridge-b',
-          's': 'session-1',
-        });
-      },
-    );
+          await tester.tap(find.text('Ship the fix').first);
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 50));
+          final location = Uri.parse(opened.single);
+          expect(location.path, '/terminal/2');
+          expect(location.queryParameters, {
+            'connectionId': '9',
+            'tmuxSession': 'side',
+            'tmuxWindow': '1',
+            'p': waiting.key.providerId,
+            'b': 'bridge-b',
+            's': 'session-1',
+          });
+        },
+      );
+    }
 
     testWidgets(
       'arrows reach a waiting session and Return opens its terminal window',

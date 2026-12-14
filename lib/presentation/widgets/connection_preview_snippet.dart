@@ -152,6 +152,12 @@ ConnectionPreviewStackEntry buildConnectionPreviewStackEntry({
   return ConnectionPreviewStackEntry(
     title: titleSegments.join(' • '),
     body: body,
+    hasPreview:
+        state != SshConnectionState.connected ||
+        (resolvedPreview?.isNotEmpty ?? false) ||
+        previewSnapshot != null ||
+        nativeAcpPreviewSnapshot != null ||
+        metadataSegments.isNotEmpty,
     previewSnapshot: previewSnapshot,
     nativeAcpPreviewSnapshot: nativeAcpPreviewSnapshot,
     metadata: metadataSegments.isEmpty ? null : metadataSegments.join(' • '),
@@ -319,6 +325,7 @@ class ConnectionPreviewStackEntry {
   const ConnectionPreviewStackEntry({
     required this.title,
     required this.body,
+    this.hasPreview = true,
     this.previewSnapshot,
     this.nativeAcpPreviewSnapshot,
     this.metadata,
@@ -327,6 +334,9 @@ class ConnectionPreviewStackEntry {
 
   /// Short title shown at the top of the stacked card.
   final String title;
+
+  /// Skip a full preview box until the terminal or agent has produced content.
+  final bool hasPreview;
 
   /// Main preview or status text shown inside the card.
   final String body;
@@ -349,6 +359,7 @@ class ConnectionPreviewStackEntry {
       other is ConnectionPreviewStackEntry &&
           other.title == title &&
           other.body == body &&
+          other.hasPreview == hasPreview &&
           other.previewSnapshot == previewSnapshot &&
           other.nativeAcpPreviewSnapshot == nativeAcpPreviewSnapshot &&
           other.metadata == metadata &&
@@ -358,6 +369,7 @@ class ConnectionPreviewStackEntry {
   int get hashCode => Object.hash(
     title,
     body,
+    hasPreview,
     previewSnapshot,
     nativeAcpPreviewSnapshot,
     metadata,
@@ -368,7 +380,15 @@ class ConnectionPreviewStackEntry {
 /// Renders one or more connection preview cards in a visibly offset stack.
 class ConnectionPreviewStack extends StatefulWidget {
   /// Creates a [ConnectionPreviewStack].
-  const ConnectionPreviewStack({required this.entries, this.onTap, super.key});
+  const ConnectionPreviewStack({
+    required this.entries,
+    this.onTap,
+    this.compact = false,
+    super.key,
+  });
+
+  /// Show just the tail on short host lists. Connections retains the full preview.
+  final bool compact;
 
   /// Cards to render in the stack, ordered from oldest to newest.
   final List<ConnectionPreviewStackEntry> entries;
@@ -387,7 +407,12 @@ class _ConnectionPreviewStackState extends State<ConnectionPreviewStack> {
 
   // Last measured inputs; entries equal to their previous counterpart reuse
   // the previous layout instead of re-measuring the card chrome.
-  ({double cardWidth, TextScaler textScaler, TextDirection textDirection})?
+  ({
+    double cardWidth,
+    TextScaler textScaler,
+    TextDirection textDirection,
+    bool compact,
+  })?
   _measuredContext;
   List<ConnectionPreviewStackEntry> _measuredEntries = const [];
   List<_StackCardLayout> _measuredLayouts = const [];
@@ -395,6 +420,7 @@ class _ConnectionPreviewStackState extends State<ConnectionPreviewStack> {
   List<_StackCardLayout> _layoutCards(BuildContext context, double cardWidth) {
     final entries = widget.entries;
     final layoutContext = (
+      compact: widget.compact,
       cardWidth: cardWidth,
       textScaler: MediaQuery.textScalerOf(context),
       textDirection: Directionality.of(context),
@@ -412,7 +438,7 @@ class _ConnectionPreviewStackState extends State<ConnectionPreviewStack> {
             entry: entries[index],
             cardWidth: cardWidth,
             maxHeight:
-                _stackPreviewCardHeight +
+                (widget.compact ? 96.0 : _stackPreviewCardHeight) +
                 (entries[index].metadata != null
                     ? _stackPreviewMetadataHeight
                     : 0),

@@ -502,6 +502,22 @@ void registerTmuxWindowNavigatorTests() {
         },
       );
 
+      test(
+        'a named shell window leads with its name and keeps pane context',
+        () {
+          const window = TmuxWindow(
+            index: 0,
+            name: 'API tests',
+            currentCommand: 'bash',
+            paneTitle: 'devbox',
+            isActive: true,
+          );
+          final row = MuxWindowPresentation.window(window, isActive: true);
+          expect(row.title, 'API tests');
+          expect(row.subtitle, 'devbox');
+        },
+      );
+
       test('unattached custom native windows prefer server title, then fallbackTitle, then window name', () {
         const bridgeId = '97034497e032d18a92e4b0c22d91c423';
         const windowWithoutServerTitle = TmuxWindow(
@@ -4742,7 +4758,18 @@ void registerTmuxWindowNavigatorTests() {
         final scheme = Theme.of(tester.element(nativeRow)).colorScheme;
         final tile = tester.widget<ListTile>(nativeRow);
         expect(tile.dense, isTrue);
-        expect(tile.visualDensity, const VisualDensity(vertical: -2));
+        expect(tile.visualDensity, VisualDensity.standard);
+        final close = find.descendant(
+          of: nativeRow,
+          matching: findTooltip('Close window'),
+        );
+        final target = muxNavigatorMinTouchTarget(
+          Theme.of(tester.element(nativeRow)).platform,
+        );
+        expect(
+          tester.getSize(close).shortestSide,
+          greaterThanOrEqualTo(target),
+        );
         expect(tester.getSize(numberSlot), const Size.square(24));
         final agentIcon = tester.widget<AgentToolIcon>(
           find.descendant(of: nativeRow, matching: find.byType(AgentToolIcon)),

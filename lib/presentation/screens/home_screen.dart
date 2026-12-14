@@ -67,13 +67,14 @@ import '../widgets/connection_preview_snippet.dart';
 import '../widgets/connection_status_dot.dart';
 import '../widgets/connection_window_status.dart';
 import '../widgets/connections_waiting_section.dart';
-import '../widgets/cursor_block.dart';
 import '../widgets/delete_confirmation_dialog.dart';
 import '../widgets/display_fold.dart';
 import '../widgets/file_picker_helpers.dart';
 import '../widgets/host_setup_checklist.dart';
 import '../widgets/key_details_sheet.dart';
 import '../widgets/keyboard_list_navigation.dart';
+import '../widgets/library_panel.dart';
+import '../widgets/mono_header_title.dart';
 import '../widgets/mux_window_layout_controls.dart';
 import '../widgets/mux_window_status_badge.dart' show statusPillIconSize;
 import '../widgets/panel_header.dart';
@@ -85,6 +86,7 @@ import '../widgets/tmux_window_navigator.dart'
     show builtinNativeAcpProvidersByTool, confirmMuxWindowClose;
 import '../widgets/tmux_window_policy.dart'
     show
+        WindowListLabels,
         liveMonkeyMuxResumableAgentTools,
         mergeLiveMonkeyMuxAgentSessions,
         resolveResumableInstalledAgentTools;
@@ -95,8 +97,8 @@ const _redactStoreScreenshotIdentities = bool.fromEnvironment(
   'STORE_SCREENSHOT_REDACT_IDENTITIES',
 );
 const _connectionTileHorizontalPadding = 16.0;
-const _connectionTileMinLeadingWidth = 40.0;
-const _connectionTileHorizontalTitleGap = 16.0;
+const _connectionTileMinLeadingWidth = 24.0;
+const _connectionTileHorizontalTitleGap = 12.0;
 const _connectionPreviewLeadingInset =
     _connectionTileHorizontalPadding +
     _connectionTileMinLeadingWidth +
@@ -581,7 +583,11 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
     // Without a tab bar across the bottom, the lists end above the home
     // indicator themselves.
     final content = SafeArea(
-      child: _buildContent(index: panelIndex, showsAddButtons: !showsAddKey),
+      child: _buildContent(
+        index: panelIndex,
+        showsAddButtons: !showsAddKey,
+        showsQueue: fold == null,
+      ),
     );
     return Scaffold(
       resizeToAvoidBottomInset: false,
@@ -716,6 +722,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
       // input-heavy routes.
       resizeToAvoidBottomInset: false,
       appBar: AppBar(
+        titleSpacing: 18,
         title: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -723,12 +730,22 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
               borderRadius: BorderRadius.circular(6),
               child: Image.asset(
                 'assets/icons/monkeyssh_icon.png',
-                width: 28,
-                height: 28,
+                width: 25,
+                height: 25,
               ),
             ),
             const SizedBox(width: 8),
-            Text(ref.watch(appDisplayNameProvider)),
+            Flexible(
+              child: Text(
+                ref.watch(appDisplayNameProvider),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: FluttyTheme.displayMono(
+                  fontSize: 17,
+                  color: Theme.of(context).colorScheme.onSurface,
+                ),
+              ),
+            ),
           ],
         ),
         actions: [if (showsSettings) _buildSettingsButton()],
@@ -739,7 +756,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
       body: SafeArea(
         top: false,
         bottom: false,
-        child: _buildContent(index: indexes[selected]),
+        child: _buildContent(
+          index: indexes[selected],
+          showsQueue: showsConnectionsTab,
+        ),
       ),
       bottomNavigationBar: NavigationBar(
         // Keep destinations clear of edge-to-edge system navigation while an
@@ -753,13 +773,21 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
         destinations: [
           for (final index in indexes)
             NavigationDestination(
-              icon: Icon(_homeTabs[index].icon),
-              selectedIcon: Icon(_homeTabs[index].selectedIcon),
+              icon: _destinationIcon(index, selected: false),
+              selectedIcon: _destinationIcon(index, selected: true),
               label: _homeTabs[index].label,
             ),
         ],
       ),
     );
+  }
+
+  Widget _destinationIcon(int index, {required bool selected}) {
+    final icon = Icon(
+      selected ? _homeTabs[index].selectedIcon : _homeTabs[index].icon,
+    );
+    if (index != HomeScreenTab.connections.index) return icon;
+    return _WaitingBadge(child: icon);
   }
 
   Widget _buildDesktopLayout() {
@@ -783,107 +811,91 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
             // not to this column; applying it here squeezes the sidebar.
             child: SafeArea(
               right: false,
-              bottom: false,
-              child: Column(
-                children: [
-                  // App header
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(16, 20, 16, 12),
-                    child: Row(
+              child: LayoutBuilder(
+                builder: (context, constraints) => SingleChildScrollView(
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(
+                      minHeight: constraints.maxHeight,
+                    ),
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
-                        ClipRRect(
-                          borderRadius: BorderRadius.circular(8),
-                          child: Image.asset(
-                            'assets/icons/monkeyssh_icon.png',
-                            width: 32,
-                            height: 32,
-                          ),
-                        ),
-                        const SizedBox(width: 12),
-                        Flexible(
-                          child: Text.rich(
-                            TextSpan(
-                              children: [
-                                TextSpan(
-                                  text: appName,
-                                  style: FluttyTheme.displayMono(
-                                    fontSize: 16,
-                                    color: colorScheme.onSurface,
-                                  ),
-                                ),
-                                WidgetSpan(
-                                  alignment: PlaceholderAlignment.baseline,
-                                  baseline: TextBaseline.alphabetic,
-                                  child: Padding(
-                                    padding: const EdgeInsets.only(left: 4),
-                                    child: CursorBlock(
-                                      size: 16,
-                                      color: colorScheme.primary,
+                        Column(
+                          children: [
+                            // App header
+                            Padding(
+                              padding: const EdgeInsets.fromLTRB(
+                                16,
+                                20,
+                                16,
+                                12,
+                              ),
+                              child: Row(
+                                children: [
+                                  ClipRRect(
+                                    borderRadius: BorderRadius.circular(8),
+                                    child: Image.asset(
+                                      'assets/icons/monkeyssh_icon.png',
+                                      width: 32,
+                                      height: 32,
                                     ),
                                   ),
-                                ),
-                              ],
+                                  const SizedBox(width: 12),
+                                  Flexible(
+                                    child: MonoHeaderTitle(
+                                      appName,
+                                      fontSize: 16,
+                                    ),
+                                  ),
+                                ],
+                              ),
                             ),
-                            overflow: TextOverflow.ellipsis,
-                          ),
+
+                            Divider(
+                              height: 1,
+                              indent: 16,
+                              endIndent: 16,
+                              color: colorScheme.outline.withAlpha(40),
+                            ),
+                            const SizedBox(height: 12),
+
+                            for (final (index, tab) in _homeTabs.indexed)
+                              _NavItem(
+                                icon: _destinationIcon(
+                                  index,
+                                  selected: _selectedIndex == index,
+                                ),
+                                label: tab.label,
+                                selected: _selectedIndex == index,
+                                onTap: () =>
+                                    setState(() => _selectedIndex = index),
+                              ),
+                          ],
+                        ),
+                        Column(
+                          children: [
+                            Divider(
+                              height: 1,
+                              indent: 16,
+                              endIndent: 16,
+                              color: colorScheme.outline.withAlpha(40),
+                            ),
+                            const SizedBox(height: 8),
+
+                            // Settings at bottom
+                            _NavItem(
+                              icon: const Icon(Icons.settings_outlined),
+                              label: 'Settings',
+                              selected: false,
+                              onTap: () => context.push('/settings'),
+                            ),
+                            const SizedBox(height: 16),
+                          ],
                         ),
                       ],
                     ),
                   ),
-
-                  Divider(
-                    height: 1,
-                    indent: 16,
-                    endIndent: 16,
-                    color: colorScheme.outline.withAlpha(40),
-                  ),
-                  const SizedBox(height: 12),
-
-                  // Navigation items
-                  _NavItem(
-                    icon: Icons.dns_rounded,
-                    label: 'Hosts',
-                    selected: _selectedIndex == 0,
-                    onTap: () => setState(() => _selectedIndex = 0),
-                  ),
-                  _NavItem(
-                    icon: Icons.link,
-                    label: 'Connections',
-                    selected: _selectedIndex == 1,
-                    onTap: () => setState(() => _selectedIndex = 1),
-                  ),
-                  _NavItem(
-                    icon: Icons.key_rounded,
-                    label: 'Keys',
-                    selected: _selectedIndex == 2,
-                    onTap: () => setState(() => _selectedIndex = 2),
-                  ),
-                  _NavItem(
-                    icon: Icons.code_rounded,
-                    label: 'Snippets',
-                    selected: _selectedIndex == 3,
-                    onTap: () => setState(() => _selectedIndex = 3),
-                  ),
-
-                  const Spacer(),
-
-                  Divider(
-                    height: 1,
-                    indent: 16,
-                    endIndent: 16,
-                    color: colorScheme.outline.withAlpha(40),
-                  ),
-                  const SizedBox(height: 8),
-
-                  // Settings at bottom
-                  _NavItem(
-                    icon: Icons.settings_outlined,
-                    label: 'Settings',
-                    selected: false,
-                    onTap: () => context.push('/settings'),
-                  ),
-                  const SizedBox(height: 16),
-                ],
+                ),
               ),
             ),
           ),
@@ -891,7 +903,15 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
           // Main content. The sidebar owns the left inset; the right one can
           // hold the status bar and camera, as on an open iPhone Duo.
           Expanded(
-            child: SafeArea(left: false, bottom: false, child: _buildContent()),
+            child: SafeArea(
+              left: false,
+              child: Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 760),
+                  child: _buildContent(),
+                ),
+              ),
+            ),
           ),
         ],
       ),
@@ -901,12 +921,19 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
   /// The panel at [index] in [_homeTabs], or the selected one. Without
   /// [showsAddButtons], its header leaves out the add button, whose action
   /// the vertical bar holds.
-  Widget _buildContent({int? index, bool showsAddButtons = true}) => Column(
+  Widget _buildContent({
+    int? index,
+    bool showsAddButtons = true,
+    bool showsQueue = true,
+  }) => Column(
     children: [
       const _TelemetryOptInPromptCard(),
       Expanded(
         child: switch (index ?? _selectedIndex) {
-          0 => HostsPanel(showsAddButton: showsAddButtons),
+          0 => HostsPanel(
+            showsAddButton: showsAddButtons,
+            onShowConnections: showsQueue ? switchToConnectionsTab : null,
+          ),
           // Arrows, Return and Esc drive the list from a hardware keyboard.
           1 => const KeyboardListNavigation(
             autofocus: true,
@@ -968,6 +995,35 @@ void _openTerminalRoute(BuildContext context, String route) {
   }
 }
 
+/// Subscribe only while visible, just like the queue. Both destinations use
+/// the same auto-disposed snapshot, including while the list is scrolled.
+class _WaitingBadge extends ConsumerWidget {
+  const _WaitingBadge({required this.child});
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    if (_redactStoreScreenshotIdentities ||
+        !attentionSurfaceVisible(context) ||
+        !ref.watch(
+          activeSessionsProvider.select((states) => states.isNotEmpty),
+        )) {
+      return child;
+    }
+    final count = ref.watch(
+      waitingOnYouProvider.select((value) => value.items.length),
+    );
+    if (count == 0) return child;
+    final scheme = Theme.of(context).colorScheme;
+    return Badge.count(
+      count: count,
+      backgroundColor: scheme.error,
+      textColor: scheme.onError,
+      child: child,
+    );
+  }
+}
+
 class _NavItem extends StatelessWidget {
   const _NavItem({
     required this.icon,
@@ -976,7 +1032,7 @@ class _NavItem extends StatelessWidget {
     required this.onTap,
   });
 
-  final IconData icon;
+  final Widget icon;
   final String label;
   final bool selected;
   final VoidCallback onTap;
@@ -985,42 +1041,46 @@ class _NavItem extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
-    final isDark = theme.brightness == Brightness.dark;
-
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-      child: Material(
-        color: selected
-            ? colorScheme.primary.withAlpha(isDark ? 25 : 20)
-            : Colors.transparent,
-        borderRadius: BorderRadius.circular(8),
-        child: InkWell(
-          onTap: onTap,
+    return Semantics(
+      selected: selected,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+        child: Material(
+          color: selected ? colorScheme.primaryContainer : Colors.transparent,
           borderRadius: BorderRadius.circular(8),
-          hoverColor: colorScheme.primary.withAlpha(isDark ? 12 : 8),
-          splashColor: colorScheme.primary.withAlpha(isDark ? 20 : 15),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-            child: Row(
-              children: [
-                Icon(
-                  icon,
-                  size: 20,
-                  color: selected
-                      ? colorScheme.primary
-                      : colorScheme.onSurface.withAlpha(150),
-                ),
-                const SizedBox(width: 12),
-                Text(
-                  label,
-                  style: theme.textTheme.bodyMedium?.copyWith(
-                    color: selected
-                        ? colorScheme.primary
-                        : colorScheme.onSurface.withAlpha(200),
-                    fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+          child: InkWell(
+            onTap: onTap,
+            borderRadius: BorderRadius.circular(8),
+            child: Container(
+              constraints: const BoxConstraints(minHeight: 48),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              child: Row(
+                children: [
+                  IconTheme(
+                    data: IconThemeData(
+                      size: 21,
+                      color: selected
+                          ? colorScheme.onPrimaryContainer
+                          : colorScheme.onSurfaceVariant,
+                    ),
+                    child: icon,
                   ),
-                ),
-              ],
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Text(
+                      label,
+                      style: theme.textTheme.bodyMedium?.copyWith(
+                        color: selected
+                            ? colorScheme.onPrimaryContainer
+                            : colorScheme.onSurfaceVariant,
+                        fontWeight: selected
+                            ? FontWeight.w600
+                            : FontWeight.w500,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
             ),
           ),
         ),
@@ -1157,7 +1217,14 @@ class _TelemetryOptInPromptCard extends ConsumerWidget {
 /// Panel for displaying and managing hosts inline.
 class HostsPanel extends ConsumerWidget {
   /// Creates a [HostsPanel].
-  const HostsPanel({super.key, this.showsAddButton = true});
+  const HostsPanel({
+    super.key,
+    this.showsAddButton = true,
+    this.onShowConnections,
+  });
+
+  /// On a book fold the full queue is already visible on the opposite page.
+  final VoidCallback? onShowConnections;
 
   /// Whether the header shows the Add Host button. Home leaves it out while
   /// the vertical bar holds the action.
@@ -1166,49 +1233,56 @@ class HostsPanel extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final hostsAsync = ref.watch(allHostsProvider);
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        // Header bar
-        PanelHeader(
-          title: 'hosts',
-          actions: [
-            _SmallIconButton(
+    final empty = hostsAsync.asData?.value.isEmpty ?? false;
+    final bar = SystemVerticalBarScope.maybeOf(context);
+    return LibraryPanel(
+      title: 'hosts',
+      count: hostsAsync.asData?.value.length ?? 0,
+      canArrange: true,
+      add: showsAddButton && (!empty || bar != null)
+          ? (icon: Icons.add, label: 'Add Host', run: () => _addHost(context))
+          : null,
+      secondary: empty
+          ? null
+          : (
               icon: Icons.upload_file_outlined,
-              tooltip: 'Import ssh_config',
-              onTap: () => context.push('/hosts/import-ssh-config'),
+              label: 'Import ssh_config',
+              run: () => context.push('/hosts/import-ssh-config'),
             ),
-            if (showsAddButton)
-              _ActionButton(
-                icon: Icons.add,
-                label: 'Add Host',
-                onTap: () => _addHost(context),
-                primary: true,
-              ),
-          ],
+      builder: (query, arranging) => hostsAsync.when(
+        loading: () => const BrandListSkeleton(),
+        error: (_, _) => BrandErrorState(
+          title: 'couldn’t load hosts',
+          message: 'Your saved hosts didn’t load.',
+          onRetry: () => ref.invalidate(allHostsProvider),
         ),
-
-        Expanded(child: _buildHostsBody(context, ref, hostsAsync)),
-      ],
+        data: (hosts) {
+          if (hosts.isEmpty) return _buildEmptyState(context);
+          final visible = query.isEmpty
+              ? hosts
+              : hosts
+                    .where(
+                      (host) => [
+                        host.label,
+                        host.hostname,
+                        host.username,
+                        '${host.username}@${host.hostname}:${host.port}',
+                        ?host.tags,
+                      ].any((s) => s.toLowerCase().contains(query)),
+                    )
+                    .toList(growable: false);
+          if (visible.isEmpty) return const LibraryNoResults('hosts');
+          return _buildHostsList(
+            ref,
+            hosts,
+            visible,
+            arranging,
+            query.isNotEmpty,
+          );
+        },
+      ),
     );
   }
-
-  Widget _buildHostsBody(
-    BuildContext context,
-    WidgetRef ref,
-    AsyncValue<List<Host>> hostsAsync,
-  ) => hostsAsync.when(
-    loading: () => const BrandListSkeleton(),
-    error: (_, _) => BrandErrorState(
-      title: 'couldn’t load hosts',
-      message: 'Your saved hosts didn’t load.',
-      onRetry: () => ref.invalidate(allHostsProvider),
-    ),
-    data: (hosts) => hosts.isEmpty
-        ? _buildEmptyState(context)
-        : _buildHostsList(context, ref, hosts),
-  );
 
   Widget _buildEmptyState(BuildContext context) => _buildCenteredHostsState(
     child: BrandEmptyState(
@@ -1275,29 +1349,39 @@ class HostsPanel extends ConsumerWidget {
   );
 
   Widget _buildHostsList(
-    BuildContext context,
     WidgetRef ref,
     List<Host> hosts,
+    List<Host> visible,
+    bool arranging,
+    bool filtering,
   ) => ReorderableListView.builder(
     // Keeps its place when home changes layout or tab and builds it anew.
-    key: const PageStorageKey('home-hosts'),
+    key: PageStorageKey(filtering ? 'filtered-hosts' : 'home-hosts'),
+    header:
+        onShowConnections != null &&
+            !arranging &&
+            !filtering &&
+            !_redactStoreScreenshotIdentities
+        ? ConnectionsWaitingSection(onShowAll: onShowConnections)
+        : null,
     padding: const EdgeInsets.symmetric(vertical: 4),
     buildDefaultDragHandles: false,
-    itemCount: hosts.length,
+    itemCount: visible.length,
     onReorderItem: (oldIndex, newIndex) => unawaited(
       _reorderHosts(
         ref: ref,
         hosts: hosts,
+        visible: visible,
         oldIndex: oldIndex,
         newIndex: newIndex,
       ),
     ),
     itemBuilder: (context, index) {
-      final host = hosts[index];
+      final host = visible[index];
       return _HostRow(
         key: ValueKey('home-host-${host.id}'),
         host: host,
-        reorderHandle: ReorderGrip(index: index),
+        reorderHandle: arranging ? ReorderGrip(index: index) : null,
       );
     },
   );
@@ -1305,12 +1389,13 @@ class HostsPanel extends ConsumerWidget {
   Future<void> _reorderHosts({
     required WidgetRef ref,
     required List<Host> hosts,
+    required List<Host> visible,
     required int oldIndex,
     required int newIndex,
   }) async {
     final reorderedIds = reorderVisibleIdsInFullOrder(
       allIds: hosts.map((host) => host.id).toList(growable: false),
-      visibleIds: hosts.map((host) => host.id).toList(growable: false),
+      visibleIds: visible.map((host) => host.id).toList(growable: false),
       oldIndex: oldIndex,
       newIndex: newIndex,
     );
@@ -1493,7 +1578,7 @@ class _HostRow extends ConsumerWidget {
   const _HostRow({required this.host, required this.reorderHandle, super.key});
 
   final Host host;
-  final Widget reorderHandle;
+  final Widget? reorderHandle;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -1529,7 +1614,7 @@ class _HostRow extends ConsumerWidget {
     void openHostConnection() => unawaited(_openHostConnection(context, ref));
 
     return _HomeListRow(
-      onTap: openHostConnection,
+      onTap: reorderHandle == null ? openHostConnection : null,
       onLongPress: () => unawaited(
         _showContextMenuAtCenter(
           context,
@@ -1542,21 +1627,13 @@ class _HostRow extends ConsumerWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              // Status indicator
-              SizedBox(
-                height: 28,
-                child: Center(
-                  child: ConnectionStatusDot(
-                    isConnected: isConnected,
-                    isConnecting: isConnectionStarting,
-                  ),
-                ),
+              ConnectionStatusDot(
+                isConnected: isConnected,
+                isConnecting: isConnectionStarting,
+                size: 10,
               ),
-              const SizedBox(width: 12),
-
-              // Host info
+              const SizedBox(width: 14),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -1567,57 +1644,69 @@ class _HostRow extends ConsumerWidget {
                           child: Text(
                             host.label,
                             overflow: TextOverflow.ellipsis,
-                            style: theme.textTheme.bodyMedium?.copyWith(
-                              fontWeight: FontWeight.w500,
+                            style: FluttyTheme.displayMono(
+                              fontSize: 16,
+                              color: colorScheme.onSurface,
                             ),
                           ),
                         ),
-                        if (connectionCount > 0) ...[
-                          const SizedBox(width: 8),
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 6,
-                              vertical: 1,
-                            ),
-                            decoration: BoxDecoration(
-                              color: colorScheme.primary.withAlpha(20),
-                              borderRadius: BorderRadius.circular(10),
-                            ),
-                            child: Text(
-                              '$connectionCount',
-                              style: theme.textTheme.labelSmall?.copyWith(
-                                color: colorScheme.primary,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                          ),
-                        ],
                         if (host.isFavorite) ...[
                           const SizedBox(width: 6),
                           Icon(
                             Icons.star_rounded,
-                            size: 14,
-                            color: colorScheme.tertiary,
+                            semanticLabel: 'Favorite',
+                            size: 16,
+                            color: colorScheme.onTertiaryContainer,
                           ),
                         ],
                         if (isPinnedToHomeScreen) ...[
                           const SizedBox(width: 6),
                           Icon(
                             Icons.home_rounded,
-                            size: 14,
-                            color: colorScheme.primary,
+                            semanticLabel: 'Pinned to home screen',
+                            size: 16,
+                            color: colorScheme.onSurfaceVariant,
+                          ),
+                        ],
+                        if (connectionCount > 0) ...[
+                          const SizedBox(width: 8),
+                          Semantics(
+                            label: connectionCount == 1
+                                ? '1 connection'
+                                : '$connectionCount connections',
+                            excludeSemantics: true,
+                            child: DecoratedBox(
+                              decoration: BoxDecoration(
+                                color: colorScheme.primaryContainer,
+                                borderRadius: BorderRadius.circular(6),
+                              ),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 6,
+                                  vertical: 1,
+                                ),
+                                child: Text(
+                                  '$connectionCount',
+                                  style: FluttyTheme.displayMono(
+                                    fontSize: 12,
+                                    color: colorScheme.onPrimaryContainer,
+                                  ),
+                                ),
+                              ),
+                            ),
                           ),
                         ],
                       ],
                     ),
-                    const SizedBox(height: 2),
+                    const SizedBox(height: 4),
                     Text(
                       _redactStoreScreenshotIdentities
-                          ? 'store@local-demo'
-                          : '${host.username}@${host.hostname}',
+                          ? 'store@local-demo:${host.port}'
+                          : '${host.username}@${host.hostname}:${host.port}',
                       style: FluttyTheme.monoStyle.copyWith(
-                        fontSize: 11,
-                        color: colorScheme.onSurface.withAlpha(160),
+                        fontSize: 13,
+                        height: 1.35,
+                        color: colorScheme.onSurfaceVariant,
                       ),
                     ),
                     if (connectionAttemptMessage != null) ...[
@@ -1625,7 +1714,7 @@ class _HostRow extends ConsumerWidget {
                       Text(
                         connectionAttemptMessage,
                         style: theme.textTheme.bodySmall?.copyWith(
-                          color: colorScheme.primary,
+                          color: colorScheme.onPrimaryContainer,
                           fontWeight: FontWeight.w500,
                         ),
                       ),
@@ -1633,52 +1722,32 @@ class _HostRow extends ConsumerWidget {
                   ],
                 ),
               ),
-              Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 6,
-                      vertical: 2,
-                    ),
-                    decoration: BoxDecoration(
-                      color: colorScheme.outline.withAlpha(40),
-                      borderRadius: BorderRadius.circular(4),
-                    ),
-                    child: Text(
-                      ':${host.port}',
-                      style: FluttyTheme.monoStyle.copyWith(
-                        fontSize: 10,
-                        color: colorScheme.onSurface.withAlpha(160),
+              if (reorderHandle case final grip?)
+                grip
+              else
+                Builder(
+                  builder: (buttonContext) => _SmallIconButton(
+                    icon: Icons.more_horiz,
+                    tooltip: 'Host actions',
+                    onTap: () => unawaited(
+                      _showContextMenuAtCenter(
+                        buttonContext,
+                        (position) => _showContextMenu(context, ref, position),
                       ),
                     ),
                   ),
-                  const SizedBox(width: 8),
-                  Builder(
-                    builder: (buttonContext) => _SmallIconButton(
-                      icon: Icons.more_vert,
-                      tooltip: 'Host actions',
-                      onTap: () => unawaited(
-                        _showContextMenuAtCenter(
-                          buttonContext,
-                          (position) =>
-                              _showContextMenu(buttonContext, ref, position),
-                        ),
-                      ),
-                    ),
-                  ),
-                  reorderHandle,
-                ],
-              ),
+                ),
             ],
           ),
-          if (previewEntries.isNotEmpty &&
+          if (previewEntries.any((entry) => entry.hasPreview) &&
+              reorderHandle == null &&
               !_redactStoreScreenshotIdentities) ...[
             const SizedBox(height: 8),
             Padding(
-              padding: const EdgeInsets.only(left: 20),
+              padding: const EdgeInsetsDirectional.only(start: 24, end: 8),
               child: ConnectionPreviewStack(
                 entries: previewEntries,
+                compact: MediaQuery.sizeOf(context).height < 700,
                 onTap: openHostConnection,
               ),
             ),
@@ -2144,6 +2213,11 @@ class _ConnectionsPanel extends ConsumerWidget {
                     return _ConnectionRow(
                       key: ValueKey(connectionId),
                       connectionId: connectionId,
+                      singleConnection: connectionIds.length == 1,
+                      showWindows:
+                          connectionIds.length == 1 ||
+                          (connectionIds.length == 2 &&
+                              MediaQuery.sizeOf(context).width >= 900),
                       host: hostLookup[connection?.hostId],
                     );
                   },
@@ -2155,7 +2229,15 @@ class _ConnectionsPanel extends ConsumerWidget {
 }
 
 class _ConnectionRow extends ConsumerWidget {
-  const _ConnectionRow({required this.connectionId, this.host, super.key});
+  const _ConnectionRow({
+    required this.connectionId,
+    required this.showWindows,
+    required this.singleConnection,
+    this.host,
+    super.key,
+  });
+  final bool showWindows;
+  final bool singleConnection;
 
   final int connectionId;
   final Host? host;
@@ -2206,20 +2288,57 @@ class _ConnectionRow extends ConsumerWidget {
           ),
           horizontalTitleGap: _connectionTileHorizontalTitleGap,
           minLeadingWidth: _connectionTileMinLeadingWidth,
-          leading: Icon(
-            Icons.terminal,
-            color: state == SshConnectionState.connected
-                ? colorScheme.primary
-                : colorScheme.onSurfaceVariant,
-          ),
-          title: Text(host?.label ?? 'Host ${connection.hostId}'),
-          subtitle: Text('$endpoint  •  Connection #$connectionId'),
-          trailing: IconButton(
-            icon: const Icon(Icons.close),
-            tooltip: 'Disconnect',
-            onPressed: () => unawaited(
-              disconnectConnectionAndClearMuxCaches(ref, connectionId),
+          leading: Tooltip(
+            message: state.name,
+            child: Icon(
+              state == SshConnectionState.connected
+                  ? Icons.link_rounded
+                  : Icons.link_off_rounded,
+              color: state == SshConnectionState.connected
+                  ? colorScheme.onPrimaryContainer
+                  : colorScheme.onSurfaceVariant,
             ),
+          ),
+          title: Text(
+            host?.label ?? 'Host ${connection.hostId}',
+            style: FluttyTheme.displayMono(
+              fontSize: 16,
+              color: colorScheme.onSurface,
+            ),
+          ),
+          subtitle: Text(
+            endpoint,
+            style: FluttyTheme.monoStyle.copyWith(
+              fontSize: 13,
+              color: colorScheme.onSurfaceVariant,
+            ),
+          ),
+          trailing: PopupMenuButton<String>(
+            tooltip: 'Connection actions',
+            icon: const Icon(Icons.more_horiz),
+            itemBuilder: (_) => [
+              PopupMenuItem(
+                value: 'resume',
+                child: Text('Open connection #$connectionId'),
+              ),
+              const PopupMenuDivider(),
+              PopupMenuItem(
+                value: 'disconnect',
+                child: Text(
+                  'Disconnect',
+                  style: TextStyle(color: colorScheme.error),
+                ),
+              ),
+            ],
+            onSelected: (action) {
+              if (action == 'resume') {
+                openConnection();
+                return;
+              }
+              unawaited(
+                disconnectConnectionAndClearMuxCaches(ref, connectionId),
+              );
+            },
           ),
           onTap: openConnection,
         ),
@@ -2235,16 +2354,37 @@ class _ConnectionRow extends ConsumerWidget {
             ),
             child: _RouteVisibleValue<ConnectionPreviewStackEntry>(
               provider: previewProvider,
-              builder: (context, _, previewEntry) => ConnectionPreviewStack(
-                entries: [previewEntry],
-                onTap: openConnection,
-              ),
+              builder: (context, _, previewEntry) {
+                if (previewEntry.hasPreview) {
+                  return ConnectionPreviewStack(
+                    entries: [previewEntry],
+                    onTap: openConnection,
+                  );
+                }
+                // The connection menu retains the ID. Only add a line if it
+                // distinguishes multiple sessions or carries an activity name.
+                if (singleConnection &&
+                    previewEntry.title == 'Connection #$connectionId') {
+                  return const SizedBox.shrink();
+                }
+                return Align(
+                  alignment: AlignmentDirectional.centerStart,
+                  child: Text(
+                    previewEntry.title,
+                    style: FluttyTheme.monoStyle.copyWith(
+                      fontSize: 12,
+                      color: colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                );
+              },
             ),
           ),
         ),
         if (state == SshConnectionState.connected)
           _TmuxConnectionBadge(
             key: ValueKey('tmux-badge-$connectionId'),
+            initiallyExpanded: showWindows,
             connectionId: connectionId,
             preferredSessionName:
                 connection.remoteMuxSessionName ?? preferredTmuxSessionName,
@@ -2262,97 +2402,30 @@ class _ConnectionRow extends ConsumerWidget {
   }
 }
 
-class _ActionButton extends StatelessWidget {
-  const _ActionButton({
-    required this.icon,
-    required this.label,
-    required this.onTap,
-    this.primary = false,
-  });
-
-  final IconData icon;
-  final String label;
-  final VoidCallback onTap;
-  final bool primary;
-
-  @override
-  Widget build(BuildContext context) {
-    final colorScheme = Theme.of(context).colorScheme;
-
-    if (primary) {
-      return FilledButton.icon(
-        onPressed: onTap,
-        icon: Icon(icon, size: 16),
-        label: Text(label),
-        style: FilledButton.styleFrom(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-          textStyle: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
-        ),
-      );
-    }
-
-    return TextButton.icon(
-      onPressed: onTap,
-      icon: Icon(icon, size: 16, color: colorScheme.onSurface.withAlpha(150)),
-      label: Text(
-        label,
-        style: TextStyle(
-          fontSize: 13,
-          color: colorScheme.onSurface.withAlpha(150),
-        ),
-      ),
-    );
-  }
-}
-
 class _SmallIconButton extends StatelessWidget {
   const _SmallIconButton({
     required this.icon,
     required this.onTap,
-    this.tooltip,
+    required this.tooltip,
   });
 
   final IconData icon;
   final VoidCallback onTap;
-  final String? tooltip;
+  final String tooltip;
 
   @override
-  Widget build(BuildContext context) {
-    final colorScheme = Theme.of(context).colorScheme;
-
-    final button = ExcludeSemantics(
-      child: InkWell(
-        onTap: onTap,
-        borderRadius: BorderRadius.circular(8),
-        hoverColor: colorScheme.onSurface.withAlpha(20),
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
-          child: Center(
-            child: Icon(
-              icon,
-              size: 16,
-              color: colorScheme.onSurface.withAlpha(120),
-            ),
-          ),
-        ),
-      ),
-    );
-    final semanticButton = Semantics(
-      button: true,
-      onTap: onTap,
-      label: tooltip,
-      child: button,
-    );
-
-    if (tooltip case final tooltipText?) {
-      return Tooltip(
-        message: tooltipText,
-        excludeFromSemantics: true,
-        child: semanticButton,
-      );
-    }
-    return semanticButton;
-  }
+  Widget build(BuildContext context) => Semantics(
+    button: true,
+    label: tooltip,
+    onTap: onTap,
+    excludeSemantics: true,
+    child: IconButton(
+      onPressed: onTap,
+      tooltip: tooltip,
+      icon: Icon(icon, size: 21),
+      color: Theme.of(context).colorScheme.onSurfaceVariant,
+    ),
+  );
 }
 
 class _KeysPanel extends ConsumerWidget {
@@ -2364,39 +2437,35 @@ class _KeysPanel extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final keysAsync = ref.watch(allKeysProvider);
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        // Header bar
-        PanelHeader(
-          title: 'keys',
-          actions: [
-            if (showsAddButton)
-              _ActionButton(
-                icon: Icons.add,
-                label: 'Add Key',
-                onTap: () => _addKey(context),
-                primary: true,
-              ),
-          ],
+    return LibraryPanel(
+      title: 'keys',
+      count: keysAsync.asData?.value.length ?? 0,
+      add: showsAddButton
+          ? (icon: Icons.add, label: 'Add Key', run: () => _addKey(context))
+          : null,
+      builder: (query, _) => keysAsync.when(
+        loading: () => const BrandListSkeleton(),
+        error: (_, _) => BrandErrorState(
+          title: 'couldn’t load keys',
+          message: 'Your SSH keys didn’t load.',
+          onRetry: () => ref.invalidate(allKeysProvider),
         ),
-
-        // Keys list
-        Expanded(
-          child: keysAsync.when(
-            loading: () => const BrandListSkeleton(),
-            error: (_, _) => BrandErrorState(
-              title: 'couldn’t load keys',
-              message: 'Your SSH keys didn’t load.',
-              onRetry: () => ref.invalidate(allKeysProvider),
-            ),
-            data: (keys) => keys.isEmpty
-                ? _buildEmptyState(context)
-                : _buildKeysList(context, ref, keys),
-          ),
-        ),
-      ],
+        data: (keys) {
+          if (keys.isEmpty) return _buildEmptyState(context);
+          final filtered = query.isEmpty
+              ? keys
+              : keys
+                    .where(
+                      (key) =>
+                          key.name.toLowerCase().contains(query) ||
+                          key.keyType.toLowerCase().contains(query),
+                    )
+                    .toList(growable: false);
+          return filtered.isEmpty
+              ? const LibraryNoResults('keys')
+              : _buildKeysList(context, ref, filtered);
+        },
+      ),
     );
   }
 
@@ -2412,14 +2481,19 @@ class _KeysPanel extends ConsumerWidget {
     itemCount: keys.length,
     itemBuilder: (context, index) {
       final key = keys[index];
-      return _KeyRow(sshKey: key);
+      return SavedKeyRow(sshKey: key);
     },
   );
 }
 
-class _KeyRow extends ConsumerWidget {
-  const _KeyRow({required this.sshKey});
+enum _KeyAction { export, delete }
 
+/// Key details and authorized transfer actions shared with the Keys route.
+class SavedKeyRow extends ConsumerWidget {
+  /// Creates the row for a saved SSH key.
+  const SavedKeyRow({required this.sshKey, super.key});
+
+  /// The saved key. Only the public key can be copied directly from the row.
   final SshKey sshKey;
 
   @override
@@ -2431,7 +2505,11 @@ class _KeyRow extends ConsumerWidget {
       onTap: () => showSshKeyDetailsSheet(context, sshKey),
       child: Row(
         children: [
-          _HomeListIconBadge(icon: sshKeyIcon(sshKey.keyType)),
+          Icon(
+            sshKeyIcon(sshKey.keyType),
+            size: 21,
+            color: colorScheme.onSurfaceVariant,
+          ),
           const SizedBox(width: 12),
 
           // Key info
@@ -2441,37 +2519,50 @@ class _KeyRow extends ConsumerWidget {
               children: [
                 Text(
                   sshKey.name,
-                  style: theme.textTheme.bodyMedium?.copyWith(
-                    fontWeight: FontWeight.w500,
+                  style: theme.textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.w600,
                   ),
                 ),
                 const SizedBox(height: 2),
                 Text(
-                  sshKey.keyType.toUpperCase(),
+                  sshKeyTypeLabel(sshKey),
                   style: FluttyTheme.monoStyle.copyWith(
-                    fontSize: 10,
-                    color: colorScheme.onSurface.withAlpha(160),
+                    fontSize: 12,
+                    color: colorScheme.onSurfaceVariant,
                   ),
                 ),
               ],
             ),
           ),
 
-          // Transfer and key actions
           _SmallIconButton(
-            icon: useShareSheet ? Icons.share : Icons.save_alt,
-            tooltip: useShareSheet ? 'Share encrypted' : 'Export encrypted',
-            onTap: () => unawaited(_exportKeyFile(context, ref)),
-          ),
-          _SmallIconButton(
-            icon: Icons.copy,
+            icon: Icons.copy_rounded,
             tooltip: 'Copy public key',
             onTap: () => _copyPublicKey(context),
           ),
-          _SmallIconButton(
-            icon: Icons.delete_outline,
-            tooltip: 'Delete',
-            onTap: () => _confirmDelete(context, ref),
+          PopupMenuButton<_KeyAction>(
+            tooltip: 'Key actions',
+            icon: const Icon(Icons.more_horiz),
+            onSelected: (action) => switch (action) {
+              _KeyAction.export => unawaited(_exportKeyFile(context, ref)),
+              _KeyAction.delete => unawaited(_confirmDelete(context, ref)),
+            },
+            itemBuilder: (_) => [
+              PopupMenuItem(
+                value: _KeyAction.export,
+                child: Text(
+                  useShareSheet ? 'Share encrypted' : 'Export encrypted',
+                ),
+              ),
+              const PopupMenuDivider(),
+              PopupMenuItem(
+                value: _KeyAction.delete,
+                child: Text(
+                  'Delete',
+                  style: TextStyle(color: colorScheme.error),
+                ),
+              ),
+            ],
           ),
         ],
       ),
@@ -2513,7 +2604,13 @@ class _KeyRow extends ConsumerWidget {
     );
 
     if (confirmed && context.mounted) {
+      final messenger = ScaffoldMessenger.of(context);
       await ref.read(keyRepositoryProvider).delete(sshKey.id);
+      if (messenger.mounted) {
+        messenger.showSnackBar(
+          SnackBar(content: Text('Deleted "${sshKey.name}"')),
+        );
+      }
     }
   }
 }
@@ -2542,63 +2639,36 @@ class _SnippetsPanelState extends ConsumerState<SnippetsPanel> {
   Widget build(BuildContext context) {
     final snippetsAsync = ref.watch(allSnippetsProvider);
     final foldersAsync = ref.watch(allSnippetFoldersProvider);
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        // Header bar. A narrow panel, such as iPhone Duo's outer display
-        // beside its vertical bar, shows New Folder as an icon, like the
-        // hosts header's import.
-        LayoutBuilder(
-          builder: (context, constraints) => PanelHeader(
-            title: 'snippets',
-            actions: [
-              if (constraints.maxWidth < 420)
-                _SmallIconButton(
-                  icon: Icons.create_new_folder_outlined,
-                  tooltip: 'New Folder',
-                  onTap: () => unawaited(_createFolder(context)),
-                )
-              else ...[
-                _ActionButton(
-                  icon: Icons.create_new_folder_outlined,
-                  label: 'New Folder',
-                  onTap: () => unawaited(_createFolder(context)),
-                ),
-                if (widget.showsAddButton) const SizedBox(width: 8),
-              ],
-              if (widget.showsAddButton)
-                _ActionButton(
-                  icon: Icons.add,
-                  label: 'Add Snippet',
-                  onTap: _addSnippet,
-                  primary: true,
-                ),
-            ],
-          ),
+    return LibraryPanel(
+      title: 'snippets',
+      count: snippetsAsync.asData?.value.length ?? 0,
+      canArrange: true,
+      secondary: (
+        icon: Icons.create_new_folder_outlined,
+        label: 'New Folder',
+        run: () => unawaited(_createFolder(context)),
+      ),
+      add: widget.showsAddButton
+          ? (icon: Icons.add, label: 'Add Snippet', run: _addSnippet)
+          : null,
+      builder: (query, arranging) => snippetsAsync.when(
+        loading: () => const BrandListSkeleton(),
+        error: (_, _) => BrandErrorState(
+          title: 'couldn’t load snippets',
+          message: 'Your snippets didn’t load.',
+          onRetry: () => ref.invalidate(allSnippetsProvider),
         ),
-
-        // Snippets list
-        Expanded(
-          child: snippetsAsync.when(
-            loading: () => const BrandListSkeleton(),
-            error: (_, _) => BrandErrorState(
-              title: 'couldn’t load snippets',
-              message: 'Your snippets didn’t load.',
-              onRetry: () => ref.invalidate(allSnippetsProvider),
-            ),
-            data: (snippets) => foldersAsync.when(
-              loading: () => const BrandListSkeleton(),
-              error: (_, _) => BrandErrorState(
-                title: 'couldn’t load folders',
-                message: 'Your snippet folders didn’t load.',
-                onRetry: () => ref.invalidate(allSnippetFoldersProvider),
-              ),
-              data: (folders) => _buildSnippetsBody(context, snippets, folders),
-            ),
+        data: (snippets) => foldersAsync.when(
+          loading: () => const BrandListSkeleton(),
+          error: (_, _) => BrandErrorState(
+            title: 'couldn’t load folders',
+            message: 'Your snippet folders didn’t load.',
+            onRetry: () => ref.invalidate(allSnippetFoldersProvider),
           ),
+          data: (folders) =>
+              _buildSnippetsBody(context, snippets, folders, query, arranging),
         ),
-      ],
+      ),
     );
   }
 
@@ -2743,6 +2813,8 @@ class _SnippetsPanelState extends ConsumerState<SnippetsPanel> {
     BuildContext context,
     List<Snippet> snippets,
     List<SnippetFolder> folders,
+    String query,
+    bool arranging,
   ) {
     final folderIds = folders.map((folder) => folder.id).toSet();
     final selectedFolderId = folderIds.contains(_selectedFolderId)
@@ -2755,14 +2827,24 @@ class _SnippetsPanelState extends ConsumerState<SnippetsPanel> {
         break;
       }
     }
-    final visibleSnippets = _visibleSnippets(
+    final inFolder = _visibleSnippets(
       snippets,
       selectedFolderId: selectedFolderId,
     );
     final folderNames = {for (final folder in folders) folder.id: folder.name};
-    final showsFolderFilters =
-        folders.isNotEmpty ||
-        snippets.any((snippet) => snippet.folderId == null);
+    final visibleSnippets = query.isEmpty
+        ? inFolder
+        : inFolder
+              .where(
+                (snippet) => [
+                  snippet.name,
+                  snippetLiteralText(snippet.command),
+                  ?snippet.description,
+                  ?folderNames[snippet.folderId],
+                ].any((s) => s.toLowerCase().contains(query)),
+              )
+              .toList(growable: false);
+    final showsFolderFilters = folders.isNotEmpty;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -2774,13 +2856,16 @@ class _SnippetsPanelState extends ConsumerState<SnippetsPanel> {
             selectedFolderId: selectedFolderId,
           ),
         Expanded(
-          child: visibleSnippets.isEmpty
+          child: visibleSnippets.isEmpty && query.isNotEmpty
+              ? const LibraryNoResults('snippets')
+              : visibleSnippets.isEmpty
               ? _buildEmptyState(context, selectedFolder?.name)
               : _buildSnippetsList(
                   context,
                   snippets,
                   visibleSnippets,
                   folderNames,
+                  arranging,
                 ),
         ),
       ],
@@ -2899,6 +2984,7 @@ class _SnippetsPanelState extends ConsumerState<SnippetsPanel> {
     List<Snippet> allSnippets,
     List<Snippet> visibleSnippets,
     Map<int, String> folderNames,
+    bool arranging,
   ) => ReorderableListView.builder(
     key: const PageStorageKey('home-snippets'),
     padding: const EdgeInsets.symmetric(vertical: 4),
@@ -2920,7 +3006,7 @@ class _SnippetsPanelState extends ConsumerState<SnippetsPanel> {
         folderName: _showsAllSnippets && snippet.folderId != null
             ? folderNames[snippet.folderId]
             : null,
-        reorderHandle: ReorderGrip(index: index),
+        reorderHandle: arranging ? ReorderGrip(index: index) : null,
       );
     },
   );
@@ -2957,7 +3043,7 @@ class _SnippetRow extends ConsumerWidget {
 
   final Snippet snippet;
   final String? folderName;
-  final Widget reorderHandle;
+  final Widget? reorderHandle;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -2965,7 +3051,7 @@ class _SnippetRow extends ConsumerWidget {
     final colorScheme = theme.colorScheme;
 
     return _HomeListRow(
-      onTap: () => _copySnippet(context, ref),
+      onTap: reorderHandle == null ? () => _copySnippet(context, ref) : null,
       onLongPress: () => unawaited(
         _showContextMenuAtCenter(
           context,
@@ -2976,9 +3062,6 @@ class _SnippetRow extends ConsumerWidget {
           unawaited(_showContextMenu(context, ref, details.globalPosition)),
       child: Row(
         children: [
-          const _HomeListIconBadge(icon: Icons.code),
-          const SizedBox(width: 12),
-
           // Snippet info
           Expanded(
             child: Column(
@@ -2986,8 +3069,8 @@ class _SnippetRow extends ConsumerWidget {
               children: [
                 Text(
                   snippet.name,
-                  style: theme.textTheme.bodyMedium?.copyWith(
-                    fontWeight: FontWeight.w500,
+                  style: theme.textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.w600,
                   ),
                 ),
                 const SizedBox(height: 2),
@@ -2998,8 +3081,8 @@ class _SnippetRow extends ConsumerWidget {
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: FluttyTheme.monoStyle.copyWith(
-                    fontSize: 10,
-                    color: colorScheme.onSurface.withAlpha(150),
+                    fontSize: 13,
+                    color: colorScheme.onSurfaceVariant,
                   ),
                 ),
                 if (folderName case final folderName?) ...[
@@ -3018,7 +3101,7 @@ class _SnippetRow extends ConsumerWidget {
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: theme.textTheme.labelSmall?.copyWith(
-                            color: colorScheme.onSurface.withAlpha(120),
+                            color: colorScheme.onSurfaceVariant,
                           ),
                         ),
                       ),
@@ -3029,19 +3112,27 @@ class _SnippetRow extends ConsumerWidget {
             ),
           ),
 
-          Builder(
-            builder: (buttonContext) => _SmallIconButton(
-              icon: Icons.more_vert,
-              tooltip: 'Snippet actions',
-              onTap: () => unawaited(
-                _showContextMenuAtCenter(
-                  buttonContext,
-                  (position) => _showContextMenu(buttonContext, ref, position),
+          if (reorderHandle case final grip?)
+            grip
+          else ...[
+            _SmallIconButton(
+              icon: Icons.copy_rounded,
+              tooltip: 'Copy snippet',
+              onTap: () => _copySnippet(context, ref),
+            ),
+            Builder(
+              builder: (buttonContext) => _SmallIconButton(
+                icon: Icons.more_horiz,
+                tooltip: 'Snippet actions',
+                onTap: () => unawaited(
+                  _showContextMenuAtCenter(
+                    buttonContext,
+                    (position) => _showContextMenu(context, ref, position),
+                  ),
                 ),
               ),
             ),
-          ),
-          reorderHandle,
+          ],
         ],
       ),
     );
@@ -3142,6 +3233,7 @@ class _SnippetRow extends ConsumerWidget {
 /// a horizontal list of window name chips if tmux is active.
 class _TmuxConnectionBadge extends ConsumerStatefulWidget {
   const _TmuxConnectionBadge({
+    required this.initiallyExpanded,
     required this.connectionId,
     required this.configuredMuxBackend,
     required this.onTap,
@@ -3150,6 +3242,7 @@ class _TmuxConnectionBadge extends ConsumerStatefulWidget {
     super.key,
   });
 
+  final bool initiallyExpanded;
   final int connectionId;
   final RemoteMuxBackend configuredMuxBackend;
   final String? preferredSessionName;
@@ -3170,7 +3263,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
   static const _prefetchSessionFetchLimit = 6;
 
   String? _preferredSessionToolName;
-  bool _expanded = false;
+  late bool _expanded = widget.initiallyExpanded;
   bool _showSessions = false;
   bool _hasInitializedSessionProviders = false;
   bool _restoredUiState = false;
@@ -3621,42 +3714,49 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
     ];
 
     return Padding(
-      padding: const EdgeInsets.fromLTRB(56, 0, 16, 8),
+      padding: const EdgeInsets.fromLTRB(18, 0, 12, 8),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // Collapsed summary row — tap to expand/collapse.
-          GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTap: () {
-              setState(() => _expanded = !_expanded);
-              _persistUiState();
-            },
-            child: Padding(
-              padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 2),
-              child: Row(
-                children: [
-                  _buildMuxSummaryIcon(theme),
-                  const SizedBox(width: 4),
-                  Text(
-                    _badge.sessionName != null
-                        ? '${_badge.sessionName} · $totalWindowCount windows'
-                        : '${_badge.muxBackend.label} · $totalWindowCount windows',
-                    style: theme.textTheme.labelSmall?.copyWith(
-                      color: theme.colorScheme.onSurfaceVariant,
-                    ),
+          // The whole summary can be expanded with touch or a keyboard.
+          Semantics(
+            expanded: _expanded,
+            button: true,
+            child: InkWell(
+              onTap: () {
+                setState(() => _expanded = !_expanded);
+                _persistUiState();
+              },
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 4),
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(minHeight: 48),
+                  child: Row(
+                    children: [
+                      _buildMuxSummaryIcon(theme),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Text(
+                          '${_badge.sessionName ?? _badge.muxBackend.label} · '
+                          '$totalWindowCount ${totalWindowCount == 1 ? 'window' : 'windows'}',
+                          style: FluttyTheme.monoStyle.copyWith(
+                            color: theme.colorScheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ),
+                      if (alerts.isNotEmpty) ...[
+                        const SizedBox(width: 6),
+                        _buildAttentionCount(theme, alerts),
+                      ],
+                      const SizedBox(width: 12),
+                      Icon(
+                        _expanded ? Icons.expand_less : Icons.expand_more,
+                        size: 22,
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
+                    ],
                   ),
-                  if (alerts.isNotEmpty) ...[
-                    const SizedBox(width: 6),
-                    _buildAttentionCount(theme, alerts),
-                  ],
-                  const Spacer(),
-                  Icon(
-                    _expanded ? Icons.expand_less : Icons.expand_more,
-                    size: 16,
-                    color: theme.colorScheme.onSurfaceVariant,
-                  ),
-                ],
+                ),
               ),
             ),
           ),
@@ -3935,7 +4035,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
     final confirmed = await confirmMuxWindowClose(
       context: context,
       ref: ref,
-      title: window.displayTitle,
+      title: window.listTitle,
       isPinned: window.isPinned,
     );
     if (!confirmed || !mounted) return;
@@ -4453,7 +4553,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
               child: Text(
                 '$windowIndex',
                 style: theme.textTheme.labelSmall?.copyWith(
-                  fontSize: 10,
+                  fontSize: 12,
                   color: indexTextColor,
                   fontWeight: FontWeight.bold,
                 ),
@@ -4473,7 +4573,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: theme.textTheme.labelSmall?.copyWith(
-                        fontSize: 10,
+                        fontSize: 12,
                         color: theme.colorScheme.onSurfaceVariant,
                       ),
                     ),
@@ -4484,14 +4584,12 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
               padding: const EdgeInsets.only(left: 6, right: 6),
               child: status,
             ),
-            GestureDetector(
+            IconButton(
               key: closeKey,
-              onTap: onClose,
-              child: Icon(
-                Icons.close,
-                size: 14,
-                color: theme.colorScheme.onSurfaceVariant,
-              ),
+              tooltip: 'Close window',
+              onPressed: onClose,
+              icon: const Icon(Icons.close, size: 17),
+              color: theme.colorScheme.onSurfaceVariant,
             ),
           ],
         ),
@@ -4551,7 +4649,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
                 entry.title,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: theme.textTheme.labelSmall?.copyWith(
+                style: theme.textTheme.bodyMedium?.copyWith(
                   color: theme.colorScheme.onSurface,
                 ),
               ),
@@ -4680,9 +4778,8 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
         ((trimmedBridgeTitle?.isNotEmpty ?? false)
             ? trimmedBridgeTitle
             : null) ??
-        window.displayTitle;
-    final secondaryTitle =
-        window.programStatus?.attentionMessage ?? window.secondaryTitle;
+        window.listTitle;
+    final secondaryTitle = window.listSubtitle;
     final iconColor = agentWindowIdentityColor(
       theme.colorScheme,
       isActive: window.isActive,
@@ -4728,10 +4825,8 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
                 title,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: theme.textTheme.labelSmall?.copyWith(
-                  color: window.isActive
-                      ? theme.colorScheme.primary
-                      : theme.colorScheme.onSurface,
+                style: theme.textTheme.bodyMedium?.copyWith(
+                  color: theme.colorScheme.onSurface,
                   fontWeight: window.isActive
                       ? FontWeight.bold
                       : FontWeight.normal,
@@ -4789,7 +4884,7 @@ class _HomeListRow extends StatelessWidget {
     this.onSecondaryTapDown,
   });
 
-  final VoidCallback onTap;
+  final VoidCallback? onTap;
   final VoidCallback? onLongPress;
   final GestureTapDownCallback? onSecondaryTapDown;
   final Widget child;
@@ -4802,11 +4897,11 @@ class _HomeListRow extends StatelessWidget {
       onLongPress: onLongPress,
       onSecondaryTapDown: onSecondaryTapDown,
       child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
+        padding: const EdgeInsetsDirectional.fromSTEB(18, 10, 8, 10),
         decoration: BoxDecoration(
           border: Border(
             bottom: BorderSide(
-              color: Theme.of(context).colorScheme.outline.withAlpha(30),
+              color: Theme.of(context).colorScheme.outlineVariant,
             ),
           ),
         ),
@@ -4814,24 +4909,4 @@ class _HomeListRow extends StatelessWidget {
       ),
     ),
   );
-}
-
-class _HomeListIconBadge extends StatelessWidget {
-  const _HomeListIconBadge({required this.icon});
-
-  final IconData icon;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final isDark = theme.brightness == Brightness.dark;
-    return Container(
-      padding: const EdgeInsets.all(8),
-      decoration: BoxDecoration(
-        color: theme.colorScheme.primary.withAlpha(isDark ? 25 : 15),
-        borderRadius: BorderRadius.circular(6),
-      ),
-      child: Icon(icon, size: 16, color: theme.colorScheme.primary),
-    );
-  }
 }

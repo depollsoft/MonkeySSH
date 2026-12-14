@@ -4,6 +4,20 @@ import '../../domain/models/remote_multiplexer.dart';
 import '../../domain/models/tmux_state.dart';
 import '../../domain/services/agent_session_discovery_service.dart';
 
+/// Use the same useful identity in the switcher and its collapsed handle.
+/// Shells often set every pane title to the machine name. Retain that
+/// context on the second line, and prefer live agent metadata as before.
+extension WindowListLabels on TmuxWindow {
+  /// The name to select or close.
+  String get listTitle =>
+      isNativeAcp || displayAgentTool != null ? displayTitle : handleTitle;
+
+  /// Keep distinct pane context and give attention requests precedence.
+  String? get listSubtitle =>
+      programStatus?.attentionMessage ??
+      (listTitle == displayTitle ? secondaryTitle : displayTitle);
+}
+
 /// Moves an available preferred tool first, preserving the remaining order.
 List<AgentLaunchTool> orderedAgentLaunchTools(
   Iterable<AgentLaunchTool> tools, {
