@@ -246,6 +246,7 @@ class SecureTransferService {
   /// turns it on. SOCKS browser store ids name website data stores that only
   /// exist on this device.
   static const _deviceLocalSettingsKeys = {
+    SettingKeys.pushPreviewResetPending,
     monkeyMuxOfferPendingSettingKey,
     SettingKeys.hostAgentForwarding,
     SettingKeys.socksBrowserStores,

@@ -625,6 +625,24 @@ void main() {
         );
       });
 
+      test(
+        'a pending preview reset cannot be exported or cleared by import',
+        () async {
+          const key = SettingKeys.pushPreviewResetPending;
+          final local = SettingsService(db);
+          await local.setBool(key, value: true);
+          final data = await transferService.createMigrationData();
+          final settings = data['settings']! as Map;
+          expect(settings.containsKey(key), isFalse);
+          settings[key] = 'false';
+          await transferService.importMigrationData(
+            data: data,
+            mode: MigrationImportMode.merge,
+          );
+          expect(await SettingsService(db).getBool(key), isTrue);
+        },
+      );
+
       test('agent runtime snapshots stay on this device', () async {
         final localSnapshot = <String, Object?>{
           '1': {

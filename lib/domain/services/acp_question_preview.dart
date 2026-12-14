@@ -16,7 +16,7 @@ final _choice = RegExp(
   unicode: true,
 );
 final _sensitive = RegExp(
-  r'passw|passcode|passphrase|credential|secret|token|private|auth|pwd|key|ssh|otp|(?:^|[^a-z])pin(?:$|[^a-z])|pincode|(?:bank|device|user|access|numeric)pin|mfa|login|sign[ -]?in|security|verification|recovery|challenge|certificate|username|account|credit|card|email|payment|wallet|identity|signature|biometric|contraseña|mot de passe|密码|密碼|パスワード|permission|approv|allow|den(y|ial)|grant|reject|execute|command|delete|destructive|terminal|shell|^yes$|^no$',
+  r'passw|passcode|passphrase|credential|secret|token|private|auth|pwd|(?:^|[^a-z])key(?:$|[^a-z])|(?:private|access|api|auth|public|signing|secret)key|keychain|ssh|otp|(?:^|[^a-z])pin(?:$|[^a-z])|pincode|(?:bank|device|user|access|numeric)pin|mfa|login|sign[ -]?in|security|verification|recovery|challenge|certificate|username|account|credit|(?:^|[^a-z])card(?:$|[^a-z])|(?:debit|payment)card|email|payment|wallet|identity|signature|biometric|contraseña|senha|passwort|mot de passe|密码|密碼|パスワード|permissão|permitir|rechazar|eliminar|borrar|excluir|autorizar|ausführen|löschen|erlauben|ablehnen|autoriser|supprimer|exécuter|rejeitar|許可|拒否|削除|実行|允许|允許|拒绝|删除|執行|执行|permission|approv|allow|den(y|ial)|grant|reject|execute|command|delete|destructive|terminal|shell|^yes$|^no$',
   caseSensitive: false,
   unicode: true,
 );
@@ -228,7 +228,7 @@ bool _canReplyToPrompt(String prompt) {
 }
 
 final _requiresReview = RegExp(
-  r'\b(deploy|deployment|environment|migration|port|listen|bind)\b',
+  r'\b(deploy|deployment|environment|migration|port|listen|bind|run|nombre)\b',
 );
 final _compactPreference = RegExp(
   r'^(?:どの|どんな)(?:色|テーマ|名前|言語)(?:を|に|が)|(?:喜欢|喜歡|选择|選擇|使用|想用)(?:哪个|哪种|哪個|哪種|什么|什麼)(?:颜色|顏色|主题|主題|名字|名称|语言|語言)[？?]$',

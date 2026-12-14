@@ -44,30 +44,42 @@ void main() {
       FluttyTheme.debugUseSystemFonts = false;
     });
   }
-  test('host changes revoke unreadable consent before saving', () async {
-    final events = <String>[];
-    final messenger =
-        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-          ..setMockMethodCallHandler(notificationPrivacyChannel, (call) async {
-            if (call.method == 'read') throw PlatformException(code: 'locked');
-            events.add(call.method);
-            return true;
-          });
-    addTearDown(
-      () =>
-          messenger.setMockMethodCallHandler(notificationPrivacyChannel, null),
-    );
-    final container = ProviderContainer();
-    addTearDown(container.dispose);
-    final privacy = container.read(agentAlertOptionsProvider.notifier);
-    final revision = privacy.revision;
-    final update = privacy.changeEnrollment(() async => events.add('mute'));
-    expect(privacy.revision, isNot(revision));
-    expect((await privacy.read()).previews, isFalse);
-    await update;
-    expect(events, ['disable', 'mute']);
-    expect(container.read(agentAlertOptionsProvider).previews, isFalse);
-  });
+  test(
+    'a protected enrollment cannot clear unrelated consent while locked',
+    () async {
+      final events = <String>[];
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            ..setMockMethodCallHandler(notificationPrivacyChannel, (
+              call,
+            ) async {
+              if (call.method == 'read') {
+                throw PlatformException(code: 'locked');
+              }
+              events.add(call.method);
+              return true;
+            });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(
+          notificationPrivacyChannel,
+          null,
+        ),
+      );
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+      final privacy = container.read(agentAlertOptionsProvider.notifier);
+      final revision = privacy.revision;
+      final update = privacy.changeEnrollment(
+        7,
+        () async => events.add('mute'),
+      );
+      expect(privacy.revision, isNot(revision));
+      await expectLater(update, throwsA(isA<PlatformException>()));
+      expect((await privacy.read()).previews, isFalse);
+      expect(events, isEmpty);
+      expect(container.read(agentAlertOptionsProvider).previews, isFalse);
+    },
+  );
 
   test(
     'PIN setup invalidates a pending read even if storage later fails',

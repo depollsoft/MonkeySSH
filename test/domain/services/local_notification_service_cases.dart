@@ -310,6 +310,58 @@ void registerDomainServicesLocalNotificationServiceTests() {
         });
       }
 
+      test('Android identifies previews without a tap payload and keeps a replacement', () async {
+        const channel = MethodChannel(
+          'dexterous.com/flutter/local_notifications',
+        );
+        final oldPlatform = FlutterLocalNotificationsPlatform.instance;
+        FlutterLocalNotificationsPlatform.instance =
+            AndroidFlutterLocalNotificationsPlugin();
+        debugDefaultTargetPlatformOverride = TargetPlatform.android;
+        final service = LocalNotificationService();
+        var group = questionPreviewGroup('first');
+        final cancelled = <int>[];
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+              ..setMockMethodCallHandler(channel, (call) async {
+                if (call.method == 'getNotificationAppLaunchDetails') {
+                  return null;
+                }
+                if (call.method == 'getActiveNotifications') {
+                  return [
+                    {
+                      'id': 7,
+                      'groupKey': group,
+                      'channelId': 'agent-attention',
+                    },
+                    {'id': 8, 'channelId': 'agent-attention'},
+                  ];
+                }
+                if (call.method == 'cancel') {
+                  cancelled.add((call.arguments as Map)['id'] as int);
+                }
+                return true;
+              });
+        addTearDown(() {
+          service.dispose();
+          messenger.setMockMethodCallHandler(channel, null);
+          FlutterLocalNotificationsPlatform.instance = oldPlatform;
+          debugDefaultTargetPlatformOverride = null;
+        });
+        final original = await service.deliveredNotifications();
+        expect(original.single.previewGroup, group);
+        group = questionPreviewGroup('first');
+        expect(await service.removeDeliveredNotifications(original), isEmpty);
+        expect(cancelled, isEmpty);
+        expect(
+          await service.removeDeliveredNotifications(
+            await service.deliveredNotifications(),
+          ),
+          hasLength(1),
+        );
+        expect(cancelled, [7]);
+      });
+
       test('a push clears only what the app raised in a slot', () {
         final active = [
           const ActiveNotification(id: 1, channelId: 'agent-updates-v2'),

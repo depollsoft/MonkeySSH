@@ -118,8 +118,27 @@ void registerDomainServicesPushPushBackgroundMessageTests() {
               notification.tapPayload.contains(sample),
           isFalse,
         );
+        expect(notification.body, 'Box · main');
+        expect(
+          isQuestionPreviewGroup(notification.previewGroup, hostRef: host),
+          isTrue,
+        );
+        expect(
+          isQuestionPreviewGroup(notification.previewGroup, hostRef: 'alias'),
+          isFalse,
+        );
+        expect(notification.previewGroup!.contains(host), isFalse);
         final read = notification.preview!;
         expect(await read() == sample, isTrue);
+        const nonce = 'aaaaaaaa-2222-4333-8444-555555555555';
+        options = AgentAlertOptions.decode('${consent.encoded},8:$nonce');
+        expect(await read() == sample, isTrue);
+        options = AgentAlertOptions.decode('${consent.encoded},7:$nonce');
+        expect(await read(), isNull);
+        options = AgentAlertOptions.decode(
+          '${consent.encoded},8:$nonce,8:$nonce',
+        );
+        expect(await read(), isNull);
         options = const AgentAlertOptions();
         expect(await read() == null, isTrue);
         options = consent;
@@ -134,6 +153,25 @@ void registerDomainServicesPushPushBackgroundMessageTests() {
         expect(await read() == null, isTrue);
       },
     );
+
+    test('private request fallback preserves agent and workspace but no provider title', () {
+      for (final kind in [PushEventKind.permission, PushEventKind.input]) {
+        final fallback = pushNotificationText(
+          PushEvent(
+            kind: kind,
+            hostRef: 'reference',
+            timestamp: DateTime(2026),
+            agent: 'codex',
+            sessionName: 'main',
+            windowTitle: 'Private title',
+            requestSequence: 1,
+          ),
+          hostLabel: 'Box',
+        );
+        expect(fallback.title, startsWith('Codex'));
+        expect(fallback.body, 'Box · main');
+      }
+    });
 
     setUpAll(() async {
       device = await pushDeviceKeyPairFromSeed(seed);

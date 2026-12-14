@@ -946,7 +946,23 @@ job runs it.
 
 Preview questions and Quick replies start off separately on every device. Ordinary push enrollment enables neither. Enabling Preview questions covers supported local alerts and, if push is enabled, hosts enrolled for attention on this device. Displayed questions may be visible to the recipient, the OS, notification listeners, history and anyone who can see these surfaces. Disabling previews invalidates in-flight grants but cannot recall prior disclosures. Raw permission subjects, commands, file names, credentials and user replies stay out of this channel.
 
-A fresh push_register for a saved host and workspace can include questionGrant, a lowercase hex HMAC-SHA256 under a device-only, rotating UUID epoch. Its UTF-8 input is question-v1, device id, host reference and exact workspace name joined by newlines. No fallback from general opt-in, a missing category list, failed preference reads or legacy helpers is allowed. The device checks the current protected choice again on presentation. PIN setup revokes it. Enrollment changes rotate it. The shared iOS consent item is accessible only while unlocked. The Android background engine checks keyguard independently.
+A fresh push_register for a saved host and workspace can include questionGrant, a lowercase hex HMAC-SHA256 under a device-only, rotating UUID epoch. Its UTF-8 input is question-v1, device id, host reference and exact workspace name joined by newlines. No fallback from general opt-in, a missing category list, failed preference reads or legacy helpers is allowed. The device checks the current protected choice again on presentation. Each saved host has an independent grant, even when two aliases share a server and device. A change to the host identity, configured workspace or attention enrollment rotates only that host’s epoch. Editing labels or notes does not require access to the protected choice. The shared iOS consent item is accessible only while unlocked. The Android background engine checks keyguard independently.
+
+Turning off previews or closed-app push, or enabling app lock, disarms
+local replies and revokes the device choice. The app records a pending reset
+before deleting protected consent during push opt-out. If deletion fails,
+startup and re-enrollment retry it. Ordinary push re-enrollment cannot
+restore a grant or publish a preview-capable delivery context while a
+reset is pending. The marker is local to the installation and excluded from
+settings transfer.
+
+The app tries to remove displayed questions on revocation. On Android,
+where the notification list can omit the tap payload, an opaque group
+identifier with a random nonce and a digest of the nonce and host reference
+identifies each displayed push preview. Removal rechecks the identifier so
+a replacement notification survives. For a sequenced alert without a
+preview, the app can show the recognized agent, saved host label and
+workspace. It omits the chat title, which may contain a prompt.
 
 A supported native `elicitation/create` can preview one complete question,
 up to 96 Unicode scalar values. The clients and bridge recognize a limited
@@ -996,6 +1012,10 @@ Only a matching receipt on that live connection appends the same in-memory
 question and answer as an in-app submission, in the owning session. If the
 connection drops or confirmation times out, the app cannot know whether
 delivery succeeded. It neither retries the answer nor adds a transcript entry.
+When the same attachment reloads its history, confirmed answers keep their
+send time and position relative to a uniquely matched following message.
+An outstanding receipt stays bound to the same delivery and attachment
+through the handoff. No answer is persisted or resent to reconstruct history.
 
 On Android the OS notification tag is the opaque request reference. The app
 keeps the matching navigation identifiers in encrypted device storage so the

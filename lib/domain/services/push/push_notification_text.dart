@@ -58,7 +58,9 @@ PushNotificationText pushNotificationText(
   final parts = <String>[];
   // A session is named after its host by default, so each part shows once.
   for (final part in [
-    event.windowTitle?.trim() ?? '',
+    // A native chat title can itself be a prompt or a command.
+    if (event.requestSequence == null && event.question == null)
+      event.windowTitle?.trim() ?? '',
     label,
     if (label.isNotEmpty) event.sessionName?.trim() ?? '',
   ]) {

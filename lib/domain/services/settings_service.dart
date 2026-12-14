@@ -21,6 +21,10 @@ import 'settings_json_list.dart';
 
 /// Keys for app settings.
 abstract final class SettingKeys {
+  /// A device opt-out must finish revoking protected preview consent.
+  static const pushPreviewResetPending =
+      'push_notifications_preview_reset_pending';
+
   /// Theme mode: 'system', 'light', 'dark'.
   static const themeMode = 'theme_mode';
 

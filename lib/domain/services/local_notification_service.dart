@@ -602,6 +602,7 @@ class DeliveredNotification {
     int? id,
     String? tag,
     String? remoteId,
+    this.previewGroup,
     this.payload,
     this.pushPayload,
   }) : _id = id,
@@ -610,10 +611,14 @@ class DeliveredNotification {
 
   /// A notification the app posted, for tests.
   @visibleForTesting
-  const DeliveredNotification.local(int id, {this.payload, this.pushPayload})
-    : _id = id,
-      _tag = null,
-      _remoteId = null;
+  const DeliveredNotification.local(
+    int id, {
+    this.payload,
+    this.pushPayload,
+    this.previewGroup,
+  }) : _id = id,
+       _tag = null,
+       _remoteId = null;
 
   /// A push iOS showed, for tests.
   @visibleForTesting
@@ -621,19 +626,26 @@ class DeliveredNotification {
     : _id = null,
       _tag = null,
       _remoteId = id,
+      previewGroup = null,
       payload = null;
 
   final int? _id;
   final String? _tag;
   final String? _remoteId;
 
+  /// Android can identify an exposed preview without returning the payload.
+  final String? previewGroup;
+
   /// Whether [active] is this notification and not one that replaced it.
   bool _isStill(ActiveNotification active) =>
       active.id == _id &&
       active.tag == _tag &&
-      (payload != null
+      (previewGroup != null
+          ? active.groupKey == previewGroup
+          : payload != null
           ? active.payload == payload
-          : decodePushTapPayload(active.payload) == pushPayload);
+          : pushPayload != null &&
+                decodePushTapPayload(active.payload) == pushPayload);
 
   /// The tap payload of a notification the app raised itself (a
   /// [TmuxAlertNotificationPayload], [TerminalNotificationPayload] or
@@ -1436,7 +1448,20 @@ class LocalNotificationService {
       for (final active in await activeNotificationsWithRoutes(_plugin)) {
         final id = active.id;
         final payload = active.payload;
-        if (id == null || payload == null || payload.isEmpty) continue;
+        if (id == null) continue;
+        if (defaultTargetPlatform == TargetPlatform.android &&
+            isQuestionPreviewGroup(active.groupKey)) {
+          delivered.add(
+            DeliveredNotification._(
+              id: id,
+              tag: active.tag,
+              previewGroup: active.groupKey,
+              pushPayload: decodePushTapPayload(payload),
+            ),
+          );
+          continue;
+        }
+        if (payload == null || payload.isEmpty) continue;
         final push = decodePushTapPayload(payload);
         delivered.add(
           DeliveredNotification._(

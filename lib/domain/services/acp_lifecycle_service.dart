@@ -53,6 +53,7 @@ class AcpLifecycleService {
     required LocalNotificationService notificationService,
     Future<AgentAlertOptions> Function()? readOptions,
     int Function()? privacyRevision,
+    AgentAlertPreferences? privacy,
     Future<HostNotificationPrefs?> Function(int hostId)? strictPreferences,
     Future<bool> Function()? isAuthEnabled,
     bool Function()? isAuthUnconfigured,
@@ -71,6 +72,7 @@ class AcpLifecycleService {
        _notificationService = notificationService,
        _readOptions = readOptions,
        _privacyRevision = privacyRevision,
+       _privacy = privacy,
        _strictPreferences = strictPreferences,
        _isAuthEnabled = isAuthEnabled,
        _isAuthUnconfigured = isAuthUnconfigured,
@@ -104,7 +106,9 @@ class AcpLifecycleService {
   final Future<AgentAlertOptions> Function()? _readOptions;
   final int Function()? _privacyRevision;
   final Future<HostNotificationPrefs?> Function(int)? _strictPreferences;
-  int get _revision => _privacyRevision?.call() ?? 0;
+  final AgentAlertPreferences? _privacy;
+  int _revision(int id) =>
+      _privacy?.revisionFor(id) ?? _privacyRevision?.call() ?? 0;
   final Future<bool> Function()? _isAuthEnabled;
   final bool Function()? _isAuthUnconfigured;
   final _decisions = <String, AcpNotificationDecision>{};
@@ -136,13 +140,14 @@ class AcpLifecycleService {
   Future<AgentAlertOptions> _consent(int hostId) async {
     const off = AgentAlertOptions();
     try {
-      final revision = _revision;
-      final options = await _readOptions?.call() ?? off;
+      final revision = _revision(hostId);
+      final options =
+          await (_privacy?.read(hostId) ?? _readOptions?.call()) ?? off;
       if (!options.previews || !await _canAnswer()) return off;
       final prefs = await _strictPreferences?.call(hostId);
       return prefs?.agentAttention == true &&
               !_disposed &&
-              revision == _revision &&
+              revision == _revision(hostId) &&
               _isAuthUnconfigured?.call() == true
           ? options
           : off;
@@ -152,9 +157,12 @@ class AcpLifecycleService {
   }
 
   /// Revoke visible previews and pending callbacks when policy changes.
-  void privacyChanged() {
+  void privacyChanged([AgentAlertOptions? next]) {
     for (final decision in _decisions.values) {
-      _requireReview(decision);
+      if (next?.forHost(decision.payload.hostId).encoded !=
+          decision.options.encoded) {
+        _requireReview(decision);
+      }
     }
   }
 
@@ -203,12 +211,12 @@ class AcpLifecycleService {
       if (!decision.isActionable ||
           action != AcpNotificationAction.reply ||
           !decision.options.quickReply ||
-          decision.revision != _revision ||
+          decision.revision != _revision(payload.hostId) ||
           !await _notificationService.isDeviceUnlocked(reference) ||
           (await _consent(payload.hostId)).encoded !=
               decision.options.encoded ||
           !await _notificationService.isDeviceUnlocked(reference) ||
-          decision.revision != _revision ||
+          decision.revision != _revision(payload.hostId) ||
           _disposed ||
           _isAuthUnconfigured?.call() != true ||
           !_hasActiveSshSession(payload.hostId)) {
@@ -584,7 +592,7 @@ class AcpLifecycleService {
           ? await _hostLabelFor(session.key.hostId)
           : null;
       if (!await _hostAllows(session.key.hostId, kind)) return;
-      final revision = _revision;
+      final revision = _revision(session.key.hostId);
       final options = kind == AcpNotificationKind.input
           ? await _consent(session.key.hostId)
           : const AgentAlertOptions();
@@ -654,7 +662,7 @@ class AcpLifecycleService {
             : () async =>
                   (await _consent(session.key.hostId)).encoded ==
                       options.encoded &&
-                  revision == _revision &&
+                  revision == _revision(session.key.hostId) &&
                   !pending.invalidated &&
                   _canNotify(session.key.hostId) &&
                   _distinguishable(_sessionManager.state, decision!) &&
@@ -688,7 +696,7 @@ class AcpLifecycleService {
       if (!current.attached ||
           current.status != AcpConnectionStatus.ready ||
           !_canNotify(session.key.hostId) ||
-          revision != _revision ||
+          revision != _revision(session.key.hostId) ||
           _isAuthUnconfigured?.call() != true ||
           !_distinguishable(_sessionManager.state, decision)) {
         _requireReview(decision);
@@ -807,8 +815,7 @@ final acpLifecycleServiceProvider = Provider<AcpLifecycleService>((ref) {
   final hostRepository = ref.watch(hostRepositoryProvider);
   final privacy = ref.watch(agentAlertOptionsProvider.notifier);
   final service = AcpLifecycleService(
-    readOptions: privacy.read,
-    privacyRevision: () => privacy.revision,
+    privacy: privacy,
     strictPreferences: hostRepository.getNotificationPrefs,
     sessionManager: ref.watch(acpSessionManagerProvider),
     isAuthEnabled: ref.watch(authServiceProvider).isAuthEnabled,
@@ -833,7 +840,7 @@ final acpLifecycleServiceProvider = Provider<AcpLifecycleService>((ref) {
   ref
     ..listen(agentAlertOptionsProvider, (previous, next) {
       if (!next.previews || previous?.encoded != next.encoded) {
-        service.privacyChanged();
+        service.privacyChanged(next);
       }
     })
     ..onDispose(() => unawaited(service.dispose()));

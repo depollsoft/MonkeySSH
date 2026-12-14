@@ -228,6 +228,7 @@ func TestQuestionPreviewRejectsSensitiveOrUnsupportedForms(t *testing.T) {
 	for _, field := range []string{
 		`"title":"Step 1","enum":["Mapping","Alpine","Node.js 22","PostgreSQL (recommended)"]`,
 		`"title":"Environment","description":"staging, prod"`,
+		`"enum":["Keyboard","Hotkey","Wildcard"]`,
 	} {
 		if previewableQuestion(json.RawMessage(strings.Replace(valid, `"type":"string"`, `"type":"string",`+field, 1))) != "Which color should I use?" {
 			t.Fatal("benign metadata changed the preview")
@@ -242,6 +243,11 @@ func TestQuestionPreviewRejectsSensitiveOrUnsupportedForms(t *testing.T) {
 		{"answer", "password"},
 		{"answer", "pin"},
 		{"answer", "device_pin"},
+		{"answer", "apikey"},
+		{"answer", "payment_card"},
+		{`"type":"string"`, `"type":"string","title":"Senha"`},
+		{`"type":"string"`, `"type":"string","enum":["Permitir","Rechazar"]`},
+		{`"type":"string"`, `"type":"string","enum":["Ausführen","Ablehnen"]`},
 		{`"type":"string"`, `"type":"string","title":"PIN code"`},
 		{`"type":"string"`, `"type":"string","enum":["PIN","Other"]`},
 		{`"type":"string"`, `"type":"string","format":"password"`},
@@ -251,6 +257,56 @@ func TestQuestionPreviewRejectsSensitiveOrUnsupportedForms(t *testing.T) {
 		if previewableQuestion(json.RawMessage(strings.ReplaceAll(valid, change[0], change[1]))) != "" {
 			t.Fatal("unsafe question released")
 		}
+	}
+}
+
+func TestQuestionGrantScopedToExactSavedAlias(t *testing.T) {
+	h := newPushTestHarness(t)
+	h.clock.now = time.Now()
+	device := newPushTestDevice(t, 12)
+	first := pushTestRegisterRequest(device)
+	first.Push.Events = pushTestEvents(pushEventAttention)
+	first.Push.QuestionGrant = strings.Repeat("a", 64)
+	second := pushTestRegisterRequest(device)
+	second.Push.HostRef = "alias-host"
+	second.Push.Events = pushTestEvents(pushEventAttention)
+	second.Push.QuestionGrant = strings.Repeat("b", 64)
+	register := func(request controlMessage) {
+		t.Helper()
+		if h.control(t, request).Type != "push_registered" {
+			t.Fatal("failed to register alias")
+		}
+	}
+	register(first)
+	register(second)
+	eligible := func(host, grant string) bool {
+		_, ok := currentQuestionRecipient("work", device.id, host, grant)
+		return ok
+	}
+	for _, a := range []*pushControlRequest{first.Push, second.Push} {
+		if !eligible(a.HostRef, a.QuestionGrant) {
+			t.Fatal("unrelated alias suppressed a valid grant")
+		}
+	}
+	if eligible(first.Push.HostRef, second.Push.QuestionGrant) || eligible(second.Push.HostRef, first.Push.QuestionGrant) {
+		t.Fatal("cross-alias grant accepted")
+	}
+	second.Push.Events = pushTestEvents()
+	register(second)
+	if !eligible(first.Push.HostRef, first.Push.QuestionGrant) || eligible(second.Push.HostRef, second.Push.QuestionGrant) {
+		t.Fatal("muting an alias did not stay local to its registration")
+	}
+	old := pushBridgeStatus
+	t.Cleanup(func() { pushBridgeStatus = old })
+	pushBridgeStatus = func(string) (acpBridgeInfo, error) { return acpBridgeInfo{PendingInput: 1, InputSequence: 3}, nil }
+	job := pushJob{deviceID: device.id, ticket: first.Push.Ticket, hostRef: first.Push.HostRef, session: "work", kind: pushKindInput,
+		payload: "generic", questionPayload: "sealed", questionKey: first.Push.PublicKey, questionGrant: first.Push.QuestionGrant, questionSequence: 3}
+	if h.notifier.deliver(job) != pushResultSent || h.endpoint.received()[0].Payload != job.questionPayload {
+		t.Fatal("delivery lost the exact host grant")
+	}
+	job.hostRef = second.Push.HostRef
+	if h.notifier.deliver(job) == pushResultSent || len(h.endpoint.received()) != 1 {
+		t.Fatal("muted alias borrowed another registration")
 	}
 }
 

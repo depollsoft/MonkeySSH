@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:drift/native.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/data/database/database.dart';
@@ -17,6 +19,7 @@ import 'package:monkeyssh/domain/services/push/push_messaging_gateway.dart';
 import 'package:monkeyssh/domain/services/push/push_notification_context.dart';
 import 'package:monkeyssh/domain/services/push/push_notification_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
+import 'package:notification_privacy/notification_privacy.dart';
 
 import '../../../helpers/recording_diagnostics_logger.dart';
 
@@ -282,6 +285,8 @@ class _Harness {
   }
 
   AgentAlertOptions options = const AgentAlertOptions();
+  bool nativeConsent = false;
+  String? readFailure;
   late final AppDatabase database;
   late final SettingsService settings;
   final _FakeGateway gateway;
@@ -320,7 +325,16 @@ class _Harness {
 
   ProviderContainer get container => _container ??= ProviderContainer(
     overrides: [
-      agentAlertReaderProvider.overrideWithValue(() async => options),
+      agentAlertReaderProvider.overrideWithValue(
+        nativeConsent
+            ? readAgentAlertOptions
+            : () async {
+                if (readFailure case final code?) {
+                  throw PlatformException(code: code);
+                }
+                return options;
+              },
+      ),
       authServiceProvider.overrideWithValue(_UnlockedDevice()),
       pushNotificationsAvailableProvider.overrideWithValue(true),
       pushMessagingGatewayProvider.overrideWithValue(gateway),
@@ -446,6 +460,167 @@ void registerDomainServicesPushPushNotificationServiceTests() {
         h.expectLogsClean();
       },
     );
+
+    test(
+      'a locked alias rename leaves an unchanged registration alone',
+      () async {
+        final first = _FakeLink(connectionId: 9, hostId: 1);
+        h.links.add(first);
+        h.options = const AgentAlertOptions(epoch: 'fresh');
+        await h.start();
+        await h.controller.enable();
+        await h.controller.syncNow();
+        int registrations() =>
+            first.commands.where((e) => e['type'] == 'push_register').length;
+        bool granted(_FakeLink link) =>
+            (link.commands.lastWhere(
+                      (e) => e['type'] == 'push_register',
+                    )['push']!
+                    as Map)
+                .containsKey('questionGrant');
+        final initial = registrations();
+        expect(granted(first), isTrue);
+
+        h.readFailure = 'locked';
+        final alias = _FakeLink(connectionId: 10, hostId: 2);
+        h.links.add(alias);
+        h.hostLabels[2] = 'New label';
+        await h.editHost(2, const HostNotificationPrefs());
+        await h.controller.syncNow();
+        expect(granted(alias), isFalse);
+        expect(
+          PushNotificationContext.decode(h.context.stored)?.deviceId,
+          isNull,
+        );
+        expect(registrations(), initial);
+
+        h.readFailure = null;
+        await h.controller.syncNow();
+        expect(registrations(), initial);
+        expect(granted(alias), isTrue);
+        expect(
+          PushNotificationContext.decode(h.context.stored)?.deviceId ==
+              _deviceId,
+          isTrue,
+        );
+
+        h.readFailure = 'locked';
+        await h.editHost(1, const HostNotificationPrefs(agentAttention: false));
+        await h.controller.syncNow();
+        expect(granted(first), isFalse);
+        h.readFailure = 'unavailable';
+        await h.controller.syncNow();
+        expect(granted(alias), isFalse);
+        h.expectLogsClean();
+      },
+    );
+
+    for (final platform in [TargetPlatform.android, TargetPlatform.iOS]) {
+      for (final step in [
+        'complete',
+        'pending',
+        'disabled',
+        'failed deletion',
+        'still locked',
+      ]) {
+        test(
+          'push opt-out requires fresh preview consent on $platform after $step',
+          () async {
+            TestWidgetsFlutterBinding.ensureInitialized();
+            debugDefaultTargetPlatformOverride = platform;
+            String? stored;
+            var refuse = false;
+            final messenger =
+                TestDefaultBinaryMessengerBinding
+                    .instance
+                    .defaultBinaryMessenger
+                  ..setMockMethodCallHandler(notificationPrivacyChannel, (
+                    call,
+                  ) async {
+                    if (call.method == 'read') return stored;
+                    if (refuse) throw PlatformException(code: 'unavailable');
+                    stored = call.method == 'disable'
+                        ? null
+                        : call.arguments as String;
+                    return true;
+                  });
+            addTearDown(() {
+              messenger.setMockMethodCallHandler(
+                notificationPrivacyChannel,
+                null,
+              );
+              debugDefaultTargetPlatformOverride = null;
+            });
+            h.nativeConsent = true;
+            final link = _FakeLink(connectionId: 9, hostId: 1);
+            h.links.add(link);
+            bool hasGrant() =>
+                (link.commands.lastWhere(
+                          (e) => e['type'] == 'push_register',
+                        )['push']!
+                        as Map)
+                    .containsKey('questionGrant');
+            Future<void> choose() async {
+              await h.container
+                  .read(agentAlertOptionsProvider.notifier)
+                  .set(previews: true, quickReply: true);
+              await h.controller.syncNow();
+              expect(hasGrant(), isTrue);
+            }
+
+            await h.start();
+            await h.controller.enable();
+            await choose();
+            final initial = stored;
+            refuse = step == 'failed deletion' || step == 'still locked';
+            if (step == 'pending' || step == 'disabled') {
+              await h.settings.setBool(
+                'push_notifications_opt_out_pending',
+                value: true,
+              );
+              if (step == 'disabled') {
+                await h.settings.setBool(
+                  'push_notifications_enabled',
+                  value: false,
+                );
+              }
+            } else {
+              await h.controller.disable();
+              expect(
+                h.container.read(agentAlertOptionsProvider).quickReply,
+                isFalse,
+              );
+              expect(
+                await h.settings.getBool(SettingKeys.pushPreviewResetPending),
+                refuse,
+              );
+            }
+            if (step != 'complete') await h.restart();
+            expect(h.state.enabled, isFalse);
+            expect(h.context.stored, isNull);
+            expect(h.secrets.values, isEmpty);
+            if (step != 'still locked') refuse = false;
+            link.commands.clear();
+            await h.controller.enable();
+            await h.controller.syncNow();
+            expect(h.state.enabled, isTrue);
+            expect(hasGrant(), isFalse);
+            expect(
+              PushNotificationContext.decode(h.context.stored)?.deviceId,
+              isNull,
+            );
+            refuse = false;
+            await choose();
+            expect(stored != initial, isTrue);
+            expect(
+              await h.settings.getBool(SettingKeys.pushPreviewResetPending),
+              isFalse,
+            );
+            h.expectLogsClean();
+          },
+        );
+      }
+    }
 
     test('nothing contacts FCM or hosts before opt-in', () async {
       final link = _FakeLink(connectionId: 10, hostId: 1);

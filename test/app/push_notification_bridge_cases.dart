@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
@@ -8,6 +9,7 @@ import 'package:monkeyssh/app/push_notification_bridge.dart';
 import 'package:monkeyssh/app/router.dart';
 import 'package:monkeyssh/app/swipe_snack_bar_messenger.dart';
 import 'package:monkeyssh/domain/models/host_notifications.dart';
+import 'package:monkeyssh/domain/services/agent_notification_privacy.dart';
 import 'package:monkeyssh/domain/services/auth_service.dart';
 import 'package:monkeyssh/domain/services/host_notification_prefs_reader.dart';
 import 'package:monkeyssh/domain/services/local_notification_service.dart';
@@ -18,6 +20,7 @@ import 'package:monkeyssh/domain/services/push/push_notification_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/providers/push_page_focus.dart';
+import 'package:notification_privacy/notification_privacy.dart';
 
 class _TerminalNotifications extends TerminalNotificationsNotifier {
   _TerminalNotifications({required this.enabled});
@@ -43,6 +46,12 @@ class _ActivityNotifications extends LocalNotificationService {
   List<DeliveredNotification> delivered = [];
   final removed = <DeliveredNotification>[];
   int listings = 0;
+  final reviewed = <AcpNotificationPayload>[];
+
+  @override
+  Future<void> requireAcpReview(AcpNotificationPayload payload) async {
+    reviewed.add(payload);
+  }
 
   @override
   Future<List<DeliveredNotification>> deliveredNotifications() async {
@@ -123,6 +132,10 @@ class _Controller extends PushNotificationController {
 
   /// What each delivered push names, by its payload.
   final delivered = <String, PushNavigationTarget>{};
+
+  @override
+  Future<bool> carriesQuestionPreview(String payload) async =>
+      payload == 'question';
   bool suppress = false;
 
   /// When set, the only targets on screen.
@@ -797,6 +810,97 @@ void registerAppPushNotificationBridgeTests() {
         bridgeId: chat == null ? null : bridge,
         acpSessionId: chat,
       );
+
+      for (final (available, replaced) in [
+        (false, false),
+        (true, false),
+        (true, true),
+      ]) {
+        testWidgets(
+          'revocation redacts local questions and removes only visible previews, push = $available, replaced = $replaced',
+          (tester) async {
+            final notifications = _ActivityNotifications();
+            addTearDown(notifications.dispose);
+            String? stored = 'v1:aaaaaaaa-2222-4333-8444-555555555555:1';
+            final messenger =
+                TestDefaultBinaryMessengerBinding
+                    .instance
+                    .defaultBinaryMessenger
+                  ..setMockMethodCallHandler(notificationPrivacyChannel, (
+                    call,
+                  ) async {
+                    if (call.method == 'read') return stored;
+                    if (call.method == 'disable') stored = null;
+                    return true;
+                  });
+            addTearDown(
+              () => messenger.setMockMethodCallHandler(
+                notificationPrivacyChannel,
+                null,
+              ),
+            );
+            const input = AcpNotificationPayload(
+              kind: AcpNotificationKind.input,
+              hostId: 4,
+              providerId: 'claude',
+              bridgeId: bridge,
+              acpSessionId: 'chat-a',
+              requestRef: '11111111-2222-4333-8444-555555555555',
+            );
+            final (gateway, _, _) = await _pump(
+              tester,
+              available: available,
+              notifications: notifications,
+            );
+            final privacy = ProviderScope.containerOf(
+              tester.element(find.byType(PushNotificationBridge)),
+            ).read(agentAlertOptionsProvider.notifier);
+            await privacy.refresh();
+            final visible = defaultTargetPlatform == TargetPlatform.iOS
+                ? const DeliveredNotification.remote('original', 'question')
+                : const DeliveredNotification.local(
+                    42,
+                    pushPayload: 'question',
+                  );
+            const generic = DeliveredNotification.remote('generic', 'private');
+            const unrelated = DeliveredNotification.local(
+              12,
+              pushPayload: 'finished',
+            );
+            final question = DeliveredNotification.local(
+              21,
+              payload: input.encode(),
+            );
+            notifications.delivered = [
+              question,
+              chat,
+              bell,
+              if (available) visible,
+              generic,
+              unrelated,
+            ];
+            if (replaced) notifications.replaced.add(visible);
+            await privacy.revoke();
+            await tester.pumpAndSettle();
+            expect(notifications.reviewed.single.encode(), input.encode());
+            expect(gateway.messages.hasListener, available);
+            expect(gateway.opened.hasListener, available);
+            expect(notifications.delivered, [
+              question,
+              chat,
+              bell,
+              if (replaced) visible,
+              generic,
+              unrelated,
+            ]);
+            expect(stored, isNull);
+          },
+          variant: const TargetPlatformVariant({
+            TargetPlatform.iOS,
+            TargetPlatform.android,
+          }),
+        );
+      }
 
       testWidgets('opening a window removes what was delivered for it', (
         tester,

@@ -38,13 +38,10 @@ func currentAttentionRecipient(session, device, host string, now func() time.Tim
 	store := pushStore{now: now}
 	records, _ := store.snapshotFor(session)
 	var match pushDeviceRecord
-	ambiguous := false
 	for _, r := range records {
-		if r.DeviceID != device {
-			continue
-		}
-		if r.HostRef != host {
-			ambiguous = true
+		// A second saved alias has its own policy and grant. Only an
+		// exact match in this workspace can authorize this envelope.
+		if r.DeviceID != device || r.HostRef != host {
 			continue
 		}
 		if match.DeviceID != "" || !r.wants(pushEventAttention) {
@@ -52,9 +49,8 @@ func currentAttentionRecipient(session, device, host string, now func() time.Tim
 		}
 		match = r
 	}
-	// Another alias or legacy registration can permit a generic alert,
-	// but cannot identify a single explicit preview enrollment.
-	if ambiguous || match.Events == nil {
+	// A legacy registration can permit a generic alert only.
+	if match.Events == nil {
 		match.QuestionGrant = ""
 	}
 	return match, match.DeviceID != ""
@@ -184,7 +180,7 @@ var (
 	questionFieldName = regexp.MustCompile(`^[a-z][a-z0-9_]{0,39}$`)
 	questionHeader    = regexp.MustCompile(`^[\p{L}][\p{L}\p{N} ,-]{0,63}$`)
 	questionChoice    = regexp.MustCompile(`^[\p{L}\p{N}][\p{L}\p{N} _().-]{0,79}$`)
-	questionSensitive = regexp.MustCompile(`(?i)passw|passcode|passphrase|credential|secret|token|private|auth|pwd|key|ssh|otp|(?:^|[^a-z])pin(?:$|[^a-z])|pincode|(?:bank|device|user|access|numeric)pin|mfa|login|sign[ -]?in|security|verification|recovery|challenge|certificate|username|account|credit|card|email|payment|wallet|identity|signature|biometric|contraseña|mot de passe|密码|密碼|パスワード|permission|approv|allow|den(y|ial)|grant|reject|execute|command|delete|destructive|terminal|shell|^yes$|^no$`)
+	questionSensitive = regexp.MustCompile(`(?i)passw|passcode|passphrase|credential|secret|token|private|auth|pwd|(?:^|[^a-z])key(?:$|[^a-z])|(?:private|access|api|auth|public|signing|secret)key|keychain|ssh|otp|(?:^|[^a-z])pin(?:$|[^a-z])|pincode|(?:bank|device|user|access|numeric)pin|mfa|login|sign[ -]?in|security|verification|recovery|challenge|certificate|username|account|credit|(?:^|[^a-z])card(?:$|[^a-z])|(?:debit|payment)card|email|payment|wallet|identity|signature|biometric|contraseña|senha|passwort|mot de passe|密码|密碼|パスワード|permissão|permitir|rechazar|eliminar|borrar|excluir|autorizar|ausführen|löschen|erlauben|ablehnen|autoriser|supprimer|exécuter|rejeitar|許可|拒否|削除|実行|允许|允許|拒绝|删除|執行|执行|permission|approv|allow|den(y|ial)|grant|reject|execute|command|delete|destructive|terminal|shell|^yes$|^no$`)
 	claudeQuestionID  = regexp.MustCompile(`^question_[0-9]+$`)
 )
 

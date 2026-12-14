@@ -2,14 +2,18 @@
 
 import 'package:drift/drift.dart' hide isNull, isNotNull;
 import 'package:drift/native.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/data/repositories/host_repository.dart';
 import 'package:monkeyssh/data/security/secret_encryption_service.dart';
 import 'package:monkeyssh/domain/models/port_proxy_name.dart';
+import 'package:monkeyssh/domain/services/agent_notification_privacy.dart';
 import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
+import 'package:notification_privacy/notification_privacy.dart';
 
 import '../../helpers/pausing_secret_encryption_service.dart';
 
@@ -45,6 +49,82 @@ void registerHostRepositoryTests() {
     });
 
     group('HostRepository', () {
+      test('renaming a locked alias never reads consent and muting rotates only that alias', () async {
+        TestWidgetsFlutterBinding.ensureInitialized();
+        String? stored = 'v1:aaaaaaaa-2222-4333-8444-555555555555:1';
+        var locked = false;
+        var storageCalls = 0;
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+              ..setMockMethodCallHandler(notificationPrivacyChannel, (
+                call,
+              ) async {
+                storageCalls++;
+                if (locked) throw PlatformException(code: 'locked');
+                if (call.method == 'read') return stored;
+                stored = call.method == 'disable'
+                    ? null
+                    : call.arguments as String;
+                return true;
+              });
+        addTearDown(
+          () => messenger.setMockMethodCallHandler(
+            notificationPrivacyChannel,
+            null,
+          ),
+        );
+        final container = ProviderContainer();
+        addTearDown(container.dispose);
+        final privacy = container.read(agentAlertOptionsProvider.notifier);
+        await privacy.refresh();
+        final repo = HostRepository(
+          db,
+          encryptionService,
+          alertPreferences: privacy,
+        );
+        Future<int> add(String label) => repo.insert(
+          HostsCompanion.insert(
+            label: label,
+            hostname: 'example.test',
+            username: 'user',
+          ),
+        );
+        final a = await add('First');
+        final b = await add('Alias');
+        final alias = (await repo.getById(b))!;
+        final revision = privacy.revisionFor(a);
+        final before = AgentAlertOptions.decode(stored);
+        final reads = storageCalls;
+        locked = true;
+        expect(await repo.update(alias.copyWith(label: 'Renamed')), isTrue);
+        expect(
+          await repo.updateFields(
+            b,
+            HostsCompanion(
+              notes: const Value('Changed'),
+              pushWhenClosed: Value(alias.pushWhenClosed),
+            ),
+          ),
+          isTrue,
+        );
+        expect(storageCalls, reads);
+        expect(privacy.revisionFor(a), revision);
+        locked = false;
+        expect(
+          await repo.updateFields(
+            b,
+            const HostsCompanion(notifyAgentAttention: Value(false)),
+          ),
+          isTrue,
+        );
+        final after = AgentAlertOptions.decode(stored);
+        expect(after.forHost(a).encoded == before.forHost(a).encoded, isTrue);
+        expect(privacy.revisionFor(a), revision);
+        expect(after.forHost(b).epoch != before.forHost(b).epoch, isTrue);
+        expect((await privacy.read(a)).quickReply, isTrue);
+        expect((await repo.getNotificationPrefs(b))!.agentAttention, isFalse);
+      });
+
       test('getAll returns empty list initially', () async {
         final hosts = await repository.getAll();
         expect(hosts, isEmpty);

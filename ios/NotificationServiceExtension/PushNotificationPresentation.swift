@@ -34,8 +34,10 @@ struct PushNotificationPresentation: Equatable {
     if event.sequence != nil || event.question != nil {
       let text = event.preview(context: context, choice: consent(), now: now)
       return PushNotificationPresentation(
-        title: PushNotificationText.title(kind: event.kind, agent: nil),
-        body: text ?? originalBody,
+        title: PushNotificationText.title(kind: event.kind, agent: event.agent),
+        body: text ?? PushNotificationText.body(
+          kind: event.kind, hostLabel: context.hosts[event.hostRef],
+          sessionId: event.sessionId, originalBody: originalBody),
         threadIdentifier: event.hostRef
       )
     }
@@ -201,6 +203,27 @@ struct PushPayloadEvent {
     }
   }
 
+  // Unchanged hosts keep the original epoch. The other entries invalidate
+  // only a single saved host, including its in-flight pushes.
+  private static func epoch(_ choice: String, host: Int64) -> String? {
+    let parts = choice.split(separator: ",", omittingEmptySubsequences: false)
+    let uuid = "[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
+    guard let first = parts.first, first.utf8.count == 41,
+      first.range(of: "^v1:" + uuid + ":[01]$", options: .regularExpression) != nil
+    else { return nil }
+    var epoch = String(first.split(separator: ":")[1])
+    var seen = Set<Int64>()
+    for part in parts.dropFirst() {
+      let pair = part.split(separator: ":", omittingEmptySubsequences: false)
+      guard pair.count == 2, let id = Int64(pair[0]), id > 0, String(id) == pair[0],
+        seen.insert(id).inserted, pair[1].utf8.count == 36,
+        pair[1].range(of: "^" + uuid + "$", options: .regularExpression) != nil
+      else { return nil }
+      if id == host { epoch = String(pair[1]) }
+    }
+    return epoch
+  }
+
   func preview(context: PushNotificationContext, choice: String?, now: Int64) -> String? {
     guard kind == .input, let question, let sequence, sequence > 0, window != nil,
       let sessionId, let bridgeId, let sessionRef,
@@ -208,13 +231,12 @@ struct PushPayloadEvent {
       bridgeId.range(of: "^[a-f0-9]{32}$", options: .regularExpression) != nil,
       sessionRef.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
       let asked, asked <= ts, ts <= now + 30, asked >= now - 300,
-      context.hostIds[hostRef] != nil, context.hosts[hostRef] != nil,
+      let host = context.hostIds[hostRef], context.hosts[hostRef] != nil,
       context.allowed[hostRef]?.contains("attention") == true,
-      let device = context.deviceId, !device.isEmpty, let choice, choice.utf8.count == 41,
-      choice.range(of: "^v1:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}:[01]$", options: .regularExpression) != nil,
+      let device = context.deviceId, !device.isEmpty, let choice,
+      let epoch = Self.epoch(choice, host: host),
       Self.isPlainQuestion(question)
     else { return nil }
-    let epoch = choice.split(separator: ":")[1]
     let mac = HMAC<SHA256>.authenticationCode(
       for: Data("question-v1\n\(device)\n\(hostRef)\n\(sessionId)".utf8),
       using: SymmetricKey(data: Data(epoch.utf8)))

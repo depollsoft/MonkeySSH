@@ -29,6 +29,7 @@ import 'push_event.dart';
 import 'push_local_alerts.dart';
 import 'push_messaging_gateway.dart';
 import 'push_notification_context.dart';
+import 'push_tap_payload.dart';
 
 /// Android channel for closed-app events that wait on the user (approvals,
 /// questions). The Firebase Function names the same id.
@@ -388,6 +389,10 @@ class PushNotificationState {
 }
 
 typedef _LinkKey = ({int connectionId, String sessionName});
+typedef _Registration = ({
+  ({int hostId, String ticket, String events, int revision}) scope,
+  String? grant,
+});
 
 /// What a link last told its host about this device.
 enum _Presence { idle, viewing, local }
@@ -421,7 +426,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
   late List<String> Function(int) _localBridges;
 
   PushDeviceSecrets? _secrets;
-  final _registered = <_LinkKey, String>{};
+  final _registered = <_LinkKey, _Registration>{};
   final _lastPresence = <_LinkKey, _Presence>{};
   final _unsupported = <_LinkKey, DateTime>{};
   Set<int> _registeredHostIds = <int>{};
@@ -520,7 +525,15 @@ class PushNotificationController extends Notifier<PushNotificationState> {
 
   Future<void> _load() async {
     if (_disposed) return;
-    final enabled = await _settings.getBool(_enabledSettingKey);
+    final interrupted = await _settings.getBool(_optOutPendingKey);
+    final pendingReset = await _settings.getBool(
+      SettingKeys.pushPreviewResetPending,
+    );
+    if (_disposed) return;
+    if (interrupted || pendingReset) {
+      ref.read(agentAlertOptionsProvider.notifier).disarm();
+    }
+    final enabled = !interrupted && await _settings.getBool(_enabledSettingKey);
     final disabledHosts = await _readDisabledHosts() ?? const <int>{};
     _registeredHostIds = _decodeIds(
       await _settings.getString(_registeredHostsSettingKey),
@@ -533,8 +546,11 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       _autoInitDisablePendingKey,
     );
     final prunedHosts = await _pruneDeletedHosts(disabledHosts);
-    if (!enabled && await _settings.getBool(_optOutPendingKey)) {
+    if (interrupted) {
+      await _settings.setBool(_enabledSettingKey, value: false);
       await _finishInterruptedOptOut();
+    } else if (pendingReset) {
+      await _revokePreviewConsent();
     }
     var registered = false;
     if (enabled) {
@@ -594,6 +610,8 @@ class PushNotificationController extends Notifier<PushNotificationState> {
   /// that held the registration is unregistered on its next attach, the
   /// FCM registration is retired and the device key deleted.
   Future<void> _finishInterruptedOptOut() async {
+    await _clearNotificationContext();
+    final resetRecorded = await _revokePreviewConsent();
     final deviceId = (await _loadSecrets())?.deviceId;
     if (deviceId != null) {
       for (final hostId in _registeredHostIds) {
@@ -614,7 +632,9 @@ class PushNotificationController extends Notifier<PushNotificationState> {
         fields: {'errorType': error.runtimeType},
       );
     }
-    await _settings.setBool(_optOutPendingKey, value: false);
+    if (resetRecorded) {
+      await _settings.setBool(_optOutPendingKey, value: false);
+    }
     _log.info(
       _diagnosticsCategory,
       'opt_out_resumed',
@@ -632,9 +652,14 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       _autoInitDisablePending = false;
       await _settings.setBool(_autoInitDisablePendingKey, value: false);
     }
-    // An opt-out finished at start; nothing left to resume.
-    await _settings.setBool(_optOutPendingKey, value: false);
     try {
+      if (await _settings.getBool(_optOutPendingKey) ||
+          await _settings.getBool(SettingKeys.pushPreviewResetPending)) {
+        if (!await _revokePreviewConsent()) {
+          throw const PushSetupException(PushSetupFailure.tokenUnavailable);
+        }
+      }
+      await _settings.setBool(_optOutPendingKey, value: false);
       // Push is still on from an earlier run whose keys this run could not
       // read (a keychain error at start, say), so hosts may hold tickets for
       // its FID. Retire it like an opt-out that could not finish.
@@ -817,27 +842,46 @@ class PushNotificationController extends Notifier<PushNotificationState> {
     }
   }
 
+  // If neither store could persist revocation, leave the original opt-out
+  // marker set. Ordinary opt-in must not be able to forget the obligation.
+  Future<bool> _revokePreviewConsent() async {
+    try {
+      await ref
+          .read(agentAlertOptionsProvider.notifier)
+          .revokeForPush(_settings);
+      return true;
+    } on Object {
+      // A protected store can be unavailable. The durable reset obligation
+      // survives a restart and blocks grants on the next opt-in.
+      _log.warning(_diagnosticsCategory, 'consent_reset_unavailable');
+      try {
+        return await _settings.getBool(SettingKeys.pushPreviewResetPending);
+      } on Object {
+        return false;
+      }
+    }
+  }
+
   /// Turns closed-app notifications off: unregisters from reachable hosts,
   /// unregisters from FCM and deletes the device key.
-  Future<void> disable() => _operations.run(() async {
+  Future<void> disable() {
+    if (state.enabled) ref.read(agentAlertOptionsProvider.notifier).disarm();
+    return _operations.run(_disable);
+  }
+
+  Future<void> _disable() async {
     if (!state.enabled) return;
     state = state.copyWith(busy: true);
     _optingOut = true;
     // Saved before any remote work, so an app killed mid-way finishes the
     // opt-out at its next start instead of resuming push.
-    await _settings.setBool(_optOutPendingKey, value: true);
-    await _settings.setBool(_enabledSettingKey, value: false);
     try {
+      await _settings.setBool(_optOutPendingKey, value: true);
+      await _settings.setBool(_enabledSettingKey, value: false);
       // Removing the key and finishing push opt-out must still run if
       // protected consent storage is unavailable.
       await _clearNotificationContext();
-      try {
-        await ref
-            .read(agentAlertOptionsProvider.notifier)
-            .changeEnrollment(() async {});
-      } on Object {
-        _log.warning(_diagnosticsCategory, 'consent_reset_unavailable');
-      }
+      final resetRecorded = await _revokePreviewConsent();
       await _quiesceSync();
       await _pruneDeletedHosts(state.disabledHostIds);
       final deviceId = _secrets?.deviceId;
@@ -874,7 +918,9 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       }
       _secrets = null;
       _refreshNeeded = false;
-      await _settings.setBool(_optOutPendingKey, value: false);
+      if (resetRecorded) {
+        await _settings.setBool(_optOutPendingKey, value: false);
+      }
       _log.info(
         _diagnosticsCategory,
         'opt_out',
@@ -886,10 +932,11 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       unawaited(_telemetry.logPushNotificationsToggled(enabled: false));
       state = state.copyWith(enabled: false, busy: false, clearFailure: true);
     } finally {
+      if (!_disposed && state.busy) state = state.copyWith(busy: false);
       _optingOut = false;
       _restartHeartbeat();
     }
-  });
+  }
 
   /// Turns push on or off for one saved host, saving it on the host.
   Future<void> setHostEnabled(int hostId, {required bool enabled}) async {
@@ -1407,7 +1454,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       final events = _pushEventsFor(prefs);
       // The registration carries the host's notification kinds, so a change
       // to them registers again.
-      final grant =
+      final (grant, locked) =
           link.supportsQuestions &&
               freshSettings &&
               settingsRevision == privacy.revision &&
@@ -1417,7 +1464,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
               (configuredSessions[link.hostId] == null ||
                   configuredSessions[link.hostId] == link.sessionName)
           ? await _questionGrant(link, secrets)
-          : null;
+          : (null, false);
       if (_disposed ||
           _optingOut ||
           state.disabledHostIds.contains(link.hostId)) {
@@ -1427,10 +1474,22 @@ class PushNotificationController extends Notifier<PushNotificationState> {
         _syncQueued = true;
         break;
       }
-      final registration =
-          '${secrets.ticket}#${events.join(',')}#${grant ?? ''}';
+      final previous = _registered[key];
+      final scope = (
+        hostId: link.hostId,
+        ticket: secrets.ticket!,
+        events: events.join(','),
+        revision: privacy.revisionFor(link.hostId),
+      );
+      final registration = (scope: scope, grant: grant);
+      // A rename can trigger sync while protected data is locked. Never
+      // copy a grant to a new registration. Leave an unchanged enrollment
+      // alone until unlock. The device still presents privately while locked.
+      final defer = locked && previous?.scope == scope;
+      if (locked) _contextDirty = true;
       if (canRegister &&
-          _registered[key] != registration &&
+          !defer &&
+          previous != registration &&
           registrants.contains(link.connectionId)) {
         if (secrets.ticket == _refusedTicket) continue;
         if (!await _registerLink(
@@ -1445,6 +1504,8 @@ class PushNotificationController extends Notifier<PushNotificationState> {
         if (_optingOut || state.disabledHostIds.contains(link.hostId)) {
           continue;
         }
+        // Protected data may have become available since a previous sync.
+        if (grant != null) _contextDirty = true;
         _registered[key] = registration;
         if (_registeredHostIds.add(link.hostId)) bookkeepingChanged = true;
       }
@@ -1503,9 +1564,28 @@ class PushNotificationController extends Notifier<PushNotificationState> {
               : const <String>{};
         }
       }
+      var mayPreview = false;
+      if (freshSettings && !_optingOut && state.enabled) {
+        try {
+          final privacy = ref.read(agentAlertOptionsProvider.notifier);
+          final revision = privacy.revision;
+          mayPreview =
+              !await _settings.getBool(SettingKeys.pushPreviewResetPending) &&
+              !await _settings.getBool(_optOutPendingKey) &&
+              (await privacy.read()).previews &&
+              !await ref.read(authServiceProvider).isAuthEnabled() &&
+              revision == privacy.revision;
+          if (!mayPreview && ref.read(agentAlertOptionsProvider).previews) {
+            _contextDirty = true;
+          }
+        } on Object {
+          // Publish a private context and try again after protected data returns.
+          _contextDirty = true;
+        }
+      }
       final encoded = PushNotificationContext(
         seed: secrets.keyPair.seed,
-        deviceId: freshSettings && !_optingOut && state.enabled
+        deviceId: mayPreview && !_optingOut && state.enabled
             ? secrets.deviceId
             : null,
         hosts: hosts,
@@ -1572,27 +1652,37 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       if (event != 'notice' || _terminalNotificationsEnabled()) event,
   ];
 
-  Future<String?> _questionGrant(
+  Future<(String?, bool)> _questionGrant(
     PushHostLink link,
     PushDeviceSecrets secrets,
   ) async {
     try {
-      if (!link.supportsQuestions) return null;
+      if (!link.supportsQuestions ||
+          await _settings.getBool(SettingKeys.pushPreviewResetPending) ||
+          await _settings.getBool(_optOutPendingKey)) {
+        return (null, false);
+      }
       final choices = ref.read(agentAlertOptionsProvider.notifier);
       final revision = choices.revision;
-      final options = await choices.read();
+      final options = await choices.readForRegistration(link.hostId);
+      if (options == null) return (null, true);
       if (!options.previews ||
           await ref.read(authServiceProvider).isAuthEnabled()) {
-        return null;
+        return (null, false);
       }
       final hostRef = await derivePushHostRef(
         hostRefKey: secrets.hostRefKey,
         hostId: link.hostId,
       );
-      if (revision != choices.revision || _disposed || _optingOut) return null;
-      return options.grant(secrets.deviceId, hostRef, link.sessionName);
+      if (revision != choices.revision || _disposed || _optingOut) {
+        return (null, false);
+      }
+      return (
+        options.grant(secrets.deviceId, hostRef, link.sessionName),
+        false,
+      );
     } on Object {
-      return null;
+      return (null, false);
     }
   }
 
@@ -1797,6 +1887,34 @@ class PushNotificationController extends Notifier<PushNotificationState> {
           '${entry.key}': entry.value.toList()..sort(),
       }),
     );
+  }
+
+  /// A host-specific privacy change leaves all other previews alone.
+  Future<bool> previewBelongsToHost(String group, int hostId) async {
+    final secrets = _secrets ?? await _loadSecrets();
+    if (secrets == null) return false;
+    final hostRef = await derivePushHostRef(
+      hostRefKey: secrets.hostRefKey,
+      hostId: hostId,
+    );
+    return isQuestionPreviewGroup(group, hostRef: hostRef);
+  }
+
+  /// Identifies an already delivered question without exposing its content.
+  /// Age and current consent cannot tell us what the OS is still showing.
+  Future<bool> carriesQuestionPreview(String payload) async {
+    try {
+      final secrets = _secrets ?? await _loadSecrets();
+      if (secrets == null) return false;
+      final plain = await openPushPayload(
+        device: secrets.keyPair,
+        payload: payload,
+      );
+      final event = plain == null ? null : PushEvent.tryParse(plain);
+      return event?.kind == PushEventKind.input && event?.question != null;
+    } on Object {
+      return false;
+    }
   }
 
   /// Decrypts a message and works out where its tap should go. Returns null

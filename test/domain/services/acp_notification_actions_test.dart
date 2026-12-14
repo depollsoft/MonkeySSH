@@ -557,6 +557,18 @@ void main() {
         });
       }
 
+      for (final (caseName, prompt) in [
+        ('test execution', 'How should I run the test?'),
+        ('identity', '¿Cuál es el nombre?'),
+      ]) {
+        test('$caseName requires review even for one plain field', () async {
+          await question(message: prompt);
+          expectButtons(AcpNotificationButtons.review);
+          await tap('acp.reply', input: 'blue');
+          expect(agent.replyCount, 0);
+        });
+      }
+
       test('only a complete plain question may be displayed', () async {
         for (final text in [
           'What is your password?',
@@ -1382,6 +1394,9 @@ void main() {
         const labels = [
           'Mapping',
           'Alpine',
+          'Keyboard',
+          'Hotkey',
+          'Wildcard',
           'Node.js 22',
           'PostgreSQL (recommended)',
         ];
@@ -1416,6 +1431,19 @@ void main() {
           for (final field in [
             {'pin': _text},
             {'device_pin': _text},
+            {'senha': _text},
+            {
+              'answer': {
+                'type': 'string',
+                'enum': ['Permitir', 'Rechazar'],
+              },
+            },
+            {
+              'answer': {
+                'type': 'string',
+                'enum': ['Ausführen', 'Löschen'],
+              },
+            },
             {
               'answer': {..._text, 'title': 'PIN code'},
             },

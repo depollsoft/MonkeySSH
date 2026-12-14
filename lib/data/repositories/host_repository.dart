@@ -26,8 +26,8 @@ class HostRepository {
 
   final AgentAlertPreferences? _alertPreferences;
   final AppDatabase _db;
-  Future<T> _withEnrollmentCheck<T>(Future<T> Function() write) =>
-      _alertPreferences?.changeEnrollment(write) ?? write();
+  Future<T> _withEnrollmentCheck<T>(int hostId, Future<T> Function() write) =>
+      _alertPreferences?.changeEnrollment(hostId, write) ?? write();
   final SecretEncryptionService _secretEncryptionService;
   final DiagnosticsLogService _diagnosticsLog;
   late final _decryptCache = PlaintextCache(_secretEncryptionService);
@@ -360,11 +360,35 @@ class HostRepository {
   });
 
   /// Update an existing host.
-  Future<bool> update(Host host) => _withEnrollmentCheck(() => _update(host));
-
-  Future<bool> _update(Host host) async {
+  Future<bool> update(Host host) async {
+    _alertPreferences?.invalidateHost(host.id);
     final generation = _decryptCache.generation;
-    final previousStoredPassword = await _storedPasswordForHost(host.id);
+    final previous = await (_db.select(
+      _db.hosts,
+    )..where((h) => h.id.equals(host.id))).getSingleOrNull();
+    if (previous == null) return false;
+    Future<bool> write() => _update(host, previous.password, generation);
+    return _changesEnrollment(previous, host)
+        ? _withEnrollmentCheck(host.id, write)
+        : write();
+  }
+
+  // A label or notes edit neither reads protected consent nor rotates a
+  // grant. Only changes to the actual recipient or its enrollment do.
+  bool _changesEnrollment(Host previous, Host host) =>
+      previous.hostname != host.hostname ||
+      previous.port != host.port ||
+      previous.username != host.username ||
+      previous.remoteMuxBackend != host.remoteMuxBackend ||
+      previous.tmuxSessionName != host.tmuxSessionName ||
+      previous.notifyAgentAttention != host.notifyAgentAttention ||
+      previous.pushWhenClosed != host.pushWhenClosed;
+
+  Future<bool> _update(
+    Host host,
+    String? previousStoredPassword,
+    int generation,
+  ) async {
     final preservesUnreadablePassword =
         _undecryptablePasswordHostIds.contains(host.id) &&
         (host.password == null || host.password!.isEmpty) &&
@@ -385,7 +409,7 @@ class HostRepository {
   }
 
   /// Delete a host.
-  Future<int> delete(int id) => _withEnrollmentCheck(() => _delete(id));
+  Future<int> delete(int id) => _withEnrollmentCheck(id, () => _delete(id));
 
   Future<int> _delete(int id) async {
     final host = await (_db.select(
@@ -425,11 +449,22 @@ class HostRepository {
   /// stale in-memory [Host] snapshot cannot clobber fields changed elsewhere.
   /// The `password` column is always left untouched here; use [update] for
   /// credential changes so the secret is encrypted and cached correctly.
-  Future<bool> updateFields(int id, HostsCompanion changes) {
-    if (changes.pushWhenClosed.present ||
+  Future<bool> updateFields(int id, HostsCompanion changes) async {
+    if (changes.hostname.present ||
+        changes.port.present ||
+        changes.username.present ||
+        changes.remoteMuxBackend.present ||
+        changes.pushWhenClosed.present ||
         changes.notifyAgentAttention.present ||
         changes.tmuxSessionName.present) {
-      return _withEnrollmentCheck(() => _updateFields(id, changes));
+      _alertPreferences?.invalidateHost(id);
+      final previous = await (_db.select(
+        _db.hosts,
+      )..where((h) => h.id.equals(id))).getSingleOrNull();
+      if (previous == null) return false;
+      if (_changesEnrollment(previous, previous.copyWithCompanion(changes))) {
+        return _withEnrollmentCheck(id, () => _updateFields(id, changes));
+      }
     }
     return _updateFields(id, changes);
   }
@@ -518,13 +553,6 @@ class HostRepository {
       _decryptCache.remember(encryptedPassword, storedPassword, generation);
     }
     return storedPassword;
-  }
-
-  Future<String?> _storedPasswordForHost(int id) async {
-    final row = await (_db.select(
-      _db.hosts,
-    )..where((h) => h.id.equals(id))).getSingleOrNull();
-    return row?.password;
   }
 
   Future<HostsCompanion> _encryptHostCompanion(HostsCompanion host) async {

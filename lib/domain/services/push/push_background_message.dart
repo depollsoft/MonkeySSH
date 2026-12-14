@@ -42,6 +42,7 @@ class PushNotificationPost {
     required this.body,
     required this.tapPayload,
     this.preview,
+    this.previewGroup,
     this.timestamp,
     this.replaces = const [],
   });
@@ -74,6 +75,9 @@ class PushNotificationPost {
   /// Resolve only at presentation, after channel setup and replacement work.
   /// The generic body and tap payload never contain decrypted questions.
   final Future<String?> Function()? preview;
+
+  /// Opaque removal marker used only when a preview is displayed.
+  final String? previewGroup;
 
   /// When the host saw the event.
   final DateTime? timestamp;
@@ -176,9 +180,7 @@ Future<void> showPushNotificationFromData(
     // was out of reach; what the user turned off does not show.
     if (!opened.allowed) return;
     kind = opened.event.kind;
-    text = opened.event.requestSequence != null || opened.event.question != null
-        ? genericPushNotificationText(kind)
-        : pushNotificationText(opened.event, hostLabel: opened.hostLabel);
+    text = pushNotificationText(opened.event, hostLabel: opened.hostLabel);
     timestamp = opened.event.timestamp;
     final hostId = opened.hostId;
     final session = opened.event.sessionName;
@@ -208,6 +210,9 @@ Future<void> showPushNotificationFromData(
       title: text.title,
       body: text.body,
       tapPayload: pushTapPayload(payload),
+      previewGroup: opened?.event.question == null
+          ? null
+          : questionPreviewGroup(opened!.event.hostRef),
       preview:
           clearKind != PushEventKind.input || opened?.event.question == null
           ? null
@@ -223,7 +228,7 @@ Future<void> showPushNotificationFromData(
                 }
                 final options = await readOptions();
                 return current.event.preview(
-                  options,
+                  options.forHost(current.hostId!),
                   current.deviceId,
                   (now ?? DateTime.now)(),
                 );
@@ -426,6 +431,7 @@ Future<void> _postWithPlugin(PushNotificationPost post) async {
               ? Importance.high
               : Importance.defaultImportance,
           priority: attention ? Priority.high : Priority.defaultPriority,
+          groupKey: preview == null ? null : post.previewGroup,
           visibility: preview == null ? null : NotificationVisibility.secret,
           styleInformation: preview == null
               ? null
@@ -440,6 +446,21 @@ Future<void> _postWithPlugin(PushNotificationPost post) async {
       ),
       payload: post.tapPayload,
     );
+    // Close the race with a revocation that completed while show() was in
+    // flight. Never remove a replacement using the same notification ID.
+    if (preview != null &&
+        post.previewGroup != null &&
+        await post.preview?.call() == null) {
+      final active = await plugin.getActiveNotifications();
+      if (active.any(
+        (item) =>
+            item.id == post.id &&
+            item.tag == null &&
+            item.groupKey == post.previewGroup,
+      )) {
+        await plugin.cancel(id: post.id);
+      }
+    }
   } on MissingPluginException {
     // Tests run without platform plugins.
   }

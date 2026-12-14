@@ -78,6 +78,10 @@ func visibleQuestion(_ consent: String?, device: String = fixtureDevice, allowed
 }
 check(visibleQuestion(fixtureConsent), "eligible question did not open")
 check(!visibleQuestion(nil), "locked or private device showed a question")
+let otherEpoch = "aaaaaaaa-2222-4333-8444-555555555555"
+check(visibleQuestion(fixtureConsent + ",8:" + otherEpoch), "unrelated host revoked this grant")
+check(!visibleQuestion(fixtureConsent + ",7:" + otherEpoch), "changed enrollment reused a grant")
+check(!visibleQuestion(fixtureConsent + ",8:" + otherEpoch + ",8:" + otherEpoch), "ambiguous consent")
 check(!visibleQuestion(fixtureConsent, device: "different"), "wrong device")
 check(!visibleQuestion(fixtureConsent, allowed: false), "muted host")
 check(!visibleQuestion(fixtureConsent, now: 1800000301), "stale question")
@@ -99,7 +103,7 @@ for sample in samples.values {
   let shown = presentQuestion(sealed, fixtureConsent)
   check(shown?.body == prompt && shown?.title == "Input needed" && shown?.threadIdentifier == fixtureHost,
         "unexpected provider preview or metadata")
-  check(presentQuestion(sealed, nil)?.body == "Private", "opted-out recipient saw a preview")
+  check(presentQuestion(sealed, nil)?.body == "Box · main", "opted-out recipient saw a preview")
 }
 let plainFixture = PushPayloadCipher.open(payload: questionFixture, seed: deviceSeed)!
 var privateEvent = try JSONSerialization.jsonObject(with: plainFixture) as! [String: Any]
@@ -109,13 +113,13 @@ for sample in vectors["plainQuestionCases"] as! [[String: Any]] {
   let message = try JSONSerialization.data(withJSONObject: privateEvent)
   let sealed = seal(String(decoding: message, as: UTF8.self), to: device.publicKey)
   check(presentQuestion(sealed, fixtureConsent)?.body == text, "localized prompt changed")
-  check(presentQuestion(sealed, nil)?.body == "Private", "private mode exposed a localized prompt")
+  check(presentQuestion(sealed, nil)?.body == "Box · main", "private mode exposed a localized prompt")
 }
 for text in vectors["privateQuestions"] as! [String] {
   privateEvent["question"] = text
   let message = try JSONSerialization.data(withJSONObject: privateEvent)
   let sealed = seal(String(decoding: message, as: UTF8.self), to: device.publicKey)
-  check(presentQuestion(sealed, fixtureConsent)?.body == "Private", "unsafe preview")
+  check(presentQuestion(sealed, fixtureConsent)?.body == "Box · main", "unsafe preview")
 }
 
 // Key derivation matches the other implementations.

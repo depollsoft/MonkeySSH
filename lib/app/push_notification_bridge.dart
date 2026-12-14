@@ -5,6 +5,7 @@ import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../domain/models/host_notifications.dart';
+import '../domain/services/agent_notification_privacy.dart';
 import '../domain/services/auth_service.dart';
 import '../domain/services/host_notification_prefs_reader.dart';
 import '../domain/services/local_notification_service.dart';
@@ -235,6 +236,7 @@ class _PushNotificationBridgeState
   /// the message was awaiting decryption or preference reads.
   final _inFlightForeground = <List<MonkeyMuxSessionWindowState>>[];
   static const _maxClosedStates = 64;
+  AgentAlertPreferences? _privacy;
   bool _active = false;
   bool _foreground = true;
 
@@ -301,6 +303,10 @@ class _PushNotificationBridgeState
         .read(monkeyMuxSessionWindowStatesProvider)
         .listen(_handleWindowState);
     WidgetsBinding.instance.addPostFrameCallback((_) => _reportVisibility());
+    // Local questions can outlive the app even on builds without FCM.
+    final privacy = ref.read(agentAlertOptionsProvider.notifier)
+      ..clearDelivered = _clearDeliveredQuestions;
+    _privacy = privacy;
     if (!ref.read(pushNotificationsAvailableProvider)) return;
     _active = true;
     // Builds the controller, which loads settings and starts host sync.
@@ -316,10 +322,13 @@ class _PushNotificationBridgeState
       (payload) => unawaited(_handleOpenedMessage(_localPushMessage(payload))),
     );
     unawaited(_handleLaunchPush(notifications));
-    _authSubscription = ref.listenManual<AuthState>(
-      authStateProvider,
-      (_, _) => _navigation.flush(),
-    );
+    _authSubscription = ref.listenManual<AuthState>(authStateProvider, (
+      _,
+      next,
+    ) {
+      _navigation.flush();
+      if (next == AuthState.locked) unawaited(_clearDeliveredQuestions(null));
+    });
   }
 
   @override
@@ -329,6 +338,9 @@ class _PushNotificationBridgeState
     _focus?.close();
     _router?.routerDelegate.removeListener(_reportVisibility);
     unawaited(_windowStates?.cancel());
+    if (_privacy?.clearDelivered == _clearDeliveredQuestions) {
+      _privacy?.clearDelivered = null;
+    }
     if (_active) {
       unawaited(_foregroundMessages?.cancel());
       unawaited(_openedMessages?.cancel());
@@ -523,6 +535,47 @@ class _PushNotificationBridgeState
       arrivedDuringAwait.any(
         (state) => pushClosedStateMatchesTarget(state, target),
       );
+
+  // Settings need not have a focused terminal. Sweep while the device key
+  // is still available. Removal rechecks each exact delivered payload.
+  Future<void> _clearDeliveredQuestions(int? hostId) async {
+    if (!mounted) return;
+    final notifications = ref.read(localNotificationServiceProvider);
+    final controller = _active
+        ? ref.read(pushNotificationControllerProvider.notifier)
+        : null;
+    try {
+      final matches = <DeliveredNotification>[];
+      for (final item in await notifications.deliveredNotifications()) {
+        if (!mounted) return;
+        final payload = item.pushPayload;
+        if (item.previewGroup case final group?) {
+          if (hostId == null ||
+              (controller != null &&
+                  await controller.previewBelongsToHost(group, hostId))) {
+            matches.add(item);
+          }
+        } else if (payload != null && controller != null) {
+          if (!await controller.carriesQuestionPreview(payload)) continue;
+          if (hostId != null) {
+            final target = await controller.resolve(_localPushMessage(payload));
+            if (target?.hostId != hostId) continue;
+          }
+          matches.add(item);
+        } else if (AcpNotificationPayload.decode(item.payload) case final local?
+            when local.kind == AcpNotificationKind.input &&
+                local.requestRef != null &&
+                (hostId == null || hostId == local.hostId)) {
+          await notifications.requireAcpReview(local);
+        }
+      }
+      if (mounted && matches.isNotEmpty) {
+        await notifications.removeDeliveredNotifications(matches);
+      }
+    } on Object {
+      // An unavailable notification center must not block revocation.
+    }
+  }
 
   void _startSweep() {
     _sweeping = true;
