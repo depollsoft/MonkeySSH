@@ -891,6 +891,93 @@ void registerDomainServicesAcpSessionManagerSubagentTests() {
         stopping: false,
       ));
     });
+
+    test(
+      'idle subagent_update clears lingering liveTools for that child only',
+      () async {
+        var now = DateTime.utc(2026);
+        final (:manager, connector: _, :wire) = build(clock: () => now);
+        final result = await manager.resumeProviderSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.claudeAgent,
+          acpSessionId: 'root',
+          cwd: '/repo',
+        );
+        final key = (result as AcpSessionLaunchStarted).key;
+        await _pump();
+        final transport = wire(key.bridgeId);
+
+        announce(transport, 'root', 'handoff-12345678-t1', {
+          'title': 'Codex · Review',
+          'state': {'state': 'running'},
+        });
+        announce(transport, 'root', 'other-child', {
+          'title': 'Other worker',
+          'state': {'state': 'running'},
+        });
+        transport
+          ..push({
+            'jsonrpc': '2.0',
+            'method': 'session/update',
+            'params': {
+              'sessionId': 'handoff-12345678-t1',
+              'update': {
+                'sessionUpdate': 'tool_call',
+                'toolCallId': 'unfinished',
+                'title': 'Run check',
+                'status': 'in_progress',
+              },
+            },
+          })
+          ..push({
+            'jsonrpc': '2.0',
+            'method': 'session/update',
+            'params': {
+              'sessionId': 'other-child',
+              'update': {
+                'sessionUpdate': 'tool_call',
+                'toolCallId': 'still-running',
+                'title': 'Keep watching',
+                'status': 'in_progress',
+              },
+            },
+          });
+        await _pump();
+        final handoffToolId = acpScopedToolId(
+          'handoff-12345678-t1',
+          'unfinished',
+        );
+        final otherToolId = acpScopedToolId('other-child', 'still-running');
+        final lastWork = manager.state.byKeyValue(key.value)!.workObservedAt;
+        now = now.add(const Duration(minutes: 1));
+        announce(transport, 'root', 'handoff-12345678-t1', {
+          'state': {'state': 'requires_action'},
+        });
+        await _pump();
+        final blocked = manager.state.byKeyValue(key.value)!;
+        expect(blocked.blockedChildReports, {'handoff-12345678-t1': now});
+        expect(
+          blocked.liveTools.keys,
+          containsAll([handoffToolId, otherToolId]),
+        );
+
+        // The sibling is still running, but this idle report cannot
+        // renew its expired observation.
+        now = now.add(const Duration(minutes: 3));
+        announce(transport, 'root', 'handoff-12345678-t1', {
+          'state': {'state': 'idle', 'stopReason': 'end_turn'},
+        });
+        await _pump();
+
+        final updated = manager.state.byKeyValue(key.value)!;
+        expect(updated.childStates['handoff-12345678-t1']?.status, 'idle');
+        expect(updated.liveTools.containsKey(handoffToolId), isFalse);
+        expect(updated.blockedChildReports, isEmpty);
+        expect(updated.liveTools[otherToolId], blocked.liveTools[otherToolId]);
+        expect(updated.childStates['other-child']?.status, 'running');
+        expect(updated.workObservedAt, lastWork);
+      },
+    );
   });
 }
 

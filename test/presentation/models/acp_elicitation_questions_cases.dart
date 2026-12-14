@@ -2,8 +2,8 @@
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_elicitation.dart';
+import 'package:monkeyssh/domain/models/acp_elicitation_questions.dart';
 import 'package:monkeyssh/presentation/models/acp_elicitation_draft.dart';
-import 'package:monkeyssh/presentation/models/acp_elicitation_questions.dart';
 
 AcpFormElicitation _form(
   Map<String, Object?> properties, {
@@ -89,6 +89,70 @@ AcpFormElicitation _codex() => _form(
 /// Registers tests from acp_elicitation_questions_test.dart.
 void registerAcpElicitationQuestionsTests() {
   group('acp elicitation questions', () {
+    test(
+      'submitted replies keep prompts, labels, custom choices and notes',
+      () {
+        final questionnaire = AcpElicitationQuestionnaire.of(_claudeMulti());
+        expect(
+          questionnaire.answers({
+            'question_1': ['Android', 'iOS'],
+            'question_1_custom': 'Web',
+            'question_0': 'Passkeys',
+            'question_0_custom': 'Keep OAuth for existing accounts.',
+          }),
+          [
+            (
+              question: 'How should users sign in?',
+              answer: 'Passkeys',
+              note: 'Keep OAuth for existing accounts.',
+            ),
+            (
+              question: 'Which platforms first?',
+              answer: 'iOS, Android, Web',
+              note: null,
+            ),
+          ],
+        );
+        expect(questionnaire.answers({'question_0_custom': 'Email link'}), [
+          (
+            question: 'How should users sign in?',
+            answer: 'Email link',
+            note: null,
+          ),
+        ]);
+      },
+    );
+
+    test('resolves choice IDs and keeps false, zero and free text', () {
+      final form = _form({
+        'env': {
+          'type': 'string',
+          'title': 'Where?',
+          'oneOf': [
+            {'const': 'stg', 'title': 'Staging'},
+          ],
+        },
+        'repeat': {'type': 'integer', 'title': 'Retries'},
+        'logs': {'type': 'boolean', 'title': 'Verbose logs?'},
+        'comment': {'type': 'string', 'title': 'Comments'},
+        'skip': {'type': 'string', 'title': 'Optional'},
+      });
+      expect(
+        AcpElicitationQuestionnaire.of(form).answers({
+          'env': 'stg',
+          'repeat': 0,
+          'logs': false,
+          'comment': 'Line one\nLine two',
+        }),
+        [
+          (question: 'Where?', answer: 'Staging', note: null),
+          (question: 'Retries', answer: '0', note: null),
+          (question: 'Verbose logs?', answer: 'No', note: null),
+          (question: 'Comments', answer: 'Line one\nLine two', note: null),
+        ],
+      );
+    });
+
     test('a single Claude Code question asks the message', () {
       final questions = AcpElicitationQuestionnaire.of(_claudeSingle());
       expect(questions.layout, AcpElicitationLayout.single);
@@ -111,6 +175,18 @@ void registerAcpElicitationQuestionsTests() {
       expect(questions.questions.map((q) => q.companionRole), [
         AcpCompanionRole.otherOrNote,
         AcpCompanionRole.otherAnswer,
+      ]);
+    });
+
+    test('an explicit empty choice is distinct from an omitted field', () {
+      final questions = AcpElicitationQuestionnaire.of(_claudeMulti());
+      expect(questions.answers({}), isEmpty);
+      expect(questions.answers({'question_1': <String>[]}), [
+        (
+          question: 'Which platforms first?',
+          answer: 'None selected',
+          note: null,
+        ),
       ]);
     });
 

@@ -429,6 +429,7 @@ List<_EntryText> _buildEntryTexts(List<AcpThreadChild> children) {
 }
 
 AcpTranscriptMatchSource? _sourceOf(AcpTimelineEntry entry) => switch (entry) {
+  AcpQuestionResponseEntry() ||
   AcpUserPromptEntry() => AcpTranscriptMatchSource.user,
   AcpAssistantMessageEntry() => AcpTranscriptMatchSource.agent,
   AcpThoughtEntry() => AcpTranscriptMatchSource.reasoning,
@@ -489,11 +490,15 @@ String _segmentText(AcpThreadChild child) {
       message,
       detail,
     ]),
+    AcpQuestionResponseEntry(:final displayText) ||
     AcpModelChangeEntry(:final displayText) => displayText,
-    AcpInlineTerminalEntry(:final command, :final cwd) => _joinNonEmpty([
-      '!$command',
-      cwd,
-    ]),
+    AcpInlineTerminalEntry(
+      :final prefix,
+      :final command,
+      :final cwd,
+      :final output,
+    ) =>
+      _joinNonEmpty(['$prefix$command', cwd, output]),
     AcpSubagentTranscriptEntry() || AcpUsageEntry() => '',
   };
 }

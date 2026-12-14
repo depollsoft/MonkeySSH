@@ -66,8 +66,8 @@ final class AcpEntryActions {
   /// The current time, for labels such as "Yesterday".
   final DateTime Function() now;
 
-  /// The corner for a row that shows [entries]: a prompt, a reply or a
-  /// thought. Every other row, tool calls and their runs included, shows
+  /// The corner for a row that shows [entries]: a prompt, answer, reply
+  /// or thought. Every other row, tool calls and their runs included, shows
   /// nothing: their cards carry their own duration and copy.
   ///
   /// One fork point is offered: before the user's own message, after a
@@ -75,6 +75,14 @@ final class AcpEntryActions {
   AcpEntryCorner cornerFor(List<AcpTimelineEntry> entries) {
     if (entries.length != 1) return const AcpEntryCorner();
     final entry = entries.single;
+    if (entry is AcpQuestionResponseEntry) {
+      return AcpEntryCorner(
+        time: entry.sentAt,
+        sent: true,
+        copyText: onCopy == null ? null : entry.displayText,
+        copyLabel: entry.answers.length == 1 ? 'Answer' : 'Answers',
+      );
+    }
     if (entry is! AcpUserPromptEntry &&
         entry is! AcpAssistantMessageEntry &&
         entry is! AcpThoughtEntry) {
@@ -368,9 +376,7 @@ class AcpEntryCornerIcons extends StatelessWidget {
               _CornerIcon(
                 key: const ValueKey('acp-entry-copy'),
                 icon: Icons.copy_rounded,
-                tooltip: corner.copyLabel == 'Thought'
-                    ? 'Copy thought'
-                    : 'Copy message',
+                tooltip: 'Copy ${corner.copyLabel.toLowerCase()}',
                 color: muted,
                 onPressed: () {
                   onCopy(copyText, corner.copyLabel);

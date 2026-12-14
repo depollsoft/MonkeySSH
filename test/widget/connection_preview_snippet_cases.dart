@@ -7,9 +7,12 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/domain/models/acp_native_preview.dart';
 import 'package:monkeyssh/domain/models/terminal_preview.dart';
+import 'package:monkeyssh/domain/models/terminal_theme.dart'
+    show TerminalThemeData, contrastRatio;
 import 'package:monkeyssh/domain/models/terminal_themes.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
+import 'package:monkeyssh/domain/services/terminal_osc_color_overrides.dart';
 import 'package:monkeyssh/presentation/widgets/connection_preview_snippet.dart';
 import 'package:xterm/xterm.dart' hide TerminalThemes;
 
@@ -201,8 +204,8 @@ void registerWidgetConnectionPreviewSnippetTests() {
       expect(entry.body.split('\n'), hasLength(17));
     });
 
-    test('stack preview prefers the active connection terminal theme', () {
-      final entry = buildConnectionPreviewStackEntry(
+    test('stack preview switches theme with brightness instead of keeping a stale active theme', () {
+      final lightEntry = buildConnectionPreviewStackEntry(
         connectionId: 1,
         state: SshConnectionState.connected,
         brightness: Brightness.light,
@@ -214,9 +217,336 @@ void registerWidgetConnectionPreviewSnippetTests() {
         preview: 'ready',
         activeTerminalTheme: TerminalThemes.defaultDarkTheme,
       );
+      final darkEntry = buildConnectionPreviewStackEntry(
+        connectionId: 1,
+        state: SshConnectionState.connected,
+        brightness: Brightness.dark,
+        themeSettings: const TerminalThemeSettings(
+          lightThemeId: TerminalThemes.defaultLightThemeId,
+          darkThemeId: TerminalThemes.defaultDarkThemeId,
+        ),
+        availableThemes: TerminalThemes.all,
+        preview: 'ready',
+        activeTerminalTheme: TerminalThemes.defaultLightTheme,
+      );
 
-      expect(entry.terminalTheme, TerminalThemes.defaultDarkTheme);
+      expect(lightEntry.terminalTheme, TerminalThemes.defaultLightTheme);
+      expect(darkEntry.terminalTheme, TerminalThemes.defaultDarkTheme);
     });
+
+    test('stack preview honors per-connection theme override for its brightness and switches on the other brightness', () {
+      final lightEntry = buildConnectionPreviewStackEntry(
+        connectionId: 1,
+        state: SshConnectionState.connected,
+        brightness: Brightness.light,
+        themeSettings: const TerminalThemeSettings(
+          lightThemeId: TerminalThemes.defaultLightThemeId,
+          darkThemeId: TerminalThemes.defaultDarkThemeId,
+        ),
+        availableThemes: TerminalThemes.all,
+        preview: 'ready',
+        activeTerminalTheme: TerminalThemes.dracula,
+        connectionLightThemeId: TerminalThemes.dracula.id,
+      );
+      final darkEntry = buildConnectionPreviewStackEntry(
+        connectionId: 1,
+        state: SshConnectionState.connected,
+        brightness: Brightness.dark,
+        themeSettings: const TerminalThemeSettings(
+          lightThemeId: TerminalThemes.defaultLightThemeId,
+          darkThemeId: TerminalThemes.defaultDarkThemeId,
+        ),
+        availableThemes: TerminalThemes.all,
+        preview: 'ready',
+        activeTerminalTheme: TerminalThemes.dracula,
+        connectionLightThemeId: TerminalThemes.dracula.id,
+      );
+
+      expect(lightEntry.terminalTheme, TerminalThemes.dracula);
+      expect(darkEntry.terminalTheme, TerminalThemes.defaultDarkTheme);
+    });
+
+    test('stack preview preserves unloaded custom active theme only while catalog is loading', () {
+      final customTheme = TerminalThemes.defaultLightTheme.copyWith(
+        id: 'custom-preview-theme',
+        name: 'Custom Preview',
+        isCustom: true,
+      );
+      final settings = TerminalThemeSettings(
+        lightThemeId: TerminalThemes.solarizedLight.id,
+        darkThemeId: TerminalThemes.nord.id,
+      );
+
+      final loadingLightEntry = buildConnectionPreviewStackEntry(
+        connectionId: 1,
+        state: SshConnectionState.connected,
+        brightness: Brightness.light,
+        themeSettings: settings,
+        availableThemes: TerminalThemes.all,
+        availableThemesLoaded: false,
+        preview: 'ready',
+        activeTerminalTheme: customTheme,
+        connectionLightThemeId: customTheme.id,
+      );
+      final loadedDeletedEntry = buildConnectionPreviewStackEntry(
+        connectionId: 1,
+        state: SshConnectionState.connected,
+        brightness: Brightness.light,
+        themeSettings: settings,
+        availableThemes: TerminalThemes.all,
+        preview: 'ready',
+        activeTerminalTheme: customTheme,
+        connectionLightThemeId: customTheme.id,
+      );
+      final loadingDarkEntry = buildConnectionPreviewStackEntry(
+        connectionId: 1,
+        state: SshConnectionState.connected,
+        brightness: Brightness.dark,
+        themeSettings: settings,
+        availableThemes: TerminalThemes.all,
+        availableThemesLoaded: false,
+        preview: 'ready',
+        activeTerminalTheme: customTheme,
+        connectionLightThemeId: customTheme.id,
+      );
+
+      expect(loadingLightEntry.terminalTheme, customTheme);
+      expect(loadedDeletedEntry.terminalTheme, TerminalThemes.solarizedLight);
+      expect(loadingDarkEntry.terminalTheme, TerminalThemes.nord);
+    });
+
+    test('stack preview falls back through connection, host, global, and built-in defaults', () {
+      final nonDefaultGlobal = TerminalThemeSettings(
+        lightThemeId: TerminalThemes.solarizedLight.id,
+        darkThemeId: TerminalThemes.nord.id,
+      );
+
+      // Dead connection ID falls back to host override.
+      final fromConnectionToHost = buildConnectionPreviewStackEntry(
+        connectionId: 1,
+        state: SshConnectionState.connected,
+        brightness: Brightness.dark,
+        themeSettings: nonDefaultGlobal,
+        availableThemes: TerminalThemes.all,
+        connectionDarkThemeId: 'deleted-connection-theme',
+        hostDarkThemeId: TerminalThemes.dracula.id,
+      );
+      expect(fromConnectionToHost.terminalTheme, TerminalThemes.dracula);
+
+      // Dead connection + host IDs fall back to non-default global theme.
+      final fromHostToGlobal = buildConnectionPreviewStackEntry(
+        connectionId: 1,
+        state: SshConnectionState.connected,
+        brightness: Brightness.dark,
+        themeSettings: nonDefaultGlobal,
+        availableThemes: TerminalThemes.all,
+        connectionDarkThemeId: 'deleted-connection-theme',
+        hostDarkThemeId: 'deleted-host-theme',
+      );
+      expect(fromHostToGlobal.terminalTheme, TerminalThemes.nord);
+
+      // Dead connection + host + global IDs fall back to built-in default.
+      final toBuiltIn = buildConnectionPreviewStackEntry(
+        connectionId: 1,
+        state: SshConnectionState.connected,
+        brightness: Brightness.dark,
+        themeSettings: const TerminalThemeSettings(
+          lightThemeId: 'deleted-global-light',
+          darkThemeId: 'deleted-global-dark',
+        ),
+        availableThemes: TerminalThemes.all,
+        connectionDarkThemeId: 'deleted-connection-theme',
+        hostDarkThemeId: 'deleted-host-theme',
+      );
+      expect(toBuiltIn.terminalTheme, TerminalThemes.defaultDarkTheme);
+    });
+
+    test('stack preview ignores shell OSC color overrides when native ACP preview is shown', () {
+      final overrides = TerminalOscColorOverrides()
+        ..handle('11', const ['#ffffff']);
+      final nativeSnapshot = AcpNativePreviewSnapshot(
+        lines: const [
+          AcpNativePreviewLine(
+            kind: AcpNativePreviewKind.agent,
+            text: 'Native reply',
+          ),
+        ],
+      );
+
+      final darkEntry = buildConnectionPreviewStackEntry(
+        connectionId: 1,
+        state: SshConnectionState.connected,
+        brightness: Brightness.dark,
+        themeSettings: const TerminalThemeSettings(
+          lightThemeId: TerminalThemes.defaultLightThemeId,
+          darkThemeId: TerminalThemes.defaultDarkThemeId,
+        ),
+        availableThemes: TerminalThemes.all,
+        nativeAcpPreviewSnapshot: nativeSnapshot,
+        terminalColorOverrides: overrides.snapshot(),
+      );
+
+      expect(darkEntry.terminalTheme, TerminalThemes.defaultDarkTheme);
+    });
+
+    test('stack preview applies remote OSC color overrides on top of the current brightness theme', () {
+      final overrides = TerminalOscColorOverrides()
+        ..handle('11', const ['#123456']);
+
+      final darkEntry = buildConnectionPreviewStackEntry(
+        connectionId: 1,
+        state: SshConnectionState.connected,
+        brightness: Brightness.dark,
+        themeSettings: const TerminalThemeSettings(
+          lightThemeId: TerminalThemes.defaultLightThemeId,
+          darkThemeId: TerminalThemes.defaultDarkThemeId,
+        ),
+        availableThemes: TerminalThemes.all,
+        preview: 'ready',
+        activeTerminalTheme: TerminalThemes.defaultLightTheme,
+        terminalColorOverrides: overrides.snapshot(),
+      );
+
+      expect(darkEntry.terminalTheme?.id, TerminalThemes.defaultDarkTheme.id);
+      expect(darkEntry.terminalTheme?.background, const Color(0xFF123456));
+      expect(
+        darkEntry.terminalTheme?.foreground,
+        TerminalThemes.defaultDarkTheme.foreground,
+      );
+    });
+
+    testWidgets(
+      'partial OSC background override keeps preview chrome and fallback text readable',
+      (tester) async {
+        final overrides = TerminalOscColorOverrides()
+          ..handle('11', const ['#000000']);
+        final partialTheme = overrides.applyTo(
+          TerminalThemes.defaultLightTheme,
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: ThemeData.light(),
+            home: Scaffold(
+              body: Column(
+                children: [
+                  SizedBox(
+                    width: 360,
+                    child: ConnectionPreviewStack(
+                      entries: [
+                        ConnectionPreviewStackEntry(
+                          title: 'Connection #1',
+                          metadata: '~/repo • Ready',
+                          body: 'Plain fallback body',
+                          terminalTheme: partialTheme,
+                        ),
+                      ],
+                    ),
+                  ),
+                  ConnectionPreviewSnippet(
+                    endpoint: 'user@host:22',
+                    sessionTitle: 'Chooser activity',
+                    preview: 'Snippet fallback body',
+                    terminalTheme: partialTheme,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+
+        final stackTitle = tester.widget<Text>(find.text('Connection #1'));
+        final stackBody = tester.widget<Text>(find.text('Plain fallback body'));
+        final snippetBody = tester.widget<Text>(
+          find.text('Snippet fallback body'),
+        );
+        final chooserActivity = tester.widget<Text>(
+          find.text('Active: Chooser activity'),
+        );
+
+        expect(
+          contrastRatio(
+            Color.alphaBlend(stackTitle.style!.color!, Colors.black),
+            Colors.black,
+          ),
+          greaterThanOrEqualTo(4.5),
+        );
+        expect(
+          contrastRatio(
+            Color.alphaBlend(stackBody.style!.color!, Colors.black),
+            Colors.black,
+          ),
+          greaterThanOrEqualTo(4.5),
+        );
+        expect(
+          contrastRatio(
+            Color.alphaBlend(snippetBody.style!.color!, Colors.black),
+            Colors.black,
+          ),
+          greaterThanOrEqualTo(4.5),
+        );
+        // External activity label sits on the ambient sheet surface.
+        expect(
+          chooserActivity.style?.color,
+          ThemeData.light().colorScheme.onSurface,
+        );
+      },
+    );
+
+    testWidgets(
+      'native preview text contrasts with card terminalTheme in stack and snippet',
+      (tester) async {
+        final snapshot = AcpNativePreviewSnapshot(
+          lines: const [
+            AcpNativePreviewLine(
+              kind: AcpNativePreviewKind.agent,
+              text: 'Readable native line',
+            ),
+          ],
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: ThemeData.dark(),
+            home: Scaffold(
+              body: Column(
+                children: [
+                  SizedBox(
+                    width: 360,
+                    child: ConnectionPreviewStack(
+                      entries: [
+                        ConnectionPreviewStackEntry(
+                          title: 'Connection #1 • native',
+                          body: 'fallback',
+                          nativeAcpPreviewSnapshot: snapshot,
+                          terminalTheme: TerminalThemes.defaultLightTheme,
+                        ),
+                      ],
+                    ),
+                  ),
+                  ConnectionPreviewSnippet(
+                    endpoint: 'host • connected',
+                    nativeAcpPreviewSnapshot: snapshot,
+                    terminalTheme: TerminalThemes.defaultLightTheme,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+
+        final texts = tester
+            .widgetList<Text>(find.text('Readable native line'))
+            .toList(growable: false);
+        expect(texts, hasLength(2));
+        for (final text in texts) {
+          expect(
+            text.style?.color,
+            TerminalThemes.defaultLightTheme.foreground,
+          );
+        }
+      },
+    );
 
     testWidgets('inline previews use the terminal theme background', (
       tester,
@@ -511,6 +841,48 @@ void registerWidgetConnectionPreviewSnippetTests() {
           // Changed chrome but identical snapshot geometry: the card is
           // re-measured, yet the font fit comes from the cache.
           await tester.pumpWidget(buildStack('Connection #2'));
+          expect(fittingSearches, 1);
+        },
+      );
+
+      testWidgets(
+        'styled preview reuses its font fit across theme switches at scale '
+        '$textScale',
+        (tester) async {
+          var fittingSearches = 0;
+          debugOnStyledPreviewFontFit = () => fittingSearches++;
+          addTearDown(() => debugOnStyledPreviewFontFit = null);
+          final terminal = Terminal(maxLines: 100)
+            ..resize(80, 24)
+            ..write('git status --short\r\n M lib/foo.dart\r\n\$');
+          final preview = SshSession.buildTerminalPreviewSnapshot(terminal)!;
+          Widget buildStack(TerminalThemeData terminalTheme) => MaterialApp(
+            builder: (context, child) => MediaQuery(
+              data: MediaQuery.of(context)
+                  .copyWith(textScaler: TextScaler.linear(textScale)),
+              child: child!,
+            ),
+            home: Scaffold(
+              body: SizedBox(
+                width: 360,
+                child: ConnectionPreviewStack(
+                  entries: [
+                    ConnectionPreviewStackEntry(
+                      title: 'Connection #1',
+                      body: preview.plainText,
+                      previewSnapshot: preview,
+                      terminalTheme: terminalTheme,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          );
+
+          await tester.pumpWidget(buildStack(TerminalThemes.defaultLightTheme));
+          expect(fittingSearches, 1);
+
+          await tester.pumpWidget(buildStack(TerminalThemes.defaultDarkTheme));
           expect(fittingSearches, 1);
         },
       );

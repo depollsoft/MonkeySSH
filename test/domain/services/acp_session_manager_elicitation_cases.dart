@@ -12,6 +12,7 @@ import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
+import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
 import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
@@ -22,7 +23,7 @@ import 'package:monkeyssh/domain/services/settings_service.dart';
 import '../../helpers/acp_test_fakes.dart';
 
 class _Agent extends FakeAcpTransport {
-  _Agent({this.holdSetup = false})
+  _Agent({this.holdSetup = false, String? replaySession})
     : super(
         agentCapabilities: const <String, Object?>{
           'loadSession': true,
@@ -30,6 +31,26 @@ class _Agent extends FakeAcpTransport {
         },
         onRequest: (transport, id, method, _) {
           final agent = transport as _Agent;
+          if (method == 'initialize' && replaySession != null) {
+            agent
+              ..notify('session/update', {
+                'sessionId': replaySession,
+                'update': {
+                  'sessionUpdate': 'agent_message_chunk',
+                  'content': {'type': 'text', 'text': 'Bridge history'},
+                },
+              })
+              // Only the bridge knows which subagent asked this question.
+              ..notify('session/update', {
+                'sessionId': replaySession,
+                'update': {
+                  'sessionUpdate': 'tool_call',
+                  'toolCallId': 'interaction_1',
+                  'title': 'Pick a strategy',
+                  '_meta': {'parentToolUseId': 'launch'},
+                },
+              });
+          }
           if (method == 'session/prompt') {
             agent.heldPromptId = id;
             return true;
@@ -54,8 +75,7 @@ class _Agent extends FakeAcpTransport {
 }
 
 class _Connector extends FakeAcpBridgeConnector {
-  _Connector() : super(listAvailableBridges: false);
-
+  String? replaySession;
   final agents = <String, _Agent>{};
   bool holdSessionSetup = false;
 
@@ -67,8 +87,10 @@ class _Connector extends FakeAcpBridgeConnector {
     required bool takeOver,
   })
   get transportFactory =>
-      (_, bridgeId, _, {required takeOver}) =>
-          agents[bridgeId] = _Agent(holdSetup: holdSessionSetup);
+      (_, bridgeId, _, {required takeOver}) => agents[bridgeId] = _Agent(
+        holdSetup: holdSessionSetup,
+        replaySession: replaySession,
+      );
 }
 
 Future<void> _pump() => pumpAcpEventLoop();
@@ -156,6 +178,131 @@ void registerDomainServicesAcpSessionManagerElicitationTests() {
         'action': 'accept',
         'content': {'strategy': 'safe'},
       });
+      final response =
+          stateOf(key).timeline.entries.single as AcpQuestionResponseEntry;
+      expect(response.answers, [
+        (question: 'Pick a strategy', answer: 'safe', note: null),
+      ]);
+      expect(stateOf(key).timeline.queuedPrompts, isEmpty);
+    });
+
+    test('records the selected interaction label but not approvals', () async {
+      final key = await start();
+      final agent = connector.agents[key.bridgeId]!;
+      for (final id in ['interaction_1', 'shell']) {
+        agent.request(id, 'session/request_permission', {
+          'sessionId': key.acpSessionId,
+          'toolCall': {'toolCallId': id, 'title': 'Which target?'},
+          'options': [
+            {'optionId': 'a', 'name': 'Staging', 'kind': 'allow_once'},
+            {'optionId': 'b', 'name': 'Production', 'kind': 'allow_once'},
+          ],
+        });
+        await _pump();
+        final pending = stateOf(key).pendingPermissions.single;
+        await manager.respondToPermission(key, pending.requestKey, 'a');
+        await _pump();
+      }
+      final entries = stateOf(key).timeline.entries;
+      expect(entries.whereType<AcpQuestionResponseEntry>().single.answers, [
+        (question: 'Which target?', answer: 'Staging', note: null),
+      ]);
+      expect(entries.whereType<AcpMessageEntry>(), isEmpty);
+    });
+
+    test('the open chat borrows a question while the resumed chat keeps the answer', () async {
+      final key = await start();
+      final agent = connector.agents[key.bridgeId]!..holdSetup = true;
+      final resuming = manager.resumeSessionInPlace(
+        key,
+        acpSessionId: 'stored',
+      );
+      await _pump();
+      expect(agent.heldSetupId, isNotNull);
+      agent.request('borrowed', 'elicitation/create', {
+        ..._form,
+        'sessionId': 'stored',
+      });
+      await _pump();
+      await manager.acceptElicitation(
+        key,
+        stateOf(key).pendingElicitations.single.requestKey,
+        content: {'strategy': 'safe'},
+      );
+      expect(stateOf(key).timeline.entries, isEmpty);
+      agent.releaseSetup();
+      final resumed = (await resuming as AcpSessionLaunchStarted).key;
+      final answer = stateOf(resumed).timeline.entries
+          .whereType<AcpQuestionResponseEntry>()
+          .single;
+      expect(answer.answers.single.answer, 'safe');
+    });
+
+    test(
+      'a legacy interaction answer follows the parent of its requesting tool',
+      () async {
+        final key = await start();
+        const id = 'interaction_1';
+        connector.agents[key.bridgeId]!
+          ..notify('session/update', {
+            'sessionId': key.acpSessionId,
+            'update': {
+              'sessionUpdate': 'tool_call',
+              'toolCallId': id,
+              'title': 'Which target?',
+              '_meta': {
+                'claudeCode': {'parentToolUseId': 'launch'},
+              },
+            },
+          })
+          ..request('pick', 'session/request_permission', {
+            'sessionId': key.acpSessionId,
+            'toolCall': {'toolCallId': id, 'title': 'Which target?'},
+            'options': [
+              {'optionId': 'a', 'name': 'Staging', 'kind': 'allow_once'},
+            ],
+          });
+        await _pump();
+        final pending = stateOf(key).pendingPermissions.single;
+        await manager.respondToPermission(key, pending.requestKey, 'a');
+        final entries = stateOf(key).timeline.entries;
+        expect(
+          entries.whereType<AcpToolCallEntry>().single.parentToolCallId,
+          'launch',
+        );
+        expect(
+          entries.whereType<AcpQuestionResponseEntry>().single.parentToolCallId,
+          'launch',
+        );
+      },
+    );
+
+    test('an invalid form leaves no answer and can be retried', () async {
+      final key = await start();
+      connector.agents[key.bridgeId]!.request('form', 'elicitation/create', {
+        ..._form,
+        'sessionId': key.acpSessionId,
+      });
+      await _pump();
+      final pending = stateOf(key).pendingElicitations.single;
+      await expectLater(
+        manager.acceptElicitation(
+          key,
+          pending.requestKey,
+          content: {'strategy': 'unknown'},
+        ),
+        throwsArgumentError,
+      );
+      expect(stateOf(key).timeline.entries, isEmpty);
+      await manager.acceptElicitation(
+        key,
+        pending.requestKey,
+        content: {'strategy': 'fast'},
+      );
+      expect(
+        stateOf(key).timeline.entries.single,
+        isA<AcpQuestionResponseEntry>(),
+      );
     });
 
     test(
@@ -221,6 +368,7 @@ void registerDomainServicesAcpSessionManagerElicitationTests() {
         throwsStateError,
       );
       expect(agent.responses.containsKey('elicit-1'), isFalse);
+      expect(stateOf(key).timeline.entries, isEmpty);
     });
 
     test('an elicitation sent while a session loads is shown before the load '
@@ -262,7 +410,94 @@ void registerDomainServicesAcpSessionManagerElicitationTests() {
       agent.releaseSetup();
       expect(await reconnect, isA<AcpSessionLaunchStarted>());
       expect(manager.state.sessions.single.pendingElicitations, isEmpty);
+      expect(
+        manager.state.sessions.single.timeline.entries.single,
+        isA<AcpQuestionResponseEntry>(),
+      );
     });
+
+    for (final (replay, interaction) in [
+      (false, false),
+      (true, false),
+      (false, true),
+    ]) {
+      test(
+        'an answer during load keeps the ${replay ? 'provider' : 'bridge'} history '
+        'for a ${interaction ? 'choice' : 'form'}',
+        () async {
+          connector
+            ..holdSessionSetup = true
+            ..replaySession = 'stored'
+            ..availableBridges.add('live');
+          final loading = manager.reconnectSession(
+            hostId: 1,
+            providerId: AcpBuiltinProviderIds.copilotCli,
+            bridgeId: 'live',
+            acpSessionId: 'stored',
+            cwd: '/repo',
+          );
+          await _pump();
+          final agent = connector.agents['live']!;
+          expect(agent.methods, contains('session/load'));
+          if (replay) {
+            agent.notify('session/update', {
+              'sessionId': 'stored',
+              'update': {
+                'sessionUpdate': 'agent_message_chunk',
+                'content': {'type': 'text', 'text': 'Provider history'},
+              },
+            });
+          }
+          if (interaction) {
+            agent.request('choice', 'session/request_permission', {
+              'sessionId': 'stored',
+              'toolCall': {
+                'toolCallId': 'interaction_1',
+                'title': 'Pick a strategy',
+              },
+              'options': [
+                {'optionId': 'a', 'name': 'fast', 'kind': 'allow_once'},
+              ],
+            });
+            await _pump();
+            final chat = manager.state.sessions.single;
+            await manager.respondToPermission(
+              chat.key,
+              chat.pendingPermissions.single.requestKey,
+              'a',
+            );
+          } else {
+            agent.request('during-load', 'elicitation/create', {
+              ..._form,
+              'sessionId': 'stored',
+              if (!replay) 'toolCallId': 'interaction_1',
+            });
+            await _pump();
+            final chat = manager.state.sessions.single;
+            await manager.acceptElicitation(
+              chat.key,
+              chat.pendingElicitations.single.requestKey,
+              content: {'strategy': 'fast'},
+            );
+          }
+          agent.releaseSetup();
+          expect(await loading, isA<AcpSessionLaunchStarted>());
+          final entries = manager.state.sessions.single.timeline.entries;
+          expect(entries, hasLength(replay ? 2 : 3));
+          final message = entries.first as AcpMessageEntry;
+          expect(
+            (message.content.single as AcpTextContent).text,
+            replay ? 'Provider history' : 'Bridge history',
+          );
+          final answer = entries.last as AcpQuestionResponseEntry;
+          expect(answer.answers.single.answer, 'fast');
+          if (!replay) {
+            expect((entries[1] as AcpToolCallEntry).parentToolCallId, 'launch');
+            expect(answer.parentToolCallId, 'launch');
+          }
+        },
+      );
+    }
 
     test('an accepted URL waits for elicitation/complete', () async {
       final key = await start();
@@ -281,6 +516,7 @@ void registerDomainServicesAcpSessionManagerElicitationTests() {
       );
       await _pump();
       expect(agent.responses['url-1']!['result'], {'action': 'accept'});
+      expect(stateOf(key).timeline.entries, isEmpty);
       expect(stateOf(key).awaitingElicitations.single.host, 'auth.example.com');
 
       agent.notify('elicitation/complete', {'elicitationId': 'oauth-1'});
@@ -311,6 +547,7 @@ void registerDomainServicesAcpSessionManagerElicitationTests() {
         expect(stateOf(key).pendingElicitations, isEmpty);
         expect(stateOf(fork).pendingElicitations, isEmpty);
         expect(agent.responses['scoped']!['result'], {'action': 'decline'});
+        expect(stateOf(fork).timeline.entries, isEmpty);
       },
     );
 
