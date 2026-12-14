@@ -80,7 +80,11 @@ enum _LocalFileExport { cancelled, saved, shared }
 // while staying well below FilePickerAndroid.saveChunkSize (4 MiB).
 const _saveStreamChunkBytes = 1024 * 1024;
 
-Stream<Uint8List> _readLocalFileChunks(File file) async* {
+Stream<Uint8List> _readLocalFileChunks(
+  File file, {
+  VoidCallback? onStarted,
+}) async* {
+  onStarted?.call();
   final buffer = BytesBuilder(copy: false);
   await for (final chunk in file.openRead()) {
     if (chunk.isEmpty) {
@@ -122,6 +126,7 @@ Future<_LocalFileExport> _exportLocalFile(
   required String fileName,
   String? mimeType,
   bool share = false,
+  VoidCallback? onWriteStarted,
 }) async {
   final inferredMimeType = mimeType ?? inferRemoteFileMimeType(fileName);
   if (share) {
@@ -140,7 +145,7 @@ Future<_LocalFileExport> _exportLocalFile(
       dialogTitle: 'Save $fileName',
       fileName: fileName,
       mimeType: inferredMimeType ?? 'application/octet-stream',
-      data: _readLocalFileChunks(file),
+      data: _readLocalFileChunks(file, onStarted: onWriteStarted),
     );
     return destination == null
         ? _LocalFileExport.cancelled

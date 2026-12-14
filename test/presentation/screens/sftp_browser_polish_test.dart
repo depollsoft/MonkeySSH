@@ -188,6 +188,7 @@ class _Picker extends FilePickerPlatform {
   List<PlatformFile> files = [];
   String? directory;
   Uri? directoryUri;
+  Completer<void>? pickDirectoryGate;
   bool supportsStreamSave = false;
   final savedNames = <String>[];
   final streamSavedNames = <String>[];
@@ -273,6 +274,7 @@ class _Picker extends FilePickerPlatform {
     LinuxOptions linuxOptions = const LinuxOptions(),
     WebOptions webOptions = const WebOptions(),
   }) async {
+    await pickDirectoryGate?.future;
     if (directoryUri != null) {
       return directoryUri;
     }
@@ -1078,13 +1080,15 @@ void main() {
   );
 
   testWidgets(
-    'android multi-file download reports partial SAF failures and keeps batch lock while saving',
+    'android multi-file download reports partial SAF failures and locks only while saving',
     (tester) async {
       final temp = Directory.systemTemp.createTempSync('sftp-android-partial-');
       addTearDown(() => temp.deleteSync(recursive: true));
       const pathProvider = MethodChannel('plugins.flutter.io/path_provider');
       const safExport = MethodChannel('xyz.depollsoft.monkeyssh/saf_export');
+      final pickGate = Completer<void>();
       final picker = _Picker()
+        ..pickDirectoryGate = pickGate
         ..directoryUri = Uri.parse(
           'content://com.android.externalstorage.documents/tree/primary%3ADocuments',
         );
@@ -1106,16 +1110,38 @@ void main() {
           ..setMockMethodCallHandler(pathProvider, null)
           ..setMockMethodCallHandler(safExport, null);
       });
-      final sftp = _HostSftp(files: {'$_home/a.txt': 1, '$_home/b.txt': 2});
+      final sftp = _HostSftp(
+        files: {'$_home/README.md': 1, '$_home/docs/README.md': 2},
+        directories: {'$_home/docs'},
+      );
       final transfers = _TransferService();
       await _pumpBrowser(
         tester,
         _container(sftp, store: MemorySftpBrowserViewStore(), files: transfers),
       );
 
-      await _selectFiles(tester, ['a.txt', 'b.txt']);
+      await _selectFiles(tester, ['README.md']);
+      await tester.tap(find.text('docs'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('README.md'));
+      await tester.pump();
       await tester.runAsync(() async {
         await tester.tap(_barAction('Download'));
+        for (var i = 0; i < 40; i++) {
+          await tester.pump();
+          if (find.text('downloading').evaluate().isEmpty && i > 2) break;
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
+      });
+
+      // While the system folder picker is open, the non-cancellable Saving
+      // lock is not held yet, avoiding a deadlock if Android recreates the
+      // activity.
+      expect(safStarted.isCompleted, isFalse);
+      expect(find.text('saving'), findsNothing);
+
+      await tester.runAsync(() async {
+        pickGate.complete();
         for (var i = 0; i < 200 && !safStarted.isCompleted; i++) {
           await tester.pump();
           await Future<void>.delayed(const Duration(milliseconds: 10));
@@ -1124,8 +1150,8 @@ void main() {
       });
       expect(safStarted.isCompleted, isTrue);
 
-      // The batch lock stays active with a non-cancellable Saving bar while
-      // SAF copies are still running.
+      // Once the picker returns and SAF copies run, the non-cancellable
+      // Saving bar locks the browser until writes finish.
       expect(find.text('saving'), findsOneWidget);
       expect(_barAction('Download'), findsNothing);
       expect(_barAction('Delete'), findsNothing);
@@ -1142,6 +1168,8 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('Download results'), findsOneWidget);
+      expect(find.text('demo/README.md'), findsOneWidget);
+      expect(find.text('docs/README.md'), findsOneWidget);
       expect(
         find.descendant(
           of: find.byType(AlertDialog),

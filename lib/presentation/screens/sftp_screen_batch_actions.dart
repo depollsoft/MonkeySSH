@@ -439,6 +439,23 @@ extension _SftpScreenBatchActions on _SftpScreenState {
       _endBatch(current);
     }
 
+    // Disambiguate files that share a base name across folders so partial
+    // download results identify which copy succeeded or failed.
+    final nameCounts = <String, int>{};
+    for (final file in files) {
+      nameCounts[file.displayName] = (nameCounts[file.displayName] ?? 0) + 1;
+    }
+    String resultNameOf(RemoteFileSelection file) {
+      if ((nameCounts[file.displayName] ?? 0) <= 1) {
+        return file.displayName;
+      }
+      final parent = parentSftpPath(file.remotePath);
+      final folder = path.posix.basename(parent);
+      return folder.isEmpty || folder == '/'
+          ? file.remotePath
+          : '$folder/${file.displayName}';
+    }
+
     Directory? staging;
     var keepStaging = false;
     final downloaded = <({int index, File file, String displayName})>[];
@@ -448,7 +465,7 @@ extension _SftpScreenBatchActions on _SftpScreenState {
       final downloadProgress = activeProgress!;
       final report = await runSftpBatch<RemoteFileSelection>(
         items: files,
-        nameOf: (file) => file.displayName,
+        nameOf: resultNameOf,
         progress: downloadProgress,
         run: (file, index) async {
           downloadProgress.start(
@@ -495,31 +512,34 @@ extension _SftpScreenBatchActions on _SftpScreenState {
         );
       }
       _logBatch('download', report);
+      // Release the download lock before opening the system picker. On Android
+      // with a cached engine, activity recreation while the picker is open can
+      // drop the plugin's pending callback; a non-cancellable Saving lock starts
+      // only once the picker returns and the actual write phase begins.
+      finishActiveBatch();
       if (!mounted) return;
       if (downloaded.isEmpty) {
-        finishActiveBatch();
         _reportBatch(report, title: 'Download results', pastVerb: 'Downloaded');
         return;
       }
-      // Keep a non-cancellable Saving lock active across the picker and any
-      // SAF/disk writes so another batch cannot start and Back waits for it.
-      final saveProgress =
-          SftpBatchProgress(
-            verb: 'Saving',
-            total: 1,
-            cancellable: false,
-            indeterminate: true,
-          )..start(
-            0,
-            downloaded.length == 1
-                ? downloaded.single.displayName
-                : '${downloaded.length} files',
-          );
-      activeProgress = saveProgress;
-      _beginBatch(saveProgress);
-      WidgetsBinding.instance.addPostFrameCallback(
-        (_) => downloadProgress.dispose(),
-      );
+      void beginSavingLock() {
+        if (!mounted || activeProgress != null) return;
+        final saveProgress =
+            SftpBatchProgress(
+              verb: 'Saving',
+              total: 1,
+              cancellable: false,
+              indeterminate: true,
+            )..start(
+              0,
+              downloaded.length == 1
+                  ? downloaded.single.displayName
+                  : '${downloaded.length} files',
+            );
+        activeProgress = saveProgress;
+        _beginBatch(saveProgress);
+      }
+
       // One file gets the same save dialog or share sheet as a download
       // from the file's own menu.
       final _LocalFileExport exported;
@@ -529,12 +549,13 @@ extension _SftpScreenBatchActions on _SftpScreenState {
           context,
           file: downloaded.single.file,
           fileName: downloaded.single.displayName,
+          onWriteStarted: beginSavingLock,
         );
         exportFailureDetails = const {};
       } else {
         final multiExport = await _exportLocalFiles([
           for (final entry in downloaded) entry.file,
-        ]);
+        ], onWriteStarted: beginSavingLock);
         exported = multiExport.outcome;
         exportFailureDetails = {
           for (final entry in multiExport.failureDetails.entries)
@@ -612,7 +633,7 @@ extension _SftpScreenBatchActions on _SftpScreenState {
   /// (where Save to Files is a share target), or a chosen folder in Files on
   /// Android and on desktops, where existing files are never replaced.
   Future<({_LocalFileExport outcome, Map<int, String> failureDetails})>
-  _exportLocalFiles(List<File> files) async {
+  _exportLocalFiles(List<File> files, {VoidCallback? onWriteStarted}) async {
     if (Theme.of(context).platform == TargetPlatform.iOS) {
       final box = context.findRenderObject() as RenderBox?;
       final result = await SharePlus.instance.share(
@@ -647,6 +668,7 @@ extension _SftpScreenBatchActions on _SftpScreenState {
         failureDetails: const <int, String>{},
       );
     }
+    onWriteStarted?.call();
     if (directoryUri.scheme == 'content') {
       final outcomes = await safExportService.copyFilesToTree(
         treeUri: directoryUri,
