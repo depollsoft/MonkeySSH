@@ -2978,14 +2978,15 @@ class AcpTimelineBuilder {
     legacyPlanUpdateSequence: _legacyPlanUpdateSequence,
   );
 
-  // A load reassigns entry orders. Locate the first provider message that
-  // followed this delivery in the original chat. Do not guess when the
-  // provider omitted the message or replayed an ambiguous identifier.
+  // Replay can merge several live messages into one. Find the next
+  // unambiguous provider message, which may follow several submissions.
   int? _followingReplayOrder(
     AcpTimelineBuilder original,
     AcpQuestionHistory history,
-    Object delivery,
-  ) {
+    Object delivery, {
+    required int minimum,
+    required Set<int> skipped,
+  }) {
     final index = original._entries.indexWhere(
       (entry) =>
           entry is AcpQuestionResponseEntry &&
@@ -2995,36 +2996,30 @@ class AcpTimelineBuilder {
         ? delivery._priorOrders[original._source]
         : null;
     if (index < 0 && priorOrder == null) return null;
-    final after = original._entries
-        .skip(index + 1)
-        .whereType<AcpMessageEntry>()
-        .where(
-          (entry) =>
-              !entry.isLocalPrompt && (index >= 0 || entry.order > priorOrder!),
-        )
-        .firstOrNull;
-    if (after == null) return null;
-    bool matches(AcpMessageEntry entry) =>
-        entry.role == after.role &&
-        entry.parentToolCallId == after.parentToolCallId &&
-        entry.messageId == after.messageId &&
-        !entry.isLocalPrompt &&
-        (after.messageId != null ||
-            _contentBlocksEqual(entry.content, after.content));
-    // The live answer may have split a single provider message in two.
-    // Its replay can coalesce those pieces, so require uniqueness on both sides.
-    if (original._entries
-            .whereType<AcpMessageEntry>()
-            .where(matches)
-            .singleOrNull ==
-        null) {
-      return null;
+    for (final after
+        in original._entries.skip(index + 1).whereType<AcpMessageEntry>()) {
+      if (after.isLocalPrompt ||
+          skipped.contains(after.order) ||
+          index < 0 && after.order <= priorOrder!) {
+        continue;
+      }
+      bool matches(AcpMessageEntry entry) =>
+          entry.role == after.role &&
+          entry.parentToolCallId == after.parentToolCallId &&
+          entry.messageId == after.messageId &&
+          !entry.isLocalPrompt &&
+          (after.messageId != null ||
+              _contentBlocksEqual(entry.content, after.content));
+      AcpMessageEntry? unique(AcpTimelineBuilder builder) => builder._entries
+          .whereType<AcpMessageEntry>()
+          .where(matches)
+          .singleOrNull;
+      final order = unique(original) == null ? null : unique(this)?.order;
+      if (order != null && order >= minimum) return order;
+      // Don't rescan missing or ambiguous candidates for every answer.
+      skipped.add(after.order);
     }
-    return _entries
-        .whereType<AcpMessageEntry>()
-        .where(matches)
-        .singleOrNull
-        ?.order;
+    return null;
   }
 
   // Only used during adoption of an unpublished replacement transcript.
@@ -3141,6 +3136,23 @@ class AcpTimelineBuilder {
             )
             .toList()
           ..sort((a, b) => a._order.compareTo(b._order));
+    final skipped = <int>{};
+    var minimum = 0;
+    int? boundary(Object delivery) {
+      if (replaySource == null) return null;
+      final before = _followingReplayOrder(
+        replaySource,
+        history,
+        delivery,
+        minimum: minimum,
+        skipped: skipped,
+      );
+      // Inserting a slot moves its following message up one order. Even
+      // reordered provider output must not reverse local submission order.
+      minimum = (before ?? _nextOrder) + 1;
+      return before;
+    }
+
     var next = 0;
     void transferBefore(int limit) {
       while (next < positions.length && positions[next]._order < limit) {
@@ -3148,9 +3160,7 @@ class AcpTimelineBuilder {
         beforeReply?.call(position._order);
         position._priorOrders[previous._source] = position._order;
         final reserved = position._priorOrders[_source];
-        final before = replaySource == null
-            ? null
-            : _followingReplayOrder(replaySource, history, position);
+        final before = boundary(position);
         final order =
             reserved ??
             (before == null
@@ -3179,9 +3189,7 @@ class AcpTimelineBuilder {
         entry.answers,
         history: history,
         retainedFrom: entry,
-        beforeOrder: replaySource == null
-            ? null
-            : _followingReplayOrder(replaySource, history, id),
+        beforeOrder: boundary(id),
         childSessionId: acpChildSessionId(entry.parentToolCallId),
         toolCallId: entry.toolCallId,
         parentToolCallId: entry.parentToolCallId,

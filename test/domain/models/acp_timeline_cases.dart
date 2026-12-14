@@ -2106,6 +2106,73 @@ void registerDomainModelsAcpTimelineTests() {
         );
       });
 
+      for (final worker in [false, true]) {
+        for (final confirmed in [0, 1, 2, 3]) {
+          test(
+            'merged replay keeps answer order, worker = $worker, confirmed = $confirmed',
+            () {
+              final history = AcpQuestionHistory();
+              final a = _chunk('agent_message_chunk', 'A', messageId: 'm');
+              final b = _chunk('agent_message_chunk', 'B', messageId: 'm');
+              final c = _chunk('agent_message_chunk', 'C', messageId: 'c');
+              final live = AcpTimelineBuilder()..apply(a);
+              final first = live.prepareQuestionReply();
+              live
+                ..markQuestionSent(first, history: history)
+                ..apply(b);
+              final second = live.prepareQuestionReply();
+              live
+                ..markQuestionSent(second, history: history)
+                ..apply(c);
+              void confirm(
+                AcpTimelineBuilder builder,
+                AcpQuestionPosition position,
+              ) => builder.appendQuestionResponse(
+                [
+                  (
+                    question: 'Which theme?',
+                    answer: position == first ? 'Light' : 'Dark',
+                    note: null,
+                  ),
+                ],
+                position: position,
+                history: history,
+              );
+              if (confirmed & 1 != 0) confirm(live, first);
+              if (confirmed & 2 != 0) confirm(live, second);
+              final previous = worker
+                  ? (AcpTimelineBuilder()
+                      ..retainQuestionResponsesFrom(live, history: history))
+                  : live;
+              final replay = AcpTimelineBuilder()
+                ..apply(a)
+                ..apply(b)
+                ..apply(c)
+                ..retainQuestionResponsesFrom(
+                  previous,
+                  history: history,
+                  replaySource: live,
+                );
+              confirm(replay, second);
+              confirm(replay, first);
+              final entries = replay.snapshot().entries;
+              expect(entries.map((entry) => entry.order), [0, 1, 2, 3]);
+              expect(
+                entries.map(
+                  (entry) => entry is AcpMessageEntry
+                      ? entry.messageId
+                      : (entry as AcpQuestionResponseEntry)
+                            .answers
+                            .single
+                            .answer,
+                ),
+                ['m', 'Light', 'Dark', 'c'],
+              );
+            },
+          );
+        }
+      }
+
       test('merged message identity never anchors a replayed answer before its prompt', () {
         final lease = AcpQuestionHistory();
         final before = _chunk('agent_message_chunk', 'Before', messageId: 'm');
