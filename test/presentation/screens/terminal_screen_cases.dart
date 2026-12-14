@@ -19926,6 +19926,9 @@ void registerTerminalScreenTests({required int partIndex}) {
           await pumpTmuxScreen(tester, tmuxService, appShortcuts: true);
 
           await tester.tap(find.byKey(const ValueKey('tmux-handle-bar')));
+          // Start the panel animation before advancing it. A viewport with
+          // zero height reports all its slivers offstage.
+          await tester.pump();
           await tester.pump(const Duration(milliseconds: 400));
           // The row sits under the extra-keys toolbar in this layout, so run
           // its tap handler directly; it is the same touch path.
@@ -20741,7 +20744,10 @@ void registerTerminalScreenTests({required int partIndex}) {
           lessThanOrEqualTo(keys.first.top),
         );
         expect(
-          Focus.of(tester.element(find.text('shell'))).canRequestFocus,
+          // The keyboard has reduced this viewport to zero height. Check
+          // the retained row even though its sliver is now offstage.
+          Focus.of(tester.element(find.text('shell', skipOffstage: false)))
+              .canRequestFocus,
           isFalse,
         );
         expect(find.semantics.byLabel(RegExp('shell')), findsNothing);
