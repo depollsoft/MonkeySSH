@@ -447,9 +447,9 @@ extension _SftpScreenBatchActions on _SftpScreenState {
           run: (file, index) async {
             progress.start(index, file.displayName, totalBytes: file.sizeBytes);
             // Unique, platform-safe names in one folder: same-named files
-            // from two remote folders stay apart (Android's share sheet
-            // copies attachments by base name), and names holding `\\` or
-            // `:` cannot point outside it.
+            // from two remote folders stay apart (the iOS share sheet and
+            // destination folders identify files by base name), and names
+            // holding `\\` or `:` cannot point outside it.
             final local = File(
               freeLocalExportPath(stagingFolder.path, file.displayName),
             );
@@ -536,14 +536,11 @@ extension _SftpScreenBatchActions on _SftpScreenState {
     }
   }
 
-  /// Hands several downloaded files to the user: the share sheet on phones,
-  /// or a chosen folder on desktops, where existing files are never replaced.
+  /// Hands several downloaded files to the user: the share sheet on iOS
+  /// (where Save to Files is a share target), or a chosen folder in Files on
+  /// Android and on desktops, where existing files are never replaced.
   Future<_LocalFileExport> _exportLocalFiles(List<File> files) async {
-    final mobile = switch (Theme.of(context).platform) {
-      TargetPlatform.android || TargetPlatform.iOS => true,
-      _ => false,
-    };
-    if (mobile) {
+    if (Theme.of(context).platform == TargetPlatform.iOS) {
       final box = context.findRenderObject() as RenderBox?;
       final result = await SharePlus.instance.share(
         ShareParams(
@@ -564,11 +561,18 @@ extension _SftpScreenBatchActions on _SftpScreenState {
           ? _LocalFileExport.cancelled
           : _LocalFileExport.shared;
     }
-    // Desktop only, where the picked directory is always a `file` URI.
+    final safExportService = ref.read(androidSafExportServiceProvider);
     final directoryUri = await FilePicker.pickDirectory(
       dialogTitle: 'Save ${files.length} files',
     );
     if (directoryUri == null) return _LocalFileExport.cancelled;
+    if (directoryUri.scheme == 'content') {
+      await safExportService.copyFilesToTree(
+        treeUri: directoryUri,
+        files: files,
+      );
+      return _LocalFileExport.saved;
+    }
     final directory = directoryUri.toFilePath();
     for (final file in files) {
       final target = reserveLocalExportPath(

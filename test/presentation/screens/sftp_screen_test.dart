@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
 import 'package:drift/native.dart';
@@ -100,9 +101,17 @@ class _SftpFilePicker extends FilePickerPlatform {
   List<PlatformFile> files = [];
   Uri? saveDestination;
   Uint8List? savedBytes;
+  Uint8List? streamSavedBytes;
+  int streamSaveChunkCount = 0;
+  String? savedFileName;
+  String? savedMimeType;
+  bool supportsStreamSave = false;
   bool failSave = false;
   Exception? pickError;
   Exception? saveError;
+
+  @override
+  bool get supportsSaveFileFromStream => supportsStreamSave;
 
   @override
   Future<List<PlatformFile>> pickFiles({
@@ -137,6 +146,8 @@ class _SftpFilePicker extends FilePickerPlatform {
     LinuxOptions linuxOptions = const LinuxOptions(),
     WebOptions webOptions = const WebOptions(),
   }) async {
+    savedFileName = fileName;
+    savedMimeType = mimeType;
     savedBytes = bytes;
     if (saveError != null) {
       throw saveError!;
@@ -146,6 +157,42 @@ class _SftpFilePicker extends FilePickerPlatform {
     }
     if (saveDestination?.scheme == 'file') {
       await File.fromUri(saveDestination!).writeAsBytes(bytes);
+    }
+    return saveDestination;
+  }
+
+  @override
+  Future<Uri?> saveFileFromStream({
+    required String fileName,
+    required Stream<Uint8List> data,
+    required String mimeType,
+    String? dialogTitle,
+    String? initialDirectory,
+    Function(FilePickerStatus)? onFileSaving,
+    WindowsOptions windowsOptions = const WindowsOptions(),
+    LinuxOptions linuxOptions = const LinuxOptions(),
+    WebOptions webOptions = const WebOptions(),
+  }) async {
+    savedFileName = fileName;
+    savedMimeType = mimeType;
+    if (saveError != null) {
+      throw saveError!;
+    }
+    if (failSave) {
+      throw const FileSystemException('provider rejected save');
+    }
+    if (saveDestination == null) {
+      return null;
+    }
+    final builder = BytesBuilder(copy: false);
+    await for (final chunk in data) {
+      streamSaveChunkCount++;
+      builder.add(chunk);
+    }
+    final collected = builder.takeBytes();
+    streamSavedBytes = collected;
+    if (saveDestination?.scheme == 'file') {
+      await File.fromUri(saveDestination!).writeAsBytes(collected);
     }
     return saveDestination;
   }
@@ -2062,6 +2109,160 @@ void main() {
         }
       });
     }
+
+    for (final scenario in ['small', 'large', 'cancel', 'failure']) {
+      testWidgets(
+        'android streamed save writes to Files instead of share sheet: $scenario',
+        (tester) async {
+          final cacheDirectory = Directory.systemTemp.createTempSync(
+            'sftp-stream-export-test-',
+          );
+          addTearDown(() => cacheDirectory.deleteSync(recursive: true));
+          final cachedFile = File('${cacheDirectory.path}/cached-preview.mp4')
+            ..writeAsBytesSync([1, 2, 3]);
+          final large = scenario == 'large';
+          if (large) {
+            cachedFile.openSync(mode: FileMode.append)
+              ..truncateSync(10 * 1024 * 1024 + 1)
+              ..closeSync();
+          }
+          final picker = _SftpFilePicker()
+            ..supportsStreamSave = true
+            ..saveError = scenario == 'failure'
+                ? PlatformException(code: 'Error while saving file')
+                : null
+            ..saveDestination = scenario == 'cancel'
+                ? null
+                : Uri.parse('content://documents/primary/cached-preview.mp4');
+          final previous = FilePickerPlatform.instance;
+          FilePickerPlatform.instance = picker;
+          addTearDown(() => FilePickerPlatform.instance = previous);
+          final shareCalls = <MethodCall>[];
+          const shareChannel = MethodChannel('dev.fluttercommunity.plus/share');
+          tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+            shareChannel,
+            (call) async {
+              shareCalls.add(call);
+              return 'shared';
+            },
+          );
+          addTearDown(
+            () => tester.binding.defaultBinaryMessenger
+                .setMockMethodCallHandler(shareChannel, null),
+          );
+
+          await tester.pumpWidget(
+            MaterialApp(
+              theme: ThemeData(platform: TargetPlatform.android),
+              home: buildRemoteVideoPreviewErrorForTesting(
+                fileName: 'cached-preview.mp4',
+                remotePath: '/home/depoll/cached-preview.mp4',
+                localPath: cachedFile.path,
+                errorMessage: 'Unsupported codec',
+                sizeBytes: large ? 10 * 1024 * 1024 + 1 : 3,
+                mimeType: 'video/mp4',
+              ),
+            ),
+          );
+          final saveButton = tester.widget<OutlinedButton>(
+            find.widgetWithText(OutlinedButton, 'Save copy'),
+          );
+          await tester.runAsync(
+            saveButton.onPressed! as Future<void> Function(),
+          );
+          await tester.pumpAndSettle();
+
+          expect(shareCalls, isEmpty);
+          expect(picker.savedBytes, isNull);
+          expect(picker.savedFileName, 'cached-preview.mp4');
+          expect(picker.savedMimeType, 'video/mp4');
+          if (scenario == 'small') {
+            expect(picker.streamSavedBytes, [1, 2, 3]);
+            expect(picker.streamSaveChunkCount, 1);
+            expect(find.text('Saved "cached-preview.mp4"'), findsOneWidget);
+          } else if (scenario == 'large') {
+            expect(picker.streamSavedBytes?.length, 10 * 1024 * 1024 + 1);
+            expect(picker.streamSavedBytes?.take(3), [1, 2, 3]);
+            expect(picker.streamSaveChunkCount, greaterThan(1));
+            expect(find.text('Saved "cached-preview.mp4"'), findsOneWidget);
+          } else if (scenario == 'cancel') {
+            expect(picker.streamSavedBytes, isNull);
+            expect(find.text('Saved "cached-preview.mp4"'), findsNothing);
+          } else {
+            expect(
+              find.text('Could not export the file. Try again.'),
+              findsOneWidget,
+            );
+          }
+          await tester.pumpWidget(const SizedBox.shrink());
+          expect(cachedFile.existsSync(), isFalse);
+        },
+      );
+    }
+
+    testWidgets(
+      'android Open/Share button still opens share sheet when stream save is supported',
+      (tester) async {
+        final cacheDirectory = Directory.systemTemp.createTempSync(
+          'sftp-explicit-share-test-',
+        );
+        addTearDown(() => cacheDirectory.deleteSync(recursive: true));
+        final cachedFile = File('${cacheDirectory.path}/cached-preview.mp4')
+          ..writeAsBytesSync([1, 2, 3]);
+        final picker = _SftpFilePicker()
+          ..supportsStreamSave = true
+          ..saveDestination = Uri.parse(
+            'content://documents/primary/cached-preview.mp4',
+          );
+        final previous = FilePickerPlatform.instance;
+        FilePickerPlatform.instance = picker;
+        addTearDown(() => FilePickerPlatform.instance = previous);
+        final shareCalls = <MethodCall>[];
+        const shareChannel = MethodChannel('dev.fluttercommunity.plus/share');
+        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          shareChannel,
+          (call) async {
+            shareCalls.add(call);
+            return 'shared';
+          },
+        );
+        addTearDown(
+          () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+            shareChannel,
+            null,
+          ),
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: ThemeData(platform: TargetPlatform.android),
+            home: buildRemoteVideoPreviewErrorForTesting(
+              fileName: 'cached-preview.mp4',
+              remotePath: '/home/depoll/cached-preview.mp4',
+              localPath: cachedFile.path,
+              errorMessage: 'Unsupported codec',
+              sizeBytes: 3,
+              mimeType: 'video/mp4',
+            ),
+          ),
+        );
+        final shareButton = tester.widget<FilledButton>(
+          find.widgetWithText(FilledButton, 'Open/Share'),
+        );
+        await tester.runAsync(() async {
+          shareButton.onPressed!();
+          for (var i = 0; i < 200 && shareCalls.isEmpty; i++) {
+            await Future<void>.delayed(const Duration(milliseconds: 10));
+          }
+        });
+        await tester.pumpAndSettle();
+
+        expect(shareCalls, hasLength(1));
+        expect(picker.streamSavedBytes, isNull);
+        await tester.pumpWidget(const SizedBox.shrink());
+        expect(cachedFile.existsSync(), isTrue);
+      },
+    );
   });
 
   group('SFTP HTML documents', () {

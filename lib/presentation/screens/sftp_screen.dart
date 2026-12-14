@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
 import 'package:file_picker/file_picker.dart';
@@ -21,6 +22,7 @@ import '../../app/theme.dart';
 import '../../data/repositories/host_repository.dart';
 import '../../domain/models/monetization.dart';
 import '../../domain/models/terminal_themes.dart';
+import '../../domain/services/android_saf_export_service.dart';
 import '../../domain/services/diagnostics_log_service.dart';
 import '../../domain/services/monetization_service.dart';
 import '../../domain/services/remote_archive_service.dart';
@@ -73,6 +75,47 @@ const _redactStoreScreenshotIdentities = bool.fromEnvironment(
 
 enum _LocalFileExport { cancelled, saved, shared }
 
+// Buffer small dart:io read chunks (typically 64 KiB) before crossing the
+// platform channel so streamed Android saves make fewer method-channel calls
+// while staying well below FilePickerAndroid.saveChunkSize (4 MiB).
+const _saveStreamChunkBytes = 1024 * 1024;
+
+Stream<Uint8List> _readLocalFileChunks(File file) async* {
+  final buffer = BytesBuilder(copy: false);
+  await for (final chunk in file.openRead()) {
+    if (chunk.isEmpty) {
+      continue;
+    }
+    buffer.add(chunk);
+    if (buffer.length >= _saveStreamChunkBytes) {
+      yield buffer.takeBytes();
+    }
+  }
+  if (buffer.isNotEmpty) {
+    yield buffer.takeBytes();
+  }
+}
+
+Future<_LocalFileExport> _shareLocalFile(
+  BuildContext context, {
+  required File file,
+  required String fileName,
+  String? mimeType,
+}) async {
+  final box = context.findRenderObject() as RenderBox?;
+  final result = await SharePlus.instance.share(
+    ShareParams(
+      files: [XFile(file.path, mimeType: mimeType, name: fileName)],
+      sharePositionOrigin: box != null && box.hasSize
+          ? box.localToGlobal(Offset.zero) & box.size
+          : null,
+    ),
+  );
+  return result.status == ShareResultStatus.dismissed
+      ? _LocalFileExport.cancelled
+      : _LocalFileExport.shared;
+}
+
 Future<_LocalFileExport> _exportLocalFile(
   BuildContext context, {
   required File file,
@@ -80,6 +123,29 @@ Future<_LocalFileExport> _exportLocalFile(
   String? mimeType,
   bool share = false,
 }) async {
+  final inferredMimeType = mimeType ?? inferRemoteFileMimeType(fileName);
+  if (share) {
+    return _shareLocalFile(
+      context,
+      file: file,
+      fileName: fileName,
+      mimeType: inferredMimeType,
+    );
+  }
+  // Android supports streamed SAF saves (`ACTION_CREATE_DOCUMENT`), which work
+  // for files of any size and save straight into the Files app instead of the
+  // Android share sheet (which has no Save to Files target).
+  if (FilePicker.supportsSaveFileFromStream) {
+    final destination = await FilePicker.saveFileFromStream(
+      dialogTitle: 'Save $fileName',
+      fileName: fileName,
+      mimeType: inferredMimeType ?? 'application/octet-stream',
+      data: _readLocalFileChunks(file),
+    );
+    return destination == null
+        ? _LocalFileExport.cancelled
+        : _LocalFileExport.saved;
+  }
   final largeFile = await file.length() > maxSftpPreviewBytes;
   if (!context.mounted) {
     return _LocalFileExport.cancelled;
@@ -88,24 +154,18 @@ Future<_LocalFileExport> _exportLocalFile(
     TargetPlatform.android || TargetPlatform.iOS => true,
     _ => false,
   };
-  if (share || (largeFile && mobile)) {
-    final box = context.findRenderObject() as RenderBox?;
-    final result = await SharePlus.instance.share(
-      ShareParams(
-        files: [XFile(file.path, mimeType: mimeType, name: fileName)],
-        sharePositionOrigin: box != null && box.hasSize
-            ? box.localToGlobal(Offset.zero) & box.size
-            : null,
-      ),
+  if (largeFile && mobile) {
+    return _shareLocalFile(
+      context,
+      file: file,
+      fileName: fileName,
+      mimeType: inferredMimeType,
     );
-    return result.status == ShareResultStatus.dismissed
-        ? _LocalFileExport.cancelled
-        : _LocalFileExport.shared;
   }
   final destination = await FilePicker.saveFile(
     dialogTitle: 'Save $fileName',
     fileName: fileName,
-    mimeType: mimeType ?? 'application/octet-stream',
+    mimeType: inferredMimeType ?? 'application/octet-stream',
     bytes: largeFile ? Uint8List(0) : await file.readAsBytes(),
   );
   if (destination == null) {
