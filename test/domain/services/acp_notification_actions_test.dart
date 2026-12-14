@@ -877,6 +877,13 @@ void main() {
         ),
         ('unknown operation', 'Which shard should I rebalance?'),
         ('unseen subject', 'Would you prefer the other approach?'),
+        ('only a label', 'Destination?'),
+        ('multiple instructions', 'Pick a title. Then publish the post.'),
+        ('unseen target', 'Use the previous selection?'),
+        ('ambiguous approval', 'Is this acceptable?'),
+        ('delegated action', 'May I handle the remaining tasks?'),
+        ('implicit permission', 'Can I edit the files?'),
+        ('save decision', 'Should I save the changes?'),
         (
           'secondary style reference',
           'Which endpoint should I use for the color theme?',
@@ -1404,6 +1411,14 @@ void main() {
                 'Additional answer or note',
                 'staging or prod',
                 'Environment',
+                'Mapping',
+                'Alpine',
+                'Step 1',
+                'PostgreSQL (recommended)',
+                'Node.js 22',
+                'staging, prod',
+                'GitHub',
+                'DockerCompose',
               ]) {
                 expect(encoded.contains(hidden), isFalse);
               }
@@ -1431,11 +1446,15 @@ void main() {
           final id = shown.length;
           await question(id: id, message: text);
           expect(shown.last[android ? 'question' : 'body'] == text, isTrue);
+          final direct = sample['reply'] == true;
           expectButtons(
-            sample['reply'] == true
+            direct
                 ? AcpNotificationButtons.input
                 : AcpNotificationButtons.review,
           );
+          final before = agent.replyCount;
+          await tap('acp.reply', input: 'blue');
+          expect(agent.replyCount, before + (direct ? 1 : 0));
           agent.notify(kAcpPeerRequestResolvedMethod, {'requestId': id});
           await pumpAcpEventLoop();
         }
@@ -1570,6 +1589,8 @@ void main() {
             'mergeTarget',
             'targetDatabases',
             'restart_service',
+            'prodEnv',
+            'runScript',
           ]) {
             final id = shown.length;
             await question(id: id, fields: {name: _text});
@@ -1590,6 +1611,10 @@ void main() {
             {'pin': _text},
             {'device_pin': _text},
             {'access_keys': _text},
+            {'device2FA': _text},
+            {'user2FA': _text},
+            {'device2FAValue': _text},
+            {'cardCvv': _text},
             {'sshKey': _text},
             {'encryptionKey': _text},
             {'encryptionKeys': _text},

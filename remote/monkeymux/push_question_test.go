@@ -252,7 +252,7 @@ func TestQuestionPreviewRejectsSensitiveOrUnsupportedForms(t *testing.T) {
 	for _, field := range []string{
 		`"title":"Step 1","enum":["Mapping","Alpine","Node.js 22","PostgreSQL (recommended)"]`,
 		`"title":"Environment","description":"staging, prod"`,
-		`"enum":["Keyboard","KeyboardLayout","Hotkey","editorHotkey","Wildcard"]`,
+		`"enum":["Keyboard","KeyboardLayout","Hotkey","editorHotkey","Wildcard","GitHub","GitLab","DockerCompose"]`,
 	} {
 		if previewableQuestion(json.RawMessage(strings.Replace(valid, `"type":"string"`, `"type":"string",`+field, 1))) != "Which color should I use?" {
 			t.Fatal("benign metadata changed the preview")
@@ -270,6 +270,10 @@ func TestQuestionPreviewRejectsSensitiveOrUnsupportedForms(t *testing.T) {
 		{"answer", "apikey"},
 		{"answer", "payment_card"},
 		{"answer", "access_keys"},
+		{"answer", "user2FA"},
+		{"answer", "device2FA"},
+		{"answer", "device2FAValue"},
+		{"answer", "cardCvv"},
 		{"answer", "sshKey"},
 		{"answer", "encryptionKey"},
 		{"answer", "encryptionKeys"},

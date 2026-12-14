@@ -996,6 +996,12 @@ signs of truncation. Checks for these risks are best effort. The question
 itself may reveal private project details to a recipient or to anyone who
 can see the OS notification surface, even when encrypted in transit.
 
+Command syntax is checked against the original text. For example, a
+command and its argument must not be inferred by splitting a product name.
+Credential checks inspect both the original and the component words of
+identifiers. Ordinary Unicode spacing, including French nonbreaking spaces,
+is preserved in the displayed message.
+
 The shared risk checks live in `lib/domain/services/agent_question_text.dart`.
 Run `dart run tool/sync_question_policy.dart` after editing them. Use
 `--check` to verify the Go and Swift copies. The extension sees only
@@ -1019,10 +1025,12 @@ the encrypted event and repeats the text checks after decryption.
   open in the app. Optional fields, hidden guidance, operational decisions
   and questions without enough context also require review. A local alert
   can offer Reply only for one required text field with its full prompt
-  visible. The prompt must clearly ask for a supported low-impact preference,
-  such as a color or a caption for a screen. Length alone never authorizes
-  a reply. Unrecognized wording, branch selection and operational decisions
-  keep the preview when eligible and open the exact request in the app.
+  visible. There is no language, subject or phrasing allowlist. Very short
+  fragments, multiple instructions, references to unseen choices and
+  operational decisions stay review-only. For example, a server port can
+  be shown while the network setting itself is reviewed in the app.
+  These checks are conservative heuristics. They cannot infer every intent
+  or detect every secret in untrusted text.
   Property names can veto a reply and identify the field for submission.
   They never grant permission. Sensitive key and card indicators in the
   prompt, property, label or option keep the entire preview private.

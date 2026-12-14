@@ -188,29 +188,35 @@ struct PushPayloadEvent {
     #"(\p{Lu})(\p{Lu}\p{Ll})"#,
     #"([\p{Ll}\p{N}])(\p{Lu})"#,
   ]
-  private static let questionRisks = [
+  private static let literalRisks = [
     #"[\p{C}\p{Zl}\p{Zp}�͏⠀ㅤ]|^\p{Z}|\p{Z}$|\p{M}{4}"#,
     #"[\\/<>{}\[\]|$=;\x60@]|&&|--[a-z]|(?:https?|ftp|file|data|mailto|javascript):|www\."#,
+    #"(?:^|[^a-z])(?:rm|cat|git|npm|npx|pip|docker|kubectl|python[0-9]*|echo|printf|export|sh|ls|cd|mv|cp|brew)\p{Zs}+(?:-|[a-z0-9])"#,
+  ].joined(separator: "|")
+  private static let questionRisks = [
     #"(?:^|[^a-z])(?:sudo|bash|zsh|powershell|cmd|curl|wget|chmod|chown|eval|exec|whoami|ssh)(?:$|[^a-z])"#,
-    #"(?:^|[^a-z])(?:rm|cat|git|npm|npx|pip|docker|kubectl|python[0-9]*|echo|printf|export|sh|ls|cd|mv|cp|brew) +(?:-|[a-z0-9])"#,
     #"passw|pass[ _-]?(?:word|code|phrase)|one[ _-]?time[ _-]?(?:code|pin|pass)|verification[ _-]?code|credential|secret|token|private|auth|pwd|keychain|(?:api|access|public|signing|ssh|encryption|decryption|licen[cs]e)[_ -]?keys?"#,
-    #"(?:^|[^a-z])(?:keys?|pins?|cards?|otp|mfa|2fa|cvv|cvc|ssn)(?:$|[^a-z])|(?:pin|mfa|otp|2fa|cvv|cvc)(?:code|value|number|input)|(?:bank|device|user|access|numeric)pin|(?:debit|payment|gift)[ _-]?cards?|card[ _-]?(?:number|holder|pin|code|details)"#,
-    #"login|sign[ _-]?in|security|verification|recovery|challenge|certificate|user[ _-]?name|account|credit|e[-_ ]?mail|payment|wallet|identity|signature|phone[ _-]?number|social[ _-]?security|biometric|bearer|mnemonic"#,
+    #"(?:^|[^a-z])(?:keys?|pins?|cards?|otp|mfa|2fa|cvv|cvc|ssn)(?:$|[^a-z])|2[ _-]?fa(?:$|[^a-z])|(?:pin|mfa|otp|2fa|cvv|cvc)(?:code|value|number|input)|(?:bank|device|user|access|numeric)pin|(?:debit|payment|gift)[ _-]?cards?|card[ _-]?(?:number|holder|pin|code|details)"#,
+    #"login|sign[ _-]?in|security|verification|recovery|challenge|certificate|user[ _-]?name|account|credit|e[-_ ]?mail|payment|wallet|identity|signature|(?:passport|routing|phone)[ _-]?number|social[ _-]?security|biometric|bearer|mnemonic"#,
     #"contraseña|senha|mot de passe|парол|كلمة المرور|पासवर्ड|密码|密碼|パスワード|비밀번호|암호|認証|验证码|暗証"#,
-    #"permission|approv|allow|den(y|ial)|grant|reject|execute|command|delete|destructive|terminal|shell|raw[ _-]?(?:input|output)|tool[ _-]?(?:call|input|output)|(?:^|[^a-z])(?:url|uri|cmd|stdin|stdout|stderr|jsonrpc)(?:$|[^a-z])|^yes$|^no$"#,
+    #"permission|permit|consent|approv|allow|den(y|ial)|grant|reject|execute|command|delete|destructive|terminal|shell|raw[ _-]?(?:input|output)|tool[ _-]?(?:call|input|output)|(?:^|[^a-z])(?:url|uri|cmd|stdin|stdout|stderr|jsonrpc)(?:$|[^a-z])|^yes$|^no$"#,
     #"permissão|permitir|rechazar|eliminar|borrar|excluir|autorizar|ausführen|löschen|erlauben|ablehnen|autoriser|supprimer|exécuter|rejeitar|удалить|許可|拒否|削除|実行|允许|允許|拒绝|删除|執行|执行"#,
     #"(?:^|\p{Z})-[a-z]+(?:$|\p{Z})|[a-z][a-z0-9+.-]*:[^\p{Z}]|^(?:ls|pwd|uname|id|env|date|ps|exit|reboot)$"#,
     #"[\p{L}\p{N}][.。．][a-z0-9]|(?:^|\p{Z})\.[a-z]|[a-z0-9]_[a-z0-9]|[a-z0-9_-]{24}|[a-f0-9]{16}|[0-9]{6}|(?:sk|pk|ghp|xox[baprs])[-_]"#,
+    #"(?:yes\p{Zs}+or\p{Zs}+no|(?:would you like|do you want) me to |is it (?:ok|okay) to )"#,
     #"…|\.{3}|[?？؟].+|(?:should|could|would) (?:i|we|you)$|needs your input to continue|should i do next|proceed|(?:i|we) (?:overwrite|remove) |(?:can|may) (?:i|we) (?:update|change|modify|open|read|write|run) "#,
   ].joined(separator: "|")
   // END generated question risks
 
   // Validate only the decrypted prompt. Schema fields never reach the extension.
+  private static let literal = try? NSRegularExpression(
+    pattern: literalRisks, options: .caseInsensitive)
   private static let blocked = try? NSRegularExpression(
     pattern: questionRisks, options: .caseInsensitive)
 
   private static func isPlainQuestion(_ text: String) -> Bool {
-    guard text.unicodeScalars.count <= 96, let blocked,
+    guard text.unicodeScalars.count <= 96, let blocked, let literal,
+      literal.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) == nil,
       text.range(of: #"\p{L}.*\p{L}"#, options: .regularExpression) != nil
     else { return false }
     func allowed(_ value: String) -> Bool {

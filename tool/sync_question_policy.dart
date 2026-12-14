@@ -33,6 +33,7 @@ void main(List<String> args) {
       '\tregexp.MustCompile(`$pattern`),',
     '}',
     for (final (name, patterns) in [
+      ('questionLiteralRisk', questionLiteralRisks),
       ('questionMetadataRisk', questionMetadataRisks),
       ('questionPromptRisk', questionPromptRisks),
     ]) ...[
@@ -46,6 +47,9 @@ void main(List<String> args) {
     'private static let wordBoundaries = [',
     for (final pattern in questionWordBoundaries) '  #"$pattern"#,',
     ']',
+    'private static let literalRisks = [',
+    for (final pattern in questionLiteralRisks) '  #"$pattern"#,',
+    '].joined(separator: "|")',
     'private static let questionRisks = [',
     for (final pattern in [...questionMetadataRisks, ...questionPromptRisks])
       '  #"$pattern"#,',

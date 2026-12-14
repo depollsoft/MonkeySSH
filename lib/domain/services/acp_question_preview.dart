@@ -243,58 +243,60 @@ AcpQuestionPreview? acpQuestionPreview(AcpPendingClientRequest? pending) {
   return (question: form.message, canReply: direct);
 }
 
-// A form's free-text type says nothing about the consequence of an answer.
-// A property ID can veto a reply but can never prove its purpose. Restrict
-// direct answers to a self-contained presentation choice or display wording.
-// Unrecognized requests still use the ordinary preview and exact review route.
-bool _canReplyToPrompt(String prompt, String name) {
-  if (_requiresReview(prompt) || _requiresReview(questionWords(name))) {
-    return false;
-  }
-  // Compare only for local action eligibility. Never change the displayed
-  // prompt, infer a subject from metadata or accept an extra instruction.
-  final intent = prompt.toLowerCase().replaceAll(_spacing, ' ').trim();
-  return _appearancePreference.hasMatch(intent) ||
-      _displayCopyPreference.hasMatch(intent);
-}
+// Only reached for a visible, bounded prompt with one required text field.
+// Check the same unmodified request again at dispatch. Neither a recognized
+// noun, an opening phrase nor a field name grants permission to submit it.
+bool _canReplyToPrompt(String prompt, String name) =>
+    !_requiresReview(prompt) &&
+    !_requiresReview(name) &&
+    !_fragment.hasMatch(prompt) &&
+    !_compound.hasMatch(prompt) &&
+    !_delegatedAction.hasMatch(prompt) &&
+    _letters.allMatches(prompt).take(6).length == 6;
 
-final _spacing = RegExp(r'[\p{Z}¿?？؟.。]+', unicode: true);
-
-// Match the scope and purpose together. A color mentioned as secondary
-// context for a deployment, for example, cannot enable the reply action.
-final _appearancePreference = RegExp(
-  '^(?:'
-  r'(?:[\p{L}\p{M}]+ )?(?:colou?r|theme|style) (?:should (?:i|we) (?:use|choose|pick)|do you (?:prefer|want)|would you (?:like|prefer))|'
-  r'(?:[\p{L}\p{M}]+ )?(?:color|tema|cor|couleur|thème|farbe) (?:prefieres|você prefere|préférez-vous|soll ich verwenden)|'
-  '(?:どの|どんな)(?:色|テーマ)を(?:使いますか|選びますか)|'
-  '(?:你|您)?(?:喜欢|喜歡|想用)(?:哪种|哪種|什么|什麼)(?:颜色|顏色|主题|主題)'
-  r')$',
+// Reject bare labels and missing context without requiring word separators
+// in scripts that don't use them. A fragment may still be safe to display.
+final _letters = RegExp(r'\p{L}', unicode: true);
+final _fragment = RegExp(
+  r'^[\p{P}\p{Zs}]*[\p{Ll}\p{Lu}\p{Lt}\p{M}]+[\p{P}\p{Zs}]*$',
+  unicode: true,
+);
+final _compound = RegExp(
+  r'[,:&+，、：；]|\p{Zs}{3}|[.!]\p{Zs}|[。！].|(?:^|[^a-z])(?:or|ou)(?:$|[^a-z])',
+  caseSensitive: false,
   unicode: true,
 );
 
-// Require an explicit selection of display copy for a UI surface. A
-// generic request for text may require project details that are not visible.
-final _displayCopyPreference = RegExp(
-  '^(?:pick|choose|suggest) (?:a |the )?(?:caption|tone|title|label|heading|nickname) '
-  'for (?:the |a )?(?:home |welcome |demo |landing )?'
-  r'(?:page|screen|message|panel|button|workspace)$',
+// A provider can encode a request for authorization as free text. These
+// are negative signals only. Never require a particular question opener.
+final _delegatedAction = RegExp(
+  r'(?:^|[^a-z])(?:may|can|could|shall)\p{Zs}+(?:i|we)\p{Zs}|'
+  r'(?:^|[^a-z])(?:go ahead|on your behalf|instead of|take care of)(?:$|[^a-z])',
+  caseSensitive: false,
+  unicode: true,
 );
 
-bool _requiresReview(String text) =>
-    _reviewOnly.hasMatch(text) || _operational.hasMatch(text);
+bool _requiresReview(String text) {
+  bool risky(String value) =>
+      _reviewOnly.hasMatch(value) || _operational.hasMatch(value);
+  if (risky(text)) return true;
+  final words = questionWords(text);
+  return words != text && risky(words);
+}
 
-// These are vetoes for the local Reply action only. Keep a complete preview
-// available for in-app review irrespective of how the provider phrases it.
+// These vetoes apply only to local Reply. A safe question about a service,
+// deployment or ambiguous choice is still useful when opening its card.
 final _operational = RegExp(
-  r'(?:^|[^a-z])(?:restart|start|stop|reboot|reset|power|shut[ -]?down|terminate|kill|pause|resume|reload|enable|disable|roll[ -]?back|revert|restore|upgrade|update|apply|merge|commit|disconnect|connect|erase|destroy|wipe|server|service|cluster)(?:$|[^a-z])|'
-  'reinici|detener|apagar|arrêter|redémarr|neustart|stoppen|ausschalten|перезапус|останов|выключ|再起動|再启动|重启|停止|关机|終了|재시작|중지',
+  r'(?:^|[^a-z])(?:restart|start|stop|reboot|reset|power|shut[ -]?down|terminate|kill|pause|resume|reload|enable|disable|roll[ -]?back|revert|restore|upgrade|update|apply|merge|commit|disconnect|connect|erase|destroy|wipe|alter|edit|save|rename|sync|archive|transfer|forward|grant|server|services?|clusters?|operation|action|drop|rebalance|shard|route|reroute|traffic|endpoint|check|prod|env|db|script|branch)(?:$|[^a-z])|'
+  'bereitstell|デプロイ|部署|reinici|detener|apagar|arrêter|redémarr|neustart|stoppen|ausschalten|перезапус|останов|выключ|再起動|再启动|重启|停止|关机|終了|재시작|중지',
   caseSensitive: false,
   unicode: true,
 );
 
 final _reviewOnly = RegExp(
-  r'(?:^|[^a-z])(?:deploy[a-z]*|environments?|migrat[a-z]*|port|listen|bind|run|nombre|name|store|databases?|backup|release|production|publish|push|install|remove|write|overwrite|send|replace|purchase|pay|confirm|option|options|one|these|those|above|below|it|them|continue|proceed|next|sure|agree|okay|ok|yes|no)(?:$|[^a-z])|'
-  r'(?:^|[^a-z])(?:this|that|esto|eso|entorno|desplegar|producción|confirma|continuar|bestätigen|freigeben|confirmer|déployer|подтвердить)(?:$|[^a-z])|'
-  '本番|確認|承認|同意|确认|生产环境|批准|배포|승인',
+  r'(?:^|[^a-z])(?:deploy[a-z]*|environments?|migrat[a-z]*|port|listen|bind|run|nombre|name|store|databases?|backup|release|production|publish|push|install|remove|write|overwrite|send|replace|purchase|pay|confirm|option|options|one|other|either|these|those|above|below|it|them|previous|following|selection|continue|proceed|next|sure|agree|okay|ok|yes|no)(?:$|[^a-z])|'
+  r'(?:^|[^a-z])(?:this|that|esto|eso|rama|entorno|desplegar|producción|confirma|continuar|bestätigen|freigeben|confirmer|déployer|подтвердить)(?:$|[^a-z])|'
+  'ブランチ|本番|確認|承認|同意|确认|生产环境|批准|배포|승인',
   caseSensitive: false,
+  unicode: true,
 );

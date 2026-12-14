@@ -183,21 +183,24 @@ var questionWordBoundaries = []*regexp.Regexp{
 	regexp.MustCompile(`(\p{Lu})(\p{Lu}\p{Ll})`),
 	regexp.MustCompile(`([\p{Ll}\p{N}])(\p{Lu})`),
 }
-var questionMetadataRisk = regexp.MustCompile("(?i)" + strings.Join([]string{
+var questionLiteralRisk = regexp.MustCompile("(?i)" + strings.Join([]string{
 	`[\p{C}\p{Zl}\p{Zp}�͏⠀ㅤ]|^\p{Z}|\p{Z}$|\p{M}{4}`,
 	`[\\/<>{}\[\]|$=;\x60@]|&&|--[a-z]|(?:https?|ftp|file|data|mailto|javascript):|www\.`,
+	`(?:^|[^a-z])(?:rm|cat|git|npm|npx|pip|docker|kubectl|python[0-9]*|echo|printf|export|sh|ls|cd|mv|cp|brew)\p{Zs}+(?:-|[a-z0-9])`,
+}, "|"))
+var questionMetadataRisk = regexp.MustCompile("(?i)" + strings.Join([]string{
 	`(?:^|[^a-z])(?:sudo|bash|zsh|powershell|cmd|curl|wget|chmod|chown|eval|exec|whoami|ssh)(?:$|[^a-z])`,
-	`(?:^|[^a-z])(?:rm|cat|git|npm|npx|pip|docker|kubectl|python[0-9]*|echo|printf|export|sh|ls|cd|mv|cp|brew) +(?:-|[a-z0-9])`,
 	`passw|pass[ _-]?(?:word|code|phrase)|one[ _-]?time[ _-]?(?:code|pin|pass)|verification[ _-]?code|credential|secret|token|private|auth|pwd|keychain|(?:api|access|public|signing|ssh|encryption|decryption|licen[cs]e)[_ -]?keys?`,
-	`(?:^|[^a-z])(?:keys?|pins?|cards?|otp|mfa|2fa|cvv|cvc|ssn)(?:$|[^a-z])|(?:pin|mfa|otp|2fa|cvv|cvc)(?:code|value|number|input)|(?:bank|device|user|access|numeric)pin|(?:debit|payment|gift)[ _-]?cards?|card[ _-]?(?:number|holder|pin|code|details)`,
-	`login|sign[ _-]?in|security|verification|recovery|challenge|certificate|user[ _-]?name|account|credit|e[-_ ]?mail|payment|wallet|identity|signature|phone[ _-]?number|social[ _-]?security|biometric|bearer|mnemonic`,
+	`(?:^|[^a-z])(?:keys?|pins?|cards?|otp|mfa|2fa|cvv|cvc|ssn)(?:$|[^a-z])|2[ _-]?fa(?:$|[^a-z])|(?:pin|mfa|otp|2fa|cvv|cvc)(?:code|value|number|input)|(?:bank|device|user|access|numeric)pin|(?:debit|payment|gift)[ _-]?cards?|card[ _-]?(?:number|holder|pin|code|details)`,
+	`login|sign[ _-]?in|security|verification|recovery|challenge|certificate|user[ _-]?name|account|credit|e[-_ ]?mail|payment|wallet|identity|signature|(?:passport|routing|phone)[ _-]?number|social[ _-]?security|biometric|bearer|mnemonic`,
 	`contraseña|senha|mot de passe|парол|كلمة المرور|पासवर्ड|密码|密碼|パスワード|비밀번호|암호|認証|验证码|暗証`,
-	`permission|approv|allow|den(y|ial)|grant|reject|execute|command|delete|destructive|terminal|shell|raw[ _-]?(?:input|output)|tool[ _-]?(?:call|input|output)|(?:^|[^a-z])(?:url|uri|cmd|stdin|stdout|stderr|jsonrpc)(?:$|[^a-z])|^yes$|^no$`,
+	`permission|permit|consent|approv|allow|den(y|ial)|grant|reject|execute|command|delete|destructive|terminal|shell|raw[ _-]?(?:input|output)|tool[ _-]?(?:call|input|output)|(?:^|[^a-z])(?:url|uri|cmd|stdin|stdout|stderr|jsonrpc)(?:$|[^a-z])|^yes$|^no$`,
 	`permissão|permitir|rechazar|eliminar|borrar|excluir|autorizar|ausführen|löschen|erlauben|ablehnen|autoriser|supprimer|exécuter|rejeitar|удалить|許可|拒否|削除|実行|允许|允許|拒绝|删除|執行|执行`,
 }, "|"))
 var questionPromptRisk = regexp.MustCompile("(?i)" + strings.Join([]string{
 	`(?:^|\p{Z})-[a-z]+(?:$|\p{Z})|[a-z][a-z0-9+.-]*:[^\p{Z}]|^(?:ls|pwd|uname|id|env|date|ps|exit|reboot)$`,
 	`[\p{L}\p{N}][.。．][a-z0-9]|(?:^|\p{Z})\.[a-z]|[a-z0-9]_[a-z0-9]|[a-z0-9_-]{24}|[a-f0-9]{16}|[0-9]{6}|(?:sk|pk|ghp|xox[baprs])[-_]`,
+	`(?:yes\p{Zs}+or\p{Zs}+no|(?:would you like|do you want) me to |is it (?:ok|okay) to )`,
 	`…|\.{3}|[?？؟].+|(?:should|could|would) (?:i|we|you)$|needs your input to continue|should i do next|proceed|(?:i|we) (?:overwrite|remove) |(?:can|may) (?:i|we) (?:update|change|modify|open|read|write|run) `,
 }, "|"))
 
@@ -239,7 +242,7 @@ func questionTextAllowed(text string, prompt bool) bool {
 	blocked := func(value string) bool {
 		return questionMetadataRisk.MatchString(value) || (prompt && questionPromptRisk.MatchString(value))
 	}
-	if !utf8.ValidString(text) || blocked(text) {
+	if !utf8.ValidString(text) || questionLiteralRisk.MatchString(text) || blocked(text) {
 		return false
 	}
 	words := text
