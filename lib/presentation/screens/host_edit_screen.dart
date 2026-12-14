@@ -8,7 +8,6 @@ import 'package:material_ui/material_ui.dart';
 import '../../app/theme.dart';
 import '../../data/database/database.dart';
 import '../../data/repositories/host_repository.dart';
-import '../../data/repositories/key_repository.dart';
 import '../../data/repositories/port_forward_repository.dart';
 import '../../domain/models/agent_launch_preset.dart';
 import '../../domain/models/auto_connect_command.dart';
@@ -2103,34 +2102,22 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
     );
 
     try {
-      final keyRepo = ref.read(keyRepositoryProvider);
       final sshService = ref.read(sshServiceProvider);
-
-      SshKey? key;
-      if (_selectedKeyId != null) {
-        key = await keyRepo.getById(_selectedKeyId!);
-      }
-
-      // The same chain a real connection follows, including the jump
-      // host's own jump hosts.
-      final jumpHostConfig = _selectedJumpHostId == null
-          ? null
-          : await sshService.buildJumpHostChainConfig(
-              _selectedJumpHostId!,
-              fromHostId: widget.hostId,
-            );
-
-      final config = SshConnectionConfig(
+      final config = await sshService.buildTestConnectionConfig(
         hostname: _hostnameController.text.trim(),
         port: int.parse(_portController.text),
         username: _usernameController.text.trim(),
         password: _passwordController.text.isEmpty
             ? null
             : _passwordController.text,
-        privateKey: key?.privateKey,
-        passphrase: key?.passphrase,
-        jumpHost: jumpHostConfig,
+        keyId: _selectedKeyId,
+        jumpHostId: _selectedJumpHostId,
+        fromHostId: widget.hostId,
       );
+      if (!mounted) {
+        testingSnackBar.close();
+        return;
+      }
 
       final SshConnectionResult result;
       try {
