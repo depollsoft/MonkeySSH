@@ -4382,6 +4382,13 @@ class SshSession {
   /// The active terminal theme used to answer remote OSC color queries.
   TerminalThemeData? get terminalTheme => _terminalTheme;
 
+  /// The user-configured base terminal theme without remote OSC color overrides.
+  TerminalThemeData? get configuredTerminalTheme => _configuredTerminalTheme;
+
+  /// Immutable snapshot of active remote OSC color overrides, if any.
+  TerminalOscColorOverridesSnapshot? get terminalColorOverridesSnapshot =>
+      _terminalColorOverrides.snapshot();
+
   /// Updates the active terminal theme and notifies preview listeners.
   set terminalTheme(TerminalThemeData? theme) {
     setTerminalTheme(theme);
@@ -7577,6 +7584,7 @@ class ActiveConnection {
     this.previewSnapshot,
     this.nativeAcpPreviewSnapshot,
     this.terminalTheme,
+    this.terminalColorOverrides,
     this.sessionTitle,
     this.windowTitle,
     this.iconName,
@@ -7615,6 +7623,9 @@ class ActiveConnection {
 
   /// The active terminal theme resolved for this connection.
   final TerminalThemeData? terminalTheme;
+
+  /// Active remote OSC color overrides applied on top of the session theme.
+  final TerminalOscColorOverridesSnapshot? terminalColorOverrides;
 
   /// The active coding-agent session title, when available.
   final String? sessionTitle;
@@ -8777,7 +8788,12 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
       nativeAcpPreviewSnapshot: nativeFocusTitle == null
           ? null
           : session.activeNativeAcpPreviewSnapshot,
-      terminalTheme: session.terminalTheme,
+      terminalTheme: nativeFocusTitle == null
+          ? session.terminalTheme
+          : session.configuredTerminalTheme,
+      terminalColorOverrides: nativeFocusTitle == null
+          ? session.terminalColorOverridesSnapshot
+          : null,
       sessionTitle: nativeFocusTitle ?? _connectionSessionTitles[connectionId],
       windowTitle: nativeFocusTitle == null ? session.windowTitle : null,
       iconName: nativeFocusTitle == null ? session.iconName : null,
