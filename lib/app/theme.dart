@@ -753,12 +753,35 @@ abstract final class FluttyTheme {
       ? Colors.white
       : Colors.black;
 
+  /// Quiet, readable row title. Section headings keep the display face.
+  static TextStyle itemTitle(
+    ThemeData theme, {
+    Color? background,
+    bool selected = false,
+    double fontSize = 14,
+  }) {
+    final scheme = theme.colorScheme;
+    final ink = selected
+        ? scheme.onSurface
+        : Color.lerp(scheme.onSurfaceVariant, scheme.onSurface, .68)!;
+    return (theme.textTheme.bodyMedium ?? const TextStyle()).copyWith(
+      fontSize: fontSize,
+      fontWeight: selected ? FontWeight.w500 : FontWeight.w400,
+      letterSpacing: 0,
+      height: 1.35,
+      color: legibleColor(
+        ink,
+        background: background ?? theme.scaffoldBackgroundColor,
+      ),
+    );
+  }
+
   /// Monospace text style for terminal/code content.
   static TextStyle get monoStyle =>
       _mono(fontSize: 13, fontWeight: FontWeight.w400);
 
   /// Monospace **display** text style: the brand/identity voice for screen
-  /// titles, host names, numerals, and status badges.
+  /// titles, numerals, and status badges.
   ///
   /// JetBrains Mono at title scale is the signature of the design system; use
   /// this where a surface announces what it is. Keep dense, explanatory body

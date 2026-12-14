@@ -73,6 +73,7 @@ import '../widgets/key_details_sheet.dart';
 import '../widgets/keyboard_list_navigation.dart';
 import '../widgets/library_panel.dart';
 import '../widgets/mono_header_title.dart';
+import '../widgets/mux_window_label.dart';
 import '../widgets/mux_window_layout_controls.dart';
 import '../widgets/mux_window_status_badge.dart' show statusPillIconSize;
 import '../widgets/panel_header.dart';
@@ -97,10 +98,9 @@ const _redactStoreScreenshotIdentities = bool.fromEnvironment(
 const _connectionTileHorizontalPadding = 16.0;
 const _connectionTileMinLeadingWidth = 24.0;
 const _connectionTileHorizontalTitleGap = 12.0;
-const _connectionPreviewLeadingInset =
-    _connectionTileHorizontalPadding +
-    _connectionTileMinLeadingWidth +
-    _connectionTileHorizontalTitleGap;
+// The guide joining previews and windows runs under the link icon.
+const _connectionSpine =
+    _connectionTileHorizontalPadding + _connectionTileMinLeadingWidth / 2;
 
 /// Top-level sections available on the home screen.
 enum HomeScreenTab {
@@ -1642,10 +1642,7 @@ class _HostRow extends ConsumerWidget {
                           child: Text(
                             host.label,
                             overflow: TextOverflow.ellipsis,
-                            style: FluttyTheme.displayMono(
-                              fontSize: 16,
-                              color: colorScheme.onSurface,
-                            ),
+                            style: FluttyTheme.itemTitle(theme, fontSize: 15),
                           ),
                         ),
                         if (host.isFavorite) ...[
@@ -2096,11 +2093,62 @@ class _HostRow extends ConsumerWidget {
 class _ConnectionsPanel extends ConsumerWidget {
   const _ConnectionsPanel();
 
+  // A host's MonkeyMux workspace can be reached over several SSH
+  // connections. Keep every SSH row, but put the windows under one live
+  // attachment. Prefer a confirmed attachment over a configured fallback,
+  // then the newest connection, independent of terminal output.
+  Set<int> _secondaryAttachments(
+    WidgetRef ref,
+    List<int> ids,
+    Map<int, Host> hosts,
+  ) {
+    if (ids.length < 2) return const {};
+    final owners = <int, ({int id, bool attached, DateTime opened})>{};
+    final secondary = <int>{};
+    for (final id in ids) {
+      final candidate = ref.watch(
+        activeConnectionProvider(id).select((c) {
+          if (c == null || c.state != SshConnectionState.connected) return null;
+          final backend =
+              c.remoteMuxBackend ??
+              RemoteMuxBackendPresentation.fromStorageValue(
+                hosts[c.hostId]?.remoteMuxBackend,
+              );
+          if (backend != RemoteMuxBackend.monkeyMux) return null;
+          return (
+            host: c.hostId,
+            opened: c.createdAt,
+            attached:
+                c.remoteMuxBackend == RemoteMuxBackend.monkeyMux &&
+                (c.remoteMuxSessionName?.trim().isNotEmpty ?? false),
+          );
+        }),
+      );
+      if (candidate == null) continue;
+      final existing = owners[candidate.host];
+      if (existing == null ||
+          (candidate.attached != existing.attached
+              ? candidate.attached
+              : candidate.opened.isAfter(existing.opened))) {
+        if (existing != null) secondary.add(existing.id);
+        owners[candidate.host] = (
+          id: id,
+          attached: candidate.attached,
+          opened: candidate.opened,
+        );
+      } else {
+        secondary.add(id);
+      }
+    }
+    return secondary;
+  }
+
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final connectionIds = ref.watch(connectionIdsProvider);
     final hosts = ref.watch(allHostsProvider).asData?.value ?? <Host>[];
     final hostLookup = {for (final host in hosts) host.id: host};
+    final secondary = _secondaryAttachments(ref, connectionIds, hostLookup);
     final sessionsNotifier = ref.read(activeSessionsProvider.notifier);
 
     return Column(
@@ -2125,27 +2173,28 @@ class _ConnectionsPanel extends ConsumerWidget {
                     ),
                   ),
                 )
-              : ListView.builder(
+              : CustomScrollView(
                   key: const PageStorageKey('home-connections'),
-                  padding: const EdgeInsets.symmetric(vertical: 4),
-                  itemCount: connectionIds.length + 1,
-                  itemBuilder: (context, index) {
-                    if (index == 0) return const ConnectionsWaitingSection();
-                    final connectionId = connectionIds[index - 1];
-                    final connection = sessionsNotifier.getActiveConnection(
-                      connectionId,
-                    );
-                    return _ConnectionRow(
-                      key: ValueKey(connectionId),
-                      connectionId: connectionId,
-                      singleConnection: connectionIds.length == 1,
-                      showWindows:
-                          connectionIds.length == 1 ||
-                          (connectionIds.length == 2 &&
-                              MediaQuery.sizeOf(context).width >= 900),
-                      host: hostLookup[connection?.hostId],
-                    );
-                  },
+                  slivers: [
+                    const SliverToBoxAdapter(
+                      child: ConnectionsWaitingSection(),
+                    ),
+                    for (final connectionId in connectionIds)
+                      _ConnectionRow(
+                        key: ValueKey(connectionId),
+                        connectionId: connectionId,
+                        singleConnection: connectionIds.length == 1,
+                        showWindowList: !secondary.contains(connectionId),
+                        showWindows:
+                            connectionIds.length - secondary.length == 1 ||
+                            (connectionIds.length - secondary.length == 2 &&
+                                MediaQuery.sizeOf(context).width >= 900),
+                        host:
+                            hostLookup[sessionsNotifier
+                                .getActiveConnection(connectionId)
+                                ?.hostId],
+                      ),
+                  ],
                 ),
         ),
       ],
@@ -2157,11 +2206,13 @@ class _ConnectionRow extends ConsumerWidget {
   const _ConnectionRow({
     required this.connectionId,
     required this.showWindows,
+    required this.showWindowList,
     required this.singleConnection,
     this.host,
     super.key,
   });
   final bool showWindows;
+  final bool showWindowList;
   final bool singleConnection;
 
   final int connectionId;
@@ -2189,12 +2240,14 @@ class _ConnectionRow extends ConsumerWidget {
     final connection = ref
         .read(activeSessionsProvider.notifier)
         .getActiveConnection(connectionId);
-    if (connection == null) return const SizedBox.shrink();
+    if (connection == null) return const SliverToBoxAdapter();
     final state = connection.state;
-    final endpoint = _redactStoreScreenshotIdentities
-        ? 'store@local-demo'
-        : '${connection.config.username}@'
-              '${connection.config.hostname}:${connection.config.port}';
+    final user = _redactStoreScreenshotIdentities
+        ? 'store'
+        : connection.config.username;
+    final address = _redactStoreScreenshotIdentities
+        ? 'local-demo'
+        : '${connection.config.hostname}:${connection.config.port}';
     void openConnection() => _openTerminalRoute(
       context,
       '/terminal/${connection.hostId}?connectionId=$connectionId',
@@ -2204,124 +2257,185 @@ class _ConnectionRow extends ConsumerWidget {
       autoConnectCommand: host?.autoConnectCommand,
     );
 
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        ListTile(
-          contentPadding: const EdgeInsets.symmetric(
-            horizontal: _connectionTileHorizontalPadding,
+    final name =
+        host?.label ??
+        connection.config.hostLabel ??
+        'Host ${connection.hostId}';
+    final header = Material(
+      key: ValueKey('connection-header-$connectionId'),
+      color: theme.scaffoldBackgroundColor,
+      shape: Border(bottom: BorderSide(color: colorScheme.outline)),
+      child: ListTile(
+        minTileHeight: 68,
+        minVerticalPadding: 10,
+        contentPadding: const EdgeInsets.symmetric(
+          horizontal: _connectionTileHorizontalPadding,
+        ),
+        horizontalTitleGap: _connectionTileHorizontalTitleGap,
+        minLeadingWidth: _connectionTileMinLeadingWidth,
+        leading: Tooltip(
+          message: state.name,
+          child: Icon(
+            state == SshConnectionState.connected
+                ? Icons.link_rounded
+                : Icons.link_off_rounded,
+            color: state == SshConnectionState.connected
+                ? colorScheme.onPrimaryContainer
+                : colorScheme.onSurfaceVariant,
           ),
-          horizontalTitleGap: _connectionTileHorizontalTitleGap,
-          minLeadingWidth: _connectionTileMinLeadingWidth,
-          leading: Tooltip(
-            message: state.name,
-            child: Icon(
-              state == SshConnectionState.connected
-                  ? Icons.link_rounded
-                  : Icons.link_off_rounded,
-              color: state == SshConnectionState.connected
-                  ? colorScheme.onPrimaryContainer
-                  : colorScheme.onSurfaceVariant,
-            ),
-          ),
-          title: Text(
-            host?.label ?? 'Host ${connection.hostId}',
-            style: FluttyTheme.displayMono(
-              fontSize: 16,
-              color: colorScheme.onSurface,
-            ),
-          ),
-          subtitle: Text(
-            endpoint,
-            style: FluttyTheme.monoStyle.copyWith(
-              fontSize: 13,
-              color: colorScheme.onSurfaceVariant,
-            ),
-          ),
-          trailing: PopupMenuButton<String>(
-            tooltip: 'Connection actions',
-            icon: const Icon(Icons.more_horiz),
-            itemBuilder: (_) => [
-              PopupMenuItem(
-                value: 'resume',
-                child: Text('Open connection #$connectionId'),
-              ),
-              const PopupMenuDivider(),
-              PopupMenuItem(
-                value: 'disconnect',
+        ),
+        title: Row(
+          children: [
+            Flexible(
+              child: Semantics(
+                header: true,
                 child: Text(
-                  'Disconnect',
-                  style: TextStyle(color: colorScheme.error),
+                  name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: FluttyTheme.itemTitle(
+                    theme,
+                    fontSize: 15,
+                    selected: true,
+                  ),
+                ),
+              ),
+            ),
+            if (!singleConnection) ...[
+              const SizedBox(width: 8),
+              Text(
+                '#$connectionId',
+                semanticsLabel: 'Connection $connectionId',
+                style: FluttyTheme.monoStyle.copyWith(
+                  fontSize: 12,
+                  color: colorScheme.onSurfaceVariant,
                 ),
               ),
             ],
-            onSelected: (action) {
-              if (action == 'resume') {
-                openConnection();
-                return;
-              }
-              unawaited(
-                disconnectConnectionAndClearMuxCaches(ref, connectionId),
-              );
-            },
-          ),
-          onTap: openConnection,
+          ],
         ),
-        GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTap: openConnection,
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(
-              _connectionPreviewLeadingInset,
-              0,
-              _connectionTileHorizontalPadding,
-              8,
+        subtitle: Semantics(
+          label: '$user@$address',
+          excludeSemantics: true,
+          child: DefaultTextStyle(
+            style: FluttyTheme.monoStyle.copyWith(
+              fontSize: 12,
+              height: 1.35,
+              color: colorScheme.onSurfaceVariant,
             ),
-            child: _RouteVisibleValue<ConnectionPreviewStackEntry>(
-              provider: previewProvider,
-              builder: (context, _, previewEntry) {
-                if (previewEntry.hasPreview) {
-                  return ConnectionPreviewStack(
-                    entries: [previewEntry],
-                    onTap: openConnection,
-                  );
-                }
-                // The connection menu retains the ID. Only add a line if it
-                // distinguishes multiple sessions or carries an activity name.
-                if (singleConnection &&
-                    previewEntry.title == 'Connection #$connectionId') {
-                  return const SizedBox.shrink();
-                }
-                return Align(
-                  alignment: AlignmentDirectional.centerStart,
-                  child: Text(
-                    previewEntry.title,
-                    style: FluttyTheme.monoStyle.copyWith(
-                      fontSize: 12,
-                      color: colorScheme.onSurfaceVariant,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            child: Wrap(
+              // Break before the hostname rather than orphaning the port.
+              textDirection: TextDirection.ltr,
+              children: [Text('$user@'), Text(address)],
+            ),
+          ),
+        ),
+        trailing: PopupMenuButton<String>(
+          tooltip: 'Connection actions',
+          icon: const Icon(Icons.more_horiz),
+          itemBuilder: (_) => [
+            PopupMenuItem(
+              value: 'resume',
+              child: Text('Open connection #$connectionId'),
+            ),
+            const PopupMenuDivider(),
+            PopupMenuItem(
+              value: 'disconnect',
+              child: Text(
+                'Disconnect',
+                style: TextStyle(color: colorScheme.error),
+              ),
+            ),
+          ],
+          onSelected: (action) {
+            if (action == 'resume') {
+              openConnection();
+              return;
+            }
+            unawaited(disconnectConnectionAndClearMuxCaches(ref, connectionId));
+          },
+        ),
+        onTap: openConnection,
+      ),
+    );
+    // Constrain the sticky identity to its own section. The preview leaves
+    // with the list, and the next connection pushes this header out of view.
+    return SliverMainAxisGroup(
+      slivers: [
+        PinnedHeaderSliver(child: header),
+        SliverPadding(
+          padding: const EdgeInsetsDirectional.only(
+            start: _connectionSpine,
+            bottom: 12,
+          ),
+          sliver: DecoratedSliver(
+            decoration: BoxDecoration(
+              border: BorderDirectional(
+                start: BorderSide(color: colorScheme.outline),
+              ),
+            ),
+            sliver: SliverList.list(
+              children: [
+                GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: openConnection,
+                  child: Padding(
+                    padding: const EdgeInsetsDirectional.fromSTEB(
+                      16,
+                      4,
+                      _connectionTileHorizontalPadding,
+                      8,
+                    ),
+                    child: _RouteVisibleValue<ConnectionPreviewStackEntry>(
+                      provider: previewProvider,
+                      builder: (context, _, previewEntry) {
+                        if (previewEntry.hasPreview) {
+                          return ConnectionPreviewStack(
+                            entries: [previewEntry],
+                            onTap: openConnection,
+                          );
+                        }
+                        // The header and overflow menu already identify the connection.
+                        if (previewEntry.title == 'Connection #$connectionId') {
+                          return const SizedBox.shrink();
+                        }
+                        return Align(
+                          alignment: AlignmentDirectional.centerStart,
+                          child: Text(
+                            previewEntry.title,
+                            style: FluttyTheme.monoStyle.copyWith(
+                              fontSize: 12,
+                              color: colorScheme.onSurfaceVariant,
+                            ),
+                          ),
+                        );
+                      },
                     ),
                   ),
-                );
-              },
+                ),
+                if (showWindowList && state == SshConnectionState.connected)
+                  _TmuxConnectionBadge(
+                    key: ValueKey('tmux-badge-$connectionId'),
+                    initiallyExpanded: showWindows,
+                    connectionId: connectionId,
+                    preferredSessionName:
+                        connection.remoteMuxSessionName ??
+                        preferredTmuxSessionName,
+                    configuredMuxBackend:
+                        connection.remoteMuxBackend ??
+                        RemoteMuxBackendPresentation.fromStorageValue(
+                          host?.remoteMuxBackend,
+                        ) ??
+                        RemoteMuxBackend.tmux,
+                    tmuxExtraFlags: host?.tmuxExtraFlags,
+                    onTap: openConnection,
+                  ),
+              ],
             ),
           ),
         ),
-        if (state == SshConnectionState.connected)
-          _TmuxConnectionBadge(
-            key: ValueKey('tmux-badge-$connectionId'),
-            initiallyExpanded: showWindows,
-            connectionId: connectionId,
-            preferredSessionName:
-                connection.remoteMuxSessionName ?? preferredTmuxSessionName,
-            configuredMuxBackend:
-                connection.remoteMuxBackend ??
-                RemoteMuxBackendPresentation.fromStorageValue(
-                  host?.remoteMuxBackend,
-                ) ??
-                RemoteMuxBackend.tmux,
-            tmuxExtraFlags: host?.tmuxExtraFlags,
-            onTap: openConnection,
-          ),
       ],
     );
   }
@@ -2368,10 +2482,7 @@ class _ConnectionChooserTile extends ConsumerWidget {
       leading: const Icon(Icons.terminal),
       title: Text(
         'Connection #$connectionId',
-        style: FluttyTheme.displayMono(
-          fontSize: 15,
-          color: theme.colorScheme.onSurface,
-        ),
+        style: FluttyTheme.itemTitle(theme, fontSize: 15),
       ),
       subtitle: ConnectionPreviewSnippet(
         endpoint: subtitle,
@@ -2527,9 +2638,7 @@ class SavedKeyRow extends ConsumerWidget {
               children: [
                 Text(
                   sshKey.name,
-                  style: theme.textTheme.titleMedium?.copyWith(
-                    fontWeight: FontWeight.w600,
-                  ),
+                  style: FluttyTheme.itemTitle(theme, fontSize: 15),
                 ),
                 const SizedBox(height: 2),
                 Text(
@@ -3077,9 +3186,7 @@ class _SnippetRow extends ConsumerWidget {
               children: [
                 Text(
                   snippet.name,
-                  style: theme.textTheme.titleMedium?.copyWith(
-                    fontWeight: FontWeight.w600,
-                  ),
+                  style: FluttyTheme.itemTitle(theme, fontSize: 15),
                 ),
                 const SizedBox(height: 2),
                 Text(
@@ -3235,10 +3342,7 @@ class _SnippetRow extends ConsumerWidget {
   }
 }
 
-/// Shows a compact tmux window badge below a connection tile.
-///
-/// Asynchronously queries tmux state for the given connection and displays
-/// a horizontal list of window name chips if tmux is active.
+/// Lists the windows of the active tmux session or MonkeyMux workspace.
 class _TmuxConnectionBadge extends ConsumerStatefulWidget {
   const _TmuxConnectionBadge({
     required this.initiallyExpanded,
@@ -3722,7 +3826,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
     ];
 
     return Padding(
-      padding: const EdgeInsets.fromLTRB(18, 0, 12, 8),
+      padding: const EdgeInsetsDirectional.fromSTEB(9, 0, 8, 6),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -4531,10 +4635,13 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
     required Color indexBackgroundColor,
     required Color indexTextColor,
     required Widget icon,
-    required Widget titleRow,
+    required String title,
+    required bool pinned,
+    required bool active,
     required Widget status,
     required VoidCallback onTap,
     required VoidCallback onClose,
+    Key? pinKey,
     VoidCallback? onLongPress,
     GestureTapDownCallback? onSecondaryTapDown,
     String? subtitle,
@@ -4545,61 +4652,46 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
       key: rowKey,
       onTap: onTap,
       onLongPress: onLongPress,
-      borderRadius: BorderRadius.circular(6),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 6),
-        child: Row(
-          children: [
-            Container(
-              width: 22,
-              height: 22,
-              decoration: BoxDecoration(
-                color: indexBackgroundColor,
-                borderRadius: BorderRadius.circular(4),
+      borderRadius: BorderRadius.circular(8),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(minHeight: 72),
+        child: Padding(
+          padding: const EdgeInsetsDirectional.fromSTEB(6, 10, 0, 10),
+          child: Row(
+            children: [
+              MuxWindowNumber(
+                index: windowIndex,
+                background: indexBackgroundColor,
+                foreground: indexTextColor,
               ),
-              alignment: Alignment.center,
-              child: Text(
-                '$windowIndex',
-                style: theme.textTheme.labelSmall?.copyWith(
-                  fontSize: 12,
-                  color: indexTextColor,
-                  fontWeight: FontWeight.bold,
+              const SizedBox(width: 9),
+              icon,
+              const SizedBox(width: 9),
+              Expanded(
+                child: MuxWindowLabel(
+                  title: title,
+                  active: active,
+                  subtitle: subtitle,
+                  status: status,
+                  pinned: pinned,
+                  pinKey: pinKey,
+                  background: theme.scaffoldBackgroundColor,
                 ),
               ),
-            ),
-            const SizedBox(width: 6),
-            Padding(padding: const EdgeInsets.only(right: 6), child: icon),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  titleRow,
-                  if (subtitle != null)
-                    Text(
-                      subtitle,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.labelSmall?.copyWith(
-                        fontSize: 12,
-                        color: theme.colorScheme.onSurfaceVariant,
-                      ),
-                    ),
-                ],
+              IconButton(
+                key: closeKey,
+                visualDensity: VisualDensity.standard,
+                constraints: const BoxConstraints.tightFor(
+                  width: 48,
+                  height: 48,
+                ),
+                tooltip: 'Close window',
+                onPressed: onClose,
+                icon: const Icon(Icons.close, size: 17),
+                color: theme.colorScheme.onSurfaceVariant,
               ),
-            ),
-            Padding(
-              padding: const EdgeInsets.only(left: 6, right: 6),
-              child: status,
-            ),
-            IconButton(
-              key: closeKey,
-              tooltip: 'Close window',
-              onPressed: onClose,
-              icon: const Icon(Icons.close, size: 17),
-              color: theme.colorScheme.onSurfaceVariant,
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );
@@ -4622,9 +4714,10 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
   }) {
     final session = entry.session!;
     final key = session.key;
+    final active = serverWindow?.isActive ?? false;
     final identityColor = agentWindowIdentityColor(
       theme.colorScheme,
-      isActive: false,
+      isActive: active,
     );
     final agentTool = agentToolForBuiltinAcpProviderId(key.providerId);
     final canEdit = serverWindow != null && _canEditWindowLayout(serverWindow);
@@ -4637,8 +4730,12 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
         rowKey: ValueKey('connection-native-acp-window-${key.value}'),
         closeKey: ValueKey('connection-native-acp-close-${key.value}'),
         windowIndex: windowIndex,
-        indexBackgroundColor: theme.colorScheme.surfaceContainerHighest,
-        indexTextColor: identityColor,
+        indexBackgroundColor: active
+            ? theme.colorScheme.primary
+            : theme.colorScheme.surfaceContainerHighest,
+        indexTextColor: active
+            ? theme.colorScheme.onPrimary
+            : theme.colorScheme.onSurfaceVariant,
         icon: AcpNativeBadgeOverlay(
           size: 16,
           color: identityColor,
@@ -4650,29 +4747,9 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
             color: identityColor,
           ),
         ),
-        titleRow: Row(
-          children: [
-            Flexible(
-              child: Text(
-                entry.title,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: theme.textTheme.bodyMedium?.copyWith(
-                  color: theme.colorScheme.onSurface,
-                ),
-              ),
-            ),
-            if (isPinned) ...[
-              const SizedBox(width: 4),
-              Icon(
-                Icons.push_pin,
-                size: 11,
-                color: theme.colorScheme.onSurfaceVariant,
-                semanticLabel: 'Pinned',
-              ),
-            ],
-          ],
-        ),
+        title: entry.title,
+        active: active,
+        pinned: isPinned,
         subtitle: '${session.providerLabel} · ${acpCwdSummary(session.cwd)}',
         status: status,
         onLongPress: canEdit
@@ -4826,35 +4903,10 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
                 child: agentIcon,
               )
             : agentIcon,
-        titleRow: Row(
-          children: [
-            Flexible(
-              child: Text(
-                title,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: theme.textTheme.bodyMedium?.copyWith(
-                  color: theme.colorScheme.onSurface,
-                  fontWeight: window.isActive
-                      ? FontWeight.bold
-                      : FontWeight.normal,
-                ),
-              ),
-            ),
-            if (window.isPinned) ...[
-              const SizedBox(width: 4),
-              Icon(
-                Icons.push_pin,
-                key: ValueKey(
-                  'connection-window-pin-indicator-${window.stableKey}',
-                ),
-                size: 11,
-                color: theme.colorScheme.onSurfaceVariant,
-                semanticLabel: 'Pinned',
-              ),
-            ],
-          ],
-        ),
+        title: title,
+        active: window.isActive,
+        pinned: window.isPinned,
+        pinKey: ValueKey('connection-window-pin-indicator-${window.stableKey}'),
         subtitle: secondaryTitle,
         status: status,
         onLongPress: canEdit

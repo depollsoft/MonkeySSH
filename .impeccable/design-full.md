@@ -252,8 +252,9 @@ glance-readers both get the message.
 **UI / Body Font:** Inter (with `system-ui, sans-serif` fallback)
 **Content / Mono Font:** JetBrains Mono — terminal, code, paths, fingerprints, snippet bodies.
 
-JetBrains Mono sets screen and panel titles, host names, paths and endpoints.
-Inter keeps longer labels, session names and explanatory text easy to read.
+JetBrains Mono sets screen and panel titles, paths and endpoints.
+Inter carries host names, window names and explanatory text. Keep row
+names at 14–15px and weight 400, with 500 for the owner and current window.
 In a request row, the title leads in Inter and the host, age and directory
 follow in compact mono.
 
@@ -273,8 +274,8 @@ follow in compact mono.
   file paths, fingerprints, snippet bodies, any literal machine text.
 
 ### Named Rules
-**The Mono-Display Rule.** Set route titles, panel headings and host names in mono.
-Keep body copy and long explanations in Inter.
+**The Mono-Display Rule.** Set route titles and panel headings in mono.
+Use regular Inter for host and window names.
 
 **The Casing Register Rule.** Use lowercase mono for panel and group headings.
 Full-screen route titles keep Title Case and proper nouns keep their brand case.
@@ -366,9 +367,14 @@ A card groups related work on Raised Slate or white with a 1px outline,
 - **Panel headers** pair a lowercase mono title and cursor with search and
   creation tools. Reduce secondary actions to icons or overflow as space
   narrows. Keep search and manual ordering in separate modes.
-- **Remote windows** use the same window name in the handle and the list.
-  Put an attention message or distinct pane context on the second line.
-  Keep the index, status and close action aligned as the user scans the list.
+- **Connections** keeps the host and endpoint visible while its windows scroll.
+  A hairline joins the preview and window list to that connection. Show one
+  MonkeyMux workspace per host under its newest live attachment. Each SSH
+  connection retains its own preview and menu.
+- **Remote windows** keep the switcher’s order and pinned section. Activity
+  changes update status in place. Urgent requests also appear in the waiting
+  section. Give the window name up to two lines, then show status with the
+  provider and path. Keep the index, icon and close action in stable columns.
 - **App bars and tabs** use a flat scaffold-colored bar and left-aligned mono
   title. Selected tabs use the adjusted accent for both text and the
   label-width indicator. Other tabs use Muted Steel.
@@ -468,7 +474,7 @@ rows. Serious where it counts; a wink where it doesn't.
   bottom nav) with ≥44px touch targets.
 - **Do** give every animation a `prefers-reduced-motion` fallback and keep
   transitions quick and quiet (≤150ms, ease-out).
-- **Do** set screen titles and host names in mono and explanations in Inter
+- **Do** set panel titles in mono and host and window names in Inter
   (The Mono-Display Rule).
 - **Do** use one cursor block ▮ per context.
 - **Do** let empty states, first-run, the about screen, and an optional MOTD

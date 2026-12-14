@@ -44,6 +44,7 @@ import 'acp_session_presentation.dart';
 import 'agent_tool_icon.dart';
 import 'ai_session_picker.dart';
 import 'keyboard_list_navigation.dart';
+import 'mux_window_label.dart';
 import 'mux_window_layout_controls.dart';
 import 'premium_badge.dart';
 import 'terminal_overlay_focus.dart';
@@ -56,8 +57,9 @@ export 'tmux_window_policy.dart';
 const _tmuxNavigatorDenseVisualDensity = VisualDensity(vertical: -2);
 const _tmuxNavigatorTilePadding = EdgeInsets.symmetric(horizontal: 16);
 const _tmuxNavigatorGroupTilePadding = EdgeInsets.only(left: 16, right: 16);
-const _tmuxNavigatorMaxHeightFactor = 0.48;
-const _tmuxNavigatorMaxHeightCap = 440.0;
+// Give four two-line windows and New window room on a short display.
+const _tmuxNavigatorMaxHeightFactor = 0.67;
+const _tmuxNavigatorMaxHeightCap = 560.0;
 const _tmuxToolPickerMaxHeightFactor = 0.36;
 const _tmuxToolPickerMaxHeightCap = 320.0;
 
@@ -1672,12 +1674,10 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
 
     final theme = Theme.of(context);
     final screenHeight = MediaQuery.sizeOf(context).height;
-    final maxSheetHeight = _arranging
-        ? math.min<double>(screenHeight * 0.62, 520)
-        : math.min(
-            screenHeight * _tmuxNavigatorMaxHeightFactor,
-            _tmuxNavigatorMaxHeightCap,
-          );
+    final maxSheetHeight = math.min(
+      screenHeight * _tmuxNavigatorMaxHeightFactor,
+      _tmuxNavigatorMaxHeightCap,
+    );
 
     final windows = _windows ?? const <TmuxWindow>[];
     final showArrangeAction =
@@ -2547,6 +2547,32 @@ Future<Map<(String, String), String>> loadRecentNativeWindowTitles(
   }
 }
 
+// The badge already names routine ready, running and waiting states. Keep
+// distinctive details such as read-only, scheduled work and cancellation.
+String _nativeWindowDetail(
+  AcpSessionState session, {
+  required bool includeProvider,
+}) {
+  final snapshot = AcpActivitySnapshot.fromSession(session);
+  final hasExtraDetail =
+      snapshot.status == AcpConnectionStatus.ready &&
+      !snapshot.needsInput &&
+      switch (snapshot.promptStatus) {
+        AcpPromptStatus.sending || AcpPromptStatus.cancelling => true,
+        AcpPromptStatus.idle =>
+          !snapshot.activeWork && session.backgroundWork.watches.isNotEmpty,
+        AcpPromptStatus.streaming => false,
+      };
+  return [
+    if (includeProvider) session.providerLabel,
+    acpCwdSummary(session.cwd),
+    if (session.remoteWriter != null)
+      acpSessionActivityDisplay(session).label
+    else if (hasExtraDetail)
+      acpActivitySnapshotDisplay(snapshot).label,
+  ].join(' · ');
+}
+
 /// The identity, activity and text rendered by either expanded window list.
 class MuxWindowPresentation {
   /// Projects a server window, optionally substituting store screenshot text.
@@ -2572,7 +2598,7 @@ class MuxWindowPresentation {
            ? null
            : session == null
            ? window.listSubtitle
-           : '${session.providerLabel} · ${acpCwdSummary(session.cwd)} · ${acpSessionActivityDisplay(session).label}',
+           : _nativeWindowDetail(session, includeProvider: true),
        progress = !showProgress
            ? null
            : session == null
@@ -2587,8 +2613,10 @@ class MuxWindowPresentation {
     bool includeProvider = false,
   }) : window = null,
        title = acpSessionDisplayTitle(session),
-       subtitle =
-           '${includeProvider ? '${session.providerLabel} · ' : ''}${acpCwdSummary(session.cwd)} · ${acpSessionActivityDisplay(session).label}',
+       subtitle = _nativeWindowDetail(
+         session,
+         includeProvider: includeProvider,
+       ),
        progress = acpActivityTerminalProgress(
          acpSessionActivityDisplay(session),
        );
@@ -2649,7 +2677,7 @@ double muxNavigatorMinTouchTarget(TargetPlatform platform) =>
       _ => kMinInteractiveDimension,
     };
 
-/// Shared expanded row, with the bar's smaller spacing and touch controls.
+/// Shared window row for the bar, sheet and sidebar.
 class MuxWindowRow extends StatefulWidget {
   /// Creates a window row; parents retain navigation and close ownership.
   const MuxWindowRow({
@@ -2686,11 +2714,10 @@ class MuxWindowRow extends StatefulWidget {
   /// Runs the parent's confirmation and close action.
   final VoidCallback onClose;
 
-  /// Uses the compact persistent-bar layout.
+  /// Uses the persistent bar's leading inset and window number size.
   final bool inBar;
 
-  /// Gives the row and its close button full-size touch targets, for a
-  /// navigator that fills a page of its own rather than a compact bar.
+  /// Adds space when the navigator fills a page of its own.
   final bool comfortable;
 
   /// Whether the row takes keyboard focus when its scope has none.
@@ -2864,7 +2891,6 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
     final fill = p.isActive
         ? scheme.primaryContainer
         : scheme.surfaceContainerHighest;
-    final titleColor = legibleColor(scheme.onSurface, background: fill);
     final arrangeControlSize = minTouchTarget;
     final showContextMenu =
         !orphan &&
@@ -2873,12 +2899,6 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
             widget.promoteEligibility.showAction ||
             widget.demoteEligibility.showAction);
 
-    // Sidebar drags, short split panes and accessibility fonts can leave
-    // no room for the title between the status and the close target.
-    final twoLines =
-        !widget.arranging &&
-        constraints.maxWidth <
-            292 * MediaQuery.textScalerOf(context).scale(14) / 14;
     final status = p.isNative
         ? AcpMuxWindowStatusBadge(
             session: p.session,
@@ -2957,28 +2977,21 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
         );
       }
     } else {
-      trailing = Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          if (!twoLines)
-            Padding(padding: const EdgeInsets.only(right: 6), child: status),
-          IconButton(
-            icon: const Icon(Icons.close, size: 17),
-            color: legibleColor(
-              secondaryColor,
-              background: fill,
-              minimumContrast: 3,
-            ),
-            visualDensity: VisualDensity.standard,
-            constraints: BoxConstraints.tightFor(
-              width: minTouchTarget,
-              height: minTouchTarget,
-            ),
-            padding: EdgeInsets.zero,
-            tooltip: 'Close window',
-            onPressed: widget.onClose,
-          ),
-        ],
+      trailing = IconButton(
+        icon: const Icon(Icons.close, size: 17),
+        color: legibleColor(
+          secondaryColor,
+          background: fill,
+          minimumContrast: 3,
+        ),
+        visualDensity: VisualDensity.standard,
+        constraints: BoxConstraints.tightFor(
+          width: minTouchTarget,
+          height: minTouchTarget,
+        ),
+        padding: EdgeInsets.zero,
+        tooltip: 'Close window',
+        onPressed: widget.onClose,
       );
     }
 
@@ -2992,10 +3005,20 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
         ),
         focusNode: rowOwnsFocusNode ? null : _tileFocusNode,
         autofocus: !rowOwnsFocusNode && widget.autofocus,
-        dense: true,
         visualDensity: VisualDensity.standard,
-        minVerticalPadding: widget.comfortable ? 6 : 3,
-        minTileHeight: minTouchTarget,
+        // In Arrange the pin and drag targets replace the status. Keep
+        // enough adjacent rows visible to drag between them on a phone.
+        minVerticalPadding: widget.arranging
+            ? 4
+            : widget.comfortable
+            ? 12
+            : 10,
+        minTileHeight: widget.arranging
+            ? 56
+            : widget.comfortable
+            ? 76
+            : 72,
+        titleAlignment: ListTileTitleAlignment.center,
         selected: p.isActive,
         selectedTileColor: scheme.primaryContainer,
         contentPadding: EdgeInsets.only(left: widget.inBar ? 12 : 16, right: 4),
@@ -3005,30 +3028,18 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
         shape: orphan
             ? null
             : RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-        leading: Container(
+        leading: MuxWindowNumber(
           key: orphan ? ValueKey('$prefix-number-slot-$identity') : null,
-          width: numberSize,
-          height: numberSize,
-          decoration: BoxDecoration(
-            color: !orphan && p.isActive ? theme.colorScheme.primary : surface,
-            borderRadius: BorderRadius.circular(6),
-          ),
-          alignment: Alignment.center,
-          child: Text(
-            '${p.index}',
-            style:
-                (widget.inBar && !orphan
-                        ? theme.textTheme.labelSmall
-                        : theme.textTheme.labelMedium)
-                    ?.copyWith(
-                      color: !orphan && p.isActive
-                          ? theme.colorScheme.onPrimary
-                          : widget.inBar && orphan
-                          ? iconColor
-                          : secondaryColor,
-                      fontWeight: FontWeight.bold,
-                    ),
-          ),
+          index: p.index,
+          minimumSize: numberSize,
+          background: !orphan && p.isActive
+              ? theme.colorScheme.primary
+              : surface,
+          foreground: !orphan && p.isActive
+              ? theme.colorScheme.onPrimary
+              : widget.inBar && orphan
+              ? iconColor
+              : secondaryColor,
         ),
         title: Row(
           children: [
@@ -3043,78 +3054,34 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
               icon,
             const SizedBox(width: 8),
             Expanded(
-              child: Row(
-                children: [
-                  Flexible(
-                    child: Text(
-                      p.title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.bodyMedium?.copyWith(
-                        fontSize: 15,
-                        color: titleColor,
-                        fontWeight: p.isActive
-                            ? FontWeight.w600
-                            : FontWeight.w500,
+              child: MuxWindowLabel(
+                title: p.title,
+                subtitle: p.subtitle,
+                subtitleKey: !widget.inBar
+                    ? ValueKey('$prefix-subtitle-$identity')
+                    : null,
+                pinned: !widget.arranging && p.isPinned,
+                pinKey: p.window == null
+                    ? null
+                    : ValueKey('$prefix-pin-indicator-${p.window!.stableKey}'),
+                active: p.isActive,
+                background: fill,
+                status: widget.arranging ? null : status,
+                progress: p.progress == null
+                    ? null
+                    : MuxWindowProgressIndicator(
+                        key: ValueKey(progressKey),
+                        progress: p.progress!,
+                        semanticsWindowLabel: orphan
+                            ? 'Native agent window: ${p.title}'
+                            : p.isActive
+                            ? null
+                            : '${widget.inBar ? 'MonkeyMux' : 'Terminal'} window ${p.index}: ${p.title}',
                       ),
-                    ),
-                  ),
-                  if (!widget.arranging && p.isPinned) ...[
-                    const SizedBox(width: 5),
-                    Icon(
-                      Icons.push_pin,
-                      key: ValueKey(
-                        '$prefix-pin-indicator-${p.window!.stableKey}',
-                      ),
-                      size: 12,
-                      color: secondaryColor,
-                      semanticLabel: 'Pinned',
-                    ),
-                  ],
-                ],
               ),
             ),
           ],
         ),
-        subtitle: p.subtitle == null && p.progress == null && !twoLines
-            ? null
-            : Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  if (p.subtitle != null)
-                    Text(
-                      p.subtitle!,
-                      key: !widget.inBar
-                          ? ValueKey('$prefix-subtitle-$identity')
-                          : null,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        color: p.isActive
-                            ? legibleColor(secondaryColor, background: fill)
-                            : secondaryColor,
-                      ),
-                    ),
-                  if (twoLines)
-                    Padding(
-                      padding: const EdgeInsets.only(top: 3),
-                      child: status,
-                    ),
-                  if (p.progress != null) ...[
-                    if (p.subtitle != null) const SizedBox(height: 3),
-                    MuxWindowProgressIndicator(
-                      key: ValueKey(progressKey),
-                      progress: p.progress!,
-                      semanticsWindowLabel: orphan
-                          ? 'Native agent window: ${p.title}'
-                          : p.isActive
-                          ? null
-                          : '${widget.inBar ? 'MonkeyMux' : 'Terminal'} window ${p.index}: ${p.title}',
-                    ),
-                  ],
-                ],
-              ),
         trailing: trailing,
         onTap: widget.arranging ? null : widget.onTap,
         onLongPress: showContextMenu

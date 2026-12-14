@@ -640,6 +640,44 @@ void registerWidgetConnectionPreviewSnippetTests() {
       },
     );
 
+    testWidgets(
+      'a large text preview shows the last full line including the prompt',
+      (tester) async {
+        final preview = '${previewLines(12)}\nready>';
+        await tester.pumpWidget(
+          MaterialApp(
+            home: MediaQuery(
+              data: const MediaQueryData(textScaler: TextScaler.linear(2)),
+              child: Scaffold(
+                body: ConnectionPreviewStack(
+                  entries: [
+                    ConnectionPreviewStackEntry(
+                      title: 'Connection #1',
+                      body: preview,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+        final text = find.textContaining('ready>');
+        final label = tester.widget<Text>(text);
+        expect(label.data, endsWith('ready>'));
+        expect(label.data!.split('\n').length, lessThan(13));
+        final bounds = tester.getRect(text);
+        final paragraph = tester.renderObject<RenderParagraph>(text);
+        final boxes = paragraph.getBoxesForSelection(
+          TextSelection(
+            baseOffset: label.data!.length - 1,
+            extentOffset: label.data!.length,
+          ),
+        );
+        expect(boxes.last.bottom, lessThanOrEqualTo(bounds.height + .5));
+        expect(tester.takeException(), isNull);
+      },
+    );
+
     testWidgets('sizes stack previews to rendered rows', (tester) async {
       final preview = previewLines(6);
 

@@ -4256,7 +4256,7 @@ void main() {
         matching: find.byType(ConnectionPreviewStack),
       );
       final beforeA = tester.widget<ConnectionPreviewStack>(previewA);
-      final list = find.ancestor(of: previewA, matching: find.byType(ListView));
+      final list = find.byKey(const PageStorageKey('home-connections'));
       final beforeList = tab == HomeScreenTab.connections
           ? tester.widget(list)
           : null;

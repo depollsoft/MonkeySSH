@@ -14108,9 +14108,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
                             _host?.label ?? 'Terminal',
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
-                            style: FluttyTheme.displayMono(
-                              fontSize: 16,
-                              color: theme.colorScheme.onSurface,
+                            style: FluttyTheme.itemTitle(
+                              theme,
+                              selected: true,
+                              fontSize: 15,
                             ),
                           ),
                         ),

@@ -66,16 +66,18 @@ class _Sessions extends ActiveSessionsNotifier {
       connectionId: connectionId,
       hostId: session.hostId,
       state: SshConnectionState.connected,
-      createdAt: DateTime(2026),
+      createdAt: DateTime(2026, 1, 1, 0, connectionId),
       config: session.config,
       remoteMuxBackend: RemoteMuxBackend.monkeyMux,
       remoteMuxSessionName: session.remoteMuxSessionName,
     );
   }
 
+  void drop(int id) => state = {...state}..remove(id);
+
   @override
   List<ActiveConnection> getActiveConnections() => [
-    for (final session in sessions) getActiveConnection(session.connectionId)!,
+    for (final session in sessions) ?getActiveConnection(session.connectionId),
   ];
 }
 
@@ -158,8 +160,8 @@ void registerWidgetHomeScreenAttentionTests() {
     late Map<int, List<TmuxWindow>> windows;
     var hostBPending = 0;
     var listCalls = 0;
-    // Host 2 has two MonkeyMux workspaces; its waiting bridge lives in the
-    // second, which is not the connection the poller happens to use.
+    // The host poller uses the first SSH connection. Its newest attachment
+    // carries the live window list, including the bridge with pending work.
     final sessions = [
       _session(7, 1),
       _session(8, 2),
@@ -291,6 +293,45 @@ void registerWidgetHomeScreenAttentionTests() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 100));
     }
+
+    testWidgets(
+      'one MonkeyMux workspace per host, with all SSH rows still available',
+      (tester) async {
+        await pumpHome(tester);
+        expect(find.text('Alpha'), findsOneWidget);
+        expect(find.text('Beta'), findsNWidgets(2));
+        expect(find.byKey(const ValueKey('tmux-badge-7')), findsOneWidget);
+        expect(find.byKey(const ValueKey('tmux-badge-8')), findsNothing);
+        expect(find.byKey(const ValueKey('tmux-badge-9')), findsOneWidget);
+        expect(find.text('side · 2 windows'), findsOneWidget);
+        await tester.tap(find.text('Beta').first);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(opened.single, '/terminal/2?connectionId=8');
+      },
+    );
+
+    testWidgets(
+      'the window list follows the remaining connection after disconnect',
+      (tester) async {
+        await pumpHome(tester);
+        const older = ValueKey('tmux-badge-8');
+        const newer = ValueKey('tmux-badge-9');
+        expect(find.byKey(older), findsNothing);
+        expect(find.byKey(newer), findsOneWidget);
+        final container = ProviderScope.containerOf(
+          tester.element(find.byType(HomeScreen)),
+        );
+        (container.read(activeSessionsProvider.notifier) as _Sessions).drop(9);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(find.byKey(newer), findsNothing);
+        expect(find.byKey(older), findsOneWidget);
+        expect(find.text('Beta'), findsOneWidget);
+        expect(find.text('$_workspace · 1 window'), findsNWidgets(2));
+        expect(tester.takeException(), isNull);
+      },
+    );
 
     testWidgets(
       'a request on another host reaches the top within one poll and opens '
@@ -440,6 +481,100 @@ void registerWidgetHomeScreenAttentionTests() {
       },
     );
 
+    testWidgets(
+      'the parent stays visible through a long window list and yields to the next connection',
+      (tester) async {
+        windows[7] = [
+          for (var i = 0; i < 18; i++)
+            TmuxWindow(
+              index: i,
+              id: '@win-$i',
+              name: 'Task $i',
+              isActive: i == 1,
+              flags: i == 9 ? '#' : null,
+              idleSeconds: 300 - i,
+            ),
+        ];
+        await pumpHome(tester);
+        tester.view.physicalSize = const Size(1170, 2202);
+        await tester.pump();
+        await tester.tap(find.text('$_workspace · 18 windows'));
+        await tester.pump();
+        final host = find.text('Alpha');
+        final headerY = tester.getTopLeft(host).dy;
+        final start = tester.getTopLeft(find.text('Task 0')).dy;
+        expect(
+          tester.getTopLeft(find.text('Task 1')).dy - start,
+          greaterThanOrEqualTo(64),
+        );
+        expect(tester.getTopLeft(find.text('Task 9')).dy, greaterThan(start));
+        final list = find.byKey(const PageStorageKey('home-connections'));
+        final scroll =
+            tester
+                .state<ScrollableState>(
+                  find
+                      .descendant(of: list, matching: find.byType(Scrollable))
+                      .first,
+                )
+                .position
+              ..jumpTo(480);
+        await tester.pump();
+        expect(host.hitTestable(), findsOneWidget);
+        expect(tester.getTopLeft(host).dy, closeTo(headerY, 1));
+        expect(find.text('Task 0').hitTestable(), findsNothing);
+        expect(find.text('Task 9').hitTestable(), findsOneWidget);
+        scroll.jumpTo(scroll.maxScrollExtent);
+        await tester.pump();
+        expect(find.text('Beta').hitTestable(), findsWidgets);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'keyboard traversal keeps focused windows below the pinned owner',
+      (tester) async {
+        windows[7] = [
+          for (var i = 0; i < 15; i++)
+            TmuxWindow(index: i, name: 'Task $i', isActive: i == 0),
+        ];
+        await pumpHome(tester);
+        tester.view.physicalSize = const Size(1170, 2100);
+        await tester.pump();
+        await tester.tap(find.text('$_workspace · 15 windows'));
+        await tester.pump();
+        Focus.of(tester.element(find.text('Task 0'))).requestFocus();
+        await tester.pump();
+        Future<void> move(LogicalKeyboardKey key, int target) async {
+          await tester.sendKeyEvent(key);
+          await tester.pumpAndSettle();
+          final row = find.text('Task $target');
+          expect(
+            Focus.of(tester.element(row)).hasFocus,
+            isTrue,
+            reason: 'Task $target',
+          );
+          expect(row.hitTestable(), findsOneWidget);
+          expect(
+            tester.getTopLeft(row).dy,
+            greaterThanOrEqualTo(
+              tester
+                  .getBottomLeft(
+                    find.byKey(const ValueKey('connection-header-7')),
+                  )
+                  .dy,
+            ),
+          );
+        }
+
+        for (var i = 1; i <= 10; i++) {
+          await move(LogicalKeyboardKey.arrowDown, i);
+        }
+        for (var i = 9; i >= 0; i--) {
+          await move(LogicalKeyboardKey.arrowUp, i);
+        }
+      },
+    );
+
     testWidgets('polling stops while a terminal covers Connections', (
       tester,
     ) async {
@@ -545,26 +680,26 @@ void registerWidgetHomeScreenAttentionTests() {
     testWidgets(
       'tapping an unbound native ACP row omits the card connection and workspace hints',
       (tester) async {
-        // Host 2 has connection 8 (mmux, no native window) and connection 9
-        // (side, owning bridge-b). Under connection 8's card, bridge-b is
-        // unbound (serverWindow == null) and must not pin connection 8.
-        final otherWorkspaceChat = fakeAcpSession(
+        // A tracked chat with no server window must not pin the representative
+        // connection when it opens.
+        windows[9] = const [_shell];
+        final unboundChat = fakeAcpSession(
           key: fakeAcpKey(
             hostId: 2,
             providerId: 'builtin:claude-code',
             bridgeId: 'bridge-b',
           ),
         );
-        manager.emit(AcpSessionManagerState(sessions: [otherWorkspaceChat]));
+        manager.emit(AcpSessionManagerState(sessions: [unboundChat]));
         await pumpHome(tester);
 
-        await tester.tap(find.text('$_workspace · 2 windows').first);
+        await tester.tap(find.text('side · 2 windows'));
         await tester.pump();
         await tester.tap(
           find
               .byKey(
                 ValueKey(
-                  'connection-native-acp-window-${otherWorkspaceChat.key.value}',
+                  'connection-native-acp-window-${unboundChat.key.value}',
                 ),
               )
               .first,
@@ -575,9 +710,9 @@ void registerWidgetHomeScreenAttentionTests() {
         final location = Uri.parse(opened.single);
         expect(location.path, '/terminal/2');
         expect(location.queryParameters, {
-          'p': otherWorkspaceChat.key.providerId,
+          'p': unboundChat.key.providerId,
           'b': 'bridge-b',
-          's': otherWorkspaceChat.key.acpSessionId,
+          's': unboundChat.key.acpSessionId,
         });
       },
     );

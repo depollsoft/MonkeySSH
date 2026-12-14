@@ -394,9 +394,8 @@ AcpStatusDisplay _muxStatusSnapshotDisplay(AcpActivitySnapshot snapshot) {
   if (snapshot.status != AcpConnectionStatus.ready) {
     return acpStatusDisplay(snapshot.status);
   }
-  // Red like a terminal program that reports it is blocked on the user, and
-  // like the Connections tab; amber stays for a session waiting for its next
-  // prompt.
+  // Reserve waiting for an actionable request. A ready agent with no work
+  // has the same neutral idle state as on Connections.
   if (snapshot.needsInput) {
     return const AcpStatusDisplay(
       label: 'waiting',
@@ -407,9 +406,9 @@ AcpStatusDisplay _muxStatusSnapshotDisplay(AcpActivitySnapshot snapshot) {
   }
   return switch (snapshot.promptStatus) {
     AcpPromptStatus.idle when !snapshot.activeWork => const AcpStatusDisplay(
-      label: 'waiting',
-      icon: Icons.hourglass_bottom,
-      tone: AcpStatusTone.warning,
+      label: 'idle',
+      icon: Icons.circle_outlined,
+      tone: AcpStatusTone.neutral,
       isReady: true,
     ),
     AcpPromptStatus.idle ||

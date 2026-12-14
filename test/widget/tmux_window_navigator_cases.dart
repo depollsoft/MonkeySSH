@@ -393,7 +393,101 @@ void registerTmuxWindowNavigatorTests() {
       expect(find.text('confirmed 1'), findsOneWidget);
     });
 
-    testWidgets('native mux badges show waiting and running', (tester) async {
+    testWidgets('a narrow window row reserves the title line for its name', (
+      tester,
+    ) async {
+      final session = fakeAcpSession(
+        title: 'Restore the previous workspace after reconnecting',
+        promptStatus: AcpPromptStatus.streaming,
+      );
+      final row = MuxWindowRow(
+        inBar: true,
+        presentation: MuxWindowPresentation.session(
+          session,
+          index: 12,
+          isActive: true,
+          includeProvider: true,
+        ),
+        onTap: () {},
+        onClose: () {},
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Align(
+              alignment: Alignment.topLeft,
+              child: SizedBox(width: 390, child: row),
+            ),
+          ),
+        ),
+      );
+      final title = find.text(
+        'Restore the previous workspace after reconnecting',
+      );
+      expect(
+        tester.getSize(find.byType(MuxWindowRow)).height,
+        greaterThanOrEqualTo(68),
+      );
+      expect(
+        tester.getTopLeft(find.text('running')).dy,
+        greaterThanOrEqualTo(tester.getBottomLeft(title).dy),
+      );
+      expect(tester.getSize(title).width, greaterThan(235));
+      expect(
+        tester.getSize(findTooltip('Close window')).shortestSide,
+        greaterThanOrEqualTo(48),
+      );
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('two-digit indices stay whole at large text sizes', (
+      tester,
+    ) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: MediaQuery(
+            data: const MediaQueryData(
+              size: Size(320, 640),
+              textScaler: TextScaler.linear(2),
+            ),
+            child: Scaffold(
+              body: Align(
+                alignment: Alignment.topLeft,
+                child: SizedBox(
+                  width: 320,
+                  child: MuxWindowRow(
+                    inBar: true,
+                    presentation: MuxWindowPresentation.session(
+                      fakeAcpSession(title: 'A longer session title'),
+                      index: 12,
+                      isActive: false,
+                      includeProvider: true,
+                    ),
+                    onTap: () {},
+                    onClose: () {},
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      final digits = find.text('12');
+      final label = tester.widget<Text>(digits);
+      expect(label.softWrap, isFalse);
+      expect(label.maxLines, 1);
+      final slot = tester.getRect(
+        find.byKey(ValueKey('monkeymux-acp-number-slot-${fakeAcpKey().value}')),
+      );
+      final glyphs = tester.getRect(digits);
+      expect(slot.contains(glyphs.centerLeft), isTrue);
+      expect(slot.contains(glyphs.centerRight), isTrue);
+      expect(find.text('idle').hitTestable(), findsOneWidget);
+      expect(findTooltip('Close window').hitTestable(), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('native mux badges show idle and running', (tester) async {
       await tester.pumpWidget(
         MaterialApp(
           home: Scaffold(
@@ -415,10 +509,10 @@ void registerTmuxWindowNavigatorTests() {
       );
 
       expect(find.byType(MuxWindowStatusBadge), findsNWidgets(3));
-      expect(find.text('waiting'), findsOneWidget);
+      expect(find.text('idle'), findsOneWidget);
       expect(find.text('running'), findsOneWidget);
       expect(find.text('native'), findsOneWidget);
-      expect(find.byIcon(Icons.hourglass_bottom), findsOneWidget);
+      expect(find.byIcon(Icons.circle_outlined), findsOneWidget);
       expect(find.byIcon(Icons.play_arrow), findsOneWidget);
     });
 
@@ -4732,10 +4826,7 @@ void registerTmuxWindowNavigatorTests() {
         final nativeRow = find.byKey(
           ValueKey('native-acp-session-${key.value}'),
         );
-        expect(
-          find.text('Copilot CLI · …/monkeyssh · working'),
-          findsOneWidget,
-        );
+        expect(find.text('Copilot CLI · …/monkeyssh'), findsOneWidget);
         expect(
           find.descendant(of: nativeRow, matching: find.text('running')),
           findsOneWidget,
@@ -4757,7 +4848,7 @@ void registerTmuxWindowNavigatorTests() {
         );
         final scheme = Theme.of(tester.element(nativeRow)).colorScheme;
         final tile = tester.widget<ListTile>(nativeRow);
-        expect(tile.dense, isTrue);
+        expect(tile.minTileHeight, greaterThanOrEqualTo(68));
         expect(tile.visualDensity, VisualDensity.standard);
         final close = find.descendant(
           of: nativeRow,

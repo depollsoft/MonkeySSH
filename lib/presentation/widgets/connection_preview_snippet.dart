@@ -47,6 +47,7 @@ const _styledPreviewMaxFontSize = 18.0;
 const _previewLineHeight = 1.22;
 const _stackPreviewCardHeight = 198.0;
 const _stackPreviewMetadataHeight = 18.0;
+// 6px padding and 1px border above and below the measured content.
 const _stackPreviewCardVerticalPadding = 14.0;
 // 10px padding + 1px border on each side.
 const _stackPreviewCardHorizontalPadding = 22.0;
@@ -589,7 +590,7 @@ class _ConnectionPreviewStackCard extends StatelessWidget {
     final effectiveOpacity = opacity.clamp(0.7, 1).toDouble();
     final container = Container(
       height: height,
-      padding: const EdgeInsets.fromLTRB(10, 7, 10, 7),
+      padding: const EdgeInsets.fromLTRB(10, 6, 10, 6),
       decoration: BoxDecoration(
         color: backgroundColor,
         border: Border.all(color: borderColor),
@@ -604,7 +605,7 @@ class _ConnectionPreviewStackCard extends StatelessWidget {
             overflow: TextOverflow.ellipsis,
             style: theme.textTheme.labelSmall?.copyWith(
               color: textColor,
-              fontWeight: FontWeight.w700,
+              fontWeight: FontWeight.w500,
             ),
           ),
           const SizedBox(height: 3),
@@ -817,7 +818,7 @@ _StackCardLayout _measureStackPreviewCard({
   final textScaler = MediaQuery.textScalerOf(context);
   final theme = Theme.of(context);
   final titleHeight = _singleLineTextHeight(
-    style: theme.textTheme.labelSmall?.copyWith(fontWeight: FontWeight.w700),
+    style: theme.textTheme.labelSmall?.copyWith(fontWeight: FontWeight.w500),
     textDirection: textDirection,
     textScaler: textScaler,
   );
@@ -964,12 +965,34 @@ class _AdaptiveTerminalPreviewText extends StatelessWidget {
         constraints: constraints,
       );
 
+      final textStyle = style.copyWith(fontSize: fontSize);
+      final scaler = MediaQuery.textScalerOf(context);
+      var visible = text;
+      // At large text sizes prefer a tail of whole lines to a clipped final
+      // prompt. Do not scale the text back down against the user's preference.
+      if (constraints.hasBoundedHeight && scaler.scale(fontSize) > fontSize) {
+        final lineHeight = _singleLineTextHeight(
+          style: textStyle,
+          textDirection: Directionality.of(context),
+          textScaler: scaler,
+        );
+        if (lineHeight > 0) {
+          final count = (constraints.maxHeight / lineHeight).floor().clamp(
+            1,
+            maxLines,
+          );
+          final lines = text.split('\n');
+          if (lines.length > count) {
+            visible = lines.skip(lines.length - count).join('\n');
+          }
+        }
+      }
       return Text(
-        text,
+        visible,
         maxLines: maxLines,
         overflow: TextOverflow.clip,
         softWrap: false,
-        style: style.copyWith(fontSize: fontSize),
+        style: textStyle,
       );
     },
   );

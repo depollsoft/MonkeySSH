@@ -166,7 +166,7 @@ Rules:
 - The One Signal Rule. Give the primary action the solid accent.
 - The Layer-Not-Shadow Rule. Separate surfaces with tone and a 1px hairline.
 - The Status-Plus-Shape Rule. Red and Amber never carry meaning alone.
-- The Mono-Display Rule. Set route titles, panel headings and host names in mono.
+- The Mono-Display Rule. Set route titles and panel headings in mono. Use regular Inter for host and window names.
 - The Casing Register Rule. Use lowercase mono for panel and group headings.
 - The Machine-Voice Rule. Keep literal commands, paths and fingerprints in mono.
 - The Weight-Over-Size Rule. Emphasize with weight (600/700) before size.

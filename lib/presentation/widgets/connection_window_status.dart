@@ -1,4 +1,4 @@
-/// Attention-first ordering and status chips for a connection's window list.
+/// Window layout and status chips for a connection's window list.
 ///
 /// Native rows show state reported by the app or the host bridge. Terminal
 /// rows show what the program reported (OSC 7501 status, bell, notification
@@ -21,6 +21,7 @@ import '../../domain/models/connection_attention.dart';
 import '../../domain/models/monkeymux_acp_bridge.dart';
 import '../../domain/models/terminal_program_status.dart';
 import '../../domain/models/tmux_state.dart';
+import '../../domain/services/monkeymux_window_layout.dart';
 import '../../domain/services/ssh_service.dart';
 import '../providers/connection_attention_provider.dart';
 import 'acp_session_presentation.dart';
@@ -55,7 +56,7 @@ class ConnectionWindowEntry {
   /// Whether this row is a native agent window.
   final bool isNative;
 
-  /// Attention, activity and recency used to order the row.
+  /// Attention and activity metadata, independent of the window position.
   final AttentionSortKey sortKey;
 
   /// Most urgent attention reason, if any.
@@ -117,8 +118,8 @@ int _byCreation(AcpSessionState a, AcpSessionState b) {
   return created != 0 ? created : a.key.value.compareTo(b.key.value);
 }
 
-/// Merges server windows with tracked native sessions and orders them by
-/// attention, then recency, then window number.
+/// Matches the switcher's pinned and unpinned partitions in server order.
+/// Attention belongs in the status and waiting section, not the layout.
 ///
 /// Each native server window shows the session the terminal's window
 /// navigator binds to it, once. Sessions whose bridge has no server window
@@ -212,8 +213,9 @@ List<ConnectionWindowEntry> buildConnectionWindowEntries({
     );
   }
 
-  final entries = <ConnectionWindowEntry>[
-    for (final window in windows)
+  final partitions = partitionMuxWindows(windows);
+  return <ConnectionWindowEntry>[
+    for (final window in partitions.pinned.followedBy(partitions.unpinned))
       if (window.isNativeAcp)
         native(
           index: window.index,
@@ -254,33 +256,29 @@ List<ConnectionWindowEntry> buildConnectionWindowEntries({
         bridge: bridges[session.key.bridgeId],
       ),
   ];
-  return entries
-    ..sort((a, b) => compareAttentionSortKeys(a.sortKey, b.sortKey));
 }
 
 /// Attention inputs for one connection's window list.
 ///
 /// Reads bridge metadata and quota rings only while the list is on screen,
-/// and keeps the last values otherwise. Also re-sorts the list when an
-/// inferred "active" terminal row goes quiet, which no window event
-/// announces.
+/// and keeps the last values otherwise. Each status chip refreshes its own
+/// label. Only a change to the remote layout can move a window.
 ///
 /// Rows hold their order while the list is covered (a dialog or another
 /// route) and while a finger is on it ([holdOrderWhileTouched]), and for
 /// [connectionWindowOrderHold] after it lifts, so a tap lands on the row it
-/// aimed at; they re-sort once the list is free again.
+/// aimed at. Apply any remote move once the list is free again.
 class ConnectionAttentionInputs {
   /// Creates the inputs; [onResort] rebuilds the owning list.
   ConnectionAttentionInputs({required this.onResort});
 
-  /// Called when the order may have changed without a new window event.
+  /// Called to apply any remote move held back during a touch.
   final VoidCallback onResort;
 
   Map<String, MonkeyMuxAcpBridgeMetadata> _bridges =
       const <String, MonkeyMuxAcpBridgeMetadata>{};
   Set<(AgentLaunchTool, String?)> _lowQuota =
       const <(AgentLaunchTool, String?)>{};
-  Timer? _resort;
   List<String>? _order;
   final _touches = <int>{};
   Timer? _release;
@@ -325,9 +323,6 @@ class ConnectionAttentionInputs {
         ? holdConnectionWindowOrder(sorted, previous)
         : sorted;
     _order = [for (final entry in entries) entry.identity];
-    _resort?.cancel();
-    final wait = connectionWindowsNextResort(entries, now: reference);
-    _resort = wait == null ? null : Timer(wait, onResort);
     return entries;
   }
 
@@ -354,39 +349,11 @@ class ConnectionAttentionInputs {
     });
   }
 
-  /// Cancels the pending re-sort and release.
+  /// Cancels a pending gesture release.
   void dispose() {
-    _resort?.cancel();
-    _resort = null;
     _release?.cancel();
     _release = null;
   }
-}
-
-/// When an inferred "active" row in [entries] goes quiet, so the list can
-/// re-sort at that moment rather than at the next window event.
-Duration? connectionWindowsNextResort(
-  List<ConnectionWindowEntry> entries, {
-  required DateTime now,
-}) {
-  Duration? soonest;
-  for (final entry in entries) {
-    final window = entry.window;
-    if (entry.isNative || window == null || entry.reason != null) continue;
-    // A reported status fixes the row; only inferred activity rolls over.
-    if (terminalWindowReportsOwnStatus(window)) continue;
-    if (terminalProgressIsRunning(window.activityProgress)) continue;
-    final epoch = window.lastActivityEpochSeconds;
-    if (epoch == null) continue;
-    final age = now.difference(
-      DateTime.fromMillisecondsSinceEpoch(epoch * 1000),
-    );
-    const quietAfter = Duration(seconds: terminalQuietAfterSeconds + 1);
-    if (age >= quietAfter) continue;
-    final wait = quietAfter - age;
-    if (soonest == null || wait < soonest) soonest = wait;
-  }
-  return soonest;
 }
 
 DateTime? _latest(Iterable<DateTime?> times) {
