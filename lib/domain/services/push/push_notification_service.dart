@@ -287,11 +287,7 @@ class _SshPushHostLink implements PushHostLink {
   int get connectionId => _session.connectionId;
 
   @override
-  NotificationEndpoint get endpoint => (
-    hostname: _session.config.hostname,
-    port: _session.config.port,
-    username: _session.config.username,
-  );
+  NotificationEndpoint get endpoint => _session.config.notificationEndpoint;
 
   @override
   int get hostId => _session.hostId;
@@ -441,6 +437,9 @@ class PushNotificationController extends Notifier<PushNotificationState> {
 
   PushDeviceSecrets? _secrets;
   final _registered = <_LinkKey, _Registration>{};
+  // Keep the scope of each acknowledged registration even after it loses
+  // registrant status. Retirement is only safe via that same live client.
+  final _enrollments = <_LinkKey, String>{};
   final _lastPresence = <_LinkKey, _Presence>{};
   final _unsupported = <_LinkKey, DateTime>{};
   Set<int> _registeredHostIds = <int>{};
@@ -1072,7 +1071,10 @@ class PushNotificationController extends Notifier<PushNotificationState> {
             .timeout(const Duration(seconds: 8));
         // A helper that refused it may share the machine with a newer one
         // that holds the registration, so only a removal counts.
-        if (result.ok) reached.add(link.hostId);
+        if (result.ok) {
+          reached.add(link.hostId);
+          _enrollments.remove(_keyOf(link));
+        }
       } on Object catch (error) {
         _log.debug(
           _diagnosticsCategory,
@@ -1087,10 +1089,14 @@ class PushNotificationController extends Notifier<PushNotificationState> {
     return reached;
   }
 
-  bool _enabledEndpoint(PushHostLink link, PushHostSettings? saved) =>
-      saved != null &&
-      saved.endpoint == link.endpoint &&
-      saved.prefs.pushWhenClosed &&
+  bool _matchesRoute(PushHostLink link, Map<int, PushHostSettings> saved) =>
+      link is _SshPushHostLink
+      ? link._session.config.matchesNotificationRoute(link.hostId, saved)
+      : saved[link.hostId]?.endpoint == link.endpoint;
+
+  bool _enabledEndpoint(PushHostLink link, Map<int, PushHostSettings> saved) =>
+      _matchesRoute(link, saved) &&
+      saved[link.hostId]!.prefs.pushWhenClosed &&
       !state.disabledHostIds.contains(link.hostId);
 
   /// Sends a test only through a current, registered connection.
@@ -1111,7 +1117,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
     if (all.isEmpty) return PushTestOutcome.noConnectedHost;
     if (settings == null) return PushTestOutcome.failed;
     final links = all
-        .where((link) => _enabledEndpoint(link, settings[link.hostId]))
+        .where((link) => _enabledEndpoint(link, settings))
         .toList();
     if (links.isEmpty) {
       return all.every(
@@ -1154,7 +1160,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
         if (!current() || latest == null) return PushTestOutcome.failed;
         final retry = _liveLink(key);
         if (retry == null ||
-            !_enabledEndpoint(retry, latest[retry.hostId]) ||
+            !_enabledEndpoint(retry, latest) ||
             !registered(retry)) {
           return PushTestOutcome.failed;
         }
@@ -1397,10 +1403,33 @@ class PushNotificationController extends Notifier<PushNotificationState> {
     }
   }
 
+  Future<void> _retireOldDestinations(Map<int, PushHostSettings> saved) async {
+    for (final key in _enrollments.keys.toList()) {
+      if (_disposed) return;
+      final link = _liveLink(key);
+      if (link == null || _matchesRoute(link, saved)) continue;
+      final entry = _enrollments[key];
+      if (entry == null) continue;
+      try {
+        final result = await link
+            .send(_unregisterCommand(entry))
+            .timeout(const Duration(seconds: 8));
+        if (result.ok) _enrollments.remove(key);
+      } on Object {
+        // Retry only while this same attachment is still open.
+      } finally {
+        // Aliases may address the same helper. A timeout can also mean the
+        // response was lost. Restore the current enrollment after removal.
+        _registered.removeWhere((k, _) => k.hostId == key.hostId);
+      }
+    }
+  }
+
   Future<Map<int, PushHostSettings>?> _sync() async {
     final links = _links();
     final liveKeys = {for (final link in links) _keyOf(link)};
     _registered.removeWhere((key, _) => !liveKeys.contains(key));
+    _enrollments.removeWhere((key, _) => !liveKeys.contains(key));
     _lastPresence.removeWhere((key, _) => !liveKeys.contains(key));
     final now = _now();
     _unsupported.removeWhere(
@@ -1468,6 +1497,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       // Cached settings can maintain presence, never authorize registration.
       _contextDirty = true;
     }
+    if (fresh != null) await _retireOldDestinations(fresh);
     final hostSettings =
         fresh ?? _lastHostSettings ?? const <int, PushHostSettings>{};
     final configuredSessions = {
@@ -1477,7 +1507,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
     // An open SSH session survives edits to the saved host. Filter before
     // choosing a registrant so a stale link can neither win nor be a fallback.
     final eligibleLinks = links
-        .where((link) => _enabledEndpoint(link, hostSettings[link.hostId]))
+        .where((link) => _enabledEndpoint(link, hostSettings))
         .toList();
     final registrants = pushRegistrantConnections(
       eligibleLinks.where((link) => !_unsupported.containsKey(_keyOf(link))),
@@ -1802,6 +1832,9 @@ class PushNotificationController extends Notifier<PushNotificationState> {
         'token_unregistered' => true,
         _ => false,
       };
+      if (result.ok && !stale) {
+        _enrollments[key] = _pendingEntry(secrets.deviceId!, hostRef);
+      }
       _log.info(
         _diagnosticsCategory,
         'host_register',
@@ -1840,7 +1873,9 @@ class PushNotificationController extends Notifier<PushNotificationState> {
         } on Object {
           // Queued below.
         }
-        if (!removed) {
+        if (removed) {
+          _enrollments.remove(key);
+        } else {
           // Retried from later syncs and attaches, like any opt-out.
           _pendingUnregister
               .putIfAbsent(key.hostId, () => <String>{})
@@ -2039,12 +2074,13 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       return null;
     }
     int? connectionId;
+    final obsolete = <int>{};
     for (final link in _links()) {
-      if (link.hostId == hostId &&
-          link.sessionName == event.sessionName &&
-          link.endpoint == saved[hostId]?.endpoint) {
-        connectionId = link.connectionId;
-        break;
+      if (link.hostId != hostId) continue;
+      if (!_matchesRoute(link, saved)) {
+        obsolete.add(link.connectionId);
+      } else if (link.sessionName == event.sessionName) {
+        connectionId ??= link.connectionId;
       }
     }
     return PushNavigationTarget(
@@ -2056,6 +2092,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       acpSessionRef: event.acpSessionRef,
       requestSequence: event.requestSequence,
       connectionId: connectionId,
+      obsoleteConnections: Set.unmodifiable(obsolete),
       alertCategories: event.alertCategories,
       timestamp: event.timestamp,
     );
@@ -2067,12 +2104,17 @@ class PushNotificationController extends Notifier<PushNotificationState> {
   /// raised it.
   bool shouldSuppressInForeground(PushNavigationTarget target) {
     if (target.kind == PushEventKind.test ||
-        target.kind == PushEventKind.clear) {
+        target.kind == PushEventKind.clear ||
+        !target.canViewOn(_viewedConnectionId)) {
       return false;
     }
     final links = _links();
     for (final link in links) {
-      if (link.hostId != target.hostId || !_isViewed(link, links)) continue;
+      if (link.hostId != target.hostId ||
+          !target.canViewOn(link.connectionId) ||
+          !_isViewed(link, links)) {
+        continue;
+      }
       if (!target.hasWindow) return true;
       if (link.sessionName != target.sessionName) continue;
       if (link.activeWindowId == target.windowId ||

@@ -31,7 +31,10 @@ class PushPageFocusNotifier extends Notifier<PushPageFocus?> {
 
   /// Gives the terminal that reported this page's focus first chance to
   /// handle a foreground notification without replacing the page.
-  bool tryOpen(PushNavigationTarget target) => _open?.call(target) ?? false;
+  bool tryOpen(PushNavigationTarget target) =>
+      _latest?.hostId == target.hostId &&
+      target.canViewOn(_latest?.connectionId) &&
+      (_open?.call(target) ?? false);
 
   /// A build can be followed by a newer window snapshot in the same frame.
   void report(

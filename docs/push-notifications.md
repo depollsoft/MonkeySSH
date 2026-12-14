@@ -724,9 +724,19 @@ The endpoint is `https://us-central1-monkeyssh.cloudfunctions.net/pushNotify`.
   FID never comes back with a new device key.
 - **Per host:** turning a saved host off takes effect for a sync already
   running, waits for it, then sends `push_unregister` with that host's
-  reference now, or on its next attach if it is not connected. Deleting a saved
-  host leaves its registration on the machine until it expires (30 days without
-  a refresh).
+  reference now, or on its next attach if it is not connected.
+- **Destination changes.** Editing the address, port, SSH account or jump
+  host rotates question grants for that host and any routes through it.
+  Renaming a host keeps its grant. The app checks each hop used by the live
+  connection against saved settings locally. A jump intentionally skipped on
+  Wi-Fi keeps its configured ID. These checks send no SSH settings to the
+  helper or relay.
+  When an edited or deleted destination still has its original live client,
+  the app retires that client's acknowledged registration using its device
+  and host reference. It retries only through that client and refreshes the
+  current registration in case both routes reach the same helper. If the
+  original client is gone, the old registration can remain on that machine
+  until it expires after 30 days without a refresh.
 - **Kinds per host:** each saved host stores which kinds it may raise (agent
   needs you, agent finished, window alerts, shell notifications) and whether
   it pushes while MonkeySSH is closed; they live on the host row and travel
@@ -740,7 +750,9 @@ The endpoint is `https://us-central1-monkeyssh.cloudfunctions.net/pushNotify`.
   can let an alert through twice.
 - **Tap:** decrypt `p`, map `hostRef` back to a host by recomputing the HMAC for
   each saved host, and open `/terminal/<hostId>` at that MonkeyMux workspace and
-  window. A live connection is reused only when it is attached to that
+  window. A terminal still connected to an obsolete destination cannot
+  consume or dismiss a push for the new destination. A live connection on
+  the current route is reused only when it is attached to that
   MonkeyMux workspace, or when it has no terminal yet (an earlier tap replaced
   the terminal that was opening it), see `resolveMuxSessionConnection`.
   Otherwise the terminal opens a new connection that attaches to the workspace,

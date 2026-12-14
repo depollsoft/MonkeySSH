@@ -152,11 +152,15 @@ class MonkeyMuxSessionWindowState {
   const MonkeyMuxSessionWindowState({
     required this.hostId,
     required this.sessionName,
+    this.connectionId,
     this.liveWindowIds,
     this.closedWindowIds = const <String>{},
     this.closedBridgeIds = const <String>{},
     this.maxTimestamp,
   });
+
+  /// The local source of a live update. Remote clear pushes have no client.
+  final int? connectionId;
 
   /// The saved host owning the MonkeyMux session.
   final int hostId;
@@ -984,7 +988,7 @@ class MonkeyMuxService
           }
         }
         _emitWindowClosed(
-          session.hostId,
+          session,
           sessionName,
           windowId: windowId,
           bridgeId: bridgeId,
@@ -1417,7 +1421,7 @@ class MonkeyMuxService
       _replaceCachedWindows(key, state.windows);
       if (closed != null) {
         _emitWindowClosed(
-          session.hostId,
+          session,
           sessionName,
           windowId: closed.id,
           bridgeId: closed.nativeAcpBridgeId,
@@ -1456,7 +1460,7 @@ class MonkeyMuxService
         'windowIndex': windowIndex,
     });
     _emitWindowClosed(
-      session.hostId,
+      session,
       sessionName,
       windowId: resolvedWindowId,
       bridgeId: resolvedBridgeId,
@@ -3434,6 +3438,7 @@ class MonkeyMuxService
         MonkeyMuxSessionWindowState(
           hostId: hostId,
           sessionName: key.sessionName,
+          connectionId: key.connectionId,
           liveWindowIds: liveIds,
           closedWindowIds: closedIds,
           closedBridgeIds: closedBridges,
@@ -3444,7 +3449,7 @@ class MonkeyMuxService
   }
 
   static void _emitWindowClosed(
-    int hostId,
+    SshSession session,
     String sessionName, {
     String? windowId,
     String? bridgeId,
@@ -3456,7 +3461,8 @@ class MonkeyMuxService
     if ((!hasWindow && !hasBridge) || _sessionWindowStates.isClosed) return;
     _sessionWindowStates.add(
       MonkeyMuxSessionWindowState(
-        hostId: hostId,
+        hostId: session.hostId,
+        connectionId: session.connectionId,
         sessionName: sessionName,
         closedWindowIds: hasWindow ? {trimmedWindow} : const <String>{},
         closedBridgeIds: hasBridge ? {trimmedBridge} : const <String>{},

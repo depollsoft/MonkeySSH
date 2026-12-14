@@ -331,9 +331,16 @@ class AgentAlertPreferences extends Notifier<AgentAlertOptions> {
 
   /// Rotate the affected host before changing its saved enrollment. A failed
   /// protected read cannot justify deleting consent for unrelated hosts.
-  Future<T> changeEnrollment<T>(int hostId, Future<T> Function() change) {
-    _invalidateEnrollment(hostId);
-    _changingHosts.update(hostId, (n) => n + 1, ifAbsent: () => 1);
+  Future<T> changeEnrollment<T>(
+    int hostId,
+    Future<T> Function() change, {
+    Iterable<int> dependentHosts = const [],
+  }) {
+    final affected = {hostId, ...dependentHosts};
+    for (final id in affected) {
+      _invalidateEnrollment(id);
+      _changingHosts.update(id, (n) => n + 1, ifAbsent: () => 1);
+    }
     return _writes.run(() async {
       try {
         final settings = ref.read(settingsServiceProvider);
@@ -342,26 +349,30 @@ class AgentAlertPreferences extends Notifier<AgentAlertOptions> {
           if (old.previews &&
               !_revoked &&
               !await _resetPending(settings, old)) {
-            final rotated = _rotate(old, {hostId});
+            final rotated = _rotate(old, affected);
             if (await _trySave(rotated)) {
               if (ref.mounted && !_revoked) state = rotated;
             } else {
-              await _deferRotation(settings, hostId);
+              await _deferRotation(settings, affected);
             }
           }
         } on MissingPluginException {
-          await _deferRotation(settings, hostId);
+          await _deferRotation(settings, affected);
         } on PlatformException {
-          await _deferRotation(settings, hostId);
+          await _deferRotation(settings, affected);
         }
-        await _clearVisible(hostId);
+        for (final id in affected) {
+          await _clearVisible(id);
+        }
         return await change();
       } finally {
-        _invalidateEnrollment(hostId);
-        if (_changingHosts[hostId] == 1) {
-          _changingHosts.remove(hostId);
-        } else {
-          _changingHosts[hostId] = _changingHosts[hostId]! - 1;
+        for (final id in affected) {
+          _invalidateEnrollment(id);
+          if (_changingHosts[id] == 1) {
+            _changingHosts.remove(id);
+          } else {
+            _changingHosts[id] = _changingHosts[id]! - 1;
+          }
         }
       }
     });
@@ -377,9 +388,12 @@ class AgentAlertPreferences extends Notifier<AgentAlertOptions> {
         }),
       );
 
-  Future<void> _deferRotation(SettingsService settings, int hostId) async {
+  Future<void> _deferRotation(
+    SettingsService settings,
+    Set<int> affected,
+  ) async {
     final hosts = await _pendingHosts(settings)
-      ..add(hostId);
+      ..addAll(affected);
     await settings.setString(
       SettingKeys.pushPreviewHostResets,
       jsonEncode(hosts.toList()),

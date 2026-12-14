@@ -467,6 +467,154 @@ void registerAppPushNotificationBridgeTests() {
       expect(find.text('home connections'), findsOneWidget);
     });
 
+    for (final kind in [
+      PushEventKind.alert,
+      PushEventKind.finished,
+      PushEventKind.input,
+    ]) {
+      for (final obsolete in [true, false]) {
+        testWidgets('stale focus check $kind obsolete=$obsolete', (
+          tester,
+        ) async {
+          final visible = PushNavigationTarget(
+            hostId: 4,
+            kind: kind,
+            sessionName: 'main',
+            windowId: '@3',
+            connectionId: 10,
+            obsoleteConnections: obsolete ? {20} : {},
+          );
+          final (gateway, _, router) = await _pump(tester, target: visible);
+          unawaited(router.push<void>('/terminal/4'));
+          await tester.pumpAndSettle();
+          final focus = ProviderScope.containerOf(
+            tester.element(find.byType(PushNotificationBridge)),
+          ).read(pushPageFocusProvider(router.state.pageKey).notifier);
+          const details = (
+            bridgeId: null,
+            acpSessionId: null,
+            hostId: 4,
+            connectionId: 20,
+            sessionName: 'main',
+            windowId: '@3',
+          );
+          focus.report(details);
+          await tester.pumpAndSettle();
+          gateway.messages.add(_message);
+          await tester.pumpAndSettle();
+          expect(
+            [
+              pushFocusShowsTarget(details, visible),
+              find.text(pushForegroundMessage(kind)).evaluate().isEmpty,
+            ],
+            [!obsolete, !obsolete],
+            reason: 'only a matching destination should suppress a notice',
+          );
+        });
+      }
+    }
+
+    for (final stale in [true, false]) {
+      testWidgets('in-place tap with only a stale connection: $stale', (
+        tester,
+      ) async {
+        final (gateway, _, router) = await _pump(
+          tester,
+          target: PushNavigationTarget(
+            hostId: 4,
+            kind: PushEventKind.input,
+            sessionName: 'main',
+            windowId: '@4',
+            connectionId: stale ? null : 20,
+            obsoleteConnections: stale ? {20} : {},
+          ),
+        );
+        unawaited(router.push<void>('/terminal/4'));
+        await tester.pumpAndSettle();
+        var handled = 0;
+        ProviderScope.containerOf(
+              tester.element(find.byType(PushNotificationBridge)),
+            )
+            .read(pushPageFocusProvider(router.state.pageKey).notifier)
+            .report(
+              (
+                hostId: 4,
+                connectionId: 20,
+                sessionName: 'main',
+                windowId: '@3',
+                bridgeId: null,
+                acpSessionId: null,
+              ),
+              onOpen: (_) {
+                handled++;
+                return true;
+              },
+            );
+        await tester.pumpAndSettle();
+        gateway.messages.add(_message);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Open'));
+        await tester.pumpAndSettle();
+        expect(handled, stale ? 0 : 1);
+        final query = router.state.uri.queryParameters;
+        expect(query['connectionId'], isNull);
+        expect(query['tmuxWindowId'], stale ? '@4' : null);
+      });
+    }
+
+    testWidgets('only current focus dismisses a delivered push and snackbar', (
+      tester,
+    ) async {
+      final windowStates =
+          StreamController<MonkeyMuxSessionWindowState>.broadcast();
+      addTearDown(windowStates.close);
+      final notifications = _ActivityNotifications()
+        ..delivered = [const DeliveredNotification.remote('key', 'sealed')];
+      addTearDown(notifications.dispose);
+      final (gateway, _, router) = await _pump(
+        tester,
+        notifications: notifications,
+        windowStates: windowStates.stream,
+        target: const PushNavigationTarget(
+          hostId: 4,
+          kind: PushEventKind.input,
+          sessionName: 'main',
+          windowId: '@4',
+          connectionId: 10,
+          obsoleteConnections: {20},
+        ),
+      );
+      unawaited(router.push<void>('/terminal/4'));
+      await tester.pumpAndSettle();
+      final focus = ProviderScope.containerOf(
+        tester.element(find.byType(PushNotificationBridge)),
+      ).read(pushPageFocusProvider(router.state.pageKey).notifier);
+      gateway.messages.add(_message);
+      await tester.pumpAndSettle();
+      windowStates.add(
+        const MonkeyMuxSessionWindowState(
+          hostId: 4,
+          sessionName: 'main',
+          connectionId: 20,
+          closedWindowIds: {'@4'},
+        ),
+      );
+      await tester.pumpAndSettle();
+      for (final id in [20, 10]) {
+        focus.report((
+          hostId: 4,
+          connectionId: id,
+          sessionName: 'main',
+          windowId: '@4',
+          bridgeId: null,
+          acpSessionId: null,
+        ));
+        await tester.pumpAndSettle();
+        expect(find.byType(SnackBar), id == 20 ? findsOneWidget : findsNothing);
+        expect(notifications.removed.length, id == 20 ? 0 : 1);
+      }
+    });
+
     testWidgets('a foreground push offers to open it', (tester) async {
       final (gateway, _, _) = await _pump(tester, target: target);
       gateway.messages.add(_message);

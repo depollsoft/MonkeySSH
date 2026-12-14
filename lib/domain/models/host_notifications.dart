@@ -3,7 +3,12 @@ import 'package:flutter/foundation.dart';
 import '../../data/database/database.dart';
 
 /// The remote account a live SSH connection actually reached.
-typedef NotificationEndpoint = ({String hostname, int port, String username});
+typedef NotificationEndpoint = ({
+  String hostname,
+  int port,
+  String username,
+  int? jumpHostId,
+});
 
 /// The destination and push preferences read together, without credentials.
 typedef HostNotificationSettings = ({

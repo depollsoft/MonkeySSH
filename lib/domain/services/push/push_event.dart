@@ -265,6 +265,7 @@ class PushNavigationTarget {
     this.acpSessionRef,
     this.requestSequence,
     this.connectionId,
+    this.obsoleteConnections = const {},
     this.alertCategories,
     this.timestamp,
   });
@@ -293,6 +294,15 @@ class PushNavigationTarget {
   /// An existing connection to reuse, when one is attached to that session.
   final int? connectionId;
 
+  /// Local connections to the previous destination of this host. Never
+  /// serialized. Another connection to the same destination is still valid.
+  final Set<int> obsoleteConnections;
+
+  /// A reused session and window ID alone cannot distinguish destinations.
+  bool canViewOn(int? id) =>
+      obsoleteConnections.isEmpty ||
+      (id != null && !obsoleteConnections.contains(id));
+
   /// For an `alert`, its categories when the host said; see
   /// [PushEvent.alertCategories].
   final Set<String>? alertCategories;
@@ -313,7 +323,8 @@ class PushNavigationTarget {
       other.bridgeId == bridgeId &&
       other.acpSessionRef == acpSessionRef &&
       other.requestSequence == requestSequence &&
-      other.connectionId == connectionId;
+      other.connectionId == connectionId &&
+      setEquals(other.obsoleteConnections, obsoleteConnections);
 
   @override
   int get hashCode => Object.hash(
@@ -325,5 +336,6 @@ class PushNavigationTarget {
     acpSessionRef,
     requestSequence,
     connectionId,
+    Object.hashAllUnordered(obsoleteConnections),
   );
 }

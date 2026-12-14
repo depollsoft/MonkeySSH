@@ -605,7 +605,12 @@ void registerDataRepositoriesDecryptCostCharacterizationTests() {
         expect(settings[id]?.sessionName, 'work');
         expect(
           settings[id]?.endpoint ==
-              (hostname: 'prod.example.com', port: 22, username: 'ops'),
+              (
+                hostname: 'prod.example.com',
+                port: 22,
+                username: 'ops',
+                jumpHostId: null,
+              ),
           isTrue,
         );
         expect(settings[id]?.prefs.agentFinished, isFalse);

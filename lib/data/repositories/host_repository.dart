@@ -26,8 +26,6 @@ class HostRepository {
 
   final AgentAlertPreferences? _alertPreferences;
   final AppDatabase _db;
-  Future<T> _withEnrollmentCheck<T>(int hostId, Future<T> Function() write) =>
-      _alertPreferences?.changeEnrollment(hostId, write) ?? write();
   final SecretEncryptionService _secretEncryptionService;
   final DiagnosticsLogService _diagnosticsLog;
   late final _decryptCache = PlaintextCache(_secretEncryptionService);
@@ -103,6 +101,7 @@ class HostRepository {
               _db.hosts.hostname,
               _db.hosts.port,
               _db.hosts.username,
+              _db.hosts.jumpHostId,
               _db.hosts.tmuxSessionName,
               _db.hosts.notifyAgentAttention,
               _db.hosts.notifyAgentFinished,
@@ -118,6 +117,7 @@ class HostRepository {
             hostname: row.read(_db.hosts.hostname)!,
             port: row.read(_db.hosts.port)!,
             username: row.read(_db.hosts.username)!,
+            jumpHostId: row.read(_db.hosts.jumpHostId),
           ),
           sessionName: switch (row.read(_db.hosts.tmuxSessionName)?.trim()) {
             final String name when name.isNotEmpty => name,
@@ -375,21 +375,53 @@ class HostRepository {
     )..where((h) => h.id.equals(host.id))).getSingleOrNull();
     if (previous == null) return false;
     Future<bool> write() => _update(host, previous.password, generation);
-    return _changesEnrollment(previous, host)
-        ? _withEnrollmentCheck(host.id, write)
-        : write();
+    return _withEnrollmentCheck(previous, host, write);
   }
 
   // A label or notes edit neither reads protected consent nor rotates a
-  // grant. Only changes to the actual recipient or its enrollment do.
-  bool _changesEnrollment(Host previous, Host host) =>
-      previous.hostname != host.hostname ||
-      previous.port != host.port ||
-      previous.username != host.username ||
-      previous.remoteMuxBackend != host.remoteMuxBackend ||
-      previous.tmuxSessionName != host.tmuxSessionName ||
-      previous.notifyAgentAttention != host.notifyAgentAttention ||
-      previous.pushWhenClosed != host.pushWhenClosed;
+  // grant. A change to the route also affects hosts reached via this gateway.
+  Future<T> _withEnrollmentCheck<T>(
+    Host previous,
+    Host host,
+    Future<T> Function() write,
+  ) {
+    if (previous.hostname != host.hostname ||
+        previous.port != host.port ||
+        previous.username != host.username ||
+        previous.jumpHostId != host.jumpHostId) {
+      return _changeRoute(host.id, write);
+    }
+    if (previous.remoteMuxBackend != host.remoteMuxBackend ||
+        previous.tmuxSessionName != host.tmuxSessionName ||
+        previous.notifyAgentAttention != host.notifyAgentAttention ||
+        previous.pushWhenClosed != host.pushWhenClosed) {
+      return _alertPreferences?.changeEnrollment(host.id, write) ?? write();
+    }
+    return write();
+  }
+
+  Future<T> _changeRoute<T>(int id, Future<T> Function() write) async {
+    final privacy = _alertPreferences;
+    if (privacy == null) return write();
+    final hosts = _db.hosts;
+    final rows =
+        await (_db.selectOnly(hosts)
+              ..addColumns([hosts.id, hosts.jumpHostId])
+              ..where(hosts.jumpHostId.isNotNull()))
+            .get();
+    final dependents = <int, List<int>>{};
+    for (final row in rows) {
+      final jumpId = row.read(hosts.jumpHostId)!;
+      dependents.putIfAbsent(jumpId, () => []).add(row.read(hosts.id)!);
+    }
+    final affected = <int>{};
+    final pending = [id];
+    while (pending.isNotEmpty) {
+      final hop = pending.removeLast();
+      if (affected.add(hop)) pending.addAll(dependents[hop] ?? const []);
+    }
+    return privacy.changeEnrollment(id, write, dependentHosts: affected);
+  }
 
   Future<bool> _update(
     Host host,
@@ -416,7 +448,10 @@ class HostRepository {
   }
 
   /// Delete a host.
-  Future<int> delete(int id) => _withEnrollmentCheck(id, () => _delete(id));
+  Future<int> delete(int id) {
+    _alertPreferences?.invalidateHost(id);
+    return _changeRoute(id, () => _delete(id));
+  }
 
   Future<int> _delete(int id) async {
     final host = await (_db.select(
@@ -460,6 +495,7 @@ class HostRepository {
     if (changes.hostname.present ||
         changes.port.present ||
         changes.username.present ||
+        changes.jumpHostId.present ||
         changes.remoteMuxBackend.present ||
         changes.pushWhenClosed.present ||
         changes.notifyAgentAttention.present ||
@@ -469,9 +505,11 @@ class HostRepository {
         _db.hosts,
       )..where((h) => h.id.equals(id))).getSingleOrNull();
       if (previous == null) return false;
-      if (_changesEnrollment(previous, previous.copyWithCompanion(changes))) {
-        return _withEnrollmentCheck(id, () => _updateFields(id, changes));
-      }
+      return _withEnrollmentCheck(
+        previous,
+        previous.copyWithCompanion(changes),
+        () => _updateFields(id, changes),
+      );
     }
     return _updateFields(id, changes);
   }

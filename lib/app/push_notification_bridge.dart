@@ -87,7 +87,8 @@ String pushForegroundMessage(PushEventKind kind) => switch (kind) {
 bool pushFocusShowsTarget(PushPageFocus focus, PushNavigationTarget target) {
   if (target.kind == PushEventKind.test ||
       target.kind == PushEventKind.clear ||
-      focus.hostId != target.hostId) {
+      focus.hostId != target.hostId ||
+      !target.canViewOn(focus.connectionId)) {
     return false;
   }
   // A chat covers its page's terminal, whose window the page still names.
@@ -143,7 +144,8 @@ bool pushClosedStateMatchesTarget(
 ) {
   if (target.kind == PushEventKind.test ||
       target.kind == PushEventKind.clear ||
-      target.hostId != state.hostId) {
+      target.hostId != state.hostId ||
+      (state.connectionId != null && !target.canViewOn(state.connectionId))) {
     return false;
   }
   if (state.maxTimestamp != null &&
@@ -503,6 +505,7 @@ class _PushNotificationBridgeState
         } else {
           _closedStates[i] = MonkeyMuxSessionWindowState(
             hostId: existing.hostId,
+            connectionId: existing.connectionId,
             sessionName: existing.sessionName,
             closedWindowIds: remainingClosed,
             closedBridgeIds: existing.closedBridgeIds,
@@ -515,6 +518,7 @@ class _PushNotificationBridgeState
     _closedStates.add(
       MonkeyMuxSessionWindowState(
         hostId: state.hostId,
+        connectionId: state.connectionId,
         sessionName: state.sessionName,
         closedWindowIds: state.closedWindowIds,
         closedBridgeIds: state.closedBridgeIds,
@@ -676,7 +680,10 @@ class _PushNotificationBridgeState
   ) {
     final focus = _viewedFocus();
     if (focus != null && target.kind != PushEventKind.test) {
-      if (focus.hostId != target.hostId) return false;
+      if (focus.hostId != target.hostId ||
+          !target.canViewOn(focus.connectionId)) {
+        return false;
+      }
       if (target.bridgeId != null ||
           (focus.bridgeId != null && target.kind != PushEventKind.alert)) {
         final chat = pushNativeChat(focus.bridgeId, focus.acpSessionId);
