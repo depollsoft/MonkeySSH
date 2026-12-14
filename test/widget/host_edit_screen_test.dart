@@ -1909,6 +1909,42 @@ void main() {
       },
     );
 
+    testWidgets(
+      'host actions stay in reach and address fields adapt without losing input',
+      (tester) async {
+        tester.view
+          ..physicalSize = const Size(412, 884)
+          ..devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+        await _pumpHostCreateScreen(tester);
+        await tester.binding.setSurfaceSize(null);
+        await tester.pump();
+        final host = find.byKey(const Key('host-hostname-field'));
+        final port = find.byKey(const Key('host-port-field'));
+        final save = find.byKey(const Key('host-save-button'));
+        expect(tester.getRect(host).top, tester.getRect(port).top);
+        expect(
+          tester.getRect(host).right,
+          lessThanOrEqualTo(tester.getRect(port).left),
+        );
+        await tester.enterText(host, 'build.example.org');
+        tester.view.viewInsets = const FakeViewPadding(bottom: 300);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+        expect(find.text('Test Connection').hitTestable(), findsOneWidget);
+        expect(save.hitTestable(), findsOneWidget);
+        expect(tester.getRect(save).bottom, lessThanOrEqualTo(584));
+        tester.view.physicalSize = const Size(320, 740);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+        expect(
+          tester.getRect(port).top,
+          greaterThanOrEqualTo(tester.getRect(host).bottom),
+        );
+        expect(find.text('build.example.org'), findsOneWidget);
+        expect(save.hitTestable(), findsOneWidget);
+      },
+    );
     testWidgets('explains launch behavior without plan-gating copy', (
       tester,
     ) async {
@@ -1916,7 +1952,7 @@ void main() {
 
       expect(
         find.text(
-          'Choose what MonkeySSH starts after SSH connects. MonkeyMux is recommended: windows survive reconnects, and it adds the window switcher, native agent chats, and alerts when MonkeySSH is closed. Agent, command, and snippet options start a workflow automatically.',
+          'Choose MonkeyMux to keep windows and agent chats across reconnects.',
         ),
         findsOneWidget,
       );
