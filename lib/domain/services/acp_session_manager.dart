@@ -9870,12 +9870,6 @@ class _SessionController {
         clock: _clock,
         toolCallDefaults: toolCallDefaults,
       );
-      if (sameChat()) {
-        ownTimeline.retainQuestionResponsesFrom(
-          _timelineBuilder,
-          history: lease,
-        );
-      }
       loadingTimeline = ownTimeline;
       _loadingTimelineBuilder = ownTimeline;
       _reseedActiveModelFromRemote = true;
@@ -9946,6 +9940,7 @@ class _SessionController {
               timeline.retainQuestionResponsesFrom(
                 ownTimeline,
                 history: lease,
+                replaySource: _timelineBuilder,
                 beforeReply: flush,
               );
             }
@@ -9955,7 +9950,17 @@ class _SessionController {
             if (absorbedCount > 0) _rootOutputRevision++;
           },
         );
-        if (historyLoad != null) _historyLoadLateWrites = [];
+        if (historyLoad != null) {
+          // The worker supplies the earlier transcript before our local
+          // writes. With direct replay we must wait for those messages.
+          if (sameChat()) {
+            ownTimeline.retainQuestionResponsesFrom(
+              _timelineBuilder,
+              history: lease,
+            );
+          }
+          _historyLoadLateWrites = [];
+        }
       }
       final replayIdleGap = !attachment.client.isV2 && historyLoad == null
           ? _manager._sessionLoadReplayIdleGap
@@ -10106,6 +10111,13 @@ class _SessionController {
           _state = _state.copyWith(childStates: hydratedStates);
         }
         _remoteToLocalUserMessageIds.clear();
+        if (historyLoad == null) {
+          replayed.retainQuestionResponsesFrom(
+            _timelineBuilder,
+            history: lease,
+            replaySource: _timelineBuilder,
+          );
+        }
         _timelineBuilder = replayed
           ..retainPendingToolCalls({
             for (final request in _pendingPermissionRequests)
@@ -11980,7 +11992,11 @@ class _SessionController {
       parentToolCallId: parentToolCallId,
     );
     // A worker takes the confirmed entry, never this single-use callback.
-    append(_loadingTimelineBuilder ?? _timelineBuilder);
+    if (position != null && _timelineBuilder.ownsQuestionPosition(position)) {
+      append(_timelineBuilder);
+    } else {
+      append(_loadingTimelineBuilder ?? _timelineBuilder);
+    }
     _update(
       (s) => s.copyWith(
         lastActivityAt: s.lastActivityAt.isAfter(sentAt)

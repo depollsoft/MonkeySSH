@@ -55,6 +55,8 @@ const _text = {'type': 'string', 'minLength': 2, 'maxLength': 12};
 
 class _Agent extends FakeAcpTransport
     implements AcpLiveResponseTransport, AcpDecodedTransport {
+  _Agent({super.onRequest});
+
   bool refuseWrite = false;
   bool holdReceipt = false;
   bool inlineReceipt = false;
@@ -109,6 +111,8 @@ class _PausedHistory implements AcpHistoryLoad {
   final resume = Completer<void>();
   bool running = true;
   bool empty = false;
+  bool direct = false;
+  bool surrounding = false;
   late AcpHistoryTimelineHandler deliver;
   Future<void>? _completion;
 
@@ -119,7 +123,18 @@ class _PausedHistory implements AcpHistoryLoad {
     started.complete();
     await resume.future;
     final history = AcpTimelineBuilder(recordTimestamps: false);
-    if (!empty) {
+    if (surrounding) {
+      for (final id in ['A', 'B']) {
+        history.apply(
+          AcpContentChunkUpdate(
+            kind: 'agent_message_chunk',
+            messageId: id,
+            content: AcpTextContent(id),
+          ),
+          createSnapshot: false,
+        );
+      }
+    } else if (!empty) {
       history.apply(
         const AcpContentChunkUpdate(
           kind: 'agent_message_chunk',
@@ -841,9 +856,29 @@ void main() {
         setUp(() async {
           other = key;
           allowSecondChat = true;
-          agent = _Agent()..holdReceipt = true;
           worker = _PausedHistory();
           history = worker;
+          agent = _Agent(
+            onRequest: (transport, id, method, params) {
+              if (!worker.direct || method != 'session/load') return false;
+              for (final text
+                  in worker.surrounding ? ['A', 'B'] : ['Earlier']) {
+                transport.notify('session/update', {
+                  'sessionId': params['sessionId'],
+                  'update': {
+                    'sessionUpdate': 'agent_message_chunk',
+                    if (worker.surrounding) 'messageId': text,
+                    'content': {'type': 'text', 'text': text},
+                  },
+                });
+              }
+              worker.started.complete();
+              worker._completion = worker.resume.future.then(
+                (_) => transport.reply(id, const {}),
+              );
+              return true;
+            },
+          )..holdReceipt = true;
           addTearDown(() {
             if (!worker.resume.isCompleted) worker.resume.complete();
           });
@@ -856,7 +891,7 @@ void main() {
             required toolCallDefaults,
             required onTimeline,
             required onChildSession,
-          }) => worker..deliver = onTimeline;
+          }) => worker.direct ? null : (worker..deliver = onTimeline);
           final joined = await manager.reconnectSession(
             hostId: 7,
             providerId: AcpBuiltinProviderIds.codex,
@@ -884,6 +919,92 @@ void main() {
             content: {'note': 'blue'},
           );
           await pumpAcpEventLoop();
+        }
+
+        for (final direct in [true, false]) {
+          for (final timing in ['in app', 'before', 'after']) {
+            test(
+              'anchors $timing reply between replayed messages, direct = $direct',
+              () async {
+                worker
+                  ..direct = direct
+                  ..surrounding = true;
+                void output(String id) => agent.notify('session/update', {
+                  'sessionId': key.acpSessionId,
+                  'update': {
+                    'sessionUpdate': 'agent_message_chunk',
+                    'messageId': id,
+                    'content': {'type': 'text', 'text': id},
+                  },
+                });
+                output('A');
+                await question();
+                final sent = now;
+                if (timing == 'in app') {
+                  await replyInApp();
+                } else {
+                  await tap('acp.reply', input: 'blue');
+                  if (timing == 'before') agent.receipt!();
+                }
+                output('B');
+                await pumpAcpEventLoop();
+                now = now.add(const Duration(seconds: 7));
+                await worker.start();
+                await worker.handOver();
+                if (timing == 'after') agent.receipt!();
+                await pumpAcpEventLoop();
+                final entries = manager.state
+                    .byKeyValue(key.value)!
+                    .timeline
+                    .entries;
+                expect(
+                  entries.map(
+                    (e) => e is AcpMessageEntry ? e.messageId : 'reply',
+                  ),
+                  ['A', 'reply', 'B'],
+                );
+                expect(answers(key).single.sentAt, sent);
+                expect(agent.replyCount, 1);
+              },
+            );
+          }
+        }
+
+        for (final path in ['in app', 'confirmed before', 'confirmed after']) {
+          test(
+            'direct reload preserves earlier provider output for $path',
+            () async {
+              worker.direct = true;
+              agent.notify('session/update', {
+                'sessionId': key.acpSessionId,
+                'update': {
+                  'sessionUpdate': 'agent_message_chunk',
+                  'content': {'type': 'text', 'text': 'Earlier'},
+                },
+              });
+              await pumpAcpEventLoop();
+              await question();
+              if (path == 'in app') {
+                await replyInApp();
+              } else {
+                await tap('acp.reply', input: 'blue');
+                if (path == 'confirmed before') agent.receipt!();
+              }
+              await worker.start();
+              await worker.handOver();
+              if (path == 'confirmed after') agent.receipt!();
+              await pumpAcpEventLoop();
+              final entries = manager.state
+                  .byKeyValue(key.value)!
+                  .timeline
+                  .entries;
+              expect(entries, [
+                isA<AcpMessageEntry>(),
+                isA<AcpQuestionResponseEntry>(),
+              ]);
+              expect(agent.replyCount, 1);
+            },
+          );
         }
 
         for (final timing in [
