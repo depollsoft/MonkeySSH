@@ -163,12 +163,16 @@ func (b *acpBridge) sealQuestion(t pushQuestionTarget, record pushDeviceRecord) 
 }
 
 // BEGIN generated question risks (tool/sync_question_policy.dart)
+var questionWordBoundaries = []*regexp.Regexp{
+	regexp.MustCompile(`(\p{Lu})(\p{Lu}\p{Ll})`),
+	regexp.MustCompile(`([\p{Ll}\p{N}])(\p{Lu})`),
+}
 var questionMetadataRisk = regexp.MustCompile("(?i)" + strings.Join([]string{
 	`[\p{C}\p{Zl}\p{Zp}�͏⠀ㅤ]|^\p{Z}|\p{Z}$|\p{M}{4}`,
 	`[\\/<>{}\[\]|$=;\x60@]|&&|--[a-z]|(?:https?|ftp|file|data|mailto|javascript):|www\.`,
 	`(?:^|[^a-z])(?:sudo|bash|zsh|powershell|cmd|curl|wget|chmod|chown|eval|exec|whoami|ssh)(?:$|[^a-z])`,
 	`(?:^|[^a-z])(?:rm|cat|git|npm|npx|pip|docker|kubectl|python[0-9]*|echo|printf|export|sh|ls|cd|mv|cp|brew) +(?:-|[a-z0-9])`,
-	`passw|pass[ _-]?(?:word|code|phrase)|one[ _-]?time[ _-]?(?:code|pin|pass)|verification[ _-]?code|credential|secret|token|private|auth|pwd|keychain|(?:api|access|public|signing|licen[cs]e)[_ -]?keys?`,
+	`passw|pass[ _-]?(?:word|code|phrase)|one[ _-]?time[ _-]?(?:code|pin|pass)|verification[ _-]?code|credential|secret|token|private|auth|pwd|keychain|(?:api|access|public|signing|ssh|encryption|decryption|licen[cs]e)[_ -]?keys?`,
 	`(?:^|[^a-z])(?:keys?|pins?|cards?|otp|mfa|2fa|cvv|cvc|ssn)(?:$|[^a-z])|(?:pin|mfa|otp|2fa|cvv|cvc)(?:code|value|number|input)|(?:bank|device|user|access|numeric)pin|(?:debit|payment|gift)[ _-]?cards?|card[ _-]?(?:number|holder|pin|code|details)`,
 	`login|sign[ _-]?in|security|verification|recovery|challenge|certificate|user[ _-]?name|account|credit|e[-_ ]?mail|payment|wallet|identity|signature|phone[ _-]?number|social[ _-]?security|biometric|bearer|mnemonic`,
 	`contraseña|senha|mot de passe|парол|كلمة المرور|पासवर्ड|密码|密碼|パスワード|비밀번호|암호|認証|验证码|暗証`,
@@ -189,7 +193,7 @@ var (
 )
 
 func plainQuestion(value string) bool {
-	if utf8.RuneCountInString(value) > 96 || !questionLabel(value) || questionPromptRisk.MatchString(value) {
+	if utf8.RuneCountInString(value) > 96 || !questionTextAllowed(value, true) {
 		return false
 	}
 	letters := 0
@@ -212,7 +216,21 @@ func onlyQuestionKeys(value map[string]any, keys ...string) bool {
 
 func questionLabel(value any) bool {
 	label, ok := value.(string)
-	return ok && label != "" && utf8.ValidString(label) && utf8.RuneCountInString(label) <= 256 && !questionMetadataRisk.MatchString(label)
+	return ok && label != "" && utf8.RuneCountInString(label) <= 256 && questionTextAllowed(label, false)
+}
+
+func questionTextAllowed(text string, prompt bool) bool {
+	blocked := func(value string) bool {
+		return questionMetadataRisk.MatchString(value) || (prompt && questionPromptRisk.MatchString(value))
+	}
+	if !utf8.ValidString(text) || blocked(text) {
+		return false
+	}
+	words := text
+	for _, boundary := range questionWordBoundaries {
+		words = boundary.ReplaceAllString(words, "$1 $2")
+	}
+	return words == text || !blocked(words)
 }
 
 // Labels and option descriptions are vetoes only. Never use them to fill

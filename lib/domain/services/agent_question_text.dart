@@ -3,6 +3,26 @@
 /// Run dart run tool/sync_question_policy.dart after changing these rules.
 library;
 
+/// Case-sensitive word boundaries for acronym and camel-case identifiers.
+/// Split the acronym first so clientSSHKey becomes client SSH Key.
+const questionWordBoundaries = [
+  r'(\p{Lu})(\p{Lu}\p{Ll})',
+  r'([\p{Ll}\p{N}])(\p{Lu})',
+];
+
+final _boundaries = [
+  for (final pattern in questionWordBoundaries) RegExp(pattern, unicode: true),
+];
+
+/// Only for risk detection. The original text is never modified for display.
+String questionWords(String value) {
+  var words = value;
+  for (final boundary in _boundaries) {
+    words = words.replaceAllMapped(boundary, (m) => '${m[1]} ${m[2]}');
+  }
+  return words;
+}
+
 /// Common subset of Unicode regex syntax in Dart, Go RE2 and Foundation.
 /// Only inspect bounded input. Metadata is checked but never displayed.
 const questionMetadataRisks = [
@@ -14,7 +34,7 @@ const questionMetadataRisks = [
   '(?:^|[^a-z])(?:rm|cat|git|npm|npx|pip|docker|kubectl|python[0-9]*|echo|printf|export|sh|ls|cd|mv|cp|brew) +(?:-|[a-z0-9])',
   // Credential, authentication, identity and financial fields. Include
   // camelCase and delimited IDs without treating "mapping" as a PIN.
-  'passw|pass[ _-]?(?:word|code|phrase)|one[ _-]?time[ _-]?(?:code|pin|pass)|verification[ _-]?code|credential|secret|token|private|auth|pwd|keychain|(?:api|access|public|signing|licen[cs]e)[_ -]?keys?',
+  'passw|pass[ _-]?(?:word|code|phrase)|one[ _-]?time[ _-]?(?:code|pin|pass)|verification[ _-]?code|credential|secret|token|private|auth|pwd|keychain|(?:api|access|public|signing|ssh|encryption|decryption|licen[cs]e)[_ -]?keys?',
   r'(?:^|[^a-z])(?:keys?|pins?|cards?|otp|mfa|2fa|cvv|cvc|ssn)(?:$|[^a-z])|(?:pin|mfa|otp|2fa|cvv|cvc)(?:code|value|number|input)|(?:bank|device|user|access|numeric)pin|(?:debit|payment|gift)[ _-]?cards?|card[ _-]?(?:number|holder|pin|code|details)',
   'login|sign[ _-]?in|security|verification|recovery|challenge|certificate|user[ _-]?name|account|credit|e[-_ ]?mail|payment|wallet|identity|signature|phone[ _-]?number|social[ _-]?security|biometric|bearer|mnemonic',
   'contraseña|senha|mot de passe|парол|كلمة المرور|पासवर्ड|密码|密碼|パスワード|비밀번호|암호|認証|验证码|暗証',
@@ -39,17 +59,26 @@ final _metadata = _risk(questionMetadataRisks);
 final _prompt = _risk(questionPromptRisks);
 final _letters = RegExp(r'\p{L}', unicode: true);
 
+// Check both forms. Splitting can reveal a sensitive word, but must
+// never make a previously blocked opaque token or command eligible.
+bool _allowed(String text, {required bool prompt}) {
+  bool blocked(String value) =>
+      _metadata.hasMatch(value) || (prompt && _prompt.hasMatch(value));
+  if (blocked(text)) return false;
+  final words = questionWords(text);
+  return words == text || !blocked(words);
+}
+
 /// The bridge applies the same checks to each field, label and option.
 bool safeQuestionMetadata(Object? value) =>
     value is String &&
     value.isNotEmpty &&
     value.runes.length <= 256 &&
-    !_metadata.hasMatch(value);
+    _allowed(value, prompt: false);
 
 /// Only a complete, short native form message can be released. Never trim,
 /// redact or shorten the agent's words to make them eligible for display.
 bool isPlainAgentQuestion(String text) =>
     text.runes.length <= 96 &&
-    safeQuestionMetadata(text) &&
     _letters.allMatches(text).take(2).length == 2 &&
-    !_prompt.hasMatch(text);
+    _allowed(text, prompt: true);

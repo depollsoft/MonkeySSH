@@ -398,6 +398,10 @@
     {"text": "Pick the tone for the welcome message", "reply": true}
   ],
   "privateQuestions": [
+    "Provide the encryptionKeys",
+    "Choose the clientSSHKey",
+    "Enter your deviceOTPValue",
+    "Send the savedCardDetails",
     "Enter the access keys",
     "Which gift cards should I use?",
     "Share both license keys",

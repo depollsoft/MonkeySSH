@@ -1531,7 +1531,9 @@ void main() {
           'Mapping',
           'Alpine',
           'Keyboard',
+          'KeyboardLayout',
           'Hotkey',
+          'editorHotkey',
           'Wildcard',
           'Node.js 22',
           'PostgreSQL (recommended)',
@@ -1588,6 +1590,23 @@ void main() {
             {'pin': _text},
             {'device_pin': _text},
             {'access_keys': _text},
+            {'sshKey': _text},
+            {'encryptionKey': _text},
+            {'encryptionKeys': _text},
+            {'clientSSHKey': _text},
+            {'deviceOTPValue': _text},
+            {
+              'answer': {..._text, 'title': 'backupKeys'},
+            },
+            {
+              'answer': {..._text, 'description': 'savedCardDetails'},
+            },
+            {
+              'answer': {
+                'type': 'string',
+                'enum': ['userPINCode', 'Other'],
+              },
+            },
             {'cardnumber': _text},
             {'cardNumber': _text},
             {'licenseKeys': _text},

@@ -28,6 +28,10 @@ void main(List<String> args) {
   }
 
   sync('remote/monkeymux/push_question.go', [
+    'var questionWordBoundaries = []*regexp.Regexp{',
+    for (final pattern in questionWordBoundaries)
+      '\tregexp.MustCompile(`$pattern`),',
+    '}',
     for (final (name, patterns) in [
       ('questionMetadataRisk', questionMetadataRisks),
       ('questionPromptRisk', questionPromptRisks),
@@ -39,6 +43,9 @@ void main(List<String> args) {
     '',
   ]);
   sync('ios/NotificationServiceExtension/PushNotificationPresentation.swift', [
+    'private static let wordBoundaries = [',
+    for (final pattern in questionWordBoundaries) '  #"$pattern"#,',
+    ']',
     'private static let questionRisks = [',
     for (final pattern in [...questionMetadataRisks, ...questionPromptRisks])
       '  #"$pattern"#,',

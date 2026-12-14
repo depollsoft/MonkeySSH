@@ -228,7 +228,7 @@ func TestQuestionPreviewRejectsSensitiveOrUnsupportedForms(t *testing.T) {
 	for _, field := range []string{
 		`"title":"Step 1","enum":["Mapping","Alpine","Node.js 22","PostgreSQL (recommended)"]`,
 		`"title":"Environment","description":"staging, prod"`,
-		`"enum":["Keyboard","Hotkey","Wildcard"]`,
+		`"enum":["Keyboard","KeyboardLayout","Hotkey","editorHotkey","Wildcard"]`,
 	} {
 		if previewableQuestion(json.RawMessage(strings.Replace(valid, `"type":"string"`, `"type":"string",`+field, 1))) != "Which color should I use?" {
 			t.Fatal("benign metadata changed the preview")
@@ -246,6 +246,14 @@ func TestQuestionPreviewRejectsSensitiveOrUnsupportedForms(t *testing.T) {
 		{"answer", "apikey"},
 		{"answer", "payment_card"},
 		{"answer", "access_keys"},
+		{"answer", "sshKey"},
+		{"answer", "encryptionKey"},
+		{"answer", "encryptionKeys"},
+		{"answer", "clientSSHKey"},
+		{"answer", "deviceOTPValue"},
+		{`"type":"string"`, `"type":"string","title":"backupKeys"`},
+		{`"type":"string"`, `"type":"string","description":"savedCardDetails"`},
+		{`"type":"string"`, `"type":"string","enum":["userPINCode","Other"]`},
 		{"answer", "cardnumber"},
 		{"answer", "cardNumber"},
 		{"answer", "licenseKeys"},

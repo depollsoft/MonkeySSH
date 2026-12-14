@@ -248,11 +248,9 @@ AcpQuestionPreview? acpQuestionPreview(AcpPendingClientRequest? pending) {
 // direct answers to a self-contained presentation choice or display wording.
 // Unrecognized requests still use the ordinary preview and exact review route.
 bool _canReplyToPrompt(String prompt, String name) {
-  final field = name.replaceAllMapped(
-    _fieldBoundary,
-    (match) => '${match[1]} ${match[2]}',
-  );
-  if (_requiresReview(prompt) || _requiresReview(field)) return false;
+  if (_requiresReview(prompt) || _requiresReview(questionWords(name))) {
+    return false;
+  }
   // Compare only for local action eligibility. Never change the displayed
   // prompt, infer a subject from metadata or accept an extra instruction.
   final intent = prompt.toLowerCase().replaceAll(_spacing, ' ').trim();
@@ -260,7 +258,6 @@ bool _canReplyToPrompt(String prompt, String name) {
       _displayCopyPreference.hasMatch(intent);
 }
 
-final _fieldBoundary = RegExp('([a-z0-9])([A-Z])');
 final _spacing = RegExp(r'[\p{Z}¿?？؟.。]+', unicode: true);
 
 // Match the scope and purpose together. A color mentioned as secondary

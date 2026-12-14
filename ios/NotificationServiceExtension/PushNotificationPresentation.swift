@@ -184,12 +184,16 @@ struct PushPayloadEvent {
   }
 
   // BEGIN generated question risks (tool/sync_question_policy.dart)
+  private static let wordBoundaries = [
+    #"(\p{Lu})(\p{Lu}\p{Ll})"#,
+    #"([\p{Ll}\p{N}])(\p{Lu})"#,
+  ]
   private static let questionRisks = [
     #"[\p{C}\p{Zl}\p{Zp}�͏⠀ㅤ]|^\p{Z}|\p{Z}$|\p{M}{4}"#,
     #"[\\/<>{}\[\]|$=;\x60@]|&&|--[a-z]|(?:https?|ftp|file|data|mailto|javascript):|www\."#,
     #"(?:^|[^a-z])(?:sudo|bash|zsh|powershell|cmd|curl|wget|chmod|chown|eval|exec|whoami|ssh)(?:$|[^a-z])"#,
     #"(?:^|[^a-z])(?:rm|cat|git|npm|npx|pip|docker|kubectl|python[0-9]*|echo|printf|export|sh|ls|cd|mv|cp|brew) +(?:-|[a-z0-9])"#,
-    #"passw|pass[ _-]?(?:word|code|phrase)|one[ _-]?time[ _-]?(?:code|pin|pass)|verification[ _-]?code|credential|secret|token|private|auth|pwd|keychain|(?:api|access|public|signing|licen[cs]e)[_ -]?keys?"#,
+    #"passw|pass[ _-]?(?:word|code|phrase)|one[ _-]?time[ _-]?(?:code|pin|pass)|verification[ _-]?code|credential|secret|token|private|auth|pwd|keychain|(?:api|access|public|signing|ssh|encryption|decryption|licen[cs]e)[_ -]?keys?"#,
     #"(?:^|[^a-z])(?:keys?|pins?|cards?|otp|mfa|2fa|cvv|cvc|ssn)(?:$|[^a-z])|(?:pin|mfa|otp|2fa|cvv|cvc)(?:code|value|number|input)|(?:bank|device|user|access|numeric)pin|(?:debit|payment|gift)[ _-]?cards?|card[ _-]?(?:number|holder|pin|code|details)"#,
     #"login|sign[ _-]?in|security|verification|recovery|challenge|certificate|user[ _-]?name|account|credit|e[-_ ]?mail|payment|wallet|identity|signature|phone[ _-]?number|social[ _-]?security|biometric|bearer|mnemonic"#,
     #"contraseña|senha|mot de passe|парол|كلمة المرور|पासवर्ड|密码|密碼|パスワード|비밀번호|암호|認証|验证码|暗証"#,
@@ -209,7 +213,14 @@ struct PushPayloadEvent {
     guard text.unicodeScalars.count <= 96, let blocked,
       text.range(of: #"\p{L}.*\p{L}"#, options: .regularExpression) != nil
     else { return false }
-    return blocked.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) == nil
+    func allowed(_ value: String) -> Bool {
+      blocked.firstMatch(in: value, range: NSRange(value.startIndex..., in: value)) == nil
+    }
+    guard allowed(text) else { return false }
+    let words = wordBoundaries.reduce(text) { value, pattern in
+      value.replacingOccurrences(of: pattern, with: "$1 $2", options: .regularExpression)
+    }
+    return words == text || allowed(words)
   }
 
   // Unchanged hosts keep the original epoch. The other entries invalidate
