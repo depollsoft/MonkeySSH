@@ -251,7 +251,7 @@ bool _canReplyToPrompt(String prompt, String name) =>
     !_requiresReview(name) &&
     !_fragment.hasMatch(prompt) &&
     !_compound.hasMatch(prompt) &&
-    !_delegatedAction.hasMatch(prompt) &&
+    !_asksForAction(prompt) &&
     _letters.allMatches(prompt).take(6).length == 6;
 
 // Reject bare labels and missing context without requiring word separators
@@ -276,9 +276,43 @@ final _delegatedAction = RegExp(
   unicode: true,
 );
 
+// A proposed action is different from asking the user for a value.
+// In a first-person proposal, only a simple selection with a separate
+// visible subject is eligible. Unknown verbs and extra instructions open
+// the card. Other phrasing and scripts require no translated template.
+final _proposal = RegExp(
+  r'(?:^|[^\p{L}])(?:should|would)\p{Zs}+(?:i|we)\p{Zs}+',
+  caseSensitive: false,
+  unicode: true,
+);
+final _selection = RegExp(
+  r'^(?:use|choose|select|pick)\p{Zs}*\p{P}?$',
+  caseSensitive: false,
+  unicode: true,
+);
+
+bool _asksForAction(String prompt) {
+  if (_delegatedAction.hasMatch(prompt)) return true;
+  final proposal = _proposal.firstMatch(prompt);
+  if (proposal == null) return false;
+  final subject = prompt.substring(0, proposal.start).trim();
+  return !_letters.hasMatch(subject) ||
+      _fragment.hasMatch(subject) ||
+      !_selection.hasMatch(prompt.substring(proposal.end));
+}
+
+// Storage and destructive operations require the full in-app context even
+// when the question itself sounds like a simple selection.
+final _storageRisk = RegExp(
+  r'(?:^|[^a-z])(?:disks?|drives?|partitions?|volumes?|file[ -]?systems?|storage|mount|unmount|reformat\w*|purge|truncate|shred|destroy|erase|wipe)(?:$|[^a-z])',
+  caseSensitive: false,
+);
+
 bool _requiresReview(String text) {
   bool risky(String value) =>
-      _reviewOnly.hasMatch(value) || _operational.hasMatch(value);
+      _reviewOnly.hasMatch(value) ||
+      _operational.hasMatch(value) ||
+      _storageRisk.hasMatch(value);
   if (risky(text)) return true;
   final words = questionWords(text);
   return words != text && risky(words);
@@ -287,7 +321,7 @@ bool _requiresReview(String text) {
 // These vetoes apply only to local Reply. A safe question about a service,
 // deployment or ambiguous choice is still useful when opening its card.
 final _operational = RegExp(
-  r'(?:^|[^a-z])(?:restart|start|stop|reboot|reset|power|shut[ -]?down|terminate|kill|pause|resume|reload|enable|disable|roll[ -]?back|revert|restore|upgrade|update|apply|merge|commit|disconnect|connect|erase|destroy|wipe|alter|edit|save|rename|sync|archive|transfer|forward|grant|server|services?|clusters?|operation|action|drop|rebalance|shard|route|reroute|traffic|endpoint|check|prod|env|db|script|branch)(?:$|[^a-z])|'
+  r'(?:^|[^a-z])(?:restart|start|stop|reboot|reset|power|shut[ -]?down|terminate|kill|pause|resume|reload|enable|disable|roll[ -]?back|revert|restore|upgrade|update|apply|merge|commit|disconnect|connect|alter|edit|save|rename|sync|archive|transfer|forward|grant|server|services?|clusters?|operation|action|drop|rebalance|shard|route|reroute|traffic|endpoint|check|prod|env|db|script|branch)(?:$|[^a-z])|'
   'bereitstell|デプロイ|部署|reinici|detener|apagar|arrêter|redémarr|neustart|stoppen|ausschalten|перезапус|останов|выключ|再起動|再启动|重启|停止|关机|終了|재시작|중지',
   caseSensitive: false,
   unicode: true,
