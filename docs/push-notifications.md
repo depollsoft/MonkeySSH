@@ -1007,6 +1007,18 @@ labels `monkeyssh example preview <case>` and
 
 The bridge checks the original event sequence, generation, fork reference, age, pending status and enrolled recipient, then seals the event directly to the registered public key. The workspace process gets ciphertext, never question text in status, metadata, diagnostic output or persistent registration records. The v1 envelope can carry requestSequence for navigation, and for eligible input events only, question, asked (original Unix seconds) and questionGrant. No partial or truncated questions. Devices fall back to private presentation after five minutes. The existing 3072-character payload and 4096-byte request limits stand. Relay configuration and generic alert text are unchanged.
 
+An open SSH session can outlive a change to its saved destination. Before
+selecting a registrant, compare the live hostname, port and username with
+the saved row. An unmatched link cannot become a fallback when another
+connection closes. The comparison uses a projection without passwords.
+The endpoint stays in memory and is never added to the push or diagnostics.
+
+When integrating #1205, keep its targeted acknowledgment and its fresh
+settings from the final queued sync, including on a test retry. Apply the
+endpoint match before selecting a connection for registration or testing.
+Cached settings can support presence but cannot authorize a registration,
+question grant or test. A missing row is not an opt-in.
+
 For each native question delivery attempt, including retries, finish any
 blocking bridge lookup before reading the registration again without the
 poller's cache. The same snapshot must still allow attention for this

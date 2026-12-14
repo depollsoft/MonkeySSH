@@ -94,13 +94,15 @@ class HostRepository {
     };
   }
 
-  /// Returns each host's mux session name and notification preferences without
-  /// reading or decrypting secrets.
-  Future<Map<int, ({String? sessionName, HostNotificationPrefs prefs})>>
+  /// Reads destinations and notification settings without selecting secrets.
+  Future<Map<int, HostNotificationSettings>>
   getHostNotificationSettings() async {
     final rows =
         await (_db.selectOnly(_db.hosts)..addColumns([
               _db.hosts.id,
+              _db.hosts.hostname,
+              _db.hosts.port,
+              _db.hosts.username,
               _db.hosts.tmuxSessionName,
               _db.hosts.notifyAgentAttention,
               _db.hosts.notifyAgentFinished,
@@ -112,6 +114,11 @@ class HostRepository {
     return {
       for (final row in rows)
         row.read(_db.hosts.id)!: (
+          endpoint: (
+            hostname: row.read(_db.hosts.hostname)!,
+            port: row.read(_db.hosts.port)!,
+            username: row.read(_db.hosts.username)!,
+          ),
           sessionName: switch (row.read(_db.hosts.tmuxSessionName)?.trim()) {
             final String name when name.isNotEmpty => name,
             _ => null,

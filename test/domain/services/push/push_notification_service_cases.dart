@@ -1,12 +1,15 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:drift/drift.dart' show Value;
 import 'package:drift/native.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/data/database/database.dart';
+import 'package:monkeyssh/data/repositories/host_repository.dart';
+import 'package:monkeyssh/data/security/secret_encryption_service.dart';
 import 'package:monkeyssh/domain/models/host_notifications.dart';
 import 'package:monkeyssh/domain/services/agent_notification_privacy.dart';
 import 'package:monkeyssh/domain/services/auth_service.dart';
@@ -173,11 +176,15 @@ class _FakeLink implements PushHostLink {
     required this.connectionId,
     required this.hostId,
     this.activeWindowId,
+    this.endpoint = const (hostname: 'one.example', port: 22, username: 'demo'),
     this.sessionName = 'main',
   });
 
   @override
   bool supportsQuestions = true;
+
+  @override
+  final NotificationEndpoint endpoint;
 
   @override
   final int connectionId;
@@ -198,6 +205,7 @@ class _FakeLink implements PushHostLink {
   List<bool>? presenceReports;
   bool unsupported = false;
   String testResult = 'sent';
+  void Function()? onTest;
 
   /// Answers to the next push_test commands, before [testResult].
   final testResults = <String>[];
@@ -247,6 +255,7 @@ class _FakeLink implements PushHostLink {
         events: filtersEvents ? (push['events']! as List<String>) : null,
       );
     }
+    if (command['type'] == 'push_test') onTest?.call();
     return MonkeyMuxPushControlResult(
       ok: true,
       result: command['type'] == 'push_test'
@@ -286,7 +295,9 @@ class _Harness {
 
   AgentAlertOptions options = const AgentAlertOptions();
   bool nativeConsent = false;
+  bool useHostDatabase = false;
   String? readFailure;
+  void Function()? onChoiceRead;
   late final AppDatabase database;
   late final SettingsService settings;
   final _FakeGateway gateway;
@@ -329,6 +340,7 @@ class _Harness {
         nativeConsent
             ? readAgentAlertOptions
             : () async {
+                onChoiceRead?.call();
                 if (readFailure case final code?) {
                   throw PlatformException(code: code);
                 }
@@ -346,14 +358,24 @@ class _Harness {
       pushHostLinksProvider.overrideWithValue(() => List.of(links)),
       pushHostIdsProvider.overrideWithValue(() async => hostIds()),
       pushHostSettingsProvider.overrideWithValue(
-        () async => {
-          if (hostSettingsFail) ...throw StateError('hosts unreadable'),
-          for (final id in hostIds())
-            id: (
-              sessionName: hostSessions[id],
-              prefs: hostPrefs[id] ?? const HostNotificationPrefs(),
-            ),
-        },
+        useHostDatabase
+            ? HostRepository(
+                database,
+                SecretEncryptionService.forTesting(),
+              ).getHostNotificationSettings
+            : () async => {
+                if (hostSettingsFail) ...throw StateError('hosts unreadable'),
+                for (final id in hostIds())
+                  id: (
+                    sessionName: hostSessions[id],
+                    endpoint: (
+                      hostname: 'one.example',
+                      port: 22,
+                      username: 'demo',
+                    ),
+                    prefs: hostPrefs[id] ?? const HostNotificationPrefs(),
+                  ),
+              },
       ),
       pushHostPushWriterProvider.overrideWithValue((
         hostId, {
@@ -454,9 +476,15 @@ void registerDomainServicesPushPushNotificationServiceTests() {
               h.options.grant(_deviceId, last()['hostRef'] as String, 'main'),
           isTrue,
         );
+        link.commands.clear();
         h.hostSettingsFail = true;
         await h.controller.syncNow();
-        expect(last().containsKey('questionGrant'), isFalse);
+        // An unreadable host cannot authorize even a generic registration.
+        expect(link.types, isNot(contains('push_register')));
+        expect(
+          PushNotificationContext.decode(h.context.stored)?.deviceId,
+          isNull,
+        );
         h.expectLogsClean();
       },
     );
@@ -2158,6 +2186,269 @@ void registerDomainServicesPushPushNotificationServiceTests() {
       });
     });
 
+    test(
+      'an endpoint lost during registration still needs opt-out cleanup',
+      () async {
+        await h.start();
+        await h.controller.enable();
+        await h.controller.syncNow();
+        final gate = Completer<void>();
+        final link = _FakeLink(connectionId: 10, hostId: 1)
+          ..registerGate = gate;
+        h.links.add(link);
+        final pending = h.controller.sendTest();
+        await pumpEventQueue();
+        h.links.clear();
+        gate.complete();
+        expect(await pending, PushTestOutcome.noConnectedHost);
+        expect(link.types, ['push_register']);
+        expect(h.state.registeredHostIds, contains(1));
+        await h.controller.disable();
+        link.commands.clear();
+        h.links.add(link);
+        await h.controller.syncNow();
+        expect(link.types, ['push_unregister']);
+      },
+    );
+
+    test('endpoint disappears during the consent lookup', () async {
+      await h.start();
+      await h.controller.enable();
+      await h.controller.syncNow();
+      final old = _FakeLink(connectionId: 10, hostId: 1);
+      final replacement = _FakeLink(
+        connectionId: 10,
+        hostId: 1,
+        endpoint: (hostname: 'other.example', port: 22, username: 'demo'),
+      );
+      h.options = const AgentAlertOptions(epoch: 'fresh');
+      h.links.add(old);
+      h.onChoiceRead = () {
+        h.onChoiceRead = null;
+        h.links
+          ..clear()
+          ..add(replacement);
+      };
+      await h.controller.syncNow();
+      expect(h.links.single, same(replacement));
+      expect(old.types, isNot(contains('push_register')));
+      expect(replacement.commands, isEmpty);
+    });
+
+    test(
+      'endpoint checks reject cached enrollment after a failed read',
+      () async {
+        final old = _FakeLink(connectionId: 10, hostId: 1);
+        h.links.add(old);
+        await h.start();
+        await h.controller.enable();
+        await h.controller.syncNow();
+        expect(old.types, contains('push_register'));
+
+        old.commands.clear();
+        final newer = _FakeLink(connectionId: 20, hostId: 1);
+        h.links.add(newer);
+        h.hostSettingsFail = true;
+        h.alertListeners.add(10);
+        h.controller.reportVisibility(foreground: false);
+        expect(await h.controller.sendTest(), PushTestOutcome.failed);
+        expect(old.types, contains('push_presence'));
+        expect([
+          ...old.types,
+          ...newer.types,
+        ], isNot(contains('push_register')));
+        expect([...old.types, ...newer.types], isNot(contains('push_test')));
+        h.hostSettingsFail = false;
+        expect(await h.controller.sendTest(), PushTestOutcome.sent);
+        expect(newer.types, containsAllInOrder(['push_register', 'push_test']));
+      },
+    );
+
+    test(
+      'endpoint checks require the final queued sync to read settings',
+      () async {
+        await h.start();
+        await h.controller.enable();
+        await h.controller.syncNow();
+        final gate = Completer<void>();
+        final link = _FakeLink(connectionId: 10, hostId: 1)
+          ..registerGate = gate;
+        h.links.add(link);
+        final pending = h.controller.sendTest();
+        await pumpEventQueue();
+        final registering = link.types.contains('push_register');
+        h.hostSettingsFail = true;
+        final queued = h.controller.syncNow();
+        gate.complete();
+        await queued;
+        expect(registering, isTrue);
+        expect(await pending, PushTestOutcome.failed);
+        expect(link.types, isNot(contains('push_test')));
+      },
+    );
+
+    for (final change in ['unavailable', 'missing', 'off', 'replacement']) {
+      test('endpoint checks revalidate $change before a test retry', () async {
+        final link = _FakeLink(connectionId: 10, hostId: 1);
+        h.links.add(link);
+        await h.start();
+        await h.controller.enable();
+        await h.controller.syncNow();
+        link.commands.clear();
+        link.testResults.add('not_registered');
+        link.onTest = () {
+          link.onTest = null;
+          switch (change) {
+            case 'unavailable':
+              h.hostSettingsFail = true;
+            case 'missing':
+              h.hostIds = () => [2];
+            case 'off':
+              h.hostPrefs[1] = const HostNotificationPrefs(
+                pushWhenClosed: false,
+              );
+            case 'replacement':
+              h.links
+                ..clear()
+                ..add(
+                  _FakeLink(
+                    connectionId: 10,
+                    hostId: 1,
+                    endpoint: (
+                      hostname: 'different.example',
+                      port: 22,
+                      username: 'demo',
+                    ),
+                  ),
+                );
+          }
+        };
+        expect(await h.controller.sendTest(), PushTestOutcome.failed);
+        expect(link.types.where((type) => type == 'push_test'), hasLength(1));
+        expect(link.types, isNot(contains('push_register')));
+        if (change == 'replacement') expect(h.links.single.commands, isEmpty);
+      });
+    }
+
+    for (final change in ['rename', 'address', 'port', 'username']) {
+      for (final os in [TargetPlatform.android, TargetPlatform.iOS]) {
+        test(
+          'retain only live links for the saved endpoint after $change on $os',
+          () async {
+            debugDefaultTargetPlatformOverride = os;
+            final m = TestDefaultBinaryMessengerBinding
+                .instance
+                .defaultBinaryMessenger;
+            String? stored;
+            m.setMockMethodCallHandler(notificationPrivacyChannel, (c) async {
+              if (c.method == 'read') return stored;
+              stored = c.method == 'disable' ? null : c.arguments as String;
+              return true;
+            });
+            addTearDown(() {
+              debugDefaultTargetPlatformOverride = null;
+              m.setMockMethodCallHandler(notificationPrivacyChannel, null);
+            });
+            final linkA = _FakeLink(connectionId: 10, hostId: 1);
+            h
+              ..nativeConsent = true
+              ..useHostDatabase = true;
+            h.links.add(linkA);
+            h.hostIds = () => [1];
+            await h.database
+                .into(h.database.hosts)
+                .insert(
+                  HostsCompanion.insert(
+                    label: 'First',
+                    hostname: 'one.example',
+                    username: 'demo',
+                    remoteMuxBackend: const Value('monkeyMux'),
+                    tmuxSessionName: const Value('main'),
+                    pushWhenClosed: const Value(true),
+                    notifyAgentAttention: const Value(true),
+                  ),
+                );
+            final privacy = h.container.read(
+              agentAlertOptionsProvider.notifier,
+            );
+            final repo = HostRepository(
+              h.database,
+              SecretEncryptionService.forTesting(),
+              alertPreferences: privacy,
+            );
+            await h.start();
+            await h.controller.enable();
+            await privacy.set(previews: true, quickReply: false);
+            await h.controller.syncNow();
+            await pumpEventQueue();
+            Iterable<String> grants(_FakeLink link) => link.commands
+                .where((c) => c['type'] == 'push_register')
+                .map(
+                  (c) => (c['push']! as Map<String, Object?>)['questionGrant'],
+                )
+                .whereType<String>();
+            expect(grants(linkA).isNotEmpty, true);
+            final prior = grants(linkA).last;
+            linkA.commands.clear();
+            final host = (await repo.getById(1))!;
+            final edited = switch (change) {
+              'address' => host.copyWith(hostname: 'two.example'),
+              'port' => host.copyWith(port: 2222),
+              'username' => host.copyWith(username: 'other'),
+              _ => host.copyWith(label: 'Renamed'),
+            };
+            expect(await repo.update(edited), true);
+            await pumpEventQueue();
+            await h.controller.syncNow();
+            final newGrantOnOld = grants(linkA).any((v) => v != prior);
+            if (change != 'rename') {
+              expect(linkA.types, isNot(contains('push_register')));
+              expect(linkA.types, isNot(contains('push_presence')));
+            }
+            final linkB = _FakeLink(
+              connectionId: 20,
+              hostId: 1,
+              endpoint: (
+                hostname: edited.hostname,
+                port: edited.port,
+                username: edited.username,
+              ),
+            );
+            h.links.add(linkB);
+            await h.controller.syncNow();
+            final next = grants(linkB);
+            expect(
+              next.isNotEmpty,
+              true,
+              reason: 'Valid reconnect still enrolls',
+            );
+            expect(
+              next.last == prior,
+              change == 'rename',
+              reason: 'rotate only if identity changed',
+            );
+            h.links.remove(linkB);
+            await h.controller.syncNow();
+            if (change != 'rename') {
+              expect(
+                grants(linkA).isEmpty,
+                isTrue,
+                reason: 'do not fall back to an older open connection',
+              );
+              expect(await h.controller.sendTest(), PushTestOutcome.failed);
+              expect(linkA.types, isNot(contains('push_test')));
+            }
+            expect(
+              newGrantOnOld,
+              false,
+              reason:
+                  'Old live SSH link must not receive a newly rotated grant',
+            );
+          },
+        );
+      }
+    }
+
     group('messages', () {
       Future<PushRemoteMessage> sealedMessage({
         required int hostId,
@@ -2191,6 +2482,30 @@ void registerDomainServicesPushPushNotificationServiceTests() {
         );
         return PushRemoteMessage(data: {'v': '1', 'p': payload});
       }
+
+      test('a stale endpoint cannot win enrollment or tap routing', () async {
+        final obsolete = _FakeLink(
+          connectionId: 20,
+          hostId: 2,
+          endpoint: (hostname: 'old.example', port: 22, username: 'demo'),
+        );
+        final current = _FakeLink(connectionId: 10, hostId: 2);
+        h.links.addAll([obsolete, current]);
+        await h.start();
+        await h.controller.enable();
+        expect(await h.controller.sendTest(), PushTestOutcome.sent);
+        expect(obsolete.commands, isEmpty);
+        expect(
+          current.types,
+          containsAllInOrder(['push_register', 'push_test']),
+        );
+        final message = await sealedMessage(hostId: 2, kind: 'input');
+        expect((await h.controller.resolve(message))?.connectionId, 10);
+        h.links.remove(current);
+        expect((await h.controller.resolve(message))?.connectionId, isNull);
+        expect(await h.controller.sendTest(), PushTestOutcome.failed);
+        expect(obsolete.commands, isEmpty);
+      });
 
       test('a tap resolves to the host, session and window', () async {
         final link = _FakeLink(connectionId: 10, hostId: 2);

@@ -2,6 +2,16 @@ import 'package:flutter/foundation.dart';
 
 import '../../data/database/database.dart';
 
+/// The remote account a live SSH connection actually reached.
+typedef NotificationEndpoint = ({String hostname, int port, String username});
+
+/// The destination and push preferences read together, without credentials.
+typedef HostNotificationSettings = ({
+  NotificationEndpoint endpoint,
+  String? sessionName,
+  HostNotificationPrefs prefs,
+});
+
 /// What a saved host opens after connecting, as far as notifications go.
 enum HostSessionKind {
   /// A MonkeyMux session: coding agent turns and requests, window alerts,

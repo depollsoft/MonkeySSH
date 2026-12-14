@@ -603,6 +603,11 @@ void registerDataRepositoriesDecryptCostCharacterizationTests() {
         expect(await repo.getHostLabels(), {id: 'Prod'});
         final settings = await repo.getHostNotificationSettings();
         expect(settings[id]?.sessionName, 'work');
+        expect(
+          settings[id]?.endpoint ==
+              (hostname: 'prod.example.com', port: 22, username: 'ops'),
+          isTrue,
+        );
         expect(settings[id]?.prefs.agentFinished, isFalse);
         expect((await repo.getNotificationPrefs(id))?.agentFinished, isFalse);
         final metadata = await repo.watchHostMetadata().first;
