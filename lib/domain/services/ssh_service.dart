@@ -4382,6 +4382,9 @@ class SshSession {
   /// The active terminal theme used to answer remote OSC color queries.
   TerminalThemeData? get terminalTheme => _terminalTheme;
 
+  /// The user-configured base terminal theme without remote OSC color overrides.
+  TerminalThemeData? get configuredTerminalTheme => _configuredTerminalTheme;
+
   /// Immutable snapshot of active remote OSC color overrides, if any.
   TerminalOscColorOverridesSnapshot? get terminalColorOverridesSnapshot =>
       _terminalColorOverrides.snapshot();
@@ -8785,8 +8788,12 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
       nativeAcpPreviewSnapshot: nativeFocusTitle == null
           ? null
           : session.activeNativeAcpPreviewSnapshot,
-      terminalTheme: session.terminalTheme,
-      terminalColorOverrides: session.terminalColorOverridesSnapshot,
+      terminalTheme: nativeFocusTitle == null
+          ? session.terminalTheme
+          : session.configuredTerminalTheme,
+      terminalColorOverrides: nativeFocusTitle == null
+          ? session.terminalColorOverridesSnapshot
+          : null,
       sessionTitle: nativeFocusTitle ?? _connectionSessionTitles[connectionId],
       windowTitle: nativeFocusTitle == null ? session.windowTitle : null,
       iconName: nativeFocusTitle == null ? session.iconName : null,

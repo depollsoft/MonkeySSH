@@ -176,14 +176,14 @@ final connectionPreviewProvider = Provider.autoDispose
       final hasHostThemeAccess = monetizationState.allowsFeature(
         MonetizationFeature.hostSpecificThemes,
       );
+      final themesAsync = ref.watch(allTerminalThemesProvider);
       return buildConnectionPreviewStackEntry(
         connectionId: args.connectionId,
         state: source.state,
         brightness: args.isDark ? Brightness.dark : Brightness.light,
         themeSettings: ref.watch(terminalThemeSettingsProvider),
-        availableThemes:
-            ref.watch(allTerminalThemesProvider).asData?.value ??
-            TerminalThemes.all,
+        availableThemes: themesAsync.asData?.value ?? TerminalThemes.all,
+        availableThemesLoaded: themesAsync.hasValue,
         preview: source.preview,
         previewSnapshot: source.previewSnapshot,
         nativeAcpPreviewSnapshot: source.nativeAcpPreviewSnapshot,

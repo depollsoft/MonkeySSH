@@ -345,6 +345,26 @@ void registerThemeTests() {
         expect(theme.colorScheme.onSurface, globalTheme.foreground);
       });
 
+      test('falls back to non-default global theme when override theme was deleted', () {
+        final terminalThemeSettings = TerminalThemeSettings(
+          lightThemeId: TerminalThemes.defaultLightThemeId,
+          darkThemeId: TerminalThemes.nord.id,
+        );
+
+        final theme = buildTerminalAppTheme(
+          brightness: Brightness.dark,
+          terminalThemeSettings: terminalThemeSettings,
+          terminalThemes: TerminalThemes.all,
+          terminalAppThemeOverride: const TerminalAppThemeOverride(
+            owner: Object(),
+            darkThemeId: 'deleted-custom-theme',
+          ),
+        );
+
+        expect(theme.scaffoldBackgroundColor, TerminalThemes.nord.background);
+        expect(theme.colorScheme.onSurface, TerminalThemes.nord.foreground);
+      });
+
       test(
         'uses the brand-teal cursor as Material primary for MonkeySSH themes',
         () {

@@ -150,34 +150,70 @@ void registerTerminalOscColorOverridesTests() {
 
       overrides
         ..handle('11', const ['#112233'])
-        ..handle('4', const ['1', '#abcdef']);
+        ..handle('4', const ['1', '#abcdef', '200', '#224466']);
       final first = overrides.snapshot();
       final second = overrides.snapshot();
       expect(first, isNotNull);
       expect(identical(first, second), isTrue);
 
+      // No-op mutation preserves the cached snapshot instance.
+      expect(overrides.handle('11', const ['#112233']), (
+        handled: true,
+        changed: false,
+      ));
+      expect(identical(overrides.snapshot(), first), isTrue);
+
       final other = TerminalOscColorOverrides()
-        ..handle('4', const ['1', '#abcdef'])
+        ..handle('4', const ['200', '#224466', '1', '#abcdef'])
         ..handle('11', const ['#112233']);
       expect(first, other.snapshot());
       expect(first.hashCode, other.snapshot().hashCode);
 
+      // Applying repeatedly to the same base theme reuses the memoized result.
       final appliedLight = first!.applyTo(TerminalThemes.defaultLightTheme);
+      expect(
+        identical(
+          appliedLight,
+          first.applyTo(TerminalThemes.defaultLightTheme),
+        ),
+        isTrue,
+      );
       final appliedDark = first.applyTo(TerminalThemes.defaultDarkTheme);
       expect(appliedLight.background, const Color(0xFF112233));
       expect(appliedLight.red, const Color(0xFFABCDEF));
+      expect(appliedLight.paletteOverrides[200], const Color(0xFF224466));
       expect(
         appliedLight.foreground,
         TerminalThemes.defaultLightTheme.foreground,
       );
       expect(appliedDark.background, const Color(0xFF112233));
       expect(appliedDark.red, const Color(0xFFABCDEF));
+      expect(appliedDark.paletteOverrides[200], const Color(0xFF224466));
       expect(
         appliedDark.foreground,
         TerminalThemes.defaultDarkTheme.foreground,
       );
 
-      overrides.clear();
+      // Mutating after taking a snapshot invalidates the cache without
+      // mutating previously captured snapshots.
+      overrides.handle('11', const ['#445566']);
+      final updated = overrides.snapshot();
+      expect(updated, isNotNull);
+      expect(updated, isNot(equals(first)));
+      expect(first.background, const Color(0xFF112233));
+      expect(updated!.background, const Color(0xFF445566));
+
+      // Individual resets update the snapshot and return null once empty.
+      overrides
+        ..handle('111', const [])
+        ..handle('104', const ['1']);
+      final partial = overrides.snapshot();
+      expect(partial, isNotNull);
+      expect(partial!.background, isNull);
+      expect(partial.ansi[1], isNull);
+      expect(partial.ansi[200], const Color(0xFF224466));
+
+      overrides.handle('104', const ['200']);
       expect(overrides.snapshot(), isNull);
     });
   });

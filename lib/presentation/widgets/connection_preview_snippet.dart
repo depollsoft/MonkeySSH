@@ -31,7 +31,6 @@ typedef _StackCardLayout = ({
   _StyledPreviewMeasurement? styledMeasurement,
 });
 typedef _StyledFitKey = ({
-  TerminalThemeData theme,
   int columnCount,
   double maxWidth,
   TextScaler textScaler,
@@ -57,38 +56,60 @@ const _stackPreviewTextTopInset = 3.0;
 const _stackPreviewMinCardHeight = 72.0;
 
 /// Resolves the terminal theme that should be reflected in a preview chip.
+///
+/// Follows the same fallback order as the live terminal: connection override,
+/// host override, global default, then the built-in default for [brightness].
+/// When [availableThemesLoaded] is `false`, [activeTerminalTheme] is used if
+/// its ID matches an unresolved candidate while custom themes are still
+/// loading.
 TerminalThemeData resolveConnectionPreviewTheme({
   required Brightness brightness,
   required TerminalThemeSettings themeSettings,
   required Iterable<TerminalThemeData> availableThemes,
+  bool availableThemesLoaded = true,
+  String? connectionLightThemeId,
+  String? connectionDarkThemeId,
   String? lightThemeId,
   String? darkThemeId,
   TerminalThemeData? activeTerminalTheme,
   TerminalOscColorOverridesSnapshot? terminalColorOverrides,
 }) {
   final isDark = brightness == Brightness.dark;
-  final preferredThemeId = isDark
-      ? darkThemeId ?? themeSettings.darkThemeId
-      : lightThemeId ?? themeSettings.lightThemeId;
+  final candidates = isDark
+      ? <String?>[connectionDarkThemeId, darkThemeId, themeSettings.darkThemeId]
+      : <String?>[
+          connectionLightThemeId,
+          lightThemeId,
+          themeSettings.lightThemeId,
+        ];
 
-  final matchedTheme = TerminalThemes.getById(
-    preferredThemeId,
-    additionalThemes: availableThemes,
-  );
-  final TerminalThemeData baseTheme;
-  if (matchedTheme != null) {
-    baseTheme = matchedTheme;
-  } else if (activeTerminalTheme != null &&
-      activeTerminalTheme.id == preferredThemeId) {
-    baseTheme = activeTerminalTheme;
-  } else {
-    baseTheme = TerminalThemes.defaultThemeForBrightness(brightness);
+  TerminalThemeData? baseTheme;
+  for (final candidateId in candidates) {
+    if (candidateId == null) {
+      continue;
+    }
+    final matchedTheme = TerminalThemes.getById(
+      candidateId,
+      additionalThemes: availableThemes,
+    );
+    if (matchedTheme != null) {
+      baseTheme = matchedTheme;
+      break;
+    }
+    if (!availableThemesLoaded &&
+        activeTerminalTheme != null &&
+        activeTerminalTheme.id == candidateId) {
+      baseTheme = activeTerminalTheme;
+      break;
+    }
   }
 
+  final resolvedBase =
+      baseTheme ?? TerminalThemes.defaultThemeForBrightness(brightness);
   if (terminalColorOverrides != null) {
-    return terminalColorOverrides.applyTo(baseTheme);
+    return terminalColorOverrides.applyTo(resolvedBase);
   }
-  return baseTheme;
+  return resolvedBase;
 }
 
 /// Fallback status text for a connection preview with no terminal output yet.
@@ -122,6 +143,7 @@ ConnectionPreviewStackEntry buildConnectionPreviewStackEntry({
   required Brightness brightness,
   required TerminalThemeSettings themeSettings,
   required Iterable<TerminalThemeData> availableThemes,
+  bool availableThemesLoaded = true,
   String? preview,
   TerminalPreviewSnapshot? previewSnapshot,
   AcpNativePreviewSnapshot? nativeAcpPreviewSnapshot,
@@ -176,10 +198,15 @@ ConnectionPreviewStackEntry buildConnectionPreviewStackEntry({
       brightness: brightness,
       themeSettings: themeSettings,
       availableThemes: availableThemes,
-      lightThemeId: connectionLightThemeId ?? hostLightThemeId,
-      darkThemeId: connectionDarkThemeId ?? hostDarkThemeId,
+      availableThemesLoaded: availableThemesLoaded,
+      connectionLightThemeId: connectionLightThemeId,
+      connectionDarkThemeId: connectionDarkThemeId,
+      lightThemeId: hostLightThemeId,
+      darkThemeId: hostDarkThemeId,
       activeTerminalTheme: activeTerminalTheme,
-      terminalColorOverrides: terminalColorOverrides,
+      terminalColorOverrides: nativeAcpPreviewSnapshot == null
+          ? terminalColorOverrides
+          : null,
     ),
   );
 }
@@ -262,8 +289,11 @@ class ConnectionPreviewSnippet extends StatelessWidget {
       previewTheme,
       colorScheme,
     );
-    final previewTextColor =
-        previewTheme?.foreground.withAlpha(230) ?? colorScheme.onSurfaceVariant;
+    final previewTextColor = _previewReadableTextColor(
+      previewTheme,
+      previewBackgroundBase,
+      colorScheme,
+    );
     final borderColor = _previewBorderColor(previewTheme, colorScheme);
 
     return Column(
@@ -278,7 +308,7 @@ class ConnectionPreviewSnippet extends StatelessWidget {
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: theme.textTheme.labelSmall?.copyWith(
-              color: previewTextColor,
+              color: colorScheme.onSurface,
               fontWeight: FontWeight.w600,
             ),
           ),
@@ -524,8 +554,11 @@ class _ConnectionPreviewStackCard extends StatelessWidget {
     final previewTheme = entry.terminalTheme;
     final backgroundColor = _previewSurfaceColor(previewTheme, colorScheme);
     final borderColor = _previewBorderColor(previewTheme, colorScheme);
-    final textColor =
-        previewTheme?.foreground.withAlpha(230) ?? colorScheme.onSurfaceVariant;
+    final textColor = _previewReadableTextColor(
+      previewTheme,
+      backgroundColor,
+      colorScheme,
+    );
 
     final effectiveOpacity = opacity.clamp(0.7, 1).toDouble();
     final container = Container(
@@ -712,6 +745,21 @@ Color _previewSurfaceColor(
   ColorScheme colorScheme,
 ) => previewTheme?.background ?? colorScheme.surfaceContainerHighest;
 
+Color _previewReadableTextColor(
+  TerminalThemeData? previewTheme,
+  Color background,
+  ColorScheme colorScheme,
+) {
+  if (previewTheme == null) {
+    return colorScheme.onSurfaceVariant;
+  }
+  final blended = Color.alphaBlend(
+    previewTheme.foreground.withAlpha(230),
+    background,
+  );
+  return legibleColor(blended, background: background);
+}
+
 Color _previewBorderColor(
   TerminalThemeData? previewTheme,
   ColorScheme colorScheme,
@@ -722,8 +770,12 @@ Color _previewBorderColor(
       colorScheme.outlineVariant,
     );
   }
+  final borderForeground = legibleColor(
+    previewTheme.foreground,
+    background: previewTheme.background,
+  );
   return Color.alphaBlend(
-    previewTheme.foreground.withAlpha(previewTheme.isDark ? 46 : 64),
+    borderForeground.withAlpha(previewTheme.isDark ? 46 : 64),
     previewTheme.background,
   );
 }
@@ -782,7 +834,6 @@ _StackCardLayout _measureStackPreviewCard({
     );
     final columnCount = _styledContentColumns(styledSnapshot);
     styledMeasurement = _measureStyledPreview(
-      terminalTheme: styledTheme,
       columnCount: columnCount,
       maxWidth: previewTextMaxWidth,
       textScaler: textScaler,
@@ -864,7 +915,6 @@ class _AdaptiveTerminalPreviewText extends StatelessWidget {
           measurement:
               styledMeasurement ??
               _measureStyledPreview(
-                terminalTheme: resolvedTerminalTheme,
                 columnCount: _styledContentColumns(styledPreview),
                 maxWidth: constraints.maxWidth,
                 textScaler: MediaQuery.textScalerOf(context),
@@ -1016,7 +1066,6 @@ class _StyledTerminalPreviewTextState
 }
 
 double _fitStyledPreviewFontSize({
-  required TerminalThemeData terminalTheme,
   required int columnCount,
   required double maxWidth,
   required TextScaler textScaler,
@@ -1031,7 +1080,7 @@ double _fitStyledPreviewFontSize({
   for (var index = 0; index < 14; index++) {
     final midpoint = (low + high) / 2;
     final painter = _buildStyledPreviewPainter(
-      terminalTheme: terminalTheme,
+      terminalTheme: TerminalThemes.defaultDarkTheme,
       fontSize: midpoint,
       textScaler: textScaler,
     );
@@ -1062,14 +1111,12 @@ MonkeyTerminalPainter _buildStyledPreviewPainter({
 );
 
 _StyledPreviewMeasurement _measureStyledPreview({
-  required TerminalThemeData terminalTheme,
   required int columnCount,
   required double maxWidth,
   required TextScaler textScaler,
   _StyledFitCache? cache,
 }) {
   final key = (
-    theme: terminalTheme,
     columnCount: columnCount,
     maxWidth: maxWidth,
     textScaler: textScaler,
@@ -1080,13 +1127,12 @@ _StyledPreviewMeasurement _measureStyledPreview({
   }
   debugOnStyledPreviewFontFit?.call();
   final fontSize = _fitStyledPreviewFontSize(
-    terminalTheme: terminalTheme,
     columnCount: columnCount,
     maxWidth: maxWidth,
     textScaler: textScaler,
   );
   final painter = _buildStyledPreviewPainter(
-    terminalTheme: terminalTheme,
+    terminalTheme: TerminalThemes.defaultDarkTheme,
     fontSize: fontSize,
     textScaler: textScaler,
   );

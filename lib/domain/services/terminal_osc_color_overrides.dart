@@ -6,6 +6,11 @@ import '../models/terminal_theme.dart';
 /// Result of applying a terminal color mutation OSC command.
 typedef TerminalOscColorMutation = ({bool handled, bool changed});
 
+class _AppliedThemeCache {
+  TerminalThemeData? base;
+  TerminalThemeData? result;
+}
+
 /// Immutable, value-equal snapshot of active remote OSC color overrides.
 @immutable
 class TerminalOscColorOverridesSnapshot {
@@ -33,23 +38,29 @@ class TerminalOscColorOverridesSnapshot {
   /// Remote OSC 17 selection override, if set.
   final Color? selection;
 
-  /// Whether any remote color override is active.
-  bool get isNotEmpty =>
-      ansi.isNotEmpty ||
-      foreground != null ||
-      background != null ||
-      cursor != null ||
-      selection != null;
+  final _AppliedThemeCache _lastApplied = _AppliedThemeCache();
 
   /// Applies active overrides to [base] without mutating it.
-  TerminalThemeData applyTo(TerminalThemeData base) => _applyOscColorOverrides(
-    base,
-    ansi: ansi,
-    foreground: foreground,
-    background: background,
-    cursor: cursor,
-    selection: selection,
-  );
+  ///
+  /// Memoizes the last `(base -> result)` pair by identity so repeated preview
+  /// ticks reuse the same [TerminalThemeData] instance.
+  TerminalThemeData applyTo(TerminalThemeData base) {
+    if (identical(_lastApplied.base, base)) {
+      return _lastApplied.result!;
+    }
+    final applied = _applyOscColorOverrides(
+      base,
+      ansi: ansi,
+      foreground: foreground,
+      background: background,
+      cursor: cursor,
+      selection: selection,
+    );
+    _lastApplied
+      ..base = base
+      ..result = applied;
+    return applied;
+  }
 
   @override
   bool operator ==(Object other) =>
