@@ -56,7 +56,7 @@ class _AgentQuestionSettingsState extends ConsumerState<AgentQuestionSettings> {
             content: Text(
               reply
                   ? 'An unlocked device can send your reply straight to the agent in a connected chat. Only complete, supported questions offer Reply. Never enter secrets here. Permissions always open in the app.'
-                  : 'Anyone who sees your alerts, lock screen or notification history may read these questions. With closed-app alerts on, enrolled hosts encrypt supported questions for this device.',
+                  : 'Questions can contain private project details. Filters can miss sensitive text. Anyone who sees your notifications, lock screen or notification history may read it.\n\nFor closed-app alerts, enrolled hosts encrypt the question for this device. Your system settings control where it appears.',
             ),
             actions: [
               TextButton(
@@ -154,7 +154,7 @@ class _AgentQuestionSettingsState extends ConsumerState<AgentQuestionSettings> {
                   const SizedBox(height: FluttyTheme.spacingXs),
                   Text(
                     show
-                        ? 'Which color should I use?'
+                        ? 'Which environment should I deploy to?'
                         : 'An agent is waiting for your answer.',
                     style: theme.textTheme.bodyLarge,
                   ),

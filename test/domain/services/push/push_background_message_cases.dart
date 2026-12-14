@@ -96,9 +96,40 @@ void registerDomainServicesPushPushBackgroundMessageTests() {
           options = const AgentAlertOptions();
           expect(await item.preview!() == null, isTrue);
         }
+        // Exercise the recipient even if a host encrypts unsafe text with
+        // the right key, grant and route. Never dump the text on failure.
+        final recipient = await pushDeviceKeyPairFromSeed(
+          PushNotificationContext.decode(store.stored)!.seed,
+        );
+        final original = await openPushPayload(
+          device: recipient,
+          payload: payload,
+        );
+        final event = jsonDecode(utf8.decode(original!)) as Map;
+        var serial = 0;
         for (final text
             in (vectors['privateQuestions'] as List).cast<String>()) {
-          expect(isPlainAgentQuestion(text), isFalse);
+          final unsafe = await sealPushPayloadForTesting(
+            devicePublicKey: recipient.publicKey,
+            plaintext: utf8.encode(jsonEncode({...event, 'question': text})),
+            ephemeralSeed: List<int>.filled(32, 12),
+            nonce: List<int>.filled(12, ++serial),
+          );
+          late PushNotificationPost fallback;
+          await showPushNotificationFromData(
+            {'v': '1', 'p': unsafe, 'k': 'input'},
+            store: store,
+            post: (item) async {
+              fallback = item;
+            },
+            readOptions: () async => consent,
+            now: () => DateTime.fromMillisecondsSinceEpoch(
+              seconds * 1000,
+              isUtc: true,
+            ),
+          );
+          expect(await fallback.preview?.call() == null, isTrue);
+          expect(fallback.body == 'Box · main', isTrue);
         }
         options = consent;
         late PushNotificationPost notification;

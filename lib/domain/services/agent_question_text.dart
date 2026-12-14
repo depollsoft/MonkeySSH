@@ -1,0 +1,55 @@
+/// Shared negative safety checks for untrusted ACP form text. These detect
+/// indicators, not all private content. A match always keeps the form private.
+/// Run dart run tool/sync_question_policy.dart after changing these rules.
+library;
+
+/// Common subset of Unicode regex syntax in Dart, Go RE2 and Foundation.
+/// Only inspect bounded input. Metadata is checked but never displayed.
+const questionMetadataRisks = [
+  // Controls, direction changes, separators, invisible and malformed text.
+  r'[\p{C}\p{Zl}\p{Zp}�͏⠀ㅤ]|^\p{Z}|\p{Z}$|\p{M}{4}',
+  // Paths, links, code, shell substitutions, flags and serialized objects.
+  r'[\\/<>{}\[\]|$=;\x60@]|&&|--[a-z]|(?:https?|ftp|file|data|mailto|javascript):|www\.',
+  r'(?:^|[^a-z])(?:sudo|bash|zsh|powershell|cmd|curl|wget|chmod|chown|eval|exec|whoami|ssh)(?:$|[^a-z])',
+  '(?:^|[^a-z])(?:rm|cat|git|npm|npx|pip|docker|kubectl|python[0-9]*|echo|printf|export|sh|ls|cd|mv|cp|brew) +(?:-|[a-z0-9])',
+  // Credential, authentication, identity and financial fields. Include
+  // camelCase and delimited IDs without treating "mapping" as a PIN.
+  'passw|pass[ _-]?(?:word|code|phrase)|one[ _-]?time[ _-]?(?:code|pin|pass)|verification[ _-]?code|credential|secret|token|private|auth|pwd|keychain|api[-_ ]?key|accesskey|publickey|signingkey',
+  r'(?:^|[^a-z])(?:key|pin|card|otp|mfa|2fa|cvv|cvc|ssn)(?:$|[^a-z])|(?:pin|mfa|otp|2fa|cvv|cvc)(?:code|value|number|input)|(?:bank|device|user|access|numeric)pin|(?:debit|payment)card',
+  'login|sign[ _-]?in|security|verification|recovery|challenge|certificate|user[ _-]?name|account|credit|e[-_ ]?mail|payment|wallet|identity|signature|phone[ _-]?number|social[ _-]?security|biometric|bearer|mnemonic',
+  'contraseña|senha|mot de passe|парол|كلمة المرور|पासवर्ड|密码|密碼|パスワード|비밀번호|암호|認証|验证码|暗証',
+  // Permission, tool and destructive requests are always reviewed privately.
+  r'permission|approv|allow|den(y|ial)|grant|reject|execute|command|delete|destructive|terminal|shell|raw[ _-]?(?:input|output)|tool[ _-]?(?:call|input|output)|(?:^|[^a-z])(?:url|uri|cmd|stdin|stdout|stderr|jsonrpc)(?:$|[^a-z])|^yes$|^no$',
+  'permissão|permitir|rechazar|eliminar|borrar|excluir|autorizar|ausführen|löschen|erlauben|ablehnen|autoriser|supprimer|exécuter|rejeitar|удалить|許可|拒否|削除|実行|允许|允許|拒绝|删除|執行|执行',
+];
+
+/// Additional vetoes for the one string that can leave the form. No
+/// required language, punctuation, opening phrase or subject vocabulary.
+const questionPromptRisks = [
+  r'(?:^|\p{Z})-[a-z]+(?:$|\p{Z})|[a-z][a-z0-9+.-]*:[^\p{Z}]|^(?:ls|pwd|uname|id|env|date|ps|exit|reboot)$',
+  // Filenames, domain names, opaque identifiers, tokens and numeric codes.
+  r'[\p{L}\p{N}][.。．][a-z0-9]|(?:^|\p{Z})\.[a-z]|[a-z0-9]_[a-z0-9]|[a-z0-9_-]{24}|[a-f0-9]{16}|[0-9]{6}|(?:sk|pk|ghp|xox[baprs])[-_]',
+  // Explicit truncation, competing prompts and generic provider notices.
+  r'…|\.{3}|[?？؟].+|(?:should|could|would) (?:i|we|you)$|needs your input to continue|should i do next|proceed|(?:i|we) (?:overwrite|remove) |(?:can|may) (?:i|we) (?:update|change|modify|open|read|write|run) ',
+];
+
+RegExp _risk(List<String> rules) =>
+    RegExp(rules.join('|'), caseSensitive: false, unicode: true);
+final _metadata = _risk(questionMetadataRisks);
+final _prompt = _risk(questionPromptRisks);
+final _letters = RegExp(r'\p{L}', unicode: true);
+
+/// The bridge applies the same checks to each field, label and option.
+bool safeQuestionMetadata(Object? value) =>
+    value is String &&
+    value.isNotEmpty &&
+    value.runes.length <= 256 &&
+    !_metadata.hasMatch(value);
+
+/// Only a complete, short native form message can be released. Never trim,
+/// redact or shorten the agent's words to make them eligible for display.
+bool isPlainAgentQuestion(String text) =>
+    text.runes.length <= 96 &&
+    safeQuestionMetadata(text) &&
+    _letters.allMatches(text).take(2).length == 2 &&
+    !_prompt.hasMatch(text);

@@ -111,7 +111,8 @@
         }
       },
       "question": "¿Qué rama prefieres?",
-      "payload": "hnO50RG21XgQg8nuWJMbCmhxMWCrFCqvWtECdEDtEHjPOui8nvOitC7k03bcVjMUt2fZ50l6bASBwBgFQvQElcF0KDlGGs54-HqIkvy6lfe1rttaX30K9_MbdCMtOIr8HikTZ8ZbYZYY-jQen_vKvSuuvByTQg4y27YJN2RjYh2It-Q-hSaqNAdtWfdtxn6SxDbTS1kdQAgEQ6XXKpDiGPyWEEwm0tYHo5B8G21P4FRBgpi2pBz2BV5ejWOfSN8at8D_KFtNPMtcA4swuV1JveXfxqjQO7EolmvitOxYbSMjkB2_cBvpSWXdZZ-OWEx4uIdcBAJtz1NDPjd5TcNWZXZ07bxo_SgSYe0cCCprBzhgc0dt8108nD7FEizM8ZthFQv-fr7MCplgiDljLXgzRXZ4_kBE4MI6aFy74eXQLLMF9-XPnWj2mLUVWFaRTTiOW2FP9ouq978uv1BmLU0iORug4RT1HnR75lqoQdVK2PTpK3-S9cUoqkl0vfVkxEdYwjYlYy0u2Q5KmiDxCTMoe3E_S2uI4Jyvix-IoQfQAZu5mnFCiPx4ZG2SGVROmToCerLwqISd8MWQ2ls"
+      "payload": "hnO50RG21XgQg8nuWJMbCmhxMWCrFCqvWtECdEDtEHjPOui8nvOitC7k03bcVjMUt2fZ50l6bASBwBgFQvQElcF0KDlGGs54-HqIkvy6lfe1rttaX30K9_MbdCMtOIr8HikTZ8ZbYZYY-jQen_vKvSuuvByTQg4y27YJN2RjYh2It-Q-hSaqNAdtWfdtxn6SxDbTS1kdQAgEQ6XXKpDiGPyWEEwm0tYHo5B8G21P4FRBgpi2pBz2BV5ejWOfSN8at8D_KFtNPMtcA4swuV1JveXfxqjQO7EolmvitOxYbSMjkB2_cBvpSWXdZZ-OWEx4uIdcBAJtz1NDPjd5TcNWZXZ07bxo_SgSYe0cCCprBzhgc0dt8108nD7FEizM8ZthFQv-fr7MCplgiDljLXgzRXZ4_kBE4MI6aFy74eXQLLMF9-XPnWj2mLUVWFaRTTiOW2FP9ouq978uv1BmLU0iORug4RT1HnR75lqoQdVK2PTpK3-S9cUoqkl0vfVkxEdYwjYlYy0u2Q5KmiDxCTMoe3E_S2uI4Jyvix-IoQfQAZu5mnFCiPx4ZG2SGVROmToCerLwqISd8MWQ2ls",
+      "reply": true
     },
     "japanese": {
       "form": {
@@ -130,7 +131,8 @@
         }
       },
       "question": "どのブランチを使いますか？",
-      "payload": "UKtMWk5rmuIZ4OzRy4XjIp9xXDuNZM27GL3YxvTLYgub0T7ECBm7REN8UKz_n7JWgn9yq6qqapJWGRyZIvQp0-pHAyhtogu9vZ4eK-MnqEn5UrUh74A7nlXLsf4ngZKkhhVVfIXDfqSBE00RD7JGvZN9NnFGPK66sLhyCErenx3C9H9y4kxSolpZh5M79TlAzZ-zo-FDCz1Asqwap19hib-3B0YDvZ1d0czkJewuHSLC29evxVwIYM4-TPqZQq_SwKdJ1CvxKBte6mVgHMJibX1E6SaVm1tDmBpZOOa14ygXh1nHlyQVsRsONb46cJgRQ0QuXJA3SHUTD6Ge0hiAAfBFhHHq1DUDy_JRsPSYntGk32IklrneHPN2gfyFj3Wmfw5tTnUunT6TVkd-bGebNS6ZBbREC1pWR12_NOqYeOvcGZ5bGG0M_I8Rz2zMhEK8MX2Sfxgh5YInvf-dSHYUIi0IRIkFTIkcMeWVJ9wl15_TolG-E8-fauYrIBkJusYxa_Z7zQPvX0ryGwNXzfxcNw6zBkxQuOU90FUJ1SZ1sWShBoKe89eZulWHVzmDZF2Q0aRqHlHMMJmUooaTOv8QH42RfRgNmH0eYUcGMw"
+      "payload": "UKtMWk5rmuIZ4OzRy4XjIp9xXDuNZM27GL3YxvTLYgub0T7ECBm7REN8UKz_n7JWgn9yq6qqapJWGRyZIvQp0-pHAyhtogu9vZ4eK-MnqEn5UrUh74A7nlXLsf4ngZKkhhVVfIXDfqSBE00RD7JGvZN9NnFGPK66sLhyCErenx3C9H9y4kxSolpZh5M79TlAzZ-zo-FDCz1Asqwap19hib-3B0YDvZ1d0czkJewuHSLC29evxVwIYM4-TPqZQq_SwKdJ1CvxKBte6mVgHMJibX1E6SaVm1tDmBpZOOa14ygXh1nHlyQVsRsONb46cJgRQ0QuXJA3SHUTD6Ge0hiAAfBFhHHq1DUDy_JRsPSYntGk32IklrneHPN2gfyFj3Wmfw5tTnUunT6TVkd-bGebNS6ZBbREC1pWR12_NOqYeOvcGZ5bGG0M_I8Rz2zMhEK8MX2Sfxgh5YInvf-dSHYUIi0IRIkFTIkcMeWVJ9wl15_TolG-E8-fauYrIBkJusYxa_Z7zQPvX0ryGwNXzfxcNw6zBkxQuOU90FUJ1SZ1sWShBoKe89eZulWHVzmDZF2Q0aRqHlHMMJmUooaTOv8QH42RfRgNmH0eYUcGMw",
+      "reply": true
     },
     "choice": {
       "form": {
@@ -160,6 +162,218 @@
       },
       "question": "Which theme should I use?",
       "payload": "-hjLiWVHdUNAblU3MrKHEK8UjjyBM6NJfqqO1fXIcmV7DiOZxgVKS71W55CmovHZvggHbdv7iliwsjSRobsIDwuOp6Xi9le7XCArFMCbS5KL2jW_EkzJY5MPnbQ1y_YJcsAh79sIS0164_nrnSjbaDlbL2_n8gi_bseICjbPE_tJ_YLECydu5PzVCLdCtsrxC1krMo3S-EmuI-BTIBTfFJujQEIWnA9sxHoX0b7vtDeymZtDZDcMnMJ4LnG07G7Qwe1LO3LqkkyEtJQWHdz_xtjXF14Y7bZ4gtREnNUZKKIS9cyJ9yTDjU0gNQCzuXZyx09hRwXHaM4RevkETd-HH5_e50umi6Y-cudYKroll6gfkrEdl93XmO_xG7gwZ_wagfGLg0OM28vZjNUy-XZniIPgMnOi26fI89cvi5C4BKurwCnHavWyO52STKJJaCWAIc7tt2yvw2wdCJJCGtIBHSELnajaERdIwVd1B03kq279qwfG1xLJIGLrEgnIIWFJ29KfqcmE95uoZyPHR1sx4qWvHpif0jIbcM0God2uJRHMw043TXfSbCsVQhiuyV4hUNBa1TDKK1WVc7yHwjs"
+    },
+    "release": {
+      "form": {
+        "mode": "form",
+        "message": "Where should the Aurora release notes appear",
+        "requestedSchema": {
+          "type": "object",
+          "properties": {
+            "releaseNotesTarget": {
+              "type": "string",
+              "title": "Publication location",
+              "description": "Pick the section people will see first."
+            }
+          },
+          "required": [
+            "releaseNotesTarget"
+          ],
+          "title": "Release notes",
+          "description": "Choose one destination.",
+          "additionalProperties": false
+        }
+      },
+      "question": "Where should the Aurora release notes appear",
+      "reply": false,
+      "payload": "UO2DrgXaOiepV2f3yzzHhK8spOuVmHAnSdlP-4_LfiabcOLMXDkFT89VNXnKi8idfQ1CgjLFSSxbLfv-mSStfRHz-yPDVaM9zexLWVQeg0GN2eZh5EPnWol7Sq3Kn5mb6W2g6PVJ1VTjBYyuI3YVCjqtUVD4hSSBLHmVKaBbWl5forpLJ4cNy_J-yEbN3nMAB7yRlof8WTupl-iabDzDMOmTmEi_11c8KAkGti9CxRyxcPvny-CViAlGXYa1DkJxPMjGP5tHm04PIoaExBZrssbZFan85v4521-iuIYRv8eDTstwOQ3D1k6Pv1kQRDM4TnJExAzeQs0Bn5TUBIyCzSEMu9DZXtzDp5-OT8v-_XAYJq4Pma7slMAb67hpyWHMvsgfgTg84R92_DAg6qOVQJGoVIeJh9g3q6DFOJssMbgzWm7EwiTIUqo0gpZ3sKr0AXL8ZtaaKWprlrAfFVAots0eNvcmjWsOjHxquz4sGF0ImEHg-PvK2j5G1fHG_YsQiDc_xBZNkDBUsDQyJnVGjS46mbkccbLQTG28fdi7RtSvnvnl3TY_CKrtLUcMMzTmdVI5CHoyWOIJqT7wyEK_3F85Fhi3TPD827JOB5OxU4gi"
+    },
+    "korean": {
+      "form": {
+        "mode": "form",
+        "message": "첫 화면에 어떤 문구를 넣을까요",
+        "requestedSchema": {
+          "type": "object",
+          "properties": {
+            "시작문구": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 80
+            }
+          },
+          "required": [
+            "시작문구"
+          ]
+        }
+      },
+      "question": "첫 화면에 어떤 문구를 넣을까요",
+      "reply": true,
+      "payload": "4gWXGe42pnkc7VllBmRlvqLs2MZo02IV0CVEvNkASCSOaeawxAQPmETDlIaHsJCEC6RkJppfGSDjKeyC9Wb5e1uUafow4lpD2HF36z1oPOse9LVyKeFJ7sdecRuerdV8n38JP7H0M6lEb_y5MSnXUWLR7vzJvGHkAH1YfuJA_HZWEyFOPHRhYui73PkWIVfftD7hMOQoXBq2I4wDsLmqyJz51Rs1c2aAHkdHKKIC8XE4waAP-t4cX58kMPc9CyyKNGx8dxk7PscvoE2Ab8s2xNB46AO8JTkcuJglbcm1aCAt-aEPcKBZb_rZTRfu0M5oY8BFOEWlYeVT0DrvEVqNpAnBXCZgtJFfhgfw0t_MP5e8S1RHEgoOZd1ZwIaUXFpfC8KOAFGENUsAua3E7cT9Uk00aS7umE9zWfoH84q2dPTe8Rox5P8UmBEPm_0oSiKn5ZMoggDki7zKE4uGwKw2PclLOJBZ4-Ao-ibhRNGb87dQT7jHvuILUIljkbA5hsTlGXQyXF7qc6ef6OSn905O7lyu6lDP3iZl9qvAa1WIUpixvtdMcs5Helsj5CQBuctSi689ArJye0k_rcW2IppjsKF5LvcqwVNkBtyi533t7HQ"
+    },
+    "hindi": {
+      "form": {
+        "mode": "form",
+        "message": "रिपोर्ट का शीर्षक क्या रखें",
+        "requestedSchema": {
+          "type": "object",
+          "properties": {
+            "report-title": {
+              "type": "string",
+              "title": "शीर्षक",
+              "description": "रिपोर्ट का छोटा शीर्षक दें।"
+            }
+          },
+          "required": [
+            "report-title"
+          ]
+        }
+      },
+      "question": "रिपोर्ट का शीर्षक क्या रखें",
+      "reply": false,
+      "payload": "bKRTlbeuvZKOuPge15rqDmtI96urJKxrkXbPeBAhfB6X2fA9tueqyZHZ89965hMg5oVqp1YBwEjQ784CgSCOFA6vgbtxNQ6pEU1OOcmqLTz5cWrFvC_CJBiHojwf6ODcQaIm-B7_S04Djiu7izZlk-aq_DvCa-YTXxJfH8Kwvwt1ym_pYGmQqEiysEUwQivraWJ8x2nmVqokngy_TxiKEN4tIZ_ZFhBxSf2GTf_KhYNqDyfndalB00fDKm0BuKTpF7iwBAThtZ3AgCtUxLU5MHLWZ7EYR6jYClJEm4yA_GwUNT7uCQJ83IWbQvUU0SbFfTqkSucuETaFC78DDKR_kqE5DTnsLdm8BfG15f988dQIKnwxLb1ohVrGbzDaK9dHFUt2rKI7RZd9ozE7hPgj-Yan1raObaGm0oTkbO2T8pi3CJ0ggEBRjwf3OMg1bulTv06WRJ0Vg29RiHWSd7SbiikkpOvu4Jg0nAce1CNQb7Qzrl1zUBjuBWmGQ00qGP98mf7AUMip1Zdxh7z_mfBmBmPVJPSOzvgxByZMWi21WSKtqD0-BXEq8XaVU_J_oGKd1xm6ntH47pAMTZErl8mrlGzO2jDV_kT-rxw7yM70-WU3FaWEM4Eqcp0q4fg4MpkCCAhrqJhq2t1dRAykVJI"
+    },
+    "arabic": {
+      "form": {
+        "mode": "form",
+        "message": "ما اللون المناسب للواجهة الجديدة؟",
+        "requestedSchema": {
+          "type": "object",
+          "properties": {
+            "واجهة_رئيسية": {
+              "type": "string",
+              "oneOf": [
+                {
+                  "const": "sky",
+                  "title": "سماوي",
+                  "description": "لون فاتح"
+                },
+                {
+                  "const": "sea",
+                  "title": "أزرق"
+                }
+              ]
+            }
+          },
+          "required": [
+            "واجهة_رئيسية"
+          ]
+        }
+      },
+      "question": "ما اللون المناسب للواجهة الجديدة؟",
+      "reply": false,
+      "payload": "JIlj1GQdujlgsHruoGF-l7dJwad46aU-eciF5tQR_VBBBPkXwVvbBg6wvPPmRwkshZ9W6ecCx0WuwncNEvfMr3x1x1_rfbanG7q8f0MEqTnLIH6cpHEiZTPnKDxNFgpK4wp1r8nlE1htsLPbXXB1QAZnVi_LXrV6Cjd7HnDTxffTAQ3Rn9Wd0Gh2U9yaUF2sBUwU3CV-9UZXUnje9IfdkQEH5nSDGyQE6vc85BUdUjC1AprvX9-7ClAXqvbtp21tPcgGUc-1cXA-avJ4g5RjjZ-5RXukciug5bdbWY9b2VWpidQ-1zBFaSt_NfJxOozBlCCDYelBUIyuXgaNxPPgyJNMXIHxVEoryhSFkaSMkxmmNmNKQoibdNBOJ9pKnUCTFsZ5ViIbcOcy1tMzZfCcXCK6ZpDi9gokt9o5cbRDKSkNhVNc7UC0waF_0FlUk6Yn0KsPBzn2p83wOQ8MjWD1NU-aBhK5cK8IFizjgpVmYS7ClenBzbIlGoEoJynAcpzpzQhpjiN2C0w5hT8UUE4xMD-5XAjTuRNoqXxqJ18-Ps3u6szDsdwbZPpnAgtnKaDFB776Gtc1f2h6E7wQuYsdk-gu3_ZDXF4wDWoJLvD5ffdCp6OYzotFHTkwNVddAaprwg7q"
+    },
+    "swedish": {
+      "form": {
+        "mode": "form",
+        "message": "Vilken rubrik passar bäst för startsidan",
+        "requestedSchema": {
+          "type": "object",
+          "properties": {
+            "heroHeadline": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "heroHeadline"
+          ]
+        }
+      },
+      "question": "Vilken rubrik passar bäst för startsidan",
+      "reply": true,
+      "payload": "bPteh5rx4_S5GoONpXXs90a76cYqr-aDe6TtkLfVaGgR_20xkL8wir3D1FOY9aAaPkbFkCT2kMR96t8_uVsuDoLIop22_1PY8422hVvzhtpQqqzgQgiVSdp5MdkcTLzUd3TX2jXYNQ_rKTtz5fSzUYt20TWrw_iaG2glfUU6pm1TPRr2oHBg7FzEpAmML85mAqQHiuMO-m6_-o7SjM0liZUH9LKQyWeCUEzbSAIPmOjjLamHj6WK_gTnYlL0VSgwcUntL-hci88f84QEsqNauWD9k5uCwSSlEuBxnXQ6pdRE2WctpX47Bs-NY0l4zN4x8Lkp3O7xcm-g72liA4CNznGO6fBEEs-PTQM__7bhTsNra4KApmdzs7IXnb63ixz5cFzk6-2C6HJ8PDS187rpF4bDE8HwxYq6-AyRytBQCzSFx1zqXQYUrxAgUft1CSS1UEDvoTnAnlLVsk8YDVgcnSLipeJosv_Zo1h9YOeuNv_06cOgfAxwBlGpfIGnDWOR_hGwXPJEBuwqgZ8je6M1fEa31ZR8DovCfMwHBYiRLOpMuXVeTySUxfs-RKv252AX5sn9t-68MSdR1J8ZkVMbrYDn3_OZuhSX7gwNiHysJg"
+    },
+    "optional": {
+      "form": {
+        "mode": "form",
+        "message": "Indica el tono de la introducción",
+        "requestedSchema": {
+          "type": "object",
+          "properties": {
+            "tone.choice": {
+              "type": "string",
+              "enum": [
+                "Formal",
+                "Cercano"
+              ]
+            }
+          }
+        }
+      },
+      "question": "Indica el tono de la introducción",
+      "reply": false,
+      "payload": "wza4Hs0pSWZXh8wUcOEZUuKf8s6ENiXJpAHs5_A0nTBU4F4SdCDPe_YHVzE4g7UFXAbDpOAYE7zV-Ev_5yR4DdjFGZybUjxIuH_TwsOhCp34FiJXXB3MdyPh_mFlaRhv5qMfB1FlDsCscZ2RmFFwXdqWvEfw4Fa1WsBbLT_5s8vb3MMhHLbHrp1KjVgLUgY0zKWVAp5HFaG5F8hK4ATB18tOS9Mi0S5ZENJeQGfnKcg-GZ7GIoPoASPP_vmLxV3PqFCRZPNGPj98G3CPhxkEnOG7WhTzOb6XqOjltHcA__--LMF0de9F9GIBHhr2wAYBHZE_am-H6nFkSp1GR6gakZtnfchJ88KCp0Xljq40hFKupHCJHB89yJSnKhWM3pXVl_1sX5X6VmasnUUbfRWqzpNBBYOMfBrByxtTXa6LYHPipnXVfDs56M5o67Gsq0AfZB_vMta7_8zfkPX77ovCWREqMMWUZd-f01KR6RBdINumWfJfDZHPcYnxOwDhhSi5jcjr7C3EQdfW4cFvLOjnPE-byhmkA5z2rPU_0mOIVeG4ktnoW_hXPDRxMocRMdJP1tZ0_WKtjGoiMMXBwrfsbwf7aJf1P-Q"
+    },
+    "custom": {
+      "form": {
+        "mode": "form",
+        "message": "Pick a nickname for the demo workspace",
+        "requestedSchema": {
+          "type": "object",
+          "properties": {
+            "workspaceNickname": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "workspaceNickname"
+          ]
+        }
+      },
+      "question": "Pick a nickname for the demo workspace",
+      "reply": true,
+      "payload": "ulnd6nmoolh832YHPuR9eSSxNba-P0i0OQbSM9vshmNexA9NibdbSFk6ylGhAUR3fu8hRHzg7iWFSsWTxASIqNxV8VSFO-V4mXjDdUmGfXF9wLM9yP-jwX0hIYi43Bg19Wi5OA2VHhE3nBb2PK-lfhxiRuDdTjnb_mQWkYdgskiGzJs_BdsR-tk6UXHLLvKycrKNbtUvnSZIG-dXRR415ZGD2DHPKKbLUYm2uj0vs1eHwMKaj3txz0rQWnlYC8jMvof85K1S87STlk5wMSOWI7qtlU-RA4gfWoqMbwueAyYx5Fp3Q-RKE-hIr3rEhrk6JJKmLI62t0Beutn9Se22Y8G37ylQyfVcqqh3irhQriOqhUQZmLIxALccv6nat3QKkq14u0GI41LPmtjraEdZrHEXV77DfqjSQHibuKldXa3XN6KENgS3rww6Q1x8ErlBYrSc98pi2i4d197s_zJAmHFsQa-OUpc7ECAThiuSi3zOOAlPeOWLSLYCYOD3M5EpDctI9_Up79YdnlhZchyElK7jlDPSArVm5tQEwjG9ygIm_n9Uxhb3SE2r1SjF-uuzoAZs9uOcfGpRkJBaNuVCNXEuhn1sO6hdvs0z"
+    },
+    "cyrillic": {
+      "form": {
+        "mode": "form",
+        "message": "Как назвать раздел отчёта",
+        "requestedSchema": {
+          "type": "object",
+          "properties": {
+            "reportSection": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "reportSection"
+          ]
+        }
+      },
+      "question": "Как назвать раздел отчёта",
+      "reply": true,
+      "payload": "oVj762jH3qEXRDCEFiRuvDduRQPAc3LewDgcyY12_Q9jmcgmKCDCybU5iU3esNcVq9NtNXIHoaLtjoXo72KlFHFBkNcQShtsLRPu7VZKgPzMq322YBUK--QWiqSO5jNXJv-QuKKtBThBbzD8mSyQsWQgmgK5AUbF14Xs-qVfXrpRnphRNn6DN6havpZdFhBctjn3a-cAXgLCGtTcGENGaRrXNvdiX5T8Yg6NurAUlEVqvFL4LW1CL65ju8TW5gMNHOoQWJ0SXcHWBJLAuMfuNtVFz9FbF8WjvQHdw8ZV508bJajxjyY-3oocv-3_v4pJ5wqDFFz4AKwLMJHoOSNVYDApG3fHmuDEexok9PQPx-YLxBCKNXeBJ2LAMf6BYs2levT1QvFEVtbcaw27W6afNDGojmhF8XCVSTDYWEimBsxZ9YvU1Kq5qW-9ywmzBn2IWLddjRmyfWnmmBXrvyD5qAPXPkMOG5nuwJj7qumluLvWmLVQSlHD0TjtQNU0M73SAJMT_wlwWaU_eBS4K0RUK_Esz7grTJKW0QBE3TBh9G-U9unfDDzN3M0AnfdgA7sPsFkIEOr3yvDWE0qjdZSPAPHIbDSkI31ExsKMRx9qMafrphia"
+    },
+    "multiSelect": {
+      "form": {
+        "mode": "form",
+        "message": "Elige los idiomas para la guía de inicio",
+        "requestedSchema": {
+          "type": "object",
+          "required": [
+            "guideLanguages"
+          ],
+          "properties": {
+            "guideLanguages": {
+              "type": "array",
+              "title": "Idiomas",
+              "minItems": 1,
+              "maxItems": 2,
+              "items": {
+                "type": "string",
+                "enum": [
+                  "Français",
+                  "Italiano",
+                  "Español"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "question": "Elige los idiomas para la guía de inicio",
+      "reply": false,
+      "payload": "wEyZmhdZ72qgMvco_Ho6DX1QCkuEq6_qI6oFfq7fD2cetU_f7FUXVZVTh6T-Irlca9fUuz7vvNG8NEb0qwqcRLNiRjEbCPPINNUOq_44dwdXj9838Hi3ZG0gWkPUuA_sc83faFrC9vb4_yey_I5k7qT5QA0Fgl3PTfhGx-XX2sXSPrwPdEk97NMj8oUyI9eXL2uaK2QCGNeRnq9S9K9cjfTo1wHtS8218KnGY6fKYYBSThFq0BiItpHnaBUWc5tw6-vY4wc7rhih0ashVzHtP6FMIKFjtm8SNGwRAiMM3lNVVnd0lpZ_i4fsAVb7aPRO3TBomCD970AYveIeZdUsTIb0S18ymkZ66_EyRHnneMSFWhdHyxTuqPREpY5PdYpOfpG-pOaMwswCpJILxgmBRWF6dTSoOC8eHNp3HmF5ThgbL63YlWGl3tWinE5n46B4dlKroPTmddGBO9lXvTgV8PbDGvwtcyNdNMtZPIhd-kJ0oDrRVJ5WKR0HmGfO-iGCMCb6UAzhCfMNVo2SPVBHxe-lmxdt6tEmlZWNyt_hClTeK5FuiCslKzqiLCbkoTsdQSxw5m0NCE54Pxse3IXAfoxAAYAOinzlcXoOsX1G"
     }
   },
   "plainQuestionCases": [
@@ -171,7 +385,17 @@
     {"text": "Quelle couleur préférez-vous\u202f?", "reply": true},
     {"text": "Qual cor você prefere?", "reply": true},
     {"text": "你喜欢哪种颜色？", "reply": true},
-    {"text": "哪种颜色？", "reply": false}
+    {"text": "哪种颜色？", "reply": false},
+    {"text": "How should I run the migration", "reply": false},
+    {"text": "Choose a caption for the welcome panel.", "reply": true},
+    {"text": "Какой оттенок выбрать для обложки", "reply": true},
+    {"text": "Escribe una breve descripción del prototipo", "reply": true},
+    {"text": "新しい提案の見出しを入力してください", "reply": true},
+    {"text": "Quale titolo preferisci per il riepilogo", "reply": true},
+    {"text": "Café claro ou escuro", "reply": true},
+    {"text": "Which option should I choose?", "reply": false},
+    {"text": "Pick a location for the database backup", "reply": false},
+    {"text": "Pick the tone for the welcome message", "reply": true}
   ],
   "privateQuestions": [
     "Quelle couleur préférez-vous\u200b?",
@@ -187,14 +411,52 @@
     "What should I do next?",
     "Can I update the project?",
     "Which environment should I",
-    "How should I run the migration",
     "How should I run the migration? ",
     "Codex needs your input to continue.",
     "How should I run sudo?",
     "Which branch should I use; echo?",
     "Which store?\u200b",
     "Approve the migration?",
-    "Which migration do you want to authorize?"
+    "Which migration do you want to authorize?",
+    "What is the API key",
+    "Введите пароль",
+    "أدخل كلمة المرور",
+    "비밀번호를 입력해 주세요",
+    "पासवर्ड बताएँ",
+    "Enter your verification code",
+    "Choose a value for sk-test_1234567890123456",
+    "Choose a value for abcdef0123456789abcdef0123456789",
+    "Open demo.example.org",
+    "Select www.example.org",
+    "Pick a setting in .env",
+    "Which main.dart should load",
+    "git status",
+    "rm -rf test",
+    "npm install demo",
+    "cat credentials",
+    "curl example.org",
+    "python -c pass",
+    "What about `whoami`",
+    "Plan A\u2028Plan B",
+    "A\u2066B",
+    "Which item…",
+    "Choose a title...",
+    "Plan A\u0000B",
+    "What\u00adever",
+    "code: { \"action\": \"ok\" }",
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "  New title",
+    "Pick one\tvalue",
+    "Enter your pass phrase",
+    "Use this one-time code",
+    "Retrieve the social security number",
+    "echo hello",
+    "uname -a",
+    "Follow customapp:login",
+    "Choose a value for your user name",
+    "Enter the OTP code",
+    "Which MFA code is current",
+    "Provide your PIN value"
   ],
   "questionFixture": "KTBz4S7IKwMveLCCpil7K31Ehds1aI7VpCu_1cNJQBq_QO7MLgbAHG7FU9cO1OBq9MchXBXbqfLK91tG3dfWa3MZc6YVBllfojI5f9PL3OsSyixnjO1oDvOBipVqskVFWUa3iX5A0n_9WIFiVP1XvEysk9pRuS7N99v0kAmNFkEQPQqkQU2AUrLW3wFnucNemVrMwqSjdD_DbNKoYLY6VPNo-ouFRDcf-NCovJiivNKYei5pHNRps0u3Mhga1Hn8_r41ZvJbyCFjHA_YuGSeAf7f-XjxBjPURwwO2du_t58j5VhpUunLpTJjbzkQFfvNK8qFJOueLGN4qMokYZnAA0dJxuZwvrDVFRN04tlUA3Krqy7EPTZQLZevDRmbNt4usB0uEYF60KZaNXgcuobA4n0Iwo6kBeRVSeaYqA19qiEyhbmNjhI_4e5jlyfhklRRwjiLh0wLns7-m0Qlykml4Lg7of-BfvLRxD4GcLD2CZr3ZUVgIUnZ2GXpC2TGyHpq1ZWBhQErkJ8DkXC3fZINEJYRgLsYPrV6oh2Qp7lziYVF5_h7dKNLnP424ViVdEA_VNdtDzKkHZ3tRhV5KjA",
   "description": "Shared test vectors for docs/push-notifications.md. Every key and nonce is derived at test time as SHA-256 of a public label (nonces take the first 12 bytes), so this file holds no key material. Binary values are unpadded base64url; *Digest values are hex SHA-256 of an intermediate result. Consumed by the Go (remote/monkeymux), TypeScript (functions/) and Dart (test/) suites; regenerate all three together if this file changes.",

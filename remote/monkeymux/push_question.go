@@ -4,11 +4,13 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"maps"
 	"net"
 	"regexp"
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -160,40 +162,43 @@ func (b *acpBridge) sealQuestion(t pushQuestionTarget, record pushDeviceRecord) 
 	return ""
 }
 
-// Only complete, bounded questions. Keep these expressions in sync with
-// Dart and the extension. No prefix, field label or truncated fallback.
-const questionSubject = `(?:(?:new|next|first|default|current|preferred|main|other|target) )?(?:branch|colou?r|theme|project|feature|page|button|style|language|framework|library|approach|version|format|title|design|layout|size|test|tests|section|heading|release|milestone|task|priority|platform|component|module|package|summary|documentation|interface|screen|font|spacing|icon|draft|build|environment|deployment|store|database|migration|strategy|name|label|direction|mode|directory|target|workspace|repository|region|time zone|template|architecture|pattern|service|plan|order|scope|destination|endpoint|table|model|implementation|configuration|path|file|folder|output format|test suite|testing framework)`
+// BEGIN generated question risks (tool/sync_question_policy.dart)
+var questionMetadataRisk = regexp.MustCompile("(?i)" + strings.Join([]string{
+	`[\p{C}\p{Zl}\p{Zp}�͏⠀ㅤ]|^\p{Z}|\p{Z}$|\p{M}{4}`,
+	`[\\/<>{}\[\]|$=;\x60@]|&&|--[a-z]|(?:https?|ftp|file|data|mailto|javascript):|www\.`,
+	`(?:^|[^a-z])(?:sudo|bash|zsh|powershell|cmd|curl|wget|chmod|chown|eval|exec|whoami|ssh)(?:$|[^a-z])`,
+	`(?:^|[^a-z])(?:rm|cat|git|npm|npx|pip|docker|kubectl|python[0-9]*|echo|printf|export|sh|ls|cd|mv|cp|brew) +(?:-|[a-z0-9])`,
+	`passw|pass[ _-]?(?:word|code|phrase)|one[ _-]?time[ _-]?(?:code|pin|pass)|verification[ _-]?code|credential|secret|token|private|auth|pwd|keychain|api[-_ ]?key|accesskey|publickey|signingkey`,
+	`(?:^|[^a-z])(?:key|pin|card|otp|mfa|2fa|cvv|cvc|ssn)(?:$|[^a-z])|(?:pin|mfa|otp|2fa|cvv|cvc)(?:code|value|number|input)|(?:bank|device|user|access|numeric)pin|(?:debit|payment)card`,
+	`login|sign[ _-]?in|security|verification|recovery|challenge|certificate|user[ _-]?name|account|credit|e[-_ ]?mail|payment|wallet|identity|signature|phone[ _-]?number|social[ _-]?security|biometric|bearer|mnemonic`,
+	`contraseña|senha|mot de passe|парол|كلمة المرور|पासवर्ड|密码|密碼|パスワード|비밀번호|암호|認証|验证码|暗証`,
+	`permission|approv|allow|den(y|ial)|grant|reject|execute|command|delete|destructive|terminal|shell|raw[ _-]?(?:input|output)|tool[ _-]?(?:call|input|output)|(?:^|[^a-z])(?:url|uri|cmd|stdin|stdout|stderr|jsonrpc)(?:$|[^a-z])|^yes$|^no$`,
+	`permissão|permitir|rechazar|eliminar|borrar|excluir|autorizar|ausführen|löschen|erlauben|ablehnen|autoriser|supprimer|exécuter|rejeitar|удалить|許可|拒否|削除|実行|允许|允許|拒绝|删除|執行|执行`,
+}, "|"))
+var questionPromptRisk = regexp.MustCompile("(?i)" + strings.Join([]string{
+	`(?:^|\p{Z})-[a-z]+(?:$|\p{Z})|[a-z][a-z0-9+.-]*:[^\p{Z}]|^(?:ls|pwd|uname|id|env|date|ps|exit|reboot)$`,
+	`[\p{L}\p{N}][.。．][a-z0-9]|(?:^|\p{Z})\.[a-z]|[a-z0-9]_[a-z0-9]|[a-z0-9_-]{24}|[a-f0-9]{16}|[0-9]{6}|(?:sk|pk|ghp|xox[baprs])[-_]`,
+	`…|\.{3}|[?？؟].+|(?:should|could|would) (?:i|we|you)$|needs your input to continue|should i do next|proceed|(?:i|we) (?:overwrite|remove) |(?:can|may) (?:i|we) (?:update|change|modify|open|read|write|run) `,
+}, "|"))
 
-var questionPatterns = []*regexp.Regexp{
-	regexp.MustCompile(`^(?:What|Which) (?:is (?:the |your )?)?` + questionSubject + `(?: (?:do you (?:want|prefer|like)|would you (?:like|prefer)|should (?:I|we) (?:use|choose|pick|select|keep|test|build|update|deploy to|start with|work on)))?(?: (?:for|on|in) (?:the |this )?` + questionSubject + `)?\?$`),
-	regexp.MustCompile(`^(?:How|What|When|Where) (?:should|can|do) (?:I|we) (?:run|name|call|label|test|build|start|use|order|format|organize|deploy|update|design) (?:the |a |our |this |my )?` + questionSubject + `\?$`),
-	regexp.MustCompile(`^(?:Which|What) (?:port|interface) should (?:the|this|our) (?:server|service|client|app|application) (?:use|listen on|bind to)\?$`),
-	regexp.MustCompile(`^¿?(?:Qué|Cuál|Cuáles) (?:es (?:el |la )?)?(?:rama|nombre|color|tema|estilo|versión|entorno|formato|plataforma|idioma|proyecto|opción|tamaño|diseño|base de datos)(?: (?:prefieres|quieres|te gusta|debo usar|usamos|uso|elegimos|quieres usar|elegir))?\?$`),
-	regexp.MustCompile(`^(?:Quel|Quelle) (?:nom|branche|couleur|version|thème|langue|style|format|environnement)(?: (?:préférez-vous|choisir|utiliser|dois-je utiliser))?[ \x{00a0}\x{202f}]?\?$`),
-	regexp.MustCompile(`^(?:Welche|Welchen|Welches) (?:Farbe|Version|Sprache|Design|Namen|Branch|Format|Umgebung)(?: (?:soll ich (?:verwenden|wählen)|bevorzugst du|möchtest du))?\?$`),
-	regexp.MustCompile(`^(?:Qual|Que) (?:cor|nome|ramo|versão|idioma|tema|formato|ambiente)(?: (?:você prefere|devo usar|usar))?\?$`),
-	regexp.MustCompile(`^(?:どの|どんな)(?:色|テーマ|名前|言語|ブランチ|環境|バージョン)(?:を使いますか|を使用しますか|にしますか|がいいですか|にします|を選びますか)[？?]$`),
-	regexp.MustCompile(`^(?:你想|你希望|您希望|应该|要|你|请)?(?:选择|使用|用|喜欢|想用|選擇|喜歡)?(?:哪个|哪种|哪個|哪種|什么|什麼)(?:分支|颜色|顏色|主题|主題|版本|环境|環境|名字|名称|语言|語言|格式)[？?]$`),
-}
+// END generated question risks
 
 var (
-	questionFieldName = regexp.MustCompile(`^[a-z][a-z0-9_]{0,39}$`)
-	questionHeader    = regexp.MustCompile(`^[\p{L}][\p{L}\p{N} ,-]{0,63}$`)
-	questionChoice    = regexp.MustCompile(`^[\p{L}\p{N}][\p{L}\p{N} _().-]{0,79}$`)
-	questionSensitive = regexp.MustCompile(`(?i)passw|passcode|passphrase|credential|secret|token|private|auth|pwd|(?:^|[^a-z])key(?:$|[^a-z])|(?:private|access|api|auth|public|signing|secret)key|keychain|ssh|otp|(?:^|[^a-z])pin(?:$|[^a-z])|pincode|(?:bank|device|user|access|numeric)pin|mfa|login|sign[ -]?in|security|verification|recovery|challenge|certificate|username|account|credit|(?:^|[^a-z])card(?:$|[^a-z])|(?:debit|payment)card|email|payment|wallet|identity|signature|biometric|contraseña|senha|passwort|mot de passe|密码|密碼|パスワード|permissão|permitir|rechazar|eliminar|borrar|excluir|autorizar|ausführen|löschen|erlauben|ablehnen|autoriser|supprimer|exécuter|rejeitar|許可|拒否|削除|実行|允许|允許|拒绝|删除|執行|执行|permission|approv|allow|den(y|ial)|grant|reject|execute|command|delete|destructive|terminal|shell|^yes$|^no$`)
+	questionFieldName = regexp.MustCompile(`^[\p{L}\p{N}_][\p{L}\p{M}\p{N}_. -]{0,63}$`)
 	claudeQuestionID  = regexp.MustCompile(`^question_[0-9]+$`)
 )
 
 func plainQuestion(value string) bool {
-	if utf8.RuneCountInString(value) > 96 {
+	if utf8.RuneCountInString(value) > 96 || !questionLabel(value) || questionPromptRisk.MatchString(value) {
 		return false
 	}
-	for _, pattern := range questionPatterns {
-		if pattern.MatchString(value) {
-			return true
+	letters := 0
+	for _, r := range value {
+		if unicode.IsLetter(r) {
+			letters++
 		}
 	}
-	return false
+	return letters >= 2
 }
 
 func onlyQuestionKeys(value map[string]any, keys ...string) bool {
@@ -205,9 +210,20 @@ func onlyQuestionKeys(value map[string]any, keys ...string) bool {
 	return true
 }
 
-func questionLabel(value any, shape *regexp.Regexp) bool {
-	s, ok := value.(string)
-	return ok && s == strings.TrimSpace(s) && shape.MatchString(s) && !questionSensitive.MatchString(s)
+func questionLabel(value any) bool {
+	label, ok := value.(string)
+	return ok && label != "" && utf8.ValidString(label) && utf8.RuneCountInString(label) <= 256 && !questionMetadataRisk.MatchString(label)
+}
+
+// Labels and option descriptions are vetoes only. Never use them to fill
+// in missing text or as a fallback for an ambiguous form message.
+func safeQuestionLabels(object map[string]any) bool {
+	for _, key := range []string{"title", "description"} {
+		if label, exists := object[key]; exists && !questionLabel(label) {
+			return false
+		}
+	}
+	return true
 }
 
 func validQuestionChoices(raw any, titled bool) bool {
@@ -218,20 +234,36 @@ func validQuestionChoices(raw any, titled bool) bool {
 	seen := make(map[any]bool)
 	for _, choice := range choices {
 		if !titled {
-			if !questionLabel(choice, questionChoice) || seen[choice] {
+			if !questionLabel(choice) || seen[choice] {
 				return false
 			}
 			seen[choice] = true
 			continue
 		}
 		entry, ok := choice.(map[string]any)
-		if !ok || len(entry) != 2 || !questionLabel(entry["const"], questionChoice) ||
-			!questionLabel(entry["title"], questionChoice) || seen[entry["const"]] {
+		if !ok || !onlyQuestionKeys(entry, "const", "title", "description") || !questionLabel(entry["const"]) ||
+			!questionLabel(entry["title"]) || !safeQuestionLabels(entry) || seen[entry["const"]] {
 			return false
 		}
 		seen[entry["const"]] = true
 	}
 	return true
+}
+
+func validQuestionMultiSelect(spec map[string]any) bool {
+	items, _ := spec["items"].(map[string]any)
+	if !onlyQuestionKeys(spec, "type", "title", "description", "items", "minItems", "maxItems") ||
+		len(items) != 2 || items["type"] != "string" || !onlyQuestionKeys(items, "type", "enum", "anyOf") {
+		return false
+	}
+	options, titled := items["anyOf"]
+	if !titled {
+		options = items["enum"]
+	}
+	if !validQuestionChoices(options, titled) {
+		return false
+	}
+	return validQuestionBounds(spec, "minItems", "maxItems", int64(len(options.([]any))))
 }
 
 // Match the single displayed question from AcpElicitationQuestionnaire.
@@ -243,14 +275,14 @@ func providerChoicePrompt(message string, properties map[string]any, required []
 		if _, primary := field["oneOf"]; !primary {
 			continue
 		}
-		if !questionLabel(name, questionFieldName) || field["type"] != "string" ||
+		if !questionFieldName.MatchString(name) || !questionLabel(name) || field["type"] != "string" ||
 			!validQuestionChoices(field["oneOf"], true) {
 			return ""
 		}
 		if claudeQuestionID.MatchString(name) && len(required) == 0 {
 			custom, _ := properties[name+"_custom"].(map[string]any)
 			if len(custom) != 2 || custom["type"] != "string" || custom["title"] != "Other" ||
-				len(field) != 3 || !questionLabel(field["title"], questionHeader) {
+				len(field) != 3 || !questionLabel(field["title"]) {
 				return ""
 			}
 			return message
@@ -265,7 +297,7 @@ func providerChoicePrompt(message string, properties map[string]any, required []
 			(message != "Codex needs your input to continue." && message != title) {
 			return ""
 		}
-		if label, exists := field["description"]; exists && !questionLabel(label, questionHeader) {
+		if label, exists := field["description"]; exists && !questionLabel(label) {
 			return ""
 		}
 		return title
@@ -276,7 +308,7 @@ func providerChoicePrompt(message string, properties map[string]any, required []
 func previewableQuestion(params json.RawMessage) string {
 	// Maps enforce exact key spelling, unlike encoding/json struct matching.
 	var raw map[string]any
-	if len(params) > 65536 || !json.Valid(params) {
+	if len(params) > 65536 || !utf8.Valid(params) || !json.Valid(params) {
 		return ""
 	}
 	dec := json.NewDecoder(bytes.NewReader(params))
@@ -289,33 +321,39 @@ func previewableQuestion(params json.RawMessage) string {
 	schema, _ := raw["requestedSchema"].(map[string]any)
 	properties, _ := schema["properties"].(map[string]any)
 	required, ok := schema["required"].([]any)
-	if session == "" || message == "" || !ok || schema["type"] != "object" ||
-		!onlyQuestionKeys(schema, "type", "properties", "required", "additionalProperties") {
+	if _, exists := schema["required"]; exists && !ok {
+		return ""
+	}
+	if session == "" || message == "" || schema["type"] != "object" || !safeQuestionLabels(schema) ||
+		!onlyQuestionKeys(schema, "type", "properties", "required", "additionalProperties", "title", "description") {
 		return ""
 	}
 	if extra, exists := schema["additionalProperties"]; exists && extra != false {
 		return ""
 	}
-	if len(properties) == 2 {
+	if len(properties) == 2 && ok {
 		question := providerChoicePrompt(message, properties, required)
 		if plainQuestion(question) {
 			return question
 		}
 		return ""
 	}
-	if len(properties) != 1 || len(required) != 1 || !plainQuestion(message) {
+	if len(properties) != 1 || len(required) > 1 || !plainQuestion(message) {
 		return ""
 	}
-	name, _ := required[0].(string)
+	name := slices.Collect(maps.Keys(properties))[0]
+	if len(required) == 1 && required[0] != name {
+		return ""
+	}
 	spec, _ := properties[name].(map[string]any)
-	if !questionLabel(name, questionFieldName) || spec["type"] != "string" ||
-		!onlyQuestionKeys(spec, "type", "title", "description", "minLength", "maxLength", "oneOf", "enum") {
+	if !questionFieldName.MatchString(name) || !questionLabel(name) || !safeQuestionLabels(spec) {
 		return ""
 	}
-	for _, key := range []string{"title", "description"} {
-		if label, exists := spec[key]; exists && !questionLabel(label, questionHeader) {
-			return ""
-		}
+	if spec["type"] == "array" && validQuestionMultiSelect(spec) {
+		return message
+	}
+	if spec["type"] != "string" || !onlyQuestionKeys(spec, "type", "title", "description", "minLength", "maxLength", "oneOf", "enum") {
+		return ""
 	}
 	if choices, exists := spec["oneOf"]; exists {
 		if !validQuestionChoices(choices, true) || !onlyQuestionKeys(spec, "type", "title", "description", "oneOf") {
@@ -329,23 +367,27 @@ func previewableQuestion(params json.RawMessage) string {
 		}
 		return message
 	}
-	minLen, maxLen := int64(0), int64(4000)
-	for _, key := range []string{"minLength", "maxLength"} {
-		if value, exists := spec[key]; exists {
-			n, ok := value.(json.Number)
-			bound, err := n.Int64()
-			if !ok || err != nil || bound < 0 || bound > 4000 {
-				return ""
-			}
-			if key == "minLength" {
-				minLen = bound
-			} else {
-				maxLen = bound
-			}
-		}
-	}
-	if maxLen < 1 || minLen > maxLen {
+	if !validQuestionBounds(spec, "minLength", "maxLength", 4000) {
 		return ""
 	}
 	return message
+}
+
+func validQuestionBounds(spec map[string]any, minimum, maximum string, limit int64) bool {
+	low, high := int64(0), limit
+	for _, key := range []string{minimum, maximum} {
+		if value, exists := spec[key]; exists {
+			n, ok := value.(json.Number)
+			bound, err := n.Int64()
+			if !ok || err != nil || bound < 0 || bound > limit {
+				return false
+			}
+			if key == minimum {
+				low = bound
+			} else {
+				high = bound
+			}
+		}
+	}
+	return high > 0 && low <= high
 }

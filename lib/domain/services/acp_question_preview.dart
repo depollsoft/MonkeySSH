@@ -4,29 +4,24 @@ import '../models/acp_client_capabilities.dart';
 import '../models/acp_elicitation.dart';
 import '../models/acp_elicitation_questions.dart';
 import '../models/acp_json.dart';
-import 'agent_notification_privacy.dart';
+import 'agent_question_text.dart';
 
 /// The one visible prompt. A preview alone never grants a reply.
 typedef AcpQuestionPreview = ({String question, bool canReply});
 
-final _fieldName = RegExp(r'^[a-z][a-z0-9_]{0,39}$');
-final _header = RegExp(r'^[\p{L}][\p{L}\p{N} ,-]{0,63}$', unicode: true);
-final _choice = RegExp(
-  r'^[\p{L}\p{N}][\p{L}\p{N} _().-]{0,79}$',
-  unicode: true,
-);
-final _sensitive = RegExp(
-  r'passw|passcode|passphrase|credential|secret|token|private|auth|pwd|(?:^|[^a-z])key(?:$|[^a-z])|(?:private|access|api|auth|public|signing|secret)key|keychain|ssh|otp|(?:^|[^a-z])pin(?:$|[^a-z])|pincode|(?:bank|device|user|access|numeric)pin|mfa|login|sign[ -]?in|security|verification|recovery|challenge|certificate|username|account|credit|(?:^|[^a-z])card(?:$|[^a-z])|(?:debit|payment)card|email|payment|wallet|identity|signature|biometric|contraseña|senha|passwort|mot de passe|密码|密碼|パスワード|permissão|permitir|rechazar|eliminar|borrar|excluir|autorizar|ausführen|löschen|erlauben|ablehnen|autoriser|supprimer|exécuter|rejeitar|許可|拒否|削除|実行|允许|允許|拒绝|删除|執行|执行|permission|approv|allow|den(y|ial)|grant|reject|execute|command|delete|destructive|terminal|shell|^yes$|^no$',
-  caseSensitive: false,
+final _fieldName = RegExp(
+  r'^[\p{L}\p{N}_][\p{L}\p{M}\p{N}_. -]{0,63}$',
   unicode: true,
 );
 final _claudeId = RegExp(r'^question_[0-9]+$');
 
-bool _label(Object? value, RegExp shape) =>
-    value is String &&
-    value.trim() == value &&
-    shape.hasMatch(value) &&
-    !_sensitive.hasMatch(value);
+bool _validName(String name) =>
+    _fieldName.hasMatch(name) && safeQuestionMetadata(name);
+
+bool _safeLabels(AcpJsonMap object) => const [
+  'title',
+  'description',
+].every((key) => !object.containsKey(key) || safeQuestionMetadata(object[key]));
 
 bool _only(AcpJsonMap object, Set<String> keys) =>
     object.keys.every(keys.contains);
@@ -38,19 +33,52 @@ bool _validChoices(Object? raw, {bool titled = true}) {
   final seen = <Object?>{};
   for (final value in raw) {
     if (!titled) {
-      if (!_label(value, _choice) || !seen.add(value)) return false;
+      if (!safeQuestionMetadata(value) || !seen.add(value)) return false;
       continue;
     }
     final option = AcpJson.object(value);
     if (option == null ||
-        option.length != 2 ||
-        !_label(option['const'], _choice) ||
-        !_label(option['title'], _choice) ||
+        !_only(option, const {'const', 'title', 'description'}) ||
+        !_safeLabels(option) ||
+        !safeQuestionMetadata(option['const']) ||
+        !safeQuestionMetadata(option['title']) ||
         !seen.add(option['const'])) {
       return false;
     }
   }
   return true;
+}
+
+// Multi-select forms have one question and several choices. Their answer
+// needs the full set of choices, so no notification can submit it.
+bool _validMultiSelect(AcpJsonMap raw) {
+  final items = AcpJson.object(raw['items']);
+  if (raw['type'] != 'array' ||
+      !_only(raw, const {
+        'type',
+        'title',
+        'description',
+        'items',
+        'minItems',
+        'maxItems',
+      }) ||
+      items == null ||
+      items['type'] != 'string' ||
+      !_only(items, const {'type', 'enum', 'anyOf'}) ||
+      items.length != 2) {
+    return false;
+  }
+  final titled = items.containsKey('anyOf');
+  final options = items[titled ? 'anyOf' : 'enum'];
+  if (options is! List || !_validChoices(options, titled: titled)) return false;
+  final min = raw.containsKey('minItems') ? raw['minItems'] : 0;
+  final max = raw.containsKey('maxItems') ? raw['maxItems'] : options.length;
+  return min is int &&
+      max is int &&
+      min >= 0 &&
+      min <= max &&
+      max > 0 &&
+      max <= options.length;
 }
 
 // Accept only known companion layouts, with no defaults, hidden fields or
@@ -65,7 +93,7 @@ String? _choiceQuestion(
   final name = question.field.name;
   final field = AcpJson.object(properties[name]);
   final companion = AcpJson.object(properties[question.companion!.name]);
-  if (!_label(name, _fieldName) ||
+  if (!_validName(name) ||
       field == null ||
       field['type'] != 'string' ||
       !_validChoices(field['oneOf']) ||
@@ -78,7 +106,7 @@ String? _choiceQuestion(
         companion.length != 2 ||
         companion['title'] != 'Other' ||
         field.length != 3 ||
-        !_label(field['title'], _header) ||
+        !safeQuestionMetadata(field['title']) ||
         question.prompt != form.message) {
       return null;
     }
@@ -95,7 +123,7 @@ String? _choiceQuestion(
         link?['role'] != 'user_note' ||
         !_only(field, const {'type', 'title', 'description', 'oneOf'}) ||
         field.containsKey('description') &&
-            !_label(field['description'], _header) ||
+            !safeQuestionMetadata(field['description']) ||
         question.prompt != field['title'] ||
         form.message != 'Codex needs your input to continue.' &&
             form.message != question.prompt) {
@@ -125,12 +153,17 @@ AcpQuestionPreview? acpQuestionPreview(AcpPendingClientRequest? pending) {
     return null;
   }
   final schema = AcpJson.object(params['requestedSchema']);
-  final requiredNames = schema?['required'];
+  final requiredNames = schema != null && schema.containsKey('required')
+      ? schema['required']
+      : const <Object?>[];
   final properties = AcpJson.object(schema?['properties']);
   if (schema == null ||
       schema['type'] != 'object' ||
       properties == null ||
+      !_safeLabels(schema) ||
       !_only(schema, const {
+        'title',
+        'description',
         'type',
         'properties',
         'required',
@@ -141,7 +174,7 @@ AcpQuestionPreview? acpQuestionPreview(AcpPendingClientRequest? pending) {
       requiredNames is! List<Object?>) {
     return null;
   }
-  if (properties.length == 2) {
+  if (properties.length == 2 && schema.containsKey('required')) {
     final prompt = _choiceQuestion(form, properties, requiredNames);
     return prompt != null && isPlainAgentQuestion(prompt)
         ? (question: prompt, canReply: false)
@@ -149,15 +182,20 @@ AcpQuestionPreview? acpQuestionPreview(AcpPendingClientRequest? pending) {
   }
   final field = form.schema.fields.singleOrNull;
   if (properties.length != 1 ||
-      field is! AcpStringElicitationField ||
-      !field.isRequired ||
-      requiredNames.singleOrNull != field.name ||
-      !_label(field.name, _fieldName) ||
+      field == null ||
+      requiredNames.isNotEmpty && requiredNames.singleOrNull != field.name ||
+      !_validName(field.name) ||
       !isPlainAgentQuestion(form.message)) {
     return null;
   }
   final raw = AcpJson.object(properties[field.name]);
-  if (raw == null ||
+  if (raw == null || !_safeLabels(raw)) return null;
+  if (field is AcpMultiSelectElicitationField) {
+    return _validMultiSelect(raw)
+        ? (question: form.message, canReply: false)
+        : null;
+  }
+  if (field is! AcpStringElicitationField ||
       raw['type'] != 'string' ||
       !_only(raw, const {
         'type',
@@ -169,9 +207,6 @@ AcpQuestionPreview? acpQuestionPreview(AcpPendingClientRequest? pending) {
         'enum',
       })) {
     return null;
-  }
-  for (final key in ['title', 'description']) {
-    if (raw.containsKey(key) && !_label(raw[key], _header)) return null;
   }
   final titled = raw.containsKey('oneOf');
   if (titled || raw.containsKey('enum')) {
@@ -195,46 +230,37 @@ AcpQuestionPreview? acpQuestionPreview(AcpPendingClientRequest? pending) {
   if ((field.minLength ?? 0) > field.inputLimit || field.inputLimit < 1) {
     return null;
   }
+  // Optional fields, choices and guidance hidden from the alert can change
+  // the meaning of a reply. Only offer it for one self-contained text field.
   final direct =
-      const {
-        'answer',
-        'response',
-        'note',
-        'text',
-        'name',
-      }.contains(field.name) &&
+      field.isRequired &&
       field.options == null &&
       field.companionOf == null &&
-      !raw.containsKey('title') &&
-      !raw.containsKey('description') &&
-      _canReplyToPrompt(form.message);
+      ![schema, raw].any(
+        (item) => item.containsKey('title') || item.containsKey('description'),
+      ) &&
+      _canReplyToPrompt(form.message, field.name);
   return (question: form.message, canReply: direct);
 }
 
-// Only the primary subject can qualify a reply. Context appended after
-// "for", "on" or "in" must not upgrade a review-only decision.
-bool _canReplyToPrompt(String prompt) {
-  if (_requiresReview.hasMatch(prompt)) return false;
-  // The complete question was already validated. CJK preference questions
-  // have no word separators, so require a concrete subject and verb.
-  if (!prompt.contains(' ')) return _compactPreference.hasMatch(prompt);
-  if (prompt.split(' ').length < 3) return false;
-  // In "How should I build the store?" the subject follows the verb.
-  // In "Which store should I build?" it precedes it.
-  final primary = _verbFirst.hasMatch(prompt)
-      ? prompt.split(' ').last
-      : prompt.split(_context).first;
-  return _replySubject.hasMatch(primary);
+// Veto operational decisions, confirmations and references to unseen options.
+// A property ID can signal a risk but cannot grant a reply. For very brief
+// prompts, require enough context even in scripts without word separators.
+bool _canReplyToPrompt(String prompt, String name) {
+  if (_reviewOnly.hasMatch(prompt) || _reviewOnly.hasMatch(name)) return false;
+  final words = _word.allMatches(prompt);
+  if (words.length >= 3) return true;
+  return words.length == 1 && _unspaced.allMatches(prompt).length >= 6;
 }
 
-final _requiresReview = RegExp(
-  r'\b(deploy|deployment|environment|migration|port|listen|bind|run|nombre)\b',
+final _word = RegExp(r'[\p{L}\p{M}]+', unicode: true);
+final _unspaced = RegExp(
+  r'[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]',
+  unicode: true,
 );
-final _compactPreference = RegExp(
-  r'^(?:どの|どんな)(?:色|テーマ|名前|言語)(?:を|に|が)|(?:喜欢|喜歡|选择|選擇|使用|想用)(?:哪个|哪种|哪個|哪種|什么|什麼)(?:颜色|顏色|主题|主題|名字|名称|语言|語言)[？?]$',
-);
-final _verbFirst = RegExp('^(?:How|What|Where|When) (?:should|can|do) ');
-final _context = RegExp(' (?:for|on|in|should|do|would) ');
-final _replySubject = RegExp(
-  r'\b(branch|color|colour|theme|project|feature|page|button|style|language|framework|library|approach|version|format|title|design|layout|size|test|tests|section|heading|release|milestone|task|priority|platform|component|module|package|summary|documentation|interface|screen|font|spacing|icon|draft|build|rama|nombre|tema|branche|couleur|Farbe|cor)\b',
+final _reviewOnly = RegExp(
+  r'(?:^|[^a-z])(?:deploy[a-z]*|environment|migration|port|listen|bind|run|nombre|name|store|database|backup|release|production|publish|push|install|remove|write|overwrite|send|replace|purchase|pay|confirm|option|options|one|these|those|above|below|it|them|continue|proceed|next|sure|agree|okay|ok|yes|no)(?:$|[^a-z])|'
+  r'(?:^|[^a-z])(?:this|that|esto|eso|entorno|desplegar|producción|confirma|continuar|bestätigen|freigeben|confirmer|déployer|подтвердить)(?:$|[^a-z])|'
+  '本番|確認|承認|同意|确认|生产环境|批准|배포|승인',
+  caseSensitive: false,
 );

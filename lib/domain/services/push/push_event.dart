@@ -7,6 +7,7 @@ import '../../models/monkeymux_acp_bridge.dart'
     show isValidMonkeyMuxAcpBridgeId;
 import '../../models/tmux_state.dart';
 import '../agent_notification_privacy.dart';
+import '../agent_question_text.dart';
 
 /// Identifies one conversation among the forks sharing a native agent bridge.
 typedef PushNativeChat = ({String bridgeId, String sessionRef});

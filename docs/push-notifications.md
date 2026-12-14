@@ -964,11 +964,19 @@ a replacement notification survives. For a sequenced alert without a
 preview, the app can show the recognized agent, saved host label and
 workspace. It omits the chat title, which may contain a prompt.
 
-A supported native `elicitation/create` can preview one complete question,
-up to 96 Unicode scalar values. The clients and bridge recognize a limited
-set of question patterns in English, Spanish, French, German, Portuguese,
-Japanese and Chinese. Unknown wording, partial questions, unsafe fields,
-control characters, permissions and multi-question forms stay private.
+Only a supported native `elicitation/create` form can supply a question.
+The app and bridge inspect the complete original message, up to 96 Unicode
+scalar values. They do not infer eligibility from a particular language,
+opening word, field name or final punctuation. They reject ambiguous forms,
+credentials, control characters, command and tool payloads, links, paths and
+signs of truncation. Checks for these risks are best effort. The question
+itself may reveal private project details to a recipient or to anyone who
+can see the OS notification surface, even when encrypted in transit.
+
+The shared risk checks live in `lib/domain/services/agent_question_text.dart`.
+Run `dart run tool/sync_question_policy.dart` after editing them. Use
+`--check` to verify the Go and Swift copies. The extension sees only
+the encrypted event and repeats the text checks after decryption.
 
 - For a plain field or simple choice, the question comes from the message.
   A short field label and description can provide context inside the app
@@ -981,7 +989,11 @@ control characters, permissions and multi-question forms stay private.
 - The encrypted preview contains only the selected question alongside
   the existing event identifiers and consent fields. Option labels and IDs,
   notes, defaults, descriptions and raw schema data stay out. Choices always
-  open in the app. Only an eligible plain required text field can offer Reply.
+  open in the app. Optional fields, hidden guidance, operational decisions
+  and questions without enough context also require review. A local alert
+  can offer Reply only for one required text field with its full prompt
+  visible. Its original property name is used only to return the validated
+  answer to that same live request.
 
 The shared `questionCases` in `push-notification-vectors.json` contain
 synthetic test inputs and ciphertext. Test keys and nonces use the public

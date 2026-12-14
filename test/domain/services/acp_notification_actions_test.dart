@@ -560,6 +560,9 @@ void main() {
       for (final (caseName, prompt) in [
         ('test execution', 'How should I run the test?'),
         ('identity', '¿Cuál es el nombre?'),
+        ('unseen context', 'Is that okay with you'),
+        ('operational decision', '¿Qué entorno quieres usar?'),
+        ('confirmation', '次の変更を確認しますか'),
       ]) {
         test('$caseName requires review even for one plain field', () async {
           await question(message: prompt);
@@ -1279,22 +1282,17 @@ void main() {
         });
       }
 
-      for (final name in [
-        'claude',
-        'codex',
-        'environment',
-        'choice',
-        'spanish',
-        'japanese',
-      ]) {
+      final samples =
+          (jsonDecode(
+                File('docs/push-notification-vectors.json').readAsStringSync(),
+              ) as Map)['questionCases']
+              as Map;
+      for (final name in samples.keys.cast<String>()) {
         for (final enabled in [false, true]) {
           test(
             '$name shows only the question with previews = $enabled',
             () async {
-              final vectors = jsonDecode(
-                File('docs/push-notification-vectors.json').readAsStringSync(),
-              ) as Map;
-              final fixture = (vectors['questionCases'] as Map)[name] as Map;
+              final fixture = samples[name] as Map;
               final expected = fixture['question']! as String;
               final raw = fixture['form']! as Map<String, Object?>;
               if (name == 'claude' || name == 'codex') {
@@ -1356,7 +1354,7 @@ void main() {
               ]) {
                 expect(encoded.contains(hidden), isFalse);
               }
-              final direct = enabled && name == 'spanish';
+              final direct = enabled && fixture['reply'] == true;
               expectButtons(
                 direct
                     ? AcpNotificationButtons.input
@@ -1385,6 +1383,91 @@ void main() {
                 ? AcpNotificationButtons.input
                 : AcpNotificationButtons.review,
           );
+          agent.notify(kAcpPeerRequestResolvedMethod, {'requestId': id});
+          await pumpAcpEventLoop();
+        }
+      });
+
+      test(
+        'a custom key returns only the validated answer to that field',
+        () async {
+          await question(
+            message: 'Pick a caption for the home page',
+            fields: const {'heroCaption-2': _text},
+          );
+          expectButtons(AcpNotificationButtons.input);
+          expect(jsonEncode(shown.last).contains('heroCaption-2'), isFalse);
+          await tap('acp.reply', input: 'Welcome');
+          expect(
+            const DeepCollectionEquality().equals(
+              agent.responses['question']!['result'],
+              {
+                'action': 'accept',
+                'content': {'heroCaption-2': 'Welcome'},
+              },
+            ),
+            isTrue,
+          );
+          expect(agent.replyCount, 1);
+        },
+      );
+
+      test('unsafe schema metadata and invalid multi-select fields veto a safe prompt', () async {
+        const options = {
+          'type': 'string',
+          'enum': ['First', 'Second'],
+        };
+        for (final (schema, field) in [
+          ({'description': 'Enter your pass phrase'}, _text),
+          ({'title': 'Verification code'}, _text),
+          (
+            const <String, Object?>{},
+            {'type': 'string', 'description': 'Use your API key'},
+          ),
+          (
+            const <String, Object?>{},
+            {
+              'type': 'string',
+              'oneOf': [
+                {
+                  'const': 'a',
+                  'title': 'First',
+                  'description': 'Login credentials',
+                },
+                {'const': 'b', 'title': 'Second'},
+              ],
+            },
+          ),
+          (
+            const <String, Object?>{},
+            {'type': 'array', 'items': options, 'maxItems': 0},
+          ),
+          (
+            const <String, Object?>{},
+            {'type': 'array', 'items': options, 'minItems': 3},
+          ),
+          (
+            const <String, Object?>{},
+            {
+              'type': 'array',
+              'items': {...options, 'format': 'password'},
+            },
+          ),
+          (
+            const <String, Object?>{},
+            {
+              'type': 'array',
+              'items': options,
+              'default': ['First'],
+            },
+          ),
+        ]) {
+          final id = shown.length;
+          await question(id: id, fields: {'custom': field}, schema: schema);
+          expectButtons(AcpNotificationButtons.review);
+          expect(jsonEncode(shown.last).contains('Which color'), isFalse);
+          await tap('acp.reply', input: 'blue');
+          expect(agent.replyCount, 0);
           agent.notify(kAcpPeerRequestResolvedMethod, {'requestId': id});
           await pumpAcpEventLoop();
         }

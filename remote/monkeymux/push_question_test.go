@@ -260,6 +260,26 @@ func TestQuestionPreviewRejectsSensitiveOrUnsupportedForms(t *testing.T) {
 	}
 }
 
+func TestQuestionPreviewRejectsHiddenRisksAndMalformedSelections(t *testing.T) {
+	const base = `{"sessionId":"s","mode":"form","message":"Choose a caption for the home page","requestedSchema":{"type":"object","properties":{"heroCaption-2":{"type":"string"}},"required":["heroCaption-2"]}}`
+	if previewableQuestion(json.RawMessage(base)) == "" {
+		t.Fatal("safe custom field rejected")
+	}
+	for _, change := range [][2]string{
+		{`"type":"object"`, `"type":"object","description":"Enter your pass phrase"`},
+		{`"type":"string"`, `"type":"string","description":"Use your API key"`},
+		{`"type":"string"`, `"type":"string","oneOf":[{"const":"a","title":"First","description":"Login credentials"},{"const":"b","title":"Second"}]`},
+		{`"type":"string"`, `"type":"array","items":{"type":"string","enum":["A","B"]},"minItems":3`},
+		{`"type":"string"`, `"type":"array","items":{"type":"string","enum":["A","B"]},"default":["A"]`},
+		{`"type":"string"`, `"type":"array","items":{"type":"string","enum":["A","B"],"format":"password"}`},
+		{`"mode":"form"`, `"mode":"url"`},
+	} {
+		if previewableQuestion(json.RawMessage(strings.Replace(base, change[0], change[1], 1))) != "" {
+			t.Fatal("unsafe form was eligible")
+		}
+	}
+}
+
 func TestQuestionGrantScopedToExactSavedAlias(t *testing.T) {
 	h := newPushTestHarness(t)
 	h.clock.now = time.Now()

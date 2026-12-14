@@ -200,6 +200,8 @@ void main() {
       await tester.tap(find.text('Preview questions'));
       await tester.pumpAndSettle();
       expect(stored, isNull);
+      expect(find.textContaining('private project details'), findsOneWidget);
+      expect(find.textContaining('notification history'), findsOneWidget);
       await capture('02-disclosure');
       await tester.tap(find.text('Cancel'));
       await tester.pumpAndSettle();
@@ -210,6 +212,11 @@ void main() {
       await tester.pumpAndSettle();
       expect(AgentAlertOptions.decode(stored).previews, isTrue);
       expect(AgentAlertOptions.decode(stored).quickReply, isFalse);
+      expect(
+        find.text('Which environment should I deploy to?'),
+        findsOneWidget,
+      );
+      await capture('03-preview-only');
       await tester.tap(find.text('Quick replies'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Allow quick replies'));
