@@ -1,7 +1,39 @@
 import 'package:material_ui/material_ui.dart';
 
 /// All window status indicators share a baseline, including inferred activity.
-const muxWindowStatusPadding = EdgeInsets.symmetric(horizontal: 7, vertical: 3);
+const muxWindowStatusPadding = EdgeInsets.symmetric(horizontal: 5, vertical: 3);
+
+TextStyle? _statusText(ThemeData theme) => theme.textTheme.labelSmall?.copyWith(
+  fontSize: 11,
+  letterSpacing: 0,
+  fontWeight: FontWeight.w600,
+);
+
+const _iconGap = 2.0;
+(TextStyle?, TextScaler, double)? _lastRunningWidth;
+
+/// Width reserved for the wider of the two routine statuses. With a shared
+/// style and text scale the entire list needs just one text measurement.
+double muxRoutineStatusWidth(BuildContext context) {
+  final style = _statusText(Theme.of(context));
+  final scale = MediaQuery.textScalerOf(context);
+  final cache = _lastRunningWidth;
+  if (cache != null && cache.$1 == style && cache.$2 == scale) return cache.$3;
+  final painter = TextPainter(
+    text: TextSpan(text: 'running', style: style),
+    textDirection: TextDirection.ltr,
+    textScaler: scale,
+    maxLines: 1,
+  )..layout();
+  final width =
+      painter.width.ceilToDouble() +
+      statusPillIconSize(context) +
+      _iconGap +
+      muxWindowStatusPadding.horizontal;
+  painter.dispose();
+  _lastRunningWidth = (style, scale, width);
+  return width;
+}
 
 /// Minimum contrast for a pill's label against its fill: the WCAG AA level
 /// for small text, which every status pill label is.
@@ -79,10 +111,10 @@ class MuxWindowStatusBadge extends StatelessWidget {
       child: DecoratedBox(
         decoration: BoxDecoration(
           color: background,
-          // The switcher can have the same fill as a neutral badge. Keep
-          // its leading edge visible where it lines up with the title.
-          border: backgroundColor == theme.colorScheme.surfaceContainerHighest
-              ? Border.all(color: foreground.withValues(alpha: 0.22))
+          // A running window and the selection highlight use the same
+          // accent surface. Keep the running badge distinct on both.
+          border: backgroundColor == theme.colorScheme.primaryContainer
+              ? Border.all(color: foreground.withValues(alpha: 0.24))
               : null,
           borderRadius: BorderRadius.circular(999),
         ),
@@ -92,17 +124,13 @@ class MuxWindowStatusBadge extends StatelessWidget {
             mainAxisSize: MainAxisSize.min,
             children: [
               Icon(icon, size: statusPillIconSize(context), color: foreground),
-              const SizedBox(width: 3),
+              const SizedBox(width: _iconGap),
               Flexible(
                 child: Text(
                   label,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: theme.textTheme.labelSmall?.copyWith(
-                    fontSize: 11,
-                    color: foreground,
-                    fontWeight: FontWeight.w600,
-                  ),
+                  style: _statusText(theme)?.copyWith(color: foreground),
                 ),
               ),
             ],

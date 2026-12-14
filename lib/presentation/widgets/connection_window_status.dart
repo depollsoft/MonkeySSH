@@ -659,7 +659,7 @@ class InferredActivityChip extends StatelessWidget {
             mainAxisSize: MainAxisSize.min,
             children: [
               Icon(icon, size: statusPillIconSize(context), color: color),
-              const SizedBox(width: 3),
+              const SizedBox(width: 2),
               Flexible(
                 child: Text(
                   label,
@@ -667,6 +667,7 @@ class InferredActivityChip extends StatelessWidget {
                   overflow: TextOverflow.ellipsis,
                   style: theme.textTheme.labelSmall?.copyWith(
                     fontSize: 11,
+                    letterSpacing: 0,
                     color: color,
                     fontWeight: FontWeight.w600,
                   ),

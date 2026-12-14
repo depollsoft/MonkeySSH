@@ -50,6 +50,7 @@ import '../providers/connection_attention_provider.dart';
 import '../providers/entity_list_providers.dart';
 import '../providers/host_row_providers.dart';
 import '../view_models/mux_badge_controller.dart';
+import '../widgets/acp_session_presentation.dart' show acpWindowFolderLabels;
 import '../widgets/agent_tool_icon.dart';
 import '../widgets/agent_worktree_removal.dart';
 import '../widgets/ai_session_picker.dart';
@@ -3822,6 +3823,12 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
       ref.watch(monetizationStateProvider),
     );
     final totalWindowCount = entries.length;
+    final folders = acpWindowFolderLabels([
+      if (_expanded)
+        for (final entry in entries)
+          if (entry.session case final session?)
+            (session, entry.window?.agentSessionDisplayTitle),
+    ]);
     // Blocked agents and program-reported alerts; warnings stay in the rows.
     final alerts = [
       for (final entry in entries)
@@ -3892,7 +3899,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
                           entry.window != null &&
                           !entry.window!.isPinned)
                         buildMuxPartitionDivider(theme),
-                      _buildWindowRow(entry),
+                      _buildWindowRow(entry, folders[entry.session?.key]),
                     ],
                   ],
                 ),
@@ -4595,7 +4602,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
     }
   }
 
-  Widget _buildWindowRow(ConnectionWindowEntry entry) {
+  Widget _buildWindowRow(ConnectionWindowEntry entry, String? folder) {
     final window = entry.window;
     final session = entry.session;
     final key = session?.key;
@@ -4605,11 +4612,12 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
             session!,
             index: entry.index,
             isActive: false,
-            includeProvider: true,
+            folder: folder,
           )
         : MuxWindowPresentation.window(
             window,
             session: session,
+            folder: folder,
             isActive: window.isActive,
             fallbackTitle: entry.bridge?.sessionTitle,
             showProgress: _badge.muxBackend == RemoteMuxBackend.monkeyMux,

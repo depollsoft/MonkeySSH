@@ -1912,7 +1912,7 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
       session,
       index: _projection.nativeIndices[session.key]!,
       isActive: false,
-      includeProvider: true,
+      folder: _projection.folderLabels[session.key],
     ),
     onClose: () => unawaited(
       _confirmStopNativeAcpSession(
@@ -1984,6 +1984,7 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
     final presentation = MuxWindowPresentation.window(
       window,
       session: nativeSession,
+      folder: _projection.folderLabels[nativeSession?.key],
       isActive: isActive,
       showProgress: widget.remoteMuxBackend == RemoteMuxBackend.monkeyMux,
       fallbackTitle: window.isNativeAcp
@@ -2493,7 +2494,15 @@ class MuxWindowProjection {
     for (final session in orphanSessions) {
       nativeIndices[session.key] = nextIndex++;
     }
+    folderLabels = acpWindowFolderLabels([
+      for (final session in sessions)
+        if (nativeIndices.containsKey(session.key))
+          (session, windowTitles[session.key]),
+    ]);
   }
+
+  /// Disambiguating folders for the native windows shown by this list.
+  late final Map<AcpSessionKey, String> folderLabels;
 
   /// Sessions keyed by the identity supplied by server windows.
   final sessionsByBridge = <(String, String), AcpSessionState>{};
@@ -2556,10 +2565,7 @@ Future<Map<(String, String), String>> loadRecentNativeWindowTitles(
 
 // The badge already names routine ready, running and waiting states. Keep
 // distinctive details such as read-only, scheduled work and cancellation.
-String _nativeWindowDetail(
-  AcpSessionState session, {
-  required bool includeProvider,
-}) {
+String? _nativeWindowDetail(AcpSessionState session, String? folder) {
   final snapshot = AcpActivitySnapshot.fromSession(session);
   final hasExtraDetail =
       snapshot.status == AcpConnectionStatus.ready &&
@@ -2570,14 +2576,23 @@ String _nativeWindowDetail(
           !snapshot.activeWork && session.backgroundWork.watches.isNotEmpty,
         AcpPromptStatus.streaming => false,
       };
-  return [
-    if (includeProvider) session.providerLabel,
-    acpCwdSummary(session.cwd),
+  final details = [
+    ?folder,
     if (session.remoteWriter != null)
       acpSessionActivityDisplay(session).label
     else if (hasExtraDetail)
       acpActivitySnapshotDisplay(snapshot).label,
-  ].join(' · ');
+  ];
+  return details.isEmpty ? null : details.join(' · ');
+}
+
+// The status already identifies an active job. Reserve a progress bar for
+// measured plan completion. Terminal-provided progress is independent.
+TerminalProgress? _nativeWindowProgress(AcpSessionState session) {
+  final activity = acpSessionActivityDisplay(session);
+  return activity.progressFraction == null
+      ? null
+      : acpActivityTerminalProgress(activity);
 }
 
 /// The identity, activity and text rendered by either expanded window list.
@@ -2587,6 +2602,7 @@ class MuxWindowPresentation {
     TmuxWindow this.window, {
     required this.isActive,
     this.session,
+    String? folder,
     bool showProgress = true,
     String? displayTitle,
     String? fallbackTitle,
@@ -2605,28 +2621,23 @@ class MuxWindowPresentation {
            ? null
            : session == null
            ? window.listSubtitle
-           : _nativeWindowDetail(session, includeProvider: true),
+           : _nativeWindowDetail(session, folder),
        progress = !showProgress
            ? null
            : session == null
            ? window.activityProgress
-           : acpActivityTerminalProgress(acpSessionActivityDisplay(session));
+           : _nativeWindowProgress(session);
 
   /// Projects a tracked native session that has no server window.
   MuxWindowPresentation.session(
     AcpSessionState this.session, {
     required this.index,
     required this.isActive,
-    bool includeProvider = false,
+    String? folder,
   }) : window = null,
        title = acpSessionDisplayTitle(session),
-       subtitle = _nativeWindowDetail(
-         session,
-         includeProvider: includeProvider,
-       ),
-       progress = acpActivityTerminalProgress(
-         acpSessionActivityDisplay(session),
-       );
+       subtitle = _nativeWindowDetail(session, folder),
+       progress = _nativeWindowProgress(session);
 
   /// Server window, when one exists.
   final TmuxWindow? window;
@@ -2896,13 +2907,22 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
         : theme.colorScheme.surfaceContainerHighest;
     final numberSize = widget.inBar ? 22.0 : 24.0;
     final iconSize = widget.inBar && orphan ? 17.0 : 16.0;
-    final icon = AgentToolIcon(
+    final mark = AgentToolIcon(
       key: ValueKey('$prefix-agent-icon-$identity'),
       tool: p.tool,
       size: iconSize,
       color: iconColor,
       fallbackIcon: p.isNative ? Icons.smart_toy_outlined : Icons.terminal,
     );
+    // Keep provider and full path available to screen readers and on
+    // long press or hover without printing them below every title.
+    final icon = switch (p.session) {
+      final session? => Tooltip(
+        message: '${session.providerLabel} · ${session.cwd}',
+        child: mark,
+      ),
+      null => mark,
+    };
     final badgeKey = switch ((connection, orphan)) {
       (true, _) when connectionSession => '$prefix-indicator-$identity',
       (true, _) => 'connection-native-acp-window-indicator-$identity',

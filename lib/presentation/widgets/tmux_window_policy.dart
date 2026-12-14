@@ -13,9 +13,21 @@ extension WindowListLabels on TmuxWindow {
       isNativeAcp || displayAgentTool != null ? displayTitle : handleTitle;
 
   /// Keep distinct pane context and give attention requests precedence.
-  String? get listSubtitle =>
-      programStatus?.attentionMessage ??
-      (listTitle == displayTitle ? secondaryTitle : displayTitle);
+  String? get listSubtitle {
+    final attention = programStatus?.attentionMessage;
+    if (attention != null) return attention;
+    if (listTitle != displayTitle) return displayTitle;
+    final detail = secondaryTitle;
+    // A named CLI session can add the agent name to its pane context.
+    // The leading agent icon already identifies it in a window list.
+    final agent = displayAgentTool?.label;
+    if (detail == null || agent == null || agentSessionDisplayTitle == null) {
+      return detail;
+    }
+    if (detail == agent) return null;
+    final prefix = '$agent · ';
+    return detail.startsWith(prefix) ? detail.substring(prefix.length) : detail;
+  }
 }
 
 /// Moves an available preferred tool first, preserving the remaining order.

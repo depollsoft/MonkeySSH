@@ -18261,16 +18261,19 @@ void registerTerminalScreenTests({required int partIndex}) {
           await tester.pump(const Duration(milliseconds: 100));
           expect(find.text('Live native task'), findsNothing);
           expect(find.text('Renamed native task'), findsOneWidget);
+          // The plan disappeared but the agent is still working. Keep
+          // the labeled status and drop the unmeasured progress bar.
+          expect(expanded, findsNothing);
           expect(
-            tester
-                .widget<LinearProgressIndicator>(
-                  find.descendant(
-                    of: expanded,
-                    matching: find.byType(LinearProgressIndicator),
-                  ),
-                )
-                .value,
-            isNull,
+            find.descendant(of: nativeRow, matching: find.text('running')),
+            findsOneWidget,
+          );
+          expect(
+            find.descendant(
+              of: nativeRow,
+              matching: find.byIcon(Icons.play_arrow),
+            ),
+            findsOneWidget,
           );
 
           acpManager.emit(

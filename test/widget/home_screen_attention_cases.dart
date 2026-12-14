@@ -525,7 +525,7 @@ void registerWidgetHomeScreenAttentionTests() {
       (tester) async {
         final chat = fakeAcpSession(
           key: fakeAcpKey(bridgeId: 'bridge-a'),
-          title: 'Build the app',
+          title: 'Build',
           promptStatus: AcpPromptStatus.streaming,
         );
         manager.emit(AcpSessionManagerState(sessions: [chat]));
@@ -581,14 +581,15 @@ void registerWidgetHomeScreenAttentionTests() {
             of: home(1),
             matching: find.byType(MuxWindowProgressIndicator),
           ),
-          findsOneWidget,
+          findsNothing,
+          reason: 'The running badge already indicates indeterminate activity.',
         );
         expect(
           find.descendant(of: home(1), matching: find.text('running')),
           findsOneWidget,
         );
         final nextTop = tester.getTopLeft(home(2));
-        final title = tester.getRect(find.text('Build the app'));
+        final title = tester.getRect(find.text('Build'));
         manager.emit(
           AcpSessionManagerState(
             sessions: [chat.copyWith(promptStatus: AcpPromptStatus.idle)],
@@ -604,11 +605,12 @@ void registerWidgetHomeScreenAttentionTests() {
           findsNothing,
         );
         expect(tester.getTopLeft(home(2)), nextTop);
-        expect(tester.getRect(find.text('Build the app')), title);
+        expect(tester.getRect(find.text('Build')), title);
         expect(metrics(home(1)), actual[1]);
+        expect(actual[1].first.height, 52);
         expect(
-          actual.last.first.height,
-          greaterThan(actual.first.first.height),
+          tester.getSize(find.text(rows.last.listTitle)).height,
+          greaterThan(tester.getSize(find.text('Build')).height),
         );
         expect(
           find.byKey(const ValueKey('mux-pinned-partition-divider')),
@@ -655,6 +657,44 @@ void registerWidgetHomeScreenAttentionTests() {
     );
 
     testWidgets(
+      'only the duplicate window titles show their distinct folders',
+      (tester) async {
+        final sessions = [
+          for (final dir in ['mobile', 'server', 'docs'])
+            fakeAcpSession(
+              key: fakeAcpKey(
+                bridgeId: 'bridge-$dir',
+                acpSessionId: 'session-$dir',
+              ),
+              title: dir == 'docs' ? 'Release notes' : 'Review changes',
+              cwd: 'C:\\work\\$dir',
+            ),
+        ];
+        manager.emit(AcpSessionManagerState(sessions: sessions));
+        windows[7] = [
+          for (final (i, session) in sessions.indexed)
+            TmuxWindow(
+              index: i,
+              name: 'agent',
+              isActive: i == 1,
+              nativeAcpBridgeId: session.key.bridgeId,
+              nativeAcpProviderId: session.key.providerId,
+            ),
+        ];
+        await pumpHome(tester);
+        await tester.tap(find.text('$_workspace · 3 windows'));
+        await tester.pump();
+        expect(find.text('Review changes'), findsNWidgets(2));
+        expect(find.text('mobile'), findsOneWidget);
+        expect(find.text('server'), findsOneWidget);
+        expect(find.text('Release notes'), findsOneWidget);
+        expect(find.text('docs'), findsNothing);
+        expect(find.textContaining(r'C:\work'), findsNothing);
+        expect(findTooltip(r'Copilot CLI · C:\work\docs'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
       'the parent stays visible through a long window list and yields to the next connection',
       (tester) async {
         windows[7] = [
@@ -678,7 +718,7 @@ void registerWidgetHomeScreenAttentionTests() {
         final start = tester.getTopLeft(find.text('Task 0')).dy;
         expect(
           tester.getTopLeft(find.text('Task 1')).dy - start,
-          closeTo(64, 1),
+          closeTo(52, 1),
           reason: 'Short windows should use the standard row height.',
         );
         expect(tester.getTopLeft(find.text('Task 9')).dy, greaterThan(start));

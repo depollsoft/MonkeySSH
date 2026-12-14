@@ -2,10 +2,11 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
 import '../../domain/models/terminal_theme.dart' show legibleColor;
+import 'mux_window_status_badge.dart' show muxRoutineStatusWidth;
 
 /// Shared minimum for a normal row in both window lists. Long names and
 /// large text can still increase the height.
-const muxWindowRowMinHeight = 64.0;
+const muxWindowRowMinHeight = 52.0;
 
 /// A scalable, single-line window number. Give two digits enough space at
 /// large text sizes, and shrink exceptionally long indices as a last resort.
@@ -69,8 +70,7 @@ class MuxWindowNumber extends StatelessWidget {
   }
 }
 
-/// The name and detail lines shared by Connections and the window switcher.
-/// A status change never takes space from the name or moves the close target.
+/// A title and trailing status shared by Connections and the window switcher.
 class MuxWindowLabel extends StatelessWidget {
   /// Builds the label between the identity icon and the row actions.
   const MuxWindowLabel({
@@ -90,7 +90,7 @@ class MuxWindowLabel extends StatelessWidget {
   /// The user-facing window title.
   final String title;
 
-  /// Provider, location, or other secondary window information.
+  /// Context that distinguishes this window or calls for attention.
   final String? subtitle;
 
   /// Whether this is the selected window.
@@ -124,29 +124,6 @@ class MuxWindowLabel extends StatelessWidget {
       theme.colorScheme.onSurfaceVariant,
       background: background,
     );
-    // The pin belongs with the details so a wrapped title can use both
-    // full lines. Reserve its place while the pin control is in the lead.
-    Widget withPin(Widget child) {
-      if (!pinned) return child;
-      return Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Flexible(child: child),
-          const SizedBox(width: 5),
-          if (showPinIndicator)
-            Icon(
-              Icons.push_pin,
-              key: pinKey,
-              size: 12,
-              color: secondary,
-              semanticLabel: 'Pinned',
-            )
-          else
-            const SizedBox.square(dimension: 12),
-        ],
-      );
-    }
-
     final detail = subtitle == null
         ? null
         : Text(
@@ -157,72 +134,95 @@ class MuxWindowLabel extends StatelessWidget {
             style: theme.textTheme.bodySmall?.copyWith(
               fontSize: 12,
               color: secondary,
-              height: 1.35,
+              height: 1.3,
               letterSpacing: 0,
             ),
           );
-
-    final name = Text(
-      title,
-      maxLines: 2,
-      overflow: TextOverflow.ellipsis,
-      style: FluttyTheme.itemTitle(
-        theme,
-        background: background,
-        selected: active,
-      ),
-    );
-    final lines = Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        if (status == null && detail == null) withPin(name) else name,
-        if (status != null || detail != null) ...[
-          const SizedBox(height: 4),
-          if (status == null || detail == null)
-            withPin(status ?? detail!)
-          else
-            LayoutBuilder(
-              builder: (context, constraints) {
-                // At narrow widths and large text sizes keep both details
-                // readable, with status first in either orientation.
-                if (constraints.maxWidth <
-                    MediaQuery.textScalerOf(context).scale(12) * 14) {
-                  return Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      withPin(status!),
-                      const SizedBox(height: 4),
-                      detail,
-                    ],
-                  );
-                }
-                return Row(
-                  children: [
-                    ConstrainedBox(
-                      constraints: BoxConstraints(
-                        maxWidth: constraints.maxWidth * .55,
-                      ),
-                      child: status,
-                    ),
-                    const SizedBox(width: 9),
-                    Expanded(child: withPin(detail)),
-                  ],
-                );
-              },
+    // In Arrange the interactive pin takes the agent icon's place. Keep
+    // this slot so the name has exactly the same wrapping width.
+    final pin = pinned
+        ? SizedBox.square(
+            dimension: 13,
+            child: showPinIndicator
+                ? Icon(
+                    Icons.push_pin,
+                    key: pinKey,
+                    size: 13,
+                    color: secondary,
+                    semanticLabel: 'Pinned',
+                  )
+                : null,
+          )
+        : null;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final em = MediaQuery.textScalerOf(context).scale(11);
+        final statusLimit = constraints.maxWidth * .48;
+        // A narrow sidebar or enlarged text can leave less than a word's
+        // width for the title. In that case let the status use its own line.
+        final stacked = status != null && constraints.maxWidth < em * 16;
+        final narrow = constraints.maxWidth < 210;
+        final name = Text(
+          title,
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
+          style: FluttyTheme.itemTitle(
+            theme,
+            background: background,
+            selected: active,
+            fontSize: narrow ? 13 : 14,
+          ),
+        );
+        final content = Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            name,
+            if (detail != null) ...[const SizedBox(height: 2), detail],
+            if (stacked) ...[const SizedBox(height: 3), status!],
+          ],
+        );
+        final line = Row(
+          children: [
+            Expanded(child: content),
+            if (pin != null) ...[const SizedBox(width: 4), pin],
+            if (status != null && !stacked) ...[
+              SizedBox(width: narrow ? 4 : 6),
+              // Reserve enough width for both routine states. An alert
+              // may use more of the row for its explicit action label.
+              ConstrainedBox(
+                constraints: BoxConstraints(
+                  minWidth: muxRoutineStatusWidth(context)
+                      .clamp(0.0, statusLimit),
+                  maxWidth: statusLimit,
+                ),
+                child: Align(
+                  alignment: AlignmentDirectional.centerEnd,
+                  widthFactor: 1,
+                  heightFactor: 1,
+                  child: status,
+                ),
+              ),
+            ],
+          ],
+        );
+        return Stack(
+          children: [
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 7),
+              child: line,
             ),
-        ],
-      ],
-    );
-    // Keep the progress line inside the row's lower inset. Starting a job
-    // cannot move its title or the window below it.
-    return Stack(
-      children: [
-        Padding(padding: const EdgeInsets.symmetric(vertical: 8), child: lines),
-        if (progress != null)
-          Positioned(left: 0, right: 0, bottom: 2, height: 3, child: progress!),
-      ],
+            if (progress != null)
+              Positioned(
+                left: 0,
+                right: 0,
+                bottom: 3,
+                height: 2,
+                child: progress!,
+              ),
+          ],
+        );
+      },
     );
   }
 }

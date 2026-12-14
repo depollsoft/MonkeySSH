@@ -49,6 +49,8 @@ import 'package:monkeyssh/presentation/widgets/acp_message_thread.dart'
     show kAcpMessageThreadPadding;
 import 'package:monkeyssh/presentation/widgets/acp_mux_window_status_badge.dart';
 import 'package:monkeyssh/presentation/widgets/acp_native_badge.dart';
+import 'package:monkeyssh/presentation/widgets/acp_session_presentation.dart'
+    show acpWindowFolderLabels;
 import 'package:monkeyssh/presentation/widgets/acp_tool_chrome.dart'
     show AcpCardMetrics;
 import 'package:monkeyssh/presentation/widgets/agent_tool_icon.dart';
@@ -393,7 +395,7 @@ void registerTmuxWindowNavigatorTests() {
       expect(find.text('confirmed 1'), findsOneWidget);
     });
 
-    testWidgets('a narrow window row reserves the title line for its name', (
+    testWidgets('a long title wraps beside the colored inline status', (
       tester,
     ) async {
       final session = fakeAcpSession(
@@ -406,7 +408,6 @@ void registerTmuxWindowNavigatorTests() {
           session,
           index: 12,
           isActive: true,
-          includeProvider: true,
         ),
         onTap: () {},
         onClose: () {},
@@ -424,15 +425,18 @@ void registerTmuxWindowNavigatorTests() {
       final title = find.text(
         'Restore the previous workspace after reconnecting',
       );
+      final status = find.text('running');
       expect(
-        tester.getSize(find.byType(MuxWindowRow)).height,
-        greaterThanOrEqualTo(68),
+        tester.getTopRight(title).dx,
+        lessThan(tester.getTopLeft(status).dx),
       );
       expect(
-        tester.getTopLeft(find.text('running')).dy,
-        greaterThanOrEqualTo(tester.getBottomLeft(title).dy),
+        tester.getCenter(status).dy,
+        closeTo(tester.getCenter(title).dy, 1),
       );
-      expect(tester.getSize(title).width, greaterThan(235));
+      expect(tester.getSize(title).height, greaterThan(24));
+      expect(find.byIcon(Icons.play_arrow), findsOneWidget);
+      expect(find.byType(MuxWindowProgressIndicator), findsNothing);
       expect(
         tester.getSize(findTooltip('Close window')).shortestSide,
         greaterThanOrEqualTo(48),
@@ -461,7 +465,6 @@ void registerTmuxWindowNavigatorTests() {
                       fakeAcpSession(title: 'A longer session title'),
                       index: 12,
                       isActive: false,
-                      includeProvider: true,
                     ),
                     onTap: () {},
                     onClose: () {},
@@ -517,6 +520,54 @@ void registerTmuxWindowNavigatorTests() {
     });
 
     group('shared mux presentation', () {
+      test('only colliding titles with different folders need a path', () {
+        AcpSessionState task(
+          String id,
+          String path, {
+          String title = 'Review changes',
+        }) => fakeAcpSession(
+          key: fakeAcpKey(bridgeId: id),
+          title: title,
+          cwd: path,
+        );
+        final web = task('a', r'C:\work\web\api');
+        final server = task('b', '/work/server/api/');
+        final copy = task('c', r'C:\work\web\api');
+        final unique = task('d', '/work/tools', title: 'Update docs');
+        final labels = acpWindowFolderLabels([
+          (web, null),
+          (server, null),
+          (copy, null),
+          (unique, null),
+        ]);
+        expect(labels, {
+          web.key: 'web/api',
+          server.key: 'server/api',
+          copy.key: 'web/api',
+        });
+        expect(acpWindowFolderLabels([(web, null), (copy, null)]), isEmpty);
+        expect(acpWindowFolderLabels([(web, null), (unique, null)]), isEmpty);
+      });
+
+      test(
+        'the title from a server window also disambiguates local sessions',
+        () {
+          final a = fakeAcpSession(
+            key: fakeAcpKey(bridgeId: 'a'),
+            cwd: r'C:\apps\mobile',
+          );
+          final b = fakeAcpSession(
+            key: fakeAcpKey(bridgeId: 'b'),
+            cwd: '/work/server',
+          );
+          expect(acpWindowFolderLabels([(a, 'Audit'), (b, 'Build')]), isEmpty);
+          expect(acpWindowFolderLabels([(a, 'Audit'), (b, 'Audit')]), {
+            a.key: 'mobile',
+            b.key: 'server',
+          });
+        },
+      );
+
       test('synthetic numbers ignore activity order and skip server-owned sessions', () {
         final first = fakeAcpSession(key: fakeAcpKey(bridgeId: 'a'));
         final second = fakeAcpSession(key: fakeAcpKey(bridgeId: 'b'));
@@ -611,6 +662,21 @@ void registerTmuxWindowNavigatorTests() {
           expect(row.subtitle, 'devbox');
         },
       );
+
+      test('a named CLI window leaves its agent name to the icon', () {
+        const window = TmuxWindow(
+          index: 1,
+          name: 'codex',
+          currentCommand: 'codex',
+          agentTool: AgentLaunchTool.codex,
+          agentSessionTitle: 'Review the release',
+          isActive: true,
+        );
+        final row = MuxWindowPresentation.window(window, isActive: true);
+        expect(row.title, 'Review the release');
+        expect(row.tool, AgentLaunchTool.codex);
+        expect(row.subtitle, isNull);
+      });
 
       test('unattached custom native windows prefer server title, then fallbackTitle, then window name', () {
         const bridgeId = '97034497e032d18a92e4b0c22d91c423';
@@ -4826,7 +4892,11 @@ void registerTmuxWindowNavigatorTests() {
         final nativeRow = find.byKey(
           ValueKey('native-acp-session-${key.value}'),
         );
-        expect(find.text('Copilot CLI · …/monkeyssh'), findsOneWidget);
+        expect(find.text('Copilot CLI · …/monkeyssh'), findsNothing);
+        expect(
+          findTooltip('Copilot CLI · /home/dev/monkeyssh'),
+          findsOneWidget,
+        );
         expect(
           find.descendant(of: nativeRow, matching: find.text('running')),
           findsOneWidget,
@@ -4848,7 +4918,7 @@ void registerTmuxWindowNavigatorTests() {
         );
         final scheme = Theme.of(tester.element(nativeRow)).colorScheme;
         final tile = tester.widget<ListTile>(nativeRow);
-        expect(tile.minTileHeight, 64);
+        expect(tile.minTileHeight, 52);
         expect(tile.visualDensity, VisualDensity.standard);
         final close = find.descendant(
           of: nativeRow,
@@ -4868,10 +4938,10 @@ void registerTmuxWindowNavigatorTests() {
         expect(agentIcon.tool, AgentLaunchTool.copilotCli);
         expect(agentIcon.size, 16);
         expect(agentIcon.color, scheme.onSurfaceVariant);
-        final subtitle = tester.widget<Text>(
+        expect(
           find.byKey(ValueKey('native-acp-subtitle-${key.value}')),
+          findsNothing,
         );
-        expect(subtitle.style?.color, scheme.onSurfaceVariant);
         expect(
           find.byKey(ValueKey('native-acp-indicator-${key.value}')),
           findsOneWidget,
@@ -5050,11 +5120,11 @@ void registerTmuxWindowNavigatorTests() {
           final reconnectingNativeIcon = tester.widget<AgentToolIcon>(
             find.byKey(const ValueKey('tmux-window-agent-icon-3')),
           );
-          final nativeSubtitle = tester.widget<Text>(
-            find.byKey(const ValueKey('tmux-window-subtitle-3')),
-          );
           expect(reconnectingNativeIcon.color, scheme.onSurfaceVariant);
-          expect(nativeSubtitle.style?.color, scheme.onSurfaceVariant);
+          expect(
+            find.byKey(const ValueKey('tmux-window-subtitle-3')),
+            findsNothing,
+          );
           expect(
             tester
                 .widget<AcpNativeBadge>(

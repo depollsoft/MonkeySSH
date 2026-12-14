@@ -2156,17 +2156,19 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
   ) {
     final displayedWindows = _displayedWindows;
     final activeNative = _activeNativeAcpEntry;
-    final nativeActivity = activeNative == null
-        ? null
-        : acpSessionActivityDisplay(activeNative);
-    final label = activeNative == null
-        ? resolveTmuxBarHandleLabel(
-            widget.tmuxSessionName,
-            activeWindowTitle: resolveTmuxBarActiveWindowTitle(
-              displayedWindows,
-            ),
-          )
-        : '${_projection.sessionTitle(activeNative)} · ${nativeActivity!.label}';
+    final String label;
+    if (activeNative == null) {
+      label = resolveTmuxBarHandleLabel(
+        widget.tmuxSessionName,
+        activeWindowTitle: resolveTmuxBarActiveWindowTitle(displayedWindows),
+      );
+    } else {
+      // The expanded list already shows each window's state beside its title.
+      final title = _projection.sessionTitle(activeNative);
+      label = _expanded
+          ? title
+          : '$title · ${acpSessionActivityDisplay(activeNative).label}';
+    }
     final activeWindowTool = activeNative == null
         ? resolveTmuxBarActiveWindowTool(displayedWindows)
         : null;
@@ -3123,6 +3125,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
         presentation: MuxWindowPresentation.session(
           session,
           index: _nativeAcpWindowIndex(session),
+          folder: _projection.folderLabels[session.key],
           isActive: widget.activeNativeAcpSessionKey == session.key,
         ),
         onClose: () => unawaited(
@@ -3290,6 +3293,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
       presentation: MuxWindowPresentation.window(
         window,
         session: nativeSession,
+        folder: _projection.folderLabels[nativeSession?.key],
         isActive: isActive,
         showProgress: widget.activeMuxBackend == RemoteMuxBackend.monkeyMux,
         displayTitle: _redactStoreScreenshotIdentities
