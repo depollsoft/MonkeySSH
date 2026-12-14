@@ -21,6 +21,17 @@ import 'settings_json_list.dart';
 
 /// Keys for app settings.
 abstract final class SettingKeys {
+  /// Queued removals refer to the receiving device's registrations.
+  static const pushPendingUnregister = 'push_notifications_pending_unregister';
+
+  /// This device has not yet removed its previous registration.
+  static const pushRegistrationRemovalPending =
+      'push_notifications_token_delete_pending';
+
+  /// This device has not yet disabled automatic initialization.
+  static const pushAutoInitDisablePending =
+      'push_notifications_auto_init_disable_pending';
+
   /// A local opt-out must finish even after a replacement import.
   static const pushOptOutPending = 'push_notifications_opt_out_pending';
 

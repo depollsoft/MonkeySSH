@@ -235,6 +235,9 @@ class SecureTransferService {
     SettingKeys.pushOptOutPending,
     SettingKeys.pushPreviewResetPending,
     SettingKeys.pushPreviewHostResets,
+    SettingKeys.pushPendingUnregister,
+    SettingKeys.pushRegistrationRemovalPending,
+    SettingKeys.pushAutoInitDisablePending,
   };
   static const _hostScopedSettingsKeys = {
     SettingKeys.agentLaunchPresets,

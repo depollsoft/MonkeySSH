@@ -229,7 +229,7 @@ class AgentAlertPreferences extends Notifier<AgentAlertOptions> {
   // a platform failure prevents immediate invalidation of protected consent.
   Future<void> _forgetContext() async {
     try {
-      await ref.read(pushNotificationContextStoreProvider).delete();
+      await ref.read(pushNotificationContextWriterProvider).delete();
     } on Object {
       // The pending reset continues to block local replies and registration.
     }

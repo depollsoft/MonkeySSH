@@ -970,9 +970,14 @@ A destination or notification-policy edit can still be saved if protected
 storage is locked. The app records the affected host IDs for rotation and
 drops the closed-app delivery context. It rotates those grants before they
 can be used again after unlock. This does not change the other hosts’ epochs.
-The reset markers stay on this installation. Neither a merge nor a replacement
-import can supply, erase or complete them. App lock also redacts local
-questions when Firebase is unavailable.
+Deleting the delivery context also invalidates the writer's cache. The next
+eligible sync restores decryption for the other hosts even if the context
+encodes to the same bytes. A delayed write cannot undo a later deletion.
+
+Reset markers, queued host unregistrations, pending registration removal
+and pending auto-init shutdown stay on this installation. Neither a merge
+nor a replacement import can supply, erase or complete them. App lock also
+redacts local questions when Firebase is unavailable.
 
 The app tries to remove displayed questions on revocation. On Android,
 where the notification list can omit the tap payload, an opaque group

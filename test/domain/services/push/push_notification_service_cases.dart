@@ -268,9 +268,11 @@ class _FakeLink implements PushHostLink {
 class _MemoryContextStore implements PushNotificationContextStore {
   String? stored;
   int writes = 0;
+  Future<void> Function()? beforeWrite;
 
   @override
   Future<void> write(String encoded) async {
+    if (beforeWrite case final pause?) await pause();
     stored = encoded;
     writes++;
   }
@@ -981,6 +983,42 @@ void registerDomainServicesPushPushNotificationServiceTests() {
       expect(h.gateway.calls, isNot(contains('register')));
       expect(h.secrets.values, isEmpty);
     });
+
+    test(
+      'context recovery never restores an obsolete write after deletion',
+      () async {
+        h.options = const AgentAlertOptions(epoch: 'original');
+        await h.start();
+        await h.controller.enable();
+        await h.controller.syncNow();
+        expect(
+          PushNotificationContext.decode(h.context.stored)?.deviceId != null,
+          isTrue,
+        );
+
+        final writing = Completer<void>();
+        final release = Completer<void>();
+        h.context.beforeWrite = () async {
+          h.context.beforeWrite = null;
+          writing.complete();
+          await release.future;
+        };
+        h.hostLabels[1] = 'Updated';
+        h.hostChanges.add(null);
+        await writing.future.timeout(const Duration(seconds: 5));
+        h.readFailure = 'locked';
+        final privacy = h.container.read(agentAlertOptionsProvider.notifier);
+        final change = privacy.changeEnrollment(1, () async {});
+        await pumpEventQueue();
+        release.complete();
+        await change;
+        await pumpEventQueue();
+        expect(
+          PushNotificationContext.decode(h.context.stored)?.deviceId == null,
+          isTrue,
+        );
+      },
+    );
 
     test('the phone keeps what it needs to show a push while the app is '
         'closed, and drops it on opt-out', () async {
@@ -2696,6 +2734,110 @@ void registerDomainServicesPushPushNotificationServiceTests() {
         expect(await h.controller.sendTest(), PushTestOutcome.failed);
         expect(obsolete.commands, isEmpty);
       });
+
+      for (final os in [TargetPlatform.android, TargetPlatform.iOS]) {
+        for (final previews in [false, true]) {
+          test(
+            'context recovery restores unrelated decryption without a refresh on $os, previews = $previews',
+            () async {
+              TestWidgetsFlutterBinding.ensureInitialized();
+              debugDefaultTargetPlatformOverride = os;
+              final messenger =
+                  TestDefaultBinaryMessengerBinding
+                      .instance
+                      .defaultBinaryMessenger
+                    ..setMockMethodCallHandler(notificationPrivacyChannel, (
+                      call,
+                    ) async {
+                      if (call.method == 'write') {
+                        h.options = AgentAlertOptions.decode(
+                          call.arguments as String,
+                        );
+                      }
+                      return true;
+                    });
+              addTearDown(() {
+                messenger.setMockMethodCallHandler(
+                  notificationPrivacyChannel,
+                  null,
+                );
+                debugDefaultTargetPlatformOverride = null;
+              });
+              h
+                ..useHostDatabase = true
+                ..hostIds = () => [1, 2];
+              if (previews) {
+                h.options = const AgentAlertOptions(
+                  epoch: 'aaaaaaaa-2222-4333-8444-555555555555',
+                );
+              }
+              final privacy = h.container.read(
+                agentAlertOptionsProvider.notifier,
+              );
+              final repo = HostRepository(
+                h.database,
+                SecretEncryptionService.forTesting(),
+                alertPreferences: privacy,
+              );
+              for (final label in ['First', 'Other']) {
+                await repo.insert(
+                  HostsCompanion.insert(
+                    label: label,
+                    hostname: 'one.example',
+                    username: 'demo',
+                    remoteMuxBackend: const Value('monkeyMux'),
+                    tmuxSessionName: const Value('main'),
+                  ),
+                );
+              }
+              h.links.addAll([
+                _FakeLink(connectionId: 1, hostId: 1),
+                _FakeLink(connectionId: 2, hostId: 2),
+              ]);
+              await h.start();
+              await h.controller.enable();
+              await h.controller.syncNow();
+              final before = h.context.stored;
+              final push = await sealedMessage(hostId: 2, kind: 'input');
+              final original = (await repo.getById(1))!;
+              h.readFailure = 'locked';
+              await repo.update(original.copyWith(hostname: 'new.example'));
+              expect(h.context.stored, isNull);
+              h.readFailure = null;
+              h.hostChanges.add(null);
+              await pumpEventQueue();
+              h.links.add(
+                _FakeLink(
+                  connectionId: 3,
+                  hostId: 1,
+                  endpoint: (
+                    hostname: 'new.example',
+                    port: 22,
+                    username: 'demo',
+                  ),
+                ),
+              );
+              await h.controller.syncNow();
+              expect(h.context.stored == before, isTrue);
+              final context = PushNotificationContext.decode(h.context.stored)!;
+              expect(context.deviceId != null, previews);
+              final recipient = await pushDeviceKeyPairFromSeed(context.seed);
+              final data = await openPushPayload(
+                device: recipient,
+                payload: push.encryptedPayload!,
+              );
+              expect(
+                data != null &&
+                    context.hostIds[PushEvent.tryParse(data)?.hostRef] == 2,
+                isTrue,
+              );
+              final writes = h.context.writes;
+              await h.controller.syncNow();
+              expect(h.context.writes, writes);
+            },
+          );
+        }
+      }
 
       test('a tap resolves to the host, session and window', () async {
         final link = _FakeLink(connectionId: 10, hostId: 2);

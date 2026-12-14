@@ -633,6 +633,9 @@ void main() {
               SettingKeys.pushPreviewResetPending: 'true',
               SettingKeys.pushOptOutPending: 'true',
               SettingKeys.pushPreviewHostResets: '[7,9]',
+              SettingKeys.pushRegistrationRemovalPending: 'true',
+              SettingKeys.pushAutoInitDisablePending: 'true',
+              SettingKeys.pushPendingUnregister: '{"7":["pending-removal"]}',
             };
             final settings = SettingsService(db);
             for (final entry in localOnly.entries) {
@@ -642,7 +645,15 @@ void main() {
             final exported = data['settings']! as Map;
             for (final key in localOnly.keys) {
               expect(exported.containsKey(key), isFalse);
-              exported[key] = 'false';
+            }
+            // Even a clean replacement must leave outstanding local work intact.
+            await transferService.importMigrationData(data: data, mode: mode);
+            for (final entry in localOnly.entries) {
+              expect(await settings.getString(entry.key), entry.value);
+              exported[entry.key] =
+                  entry.key == SettingKeys.pushPendingUnregister
+                  ? '{}'
+                  : 'false';
             }
             await transferService.importMigrationData(data: data, mode: mode);
             for (final entry in localOnly.entries) {

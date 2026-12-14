@@ -68,12 +68,11 @@ const pushUnsupportedRetryInterval = Duration(minutes: 10);
 
 const _enabledSettingKey = 'push_notifications_enabled';
 const _registeredHostsSettingKey = 'push_notifications_registered_hosts';
-const _pendingUnregisterSettingKey = 'push_notifications_pending_unregister';
+const _pendingUnregisterSettingKey = SettingKeys.pushPendingUnregister;
 // Named for the FCM token deletion it replaced, so a pending one carries over.
-const _unregisterPendingKey = 'push_notifications_token_delete_pending';
+const _unregisterPendingKey = SettingKeys.pushRegistrationRemovalPending;
 const _optOutPendingKey = SettingKeys.pushOptOutPending;
-const _autoInitDisablePendingKey =
-    'push_notifications_auto_init_disable_pending';
+const _autoInitDisablePendingKey = SettingKeys.pushAutoInitDisablePending;
 const _diagnosticsCategory = 'push';
 
 /// Whether this run can offer push notifications: a Firebase build on iOS or
@@ -428,13 +427,13 @@ class PushNotificationController extends Notifier<PushNotificationState> {
   StreamSubscription<void>? _hostChanges;
   Map<int, PushHostSettings>? _lastHostSettings;
   late Future<void> Function() _installChannel;
-  late PushNotificationContextStore _contextStore;
+  late PushNotificationContextWriter _contextWriter;
   late Future<Map<int, String>> Function() _hostLabels;
 
   /// Whether the stored notification context may be out of date: after a
   /// load, an opt-in, or a change to the saved hosts.
   bool _contextDirty = true;
-  String? _lastContext;
+  ({String encoded, int generation})? _lastContext;
   late DateTime Function() _now;
   late bool _localPresenceSupported;
   late bool Function(int) _hasAlertListener;
@@ -488,7 +487,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       pushTerminalNotificationsEnabledProvider,
     );
     _installChannel = ref.watch(pushNotificationChannelInstallerProvider);
-    _contextStore = ref.watch(pushNotificationContextStoreProvider);
+    _contextWriter = ref.watch(pushNotificationContextWriterProvider);
     _hostLabels = ref.watch(pushHostLabelsProvider);
     _now = ref.watch(pushClockProvider);
     _localPresenceSupported = ref.watch(pushLocalPresenceSupportedProvider);
@@ -1597,7 +1596,9 @@ class PushNotificationController extends Notifier<PushNotificationState> {
   /// changed since it was last stored.
   Future<void> _refreshNotificationContext() async {
     final secrets = _secrets;
-    if (!_contextDirty || secrets == null) return;
+    if (secrets == null || _disposed) return;
+    final generation = _contextWriter.generation;
+    if (!_contextDirty && _lastContext?.generation == generation) return;
     // Cleared before reading, so a host change that lands while this runs
     // marks the context again instead of being lost.
     _contextDirty = false;
@@ -1662,9 +1663,11 @@ class PushNotificationController extends Notifier<PushNotificationState> {
         hostIds: hostIds,
         allowed: allowed,
       ).encode();
-      if (encoded != _lastContext) {
-        await _contextStore.write(encoded);
-        _lastContext = encoded;
+      if (_disposed || _optingOut || !identical(secrets, _secrets)) return;
+      final next = (encoded: encoded, generation: generation);
+      if (next != _lastContext &&
+          await _contextWriter.writeIfCurrent(encoded, generation)) {
+        _lastContext = next;
       }
     } on PlatformException catch (error) {
       if (error.code == 'unavailable') {
@@ -1695,7 +1698,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
     _lastContext = null;
     _contextDirty = true;
     try {
-      await _contextStore.delete();
+      await _contextWriter.delete();
     } on PlatformException catch (error) {
       // An unsigned or simulator iOS build has no shared keychain group, so
       // there is nothing to delete.
