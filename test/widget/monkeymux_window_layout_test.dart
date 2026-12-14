@@ -834,8 +834,7 @@ void main() {
           );
         }
 
-        // Verify Home-style context menu omits Arrange and uses "Pin window"
-        // instead of "Pin to top".
+        // Connections uses the same pinned section, without an Arrange action.
         await tester.pumpWidget(
           MaterialApp(
             home: Scaffold(
@@ -846,7 +845,6 @@ void main() {
                       showMuxWindowContextMenu(
                         context: context,
                         isPinned: false,
-                        pinMovesToTop: false,
                         showArrange: false,
                       ),
                     );
@@ -860,8 +858,7 @@ void main() {
         await tester.tap(find.text('HomeMenu'));
         await tester.pumpAndSettle();
 
-        expect(find.text('Pin window'), findsOneWidget);
-        expect(find.text('Pin to top'), findsNothing);
+        expect(find.text('Pin to top'), findsOneWidget);
         expect(find.text('Move up'), findsNothing);
         expect(find.text('Move down'), findsNothing);
         expect(find.text('Arrange windows'), findsNothing);

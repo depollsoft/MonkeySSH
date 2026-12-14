@@ -50,9 +50,6 @@ import '../providers/connection_attention_provider.dart';
 import '../providers/entity_list_providers.dart';
 import '../providers/host_row_providers.dart';
 import '../view_models/mux_badge_controller.dart';
-import '../widgets/acp_native_badge.dart';
-import '../widgets/acp_session_presentation.dart';
-import '../widgets/acp_session_switcher.dart';
 import '../widgets/agent_tool_icon.dart';
 import '../widgets/agent_worktree_removal.dart';
 import '../widgets/ai_session_picker.dart';
@@ -73,7 +70,6 @@ import '../widgets/key_details_sheet.dart';
 import '../widgets/keyboard_list_navigation.dart';
 import '../widgets/library_panel.dart';
 import '../widgets/mono_header_title.dart';
-import '../widgets/mux_window_label.dart';
 import '../widgets/mux_window_layout_controls.dart';
 import '../widgets/mux_window_status_badge.dart' show statusPillIconSize;
 import '../widgets/panel_header.dart';
@@ -82,7 +78,11 @@ import '../widgets/reorder_helpers.dart';
 import '../widgets/snippet_folder_dialog.dart';
 import '../widgets/system_vertical_bar.dart';
 import '../widgets/tmux_window_navigator.dart'
-    show builtinNativeAcpProvidersByTool, confirmMuxWindowClose;
+    show
+        MuxWindowRow,
+        MuxWindowPresentation,
+        builtinNativeAcpProvidersByTool,
+        confirmMuxWindowClose;
 import '../widgets/tmux_window_policy.dart'
     show
         WindowListLabels,
@@ -3826,7 +3826,9 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
     ];
 
     return Padding(
-      padding: const EdgeInsetsDirectional.fromSTEB(9, 0, 8, 6),
+      // The bar's 12 dp leading inset plus this 4 dp gutter lines the
+      // window numbers up with the preview inside the connection spine.
+      padding: const EdgeInsetsDirectional.fromSTEB(4, 0, 4, 6),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -3840,7 +3842,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
                 _persistUiState();
               },
               child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 4),
+                padding: const EdgeInsetsDirectional.fromSTEB(9, 0, 8, 0),
                 child: ConstrainedBox(
                   constraints: const BoxConstraints(minHeight: 48),
                   child: Row(
@@ -3877,26 +3879,20 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
           if (_expanded) ...[
             const SizedBox(height: 4),
             _attention.holdOrderWhileTouched(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  for (final entry in entries)
-                    if (entry.session case final session?)
-                      _buildNativeAcpWindowRow(
-                        theme,
-                        AcpSwitcherEntry.session(session),
-                        windowIndex: entry.index,
-                        status: ConnectionWindowStatusChip(entry: entry),
-                        serverWindow: entry.window,
-                      )
-                    else
-                      _buildWindowRow(
-                        theme,
-                        entry.window!,
-                        status: ConnectionWindowStatusChip(entry: entry),
-                        bridgeTitle: entry.bridge?.sessionTitle,
-                      ),
-                ],
+              child: Material(
+                type: MaterialType.transparency,
+                child: Column(
+                  children: [
+                    for (final (i, entry) in entries.indexed) ...[
+                      if (i > 0 &&
+                          entries[i - 1].window?.isPinned == true &&
+                          entry.window != null &&
+                          !entry.window!.isPinned)
+                        buildMuxPartitionDivider(theme),
+                      _buildWindowRow(entry),
+                    ],
+                  ],
+                ),
               ),
             ),
 
@@ -4561,11 +4557,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
         false;
   }
 
-  Future<void> _openWindowContextMenu(
-    BuildContext menuContext,
-    TmuxWindow window, {
-    Offset? globalPosition,
-  }) async {
+  Future<void> _togglePin(TmuxWindow window) async {
     final session = ref
         .read(activeSessionsProvider.notifier)
         .getSession(widget.connectionId);
@@ -4581,234 +4573,96 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
         layoutService == null) {
       return;
     }
-    if (globalPosition == null) {
-      unawaited(HapticFeedback.mediumImpact());
-    }
-    // Home orders connection windows by attention and recency rather than
-    // canonical partition order, so omit Arrange here and expose only
-    // Pin/Unpin and Close.
-    final action = await showMuxWindowContextMenu(
-      context: menuContext,
-      globalPosition: globalPosition,
-      isPinned: window.isPinned,
-      pinMovesToTop: false,
-      showArrange: false,
-    );
-    if (!mounted || action == null) return;
-    Future<void> runLayout(Future<void> op) async {
-      try {
-        await op;
-      } on MonkeyMuxWindowLayoutException catch (error) {
-        if (!mounted) return;
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text(error.message)));
-      } on Object {
-        if (!mounted) return;
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Could not update window order.')),
-        );
-      }
-    }
-
-    switch (action) {
-      case MuxWindowContextAction.togglePin:
-        await runLayout(
-          layoutService.pinWindow(
-            session,
-            sessionName,
-            windowId: windowId,
-            pinned: !window.isPinned,
-          ),
-        );
-      case MuxWindowContextAction.arrange:
-      case MuxWindowContextAction.openInNativeChat:
-      case MuxWindowContextAction.dropToTerminal:
-        break;
-      case MuxWindowContextAction.close:
-        await _closeWindow(window);
-    }
-  }
-
-  Widget _buildMuxWindowRowShell(
-    ThemeData theme, {
-    required int windowIndex,
-    required Color indexBackgroundColor,
-    required Color indexTextColor,
-    required Widget icon,
-    required String title,
-    required bool pinned,
-    required bool active,
-    required Widget status,
-    required VoidCallback onTap,
-    required VoidCallback onClose,
-    Key? pinKey,
-    VoidCallback? onLongPress,
-    GestureTapDownCallback? onSecondaryTapDown,
-    String? subtitle,
-    Key? rowKey,
-    Key? closeKey,
-  }) {
-    Widget row = InkWell(
-      key: rowKey,
-      onTap: onTap,
-      onLongPress: onLongPress,
-      borderRadius: BorderRadius.circular(8),
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(minHeight: muxWindowRowMinHeight),
-        child: Padding(
-          padding: const EdgeInsetsDirectional.fromSTEB(
-            6,
-            muxWindowRowVerticalPadding,
-            0,
-            muxWindowRowVerticalPadding,
-          ),
-          child: Row(
-            children: [
-              MuxWindowNumber(
-                index: windowIndex,
-                background: indexBackgroundColor,
-                foreground: indexTextColor,
-              ),
-              const SizedBox(width: 9),
-              icon,
-              const SizedBox(width: 9),
-              Expanded(
-                child: MuxWindowLabel(
-                  title: title,
-                  active: active,
-                  subtitle: subtitle,
-                  status: status,
-                  pinned: pinned,
-                  pinKey: pinKey,
-                  background: theme.scaffoldBackgroundColor,
-                ),
-              ),
-              IconButton(
-                key: closeKey,
-                visualDensity: VisualDensity.standard,
-                constraints: const BoxConstraints.tightFor(
-                  width: 48,
-                  height: 48,
-                ),
-                tooltip: 'Close window',
-                onPressed: onClose,
-                icon: const Icon(Icons.close, size: 17),
-                color: theme.colorScheme.onSurfaceVariant,
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-    if (onSecondaryTapDown != null) {
-      row = GestureDetector(
-        behavior: HitTestBehavior.translucent,
-        onSecondaryTapDown: onSecondaryTapDown,
-        child: row,
+    try {
+      await layoutService.pinWindow(
+        session,
+        sessionName,
+        windowId: windowId,
+        pinned: !window.isPinned,
+      );
+    } on MonkeyMuxWindowLayoutException catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(error.message)));
+    } on Object {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Could not update window order.')),
       );
     }
-    return row;
   }
 
-  Widget _buildNativeAcpWindowRow(
-    ThemeData theme,
-    AcpSwitcherEntry entry, {
-    required int windowIndex,
-    required Widget status,
-    TmuxWindow? serverWindow,
-  }) {
-    final session = entry.session!;
-    final key = session.key;
-    final active = serverWindow?.isActive ?? false;
-    final identityColor = agentWindowIdentityColor(
-      theme.colorScheme,
-      isActive: active,
-    );
-    final agentTool = agentToolForBuiltinAcpProviderId(key.providerId);
-    final canEdit = serverWindow != null && _canEditWindowLayout(serverWindow);
-    final isPinned = serverWindow?.isPinned ?? false;
-
-    return Builder(
-      key: ValueKey('connection-window-item-session-${key.value}'),
-      builder: (rowContext) => _buildMuxWindowRowShell(
-        theme,
-        rowKey: ValueKey('connection-native-acp-window-${key.value}'),
-        closeKey: ValueKey('connection-native-acp-close-${key.value}'),
-        windowIndex: windowIndex,
-        indexBackgroundColor: active
-            ? theme.colorScheme.primary
-            : theme.colorScheme.surfaceContainerHighest,
-        indexTextColor: active
-            ? theme.colorScheme.onPrimary
-            : theme.colorScheme.onSurfaceVariant,
-        icon: AcpNativeBadgeOverlay(
-          size: 16,
-          color: identityColor,
-          badgeKey: ValueKey('connection-native-acp-indicator-${key.value}'),
-          child: AgentToolIcon(
-            key: ValueKey('connection-native-acp-agent-icon-${key.value}'),
-            tool: agentTool,
-            size: 14,
-            color: identityColor,
-          ),
-        ),
-        title: entry.title,
-        active: active,
-        pinned: isPinned,
-        subtitle: '${session.providerLabel} · ${acpCwdSummary(session.cwd)}',
-        status: status,
-        onLongPress: canEdit
-            ? () => unawaited(_openWindowContextMenu(rowContext, serverWindow))
-            : null,
-        onSecondaryTapDown: canEdit
-            ? (details) => unawaited(
-                _openWindowContextMenu(
-                  rowContext,
-                  serverWindow,
-                  globalPosition: details.globalPosition,
-                ),
-              )
-            : null,
-        onTap: () => unawaited(
-          context.push<void>(
-            buildAgentChatLocation(
-              hostId: key.hostId,
-              providerId: key.providerId,
-              bridgeId: key.bridgeId,
-              acpSessionId: key.acpSessionId,
-              connectionId: serverWindow != null ? widget.connectionId : null,
-              tmuxSessionName: serverWindow != null ? _badge.sessionName : null,
-              tmuxWindowIndex: serverWindow?.index,
-              tmuxWindowId: serverWindow?.id,
-            ),
-          ),
-        ),
-        onClose: () => unawaited(() async {
-          // A server-owned window closes like any window, with the
-          // close confirmation; a session without one confirms first.
-          if (serverWindow != null) {
-            await _closeWindow(serverWindow);
-            return;
-          }
-          final confirmed = await confirmMuxWindowClose(
-            context: context,
-            ref: ref,
-            title: entry.title,
+  Widget _buildWindowRow(ConnectionWindowEntry entry) {
+    final window = entry.window;
+    final session = entry.session;
+    final key = session?.key;
+    final canEdit = window != null && _canEditWindowLayout(window);
+    final presentation = window == null
+        ? MuxWindowPresentation.session(
+            session!,
+            index: entry.index,
+            isActive: false,
+            includeProvider: true,
+          )
+        : MuxWindowPresentation.window(
+            window,
+            session: session,
+            isActive: window.isActive,
+            fallbackTitle: entry.bridge?.sessionTitle,
+            showProgress: _badge.muxBackend == RemoteMuxBackend.monkeyMux,
           );
-          if (!confirmed || !mounted) return;
-          try {
-            await ref.read(acpSessionManagerProvider).stopSession(key);
-          } on Object {
-            if (!mounted) return;
-            ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(
-                content: Text('Could not stop the native session. Try again.'),
+
+    return MuxWindowRow(
+      key: ValueKey(entry.identity),
+      inBar: true,
+      presentation: presentation,
+      connectionStatus: ConnectionWindowStatusChip(entry: entry),
+      canEditLayout: canEdit,
+      onTogglePin: canEdit ? () => unawaited(_togglePin(window)) : null,
+      onTap: key == null
+          ? () => _switchAndOpenWindow(window!)
+          : () => unawaited(
+              context.push<void>(
+                buildAgentChatLocation(
+                  hostId: key.hostId,
+                  providerId: key.providerId,
+                  bridgeId: key.bridgeId,
+                  acpSessionId: key.acpSessionId,
+                  connectionId: window != null ? widget.connectionId : null,
+                  tmuxSessionName: window != null ? _badge.sessionName : null,
+                  tmuxWindowIndex: window?.index,
+                  tmuxWindowId: window?.id,
+                ),
               ),
-            );
-          }
-        }()),
-      ),
+            ),
+      // Closing a bound session goes through the remote window's normal
+      // confirmation and cleanup. Only an unbound session stops directly.
+      onClose: window != null
+          ? () => unawaited(_closeWindow(window))
+          : () => unawaited(_closeUnboundSession(session!, presentation.title)),
     );
+  }
+
+  Future<void> _closeUnboundSession(
+    AcpSessionState session,
+    String title,
+  ) async {
+    final confirmed = await confirmMuxWindowClose(
+      context: context,
+      ref: ref,
+      title: title,
+    );
+    if (!confirmed || !mounted) return;
+    try {
+      await ref.read(acpSessionManagerProvider).stopSession(session.key);
+    } on Object {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Could not stop the native session. Try again.'),
+        ),
+      );
+    }
   }
 
   /// The collapsed list's count of rows that need the user, in the pill
@@ -4852,82 +4706,6 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
             ],
           ),
         ),
-      ),
-    );
-  }
-
-  Widget _buildWindowRow(
-    ThemeData theme,
-    TmuxWindow window, {
-    required Widget status,
-    String? bridgeTitle,
-  }) {
-    final trimmedBridgeTitle = bridgeTitle?.trim();
-    final title =
-        window.agentSessionDisplayTitle ??
-        ((trimmedBridgeTitle?.isNotEmpty ?? false)
-            ? trimmedBridgeTitle
-            : null) ??
-        window.listTitle;
-    final secondaryTitle = window.listSubtitle;
-    final iconColor = agentWindowIdentityColor(
-      theme.colorScheme,
-      isActive: window.isActive,
-    );
-
-    final agentIcon = AgentToolIcon(
-      tool: window.displayAgentTool,
-      size: 14,
-      color: iconColor,
-      fallbackIcon: window.isNativeAcp
-          ? Icons.smart_toy_outlined
-          : Icons.terminal,
-    );
-
-    final canEdit = _canEditWindowLayout(window);
-    return Builder(
-      key: ValueKey('connection-window-item-${window.stableKey}'),
-      builder: (rowContext) => _buildMuxWindowRowShell(
-        theme,
-        rowKey: ValueKey('connection-window-row-${window.stableKey}'),
-        closeKey: ValueKey('connection-window-close-${window.stableKey}'),
-        windowIndex: window.index,
-        indexBackgroundColor: window.isActive
-            ? theme.colorScheme.primary
-            : theme.colorScheme.surfaceContainerHighest,
-        indexTextColor: window.isActive
-            ? theme.colorScheme.onPrimary
-            : theme.colorScheme.onSurfaceVariant,
-        icon: window.isNativeAcp
-            ? AcpNativeBadgeOverlay(
-                size: 16,
-                color: iconColor,
-                badgeKey: ValueKey(
-                  'connection-native-acp-window-indicator-${window.stableKey}',
-                ),
-                child: agentIcon,
-              )
-            : agentIcon,
-        title: title,
-        active: window.isActive,
-        pinned: window.isPinned,
-        pinKey: ValueKey('connection-window-pin-indicator-${window.stableKey}'),
-        subtitle: secondaryTitle,
-        status: status,
-        onLongPress: canEdit
-            ? () => unawaited(_openWindowContextMenu(rowContext, window))
-            : null,
-        onSecondaryTapDown: canEdit
-            ? (details) => unawaited(
-                _openWindowContextMenu(
-                  rowContext,
-                  window,
-                  globalPosition: details.globalPosition,
-                ),
-              )
-            : null,
-        onTap: () => _switchAndOpenWindow(window),
-        onClose: () => unawaited(_closeWindow(window)),
       ),
     );
   }

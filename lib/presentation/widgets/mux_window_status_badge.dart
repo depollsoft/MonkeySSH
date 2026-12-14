@@ -1,5 +1,8 @@
 import 'package:material_ui/material_ui.dart';
 
+/// All window status indicators share a baseline, including inferred activity.
+const muxWindowStatusPadding = EdgeInsets.symmetric(horizontal: 7, vertical: 3);
+
 /// Minimum contrast for a pill's label against its fill: the WCAG AA level
 /// for small text, which every status pill label is.
 const statusPillMinContrast = 4.5;
@@ -84,7 +87,7 @@ class MuxWindowStatusBadge extends StatelessWidget {
           borderRadius: BorderRadius.circular(999),
         ),
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+          padding: muxWindowStatusPadding,
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [

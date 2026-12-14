@@ -25,6 +25,8 @@ import 'package:monkeyssh/presentation/providers/connection_attention_provider.d
 import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
 import 'package:monkeyssh/presentation/providers/host_row_providers.dart';
 import 'package:monkeyssh/presentation/screens/home_screen.dart';
+import 'package:monkeyssh/presentation/widgets/mux_window_label.dart';
+import 'package:monkeyssh/presentation/widgets/tmux_window_navigator.dart';
 
 import '../helpers/mocks.dart';
 import '../helpers/test_fixtures.dart';
@@ -478,6 +480,140 @@ void registerWidgetHomeScreenAttentionTests() {
         expect(location.queryParameters['connectionId'], '9');
         expect(location.queryParameters['tmuxSession'], 'side');
         expect(location.queryParameters['tmuxWindow'], '1');
+      },
+    );
+
+    testWidgets(
+      'Connections and the switcher align pinned, running, and wrapped window rows',
+      (tester) async {
+        final chat = fakeAcpSession(
+          key: fakeAcpKey(bridgeId: 'bridge-a'),
+          title: 'Build the app',
+          promptStatus: AcpPromptStatus.streaming,
+        );
+        manager.emit(AcpSessionManagerState(sessions: [chat]));
+        final rows = [
+          const TmuxWindow(
+            index: 0,
+            id: '@0',
+            name: 'shell',
+            isActive: true,
+            isPinned: true,
+          ),
+          _nativeWindow('bridge-a', 'builtin:copilot-cli'),
+          const TmuxWindow(
+            index: 2,
+            id: '@2',
+            isActive: false,
+            name: 'A longer window name that needs a second line on a phone',
+          ),
+        ];
+        windows[7] = rows;
+        await pumpHome(tester);
+        await tester.tap(find.text('$_workspace · 3 windows'));
+        await tester.pump();
+        Finder home(int index) => find.byKey(
+          ValueKey(
+            index == 1
+                ? 'connection-native-acp-window-${chat.key.value}'
+                : 'connection-window-row-${rows[index].stableKey}',
+          ),
+        );
+        // Same available width, excluding the host's grouping line.
+        final width = tester.getSize(home(0)).width;
+        List<Rect> metrics(Finder row) {
+          final bounds = tester.getRect(row);
+          return [
+            bounds.shift(-bounds.topLeft),
+            for (final component in [
+              MuxWindowNumber,
+              MuxWindowLabel,
+              IconButton,
+            ])
+              tester
+                  .getRect(
+                    find.descendant(of: row, matching: find.byType(component)),
+                  )
+                  .shift(-bounds.topLeft),
+          ];
+        }
+
+        final actual = [for (var i = 0; i < rows.length; i++) metrics(home(i))];
+        expect(
+          find.descendant(
+            of: home(1),
+            matching: find.byType(MuxWindowProgressIndicator),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: home(1), matching: find.text('running')),
+          findsOneWidget,
+        );
+        final nextTop = tester.getTopLeft(home(2));
+        final title = tester.getRect(find.text('Build the app'));
+        manager.emit(
+          AcpSessionManagerState(
+            sessions: [chat.copyWith(promptStatus: AcpPromptStatus.idle)],
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(
+          find.descendant(
+            of: home(1),
+            matching: find.byType(MuxWindowProgressIndicator),
+          ),
+          findsNothing,
+        );
+        expect(tester.getTopLeft(home(2)), nextTop);
+        expect(tester.getRect(find.text('Build the app')), title);
+        expect(metrics(home(1)), actual[1]);
+        expect(
+          actual.last.first.height,
+          greaterThan(actual.first.first.height),
+        );
+        expect(
+          find.byKey(const ValueKey('mux-pinned-partition-divider')),
+          findsOneWidget,
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: Align(
+                alignment: Alignment.topLeft,
+                child: SizedBox(
+                  width: width,
+                  child: Column(
+                    children: [
+                      for (final row in rows)
+                        MuxWindowRow(
+                          inBar: true,
+                          presentation: MuxWindowPresentation.window(
+                            row,
+                            session: row.index == 1 ? chat : null,
+                            isActive: row.isActive,
+                          ),
+                          onTap: () {},
+                          onClose: () {},
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        for (var i = 0; i < rows.length; i++) {
+          final switcher = metrics(find.byType(MuxWindowRow).at(i));
+          expect(
+            actual[i],
+            switcher,
+            reason: 'Window $i must align in both lists',
+          );
+        }
       },
     );
 

@@ -376,7 +376,9 @@ A card groups related work on Raised Slate or white with a 1px outline,
 - **Remote windows** keep the switcher’s order and pinned section. Activity
   changes update status in place. Urgent requests also appear in the waiting
   section. Give the window name up to two lines, then show status with the
-  provider and path. Use a 64px minimum height for standard rows. In Arrange,
+  provider and path. Connections and the switcher use the same row, with
+  a 64px standard minimum. Keep the pin on the detail line so the title has
+  both lines to itself. Use the lower inset for progress. In Arrange,
   swap the agent icon for a pin and Close for a drag handle. Preserve the
   title width, status, scroll offset and row height. Give hints the space
   normally occupied by the footer actions.

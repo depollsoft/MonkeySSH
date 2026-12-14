@@ -45,7 +45,6 @@ Future<MuxWindowContextAction?> showMuxWindowContextMenu({
   Offset? globalPosition,
   bool showPin = true,
   bool showArrange = true,
-  bool pinMovesToTop = true,
   bool showOpenInNativeChat = false,
   bool canOpenInNativeChat = false,
   String? openInNativeChatDisabledReason,
@@ -72,9 +71,7 @@ Future<MuxWindowContextAction?> showMuxWindowContextMenu({
     TargetPlatform.iOS || TargetPlatform.macOS => 44.0,
     _ => kMinInteractiveDimension,
   };
-  final pinLabel = isPinned
-      ? 'Unpin'
-      : (pinMovesToTop ? 'Pin to top' : 'Pin window');
+  final pinLabel = isPinned ? 'Unpin' : 'Pin to top';
   final hasBridgeAction = showOpenInNativeChat || showDropToTerminal;
   final hasLayoutAction = showPin || showArrange;
 

@@ -2691,6 +2691,7 @@ class MuxWindowRow extends StatefulWidget {
     required this.presentation,
     required this.onTap,
     required this.onClose,
+    this.connectionStatus,
     this.inBar = false,
     this.comfortable = false,
     this.autofocus = false,
@@ -2720,6 +2721,10 @@ class MuxWindowRow extends StatefulWidget {
 
   /// Runs the parent's confirmation and close action.
   final VoidCallback onClose;
+
+  /// Connections use host-reported alerts and quota warnings in the same
+  /// slot as the switcher's local status, with stable per-session keys.
+  final Widget? connectionStatus;
 
   /// Uses the persistent bar's leading inset and window number size.
   final bool inBar;
@@ -2864,16 +2869,29 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
     final theme = Theme.of(context);
     final p = widget.presentation;
     final orphan = p.window == null;
-    final identity = orphan ? p.session!.key.value : '${p.index}';
-    final prefix = orphan
-        ? (widget.inBar ? 'monkeymux-acp' : 'native-acp')
-        : (widget.inBar ? 'monkeymux-window' : 'tmux-window');
+    final connection = widget.connectionStatus != null;
+    final connectionSession = connection && p.session != null;
+    final (prefix, identity) = switch ((connection, orphan)) {
+      (true, _) when p.session != null => (
+        'connection-native-acp',
+        p.session!.key.value,
+      ),
+      (true, _) => ('connection-window', p.window!.stableKey),
+      (false, true) => (
+        widget.inBar ? 'monkeymux-acp' : 'native-acp',
+        p.session!.key.value,
+      ),
+      (false, false) => (
+        widget.inBar ? 'monkeymux-window' : 'tmux-window',
+        '${p.index}',
+      ),
+    };
     final iconColor = agentWindowIdentityColor(
       theme.colorScheme,
       isActive: p.isActive,
     );
     final secondaryColor = theme.colorScheme.onSurfaceVariant;
-    final surface = widget.inBar
+    final surface = widget.inBar && !connection
         ? theme.colorScheme.surfaceContainerHigh
         : theme.colorScheme.surfaceContainerHighest;
     final numberSize = widget.inBar ? 22.0 : 24.0;
@@ -2885,16 +2903,23 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
       color: iconColor,
       fallbackIcon: p.isNative ? Icons.smart_toy_outlined : Icons.terminal,
     );
-    final badgeKey = orphan
-        ? '$prefix-${widget.inBar ? 'native' : 'indicator'}-$identity'
-        : '${widget.inBar ? 'monkeymux-native-badge' : 'native-acp-window-indicator'}-$identity';
-    final progressKey = orphan
+    final badgeKey = switch ((connection, orphan)) {
+      (true, _) when connectionSession => '$prefix-indicator-$identity',
+      (true, _) => 'connection-native-acp-window-indicator-$identity',
+      (false, true) =>
+        '$prefix-${widget.inBar ? 'native' : 'indicator'}-$identity',
+      (false, false) =>
+        '${widget.inBar ? 'monkeymux-native-badge' : 'native-acp-window-indicator'}-$identity',
+    };
+    final progressKey = orphan || connection
         ? '$prefix-progress-$identity'
         : '${widget.inBar ? 'monkeymux-window' : 'native-acp-window'}-progress-$identity';
     final minTouchTarget = muxNavigatorMinTouchTarget(theme.platform);
     final scheme = theme.colorScheme;
     final fill = p.isActive
         ? scheme.primaryContainer
+        : connection
+        ? theme.scaffoldBackgroundColor
         : scheme.surfaceContainerHighest;
     final showContextMenu =
         !orphan &&
@@ -2903,14 +2928,16 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
             widget.promoteEligibility.showAction ||
             widget.demoteEligibility.showAction);
 
-    final status = p.isNative
-        ? AcpMuxWindowStatusBadge(
-            session: p.session,
-            fallback: orphan
-                ? AcpMuxWindowFallback.recent
-                : AcpMuxWindowFallback.native,
-          )
-        : TmuxWindowStatusBadge(window: p.window!);
+    final status =
+        widget.connectionStatus ??
+        (p.isNative
+            ? AcpMuxWindowStatusBadge(
+                session: p.session,
+                fallback: orphan
+                    ? AcpMuxWindowFallback.recent
+                    : AcpMuxWindowFallback.native,
+              )
+            : TmuxWindowStatusBadge(window: p.window!));
     // Only the controls change in Arrange. The number, title, status and
     // progress keep their original columns, including at large text sizes.
     final showPin = widget.arranging && !orphan;
@@ -3003,6 +3030,7 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
       }
     } else {
       trailing = IconButton(
+        key: connection ? ValueKey('$prefix-close-$identity') : null,
         icon: const Icon(Icons.close, size: 17),
         color: legibleColor(
           secondaryColor,
@@ -3024,15 +3052,16 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
     Widget tile = Builder(
       builder: (tileContext) => ListTile(
         key: ValueKey(
-          orphan && !widget.inBar
+          connection
+              ? '$prefix-${connectionSession ? 'window' : 'row'}-$identity'
+              : orphan && !widget.inBar
               ? 'native-acp-session-$identity'
               : '$prefix-$identity',
         ),
         focusNode: rowOwnsFocusNode ? null : _tileFocusNode,
         autofocus: !rowOwnsFocusNode && widget.autofocus,
         visualDensity: VisualDensity.standard,
-        minVerticalPadding:
-            muxWindowRowVerticalPadding + (widget.comfortable ? 2 : 0),
+        minVerticalPadding: widget.comfortable ? 2 : 0,
         minTileHeight: muxWindowRowMinHeight + (widget.comfortable ? 4 : 0),
         titleAlignment: ListTileTitleAlignment.center,
         selected: p.isActive,
@@ -3040,7 +3069,6 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
         contentPadding: EdgeInsets.only(left: widget.inBar ? 12 : 16, right: 4),
         horizontalTitleGap: 8,
         minLeadingWidth: 48,
-
         shape: orphan
             ? null
             : RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
@@ -3174,14 +3202,24 @@ class MuxWindowProgressIndicator extends StatelessWidget {
         ? progress.fraction
         : (disableAnimations ? 0.5 : null);
 
+    // The expanded bar sits on surfaceContainerHighest itself. A translucent
+    // track stays distinct there as well as over the selected window.
+    final track = colorScheme.onSurface.withValues(alpha: .09);
     final indicator = ExcludeSemantics(
       child: ClipRRect(
         borderRadius: BorderRadius.circular(999),
         child: LinearProgressIndicator(
           value: indicatorValue,
           minHeight: compact ? 2 : 3,
-          color: _color(colorScheme),
-          backgroundColor: colorScheme.surfaceContainerHighest,
+          color: legibleColor(
+            _color(colorScheme),
+            background: Color.alphaBlend(
+              track,
+              colorScheme.surfaceContainerHighest,
+            ),
+            minimumContrast: 3,
+          ),
+          backgroundColor: track,
         ),
       ),
     );

@@ -654,7 +654,7 @@ class InferredActivityChip extends StatelessWidget {
           borderRadius: BorderRadius.circular(999),
         ),
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+          padding: muxWindowStatusPadding,
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [

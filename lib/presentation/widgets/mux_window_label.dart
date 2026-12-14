@@ -7,9 +7,6 @@ import '../../domain/models/terminal_theme.dart' show legibleColor;
 /// large text can still increase the height.
 const muxWindowRowMinHeight = 64.0;
 
-/// Leaves room for a 48 dp action in the standard row.
-const muxWindowRowVerticalPadding = 8.0;
-
 /// A scalable, single-line window number. Give two digits enough space at
 /// large text sizes, and shrink exceptionally long indices as a last resort.
 class MuxWindowNumber extends StatelessWidget {
@@ -105,7 +102,7 @@ class MuxWindowLabel extends StatelessWidget {
   /// Background beneath the text, including selection tint.
   final Color background;
 
-  /// Reported or inferred window status. Omitted in Arrange mode.
+  /// Reported or inferred window status, retained in Arrange mode.
   final Widget? status;
 
   /// Progress supplied by the terminal or agent.
@@ -127,6 +124,29 @@ class MuxWindowLabel extends StatelessWidget {
       theme.colorScheme.onSurfaceVariant,
       background: background,
     );
+    // The pin belongs with the details so a wrapped title can use both
+    // full lines. Reserve its place while the pin control is in the lead.
+    Widget withPin(Widget child) {
+      if (!pinned) return child;
+      return Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Flexible(child: child),
+          const SizedBox(width: 5),
+          if (showPinIndicator)
+            Icon(
+              Icons.push_pin,
+              key: pinKey,
+              size: 12,
+              color: secondary,
+              semanticLabel: 'Pinned',
+            )
+          else
+            const SizedBox.square(dimension: 12),
+        ],
+      );
+    }
+
     final detail = subtitle == null
         ? null
         : Text(
@@ -142,43 +162,25 @@ class MuxWindowLabel extends StatelessWidget {
             ),
           );
 
-    return Column(
+    final name = Text(
+      title,
+      maxLines: 2,
+      overflow: TextOverflow.ellipsis,
+      style: FluttyTheme.itemTitle(
+        theme,
+        background: background,
+        selected: active,
+      ),
+    );
+    final lines = Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
       children: [
-        Row(
-          children: [
-            Flexible(
-              child: Text(
-                title,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: FluttyTheme.itemTitle(
-                  theme,
-                  background: background,
-                  selected: active,
-                ),
-              ),
-            ),
-            if (pinned) ...[
-              const SizedBox(width: 5),
-              if (!showPinIndicator)
-                const SizedBox.square(dimension: 12)
-              else
-                Icon(
-                  Icons.push_pin,
-                  key: pinKey,
-                  size: 12,
-                  color: secondary,
-                  semanticLabel: 'Pinned',
-                ),
-            ],
-          ],
-        ),
+        if (status == null && detail == null) withPin(name) else name,
         if (status != null || detail != null) ...[
           const SizedBox(height: 4),
           if (status == null || detail == null)
-            status ?? detail!
+            withPin(status ?? detail!)
           else
             LayoutBuilder(
               builder: (context, constraints) {
@@ -189,7 +191,11 @@ class MuxWindowLabel extends StatelessWidget {
                   return Column(
                     mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [status!, const SizedBox(height: 4), detail],
+                    children: [
+                      withPin(status!),
+                      const SizedBox(height: 4),
+                      detail,
+                    ],
                   );
                 }
                 return Row(
@@ -201,13 +207,21 @@ class MuxWindowLabel extends StatelessWidget {
                       child: status,
                     ),
                     const SizedBox(width: 9),
-                    Expanded(child: detail),
+                    Expanded(child: withPin(detail)),
                   ],
                 );
               },
             ),
         ],
-        if (progress != null) ...[const SizedBox(height: 5), progress!],
+      ],
+    );
+    // Keep the progress line inside the row's lower inset. Starting a job
+    // cannot move its title or the window below it.
+    return Stack(
+      children: [
+        Padding(padding: const EdgeInsets.symmetric(vertical: 8), child: lines),
+        if (progress != null)
+          Positioned(left: 0, right: 0, bottom: 2, height: 3, child: progress!),
       ],
     );
   }
