@@ -11,6 +11,7 @@ import '../../../domain/services/settings_service.dart';
 import '../../../domain/services/telemetry_service.dart';
 import '../settings_labels.dart';
 import 'settings_components.dart';
+import 'settings_selection.dart';
 
 final _biometricSettingsStateProvider =
     FutureProvider.autoDispose<_BiometricSettingsState>((ref) async {
@@ -65,7 +66,7 @@ class SecurityPrivacySettingsBody extends ConsumerWidget {
       orElse: () => false,
     );
 
-    return ListView(
+    return SettingsDetailList(
       padding: const EdgeInsets.fromLTRB(16, 4, 16, 32),
       children: [
         const SettingsSectionHeader(title: 'app lock', topPadding: 12),
@@ -88,7 +89,7 @@ class SecurityPrivacySettingsBody extends ConsumerWidget {
                   color: secondary.withAlpha(180),
                 ),
                 onTap: () => _showChangePinDialog(context),
-              )
+              ).forSetting(SettingsControl.appLock)
             else
               ListTile(
                 leading: Icon(Icons.lock_outline, size: 22, color: secondary),
@@ -112,56 +113,71 @@ class SecurityPrivacySettingsBody extends ConsumerWidget {
                 onTap: isAuthKnown
                     ? () => context.pushNamed(Routes.authSetup)
                     : null,
-              ),
-            biometricSettings.when(
-              loading: () => SwitchListTile(
-                secondary: Icon(Icons.fingerprint, size: 22, color: secondary),
-                title: const Text('Biometric authentication'),
-                subtitle: Text(
-                  'Checking biometric availability',
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    fontSize: 13,
-                    color: secondary,
+              ).forSetting(SettingsControl.appLock),
+            biometricSettings
+                .when(
+                  loading: () => SwitchListTile(
+                    secondary: Icon(
+                      Icons.fingerprint,
+                      size: 22,
+                      color: secondary,
+                    ),
+                    title: const Text('Biometric authentication'),
+                    subtitle: Text(
+                      'Checking biometric availability',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        fontSize: 13,
+                        color: secondary,
+                      ),
+                    ),
+                    value: false,
+                    onChanged: null,
                   ),
-                ),
-                value: false,
-                onChanged: null,
-              ),
-              error: (_, _) => SwitchListTile(
-                secondary: Icon(Icons.fingerprint, size: 22, color: secondary),
-                title: const Text('Biometric authentication'),
-                subtitle: Text(
-                  'Biometric status unavailable',
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    fontSize: 13,
-                    color: secondary,
+                  error: (_, _) => SwitchListTile(
+                    secondary: Icon(
+                      Icons.fingerprint,
+                      size: 22,
+                      color: secondary,
+                    ),
+                    title: const Text('Biometric authentication'),
+                    subtitle: Text(
+                      'Biometric status unavailable',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        fontSize: 13,
+                        color: secondary,
+                      ),
+                    ),
+                    value: false,
+                    onChanged: null,
                   ),
-                ),
-                value: false,
-                onChanged: null,
-              ),
-              data: (state) => SwitchListTile(
-                secondary: Icon(Icons.fingerprint, size: 22, color: secondary),
-                title: const Text('Biometric authentication'),
-                subtitle: Text(
-                  settingsBiometricSubtitle(
-                    isAuthKnown: isAuthKnown,
-                    isAuthConfigured: isAuthConfigured,
-                    availability: state.availability,
+                  data: (state) => SwitchListTile(
+                    secondary: Icon(
+                      Icons.fingerprint,
+                      size: 22,
+                      color: secondary,
+                    ),
+                    title: const Text('Biometric authentication'),
+                    subtitle: Text(
+                      settingsBiometricSubtitle(
+                        isAuthKnown: isAuthKnown,
+                        isAuthConfigured: isAuthConfigured,
+                        availability: state.availability,
+                      ),
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        fontSize: 13,
+                        color: secondary,
+                      ),
+                    ),
+                    value:
+                        state.isEnabled && state.canAuthenticateWithBiometrics,
+                    onChanged:
+                        state.canAuthenticateWithBiometrics && isAuthConfigured
+                        ? (value) =>
+                              unawaited(_toggleBiometric(context, ref, value))
+                        : null,
                   ),
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    fontSize: 13,
-                    color: secondary,
-                  ),
-                ),
-                value: state.isEnabled && state.canAuthenticateWithBiometrics,
-                onChanged:
-                    state.canAuthenticateWithBiometrics && isAuthConfigured
-                    ? (value) =>
-                          unawaited(_toggleBiometric(context, ref, value))
-                    : null,
-              ),
-            ),
+                )
+                .forSetting(SettingsControl.biometric),
             if (showRecheckBiometrics)
               Padding(
                 padding: const EdgeInsets.symmetric(
@@ -203,7 +219,7 @@ class SecurityPrivacySettingsBody extends ConsumerWidget {
               onTap: isAuthConfigured
                   ? () => _showAutoLockDialog(context, ref, autoLockTimeout)
                   : null,
-            ),
+            ).forSetting(SettingsControl.autoLock),
           ],
         ),
         const SettingsSectionHeader(title: 'privacy'),
@@ -236,7 +252,7 @@ class SecurityPrivacySettingsBody extends ConsumerWidget {
                       );
                     }
                   : null,
-            ),
+            ).forSetting(SettingsControl.analytics),
           ],
         ),
       ],
