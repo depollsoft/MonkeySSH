@@ -30,6 +30,7 @@ import 'package:monkeyssh/presentation/widgets/tmux_window_navigator.dart';
 
 import '../helpers/mocks.dart';
 import '../helpers/test_fixtures.dart';
+import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
 
 const _workspace = 'mmux';
@@ -75,7 +76,10 @@ class _Sessions extends ActiveSessionsNotifier {
     );
   }
 
-  void drop(int id) => state = {...state}..remove(id);
+  @override
+  Future<void> disconnect(int connectionId) async {
+    state = {...state}..remove(connectionId);
+  }
 
   @override
   List<ActiveConnection> getActiveConnections() => [
@@ -156,6 +160,7 @@ void registerWidgetHomeScreenAttentionTests() {
   group('home_screen_attention', () {
     late AppDatabase db;
     late MockMonkeyMuxService monkeyMux;
+    late MockTmuxService tmux;
     late FakeAcpSessionManager manager;
     late List<String> opened;
     late GoRouter router;
@@ -173,6 +178,7 @@ void registerWidgetHomeScreenAttentionTests() {
     setUp(() {
       db = AppDatabase.forTesting(NativeDatabase.memory());
       monkeyMux = MockMonkeyMuxService();
+      tmux = MockTmuxService();
       manager = FakeAcpSessionManager();
       opened = [];
       hostBPending = 0;
@@ -279,7 +285,7 @@ void registerWidgetHomeScreenAttentionTests() {
             allHostsProvider.overrideWith(
               (ref) => Stream.value([_host(1, 'Alpha'), _host(2, 'Beta')]),
             ),
-            tmuxServiceProvider.overrideWithValue(MockTmuxService()),
+            tmuxServiceProvider.overrideWithValue(tmux),
             monkeyMuxServiceProvider.overrideWithValue(monkeyMux),
             acpSessionManagerProvider.overrideWithValue(manager),
             connectionBridgeListerProvider.overrideWithValue((session) async {
@@ -314,19 +320,50 @@ void registerWidgetHomeScreenAttentionTests() {
     );
 
     testWidgets(
-      'the window list follows the remaining connection after disconnect',
+      'one tap disconnects only that connection and moves its window list to the remaining one',
       (tester) async {
         await pumpHome(tester);
         const older = ValueKey('tmux-badge-8');
         const newer = ValueKey('tmux-badge-9');
         expect(find.byKey(older), findsNothing);
         expect(find.byKey(newer), findsOneWidget);
-        final container = ProviderScope.containerOf(
-          tester.element(find.byType(HomeScreen)),
+        final semantics = tester.ensureSemantics();
+        when(() => tmux.clearCache(9)).thenAnswer((_) async {});
+        when(() => monkeyMux.clearCache(9)).thenAnswer((_) async {});
+        final header = find.byKey(const ValueKey('connection-header-9'));
+        final close = find.descendant(
+          of: header,
+          matching: findTooltip('Disconnect'),
         );
-        (container.read(activeSessionsProvider.notifier) as _Sessions).drop(9);
+        expect(
+          find.descendant(of: header, matching: find.byIcon(Icons.more_horiz)),
+          findsNothing,
+        );
+        expect(
+          find.descendant(of: header, matching: find.byIcon(Icons.close)),
+          findsOneWidget,
+        );
+        expect(tester.getSize(close).shortestSide, greaterThanOrEqualTo(48));
+        expect(
+          find.bySemanticsLabel('Disconnect Beta, connection 9'),
+          findsOneWidget,
+        );
+        semantics.dispose();
+        await tester.tap(close);
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 100));
+        verify(() => tmux.clearCache(9)).called(1);
+        verify(() => monkeyMux.clearCache(9)).called(1);
+        expect(opened, isEmpty);
+        expect(
+          find.byKey(const ValueKey('connection-header-7')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('connection-header-8')),
+          findsOneWidget,
+        );
+        expect(header, findsNothing);
         expect(find.byKey(newer), findsNothing);
         expect(find.byKey(older), findsOneWidget);
         expect(find.text('Beta'), findsOneWidget);

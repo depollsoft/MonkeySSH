@@ -642,14 +642,8 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       _refreshTranscriptDisclosure();
     }
     if (oldWidget.bottomOverlayInset != widget.bottomOverlayInset) {
-      if (oldWidget.followTail && !widget.followTail) {
-        // Jump to latest appears as the reader leaves the tail. Anchoring
-        // to its new top edge would undo the first part of that drag.
-        _settledBottomInset = widget.bottomOverlayInset;
-      } else {
-        _requestBottomInsetCorrection();
-        _scheduleBottomInsetSettle();
-      }
+      _requestBottomInsetCorrection();
+      _scheduleBottomInsetSettle();
     }
     if (!oldWidget.followTail && widget.followTail) {
       _userOwnsScrollPosition = false;
@@ -3379,36 +3373,6 @@ class _SliverRevealAboveBottomOverlay extends SingleChildRenderObjectWidget {
 
 class _RenderSliverRevealAboveBottomOverlay extends RenderProxySliver {
   double bottomInset = 0;
-
-  @override
-  bool hitTestChildren(
-    SliverHitTestResult result, {
-    required double mainAxisPosition,
-    required double crossAxisPosition,
-  }) {
-    // Keep the scrollable's drag target in the dock gutters, but never let
-    // a tap there activate a clipped entry. Earlier history grows upwards.
-    if (bottomInset > 0) {
-      final viewport = RenderAbstractViewport.of(this);
-      final direction = applyGrowthDirectionToAxisDirection(
-        constraints.axisDirection,
-        constraints.growthDirection,
-      );
-      final y = direction == AxisDirection.up
-          ? geometry!.paintExtent - mainAxisPosition
-          : mainAxisPosition;
-      final point = MatrixUtils.transformPoint(
-        getTransformTo(viewport),
-        Offset(crossAxisPosition, y),
-      );
-      if (point.dy >= viewport.paintBounds.bottom - bottomInset) return false;
-    }
-    return super.hitTestChildren(
-      result,
-      mainAxisPosition: mainAxisPosition,
-      crossAxisPosition: crossAxisPosition,
-    );
-  }
 
   @override
   void showOnScreen({

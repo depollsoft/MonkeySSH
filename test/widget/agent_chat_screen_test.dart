@@ -4,6 +4,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:dartssh2/dartssh2.dart';
+import 'package:drift/native.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -14,6 +15,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/app/router.dart';
 import 'package:monkeyssh/app/theme.dart';
+import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/data/repositories/host_repository.dart';
 import 'package:monkeyssh/domain/models/acp_active_model.dart';
 import 'package:monkeyssh/domain/models/acp_attachment.dart';
@@ -6826,6 +6828,10 @@ void main() {
           await tester.pump();
 
           final scrollViewRect = tester.getRect(find.byType(CustomScrollView));
+          double overlayHeight() => tester
+              .widget<AcpMessageThread>(find.byType(AcpMessageThread))
+              .bottomOverlayInset;
+          final initialHeight = overlayHeight();
           final activityRect = tester.getRect(
             find.byType(AcpOngoingActivityBar),
           );
@@ -6868,19 +6874,28 @@ void main() {
           await tester.pumpAndSettle();
 
           expect(tester.getRect(newest).bottom, greaterThan(activityRect.top));
-          final jumpRect = tester.getRect(findTooltip('Jump to latest'));
-          final inset = tester
-              .widget<AcpMessageThread>(find.byType(AcpMessageThread))
-              .bottomOverlayInset;
-          final viewportBottom = tester
-              .getBottomLeft(find.byType(CustomScrollView))
-              .dy;
+          final jump = findTooltip('Jump to latest');
           expect(
-            jumpRect.top,
-            greaterThanOrEqualTo(viewportBottom - inset - .5),
+            overlayHeight(),
+            initialHeight,
+            reason: 'The floating arrow must not make the composer taller.',
           );
-          expect(jumpRect.center.dx, closeTo(composerRect.center.dx, .5));
-          expect(jumpRect.bottom, lessThanOrEqualTo(activityRect.top));
+          expect(find.text('Jump to latest'), findsNothing);
+          expect(
+            find.descendant(
+              of: jump,
+              matching: find.byIcon(Icons.arrow_downward),
+            ),
+            findsOneWidget,
+          );
+          final jumpRect = tester.getRect(jump);
+          expect(jumpRect.size.shortestSide, greaterThanOrEqualTo(48));
+          expect(jumpRect.center.dx, greaterThan(composerRect.center.dx));
+          final surface = tester.getRect(
+            find.byKey(const ValueKey('acp-composer-surface')),
+          );
+          expect(jumpRect.right, closeTo(surface.right, .5));
+          expect(jumpRect.bottom, lessThan(activityRect.top));
           await tester.tap(findTooltip('Jump to latest'));
           await tester.pumpAndSettle();
           expect(findTooltip('Jump to latest'), findsNothing);
@@ -6891,6 +6906,70 @@ void main() {
         },
       );
     }
+
+    testWidgets('messages paint through the gap below the floating composer', (
+      tester,
+    ) async {
+      const screen = Size(390, 800);
+      const capture = ValueKey('chat-capture');
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      final manager = FakeAcpSessionManager(
+        sessions: [longSessionWithActivity()],
+      );
+      addTearDown(manager.dispose);
+      tester.view
+        ..physicalSize = screen
+        ..devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+
+      await tester.pumpWidget(
+        RepaintBoundary(
+          key: capture,
+          child: _wrap(
+            manager,
+            mediaPadding: const EdgeInsets.only(bottom: 34),
+            overrides: [databaseProvider.overrideWithValue(db)],
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Check actual paint. A clipped transcript can have the same scroll
+      // extent and row positions as one visible through the safe area.
+      Future<Uint8List> bottomStrip() async {
+        final bytes = await tester.runAsync(() async {
+          final image = await captureImage(tester.element(find.byKey(capture)));
+          try {
+            final data = (await image.toByteData())!.buffer.asUint8List();
+            return data.sublist((image.height - 24) * image.width * 4);
+          } finally {
+            image.dispose();
+          }
+        });
+        return bytes!;
+      }
+
+      final viewport = find.byType(CustomScrollView);
+      await tester.drag(viewport, const Offset(0, 180));
+      await tester.pumpAndSettle();
+      final before = await bottomStrip();
+      final scroll = tester
+          .state<ScrollableState>(
+            find
+                .descendant(of: viewport, matching: find.byType(Scrollable))
+                .first,
+          )
+          .position;
+      scroll.jumpTo(scroll.pixels - 16);
+      await tester.pumpAndSettle();
+      expect(
+        listEquals(await bottomStrip(), before),
+        isFalse,
+        reason:
+            'Scrolling must change the visible transcript below the composer.',
+      );
+    });
 
     testWidgets(
       'expanding and collapsing the activity bar keeps the newest line anchored',
@@ -7021,20 +7100,6 @@ void main() {
         // surface, then tap empty space inside the composer surface and verify
         // the hidden tool card does not expand.
         final hiddenTool = find.text('Tool action 24').last;
-        // The gap beside Jump to latest accepts drags but cannot activate
-        // a tool row that was clipped out of the transcript.
-        final jump = tester.getRect(findTooltip('Jump to latest'));
-        position.jumpTo(
-          position.pixels + tester.getCenter(hiddenTool).dy - jump.center.dy,
-        );
-        await tester.pump();
-        final covered = tester.getCenter(hiddenTool);
-        expect(covered.dx, lessThan(jump.left));
-        expect(covered.dy, closeTo(jump.center.dy, 1));
-        await tester.tapAt(covered);
-        await tester.pumpAndSettle();
-        expect(find.text('Hidden tool output 24'), findsNothing);
-
         final hiddenRect = tester.getRect(hiddenTool);
         position.jumpTo(
           (position.pixels + (hiddenRect.center.dy - composerSurface.center.dy))
@@ -7053,6 +7118,21 @@ void main() {
         );
         await tester.pumpAndSettle();
         expect(find.text('Hidden tool output 24'), findsNothing);
+
+        // The exposed transcript next to the arrow is still interactive.
+        final jump = tester.getRect(findTooltip('Jump to latest'));
+        position.jumpTo(
+          position.pixels + tester.getCenter(hiddenTool).dy - jump.center.dy,
+        );
+        await tester.pump();
+        expect(tester.getCenter(hiddenTool).dx, lessThan(jump.left));
+        expect(tester.getCenter(hiddenTool).dy, closeTo(jump.center.dy, 1));
+        await tester.tap(hiddenTool);
+        await tester.pumpAndSettle();
+        expect(
+          find.text('Hidden tool output 24', findRichText: true),
+          findsWidgets,
+        );
       },
     );
 
@@ -7272,8 +7352,7 @@ void main() {
         bool hidden(Finder finder) =>
             tester.semantics.find(finder).flagsCollection.isHidden;
 
-        // Leave the tail first, then align the last card just behind the
-        // dock with the Jump to latest control in its measured position.
+        // Scroll away from the tail, then place the last card behind the dock.
         await tester.drag(find.byType(CustomScrollView), const Offset(0, 80));
         await tester.pumpAndSettle();
         final position = Scrollable.of(tester.element(card(24))).position;

@@ -2268,8 +2268,9 @@ class _ConnectionRow extends ConsumerWidget {
       child: ListTile(
         minTileHeight: 68,
         minVerticalPadding: 10,
-        contentPadding: const EdgeInsets.symmetric(
-          horizontal: _connectionTileHorizontalPadding,
+        contentPadding: const EdgeInsetsDirectional.only(
+          start: _connectionTileHorizontalPadding,
+          end: 8,
         ),
         horizontalTitleGap: _connectionTileHorizontalTitleGap,
         minLeadingWidth: _connectionTileMinLeadingWidth,
@@ -2332,30 +2333,32 @@ class _ConnectionRow extends ConsumerWidget {
             ),
           ),
         ),
-        trailing: PopupMenuButton<String>(
-          tooltip: 'Connection actions',
-          icon: const Icon(Icons.more_horiz),
-          itemBuilder: (_) => [
-            PopupMenuItem(
-              value: 'resume',
-              child: Text('Open connection #$connectionId'),
+        trailing: IconButton(
+          key: ValueKey('connection-disconnect-$connectionId'),
+          tooltip: 'Disconnect',
+          visualDensity: VisualDensity.standard,
+          constraints: const BoxConstraints.tightFor(width: 48, height: 48),
+          color: colorScheme.onSurfaceVariant,
+          // Distinguish the connection action from the smaller, plain
+          // close buttons for individual windows in the same column.
+          iconSize: 30,
+          icon: DecoratedBox(
+            decoration: BoxDecoration(
+              color: colorScheme.surfaceContainerHighest,
+              shape: BoxShape.circle,
             ),
-            const PopupMenuDivider(),
-            PopupMenuItem(
-              value: 'disconnect',
-              child: Text(
-                'Disconnect',
-                style: TextStyle(color: colorScheme.error),
+            child: Padding(
+              padding: const EdgeInsets.all(5),
+              child: Icon(
+                Icons.close,
+                size: 20,
+                semanticLabel: 'Disconnect $name, connection $connectionId',
               ),
             ),
-          ],
-          onSelected: (action) {
-            if (action == 'resume') {
-              openConnection();
-              return;
-            }
-            unawaited(disconnectConnectionAndClearMuxCaches(ref, connectionId));
-          },
+          ),
+          onPressed: () => unawaited(
+            disconnectConnectionAndClearMuxCaches(ref, connectionId),
+          ),
         ),
         onTap: openConnection,
       ),
@@ -2397,7 +2400,7 @@ class _ConnectionRow extends ConsumerWidget {
                             onTap: openConnection,
                           );
                         }
-                        // The header and overflow menu already identify the connection.
+                        // The header already identifies the connection.
                         if (previewEntry.title == 'Connection #$connectionId') {
                           return const SizedBox.shrink();
                         }

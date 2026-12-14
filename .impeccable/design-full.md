@@ -372,7 +372,8 @@ A card groups related work on Raised Slate or white with a 1px outline,
 - **Connections** keeps the host and endpoint visible while its windows scroll.
   A hairline joins the preview and window list to that connection. Show one
   MonkeyMux workspace per host under its newest live attachment. Each SSH
-  connection retains its own preview and menu.
+  connection retains its own preview and one-tap Disconnect button. Tap the
+  header or preview to open it. Closing a child window is a separate action.
 - **Remote windows** keep the switcher’s order and pinned section. Activity
   changes update status in place. Urgent requests also appear in the waiting
   section. Give the window name up to two lines, then show status with the
@@ -389,9 +390,11 @@ A card groups related work on Raised Slate or white with a 1px outline,
 ### Chat alignment
 Fit sent messages to their text and attachments at the trailing margin.
 Start a caption and its image at the same inset. Keep the timestamp inside
-the bubble and keep split messages a consistent width. Clip the transcript
-above the composer. Center Jump to latest in the dock while reading history
-so every visible line stays clear of the control.
+the bubble and keep split messages a consistent width. Let messages scroll
+behind the floating composer, visible through its gaps and around the edges.
+While reading history, show a down arrow over the trailing side of the
+transcript above the controls. Leave the composer in place. At the end,
+keep the last message clear of the controls.
 
 ### Requests and approvals
 Hosts can show the first waiting request and a link to the rest. Connections
