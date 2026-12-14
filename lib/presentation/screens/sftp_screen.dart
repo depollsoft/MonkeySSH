@@ -38,6 +38,7 @@ import '../widgets/brand_error_state.dart';
 import '../widgets/brand_list_skeleton.dart';
 import '../widgets/connection_preview_snippet.dart';
 import '../widgets/delete_confirmation_dialog.dart';
+import '../widgets/display_fold.dart';
 import '../widgets/image_viewer_screen.dart';
 import '../widgets/markdown_document_view.dart';
 import '../widgets/syntax_highlight_controller.dart';
@@ -56,6 +57,7 @@ import 'sftp_create_sheets.dart';
 
 export 'sftp_browser_logic.dart';
 
+part 'sftp_document_workspace.dart';
 part 'sftp_screen_batch_actions.dart';
 part 'sftp_screen_markdown.dart';
 
@@ -263,6 +265,8 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
   final ScrollController _fileListScrollController = ScrollController();
   String _currentPath = '/';
   int _directoryRequest = 0;
+  final _folderRevision = ValueNotifier<int>(0);
+  ({String path, Route<Object?> route})? _folderPreview;
   List<SftpName> _files = [];
   bool _isLoading = true;
 
@@ -317,6 +321,24 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
 
   bool get _isSelectionMode => widget.selectionConstraints != null;
 
+  bool get _canAddToFolder =>
+      _sftp != null &&
+      !_selectionActive &&
+      _movingFiles == null &&
+      !_batchRunning;
+
+  // In wide, short windows a floating action can cover the trailing file
+  // controls. Give Add a stable slot alongside the other browser actions.
+  bool get _useToolbarAdd =>
+      MediaQuery.sizeOf(context).width -
+          MediaQuery.paddingOf(context).horizontal >=
+      600;
+
+  void _addToFolder() {
+    _clearHighlightedFile();
+    unawaited(_showAddActionSheet());
+  }
+
   void _update(VoidCallback change) => setState(change);
 
   @override
@@ -370,6 +392,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     // no progress, Cancel or results.
     _batchProgress?.cancel();
     _flushPendingFilterSave();
+    _folderRevision.dispose();
     _breadcrumbScrollController.dispose();
     _fileListScrollController.dispose();
     _filterController.dispose();
@@ -475,7 +498,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       pendingSftp = null;
       _hostLabel = _redactStoreScreenshotIdentities
           ? 'local-demo'
-          : session.config.hostname;
+          : session.config.hostLabel ?? session.config.hostname;
       _fallbackDirectoryPath = normalizeSftpAbsolutePath(initialPath) ?? '/';
       _homeDirectoryPath ??= _fallbackDirectoryPath;
       _connectionStartDirectoryPath ??= _fallbackDirectoryPath;
@@ -707,6 +730,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         _isLoading = false;
         _error = null;
       });
+      _folderRevision.value++;
       _rememberCurrentPath(path);
       _queueScrollBreadcrumbTailIntoView();
       return true;
@@ -1589,11 +1613,31 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
                   tooltip: 'Close file browser',
                 )
               : null,
-          title: Text(
-            _hostLabel == null
-                ? (_isSelectionMode ? 'Select files' : 'Files')
-                : '${_isSelectionMode ? 'Select files' : 'Files'} - $_hostLabel',
+          titleSpacing: widget.showCloseButton ? 0 : null,
+          title: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                _isSelectionMode ? 'Select files' : 'Files',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+              if (_hostLabel case final host?)
+                Text(
+                  host,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: FluttyTheme.monoStyle.copyWith(
+                    fontSize: 12,
+                    color: Theme.of(context).colorScheme.onSurfaceVariant,
+                  ),
+                ),
+            ],
           ),
+          toolbarHeight: MediaQuery.textScalerOf(context)
+              .scale(34)
+              .clamp(56.0, 100.0),
           actions: [
             IconButton(
               focusNode: _filterToggleFocus,
@@ -1613,6 +1657,12 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
               },
               tooltip: 'Refresh',
             ),
+            if (_canAddToFolder && _useToolbarAdd)
+              IconButton.filled(
+                tooltip: 'Add to folder',
+                icon: const Icon(Icons.add),
+                onPressed: _addToFolder,
+              ),
             if (!_isSelectionMode && _movingFiles != null)
               IconButton(
                 icon: const Icon(Icons.create_new_folder),
@@ -1636,7 +1686,6 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         bottom: false,
         child: Column(
           children: [
-            _buildLocationShortcuts(),
             _buildBreadcrumbs(),
             if (_filterToolbarVisible)
               Builder(
@@ -1688,23 +1737,13 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         ),
       ),
       bottomNavigationBar: _buildBottomBar(),
-      // Hidden, not disabled, while there is no SFTP client to act with:
-      // a floating action button looks the same either way.
-      floatingActionButton:
-          _sftp == null ||
-              _isSelectionMode ||
-              _isBatchSelecting ||
-              _movingFiles != null ||
-              _batchRunning
-          ? null
-          : FloatingActionButton(
-              onPressed: () {
-                _clearHighlightedFile();
-                unawaited(_showAddActionSheet());
-              },
+      floatingActionButton: _canAddToFolder && !_useToolbarAdd
+          ? FloatingActionButton(
+              onPressed: _addToFolder,
               tooltip: 'Add to folder',
               child: const Icon(Icons.add),
-            ),
+            )
+          : null,
     ),
   );
 
@@ -1752,75 +1791,43 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     context.go('/');
   }
 
-  Widget _buildLocationShortcuts() {
-    final shortcuts = resolveSftpLocationShortcuts(
-      homeDirectory: _homeDirectoryPath,
-      connectionStartDirectory: _connectionStartDirectoryPath,
-      tmuxPaneDirectory: _tmuxPaneDirectoryPath,
-    );
-    if (shortcuts.isEmpty) {
-      return const SizedBox.shrink();
-    }
+  List<String> get _locationShortcuts => resolveSftpLocationShortcuts(
+    homeDirectory: _homeDirectoryPath,
+    connectionStartDirectory: _connectionStartDirectoryPath,
+    tmuxPaneDirectory: _tmuxPaneDirectoryPath,
+  );
 
-    final theme = Theme.of(context);
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.fromLTRB(12, 8, 12, 6),
-      decoration: BoxDecoration(
-        color: theme.colorScheme.surface,
-        border: Border(
-          bottom: BorderSide(color: theme.colorScheme.outlineVariant),
-        ),
+  Widget _folderTools() => PopupMenuButton<VoidCallback>(
+    tooltip: 'Folder options',
+    icon: const Icon(Icons.tune_rounded, size: 20),
+    onSelected: (run) => run(),
+    itemBuilder: (context) => [
+      PopupMenuItem(
+        value: () => unawaited(_showViewOptions()),
+        child: const Text('Sort and view'),
       ),
-      child: SingleChildScrollView(
-        scrollDirection: Axis.horizontal,
-        child: Row(
-          children: [
-            for (final shortcut in shortcuts)
-              Padding(
-                padding: const EdgeInsets.only(right: 8),
-                child: _buildLocationShortcutChip(shortcut, theme),
-              ),
-          ],
+      if (!_isSelectionMode &&
+          !_isBatchSelecting &&
+          _movingFiles == null &&
+          !_batchRunning)
+        PopupMenuItem(
+          value: _startBatchSelection,
+          child: const Text('Select files'),
         ),
-      ),
-    );
-  }
-
-  Widget _buildLocationShortcutChip(String shortcutPath, ThemeData theme) {
-    final isCurrent = shortcutPath == _currentPath;
-    final displayPath = _displaySftpPath(shortcutPath);
-    if (isCurrent) {
-      return Tooltip(
-        message: 'Current folder: $displayPath',
-        child: Chip(
-          avatar: Icon(
-            Icons.check_circle_rounded,
-            color: theme.colorScheme.onPrimaryContainer,
-            size: 18,
+      if (_locationShortcuts.isNotEmpty) ...[
+        const PopupMenuDivider(),
+        for (final location in _locationShortcuts)
+          CheckedPopupMenuItem(
+            checked: location == _currentPath,
+            value: () => unawaited(_navigateTo(location)),
+            child: Text(
+              _displaySftpPath(location),
+              style: FluttyTheme.monoStyle,
+            ),
           ),
-          label: Text(displayPath),
-          labelStyle: theme.textTheme.labelLarge?.copyWith(
-            color: theme.colorScheme.onPrimaryContainer,
-            fontWeight: FontWeight.w700,
-          ),
-          backgroundColor: theme.colorScheme.primaryContainer,
-          side: BorderSide(color: theme.colorScheme.primary),
-        ),
-      );
-    }
-
-    return ActionChip(
-      label: Text(displayPath),
-      labelStyle: theme.textTheme.labelLarge?.copyWith(
-        color: theme.colorScheme.onSurfaceVariant,
-      ),
-      backgroundColor: theme.colorScheme.surface,
-      side: BorderSide(color: theme.colorScheme.outlineVariant),
-      onPressed: () => unawaited(_navigateTo(shortcutPath)),
-      tooltip: 'Go to $displayPath',
-    );
-  }
+      ],
+    ],
+  );
 
   Widget _buildBreadcrumbs() {
     final breadcrumbItems = buildSftpBreadcrumbItems(_currentPath);
@@ -1866,16 +1873,18 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
                       Icon(
                         Icons.chevron_right,
                         size: 16,
-                        color: theme.colorScheme.outline,
+                        color: theme.colorScheme.onSurfaceVariant,
                       ),
                     InkWell(
                       onTap: () =>
                           unawaited(_navigateTo(breadcrumbItems[i].path)),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 4,
-                          vertical: 8,
+                      child: Container(
+                        alignment: Alignment.center,
+                        constraints: const BoxConstraints(
+                          minWidth: 44,
+                          minHeight: 44,
                         ),
+                        padding: const EdgeInsets.symmetric(horizontal: 6),
                         child: Text(
                           _displaySftpBreadcrumbPart(
                             breadcrumbItems[i].label,
@@ -1899,6 +1908,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
               ),
             ),
           ),
+          _folderTools(),
         ],
       ),
     );
@@ -2060,6 +2070,13 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       },
       child: ListView.builder(
         controller: _fileListScrollController,
+        // The last row's actions must clear the Add button, including in
+        // landscape and with edge-to-edge system navigation.
+        padding: EdgeInsets.only(
+          bottom:
+              MediaQuery.paddingOf(context).bottom +
+              (_canAddToFolder && !_useToolbarAdd ? 88 : 8),
+        ),
         keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
         itemCount: visibleFiles.length + (showHiddenFooter ? 1 : 0),
         itemBuilder: (context, index) {
@@ -2166,7 +2183,21 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     }
   }
 
-  void _showFileOptions(SftpName file) {
+  void _showFileOptions(
+    SftpName file, {
+    void Function(VoidCallback action)? onChoose,
+  }) {
+    // A document can present the same menu and defer the chosen operation
+    // until its unsaved-changes guard has allowed the route to close.
+    void choose(BuildContext sheet, VoidCallback action) {
+      Navigator.pop(sheet);
+      if (onChoose == null) {
+        action();
+      } else {
+        onChoose(action);
+      }
+    }
+
     _clearHighlightedFile();
     final previewKind = resolveSftpPreviewKind(
       isDirectory: file.attr.isDirectory,
@@ -2184,10 +2215,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
               ListTile(
                 leading: const Icon(Icons.info_outline),
                 title: const Text('Info'),
-                onTap: () {
-                  Navigator.pop(context);
-                  _showFileInfo(file);
-                },
+                onTap: () => choose(context, () => _showFileInfo(file)),
               ),
               if (!file.attr.isDirectory &&
                   _movingFiles == null &&
@@ -2195,10 +2223,8 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
                 ListTile(
                   leading: const Icon(Icons.checklist),
                   title: const Text('Select'),
-                  onTap: () {
-                    Navigator.pop(context);
-                    _startBatchSelection(file);
-                  },
+                  onTap: () =>
+                      choose(context, () => _startBatchSelection(file)),
                 ),
               if (previewKind != null)
                 ListTile(
@@ -2212,80 +2238,58 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
                         ? 'Preview video'
                         : 'View',
                   ),
-                  onTap: () {
-                    Navigator.pop(context);
+                  onTap: () => choose(context, () {
                     switch (previewKind) {
                       case SftpPreviewKind.image:
                         unawaited(_previewImageFile(file));
                       case SftpPreviewKind.video:
                         unawaited(_previewVideoFile(file));
                     }
-                  },
+                  }),
                 ),
               if (!file.attr.isDirectory && canPreviewSftpHtml(file.filename))
                 ListTile(
                   leading: const Icon(Icons.language),
                   title: const Text('Preview HTML'),
-                  onTap: () {
-                    Navigator.pop(context);
-                    unawaited(_openHtmlFile(file));
-                  },
+                  onTap: () => choose(context, () => _openHtmlFile(file)),
                 ),
               if (!file.attr.isDirectory && isMarkdownFileName(file.filename))
                 ListTile(
                   leading: const Icon(Icons.article_outlined),
                   title: const Text('View'),
-                  onTap: () {
-                    Navigator.pop(context);
-                    unawaited(_openMarkdownFile(file));
-                  },
+                  onTap: () => choose(context, () => _openMarkdownFile(file)),
                 ),
               if (!file.attr.isDirectory)
                 ListTile(
                   leading: const Icon(Icons.edit_outlined),
                   title: const Text('Edit'),
                   enabled: !_batchRunning,
-                  onTap: () {
-                    Navigator.pop(context);
-                    unawaited(_editTextFile(file));
-                  },
+                  onTap: () => choose(context, () => _editTextFile(file)),
                 ),
               if (!file.attr.isDirectory)
                 ListTile(
                   leading: const Icon(Icons.download),
                   title: const Text('Download'),
                   enabled: !_batchRunning,
-                  onTap: () {
-                    Navigator.pop(context);
-                    unawaited(_downloadFile(file));
-                  },
+                  onTap: () => choose(context, () => _downloadFile(file)),
                 ),
               if (_canExtract(file))
                 ListTile(
                   leading: const Icon(Icons.unarchive_outlined),
                   title: const Text('Extract here'),
                   enabled: !_batchRunning,
-                  onTap: () {
-                    Navigator.pop(context);
-                    unawaited(_extractArchive(file));
-                  },
+                  onTap: () => choose(context, () => _extractArchive(file)),
                 ),
               ListTile(
                 leading: const Icon(Icons.copy_all_outlined),
                 title: const Text('Copy as path'),
-                onTap: () async {
-                  Navigator.pop(context);
-                  await _copyRemotePath(file);
-                },
+                onTap: () => choose(context, () => _copyRemotePath(file)),
               ),
               ListTile(
                 leading: const Icon(Icons.drive_file_rename_outline),
                 title: const Text('Rename'),
                 enabled: !_batchRunning,
-                onTap: () {
-                  Navigator.pop(context);
-                  unawaited(_showRenameDialog(file));
-                },
+                onTap: () => choose(context, () => _showRenameDialog(file)),
               ),
               ListTile(
                 leading: Icon(
@@ -2301,10 +2305,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
                       : TextStyle(color: Theme.of(context).colorScheme.error),
                 ),
                 enabled: !_batchRunning,
-                onTap: () {
-                  Navigator.pop(context);
-                  unawaited(_deleteFile(file));
-                },
+                onTap: () => choose(context, () => _deleteFile(file)),
               ),
             ],
           ),
@@ -3408,7 +3409,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         return null;
       }
       final brightness = Theme.of(context).brightness;
-      final navigator = Navigator.of(context);
+
       final host = await ref
           .read(hostRepositoryProvider)
           .getById(widget.hostId);
@@ -3474,49 +3475,47 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       if (markdownPreview != null) {
         _markdownSessionCount++;
       }
-      final result = await navigator.push<Object?>(
-        MaterialPageRoute(
-          fullscreenDialog: true,
-          builder: (context) => RemoteTextEditorScreen(
-            fileName: fileName,
-            filePath: remotePath,
-            isNewFile: isNewFile,
-            controller: controller,
-            onSave: (text) async {
+      final result = await _showDocument(
+        directory: directory,
+        fileName: fileName,
+        document: RemoteTextEditorScreen(
+          fileName: fileName,
+          filePath: remotePath,
+          isNewFile: isNewFile,
+          controller: controller,
+          onSave: (text) async {
+            final sftp = _requireSftp();
+            await prepareParentDir(sftp);
+            await editSession.save(sftp, utf8.encode(text));
+          },
+          conflictHandler: RemoteEditorConflictHandler(
+            checkForChanges: () => editSession.checkForChanges(_requireSftp()),
+            overwrite: (text) async {
               final sftp = _requireSftp();
               await prepareParentDir(sftp);
-              await editSession.save(sftp, utf8.encode(text));
+              await editSession.save(sftp, utf8.encode(text), force: true);
             },
-            conflictHandler: RemoteEditorConflictHandler(
-              checkForChanges: () =>
-                  editSession.checkForChanges(_requireSftp()),
-              overwrite: (text) async {
-                final sftp = _requireSftp();
-                await prepareParentDir(sftp);
-                await editSession.save(sftp, utf8.encode(text), force: true);
-              },
-              recreate: (text) async {
-                final sftp = _requireSftp();
-                await prepareParentDir(sftp);
-                await editSession.recreate(sftp, utf8.encode(text));
-              },
-              reload: () => _reloadEditedFile(editSession),
-              saveCopy: (text) async {
-                final sftp = _requireSftp();
-                await prepareParentDir(sftp);
-                return path.posix.basename(
-                  await editSession.saveCopy(sftp, utf8.encode(text)),
-                );
-              },
-            ),
-            terminalTheme: editorTheme,
-            fontFamily: fontFamily,
-            initialFontSize: initialFontSize,
-            previewBuilder:
-                previewBuilder ??
-                markdownPreview ??
-                _htmlPreviewBuilder(remotePath),
+            recreate: (text) async {
+              final sftp = _requireSftp();
+              await prepareParentDir(sftp);
+              await editSession.recreate(sftp, utf8.encode(text));
+            },
+            reload: () => _reloadEditedFile(editSession),
+            saveCopy: (text) async {
+              final sftp = _requireSftp();
+              await prepareParentDir(sftp);
+              return path.posix.basename(
+                await editSession.saveCopy(sftp, utf8.encode(text)),
+              );
+            },
           ),
+          terminalTheme: editorTheme,
+          fontFamily: fontFamily,
+          initialFontSize: initialFontSize,
+          previewBuilder:
+              previewBuilder ??
+              markdownPreview ??
+              _htmlPreviewBuilder(remotePath),
         ),
       );
       _openEditorCount--;
@@ -3784,10 +3783,6 @@ class _FileListTile extends StatelessWidget {
     final isDisabled = disabledReason != null;
     final iconColor = isHighlighted
         ? theme.colorScheme.onPrimaryContainer
-        : isDisabled
-        ? theme.colorScheme.onSurfaceVariant
-        : isDirectory
-        ? theme.colorScheme.primary
         : theme.colorScheme.onSurfaceVariant;
     final trailingIconColor = isHighlighted
         ? theme.colorScheme.onPrimaryContainer
@@ -3885,29 +3880,44 @@ class _FileListTile extends StatelessWidget {
             overflow: TextOverflow.ellipsis,
             semanticsLabel: file.filename,
           );
+    final showInlineSize =
+        !isDirectory &&
+        !isDisabled &&
+        trailingIcon == null &&
+        MediaQuery.sizeOf(context).width >= 360 &&
+        MediaQuery.textScalerOf(context).scale(14) <= 18;
     final tile = ListTile(
-      visualDensity: VisualDensity.compact,
-      contentPadding: const EdgeInsets.symmetric(horizontal: 12),
-      minVerticalPadding: 2,
-      minLeadingWidth: 32,
+      contentPadding: EdgeInsetsDirectional.only(
+        start: onShowOptions != null ? 16 : 10,
+        end: onShowOptions != null ? 6 : 10,
+      ),
+      minVerticalPadding: 4,
+      minLeadingWidth: 24,
+      horizontalTitleGap: 12,
+      minTileHeight: 52,
       tileColor: isHighlighted ? theme.colorScheme.primaryContainer : null,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
       leading: Icon(
         resolveSftpFileIcon(isDirectory: isDirectory, filename: file.filename),
         color: iconColor,
       ),
       title: titleWidget,
-      subtitle: subtitle,
+      subtitle: showInlineSize ? null : subtitle,
       trailing: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          if (isDirectory)
+          if (showInlineSize)
+            Padding(
+              padding: const EdgeInsetsDirectional.only(end: 6),
+              child: sizeLabel,
+            ),
+          if (isDirectory && onShowOptions == null)
             Icon(Icons.chevron_right, size: 20, color: trailingIconColor),
           ?trailingIconWidget,
           if (onShowOptions != null)
             IconButton(
               onPressed: onShowOptions,
-              icon: const Icon(Icons.more_vert),
+              icon: const Icon(Icons.more_horiz),
               color: trailingIconColor,
               tooltip: 'More actions for ${file.filename}',
             ),
