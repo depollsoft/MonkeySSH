@@ -3159,7 +3159,13 @@ class AcpTimelineBuilder {
         position
           .._source = _source
           .._order = order;
-        if (reserved == null && before == null) markQuestionSent(position);
+        if (reserved == null && before == null) {
+          markQuestionSent(position);
+        } else {
+          // While the receipt is outstanding there is no visible response
+          // to prevent a continuation joining a pre-submission message.
+          _lastSubmittedReplyOrder = math.max(_lastSubmittedReplyOrder, order);
+        }
       }
     }
 

@@ -2033,6 +2033,9 @@ void registerDomainModelsAcpTimelineTests() {
                 replaySource: source,
               );
           }
+          // A pre-answer ID can be reused before confirmation. That output
+          // must stay after the submission even through two handoffs.
+          source.apply(_chunk('agent_message_chunk', 'More', messageId: 'a'));
           for (var i = 0; i < 2; i++) {
             source.appendQuestionResponse(
               const [(question: 'Which theme?', answer: 'Light', note: null)],
@@ -2043,9 +2046,9 @@ void registerDomainModelsAcpTimelineTests() {
           final entries = source.snapshot().entries;
           expect(
             entries.map((e) => e is AcpMessageEntry ? e.messageId : 'reply'),
-            ['a', 'reply', 'b'],
+            ['a', 'reply', 'b', 'a'],
           );
-          expect(entries.map((e) => e.order), [0, 1, 2]);
+          expect(entries.map((e) => e.order), [0, 1, 2, 3]);
           expect(
             (entries[1] as AcpQuestionResponseEntry).sentAt,
             pending.sentAt,
