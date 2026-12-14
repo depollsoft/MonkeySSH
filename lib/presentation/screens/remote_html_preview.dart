@@ -91,6 +91,7 @@ class _RemoteHtmlPreviewState extends ConsumerState<RemoteHtmlPreview> {
         sftp: widget.sftp,
         remotePath: widget.remotePath,
         maxBytes: maxSftpPreviewBytes,
+        maxDocumentBytes: maxSftpHtmlPreviewBytes,
         draft: widget.draft,
         siteRoot: widget.siteRoot,
       );

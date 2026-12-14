@@ -2963,25 +2963,36 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     required String directory,
     String? fragment,
   }) async {
-    if (canPreviewSftpHtml(file.filename)) {
-      final request = _directoryRequest;
-      var preview = false;
-      try {
-        preview = await ref
-            .read(sftpPreviewHtmlByDefaultNotifierProvider.notifier)
-            .initializedValue();
-      } on Exception {
-        // A failed preference read must not opt the user into running scripts.
-      }
-      if (!mounted || request != _directoryRequest) return;
-      if (preview) {
-        await _openHtmlFile(file, directory: directory, fragment: fragment);
-        return;
-      }
+    if (!canPreviewSftpHtml(file.filename)) {
+      await _editTextFile(file, directory: directory);
+      return;
+    }
+    final request = _directoryRequest;
+    var preview = false;
+    try {
+      preview = await ref
+          .read(sftpPreviewHtmlByDefaultNotifierProvider.notifier)
+          .initializedValue();
+    } on Exception {
+      // A failed preference read must not opt the user into running scripts.
+    }
+    if (!mounted || request != _directoryRequest) return;
+    if (preview) {
+      await _openHtmlFile(file, directory: directory, fragment: fragment);
+      return;
     }
     await _editTextFile(
       file,
       directory: directory,
+      onTooLarge: () async {
+        if (!mounted || request != _directoryRequest) return;
+        await _openHtmlFile(
+          file,
+          directory: directory,
+          fragment: fragment,
+          confirm: true,
+        );
+      },
       previewBuilder: fragment == null
           ? null
           : _htmlPreviewBuilder(
@@ -2995,9 +3006,44 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     SftpName file, {
     String? directory,
     String? fragment,
+    bool confirm = false,
   }) async {
     final sftp = _sftp;
     if (sftp == null) return;
+    if ((file.attr.size ?? 0) > maxSftpHtmlPreviewBytes) {
+      _showMessage(
+        'HTML file is too large to preview here '
+        '(max ${maxSftpHtmlPreviewBytes ~/ (1024 * 1024)} MB). '
+        'Download it to open elsewhere.',
+      );
+      return;
+    }
+    if (confirm) {
+      final request = _directoryRequest;
+      final accepted = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('Preview HTML?'),
+          content: SingleChildScrollView(
+            child: Text(
+              '${file.filename} is too large to edit here. '
+              'Previewing it runs local JavaScript from this host.',
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('Preview HTML'),
+            ),
+          ],
+        ),
+      );
+      if (!mounted || request != _directoryRequest || accepted != true) return;
+    }
     final siteRoot = directory ?? _currentPath;
     final remotePath = joinRemotePath(siteRoot, file.filename);
     await Navigator.of(context).push<void>(
@@ -3361,6 +3407,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     SftpName file, {
     String? directory,
     RemoteEditorPreviewBuilder? previewBuilder,
+    Future<void> Function()? onTooLarge,
   }) async {
     if (_sftp == null) {
       return false;
@@ -3379,7 +3426,11 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       byteCount: file.attr.size ?? 0,
     );
     if (preflightMessage != null) {
-      _showMessage(preflightMessage);
+      if (onTooLarge != null) {
+        await onTooLarge();
+      } else {
+        _showMessage(preflightMessage);
+      }
       return false;
     }
 
@@ -3401,7 +3452,11 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         loadedBytes: bytes,
       );
       if (loadedMessage != null) {
-        _showMessage(loadedMessage);
+        if (onTooLarge != null && bytes.length > maxSftpEditableBytes) {
+          await onTooLarge();
+        } else {
+          _showMessage(loadedMessage);
+        }
         return false;
       }
       editSession.accept(snapshot);
