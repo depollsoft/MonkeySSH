@@ -2073,6 +2073,9 @@ void main() {
           sourceHostId,
           const HostCliLaunchPreferences(startInYoloMode: true),
         );
+        await sourceSettingsService.setJson(SettingKeys.hiddenAgentTools, {
+          '$sourceHostId': ['pi'],
+        });
         final migrationData = await transferService.createMigrationData();
 
         final importedDb = AppDatabase.forTesting(NativeDatabase.memory());
@@ -2139,6 +2142,12 @@ void main() {
         expect(importedPreset?.additionalArguments, '--model gpt-5.4');
         expect(localPreferences.startInYoloMode, isTrue);
         expect(importedPreferences.startInYoloMode, isTrue);
+        expect(
+          await importedSettingsService.getJson(SettingKeys.hiddenAgentTools),
+          {
+            '${importedHost.id}': ['pi'],
+          },
+        );
       },
     );
 

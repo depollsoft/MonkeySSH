@@ -42,6 +42,7 @@ import 'package:monkeyssh/domain/services/tmux_service.dart';
 import 'package:monkeyssh/presentation/controllers/acp_chat_actions_controller.dart';
 import 'package:monkeyssh/presentation/controllers/acp_composer_controller.dart';
 import 'package:monkeyssh/presentation/providers/agent_usage_rings_provider.dart';
+import 'package:monkeyssh/presentation/providers/hidden_agent_tools_provider.dart';
 import 'package:monkeyssh/presentation/screens/terminal_screen.dart';
 import 'package:monkeyssh/presentation/shortcuts/app_shortcuts.dart';
 import 'package:monkeyssh/presentation/widgets/acp_composer.dart';
@@ -762,7 +763,10 @@ void registerTmuxWindowNavigatorTests() {
       late _MockAgentSessionDiscoveryService discovery;
       late _MockTmuxService defaultTmux;
       late SshSession session;
+      late AppDatabase db;
       setUp(() {
+        db = AppDatabase.forTesting(NativeDatabase.memory());
+        addTearDown(db.close);
         discovery = _MockAgentSessionDiscoveryService();
         defaultTmux = _MockTmuxService();
         session = _navigatorSession();
@@ -792,6 +796,7 @@ void registerTmuxWindowNavigatorTests() {
         ValueChanged<TmuxNavigatorAction>? onAction,
       }) => ProviderScope(
         overrides: [
+          databaseProvider.overrideWithValue(db),
           agentSessionDiscoveryServiceProvider.overrideWithValue(discovery),
           tmuxServiceProvider.overrideWithValue(tmuxService ?? defaultTmux),
         ],
@@ -1152,6 +1157,69 @@ void registerTmuxWindowNavigatorTests() {
             await tester.tap(find.text('History'));
             await tester.pumpAndSettle();
             expect(loads, 1);
+          },
+        );
+
+        testWidgets(
+          'hidden agents stay out of live and detected history until unhidden inBar=$inBar',
+          (tester) async {
+            await SettingsService(db).setJson(SettingKeys.hiddenAgentTools, {
+              '${session.hostId}': ['codex'],
+            });
+            final probes = <List<AgentLaunchTool>>[];
+            when(
+              () => discovery.discoverSessionsStream(
+                session,
+                workingDirectory: '/explicit',
+                maxPerTool: any(named: 'maxPerTool'),
+                tools: any(named: 'tools'),
+              ),
+            ).thenAnswer((invocation) {
+              probes.add(
+                (invocation.namedArguments[#tools] as Iterable<AgentLaunchTool>)
+                    .toList(),
+              );
+              return Stream.value(DiscoveredSessionsResult(sessions: const []));
+            });
+            await tester.pumpWidget(
+              recentHost(
+                inBar: inBar,
+                tool: AgentLaunchTool.codex,
+                windows: const [
+                  TmuxWindow(
+                    index: 1,
+                    name: 'work',
+                    isActive: true,
+                    agentTool: AgentLaunchTool.codex,
+                    activeAgentSessionId: 'live-session',
+                    activeAgentSessionConfidence: AgentSessionConfidence.high,
+                  ),
+                ],
+              ),
+            );
+            await tester.tap(find.text('History'));
+            await tester.pumpAndSettle();
+            expect(probes.single, [AgentLaunchTool.claudeCode]);
+            expect(find.text('Codex'), findsNothing);
+            final container = ProviderScope.containerOf(
+              tester.element(find.text('History')),
+            );
+            final visibility = container.read(
+              hiddenAgentToolsProvider(session.hostId).notifier,
+            );
+            await visibility.setHidden(
+              AgentLaunchTool.claudeCode,
+              hidden: true,
+            );
+            await tester.pumpAndSettle();
+            expect(
+              find.textContaining('All resumable agents are hidden'),
+              findsOneWidget,
+            );
+            await visibility.setHidden(AgentLaunchTool.codex, hidden: false);
+            await tester.pumpAndSettle();
+            expect(find.text('Codex'), findsOneWidget);
+            expect(probes.last, [AgentLaunchTool.codex]);
           },
         );
 
@@ -1953,6 +2021,7 @@ void registerTmuxWindowNavigatorTests() {
       Future<void> pumpNavigatorHost(
         WidgetTester tester, {
         required String tmuxSessionName,
+        AppDatabase? db,
         RemoteMuxBackend remoteMuxBackend = RemoteMuxBackend.tmux,
         bool startClisInYoloMode = false,
         bool isProUser = true,
@@ -1963,11 +2032,17 @@ void registerTmuxWindowNavigatorTests() {
         AcpSessionKey? activeNativeAcpSessionKey,
         List<TmuxWindow>? initialWindows,
       }) async {
+        final database = db ?? AppDatabase.forTesting(NativeDatabase.memory());
+        if (db == null) addTearDown(database.close);
         final resolvedAcpManager = acpManager ?? FakeAcpSessionManager();
         addTearDown(resolvedAcpManager.dispose);
         await tester.pumpWidget(
           ProviderScope(
             overrides: [
+              databaseProvider.overrideWithValue(database),
+              hostAgentFeaturesReaderProvider.overrideWithValue(
+                (_) async => const HostAgentFeatures(),
+              ),
               if (confirmWindowClose != null)
                 confirmMuxWindowCloseNotifierProvider.overrideWith(
                   _TestConfirmMuxWindowCloseNotifier.new,
@@ -3612,6 +3687,54 @@ void registerTmuxWindowNavigatorTests() {
         expect(find.text('windows'), findsOneWidget);
       });
 
+      testWidgets(
+        'MonkeyMux hides a preferred agent in New window but keeps its open window',
+        (tester) async {
+          final db = AppDatabase.forTesting(NativeDatabase.memory());
+          addTearDown(db.close);
+          await SettingsService(db).setJson(SettingKeys.hiddenAgentTools, {
+            '${session.hostId}': ['codex'],
+          });
+          when(() => presetService.getPresetForHost(session.hostId)).thenAnswer(
+            (_) async => const AgentLaunchPreset(tool: AgentLaunchTool.codex),
+          );
+          when(() => tmuxService.detectInstalledAgentTools(session)).thenAnswer(
+            (_) async => {AgentLaunchTool.claudeCode, AgentLaunchTool.codex},
+          );
+          when(() => tmuxService.listWindows(session, 'main')).thenAnswer(
+            (_) async => const [
+              TmuxWindow(
+                index: 0,
+                name: 'work',
+                isActive: true,
+                agentTool: AgentLaunchTool.codex,
+              ),
+            ],
+          );
+          await pumpNavigatorHost(
+            tester,
+            tmuxSessionName: 'main',
+            db: db,
+            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+          );
+          await tester.tap(find.text('Open'));
+          await tester.pumpAndSettle();
+          expect(find.byKey(const ValueKey('tmux-window-0')), findsOneWidget);
+          await tester.tap(find.text('New window'));
+          await tester.pumpAndSettle();
+          final picker = find.byType(TmuxToolPickerSheet);
+          expect(
+            find.descendant(of: picker, matching: find.text('Codex')),
+            findsNothing,
+          );
+          expect(
+            find.descendant(of: picker, matching: find.text('Claude Code')),
+            findsOneWidget,
+          );
+          expect(find.text('Empty terminal'), findsOneWidget);
+        },
+      );
+
       testWidgets('new window picker stays above the visible keyboard', (
         tester,
       ) async {
@@ -3934,6 +4057,8 @@ void registerTmuxWindowNavigatorTests() {
       testWidgets(
         'pickTmuxNewWindowAction resolves secondary executables for Windows OpenCode and POSIX Copilot',
         (tester) async {
+          final db = AppDatabase.forTesting(NativeDatabase.memory());
+          addTearDown(db.close);
           for (final (windows, tool, resolvedExecutable) in [
             (true, AgentLaunchTool.openCode, 'opencode2'),
             (false, AgentLaunchTool.copilotCli, 'github-copilot'),
@@ -3967,6 +4092,7 @@ void registerTmuxWindowNavigatorTests() {
                   hostAgentFeaturesReaderProvider.overrideWithValue(
                     (_) async => const HostAgentFeatures(),
                   ),
+                  databaseProvider.overrideWithValue(db),
                   tmuxServiceProvider.overrideWithValue(mockTmux),
                 ],
                 child: MaterialApp(

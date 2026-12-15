@@ -2,15 +2,18 @@
 
 import 'dart:async';
 
+import 'package:drift/native.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
+import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/models/agent_runtime_info.dart';
 import 'package:monkeyssh/domain/models/agent_usage.dart';
 import 'package:monkeyssh/domain/models/monetization.dart';
 import 'package:monkeyssh/domain/services/agent_management_service.dart';
 import 'package:monkeyssh/domain/services/monetization_service.dart';
+import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/presentation/screens/agent_management_screen.dart';
 import 'package:monkeyssh/presentation/widgets/monkey_terminal_view.dart';
 
@@ -23,6 +26,7 @@ class _MockAgentManagementService extends Mock
 void main() {
   late _MockAgentManagementService service;
   late MockSshSession session;
+  late AppDatabase db;
   late List<AgentRuntimeInfo> runtimes;
   late MonetizationState access;
   late MockMonetizationService billing;
@@ -41,7 +45,10 @@ void main() {
         .thenAnswer((_) async => access.isProUnlocked);
     service = _MockAgentManagementService();
 
+    db = AppDatabase.forTesting(NativeDatabase.memory());
+    addTearDown(db.close);
     session = MockSshSession();
+    when(() => session.hostId).thenReturn(7);
     when(
       () => service.readUsage(
         session,
@@ -89,6 +96,7 @@ void main() {
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
+          databaseProvider.overrideWithValue(db),
           monetizationServiceProvider.overrideWithValue(billing),
           monetizationStateProvider.overrideWith(
             (ref) => states ?? Stream.value(access),
@@ -190,6 +198,7 @@ void main() {
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
+          databaseProvider.overrideWithValue(db),
           agentManagementServiceProvider.overrideWithValue(service),
           monetizationServiceProvider.overrideWithValue(billing),
           monetizationStateProvider.overrideWith((ref) => Stream.value(access)),
@@ -755,6 +764,101 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Not installed · latest v1.0.0'), findsOneWidget);
   });
+
+  testWidgets(
+    'hold hides an installed agent and its adapter until unhidden on this host',
+    (tester) async {
+      await pumpScreen(tester);
+      final cli = find.byKey(const ValueKey('agent-runtime-cli:claude'));
+      final adapter = find.byKey(const ValueKey('agent-runtime-acp:claude'));
+      final fold = find.byKey(const ValueKey('agent-absent-toggle-cli'));
+      expect(cli, findsOneWidget);
+      expect(adapter, findsOneWidget);
+      await tester.longPress(find.text('Claude Code'));
+      await tester.pumpAndSettle();
+      expect(cli, findsNothing);
+      expect(adapter, findsNothing);
+      expect(find.text('1 hidden · 1 not installed'), findsOneWidget);
+      expect(find.text('1 hidden'), findsOneWidget);
+      expect(find.text('1/2'), findsOneWidget);
+      expect(find.text('1 update available'), findsOneWidget);
+      expect(find.text('Claude Code hidden on this host'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 6));
+      await tester.pumpAndSettle();
+      expect(find.text('Undo'), findsNothing);
+      verifyNever(() => updateRuntime(runtimes.first));
+
+      // Recreate the provider scope to read back the saved setting.
+      await tester.pumpWidget(const SizedBox.shrink());
+      when(() => session.hostId).thenReturn(8);
+      await pumpScreen(tester);
+      expect(cli, findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+      when(() => session.hostId).thenReturn(7);
+      await pumpScreen(tester);
+      expect(cli, findsNothing);
+      await tester.tap(fold);
+      await tester.pumpAndSettle();
+      expect(
+        inRow('cli:claude', find.text('Hidden · Hold to unhide')),
+        findsOneWidget,
+      );
+      expect(
+        inRow('cli:claude', find.text('Update v1.0.0 → v1.1.0')),
+        findsOneWidget,
+      );
+      await tester.longPress(cli);
+      await tester.pumpAndSettle();
+      expect(find.text('Hidden · Hold to unhide'), findsNothing);
+      expect(adapter, findsOneWidget);
+      await tester.tap(fold);
+      await tester.pumpAndSettle();
+      expect(cli, findsOneWidget);
+      expect(
+        await SettingsService(db).getJson(SettingKeys.hiddenAgentTools),
+        isNull,
+      );
+    },
+  );
+
+  testWidgets(
+    'hiding the only installed agent creates a fold and can be undone',
+    (tester) async {
+      runtimes = [installedFrom(runtimes.first)];
+      await pumpScreen(tester);
+      final cli = find.byKey(const ValueKey('agent-runtime-cli:claude'));
+      await tester.longPress(cli);
+      await tester.pumpAndSettle();
+      expect(cli, findsNothing);
+      expect(find.text('1 hidden'), findsOneWidget);
+      expect(find.textContaining('No agents on this host yet'), findsNothing);
+      await tester.tap(find.text('Undo'));
+      await tester.pumpAndSettle();
+      expect(cli, findsOneWidget);
+      expect(find.text('1 hidden'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'holding a missing agent does nothing and hiding closes an open fold',
+    (tester) async {
+      await pumpScreen(tester);
+      final fold = find.byKey(const ValueKey('agent-absent-toggle-cli'));
+      final missing = find.byKey(const ValueKey('agent-runtime-cli:copilot'));
+      final installed = find.byKey(const ValueKey('agent-runtime-cli:claude'));
+      await tester.tap(fold);
+      await tester.pumpAndSettle();
+      await tester.longPress(missing);
+      await tester.pumpAndSettle();
+      expect(missing, findsOneWidget);
+      expect(find.text('Undo'), findsNothing);
+      await tester.longPress(installed);
+      await tester.pumpAndSettle();
+      expect(missing, findsNothing);
+      expect(installed, findsNothing);
+      expect(find.text('1 hidden · 1 not installed'), findsOneWidget);
+    },
+  );
 
   testWidgets('folds agents missing from the host behind each section', (
     tester,

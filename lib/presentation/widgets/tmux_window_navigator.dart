@@ -36,6 +36,7 @@ import '../../domain/services/ssh_service.dart';
 import '../../domain/services/telemetry_service.dart';
 import '../../domain/services/tmux_service.dart';
 import '../models/acp_resumable_sessions.dart';
+import '../providers/hidden_agent_tools_provider.dart';
 import '../shortcuts/app_shortcuts.dart';
 import 'acp_mux_window_status_badge.dart';
 import 'acp_native_badge.dart';
@@ -394,6 +395,7 @@ Future<TmuxNavigatorAction?> showTmuxNewWindowPicker({
   Future<Set<AgentLaunchTool>>? installedToolsFuture,
   AgentLaunchTool? preferredTool,
   Map<AgentLaunchTool, String> nativeAcpProviderIds = const {},
+  Set<AgentLaunchTool> hiddenTools = const {},
   bool offerAnyAgent = false,
   bool windows = false,
 }) {
@@ -410,6 +412,7 @@ Future<TmuxNavigatorAction?> showTmuxNewWindowPicker({
         installedToolsFuture: installedToolsFuture,
         preferredTool: preferredTool,
         nativeAcpTools: nativeAcpProviderIds.keys.toSet(),
+        hiddenTools: hiddenTools,
         onToolSelected: (tool) => _selectAgentLaunchMode(
           context: context,
           tool: tool,
@@ -791,6 +794,10 @@ Future<TmuxNavigatorAction?> pickTmuxNewWindowAction({
   bool logTelemetry = false,
 }) async {
   final tmuxService = ref.read(tmuxServiceProvider);
+  final hiddenTools = remoteMuxBackend == RemoteMuxBackend.monkeyMux
+      ? await ref.read(hiddenAgentToolsProvider(session.hostId).future)
+      : const <AgentLaunchTool>{};
+  if (!context.mounted || !ref.context.mounted) return null;
   final installedToolsFuture = tmuxService.detectInstalledAgentTools(session);
   if (logTelemetry) {
     unawaited(
@@ -826,7 +833,9 @@ Future<TmuxNavigatorAction?> pickTmuxNewWindowAction({
           context: context,
           anchorContext: anchorContext,
           startClisInYoloMode: startClisInYoloMode,
-          installedToolsFuture: installedToolsFuture,
+          installedToolsFuture: installedToolsFuture.then(
+            (tools) => tools.difference(hiddenTools),
+          ),
           preferredTool: preferredTool,
           windows: session.remoteIsWindows,
         )
@@ -838,6 +847,7 @@ Future<TmuxNavigatorAction?> pickTmuxNewWindowAction({
           installedToolsFuture: installedToolsFuture,
           preferredTool: preferredTool,
           nativeAcpProviderIds: nativeAcpProviderIds,
+          hiddenTools: hiddenTools,
           // An any-agent chat is the agents of a handoff taking turns, so it is
           // offered with it.
           offerAnyAgent:
@@ -2175,6 +2185,7 @@ class TmuxToolPickerSheet extends StatelessWidget {
     this.installedToolsFuture,
     this.preferredTool,
     this.nativeAcpTools = const <AgentLaunchTool>{},
+    this.hiddenTools = const <AgentLaunchTool>{},
     super.key,
   });
 
@@ -2188,6 +2199,9 @@ class TmuxToolPickerSheet extends StatelessWidget {
 
   /// Host-configured preferred tool, if one exists.
   final AgentLaunchTool? preferredTool;
+
+  /// Tools the user hid on this host, even if detection found them.
+  final Set<AgentLaunchTool> hiddenTools;
 
   /// Tools that can launch either a terminal window or a native ACP session.
   final Set<AgentLaunchTool> nativeAcpTools;
@@ -2285,7 +2299,9 @@ class TmuxToolPickerSheet extends StatelessWidget {
                       availableTools = _allTools.where(installed.contains);
                     }
                     final tools = orderedAgentLaunchTools(
-                      availableTools,
+                      availableTools.where(
+                        (tool) => !hiddenTools.contains(tool),
+                      ),
                       preferredTool: preferredTool,
                     );
                     if (tools.isEmpty) {
@@ -2295,7 +2311,9 @@ class TmuxToolPickerSheet extends StatelessWidget {
                           vertical: 12,
                         ),
                         child: Text(
-                          'No supported CLIs found on PATH.',
+                          availableTools.isEmpty
+                              ? 'No supported CLIs found on PATH.'
+                              : 'All installed agents are hidden. Unhide them in Agent Management.',
                           style: theme.textTheme.bodySmall?.copyWith(
                             color: theme.colorScheme.onSurfaceVariant,
                           ),
@@ -3700,7 +3718,14 @@ class _MuxRecentSessionsSectionState
       : _tmuxNavigatorGroupTilePadding;
 
   Widget _buildExpandedContent(ThemeData theme) {
-    if (_detectingInstalledTools && _installedTools == null) {
+    final hiddenTools = widget.remoteMuxBackend == RemoteMuxBackend.monkeyMux
+        ? ref
+              .watch(hiddenAgentToolsProvider(widget.session.hostId))
+              .asData
+              ?.value
+        : const <AgentLaunchTool>{};
+    if (hiddenTools == null ||
+        (_detectingInstalledTools && _installedTools == null)) {
       return Padding(
         padding: _contentPadding.add(const EdgeInsets.symmetric(vertical: 8)),
         child: Row(
@@ -3725,7 +3750,19 @@ class _MuxRecentSessionsSectionState
       );
     }
 
-    final orderedTools = _resolvedSessionTools();
+    final available = _resolvedSessionTools();
+    final orderedTools = available
+        .where((tool) => !hiddenTools.contains(tool))
+        .toList();
+    if (available.isNotEmpty && orderedTools.isEmpty) {
+      return ListTile(
+        dense: true,
+        contentPadding: _contentPadding,
+        title: const Text(
+          'All resumable agents are hidden. Unhide them in Agent Management.',
+        ),
+      );
+    }
     if (orderedTools.isEmpty) {
       if (_installedToolsFailed) {
         return _buildDetectionRetryTile(

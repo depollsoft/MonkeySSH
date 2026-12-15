@@ -48,6 +48,7 @@ import '../models/acp_resumable_sessions.dart';
 import '../providers/connection_actions.dart';
 import '../providers/connection_attention_provider.dart';
 import '../providers/entity_list_providers.dart';
+import '../providers/hidden_agent_tools_provider.dart';
 import '../providers/host_row_providers.dart';
 import '../view_models/mux_badge_controller.dart';
 import '../widgets/acp_native_badge.dart';
@@ -3506,15 +3507,19 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
     final toolName = _preferredSessionToolName;
     if (toolName == null || toolName.isEmpty) return;
     if (_installedTools == null) return;
-    final eligibleNames = {
-      for (final tool in _resolvedSessionTools())
-        ?tool.discoveredSessionToolName,
-    };
-    if (!eligibleNames.contains(toolName)) return;
     final session = ref
         .read(activeSessionsProvider.notifier)
         .getSession(widget.connectionId);
     if (session == null) return;
+    final hiddenTools = _badge.muxBackend == RemoteMuxBackend.monkeyMux
+        ? ref.read(hiddenAgentToolsProvider(session.hostId)).asData?.value
+        : const <AgentLaunchTool>{};
+    if (hiddenTools == null) return;
+    final eligibleNames = {
+      for (final tool in _resolvedSessionTools())
+        if (!hiddenTools.contains(tool)) ?tool.discoveredSessionToolName,
+    };
+    if (!eligibleNames.contains(toolName)) return;
 
     await ref
         .read(agentSessionDiscoveryServiceProvider)
@@ -3748,8 +3753,8 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
               if (_hasInitializedSessionProviders)
                 Offstage(
                   offstage: !_showSessions,
-                  child: Builder(
-                    builder: (context) {
+                  child: Consumer(
+                    builder: (context, ref, _) {
                       final session = ref
                           .read(activeSessionsProvider.notifier)
                           .getSession(widget.connectionId);
@@ -3770,7 +3775,16 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
                           }
                         });
                       }
-                      if (_detectingInstalledTools && _installedTools == null) {
+                      final hiddenTools =
+                          _badge.muxBackend == RemoteMuxBackend.monkeyMux
+                          ? ref
+                                .watch(hiddenAgentToolsProvider(session.hostId))
+                                .asData
+                                ?.value
+                          : const <AgentLaunchTool>{};
+                      if (hiddenTools == null ||
+                          (_detectingInstalledTools &&
+                              _installedTools == null)) {
                         return Padding(
                           padding: const EdgeInsets.symmetric(
                             vertical: 6,
@@ -3800,7 +3814,16 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
                         );
                       }
 
-                      final orderedTools = _resolvedSessionTools();
+                      final available = _resolvedSessionTools();
+                      final orderedTools = available
+                          .where((tool) => !hiddenTools.contains(tool))
+                          .toList();
+                      if (available.isNotEmpty && orderedTools.isEmpty) {
+                        return Text(
+                          'All resumable agents are hidden. Unhide them in Agent Management.',
+                          style: theme.textTheme.labelSmall,
+                        );
+                      }
                       if (orderedTools.isEmpty) {
                         if (_installedToolsFailed) {
                           return _buildSessionActionNotice(
