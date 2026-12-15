@@ -218,7 +218,7 @@ class MuxWindowLabel extends StatelessWidget {
               Positioned(
                 left: 0,
                 right: 0,
-                bottom: 4,
+                bottom: 3,
                 height: 2,
                 child: progress!,
               ),
