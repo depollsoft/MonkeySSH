@@ -123,6 +123,7 @@ void registerPresentationScreensAgentChatScreenTests() {
                 description: 'Let Copilot pick the best model',
               ),
               AcpModelInfo(id: 'claude-sonnet-5.5', name: 'Sonnet'),
+              AcpModelInfo(id: 'auto', name: 'Auto'),
             ],
           ),
         );
