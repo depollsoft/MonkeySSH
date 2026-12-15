@@ -462,6 +462,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   final AcpTranscriptSearchController _search = AcpTranscriptSearchController();
   var _composerFocused = false;
   Timer? _previewPublishTimer;
+  (int?, AcpSessionKey)? _previewTarget;
   AcpSessionState? _pendingPreviewSession;
   List<ui.AcpTimelineEntry>? _pendingPreviewEntries;
   AcpStatusDisplay? _pendingPreviewActivity;
@@ -1230,35 +1231,58 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     _pendingPreviewSession = session;
     _pendingPreviewEntries = entries;
     _pendingPreviewActivity = activity;
-    _previewPublishTimer ??= Timer(const Duration(milliseconds: 250), () {
+    // Focus changes clear the connection's copy. Republish even when the
+    // provisional chat and its named successor have identical content.
+    final target = (widget.connectionId, _key);
+    if (_previewTarget != target) {
+      _previewTarget = target;
+      _lastPublishedPreview = null;
+      _lastPublishedNativePreview = null;
+      _previewPublishTimer?.cancel();
       _previewPublishTimer = null;
-      final nextSession = _pendingPreviewSession;
-      final nextEntries = _pendingPreviewEntries;
-      final nextActivity = _pendingPreviewActivity;
-      _pendingPreviewSession = null;
-      _pendingPreviewEntries = null;
-      _pendingPreviewActivity = null;
-      if (!mounted ||
-          nextSession == null ||
-          nextEntries == null ||
-          nextActivity == null) {
-        return;
+      // A quick Back can dispose the chat before a 250 ms timer fires.
+      // Publish the first frame outside build, then throttle streaming.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _previewTarget == target) _publishPendingPreview();
+      });
+      return;
+    }
+    _previewPublishTimer ??= Timer(
+      const Duration(milliseconds: 250),
+      _publishPendingPreview,
+    );
+  }
+
+  void _publishPendingPreview() {
+    _previewPublishTimer?.cancel();
+    _previewPublishTimer = null;
+    final nextSession = _pendingPreviewSession;
+    final nextEntries = _pendingPreviewEntries;
+    final nextActivity = _pendingPreviewActivity;
+    _pendingPreviewSession = null;
+    _pendingPreviewEntries = null;
+    _pendingPreviewActivity = null;
+    if (!mounted ||
+        nextSession == null ||
+        nextSession.key != _key ||
+        nextEntries == null ||
+        nextActivity == null) {
+      return;
+    }
+    if (widget.onPreviewChanged != null) {
+      final nextText = _timelineMapperCache.preview(nextSession);
+      if (nextText != _lastPublishedPreview) {
+        _lastPublishedPreview = nextText;
+        widget.onPreviewChanged?.call(_key, nextText);
       }
-      if (widget.onPreviewChanged != null) {
-        final nextText = _timelineMapperCache.preview(nextSession);
-        if (nextText != _lastPublishedPreview) {
-          _lastPublishedPreview = nextText;
-          widget.onPreviewChanged?.call(_key, nextText);
-        }
+    }
+    if (widget.onNativePreviewChanged != null) {
+      final nextNative = _buildNativePreview(nextEntries, nextActivity);
+      if (nextNative != _lastPublishedNativePreview) {
+        _lastPublishedNativePreview = nextNative;
+        widget.onNativePreviewChanged?.call(_key, nextNative);
       }
-      if (widget.onNativePreviewChanged != null) {
-        final nextNative = _buildNativePreview(nextEntries, nextActivity);
-        if (nextNative != _lastPublishedNativePreview) {
-          _lastPublishedNativePreview = nextNative;
-          widget.onNativePreviewChanged?.call(_key, nextNative);
-        }
-      }
-    });
+    }
   }
 
   AcpAttachmentUploader? _buildUploader() {
@@ -2380,7 +2404,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     );
   }
 
-  AcpNativePreviewSnapshot? _buildNativePreview(
+  AcpNativePreviewSnapshot _buildNativePreview(
     List<ui.AcpTimelineEntry> entries,
     AcpStatusDisplay activity,
   ) {
@@ -2458,7 +2482,20 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       }
       if (lines.length >= 6) break;
     }
-    if (lines.isEmpty && activity.isReady) return null;
+    // An empty chat is still the selected window. Never substitute another
+    // conversation's output or the terminal that is paused underneath.
+    if (lines.isEmpty) {
+      add(
+        AcpNativePreviewLine(
+          kind: AcpNativePreviewKind.status,
+          text:
+              activity.label == 'ready' &&
+                  entries.every((entry) => entry is ui.AcpUsageEntry)
+              ? 'No messages yet'
+              : activity.label,
+        ),
+      );
+    }
     return AcpNativePreviewSnapshot(
       lines: lines,
       progressFraction: activity.progressFraction,

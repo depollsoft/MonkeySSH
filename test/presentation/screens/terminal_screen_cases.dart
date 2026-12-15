@@ -13634,6 +13634,83 @@ void registerTerminalScreenTests({required int partIndex}) {
         },
       );
 
+      for (final slowWatch in [false, true]) {
+        testWidgets(
+          'fresh MonkeyMux shell appears on ${slowWatch ? "watch timeout" : "first terminal snapshot"}',
+          (tester) async {
+            session = SshSession(
+              connectionId: session.connectionId,
+              hostId: host.id,
+              client: sshClient,
+              config: session.config,
+            );
+            when(() => sshClient.execute(any(), pty: _interactivePty()))
+                .thenAnswer((_) async => shellChannel);
+            host = _buildHost(
+              id: host.id,
+              tmuxSessionName: 'work',
+              remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+            );
+            final installer = _MockMonkeyMuxInstallerService();
+            when(
+              () => installer.ensureInstalled(
+                session,
+                priority: any(named: 'priority'),
+                confirmInstall: any(named: 'confirmInstall'),
+                reuseInstallation: any(named: 'reuseInstallation'),
+              ),
+            ).thenAnswer(
+              (_) async => const MonkeyMuxInstallation(
+                executablePath: '/tmp/monkeymux',
+                platform: 'darwin-arm64',
+                version: '0.1.279',
+              ),
+            );
+            final service = _MockMonkeyMuxService();
+            final fixture =
+                createMuxFixture(_MockTmuxService(), service, 'work')
+                  ..stubPrefetch()
+                  ..stubForegroundClient()
+                  ..stubWindowEvents()
+                  ..stubPaneContext()
+                  ..stubThemeRefresh();
+            final firstList = Completer<List<TmuxWindow>>();
+            when(
+              () => service.listWindows(
+                session,
+                'work',
+                extraFlags: any(named: 'extraFlags'),
+              ),
+            ).thenAnswer((_) => firstList.future);
+            await fixture.pump(
+              tester,
+              overrides: [
+                monkeyMuxInstallerServiceProvider.overrideWithValue(installer),
+              ],
+            );
+            for (var frame = 0; frame < 6; frame++) {
+              await tester.pump(const Duration(milliseconds: 16));
+            }
+            expect(
+              find.byKey(const ValueKey('tmux-handle-bar')),
+              findsOneWidget,
+            );
+            expect(find.byType(MonkeyTerminalView), findsNothing);
+            if (slowWatch) {
+              await tester.pump(const Duration(milliseconds: 400));
+              expect(find.byType(MonkeyTerminalView), findsOneWidget);
+            }
+            firstList.complete(const [
+              TmuxWindow(index: 0, id: '@1', name: 'shell', isActive: true),
+            ]);
+            await tester.pump();
+            await tester.pump(const Duration(milliseconds: 16));
+            expect(find.byType(MonkeyTerminalView), findsOneWidget);
+            await _settle(tester);
+          },
+        );
+      }
+
       testWidgets(
         'reconnect automatically restores the active custom Any agent native chat',
         (tester) async {
@@ -13703,6 +13780,14 @@ void registerTerminalScreenTests({required int partIndex}) {
             config: session.config,
           );
 
+          // Exercise a fresh shell, not the preallocated terminal normally
+          // used by this fixture to test reopening an existing connection.
+          session = SshSession(
+            connectionId: session.connectionId,
+            hostId: host.id,
+            client: sshClient,
+            config: session.config,
+          );
           final activeSessions = _TestActiveSessionsNotifier(
             session,
             reconnectSession: reconnectSession,
@@ -13728,6 +13813,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           when(() => tmuxService.clearCache(any())).thenAnswer((_) async {});
           when(() => monkeyMuxService.clearCache(any()))
               .thenAnswer((_) async {});
+          final firstList = Completer<List<TmuxWindow>>();
           for (final testSession in <SshSession>[session, reconnectSession]) {
             when(
               () => monkeyMuxInstallerService.ensureInstalled(
@@ -13749,8 +13835,12 @@ void registerTerminalScreenTests({required int partIndex}) {
                 'work',
               ),
             ).thenAnswer((_) async => true);
-            when(() => monkeyMuxService.listWindows(testSession, 'work'))
-                .thenAnswer((_) async => windows);
+            when(
+              () => monkeyMuxService.listWindows(testSession, 'work'),
+            ).thenAnswer(
+              (_) async =>
+                  identical(testSession, session) ? firstList.future : windows,
+            );
             when(() => monkeyMuxService.watchWindowChanges(testSession, 'work'))
                 .thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
             when(
@@ -13779,12 +13869,44 @@ void registerTerminalScreenTests({required int partIndex}) {
               ),
             ],
           );
+          // The shell can open several frames before the active window
+          // arrives. A native workspace should never flash a terminal.
+          for (var frame = 0; frame < 10; frame++) {
+            await tester.pump(const Duration(milliseconds: 16));
+            expect(
+              find.byType(MonkeyTerminalView),
+              findsNothing,
+              reason: 'frame $frame before the first window snapshot',
+            );
+          }
+          expect(find.byKey(const ValueKey('tmux-handle-bar')), findsOneWidget);
+          firstList.complete(windows);
+          for (var frame = 0; frame < 8; frame++) {
+            await tester.pump(const Duration(milliseconds: 16));
+            expect(
+              find.byType(MonkeyTerminalView),
+              findsNothing,
+              reason: 'frame $frame restoring native chat',
+            );
+          }
           await _settle(tester);
 
           expect(find.byType(AgentChatScreen), findsOneWidget);
           expect(find.byKey(const ValueKey('tmux-handle-bar')), findsOneWidget);
           expect(acpManager.reconnects, isNotEmpty);
           expect(acpManager.reconnects.single.bridgeId, bridgeId);
+
+          expect(
+            session.activeNativeAcpPreviewSnapshot?.lines.single.text,
+            'No messages yet',
+          );
+          monkeyMuxService.resizeTerminalCalls.clear();
+          await tester.pump(const Duration(milliseconds: 500));
+          await tester.pump(const Duration(milliseconds: 500));
+          expect(
+            monkeyMuxService.resizeTerminalCalls.where((call) => call.redraw),
+            isEmpty,
+          );
 
           // Disconnect the first SSH connection and mark the tracked ACP
           // session detached (as AcpLifecycleService does on connectionLost).
@@ -18261,9 +18383,19 @@ void registerTerminalScreenTests({required int partIndex}) {
           await tester.pump(const Duration(milliseconds: 100));
           expect(find.text('Live native task'), findsNothing);
           expect(find.text('Renamed native task'), findsOneWidget);
-          // The plan disappeared but the agent is still working. Keep
-          // the labeled status and drop the unmeasured progress bar.
-          expect(expanded, findsNothing);
+          // Without a plan the same running job switches to indeterminate
+          // progress. The bar clears only once work has stopped.
+          expect(
+            tester
+                .widget<LinearProgressIndicator>(
+                  find.descendant(
+                    of: expanded,
+                    matching: find.byType(LinearProgressIndicator),
+                  ),
+                )
+                .value,
+            isNull,
+          );
           expect(
             find.descendant(of: nativeRow, matching: find.text('running')),
             findsOneWidget,

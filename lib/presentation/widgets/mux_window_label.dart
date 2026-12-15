@@ -209,14 +209,16 @@ class MuxWindowLabel extends StatelessWidget {
         return Stack(
           children: [
             Padding(
-              padding: const EdgeInsets.symmetric(vertical: 7),
+              // Keep clearance for the track even when the name wraps.
+              // Reserve it while idle too so the label stays put.
+              padding: const EdgeInsets.only(top: 5, bottom: 9),
               child: line,
             ),
             if (progress != null)
               Positioned(
                 left: 0,
                 right: 0,
-                bottom: 3,
+                bottom: 4,
                 height: 2,
                 child: progress!,
               ),

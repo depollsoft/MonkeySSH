@@ -436,7 +436,12 @@ void registerTmuxWindowNavigatorTests() {
       );
       expect(tester.getSize(title).height, greaterThan(24));
       expect(find.byIcon(Icons.play_arrow), findsOneWidget);
-      expect(find.byType(MuxWindowProgressIndicator), findsNothing);
+      final bar = find.byType(LinearProgressIndicator);
+      expect(tester.widget<LinearProgressIndicator>(bar).value, isNull);
+      expect(
+        tester.getTopLeft(bar).dy,
+        greaterThan(tester.getBottomLeft(title).dy),
+      );
       expect(
         tester.getSize(findTooltip('Close window')).shortestSide,
         greaterThanOrEqualTo(48),
@@ -5199,6 +5204,14 @@ void registerTmuxWindowNavigatorTests() {
           await tester.pump(const Duration(milliseconds: 100));
           expect(find.text('Live panel title'), findsNothing);
           expect(find.text('Synchronized panel title'), findsOneWidget);
+          final progress = find.descendant(
+            of: find.byKey(const ValueKey('native-acp-window-progress-3')),
+            matching: find.byType(LinearProgressIndicator),
+          );
+          expect(
+            tester.widget<LinearProgressIndicator>(progress).value,
+            isNull,
+          );
 
           await tester.tap(find.text('Synchronized panel title'));
           await tester.pumpAndSettle();

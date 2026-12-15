@@ -1053,6 +1053,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   // described the helper upload; the next fresh install is not asked again.
   bool _monkeyMuxInstallPreApproved = false;
   bool _monkeyMuxAttachEstablished = false;
+  Timer? _initialMonkeyMuxWindowWait;
   _PendingMonkeyMuxServerReplacement? _pendingMonkeyMuxServerReplacement;
   MonkeyMuxForcedReloadRequest? _forcedMonkeyMuxReloadRequest;
   Future<void>? _monkeyMuxServerReplacementRecovery;
@@ -4276,6 +4277,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         mounted && identical(session, _activeSession()) && !session.isClosing;
     if (!stillOwnsSession()) return false;
 
+    _clearInitialMonkeyMuxWindowWait();
     final hasExplicitInitialTarget =
         _pendingInitialNativeAcpSessionKey != null ||
         _pendingInitialNativeAcpBridgeId != null ||
@@ -4580,6 +4582,22 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           : 'open_new_restore_override',
     );
     if (!stillOwnsSession()) return false;
+    // A fresh MonkeyMux shell and the active-window report arrive on
+    // separate channels. Leave the connecting view in place until the bar
+    // chooses the initial surface. Do not block forwarding or detection.
+    if (!reusedTerminal &&
+        _isTmuxActive &&
+        _showTmuxBar &&
+        _activeMuxBackend == RemoteMuxBackend.monkeyMux &&
+        _nativeAcpLaunchState == null &&
+        _activeNativeAcpSessionKey == null &&
+        activeTmuxWindow(_currentTmuxWindowsSnapshot ?? const []) == null) {
+      // A slow or unavailable watch must not strand a usable shell.
+      _initialMonkeyMuxWindowWait = Timer(
+        const Duration(milliseconds: 350),
+        () => _revealInitialMonkeyMuxWindow(session),
+      );
+    }
     setState(() {
       _sessionFontSizeOverride = session.terminalFontSize;
       _isConnecting = false;
@@ -4595,12 +4613,36 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     } else {
       _scheduleTerminalSizeRefresh();
     }
+    if (_initialMonkeyMuxWindowWait == null) {
+      _focusOpenedTerminal();
+    }
+    _scheduleAgentUpdateCheck(session, initialCheck: !reusedTerminal);
+    return true;
+  }
+
+  void _focusOpenedTerminal() {
+    if (_activeNativeAcpSessionKey != null || _nativeAcpLaunchState != null) {
+      return;
+    }
     _restoreTerminalFocus(
       forceShowSystemKeyboard: widget.initiallyShowKeyboard,
     );
     _maybePasteStoreDemoImage();
-    _scheduleAgentUpdateCheck(session, initialCheck: !reusedTerminal);
-    return true;
+  }
+
+  void _clearInitialMonkeyMuxWindowWait() {
+    _initialMonkeyMuxWindowWait?.cancel();
+    _initialMonkeyMuxWindowWait = null;
+  }
+
+  void _revealInitialMonkeyMuxWindow(SshSession session) {
+    if (_initialMonkeyMuxWindowWait == null ||
+        !mounted ||
+        _connectionId != session.connectionId) {
+      return;
+    }
+    setState(_clearInitialMonkeyMuxWindowWait);
+    _focusOpenedTerminal();
   }
 
   /// Wire terminal onOutput/onResize callbacks for this screen instance.
@@ -5043,6 +5085,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
     if (_activeMuxBackend != RemoteMuxBackend.monkeyMux &&
         session.remoteMuxBackend != RemoteMuxBackend.monkeyMux) {
+      return;
+    }
+    // Native chats deliberately pause the hidden terminal's parser. Its
+    // empty buffer says nothing about whether a replay reached the screen.
+    if (_activeNativeAcpSessionKey != null || _nativeAcpLaunchState != null) {
       return;
     }
     if (!_monkeyMuxTerminalRendersNothing()) {
@@ -5546,6 +5593,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   }
 
   void _cancelMonkeyMuxRefreshAndResizeState() {
+    _clearInitialMonkeyMuxWindowWait();
     _monkeyMuxRefreshAndResizeGeneration += 1;
     _monkeyMuxWindowRefreshFollowUpTimer?.cancel();
     _monkeyMuxWindowRefreshFollowUpTimer = null;
@@ -9637,6 +9685,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           }
           _syncTerminalProgressFromActiveMonkeyMuxWindow(session, windows);
           _syncActiveNativeAcpMuxWindow(session, windows);
+          if (_initialMonkeyMuxWindowWait != null &&
+              activeTmuxWindow(windows) != null) {
+            _revealInitialMonkeyMuxWindow(session);
+          }
           _preloadNativeAcpMuxWindows(session, windows);
         }
         _publishActiveMuxWindowSnapshot(session, windows);
@@ -16047,7 +16099,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         ? connectionAttempt?.latestMessage ?? _error ?? 'Connection closed'
         : _error;
 
-    if (_isConnecting) {
+    final resolvingWindow =
+        _initialMonkeyMuxWindowWait != null &&
+        _isTmuxActive &&
+        _activeNativeAcpSessionKey == null &&
+        _nativeAcpLaunchState == null &&
+        overlayMessage == null;
+    if (_isConnecting || resolvingWindow) {
       _logAndroidTerminalContentDiagnostics(
         context,
         branch: 'connecting',
@@ -16078,7 +16136,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             ),
             const SizedBox(height: 16),
             TextButton.icon(
-              onPressed: isCancellingConnection
+              onPressed: isCancellingConnection || resolvingWindow
                   ? null
                   : _cancelConnectionAttempt,
               icon: const Icon(Icons.close),

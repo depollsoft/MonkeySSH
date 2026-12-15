@@ -2586,14 +2586,8 @@ String? _nativeWindowDetail(AcpSessionState session, String? folder) {
   return details.isEmpty ? null : details.join(' · ');
 }
 
-// The status already identifies an active job. Reserve a progress bar for
-// measured plan completion. Terminal-provided progress is independent.
-TerminalProgress? _nativeWindowProgress(AcpSessionState session) {
-  final activity = acpSessionActivityDisplay(session);
-  return activity.progressFraction == null
-      ? null
-      : acpActivityTerminalProgress(activity);
-}
+TerminalProgress? _nativeWindowProgress(AcpSessionState session) =>
+    acpActivityTerminalProgress(acpSessionActivityDisplay(session));
 
 /// The identity, activity and text rendered by either expanded window list.
 class MuxWindowPresentation {
@@ -3227,7 +3221,7 @@ class MuxWindowProgressIndicator extends StatelessWidget {
 
     // The expanded bar sits on surfaceContainerHighest itself. A translucent
     // track stays distinct there as well as over the selected window.
-    final track = colorScheme.onSurface.withValues(alpha: .09);
+    final track = colorScheme.onSurface.withValues(alpha: .14);
     final indicator = ExcludeSemantics(
       child: ClipRRect(
         borderRadius: BorderRadius.circular(999),

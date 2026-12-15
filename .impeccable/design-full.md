@@ -381,7 +381,9 @@ A card groups related work on Raised Slate or white with a 1px outline,
   wrap and move the status below it when the column gets too narrow.
   Show the shortest distinct folder names when agent titles collide. Keep
   the provider and path on the agent icon for hover, long press and screen
-  readers. Use the bottom inset for measured progress. In Arrange,
+  readers. Put each window’s progress bar beneath its name. Show the
+  reported percentage when available and animate indeterminate progress.
+  Keep the same row height when the bar clears. In Arrange,
   swap the agent icon for a pin and Close for a drag handle. Preserve the
   title width, status, scroll offset and row height. Give hints the space
   normally occupied by the footer actions.

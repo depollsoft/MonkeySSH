@@ -1576,6 +1576,51 @@ void main() {
       matching: find.byType(EditableText),
     );
 
+    testWidgets(
+      'publishes the same native preview again when setup names the chat',
+      (tester) async {
+        final manager = FakeAcpSessionManager(
+          sessions: [
+            fakeAcpSession(
+              key: setupKey,
+              timeline: fakeAcpTimeline('Same reply'),
+            ),
+          ],
+        );
+        addTearDown(manager.dispose);
+        final keys = <AcpSessionKey>[];
+        await tester.pumpWidget(
+          _wrap(
+            manager,
+            routeKey: setupKey,
+            embedded: true,
+            connectOnMount: false,
+            onNativePreviewChanged: (key, preview) {
+              if (preview?.lines.any((line) => line.text == 'Same reply') ??
+                  false) {
+                keys.add(key);
+              }
+            },
+          ),
+        );
+        await pumpSetup(tester);
+        expect(keys, [setupKey]);
+        manager.emit(
+          AcpSessionManagerState(
+            sessions: [
+              fakeAcpSession(
+                key: namedKey,
+                timeline: fakeAcpTimeline('Same reply'),
+              ),
+            ],
+            selectedKey: namedKey.value,
+          ),
+        );
+        await pumpSetup(tester);
+        expect(keys, [setupKey, namedKey]);
+      },
+    );
+
     testWidgets('queues a prompt and keeps the composer when setup names '
         'the session', (tester) async {
       final manager = FakeAcpSessionManager(
@@ -2295,6 +2340,57 @@ void main() {
     await tester.tap(find.text('YOLO').last);
     await tester.pumpAndSettle();
     expect(manager.autoApprovePermissionSets, [true]);
+  });
+
+  testWidgets('empty native chat has a preview before a quick trip back', (
+    tester,
+  ) async {
+    final manager = FakeAcpSessionManager(sessions: [fakeAcpSession()]);
+    addTearDown(manager.dispose);
+    final snapshots = <AcpNativePreviewSnapshot?>[];
+    await tester.pumpWidget(
+      _wrap(
+        manager,
+        embedded: true,
+        connectOnMount: false,
+        onNativePreviewChanged: (_, snapshot) => snapshots.add(snapshot),
+      ),
+    );
+    await tester.pump();
+    expect(snapshots, hasLength(1));
+    expect(snapshots.single!.lines.single.kind, AcpNativePreviewKind.status);
+    expect(snapshots.single!.lines.single.text, 'No messages yet');
+    manager.emit(
+      AcpSessionManagerState(
+        sessions: [fakeAcpSession(timeline: fakeAcpTimeline('First reply'))],
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(snapshots.last!.lines.last.text, 'First reply');
+    expect(snapshots.last!.lines.length, 1);
+  });
+
+  testWidgets('a working agent with no transcript names its activity', (
+    tester,
+  ) async {
+    final manager = FakeAcpSessionManager(
+      sessions: [fakeAcpSession(promptStatus: AcpPromptStatus.streaming)],
+    );
+    addTearDown(manager.dispose);
+    final snapshots = <AcpNativePreviewSnapshot?>[];
+    await tester.pumpWidget(
+      _wrap(
+        manager,
+        embedded: true,
+        connectOnMount: false,
+        onNativePreviewChanged: (_, snapshot) => snapshots.add(snapshot),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(snapshots.last!.indeterminate, isTrue);
+    expect(snapshots.last!.lines.single.text, 'working');
   });
 
   testWidgets('publishes a throttled native connection preview', (

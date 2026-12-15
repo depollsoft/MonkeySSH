@@ -581,8 +581,7 @@ void registerWidgetHomeScreenAttentionTests() {
             of: home(1),
             matching: find.byType(MuxWindowProgressIndicator),
           ),
-          findsNothing,
-          reason: 'The running badge already indicates indeterminate activity.',
+          findsOneWidget,
         );
         expect(
           find.descendant(of: home(1), matching: find.text('running')),

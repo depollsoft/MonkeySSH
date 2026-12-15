@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 
+import 'package:flutter/rendering.dart' show OverflowBoxFit;
 import 'package:material_ui/material_ui.dart';
 import 'package:xterm/xterm.dart' hide TerminalThemes;
 
@@ -55,6 +56,11 @@ const _stackPreviewTitleGap = 3.0;
 const _stackPreviewMetadataGap = 3.0;
 const _stackPreviewTextTopInset = 3.0;
 const _stackPreviewMinCardHeight = 72.0;
+const _nativeFontSize = 9.5;
+const _nativeLineHeight = 1.18;
+const _nativeMaxLines = 2;
+const _nativeIconSize = 11.0;
+const _nativeRowGap = 3.0;
 
 /// Resolves the terminal theme that should be reflected in a preview chip.
 ///
@@ -690,64 +696,72 @@ class _NativeAcpConnectionPreview extends StatelessWidget {
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        ClipRect(
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.end,
-            children: [
-              for (final line in snapshot.lines)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 3),
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Icon(
-                        switch (line.kind) {
-                          AcpNativePreviewKind.user => Icons.person_outline,
-                          AcpNativePreviewKind.agent =>
-                            Icons.smart_toy_outlined,
-                          AcpNativePreviewKind.tool => Icons.terminal,
-                          AcpNativePreviewKind.status => Icons.info_outline,
-                        },
-                        size: 11,
-                        color: switch (line.kind) {
-                          AcpNativePreviewKind.user => scheme.primary,
-                          AcpNativePreviewKind.agent => scheme.onSurface,
-                          AcpNativePreviewKind.tool => scheme.tertiary,
-                          AcpNativePreviewKind.status =>
-                            scheme.onSurfaceVariant,
-                        },
-                      ),
-                      const SizedBox(width: 5),
-                      Expanded(
-                        child: Text(
-                          line.text,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: FluttyTheme.monoStyle.copyWith(
-                            fontSize: 9.5,
-                            height: 1.18,
-                            color: scheme.onSurface,
-                            fontWeight: line.kind == AcpNativePreviewKind.user
-                                ? FontWeight.w600
-                                : FontWeight.w400,
+        Flexible(
+          child: ClipRect(
+            child: OverflowBox(
+              alignment: Alignment.bottomLeft,
+              maxHeight: double.infinity,
+              fit: OverflowBoxFit.deferToChild,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  for (final line in snapshot.lines)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: _nativeRowGap),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Icon(
+                            switch (line.kind) {
+                              AcpNativePreviewKind.user => Icons.person_outline,
+                              AcpNativePreviewKind.agent =>
+                                Icons.smart_toy_outlined,
+                              AcpNativePreviewKind.tool => Icons.terminal,
+                              AcpNativePreviewKind.status => Icons.info_outline,
+                            },
+                            size: _nativeIconSize,
+                            color: switch (line.kind) {
+                              AcpNativePreviewKind.user => scheme.primary,
+                              AcpNativePreviewKind.agent => scheme.onSurface,
+                              AcpNativePreviewKind.tool => scheme.tertiary,
+                              AcpNativePreviewKind.status =>
+                                scheme.onSurfaceVariant,
+                            },
                           ),
-                        ),
-                      ),
-                      if (line.active)
-                        Padding(
-                          padding: const EdgeInsets.only(left: 4, top: 3),
-                          child: SizedBox.square(
-                            dimension: 7,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 1.2,
-                              color: scheme.primary,
+                          const SizedBox(width: 5),
+                          Expanded(
+                            child: Text(
+                              line.text,
+                              maxLines: _nativeMaxLines,
+                              overflow: TextOverflow.ellipsis,
+                              style: FluttyTheme.monoStyle.copyWith(
+                                fontSize: _nativeFontSize,
+                                height: _nativeLineHeight,
+                                color: scheme.onSurface,
+                                fontWeight:
+                                    line.kind == AcpNativePreviewKind.user
+                                    ? FontWeight.w600
+                                    : FontWeight.w400,
+                              ),
                             ),
                           ),
-                        ),
-                    ],
-                  ),
-                ),
-            ],
+                          if (line.active)
+                            Padding(
+                              padding: const EdgeInsets.only(left: 4, top: 3),
+                              child: SizedBox.square(
+                                dimension: 7,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 1.2,
+                                  color: scheme.primary,
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                ],
+              ),
+            ),
           ),
         ),
         if (snapshot.indeterminate || snapshot.progressFraction != null) ...[
@@ -846,8 +860,30 @@ _StackCardLayout _measureStackPreviewCard({
     cardWidth - _stackPreviewCardHorizontalPadding,
   );
 
-  if (entry.nativeAcpPreviewSnapshot != null) {
-    return (height: maxHeight, styledMeasurement: null);
+  final native = entry.nativeAcpPreviewSnapshot;
+  if (native != null) {
+    // Reserve both lines per entry and the progress track. Wrapping a
+    // streaming reply or toggling progress must not move the windows below.
+    final rowHeight =
+        math.max(
+          _nativeIconSize,
+          textScaler.scale(_nativeFontSize) *
+              _nativeLineHeight *
+              _nativeMaxLines,
+        ) +
+        _nativeRowGap;
+    final height =
+        chromeHeight +
+        _stackPreviewTextTopInset +
+        native.lines.length * rowHeight +
+        6;
+    return (
+      height: height.ceilToDouble().clamp(
+        _stackPreviewMinCardHeight,
+        maxHeight,
+      ),
+      styledMeasurement: null,
+    );
   }
 
   final styledSnapshot = entry.previewSnapshot;
