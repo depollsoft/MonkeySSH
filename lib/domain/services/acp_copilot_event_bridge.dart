@@ -1,9 +1,9 @@
 /// Copilot CLI `github.com/copilot/sessionEvent` extension bridge.
 ///
-/// Opts into Copilot's 9 session events during `initialize`, correlates
+/// Opts into Copilot's session events during `initialize`, correlates
 /// subagent deltas and tool calls onto synthetic `copilot-task:<toolCallId>`
 /// child sessions, enriches flattened search/MCP tool calls, synthesizes
-/// `compaction_update` records, and forwards foreground turn signals.
+/// `compaction_update` records, and forwards foreground turn and routing signals.
 ///
 /// Provider-supplied payloads may contain user/code text and are never logged.
 library;
@@ -28,7 +28,7 @@ const String kAcpCopilotSessionEventMethod = 'github.com/copilot/sessionEvent';
 /// Prefix for synthetic child sessions representing Copilot subagent tasks.
 const String kAcpCopilotTaskSessionPrefix = 'copilot-task:';
 
-/// The 9 Copilot session events requested via `clientCapabilities._meta`.
+/// Copilot session events requested via `clientCapabilities._meta`.
 const List<String> kAcpCopilotSubscribedEvents = <String>[
   'subagent.started',
   'subagent.completed',
@@ -36,6 +36,9 @@ const List<String> kAcpCopilotSubscribedEvents = <String>[
   'assistant.message_delta',
   'assistant.reasoning_delta',
   'session.compaction_complete',
+  'session.auto_mode_resolved',
+  'session.fusion_resolved',
+  'assistant.fusion_phase_started',
   'assistant.turn_start',
   'assistant.idle',
   'tool.execution_start',
@@ -85,6 +88,7 @@ final class AcpCopilotEventResult {
     this.endedChildSessionIds = const <String>[],
     this.foregroundSessionId,
     this.foregroundSignal,
+    this.fusionModelId,
   });
 
   /// Empty result when an event only updated internal correlation state or
@@ -99,11 +103,14 @@ final class AcpCopilotEventResult {
   /// this event so callers can drop any per-session tracker state for them.
   final List<String> endedChildSessionIds;
 
-  /// Root session id associated with [foregroundSignal], when present.
+  /// Root session id associated with [foregroundSignal] or [fusionModelId].
   final String? foregroundSessionId;
 
   /// Foreground turn liveness signal, when present.
   final AcpCopilotForegroundSignal? foregroundSignal;
+
+  /// Concrete model chosen for the foreground Fusion turn or phase.
+  final String? fusionModelId;
 }
 
 final class _PendingCopilotDelta {
@@ -250,6 +257,31 @@ final class AcpCopilotEventBridge {
           agentId: agentId,
           data: data,
           isReplay: notification.isReplay,
+        );
+      case 'session.auto_mode_resolved':
+      case 'session.fusion_resolved':
+      case 'assistant.fusion_phase_started':
+        if (notification.isReplay ||
+            params['agentId'] != null ||
+            data['parentToolCallId'] != null) {
+          return AcpCopilotEventResult.empty;
+        }
+        // A route also lists possible fallback and follow-up models. Only
+        // report the primary pick and phases that actually start.
+        final field = switch (type) {
+          'session.auto_mode_resolved' => 'chosenModel',
+          'session.fusion_resolved' => 'primaryModel',
+          _ => 'model',
+        };
+        final model = AcpJson.identifier(data, field)?.trim();
+        if (model == null ||
+            model.isEmpty ||
+            model.contains(RegExp(r'[\x00-\x1f\x7f]'))) {
+          return AcpCopilotEventResult.empty;
+        }
+        return AcpCopilotEventResult(
+          foregroundSessionId: sessionId,
+          fusionModelId: model,
         );
       case 'assistant.turn_start':
       case 'assistant.idle':

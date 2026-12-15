@@ -634,6 +634,26 @@ void registerAcpTimelineMapperTests() {
       expect(usage.modelLabel, 'Copilot Fusion');
     });
 
+    test('usage shows the model Fusion picked for the current turn', () {
+      final entries = mapAcpSessionTimeline(
+        _state(
+          timeline: AcpTimeline(),
+          providerId: AcpBuiltinProviderIds.copilotCli,
+          usage: const AcpUsageUpdate(used: 50000, size: 200000),
+          activeModel: const AcpActiveModel(
+            id: 'auto',
+            label: 'Copilot Fusion',
+            routedModel: (id: 'gpt-6-luna', label: 'GPT-6 Luna'),
+          ),
+        ),
+      );
+
+      expect(
+        entries.whereType<p.AcpUsageEntry>().single.usage.modelLabel,
+        'GPT-6 Luna',
+      );
+    });
+
     test('formats Any-agent active agent and model onto AcpUsage', () {
       final entries = mapAcpSessionTimeline(
         _state(

@@ -3098,6 +3098,39 @@ void main() {
     );
   }
 
+  testWidgets('Copilot offers Fusion once when Auto is repeated', (
+    tester,
+  ) async {
+    final manager = FakeAcpSessionManager(
+      sessions: [
+        fakeAcpSession(
+          configOptions: const [
+            AcpSelectConfigOption(
+              id: 'model',
+              name: 'Model',
+              category: 'model',
+              currentValue: 'sonnet',
+              options: [
+                AcpConfigValue(value: 'auto', name: 'Auto'),
+                AcpConfigValue(value: 'auto', name: 'Copilot Fusion'),
+                AcpConfigValue(value: 'sonnet', name: 'Sonnet'),
+              ],
+            ),
+          ],
+        ),
+      ],
+    );
+    await tester.pumpWidget(_wrap(manager));
+    await tester.pumpAndSettle();
+    await _openComposer(tester);
+    await tester.tap(findTooltip('Change model'));
+    await tester.pumpAndSettle();
+    expect(find.text('Copilot Fusion'), findsOneWidget);
+    await tester.tap(find.text('Copilot Fusion'));
+    await tester.pumpAndSettle();
+    expect(manager.configOptionSets, [('model', 'auto')]);
+  });
+
   testWidgets('Copilot Fusion tier is set with the model command', (
     tester,
   ) async {

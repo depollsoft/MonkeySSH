@@ -10121,9 +10121,14 @@ class _SessionController {
           _onSessionUpdate(synthesized);
         }
       }
-      if (result.foregroundSignal != null &&
-          result.foregroundSessionId == _key.acpSessionId &&
-          !_isActivelyLoadingSession) {
+      if (result.foregroundSessionId != _key.acpSessionId ||
+          _isActivelyLoadingSession) {
+        return;
+      }
+      if (result.fusionModelId case final modelId?) {
+        _onCopilotFusionModel(modelId);
+      }
+      if (result.foregroundSignal != null) {
         final hadTurn = _backgroundWork.state.agentTurn;
         if (_backgroundWork.observeForegroundSignal(
           running:
@@ -10143,6 +10148,45 @@ class _SessionController {
     if (notification.method == '_session/retrying') {
       _onSessionRetryingNotification(notification);
     }
+  }
+
+  void _onCopilotFusionModel(String modelId) {
+    // Resolution can precede assistant.turn_start. The prompt is already
+    // open then, while a late event after completion belongs to no live turn.
+    if (!_isPromptOpen && !_backgroundWork.state.agentTurn) return;
+    _applyReceivedSessionUpdates();
+    final active = _state.activeModel;
+    // Fusion can publish the same pick in both resolution events and again
+    // at phase start. _beginTurnModel clears the pick on the next prompt.
+    if (active == null ||
+        active.id != kAcpCopilotFusionModelId ||
+        modelId == active.id ||
+        active.routedModel?.id == modelId) {
+      return;
+    }
+    final model = resolveAcpSessionModel(
+      providerId: _key.providerId,
+      configOptions: _state.configOptions,
+      modelState: _state.modelState,
+      overrideModelId: modelId,
+    );
+    final label = model?.label ?? modelId;
+    _timelineBuilder.appendModelChange(
+      previousModelLabel: kAcpCopilotFusionLabel,
+      previousModelId: active.id,
+      modelLabel: label,
+      modelId: modelId,
+    );
+    _update(
+      (s) => s.copyWith(
+        activeModel: AcpActiveModel(
+          id: active.id,
+          label: active.label,
+          routedModel: (id: modelId, label: label),
+        ),
+        timeline: _timelineBuilder.snapshot(),
+      ),
+    );
   }
 
   void _onSessionRetryingNotification(AcpExtensionNotification notification) {
