@@ -12,7 +12,8 @@ to the same item. **Discard** removes it. Demo hosts are excluded.
 Choose an active or recent agent, or start a new session. Host preset
 prompts are skipped when starting a session from a share. A terminal opened
 for sharing skips host startup commands and holds automatic port forwarding.
-If the encoded draft would be too large, the share stays available.
+The picker keeps videos and files that exceed the combined draft budget
+available for **Upload file with SFTP**. Choose the host and folder yourself.
 For a new chat, wait for the agent to assign its session ID. If the chat
 becomes unavailable, use **Choose agent** to select a different destination.
 **Add to draft** appends to the existing composer. Review it and tap **Send**

@@ -761,37 +761,55 @@ class AcpComposerController extends ChangeNotifier {
           used + file.bytes.length > limits.maxTotalBytes) {
         return 'Remove an attachment to make room.';
       }
-      final problem = switch (_preparationService.embedFailure(
-        file,
-        promptCapabilities,
-      )) {
-        null => null,
-        AcpAttachmentFailure.invalidUtf8 =>
-          'This file isn’t UTF-8. Upload it with SFTP.',
-        _ => 'This agent can’t embed the file. Choose another agent or SFTP.',
-      };
-      if (problem != null) return problem;
     }
-    // Include framing, escaped text, file metadata and base64 expansion before
-    // consuming the share. Local streams stay unopened until Send.
-    var bytes =
-        4096 +
-        utf8.encode(jsonEncode(_text)).length +
-        utf8.encode(jsonEncode(text)).length;
+    // Send reserves the complete prompt text first. Include the separator
+    // and literal prefix that will actually be added to this draft.
+    final prompt = _textWithShare(text).trim();
+    var remaining =
+        limits.effectiveMaxTotalEmbeddedBytes - utf8.encode(prompt).length;
+    var frameBytes = 4096 + utf8.encode(jsonEncode(prompt)).length;
+    const tooLarge =
+        'This draft would be too large to send. Shorten it or remove an attachment.';
+    if (remaining < 0) return tooLarge;
     for (final candidate in [
       for (final item in _attachments) item.candidate,
       ?file,
     ]) {
-      final size = _preparationService.inlinePayloadBytes(
-        candidate,
-        promptCapabilities,
-      );
-      if (size < 0) return 'Remove the unreadable attachment first.';
-      bytes += 1024 + size;
+      try {
+        final size = _preparationService.inlinePayloadBytes(
+          candidate,
+          promptCapabilities,
+          remainingEmbeddedWireBytes: remaining,
+        );
+        remaining -= size.embeddedWireBytes;
+        frameBytes += 1024 + size.frameBytes;
+        if (frameBytes > acpPromptQueueMaxBytes) return tooLarge;
+      } on AcpAttachmentException catch (error) {
+        if (error.failure == AcpAttachmentFailure.inlineSizeLimit) {
+          return tooLarge;
+        }
+        if (candidate != file) {
+          return 'Check the existing attachments before adding this share.';
+        }
+        return switch (error.failure) {
+          AcpAttachmentFailure.invalidUtf8 =>
+            'This file isn’t UTF-8. Upload it with SFTP.',
+          AcpAttachmentFailure.unsupportedCapability => error.message,
+          _ => 'This file can’t be added. Choose another destination.',
+        };
+      }
     }
-    return bytes > acpPromptQueueMaxBytes
-        ? 'This draft would be too large to send. Shorten it or remove an attachment.'
-        : null;
+    return null;
+  }
+
+  String _textWithShare(String text) {
+    if (text.isEmpty) return _text;
+    final separator = _text.isEmpty ? '' : '\n\n';
+    final literal =
+        _text.trim().isEmpty &&
+        (text.startsWith('!') || text.trimLeft().startsWith('/'));
+    final addition = literal ? 'Shared text\n$text' : text;
+    return '$_text$separator$addition';
   }
 
   /// Appends an external share verbatim, keeping it out of shell and slash
@@ -799,14 +817,7 @@ class AcpComposerController extends ChangeNotifier {
   bool appendShare(String text, AcpMemoryAttachmentCandidate? file) {
     if (sharedDraftProblem(file, text: text) != null) return false;
     if (file != null && !addAttachment(file)) return false;
-    if (text.isNotEmpty) {
-      final separator = _text.isEmpty ? '' : '\n\n';
-      final literal =
-          _text.trim().isEmpty &&
-          (text.startsWith('!') || text.trimLeft().startsWith('/'));
-      final addition = literal ? 'Shared text\n$text' : text;
-      setText('$_text$separator$addition');
-    }
+    if (text.isNotEmpty) setText(_textWithShare(text));
     return true;
   }
 
@@ -861,7 +872,7 @@ class AcpComposerController extends ChangeNotifier {
   bool addPastedText(String text) {
     if (!isEditable || text.isEmpty) return false;
     final bytes = Uint8List.fromList(utf8.encode(text));
-    if (bytes.length > limits.maxEmbeddedBytes) {
+    if (bytes.length > limits.maxFileBytes) {
       _setError(
         const AcpComposerError(
           AcpComposerErrorKind.attachment,

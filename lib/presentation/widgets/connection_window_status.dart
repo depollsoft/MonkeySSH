@@ -450,19 +450,21 @@ ConnectionWindowStatus connectionWindowStatus(
           semanticsLabel: '$kind idle, reported',
         );
       case NativeTurnState.unknown:
-        final display = switch (session?.status) {
+        final display = switch (session) {
           null => const AcpStatusDisplay(
             label: 'native',
             icon: Icons.smart_toy_outlined,
             tone: AcpStatusTone.neutral,
           ),
           // Not the turn's "idle": nothing has attached to the bridge yet.
-          AcpConnectionStatus.idle => const AcpStatusDisplay(
-            label: 'starting',
-            icon: Icons.sync,
-            tone: AcpStatusTone.neutral,
-          ),
-          final AcpConnectionStatus status => acpStatusDisplay(status),
+          AcpSessionState(status: AcpConnectionStatus.idle) =>
+            const AcpStatusDisplay(
+              label: 'starting',
+              icon: Icons.sync,
+              tone: AcpStatusTone.neutral,
+            ),
+          AcpSessionState(restoringSession: true) => acpResumingDisplay,
+          AcpSessionState(:final status) => acpStatusDisplay(status),
         };
         return ConnectionWindowStatus(
           label: display.label,

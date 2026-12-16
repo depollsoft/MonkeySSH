@@ -145,6 +145,179 @@ void main() {
       },
     );
 
+    test('combined base64 bytes keep an oversized incoming blob pending', () {
+      final manager = FakeAcpSessionManager();
+      addTearDown(manager.dispose);
+      final composer = AcpComposerController(
+        manager: manager,
+        sessionKey: fakeAcpKey(),
+        initialSession: fakeAcpSession(
+          capabilities: const AcpAgentCapabilities(
+            prompt: AcpPromptCapabilities(embeddedContext: true),
+          ),
+        ),
+        uploaderBuilder: () => fail('Share admission must never upload'),
+      )..setText('Existing draft');
+      addTearDown(composer.dispose);
+      AcpMemoryAttachmentCandidate blob(String name) =>
+          AcpMemoryAttachmentCandidate(
+            name: name,
+            bytes: Uint8List(400 * 1024),
+          );
+      final first = blob('first.bin');
+      final second = blob('second.bin');
+      // The raw pair fits 900 KiB. Its two base64 resources do not.
+      expect(composer.addAttachment(first), isTrue);
+      expect(composer.sharedDraftProblem(second), contains('too large'));
+      expect(composer.appendShare('new caption', second), isFalse);
+      expect(composer.text, 'Existing draft');
+      expect(composer.attachments.single.candidate, same(first));
+      expect(
+        composer.attachments.single.fallback,
+        AcpAttachmentFallback.reject,
+      );
+      expect(manager.sentPrompts, isEmpty);
+    });
+
+    test('share preflight reserves UTF-8 text and paste chips but not native images or remote links', () async {
+      final manager = FakeAcpSessionManager();
+      addTearDown(manager.dispose);
+      final composer = AcpComposerController(
+        manager: manager,
+        sessionKey: fakeAcpKey(),
+        preparationService: const AcpAttachmentPreparationService(
+          limits: AcpAttachmentLimits(maxTotalEmbeddedBytes: 14),
+        ),
+        initialSession: fakeAcpSession(
+          capabilities: const AcpAgentCapabilities(
+            prompt: AcpPromptCapabilities(image: true, embeddedContext: true),
+          ),
+        ),
+      )..setText('a');
+      addTearDown(composer.dispose);
+      expect(composer.addPastedText('b'), isTrue);
+      expect(
+        composer.addAttachment(
+          AcpAttachmentCandidate.memory(
+            name: 'image.png',
+            bytes: Uint8List(100),
+          ),
+        ),
+        isTrue,
+      );
+      expect(
+        composer.addAttachment(
+          const AcpRemoteFileAttachmentCandidate(
+            name: 'readme.txt',
+            remotePath: '/docs/readme.txt',
+            sizeBytes: 100,
+          ),
+        ),
+        isTrue,
+      );
+      final file = AcpMemoryAttachmentCandidate(
+        name: 'report.bin',
+        bytes: Uint8List(4),
+      );
+      // 'a\n\né' is 5 UTF-8 bytes, the paste is 1 and the blob is 8 on the wire.
+      expect(composer.appendShare('é!', file), isFalse);
+      expect(composer.text, 'a');
+      expect(composer.attachments, hasLength(3));
+      expect(composer.appendShare('é', file), isTrue);
+      expect(composer.appendShare('more', null), isFalse);
+      expect(composer.text, 'a\n\né');
+      expect(manager.sentPrompts, isEmpty);
+      // Edits made after admission must still pass Send's live budget.
+      composer.setText('a\n\né!');
+      expect(await composer.send(), isFalse);
+      expect(
+        composer.error?.attachmentFailure,
+        AcpAttachmentFailure.inlineSizeLimit,
+      );
+      expect(composer.attachments.last.fallback, AcpAttachmentFallback.reject);
+      expect(manager.sentPrompts, isEmpty);
+      composer.setText('a\n\né');
+      expect(await composer.send(), isTrue);
+      final blocks = manager.sentPrompts.single;
+      expect((blocks.first as AcpTextContent).text, 'a\n\né');
+      expect((blocks[1] as AcpTextContent).text, 'b');
+      expect(blocks[2], isA<AcpImageContent>());
+      expect(blocks[3], isA<AcpResourceLinkContent>());
+      expect(blocks.last, isA<AcpResourceContent>());
+    });
+
+    test('share preflight counts an existing local file without reading its stream', () {
+      final manager = FakeAcpSessionManager();
+      addTearDown(manager.dispose);
+      final composer = AcpComposerController(
+        manager: manager,
+        sessionKey: fakeAcpKey(),
+        initialSession: fakeAcpSession(
+          capabilities: const AcpAgentCapabilities(
+            prompt: AcpPromptCapabilities(embeddedContext: true),
+          ),
+        ),
+      );
+      addTearDown(composer.dispose);
+      final local = AcpAttachmentCandidate.localFile(
+        name: 'existing.txt',
+        sizeBytes: 700 * 1024,
+        openRead: () => fail('Only Send may read local files'),
+      );
+      expect(composer.addAttachment(local), isTrue);
+      final file = AcpMemoryAttachmentCandidate(
+        name: 'incoming.txt',
+        bytes: Uint8List(210 * 1024),
+      );
+      expect(composer.appendShare('', file), isFalse);
+      expect(composer.attachments.single.candidate, same(local));
+      expect(manager.sentPrompts, isEmpty);
+    });
+
+    test(
+      'video remains outside the draft even when EBML is sniffed as audio',
+      () {
+        final manager = FakeAcpSessionManager();
+        addTearDown(manager.dispose);
+        final composer = AcpComposerController(
+          manager: manager,
+          sessionKey: fakeAcpKey(),
+          initialSession: fakeAcpSession(
+            capabilities: const AcpAgentCapabilities(
+              prompt: AcpPromptCapabilities(audio: true, embeddedContext: true),
+            ),
+          ),
+          uploaderBuilder: () => fail('Uploading requires a separate choice'),
+        )..setText('Keep me');
+        addTearDown(composer.dispose);
+        for (final name in ['movie.webm', 'recording.mkv', 'attachment']) {
+          final file = IncomingShare.decode({
+            'name': name,
+            'mime': 'video/webm',
+            'bytes': Uint8List.fromList([
+              0x1A,
+              0x45,
+              0xDF,
+              0xA3,
+              0x9F,
+              0x42,
+              0x86,
+              0x81,
+            ]),
+          }).attachment!;
+          expect(
+            composer.sharedDraftProblem(file),
+            contains('SFTP'),
+            reason: name,
+          );
+          expect(composer.appendShare('caption', file), isFalse);
+          expect(composer.attachments, isEmpty);
+          expect(composer.text, 'Keep me');
+          expect(manager.sentPrompts, isEmpty);
+        }
+      },
+    );
+
     test('encoded prompt budget keeps the second shared image pending', () {
       final manager = FakeAcpSessionManager();
       addTearDown(manager.dispose);

@@ -45,17 +45,18 @@ final class IncomingShare {
             .hasMatch(name)) {
       throw const FormatException('Invalid shared file');
     }
-    final supplied = (payload['mime'] as String? ?? '').toLowerCase();
+    final supplied = (payload['mime'] as String? ?? '').trim().toLowerCase();
     // Never let a sender turn arbitrary bytes into a composer paste chip.
-    final mime =
-        lookupMimeType(name, headerBytes: bytes) ??
-        (supplied != kAcpPastedTextMimeType &&
-                supplied.length <=
-                    const AcpAttachmentLimits().maxMimeTypeBytes &&
-                RegExp(r'^[a-z0-9!#$&^_.+-]+/[a-z0-9!#$&^_.+-]+$')
-                    .hasMatch(supplied)
-            ? supplied
-            : 'application/octet-stream');
+    final validMime =
+        supplied != kAcpPastedTextMimeType &&
+        supplied.length <= const AcpAttachmentLimits().maxMimeTypeBytes &&
+        RegExp(r'^[a-z0-9!#$&^_.+-]+/[a-z0-9!#$&^_.+-]+$').hasMatch(supplied);
+    // An EBML header alone can look like audio. Keep a sender's video
+    // classification even if the provider supplied no file extension.
+    final mime = supplied.startsWith('video/')
+        ? (validMime ? supplied : 'video/unknown')
+        : lookupMimeType(name, headerBytes: bytes) ??
+              (validMime ? supplied : 'application/octet-stream');
     return IncomingShare._(
       text,
       AcpMemoryAttachmentCandidate(name: name, bytes: bytes, mimeType: mime),

@@ -131,6 +131,7 @@ final class SftpAcpAttachmentUploader implements AcpAttachmentUploader {
   SftpAcpAttachmentUploader({
     required this.sftp,
     this.remoteFileService = const RemoteFileService(),
+    this.remoteIsWindows = false,
     DiagnosticsLogger? diagnostics,
     DateTime Function()? now,
     String Function()? uniqueId,
@@ -143,6 +144,10 @@ final class SftpAcpAttachmentUploader implements AcpAttachmentUploader {
 
   /// Shared remote-file operations.
   final RemoteFileService remoteFileService;
+
+  /// Whether the target SSH host runs Windows OpenSSH, where POSIX `setStat`
+  /// permission bits must be skipped.
+  final bool remoteIsWindows;
 
   final DiagnosticsLogger _diagnostics;
   final DateTime Function() _now;
@@ -169,6 +174,8 @@ final class SftpAcpAttachmentUploader implements AcpAttachmentUploader {
         sftp,
       );
       cancellationToken._throwIfCancelled();
+      final isWindows = remoteIsWindows || _isWindowsSftpPath(homeDirectory);
+      final directoryMode = isWindows ? null : remoteUploadDirectoryMode;
       final parentDirectory = buildRemoteClipboardUploadParentDirectory(
         homeDirectory,
       );
@@ -178,12 +185,12 @@ final class SftpAcpAttachmentUploader implements AcpAttachmentUploader {
       await remoteFileService.ensureDirectoryExists(
         sftp,
         parentDirectory,
-        mode: remoteUploadDirectoryMode,
+        mode: directoryMode,
       );
       await remoteFileService.ensureDirectoryExists(
         sftp,
         uploadDirectory,
-        mode: remoteUploadDirectoryMode,
+        mode: directoryMode,
       );
 
       final displayName = buildAcpAttachmentUploadFileName(
@@ -223,6 +230,7 @@ final class SftpAcpAttachmentUploader implements AcpAttachmentUploader {
         sftp: sftp,
         remotePath: remotePath,
         stream: progressStream,
+        applyPrivateMode: !isWindows,
       );
       cancellationToken._throwIfCancelled();
       _diagnostics.info(
@@ -306,32 +314,51 @@ final class AcpAttachmentPreparationService {
     }
   }
 
-  /// Payload bytes for share admission, without reading streams or allocating
-  /// base64 copies. Returns -1 for unreadable text. Send checks the exact
-  /// frame after resolving local files.
-  int inlinePayloadBytes(
+  /// Measures a draft item without opening streams or authorizing an upload.
+  /// Native media counts against the RPC frame, while embedded resources
+  /// and paste chips also spend the agent's smaller prompt-wide budget.
+  ({int frameBytes, int embeddedWireBytes}) inlinePayloadBytes(
     AcpAttachmentCandidate file,
-    AcpPromptCapabilities capabilities,
-  ) {
+    AcpPromptCapabilities capabilities, {
+    required int remainingEmbeddedWireBytes,
+  }) {
     if (file is AcpRemoteFileAttachmentCandidate) {
-      return utf8.encode(jsonEncode(file.remotePath)).length;
+      return (
+        frameBytes: utf8.encode(jsonEncode(file.remotePath)).length,
+        embeddedWireBytes: 0,
+      );
     }
-    final size = file.sizeBytes ?? 0;
-    if (file is AcpMemoryAttachmentCandidate && file.isPastedText) {
-      return _jsonTextBytes(file);
+    final size = file.sizeBytes;
+    if (size == null) {
+      throw const AcpAttachmentException(
+        AcpAttachmentFailure.unreadable,
+        'Unknown attachment size.',
+      );
     }
-    final kind = _candidateKind(file, capabilities);
-    if (kind == null) return 0;
-    if (kind == _AcpInlineKind.textResource) {
-      return file is AcpMemoryAttachmentCandidate ? _jsonTextBytes(file) : size;
+    const tooLarge = AcpAttachmentException(
+      AcpAttachmentFailure.inlineSizeLimit,
+      'The attachment is too large to embed.',
+    );
+    int textBytes() {
+      final bytes = file is AcpMemoryAttachmentCandidate
+          ? _jsonTextBytes(file)
+          : size;
+      if (bytes < 0) {
+        throw const AcpAttachmentException(
+          AcpAttachmentFailure.invalidUtf8,
+          'Invalid UTF-8.',
+        );
+      }
+      return bytes;
     }
-    return ((size + 2) ~/ 3) * 4;
-  }
 
-  _AcpInlineKind? _candidateKind(
-    AcpAttachmentCandidate file,
-    AcpPromptCapabilities capabilities,
-  ) {
+    if (file is AcpMemoryAttachmentCandidate && file.isPastedText) {
+      if (size >
+          math.min(limits.maxEmbeddedBytes, remainingEmbeddedWireBytes)) {
+        throw tooLarge;
+      }
+      return (frameBytes: textBytes(), embeddedWireBytes: size);
+    }
     final mimeType = _inlineMimeType(
       name: file.name,
       resolved: _resolveMimeType(
@@ -343,32 +370,31 @@ final class AcpAttachmentPreparationService {
       ),
       capabilities: capabilities,
     );
-    return _inlineKind(
+    final kind = _inlineKind(
       mimeType: mimeType,
-      sizeBytes: file.sizeBytes ?? 0,
+      sizeBytes: size,
       capabilities: capabilities,
+      remainingEmbeddedWireBytes: remainingEmbeddedWireBytes,
+    );
+    if (kind == null) {
+      if (_canEmbedContext(mimeType, capabilities) ||
+          _mediaInlineLimit(mimeType, capabilities) != null) {
+        throw tooLarge;
+      }
+      throw AcpAttachmentException(
+        AcpAttachmentFailure.unsupportedCapability,
+        _isVideoMimeType(mimeType)
+            ? 'Choose SFTP to upload this video.'
+            : 'This agent can’t embed the file. Choose another agent or SFTP.',
+      );
+    }
+    return (
+      frameBytes: kind == _AcpInlineKind.textResource
+          ? textBytes()
+          : ((size + 2) ~/ 3) * 4,
+      embeddedWireBytes: _embeddedWireBytesForKind(kind, size),
     );
   }
-
-  /// Checks the same representation that Send would construct. A rejected
-  /// share stays available for SFTP, including malformed text resources.
-  AcpAttachmentFailure? embedFailure(
-    AcpMemoryAttachmentCandidate file,
-    AcpPromptCapabilities capabilities,
-  ) {
-    final kind = _candidateKind(file, capabilities);
-    if (kind == null) return AcpAttachmentFailure.unsupportedCapability;
-    if (kind == _AcpInlineKind.textResource && _jsonTextBytes(file) < 0) {
-      return AcpAttachmentFailure.invalidUtf8;
-    }
-    return null;
-  }
-
-  /// Whether this candidate can be embedded without a remote upload.
-  bool canEmbed(
-    AcpMemoryAttachmentCandidate file,
-    AcpPromptCapabilities capabilities,
-  ) => embedFailure(file, capabilities) == null;
 
   /// Prepares an ordered ACP prompt.
   Future<List<AcpContentBlock>> prepare({
@@ -400,6 +426,12 @@ final class AcpAttachmentPreparationService {
       },
     );
     var totalBytes = 0;
+    var embeddedWireBytes = 0;
+    for (final item in draft.items) {
+      if (item case AcpPromptTextDraft(:final text)) {
+        embeddedWireBytes += utf8.encode(text).length;
+      }
+    }
     var attachmentIndex = 0;
     final blocks = <AcpContentBlock>[];
     try {
@@ -416,6 +448,10 @@ final class AcpAttachmentPreparationService {
                 'Attachments exceed the total byte limit.',
               );
             }
+            final remainingEmbeddedWireBytes = math.max(
+              0,
+              limits.effectiveMaxTotalEmbeddedBytes - embeddedWireBytes,
+            );
             final prepared = await _prepareAttachment(
               draft: item,
               capabilities: capabilities,
@@ -424,10 +460,12 @@ final class AcpAttachmentPreparationService {
               attachmentIndex: attachmentIndex,
               attachmentCount: attachmentCount,
               remainingTotalBytes: remainingTotal,
+              remainingEmbeddedWireBytes: remainingEmbeddedWireBytes,
               onUploadProgress: onUploadProgress,
             );
             cancellation._throwIfCancelled();
             totalBytes += prepared.bytes;
+            embeddedWireBytes += prepared.embeddedWireBytes;
             blocks.add(prepared.block);
             attachmentIndex++;
         }
@@ -459,7 +497,8 @@ final class AcpAttachmentPreparationService {
     }
   }
 
-  Future<({AcpContentBlock block, int bytes})> _prepareAttachment({
+  Future<({AcpContentBlock block, int bytes, int embeddedWireBytes})>
+  _prepareAttachment({
     required AcpAttachmentDraft draft,
     required AcpPromptCapabilities capabilities,
     required AcpAttachmentUploader? uploader,
@@ -467,6 +506,7 @@ final class AcpAttachmentPreparationService {
     required int attachmentIndex,
     required int attachmentCount,
     required int remainingTotalBytes,
+    required int remainingEmbeddedWireBytes,
     required void Function(AcpAttachmentUploadProgress progress)?
     onUploadProgress,
   }) async {
@@ -481,7 +521,17 @@ final class AcpAttachmentPreparationService {
     return switch (candidate) {
       AcpRemoteFileAttachmentCandidate() => _prepareRemote(candidate),
       AcpMemoryAttachmentCandidate() when candidate.isPastedText =>
-        _preparePastedText(candidate),
+        _preparePastedText(
+          draft: draft,
+          candidate: candidate,
+          uploader: uploader,
+          cancellation: cancellation,
+          attachmentIndex: attachmentIndex,
+          attachmentCount: attachmentCount,
+          remainingTotalBytes: remainingTotalBytes,
+          remainingEmbeddedWireBytes: remainingEmbeddedWireBytes,
+          onUploadProgress: onUploadProgress,
+        ),
       AcpMemoryAttachmentCandidate() => _prepareBytes(
         draft: draft,
         bytes: candidate.bytes,
@@ -491,6 +541,7 @@ final class AcpAttachmentPreparationService {
         attachmentIndex: attachmentIndex,
         attachmentCount: attachmentCount,
         remainingTotalBytes: remainingTotalBytes,
+        remainingEmbeddedWireBytes: remainingEmbeddedWireBytes,
         onUploadProgress: onUploadProgress,
       ),
       AcpLocalFileAttachmentCandidate() => _prepareLocalFile(
@@ -502,34 +553,82 @@ final class AcpAttachmentPreparationService {
         attachmentIndex: attachmentIndex,
         attachmentCount: attachmentCount,
         remainingTotalBytes: remainingTotalBytes,
+        remainingEmbeddedWireBytes: remainingEmbeddedWireBytes,
         onUploadProgress: onUploadProgress,
       ),
     };
   }
 
-  ({AcpContentBlock block, int bytes}) _preparePastedText(
-    AcpMemoryAttachmentCandidate candidate,
-  ) {
-    if (candidate.bytes.length > limits.maxEmbeddedBytes) {
+  Future<({AcpContentBlock block, int bytes, int embeddedWireBytes})>
+  _preparePastedText({
+    required AcpAttachmentDraft draft,
+    required AcpMemoryAttachmentCandidate candidate,
+    required AcpAttachmentUploader? uploader,
+    required AcpAttachmentCancellationToken cancellation,
+    required int attachmentIndex,
+    required int attachmentCount,
+    required int remainingTotalBytes,
+    required int remainingEmbeddedWireBytes,
+    required void Function(AcpAttachmentUploadProgress progress)?
+    onUploadProgress,
+  }) async {
+    _validateSize(candidate.bytes.length, remainingTotalBytes);
+    final maxInlineBytes = math.min(
+      limits.maxEmbeddedBytes,
+      remainingEmbeddedWireBytes,
+    );
+    if (candidate.bytes.length <= maxInlineBytes) {
+      try {
+        return (
+          block: AcpTextContent(utf8.decode(candidate.bytes)),
+          bytes: candidate.bytes.length,
+          embeddedWireBytes: candidate.bytes.length,
+        );
+      } on FormatException {
+        throw const AcpAttachmentException(
+          AcpAttachmentFailure.invalidUtf8,
+          'Pasted text is not valid UTF-8.',
+        );
+      }
+    }
+    if (draft.fallback != AcpAttachmentFallback.remoteUpload) {
       throw const AcpAttachmentException(
         AcpAttachmentFailure.inlineSizeLimit,
         'Pasted text exceeds the inline byte limit.',
       );
     }
-    try {
-      return (
-        block: AcpTextContent(utf8.decode(candidate.bytes)),
-        bytes: candidate.bytes.length,
-      );
-    } on FormatException {
+    if (uploader == null) {
       throw const AcpAttachmentException(
-        AcpAttachmentFailure.invalidUtf8,
-        'Pasted text is not valid UTF-8.',
+        AcpAttachmentFailure.uploadUnavailable,
+        'Remote upload is unavailable.',
       );
     }
+    _validatePastedTextUtf8(candidate.bytes);
+    final uploaded = await uploader.upload(
+      originalName: 'pasted-text.txt',
+      mimeType: 'text/plain',
+      stream: Stream<List<int>>.value(candidate.bytes),
+      totalBytes: candidate.bytes.length,
+      maxBytes: math.min(limits.maxFileBytes, remainingTotalBytes),
+      attachmentIndex: attachmentIndex,
+      attachmentCount: attachmentCount,
+      cancellationToken: cancellation,
+      onProgress: onUploadProgress,
+    );
+    _validateSize(uploaded.sizeBytes, remainingTotalBytes);
+    return (
+      block: _resourceLink(
+        name: 'pasted-text.txt',
+        remotePath: uploaded.remotePath,
+        mimeType: uploaded.mimeType,
+        sizeBytes: uploaded.sizeBytes,
+      ),
+      bytes: uploaded.sizeBytes,
+      embeddedWireBytes: 0,
+    );
   }
 
-  ({AcpContentBlock block, int bytes}) _prepareRemote(
+  ({AcpContentBlock block, int bytes, int embeddedWireBytes}) _prepareRemote(
     AcpRemoteFileAttachmentCandidate candidate,
   ) {
     final mimeType = _resolveMimeType(
@@ -544,10 +643,12 @@ final class AcpAttachmentPreparationService {
         sizeBytes: candidate.sizeBytes,
       ),
       bytes: candidate.sizeBytes ?? 0,
+      embeddedWireBytes: 0,
     );
   }
 
-  Future<({AcpContentBlock block, int bytes})> _prepareBytes({
+  Future<({AcpContentBlock block, int bytes, int embeddedWireBytes})>
+  _prepareBytes({
     required AcpAttachmentDraft draft,
     required Uint8List bytes,
     required AcpPromptCapabilities capabilities,
@@ -556,6 +657,7 @@ final class AcpAttachmentPreparationService {
     required int attachmentIndex,
     required int attachmentCount,
     required int remainingTotalBytes,
+    required int remainingEmbeddedWireBytes,
     required void Function(AcpAttachmentUploadProgress progress)?
     onUploadProgress,
   }) async {
@@ -573,6 +675,7 @@ final class AcpAttachmentPreparationService {
       mimeType: mimeType,
       sizeBytes: bytes.length,
       capabilities: capabilities,
+      remainingEmbeddedWireBytes: remainingEmbeddedWireBytes,
     );
     if (inline != null) {
       return (
@@ -583,6 +686,7 @@ final class AcpAttachmentPreparationService {
           kind: inline,
         ),
         bytes: bytes.length,
+        embeddedWireBytes: _embeddedWireBytesForKind(inline, bytes.length),
       );
     }
     return _uploadOrReject(
@@ -600,7 +704,8 @@ final class AcpAttachmentPreparationService {
     );
   }
 
-  Future<({AcpContentBlock block, int bytes})> _prepareLocalFile({
+  Future<({AcpContentBlock block, int bytes, int embeddedWireBytes})>
+  _prepareLocalFile({
     required AcpAttachmentDraft draft,
     required AcpLocalFileAttachmentCandidate candidate,
     required AcpPromptCapabilities capabilities,
@@ -609,6 +714,7 @@ final class AcpAttachmentPreparationService {
     required int attachmentIndex,
     required int attachmentCount,
     required int remainingTotalBytes,
+    required int remainingEmbeddedWireBytes,
     required void Function(AcpAttachmentUploadProgress progress)?
     onUploadProgress,
   }) async {
@@ -667,14 +773,17 @@ final class AcpAttachmentPreparationService {
       final knownSize = candidate.sizeBytes;
       // Buffer only up to a format the agent can actually accept. Images and
       // audio may also fit as embedded blobs when that capability is
-      // advertised.
+      // advertised; videos are never embedded inline.
       final mediaLimit = _mediaInlineLimit(mimeType, capabilities);
-      final inlineLimit = math.max(
-        mediaLimit ?? 0,
-        capabilities.embeddedContext ? limits.maxEmbeddedBytes : 0,
-      );
-      final canInlineByCapability =
-          mediaLimit != null || capabilities.embeddedContext;
+      final canEmbed = _canEmbedContext(mimeType, capabilities);
+      final embeddedLimit = canEmbed
+          ? _maxEmbeddedRawBytes(
+              mimeType: mimeType,
+              remainingEmbeddedWireBytes: remainingEmbeddedWireBytes,
+            )
+          : 0;
+      final inlineLimit = math.max(mediaLimit ?? 0, embeddedLimit);
+      final canInlineByCapability = mediaLimit != null || canEmbed;
       final shouldTryInline =
           canInlineByCapability &&
           (knownSize == null || knownSize <= inlineLimit) &&
@@ -729,6 +838,7 @@ final class AcpAttachmentPreparationService {
           mimeType: mimeType,
           sizeBytes: value.length,
           capabilities: capabilities,
+          remainingEmbeddedWireBytes: remainingEmbeddedWireBytes,
         );
         if (kind != null) {
           return (
@@ -739,6 +849,7 @@ final class AcpAttachmentPreparationService {
               kind: kind,
             ),
             bytes: value.length,
+            embeddedWireBytes: _embeddedWireBytesForKind(kind, value.length),
           );
         }
       }
@@ -767,7 +878,8 @@ final class AcpAttachmentPreparationService {
     }
   }
 
-  Future<({AcpContentBlock block, int bytes})> _uploadBufferedOrReject({
+  Future<({AcpContentBlock block, int bytes, int embeddedWireBytes})>
+  _uploadBufferedOrReject({
     required AcpAttachmentDraft draft,
     required BytesBuilder buffered,
     required StreamIterator<List<int>> iterator,
@@ -827,7 +939,8 @@ final class AcpAttachmentPreparationService {
     );
   }
 
-  Future<({AcpContentBlock block, int bytes})> _uploadOrReject({
+  Future<({AcpContentBlock block, int bytes, int embeddedWireBytes})>
+  _uploadOrReject({
     required AcpAttachmentDraft draft,
     required Stream<List<int>> stream,
     required int? sizeBytes,
@@ -851,7 +964,7 @@ final class AcpAttachmentPreparationService {
       }
       final capabilitySupported =
           (mimeType.startsWith('image/') && capabilities.image) ||
-          capabilities.embeddedContext;
+          _canEmbedContext(mimeType, capabilities);
       throw AcpAttachmentException(
         capabilitySupported
             ? mimeType.startsWith('image/')
@@ -889,13 +1002,35 @@ final class AcpAttachmentPreparationService {
         sizeBytes: uploaded.sizeBytes,
       ),
       bytes: uploaded.sizeBytes,
+      embeddedWireBytes: 0,
     );
   }
+
+  bool _canEmbedContext(String mimeType, AcpPromptCapabilities capabilities) =>
+      capabilities.embeddedContext && !_isVideoMimeType(mimeType);
+
+  int _maxEmbeddedRawBytes({
+    required String mimeType,
+    required int remainingEmbeddedWireBytes,
+  }) {
+    final rawBudget = _isTextMimeType(mimeType)
+        ? remainingEmbeddedWireBytes
+        : (remainingEmbeddedWireBytes ~/ 4) * 3;
+    return math.min(limits.maxEmbeddedBytes, rawBudget);
+  }
+
+  int _embeddedWireBytesForKind(_AcpInlineKind kind, int rawBytes) =>
+      switch (kind) {
+        _AcpInlineKind.image || _AcpInlineKind.audio => 0,
+        _AcpInlineKind.textResource => rawBytes,
+        _AcpInlineKind.blobResource => ((rawBytes + 2) ~/ 3) * 4,
+      };
 
   _AcpInlineKind? _inlineKind({
     required String mimeType,
     required int sizeBytes,
     required AcpPromptCapabilities capabilities,
+    required int remainingEmbeddedWireBytes,
   }) {
     if (mimeType.startsWith('image/') &&
         capabilities.image &&
@@ -907,7 +1042,14 @@ final class AcpAttachmentPreparationService {
         sizeBytes <= limits.maxAudioBytes) {
       return _AcpInlineKind.audio;
     }
-    if (!capabilities.embeddedContext || sizeBytes > limits.maxEmbeddedBytes) {
+    if (!_canEmbedContext(mimeType, capabilities)) {
+      return null;
+    }
+    final maxRawBytes = _maxEmbeddedRawBytes(
+      mimeType: mimeType,
+      remainingEmbeddedWireBytes: remainingEmbeddedWireBytes,
+    );
+    if (sizeBytes > maxRawBytes) {
       return null;
     }
     return _isTextMimeType(mimeType)
@@ -1034,25 +1176,25 @@ final class AcpAttachmentPreparationService {
     return null;
   }
 
-  /// Normalizes audio types when the agent accepts inline audio.
+  /// Normalizes video and audio container MIME types before capability checks.
   ///
-  /// Audio-only MP4 and WebM containers share magic numbers with video, so an
-  /// audio file-name extension wins over a container-level video sniff. When
-  /// the agent does not advertise audio, [resolved] is returned untouched so
-  /// the existing resource fallbacks keep their current MIME types.
+  /// EBML sniffing (`audio/weba`) cannot tell WebM/Matroska video from audio,
+  /// so a video file-name extension wins regardless of advertised capabilities.
+  /// Likewise, audio-only MP4 and WebM containers share magic numbers with
+  /// video, so when the agent accepts inline audio an audio extension wins
+  /// over a container-level video sniff.
   String _inlineMimeType({
     required String name,
     required String resolved,
     required AcpPromptCapabilities capabilities,
   }) {
-    if (!capabilities.audio) return resolved;
-    final byExtension = lookupMimeType(name);
-    if (resolved == 'audio/weba' &&
-        byExtension != null &&
-        byExtension.startsWith('video/')) {
-      // EBML sniffing cannot tell WebM/Matroska video from audio.
+    final byExtension = lookupMimeType(name)?.trim().toLowerCase();
+    if (byExtension != null &&
+        _isVideoMimeType(byExtension) &&
+        (resolved == 'audio/weba' || resolved == _defaultMimeType)) {
       return byExtension;
     }
+    if (!capabilities.audio) return resolved;
     if (_isAudioMimeType(resolved)) {
       return normalizeAcpAudioMimeType(resolved);
     }
@@ -1062,6 +1204,23 @@ final class AcpAttachmentPreparationService {
       return normalizeAcpAudioMimeType(byExtension);
     }
     return resolved;
+  }
+
+  void _validatePastedTextUtf8(Uint8List bytes) {
+    const chunkSize = 64 * 1024;
+    final sink = utf8.decoder.startChunkedConversion(_Utf8ValidationSink());
+    try {
+      for (var offset = 0; offset < bytes.length; offset += chunkSize) {
+        final end = math.min(offset + chunkSize, bytes.length);
+        sink.add(Uint8List.sublistView(bytes, offset, end));
+      }
+      sink.close();
+    } on FormatException {
+      throw const AcpAttachmentException(
+        AcpAttachmentFailure.invalidUtf8,
+        'Pasted text is not valid UTF-8.',
+      );
+    }
   }
 
   String _decodeUtf8(Uint8List bytes) {
@@ -1078,7 +1237,20 @@ final class AcpAttachmentPreparationService {
 
 enum _AcpInlineKind { image, audio, textResource, blobResource }
 
+final class _Utf8ValidationSink implements Sink<String> {
+  @override
+  void add(String data) {}
+
+  @override
+  void close() {}
+}
+
 bool _isAudioMimeType(String mimeType) => mimeType.startsWith('audio/');
+
+bool _isVideoMimeType(String mimeType) => mimeType.startsWith('video/');
+
+bool _isWindowsSftpPath(String value) =>
+    RegExp(r'^/[A-Za-z]:($|/)').hasMatch(value.trim());
 
 String _formatByteLimit(int bytes) {
   const mebibyte = 1024 * 1024;

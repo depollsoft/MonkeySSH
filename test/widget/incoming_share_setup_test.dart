@@ -34,6 +34,7 @@ import 'package:monkeyssh/presentation/widgets/incoming_share_picker.dart';
 
 import '../helpers/host_edit_fixture.dart';
 import '../helpers/test_fixtures.dart';
+import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
 import '../support/memory_settings_service.dart';
 
@@ -104,6 +105,7 @@ class _Flow {
   Future<void> pump(
     WidgetTester tester, {
     _DelayedConnection? connection,
+    AcpPromptCapabilities prompt = const AcpPromptCapabilities(image: true),
   }) async {
     final fixture = HostEditFixture(host: testHost());
     hosts = _Hosts(fixture, [if (withHost) testHost(id: 2, label: 'Orchard')]);
@@ -118,9 +120,7 @@ class _Flow {
         fakeAcpSession(
           key: fakeAcpKey(hostId: 2),
           title: 'Repair the build',
-          capabilities: const AcpAgentCapabilities(
-            prompt: AcpPromptCapabilities(image: true),
-          ),
+          capabilities: AcpAgentCapabilities(prompt: prompt),
         ),
         fakeAcpSession(
           key: fakeAcpKey(hostId: 99),
@@ -307,6 +307,63 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
       expect(flow.pulls, 2);
       expect(find.byType(IncomingSharePicker), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'a shared video stays staged until the user chooses another destination',
+    (tester) async {
+      final bytes = Uint8List.fromList([
+        0x1A,
+        0x45,
+        0xDF,
+        0xA3,
+        0x9F,
+        0x42,
+        0x86,
+        0x81,
+      ]);
+      final flow = _Flow(withHost: true)
+        ..items.add({
+          'name': 'capture.webm',
+          'bytes': bytes,
+          'text': 'Watch this',
+        });
+      await flow.pump(
+        tester,
+        prompt: const AcpPromptCapabilities(audio: true, embeddedContext: true),
+      );
+      await tester.tap(find.text('Repair the build'));
+      await _transition(tester);
+      final composer =
+          tester.widget<AcpComposer>(find.byType(AcpComposer)).controller
+            ..setText('Keep my draft');
+      await _transition(tester);
+      final add = find.widgetWithText(TextButton, 'Add to draft');
+      expect(tester.widget<TextButton>(add).onPressed, isNull);
+      expect(find.textContaining('Choose SFTP'), findsOneWidget);
+      IncomingShareScope pending() =>
+          tester.widget<IncomingShareScope>(find.byType(IncomingShareScope));
+      final original = pending().item;
+      expect(original?.attachment?.bytes, bytes);
+      expect(pending().destination?.upload, isFalse);
+      expect(flow.manager.sentPrompts, isEmpty);
+      await tester.tap(findTooltip('Change destination'));
+      await _transition(tester);
+      expect(find.text('capture.webm'), findsOneWidget);
+      expect(pending().destination, isNull);
+      await tester.tap(find.text('Upload file with SFTP…'));
+      await _transition(tester);
+      expect(pending().destination, isNull);
+      await tester.tap(find.text('Orchard').last);
+      await _transition(tester);
+      expect(pending().destination?.upload, isTrue);
+      expect(pending().item, same(original));
+      expect(flow.pulls, 1);
+      expect(flow.manager.sentPrompts, isEmpty);
+      expect(composer.text, 'Keep my draft');
+      expect(composer.attachments, isEmpty);
+      await tester.pumpWidget(const SizedBox.shrink());
     },
   );
 
