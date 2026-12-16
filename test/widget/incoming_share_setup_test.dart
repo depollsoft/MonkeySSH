@@ -79,6 +79,15 @@ class _DelayedConnection extends ActiveSessionsNotifier {
   final result = Completer<SshConnectionResult>();
   final holds = <int>[];
   SshConnectionCancellationToken? token;
+  Object _owner = Object();
+
+  @override
+  Object connectionProgressOwner(int hostId) => _owner;
+
+  void failNewerAttempt(int hostId) {
+    _owner = Object();
+    reportConnectionAttemptError(hostId, 'New attempt failed');
+  }
 
   @override
   void holdAutomaticForwardingUntilStarted(int hostId) => holds.add(hostId);
@@ -398,6 +407,55 @@ void main() {
       await tester.binding.handlePopRoute();
       await _transition(tester);
       expect(find.byType(IncomingSharePicker), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'a newer same-host failure cannot replace the pending share dialog’s Cancel action',
+    (tester) async {
+      final connection = _DelayedConnection();
+      final flow = _Flow(withHost: true)..items.add(_photo());
+      await flow.pump(tester, connection: connection);
+      final picker = find.byType(IncomingSharePicker);
+      final host = flow.hosts.hosts.single;
+      SshConnectionResult? result;
+      final form = showAcpLaunchSheet<void>(
+        tester.element(picker),
+        register: tester.widget<IncomingSharePicker>(picker).onSessionSheet,
+        builder: (_) => Consumer(
+          builder: (context, ref, _) => TextButton(
+            onPressed: () async {
+              result = await connectToHostWithProgressDialog(
+                context,
+                ref,
+                host,
+              );
+            },
+            child: const Text('Connect for share'),
+          ),
+        ),
+      );
+      await _transition(tester);
+      await tester.tap(find.text('Connect for share'));
+      await _transition(tester);
+      connection.failNewerAttempt(host.id);
+      await _transition(tester);
+      expect(find.text('New attempt failed'), findsNothing);
+      expect(find.text('Cancel'), findsOneWidget);
+      expect(find.text('Close'), findsNothing);
+      await tester.tap(find.text('Cancel'));
+      expect(connection.token!.isCancelled, isTrue);
+      connection.result.complete(const SshConnectionResult.userCancelled());
+      await _transition(tester);
+      expect(result?.cancelled, isTrue);
+      expect(
+        connection.getConnectionAttempt(host.id)?.latestMessage,
+        'New attempt failed',
+      );
+      await tester.binding.handlePopRoute();
+      await _transition(tester);
+      await form;
+      await tester.pumpWidget(const SizedBox.shrink());
     },
   );
 

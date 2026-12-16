@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -26,21 +28,41 @@ Future<SshConnectionResult> connectToHostWithProgressDialog(
   );
   final register = AcpLaunchScope.maybeOf(context);
   final token = register == null ? null : SshConnectionCancellationToken();
+  Object? owner;
+  bool ownsProgress() =>
+      identical(owner, sessionsNotifier.connectionProgressOwner(host.id));
+
+  // The host-level status moves to a newer connection. Keep this dialog's
+  // own last status so a later failure cannot turn its Cancel into Close.
+  ConnectionAttemptStatus? lastStatus;
+  ConnectionAttemptStatus? progress() {
+    if (ownsProgress()) {
+      lastStatus = sessionsNotifier.getConnectionAttempt(host.id);
+    }
+    return lastStatus;
+  }
+
   final dialog = DialogRoute<void>(
     context: context,
     themes: InheritedTheme.capture(from: context, to: navigator.context),
     barrierDismissible: false,
-    builder: (_) => _ConnectionAttemptDialog(host: host, token: token),
+    builder: (_) =>
+        _ConnectionAttemptDialog(host: host, token: token, progress: progress),
   );
 
   if (register?.call(dialog, onRevoke: token?.cancel) == false) {
     return const SshConnectionResult.userCancelled();
   }
   final dialogFuture = navigator.push(dialog);
+  var pendingConnection = true;
+  if (token != null) {
+    unawaited(
+      dialogFuture.then((_) {
+        if (pendingConnection) token.cancel();
+      }),
+    );
+  }
 
-  Object? owner;
-  bool ownsProgress() =>
-      identical(owner, sessionsNotifier.connectionProgressOwner(host.id));
   late final SshConnectionResult result;
   try {
     // Do not create a host-wide hold for a rejected share prompt or a
@@ -84,9 +106,7 @@ Future<SshConnectionResult> connectToHostWithProgressDialog(
       );
     }
     if (error is SshConnectionCancelledException ||
-        (expectedFailure &&
-            (sessionsNotifier.getConnectionAttempt(host.id)?.cancelRequested ??
-                false))) {
+        (expectedFailure && (progress()?.cancelRequested ?? false))) {
       result = const SshConnectionResult.userCancelled();
     } else {
       const message =
@@ -96,6 +116,8 @@ Future<SshConnectionResult> connectToHostWithProgressDialog(
       }
       result = const SshConnectionResult(success: false, error: message);
     }
+  } finally {
+    pendingConnection = false;
   }
 
   final closesDialog =
@@ -121,9 +143,14 @@ Future<SshConnectionResult> connectToHostWithProgressDialog(
 }
 
 class _ConnectionAttemptDialog extends ConsumerWidget {
-  const _ConnectionAttemptDialog({required this.host, this.token});
+  const _ConnectionAttemptDialog({
+    required this.host,
+    required this.progress,
+    this.token,
+  });
 
   final Host host;
+  final ConnectionAttemptStatus? Function() progress;
   final SshConnectionCancellationToken? token;
 
   @override
@@ -132,7 +159,7 @@ class _ConnectionAttemptDialog extends ConsumerWidget {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
     final sessionsNotifier = ref.read(activeSessionsProvider.notifier);
-    final attempt = sessionsNotifier.getConnectionAttempt(host.id);
+    final attempt = progress();
     final connectionState = attempt?.state ?? SshConnectionState.connecting;
     final logLines = attempt?.logLines ?? const ['Preparing connection…'];
     final statusMessage = attempt?.latestMessage ?? 'Preparing connection…';
