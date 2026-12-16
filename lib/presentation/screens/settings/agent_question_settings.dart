@@ -118,6 +118,23 @@ class _AgentQuestionSettingsState extends ConsumerState<AgentQuestionSettings> {
     if (!agentQuestionSettingsAvailable) return const SizedBox.shrink();
     final options = ref.watch(agentAlertOptionsProvider);
     final locked = ref.watch(authStateProvider) != AuthState.notConfigured;
+    final largeText = MediaQuery.textScalerOf(context).scale(16) > 18;
+    return LayoutBuilder(
+      builder: (context, constraints) => _buildSection(
+        context,
+        options,
+        locked: locked,
+        compact: largeText && constraints.maxWidth < 360,
+      ),
+    );
+  }
+
+  Widget _buildSection(
+    BuildContext context,
+    AgentAlertOptions options, {
+    required bool locked,
+    required bool compact,
+  }) {
     final show = options.previews && !locked;
     final theme = Theme.of(context);
     final muted = settingsSecondaryColor(context);
@@ -127,9 +144,6 @@ class _AgentQuestionSettingsState extends ConsumerState<AgentQuestionSettings> {
     );
     // Keep the prerequisite readable even when the switch is disabled.
     final unavailable = TextStyle(color: muted);
-    final compact =
-        MediaQuery.sizeOf(context).width < 360 &&
-        MediaQuery.textScalerOf(context).scale(16) > 18;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -195,7 +209,7 @@ class _AgentQuestionSettingsState extends ConsumerState<AgentQuestionSettings> {
           ],
         ),
         Padding(
-          padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+          padding: const EdgeInsets.fromLTRB(4, 8, 4, 0),
           child: _failure == null
               ? Text(
                   'Review permissions in the app. Closed-app alerts never send replies.',

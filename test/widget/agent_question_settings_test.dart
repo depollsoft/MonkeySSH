@@ -18,6 +18,7 @@ import 'package:monkeyssh/domain/services/agent_notification_privacy.dart';
 import 'package:monkeyssh/domain/services/auth_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/presentation/screens/settings/agent_question_settings.dart';
+import 'package:monkeyssh/presentation/screens/settings/settings_notifications_section.dart';
 import 'package:monkeyssh/presentation/widgets/acp_elicitation_surface.dart';
 import 'package:monkeyssh/presentation/widgets/acp_permission_surface.dart';
 import 'package:notification_privacy/notification_privacy.dart';
@@ -143,6 +144,53 @@ void main() {
       expect(auth.configuringPin, isFalse);
     },
   );
+
+  testWidgets('question rows adapt to the pane and align their footer', (
+    tester,
+  ) async {
+    tester.view
+      ..physicalSize = const Size(960, 1000)
+      ..devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    tester.platformDispatcher.textScaleFactorTestValue = 1.4;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    final db = AppDatabase.forTesting(NativeDatabase.memory());
+    addTearDown(db.close);
+    for (final width in [640.0, 320.0]) {
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            databaseProvider.overrideWithValue(db),
+            authStateProvider.overrideWith(_NoPin.new),
+            authServiceProvider.overrideWithValue(_Auth()),
+          ],
+          child: MaterialApp(
+            home: Scaffold(
+              body: Align(
+                alignment: Alignment.topLeft,
+                child: SizedBox(
+                  width: width,
+                  child: const NotificationsSettingsBody(),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      for (final key in ['agent-question-preview', 'agent-quick-reply']) {
+        final tile = tester.widget<SwitchListTile>(find.byKey(ValueKey(key)));
+        expect(tile.secondary, width == 320 ? isNull : isNotNull);
+        expect(tile.value, isFalse);
+      }
+      final heading = tester.getTopLeft(find.text('agent questions'));
+      final footer = tester.getTopLeft(
+        find.textContaining('Review permissions in the app.'),
+      );
+      expect(heading.dx, 20);
+      expect(footer.dx, heading.dx);
+    }
+  });
 
   for (final dark in [false, true]) {
     testWidgets('private default and explicit choices, dark = $dark', (
