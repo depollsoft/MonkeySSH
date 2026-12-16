@@ -232,7 +232,7 @@ void registerWidgetAcpSuggestionsCursorsTests() {
                 AcpResourceLinkContent(
                   name: 'dump.bin',
                   uri: 'file:///repo/dump.bin',
-                  size: 51 * 1024 * 1024,
+                  size: 251 * 1024 * 1024,
                 ),
               ],
             ),
@@ -257,17 +257,17 @@ void registerWidgetAcpSuggestionsCursorsTests() {
                 AcpResourceLinkContent(
                   name: 'a.bin',
                   uri: 'file:///repo/a.bin',
-                  size: 40 * 1024 * 1024,
+                  size: 200 * 1024 * 1024,
                 ),
                 AcpResourceLinkContent(
                   name: 'b.bin',
                   uri: 'file:///repo/b.bin',
-                  size: 40 * 1024 * 1024,
+                  size: 200 * 1024 * 1024,
                 ),
                 AcpResourceLinkContent(
                   name: 'c.bin',
                   uri: 'file:///repo/c.bin',
-                  size: 40 * 1024 * 1024,
+                  size: 200 * 1024 * 1024,
                 ),
               ],
             ),
