@@ -6533,6 +6533,123 @@ void main() {
         );
       },
     );
+
+    testWidgets(
+      'keeps the starting view steady without flashing the reattach banner '
+      'when an empty existing session reconnects before history loads',
+      (tester) async {
+        final key = fakeAcpKey(providerId: 'builtin:codex');
+        final initializing = fakeAcpSession(
+          key: key,
+          providerLabel: 'Codex',
+          status: AcpConnectionStatus.initializing,
+        );
+        final manager = FakeAcpSessionManager(sessions: [initializing]);
+        addTearDown(manager.dispose);
+
+        await tester.pumpWidget(
+          _wrap(manager, routeKey: key, embedded: true, connectOnMount: false),
+        );
+        await tester.pump();
+        await tester.pump();
+
+        expect(
+          find.byKey(const ValueKey<String>('native-agent-starting')),
+          findsOneWidget,
+        );
+        expect(find.text('resuming Codex'), findsOneWidget);
+        expect(find.text('Reattaching to remote session…'), findsOneWidget);
+        expect(find.text('reattaching session'), findsNothing);
+        expect(find.text('Reconnecting to the agent…'), findsNothing);
+        expect(find.byType(AcpMessageThread), findsNothing);
+
+        // A transient transport reconnect before history loads must not tear
+        // down the centered starting view to flash the banner and an empty
+        // thread containing only the synthetic reconnecting status entry.
+        manager.emit(
+          AcpSessionManagerState(
+            sessions: [
+              initializing.copyWith(status: AcpConnectionStatus.reconnecting),
+            ],
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+
+        expect(
+          find.byKey(const ValueKey<String>('native-agent-starting')),
+          findsOneWidget,
+        );
+        expect(find.text('resuming Codex'), findsOneWidget);
+        expect(find.text('Reattaching to remote session…'), findsOneWidget);
+        expect(find.text('reattaching session'), findsNothing);
+        expect(find.text('Reconnecting to the agent…'), findsNothing);
+        expect(find.byType(AcpMessageThread), findsNothing);
+
+        // Returning to initializing while history is still loading keeps the
+        // exact same starting view without flickering.
+        manager.emit(AcpSessionManagerState(sessions: [initializing]));
+        await tester.pump();
+        await tester.pump();
+
+        expect(
+          find.byKey(const ValueKey<String>('native-agent-starting')),
+          findsOneWidget,
+        );
+        expect(find.text('resuming Codex'), findsOneWidget);
+        expect(find.text('reattaching session'), findsNothing);
+        expect(find.byType(AcpMessageThread), findsNothing);
+
+        // Once replayed history arrives, transition straight into the thread.
+        final loaded = initializing.copyWith(
+          status: AcpConnectionStatus.ready,
+          timeline: AcpTimeline(
+            entries: [
+              AcpMessageEntry(
+                order: 0,
+                role: AcpMessageRole.user,
+                content: const [AcpTextContent('Ship the fix')],
+              ),
+              AcpMessageEntry(
+                order: 1,
+                role: AcpMessageRole.agent,
+                content: const [AcpTextContent('Merged and verified.')],
+              ),
+            ],
+          ),
+        );
+        manager.emit(AcpSessionManagerState(sessions: [loaded]));
+        await tester.pump();
+        await tester.pump();
+
+        expect(
+          find.byKey(const ValueKey<String>('native-agent-starting')),
+          findsNothing,
+        );
+        expect(find.byType(AcpMessageThread), findsOneWidget);
+        expect(find.text('Merged and verified.'), findsOneWidget);
+
+        // A mid-session reconnect after history is loaded still keeps the
+        // transcript visible and surfaces the reattaching banner.
+        manager.emit(
+          AcpSessionManagerState(
+            sessions: [
+              loaded.copyWith(status: AcpConnectionStatus.reconnecting),
+            ],
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+
+        expect(
+          find.byKey(const ValueKey<String>('native-agent-starting')),
+          findsNothing,
+        );
+        expect(find.byType(AcpMessageThread), findsOneWidget);
+        expect(find.text('reattaching session'), findsOneWidget);
+        expect(find.text('Reconnecting to the agent…'), findsOneWidget);
+      },
+    );
   });
 
   testWidgets(
