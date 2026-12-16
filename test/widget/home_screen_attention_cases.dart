@@ -545,16 +545,17 @@ void registerWidgetHomeScreenAttentionTests() {
     testWidgets(
       'enlarged Connections label and pending badge stay inside the bar',
       (tester) async {
+        // Font registrations last for the whole test isolate. Use Inter
+        // only for this bar so other widget tests keep their font metrics.
+        const family = 'InboxNavigationInter';
         await tester.runAsync(() async {
-          for (final (name, file) in const [
-            ('JetBrains Mono', 'JetBrainsMono'),
-            ('Inter', 'Inter'),
-          ]) {
-            final loader = FontLoader(name)
-              ..addFont(rootBundle.load('assets/fonts/$file.ttf'));
-            await loader.load();
-          }
+          final loader = FontLoader(family)
+            ..addFont(rootBundle.load('assets/fonts/Inter.ttf'));
+          await loader.load();
         });
+        final theme = FluttyTheme.light;
+        final barTheme = theme.navigationBarTheme;
+        final labelStyle = barTheme.labelTextStyle!;
         tester.platformDispatcher.textScaleFactorTestValue = 1.35;
         addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
         manager.emit(
@@ -567,7 +568,14 @@ void registerWidgetHomeScreenAttentionTests() {
         await pumpHome(
           tester,
           size: const Size(360 * 3, 850 * 3),
-          theme: FluttyTheme.light,
+          theme: theme.copyWith(
+            navigationBarTheme: barTheme.copyWith(
+              labelTextStyle: WidgetStateProperty.resolveWith(
+                (states) =>
+                    labelStyle.resolve(states)?.copyWith(fontFamily: family),
+              ),
+            ),
+          ),
         );
         final bar = find.byType(NavigationBar);
         final bounds = tester.getRect(bar);
