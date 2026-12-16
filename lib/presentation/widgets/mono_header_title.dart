@@ -23,6 +23,8 @@ class MonoHeaderTitle extends StatelessWidget {
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
     return Text.rich(
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
       TextSpan(
         children: [
           TextSpan(
@@ -37,7 +39,10 @@ class MonoHeaderTitle extends StatelessWidget {
             baseline: TextBaseline.alphabetic,
             child: Padding(
               padding: const EdgeInsets.only(left: 5),
-              child: CursorBlock(size: fontSize, color: colorScheme.primary),
+              child: CursorBlock(
+                size: fontSize,
+                color: colorScheme.onPrimaryContainer,
+              ),
             ),
           ),
         ],

@@ -1,20 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../../domain/models/acp_elicitation.dart';
-import 'acp_elicitation_questions.dart';
-
-/// The answer a question would send, for the review page and the chat card.
-@immutable
-final class AcpElicitationAnswerSummary {
-  /// Creates a summary.
-  const AcpElicitationAnswerSummary({this.answer, this.note});
-
-  /// The answer as shown to the user, or `null` when unanswered.
-  final String? answer;
-
-  /// A note that travels with [answer].
-  final String? note;
-}
+import '../../domain/models/acp_elicitation_questions.dart';
 
 /// The user's in-progress answers to one form-mode elicitation.
 ///
@@ -367,51 +354,22 @@ final class AcpElicitationDraft extends ChangeNotifier {
   }
 
   /// [question]'s answer as shown on the review page.
-  AcpElicitationAnswerSummary summarize(AcpElicitationQuestion question) {
+  AcpQuestionAnswer summarize(AcpElicitationQuestion question) {
     final field = question.field;
-    String? title(List<AcpElicitationOption> options, String value) => options
-        .firstWhere(
-          (option) => option.value == value,
-          orElse: () => AcpElicitationOption(value: value, title: value),
-        )
-        .title;
-    final companionText = switch (question.companion) {
-      final companion? => _controllers[companion.name]!.text.trim(),
-      null => '',
-    };
-    final usesCompanion =
-        companionInUse(question) != null && companionText.isNotEmpty;
-    final note = usesCompanion && companionIsNote(question)
-        ? companionText
-        : null;
-    final otherText = usesCompanion && note == null ? companionText : null;
-    final answer = switch (field) {
-      AcpStringElicitationField(:final options?) =>
-        switch (_choices[field.name]) {
-          final value? => title(options, value),
-          null => otherText,
-        },
-      AcpStringElicitationField() || AcpNumberElicitationField() =>
-        switch (_controllers[field.name]!.text.trim()) {
-          '' => null,
-          final text => text,
-        },
-      AcpBooleanElicitationField() => switch (_toggles[field.name]) {
-        true => 'Yes',
-        false => 'No',
-        null => null,
-      },
-      AcpMultiSelectElicitationField(:final options) => switch ([
-        for (final option in options)
-          if (_selections[field.name]!.contains(option.value)) option.title,
-        ?otherText,
-      ]) {
-        [] => null,
-        final picks => picks.join(', '),
-      },
+    final value = switch (field) {
+      AcpStringElicitationField(options: _?) => _choices[field.name],
+      AcpStringElicitationField() ||
+      AcpNumberElicitationField() => _controllers[field.name]!.text,
+      AcpBooleanElicitationField() => _toggles[field.name],
+      AcpMultiSelectElicitationField() => _selections[field.name],
       AcpUnsupportedElicitationField() => null,
     };
-    return AcpElicitationAnswerSummary(answer: answer, note: note);
+    return question.summarize(
+      value,
+      companionInUse(question) == null
+          ? null
+          : _controllers[question.companion!.name]!.text,
+    );
   }
 
   /// Keeps the controllers alive while a sheet shows this draft.

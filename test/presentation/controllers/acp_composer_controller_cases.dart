@@ -1190,7 +1190,7 @@ void registerPresentationControllersAcpComposerControllerTests() {
                   ],
                 ),
               )
-              ..setShellCommandHandler((_) => true)
+              ..setShellCommandHandler((_, {required sendToAgent}) => true)
               ..setText('!ls /dep');
         addTearDown(controller.dispose);
 
@@ -2099,7 +2099,7 @@ void registerPresentationControllersAcpComposerControllerTests() {
           manager: manager,
           sessionKey: _key(),
           initialSession: _session(promptStatus: AcpPromptStatus.streaming),
-          onShellCommand: (_) {
+          onShellCommand: (_, {required sendToAgent}) {
             shellRan = true;
             return true;
           },

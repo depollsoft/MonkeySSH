@@ -2,14 +2,23 @@ import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
 
+import '../../domain/models/connection_attention.dart';
 import '../../domain/models/terminal_program_status.dart';
 import '../../domain/models/tmux_state.dart';
+import 'connection_window_status.dart';
 import 'mux_window_status_badge.dart';
 
 /// Compact status badge for a tmux window.
 class TmuxWindowStatusBadge extends StatefulWidget {
   /// Creates a new [TmuxWindowStatusBadge].
-  const TmuxWindowStatusBadge({required this.window, super.key});
+  const TmuxWindowStatusBadge({
+    required this.window,
+    this.inferUnsampledShell = false,
+    super.key,
+  });
+
+  /// In a window list, use Connections' quiet label until output is observed.
+  final bool inferUnsampledShell;
 
   /// The tmux window whose status is being displayed.
   final TmuxWindow window;
@@ -117,7 +126,9 @@ class _TmuxWindowStatusBadgeState extends State<TmuxWindowStatusBadge> {
 
   void _updateIdleRefreshTimer() {
     final tickersEnabled = TickerMode.valuesOf(context).enabled;
-    if (!widget.window.needsLocalIdleRefresh || !tickersEnabled) {
+    if (_usesInferredActivity ||
+        !widget.window.needsLocalIdleRefresh ||
+        !tickersEnabled) {
       _idleRefreshTimer?.cancel();
       _idleRefreshTimer = null;
       return;
@@ -132,12 +143,34 @@ class _TmuxWindowStatusBadgeState extends State<TmuxWindowStatusBadge> {
     });
   }
 
+  // A shell with no program report has no way of asking for user input.
+  // Match Connections' quiet/active vocabulary and its age refresh timer.
+  bool get _usesInferredActivity {
+    final window = widget.window;
+    return !window.hasAlert &&
+        !terminalWindowReportsOwnStatus(window) &&
+        window.displayAgentTool == null &&
+        (window.idleSeconds != null || widget.inferUnsampledShell) &&
+        !terminalProgressIsRunning(window.activityProgress);
+  }
+
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final visual = TmuxWindowStatusBadge._statusVisual(theme, widget.window);
-
     final window = widget.window;
+    if (_usesInferredActivity) {
+      return ConnectionWindowStatusChip(
+        entry: ConnectionWindowEntry(
+          index: window.index,
+          window: window,
+          sortKey: AttentionSortKey(index: window.index),
+        ),
+      );
+    }
+    final visual = TmuxWindowStatusBadge._statusVisual(
+      Theme.of(context),
+      window,
+    );
+
     final reportedStatus = window.reportedStatus;
     return MuxWindowStatusBadge(
       semanticsLabel: reportedStatus != null

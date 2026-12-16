@@ -6,9 +6,9 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
 import '../../domain/models/acp_elicitation.dart';
+import '../../domain/models/acp_elicitation_questions.dart';
 import '../../domain/models/terminal_theme.dart' show legibleColor;
 import '../models/acp_elicitation_draft.dart';
-import '../models/acp_elicitation_questions.dart';
 import 'acp_elicitation_choices.dart';
 import 'acp_elicitation_sheet_parts.dart';
 
@@ -1176,7 +1176,7 @@ class _ReviewRow extends StatelessWidget {
   });
 
   final String label;
-  final AcpElicitationAnswerSummary summary;
+  final AcpQuestionAnswer summary;
   final String? error;
   final bool first;
   final bool last;

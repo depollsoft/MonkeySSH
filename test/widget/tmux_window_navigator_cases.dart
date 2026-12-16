@@ -52,11 +52,15 @@ import 'package:monkeyssh/presentation/widgets/acp_message_thread.dart'
     show kAcpMessageThreadPadding;
 import 'package:monkeyssh/presentation/widgets/acp_mux_window_status_badge.dart';
 import 'package:monkeyssh/presentation/widgets/acp_native_badge.dart';
+import 'package:monkeyssh/presentation/widgets/acp_session_presentation.dart'
+    show acpWindowFolderLabels;
 import 'package:monkeyssh/presentation/widgets/acp_tool_chrome.dart'
     show AcpCardMetrics;
 import 'package:monkeyssh/presentation/widgets/agent_tool_icon.dart';
 import 'package:monkeyssh/presentation/widgets/agent_usage_rings.dart';
+import 'package:monkeyssh/presentation/widgets/mux_window_label.dart';
 import 'package:monkeyssh/presentation/widgets/mux_window_status_badge.dart';
+import 'package:monkeyssh/presentation/widgets/panel_header.dart';
 import 'package:monkeyssh/presentation/widgets/premium_badge.dart';
 import 'package:monkeyssh/presentation/widgets/tmux_window_navigator.dart';
 import 'package:monkeyssh/presentation/widgets/tmux_window_status_badge.dart';
@@ -65,6 +69,10 @@ import '../helpers/mocks.dart';
 import '../helpers/powershell_test_helpers.dart';
 import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
+
+Finder _windowsHeader() => find.byWidgetPredicate(
+  (widget) => widget is PanelHeader && widget.title == 'windows',
+);
 
 class _TestConfirmMuxWindowCloseNotifier extends ConfirmMuxWindowCloseNotifier {
   @override
@@ -396,7 +404,155 @@ void registerTmuxWindowNavigatorTests() {
       expect(find.text('confirmed 1'), findsOneWidget);
     });
 
-    testWidgets('native mux badges show waiting and running', (tester) async {
+    testWidgets('a long title wraps beside the colored inline status', (
+      tester,
+    ) async {
+      final session = fakeAcpSession(
+        title: 'Restore the previous workspace after reconnecting',
+        promptStatus: AcpPromptStatus.streaming,
+      );
+      final row = MuxWindowRow(
+        inBar: true,
+        presentation: MuxWindowPresentation.session(
+          session,
+          index: 12,
+          isActive: true,
+        ),
+        onTap: () {},
+        onClose: () {},
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Align(
+              alignment: Alignment.topLeft,
+              child: SizedBox(width: 390, child: row),
+            ),
+          ),
+        ),
+      );
+      final title = find.text(
+        'Restore the previous workspace after reconnecting',
+      );
+      final status = find.text('running');
+      expect(
+        tester.getTopRight(title).dx,
+        lessThan(tester.getTopLeft(status).dx),
+      );
+      expect(
+        tester.getCenter(status).dy,
+        closeTo(tester.getCenter(title).dy, 1),
+      );
+      expect(tester.getSize(title).height, greaterThan(24));
+      expect(find.byIcon(Icons.play_arrow), findsOneWidget);
+      final bar = find.byType(LinearProgressIndicator);
+      expect(tester.widget<LinearProgressIndicator>(bar).value, isNull);
+      expect(
+        tester.getTopLeft(bar).dy,
+        greaterThan(tester.getBottomLeft(title).dy),
+      );
+      expect(
+        tester.getSize(findTooltip(RegExp('^Close window “'))).shortestSide,
+        greaterThanOrEqualTo(48),
+      );
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('the native badge and number share a single folder hint', (
+      tester,
+    ) async {
+      final session = fakeAcpSession(
+        title: 'Review changes',
+        cwd: r'C:\work\project',
+      );
+      final hint = '${session.providerLabel} · ${session.cwd}';
+      var taps = 0;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Align(
+              alignment: Alignment.topLeft,
+              child: MuxWindowRow(
+                presentation: MuxWindowPresentation.session(
+                  session,
+                  index: 3,
+                  isActive: false,
+                ),
+                onTap: () => taps++,
+                onClose: () {},
+              ),
+            ),
+          ),
+        ),
+      );
+      final icon = find.byType(AgentToolIcon);
+      expect(find.text(hint), findsNothing);
+      for (final point in [
+        tester.getCenter(icon),
+        tester.getCenter(find.text('3')),
+      ]) {
+        await tester.longPressAt(point);
+        await tester.pump(const Duration(milliseconds: 200));
+        expect(find.text(hint, findRichText: true), findsOneWidget);
+        expect(find.text('Native agent', findRichText: true), findsNothing);
+        await tester.pump(const Duration(seconds: 3));
+        await tester.pump(const Duration(milliseconds: 300));
+      }
+      expect(taps, 0);
+      await tester.tapAt(tester.getCenter(icon));
+      expect(taps, 1);
+    });
+
+    testWidgets('two-digit indices stay whole at large text sizes', (
+      tester,
+    ) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: MediaQuery(
+            data: const MediaQueryData(
+              size: Size(320, 640),
+              textScaler: TextScaler.linear(2),
+            ),
+            child: Scaffold(
+              body: Align(
+                alignment: Alignment.topLeft,
+                child: SizedBox(
+                  width: 320,
+                  child: MuxWindowRow(
+                    inBar: true,
+                    presentation: MuxWindowPresentation.session(
+                      fakeAcpSession(title: 'A longer session title'),
+                      index: 12,
+                      isActive: false,
+                    ),
+                    onTap: () {},
+                    onClose: () {},
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      final digits = find.text('12');
+      final label = tester.widget<Text>(digits);
+      expect(label.softWrap, isFalse);
+      expect(label.maxLines, 1);
+      final slot = tester.getRect(
+        find.byKey(ValueKey('monkeymux-acp-number-slot-${fakeAcpKey().value}')),
+      );
+      final glyphs = tester.getRect(digits);
+      expect(slot.contains(glyphs.centerLeft), isTrue);
+      expect(slot.contains(glyphs.centerRight), isTrue);
+      expect(find.text('idle').hitTestable(), findsOneWidget);
+      expect(
+        findTooltip(RegExp('^Close window “')).hitTestable(),
+        findsOneWidget,
+      );
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('native mux badges show idle and running', (tester) async {
       await tester.pumpWidget(
         MaterialApp(
           home: Scaffold(
@@ -418,14 +574,67 @@ void registerTmuxWindowNavigatorTests() {
       );
 
       expect(find.byType(MuxWindowStatusBadge), findsNWidgets(3));
-      expect(find.text('waiting'), findsOneWidget);
+      expect(find.text('idle'), findsOneWidget);
       expect(find.text('running'), findsOneWidget);
       expect(find.text('native'), findsOneWidget);
-      expect(find.byIcon(Icons.hourglass_bottom), findsOneWidget);
+      expect(find.byIcon(Icons.circle_outlined), findsOneWidget);
       expect(find.byIcon(Icons.play_arrow), findsOneWidget);
     });
 
     group('shared mux presentation', () {
+      test('only colliding titles with different folders need a path', () {
+        AcpSessionState task(
+          String id,
+          String path, {
+          String title = 'Review changes',
+        }) => fakeAcpSession(
+          key: fakeAcpKey(bridgeId: id),
+          title: title,
+          cwd: path,
+        );
+        final web = task('a', r'C:\work\web\api');
+        final server = task('b', '/work/server/api/');
+        final copy = task('c', r'C:\work\web\api');
+        final unique = task('d', '/work/tools', title: 'Update docs');
+        final labels = acpWindowFolderLabels([
+          (web, null),
+          (server, null),
+          (copy, null),
+          (unique, null),
+        ]);
+        expect(labels, {
+          web.key: 'web/api',
+          server.key: 'server/api',
+          copy.key: 'web/api',
+        });
+        expect(acpWindowFolderLabels([(web, null), (copy, null)]), isEmpty);
+        expect(acpWindowFolderLabels([(web, null), (unique, null)]), isEmpty);
+        final literal = task('e', r'/work/server\api');
+        expect(acpWindowFolderLabels([(server, null), (literal, null)]), {
+          server.key: 'api',
+          literal.key: r'server\api',
+        });
+      });
+
+      test(
+        'the title from a server window also disambiguates local sessions',
+        () {
+          final a = fakeAcpSession(
+            key: fakeAcpKey(bridgeId: 'a'),
+            cwd: r'C:\apps\mobile',
+          );
+          final b = fakeAcpSession(
+            key: fakeAcpKey(bridgeId: 'b'),
+            cwd: '/work/server',
+          );
+          expect(acpWindowFolderLabels([(a, 'Audit'), (b, 'Build')]), isEmpty);
+          expect(acpWindowFolderLabels([(a, 'Audit'), (b, 'Audit')]), {
+            a.key: 'mobile',
+            b.key: 'server',
+          });
+        },
+      );
+
       test('synthetic numbers ignore activity order and skip server-owned sessions', () {
         final first = fakeAcpSession(key: fakeAcpKey(bridgeId: 'a'));
         final second = fakeAcpSession(key: fakeAcpKey(bridgeId: 'b'));
@@ -504,6 +713,37 @@ void registerTmuxWindowNavigatorTests() {
           );
         },
       );
+
+      test(
+        'a named shell window leads with its name and keeps pane context',
+        () {
+          const window = TmuxWindow(
+            index: 0,
+            name: 'API tests',
+            currentCommand: 'bash',
+            paneTitle: 'devbox',
+            isActive: true,
+          );
+          final row = MuxWindowPresentation.window(window, isActive: true);
+          expect(row.title, 'API tests');
+          expect(row.subtitle, 'devbox');
+        },
+      );
+
+      test('a named CLI window leaves its agent name to the icon', () {
+        const window = TmuxWindow(
+          index: 1,
+          name: 'codex',
+          currentCommand: 'codex',
+          agentTool: AgentLaunchTool.codex,
+          agentSessionTitle: 'Review the release',
+          isActive: true,
+        );
+        final row = MuxWindowPresentation.window(window, isActive: true);
+        expect(row.title, 'Review the release');
+        expect(row.tool, AgentLaunchTool.codex);
+        expect(row.subtitle, isNull);
+      });
 
       test('unattached custom native windows prefer server title, then fallbackTitle, then window name', () {
         const bridgeId = '97034497e032d18a92e4b0c22d91c423';
@@ -695,6 +935,7 @@ void registerTmuxWindowNavigatorTests() {
               session,
               index: 3,
               isActive: true,
+              folder: 'server/api',
             );
             final custom = TerminalThemes.monkeyDark.copyWith(
               id: 'low-contrast',
@@ -771,7 +1012,19 @@ void registerTmuxWindowNavigatorTests() {
                 find.byIcon(Icons.check_rounded),
               );
               check(title, 'title');
-              check(textColor('working'), 'activity');
+              final status = tester.widget<MuxWindowStatusBadge>(
+                find.byType(MuxWindowStatusBadge),
+              );
+              final (_, statusFill) = legiblePillColors(
+                status.foregroundColor,
+                status.backgroundColor,
+              );
+              check(textColor('running'), 'activity', on: statusFill);
+              check(
+                tester.widget<Icon>(find.byIcon(Icons.play_arrow)).color!,
+                'activity icon',
+                on: statusFill,
+              );
               check(textColor(presentation.subtitle!), 'detail');
               check(mark.color!, 'check');
               check(
@@ -800,7 +1053,10 @@ void registerTmuxWindowNavigatorTests() {
               final progress = tester.widget<LinearProgressIndicator>(
                 find.byType(LinearProgressIndicator),
               );
-              check(textColor('3'), 'number', on: scheme.primary);
+              final number = tester.widget<MuxWindowNumber>(
+                find.byType(MuxWindowNumber),
+              );
+              check(textColor('3'), 'number', on: number.background);
               check(progress.color!, 'progress', min: 3);
               check(
                 progress.color!,
@@ -884,7 +1140,9 @@ void registerTmuxWindowNavigatorTests() {
                 );
                 expect(
                   icon.color,
-                  isActive ? scheme.primary : scheme.onSurfaceVariant,
+                  isActive
+                      ? scheme.onPrimaryContainer
+                      : scheme.onSurfaceVariant,
                 );
                 expect(
                   find.byType(AcpNativeBadge),
@@ -3843,12 +4101,12 @@ void registerTmuxWindowNavigatorTests() {
           );
           await tester.tap(find.text('Open'));
           await tester.pumpAndSettle();
-          expect(find.text('windows'), findsOneWidget);
+          expect(_windowsHeader(), findsOneWidget);
 
           await tester.sendKeyEvent(LogicalKeyboardKey.escape);
           await tester.pumpAndSettle();
 
-          expect(find.text('windows'), findsNothing);
+          expect(_windowsHeader(), findsNothing);
           expect(closed, isTrue);
           expect(selected, isNull);
         });
@@ -3911,7 +4169,7 @@ void registerTmuxWindowNavigatorTests() {
           expect(find.textContaining('“$title”'), findsOneWidget);
           await tester.tap(find.text('Cancel'));
           await tester.pumpAndSettle();
-          expect(find.text('windows'), findsOneWidget);
+          expect(_windowsHeader(), findsOneWidget);
         },
       );
 
@@ -5019,9 +5277,13 @@ void registerTmuxWindowNavigatorTests() {
         final nativeRow = find.byKey(
           ValueKey('native-acp-session-${key.value}'),
         );
-        expect(find.text('Copilot CLI · …/monkeyssh'), findsOneWidget);
+        expect(find.text('Copilot CLI · …/monkeyssh'), findsNothing);
         expect(
-          find.descendant(of: nativeRow, matching: find.text('working')),
+          findTooltip('Copilot CLI · /home/dev/monkeyssh'),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: nativeRow, matching: find.text('running')),
           findsOneWidget,
         );
         final numberSlot = find.byKey(
@@ -5041,8 +5303,19 @@ void registerTmuxWindowNavigatorTests() {
         );
         final scheme = Theme.of(tester.element(nativeRow)).colorScheme;
         final tile = tester.widget<ListTile>(nativeRow);
-        expect(tile.dense, isTrue);
+        expect(tile.minTileHeight, 52);
         expect(tile.visualDensity, VisualDensity.standard);
+        final close = find.descendant(
+          of: nativeRow,
+          matching: findTooltip(RegExp('^Close window “')),
+        );
+        final target = muxNavigatorMinTouchTarget(
+          Theme.of(tester.element(nativeRow)).platform,
+        );
+        expect(
+          tester.getSize(close).shortestSide,
+          greaterThanOrEqualTo(target),
+        );
         expect(tester.getSize(numberSlot), const Size.square(24));
         final agentIcon = tester.widget<AgentToolIcon>(
           find.descendant(of: nativeRow, matching: find.byType(AgentToolIcon)),
@@ -5050,10 +5323,10 @@ void registerTmuxWindowNavigatorTests() {
         expect(agentIcon.tool, AgentLaunchTool.copilotCli);
         expect(agentIcon.size, 16);
         expect(agentIcon.color, scheme.onSurfaceVariant);
-        final subtitle = tester.widget<Text>(
+        expect(
           find.byKey(ValueKey('native-acp-subtitle-${key.value}')),
+          findsNothing,
         );
-        expect(subtitle.style?.color, scheme.onSurfaceVariant);
         expect(
           find.byKey(ValueKey('native-acp-indicator-${key.value}')),
           findsOneWidget,
@@ -5172,12 +5445,12 @@ void registerTmuxWindowNavigatorTests() {
           );
           final nativeRow = find.byKey(const ValueKey('tmux-window-3'));
           expect(
-            find.descendant(of: nativeRow, matching: find.text('working')),
+            find.descendant(of: nativeRow, matching: find.text('running')),
             findsOneWidget,
           );
           final scheme = Theme.of(tester.element(nativeRow)).colorScheme;
           final expectedColor = showsChat
-              ? scheme.primary
+              ? scheme.onPrimaryContainer
               : scheme.onSurfaceVariant;
           void expectNativeSelection({required bool serverActive}) {
             final row = tester.widget<MuxWindowRow>(
@@ -5198,7 +5471,17 @@ void registerTmuxWindowNavigatorTests() {
               ),
               showsChat ? findsOneWidget : findsNothing,
             );
-            expect(find.text('running'), findsNothing);
+            expect(
+              find.descendant(
+                of: nativeRow,
+                matching: find.byType(MuxWindowStatusBadge),
+              ),
+              findsOneWidget,
+            );
+            expect(
+              find.descendant(of: nativeRow, matching: find.text('working')),
+              findsNothing,
+            );
             final icon = tester.widget<AgentToolIcon>(
               find.byKey(const ValueKey('tmux-window-agent-icon-3')),
             );
@@ -5256,10 +5539,10 @@ void registerTmuxWindowNavigatorTests() {
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 100));
           expectNativeSelection(serverActive: false);
-          final nativeSubtitle = tester.widget<Text>(
+          expect(
             find.byKey(const ValueKey('tmux-window-subtitle-3')),
+            findsNothing,
           );
-          expect(nativeSubtitle.style?.color, scheme.onSurfaceVariant);
           expect(find.text('reconnecting'), findsOneWidget);
           expect(
             find.byKey(const ValueKey('native-acp-window-progress-3')),
@@ -5285,10 +5568,18 @@ void registerTmuxWindowNavigatorTests() {
             findTooltip('Close window “Synchronized panel title”'),
             findsOneWidget,
           );
+          final progress = find.descendant(
+            of: find.byKey(const ValueKey('native-acp-window-progress-3')),
+            matching: find.byType(LinearProgressIndicator),
+          );
+          expect(
+            tester.widget<LinearProgressIndicator>(progress).value,
+            isNull,
+          );
 
           await tester.tap(find.text('Synchronized panel title'));
           await tester.pumpAndSettle();
-          expect(find.text('windows'), findsNothing);
+          expect(_windowsHeader(), findsNothing);
           if (showsChat) {
             // Re-tapping this row must not redirect to the bridge's first fork.
             expect(selected, isNull);

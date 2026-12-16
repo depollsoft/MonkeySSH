@@ -174,8 +174,8 @@ void registerPresentationWidgetsAcpSessionPresentationTests() {
     });
 
     group('native mux window parity', () {
-      test('idle and active turns use waiting/running vocabulary', () {
-        expect(acpSessionMuxStatusDisplay(fakeAcpSession()).label, 'waiting');
+      test('idle and active turns use idle/running vocabulary', () {
+        expect(acpSessionMuxStatusDisplay(fakeAcpSession()).label, 'idle');
         expect(
           acpSessionMuxStatusDisplay(
             fakeAcpSession(promptStatus: AcpPromptStatus.streaming),
@@ -207,10 +207,7 @@ void registerPresentationWidgetsAcpSessionPresentationTests() {
           expect(activity.isReady, isFalse);
         }
         for (final status in ['idle', 'unknown']) {
-          expect(
-            acpSessionMuxStatusDisplay(withChild(status)).label,
-            'waiting',
-          );
+          expect(acpSessionMuxStatusDisplay(withChild(status)).label, 'idle');
           expect(acpSessionActivityDisplay(withChild(status)).isReady, isTrue);
         }
         expect(
