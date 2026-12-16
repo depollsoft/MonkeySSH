@@ -59,6 +59,18 @@ class _Sessions extends ActiveSessionsNotifier {
   ConnectionAttemptStatus? getConnectionAttempt(int hostId) => null;
 }
 
+class _DelayedProgressStore extends HostSetupChecklistStore {
+  _DelayedProgressStore(super.settings);
+
+  final save = Completer<void>();
+
+  @override
+  Future<void> markDone(int hostId, Set<HostSetupStep> steps) async {
+    await save.future;
+    await super.markDone(hostId, steps);
+  }
+}
+
 class _SeededProbes extends HostSetupProbeResultsNotifier {
   _SeededProbes(this.seed);
 
@@ -174,6 +186,7 @@ void registerWidgetHostSetupChecklistTests() {
       Map<int, int> connected = const {},
       Map<int, int>? liveSessions,
       HostSetupProber? prober,
+      HostSetupChecklistStore? store,
       Map<int, HostSetupProbeResult>? probes,
       MonkeyMuxInstallerService? installer,
       MonetizationState monetization = _freeState,
@@ -192,6 +205,8 @@ void registerWidgetHostSetupChecklistTests() {
             ),
             if (installer != null)
               monkeyMuxInstallerServiceProvider.overrideWithValue(installer),
+            if (store != null)
+              hostSetupChecklistStoreProvider.overrideWithValue(store),
             if (prober != null)
               hostSetupProberProvider.overrideWithValue(prober),
             if (probes != null)
@@ -604,6 +619,44 @@ void registerWidgetHostSetupChecklistTests() {
         expect(find.text('Set up SSH key (optional)'), findsOneWidget);
       },
     );
+
+    testWidgets('Check again works while the previous result is saving', (
+      tester,
+    ) async {
+      final host = _host();
+      final settings = SettingsService(db);
+      await tester.runAsync(
+        () => HostSetupChecklistStore(settings).markDone(host.id, {
+          HostSetupStep.monkeyMux,
+          HostSetupStep.agentSignIn,
+        }),
+      );
+      final store = _DelayedProgressStore(settings);
+      var attempts = 0;
+      await pump(
+        tester,
+        host: host,
+        connected: {7: host.id},
+        store: store,
+        prober: HostSetupProber(
+          probeMonkeyMux: (_) async => true,
+          probeAgents: (_) async => ++attempts == 1 ? null : true,
+        ),
+        child: HostSetupChecklistSheet(hostId: host.id, forAgentChat: true),
+      );
+      expect(
+        find.text('Couldn’t check installed agents. Try again.'),
+        findsOneWidget,
+      );
+      await tester.tap(find.text('Check again'));
+      await tester.pumpAndSettle();
+      expect(attempts, 2);
+      store.save.complete();
+      await tester.pumpAndSettle();
+      expect(find.text('gpu-box · 3 of 3 done'), findsOneWidget);
+      expect(find.text('Checking this host…'), findsNothing);
+      expect(attempts, 2);
+    });
 
     testWidgets(
       'chat progress excludes a completed key and requires a verified helper',

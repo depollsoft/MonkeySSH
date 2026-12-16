@@ -111,26 +111,26 @@ class HostSetupProbeResultsNotifier
         !_inFlight.add(connectionId)) {
       return;
     }
+    final HostSetupProbeResult result;
     try {
       final session = ref.read(sshServiceProvider).getSession(connectionId);
       if (session == null) return;
-      final result = await ref.read(hostSetupProberProvider).probe(session);
-      if (!ref.mounted ||
-          ref.read(hostConnectedConnectionIdProvider(hostId)) != connectionId) {
-        return;
-      }
-      state = {...state, hostId: result};
-      ref.invalidate(hostIdsWithAgentSessionsProvider);
-      await ref.read(hostSetupPersistedStateProvider.notifier).markDone(
-        hostId,
-        {
-          if (result.monkeyMuxInstalled ?? false) HostSetupStep.monkeyMux,
-          if (result.agentsDetected ?? false) HostSetupStep.agents,
-        },
-      );
+      result = await ref.read(hostSetupProberProvider).probe(session);
     } finally {
+      // Once the result is visible, Check again must be able to start a
+      // fresh probe even while the completed steps are still being saved.
       _inFlight.remove(connectionId);
     }
+    if (!ref.mounted ||
+        ref.read(hostConnectedConnectionIdProvider(hostId)) != connectionId) {
+      return;
+    }
+    state = {...state, hostId: result};
+    ref.invalidate(hostIdsWithAgentSessionsProvider);
+    await ref.read(hostSetupPersistedStateProvider.notifier).markDone(hostId, {
+      if (result.monkeyMuxInstalled ?? false) HostSetupStep.monkeyMux,
+      if (result.agentsDetected ?? false) HostSetupStep.agents,
+    });
   }
 
   /// Forgets [hostId]'s probe so the next connected build checks again.
