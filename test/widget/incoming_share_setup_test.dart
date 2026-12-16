@@ -22,10 +22,13 @@ import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/auth_service.dart';
 import 'package:monkeyssh/domain/services/monetization_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
+import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/screens/agent_chat_screen.dart';
 import 'package:monkeyssh/presentation/screens/host_edit_screen.dart';
 import 'package:monkeyssh/presentation/widgets/acp_composer.dart';
 import 'package:monkeyssh/presentation/widgets/acp_concurrency_choice.dart';
+import 'package:monkeyssh/presentation/widgets/acp_launch_routes.dart';
+import 'package:monkeyssh/presentation/widgets/connection_attempt_dialog.dart';
 import 'package:monkeyssh/presentation/widgets/incoming_share.dart';
 import 'package:monkeyssh/presentation/widgets/incoming_share_picker.dart';
 
@@ -69,6 +72,20 @@ class _Hosts extends FakeHostRepository {
   }
 }
 
+class _DelayedConnection extends ActiveSessionsNotifier {
+  final result = Completer<SshConnectionResult>();
+
+  @override
+  Map<int, SshConnectionState> build() => {};
+
+  @override
+  Future<SshConnectionResult> connect(
+    int hostId, {
+    bool forceNew = false,
+    bool useHostThemeOverrides = true,
+  }) => result.future;
+}
+
 class _Flow {
   _Flow({this.withHost = false, this.recents = const []});
   final List<AcpRecentSessionRef> recents;
@@ -80,7 +97,10 @@ class _Flow {
   late final _Hosts hosts;
   late final GoRouter router;
 
-  Future<void> pump(WidgetTester tester) async {
+  Future<void> pump(
+    WidgetTester tester, {
+    _DelayedConnection? connection,
+  }) async {
     final fixture = HostEditFixture(host: testHost());
     hosts = _Hosts(fixture, [if (withHost) testHost(id: 2, label: 'Orchard')]);
     // A failed navigation assertion can leave a covered route's stream
@@ -152,6 +172,8 @@ class _Flow {
       ProviderScope(
         overrides: [
           authStateProvider.overrideWith(() => auth),
+          if (connection != null)
+            activeSessionsProvider.overrideWith(() => connection),
           routerProvider.overrideWithValue(router),
           databaseProvider.overrideWithValue(fixture.database),
           hostRepositoryProvider.overrideWithValue(hosts),
@@ -308,6 +330,62 @@ void main() {
   );
 
   testWidgets(
+    'locked share removes connection progress and late success preserves the fresh picker',
+    (tester) async {
+      final connection = _DelayedConnection();
+      final flow = _Flow(withHost: true)..items.add(_photo());
+      await flow.pump(tester, connection: connection);
+      final picker = find.byType(IncomingSharePicker);
+      final register = tester
+          .widget<IncomingSharePicker>(picker)
+          .onSessionSheet;
+      SshConnectionResult? result;
+      final form = showAcpLaunchSheet<void>(
+        tester.element(picker),
+        register: register,
+        builder: (_) => Consumer(
+          builder: (context, ref, _) => TextButton(
+            onPressed: () async {
+              result = await connectToHostWithProgressDialog(
+                context,
+                ref,
+                flow.hosts.hosts.single,
+              );
+            },
+            child: const Text('Start connection'),
+          ),
+        ),
+      );
+      await _transition(tester);
+      await tester.tap(find.text('Start connection'));
+      await _transition(tester);
+      expect(find.text('Connecting to Orchard'), findsOneWidget);
+      flow.auth.lockForAutoLock();
+      await _transition(tester);
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(find.text('Start connection'), findsNothing);
+      expect(picker, findsNothing);
+      expect(appNavigatorKey.currentState!.canPop(), isFalse);
+      await form;
+      flow.auth.unlock();
+      await _transition(tester);
+      expect(picker, findsOneWidget);
+      connection.result.complete(
+        const SshConnectionResult(success: true, connectionId: 7),
+      );
+      await _transition(tester);
+      expect(result?.cancelled, isTrue);
+      expect(picker, findsOneWidget);
+      expect(find.text('Orchard.png'), findsOneWidget);
+      expect(flow.pulls, 1);
+      await tester.tap(find.text('Discard'));
+      await _transition(tester);
+      expect(picker, findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
     'share expiry removes owned launch choices only, even before build',
     (tester) async {
       final flow = _Flow(withHost: true)
@@ -325,12 +403,11 @@ void main() {
       );
       await _transition(tester);
       final choice = showAcpConcurrencyChoice(
-        context,
+        tester.element(find.text('session form')),
         decision: AcpConcurrencyRequiresChoice(
           blockingSessionKeys: [fakeAcpKey(hostId: 2).value],
         ),
         managerState: flow.manager.state,
-        register: register,
       );
       final unrelated = showDialog<void>(
         context: context,

@@ -19,6 +19,7 @@ import '../../domain/models/monetization.dart';
 import '../../domain/services/acp_concurrency_policy.dart';
 import '../../domain/services/acp_session_manager.dart';
 import '../../domain/services/monetization_service.dart';
+import 'acp_launch_routes.dart';
 import 'acp_session_presentation.dart';
 
 /// The choice a user made in response to a concurrency block.
@@ -28,49 +29,6 @@ enum AcpConcurrencyChoice {
 
   /// Unlock Pro for parallel native chats, then retry without replacing.
   upgrade,
-}
-
-/// Presents the session form or a launch choice. A revocable owner must
-/// know the exact route before its first frame, even under another dialog.
-Future<T?> showAcpLaunchSheet<T>(
-  BuildContext context, {
-  required WidgetBuilder builder,
-  bool Function(ModalRoute<Object?>)? register,
-  Future<void>? cancellation,
-}) {
-  if (register == null && cancellation == null) {
-    return showModalBottomSheet<T>(
-      context: context,
-      isScrollControlled: true,
-      useSafeArea: true,
-      showDragHandle: true,
-      builder: builder,
-    );
-  }
-  final navigator = Navigator.of(context);
-  final labels = MaterialLocalizations.of(context);
-  final route = ModalBottomSheetRoute<T>(
-    capturedThemes: InheritedTheme.capture(
-      from: context,
-      to: navigator.context,
-    ),
-    isScrollControlled: true,
-    useSafeArea: true,
-    showDragHandle: true,
-    barrierLabel: labels.scrimLabel,
-    barrierOnTapHint: labels.scrimOnTapHint(labels.bottomSheetLabel),
-    modalBarrierColor: Theme.of(context).bottomSheetTheme.modalBarrierColor,
-    builder: builder,
-  );
-  if (register?.call(route) == false) return Future<T?>.value();
-  if (cancellation != null) {
-    unawaited(
-      cancellation.then((_) {
-        if (navigator.mounted && route.isActive) navigator.removeRoute(route);
-      }),
-    );
-  }
-  return navigator.push(route);
 }
 
 /// Presents the concurrency resolution sheet for [decision].
@@ -83,7 +41,6 @@ Future<AcpConcurrencyChoice?> showAcpConcurrencyChoice(
   required AcpSessionManagerState managerState,
   bool allowStopAndContinue = true,
   Future<void>? cancellation,
-  bool Function(ModalRoute<Object?>)? register,
 }) {
   final blocking = decision.blockingSessionKeys
       .map(managerState.byKeyValue)
@@ -91,7 +48,6 @@ Future<AcpConcurrencyChoice?> showAcpConcurrencyChoice(
       .toList(growable: false);
   return showAcpLaunchSheet<AcpConcurrencyChoice>(
     context,
-    register: register,
     cancellation: cancellation,
     builder: (context) => _ConcurrencyChoiceSheet(
       feature: decision.requiredFeature,
@@ -116,7 +72,6 @@ Future<AcpSessionLaunchResult?> resolveAcpConcurrencyBlock(
   relaunch,
   bool allowStopAndContinue = true,
   Future<void>? cancellation,
-  bool Function(ModalRoute<Object?>)? register,
 }) async {
   final manager = ref.read(acpSessionManagerProvider);
   final choice = await showAcpConcurrencyChoice(
@@ -125,7 +80,6 @@ Future<AcpSessionLaunchResult?> resolveAcpConcurrencyBlock(
     managerState: manager.state,
     allowStopAndContinue: allowStopAndContinue,
     cancellation: cancellation,
-    register: register,
   );
   if (choice == null || !context.mounted) {
     return null;

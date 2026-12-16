@@ -52,9 +52,9 @@ import '../../domain/services/monkeymux_service.dart';
 import '../../domain/services/ssh_service.dart';
 import '../providers/entity_list_providers.dart';
 import 'acp_auth_method_sheet.dart';
-import 'acp_concurrency_choice.dart' show showAcpLaunchSheet;
 import 'acp_connection_support.dart';
 import 'acp_custom_agent_launch.dart';
+import 'acp_launch_routes.dart';
 import 'acp_new_session_options_section.dart';
 import 'acp_session_presentation.dart';
 import 'acp_session_status_badge.dart';
@@ -80,7 +80,6 @@ Future<AcpNativeLaunch?> showAcpNewSessionSheet(
   context,
   register: registerShareRoute,
   builder: (context) => _NewSessionSheet(
-    registerShareRoute: registerShareRoute,
     initialHostId: initialHostId,
     initialProviderId: initialProviderId,
     initialWorkingDirectory: initialWorkingDirectory,
@@ -229,7 +228,6 @@ class _NewSessionSheet extends ConsumerStatefulWidget {
     this.lockHost = false,
     this.lockProvider = false,
     this.allowPresetPrompt = true,
-    this.registerShareRoute,
   });
 
   final int? initialHostId;
@@ -238,7 +236,6 @@ class _NewSessionSheet extends ConsumerStatefulWidget {
   final bool lockHost;
   final bool lockProvider;
   final bool allowPresetPrompt;
-  final bool Function(ModalRoute<Object?>)? registerShareRoute;
 
   @override
   ConsumerState<_NewSessionSheet> createState() => _NewSessionSheetState();
@@ -248,6 +245,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
   /// The "Start a new session" row among the recent sessions.
   static const Object _newSessionChoice = Object();
 
+  late final bool _fromShare;
   int? _hostId;
   String? _providerId;
   final TextEditingController _cwd = TextEditingController();
@@ -308,6 +306,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
   @override
   void initState() {
     super.initState();
+    _fromShare = AcpLaunchScope.maybeOf(context) != null;
     _hostId = widget.initialHostId;
     _providerId = widget.initialProviderId;
     final initialWorkingDirectory = widget.initialWorkingDirectory?.trim();
@@ -738,19 +737,21 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
     }
   }
 
-  Future<bool> _confirmInstall(MonkeyMuxInstallRequest request) =>
-      confirmAcpMonkeyMuxInstall(context, request);
+  Future<bool> _confirmInstall(MonkeyMuxInstallRequest request) => mounted
+      ? confirmAcpMonkeyMuxInstall(context, request)
+      : Future.value(false);
 
   Future<void> _openHostTerminal() async {
     final hostId = _hostId;
     if (hostId == null || !mounted) return;
+    if (_fromShare && ModalRoute.isCurrentOf(context) != true) return;
     final router = GoRouter.of(context);
     Navigator.of(context).pop();
     router.go(buildTmuxAlertHomeLocation());
     unawaited(
       router.push<void>(
         '/terminal/$hostId',
-        extra: widget.registerShareRoute == null ? null : incomingShareLaunch,
+        extra: _fromShare ? incomingShareLaunch : null,
       ),
     );
   }
@@ -805,6 +806,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
   Future<AcpAuthenticationChoice?> _chooseAuthentication(
     AcpAuthenticationRequest request,
   ) {
+    if (_fromShare && !mounted) return Future<AcpAuthenticationChoice?>.value();
     _authChooserShown = true;
     // The sheet closes once the session is tracked; an agent that asks to
     // sign in later is answered over whatever is on screen.
@@ -843,7 +845,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
         ?.value
         .where((host) => host.id == hostId)
         .firstOrNull;
-    if (widget.registerShareRoute != null) {
+    if (_fromShare) {
       ref
           .read(activeSessionsProvider.notifier)
           .holdAutomaticForwardingUntilStarted(hostId);
@@ -1056,7 +1058,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
         ?.value
         .where((host) => host.id == hostId)
         .firstOrNull;
-    if (widget.registerShareRoute != null) {
+    if (_fromShare) {
       ref
           .read(activeSessionsProvider.notifier)
           .holdAutomaticForwardingUntilStarted(hostId);
@@ -1096,15 +1098,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
       _settleStarted(key, manager: manager, prompt: prompt);
       if (mounted) {
         final result = AcpNativeLaunch(key: key, outcome: outcome.future);
-        final route = ModalRoute.of(context);
-        if (widget.registerShareRoute != null && route?.isCurrent != true) {
-          // An unrelated route can appear while the agent starts.
-          if (route != null && route.isActive) {
-            Navigator.of(context).removeRoute(route, result);
-          }
-          return;
-        }
-        Navigator.of(context).pop(result);
+        AcpLaunchScope.complete(context, result);
       }
     }
 
@@ -1127,7 +1121,6 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
       final result = await runAcpLaunchWithConcurrencyResolution(
         context,
         ref,
-        register: widget.registerShareRoute,
         launch: (replace) => launchAndSettle(
           replace: replace,
           reuseResolvedLaunch: replace.isEmpty && afterSignIn,
@@ -1141,8 +1134,10 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
       switch (result) {
         case AcpSessionLaunchStarted(:final key):
           // Already running, so it was never set up here.
-          Navigator.of(context)
-              .pop(AcpNativeLaunch(key: key, outcome: outcome.future));
+          AcpLaunchScope.complete(
+            context,
+            AcpNativeLaunch(key: key, outcome: outcome.future),
+          );
         case AcpSessionLaunchFailed(
           :final key,
           :final error,
@@ -1244,7 +1239,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
         : AcpSessionErrorKind.authenticationRequired;
     final hasCommand =
         acpTerminalAuthCommandFor(providerId, errorKind: errorKind) != null;
-    final dialog = DialogRoute<bool>(
+    final confirmed = await showAcpLaunchDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
         title: Text(
@@ -1288,11 +1283,6 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
         ],
       ),
     );
-    if (widget.registerShareRoute?.call(dialog) == false) return;
-    final confirmed = await Navigator.of(
-      context,
-      rootNavigator: true,
-    ).push(dialog);
     if ((confirmed ?? false) && mounted) {
       await _openTerminalForAuth(
         providerId,

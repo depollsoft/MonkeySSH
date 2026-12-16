@@ -26,6 +26,7 @@ import '../../domain/services/shell_quoting.dart';
 import '../../domain/services/ssh_service.dart';
 import '../../domain/services/windows_remote_powershell.dart';
 import 'acp_concurrency_choice.dart';
+import 'acp_launch_routes.dart';
 import 'connection_attempt_dialog.dart';
 
 export '../../domain/models/acp_provider.dart' show applyAcpAgentLaunchSettings;
@@ -308,7 +309,7 @@ resolveAcpRemoteProviderLaunch({
         .where((name) => !found.containsKey(name))
         .toList();
     if (missing.isNotEmpty) {
-      await showDialog<void>(
+      await showAcpLaunchDialog<void>(
         context: context,
         builder: (context) => AlertDialog(
           title: Text('${provider.label} unavailable'),
@@ -433,7 +434,7 @@ resolveAcpRemoteProviderLaunch({
         '${provider.label} is deprecated and not installed on this host.';
   }
   if (!context.mounted) return null;
-  final choice = await showDialog<_AcpUnavailableChoice>(
+  final choice = await showAcpLaunchDialog<_AcpUnavailableChoice>(
     context: context,
     builder: (context) => _AcpUnavailableDialog(
       title: installCommand != null
@@ -685,7 +686,7 @@ Future<bool> _confirmAcpSupportInstall(
   BuildContext context,
   AcpBuiltinProvider provider,
 ) async {
-  final install = await showDialog<bool>(
+  final install = await showAcpLaunchDialog<bool>(
     context: context,
     builder: (context) => AlertDialog(
       title: Text('${provider.label} needs ACP support'),
@@ -765,6 +766,7 @@ Future<bool> _runAcpInstall(
       ),
     ),
   );
+  if (AcpLaunchScope.maybeOf(context)?.call(progress) == false) return false;
   unawaited(navigator.push(progress));
   final startedAt = DateTime.now();
   String? failure;
@@ -817,7 +819,7 @@ Future<bool> _runAcpInstall(
   }
   if (failure == null) return true;
   if (!context.mounted) return false;
-  await showDialog<void>(
+  await showAcpLaunchDialog<void>(
     context: context,
     builder: (context) => AlertDialog(
       title: Text('Could not install $subject'),
@@ -911,11 +913,8 @@ Future<AcpLaunchProfile?> showAcpLaunchProfilePicker({
   required BuildContext context,
   required String providerLabel,
   required List<AcpLaunchProfile> profiles,
-}) => showModalBottomSheet<AcpLaunchProfile>(
-  context: context,
-  useSafeArea: true,
-  isScrollControlled: true,
-  showDragHandle: true,
+}) => showAcpLaunchSheet<AcpLaunchProfile>(
+  context,
   builder: (sheetContext) {
     final theme = Theme.of(sheetContext);
     final scheme = theme.colorScheme;
@@ -1010,7 +1009,7 @@ Future<bool> confirmAcpMonkeyMuxInstall(
   if (!context.mounted) {
     return false;
   }
-  final confirmed = await showDialog<bool>(
+  final confirmed = await showAcpLaunchDialog<bool>(
     context: context,
     builder: (context) => AlertDialog(
       title: const Text('Install or update MonkeyMux?'),
@@ -1059,7 +1058,6 @@ Future<AcpSessionLaunchResult?> runAcpLaunchWithConcurrencyResolution(
   bool Function(AcpConcurrencyRequiresChoice decision)? allowStopAndContinue,
   bool Function()? isCurrent,
   Future<void>? cancellation,
-  bool Function(ModalRoute<Object?>)? register,
 }) async {
   final result = await launch(const <AcpSessionKey>[]);
   if (isCurrent != null && !isCurrent()) {
@@ -1073,7 +1071,6 @@ Future<AcpSessionLaunchResult?> runAcpLaunchWithConcurrencyResolution(
       relaunch: launch,
       allowStopAndContinue: allowStopAndContinue?.call(result.decision) ?? true,
       cancellation: cancellation,
-      register: register,
     );
   }
   return result;

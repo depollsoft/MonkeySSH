@@ -38,6 +38,7 @@ import '../../domain/services/ssh_service.dart';
 import '../../domain/services/terminal_theme_service.dart';
 import '../providers/entity_list_providers.dart';
 import 'acp_connection_support.dart';
+import 'acp_launch_routes.dart';
 import 'acp_sign_in_terminal.dart';
 import 'cursor_block.dart';
 import 'keyboard_toolbar.dart';
@@ -89,11 +90,8 @@ Future<AcpAuthMethodSelection?> showAcpAuthMethodSheet(
   required AcpAuthenticationRequest request,
   bool offerProviderCommand = false,
   bool offerRefreshAction = false,
-}) => showModalBottomSheet<AcpAuthMethodSelection>(
-  context: context,
-  isScrollControlled: true,
-  useSafeArea: true,
-  showDragHandle: true,
+}) => showAcpLaunchSheet<AcpAuthMethodSelection>(
+  context,
   builder: (context) => AcpAuthMethodSheet(
     request: request,
     offerProviderCommand: offerProviderCommand,
@@ -566,8 +564,10 @@ class _AcpAuthMethodSheetState extends State<AcpAuthMethodSheet> {
     if (identical(_pendingSignIn, cancellation)) _pendingSignIn = null;
     if (!mounted || generation != _generation) return;
     if (error == null) {
-      Navigator.of(context)
-          .pop(const AcpAuthMethodChosen(AcpAuthenticationCompleted()));
+      AcpLaunchScope.complete(
+        context,
+        const AcpAuthMethodChosen(AcpAuthenticationCompleted()),
+      );
       return;
     }
     setState(() {
@@ -588,8 +588,10 @@ class _AcpAuthMethodSheetState extends State<AcpAuthMethodSheet> {
     final error = await refresh();
     if (!mounted || generation != _generation) return;
     if (error == null) {
-      Navigator.of(context)
-          .pop(const AcpAuthMethodChosen(AcpAuthenticationCompleted()));
+      AcpLaunchScope.complete(
+        context,
+        const AcpAuthMethodChosen(AcpAuthenticationCompleted()),
+      );
       return;
     }
     setState(() {

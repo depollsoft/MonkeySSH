@@ -26,6 +26,7 @@ import '../../domain/services/monkeymux_acp_bridge_service.dart';
 import '../../domain/services/ssh_service.dart';
 import '../../domain/services/terminal_hyperlink_tracker.dart';
 import '../screens/terminal/terminal_screen_policy.dart';
+import 'acp_launch_routes.dart';
 import 'cursor_block.dart';
 import 'keyboard_toolbar.dart';
 import 'monkey_terminal_view.dart';
@@ -180,26 +181,25 @@ Future<bool> showAcpSignInTerminal(
   bool snippetKeyTokensReady = false,
   AcpSignInSnippetLoader? onLoadSnippets,
 }) async {
-  final succeeded = await Navigator.of(context).push<bool>(
-    MaterialPageRoute<bool>(
-      fullscreenDialog: true,
-      builder: (context) => AcpSignInTerminalScreen(
-        launch: launch,
-        start: start,
-        browserNonce: browserNonce,
-        createBrowserSession: createBrowserSession,
-        terminalTheme: terminalTheme,
-        fontFamily: fontFamily,
-        fontSize: fontSize,
-        tapToShowKeyboard: tapToShowKeyboard,
-        snippets: snippets,
-        snippetFolders: snippetFolders,
-        snippetKeyTokensReady: snippetKeyTokensReady,
-        onLoadSnippets: onLoadSnippets,
-      ),
+  final route = MaterialPageRoute<bool>(
+    fullscreenDialog: true,
+    builder: (context) => AcpSignInTerminalScreen(
+      launch: launch,
+      start: start,
+      browserNonce: browserNonce,
+      createBrowserSession: createBrowserSession,
+      terminalTheme: terminalTheme,
+      fontFamily: fontFamily,
+      fontSize: fontSize,
+      tapToShowKeyboard: tapToShowKeyboard,
+      snippets: snippets,
+      snippetFolders: snippetFolders,
+      snippetKeyTokensReady: snippetKeyTokensReady,
+      onLoadSnippets: onLoadSnippets,
     ),
   );
-  return succeeded ?? false;
+  if (AcpLaunchScope.maybeOf(context)?.call(route) == false) return false;
+  return await Navigator.of(context).push(route) ?? false;
 }
 
 /// Parses [link] as an http(s) address with a host, the only kind the
@@ -701,7 +701,7 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
       _closed = true;
       _stopProcess();
       _closeBrowserSession();
-      Navigator.of(context).pop(true);
+      AcpLaunchScope.complete(context, true);
       return;
     }
     _terminalFocus.unfocus();

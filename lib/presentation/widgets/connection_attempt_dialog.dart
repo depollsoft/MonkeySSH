@@ -6,6 +6,7 @@ import '../../data/database/database.dart';
 import '../../domain/models/monetization.dart';
 import '../../domain/services/monetization_service.dart';
 import '../../domain/services/ssh_service.dart';
+import 'acp_launch_routes.dart';
 import 'connection_attempt_logic.dart';
 
 /// Runs a host connection while showing a live progress dialog.
@@ -23,11 +24,18 @@ Future<SshConnectionResult> connectToHostWithProgressDialog(
   final useHostThemeOverrides = monetizationState.allowsFeature(
     MonetizationFeature.hostSpecificThemes,
   );
-  final dialogFuture = showDialog<void>(
+  final register = AcpLaunchScope.maybeOf(context);
+  final dialog = DialogRoute<void>(
     context: context,
+    themes: InheritedTheme.capture(from: context, to: navigator.context),
     barrierDismissible: false,
     builder: (_) => _ConnectionAttemptDialog(host: host),
   );
+
+  if (register?.call(dialog) == false) {
+    return const SshConnectionResult.userCancelled();
+  }
+  final dialogFuture = navigator.push(dialog);
 
   late final SshConnectionResult result;
   try {
@@ -37,6 +45,9 @@ Future<SshConnectionResult> connectToHostWithProgressDialog(
       useHostThemeOverrides: useHostThemeOverrides,
     );
   } catch (error, stackTrace) {
+    if (register != null && !dialog.isActive) {
+      return const SshConnectionResult.userCancelled();
+    }
     // Everything caught here comes from connect, so raw transport failures
     // are expected even when their stack has no SSH frame.
     final expectedFailure = isExpectedConnectionAttemptFailure(
@@ -68,8 +79,17 @@ Future<SshConnectionResult> connectToHostWithProgressDialog(
 
   final closesDialog =
       result.cancelled || (result.success && result.connectionId != null);
-  if (closesDialog && navigator.mounted) {
-    navigator.pop();
+  // The route can be revoked on lock or expiry while SSH is connecting.
+  // Never dismiss a later picker or clear its new connection attempt.
+  if (register != null && !dialog.isActive) {
+    return const SshConnectionResult.userCancelled();
+  }
+  if (closesDialog && navigator.mounted && dialog.isActive) {
+    if (dialog.isCurrent) {
+      navigator.pop();
+    } else {
+      navigator.removeRoute(dialog);
+    }
   }
 
   await dialogFuture;
