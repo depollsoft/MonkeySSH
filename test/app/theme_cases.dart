@@ -164,6 +164,42 @@ void registerThemeTests() {
         );
       });
 
+      test(
+        'selection, status and destructive labels are legible in every palette',
+        () {
+          for (final theme in [
+            FluttyTheme.dark,
+            FluttyTheme.light,
+            for (final terminal in TerminalThemes.all)
+              FluttyTheme.fromTerminalTheme(
+                terminal,
+                brightness: terminal.isDark
+                    ? Brightness.dark
+                    : Brightness.light,
+              ),
+          ]) {
+            final scheme = theme.colorScheme;
+            for (final (name, ink, fill) in [
+              ('selection', scheme.onPrimaryContainer, scheme.primaryContainer),
+              ('warning', scheme.onTertiaryContainer, scheme.tertiaryContainer),
+              ('request', scheme.onErrorContainer, scheme.errorContainer),
+              ('delete', scheme.onError, scheme.error),
+              (
+                'tab',
+                theme.tabBarTheme.labelColor!,
+                theme.scaffoldBackgroundColor,
+              ),
+            ]) {
+              expect(
+                contrastRatio(Color.alphaBlend(ink, fill), fill),
+                greaterThanOrEqualTo(4.5),
+                reason: '$name on $fill with $ink',
+              );
+            }
+          }
+        },
+      );
+
       test('container fills stay visible on cards and the page', () {
         final themes = [
           FluttyTheme.light,
@@ -343,6 +379,26 @@ void registerThemeTests() {
 
         expect(theme.scaffoldBackgroundColor, globalTheme.background);
         expect(theme.colorScheme.onSurface, globalTheme.foreground);
+      });
+
+      test('falls back to non-default global theme when override theme was deleted', () {
+        final terminalThemeSettings = TerminalThemeSettings(
+          lightThemeId: TerminalThemes.defaultLightThemeId,
+          darkThemeId: TerminalThemes.nord.id,
+        );
+
+        final theme = buildTerminalAppTheme(
+          brightness: Brightness.dark,
+          terminalThemeSettings: terminalThemeSettings,
+          terminalThemes: TerminalThemes.all,
+          terminalAppThemeOverride: const TerminalAppThemeOverride(
+            owner: Object(),
+            darkThemeId: 'deleted-custom-theme',
+          ),
+        );
+
+        expect(theme.scaffoldBackgroundColor, TerminalThemes.nord.background);
+        expect(theme.colorScheme.onSurface, TerminalThemes.nord.foreground);
       });
 
       test(

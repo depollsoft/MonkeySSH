@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/services/sftp_html_preview_server.dart';
@@ -10,13 +12,15 @@ import '../../helpers/in_memory_sftp.dart';
 
 class _StalledSftp extends InMemorySftpClient {
   final resume = Completer<void>();
+  final waitingAtOpen = Completer<void>();
+  bool stallAtOpen = false;
   int stats = 0;
   int opens = 0;
 
   @override
   Future<SftpFileAttrs> stat(String path, {bool followLink = true}) async {
     stats++;
-    await resume.future;
+    if (!stallAtOpen) await resume.future;
     return super.stat(path, followLink: followLink);
   }
 
@@ -24,8 +28,12 @@ class _StalledSftp extends InMemorySftpClient {
   Future<SftpFile> open(
     String path, {
     SftpFileOpenMode mode = SftpFileOpenMode.read,
-  }) {
+  }) async {
     opens++;
+    if (stallAtOpen && !waitingAtOpen.isCompleted) {
+      waitingAtOpen.complete();
+      await resume.future;
+    }
     return super.open(path, mode: mode);
   }
 }
@@ -386,6 +394,112 @@ c{background:url('/three.png'),url('/four.png'),url(/five.png)}
       expect(opened, isEmpty);
     },
   );
+
+  test(
+    'serves an 18 MB single-file gallery intact with the same sandbox',
+    () async {
+      final gallery = Uint8List(18197054);
+      final start = ascii.encode(
+        '<style>body{background:url(data:image/png;base64,',
+      );
+      final end = ascii.encode(
+        ')}</style><button onclick="next()">Next</button>',
+      );
+      gallery
+        ..setAll(0, start)
+        ..fillRange(start.length, gallery.length - end.length, 65)
+        ..setAll(gallery.length - end.length, end);
+      sftp.files[page] = gallery;
+      final preview = await SftpHtmlPreviewServer.start(
+        sftp: sftp,
+        remotePath: page,
+        maxBytes: 10 * 1024 * 1024,
+        maxDocumentBytes: 32 * 1024 * 1024,
+      );
+      addTearDown(preview.close);
+      final response = await (await client.getUrl(preview.entry)).close();
+      expect(response.statusCode, 200);
+      expect(response.contentLength, gallery.length);
+      expect(response.headers.contentType?.mimeType, 'text/html');
+      expect(response.headers.contentType?.charset, isNull);
+      final policy = response.headers.value('content-security-policy');
+      expect(policy, contains('sandbox allow-scripts;'));
+      expect(policy, contains("connect-src 'none'"));
+      expect(policy, isNot(contains('allow-same-origin')));
+      expect(await sha256.bind(response).single, sha256.convert(gallery));
+    },
+  );
+
+  test('only one large document per SFTP client can be pending', () async {
+    final stalled = _StalledSftp()
+      ..stallAtOpen = true
+      ..writeFile(page, Uint8List(150))
+      ..writeFile('$root/logo.png', [1, 2]);
+    Future<SftpHtmlPreviewServer> start() => SftpHtmlPreviewServer.start(
+      sftp: stalled,
+      remotePath: page,
+      maxBytes: 100,
+      maxDocumentBytes: 200,
+    );
+    final first = await start();
+    addTearDown(first.close);
+    final second = await start();
+    addTearDown(second.close);
+    final pending = fetch(first.entry);
+    await stalled.waitingAtOpen.future;
+    try {
+      expect((await fetch(second.entry)).status, 503);
+      expect(stalled.opens, 1);
+      expect((await fetch(second.entry.resolve('logo.png'))).bytes, [1, 2]);
+    } finally {
+      stalled.resume.complete();
+    }
+    expect((await pending).status, 200);
+    expect((await fetch(second.entry)).status, 200);
+  });
+
+  test('the larger budget is only for the selected saved HTML file', () async {
+    final preview = await SftpHtmlPreviewServer.start(
+      sftp: sftp,
+      remotePath: page,
+      maxBytes: 100,
+      maxDocumentBytes: 200,
+    );
+    addTearDown(preview.close);
+    final atLimit = Uint8List(200);
+    final closed = <String>[];
+    sftp
+      ..afterClose = closed.add
+      ..writeFile(page, atLimit);
+    expect((await fetch(preview.entry)).bytes, atLimit);
+    expect((await fetch(preview.entry, method: 'HEAD')).bytes, isEmpty);
+    closed.clear();
+    for (final name in ['nested.htm', 'image.png', 'app.js', 'style.css']) {
+      sftp.writeFile('$root/$name', atLimit);
+      expect((await fetch(preview.entry.resolve(name))).status, 413);
+    }
+    final draft = await SftpHtmlPreviewServer.start(
+      sftp: sftp,
+      remotePath: page,
+      maxBytes: 100,
+      maxDocumentBytes: 200,
+      draft: 'x' * 101,
+    );
+    addTearDown(draft.close);
+    expect((await fetch(draft.entry)).status, 413);
+    sftp.writeFile(page, Uint8List(201));
+    expect((await fetch(preview.entry)).status, 413);
+    expect(closed, isEmpty);
+
+    sftp.omitMetadata = true;
+    final tooLarge = await fetch(preview.entry);
+    expect(tooLarge.status, 413);
+    expect(tooLarge.headers.contentType?.mimeType, 'text/plain');
+    expect(closed, [page]);
+    sftp.writeFile(page, atLimit);
+    expect((await fetch(preview.entry)).bytes, atLimit);
+    expect(closed, [page, page]);
+  });
 
   test('enforces size before and after reading and closes handles', () async {
     final closed = <String>[];

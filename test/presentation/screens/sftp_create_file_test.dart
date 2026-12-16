@@ -119,7 +119,7 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(find.byType(RemoteTextEditorScreen), findsOneWidget);
-        expect(find.text('New $_home/deploy.sh'), findsOneWidget);
+        expect(findTooltip('New $_home/deploy.sh'), findsOneWidget);
 
         // Not written until the user explicitly saves.
         expect(server.files.containsKey('$_home/deploy.sh'), isFalse);
@@ -287,7 +287,7 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(find.byType(RemoteTextEditorScreen), findsOneWidget);
-        expect(find.text('Edit $_home/readme.txt'), findsOneWidget);
+        expect(findTooltip('Edit $_home/readme.txt'), findsOneWidget);
         final field = tester.widget<TextField>(
           find.descendant(
             of: find.byType(RemoteTextEditorScreen),
@@ -599,7 +599,7 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(find.byType(RemoteTextEditorScreen), findsOneWidget);
-        expect(find.text('Edit $_home/readme.txt'), findsOneWidget);
+        expect(findTooltip('Edit $_home/readme.txt'), findsOneWidget);
         final field = tester.widget<TextField>(
           find.descendant(
             of: find.byType(RemoteTextEditorScreen),

@@ -1153,7 +1153,8 @@ final class _SubagentRuntimeResolver {
       <String, _ResolvedSubagentRuntime>{};
 
   String? get rootUsageModelLabel {
-    final active = _nonBlankText(_state.activeModel?.label);
+    final model = _state.activeModel;
+    final active = _nonBlankText(model?.routedModel?.label ?? model?.label);
     if (active != null) return active;
     final root = _ensureRootInfo().root;
     if (_state.key.providerId == kAgentAnyProviderId) {

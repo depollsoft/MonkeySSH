@@ -48,16 +48,18 @@ class _UnsavedChangesGuardState extends State<UnsavedChangesGuard> {
   @override
   Widget build(BuildContext context) => PopScope<Object?>(
     canPop: _canPop,
-    onPopInvokedWithResult: (didPop, _) {
+    onPopInvokedWithResult: (didPop, result) {
       if (didPop || _canPop || _isShowingPrompt) {
         return;
       }
-      unawaited(_confirmDiscardAndPop());
+      unawaited(_confirmDiscardAndPop(result));
     },
     child: widget.child,
   );
 
-  Future<void> _confirmDiscardAndPop() async {
+  // Keep a pending navigation result (such as the next file on a tablet)
+  // only if the user explicitly discards the draft.
+  Future<void> _confirmDiscardAndPop(Object? result) async {
     _isShowingPrompt = true;
     final shouldDiscard = await showDialog<bool>(
       context: context,
@@ -72,6 +74,7 @@ class _UnsavedChangesGuardState extends State<UnsavedChangesGuard> {
           FilledButton(
             style: FilledButton.styleFrom(
               backgroundColor: Theme.of(dialogContext).colorScheme.error,
+              foregroundColor: Theme.of(dialogContext).colorScheme.onError,
             ),
             onPressed: () => Navigator.of(dialogContext).pop(true),
             child: const Text('Discard'),
@@ -90,22 +93,22 @@ class _UnsavedChangesGuardState extends State<UnsavedChangesGuard> {
       if (!mounted) {
         return;
       }
-      unawaited(_popGuardedRoute());
+      unawaited(_popGuardedRoute(result));
     });
   }
 
-  Future<void> _popGuardedRoute() async {
+  Future<void> _popGuardedRoute(Object? result) async {
     final navigator = Navigator.of(context);
     if (navigator.canPop()) {
-      navigator.pop();
+      navigator.pop(result);
       return;
     }
     final router = GoRouter.maybeOf(context);
     if (router != null && router.canPop()) {
-      router.pop();
+      router.pop(result);
       return;
     }
-    await navigator.maybePop();
+    await navigator.maybePop(result);
   }
 }
 

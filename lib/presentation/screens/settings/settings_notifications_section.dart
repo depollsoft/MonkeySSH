@@ -6,6 +6,7 @@ import '../../../domain/services/settings_service.dart';
 import '../../widgets/push_notification_settings_section.dart';
 import 'agent_question_settings.dart';
 import 'settings_components.dart';
+import 'settings_selection.dart';
 
 /// Notifications category body: in-session terminal alerts and closed-app push
 /// notifications.
@@ -17,7 +18,7 @@ class NotificationsSettingsBody extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final pushAvailable = ref.watch(pushNotificationsAvailableProvider);
 
-    return ListView(
+    return SettingsDetailList(
       padding: const EdgeInsets.fromLTRB(16, 4, 16, 32),
       children: [
         const SettingsSectionHeader(title: 'in-session alerts', topPadding: 12),
@@ -30,7 +31,7 @@ class NotificationsSettingsBody extends ConsumerWidget {
               subtitle: 'Play sound on terminal bell',
               setEnabled: (notifier, {required enabled}) =>
                   notifier.setEnabled(enabled: enabled),
-            ),
+            ).forSetting(SettingsControl.bell),
             SettingsSwitchRow(
               provider: terminalNotificationsNotifierProvider,
               icon: Icons.notifications_active_outlined,
@@ -39,7 +40,7 @@ class NotificationsSettingsBody extends ConsumerWidget {
                   'Let the remote shell post notifications (OSC 9/777/99)',
               setEnabled: (notifier, {required enabled}) =>
                   notifier.setEnabled(enabled: enabled),
-            ),
+            ).forSetting(SettingsControl.desktopNotifications),
           ],
         ),
         const AgentQuestionSettings(),
