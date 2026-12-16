@@ -574,10 +574,11 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
       var reviewedBracketedPasteMode = _effectiveTerminalBracketedPasteMode(
         pasteMode,
       );
+      String? reviewedCommand;
       if (requiredReview) {
         var modeStableAfterReview = false;
         for (var reviewAttempt = 0; reviewAttempt < 2; reviewAttempt++) {
-          var reviewShown = false;
+          reviewedCommand = null;
           final shouldPaste = await _confirmTerminalInsertionIfNeeded(
             insertedText: reviewedText,
             buildReview: (commandText) => assessClipboardPasteCommand(
@@ -596,13 +597,13 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
                 ? 'This ${promptText == null ? 'clipboard content' : 'prompt'} looks risky even with bracketed paste enabled.'
                 : 'This ${promptText == null ? 'clipboard content' : 'prompt'} could execute multiple or reshaped commands.',
             confirmLabel: share != null ? 'Paste' : 'Paste anyway',
-            onReviewShown: () => reviewShown = true,
+            onReviewShown: (review) => reviewedCommand = review.command,
           );
           if (!shouldPaste) {
             _restoreTerminalFocus(showSystemKeyboard: _isMobilePlatform);
             return;
           }
-          if (!reviewShown) {
+          if (reviewedCommand == null) {
             modeStableAfterReview = true;
             break;
           }
@@ -648,9 +649,13 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
         return;
       }
 
+      // Remote output can redraw the input line during the final mux
+      // lookup without changing the window or local input generation.
       if (_terminalUserInputGeneration != inputGeneration ||
           (share != null &&
-              pasteMode.terminal.normalizePasteText(text) != reviewedText)) {
+              (pasteMode.terminal.normalizePasteText(text) != reviewedText ||
+                  _terminalCommandAfterInsertion(reviewedText) !=
+                      reviewedCommand))) {
         DiagnosticsLogService.instance.warning(
           'terminal.clipboard',
           'text_input_skipped_intervening_input',

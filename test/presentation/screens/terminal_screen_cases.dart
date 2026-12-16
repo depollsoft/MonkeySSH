@@ -10110,6 +10110,91 @@ void registerTerminalScreenTests({required int partIndex}) {
       );
 
       testWidgets(
+        'incoming share rejects a redraw during the final MonkeyMux mode lookup',
+        (tester) async {
+          final tmux = _MockTmuxService();
+          final mux = _MockMonkeyMuxService();
+          const sessionName = 'work';
+          const windows = [
+            TmuxWindow(
+              index: 0,
+              id: '@0',
+              name: 'shell',
+              isActive: true,
+              terminalBracketedPasteMode: false,
+            ),
+          ];
+          host = _buildHost(
+            id: host.id,
+            tmuxSessionName: sessionName,
+            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+          );
+          createMuxFixture(tmux, mux, sessionName)
+            ..stubPrefetch()
+            ..stubForegroundClient()
+            ..stubWindows(() => windows)
+            ..stubWindowEvents()
+            ..stubPaneContext()
+            ..stubThemeRefresh();
+          final refresh = Completer<List<TmuxWindow>>();
+          var approved = false;
+          var checking = false;
+          when(
+            () => mux.refreshWindows(
+              session,
+              sessionName,
+              extraFlags: any(named: 'extraFlags'),
+            ),
+          ).thenAnswer((_) async {
+            if (!approved) return windows;
+            checking = true;
+            return refresh.future;
+          });
+          var consumed = false;
+          await tester.pumpWidget(
+            buildScreen(
+              overrides: [
+                tmuxServiceProvider.overrideWithValue(tmux),
+                monkeyMuxServiceProvider.overrideWithValue(mux),
+              ],
+              child: MaterialApp(
+                home: IncomingShareScope(
+                  item: IncomingShare.decode({'text': 'report'}),
+                  destination: ShareDestination.host(host.id, upload: false),
+                  chooseAgain: () {},
+                  finish: () => consumed = true,
+                  child: TerminalScreen(
+                    hostId: host.id,
+                    connectionId: session.connectionId,
+                  ),
+                ),
+              ),
+            ),
+          );
+          await tester.pump();
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 100));
+          await _settle(tester);
+          await tester.tap(find.text('Review paste'));
+          await _settle(tester);
+          shellWrites.clear();
+          approved = true;
+          await tester.tap(find.widgetWithText(FilledButton, 'Paste'));
+          await tester.pump();
+          expect(checking, isTrue);
+          session.terminal!.write('changed ');
+          refresh.complete(windows);
+          await _settle(tester);
+          expect(consumed, isFalse);
+          expect(pastedText(), isNot(contains('report')));
+          expect(find.text('Review paste'), findsOneWidget);
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.android),
+      );
+
+      testWidgets(
         'incoming share escapes invisible characters in the exact terminal payload',
         (tester) async {
           const input = 'alpha\x1b[32m\u202Ebeta\u2069\t\\file\r\nend\x07';

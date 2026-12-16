@@ -2283,7 +2283,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     required String title,
     required String Function(TerminalCommandReview review) messageBuilder,
     required String confirmLabel,
-    VoidCallback? onReviewShown,
+    ValueChanged<TerminalCommandReview>? onReviewShown,
     IncomingShareScope? share,
   }) async {
     while (mounted) {
@@ -2292,7 +2292,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         return true;
       }
 
-      onReviewShown?.call();
+      onReviewShown?.call(review);
       final shouldInsert = await _confirmCommandInsertion(
         title: title,
         message: messageBuilder(review),
