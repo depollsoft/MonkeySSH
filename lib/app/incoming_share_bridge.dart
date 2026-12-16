@@ -275,6 +275,17 @@ class _IncomingShareBridgeState extends ConsumerState<IncomingShareBridge> {
     if (session != null && ref.read(acpOpenChatsProvider).contains(session)) {
       return;
     }
+    if (target.upload) {
+      // A visible Files browser or split directory for the chosen host
+      // can own the upload in place. Let it register before opening Files.
+      await WidgetsBinding.instance.endOfFrame;
+      if (!mounted || _destination != target || _owner != null) return;
+      if (!_allowed || _expired) {
+        setState(_releaseDestination);
+        _schedule();
+        return;
+      }
+    }
     final router = ref.read(routerProvider);
     final location = session == null
         ? router.namedLocation(

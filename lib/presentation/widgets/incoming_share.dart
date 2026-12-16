@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../app/theme.dart';
 import '../../domain/models/acp_session_keys.dart';
 import '../models/incoming_share.dart';
+import 'acp_floating_surface.dart';
 
 /// One pending, in-memory handoff above the app navigator.
 class IncomingShareScope extends InheritedWidget {
@@ -83,6 +84,55 @@ class IncomingShareScope extends InheritedWidget {
       oldWidget.destination != destination || oldWidget.item != item;
 }
 
+/// A literal SSH endpoint that can wrap at the username and port boundaries.
+class ShareEndpoint extends StatelessWidget {
+  /// Omit [portNumber] when the standard port is implicit.
+  const ShareEndpoint({
+    required this.username,
+    required this.hostname,
+    this.portNumber,
+    super.key,
+  });
+
+  /// SSH login name.
+  final String username;
+
+  /// Literal address, including any dots.
+  final String hostname;
+
+  /// Explicit port in a connection review.
+  final int? portNumber;
+
+  @override
+  Widget build(BuildContext context) {
+    final user = '$username@';
+    final port = portNumber == null ? '' : ':$portNumber';
+    // Keep the address in protocol order even in a right-to-left sheet.
+    // Wrap prefers the field boundaries, while Text can still wrap a long field.
+    return Semantics(
+      label: '$user$hostname$port',
+      textDirection: TextDirection.ltr,
+      excludeSemantics: true,
+      child: DefaultTextStyle(
+        style: FluttyTheme.monoStyle.copyWith(
+          color: Theme.of(context).colorScheme.onSurfaceVariant,
+        ),
+        child: Wrap(
+          textDirection: TextDirection.ltr,
+          alignment: Directionality.of(context) == TextDirection.rtl
+              ? WrapAlignment.end
+              : WrapAlignment.start,
+          children: [
+            Text(user, textDirection: TextDirection.ltr),
+            Text(hostname, textDirection: TextDirection.ltr),
+            if (port.isNotEmpty) Text(port, textDirection: TextDirection.ltr),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 /// A compact, cancellable review step at the actual destination.
 class IncomingShareBar extends StatelessWidget {
   /// Creates a pending share bar.
@@ -91,8 +141,17 @@ class IncomingShareBar extends StatelessWidget {
     required this.label,
     required this.onPressed,
     this.message,
+    this.feedback,
+    this.inDock = false,
+    this.ownerRoute,
     super.key,
   });
+
+  /// The chat dock supplies its own surface and safe area.
+  final bool inDock;
+
+  /// When the directory is beside a document, the browser owns the share.
+  final ModalRoute<Object?>? ownerRoute;
 
   /// Active handoff.
   final IncomingShareScope share;
@@ -103,16 +162,23 @@ class IncomingShareBar extends StatelessWidget {
   /// A reason the user cannot proceed yet.
   final String? message;
 
+  /// Retry feedback that leaves the item and action visible.
+  final String? feedback;
+
   /// Confirms the chosen action.
   final VoidCallback? onPressed;
 
   @override
   Widget build(BuildContext context) {
     final route = ModalRoute.of(context);
-    if (route != null && route.isCurrent) share.onVisible?.call(route);
+    if (route != null && route.isCurrent) {
+      share.onVisible?.call(ownerRoute ?? route);
+    }
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     final host = share.destination?.hostLabel;
+    final item = share.item!;
+    final literal = item.attachment != null || item.linkHost != null;
     final detail = Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
@@ -120,13 +186,25 @@ class IncomingShareBar extends StatelessWidget {
         if (host != null)
           Text(
             host,
-            style: FluttyTheme.monoStyle.copyWith(color: colors.onSurface),
+            style: FluttyTheme.itemTitle(
+              theme,
+              selected: true,
+              background: colors.surfaceContainerHighest,
+            ),
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
           ),
         Text(
-          message ?? share.item!.summary,
-          style: theme.textTheme.bodyMedium?.copyWith(color: colors.onSurface),
+          message ?? item.summary,
+          style:
+              (message == null && literal
+                      ? FluttyTheme.monoStyle
+                      : theme.textTheme.bodyMedium)
+                  ?.copyWith(
+                    color: host == null
+                        ? colors.onSurface
+                        : colors.onSurfaceVariant,
+                  ),
           maxLines: message == null ? 2 : 4,
           overflow: TextOverflow.ellipsis,
         ),
@@ -134,52 +212,116 @@ class IncomingShareBar extends StatelessWidget {
     );
     final change = IconButton(
       tooltip: 'Change destination',
-      icon: const Icon(Icons.swap_horiz),
+      icon: const Icon(Icons.swap_horiz, size: 20),
       onPressed: share.chooseAgain,
     );
     final discard = IconButton(
       tooltip: 'Discard share',
-      icon: const Icon(Icons.close),
+      icon: const Icon(Icons.close, size: 20),
       onPressed: share.finish,
     );
-    final action = TextButton(onPressed: onPressed, child: Text(label));
+    // The composer's Send remains the primary action in chat.
+    final action = inDock
+        ? TextButton(onPressed: onPressed, child: Text(label))
+        : FilledButton(
+            style: FilledButton.styleFrom(
+              minimumSize: const Size(48, 44),
+              padding: const EdgeInsets.symmetric(
+                horizontal: FluttyTheme.spacingMd,
+                vertical: 10,
+              ),
+            ),
+            onPressed: onPressed,
+            child: Text(label),
+          );
+    final controls = Padding(
+      padding: const EdgeInsets.all(FluttyTheme.spacingXs),
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final stacked =
+              constraints.maxWidth < 348 ||
+              MediaQuery.textScalerOf(context).scale(14) > 18 ||
+              message != null;
+          if (!stacked) {
+            return Row(
+              children: [
+                change,
+                Expanded(child: detail),
+                const SizedBox(width: FluttyTheme.spacingSm),
+                action,
+                discard,
+              ],
+            );
+          }
+          return Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  change,
+                  Expanded(child: detail),
+                  discard,
+                ],
+              ),
+              Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: FluttyTheme.spacingSm,
+                  vertical: FluttyTheme.spacingXs,
+                ),
+                child: action,
+              ),
+            ],
+          );
+        },
+      ),
+    );
+    if (inDock) {
+      return TextFieldTapRegion(
+        child: AcpFloatingSurface(
+          surfaceKey: const ValueKey('acp-share-surface'),
+          child: controls,
+        ),
+      );
+    }
     return Material(
-      color: colors.surfaceContainerHigh,
-      child: SafeArea(
-        top: false,
-        bottom: false,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: FluttyTheme.spacingXs),
-          child: LayoutBuilder(
-            builder: (context, constraints) {
-              final stacked =
-                  constraints.maxWidth < 360 ||
-                  MediaQuery.textScalerOf(context).scale(14) > 18 ||
-                  message != null;
-              if (!stacked) {
-                return Row(
-                  children: [
-                    change,
-                    Expanded(child: detail),
-                    action,
-                    discard,
-                  ],
-                );
-              }
-              return Column(
+      color: colors.surface,
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          border: Border(top: BorderSide(color: colors.outlineVariant)),
+        ),
+        child: SafeArea(
+          top: false,
+          bottom: false,
+          child: Center(
+            heightFactor: 1,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 760),
+              child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Row(
-                    children: [
-                      change,
-                      Expanded(child: detail),
-                      discard,
-                    ],
-                  ),
-                  action,
+                  if (feedback case final text?)
+                    Semantics(
+                      liveRegion: true,
+                      child: Padding(
+                        padding: const EdgeInsets.fromLTRB(
+                          FluttyTheme.spacingMd,
+                          FluttyTheme.spacingSm,
+                          FluttyTheme.spacingMd,
+                          0,
+                        ),
+                        child: Text(
+                          text,
+                          style: theme.textTheme.bodyMedium?.copyWith(
+                            color: colors.onSurface,
+                          ),
+                        ),
+                      ),
+                    ),
+                  controls,
                 ],
-              );
-            },
+              ),
+            ),
           ),
         ),
       ),

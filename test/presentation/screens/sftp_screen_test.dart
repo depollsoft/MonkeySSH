@@ -12,7 +12,10 @@ import 'package:flutter_riverpod/misc.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
+import 'package:monkeyssh/app/incoming_share_bridge.dart';
+import 'package:monkeyssh/app/router.dart';
 import 'package:monkeyssh/data/database/database.dart';
+import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/auth_service.dart';
 import 'package:monkeyssh/domain/services/monetization_service.dart';
 import 'package:monkeyssh/domain/services/remote_file_service.dart';
@@ -20,6 +23,7 @@ import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/models/app_platform_file.dart';
 import 'package:monkeyssh/presentation/models/incoming_share.dart';
+import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
 import 'package:monkeyssh/presentation/screens/remote_html_preview.dart';
 import 'package:monkeyssh/presentation/screens/remote_markdown_viewer_screen.dart';
 import 'package:monkeyssh/presentation/screens/remote_text_editor_screen.dart';
@@ -36,6 +40,7 @@ import '../../helpers/mocks.dart';
 import '../../helpers/preview_webview.dart';
 import '../../helpers/test_fixtures.dart';
 import '../../helpers/tooltip_finder.dart';
+import '../../support/fake_acp_session_manager.dart';
 
 final _onePixelPngBytes = base64Decode(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/luzp0wAAAABJRU5ErkJggg==',
@@ -227,6 +232,7 @@ Widget _buildSftpTestApp({
   RemoteFileService? remoteFileService,
   MonetizationService? monetizationService,
   NavigatorObserver? observer,
+  bool receiveShares = false,
   List<Override> overrides = const [],
 }) => ProviderScope(
   overrides: [
@@ -247,7 +253,14 @@ Widget _buildSftpTestApp({
       (ref) => Stream.value(proMonetizationState),
     ),
   ],
-  child: MaterialApp(home: child, navigatorObservers: [?observer]),
+  child: MaterialApp(
+    navigatorKey: receiveShares ? appNavigatorKey : null,
+    builder: receiveShares
+        ? (_, child) => IncomingShareBridge(child: child!)
+        : null,
+    home: child,
+    navigatorObservers: [?observer],
+  ),
 );
 
 /// The text field inside an open dialog, not the browser's filter field.
@@ -435,6 +448,7 @@ class _MarkdownHost {
 Future<_MarkdownHost> _pumpMarkdownBrowser(
   WidgetTester tester, {
   String readme = _markdownReadme,
+  FakeAcpSessionManager? shareManager,
   int extraFiles = 0,
   bool includeHtml = false,
   String html = '<p>Hello</p>',
@@ -484,7 +498,23 @@ Future<_MarkdownHost> _pumpMarkdownBrowser(
   await tester.pumpWidget(
     _buildSftpTestApp(
       session: session,
-      overrides: [databaseProvider.overrideWithValue(db)],
+      receiveShares: shareManager != null,
+      overrides: [
+        databaseProvider.overrideWithValue(db),
+        if (shareManager != null) ...[
+          authStateProvider.overrideWith(_UnlockedForShare.new),
+          acpSessionManagerProvider.overrideWithValue(shareManager),
+          allHostsProvider.overrideWith(
+            (_) => Stream.value([
+              testHost(
+                label: 'Build Mac',
+                username: 'demo',
+                hostname: 'demo.example.com',
+              ),
+            ]),
+          ),
+        ],
+      ],
       child: SftpScreen(
         hostId: 1,
         connectionId: 7,
@@ -1388,6 +1418,86 @@ void main() {
         await tester.pumpWidget(const SizedBox.shrink());
       });
     }
+
+    testWidgets(
+      'incoming share reuses the visible split folder and keeps the document open',
+      (tester) async {
+        tester.view
+          ..devicePixelRatio = 1
+          ..physicalSize = const Size(1120, 740);
+        addTearDown(tester.view.reset);
+        final manager = FakeAcpSessionManager();
+        addTearDown(manager.dispose);
+        const channel = MethodChannel(
+          'xyz.depollsoft.monkeyssh/incoming_share',
+        );
+        final messenger = tester.binding.defaultBinaryMessenger;
+        var pending = false;
+        messenger.setMockMethodCallHandler(channel, (_) async {
+          if (!pending) return null;
+          pending = false;
+          return {'name': 'checkout.png', 'bytes': Uint8List(3)};
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+        await _pumpMarkdownBrowser(
+          tester,
+          readme: '# Storefront',
+          shareManager: manager,
+        );
+        await _openReadme(tester);
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.inactive,
+        );
+        pending = true;
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Upload file with SFTP…'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Build Mac'));
+        await tester.pumpAndSettle();
+        final pane = find.byKey(const ValueKey('sftp-siblings'));
+        final upload = find.descendant(
+          of: pane,
+          matching: find.text('Upload here'),
+        );
+        expect(upload, findsOneWidget);
+        await tester.tap(
+          find.descendant(of: pane, matching: find.text('docs')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(upload);
+        await tester.pumpAndSettle();
+        expect(find.text('/home/demo/docs/checkout.png'), findsOneWidget);
+        expect(
+          find.bySemanticsLabel(RegExp(r'demo@demo\.example\.com:22')),
+          findsOneWidget,
+        );
+        await tester.tap(find.text('Cancel'));
+        await tester.pumpAndSettle();
+        expect(find.byType(RemoteMarkdownViewerScreen), findsOneWidget);
+        await tester.tap(
+          find.descendant(of: pane, matching: findTooltip('Filter files')),
+        );
+        tester.view.viewInsets = const FakeViewPadding(bottom: 310);
+        await tester.pumpAndSettle();
+        expect(tester.getBottomRight(upload).dy, lessThanOrEqualTo(430));
+        tester.view.resetViewInsets();
+        await tester.tap(findTooltip('Back to file browser'));
+        await tester.pumpAndSettle();
+        expect(find.text('Upload here'), findsOneWidget);
+        expect(find.text('guide.md'), findsOneWidget);
+        await tester.tap(findTooltip('Discard share'));
+        await tester.pumpAndSettle();
+        expect(find.text('Upload here'), findsNothing);
+        await _tearDownMarkdownBrowser(tester);
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+    );
 
     testWidgets('incoming share confirms the SFTP path and never overwrites', (
       tester,

@@ -587,45 +587,54 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
 
   VoidCallback? _leaveSharedChat;
 
-  Widget _sharedDraft(BuildContext context) {
+  Widget _sharedDraft(BuildContext context, double gutter) {
     final share = IncomingShareScope.maybeOf(context);
     if (share == null || share.destination?.matches(_key) != true) {
       return const SizedBox.shrink();
     }
     final item = share.item!;
-    return ListenableBuilder(
-      listenable: _composer,
-      builder: (context, _) {
-        final problem = _composer.sharedDraftProblem(item.attachment);
-        return IncomingShareBar(
-          share: share,
-          label: 'Add to draft',
-          message: problem,
-          onPressed: problem == null
-              ? () {
-                  if (!_draftPersistence.isReady) {
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(
-                        content: Text('Wait for the draft to load.'),
-                      ),
-                    );
-                    return;
+    return Padding(
+      padding: EdgeInsets.fromLTRB(
+        gutter + kAcpMessageThreadPadding.left,
+        6,
+        gutter + kAcpMessageThreadPadding.right,
+        0,
+      ),
+      child: ListenableBuilder(
+        listenable: _composer,
+        builder: (context, _) {
+          final problem = _composer.sharedDraftProblem(item.attachment);
+          return IncomingShareBar(
+            share: share,
+            inDock: true,
+            label: 'Add to draft',
+            message: problem,
+            onPressed: problem == null
+                ? () {
+                    if (!_draftPersistence.isReady) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(
+                          content: Text('Wait for the draft to load.'),
+                        ),
+                      );
+                      return;
+                    }
+                    if (share.destination?.matches(_composer.sessionKey) !=
+                            true ||
+                        _composer.sharedDraftProblem(item.attachment) != null ||
+                        !share.finish()) {
+                      return;
+                    }
+                    if (_composer.appendShare(item.text, item.attachment)) {
+                      (widget.composerFocusController ??
+                              _ownComposerFocusController)
+                          .requestFocus();
+                    }
                   }
-                  if (share.destination?.matches(_composer.sessionKey) !=
-                          true ||
-                      _composer.sharedDraftProblem(item.attachment) != null ||
-                      !share.finish()) {
-                    return;
-                  }
-                  if (_composer.appendShare(item.text, item.attachment)) {
-                    (widget.composerFocusController ??
-                            _ownComposerFocusController)
-                        .requestFocus();
-                  }
-                }
-              : null,
-        );
-      },
+                : null,
+          );
+        },
+      ),
     );
   }
 
@@ -2936,7 +2945,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                                   onReconnect: _ensureConnected,
                                 ),
                               ),
-                            if (composerVisible) _sharedDraft(context),
+                            if (composerVisible) _sharedDraft(context, gutter),
                             if (composerVisible && session.remoteWriter == null)
                               AcpPromptSuggestionsBar(
                                 key: const ValueKey(

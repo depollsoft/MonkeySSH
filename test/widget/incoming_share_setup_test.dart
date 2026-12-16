@@ -204,7 +204,7 @@ void main() {
     (tester) async {
       final flow = _Flow()..items.add(_photo());
       await flow.pump(tester);
-      expect(find.text('Add a host to continue'), findsOneWidget);
+      expect(find.text('add a host to continue'), findsOneWidget);
       expect(find.text('Orchard.png'), findsOneWidget);
       expect(find.text('New session'), findsNothing);
       expect(find.textContaining('SFTP'), findsNothing);
@@ -212,7 +212,7 @@ void main() {
       await tester.tap(find.text('Add Host'));
       await _transition(tester);
       expect(find.byType(HostEditScreen), findsOneWidget);
-      expect(find.text('Add a host to continue').hitTestable(), findsNothing);
+      expect(find.text('add a host to continue').hitTestable(), findsNothing);
       await tester.binding.handlePopRoute();
       await _transition(tester);
       expect(find.text('Orchard.png'), findsOneWidget);

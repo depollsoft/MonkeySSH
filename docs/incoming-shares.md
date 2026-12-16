@@ -16,9 +16,13 @@ becomes unavailable, use **Choose agent** to select a different destination.
 **Add to draft** appends to the existing composer. Review it and tap **Send**
 when ready. If the agent cannot embed the file, change destinations. Sharing
 doesn't start a remote upload as a fallback. A text share can also go through
-**Review in terminal**. Check the active pane and command before pasting.
-For a file, **Upload file with SFTP** opens a folder browser. Confirm the
-remote path with **Upload here** and **Upload**. Existing files are preserved.
+**Review in terminal**. Check the endpoint, active pane and text before pasting.
+
+For a file, **Upload file with SFTP** opens Files or uses the visible folder
+on the chosen host. On a wide screen you can browse folders next to an open
+document. Tap **Upload here**, review the endpoint and full remote path, then
+tap **Upload**. Cancelling the review keeps the file staged for another choice.
+Existing files are preserved.
 If the file isn’t valid UTF-8 text or the agent can’t embed it, you can still
 upload the original bytes with SFTP. If a file with that name already exists,
 choose another folder and retry. A successful upload is never offered again,

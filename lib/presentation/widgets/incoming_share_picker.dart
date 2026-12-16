@@ -15,10 +15,14 @@ import '../../domain/services/app_review_demo_service.dart';
 import '../../domain/services/auth_service.dart';
 import '../models/incoming_share.dart';
 import '../providers/entity_list_providers.dart';
+import '../screens/settings/settings_components.dart'
+    show SettingsGroupCard, SettingsSectionHeader;
 import 'acp_new_session_sheet.dart';
 import 'acp_resource_chip.dart';
 import 'acp_session_presentation.dart';
 import 'acp_session_switcher.dart';
+import 'agent_tool_icon.dart';
+import 'incoming_share.dart';
 
 /// Reviews a saved share. Host setup sits above this sheet so cancelling
 /// setup never dismisses or consumes the item underneath it.
@@ -104,29 +108,6 @@ class _IncomingSharePickerState extends ConsumerState<IncomingSharePicker> {
     }
   }
 
-  Widget _address(Host host) {
-    final user = '${host.username}@';
-    final port = host.port == 22 ? '' : ':${host.port}';
-    // Keep the address in protocol order even in a right-to-left sheet.
-    // Wrap prefers the field boundaries, while Text can still wrap a long field.
-    return Semantics(
-      label: '$user${host.hostname}$port',
-      textDirection: TextDirection.ltr,
-      excludeSemantics: true,
-      child: Wrap(
-        textDirection: TextDirection.ltr,
-        alignment: Directionality.of(context) == TextDirection.rtl
-            ? WrapAlignment.end
-            : WrapAlignment.start,
-        children: [
-          Text(user, textDirection: TextDirection.ltr),
-          Text(host.hostname, textDirection: TextDirection.ltr),
-          if (port.isNotEmpty) Text(port, textDirection: TextDirection.ltr),
-        ],
-      ),
-    );
-  }
-
   void _chooseHost(Host host, _HostChoice choice) {
     if (choice == _HostChoice.agent) {
       unawaited(_start(host));
@@ -169,6 +150,7 @@ class _IncomingSharePickerState extends ConsumerState<IncomingSharePicker> {
         MediaQuery.sizeOf(context).width < 360 ||
         MediaQuery.textScalerOf(context).scale(14) > 18;
     final discard = TextButton(
+      style: TextButton.styleFrom(foregroundColor: colors.onSurfaceVariant),
       onPressed: () => Navigator.pop(context),
       child: const Text('Discard'),
     );
@@ -180,10 +162,10 @@ class _IncomingSharePickerState extends ConsumerState<IncomingSharePicker> {
         ),
         child: SingleChildScrollView(
           padding: const EdgeInsets.fromLTRB(
-            FluttyTheme.spacingLg,
+            FluttyTheme.spacingMd,
             0,
-            FluttyTheme.spacingLg,
-            FluttyTheme.spacingLg,
+            FluttyTheme.spacingMd,
+            FluttyTheme.spacingMd,
           ),
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -201,7 +183,13 @@ class _IncomingSharePickerState extends ConsumerState<IncomingSharePicker> {
                           item.summary,
                           maxLines: 2,
                           overflow: TextOverflow.ellipsis,
-                          style: theme.textTheme.titleMedium,
+                          style: file != null || item.linkHost != null
+                              ? FluttyTheme.monoStyle.copyWith(
+                                  color: colors.onSurface,
+                                  fontSize: 15,
+                                  fontWeight: FontWeight.w500,
+                                )
+                              : theme.textTheme.titleMedium,
                         ),
                         const SizedBox(height: FluttyTheme.spacingXs),
                         Semantics(
@@ -246,7 +234,11 @@ class _IncomingSharePickerState extends ConsumerState<IncomingSharePicker> {
                   alignment: AlignmentDirectional.centerEnd,
                   child: discard,
                 ),
-              const Divider(height: FluttyTheme.spacingXl),
+              Divider(
+                height: FluttyTheme.spacingXl,
+                thickness: 1,
+                color: colors.outlineVariant,
+              ),
               hosts.when(
                 data: (all) => _destinations([
                   for (final host in all)
@@ -292,10 +284,10 @@ class _IncomingSharePickerState extends ConsumerState<IncomingSharePicker> {
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          _heading('Add a host to continue'),
+          _heading('add a host to continue'),
           const SizedBox(height: FluttyTheme.spacingSm),
           Text(
-            'Saved on this device. After setup, choose where to send it.',
+            'Saved on this device. Choose a destination after setup.',
             style: Theme.of(context).textTheme.bodyMedium,
           ),
           const SizedBox(height: FluttyTheme.spacingLg),
@@ -315,20 +307,41 @@ class _IncomingSharePickerState extends ConsumerState<IncomingSharePicker> {
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          _heading(switch (choice) {
-            _HostChoice.agent => 'Choose a host for the agent',
-            _HostChoice.upload => 'Choose a host for upload',
-            _HostChoice.terminal => 'Choose a terminal host',
-          }),
+          SettingsSectionHeader(
+            topPadding: 0,
+            title: switch (choice) {
+              _HostChoice.agent => 'agent host',
+              _HostChoice.upload => 'upload to host',
+              _HostChoice.terminal => 'terminal host',
+            },
+          ),
           if (_error case final message?) Text(message),
-          for (final host in hosts)
-            ListTile(
-              contentPadding: EdgeInsets.zero,
-              title: Text(host.label, style: FluttyTheme.monoStyle),
-              subtitle: _address(host),
-              trailing: const Icon(Icons.chevron_right),
-              onTap: () => _chooseHost(host, choice),
-            ),
+          SettingsGroupCard(
+            children: [
+              for (final host in hosts)
+                ListTile(
+                  minVerticalPadding: 12,
+                  title: Text(
+                    host.label,
+                    style: FluttyTheme.itemTitle(
+                      Theme.of(context),
+                      background: Theme.of(context)
+                          .colorScheme
+                          .surfaceContainerHighest,
+                      fontSize: 15,
+                    ),
+                  ),
+                  subtitle: ShareEndpoint(
+                    username: host.username,
+                    hostname: host.hostname,
+                    portNumber: host.port == 22 ? null : host.port,
+                  ),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => _chooseHost(host, choice),
+                ),
+            ],
+          ),
+          const SizedBox(height: FluttyTheme.spacingSm),
           TextButton(
             onPressed: () => setState(() {
               _choice = null;
@@ -389,8 +402,7 @@ class _IncomingSharePickerState extends ConsumerState<IncomingSharePicker> {
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            _heading('Add to an agent draft'),
-            const SizedBox(height: FluttyTheme.spacingSm),
+            const SettingsSectionHeader(title: 'agent drafts', topPadding: 0),
             if (snapshot.hasError) const Text('Couldn’t load recent sessions.'),
             if (_error case final message?) Text(message),
             if (ordered.isEmpty) ...[
@@ -402,15 +414,20 @@ class _IncomingSharePickerState extends ConsumerState<IncomingSharePicker> {
                 label: Text(newLabel),
               ),
             ] else ...[
-              for (final entry in ordered)
-                _chatRow(
-                  entry,
-                  byId[entry.session?.key.hostId ?? entry.recent!.hostId]!,
-                  current: entry.keyValue == state.selectedKey,
-                  duplicateTitle: names[entry.title]! > 1,
-                ),
-              const Divider(),
-              TextButton.icon(
+              SettingsGroupCard(
+                dividerIndent: 56,
+                children: [
+                  for (final entry in ordered)
+                    _chatRow(
+                      entry,
+                      byId[entry.session?.key.hostId ?? entry.recent!.hostId]!,
+                      current: entry.keyValue == state.selectedKey,
+                      duplicateTitle: names[entry.title]! > 1,
+                    ),
+                ],
+              ),
+              const SizedBox(height: FluttyTheme.spacingMd),
+              OutlinedButton.icon(
                 onPressed: start,
                 icon: const Icon(Icons.add),
                 label: Text(newLabel),
@@ -453,51 +470,74 @@ class _IncomingSharePickerState extends ConsumerState<IncomingSharePicker> {
     final when = duplicateTitle
         ? '${localizations.formatShortDate(local)} · ${localizations.formatTimeOfDay(TimeOfDay.fromDateTime(local))}'
         : acpRelativeTime(activity, now: ref.read(dateTimeNowProvider)());
-    final scheme = Theme.of(context).colorScheme;
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final fill = current
+        ? scheme.primaryContainer
+        : scheme.surfaceContainerHighest;
+    final ink = current ? scheme.onPrimaryContainer : scheme.onSurfaceVariant;
     final provider =
         entry.session?.providerLabel ??
         acpAppDefinedProviderLabel(key.providerId);
     final identity = [host.label, ?provider].join(' · ');
     final folder = acpCwdSummary(entry.session?.cwd ?? entry.recent?.cwd);
     final detailStyle = FluttyTheme.monoStyle.copyWith(
-      color: scheme.onSurfaceVariant,
+      color: ink,
+      fontSize: 12,
     );
-    return ListTile(
-      contentPadding: EdgeInsets.zero,
-      leading: Icon(
-        entry.session?.isLive == true
-            ? Icons.chat_bubble_outline
-            : Icons.history,
-      ),
-      title: Text(entry.title, maxLines: 2, overflow: TextOverflow.ellipsis),
-      subtitle: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Semantics(
-            label: '$identity · $folder',
-            excludeSemantics: true,
-            child: Wrap(
-              spacing: FluttyTheme.spacingMd,
-              children: [
-                Text(identity, style: detailStyle),
-                Text(
-                  folder,
-                  style: detailStyle,
-                  textDirection: TextDirection.ltr,
-                ),
-              ],
+    return Semantics(
+      selected: current,
+      child: ListTile(
+        shape: const RoundedRectangleBorder(),
+        tileColor: current ? fill : null,
+        minVerticalPadding: 12,
+        horizontalTitleGap: FluttyTheme.spacingSm,
+        leading: AgentToolIcon(
+          toolName: provider,
+          color: ink,
+          fallbackIcon: live ? Icons.chat_bubble_outline : Icons.history,
+        ),
+        title: Text(
+          entry.title,
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
+          style: current
+              ? theme.textTheme.bodyMedium?.copyWith(
+                  color: ink,
+                  fontSize: 15,
+                  fontWeight: FontWeight.w500,
+                )
+              : FluttyTheme.itemTitle(theme, background: fill, fontSize: 15),
+        ),
+        subtitle: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Semantics(
+              label: '$identity · $folder',
+              excludeSemantics: true,
+              child: Wrap(
+                spacing: FluttyTheme.spacingSm,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Text(
+                    identity,
+                    style: theme.textTheme.bodyMedium?.copyWith(color: ink),
+                  ),
+                  Text(
+                    folder,
+                    style: detailStyle,
+                    textDirection: TextDirection.ltr,
+                  ),
+                ],
+              ),
             ),
-          ),
-          const SizedBox(height: FluttyTheme.spacingXs),
-          Text(
-            '$status · $when',
-            style: Theme.of(context).textTheme.bodyMedium
-                ?.copyWith(color: scheme.onSurfaceVariant),
-          ),
-        ],
+            const SizedBox(height: FluttyTheme.spacingXs),
+            Text('$status · $when', style: detailStyle),
+          ],
+        ),
+        trailing: Icon(Icons.chevron_right, color: ink),
+        onTap: () => _select(key, host),
       ),
-      trailing: const Icon(Icons.chevron_right),
-      onTap: () => _select(key, host),
     );
   }
 }

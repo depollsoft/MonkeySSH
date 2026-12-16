@@ -2124,7 +2124,7 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
       content: _buildCommandReviewContent(
         review: review,
         message: message,
-        showFullCommand: share != null,
+        share: share,
       ),
       actions: [
         TextButton(
@@ -2150,12 +2150,15 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
   Widget _buildCommandReviewContent({
     required TerminalCommandReview review,
     required String message,
-    bool showFullCommand = false,
+    IncomingShareScope? share,
   }) {
     final reasons = describeTerminalCommandReview(review);
     const maxPreviewLength = 2000;
     final command = review.command;
-    final commandPreview = showFullCommand || command.length <= maxPreviewLength
+    final config = share == null || _redactStoreScreenshotIdentities
+        ? null
+        : _activeSession()?.config;
+    final commandPreview = share != null || command.length <= maxPreviewLength
         ? command
         : '${command.substring(0, maxPreviewLength)}\n'
               '... truncated ${command.length - maxPreviewLength} characters ...';
@@ -2164,6 +2167,17 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
+          if (share != null) ...[
+            if (share.destination?.hostLabel case final host?)
+              Text(host, style: Theme.of(context).textTheme.titleMedium),
+            if (config != null)
+              ShareEndpoint(
+                username: config.username,
+                hostname: config.hostname,
+                portNumber: config.port,
+              ),
+            const SizedBox(height: FluttyTheme.spacingMd),
+          ],
           Text(message),
           if (reasons.isNotEmpty) ...[
             const SizedBox(height: 12),

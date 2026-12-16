@@ -10028,7 +10028,11 @@ void registerTerminalScreenTests({required int partIndex}) {
               child: MaterialApp(
                 home: IncomingShareScope(
                   item: IncomingShare.decode({'text': 'ordinary text'}),
-                  destination: ShareDestination.host(host.id, upload: false),
+                  destination: ShareDestination.host(
+                    host.id,
+                    upload: false,
+                    hostLabel: host.label,
+                  ),
                   chooseAgain: () {},
                   finish: () {
                     confirmations++;
@@ -10058,6 +10062,10 @@ void registerTerminalScreenTests({required int partIndex}) {
             await tester.tap(find.text('Review paste'));
             await _settle(tester);
             expect(find.text('Review shared text'), findsOneWidget);
+            expect(
+              find.bySemanticsLabel(RegExp(r'root@terminal\.example\.com:22')),
+              findsOneWidget,
+            );
             expect(confirmations, 0);
             expect(shellWrites, isEmpty);
             await tester.tap(

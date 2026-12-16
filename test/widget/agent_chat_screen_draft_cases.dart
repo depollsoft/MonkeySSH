@@ -261,9 +261,30 @@ void registerWidgetAgentChatScreenDraftTests() {
         await tester.tap(find.text('Target agent').last);
         await tester.pumpAndSettle();
         expect(composer.attachments, isEmpty);
+        tester.view
+          ..devicePixelRatio = 1
+          ..physicalSize = const Size(344, 760)
+          ..viewInsets = const FakeViewPadding(bottom: 290);
+        addTearDown(tester.view.reset);
+        tester.platformDispatcher.textScaleFactorTestValue = 1.45;
+        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+        await tester.pumpAndSettle();
+        final bar = tester.getRect(
+          find.byKey(const ValueKey('acp-share-surface')),
+        );
+        final dock = tester.getRect(
+          find.byKey(const ValueKey('acp-composer-surface')),
+        );
+        expect(bar.left, dock.left);
+        expect(bar.right, dock.right);
+        expect(bar.bottom, lessThanOrEqualTo(dock.top));
+        expect(dock.bottom, lessThanOrEqualTo(470));
         await tester.tap(find.text('Add to draft'));
         await tester.pumpAndSettle();
         expect(composer.attachments.single.candidate.name, 'shot.png');
+        tester.view.reset();
+        tester.platformDispatcher.clearTextScaleFactorTestValue();
+        await tester.pumpAndSettle();
         expect(composer.text, 'Keep me  \n\nLook here');
         expect(manager.prompts, isEmpty);
 
@@ -351,7 +372,7 @@ void registerWidgetAgentChatScreenDraftTests() {
         expect(find.text('pending link'), findsOneWidget);
         await tester.tap(find.text('Review in terminal…'));
         await tester.pumpAndSettle();
-        expect(find.text('Choose a terminal host'), findsOneWidget);
+        expect(find.text('terminal host'), findsOneWidget);
 
         // A route above the share sheet must survive its removal.
         unawaited(
@@ -381,8 +402,8 @@ void registerWidgetAgentChatScreenDraftTests() {
         await tester.pumpAndSettle();
         expect(pulls, 1);
         expect(find.text('pending link'), findsOneWidget);
-        expect(find.text('Add to an agent draft'), findsOneWidget);
-        expect(find.text('Choose a terminal host'), findsNothing);
+        expect(find.text('agent drafts'), findsOneWidget);
+        expect(find.text('terminal host'), findsNothing);
 
         // The selection may already be returning as auth changes. Unlock
         // before the push future resumes to exercise the stale result guard.

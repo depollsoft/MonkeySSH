@@ -35,6 +35,7 @@ import '../../domain/services/ssh_service.dart';
 import '../../domain/services/telemetry_service.dart';
 import '../../domain/services/terminal_theme_service.dart';
 import '../../domain/services/web_image_fetcher.dart';
+import '../models/incoming_share.dart';
 import '../widgets/bounded_image_decode.dart';
 import '../widgets/brand_empty_state.dart';
 import '../widgets/brand_error_state.dart';
@@ -395,11 +396,13 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       !_batchRunning;
 
   // In wide, short windows a floating action can cover the trailing file
-  // controls. Give Add a stable slot alongside the other browser actions.
+  // controls. Give Add a toolbar slot there and during upload review, where
+  // the bottom action already belongs to the staged file.
   bool get _useToolbarAdd =>
+      _uploadForHost(context) != null ||
       MediaQuery.sizeOf(context).width -
-          MediaQuery.paddingOf(context).horizontal >=
-      600;
+              MediaQuery.paddingOf(context).horizontal >=
+          600;
 
   void _addToFolder() {
     _clearHighlightedFile();
@@ -1725,7 +1728,13 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
               },
               tooltip: 'Refresh',
             ),
-            if (_canAddToFolder && _useToolbarAdd)
+            if (_canAddToFolder && _uploadForHost(context) != null)
+              IconButton(
+                tooltip: 'Add to folder',
+                icon: const Icon(Icons.add),
+                onPressed: _addToFolder,
+              )
+            else if (_canAddToFolder && _useToolbarAdd)
               IconButton.filled(
                 tooltip: 'Add to folder',
                 icon: const Icon(Icons.add),
@@ -1754,7 +1763,6 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         bottom: false,
         child: Column(
           children: [
-            if (!_isSelectionMode) _sharedUpload(context),
             _buildBreadcrumbs(),
             if (_filterToolbarVisible)
               Builder(
@@ -1802,6 +1810,8 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
                 ],
               ),
             ),
+            if (_sharedUpload(context) case final bar?)
+              SafeArea(top: false, child: bar),
           ],
         ),
       ),
@@ -2697,9 +2707,15 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
   }
 
   bool _uploadingShare = false;
+  // Keep retry feedback beside the action, scoped to one folder and choice.
+  ({ShareDestination? target, int request, String message})? _shareError;
   AppLifecycleListener? _shareReceipt;
 
-  Future<void> _uploadedShare(SftpClient sftp, String directory) async {
+  Future<void> _uploadedShare(
+    SftpClient sftp,
+    String directory,
+    ModalRoute<Object?>? route,
+  ) async {
     if (!mounted || _sftp != sftp || _currentPath != directory) return;
     if (WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
       _shareReceipt?.dispose();
@@ -2711,36 +2727,73 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
             _shareReceipt = null;
             final auth = ref.read(authStateProvider);
             if (auth == AuthState.unlocked || auth == AuthState.notConfigured) {
-              unawaited(_uploadedShare(sftp, directory));
+              unawaited(_uploadedShare(sftp, directory, route));
             }
           });
         },
       );
       return;
     }
-    if (ModalRoute.isCurrentOf(context) == true) _showMessage('File uploaded');
+    if (route?.isCurrent == true || ModalRoute.isCurrentOf(context) == true) {
+      _showMessage('File uploaded');
+    }
     await _loadDirectory(directory);
   }
 
-  Widget _sharedUpload(BuildContext context) {
+  IncomingShareScope? _uploadForHost(BuildContext context) {
     final share = IncomingShareScope.maybeOf(context);
-    if (share == null ||
-        share.destination?.upload != true ||
-        share.destination?.hostId != widget.hostId) {
-      return const SizedBox.shrink();
+    if (_isSelectionMode ||
+        share?.destination?.upload != true ||
+        share?.destination?.hostId != widget.hostId) {
+      return null;
     }
-    if (_uploadingShare) return const LinearProgressIndicator();
+    return share;
+  }
+
+  Widget? _sharedUpload(
+    BuildContext source, {
+    ModalRoute<Object?>? owner,
+    bool blocked = false,
+  }) {
+    final share = _uploadForHost(source);
+    if (share == null ||
+        _selectionActive ||
+        _movingFiles != null ||
+        _batchRunning) {
+      return null;
+    }
+    if (_uploadingShare) {
+      return const LinearProgressIndicator(
+        semanticsLabel: 'Uploading shared file',
+      );
+    }
+    final error = _shareError;
     return IncomingShareBar(
       share: share,
+      ownerRoute: owner,
+      feedback:
+          error != null &&
+              error.target == share.destination &&
+              error.request == _directoryRequest
+          ? error.message
+          : null,
       label: 'Upload here',
-      onPressed:
-          _sftp != null && !_isLoading && !_batchRunning && _error == null
-          ? () => unawaited(_confirmSharedUpload(share))
+      onPressed: !blocked && _sftp != null && !_isLoading && _error == null
+          ? () => unawaited(_confirmSharedUpload(source, share))
           : null,
     );
   }
 
-  Future<void> _confirmSharedUpload(IncomingShareScope share) async {
+  void _setUploadingShare(bool value) {
+    setState(() => _uploadingShare = value);
+    // A document route paints a separate snapshot of this directory.
+    _folderRevision.value++;
+  }
+
+  Future<void> _confirmSharedUpload(
+    BuildContext source,
+    IncomingShareScope share,
+  ) async {
     final file = share.item!.attachment!;
     final sftp = _sftp;
     final directory = _currentPath;
@@ -2751,24 +2804,41 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       return;
     }
     final path = joinRemotePath(directory, file.name);
-    final session = ref
-        .read(activeSessionsProvider.notifier)
-        .getSession(_connectionId!);
-    final endpoint = session == null || _redactStoreScreenshotIdentities
-        ? _hostLabel
-        : '${session.config.username}@${session.config.hostname}:${session.config.port}';
-    final destination = {
-      share.destination?.hostLabel,
-      endpoint,
-    }.nonNulls.join('\n');
+    final connectionId = _connectionId;
+    final session = connectionId == null
+        ? null
+        : ref.read(activeSessionsProvider.notifier).getSession(connectionId);
+    final config = _redactStoreScreenshotIdentities ? null : session?.config;
+    final host = share.destination?.hostLabel ?? _hostLabel;
+    final reviewRoute = ModalRoute.of(source);
     final confirmed = await share.confirm(
-      context,
+      source,
       (context) => AlertDialog(
+        scrollable: true,
         title: const Text('Upload shared file?'),
-        content: SingleChildScrollView(
-          child: Text(
-            '$destination\n$path\n\nExisting files won’t be replaced.',
-          ),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (host != null)
+              Text(host, style: Theme.of(context).textTheme.titleMedium),
+            if (config != null)
+              ShareEndpoint(
+                username: config.username,
+                hostname: config.hostname,
+                portNumber: config.port,
+              ),
+            const Divider(height: FluttyTheme.spacingLg),
+            Text(
+              path,
+              style: FluttyTheme.monoStyle.copyWith(
+                color: Theme.of(context).colorScheme.onSurface,
+              ),
+              textDirection: TextDirection.ltr,
+            ),
+            const SizedBox(height: FluttyTheme.spacingMd),
+            const Text('Existing files won’t be replaced.'),
+          ],
         ),
         actions: [
           TextButton(
@@ -2784,14 +2854,21 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     );
     if (!mounted ||
         confirmed != true ||
+        !source.mounted ||
+        reviewRoute?.isCurrent != true ||
+        connectionId != _connectionId ||
         sftp != _sftp ||
+        _selectionActive ||
+        _movingFiles != null ||
         _batchRunning ||
         _currentPath != directory ||
         _uploadingShare ||
         share.isCurrent?.call() == false) {
       return;
     }
-    setState(() => _uploadingShare = true);
+    final request = _directoryRequest;
+    _shareError = null;
+    _setUploadingShare(true);
     try {
       Future<void> write() => ref
           .read(remoteFileServiceProvider)
@@ -2800,19 +2877,26 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       final showReceipt = upload != null
           ? await upload(write)
           : await write().then((_) => share.finish());
-      if (showReceipt) await _uploadedShare(sftp, directory);
+      if (showReceipt) await _uploadedShare(sftp, directory, reviewRoute);
     } on RemoteFileAlreadyExistsException {
       if (mounted && share.isCurrent?.call() != false) {
-        _showMessage(
-          'A file with that name already exists. Choose another folder.',
+        _shareError = (
+          target: share.destination,
+          request: request,
+          message:
+              'A file with that name already exists. Choose another folder.',
         );
       }
     } on Object {
       if (mounted && share.isCurrent?.call() != false) {
-        _showMessage('Upload failed. Check the connection and try again.');
+        _shareError = (
+          target: share.destination,
+          request: request,
+          message: 'Upload failed. Check the connection and try again.',
+        );
       }
     } finally {
-      if (mounted) setState(() => _uploadingShare = false);
+      if (mounted) _setUploadingShare(false);
     }
   }
 

@@ -182,9 +182,7 @@ void main() {
       expect(find.text(domain), findsOneWidget);
       expect(find.text(':2202'), findsOneWidget);
       expect(
-        Directionality.of(
-          tester.element(find.text('Choose a host for upload')),
-        ),
+        Directionality.of(tester.element(find.text('upload to host'))),
         TextDirection.rtl,
       );
       expect(
