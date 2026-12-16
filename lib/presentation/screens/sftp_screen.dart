@@ -2857,6 +2857,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       return;
     }
     final path = joinRemotePath(directory, file.name);
+    final displayPath = shareReviewLiteral(path);
     final connectionId = _connectionId;
     final session = connectionId == null
         ? null
@@ -2890,13 +2891,19 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
               ),
             const Divider(height: FluttyTheme.spacingLg),
             Text(
-              path,
+              displayPath,
               style: FluttyTheme.monoStyle.copyWith(
                 color: Theme.of(context).colorScheme.onSurface,
               ),
               textDirection: TextDirection.ltr,
             ),
             const SizedBox(height: FluttyTheme.spacingMd),
+            if (displayPath != path) ...[
+              const Text(
+                'Hidden characters use escapes. Backslashes are doubled.',
+              ),
+              const SizedBox(height: FluttyTheme.spacingSm),
+            ],
             const Text('Existing files won’t be replaced.'),
           ],
         ),

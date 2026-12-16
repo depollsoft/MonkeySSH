@@ -12,20 +12,34 @@ import '../../helpers/in_memory_sftp.dart';
 class _ShareStagingServer extends InMemorySftpClient {
   int? directoryMode = 0x41C0; // Directory, 0700.
   int opens = 0;
+  int? ancestorMode = 0x41ED;
+  int? parentOwner = 1000;
   bool ignoresFileMode = false;
   bool followedLinks = false;
 
   @override
   Future<SftpFileAttrs> stat(String path, {bool followLink = true}) async {
+    if (path == '/' || path == '/home' || path == home) {
+      followedLinks |= followLink;
+      final bits = path == '/home' ? ancestorMode : 0x41ED;
+      return SftpFileAttrs(
+        mode: bits == null ? null : SftpFileMode.value(bits),
+        userID: path == home ? parentOwner : 0,
+      );
+    }
     if (directories.contains(path) && path.contains('.monkeyssh-save-')) {
       followedLinks |= followLink;
       return SftpFileAttrs(
+        userID: 1000,
         mode: directoryMode == null ? null : SftpFileMode.value(directoryMode!),
       );
     }
     if (ignoresFileMode && path.endsWith('/new')) {
       followedLinks |= followLink;
-      return SftpFileAttrs(mode: const SftpFileMode.value(0x81A4));
+      return SftpFileAttrs(
+        mode: const SftpFileMode.value(0x81A4),
+        userID: 1000,
+      );
     }
     return super.stat(path, followLink: followLink);
   }
@@ -1084,6 +1098,40 @@ void registerDomainServicesRemoteFileEditSessionTests() {
         expect(stalled.writes, hasLength(1));
       });
 
+      for (final (ancestor, owner) in <(int?, int?)>[
+        (0x41FD, 1000), // group-writable ancestor
+        (0x41EF, 1000), // world-writable ancestor
+        (0xA1ED, 1000), // symlink
+        (null, 1000),
+        (0x41ED, null),
+        (0x41ED, 1001), // a different account can replace the staging directory
+      ]) {
+        test(
+          'incoming share refuses replaceable ancestors, mode $ancestor owner $owner',
+          () async {
+            final unsafe = _ShareStagingServer()
+              ..ancestorMode = ancestor
+              ..parentOwner = owner;
+            await expectLater(
+              const RemoteFileService().createFileBytes(
+                sftp: unsafe,
+                remotePath: newPath,
+                bytes: _bytes('report'),
+                requireStaging: true,
+              ),
+              throwsA(isA<RemoteFileRefusedException>()),
+            );
+            expect(unsafe.followedLinks, isFalse);
+            expect(unsafe.opens, 0);
+            expect(unsafe.files, isEmpty);
+            expect(
+              unsafe.directories.where((d) => d.contains('.monkeyssh-save-')),
+              isEmpty,
+            );
+          },
+        );
+      }
+
       for (final mode in [null, 0x41C8, 0x41C1, 0xA1C0]) {
         test(
           'incoming share rejects an unverifiable scratch directory before open, mode $mode',
@@ -1141,27 +1189,28 @@ void registerDomainServicesRemoteFileEditSessionTests() {
         test(
           'incoming share refuses an in-place fallback when ${denyMkdir ? "mkdir" : "chmod"} is denied',
           () async {
+            final staging = _ShareStagingServer();
             final denied = SftpStatusError(
               SftpStatusCode.permissionDenied,
               'denied',
             );
             if (denyMkdir) {
-              server.mkdirFailure = denied;
+              staging.mkdirFailure = denied;
             } else {
-              server.setStatFailure = denied;
+              staging.setStatFailure = denied;
             }
             await expectLater(
               const RemoteFileService().createFileBytes(
-                sftp: server,
+                sftp: staging,
                 remotePath: newPath,
                 bytes: _bytes('report'),
                 requireStaging: true,
               ),
               throwsA(isA<RemoteFileRefusedException>()),
             );
-            expect(server.files.containsKey(newPath), isFalse);
+            expect(staging.files.containsKey(newPath), isFalse);
             expect(
-              server.directories.where((d) => d.contains('.monkeyssh-save-')),
+              staging.directories.where((d) => d.contains('.monkeyssh-save-')),
               isEmpty,
             );
           },

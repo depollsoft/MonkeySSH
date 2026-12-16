@@ -84,6 +84,33 @@ class IncomingShareScope extends InheritedWidget {
       oldWidget.destination != destination || oldWidget.item != item;
 }
 
+// Display invisible characters literally, including bidi overrides and
+// isolates. Preserve the actual payload and remote path for delivery.
+final _hiddenShareCharacters = RegExp(
+  r'[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]',
+  unicode: true,
+);
+
+/// A literal review label that cannot reorder characters with bidi controls.
+/// Escape backslashes as well so literal escape notation stays distinct.
+String shareReviewLiteral(String value) {
+  if (!value.contains(r'\') && !_hiddenShareCharacters.hasMatch(value)) {
+    return value;
+  }
+  return value.replaceAll(r'\', r'\\').replaceAllMapped(
+    _hiddenShareCharacters,
+    (match) {
+      final character = match[0]!;
+      return switch (character) {
+        '\t' => r'\t',
+        '\r' => r'\r',
+        '\n' => r'\n',
+        _ => '\\u{${character.runes.single.toRadixString(16).toUpperCase()}}',
+      };
+    },
+  );
+}
+
 /// A literal SSH endpoint that can wrap at the username and port boundaries.
 class ShareEndpoint extends StatelessWidget {
   /// Omit [portNumber] when the standard port is implicit.

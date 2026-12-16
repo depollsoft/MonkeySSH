@@ -27,8 +27,11 @@ tap **Upload**. Cancelling the review keeps the file staged for another choice.
 Existing files are preserved.
 If the file isn’t valid UTF-8 text or the agent can’t embed it, you can still
 upload the original bytes with SFTP. If a file with that name already exists,
-choose another folder and retry. The server must allow private staging in
-that folder. If the upload times out, tap **Reconnect** if shown and check
+choose another folder and retry. Use a folder under your home directory with
+private staging support. The server must report file ownership and permissions.
+Each directory in the path must belong to root or your SSH account. Pick a
+path without symlinks or directories writable by a group or by everyone.
+Hidden characters appear as escapes in the review. If the upload times out, tap **Reconnect** if shown and check
 the directory before retrying in case the server already published the file.
 A successful upload is never offered again,
 even if the app locked during the transfer.

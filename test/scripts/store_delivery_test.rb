@@ -280,7 +280,7 @@ class FastfileDeliveryTest < Minitest::Test
       end
       validate.call
       profiles.keys.each do |path|
-        [nil, [], ['group.wrong.share'], group].each do |invalid|
+        [nil, [], ['group.wrong.share'], group, [group, 'group.other.share']].each do |invalid|
           profiles[path] = invalid
           error = assert_raises(RuntimeError) { validate.call }
           assert_includes error.message, path.capitalize

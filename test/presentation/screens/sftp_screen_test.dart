@@ -1568,6 +1568,8 @@ void main() {
       tester,
     ) async {
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      const name = 'notes\u202E123\\draft';
+      const folder = '/home/demo/$name';
       final ssh = ClosableMockSshClient();
       final session = _sftpSession(ssh);
       addTearDown(session.close);
@@ -1575,7 +1577,9 @@ void main() {
       final files = MockRemoteFileService();
       when(ssh.sftp).thenAnswer((_) async => sftp);
       when(() => sftp.absolute('.')).thenAnswer((_) async => '/home/demo');
-      when(() => sftp.listdir(any())).thenAnswer((_) async => []);
+      when(() => sftp.listdir('/home/demo'))
+          .thenAnswer((_) async => [_directoryEntry(name)]);
+      when(() => sftp.listdir(folder)).thenAnswer((_) async => []);
       when(() => files.resolveInitialDirectory(sftp))
           .thenAnswer((_) async => '/home/demo');
       final item = IncomingShare.decode({
@@ -1584,7 +1588,7 @@ void main() {
       });
       Future<void> create() => files.createFileBytes(
         sftp: sftp,
-        remotePath: '/home/demo/shot.png',
+        remotePath: '$folder/shot.png',
         bytes: item.attachment!.bytes,
         requireStaging: true,
       );
@@ -1612,10 +1616,16 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
+      await tester.tap(find.text(name));
+      await tester.pumpAndSettle();
       for (final choice in ['Cancel', 'Upload']) {
         await tester.tap(find.text('Upload here'));
         await tester.pumpAndSettle();
-        expect(find.textContaining('/home/demo/shot.png'), findsOneWidget);
+        expect(
+          find.text(r'/home/demo/notes\u{202E}123\\draft/shot.png'),
+          findsOneWidget,
+        );
+        expect(find.text('$folder/shot.png'), findsNothing);
         verifyNever(create);
         await tester.tap(
           find.descendant(

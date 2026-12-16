@@ -1,28 +1,5 @@
 part of '../terminal_screen.dart';
 
-// Display invisible characters literally, including bidi overrides and
-// isolates. Preserve the underlying text for the user's confirmed paste.
-final _hiddenShareCharacters = RegExp(
-  r'[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]',
-  unicode: true,
-);
-
-String _sharedPastePreview(String command) {
-  if (!_hiddenShareCharacters.hasMatch(command)) return command;
-  return command.replaceAll(r'\', r'\\').replaceAllMapped(
-    _hiddenShareCharacters,
-    (match) {
-      final character = match[0]!;
-      return switch (character) {
-        '\t' => r'\t',
-        '\r' => r'\r',
-        '\n' => r'\n',
-        _ => '\\u{${character.runes.single.toRadixString(16).toUpperCase()}}',
-      };
-    },
-  );
-}
-
 /// Shared clipboard sync, selection actions, paste/upload flows, and snippet insertion.
 extension _TerminalScreenClipboard on _TerminalScreenState {
   // iOS can prompt for paste permission on any clipboard content read. Never
@@ -2204,7 +2181,7 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
         ? null
         : _activeSession()?.config;
     final commandPreview = share != null
-        ? _sharedPastePreview(command)
+        ? shareReviewLiteral(command)
         : command.length <= maxPreviewLength
         ? command
         : '${command.substring(0, maxPreviewLength)}\n'
@@ -2226,7 +2203,9 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
             const SizedBox(height: FluttyTheme.spacingMd),
           ],
           if (share != null && commandPreview != command) ...[
-            const Text('Hidden characters are shown as escapes.'),
+            const Text(
+              'Hidden characters use escapes. Backslashes are doubled.',
+            ),
             const SizedBox(height: FluttyTheme.spacingSm),
           ],
           Text(message),

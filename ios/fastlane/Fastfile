@@ -461,10 +461,10 @@ platform :ios do
     expected = "group.#{options.fetch(:app_identifier)}.share"
     { 'Runner' => options.fetch(:runner_path), 'Share' => options.fetch(:share_path) }.each do |target, path|
       groups = profile_app_groups(entitlements_path: path)
-      next if groups.is_a?(Array) && groups.include?(expected)
+      next if groups == [expected]
 
       UI.user_error!(
-        "#{target} profile is missing the #{expected} App Group. Check the App Group assignments " \
+        "#{target} profile must contain only the #{expected} App Group. Check the App Group assignments " \
         'and refresh both profiles with Regenerate iOS Provisioning Profiles.',
       )
     end

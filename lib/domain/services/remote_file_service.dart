@@ -111,6 +111,38 @@ Future<SftpFileAttrs?> _statOrNull(SftpClient sftp, String path) async {
   }
 }
 
+/// Verify every directory entry that a path-based SFTP rename traverses.
+/// A private scratch folder cannot protect its own name from a writer in
+/// its parent. Only root and the staging account may control this chain.
+Future<int?> _shareParentOwner(SftpClient sftp, String remotePath) async {
+  const refused = RemoteFileRefusedException(
+    'Cannot verify a private upload path.',
+  );
+  if (_collapseSftpPath(remotePath) != remotePath) throw refused;
+  final root = _splitSftpWindowsDriveRoot(remotePath)?.root ?? '/';
+  var directory = root;
+  int? owner;
+  final parts = remotePath.substring(root.length).split('/');
+  for (var i = 0; i < parts.length; i++) {
+    final attrs = await _statOrNull(sftp, directory);
+    final mode = attrs?.mode;
+    final uid = attrs?.userID;
+    if (mode == null ||
+        mode.type != SftpFileType.directory ||
+        mode.groupWrite ||
+        mode.otherWrite ||
+        uid == null) {
+      throw refused;
+    }
+    if (uid != 0) {
+      if (owner != null && owner != uid) throw refused;
+      owner = uid;
+    }
+    if (i + 1 < parts.length) directory = joinRemotePath(directory, parts[i]);
+  }
+  return owner;
+}
+
 /// Attributes of a file just created through [file] at [path], from the
 /// handle when the server supports that.
 Future<SftpFileAttrs?> _createdFileAttrs(
@@ -1170,6 +1202,9 @@ class RemoteFileService {
     int? newFileGroupID,
     bool requireStaging = false,
   }) async {
+    final parentOwner = requireStaging
+        ? await _shareParentOwner(sftp, remotePath)
+        : null;
     final targetMode = newFileMode ?? remoteUploadFileMode;
     if (await exists(sftp, remotePath)) {
       throw const RemoteFileAlreadyExistsException();
@@ -1245,25 +1280,28 @@ class RemoteFileService {
     final temporaryPath = '$scratch/new';
     var temporaryExists = false;
     var published = false;
+    int? stagingOwner;
     try {
-      try {
-        // A server may ignore mkdir's mode. The directory is still empty, so
-        // making it private now leaves nothing to race.
-        await sftp.setStat(scratch, private);
-      } on SftpStatusError {
-        return await writeInPlace();
-      }
-      // Some servers acknowledge chmod without applying it. Check the
-      // directory itself (never a symlink) before creating a staged file.
       if (requireStaging) {
+        // Do not chmod a path that may have been substituted. Verify the
+        // actual result of mkdir without following links.
         final directory = await _statOrNull(sftp, scratch);
         final mode = directory?.mode;
-        if (mode == null ||
+        stagingOwner = directory?.userID;
+        if (stagingOwner == null ||
+            (parentOwner != null && parentOwner != stagingOwner) ||
+            mode == null ||
             mode.type != SftpFileType.directory ||
             (mode.value & 0x1FF) != remoteUploadDirectoryMode.value) {
           throw const RemoteFileRefusedException(
             'Could not verify private staging directory permissions.',
           );
+        }
+      } else {
+        try {
+          await sftp.setStat(scratch, private);
+        } on SftpStatusError {
+          return await writeInPlace();
         }
       }
       final temporaryFile = await sftp.open(
@@ -1299,7 +1337,8 @@ class RemoteFileService {
             temporaryPath,
           );
           final mode = staged?.mode;
-          if (mode == null ||
+          if (staged?.userID != stagingOwner ||
+              mode == null ||
               mode.type != SftpFileType.regularFile ||
               (mode.value & 0xFFF) != remoteUploadFileMode.value) {
             throw const RemoteFileRefusedException(

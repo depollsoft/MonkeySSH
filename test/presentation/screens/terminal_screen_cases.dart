@@ -10231,7 +10231,9 @@ void registerTerminalScreenTests({required int partIndex}) {
           );
           expect(preview.data, r'alpha\u{202E}beta\u{2069}\t\\file\rend');
           expect(
-            find.text('Hidden characters are shown as escapes.'),
+            find.text(
+              'Hidden characters use escapes. Backslashes are doubled.',
+            ),
             findsOneWidget,
           );
           expect(accepted, isFalse);
