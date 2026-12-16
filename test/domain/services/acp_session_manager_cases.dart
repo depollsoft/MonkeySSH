@@ -8253,6 +8253,10 @@ void registerDomainServicesAcpSessionManagerTests() {
         // Transport flaps while session/load is still awaiting its response:
         // reconnecting is published even while history replay is held, and
         // recovery restores connecting rather than prematurely marking ready.
+        expect(
+          gatedManager.state.byKeyValue(key.value)!.restoringSession,
+          isTrue,
+        );
         gatedConnector
             .statesFor(key.bridgeId)
             .add(
@@ -8266,6 +8270,10 @@ void registerDomainServicesAcpSessionManagerTests() {
         expect(
           gatedManager.state.byKeyValue(key.value)!.status,
           AcpConnectionStatus.reconnecting,
+        );
+        expect(
+          gatedManager.state.byKeyValue(key.value)!.restoringSession,
+          isTrue,
         );
         gatedConnector
             .statesFor(key.bridgeId)
@@ -8347,6 +8355,10 @@ void registerDomainServicesAcpSessionManagerTests() {
         final outcome = await reconnecting;
         expect(outcome, isA<AcpSessionLaunchStarted>());
         // Must remain reconnecting rather than overwriting with ready.
+        expect(
+          gatedManager.state.byKeyValue(key.value)!.restoringSession,
+          isFalse,
+        );
         expect(
           gatedManager.state.byKeyValue(key.value)!.status,
           AcpConnectionStatus.reconnecting,
@@ -11617,6 +11629,7 @@ void registerDomainServicesAcpSessionManagerTests() {
         }
         expect(provisional, isNotNull);
         expect(provisional!.status, AcpConnectionStatus.initializing);
+        expect(provisional.restoringSession, isTrue);
         expect(reconnectCompleted, isFalse);
 
         // An unrelated live session may emit while this replay's working state
@@ -11637,6 +11650,10 @@ void registerDomainServicesAcpSessionManagerTests() {
         final result = await reconnect;
         expect(result, isA<AcpSessionLaunchStarted>());
         final reloadedKey = (result as AcpSessionLaunchStarted).key;
+        expect(
+          replayManager.state.byKeyValue(reloadedKey.value)!.restoringSession,
+          isFalse,
+        );
         AcpMessageEntry? message;
         for (var turn = 0; turn < 400; turn++) {
           await Future<void>.delayed(const Duration(milliseconds: 5));
