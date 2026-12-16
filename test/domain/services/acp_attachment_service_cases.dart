@@ -736,6 +736,161 @@ void registerDomainServicesAcpAttachmentServiceTests() {
         expect(opened, isFalse);
       });
 
+      test(
+        'never embeds videos inline and uploads them when fallback is selected',
+        () async {
+          final uploader = _RecordingUploader();
+          final payload = <int>[..._isomMp4Header, 1, 2, 3, 4];
+
+          await expectLater(
+            const AcpAttachmentPreparationService().prepare(
+              draft: AcpPromptDraft([
+                const AcpPromptTextDraft('check this flicker'),
+                AcpAttachmentDraft(
+                  candidate: AcpAttachmentCandidate.localFile(
+                    name: 'recording.mp4',
+                    sizeBytes: payload.length,
+                    openRead: () => Stream<List<int>>.value(payload),
+                  ),
+                ),
+              ]),
+              capabilities: capabilities,
+              uploader: uploader,
+            ),
+            throwsA(
+              isA<AcpAttachmentException>().having(
+                (error) => error.failure,
+                'failure',
+                AcpAttachmentFailure.unsupportedCapability,
+              ),
+            ),
+          );
+          expect(uploader.calls, 0);
+
+          final blocks = await const AcpAttachmentPreparationService().prepare(
+            draft: AcpPromptDraft([
+              const AcpPromptTextDraft('check this flicker'),
+              AcpAttachmentDraft(
+                candidate: AcpAttachmentCandidate.memory(
+                  name: 'Pasted text · 2 lines',
+                  bytes: Uint8List.fromList(utf8.encode('line1\nline2')),
+                  mimeType: kAcpPastedTextMimeType,
+                ),
+                fallback: AcpAttachmentFallback.remoteUpload,
+              ),
+              AcpAttachmentDraft(
+                candidate: AcpAttachmentCandidate.localFile(
+                  name: 'recording.mp4',
+                  sizeBytes: payload.length,
+                  openRead: () => Stream<List<int>>.value(payload),
+                ),
+                fallback: AcpAttachmentFallback.remoteUpload,
+              ),
+            ]),
+            capabilities: capabilities,
+            uploader: uploader,
+          );
+
+          expect(uploader.calls, 1);
+          expect(uploader.uploadedPayloads, [payload]);
+          expect(blocks, hasLength(3));
+          expect((blocks[0] as AcpTextContent).text, 'check this flicker');
+          expect((blocks[1] as AcpTextContent).text, 'line1\nline2');
+          final link = blocks[2] as AcpResourceLinkContent;
+          expect(link.name, 'recording.mp4');
+          expect(link.mimeType, 'video/mp4');
+          expect(link.size, payload.length);
+        },
+      );
+
+      test(
+        'caps default inline embedded resources and prompt-wide embedded bytes',
+        () async {
+          final uploader = _RecordingUploader();
+          final oversizedText = Uint8List.fromList(
+            List<int>.filled(kAcpAttachmentMaxEmbeddedBytes + 1, 0x61),
+          );
+          await expectLater(
+            const AcpAttachmentPreparationService().prepare(
+              draft: AcpPromptDraft([
+                AcpAttachmentDraft(
+                  candidate: AcpAttachmentCandidate.memory(
+                    name: 'huge.log',
+                    bytes: oversizedText,
+                  ),
+                ),
+              ]),
+              capabilities: capabilities,
+              uploader: uploader,
+            ),
+            throwsA(
+              isA<AcpAttachmentException>().having(
+                (error) => error.failure,
+                'failure',
+                AcpAttachmentFailure.inlineSizeLimit,
+              ),
+            ),
+          );
+
+          // Two 200 KiB blobs each fit under the 256 KiB per-file cap, but
+          // their combined base64 (~546 KiB) exceeds the 384 KiB prompt cap,
+          // so the second attachment falls back to SFTP upload.
+          final blobBytes = Uint8List(200 * 1024);
+          await expectLater(
+            const AcpAttachmentPreparationService().prepare(
+              draft: AcpPromptDraft([
+                AcpAttachmentDraft(
+                  candidate: AcpAttachmentCandidate.memory(
+                    name: 'first.bin',
+                    bytes: blobBytes,
+                  ),
+                ),
+                AcpAttachmentDraft(
+                  candidate: AcpAttachmentCandidate.memory(
+                    name: 'second.bin',
+                    bytes: blobBytes,
+                  ),
+                ),
+              ]),
+              capabilities: capabilities,
+              uploader: uploader,
+            ),
+            throwsA(
+              isA<AcpAttachmentException>().having(
+                (error) => error.failure,
+                'failure',
+                AcpAttachmentFailure.inlineSizeLimit,
+              ),
+            ),
+          );
+
+          final blocks = await const AcpAttachmentPreparationService().prepare(
+            draft: AcpPromptDraft([
+              AcpAttachmentDraft(
+                candidate: AcpAttachmentCandidate.memory(
+                  name: 'first.bin',
+                  bytes: blobBytes,
+                ),
+                fallback: AcpAttachmentFallback.remoteUpload,
+              ),
+              AcpAttachmentDraft(
+                candidate: AcpAttachmentCandidate.memory(
+                  name: 'second.bin',
+                  bytes: blobBytes,
+                ),
+                fallback: AcpAttachmentFallback.remoteUpload,
+              ),
+            ]),
+            capabilities: capabilities,
+            uploader: uploader,
+          );
+
+          expect(blocks[0], isA<AcpResourceContent>());
+          expect(blocks[1], isA<AcpResourceLinkContent>());
+          expect(uploader.calls, 1);
+        },
+      );
+
       test('diagnostics contain no names, paths, or content', () async {
         final diagnostics = RecordingDiagnosticsLogger();
         await AcpAttachmentPreparationService(diagnostics: diagnostics).prepare(
@@ -856,6 +1011,56 @@ void registerDomainServicesAcpAttachmentServiceTests() {
           verifyNever(() => sftp.remove(any()));
         },
       );
+
+      test('skips POSIX permission modes on Windows SFTP hosts', () async {
+        when(() => remoteFileService.resolveInitialDirectory(sftp))
+            .thenAnswer((_) async => '/C:/Users/demo');
+        final uploader = SftpAcpAttachmentUploader(
+          sftp: sftp,
+          remoteFileService: remoteFileService,
+          now: () => DateTime.utc(2026, 7, 12),
+          uniqueId: () => 'win-1',
+        );
+
+        final result = await uploader.upload(
+          originalName: 'clip.mp4',
+          mimeType: 'video/mp4',
+          stream: Stream<List<int>>.value(<int>[1, 2, 3]),
+          totalBytes: 3,
+          maxBytes: 10,
+          attachmentIndex: 0,
+          attachmentCount: 1,
+          cancellationToken: AcpAttachmentCancellationToken(),
+        );
+
+        expect(
+          result.remotePath,
+          '/C:/Users/demo/.cache/monkeyssh/uploads/'
+          'acp-1783814400000-win1-clip.mp4',
+        );
+        verify(
+          () => remoteFileService.ensureDirectoryExists(
+            sftp,
+            '/C:/Users/demo/.cache/monkeyssh',
+          ),
+        ).called(1);
+        verify(
+          () => remoteFileService.ensureDirectoryExists(
+            sftp,
+            '/C:/Users/demo/.cache/monkeyssh/uploads',
+          ),
+        ).called(1);
+        verify(
+          () => remoteFileService.uploadStream(
+            sftp: sftp,
+            remotePath:
+                '/C:/Users/demo/.cache/monkeyssh/uploads/'
+                'acp-1783814400000-win1-clip.mp4',
+            stream: any(named: 'stream'),
+            applyPrivateMode: false,
+          ),
+        ).called(1);
+      });
 
       test('cancels and cleans a partial upload', () async {
         final token = AcpAttachmentCancellationToken();
@@ -1074,18 +1279,41 @@ void registerDomainServicesAcpAttachmentServiceTests() {
         expect((blocks.single as AcpAudioContent).mimeType, 'audio/mp4');
       });
 
-      test('never sends WebM video as audio', () async {
-        final blocks = await const AcpAttachmentPreparationService().prepare(
-          draft: AcpPromptDraft([memoryDraft('screen.webm', _ebmlHeader)]),
-          capabilities: const AcpPromptCapabilities(
-            audio: true,
-            embeddedContext: true,
-          ),
-        );
+      test('never sends WebM video as audio or inline blob regardless of audio capability', () async {
+        for (final caps in const [
+          AcpPromptCapabilities(audio: true, embeddedContext: true),
+          AcpPromptCapabilities(embeddedContext: true),
+        ]) {
+          await expectLater(
+            const AcpAttachmentPreparationService().prepare(
+              draft: AcpPromptDraft([memoryDraft('screen.webm', _ebmlHeader)]),
+              capabilities: caps,
+            ),
+            throwsA(
+              isA<AcpAttachmentException>().having(
+                (error) => error.failure,
+                'failure',
+                AcpAttachmentFailure.unsupportedCapability,
+              ),
+            ),
+          );
 
-        final resource =
-            (blocks.single as AcpResourceContent).resource as AcpBlobResource;
-        expect(resource.mimeType, 'video/webm');
+          final uploader = _RecordingUploader();
+          final blocks = await const AcpAttachmentPreparationService().prepare(
+            draft: AcpPromptDraft([
+              memoryDraft(
+                'screen.webm',
+                _ebmlHeader,
+                fallback: AcpAttachmentFallback.remoteUpload,
+              ),
+            ]),
+            capabilities: caps,
+            uploader: uploader,
+          );
+          final link = blocks.single as AcpResourceLinkContent;
+          expect(link.mimeType, 'video/webm');
+          expect(uploader.calls, 1);
+        }
       });
 
       test(

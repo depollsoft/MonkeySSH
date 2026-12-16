@@ -10,6 +10,21 @@ const int kAcpAttachmentImageDisplayMaxBytes = 10 * 1024 * 1024;
 /// for the rest of the prompt.
 const int kAcpAttachmentAudioMaxBytes = 10 * 1024 * 1024;
 
+/// Default maximum raw bytes for a single inline embedded resource or paste.
+///
+/// Even after base64 expansion (~341 KiB), one embedded resource stays inside
+/// both the 512 KiB timeline entry budget and agent turn input caps such as
+/// Codex's 1,048,576-character limit; larger files upload over SFTP as compact
+/// resource links instead.
+const int kAcpAttachmentMaxEmbeddedBytes = 256 * 1024;
+
+/// Default prompt-wide ceiling for serialized inline embedded content.
+///
+/// Counts UTF-8 bytes of inline text and base64 bytes of inline blobs so
+/// multi-attachment prompts stay below timeline and agent input ceilings,
+/// falling back to SFTP upload for additional resources.
+const int kAcpAttachmentMaxTotalEmbeddedBytes = 384 * 1024;
+
 /// Normalizes common non-canonical audio MIME aliases.
 ///
 /// File-name and magic-number detection report legacy `x-` aliases (for
@@ -245,7 +260,8 @@ final class AcpAttachmentLimits {
     this.maxCount = 10,
     this.maxFileBytes = 50 * 1024 * 1024,
     this.maxTotalBytes = 100 * 1024 * 1024,
-    this.maxEmbeddedBytes = 5 * 1024 * 1024,
+    this.maxEmbeddedBytes = kAcpAttachmentMaxEmbeddedBytes,
+    this.maxTotalEmbeddedBytes,
     this.maxImageBytes = kAcpAttachmentImageDisplayMaxBytes,
     this.maxAudioBytes = kAcpAttachmentAudioMaxBytes,
     this.maxFileNameBytes = 255,
@@ -255,6 +271,7 @@ final class AcpAttachmentLimits {
        assert(maxFileBytes > 0),
        assert(maxTotalBytes > 0),
        assert(maxEmbeddedBytes > 0),
+       assert(maxTotalEmbeddedBytes == null || maxTotalEmbeddedBytes > 0),
        assert(maxImageBytes > 0),
        assert(maxImageBytes <= kAcpAttachmentImageDisplayMaxBytes),
        assert(maxAudioBytes > 0),
@@ -274,6 +291,19 @@ final class AcpAttachmentLimits {
 
   /// Maximum bytes embedded as a text or blob resource.
   final int maxEmbeddedBytes;
+
+  /// Optional prompt-wide ceiling for serialized inline embedded content.
+  ///
+  /// When omitted, [effectiveMaxTotalEmbeddedBytes] uses
+  /// [kAcpAttachmentMaxTotalEmbeddedBytes] (or [maxEmbeddedBytes] when larger).
+  final int? maxTotalEmbeddedBytes;
+
+  /// Effective prompt-wide ceiling for serialized inline embedded content.
+  int get effectiveMaxTotalEmbeddedBytes =>
+      maxTotalEmbeddedBytes ??
+      (maxEmbeddedBytes > kAcpAttachmentMaxTotalEmbeddedBytes
+          ? maxEmbeddedBytes
+          : kAcpAttachmentMaxTotalEmbeddedBytes);
 
   /// Maximum bytes embedded as an ACP image.
   final int maxImageBytes;

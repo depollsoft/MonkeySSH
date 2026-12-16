@@ -1475,9 +1475,15 @@ int approximateTimelineEntryBytes(AcpTimelineEntry entry) => switch (entry) {
 };
 
 /// Truncates the text of [block] to at most [maxBytes] UTF-8 bytes, appending
-/// a safe marker. Non-text blocks are replaced by a small placeholder because
-/// their binary payload cannot be partially truncated safely.
-AcpContentBlock _truncatedContentBlock(AcpContentBlock block, int maxBytes) {
+/// a safe marker. Embedded resources drop their oversized payload while
+/// keeping their URI and MIME metadata when that compact shell fits; other
+/// non-text blocks are replaced by a small placeholder because their binary
+/// payload cannot be partially truncated safely.
+AcpContentBlock _truncatedContentBlock(
+  AcpContentBlock block,
+  int maxBytes, {
+  int? maxMetadataBytes,
+}) {
   if (block is AcpTextContent) {
     final bytes = utf8.encode(block.text);
     final minimal = AcpTextContent(block.text);
@@ -1496,7 +1502,129 @@ AcpContentBlock _truncatedContentBlock(AcpContentBlock block, int maxBytes) {
       keep = math.max(0, keep - excess);
     }
   }
+  if (block is AcpResourceContent) {
+    final compacted = _compactedResourceContent(
+      block,
+      maxBytes,
+      maxMetadataBytes: maxMetadataBytes ?? maxBytes,
+    );
+    if (compacted != null) return compacted;
+  }
   return const AcpTextContent('[content omitted to stay within memory limits]');
+}
+
+AcpResourceContent? _compactedResourceContent(
+  AcpResourceContent block,
+  int maxBytes, {
+  required int maxMetadataBytes,
+}) {
+  final originalBytes = approximateContentBlockBytes(block);
+  final resource = block.resource;
+  if (resource is AcpBlobResource) {
+    final stripped = AcpResourceContent(
+      resource: AcpBlobResource(
+        uri: resource.uri,
+        blob: '',
+        mimeType: resource.mimeType,
+      ),
+    );
+    final strippedBytes = approximateContentBlockBytes(stripped);
+    if (strippedBytes < originalBytes && strippedBytes <= maxMetadataBytes) {
+      return stripped;
+    }
+    return null;
+  }
+  if (resource is AcpTextResource) {
+    final empty = AcpResourceContent(
+      resource: AcpTextResource(
+        uri: resource.uri,
+        text: '',
+        mimeType: resource.mimeType,
+      ),
+    );
+    final emptyBytes = approximateContentBlockBytes(empty);
+    if (emptyBytes > maxMetadataBytes) {
+      return null;
+    }
+    final bytes = utf8.encode(resource.text);
+    final textBudget = math.max(0, maxBytes - emptyBytes);
+    final markerBytes = _utf8ByteLength(_truncationMarkerText);
+    var text = '';
+    if (textBudget >= markerBytes) {
+      var keep = math.min(bytes.length, textBudget - markerBytes);
+      while (true) {
+        final candidate =
+            utf8.decode(bytes.sublist(0, keep), allowMalformed: true) +
+            _truncationMarkerText;
+        final excess = _utf8ByteLength(candidate) - textBudget;
+        if (excess <= 0 || keep == 0) {
+          text = excess <= 0 ? candidate : '';
+          break;
+        }
+        keep = math.max(0, keep - excess);
+      }
+    }
+    final compacted = AcpResourceContent(
+      resource: AcpTextResource(
+        uri: resource.uri,
+        text: text,
+        mimeType: resource.mimeType,
+      ),
+    );
+    final compactedBytes = approximateContentBlockBytes(compacted);
+    if (compactedBytes < originalBytes && compactedBytes <= maxMetadataBytes) {
+      return compacted;
+    }
+    return null;
+  }
+  return null;
+}
+
+({int index, AcpContentBlock replacement, int replacementBytes})?
+_largestShrinkableNonTextBlock(
+  List<AcpContentBlock> content,
+  List<int> unprotected, {
+  required int total,
+  required int limit,
+}) {
+  int? bestIndex;
+  var bestBytes = 0;
+  for (final index in unprotected) {
+    final block = content[index];
+    if (block is AcpTextContent || block is AcpResourceLinkContent) continue;
+    // Leave already-compacted resource shells alone so their attachment chip
+    // stays intact while remaining blocks are evaluated.
+    if (block is AcpResourceContent &&
+        block.annotations == null &&
+        block.meta.isEmpty &&
+        block.extensions.isEmpty) {
+      final resource = block.resource;
+      if ((resource is AcpBlobResource && resource.blob.isEmpty) ||
+          (resource is AcpTextResource && resource.text.isEmpty)) {
+        continue;
+      }
+    }
+    final bytes = approximateContentBlockBytes(block);
+    if (bytes > bestBytes) {
+      bestBytes = bytes;
+      bestIndex = index;
+    }
+  }
+  if (bestIndex == null) return null;
+  final block = content[bestIndex];
+  final otherBytes = total - bestBytes;
+  final replacement = _truncatedContentBlock(
+    block,
+    math.max(0, limit - otherBytes),
+    maxMetadataBytes: limit,
+  );
+  final replacementBytes = approximateContentBlockBytes(replacement);
+  if (replacementBytes >= bestBytes) return null;
+  return (
+    index: bestIndex,
+    replacement: replacement,
+    replacementBytes: replacementBytes,
+  );
 }
 
 /// Matches an echoed prompt against the original blocks, even if the transcript
@@ -4050,6 +4178,23 @@ class AcpTimelineBuilder {
           if (!protectedBlocks.contains(content[index])) index,
       ];
       if (content.length > 1 && unprotected.length != 1) {
+        // Shrink oversized unprotected non-text blocks (such as embedded
+        // resource blobs or over-budget media) before dropping earlier text
+        // blocks so a large attachment never wipes out the prompt text.
+        final shrink = _largestShrinkableNonTextBlock(
+          content,
+          unprotected,
+          total: total,
+          limit: byteLimit(content),
+        );
+        if (shrink != null) {
+          final previousBytes = approximateContentBlockBytes(
+            content[shrink.index],
+          );
+          content[shrink.index] = shrink.replacement;
+          total = total - previousBytes + shrink.replacementBytes;
+          continue;
+        }
         final index = unprotected.isEmpty ? 0 : unprotected.first;
         total -= approximateContentBlockBytes(content.removeAt(index));
         continue;

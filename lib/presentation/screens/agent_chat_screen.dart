@@ -1288,7 +1288,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   }
 
   AcpAttachmentUploader? _buildUploader() {
-    final connectionId = _currentConnectionId();
+    final session = ref
+        .read(sshServiceProvider)
+        .getSessionsForHost(widget.hostId)
+        .firstOrNull;
+    final connectionId = session?.connectionId;
     final client = _sftpCache.clientForConnection(connectionId);
     // Never upload through a client owned by a stale SSH connection: if the
     // host reconnected under a new connectionId, the cache returns null here
@@ -1298,7 +1302,10 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       unawaited(_ensureSftpClient());
       return null;
     }
-    return SftpAcpAttachmentUploader(sftp: client);
+    return SftpAcpAttachmentUploader(
+      sftp: client,
+      remoteIsWindows: session?.remoteIsWindows ?? false,
+    );
   }
 
   int? _currentConnectionId() => ref
