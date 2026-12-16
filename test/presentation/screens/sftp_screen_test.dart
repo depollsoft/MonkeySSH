@@ -1567,6 +1567,7 @@ void main() {
     testWidgets('incoming share confirms the SFTP path and never overwrites', (
       tester,
     ) async {
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       final ssh = ClosableMockSshClient();
       final session = _sftpSession(ssh);
       addTearDown(session.close);
@@ -1588,6 +1589,7 @@ void main() {
         requireStaging: true,
       );
       var finished = 0;
+      var authorized = true;
       when(create).thenThrow(const RemoteFileAlreadyExistsException());
       await tester.pumpWidget(
         _buildSftpTestApp(
@@ -1598,6 +1600,9 @@ void main() {
             item: item,
             destination: const ShareDestination.host(1, upload: true),
             chooseAgain: () {},
+            isCurrent: () =>
+                authorized &&
+                tester.binding.lifecycleState == AppLifecycleState.resumed,
             finish: () {
               finished++;
               return true;
@@ -1628,22 +1633,50 @@ void main() {
         findsOneWidget,
       );
       expect(finished, 0);
-      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-      final stalled = Completer<void>();
-      when(create).thenAnswer((_) => stalled.future);
-      await tester.tap(find.text('Upload here'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.widgetWithText(FilledButton, 'Upload'));
-      await tester.pump();
-      await tester.pump(const Duration(minutes: 2, seconds: 1));
-      await tester.pumpAndSettle();
-      verify(sftp.close).called(1);
-      verify(create).called(1);
-      expect(finished, 0);
-      expect(find.textContaining('Upload timed out'), findsOneWidget);
-      stalled.complete();
-      await tester.pump();
-      expect(finished, 0);
+      for (final inactive in [false, true]) {
+        final stalled = Completer<void>();
+        when(create).thenAnswer((_) => stalled.future);
+        await tester.tap(find.text('Upload here'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.widgetWithText(FilledButton, 'Upload'));
+        await tester.pump();
+        if (inactive) {
+          tester.binding.handleAppLifecycleStateChanged(
+            AppLifecycleState.inactive,
+          );
+        }
+        await tester.pump(const Duration(minutes: 2, seconds: 1));
+        await tester.pumpAndSettle();
+        verify(sftp.close).called(1);
+        verify(create).called(1);
+        expect(finished, 0);
+        if (inactive) {
+          tester.binding.handleAppLifecycleStateChanged(
+            AppLifecycleState.resumed,
+          );
+          await tester.pumpAndSettle();
+          final reconnect = find.widgetWithText(FilledButton, 'Reconnect');
+          expect(find.textContaining('Upload timed out'), findsOneWidget);
+          expect(reconnect, findsOneWidget);
+          authorized = false;
+          await tester.tap(reconnect);
+          await tester.pumpAndSettle();
+          expect(reconnect, findsOneWidget);
+          authorized = true;
+          await tester.tap(reconnect);
+          await tester.pumpAndSettle();
+          verifyNever(create);
+        } else {
+          expect(find.textContaining('Upload timed out'), findsOneWidget);
+        }
+        expect(
+          find.widgetWithText(FilledButton, 'Upload here').hitTestable(),
+          findsOneWidget,
+        );
+        stalled.complete();
+        await tester.pump();
+        expect(finished, 0);
+      }
       final written = Completer<void>();
       when(create).thenAnswer((_) => written.future);
       await tester.tap(find.text('Upload here'));

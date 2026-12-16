@@ -2714,6 +2714,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
   }
 
   bool _uploadingShare = false;
+  bool _reconnectingShare = false;
   // Keep retry feedback beside the action, scoped to one folder and choice.
   ({ShareDestination? target, int request, String message})? _shareError;
   AppLifecycleListener? _shareReceipt;
@@ -2781,19 +2782,58 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       );
     }
     final error = _shareError;
+    final request = _directoryRequest;
+    final feedback =
+        error != null &&
+            error.target == share.destination &&
+            error.request == request
+        ? error.message
+        : null;
+    // An inactive timeout closes the channel. Reconnect only at the user's
+    // request, without repeating the write or losing the timeout warning.
+    final reconnect = _sftp == null && _connectionId != null && !_isLoading;
+    VoidCallback? action;
+    if (!blocked && !_isLoading && !_reconnectingShare) {
+      if (reconnect) {
+        action = () async {
+          if (_reconnectingShare ||
+              request != _directoryRequest ||
+              ModalRoute.isCurrentOf(source) != true ||
+              share.isCurrent?.call() == false) {
+            return;
+          }
+          setState(() => _reconnectingShare = true);
+          _folderRevision.value++;
+          try {
+            final connected = await _reconnectSftpAndLoadDirectory(
+              _currentPath,
+              request: request,
+            );
+            if (!connected && mounted && request == _directoryRequest) {
+              _shareError = (
+                target: share.destination,
+                request: request,
+                message:
+                    'Couldn’t reconnect. Check the connection and try again.',
+              );
+            }
+          } finally {
+            if (mounted) {
+              setState(() => _reconnectingShare = false);
+              _folderRevision.value++;
+            }
+          }
+        };
+      } else if (_sftp != null && _error == null) {
+        action = () => unawaited(_confirmSharedUpload(source, share));
+      }
+    }
     return IncomingShareBar(
       share: share,
       ownerRoute: owner,
-      feedback:
-          error != null &&
-              error.target == share.destination &&
-              error.request == _directoryRequest
-          ? error.message
-          : null,
-      label: 'Upload here',
-      onPressed: !blocked && _sftp != null && !_isLoading && _error == null
-          ? () => unawaited(_confirmSharedUpload(source, share))
-          : null,
+      feedback: feedback,
+      label: reconnect ? 'Reconnect' : 'Upload here',
+      onPressed: action,
     );
   }
 
@@ -2924,15 +2964,17 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         await _uploadedShare(sftp, directory, reviewRoute, request);
       }
     } on TimeoutException {
-      if (mounted &&
-          request == _directoryRequest &&
-          share.isCurrent?.call() != false) {
+      if (mounted && request == _directoryRequest) {
+        // The bar exposes this only to the original destination and folder.
         _shareError = (
           target: share.destination,
           request: request,
           message: 'Upload timed out. Check the folder before retrying.',
         );
-        if (_sftp == null) {
+        if (_sftp == null &&
+            share.isCurrent?.call() != false &&
+            WidgetsBinding.instance.lifecycleState ==
+                AppLifecycleState.resumed) {
           await _reconnectSftpAndLoadDirectory(directory, request: request);
         }
       }
