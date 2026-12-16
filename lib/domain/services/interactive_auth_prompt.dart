@@ -33,7 +33,11 @@ class SshAuthChallenge {
     required this.name,
     required this.instruction,
     required this.prompts,
+    this.cancellation,
   });
+
+  /// Completes when the SSH attempt owning this prompt is cancelled.
+  final Future<void>? cancellation;
 
   /// Human-readable destination label, for example `user@host:port`.
   final String hostLabel;

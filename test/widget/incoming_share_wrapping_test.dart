@@ -161,6 +161,30 @@ void main() {
     );
   }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
+  for (final (host, port, display, suffix) in [
+    ('2001:db8::1:2222', 22, '[2001:db8::1:2222]', ''),
+    ('2001:db8::1', 2222, '[2001:db8::1]', ':2222'),
+    ('[2001:db8::1]', 2222, '[2001:db8::1]', ':2222'),
+  ]) {
+    testWidgets('share wrapping distinguishes IPv6 $host on port $port', (
+      tester,
+    ) async {
+      await _pumpPicker(
+        tester,
+        host: testHost(username: 'dev', hostname: host, port: port),
+        width: 344,
+        scale: 1.45,
+      );
+      await _showHosts(tester);
+      expect(find.text(display), findsOneWidget);
+      if (suffix.isNotEmpty) expect(find.text(suffix), findsOneWidget);
+      expect(
+        find.bySemanticsLabel(RegExp(RegExp.escape('dev@$display$suffix'))),
+        findsOneWidget,
+      );
+    });
+  }
+
   testWidgets(
     'share wrapping preserves a long address and port in an RTL sheet',
     (tester) async {

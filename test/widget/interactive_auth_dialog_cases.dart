@@ -1,5 +1,7 @@
 // ignore_for_file: public_member_api_docs
 
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/app/interactive_auth_prompt.dart';
@@ -67,6 +69,40 @@ void registerWidgetInteractiveAuthDialogTests() {
           expect(holder.resolved, isTrue);
           expect(holder.value, ['hunter2']);
         });
+
+        testWidgets(
+          'revoking a pending authentication prompt preserves a covering route',
+          (tester) async {
+            final revoked = Completer<void>();
+            final holder = await openDialog(
+              tester,
+              SshAuthChallenge(
+                hostLabel: passwordChallenge.hostLabel,
+                username: passwordChallenge.username,
+                name: '',
+                instruction: '',
+                prompts: passwordChallenge.prompts,
+                cancellation: revoked.future,
+              ),
+            );
+            await tester.enterText(find.byType(TextField), 'synthetic');
+            final other = showDialog<void>(
+              context: tester.element(find.byType(TextField)),
+              builder: (_) => const AlertDialog(title: Text('Other dialog')),
+            );
+            await tester.pumpAndSettle();
+            revoked.complete();
+            await tester.pumpAndSettle();
+            expect(holder.resolved, isTrue);
+            expect(holder.value, isNull);
+            expect(find.text('Password required'), findsNothing);
+            expect(find.text('Other dialog'), findsOneWidget);
+            await tester.binding.handlePopRoute();
+            await tester.pumpAndSettle();
+            await other;
+            expect(find.byType(AlertDialog), findsNothing);
+          },
+        );
 
         testWidgets('returns null when cancelled', (tester) async {
           final holder = await openDialog(tester, passwordChallenge);

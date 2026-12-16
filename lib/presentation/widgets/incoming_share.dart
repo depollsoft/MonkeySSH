@@ -137,11 +137,16 @@ class ShareEndpoint extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final user = '$username@';
+    final address =
+        hostname.contains(':') &&
+            !(hostname.startsWith('[') && hostname.endsWith(']'))
+        ? '[$hostname]'
+        : hostname;
     final port = portNumber == null ? '' : ':$portNumber';
     // Keep the address in protocol order even in a right-to-left sheet.
     // Wrap prefers the field boundaries, while Text can still wrap a long field.
     return Semantics(
-      label: '$user$hostname$port',
+      label: '$user$address$port',
       textDirection: TextDirection.ltr,
       excludeSemantics: true,
       child: DefaultTextStyle(
@@ -157,7 +162,7 @@ class ShareEndpoint extends StatelessWidget {
               : WrapAlignment.start,
           children: [
             Text(user, textDirection: TextDirection.ltr),
-            Text(hostname, textDirection: TextDirection.ltr),
+            Text(address, textDirection: TextDirection.ltr),
             if (port.isNotEmpty) Text(port, textDirection: TextDirection.ltr),
           ],
         ),

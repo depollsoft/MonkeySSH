@@ -38,25 +38,31 @@ Future<SshConnectionResult> connectToHostWithProgressDialog(
   }
   final dialogFuture = navigator.push(dialog);
 
+  Object? owner;
+  bool ownsProgress() =>
+      identical(owner, sessionsNotifier.connectionProgressOwner(host.id));
   late final SshConnectionResult result;
   try {
     // Do not create a host-wide hold for a rejected share prompt or a
     // reused connection. The connection attempt owns its normal cleanup.
+    final Future<SshConnectionResult> pending;
     if (token != null) {
       sessionsNotifier.holdAutomaticForwardingUntilStarted(host.id);
-      result = await sessionsNotifier.connectWithCancellation(
+      pending = sessionsNotifier.connectWithCancellation(
         host.id,
         cancellationToken: token,
         forceNew: forceNew,
         useHostThemeOverrides: useHostThemeOverrides,
       );
     } else {
-      result = await sessionsNotifier.connect(
+      pending = sessionsNotifier.connect(
         host.id,
         forceNew: forceNew,
         useHostThemeOverrides: useHostThemeOverrides,
       );
     }
+    owner = sessionsNotifier.connectionProgressOwner(host.id);
+    result = await pending;
   } catch (error, stackTrace) {
     if (token != null && (token.isCancelled || !dialog.isActive)) {
       return const SshConnectionResult.userCancelled();
@@ -85,13 +91,17 @@ Future<SshConnectionResult> connectToHostWithProgressDialog(
     } else {
       const message =
           'Connection failed. Check the host settings and try again.';
-      sessionsNotifier.reportConnectionAttemptError(host.id, message);
+      if (ownsProgress()) {
+        sessionsNotifier.reportConnectionAttemptError(host.id, message);
+      }
       result = const SshConnectionResult(success: false, error: message);
     }
   }
 
   final closesDialog =
-      result.cancelled || (result.success && result.connectionId != null);
+      !ownsProgress() ||
+      result.cancelled ||
+      (result.success && result.connectionId != null);
   // The route can be revoked on lock or expiry while SSH is connecting.
   // Never dismiss a later picker or clear its new connection attempt.
   if (token != null && (token.isCancelled || !dialog.isActive)) {
@@ -106,7 +116,7 @@ Future<SshConnectionResult> connectToHostWithProgressDialog(
   }
 
   await dialogFuture;
-  sessionsNotifier.clearConnectionAttempt(host.id);
+  if (ownsProgress()) sessionsNotifier.clearConnectionAttempt(host.id);
   return result;
 }
 

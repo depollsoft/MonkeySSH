@@ -6144,6 +6144,44 @@ if(-not \$watcher.HasExited){& taskkill.exe /PID \$watcher.Id /T /F *> \$null}
       );
     }
 
+    test('a cancelled share cannot overwrite the newer same-host connection progress', () async {
+      final service = _CancellableConnectSshService(expectedAttempts: 2);
+      final hosts = MockHostRepository();
+      when(() => hosts.getById(any())).thenAnswer((_) async => null);
+      final local = ProviderContainer(
+        overrides: [
+          sshServiceProvider.overrideWithValue(service),
+          hostRepositoryProvider.overrideWithValue(hosts),
+          portForwardRepositoryProvider.overrideWithValue(
+            _emptyPortForwardRepository(),
+          ),
+        ],
+      );
+      addTearDown(local.dispose);
+      final notifier = local.read(activeSessionsProvider.notifier);
+      final token = SshConnectionCancellationToken();
+      final first = notifier.connectWithCancellation(
+        42,
+        cancellationToken: token,
+        forceNew: true,
+      );
+      await service.connectStarted.future;
+      final firstOwner = notifier.connectionProgressOwner(42);
+      final second = notifier.connect(42, forceNew: true);
+      await service.allAttemptsStarted.future;
+      final secondOwner = notifier.connectionProgressOwner(42);
+      expect(secondOwner, isNot(same(firstOwner)));
+      final progress = notifier.getConnectionAttempt(42);
+      token.cancel();
+      expect((await first).cancelled, isTrue);
+      expect(notifier.connectionProgressOwner(42), same(secondOwner));
+      expect(notifier.getConnectionAttempt(42), same(progress));
+      expect(progress?.isInProgress, isTrue);
+      expect(service.receivedTokens.last.isCancelled, isFalse);
+      expect(notifier.cancelConnectionAttempt(42), isTrue);
+      expect((await second).cancelled, isTrue);
+    });
+
     test('cancelConnectionAttempt is a no-op without an attempt', () async {
       final notifier = container.read(activeSessionsProvider.notifier);
 
@@ -9351,6 +9389,48 @@ if(-not \$watcher.HasExited){& taskkill.exe /PID \$watcher.Id /T /F *> \$null}
         expect(fixture.capturedUserInfo, isNull);
       },
     );
+
+    for (final keyboard in [true, false]) {
+      test(
+        'cancelled authentication ignores a late response, keyboard-interactive $keyboard',
+        () async {
+          final token = SshConnectionCancellationToken();
+          final response = Completer<List<String>?>();
+          final shown = Completer<SshAuthChallenge>();
+          final fixture = await _AuthenticationFixture.create(
+            hostname: 'demo.example.org',
+            keyBytes: [2, 4, 6],
+            promptHandler: (challenge) {
+              shown.complete(challenge);
+              return response.future;
+            },
+          );
+          const config = SshConnectionConfig(
+            hostname: 'demo.example.org',
+            port: 22,
+            username: 'demo',
+          );
+          final result = await fixture.service.connect(
+            config,
+            cancellationToken: token,
+          );
+          expect(result.success, isTrue);
+          final answer = Future<Object?>.sync(
+            () => keyboard
+                ? fixture.capturedUserInfo!(
+                    SSHUserInfoRequest('Sign in', '', [
+                      SSHUserInfoPrompt('Code', false),
+                    ]),
+                  )
+                : fixture.capturedPassword!(),
+          );
+          expect((await shown.future).cancellation, same(token.cancelled));
+          token.cancel();
+          response.complete(['synthetic']);
+          expect(await answer, isNull);
+        },
+      );
+    }
 
     test(
       'connect maps keyboard-interactive prompts to the interactive handler',
