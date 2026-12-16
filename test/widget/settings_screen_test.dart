@@ -30,6 +30,7 @@ import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
 import 'package:monkeyssh/presentation/screens/settings/settings_components.dart';
 import 'package:monkeyssh/presentation/screens/settings/settings_search.dart';
+import 'package:monkeyssh/presentation/screens/settings/settings_selection.dart';
 import 'package:monkeyssh/presentation/screens/settings_screen.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
@@ -274,6 +275,48 @@ void main() {
     });
 
     for (final width in [390.0, 900.0]) {
+      testWidgets(
+        'preset search focuses the host group without changing a choice at $width',
+        (tester) async {
+          final db = AppDatabase.forTesting(NativeDatabase.memory());
+          addTearDown(db.close);
+          await db
+              .into(db.hosts)
+              .insert(
+                HostsCompanion.insert(
+                  label: 'Build box',
+                  hostname: 'build.example',
+                  username: 'dev',
+                  pushWhenClosed: const Value(false),
+                ),
+              );
+          await _pumpSettingsScreen(tester, db: db, viewport: Size(width, 510));
+          await tester.enterText(
+            find.byKey(const ValueKey('settings-search-field')),
+            'unmute',
+          );
+          await tester.pumpAndSettle();
+          await tester.tap(
+            find.text('Notification presets and temporary mute'),
+          );
+          await tester.pumpAndSettle();
+          final target = find.byKey(const ValueKey(SettingsControl.hostAlerts));
+          expect(target, findsOneWidget);
+          expect(
+            Focus.of(tester.element(find.text('alerts by host'))).hasFocus,
+            isTrue,
+          );
+          expect(find.text('Build box').hitTestable(), findsOneWidget);
+          expect(find.text('Mute this host'), findsNothing);
+          await tester.tap(find.text('Build box'));
+          await tester.pumpAndSettle();
+          expect(find.text('Mute this host'), findsOneWidget);
+          final host = await db.select(db.hosts).getSingle();
+          expect(host.notificationsMutedUntilMs, isNull);
+          expect(host.pushWhenClosed, isFalse);
+        },
+      );
+
       testWidgets(
         'a search reveals the matching row and preserves results at $width',
         (tester) async {
@@ -1096,6 +1139,36 @@ void main() {
         isFalse,
       );
     });
+
+    testWidgets(
+      'shell alerts explain the desktop exception without changing the host',
+      (tester) async {
+        final db = AppDatabase.forTesting(NativeDatabase.memory());
+        addTearDown(db.close);
+        await db
+            .into(db.hosts)
+            .insert(
+              HostsCompanion.insert(
+                label: 'Shell box',
+                hostname: 'dev.example',
+                username: 'dev',
+              ),
+            );
+        await _pumpSettingsScreen(tester, db: db);
+        await _openCategory(tester, SettingsCategory.notifications);
+        expect(find.text('Shell notifications'), findsOneWidget);
+        await tester.tap(find.text('Desktop notifications'));
+        await tester.pumpAndSettle();
+        expect(find.text('Desktop notifications off'), findsOneWidget);
+        expect(
+          (await db.select(db.hosts).getSingle()).notifyShellNotifications,
+          isTrue,
+        );
+        await tester.tap(find.text('Desktop notifications'));
+        await tester.pumpAndSettle();
+        expect(find.text('Shell notifications'), findsOneWidget);
+      },
+    );
 
     testWidgets('plain shell and tmux hosts show only applicable alerts', (
       tester,

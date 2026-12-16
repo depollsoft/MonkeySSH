@@ -427,6 +427,11 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
       hostEditViewModelProvider(widget.hostId)
           .select((state) => state.isLoading),
     );
+    final savedMute = ref.watch(
+      hostEditViewModelProvider(
+        widget.hostId,
+      ).select((state) => state.initialDraft?.notificationPrefs.mutedUntilMs),
+    );
     final keysAsync = ref.watch(allKeysProvider);
     final hostsAsync = ref.watch(allHostsProvider);
     final snippetsAsync = ref.watch(allSnippetsProvider);
@@ -763,6 +768,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
                         ValueListenableBuilder<TextEditingValue>(
                           valueListenable: _labelController,
                           builder: (_, _, _) => _buildNotificationsSection(
+                            savedMute: savedMute,
                             hasAgentPresetAccess: hasAgentPresetAccess,
                           ),
                         ),
@@ -1978,7 +1984,10 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
     }
   }
 
-  Widget _buildNotificationsSection({required bool hasAgentPresetAccess}) {
+  Widget _buildNotificationsSection({
+    required int? savedMute,
+    required bool hasAgentPresetAccess,
+  }) {
     final isAgent = _selectedStartupMode == HostStartupMode.agent;
     final sessionName =
         (isAgent ? _agentTmuxSessionController : _tmuxSessionController).text
@@ -1986,6 +1995,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
     return HostNotificationsSection(
       key: const Key('host-notifications-section'),
       hostLabel: _labelController.text.trim(),
+      muteChanged: savedMute != _notificationPrefs.mutedUntilMs,
       hostId: widget.hostId,
       sessionKind: hostSessionKindForStartup(
         mode: _selectedStartupMode,
@@ -2386,13 +2396,14 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
               color: colorScheme.primary,
             ),
             const SizedBox(width: 8),
-            Text(
-              'Port Forwards',
-              style: theme.textTheme.titleMedium?.copyWith(
-                fontWeight: FontWeight.w600,
+            Expanded(
+              child: Text(
+                'Port Forwards',
+                style: theme.textTheme.titleMedium?.copyWith(
+                  fontWeight: FontWeight.w600,
+                ),
               ),
             ),
-            const Spacer(),
             if (isEditing)
               TextButton.icon(
                 onPressed: () => _showAddEditPortForwardDialog(null),

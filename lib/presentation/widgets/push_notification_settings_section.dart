@@ -4,11 +4,11 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
-import '../../app/theme.dart';
 import '../../data/database/database.dart';
 import '../../domain/services/push/push_messaging_gateway.dart';
 import '../../domain/services/push/push_notification_service.dart';
 import '../providers/entity_list_providers.dart';
+import '../screens/settings/settings_components.dart';
 import '../screens/settings/settings_selection.dart';
 
 /// Settings for closed-app agent notifications.
@@ -50,34 +50,18 @@ class PushNotificationSettingsSection extends ConsumerWidget {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         if (!embedded)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 28, 16, 8),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  'push',
-                  style: FluttyTheme.displayMono(
-                    fontSize: 13,
-                    color: theme.colorScheme.onSurface,
-                    letterSpacing: 0,
-                  ),
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  'Agent alerts while MonkeySSH is closed',
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: theme.colorScheme.onSurfaceVariant,
-                  ),
-                ),
-              ],
-            ),
+          const Padding(
+            padding: EdgeInsets.symmetric(horizontal: 12),
+            child: SettingsSectionHeader(title: 'push'),
           ),
         SwitchListTile(
           key: const ValueKey('push-settings-enabled'),
           secondary: const Icon(Icons.notifications_active_outlined),
           title: const Text('Notify me when the app is closed'),
-          subtitle: Text(_subtitle(state)),
+          subtitle: Text(
+            _subtitle(state),
+            style: theme.textTheme.bodyMedium?.copyWith(fontSize: 13),
+          ),
           value: state.enabled,
           onChanged: !state.loaded || state.busy
               ? null
@@ -101,30 +85,26 @@ class PushNotificationSettingsSection extends ConsumerWidget {
               indent: 16,
               color: theme.colorScheme.outlineVariant,
             ),
-          for (final host in hosts)
+          for (final (index, host) in hosts.indexed) ...[
+            if (index > 0) const Divider(height: 1, indent: 16),
             SwitchListTile(
               key: ValueKey('push-settings-host-${host.id}'),
-              contentPadding: const EdgeInsetsDirectional.only(
-                start: 72,
-                end: 16,
+              contentPadding: const EdgeInsets.symmetric(
+                horizontal: 16,
+                vertical: 4,
               ),
               title: Text(
                 host.label,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: FluttyTheme.displayMono(
-                  fontSize: 15,
-                  fontWeight: FontWeight.w500,
-                  letterSpacing: 0,
-                  color: theme.colorScheme.onSurface,
-                ),
+                style: theme.textTheme.bodyLarge?.copyWith(fontSize: 15),
               ),
               subtitle: Text(
-                pushHostStatus(
-                  state,
-                  host.id,
-                  pushWhenClosed: host.pushWhenClosed,
-                ),
+                pushChoiceWarning(context, state) ??
+                    pushHostStatus(
+                      state,
+                      host.id,
+                      pushWhenClosed: host.pushWhenClosed,
+                    ),
+                style: theme.textTheme.bodyMedium?.copyWith(fontSize: 13),
               ),
               value: state.isHostSelected(
                 host.id,
@@ -136,9 +116,10 @@ class PushNotificationSettingsSection extends ConsumerWidget {
                       controller.setHostEnabled(host.id, enabled: value),
                     ),
             ),
+          ],
           if (hosts.isNotEmpty)
             Padding(
-              padding: const EdgeInsetsDirectional.fromSTEB(72, 4, 16, 8),
+              padding: const EdgeInsetsDirectional.fromSTEB(16, 4, 16, 12),
               child: Text(
                 "Each host's own settings choose which notifications it "
                 'sends.',
@@ -222,6 +203,16 @@ class _SendTestTileState extends State<_SendTestTile> {
   );
 }
 
+/// A delivery problem does not change the saved push choice.
+String? pushChoiceWarning(BuildContext context, PushNotificationState push) {
+  if (push.failure == PushSetupFailure.permissionDenied) {
+    return Theme.of(context).platform == TargetPlatform.iOS
+        ? 'Saved choice · Blocked by iOS'
+        : 'Saved choice · Notifications blocked';
+  }
+  return push.failure != null ? 'Saved choice · Delivery unconfirmed' : null;
+}
+
 /// Status line for one host: whether it will alert this device yet. A host
 /// alerts only from the MonkeyMux workspaces this device opened on it.
 String pushHostStatus(
@@ -289,7 +280,7 @@ class _FailureNote extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     return Padding(
-      padding: const EdgeInsetsDirectional.fromSTEB(72, 0, 16, 12),
+      padding: const EdgeInsetsDirectional.fromSTEB(16, 0, 16, 12),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [

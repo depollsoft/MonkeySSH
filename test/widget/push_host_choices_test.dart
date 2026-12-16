@@ -14,6 +14,7 @@ import 'package:monkeyssh/domain/services/push/push_notification_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/presentation/screens/settings/settings_components.dart';
 import 'package:monkeyssh/presentation/screens/settings/settings_notifications_section.dart';
+import 'package:monkeyssh/presentation/screens/settings/settings_selection.dart';
 import 'package:monkeyssh/presentation/widgets/push_notification_settings_section.dart';
 
 import '../support/settings_import_test_helpers.dart';
@@ -205,6 +206,50 @@ void main() {
     );
   }
 
+  for (final (target, label) in [
+    (SettingsControl.push, 'Notify me when the app is closed'),
+    (SettingsControl.sendTest, 'Send test notification'),
+    (SettingsControl.hostAlerts, 'alerts by host'),
+  ]) {
+    testWidgets('notification search focuses $label without activating it', (
+      tester,
+    ) async {
+      await _pump(
+        tester,
+        SettingsSelection(
+          target: target,
+          child: const NotificationsSettingsBody(),
+        ),
+      );
+      final anchor = find.byKey(ValueKey(target));
+      expect(anchor, findsOneWidget);
+      final selected = find.descendant(of: anchor, matching: find.text(label));
+      expect(selected, findsOneWidget);
+      // Search focuses the anchor around the row. The switch and the
+      // send button have their own inner focus nodes.
+      final focus = tester.binding.focusManager.primaryFocus;
+      expect(focus, isNotNull);
+      expect(
+        find.descendant(
+          of: anchor,
+          matching: find.byElementPredicate(
+            (element) => element == focus!.context,
+          ),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        tester
+            .getRect(selected)
+            .overlaps(tester.getRect(find.byType(Scaffold))),
+        isTrue,
+      );
+      expect(find.text('Sending test notification…'), findsNothing);
+      expect(find.text('Mute this host'), findsNothing);
+      expect(find.byType(PushNotificationSettingsSection), findsOneWidget);
+    });
+  }
+
   for (final blocked in [false, true]) {
     testWidgets(
       'full Settings has one editable choice per host (blocked=$blocked)',
@@ -228,7 +273,7 @@ void main() {
         }
         for (final (id, label) in [(1, 'OpenClaw'), (2, 'Plain shell')]) {
           final title = find.text(label);
-          await tester.scrollUntilVisible(title, -200);
+          await tester.scrollUntilVisible(title, 200);
           await tester.pumpAndSettle();
           await tester.tap(title.hitTestable());
           await tester.pumpAndSettle();

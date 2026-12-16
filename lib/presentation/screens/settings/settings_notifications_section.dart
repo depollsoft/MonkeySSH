@@ -3,12 +3,10 @@ import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
-import '../../../app/theme.dart';
 import '../../../data/database/database.dart';
 import '../../../data/repositories/host_repository.dart';
 import '../../../domain/models/host_notifications.dart';
 import '../../../domain/models/remote_multiplexer.dart';
-import '../../../domain/services/push/push_messaging_gateway.dart';
 import '../../../domain/services/push/push_notification_service.dart';
 import '../../../domain/services/settings_service.dart';
 import '../../providers/host_row_providers.dart';
@@ -73,8 +71,12 @@ class NotificationsSettingsBody extends ConsumerWidget {
             .forSetting(SettingsControl.hostAlerts),
         hosts.when(
           data: (hosts) => hosts.isEmpty
-              ? const Text(
-                  'Save a host to choose its alerts or mute it temporarily.',
+              ? Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 4),
+                  child: Text(
+                    'Save a host to choose its alerts or mute it temporarily.',
+                    style: Theme.of(context).textTheme.bodyMedium,
+                  ),
                 )
               : SettingsGroupCard(
                   children: [
@@ -83,7 +85,16 @@ class NotificationsSettingsBody extends ConsumerWidget {
                   ],
                 ),
           loading: () => const LinearProgressIndicator(),
-          error: (_, _) => const Text('Could not load host notifications.'),
+          error: (_, _) => SettingsGroupCard(
+            children: [
+              ListTile(
+                leading: const Icon(Icons.refresh),
+                title: const Text('Could not load host alerts'),
+                subtitle: const Text('Tap to try again'),
+                onTap: () => ref.invalidate(_notificationHostsProvider),
+              ),
+            ],
+          ),
         ),
       ],
     );
@@ -137,11 +148,15 @@ class _HostAlertTileState extends ConsumerState<_HostAlertTile> {
     final undo = _undo;
     final sessionKind = _sessionKind();
     final prefs = HostNotificationPrefs.fromHost(host);
+    final desktop = ref.watch(terminalNotificationsNotifierProvider);
     final summary = switch (sessionKind) {
       HostSessionKind.monkeyMux => prefs.presetLabel,
       HostSessionKind.tmux when prefs.windowAlerts =>
-        prefs.shellNotifications ? 'Window and shell alerts' : 'Window alerts',
-      _ => prefs.shellNotifications ? 'Shell notifications' : 'Off',
+        prefs.shellNotifications && desktop
+            ? 'Window and shell alerts'
+            : 'Window alerts',
+      _ when !prefs.shellNotifications => 'Off',
+      _ => desktop ? 'Shell notifications' : 'Desktop notifications off',
     };
     final until = ref.watch(activeHostMuteProvider(prefs.mutedUntilMs));
     final push = ref.watch(pushNotificationsAvailableProvider)
@@ -151,10 +166,15 @@ class _HostAlertTileState extends ConsumerState<_HostAlertTile> {
         push?.isHostSelected(host.id, pushWhenClosed: prefs.pushWhenClosed) ??
         false;
     final muted = until == null ? null : hostMuteLabel(context, until);
-    final scheme = Theme.of(context).colorScheme;
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
     return ExpansionTile(
       leading: Icon(
-        until == null ? Icons.tune : Icons.notifications_paused_outlined,
+        until == null
+            ? Icons.dns_outlined
+            : Icons.notifications_paused_outlined,
+        size: 22,
+        color: settingsSecondaryColor(context),
       ),
       shape: const Border(),
       collapsedShape: const Border(),
@@ -162,9 +182,12 @@ class _HostAlertTileState extends ConsumerState<_HostAlertTile> {
       iconColor: scheme.onSurfaceVariant,
       title: Text(
         host.label,
-        style: FluttyTheme.displayMono(fontSize: 16, color: scheme.onSurface),
+        style: theme.textTheme.bodyLarge?.copyWith(fontSize: 15),
       ),
-      subtitle: Text(muted ?? summary),
+      subtitle: Text(
+        muted ?? summary,
+        style: theme.textTheme.bodyMedium?.copyWith(fontSize: 13),
+      ),
       childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
       children: [
         HostAlertControls(
@@ -199,6 +222,9 @@ class _HostAlertTileState extends ConsumerState<_HostAlertTile> {
               ? SwitchListTile(
                   key: ValueKey('push-settings-host-${host.id}'),
                   contentPadding: EdgeInsets.zero,
+                  secondary: MediaQuery.sizeOf(context).width >= 480
+                      ? const Icon(Icons.phonelink_lock_outlined)
+                      : null,
                   title: Text(
                     sessionKind.canPushWhenClosed
                         ? 'When MonkeySSH is closed'
@@ -225,12 +251,7 @@ class _HostAlertTileState extends ConsumerState<_HostAlertTile> {
     HostSessionKind kind, {
     required bool selected,
   }) {
-    if (push.failure == PushSetupFailure.permissionDenied) {
-      return Theme.of(context).platform == TargetPlatform.iOS
-          ? 'Saved choice · Blocked by iOS'
-          : 'Saved choice · Notifications blocked';
-    }
-    if (push.failure != null) return 'Saved choice · Delivery unconfirmed';
+    if (pushChoiceWarning(context, push) case final warning?) return warning;
     if (!selected) return 'Push off for this host';
     if (!kind.canPushWhenClosed) return 'Requires a MonkeyMux workspace';
     return 'Applies to this MonkeyMux workspace';

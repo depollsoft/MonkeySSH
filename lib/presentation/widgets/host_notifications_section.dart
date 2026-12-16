@@ -8,6 +8,7 @@ import '../../domain/models/host_notifications.dart';
 import '../../domain/services/push/push_notification_service.dart';
 import '../../domain/services/settings_service.dart';
 import 'push_notification_settings_section.dart';
+import 'workspace_form.dart';
 
 /// The `notifications` section of the host edit form.
 ///
@@ -21,10 +22,14 @@ class HostNotificationsSection extends ConsumerWidget {
     required this.prefs,
     required this.onChanged,
     this.hostLabel = '',
+    this.muteChanged = false,
     this.hostId,
     this.onUseMonkeyMux,
     super.key,
   });
+
+  /// Whether saving would change the mute on this host.
+  final bool muteChanged;
 
   /// Display label from the draft. A new host may still be unnamed.
   final String hostLabel;
@@ -49,61 +54,51 @@ class HostNotificationsSection extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final theme = Theme.of(context);
     final push = ref.watch(pushNotificationControllerProvider);
     final offersPush = push.available && sessionKind.canPushWhenClosed;
-    final reachesWhenClosed =
-        offersPush && push.enabled && prefs.pushWhenClosed;
-    final animate = !MediaQuery.disableAnimationsOf(context);
-
+    final closed = offersPush
+        ? _WhenClosedRow(
+            prefs: prefs,
+            push: push,
+            onChanged: (enabled) =>
+                onChanged(prefs.withPushWhenClosed(enabled: enabled)),
+          )
+        : null;
     return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Text(
-          'notifications',
-          style: FluttyTheme.displayMono(
-            fontSize: 15,
-            color: theme.colorScheme.onSurface,
-          ),
-        ),
-        const SizedBox(height: 6),
-        _ScopeLine(
-          sessionKind: sessionKind,
-          sessionName: sessionName,
-          reachesWhenClosed: reachesWhenClosed,
-        ),
-        const SizedBox(height: 4),
+        const FormSectionTitle('notifications'),
+        _ScopeLine(sessionKind: sessionKind, sessionName: sessionName),
+        const SizedBox(height: FluttyTheme.spacingSm),
         AnimatedSize(
-          duration: animate ? const Duration(milliseconds: 150) : Duration.zero,
+          duration: MediaQuery.disableAnimationsOf(context)
+              ? Duration.zero
+              : const Duration(milliseconds: 150),
           curve: Curves.easeOutCubic,
           alignment: Alignment.topCenter,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
+          child: WorkspaceFieldGroup(
             children: [
-              HostAlertControls(
-                hostLabel: hostLabel,
-                hostId: hostId,
-                sessionKind: sessionKind,
-                prefs: prefs,
-                applyOnSave: true,
-                onChanged: (edit) => onChanged(edit(prefs)),
-              ),
-              if (offersPush) ...[
-                const Divider(height: 17),
-                _WhenClosedRow(
-                  prefs: prefs,
-                  push: push,
-                  onChanged: (enabled) =>
-                      onChanged(prefs.withPushWhenClosed(enabled: enabled)),
+              Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: FluttyTheme.spacingMd,
                 ),
-              ],
-              if (sessionKind != HostSessionKind.monkeyMux) ...[
-                const SizedBox(height: 12),
+                child: HostAlertControls(
+                  hostLabel: hostLabel,
+                  hostId: hostId,
+                  sessionKind: sessionKind,
+                  prefs: prefs,
+                  applyOnSave: true,
+                  muteChanged: muteChanged,
+                  onChanged: (edit) => onChanged(edit(prefs)),
+                  pushSwitch: push.enabled ? closed : null,
+                ),
+              ),
+              if (!push.enabled && closed != null) closed,
+              if (sessionKind != HostSessionKind.monkeyMux)
                 _MonkeyMuxNote(
                   sessionKind: sessionKind,
                   onUseMonkeyMux: onUseMonkeyMux,
                 ),
-              ],
             ],
           ),
         ),
@@ -112,53 +107,39 @@ class HostNotificationsSection extends ConsumerWidget {
   }
 }
 
-/// Where this host's notifications come from, and when they reach the user.
+/// Identifies the source without promising delivery.
 class _ScopeLine extends StatelessWidget {
-  const _ScopeLine({
-    required this.sessionKind,
-    required this.sessionName,
-    required this.reachesWhenClosed,
-  });
+  const _ScopeLine({required this.sessionKind, required this.sessionName});
 
   final HostSessionKind sessionKind;
   final String? sessionName;
-  final bool reachesWhenClosed;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final style = theme.textTheme.bodySmall?.copyWith(
-      color: theme.colorScheme.onSurfaceVariant,
-    );
-    final name = sessionName;
     final backend = switch (sessionKind) {
       HostSessionKind.monkeyMux => 'MonkeyMux workspace',
       HostSessionKind.tmux => 'tmux session',
       HostSessionKind.shell => null,
     };
-    final when = reachesWhenClosed
-        ? 'while MonkeySSH is running or closed.'
-        : 'while MonkeySSH is running.';
     return Text.rich(
       TextSpan(
-        style: style,
+        style: theme.textTheme.bodyMedium,
         children: [
           if (backend == null)
-            const TextSpan(text: "From this host's shell, ")
-          else if (name == null)
-            TextSpan(text: "From this host's $backend, ")
+            const TextSpan(text: "From this host's shell")
+          else if (sessionName == null)
+            TextSpan(text: "From this host's $backend")
           else ...[
             TextSpan(text: 'From $backend '),
             TextSpan(
-              text: name,
+              text: sessionName,
               style: FluttyTheme.monoStyle.copyWith(
-                fontSize: (style?.fontSize ?? 12) - 0.5,
+                fontSize: 13,
                 color: theme.colorScheme.onSurface,
               ),
             ),
-            const TextSpan(text: ', '),
           ],
-          TextSpan(text: when),
         ],
       ),
     );
@@ -213,16 +194,18 @@ final activeHostMuteProvider = Provider.autoDispose
 /// Show the date only when the deadline falls on another local day.
 String hostMuteLabel(
   BuildContext context,
-  ({DateTime until, bool today}) mute,
-) {
+  ({DateTime until, bool today}) mute, {
+  bool pending = false,
+}) {
   final local = mute.until;
   final strings = MaterialLocalizations.of(context);
   final time = strings.formatTimeOfDay(
     TimeOfDay.fromDateTime(local),
     alwaysUse24HourFormat: MediaQuery.alwaysUse24HourFormatOf(context),
   );
-  if (mute.today) return 'Muted until $time';
-  return 'Muted until ${strings.formatShortMonthDay(local)}, $time';
+  final action = pending ? 'Save to mute until' : 'Muted until';
+  if (mute.today) return '$action $time';
+  return '$action ${strings.formatShortMonthDay(local)}, $time';
 }
 
 const _approvalReminder =
@@ -238,6 +221,7 @@ class HostAlertControls extends ConsumerWidget {
     required this.hostLabel,
     this.hostId,
     this.applyOnSave = false,
+    this.muteChanged = false,
     this.onPreset,
     this.onUndo,
     this.pushSwitch,
@@ -268,7 +252,10 @@ class HostAlertControls extends ConsumerWidget {
   /// Whether a form save is needed to apply changes.
   final bool applyOnSave;
 
-  /// The existing per-host push switch in Settings.
+  /// Whether the form has an unsaved mute or unmute.
+  final bool muteChanged;
+
+  /// The per-host push switch for this editor.
   final Widget? pushSwitch;
 
   String get _host => hostLabel.isEmpty ? 'this host' : hostLabel;
@@ -301,14 +288,20 @@ class HostAlertControls extends ConsumerWidget {
     final desktop = ref.watch(terminalNotificationsNotifierProvider);
     final scheme = Theme.of(context).colorScheme;
     final guidance = _guidance(ref, muted: until != null);
-    return Column(
+    final text = Theme.of(context).textTheme;
+    final controls = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         if (until != null && applyOnSave)
-          Text(
-            hostMuteLabel(context, until),
-            style: Theme.of(context).textTheme.titleMedium,
+          Padding(
+            padding: const EdgeInsets.only(top: FluttyTheme.spacingMd),
+            child: Text(
+              hostMuteLabel(context, until, pending: muteChanged),
+              style: text.titleMedium,
+            ),
           ),
+        if (muteChanged && prefs.mutedUntilMs == null)
+          const _SyncNote(message: 'Save to unmute this host.'),
         if (until == null)
           ListTile(
             contentPadding: EdgeInsets.zero,
@@ -414,6 +407,11 @@ class HostAlertControls extends ConsumerWidget {
         ),
       ],
     );
+    return ListTileTheme.merge(
+      titleTextStyle: text.bodyLarge?.copyWith(fontSize: 15),
+      subtitleTextStyle: text.bodyMedium?.copyWith(fontSize: 13),
+      child: controls,
+    );
   }
 
   String? _guidance(WidgetRef ref, {required bool muted}) {
@@ -433,7 +431,11 @@ class HostAlertControls extends ConsumerWidget {
     if (!muted) {
       return connected ? null : 'Reconnect to resume push notifications.';
     }
-    if (!connected) return 'Offline. Reconnect to sync push changes.';
+    if (!connected) {
+      return muteChanged
+          ? 'Offline. Reconnect after saving to sync push alerts.'
+          : 'Offline. Push alerts may continue until you reconnect.';
+    }
     return legacy
         ? 'Keep this host connected or reconnect after mute to resume push.'
         : null;
@@ -631,8 +633,7 @@ class _ShellNotificationsSubtitle extends StatelessWidget {
                 const SizedBox(width: 6),
                 Expanded(
                   child: Text(
-                    'Off for every host: Desktop notifications is off in '
-                    'Settings',
+                    'Turn on Desktop notifications in Settings to allow shell alerts.',
                     style: style,
                   ),
                 ),
@@ -666,37 +667,56 @@ class _WhenClosedRow extends ConsumerWidget {
       return SwitchListTile(
         key: const ValueKey('host-notify-push'),
         contentPadding: EdgeInsets.zero,
-        secondary: icon,
+        secondary: MediaQuery.sizeOf(context).width >= 480 ? icon : null,
         title: title,
         subtitle: Text(
-          nothingToSend && prefs.pushWhenClosed
-              ? 'All alert types are off'
-              : 'Encrypted push through the MonkeySSH relay',
+          pushChoiceWarning(context, push) ??
+              (nothingToSend && prefs.pushWhenClosed
+                  ? 'All alert types are off'
+                  : 'Encrypted push through the MonkeySSH relay'),
         ),
         value: prefs.pushWhenClosed,
-        onChanged: onChanged,
+        onChanged: push.busy ? null : onChanged,
       );
     }
     final controller = ref.read(pushNotificationControllerProvider.notifier);
     final failure = push.failure;
-    return ListTile(
+    final action = TextButton(
+      onPressed: !push.loaded || push.busy
+          ? null
+          : () => unawaited(controller.enable()),
+      child: Text(failure == null ? 'Turn on' : 'Try again'),
+    );
+    return LayoutBuilder(
       key: const ValueKey('host-notify-push-setup'),
-      contentPadding: EdgeInsets.zero,
-      leading: icon,
-      title: title,
-      subtitle: Text(
-        push.busy
-            ? 'Turning on…'
-            : failure != null
-            ? pushSetupFailureMessage(failure)
-            : 'Push is off on this device',
-      ),
-      trailing: TextButton(
-        onPressed: !push.loaded || push.busy
-            ? null
-            : () => unawaited(controller.enable()),
-        child: Text(failure == null ? 'Turn on' : 'Try again'),
-      ),
+      builder: (context, constraints) {
+        // Leave enough room for the explanation beside the action.
+        final stack =
+            constraints.maxWidth < 480 ||
+            MediaQuery.textScalerOf(context).scale(16) > 20;
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.end,
+          children: [
+            ListTile(
+              leading: icon,
+              title: title,
+              subtitle: Text(
+                push.busy
+                    ? 'Turning on…'
+                    : failure != null
+                    ? pushSetupFailureMessage(failure)
+                    : 'Push is off on this device',
+              ),
+              trailing: stack ? null : action,
+            ),
+            if (stack)
+              Padding(
+                padding: const EdgeInsetsDirectional.only(end: 8, bottom: 4),
+                child: action,
+              ),
+          ],
+        );
+      },
     );
   }
 }
@@ -717,69 +737,61 @@ class _MonkeyMuxNote extends StatelessWidget {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
     final body = sessionKind == HostSessionKind.tmux
-        ? 'MonkeyMux adds alerts when an agent needs you or finishes, and '
-              'reaches you when MonkeySSH is closed.'
-        : 'MonkeyMux adds window and agent alerts, and reaches you when '
-              'MonkeySSH is closed.';
+        ? 'MonkeyMux supports agent alerts and optional push when the app is closed.'
+        : 'MonkeyMux supports window and agent alerts, plus optional push when the app is closed.';
     final onUse = onUseMonkeyMux;
-    return DecoratedBox(
+    return Padding(
       key: const ValueKey('host-notify-monkeymux-note'),
-      decoration: BoxDecoration(
-        border: Border.all(color: colorScheme.outlineVariant),
-        borderRadius: BorderRadius.circular(12),
-      ),
-      child: Padding(
-        padding: const EdgeInsetsDirectional.fromSTEB(16, 12, 8, 4),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Padding(
-              padding: const EdgeInsets.only(top: 2),
-              child: Icon(
-                Icons.view_carousel_outlined,
-                size: 20,
-                color: colorScheme.onSurfaceVariant,
-              ),
+      padding: const EdgeInsetsDirectional.fromSTEB(16, 12, 8, 4),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(
+            padding: const EdgeInsets.only(top: 2),
+            child: Icon(
+              Icons.view_carousel_outlined,
+              size: 20,
+              color: colorScheme.onSurfaceVariant,
             ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Padding(
+                  padding: const EdgeInsetsDirectional.only(end: 8),
+                  child: Text(
+                    body,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: colorScheme.onSurface,
+                    ),
+                  ),
+                ),
+                if (onUse != null)
+                  Align(
+                    alignment: AlignmentDirectional.centerEnd,
+                    child: TextButton(
+                      key: const ValueKey('host-notify-use-monkeymux'),
+                      onPressed: onUse,
+                      child: const Text('Use MonkeyMux'),
+                    ),
+                  )
+                else
                   Padding(
-                    padding: const EdgeInsetsDirectional.only(end: 8),
+                    padding: const EdgeInsets.only(top: 4, bottom: 8),
                     child: Text(
-                      body,
+                      'Choose MonkeyMux as the terminal window backend '
+                      'above.',
                       style: theme.textTheme.bodySmall?.copyWith(
-                        color: colorScheme.onSurface,
+                        color: colorScheme.onSurfaceVariant,
                       ),
                     ),
                   ),
-                  if (onUse != null)
-                    Align(
-                      alignment: AlignmentDirectional.centerEnd,
-                      child: TextButton(
-                        key: const ValueKey('host-notify-use-monkeymux'),
-                        onPressed: onUse,
-                        child: const Text('Use MonkeyMux'),
-                      ),
-                    )
-                  else
-                    Padding(
-                      padding: const EdgeInsets.only(top: 4, bottom: 8),
-                      child: Text(
-                        'Choose MonkeyMux as the terminal window backend '
-                        'above.',
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color: colorScheme.onSurfaceVariant,
-                        ),
-                      ),
-                    ),
-                ],
-              ),
+              ],
             ),
-          ],
-        ),
+          ),
+        ],
       ),
     );
   }
