@@ -178,7 +178,7 @@ class _AuthSetupScreenState extends ConsumerState<AuthSetupScreen> {
     crossAxisAlignment: CrossAxisAlignment.start,
     children: [
       Text(
-        'Protect Your Data',
+        'Lock MonkeySSH',
         style: FluttyTheme.displayMono(
           fontSize: 24,
           color: colorScheme.onSurface,
@@ -186,9 +186,9 @@ class _AuthSetupScreenState extends ConsumerState<AuthSetupScreen> {
       ),
       const SizedBox(height: 8),
       Text(
-        'Set up a PIN or use biometrics to secure your SSH credentials.',
+        'Set a PIN for this device. You can also use biometrics to unlock the app.',
         style: theme.textTheme.bodyLarge?.copyWith(
-          color: colorScheme.onSurface.withValues(alpha: 0.72),
+          color: colorScheme.onSurfaceVariant,
         ),
       ),
       const SizedBox(height: 32),
@@ -248,7 +248,7 @@ class _AuthSetupScreenState extends ConsumerState<AuthSetupScreen> {
             ? 'Enter your PIN again to confirm.'
             : 'Enter a 6-8 digit PIN.',
         style: theme.textTheme.bodyLarge?.copyWith(
-          color: colorScheme.onSurface.withValues(alpha: 0.72),
+          color: colorScheme.onSurfaceVariant,
         ),
       ),
       const SizedBox(height: 32),
@@ -356,14 +356,7 @@ class _OptionCard extends StatelessWidget {
           padding: const EdgeInsets.all(16),
           child: Row(
             children: [
-              Container(
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: colorScheme.primary.withValues(alpha: 0.15),
-                  borderRadius: BorderRadius.circular(12),
-                ),
-                child: Icon(icon, color: colorScheme.primary),
-              ),
+              Icon(icon, size: 24, color: colorScheme.onSurfaceVariant),
               const SizedBox(width: 16),
               Expanded(
                 child: Column(
@@ -378,17 +371,17 @@ class _OptionCard extends StatelessWidget {
                     Text(
                       subtitle,
                       style: theme.textTheme.bodyMedium?.copyWith(
-                        color: colorScheme.onSurface.withValues(alpha: 0.72),
+                        color: colorScheme.onSurfaceVariant,
                       ),
                     ),
                   ],
                 ),
               ),
               ?trailing,
-              if (trailing == null)
+              if (trailing == null && onTap != null)
                 Icon(
-                  Icons.arrow_forward_ios,
-                  size: 16,
+                  Icons.chevron_right_rounded,
+                  size: 22,
                   color: colorScheme.onSurfaceVariant,
                 ),
             ],

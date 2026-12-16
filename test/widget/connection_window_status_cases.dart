@@ -189,7 +189,7 @@ void registerWidgetConnectionWindowStatusTests() {
         },
       );
 
-      test('schedules a re-sort when an active row will go quiet', () {
+      test('a window going quiet changes its label in place', () {
         final entries = buildConnectionWindowEntries(
           windows: [
             TmuxWindow(
@@ -209,72 +209,113 @@ void registerWidgetConnectionWindowStatusTests() {
           now: _now,
         );
         expect(
-          connectionWindowsNextResort(entries, now: _now),
-          const Duration(seconds: 6),
+          connectionWindowStatus(entries.first, now: _now).label,
+          'active',
         );
+        expect(
+          connectionWindowStatus(
+            entries.first,
+            now: _now.add(const Duration(seconds: 6)),
+          ).label,
+          'quiet',
+        );
+        expect(entries.map((e) => e.index), [0, 1]);
       });
 
-      test('orders by attention, then working rows, then recency', () {
-        final entries = buildConnectionWindowEntries(
-          windows: [
-            TmuxWindow(
-              index: 0,
-              name: 'old',
-              isActive: true,
-              lastActivityEpochSeconds: _epochSecondsAgo(7200),
-            ),
-            TmuxWindow(
-              index: 1,
-              name: 'recent',
-              isActive: false,
-              lastActivityEpochSeconds: _epochSecondsAgo(300),
-            ),
-            TmuxWindow(
-              index: 2,
-              name: 'busy',
-              isActive: false,
-              lastActivityEpochSeconds: _epochSecondsAgo(2),
-            ),
-            const TmuxWindow(
-              index: 3,
-              name: 'bell',
-              isActive: false,
-              flags: '#',
-            ),
-            const TmuxWindow(
-              index: 4,
-              name: 'claude',
-              isActive: false,
-              currentCommand: 'claude',
-            ),
-          ],
-          sessions: [
-            fakeAcpSession(
-              key: fakeAcpKey(bridgeId: 'ask'),
-              pendingPermissions: [
-                AcpPendingPermission(
-                  requestKey: 'r',
-                  sessionId: 'session-1',
-                  toolCallId: 't',
-                  options: const [],
-                  requestedAt: _now,
-                ),
-              ],
-            ),
-          ],
-          lowQuota: const {(AgentLaunchTool.claudeCode, null)},
-          now: _now,
-        );
+      test(
+        'attention and activity decorate rows without changing their order',
+        () {
+          final entries = buildConnectionWindowEntries(
+            windows: [
+              TmuxWindow(
+                index: 0,
+                name: 'old',
+                isActive: true,
+                lastActivityEpochSeconds: _epochSecondsAgo(7200),
+              ),
+              TmuxWindow(
+                index: 1,
+                name: 'recent',
+                isActive: false,
+                lastActivityEpochSeconds: _epochSecondsAgo(300),
+              ),
+              TmuxWindow(
+                index: 2,
+                name: 'busy',
+                isActive: false,
+                lastActivityEpochSeconds: _epochSecondsAgo(2),
+              ),
+              const TmuxWindow(
+                index: 3,
+                name: 'bell',
+                isActive: false,
+                flags: '#',
+              ),
+              const TmuxWindow(
+                index: 4,
+                name: 'claude',
+                isActive: false,
+                currentCommand: 'claude',
+              ),
+            ],
+            sessions: [
+              fakeAcpSession(
+                key: fakeAcpKey(bridgeId: 'ask'),
+                pendingPermissions: [
+                  AcpPendingPermission(
+                    requestKey: 'r',
+                    sessionId: 'session-1',
+                    toolCallId: 't',
+                    options: const [],
+                    requestedAt: _now,
+                  ),
+                ],
+              ),
+            ],
+            lowQuota: const {(AgentLaunchTool.claudeCode, null)},
+            now: _now,
+          );
 
-        expect(entries.map((entry) => entry.reason), [
-          AttentionReason.permission,
-          AttentionReason.alert,
-          AttentionReason.lowQuota,
-          null,
-          null,
-          null,
-        ]);
-        expect(entries.map((entry) => entry.index), [5, 3, 4, 2, 1, 0]);
+          expect(entries.map((entry) => entry.index), [0, 1, 2, 3, 4, 5]);
+          expect(entries.map((entry) => entry.reason), [
+            null,
+            null,
+            null,
+            AttentionReason.alert,
+            AttentionReason.lowQuota,
+            AttentionReason.permission,
+          ]);
+        },
+      );
+
+      test('the pinned partition, manual order and original window numbers survive', () {
+        const pinned = TmuxWindow(
+          index: 3,
+          id: '@7',
+          name: 'pinned',
+          isActive: false,
+          isPinned: true,
+        );
+        const first = TmuxWindow(
+          index: 5,
+          id: '@8',
+          name: 'edit',
+          isActive: true,
+        );
+        const next = TmuxWindow(
+          index: 12,
+          id: '@2',
+          name: 'test',
+          isActive: false,
+          flags: '#',
+        );
+        final rows = buildConnectionWindowEntries(
+          windows: const [first, pinned, next],
+          sessions: const [],
+        );
+        expect(rows.map((row) => row.index), [3, 5, 12]);
+        expect(rows.map((row) => row.window?.id), ['@7', '@8', '@2']);
+        expect(rows.last.reason, AttentionReason.alert);
       });
 
       test('detached native rows read host-reported requests', () {
@@ -299,10 +340,10 @@ void registerWidgetConnectionWindowStatusTests() {
           },
           now: _now,
         );
-        expect(entries.first.session, detached);
-        expect(entries.first.reason, AttentionReason.hostRequest);
-        expect(entries.last.window?.nativeAcpBridgeId, 'untracked');
-        expect(entries.last.sortKey.active, isTrue);
+        expect(entries.first.window?.nativeAcpBridgeId, 'untracked');
+        expect(entries.first.sortKey.active, isTrue);
+        expect(entries.last.session, detached);
+        expect(entries.last.reason, AttentionReason.hostRequest);
       });
     });
 
@@ -448,7 +489,6 @@ void registerWidgetConnectionWindowStatusTests() {
 
         final idle = _single(reporting(TerminalProgramState.idle));
         expect(idle.sortKey.active, isFalse);
-        expect(connectionWindowsNextResort([idle], now: _now), isNull);
         await _pumpChip(tester, idle);
         expect(find.text('idle'), findsOneWidget);
         expect(find.text('active'), findsNothing);
@@ -504,7 +544,6 @@ void registerWidgetConnectionWindowStatusTests() {
           ),
         );
         expect(entry.sortKey.active, isFalse);
-        expect(connectionWindowsNextResort([entry], now: _now), isNull);
         await _pumpChip(tester, entry);
         expect(find.text('no status'), findsOneWidget);
         expect(find.text('active'), findsNothing);
@@ -629,8 +668,8 @@ void registerWidgetConnectionWindowStatusTests() {
 
       await pumpBoth(withChild('idle'));
       expect(find.text('running'), findsNothing);
-      expect(find.text('waiting'), findsOneWidget);
-      expect(find.text('idle'), findsOneWidget);
+      expect(find.text('waiting'), findsNothing);
+      expect(find.text('idle'), findsNWidgets(2));
     });
 
     group('one colour rule', () {
@@ -796,58 +835,80 @@ void registerWidgetConnectionWindowStatusTests() {
     });
 
     group('row order under a finger', () {
-      testWidgets('rows hold still while touched, then re-sort', (
-        tester,
-      ) async {
-        TmuxWindow window(
-          String name,
-          int index,
-          int quietFor, {
-          String? flags,
-        }) => TmuxWindow(
-          index: index,
-          name: name,
-          isActive: false,
-          flags: flags,
-          lastActivityEpochSeconds: _epochSecondsAgo(quietFor),
-        );
-        final quietA = window('a', 0, 60);
-        final quietB = window('b', 1, 600);
-        Future<void> pump(List<TmuxWindow> windows) => tester.pumpWidget(
-          ProviderScope(
-            child: MaterialApp(
-              home: Scaffold(body: _OrderHarness(windows: windows)),
+      testWidgets(
+        'a bell never moves rows and remote reordering waits for release',
+        (tester) async {
+          TmuxWindow window(
+            String name,
+            int index,
+            int quietFor, {
+            String? flags,
+          }) => TmuxWindow(
+            index: index,
+            name: name,
+            id: '@$name',
+            isActive: false,
+            flags: flags,
+            lastActivityEpochSeconds: _epochSecondsAgo(quietFor),
+          );
+          final quietA = window('a', 0, 60);
+          final quietB = window('b', 1, 600);
+          Future<void> pump(List<TmuxWindow> windows) => tester.pumpWidget(
+            ProviderScope(
+              child: MaterialApp(
+                home: Scaffold(body: _OrderHarness(windows: windows)),
+              ),
             ),
-          ),
-        );
-        double top(String name) => tester.getTopLeft(find.text(name)).dy;
+          );
+          double top(String name) => tester.getTopLeft(find.text(name)).dy;
 
-        await pump([quietA, quietB]);
-        expect(top('a'), lessThan(top('b')));
+          await pump([quietA, quietB]);
+          expect(top('a'), lessThan(top('b')));
 
-        final finger = await tester.startGesture(
-          tester.getCenter(find.text('a')),
-        );
-        await pump([quietA, window('b', 1, 600, flags: '#')]);
-        expect(
-          top('a'),
-          lessThan(top('b')),
-          reason: 'The bell must not move b under the finger.',
-        );
-        await finger.up();
-        await tester.pump(connectionWindowOrderHold ~/ 2);
-        expect(top('a'), lessThan(top('b')), reason: 'Still settling.');
+          final finger = await tester.startGesture(
+            tester.getCenter(find.text('a')),
+          );
+          await pump([quietA, window('b', 1, 600, flags: '#')]);
+          expect(
+            top('a'),
+            lessThan(top('b')),
+            reason: 'The bell must not move b under the finger.',
+          );
+          await finger.up();
+          await tester.pump(connectionWindowOrderHold);
+          expect(
+            top('a'),
+            lessThan(top('b')),
+            reason: 'The bell is a status, not a move.',
+          );
+          final drag = await tester.startGesture(
+            tester.getCenter(find.text('a')),
+          );
+          await pump([quietB.copyWith(index: 0), quietA.copyWith(index: 1)]);
+          expect(
+            top('a'),
+            lessThan(top('b')),
+            reason: 'A remote move waits for touch-up.',
+          );
+          await drag.up();
+          await tester.pump(connectionWindowOrderHold ~/ 2);
+          expect(top('a'), lessThan(top('b')), reason: 'Still settling.');
 
-        await tester.pump(connectionWindowOrderHold);
-        expect(top('b'), lessThan(top('a')), reason: 'Free again: re-sorted.');
+          await tester.pump(connectionWindowOrderHold);
+          expect(
+            top('b'),
+            lessThan(top('a')),
+            reason: 'Free again: show the remote move.',
+          );
 
-        await pump([window('a', 0, 60, flags: '#'), quietB]);
-        expect(
-          top('a'),
-          lessThan(top('b')),
-          reason: 'Untouched, the list follows attention at once.',
-        );
-      });
+          await pump([window('a', 0, 60, flags: '#'), quietB]);
+          expect(
+            top('a'),
+            lessThan(top('b')),
+            reason: 'Untouched, the list follows the server at once.',
+          );
+        },
+      );
     });
   });
 }

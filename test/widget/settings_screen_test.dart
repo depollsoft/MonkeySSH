@@ -17,6 +17,7 @@ import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/models/agent_catalog.dart';
 import 'package:monkeyssh/domain/models/monetization.dart';
+import 'package:monkeyssh/domain/models/terminal_themes.dart';
 import 'package:monkeyssh/domain/services/auth_service.dart';
 import 'package:monkeyssh/domain/services/background_ssh_service.dart';
 import 'package:monkeyssh/domain/services/monetization_service.dart';
@@ -25,6 +26,7 @@ import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
 import 'package:monkeyssh/presentation/screens/settings/settings_components.dart';
 import 'package:monkeyssh/presentation/screens/settings/settings_search.dart';
+import 'package:monkeyssh/presentation/screens/settings/settings_selection.dart';
 import 'package:monkeyssh/presentation/screens/settings_screen.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
@@ -109,6 +111,17 @@ class _MockMonetizationService extends Mock implements MonetizationService {}
 class _MockSecureTransferService extends Mock
     implements SecureTransferService {}
 
+void _mockLiveActivities(WidgetTester tester, {required bool available}) {
+  BackgroundSshService.debugIsSupportedPlatformOverride = true;
+  addTearDown(
+    () => BackgroundSshService.debugIsSupportedPlatformOverride = null,
+  );
+  tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+    _backgroundSshChannel,
+    (call) async => call.method == 'liveActivitiesEnabled' && available,
+  );
+}
+
 Future<void> _pumpSettingsScreen(
   WidgetTester tester, {
   required AppDatabase db,
@@ -117,6 +130,7 @@ Future<void> _pumpSettingsScreen(
   bool settle = true,
   Size viewport = const Size(390, 844),
   SettingsCategory? initialCategory,
+  ThemeData? theme,
 }) async {
   tester.view.physicalSize = viewport;
   tester.view.devicePixelRatio = 1;
@@ -149,6 +163,7 @@ Future<void> _pumpSettingsScreen(
         authStateProvider.overrideWith(MockAuthStateNotifier.new),
       ],
       child: MaterialApp(
+        theme: theme,
         home: SettingsScreen(initialCategory: initialCategory),
       ),
     ),
@@ -267,6 +282,40 @@ void main() {
       expect(find.text('in-session alerts'), findsOneWidget);
       expect(find.text('Bell sound'), findsOneWidget);
     });
+
+    for (final width in [390.0, 900.0]) {
+      testWidgets(
+        'a search reveals the matching row and preserves results at $width',
+        (tester) async {
+          final db = AppDatabase.forTesting(NativeDatabase.memory());
+          addTearDown(db.close);
+          await _pumpSettingsScreen(tester, db: db, viewport: Size(width, 620));
+          final search = find.byKey(const ValueKey('settings-search-field'));
+          await tester.enterText(search, 'clipboard');
+          await tester.pumpAndSettle();
+          final result = find.text('Remote can read clipboard');
+          await tester.tap(result);
+          await tester.pumpAndSettle();
+          expect(result.hitTestable(), findsOneWidget);
+          expect(
+            find.ancestor(of: result, matching: find.byType(SwitchListTile)),
+            findsOneWidget,
+          );
+          if (width < 720) {
+            await tester.binding.handlePopRoute();
+          } else {
+            await tester.tap(find.text('Search results'));
+          }
+          await tester.pumpAndSettle();
+          expect(
+            tester.widget<TextField>(search).controller!.text,
+            'clipboard',
+          );
+          expect(find.text('Remote can update clipboard'), findsOneWidget);
+          expect(result, findsOneWidget);
+        },
+      );
+    }
 
     testWidgets('search shows empty state and clears cleanly', (tester) async {
       final db = AppDatabase.forTesting(NativeDatabase.memory());
@@ -1063,14 +1112,7 @@ void main() {
     ) async {
       final db = AppDatabase.forTesting(NativeDatabase.memory());
       addTearDown(db.close);
-      BackgroundSshService.debugIsSupportedPlatformOverride = true;
-      addTearDown(
-        () => BackgroundSshService.debugIsSupportedPlatformOverride = null,
-      );
-      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-        _backgroundSshChannel,
-        (call) async => call.method == 'liveActivitiesEnabled',
-      );
+      _mockLiveActivities(tester, available: true);
       await _pumpSettingsScreen(tester, db: db);
       await _openCategory(tester, SettingsCategory.notifications);
       expect(
@@ -1095,6 +1137,119 @@ void main() {
         isTrue,
       );
     }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+    for (final width in [320.0, 900.0]) {
+      testWidgets(
+        'Live Activity search reveals the opt-in without enabling it at $width',
+        (tester) async {
+          final db = AppDatabase.forTesting(NativeDatabase.memory());
+          addTearDown(db.close);
+          _mockLiveActivities(tester, available: true);
+          await _pumpSettingsScreen(
+            tester,
+            db: db,
+            viewport: Size(width, 460),
+            theme: width < 720
+                ? FluttyTheme.light
+                : FluttyTheme.fromTerminalTheme(
+                    TerminalThemes.tokyoNightNight,
+                    brightness: Brightness.dark,
+                  ),
+          );
+          final field = find.byKey(const ValueKey('settings-search-field'));
+          await tester.enterText(field, 'dynamic island');
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Show agent activity'));
+          await tester.pumpAndSettle();
+
+          final match = find.byKey(
+            const ValueKey(SettingsControl.agentActivity),
+          );
+          final tile = find.descendant(
+            of: match,
+            matching: find.byType(SwitchListTile),
+          );
+          expect(tile.hitTestable(), findsOneWidget);
+          expect(tester.getSize(tile).height, greaterThanOrEqualTo(44));
+          expect(tester.widget<SwitchListTile>(tile).value, isFalse);
+          expect(tester.widget<SwitchListTile>(tile).onChanged, isNotNull);
+          // Tokyo Night's pale tint would wash out the muted subtitle.
+          final outline = find.descendant(
+            of: match,
+            matching: find.byWidgetPredicate(
+              (widget) =>
+                  widget is DecoratedBox &&
+                  widget.position == DecorationPosition.foreground &&
+                  widget.decoration is BoxDecoration &&
+                  (widget.decoration as BoxDecoration).border != null,
+            ),
+          );
+          expect(outline, width < 720 ? findsNothing : findsOneWidget);
+          if (width < 720) {
+            await tester.binding.handlePopRoute();
+          } else {
+            await tester.tap(find.text('Search results'));
+          }
+          await tester.pumpAndSettle();
+          expect(
+            tester.widget<TextField>(field).controller!.text,
+            'dynamic island',
+          );
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+      );
+    }
+
+    testWidgets(
+      'Live Activity search keeps opt-out available when iOS disables updates',
+      (tester) async {
+        final db = AppDatabase.forTesting(NativeDatabase.memory());
+        addTearDown(db.close);
+        final settings = SettingsService(db);
+        await settings.setBool(SettingKeys.agentLiveActivity, value: true);
+        _mockLiveActivities(tester, available: false);
+        await _pumpSettingsScreen(tester, db: db);
+        await tester.enterText(
+          find.byKey(const ValueKey('settings-search-field')),
+          'lock screen',
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Show agent activity'));
+        await tester.pumpAndSettle();
+        final match = find.byKey(const ValueKey(SettingsControl.agentActivity));
+        final tile = find.descendant(
+          of: match,
+          matching: find.byType(SwitchListTile),
+        );
+        expect(tester.widget<SwitchListTile>(tile).value, isTrue);
+        expect(find.text('Live Activities unavailable'), findsOneWidget);
+        await tester.tap(tile);
+        await tester.pumpAndSettle();
+        expect(await settings.getBool(SettingKeys.agentLiveActivity), isFalse);
+        expect(tile, findsNothing);
+        expect(
+          find
+              .descendant(
+                of: match,
+                matching: find.text('Live Activities unavailable'),
+              )
+              .hitTestable(),
+          findsOneWidget,
+        );
+        expect(find.textContaining('iOS 16.1'), findsOneWidget);
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+    );
+
+    testWidgets('Live Activity search stays off other platforms', (
+      tester,
+    ) async {
+      expect(
+        buildSettingsSearchIndex(pushAvailable: true)
+            .any((entry) => entry.target == SettingsControl.agentActivity),
+        isFalse,
+      );
+    }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 
     testWidgets('toggles desktop notifications from notifications settings', (
       tester,

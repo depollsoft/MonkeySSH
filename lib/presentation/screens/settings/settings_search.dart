@@ -9,6 +9,7 @@ import '../../../domain/services/port_forward_browser_service.dart';
 import '../../shortcuts/app_shortcuts.dart';
 import '../../widgets/cursor_block.dart';
 import 'settings_components.dart';
+import 'settings_selection.dart';
 
 /// A searchable setting entry pointing to its parent [SettingsCategory].
 @immutable
@@ -16,11 +17,15 @@ class SettingsSearchEntry {
   /// Creates a [SettingsSearchEntry].
   const SettingsSearchEntry({
     required this.title,
+    required this.target,
     required this.subtitle,
     required this.category,
     required this.icon,
     this.keywords = const [],
   });
+
+  /// The control to reveal when this result opens.
+  final SettingsControl target;
 
   /// Setting title shown in search results.
   final String title;
@@ -79,6 +84,7 @@ List<SettingsSearchEntry> buildSettingsSearchIndex({
   return [
     // Appearance
     const SettingsSearchEntry(
+      target: SettingsControl.theme,
       title: 'Theme',
       subtitle: 'System default, Light, or Dark color mode',
       category: SettingsCategory.appearance,
@@ -86,6 +92,7 @@ List<SettingsSearchEntry> buildSettingsSearchIndex({
       keywords: ['color', 'mode', 'dark', 'light', 'system', 'appearance'],
     ),
     const SettingsSearchEntry(
+      target: SettingsControl.terminalPalette,
       title: 'Use terminal themes for app',
       subtitle: 'Apply your terminal palettes to app chrome',
       category: SettingsCategory.appearance,
@@ -93,6 +100,7 @@ List<SettingsSearchEntry> buildSettingsSearchIndex({
       keywords: ['palette', 'chrome', 'color', 'theme'],
     ),
     const SettingsSearchEntry(
+      target: SettingsControl.lightTheme,
       title: 'Light mode theme',
       subtitle: 'Choose terminal colors for light mode',
       category: SettingsCategory.appearance,
@@ -100,6 +108,7 @@ List<SettingsSearchEntry> buildSettingsSearchIndex({
       keywords: ['palette', 'solarized', 'terminal', 'theme'],
     ),
     const SettingsSearchEntry(
+      target: SettingsControl.darkTheme,
       title: 'Dark mode theme',
       subtitle: 'Choose terminal colors for dark mode',
       category: SettingsCategory.appearance,
@@ -107,6 +116,7 @@ List<SettingsSearchEntry> buildSettingsSearchIndex({
       keywords: ['palette', 'dracula', 'monokai', 'terminal', 'theme'],
     ),
     const SettingsSearchEntry(
+      target: SettingsControl.fontFamily,
       title: 'Font family',
       subtitle: 'Monospace typeface for terminal and chat',
       category: SettingsCategory.appearance,
@@ -114,6 +124,7 @@ List<SettingsSearchEntry> buildSettingsSearchIndex({
       keywords: ['typeface', 'jetbrains', 'mono', 'typography'],
     ),
     const SettingsSearchEntry(
+      target: SettingsControl.fontSize,
       title: 'Font size',
       subtitle: 'Text size in points for terminals and chat',
       category: SettingsCategory.appearance,
@@ -121,6 +132,7 @@ List<SettingsSearchEntry> buildSettingsSearchIndex({
       keywords: ['pt', 'zoom', 'scale', 'text', 'typography'],
     ),
     const SettingsSearchEntry(
+      target: SettingsControl.cursor,
       title: 'Cursor style',
       subtitle: 'Block, underline, or bar terminal cursor',
       category: SettingsCategory.appearance,
@@ -130,6 +142,7 @@ List<SettingsSearchEntry> buildSettingsSearchIndex({
 
     // Terminal & Input
     const SettingsSearchEntry(
+      target: SettingsControl.keepAwake,
       title: 'Keep screen awake',
       subtitle: 'Hold a wake lock while a terminal is active',
       category: SettingsCategory.terminal,
@@ -137,6 +150,7 @@ List<SettingsSearchEntry> buildSettingsSearchIndex({
       keywords: ['wakelock', 'sleep', 'dim', 'display'],
     ),
     const SettingsSearchEntry(
+      target: SettingsControl.confirmClose,
       title: 'Confirm before closing mux windows',
       subtitle: 'Ask before closing tmux or MonkeyMux windows',
       category: SettingsCategory.terminal,
@@ -144,6 +158,7 @@ List<SettingsSearchEntry> buildSettingsSearchIndex({
       keywords: ['tmux', 'monkeymux', 'close', 'prompt'],
     ),
     const SettingsSearchEntry(
+      target: SettingsControl.shellCompletions,
       title: 'Shell completion popups',
       subtitle: 'Suggest commands and paths at a shell prompt',
       category: SettingsCategory.terminal,
@@ -152,6 +167,7 @@ List<SettingsSearchEntry> buildSettingsSearchIndex({
     ),
     if (BackgroundSshService.supportsBatteryOptimizationControls)
       const SettingsSearchEntry(
+        target: SettingsControl.battery,
         title: 'Battery optimization',
         subtitle: 'Keep background SSH sessions alive on Android',
         category: SettingsCategory.terminal,
@@ -159,6 +175,7 @@ List<SettingsSearchEntry> buildSettingsSearchIndex({
         keywords: ['background', 'ssh', 'android', 'doze', 'keepalive'],
       ),
     const SettingsSearchEntry(
+      target: SettingsControl.paths,
       title: 'Clickable file paths',
       subtitle: 'Tap terminal file paths to open in SFTP',
       category: SettingsCategory.terminal,
@@ -166,6 +183,7 @@ List<SettingsSearchEntry> buildSettingsSearchIndex({
       keywords: ['sftp', 'links', 'files', 'tap'],
     ),
     const SettingsSearchEntry(
+      target: SettingsControl.underlinePaths,
       title: 'Path link underlines',
       subtitle: 'Underline clickable terminal file paths',
       category: SettingsCategory.terminal,
@@ -174,6 +192,7 @@ List<SettingsSearchEntry> buildSettingsSearchIndex({
     ),
     if (isPortForwardBrowserSupported())
       const SettingsSearchEntry(
+        target: SettingsControl.htmlPreview,
         title: 'Preview HTML by default',
         subtitle: 'Open HTML files in the SFTP browser preview',
         category: SettingsCategory.terminal,
@@ -181,6 +200,7 @@ List<SettingsSearchEntry> buildSettingsSearchIndex({
         keywords: ['htm', 'javascript', 'source', 'editor'],
       ),
     const SettingsSearchEntry(
+      target: SettingsControl.openLinks,
       title: 'Open forwarded links in app',
       subtitle: 'Browse port-forwarded URLs without leaving SSH',
       category: SettingsCategory.terminal,
@@ -188,6 +208,7 @@ List<SettingsSearchEntry> buildSettingsSearchIndex({
       keywords: ['port', 'forward', 'browser', 'url', 'localhost'],
     ),
     const SettingsSearchEntry(
+      target: SettingsControl.copyClipboard,
       title: 'Remote can update clipboard',
       subtitle: 'Allow OSC 52 copy into the local clipboard',
       category: SettingsCategory.terminal,
@@ -195,6 +216,7 @@ List<SettingsSearchEntry> buildSettingsSearchIndex({
       keywords: ['osc', '52', 'osc52', 'copy', 'paste', 'sync'],
     ),
     const SettingsSearchEntry(
+      target: SettingsControl.readClipboard,
       title: 'Remote can read clipboard',
       subtitle: 'Allow OSC 52 queries to read local clipboard text',
       category: SettingsCategory.terminal,
@@ -202,6 +224,7 @@ List<SettingsSearchEntry> buildSettingsSearchIndex({
       keywords: ['osc', '52', 'osc52', 'copy', 'paste', 'sync'],
     ),
     const SettingsSearchEntry(
+      target: SettingsControl.tapKeyboard,
       title: 'Tap to show keyboard',
       subtitle: 'Show keyboard when tapping the terminal',
       category: SettingsCategory.terminal,
@@ -210,6 +233,7 @@ List<SettingsSearchEntry> buildSettingsSearchIndex({
     ),
     if (hasShortcuts)
       const SettingsSearchEntry(
+        target: SettingsControl.shortcuts,
         title: 'Keyboard shortcuts',
         subtitle: 'Hardware keyboard navigation chords',
         category: SettingsCategory.terminal,
@@ -219,6 +243,7 @@ List<SettingsSearchEntry> buildSettingsSearchIndex({
 
     // Agents
     SettingsSearchEntry(
+      target: SettingsControl.agentMode,
       title: 'Agent window mode',
       subtitle: 'Default to native chat, terminal CLI, or ask every time',
       category: SettingsCategory.agents,
@@ -226,6 +251,7 @@ List<SettingsSearchEntry> buildSettingsSearchIndex({
       keywords: _agentWindowModeKeywords,
     ),
     const SettingsSearchEntry(
+      target: SettingsControl.agentUpdates,
       title: 'Agent update indicators',
       subtitle: 'Show a dot when agent CLI updates are available',
       category: SettingsCategory.agents,
@@ -233,6 +259,7 @@ List<SettingsSearchEntry> buildSettingsSearchIndex({
       keywords: ['pro', 'updates', 'cli', 'version'],
     ),
     const SettingsSearchEntry(
+      target: SettingsControl.customAgents,
       title: 'Custom agents',
       subtitle: 'Add ACP agents launched by an approved command',
       category: SettingsCategory.agents,
@@ -240,6 +267,7 @@ List<SettingsSearchEntry> buildSettingsSearchIndex({
       keywords: ['acp', 'providers', 'custom', 'command'],
     ),
     const SettingsSearchEntry(
+      target: SettingsControl.mcpServers,
       title: 'MCP servers',
       subtitle: 'Tools native agent sessions can attach to',
       category: SettingsCategory.agents,
@@ -248,20 +276,8 @@ List<SettingsSearchEntry> buildSettingsSearchIndex({
     ),
 
     // Notifications
-    if (defaultTargetPlatform == TargetPlatform.iOS)
-      const SettingsSearchEntry(
-        title: 'Show agent activity',
-        subtitle: 'Show the last reported counts in the SSH Live Activity',
-        category: SettingsCategory.notifications,
-        icon: Icons.dynamic_feed_outlined,
-        keywords: [
-          'lock screen',
-          'dynamic island',
-          'requests',
-          'live activities',
-        ],
-      ),
     const SettingsSearchEntry(
+      target: SettingsControl.bell,
       title: 'Bell sound',
       subtitle: 'Play sound on terminal bell',
       category: SettingsCategory.notifications,
@@ -269,14 +285,32 @@ List<SettingsSearchEntry> buildSettingsSearchIndex({
       keywords: ['audio', 'beep', 'alert', 'terminal'],
     ),
     const SettingsSearchEntry(
+      target: SettingsControl.desktopNotifications,
       title: 'Desktop notifications',
       subtitle: 'Allow remote shell notifications (OSC 9/777/99)',
       category: SettingsCategory.notifications,
       icon: Icons.notifications_active_outlined,
       keywords: ['osc', '9', '777', '99', 'alert', 'shell'],
     ),
+    if (defaultTargetPlatform == TargetPlatform.iOS)
+      const SettingsSearchEntry(
+        target: SettingsControl.agentActivity,
+        title: 'Show agent activity',
+        subtitle: 'Live Activity counts',
+        category: SettingsCategory.notifications,
+        icon: Icons.dynamic_feed_outlined,
+        keywords: [
+          'lock screen',
+          'dynamic island',
+          'requests',
+          'live activities',
+          'ssh',
+          'snapshot',
+        ],
+      ),
     if (pushAvailable) ...[
       const SettingsSearchEntry(
+        target: SettingsControl.push,
         title: 'Notify me when the app is closed',
         subtitle: 'Encrypted push alerts from MonkeyMux hosts',
         category: SettingsCategory.notifications,
@@ -284,6 +318,7 @@ List<SettingsSearchEntry> buildSettingsSearchIndex({
         keywords: ['push', 'background', 'firebase', 'agent', 'alert'],
       ),
       const SettingsSearchEntry(
+        target: SettingsControl.sendTest,
         title: 'Send test notification',
         subtitle: 'Verify closed-app push delivery through a host',
         category: SettingsCategory.notifications,
@@ -294,6 +329,7 @@ List<SettingsSearchEntry> buildSettingsSearchIndex({
 
     // Security & Privacy
     const SettingsSearchEntry(
+      target: SettingsControl.appLock,
       title: 'App lock & PIN',
       subtitle: 'Set up app lock or change your PIN code',
       category: SettingsCategory.security,
@@ -301,6 +337,7 @@ List<SettingsSearchEntry> buildSettingsSearchIndex({
       keywords: ['pin', 'passcode', 'lock', 'security', 'auth'],
     ),
     const SettingsSearchEntry(
+      target: SettingsControl.biometric,
       title: 'Biometric authentication',
       subtitle: 'Unlock with Face ID, Touch ID, or fingerprint',
       category: SettingsCategory.security,
@@ -308,6 +345,7 @@ List<SettingsSearchEntry> buildSettingsSearchIndex({
       keywords: ['face', 'touch', 'fingerprint', 'biometrics', 'unlock'],
     ),
     const SettingsSearchEntry(
+      target: SettingsControl.autoLock,
       title: 'Auto-lock timeout',
       subtitle: 'Lock MonkeySSH after a period of inactivity',
       category: SettingsCategory.security,
@@ -315,6 +353,7 @@ List<SettingsSearchEntry> buildSettingsSearchIndex({
       keywords: ['timeout', 'idle', 'lock', 'minutes'],
     ),
     const SettingsSearchEntry(
+      target: SettingsControl.analytics,
       title: 'Share analytics and crash reports',
       subtitle: 'Opt-in anonymous telemetry and crash reporting',
       category: SettingsCategory.security,
@@ -324,6 +363,7 @@ List<SettingsSearchEntry> buildSettingsSearchIndex({
 
     // Import & Export
     const SettingsSearchEntry(
+      target: SettingsControl.exportData,
       title: 'Export app data',
       subtitle: 'Create an encrypted .monkeysshx migration file',
       category: SettingsCategory.transfer,
@@ -331,6 +371,7 @@ List<SettingsSearchEntry> buildSettingsSearchIndex({
       keywords: ['backup', 'migration', 'monkeysshx', 'transfer', 'pro'],
     ),
     const SettingsSearchEntry(
+      target: SettingsControl.importData,
       title: 'Import app data',
       subtitle: 'Restore hosts, keys, snippets, and settings',
       category: SettingsCategory.transfer,
@@ -341,6 +382,7 @@ List<SettingsSearchEntry> buildSettingsSearchIndex({
     // Diagnostics
     if (isDiagnosticsLoggingEnabled)
       const SettingsSearchEntry(
+        target: SettingsControl.diagnostics,
         title: 'Diagnostics log',
         subtitle: 'Copy or clear sanitized troubleshooting events',
         category: SettingsCategory.diagnostics,
@@ -350,6 +392,7 @@ List<SettingsSearchEntry> buildSettingsSearchIndex({
 
     // About
     const SettingsSearchEntry(
+      target: SettingsControl.about,
       title: 'App version & licenses',
       subtitle: 'Build number, GitHub repository, demo, and licenses',
       category: SettingsCategory.about,
@@ -365,7 +408,7 @@ class SettingsSearchResultsView extends StatelessWidget {
   const SettingsSearchResultsView({
     required this.query,
     required this.entries,
-    required this.onSelectCategory,
+    required this.onSelect,
     super.key,
   });
 
@@ -376,7 +419,7 @@ class SettingsSearchResultsView extends StatelessWidget {
   final List<SettingsSearchEntry> entries;
 
   /// Called when the user selects a search match to open its category.
-  final ValueChanged<SettingsCategory> onSelectCategory;
+  final ValueChanged<SettingsSearchEntry> onSelect;
 
   @override
   Widget build(BuildContext context) {
@@ -461,7 +504,7 @@ class SettingsSearchResultsView extends StatelessWidget {
                   size: 20,
                   color: secondary.withAlpha(180),
                 ),
-                onTap: () => onSelectCategory(entry.category),
+                onTap: () => onSelect(entry),
               ),
           ],
         ),

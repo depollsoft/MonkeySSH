@@ -1,0 +1,361 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-14T01:51:50Z",
+  "title": "Design System: MonkeySSH",
+  "extensions": {
+    "colorMeta": {
+      "accent-teal": {
+        "role": "primary",
+        "displayName": "Signal Teal",
+        "tonalRamp": ["oklch(15% 0.0844 185.2)", "oklch(26% 0.0844 185.2)", "oklch(38% 0.0844 185.2)", "oklch(49% 0.0844 185.2)", "oklch(61% 0.0844 185.2)", "oklch(72% 0.0844 185.2)", "oklch(84% 0.0844 185.2)", "oklch(95% 0.0844 185.2)"]
+      },
+      "accent-teal-soft": {
+        "role": "primary",
+        "displayName": "Soft Teal",
+        "tonalRamp": ["oklch(15% 0.0833 171.6)", "oklch(26% 0.0833 171.6)", "oklch(38% 0.0833 171.6)", "oklch(49% 0.0833 171.6)", "oklch(61% 0.0833 171.6)", "oklch(72% 0.0833 171.6)", "oklch(84% 0.0833 171.6)", "oklch(95% 0.0833 171.6)"]
+      },
+      "bg": {
+        "role": "neutral",
+        "displayName": "Void",
+        "tonalRamp": ["oklch(15% 0.0105 285.2)", "oklch(26% 0.0105 285.2)", "oklch(38% 0.0105 285.2)", "oklch(49% 0.0105 285.2)", "oklch(61% 0.0105 285.2)", "oklch(72% 0.0105 285.2)", "oklch(84% 0.0105 285.2)", "oklch(95% 0.0105 285.2)"]
+      },
+      "surface": {
+        "role": "neutral",
+        "displayName": "Slate Surface",
+        "tonalRamp": ["oklch(15% 0.0139 285.1)", "oklch(26% 0.0139 285.1)", "oklch(38% 0.0139 285.1)", "oklch(49% 0.0139 285.1)", "oklch(61% 0.0139 285.1)", "oklch(72% 0.0139 285.1)", "oklch(84% 0.0139 285.1)", "oklch(95% 0.0139 285.1)"]
+      },
+      "card": {
+        "role": "neutral",
+        "displayName": "Raised Slate",
+        "tonalRamp": ["oklch(15% 0.0192 284.8)", "oklch(26% 0.0192 284.8)", "oklch(38% 0.0192 284.8)", "oklch(49% 0.0192 284.8)", "oklch(61% 0.0192 284.8)", "oklch(72% 0.0192 284.8)", "oklch(84% 0.0192 284.8)", "oklch(95% 0.0192 284.8)"]
+      },
+      "border": {
+        "role": "neutral",
+        "displayName": "Hairline",
+        "tonalRamp": ["oklch(15% 0.0290 284.5)", "oklch(26% 0.0290 284.5)", "oklch(38% 0.0290 284.5)", "oklch(49% 0.0290 284.5)", "oklch(61% 0.0290 284.5)", "oklch(72% 0.0290 284.5)", "oklch(84% 0.0290 284.5)", "oklch(95% 0.0290 284.5)"]
+      },
+      "ink": {
+        "role": "neutral",
+        "displayName": "Terminal White",
+        "tonalRamp": ["oklch(15% 0.0067 286.3)", "oklch(26% 0.0067 286.3)", "oklch(38% 0.0067 286.3)", "oklch(49% 0.0067 286.3)", "oklch(61% 0.0067 286.3)", "oklch(72% 0.0067 286.3)", "oklch(84% 0.0067 286.3)", "oklch(95% 0.0067 286.3)"]
+      },
+      "ink-muted": {
+        "role": "neutral",
+        "displayName": "Muted Steel",
+        "tonalRamp": ["oklch(15% 0.0230 285.8)", "oklch(26% 0.0230 285.8)", "oklch(38% 0.0230 285.8)", "oklch(49% 0.0230 285.8)", "oklch(61% 0.0230 285.8)", "oklch(72% 0.0230 285.8)", "oklch(84% 0.0230 285.8)", "oklch(95% 0.0230 285.8)"]
+      },
+      "on-accent": {
+        "role": "primary",
+        "displayName": "On Signal Teal",
+        "tonalRamp": ["oklch(15% 0.0000 0.0)", "oklch(26% 0.0000 0.0)", "oklch(38% 0.0000 0.0)", "oklch(49% 0.0000 0.0)", "oklch(61% 0.0000 0.0)", "oklch(72% 0.0000 0.0)", "oklch(84% 0.0000 0.0)", "oklch(95% 0.0000 0.0)"]
+      },
+      "error": {
+        "role": "tertiary",
+        "displayName": "Alert Red",
+        "tonalRamp": ["oklch(15% 0.2189 20.9)", "oklch(26% 0.2189 20.9)", "oklch(38% 0.2189 20.9)", "oklch(49% 0.2189 20.9)", "oklch(61% 0.2189 20.9)", "oklch(72% 0.2189 20.9)", "oklch(84% 0.2189 20.9)", "oklch(95% 0.2189 20.9)"]
+      },
+      "warning": {
+        "role": "tertiary",
+        "displayName": "Caution Amber",
+        "tonalRamp": ["oklch(15% 0.1722 83.6)", "oklch(26% 0.1722 83.6)", "oklch(38% 0.1722 83.6)", "oklch(49% 0.1722 83.6)", "oklch(61% 0.1722 83.6)", "oklch(72% 0.1722 83.6)", "oklch(84% 0.1722 83.6)", "oklch(95% 0.1722 83.6)"]
+      },
+      "on-accent-soft": {
+        "role": "primary",
+        "displayName": "On Soft Teal",
+        "tonalRamp": ["oklch(15% 0.0000 0.0)", "oklch(26% 0.0000 0.0)", "oklch(38% 0.0000 0.0)", "oklch(49% 0.0000 0.0)", "oklch(61% 0.0000 0.0)", "oklch(72% 0.0000 0.0)", "oklch(84% 0.0000 0.0)", "oklch(95% 0.0000 0.0)"]
+      },
+      "accent-text": {
+        "role": "primary",
+        "displayName": "Accent text",
+        "tonalRamp": ["oklch(15% 0.0779 186.4)", "oklch(26% 0.0779 186.4)", "oklch(38% 0.0779 186.4)", "oklch(49% 0.0779 186.4)", "oklch(61% 0.0779 186.4)", "oklch(72% 0.0779 186.4)", "oklch(84% 0.0779 186.4)", "oklch(95% 0.0779 186.4)"]
+      },
+      "nav-indicator": {
+        "role": "primary",
+        "displayName": "Navigation indicator",
+        "tonalRamp": ["oklch(15% 0.0214 222.2)", "oklch(26% 0.0214 222.2)", "oklch(38% 0.0214 222.2)", "oklch(49% 0.0214 222.2)", "oklch(61% 0.0214 222.2)", "oklch(72% 0.0214 222.2)", "oklch(84% 0.0214 222.2)", "oklch(95% 0.0214 222.2)"]
+      },
+      "primary-container": {
+        "role": "primary",
+        "displayName": "Selection",
+        "tonalRamp": ["oklch(15% 0.0221 232.2)", "oklch(26% 0.0221 232.2)", "oklch(38% 0.0221 232.2)", "oklch(49% 0.0221 232.2)", "oklch(61% 0.0221 232.2)", "oklch(72% 0.0221 232.2)", "oklch(84% 0.0221 232.2)", "oklch(95% 0.0221 232.2)"]
+      },
+      "on-primary-container": {
+        "role": "primary",
+        "displayName": "On selection",
+        "tonalRamp": ["oklch(15% 0.0714 189.5)", "oklch(26% 0.0714 189.5)", "oklch(38% 0.0714 189.5)", "oklch(49% 0.0714 189.5)", "oklch(61% 0.0714 189.5)", "oklch(72% 0.0714 189.5)", "oklch(84% 0.0714 189.5)", "oklch(95% 0.0714 189.5)"]
+      },
+      "error-container": {
+        "role": "tertiary",
+        "displayName": "Request",
+        "tonalRamp": ["oklch(15% 0.0406 350.9)", "oklch(26% 0.0406 350.9)", "oklch(38% 0.0406 350.9)", "oklch(49% 0.0406 350.9)", "oklch(61% 0.0406 350.9)", "oklch(72% 0.0406 350.9)", "oklch(84% 0.0406 350.9)", "oklch(95% 0.0406 350.9)"]
+      },
+      "on-error-container": {
+        "role": "tertiary",
+        "displayName": "On request",
+        "tonalRamp": ["oklch(15% 0.1700 16.7)", "oklch(26% 0.1700 16.7)", "oklch(38% 0.1700 16.7)", "oklch(49% 0.1700 16.7)", "oklch(61% 0.1700 16.7)", "oklch(72% 0.1700 16.7)", "oklch(84% 0.1700 16.7)", "oklch(95% 0.1700 16.7)"]
+      },
+      "tertiary-container": {
+        "role": "tertiary",
+        "displayName": "Caution",
+        "tonalRamp": ["oklch(15% 0.0303 85.5)", "oklch(26% 0.0303 85.5)", "oklch(38% 0.0303 85.5)", "oklch(49% 0.0303 85.5)", "oklch(61% 0.0303 85.5)", "oklch(72% 0.0303 85.5)", "oklch(84% 0.0303 85.5)", "oklch(95% 0.0303 85.5)"]
+      },
+      "on-tertiary-container": {
+        "role": "tertiary",
+        "displayName": "On caution",
+        "tonalRamp": ["oklch(15% 0.1590 88.7)", "oklch(26% 0.1590 88.7)", "oklch(38% 0.1590 88.7)", "oklch(49% 0.1590 88.7)", "oklch(61% 0.1590 88.7)", "oklch(72% 0.1590 88.7)", "oklch(84% 0.1590 88.7)", "oklch(95% 0.1590 88.7)"]
+      },
+      "bg-light": {
+        "role": "neutral",
+        "displayName": "Light canvas",
+        "tonalRamp": ["oklch(15% 0.0041 271.4)", "oklch(26% 0.0041 271.4)", "oklch(38% 0.0041 271.4)", "oklch(49% 0.0041 271.4)", "oklch(61% 0.0041 271.4)", "oklch(72% 0.0041 271.4)", "oklch(84% 0.0041 271.4)", "oklch(95% 0.0041 271.4)"]
+      },
+      "surface-light": {
+        "role": "neutral",
+        "displayName": "Light surface",
+        "tonalRamp": ["oklch(15% 0.0000 0.0)", "oklch(26% 0.0000 0.0)", "oklch(38% 0.0000 0.0)", "oklch(49% 0.0000 0.0)", "oklch(61% 0.0000 0.0)", "oklch(72% 0.0000 0.0)", "oklch(84% 0.0000 0.0)", "oklch(95% 0.0000 0.0)"]
+      },
+      "border-light": {
+        "role": "neutral",
+        "displayName": "Light hairline",
+        "tonalRamp": ["oklch(15% 0.0094 286.2)", "oklch(26% 0.0094 286.2)", "oklch(38% 0.0094 286.2)", "oklch(49% 0.0094 286.2)", "oklch(61% 0.0094 286.2)", "oklch(72% 0.0094 286.2)", "oklch(84% 0.0094 286.2)", "oklch(95% 0.0094 286.2)"]
+      },
+      "recessed-light": {
+        "role": "neutral",
+        "displayName": "Light recessed surface",
+        "tonalRamp": ["oklch(15% 0.0083 271.3)", "oklch(26% 0.0083 271.3)", "oklch(38% 0.0083 271.3)", "oklch(49% 0.0083 271.3)", "oklch(61% 0.0083 271.3)", "oklch(72% 0.0083 271.3)", "oklch(84% 0.0083 271.3)", "oklch(95% 0.0083 271.3)"]
+      },
+      "ink-muted-light": {
+        "role": "neutral",
+        "displayName": "Light Muted Steel",
+        "tonalRamp": ["oklch(15% 0.0244 273.7)", "oklch(26% 0.0244 273.7)", "oklch(38% 0.0244 273.7)", "oklch(49% 0.0244 273.7)", "oklch(61% 0.0244 273.7)", "oklch(72% 0.0244 273.7)", "oklch(84% 0.0244 273.7)", "oklch(95% 0.0244 273.7)"]
+      }
+    },
+    "typographyMeta": {
+      "display": {
+        "displayName": "Display",
+        "purpose": "Home panel titles."
+      },
+      "headline": {
+        "displayName": "Headline",
+        "purpose": "Large headings."
+      },
+      "title": {
+        "displayName": "Title",
+        "purpose": "Section and dialog titles."
+      },
+      "body": {
+        "displayName": "Body",
+        "purpose": "Reading and explanations."
+      },
+      "label": {
+        "displayName": "Label",
+        "purpose": "Tabs and text buttons."
+      },
+      "button": {
+        "displayName": "Button",
+        "purpose": "Filled and elevated actions."
+      },
+      "button-outline": {
+        "displayName": "Button Outline",
+        "purpose": "Outlined actions."
+      },
+      "mono": {
+        "displayName": "Mono",
+        "purpose": "Paths, fingerprints and code."
+      }
+    },
+    "shadows": [
+      {
+        "name": "Light chat dock",
+        "value": "0 1px 2px rgba(0,0,0,0.05), 0 3px 10px rgba(0,0,0,0.07)",
+        "purpose": "Separate the white composer from transcript cards in the light theme."
+      }
+    ],
+    "motion": [
+      {
+        "name": "Cursor blink",
+        "value": "1060ms steps(2, end)",
+        "purpose": "Toggle visibility every 530ms. Keep the block still with reduced motion."
+      }
+    ],
+    "breakpoints": [
+      {
+        "name": "Home sidebar",
+        "value": "600px"
+      },
+      {
+        "name": "Settings split",
+        "value": "720px"
+      },
+      {
+        "name": "SFTP document safe width",
+        "value": "820px"
+      },
+      {
+        "name": "SFTP document minimum height",
+        "value": "440px"
+      },
+      {
+        "name": "Standalone chat session rail",
+        "value": "840px"
+      },
+      {
+        "name": "Terminal sidebar safe width",
+        "value": "840px"
+      }
+    ]
+  },
+  "components": [
+    {
+      "name": "Filled action",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "Give the primary action a solid fill.",
+      "html": "<div class=\"ds-button-primary-sample\"><button class=\"ds-button-primary\" type=\"button\">Save Changes</button></div>",
+      "css": ".ds-button-primary-sample{background:#0D0D12;padding:8px}.ds-button-primary{background:#14756C;color:#FFFFFF;border:0;border-radius:12px;padding:16px 24px;font:600 15px Inter,system-ui,sans-serif;cursor:pointer}.ds-button-primary:hover{filter:brightness(1.08)}.ds-button-primary:focus-visible{outline:2px solid #529893;outline-offset:2px}.ds-button-primary:active{filter:brightness(.92)}"
+    },
+    {
+      "name": "Outlined action",
+      "kind": "button",
+      "refersTo": "button-outline",
+      "description": "Keep the secondary action beside the primary action.",
+      "html": "<div class=\"ds-button-outline-sample\"><button class=\"ds-button-outline\" type=\"button\">Test Connection</button></div>",
+      "css": ".ds-button-outline-sample{background:#0D0D12;padding:8px}.ds-button-outline{background:transparent;color:#F0F0F5;border:1.5px solid #2A2A3A;border-radius:12px;padding:16px 24px;font:500 15px Inter,system-ui,sans-serif;cursor:pointer}.ds-button-outline:hover{filter:brightness(1.08)}.ds-button-outline:focus-visible{outline:2px solid #529893;outline-offset:2px}.ds-button-outline:active{filter:brightness(.92)}"
+    },
+    {
+      "name": "Text action",
+      "kind": "button",
+      "refersTo": "button-text",
+      "description": "Use the adjusted accent for text on dark surfaces.",
+      "html": "<div class=\"ds-button-text-sample\"><button class=\"ds-button-text\" type=\"button\">View all 3 requests</button></div>",
+      "css": ".ds-button-text-sample{background:#0D0D12;padding:8px}.ds-button-text{background:transparent;color:#439189;border:0;padding:12px 16px;font:600 14px Inter,system-ui,sans-serif;cursor:pointer}.ds-button-text:hover{filter:brightness(1.08)}.ds-button-text:focus-visible{outline:2px solid #529893;outline-offset:2px}.ds-button-text:active{filter:brightness(.92)}"
+    },
+    {
+      "name": "Standalone field",
+      "kind": "input",
+      "refersTo": "input",
+      "description": "Use a 2px accent outline on focus.",
+      "html": "<input class=\"ds-input\" aria-label=\"Key Name\" placeholder=\"Key Name\">",
+      "css": ".ds-input{background:#1C1C26;color:#F0F0F5;padding:16px;border:1px solid #2A2A3A;border-radius:12px;font:400 16px Inter,system-ui,sans-serif}.ds-input::placeholder{color:#A3A3B3}.ds-input:hover{background:#2A2A3A}.ds-input:focus{outline:2px solid #14756C;outline-offset:-2px}"
+    },
+    {
+      "name": "Connection fields",
+      "kind": "input",
+      "refersTo": "field-group",
+      "description": "Keep each label visible and underline the focused row.",
+      "html": "<div class=\"ds-fields\"><label>Hostname<input value=\"example.com\"></label><label>Username<input value=\"sam\"></label></div>",
+      "css": ".ds-fields{background:#1C1C26;color:#A3A3B3;border:1px solid #2A2A3A;border-radius:12px;overflow:hidden;font:600 12px Inter,system-ui,sans-serif}.ds-fields label{display:block;margin:0 16px;padding:12px 0 10px}.ds-fields label+label{border-top:1px solid #2A2A3A}.ds-fields input{display:block;width:100%;margin-top:4px;border:0;padding:0;background:transparent;color:#F0F0F5;font:400 14px \"JetBrains Mono\",ui-monospace,monospace}.ds-fields input:focus{outline:0}.ds-fields label:focus-within{box-shadow:inset 0 -2px #529893}"
+    },
+    {
+      "name": "Selected chip",
+      "kind": "chip",
+      "refersTo": "chip-selected",
+      "description": "Use dark ink for the check and label on Soft Teal.",
+      "html": "<button class=\"ds-chip\" type=\"button\" aria-pressed=\"true\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" aria-hidden=\"true\"><path d=\"M5 12l4 4L20 5\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\"/></svg>Production</button>",
+      "css": ".ds-chip{display:inline-flex;align-items:center;gap:6px;padding:6px 12px;background:#58A38C;color:#000000;border:1px solid #2A2A3A;border-radius:8px;font:500 13px Inter,system-ui,sans-serif;cursor:pointer}.ds-chip:hover{filter:brightness(1.08)}.ds-chip:focus-visible{outline:2px solid #529893;outline-offset:2px}.ds-chip:active{filter:brightness(.92)}"
+    },
+    {
+      "name": "Home sidebar",
+      "kind": "nav",
+      "refersTo": "sidebar-selected",
+      "description": "Mark the current destination with the primary container pair.",
+      "html": "<nav class=\"ds-home\"><button type=\"button\" aria-current=\"page\"><svg width=\"21\" height=\"21\" viewBox=\"0 0 24 24\" fill=\"currentColor\" aria-hidden=\"true\"><path fill-rule=\"evenodd\" d=\"M2 3h20v8H2zM5 5v4h4V5zM2 13h20v8H2zM5 15v4h4v-4z\"/></svg>Hosts</button></nav>",
+      "css": ".ds-home{padding:8px;background:#16161D;max-width:214px}.ds-home button{display:flex;align-items:center;gap:12px;width:100%;padding:10px 12px;min-height:48px;border:0;border-radius:8px;background:#1B282F;color:#529893;font:600 14px Inter,system-ui,sans-serif;cursor:pointer}.ds-home button:hover{filter:brightness(1.08)}.ds-home button:focus-visible{outline:2px solid #529893;outline-offset:2px}.ds-home button:active{filter:brightness(.92)}"
+    },
+    {
+      "name": "Bottom navigation",
+      "kind": "nav",
+      "refersTo": "nav-indicator",
+      "description": "Keep the label below the selected icon.",
+      "html": "<nav class=\"ds-bottom\"><button type=\"button\" aria-current=\"page\"><span><svg width=\"21\" height=\"21\" viewBox=\"0 0 24 24\" fill=\"currentColor\" aria-hidden=\"true\"><path fill-rule=\"evenodd\" d=\"M2 3h20v8H2zM5 5v4h4V5zM2 13h20v8H2zM5 15v4h4v-4z\"/></svg></span>Hosts</button></nav>",
+      "css": ".ds-bottom{background:#16161D;height:65px;display:flex;align-items:center;justify-content:center}.ds-bottom button{display:grid;gap:4px;justify-items:center;background:transparent;color:#F0F0F5;font:600 12px Inter,system-ui,sans-serif;border:0;cursor:pointer}.ds-bottom span{display:grid;place-items:center;color:#529893;background:#162429;width:64px;height:32px;border-radius:12px}.ds-bottom svg{width:23px;height:23px}.ds-bottom button:hover{filter:brightness(1.08)}.ds-bottom button:focus-visible{outline:2px solid #529893;outline-offset:2px}.ds-bottom button:active{filter:brightness(.92)}"
+    },
+    {
+      "name": "Waiting request",
+      "kind": "card",
+      "refersTo": "request-reason",
+      "description": "Open the owning session to review the request.",
+      "html": "<button type=\"button\" class=\"ds-request\"><span>Review reconnect fix<small><b><svg width=\"12\" height=\"12\" viewBox=\"0 0 24 24\" aria-hidden=\"true\"><path d=\"M14 20H4V4H8M16 4H20V9M9 2H15V6H9ZM23 16a6 6 0 1 1-12 0a6 6 0 1 1 12 0M17 12v4l3 2\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\"/></svg>permission</b>devbox · 2m ago · Codex /api</small></span><svg width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" aria-hidden=\"true\"><path d=\"M9 6l6 6-6 6\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\"/></svg></button>",
+      "css": ".ds-request{display:flex;align-items:center;gap:8px;justify-content:space-between;text-align:left;background:#1C1C26;color:#F0F0F5;padding:12px 10px 12px 14px;min-height:56px;border:1px solid #2A2A3A;border-radius:12px;font:600 16px Inter,system-ui,sans-serif;cursor:pointer}.ds-request small{display:flex;flex-wrap:wrap;gap:4px 6px;align-items:center;color:#A3A3B3;margin-top:4px;font:400 12px/1.3 \"JetBrains Mono\",ui-monospace,monospace}.ds-request b{display:inline-flex;align-items:center;gap:3px;padding:2px 6px;border-radius:999px;background:#3A222D;color:#FB707D;font-weight:600}.ds-request>svg{color:#A3A3B3;flex:none}.ds-request:hover{filter:brightness(1.08)}.ds-request:focus-visible{outline:2px solid #529893;outline-offset:2px}.ds-request:active{filter:brightness(.92)}"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Quiet Terminal",
+    "overview": "MonkeySSH keeps the user's work in view. A developer returning to a phone can see which host is connected, which window needs an answer and where to resume. JetBrains Mono identifies the workspace and quotes the machine. Inter carries the conversation, controls and explanations.\n\nThe dark shell steps from Void to Slate Surface to Raised Slate. Hairlines separate rows and panes. A solid accent marks the primary action while a tint keeps the current destination visible beside it. The same hierarchy works on light surfaces and in a palette drawn from the user's terminal.\n\nA cursor block ▮ punctuates the panel title. The brand's dry humor belongs in the margins, such as first run, empty states and About. Host rows, permission requests and errors stay direct.",
+    "keyCharacteristics": [
+      "A dark-first canvas with light and terminal-derived alternatives.",
+      "One accent family for actions, focus and selection.",
+      "Tonal surfaces and hairline dividers.",
+      "JetBrains Mono for identity and machine text, Inter for reading.",
+      "A cursor block as the recurring brand mark.",
+      "Explicit status labels and contrast-checked foregrounds.",
+      "Thumb-reachable controls on phones and persistent context on wider screens."
+    ],
+    "rules": [
+      {
+        "name": "The One Signal Rule",
+        "body": "Give the primary action the solid accent. Use tints for selected rows and active destinations so they can stay visible alongside the action.",
+        "section": "colors"
+      },
+      {
+        "name": "The Layer-Not-Shadow Rule",
+        "body": "Separate surfaces with tone and a 1px hairline. The default dark layers progress from Void to Slate Surface to Raised Slate.",
+        "section": "colors"
+      },
+      {
+        "name": "The Status-Plus-Shape Rule",
+        "body": "Red and Amber never carry meaning alone. Pair every status color with an icon, label, or shape so color-blind users and glance-readers both get the message.",
+        "section": "colors"
+      },
+      {
+        "name": "The Mono-Display Rule",
+        "body": "Set route titles and panel headings in mono. Use regular Inter for host and window names.",
+        "section": "typography"
+      },
+      {
+        "name": "The Casing Register Rule",
+        "body": "Use lowercase mono for panel and group headings. Full-screen route titles keep Title Case and proper nouns keep their brand case.",
+        "section": "typography"
+      },
+      {
+        "name": "The Machine-Voice Rule",
+        "body": "Keep literal commands, paths and fingerprints in mono. Use the 13px regular style as a starting point and honor the user's terminal type settings.",
+        "section": "typography"
+      },
+      {
+        "name": "The Weight-Over-Size Rule",
+        "body": "Emphasize with weight (600/700) before size. Keep headings close to the work they describe.",
+        "section": "typography"
+      },
+      {
+        "name": "The Flat-By-Default Rule",
+        "body": "Dark surfaces are flat at rest. Use the primary fill to draw attention to an action. Keep its edges crisp.",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "Do drive every color from the resolved `Theme.of(context).colorScheme`. Use each container together with its on-color in every palette.",
+      "Do reserve the solid accent for the primary action (The One Signal Rule).",
+      "Do convey depth with tones and hairlines (The Layer-Not-Shadow Rule).",
+      "Do set terminal output, code, paths and fingerprints in mono.",
+      "Do pair every status color with an icon, label, or shape (The Status-Plus-Shape Rule), and verify body and label text clears WCAG AA (4.5:1).",
+      "Do keep primary actions within one-handed thumb reach (bottom sheets, FAB, bottom nav) with ≥44px touch targets.",
+      "Do give every animation a `prefers-reduced-motion` fallback and keep transitions quick and quiet (≤150ms, ease-out).",
+      "Do set panel titles in mono and host and window names in Inter (The Mono-Display Rule).",
+      "Do use one cursor block ▮ per context.",
+      "Do let empty states, first-run, the about screen, and an optional MOTD carry dry, terminal-native wit. Keep operational messages direct."
+    ],
+    "donts": [
+      "Don't ship generic stock Material with no point of view.",
+      "Don't go consumer-cutesy or playful — no bouncy/elastic motion, no toy rounded energy.",
+      "Don't use AI-SaaS cream/pastel, gradient text or glassmorphism.",
+      "Don't drift enterprise-corporate navy-and-gold, or let the UI read as a toy terminal — it must feel like a serious pro tool.",
+      "Don't use colored side-stripe borders (`border-left`/`right` > 1px) on cards, list items, or callouts. Use full Hairline borders or tonal tints.",
+      "Don't nest cards, add a second accent for decoration or reduce muted text contrast below 4.5:1.",
+      "Don't hardcode the hex values above in widgets when a theme token exists.",
+      "Don't put jokes, mascots, or wit in error states, the terminal, host rows, or anything used under pressure.",
+      "Don't render a cartoon monkey or animate the brand bouncily — the monkey is present in the voice and a crafted mono mark.",
+      "Don't set body paragraphs in mono or screen titles in Inter — that inverts the type system."
+    ]
+  }
+}

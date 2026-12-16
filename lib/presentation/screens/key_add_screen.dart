@@ -15,6 +15,7 @@ import '../widgets/premium_access.dart';
 import '../widgets/premium_badge.dart';
 import '../widgets/system_vertical_bar.dart';
 import '../widgets/unsaved_changes_guard.dart';
+import '../widgets/workspace_form.dart';
 import 'ssh_key_validation.dart';
 import 'transfer_screen.dart';
 
@@ -171,10 +172,22 @@ class _GenerateKeyTabState extends ConsumerState<_GenerateKeyTab> {
   Widget build(BuildContext context) => Form(
     key: _formKey,
     onChanged: _notifyUnsavedChangesChanged,
-    child: ListView(
-      padding: const EdgeInsets.all(16),
+    child: WorkspaceForm(
+      actions: [
+        FilledButton.icon(
+          onPressed: _isGenerating ? null : _generateKey,
+          icon: _isGenerating
+              ? const SizedBox(
+                  width: 20,
+                  height: 20,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : const Icon(Icons.add),
+          label: Text(_isGenerating ? 'Generating...' : 'Generate Key'),
+        ),
+      ],
       children: [
-        // Name
+        const FormSectionTitle('identity'),
         TextFormField(
           controller: _nameController,
           decoration: const InputDecoration(
@@ -187,9 +200,7 @@ class _GenerateKeyTabState extends ConsumerState<_GenerateKeyTab> {
         ),
         const SizedBox(height: 24),
 
-        // Key type
-        Text('Key Type', style: Theme.of(context).textTheme.titleMedium),
-        const SizedBox(height: 8),
+        const FormSectionTitle('key type'),
         SegmentedButton<String>(
           segments: [
             ButtonSegment(
@@ -209,7 +220,14 @@ class _GenerateKeyTabState extends ConsumerState<_GenerateKeyTab> {
             _notifyUnsavedChangesChanged();
           },
         ),
-        const SizedBox(height: 16),
+        if (_keyType == 'ed25519') ...[
+          const SizedBox(height: 8),
+          Text(
+            'Ed25519 is recommended for its security and performance.',
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+        ],
+        const SizedBox(height: 24),
 
         // RSA bits (only shown for RSA)
         if (_keyType == 'rsa') ...[
@@ -237,6 +255,7 @@ class _GenerateKeyTabState extends ConsumerState<_GenerateKeyTab> {
             hintText: 'Leave empty for no passphrase',
             prefixIcon: const Icon(Icons.lock),
             suffixIcon: IconButton(
+              tooltip: _showPassphrase ? 'Hide passphrase' : 'Show passphrase',
               icon: Icon(
                 _showPassphrase ? Icons.visibility_off : Icons.visibility,
               ),
@@ -250,46 +269,8 @@ class _GenerateKeyTabState extends ConsumerState<_GenerateKeyTab> {
         Text(
           'A passphrase adds extra security. You will need to enter it each time you use this key.',
           style: Theme.of(context).textTheme.bodySmall
-              ?.copyWith(color: Theme.of(context).colorScheme.outline),
+              ?.copyWith(color: Theme.of(context).colorScheme.onSurfaceVariant),
         ),
-        const SizedBox(height: 32),
-
-        // Generate button
-        FilledButton.icon(
-          onPressed: _isGenerating ? null : _generateKey,
-          icon: _isGenerating
-              ? const SizedBox(
-                  width: 20,
-                  height: 20,
-                  child: CircularProgressIndicator(strokeWidth: 2),
-                )
-              : const Icon(Icons.add),
-          label: Text(_isGenerating ? 'Generating...' : 'Generate Key'),
-        ),
-
-        if (_keyType == 'ed25519') ...[
-          const SizedBox(height: 16),
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(12),
-              child: Row(
-                children: [
-                  Icon(
-                    Icons.info_outline,
-                    color: Theme.of(context).colorScheme.primary,
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Text(
-                      'Ed25519 is recommended for its security and performance.',
-                      style: Theme.of(context).textTheme.bodySmall,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ],
       ],
     ),
   );
@@ -408,8 +389,27 @@ class _ImportKeyTabState extends ConsumerState<_ImportKeyTab> {
   Widget build(BuildContext context) => Form(
     key: _formKey,
     onChanged: _notifyUnsavedChangesChanged,
-    child: ListView(
-      padding: const EdgeInsets.all(16),
+    child: WorkspaceForm(
+      actions: [
+        OutlinedButton(
+          onPressed: _isImporting ? null : _importFromFile,
+          style: OutlinedButton.styleFrom(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 14),
+          ),
+          child: const Text('Import from File'),
+        ),
+        FilledButton.icon(
+          onPressed: _isImporting ? null : _importKey,
+          icon: _isImporting
+              ? const SizedBox(
+                  width: 20,
+                  height: 20,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : const Icon(Icons.download),
+          label: Text(_isImporting ? 'Importing...' : 'Import Key'),
+        ),
+      ],
       children: [
         Card(
           child: Padding(
@@ -478,6 +478,7 @@ class _ImportKeyTabState extends ConsumerState<_ImportKeyTab> {
             hintText: 'Leave empty if key is not encrypted',
             prefixIcon: const Icon(Icons.lock),
             suffixIcon: IconButton(
+              tooltip: _showPassphrase ? 'Hide passphrase' : 'Show passphrase',
               icon: Icon(
                 _showPassphrase ? Icons.visibility_off : Icons.visibility,
               ),
@@ -486,28 +487,6 @@ class _ImportKeyTabState extends ConsumerState<_ImportKeyTab> {
             ),
           ),
           obscureText: !_showPassphrase,
-        ),
-        const SizedBox(height: 32),
-
-        // Import button
-        FilledButton.icon(
-          onPressed: _isImporting ? null : _importKey,
-          icon: _isImporting
-              ? const SizedBox(
-                  width: 20,
-                  height: 20,
-                  child: CircularProgressIndicator(strokeWidth: 2),
-                )
-              : const Icon(Icons.download),
-          label: Text(_isImporting ? 'Importing...' : 'Import Key'),
-        ),
-        const SizedBox(height: 16),
-
-        // Import from file button
-        OutlinedButton.icon(
-          onPressed: _isImporting ? null : _importFromFile,
-          icon: const Icon(Icons.file_open),
-          label: const Text('Import from File'),
         ),
       ],
     ),
