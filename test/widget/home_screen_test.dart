@@ -700,48 +700,6 @@ void main() {
       addTearDown(tester.view.reset);
     }
 
-    testWidgets('enlarged Connections label stays inside its tab', (
-      tester,
-    ) async {
-      // With the test font, the label fits unscaled but wraps at the
-      // NavigationBar's normal maximum scale.
-      const size = Size(560, 840);
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-      useViewSize(tester, size);
-      await tester.pumpWidget(
-        buildMobileHomeScreen(
-          db: db,
-          size: size,
-          mediaQueryData: const MediaQueryData(
-            textScaler: TextScaler.linear(1.35),
-          ),
-          overrides: [
-            activeSessionsProvider.overrideWith(
-              _TestActiveSessionsNotifier.new,
-            ),
-            allHostsProvider.overrideWith(
-              (ref) => Stream.value(const <Host>[]),
-            ),
-          ],
-          child: MaterialApp(
-            theme: FluttyTheme.light,
-            home: const HomeScreen(initialTab: HomeScreenTab.connections),
-          ),
-        ),
-      );
-      await tester.pump();
-      final bar = tester.getRect(find.byType(NavigationBar));
-      final label = tester.getRect(find.text('Connections'));
-      expect(bar.height, 65);
-      expect(bar.contains(label.bottomCenter), isTrue);
-      expect(
-        MediaQuery.textScalerOf(tester.element(find.byType(HomeScreen)))
-            .scale(16),
-        closeTo(21.6, 0.01),
-      );
-    });
-
     for (final (size, scale) in [
       (const Size(640, 320), 1.0),
       (const Size(844, 390), 2.0),

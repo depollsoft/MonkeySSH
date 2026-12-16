@@ -776,10 +776,14 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
 
   Widget _mobileDestination(int index) {
     final label = _homeTabs[index].label;
-    final destination = NavigationDestination(
-      icon: _destinationIcon(index, selected: false),
-      selectedIcon: _destinationIcon(index, selected: true),
-      label: label,
+    final destination = DefaultTextStyle.merge(
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      child: NavigationDestination(
+        icon: _destinationIcon(index, selected: false),
+        selectedIcon: _destinationIcon(index, selected: true),
+        label: label,
+      ),
     );
     // At large text sizes the last letter of Connections can wrap below
     // the fixed bar. Scale the label up only as far as its own tab permits.

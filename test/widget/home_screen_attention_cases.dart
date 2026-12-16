@@ -4,12 +4,14 @@ import 'dart:async';
 import 'dart:ui' show DisplayFeature, DisplayFeatureState, DisplayFeatureType;
 
 import 'package:drift/native.dart';
+import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
+import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
@@ -246,6 +248,7 @@ void registerWidgetHomeScreenAttentionTests() {
       WidgetTester tester, {
       List<SshSession>? connections,
       ConnectionBridgeLister? listBridges,
+      ThemeData? theme,
       // By default every connection row is built.
       Size size = const Size(1200, 6000),
     }) async {
@@ -319,7 +322,7 @@ void registerWidgetHomeScreenAttentionTests() {
                   : [];
             }),
           ],
-          child: MaterialApp.router(routerConfig: router),
+          child: MaterialApp.router(routerConfig: router, theme: theme),
         ),
       );
       await tester.pump();
@@ -537,6 +540,59 @@ void registerWidgetHomeScreenAttentionTests() {
             requestedAt: key == 'r-new' ? DateTime(2027) : DateTime(2026),
           ),
       ],
+    );
+
+    testWidgets(
+      'enlarged Connections label and pending badge stay inside the bar',
+      (tester) async {
+        await tester.runAsync(() async {
+          for (final (name, file) in const [
+            ('JetBrains Mono', 'JetBrainsMono'),
+            ('Inter', 'Inter'),
+          ]) {
+            final loader = FontLoader(name)
+              ..addFont(rootBundle.load('assets/fonts/$file.ttf'));
+            await loader.load();
+          }
+        });
+        tester.platformDispatcher.textScaleFactorTestValue = 1.35;
+        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+        manager.emit(
+          AcpSessionManagerState(
+            sessions: [
+              decisions(['r-a', 'r-b']),
+            ],
+          ),
+        );
+        await pumpHome(
+          tester,
+          size: const Size(360 * 3, 850 * 3),
+          theme: FluttyTheme.light,
+        );
+        final bar = find.byType(NavigationBar);
+        final bounds = tester.getRect(bar);
+        final label = find.descendant(
+          of: bar,
+          matching: find.text('Connections'),
+        );
+        final badge = find.descendant(of: bar, matching: find.text('2'));
+        final paragraph = tester.renderObject<RenderParagraph>(label);
+        expect(bounds.height, 65);
+        expect(bounds.contains(tester.getRect(label).bottomCenter), isTrue);
+        expect(bounds.contains(tester.getRect(badge).topCenter), isTrue);
+        expect(paragraph.maxLines, 1);
+        expect(paragraph.didExceedMaxLines, isFalse);
+        expect(tester.getSemantics(label).label, contains('Connections'));
+        expect(
+          tester.getSize(findTooltip('Connections')).shortestSide,
+          greaterThanOrEqualTo(48),
+        );
+        expect(
+          MediaQuery.textScalerOf(tester.element(find.byType(WaitingOnYouRow)))
+              .scale(16),
+          closeTo(21.6, 0.01),
+        );
+      },
     );
 
     testWidgets('Hosts previews the top card and links to the one full queue', (
