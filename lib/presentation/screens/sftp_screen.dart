@@ -477,14 +477,20 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     super.dispose();
   }
 
+  IncomingShareScope? get _shareHandoff => widget.openedFromShare
+      ? IncomingShareScope.forHost(context, widget.hostId, upload: true)
+      : null;
+
   /// Abandons the in-flight SSH connection attempt for this browser's host.
   void _cancelConnectionAttempt() {
+    if (_shareHandoff?.cancelConnection?.call() == true) return;
     ref
         .read(activeSessionsProvider.notifier)
         .cancelConnectionAttempt(widget.hostId);
   }
 
   Future<void> _connect() async {
+    final shareConnect = _shareHandoff?.connect;
     setState(() {
       _isLoading = true;
       _error = null;
@@ -513,13 +519,15 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         setState(() => _isConnectingSession = true);
         final SshConnectionResult result;
         try {
-          if (widget.openedFromShare) {
-            sessionsNotifier.holdAutomaticForwardingUntilStarted(widget.hostId);
-          }
-          result = await sessionsNotifier.connect(
-            widget.hostId,
-            useHostThemeOverrides: useHostThemeOverrides,
-          );
+          result = shareConnect != null
+              ? await shareConnect(
+                  forceNew: false,
+                  useHostThemeOverrides: useHostThemeOverrides,
+                )
+              : await sessionsNotifier.connect(
+                  widget.hostId,
+                  useHostThemeOverrides: useHostThemeOverrides,
+                );
         } finally {
           if (mounted) {
             setState(() => _isConnectingSession = false);

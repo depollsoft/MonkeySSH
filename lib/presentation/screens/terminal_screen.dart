@@ -3904,6 +3904,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
   Future<void> _loadHostAndConnect() async {
     if (!mounted) return;
+    final shareConnect = _shareHandoff?.connect;
     // Load host data first for theme
     final hostRepo = ref.read(hostRepositoryProvider);
     final presetService = ref.read(agentLaunchPresetServiceProvider);
@@ -4005,7 +4006,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         }
       }
     }
-    await _connect(preferredConnectionId: connectionId, forceNew: forceNew);
+    await _connect(
+      preferredConnectionId: connectionId,
+      forceNew: forceNew,
+      shareConnect: shareConnect,
+    );
   }
 
   Future<void> _loadTheme({
@@ -4114,6 +4119,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
   Future<void> _connect({
     int? preferredConnectionId,
+    ShareConnect? shareConnect,
     bool forceNew = false,
     bool showProgressDialog = false,
   }) async {
@@ -4206,10 +4212,18 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           ref.read(monetizationServiceProvider).currentState;
 
       if (!mounted || !isCurrentConnect()) return;
-      if (_holdsLinkPortForwards) {
+      if (_holdsLinkPortForwards && shareConnect == null) {
         _sessionsNotifier!.holdAutomaticForwardingUntilStarted(widget.hostId);
       }
-      final result = showProgressDialog && _host != null
+      final useHostThemeOverrides = monetizationState.allowsFeature(
+        MonetizationFeature.hostSpecificThemes,
+      );
+      final result = shareConnect != null
+          ? await shareConnect(
+              forceNew: shouldForceNew,
+              useHostThemeOverrides: useHostThemeOverrides,
+            )
+          : showProgressDialog && _host != null
           ? await connectToHostWithProgressDialog(
               context,
               ref,
@@ -4219,9 +4233,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           : await _sessionsNotifier!.connect(
               widget.hostId,
               forceNew: shouldForceNew,
-              useHostThemeOverrides: monetizationState.allowsFeature(
-                MonetizationFeature.hostSpecificThemes,
-              ),
+              useHostThemeOverrides: useHostThemeOverrides,
             );
 
       if (!mounted || connectGeneration != _connectGeneration) return;
@@ -13753,10 +13765,15 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     );
   }
 
+  IncomingShareScope? get _shareHandoff => widget.openedFromShare
+      ? IncomingShareScope.forHost(context, widget.hostId, upload: false)
+      : null;
+
   /// Abandons the in-flight connection attempt for this terminal's host.
   void _cancelConnectionAttempt() {
     _forcedMonkeyMuxReloadRequest?.cancel();
     _forcedMonkeyMuxReloadRequest = null;
+    if (_shareHandoff?.cancelConnection?.call() == true) return;
     final cancelled = ref
         .read(activeSessionsProvider.notifier)
         .cancelConnectionAttempt(widget.hostId);
@@ -13813,7 +13830,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       if (!mounted) {
         return;
       }
-      await _connect(forceNew: true, showProgressDialog: showProgressDialog);
+      await _connect(
+        forceNew: true,
+        showProgressDialog: showProgressDialog,
+        shareConnect: _shareHandoff?.connect,
+      );
     } finally {
       if (!mounted) {
         _isConnecting = false;

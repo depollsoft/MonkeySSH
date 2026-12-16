@@ -27,6 +27,7 @@ import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/screens/agent_chat_screen.dart';
 import 'package:monkeyssh/presentation/screens/host_edit_screen.dart';
+import 'package:monkeyssh/presentation/screens/sftp_screen.dart';
 import 'package:monkeyssh/presentation/widgets/acp_composer.dart';
 import 'package:monkeyssh/presentation/widgets/acp_concurrency_choice.dart';
 import 'package:monkeyssh/presentation/widgets/acp_launch_routes.dart';
@@ -91,6 +92,9 @@ class _DelayedConnection extends ActiveSessionsNotifier {
 
   @override
   void holdAutomaticForwardingUntilStarted(int hostId) => holds.add(hostId);
+
+  @override
+  int? getPreferredConnectionForHost(int hostId) => null;
 
   @override
   Map<int, SshConnectionState> build() => {};
@@ -169,7 +173,12 @@ class _Flow {
         GoRoute(
           path: '/sftp/:hostId',
           name: Routes.sftp,
-          builder: (_, _) => const Scaffold(),
+          builder: (_, state) => connection == null
+              ? const Scaffold()
+              : SftpScreen(
+                  hostId: 2,
+                  openedFromShare: state.extra == incomingShareLaunch,
+                ),
         ),
         GoRoute(
           path: '/terminal/:hostId',
@@ -407,6 +416,77 @@ void main() {
       await tester.binding.handlePopRoute();
       await _transition(tester);
       expect(find.byType(IncomingSharePicker), findsNothing);
+    },
+  );
+
+  testWidgets('Files cancel targets only the pending share connection', (
+    tester,
+  ) async {
+    final connection = _DelayedConnection();
+    final flow = _Flow(withHost: true)..items.add(_photo());
+    await flow.pump(tester, connection: connection);
+    await tester.tap(find.text('Upload file with SFTP…'));
+    await _transition(tester);
+    await tester.tap(find.text('Orchard'));
+    await _transition(tester);
+    final token = connection.token!;
+    await tester.tap(find.text('Cancel connection'));
+    expect(token.isCancelled, isTrue);
+    connection.result.complete(const SshConnectionResult.userCancelled());
+    await _transition(tester);
+    expect(
+      tester
+          .widget<IncomingShareScope>(find.byType(IncomingShareScope))
+          .item
+          ?.attachment
+          ?.name,
+      'Orchard.png',
+    );
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(seconds: 1));
+  });
+
+  testWidgets(
+    'expiry cancels the initial Files connection before host trust can complete',
+    (tester) async {
+      final connection = _DelayedConnection();
+      final flow = _Flow(withHost: true)
+        ..items.add({..._photo(), 'remainingMs': 10000});
+      await flow.pump(tester, connection: connection);
+      await tester.tap(find.text('Upload file with SFTP…'));
+      await _transition(tester);
+      await tester.tap(find.text('Orchard'));
+      await _transition(tester);
+      expect(connection.holds, [2]);
+      final token = connection.token!;
+      expect(token.isCancelled, isFalse);
+      final decision = createHostKeyPromptHandler()(
+        HostKeyVerificationRequest(
+          presentedHostKey: VerifiedHostKey(
+            hostname: 'demo.example.org',
+            port: 22,
+            keyType: 'ssh-ed25519',
+            hostKeyBytes: Uint8List(32),
+          ),
+          existingKnownHost: null,
+          cancellation: token.cancelled,
+        ),
+      );
+      await _transition(tester);
+      expect(find.text('Verify host identity'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 11));
+      await _transition(tester);
+      expect(token.isCancelled, isTrue);
+      expect(await decision, HostKeyTrustDecision.reject);
+      expect(find.byType(AlertDialog), findsNothing);
+      connection.result.complete(
+        const SshConnectionResult(success: true, connectionId: 7),
+      );
+      await _transition(tester);
+      expect(find.text('Upload here'), findsNothing);
+      expect(flow.manager.sentPrompts, isEmpty);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 1));
     },
   );
 

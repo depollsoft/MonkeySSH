@@ -2,8 +2,15 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
 import '../../domain/models/acp_session_keys.dart';
+import '../../domain/services/ssh_service.dart';
 import '../models/incoming_share.dart';
 import 'acp_floating_surface.dart';
+
+/// Starts only the connection needed to reach the selected destination.
+typedef ShareConnect = Future<SshConnectionResult> Function({
+  required bool forceNew,
+  required bool useHostThemeOverrides,
+});
 
 /// One pending, in-memory handoff above the app navigator.
 class IncomingShareScope extends InheritedWidget {
@@ -16,6 +23,8 @@ class IncomingShareScope extends InheritedWidget {
     required super.child,
     this.isCurrent,
     this.onReview,
+    this.connect,
+    this.cancelConnection,
     this.onVisible,
     this.onReconnect,
     this.onAgentExit,
@@ -73,6 +82,26 @@ class IncomingShareScope extends InheritedWidget {
     );
     return onReview?.call(dialog) ??
         Navigator.of(context, rootNavigator: true).push(dialog);
+  }
+
+  /// Connection starter for initial navigation. Capture it before the page
+  /// starts asynchronous setup so an expired share cannot start fresh SSH.
+  final ShareConnect? connect;
+
+  /// Abandons only the pending connection created by this handoff.
+  final bool Function()? cancelConnection;
+
+  /// Reads the matching handoff, including during initState.
+  static IncomingShareScope? forHost(
+    BuildContext context,
+    int hostId, {
+    required bool upload,
+  }) {
+    final scope = context.getInheritedWidgetOfExactType<IncomingShareScope>();
+    final target = scope?.destination;
+    return target != null && target.hostId == hostId && target.upload == upload
+        ? scope
+        : null;
   }
 
   /// Watches the handoff, if present.
