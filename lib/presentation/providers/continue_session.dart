@@ -242,6 +242,19 @@ class LastSession extends Notifier<ContinueTarget?> {
             mux?.backend == RemoteMuxBackend.monkeyMux &&
             current.hostId == event.hostId &&
             mux!.workspace == event.sessionName) {
+          // An edited host can leave a previous login watching a workspace
+          // of the same name. Only its owning connection and daemon can
+          // retire a live bookmark. A detached one still requires its daemon.
+          final source = event.connectionId;
+          final connection = current.connection;
+          final server = mux.server;
+          if (source == null ||
+              (connection != null && source != connection.id) ||
+              (server != null &&
+                  (event.serverId == null ||
+                      _digest(event.serverId!) != server))) {
+            return;
+          }
           if (event.isWindowClosed(mux.id) ||
               event.closedBridgeIds.contains(current.chat?.bridgeId)) {
             forget(current);

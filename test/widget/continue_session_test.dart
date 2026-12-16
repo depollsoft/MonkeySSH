@@ -690,6 +690,8 @@ void main() {
         MonkeyMuxSessionWindowState(
           hostId: host.id,
           sessionName: _workspace,
+          connectionId: first.connectionId,
+          serverId: 'daemon',
           liveWindowIds: const {'@3'},
         ),
       );
@@ -1037,6 +1039,7 @@ void main() {
   for (final loss in [
     'during theme',
     'same key reattached',
+    'still loading',
     'before first frame',
     'on first frame',
     'after mount',
@@ -1097,6 +1100,18 @@ void main() {
       }
 
       if (loss == 'during theme') failChat();
+      if (loss == 'still loading') {
+        manager.emit(
+          AcpSessionManagerState(
+            sessions: [
+              fakeAcpSession(
+                key: selected.key,
+                status: AcpConnectionStatus.initializing,
+              ),
+            ],
+          ),
+        );
+      }
       if (loss == 'same key reattached') {
         failChat();
         manager.emit(
@@ -1590,6 +1605,84 @@ void main() {
     );
   }
 
+  testWidgets(
+    'a close on another connection or daemon cannot retire the bookmark',
+    (tester) async {
+      rememberWindow();
+      await pumpTile(tester);
+      final target = container.read(lastSessionProvider)!;
+      void close(int? source, String? daemon) {
+        changes.add(
+          MonkeyMuxSessionWindowState(
+            hostId: host.id,
+            connectionId: source,
+            serverId: daemon,
+            sessionName: _workspace,
+            closedWindowIds: const {'@2'},
+          ),
+        );
+      }
+
+      close(second.connectionId, 'daemon');
+      close(first.connectionId, 'previous-daemon');
+      close(first.connectionId, null);
+      close(null, 'daemon');
+      await tester.pumpAndSettle();
+      expect(container.read(lastSessionProvider), target);
+      expect(find.text(_title), findsOneWidget);
+      close(first.connectionId, 'daemon');
+      await tester.pumpAndSettle();
+      expect(container.read(lastSessionProvider), isNull);
+      expect(await settings.getString(SettingKeys.lastSession), isNull);
+    },
+  );
+
+  testWidgets('a terminal switched during theme restore is not revealed', (
+    tester,
+  ) async {
+    rememberWindow();
+    await tester.pump();
+    final mux = MockMonkeyMuxService();
+    final installer = _Installer();
+    final theme = _DelayedTheme(settings);
+    container = makeContainer(
+      cold: true,
+      mux: mux,
+      installer: installer,
+      theme: theme,
+    );
+    final remote = _Terminal(host, 19, cold: true)
+      ..terminalThemeLightId = 'delayed'
+      ..terminalThemeDarkId = 'delayed';
+    sessions.nextConnection = remote;
+    stubColdAttach(mux, installer, remote);
+    const target = TmuxWindow(index: 1, id: '@2', name: '', isActive: true);
+    const other = TmuxWindow(index: 2, id: '@3', name: '', isActive: false);
+    stubMux(mux, remote, [target, other]);
+    await pumpHome(tester);
+    await tester.tap(find.text(_title));
+    for (var i = 0; i < 12 && !theme.restoring; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+    expect(theme.restoring, isTrue);
+    when(() => mux.refreshWindows(remote, _workspace)).thenAnswer(
+      (_) async => [
+        target.copyWith(isActive: false),
+        other.copyWith(isActive: true),
+      ],
+    );
+    theme.result.complete(null);
+    for (var i = 0; i < 6; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(find.byType(MonkeyTerminalView), findsNothing);
+    }
+    expect(sessions.disconnected, [19]);
+    expect(sessions.forwardingReleases, 0);
+    expect(remote.clipboardAccessSuspended, isTrue);
+    expect(container.read(lastSessionProvider)?.window?.id, '@2');
+    expect(find.text(_title), findsOneWidget);
+  });
+
   testWidgets('closing the window during theme restore aborts the handoff', (
     tester,
   ) async {
@@ -1618,11 +1711,13 @@ void main() {
       await tester.pump(const Duration(milliseconds: 100));
     }
     expect(theme.restoring, isTrue);
-    verify(() => mux.refreshWindows(remote, _workspace)).called(3);
+    verify(() => mux.refreshWindows(remote, _workspace)).called(2);
     changes.add(
       MonkeyMuxSessionWindowState(
         hostId: host.id,
         sessionName: _workspace,
+        connectionId: remote.connectionId,
+        serverId: 'daemon',
         liveWindowIds: const {'@3'},
       ),
     );
@@ -1825,6 +1920,8 @@ void main() {
         MonkeyMuxSessionWindowState(
           hostId: host.id,
           sessionName: _workspace,
+          connectionId: first.connectionId,
+          serverId: 'daemon',
           liveWindowIds: const {'@7'},
         ),
       );

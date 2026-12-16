@@ -419,7 +419,10 @@ class AcpSessionManager {
         controller == null ||
         controller._disposed ||
         controller.state.key != key ||
-        !controller.state.isLive ||
+        controller.state.status != AcpConnectionStatus.ready ||
+        !controller.state.attached ||
+        controller._setupStatus != null ||
+        controller._isActivelyLoadingSession ||
         !identical(controller.attachment, _liveAttachment(key.bridge)) ||
         !controller.attachment.isTransportConnected) {
       return null;
@@ -2775,6 +2778,14 @@ class AcpSessionManager {
   void _releaseDispatch(List<_SessionController> held) {
     for (final controller in held) {
       controller._dispatchHolds--;
+      if (controller._dispatchHolds == 0 && controller._queueResendDeferred) {
+        controller._queueResendDeferred = false;
+        if (!controller._disposed &&
+            controller.state.attached &&
+            controller.state.status == AcpConnectionStatus.ready) {
+          controller._resendQueueOps();
+        }
+      }
       unawaited(controller._drainPromptQueue());
     }
   }
@@ -7601,6 +7612,7 @@ class _SessionController {
   /// Stops and detaches asked for and not done yet. Queued prompts wait
   /// while there are any.
   int _dispatchHolds = 0;
+  bool _queueResendDeferred = false;
 
   void _endReplacement() {
     if (_replacementSessionId == null) return;
@@ -8260,6 +8272,12 @@ class _SessionController {
   /// bridge sent it meanwhile.
   void _resendQueueOps() {
     if (!_usesSharedQueue) return;
+    // Replaying an unanswered add (or recovering a take) can send a prompt.
+    // Preserve operation order until the last verification hold is released.
+    if (_dispatchHolds > 0) {
+      _queueResendDeferred = true;
+      return;
+    }
     for (final MapEntry(key: ref, value: pending)
         in _queueOps.entries.toList()) {
       if (pending.op != 'take') {

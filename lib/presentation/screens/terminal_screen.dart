@@ -4631,6 +4631,14 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           : 'open_new_restore_override',
     );
     if (!stillOwnsSession()) return false;
+    final target = _continuationTarget;
+    if (target != null && target.window != null && target.chat == null) {
+      final selected = await _findContinueWindow(target, session);
+      if (!stillOwnsSession() || selected?.isActive != true) return false;
+      ref
+          .read(activeSessionsProvider.notifier)
+          .updateSessionNativeAcpFocus(session.connectionId, key: null);
+    }
     // A continued chat still has to prove it owns the same live attachment.
     // Keep the connecting screen up and defer focus and background work.
     if (_continuationTarget?.chat == null) {

@@ -8255,6 +8255,10 @@ void registerDomainServicesAcpSessionManagerTests() {
           AcpConnectionStatus.connecting,
         );
 
+        gatedConnector.isTransportConnectedByBridge[key.bridgeId] = true;
+        expect(gatedManager.state.byKeyValue(key.value)!.isLive, isTrue);
+        expect(gatedManager.liveSessionLease(key), isNull);
+
         // Transport flaps while session/load is still awaiting its response:
         // reconnecting is published even while history replay is held, and
         // recovery restores connecting rather than prematurely marking ready.
@@ -8296,9 +8300,11 @@ void registerDomainServicesAcpSessionManagerTests() {
           AcpConnectionStatus.connecting,
         );
 
+        expect(gatedManager.liveSessionLease(key), isNull);
         loadGate.complete();
         final outcome = await reconnecting;
         expect(outcome, isA<AcpSessionLaunchStarted>());
+        expect(gatedManager.liveSessionLease(key), isNotNull);
         expect(
           gatedManager.state.byKeyValue(key.value)!.status,
           AcpConnectionStatus.ready,

@@ -152,6 +152,8 @@ class MonkeyMuxSessionWindowState {
   const MonkeyMuxSessionWindowState({
     required this.hostId,
     required this.sessionName,
+    this.connectionId,
+    this.serverId,
     this.liveWindowIds,
     this.closedWindowIds = const <String>{},
     this.closedBridgeIds = const <String>{},
@@ -163,6 +165,12 @@ class MonkeyMuxSessionWindowState {
 
   /// The MonkeyMux session name.
   final String sessionName;
+
+  /// Local source connection, absent for notification-only updates.
+  final int? connectionId;
+
+  /// Daemon that reported the change, if known to the source connection.
+  final String? serverId;
 
   /// When non-null, the complete authoritative set of open window ids in this
   /// session. Any notification for another window of this session is stale.
@@ -979,7 +987,7 @@ class MonkeyMuxService
             );
             return result.changed ? result.displayed : null;
           },
-      onWindowRemoved: (windowId) {
+      onWindowRemoved: (windowId, serverId) {
         String? bridgeId;
         final cached = state.windows;
         if (cached != null) {
@@ -991,8 +999,9 @@ class MonkeyMuxService
           }
         }
         _emitWindowClosed(
-          session.hostId,
+          session,
           sessionName,
+          serverId: serverId,
           windowId: windowId,
           bridgeId: bridgeId,
         );
@@ -1424,7 +1433,7 @@ class MonkeyMuxService
       _replaceCachedWindows(key, state.windows);
       if (closed != null) {
         _emitWindowClosed(
-          session.hostId,
+          session,
           sessionName,
           windowId: closed.id,
           bridgeId: closed.nativeAcpBridgeId,
@@ -1454,7 +1463,7 @@ class MonkeyMuxService
         ? trimmedWindowId
         : targetWindow?.id;
     final resolvedBridgeId = targetWindow?.nativeAcpBridgeId;
-    await _runControlCommand(session, sessionName, {
+    final response = await _runControlCommand(session, sessionName, {
       'type': 'close_window',
       'clientId': session.monkeyMuxClientId,
       if (trimmedWindowId != null && trimmedWindowId.isNotEmpty)
@@ -1463,8 +1472,9 @@ class MonkeyMuxService
         'windowIndex': windowIndex,
     });
     _emitWindowClosed(
-      session.hostId,
+      session,
       sessionName,
+      serverId: response.serverId,
       windowId: resolvedWindowId,
       bridgeId: resolvedBridgeId,
     );
@@ -3433,6 +3443,8 @@ class MonkeyMuxService
         MonkeyMuxSessionWindowState(
           hostId: hostId,
           sessionName: key.sessionName,
+          connectionId: key.connectionId,
+          serverId: state.layoutController.activeServerId,
           liveWindowIds: liveIds,
           closedWindowIds: closedIds,
           closedBridgeIds: closedBridges,
@@ -3443,8 +3455,9 @@ class MonkeyMuxService
   }
 
   static void _emitWindowClosed(
-    int hostId,
+    SshSession session,
     String sessionName, {
+    String? serverId,
     String? windowId,
     String? bridgeId,
   }) {
@@ -3455,8 +3468,10 @@ class MonkeyMuxService
     if ((!hasWindow && !hasBridge) || _sessionWindowStates.isClosed) return;
     _sessionWindowStates.add(
       MonkeyMuxSessionWindowState(
-        hostId: hostId,
+        hostId: session.hostId,
         sessionName: sessionName,
+        connectionId: session.connectionId,
+        serverId: serverId,
         closedWindowIds: hasWindow ? {trimmedWindow} : const <String>{},
         closedBridgeIds: hasBridge ? {trimmedBridge} : const <String>{},
       ),
@@ -4054,7 +4069,7 @@ class _MonkeyMuxWindowChangeObserver {
     String? appliedRequestId,
   })
   onSolicitedWindowList;
-  final ValueChanged<String> onWindowRemoved;
+  final void Function(String windowId, String? serverId) onWindowRemoved;
   final void Function(MonkeyMuxServerStatus status, {int? connectionEpoch})
   onServerStatus;
   final ({
@@ -4599,7 +4614,10 @@ class _MonkeyMuxWindowChangeObserver {
       case 'window_removed':
         final removedId = response.window?.id?.trim();
         if (removedId != null && removedId.isNotEmpty) {
-          onWindowRemoved(removedId);
+          onWindowRemoved(
+            removedId,
+            response.serverId ?? _connectionStatus?.serverId,
+          );
         }
         if (!_controller.isClosed) {
           _controller.add(const TmuxWindowReloadEvent());

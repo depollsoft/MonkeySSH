@@ -4087,6 +4087,7 @@ exit 17
           );
         }
 
+        send({'type': 'hello', 'status': 'ok', 'serverId': 'source-daemon'});
         // Initial window list publishes the authoritative live set.
         send({
           'type': 'window_list',
@@ -4104,6 +4105,8 @@ exit 17
         await pumpEventQueue();
         expect(states, hasLength(1));
         expect(states.single.hostId, session.hostId);
+        expect(states.single.connectionId, session.connectionId);
+        expect(states.single.serverId, 'source-daemon');
         expect(states.single.sessionName, 'work');
         expect(states.single.liveWindowIds, {'@1', '@2'});
         expect(states.single.closedWindowIds, isEmpty);
@@ -4157,6 +4160,8 @@ exit 17
         expect(states, hasLength(3));
         expect(states.last.closedWindowIds, {'@2'});
         expect(states.last.closedBridgeIds, {bridge});
+        expect(states.last.connectionId, session.connectionId);
+        expect(states.last.serverId, 'source-daemon');
 
         // Subsequent window_list reports the reduced live set and removed id.
         send({

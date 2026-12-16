@@ -295,13 +295,8 @@ extension _TerminalContinuation on _TerminalScreenState {
       if (match == null || !_continuationCurrent) return false;
       if (target.chat == null) {
         await _switchTmuxWindow(session, match.index, windowId: window.id);
-        if (!_continuationCurrent ||
-            (await _findContinueWindow(target, session))?.isActive != true) {
-          return false;
-        }
-        ref
-            .read(activeSessionsProvider.notifier)
-            .updateSessionNativeAcpFocus(session.connectionId, key: null);
+        // Check the resulting selection after the last theme read. Another
+        // client can switch the shared terminal while that read is pending.
       }
     } else if (target.chat == null && !session.remoteIsWindows) {
       // A mux started by hand since the last visit is a different target.

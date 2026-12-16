@@ -437,10 +437,15 @@ class FakeAcpSessionManager extends AcpSessionManager {
   final _leases = <String, Object>{};
 
   @override
-  Object? liveSessionLease(AcpSessionKey key) =>
-      _current.byKeyValue(key.value)?.isLive == true
-      ? _leases.putIfAbsent(key.value, Object.new)
-      : null;
+  Object? liveSessionLease(AcpSessionKey key) {
+    final session = _current.byKeyValue(key.value);
+    if (session == null ||
+        !session.attached ||
+        session.status != AcpConnectionStatus.ready) {
+      return null;
+    }
+    return _leases.putIfAbsent(key.value, Object.new);
+  }
 
   @override
   AcpSessionKey resolveCurrentKey(AcpSessionKey key) =>
