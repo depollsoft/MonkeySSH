@@ -3800,7 +3800,7 @@ List<AcpStatusEntry> _mapStatuses(d.AcpSessionState state) {
                 AcpStatusSeverity.info,
               )
             : null)
-      : _connectionStatusMessage(state.status);
+      : _connectionStatusMessage(state);
   if (connectionStatus != null) {
     statuses.add(
       AcpStatusEntry(
@@ -3829,8 +3829,11 @@ AcpStatusSeverity _severityForError(d.AcpSessionErrorKind kind) =>
     };
 
 (String, AcpStatusSeverity)? _connectionStatusMessage(
-  d.AcpConnectionStatus status,
-) => switch (status) {
+  d.AcpSessionState state,
+) => switch (state.status) {
+  // A retry during setup is still the same restore, not a first message
+  // that should replace the loading view with an otherwise empty thread.
+  d.AcpConnectionStatus.reconnecting when state.restoringSession => null,
   d.AcpConnectionStatus.reconnecting => (
     'Reconnecting to the agent…',
     AcpStatusSeverity.warning,

@@ -403,6 +403,7 @@ final class AcpSessionState {
     this.sessionUpdatedAt,
     this.title,
     this.attached = true,
+    this.restoringSession = false,
     this.detachReason,
     this.initialization,
     List<AcpAuthMethod> authMethods = const <AcpAuthMethod>[],
@@ -506,6 +507,10 @@ final class AcpSessionState {
 
   /// Whether a local client is currently attached to the remote bridge.
   final bool attached;
+
+  /// Whether setup of an existing session is still in progress, including
+  /// transport retries before the restored conversation is published.
+  final bool restoringSession;
 
   /// Why the session was last detached locally. Cleared once it is ready
   /// again; null for a read-only view of a chat another device holds.
@@ -746,6 +751,7 @@ final class AcpSessionState {
     bool clearTitle = false,
     AcpConnectionStatus? status,
     bool? attached,
+    bool? restoringSession,
     AcpDetachReason? detachReason,
     bool clearDetachReason = false,
     DateTime? lastActivityAt,
@@ -803,6 +809,7 @@ final class AcpSessionState {
     title: clearTitle ? null : (title ?? this.title),
     status: status ?? this.status,
     attached: attached ?? this.attached,
+    restoringSession: restoringSession ?? this.restoringSession,
     detachReason: clearDetachReason
         ? null
         : (detachReason ?? this.detachReason),
@@ -879,6 +886,7 @@ final class AcpSessionState {
           title == other.title &&
           status == other.status &&
           attached == other.attached &&
+          restoringSession == other.restoringSession &&
           detachReason == other.detachReason &&
           createdAt == other.createdAt &&
           lastActivityAt == other.lastActivityAt &&
@@ -970,8 +978,7 @@ final class AcpSessionState {
     providerLabel,
     cwd,
     title,
-    status,
-    attached,
+    Object.hash(status, attached, restoringSession),
     createdAt,
     lastActivityAt,
     initialization,
