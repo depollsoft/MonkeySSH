@@ -253,8 +253,11 @@ class _HostAlertTileState extends ConsumerState<_HostAlertTile> {
   }) {
     if (pushChoiceWarning(context, push) case final warning?) return warning;
     if (!selected) return 'Push off for this host';
+    if (push.registeredHostIds.contains(host.id)) {
+      return 'Registered for this host’s MonkeyMux workspace';
+    }
     if (!kind.canPushWhenClosed) return 'Requires a MonkeyMux workspace';
-    return 'Applies to this MonkeyMux workspace';
+    return 'Waiting for workspace registration';
   }
 
   Future<void> _setPush({required bool enabled}) async {

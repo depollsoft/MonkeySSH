@@ -260,7 +260,8 @@ class HostAlertControls extends ConsumerWidget {
 
   String get _host => hostLabel.isEmpty ? 'this host' : hostLabel;
 
-  String get _reminder => sessionKind != HostSessionKind.monkeyMux
+  String _reminder({required bool registered}) =>
+      sessionKind != HostSessionKind.monkeyMux && !registered
       ? 'Alerts resume automatically on this device.'
       : prefs.agentAttention
       ? _approvalReminder
@@ -287,7 +288,18 @@ class HostAlertControls extends ConsumerWidget {
     final until = ref.watch(activeHostMuteProvider(prefs.mutedUntilMs));
     final desktop = ref.watch(terminalNotificationsNotifierProvider);
     final scheme = Theme.of(context).colorScheme;
-    final guidance = _guidance(ref, muted: until != null);
+    // Startup mode can change while the old workspace is still registered.
+    final id = hostId;
+    final push = id == null || !prefs.pushWhenClosed
+        ? null
+        : ref.watch(pushNotificationControllerProvider);
+    final registered =
+        push != null &&
+        push.enabled &&
+        push.registeredHostIds.contains(id) &&
+        !push.disabledHostIds.contains(id);
+    final reminder = _reminder(registered: registered);
+    final guidance = registered ? _guidance(push, muted: until != null) : null;
     final text = Theme.of(context).textTheme;
     final controls = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -312,7 +324,7 @@ class HostAlertControls extends ConsumerWidget {
             ),
             subtitle: const Text('On this device'),
             trailing: const Icon(Icons.chevron_right),
-            onTap: () => unawaited(_pickMute(context, ref)),
+            onTap: () => unawaited(_pickMute(context, ref, reminder)),
           )
         else ...[
           Padding(
@@ -320,7 +332,7 @@ class HostAlertControls extends ConsumerWidget {
               vertical: FluttyTheme.spacingSm,
             ),
             child: Text(
-              _reminder,
+              reminder,
               style: Theme.of(context).textTheme.bodyMedium
                   ?.copyWith(color: scheme.onSurface),
             ),
@@ -414,17 +426,8 @@ class HostAlertControls extends ConsumerWidget {
     );
   }
 
-  String? _guidance(WidgetRef ref, {required bool muted}) {
+  String? _guidance(PushNotificationState push, {required bool muted}) {
     final id = hostId;
-    if (id == null || !prefs.pushWhenClosed || !sessionKind.canPushWhenClosed) {
-      return null;
-    }
-    final push = ref.watch(pushNotificationControllerProvider);
-    if (!push.enabled ||
-        push.disabledHostIds.contains(id) ||
-        !push.registeredHostIds.contains(id)) {
-      return null;
-    }
     final legacy = push.legacyMuteHostIds.contains(id);
     if (!muted && !legacy) return null;
     final connected = push.linkedHostIds.contains(id);
@@ -441,7 +444,11 @@ class HostAlertControls extends ConsumerWidget {
         : null;
   }
 
-  Future<void> _pickMute(BuildContext context, WidgetRef ref) async {
+  Future<void> _pickMute(
+    BuildContext context,
+    WidgetRef ref,
+    String reminder,
+  ) async {
     final duration = await showDialog<Duration>(
       context: context,
       builder: (context) => SimpleDialog(
@@ -459,7 +466,7 @@ class HostAlertControls extends ConsumerWidget {
           ),
           Padding(
             padding: const EdgeInsets.fromLTRB(24, 0, 24, 12),
-            child: Text(_reminder),
+            child: Text(reminder),
           ),
           for (final (label, value) in const [
             ('15 minutes', Duration(minutes: 15)),

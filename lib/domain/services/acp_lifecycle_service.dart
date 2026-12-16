@@ -437,11 +437,11 @@ class AcpLifecycleService {
       final prefs = await _hostPrefs(session.key.hostId);
       if (_disposed || _locked || pending.invalidated) return;
       final attention = kind != AcpNotificationKind.completion;
-      if (attention ? !prefs.agentAttention : !prefs.agentFinished) return;
       final now = clock.now();
       if (prefs.isMuted(now: now)) {
-        // Like MonkeyMux's bridge poll, remind only for a request still
-        // waiting at expiry. Never replay an old completion or retain the
+        // Keep the request slot even if the category is currently off.
+        // Check the latest choice when the mute expires, like the bridge
+        // poll. Never replay an old completion or retain the
         // session, its transcript or the host label in the timer.
         if (attention) {
           _retryAtExpiry(
@@ -453,6 +453,7 @@ class AcpLifecycleService {
         }
         return;
       }
+      if (attention ? !prefs.agentAttention : !prefs.agentFinished) return;
       if (_isForeground ||
           foregroundArrival ||
           !_hasActiveSshSession(session.key.hostId) ||
@@ -578,7 +579,14 @@ final class _PendingAcpNotification {
 
   bool stillWaiting(AcpSessionManagerState state) {
     final session = state.byKeyValue(key.value);
-    if (session == null || !session.isLive) return false;
+    if (session == null) return false;
+    // Losing SSH keeps the remote request and its pending count. Keep
+    // the reminder until the same session is ready again, unless the user
+    // detaches it, the window closes or the app locks.
+    final lostConnection =
+        session.status == AcpConnectionStatus.detached &&
+        session.detachReason == AcpDetachReason.connectionLost;
+    if (!session.isLive && !lostConnection) return false;
     return switch (kind) {
       AcpNotificationKind.permission => session.pendingPermissions.isNotEmpty,
       AcpNotificationKind.writeApproval => session.pendingWrites.isNotEmpty,

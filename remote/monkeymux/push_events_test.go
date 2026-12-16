@@ -794,3 +794,73 @@ func TestPushQueuedCombinedAlertPreservesOtherAliasCategory(t *testing.T) {
 		t.Fatalf("expected only the surviving alias's notice, got %+v", event)
 	}
 }
+
+func TestPushDeferredKeepsAliasEligibility(t *testing.T) {
+	for _, mode := range []string{"muted completion", "eligible completion", "coalesced alerts"} {
+		t.Run(mode, func(t *testing.T) {
+			h := newPushTestHarness(t)
+			first := newPushTestDevice(t, 1)
+			second := first
+			second.record.HostRef = "other"
+			mute := func(device pushTestDevice, duration time.Duration) {
+				request := pushTestRegisterRequest(device)
+				request.Push.Events = pushTestEvents()
+				request.Push.ResumeEvents = &pushEventCategories
+				request.Push.MuteForMs = duration.Milliseconds()
+				if h.control(t, request).Type != "push_registered" {
+					t.Fatal("mute registration failed")
+				}
+			}
+			if mode == "eligible completion" {
+				h.register(t, second)
+			} else {
+				mute(second, time.Second)
+			}
+			h.register(t, first)
+			registerTestAttachClient(t, h.server, &recordingConn{}, "phone", 80, 24)
+			h.presenceReport(t, first, "phone", pushControlRequest{
+				Local: true, HostRef: first.record.HostRef, Alerts: true, Bridges: []string{pushTestBridgeID},
+			})
+			if mode == "coalesced alerts" {
+				h.server.raisePushAlert("@2", pushAlertBell)
+			} else {
+				h.server.raisePushEvent("@2", pushKindFinished, pushTestBridgeID)
+			}
+			h.clock.Advance(time.Second)
+			if mode == "coalesced alerts" {
+				h.server.raisePushAlert("@2", pushAlertNotice)
+			}
+			h.notifier.inflight.Wait()
+			if len(h.notifier.deferred) != 1 || len(h.endpoint.received()) != 0 {
+				t.Fatal("expected one locally covered event")
+			}
+			mute(first, time.Minute)
+			h.clock.Advance(pushLocalTTL + time.Second)
+			h.server.flushPushDeferred()
+			h.notifier.inflight.Wait()
+			sent := h.endpoint.received()
+			if mode == "muted completion" {
+				if len(sent) != 0 {
+					t.Fatal("completion escaped through a previously muted alias")
+				}
+				return
+			}
+			if len(sent) != 1 {
+				t.Fatalf("got %d sends, want 1", len(sent))
+			}
+			var event struct {
+				HostRef string
+				Alert   []string
+			}
+			if err := json.Unmarshal(openPushPayloadForTest(t, second.private, sent[0].Payload), &event); err != nil {
+				t.Fatal(err)
+			}
+			if event.HostRef != second.record.HostRef {
+				t.Fatalf("wrong alias: %+v", event)
+			}
+			if mode == "coalesced alerts" && !slices.Equal(event.Alert, []string{pushEventNotice}) {
+				t.Fatalf("only the later notice was eligible: %+v", event)
+			}
+		})
+	}
+}

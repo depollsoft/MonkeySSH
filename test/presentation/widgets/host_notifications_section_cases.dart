@@ -194,6 +194,66 @@ void registerPresentationWidgetsHostNotificationsSectionTests() {
       },
     );
 
+    testWidgets(
+      'offline mute follows existing registration after startup changes',
+      (tester) async {
+        final now = DateTime(2026, 12, 13, 12);
+        final controller = _FakeController(
+          const PushNotificationState(
+            available: true,
+            loaded: true,
+            enabled: true,
+            registeredHostIds: {1, 2, 3, 4},
+            disabledHostIds: {3},
+            linkedHostIds: {4},
+          ),
+        );
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              pushNotificationControllerProvider.overrideWith(() => controller),
+              pushClockProvider.overrideWithValue(() => now),
+            ],
+            child: MaterialApp(
+              home: Scaffold(
+                body: SingleChildScrollView(
+                  child: Column(
+                    children: [
+                      for (final id in [1, 2, 3, 4])
+                        HostAlertControls(
+                          key: ValueKey(id),
+                          hostId: id,
+                          hostLabel: 'Host $id',
+                          sessionKind: id == 2
+                              ? HostSessionKind.tmux
+                              : HostSessionKind.shell,
+                          prefs: const HostNotificationPrefs().withMuteUntil(
+                            now.add(const Duration(hours: 1)),
+                          ),
+                          onChanged: (_) {},
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        for (final id in [1, 2, 3, 4]) {
+          expect(
+            find.descendant(
+              of: find.byKey(ValueKey(id)),
+              matching: find.textContaining('Offline.'),
+            ),
+            id <= 2 ? findsOneWidget : findsNothing,
+          );
+        }
+        await tester.pumpWidget(const SizedBox());
+        await tester.pump();
+      },
+    );
+
     testWidgets('push that is off offers to turn it on', (tester) async {
       final controller = await _pump(
         tester,
