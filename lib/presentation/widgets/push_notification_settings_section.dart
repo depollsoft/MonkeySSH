@@ -21,10 +21,11 @@ import '../screens/settings/settings_selection.dart';
 class PushNotificationSettingsSection extends ConsumerWidget {
   /// Creates the section.
   ///
-  /// When [embedded] is true, the parent supplies the section header.
+  /// When [embedded] is true, the caller supplies the [SettingsGroupCard]
+  /// and any section header.
   const PushNotificationSettingsSection({this.embedded = false, super.key});
 
-  /// Whether the caller already supplied a section header.
+  /// Whether this section is inside a grouped settings container.
   final bool embedded;
 
   @override
@@ -47,7 +48,8 @@ class PushNotificationSettingsSection extends ConsumerWidget {
             SettingsSelection.of(context) == SettingsControl.sendTest
         ? SettingsControl.sendTest
         : SettingsControl.push;
-    final group = SettingsGroupCard(
+    final group = _buildGroup(
+      context,
       children: [
         Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -124,12 +126,36 @@ class PushNotificationSettingsSection extends ConsumerWidget {
         group,
         if (hosts.isNotEmpty)
           Padding(
-            padding: const EdgeInsetsDirectional.fromSTEB(4, 8, 4, 0),
+            padding: embedded
+                ? const EdgeInsetsDirectional.fromSTEB(16, 4, 16, 16)
+                : const EdgeInsetsDirectional.fromSTEB(4, 8, 4, 0),
             child: Text(
               'Choose alert types in each host’s settings.',
               style: supporting,
             ),
           ),
+      ],
+    );
+  }
+
+  Widget _buildGroup(BuildContext context, {required List<Widget> children}) {
+    if (!embedded) return SettingsGroupCard(children: children);
+
+    // The enclosing card sees the whole section as one child. Keep the same
+    // inset dividers between its rows without drawing another card.
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        for (final (index, row) in children.indexed) ...[
+          if (index > 0)
+            Divider(
+              height: 1,
+              thickness: 1,
+              indent: 16,
+              color: Theme.of(context).colorScheme.outlineVariant,
+            ),
+          row,
+        ],
       ],
     );
   }

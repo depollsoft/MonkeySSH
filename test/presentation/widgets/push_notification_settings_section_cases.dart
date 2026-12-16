@@ -93,6 +93,7 @@ Future<_FakeController> _pump(
   WidgetTester tester, {
   required bool available,
   SettingsControl? selection,
+  Widget section = const PushNotificationSettingsSection(),
   ThemeData? theme,
   double textScale = 1,
   PushNotificationState state = const PushNotificationState(
@@ -125,7 +126,7 @@ Future<_FakeController> _pump(
         ),
         home: Scaffold(
           body: selection == null
-              ? ListView(children: const [PushNotificationSettingsSection()])
+              ? ListView(children: [section])
               : SettingsSelection(
                   target: selection,
                   child: const NotificationsSettingsBody(),
@@ -210,6 +211,54 @@ void registerPresentationWidgetsPushNotificationSettingsSectionTests() {
       expect(icon.semanticLabel, 'Error');
     });
 
+    testWidgets(
+      'embedded push uses the caller’s card at compact width and large text',
+      (tester) async {
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = const Size(332, 762);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        addTearDown(tester.view.resetPhysicalSize);
+        final controller = await _pump(
+          tester,
+          available: true,
+          textScale: 1.4,
+          section: const SettingsSelection(
+            target: SettingsControl.sendTest,
+            child: Padding(
+              padding: EdgeInsets.all(16),
+              child: SettingsGroupCard(
+                children: [PushNotificationSettingsSection(embedded: true)],
+              ),
+            ),
+          ),
+          state: const PushNotificationState(
+            available: true,
+            loaded: true,
+            enabled: true,
+            registeredHostIds: {2},
+          ),
+        );
+        final tile = find.byKey(const ValueKey('push-settings-test'));
+        expect(
+          find.ancestor(of: tile, matching: find.byType(SettingsGroupCard)),
+          findsOneWidget,
+        );
+        expect(find.byType(SettingsSectionHeader), findsNothing);
+        expect(find.byType(Divider), findsNWidgets(3));
+        expect(Focus.of(tester.element(tile)).hasFocus, isTrue);
+        expect(controller.calls, isEmpty);
+        await tester.ensureVisible(tile);
+        await tester.pumpAndSettle();
+        expect(tile.hitTestable(), findsOneWidget);
+        await tester.tap(tile);
+        await tester.pumpAndSettle();
+        expect(controller.calls, ['test']);
+        expect(find.text('Via gpu-rig'), findsOneWidget);
+        expect(find.textContaining('accepted for delivery'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
     testWidgets('search moves from setup to the test without sending', (
       tester,
     ) async {
@@ -233,6 +282,12 @@ void registerPresentationWidgetsPushNotificationSettingsSectionTests() {
         findsOneWidget,
       );
       expect(find.text('background push'), findsOneWidget);
+      final note = find.text('Choose alert types in each host’s settings.');
+      expect(note, findsOneWidget);
+      expect(
+        find.ancestor(of: note, matching: find.byType(SettingsGroupCard)),
+        findsNothing,
+      );
     });
 
     testWidgets(
