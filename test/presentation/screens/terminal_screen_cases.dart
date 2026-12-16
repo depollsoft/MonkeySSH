@@ -18767,10 +18767,26 @@ void registerTerminalScreenTests({required int partIndex}) {
             reason: 'the native badge overlays the agent icon',
           );
           final nativeRow = find.byKey(const ValueKey('monkeymux-window-2'));
-          expect(
-            find.descendant(of: nativeRow, matching: find.text('working')),
-            findsOneWidget,
-          );
+          void expectRunningInBackground() {
+            expect(tester.widget<ListTile>(nativeRow).selected, isFalse);
+            expect(
+              find.descendant(of: nativeRow, matching: find.text('running')),
+              findsOneWidget,
+            );
+            expect(
+              find.descendant(
+                of: nativeRow,
+                matching: find.byIcon(Icons.play_arrow),
+              ),
+              findsOneWidget,
+            );
+            expect(
+              find.descendant(of: nativeRow, matching: find.text('working')),
+              findsNothing,
+            );
+          }
+
+          expectRunningInBackground();
           final nativeAgentIcon = tester.widget<AgentToolIcon>(
             find.byKey(const ValueKey('monkeymux-window-agent-icon-2')),
           );
@@ -18825,17 +18841,7 @@ void registerTerminalScreenTests({required int partIndex}) {
                 .value,
             isNull,
           );
-          expect(
-            find.descendant(of: nativeRow, matching: find.text('running')),
-            findsOneWidget,
-          );
-          expect(
-            find.descendant(
-              of: nativeRow,
-              matching: find.byIcon(Icons.play_arrow),
-            ),
-            findsOneWidget,
-          );
+          expectRunningInBackground();
 
           acpManager.emit(
             AcpSessionManagerState(
@@ -18844,6 +18850,11 @@ void registerTerminalScreenTests({required int partIndex}) {
           );
           await tester.pump();
           expect(find.byKey(expandedKey), findsNothing);
+          expect(
+            find.descendant(of: nativeRow, matching: find.text('idle')),
+            findsOneWidget,
+          );
+          expect(tester.widget<ListTile>(nativeRow).selected, isFalse);
 
           await tester.tap(
             find.descendant(
