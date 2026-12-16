@@ -21,7 +21,8 @@ import '../../domain/services/ssh_service.dart';
 import '../providers/entity_list_providers.dart';
 import '../providers/host_row_providers.dart';
 import '../providers/host_setup_checklist_providers.dart';
-import '../screens/settings/settings_components.dart' show SettingsGroupCard;
+import '../screens/settings/settings_components.dart';
+import '../screens/settings/settings_selection.dart';
 import 'connection_window_status.dart';
 import 'host_setup_checklist.dart';
 import 'push_notification_settings_section.dart';
@@ -35,8 +36,13 @@ class ConnectionAgentOnboarding extends ConsumerWidget {
     required this.session,
     required this.workspace,
     required this.entries,
+    this.secondaryAttachments = const {},
     super.key,
   });
+
+  /// Other connections grouped by Home under a shared window list. Only
+  /// its owner displays a suggestion.
+  final Set<int> secondaryAttachments;
 
   /// Live SSH connection behind the window list.
   final SshSession session;
@@ -56,16 +62,20 @@ class ConnectionAgentOnboarding extends ConsumerWidget {
         entries.isEmpty) {
       return const SizedBox.shrink();
     }
-    // The checklist and push each pick one connection per saved host. Avoid
-    // pointing at a workspace when either could use a different connection.
+    // Both flows pick a connection per saved host. Other attachments to
+    // the same workspace are safe, but a second workspace is ambiguous.
     final sessions = ref.read(activeSessionsProvider.notifier);
     final unambiguous = ref.watch(
-      activeSessionsProvider.select(
-        (states) =>
-            states[session.connectionId] == SshConnectionState.connected &&
-            sessions.getConnectionsForHost(hostId).singleOrNull ==
-                session.connectionId,
-      ),
+      activeSessionsProvider.select((states) {
+        final owners = sessions
+            .getConnectionsForHost(hostId)
+            .where(
+              (id) =>
+                  states.containsKey(id) && !secondaryAttachments.contains(id),
+            );
+        return states[session.connectionId] == SshConnectionState.connected &&
+            owners.singleOrNull == session.connectionId;
+      }),
     );
     if (!unambiguous) return const SizedBox.shrink();
     final host = ref.watch(
@@ -169,9 +179,7 @@ class _SetupSuggestion extends ConsumerWidget {
     }
     return _Suggestion(
       title: 'Set up agent chat',
-      detail:
-          'One native chat is free. Your agent keeps working in this '
-          'workspace if you disconnect.',
+      detail: 'One native chat is free. Your agent keeps working if you disconnect.',
       dismissLabel: 'Hide agent setup for this host',
       onDismiss: () =>
           ref.read(hostSetupPersistedStateProvider.notifier).dismiss(hostId),
@@ -215,9 +223,15 @@ class _AlertOffer extends AsyncNotifier<bool> {
 
   Future<void> dismiss() async {
     final settings = ref.read(settingsServiceProvider);
-    // Publish to every host immediately, even if this turn ends during the save.
+    // Keep the choice across a gap with no active turns until the next
+    // subscriber can safely read it from disk.
+    final keepAlive = ref.keepAlive();
     state = const AsyncData(false);
-    await settings.setBool(SettingKeys.agentAlertOfferDismissed, value: true);
+    try {
+      await settings.setBool(SettingKeys.agentAlertOfferDismissed, value: true);
+    } finally {
+      keepAlive.close();
+    }
   }
 }
 
@@ -236,7 +250,7 @@ String? agentAlertSuggestionDetail(HostNotificationPrefs prefs) {
   };
   if (when == null) return null;
   return 'Your agent keeps working when you close MonkeySSH. '
-      'Get notified when it $when.';
+      'Get alerts when it $when.';
 }
 
 class _AlertSuggestion extends ConsumerWidget {
@@ -278,8 +292,7 @@ class _AlertSuggestion extends ConsumerWidget {
   }
 }
 
-// Give the existing test action a visible Scaffold for its status and result.
-// A modal sheet would obscure the snack bars on the Connections page.
+// Use the same controls as Settings, with room for host choices and feedback.
 class _AlertSettings extends ConsumerWidget {
   const _AlertSettings();
 
@@ -299,7 +312,7 @@ class _AlertSettings extends ConsumerWidget {
             builder: (context, constraints) => Text(
               constraints.maxWidth < MediaQuery.textScalerOf(context).scale(224)
                   ? 'Alerts'
-                  : 'Background alerts',
+                  : 'Background Alerts',
             ),
           ),
         ),
@@ -310,17 +323,26 @@ class _AlertSettings extends ConsumerWidget {
           alignment: Alignment.topCenter,
           child: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 640),
-            child: ListView(
+            child: SettingsDetailList(
               padding: const EdgeInsets.all(FluttyTheme.spacingMd),
               children: [
-                Text(
-                  !available
-                      ? 'Background alerts aren’t available on this device.'
-                      : enabled
-                      ? 'Choose which hosts can send alerts to this device.'
-                      : 'Alerts apply to all eligible hosts on this device. You may need to allow notifications.',
-                  style: theme.textTheme.bodyMedium?.copyWith(
-                    color: theme.colorScheme.onSurfaceVariant,
+                const SettingsSectionHeader(
+                  title: 'on this device',
+                  topPadding: 0,
+                ),
+                Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: FluttyTheme.spacingXs,
+                  ),
+                  child: Text(
+                    !available
+                        ? 'Background alerts aren’t available on this device.'
+                        : enabled
+                        ? 'Choose which hosts can send alerts.'
+                        : 'Alerts apply to all eligible hosts. You may need to allow notifications.',
+                    style: theme.textTheme.bodyMedium?.copyWith(
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
                   ),
                 ),
                 if (available) ...[
@@ -356,21 +378,36 @@ class _Suggestion extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    return ListTile(
-      contentPadding: EdgeInsets.zero,
-      title: Text(
-        title,
-        style: theme.textTheme.labelLarge?.copyWith(
-          color: theme.colorScheme.primary,
+    return Column(
+      children: [
+        Divider(
+          height: 1,
+          thickness: 1,
+          indent: 12,
+          color: theme.colorScheme.outlineVariant,
         ),
-      ),
-      subtitle: Text(detail, style: theme.textTheme.bodySmall),
-      onTap: onOpen,
-      trailing: IconButton(
-        icon: const Icon(Icons.close, size: 18),
-        tooltip: dismissLabel,
-        onPressed: onDismiss,
-      ),
+        ListTile(
+          contentPadding: const EdgeInsetsDirectional.only(start: 12),
+          minVerticalPadding: FluttyTheme.spacingSm,
+          title: Text(
+            title,
+            style: FluttyTheme.itemTitle(theme, fontSize: 15, selected: true),
+          ),
+          subtitle: Text(
+            detail,
+            style: theme.textTheme.bodyMedium?.copyWith(
+              color: theme.colorScheme.onSurfaceVariant,
+            ),
+          ),
+          onTap: onOpen,
+          trailing: IconButton(
+            constraints: const BoxConstraints.tightFor(width: 48, height: 48),
+            icon: const Icon(Icons.close, size: 18),
+            tooltip: dismissLabel,
+            onPressed: onDismiss,
+          ),
+        ),
+      ],
     );
   }
 }

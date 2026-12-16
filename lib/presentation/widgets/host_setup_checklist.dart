@@ -34,10 +34,10 @@ import 'premium_access.dart';
 
 /// The next task, before a check or a successful sign-in confirms it.
 String _task(HostSetupStep step) => switch (step) {
-  HostSetupStep.keyLogin => 'Set up key login',
-  HostSetupStep.monkeyMux => 'Install MonkeyMux',
-  HostSetupStep.agents => 'Install a coding agent',
-  HostSetupStep.agentSignIn => 'Sign in to an agent',
+  HostSetupStep.keyLogin => 'set up key login',
+  HostSetupStep.monkeyMux => 'install MonkeyMux',
+  HostSetupStep.agents => 'install a coding agent',
+  HostSetupStep.agentSignIn => 'sign in to an agent',
 };
 
 String _hint(HostSetupStep step, {required bool connected}) => switch (step) {
@@ -204,10 +204,10 @@ class _HostSetupChecklistSheetState
     final failedCheck = next == null && !complete && checked;
     final isAgentStep = next == HostSetupStep.agents;
     final title = !widget.forAgentChat
-        ? 'Host Setup'
+        ? 'host setup'
         : next != null
         ? _task(next)
-        : 'Agent chat setup';
+        : 'agent chat setup';
     final failure = _error;
     final showError =
         failure != null &&
@@ -261,10 +261,21 @@ class _HostSetupChecklistSheetState
                       ),
                     ),
                     const SizedBox(height: FluttyTheme.spacingXs),
-                    Text(
-                      '${host.label} · $done of ${requiredSteps.length} done',
-                      style: FluttyTheme.monoStyle.copyWith(
-                        color: colorScheme.onSurfaceVariant,
+                    Text.rich(
+                      TextSpan(
+                        text: host.label,
+                        style: FluttyTheme.itemTitle(
+                          theme,
+                          background: colorScheme.surface,
+                        ),
+                        children: [
+                          TextSpan(
+                            text: ' · $done of ${requiredSteps.length} done',
+                            style: FluttyTheme.monoStyle.copyWith(
+                              color: colorScheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
                       ),
                     ),
                     const SizedBox(height: FluttyTheme.spacingMd),
@@ -315,7 +326,11 @@ class _HostSetupChecklistSheetState
                         ),
                     ],
                     if (widget.forAgentChat && hostUsesPasswordOnly(host)) ...[
-                      const Divider(height: FluttyTheme.spacingMd),
+                      Divider(
+                        height: FluttyTheme.spacingMd,
+                        thickness: 1,
+                        color: colorScheme.outlineVariant,
+                      ),
                       TextButton.icon(
                         onPressed: _running
                             ? null
@@ -493,7 +508,7 @@ class _StepTile extends StatelessWidget {
       HostSetupStep.agentSignIn => done ? 'Agent signed in' : 'Agent sign-in',
     };
     final (icon, label) = switch (status) {
-      HostSetupStepStatus.done => (Icons.check_circle, 'done'),
+      HostSetupStepStatus.done => (Icons.check_circle_outline, 'done'),
       HostSetupStepStatus.missing when isNext => (
         Icons.arrow_circle_right_outlined,
         'next',
@@ -530,9 +545,11 @@ class _StepTile extends StatelessWidget {
                 children: [
                   Text(
                     title,
-                    style: theme.textTheme.bodyLarge?.copyWith(
-                      color: isNext ? theme.colorScheme.onSurface : muted,
-                      fontWeight: isNext ? FontWeight.w600 : null,
+                    style: FluttyTheme.itemTitle(
+                      theme,
+                      background: theme.colorScheme.surface,
+                      fontSize: 15,
+                      selected: isNext,
                     ),
                   ),
                   if (isNext ||

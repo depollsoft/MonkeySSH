@@ -5,6 +5,7 @@ import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/domain/services/push/push_messaging_gateway.dart';
 import 'package:monkeyssh/domain/services/push/push_notification_service.dart';
 import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
+import 'package:monkeyssh/presentation/screens/settings/settings_selection.dart';
 import 'package:monkeyssh/presentation/widgets/push_notification_settings_section.dart';
 
 import '../helpers/test_fixtures.dart';
@@ -13,6 +14,7 @@ class _PanePush extends PushNotificationController {
   _PanePush({required this.enabled});
   final bool enabled;
   int testsSent = 0;
+  bool failNext = false;
 
   @override
   PushNotificationState build() => PushNotificationState(
@@ -25,6 +27,7 @@ class _PanePush extends PushNotificationController {
   @override
   Future<PushTestOutcome> sendTest() async {
     testsSent++;
+    if (failNext) throw StateError('sync failed');
     return PushTestOutcome.sent;
   }
 }
@@ -65,7 +68,10 @@ void main() {
                         child: SizedBox(
                           width: 340,
                           child: SingleChildScrollView(
-                            child: PushNotificationSettingsSection(),
+                            child: SettingsSelection(
+                              target: SettingsControl.sendTest,
+                              child: PushNotificationSettingsSection(),
+                            ),
                           ),
                         ),
                       ),
@@ -91,6 +97,21 @@ void main() {
             start(find.text('Notify me when the app is closed')),
             closeTo(16, 1),
           );
+          final highlighted = find.byKey(
+            const ValueKey(SettingsControl.sendTest),
+          );
+          expect(
+            find.descendant(
+              of: highlighted,
+              matching: find.byKey(
+                ValueKey(
+                  enabled ? 'push-settings-test' : 'push-settings-enabled',
+                ),
+              ),
+            ),
+            findsOneWidget,
+          );
+          expect(controller.testsSent, 0);
           if (enabled) {
             expect(start(find.text('build-box')), closeTo(16, 1));
             final test = find.byKey(const ValueKey('push-settings-test'));
@@ -101,12 +122,26 @@ void main() {
             await tester.tap(test);
             await tester.pumpAndSettle();
             expect(controller.testsSent, 1);
+            await tester.pump(const Duration(seconds: 6));
+            Finder result(PushTestOutcome outcome) => find.descendant(
+              of: test,
+              matching: find.text(pushTestOutcomeMessage(outcome)),
+            );
+            expect(result(PushTestOutcome.sent), findsOneWidget);
+            controller.failNext = true;
+            await tester.ensureVisible(test);
+            await tester.pumpAndSettle();
+            await tester.tap(test);
+            await tester.pumpAndSettle();
+            expect(result(PushTestOutcome.failed), findsOneWidget);
+            expect(result(PushTestOutcome.sent), findsNothing);
+            expect(tester.widget<ListTile>(test).enabled, isTrue);
           } else {
             expect(
               start(find.textContaining('Allow them in system settings')),
               closeTo(16, 1),
             );
-            expect(find.bySemanticsLabel('Error'), findsOneWidget);
+            expect(find.bySemanticsLabel(RegExp('Error')), findsOneWidget);
             expect(controller.testsSent, 0);
           }
           expect(tester.takeException(), isNull);

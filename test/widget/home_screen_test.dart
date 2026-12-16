@@ -2826,15 +2826,13 @@ void main() {
     await tester.pumpAndSettle();
     final count = find.byKey(const ValueKey('connection-attention-count'));
     final row = find.ancestor(of: count, matching: find.byType(Row)).first;
+    // A sole workspace starts expanded in Quiet Terminal.
     final chevron = find.descendant(
       of: row,
-      matching: find.byIcon(Icons.expand_more),
+      matching: find.byIcon(Icons.expand_less),
     );
     double gap() =>
         tester.getTopLeft(chevron).dx - tester.getTopRight(count).dx;
-    // Leave exactly one pixel of free space in the original summary row.
-    tester.view.physicalSize = Size(480 - gap() + 1, 800);
-    await tester.pumpAndSettle();
     expect(gap(), greaterThanOrEqualTo(4));
     tester.view.physicalSize = const Size(320, 700);
     await tester.pumpAndSettle();

@@ -320,17 +320,19 @@ void main() {
       await pump(tester);
       expect(setup, findsOneWidget);
       expect(probes, 0);
+      final dismiss = findTooltip('Hide agent setup for this host');
+      expect(tester.getSize(dismiss).shortestSide, greaterThanOrEqualTo(48));
       await tester.tap(setup);
       await tester.pumpAndSettle();
       expect(probes, 1);
-      expect(find.text('Install a coding agent'), findsOneWidget);
+      expect(find.text('install a coding agent'), findsOneWidget);
       expect(find.text('Set up SSH key (optional)'), findsOneWidget);
       expect(find.text('Open Agent Management (Pro)'), findsOneWidget);
       installed = true;
       await tester.tap(find.text('Check again'));
       await tester.pumpAndSettle();
       expect(probes, 2);
-      expect(find.text('Sign in to an agent'), findsOneWidget);
+      expect(find.text('sign in to an agent'), findsOneWidget);
       expect(
         find.text(
           'You’re connected over SSH. Start a chat and sign in to the agent if prompted.',
@@ -363,7 +365,7 @@ void main() {
       expect(find.text('chat 1 bridge-1'), findsOneWidget);
       await tester.binding.handlePopRoute();
       await tester.pumpAndSettle();
-      expect(find.text('Host Setup'), findsNothing);
+      expect(find.text('host setup'), findsNothing);
       expect(setup, findsNothing);
       await pump(tester);
       expect(setup, findsNothing);
@@ -613,7 +615,12 @@ void main() {
       await tester.tap(test);
       await tester.pumpAndSettle();
       expect(
-        find.textContaining('too old for push').hitTestable(),
+        find
+            .descendant(
+              of: test,
+              matching: find.textContaining('too old for push'),
+            )
+            .hitTestable(),
         findsOneWidget,
       );
       await tester.binding.handlePopRoute();
@@ -777,6 +784,26 @@ void main() {
         permissionCalls.map((call) => call.method),
         everyElement('canOfferNotifications'),
       );
+      expect(push.calls, 0);
+    },
+  );
+
+  testWidgets(
+    'dismissal survives the only workspace going idle during a slow save',
+    (tester) async {
+      final slow = _SlowSettings(db);
+      settings = slow;
+      show(_working);
+      await pump(tester);
+      await tester.tap(findTooltip('Hide background alert suggestion'));
+      show(_native, fakeAcpSession());
+      await tester.pumpAndSettle();
+      await tester.pump();
+      show(_working);
+      await tester.pumpAndSettle();
+      expect(alerts, findsNothing);
+      slow.save.complete();
+      await tester.pumpAndSettle();
       expect(push.calls, 0);
     },
   );

@@ -9,6 +9,7 @@ import '../../data/database/database.dart';
 import '../../domain/services/push/push_messaging_gateway.dart';
 import '../../domain/services/push/push_notification_service.dart';
 import '../providers/entity_list_providers.dart';
+import '../screens/settings/settings_components.dart';
 import '../screens/settings/settings_selection.dart';
 
 /// Settings for closed-app agent notifications.
@@ -64,28 +65,9 @@ class PushNotificationSettingsSection extends ConsumerWidget {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         if (!embedded)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 28, 16, 8),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  'push',
-                  style: FluttyTheme.displayMono(
-                    fontSize: 13,
-                    color: theme.colorScheme.onSurface,
-                    letterSpacing: 0,
-                  ),
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  'Agent alerts while MonkeySSH is closed',
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: theme.colorScheme.onSurfaceVariant,
-                  ),
-                ),
-              ],
-            ),
+          const Padding(
+            padding: EdgeInsetsDirectional.only(start: 12),
+            child: SettingsSectionHeader(title: 'push'),
           ),
         SwitchListTile(
           key: const ValueKey('push-settings-enabled'),
@@ -113,14 +95,14 @@ class PushNotificationSettingsSection extends ConsumerWidget {
         if (state.failure case final failure? when !state.enabled)
           _FailureNote(failure: failure, compact: compact),
         if (state.enabled) ...[
-          if (embedded)
-            Divider(
-              height: 1,
-              thickness: 1,
-              indent: 16,
-              color: theme.colorScheme.outlineVariant,
-            ),
-          for (final host in hosts)
+          for (final host in hosts) ...[
+            if (embedded)
+              Divider(
+                height: 1,
+                thickness: 1,
+                indent: hostInset,
+                color: theme.colorScheme.outlineVariant,
+              ),
             SwitchListTile(
               key: ValueKey('push-settings-host-${host.id}'),
               contentPadding: EdgeInsetsDirectional.only(
@@ -131,11 +113,12 @@ class PushNotificationSettingsSection extends ConsumerWidget {
                 host.label,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: FluttyTheme.displayMono(
+                style: FluttyTheme.itemTitle(
+                  theme,
                   fontSize: 15,
-                  fontWeight: FontWeight.w500,
-                  letterSpacing: 0,
-                  color: theme.colorScheme.onSurface,
+                  background: embedded
+                      ? theme.colorScheme.surfaceContainerHighest
+                      : null,
                 ),
               ),
               subtitle: Text(pushHostStatus(state, host.id)),
@@ -146,12 +129,12 @@ class PushNotificationSettingsSection extends ConsumerWidget {
                       controller.setHostEnabled(host.id, enabled: value),
                     ),
             ),
+          ],
           if (hosts.isNotEmpty)
             Padding(
               padding: EdgeInsetsDirectional.fromSTEB(hostInset, 4, 16, 8),
               child: Text(
-                "Each host's own settings choose which notifications it "
-                'sends.',
+                'Choose which events to receive in each host’s settings.',
                 style: theme.textTheme.bodySmall?.copyWith(
                   color: theme.colorScheme.onSurfaceVariant,
                 ),
@@ -204,22 +187,23 @@ class _SendTestTile extends StatefulWidget {
 
 class _SendTestTileState extends State<_SendTestTile> {
   bool _sending = false;
+  PushTestOutcome? _outcome;
 
   Future<void> _send() async {
+    if (_sending) return;
     setState(() => _sending = true);
-    final messenger = ScaffoldMessenger.of(context)
-      ..showSnackBar(
-        const SnackBar(content: Text('Sending test notification…')),
-      );
-    final PushTestOutcome outcome;
+    PushTestOutcome outcome;
     try {
       outcome = await widget.controller.sendTest();
-    } finally {
-      if (mounted) setState(() => _sending = false);
+    } on Object {
+      // Sync can fail before a host is selected. Keep the action retryable.
+      outcome = PushTestOutcome.failed;
     }
-    messenger
-      ..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(content: Text(pushTestOutcomeMessage(outcome))));
+    if (!mounted) return;
+    setState(() {
+      _sending = false;
+      _outcome = outcome;
+    });
   }
 
   @override
@@ -230,10 +214,15 @@ class _SendTestTileState extends State<_SendTestTile> {
     ),
     leading: widget.compact ? null : const Icon(Icons.send_outlined),
     title: const Text('Send test notification'),
-    subtitle: Text(
-      _sending
-          ? 'Sending…'
-          : 'Goes through a connected host and back to this device',
+    subtitle: Semantics(
+      liveRegion: true,
+      child: Text(
+        _sending
+            ? 'Sending…'
+            : _outcome == null
+            ? 'Goes through a connected host and back to this device'
+            : pushTestOutcomeMessage(_outcome!),
+      ),
     ),
     enabled: widget.enabled && !_sending,
     onTap: () => unawaited(_send()),
@@ -308,27 +297,36 @@ class _FailureNote extends StatelessWidget {
       color: theme.colorScheme.error,
       semanticLabel: 'Error',
     );
-    return Padding(
-      padding: EdgeInsetsDirectional.fromSTEB(
-        compact ? FluttyTheme.spacingMd : 72,
-        0,
-        16,
-        12,
-      ),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          if (!compact) ...[icon, const SizedBox(width: FluttyTheme.spacingSm)],
-          Expanded(
-            child: Text(
-              pushSetupFailureMessage(failure),
-              style: theme.textTheme.bodySmall?.copyWith(
-                color: theme.colorScheme.onSurface,
+    return Semantics(
+      liveRegion: true,
+      child: Padding(
+        padding: EdgeInsetsDirectional.fromSTEB(
+          compact ? FluttyTheme.spacingMd : 72,
+          0,
+          16,
+          12,
+        ),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (!compact) ...[
+              icon,
+              const SizedBox(width: FluttyTheme.spacingSm),
+            ],
+            Expanded(
+              child: Text(
+                pushSetupFailureMessage(failure),
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: theme.colorScheme.onSurface,
+                ),
               ),
             ),
-          ),
-          if (compact) ...[const SizedBox(width: FluttyTheme.spacingSm), icon],
-        ],
+            if (compact) ...[
+              const SizedBox(width: FluttyTheme.spacingSm),
+              icon,
+            ],
+          ],
+        ),
       ),
     );
   }

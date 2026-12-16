@@ -2171,7 +2171,7 @@ class _ConnectionsPanel extends ConsumerWidget {
                         key: ValueKey(connectionId),
                         connectionId: connectionId,
                         singleConnection: connectionIds.length == 1,
-                        showWindowList: !secondary.contains(connectionId),
+                        secondaryAttachments: secondary,
                         showWindows:
                             connectionIds.length - secondary.length == 1 ||
                             (connectionIds.length - secondary.length == 2 &&
@@ -2193,13 +2193,13 @@ class _ConnectionRow extends ConsumerWidget {
   const _ConnectionRow({
     required this.connectionId,
     required this.showWindows,
-    required this.showWindowList,
+    required this.secondaryAttachments,
     required this.singleConnection,
     this.host,
     super.key,
   });
   final bool showWindows;
-  final bool showWindowList;
+  final Set<int> secondaryAttachments;
   final bool singleConnection;
 
   final int connectionId;
@@ -2405,10 +2405,12 @@ class _ConnectionRow extends ConsumerWidget {
                     ),
                   ),
                 ),
-                if (showWindowList && state == SshConnectionState.connected)
+                if (!secondaryAttachments.contains(connectionId) &&
+                    state == SshConnectionState.connected)
                   _TmuxConnectionBadge(
                     key: ValueKey('tmux-badge-$connectionId'),
                     initiallyExpanded: showWindows,
+                    secondaryAttachments: secondaryAttachments,
                     connectionId: connectionId,
                     preferredSessionName:
                         connection.remoteMuxSessionName ??
@@ -3335,6 +3337,7 @@ class _SnippetRow extends ConsumerWidget {
 /// Lists the windows of the active tmux session or MonkeyMux workspace.
 class _TmuxConnectionBadge extends ConsumerStatefulWidget {
   const _TmuxConnectionBadge({
+    required this.secondaryAttachments,
     required this.initiallyExpanded,
     required this.connectionId,
     required this.configuredMuxBackend,
@@ -3344,6 +3347,7 @@ class _TmuxConnectionBadge extends ConsumerStatefulWidget {
     super.key,
   });
 
+  final Set<int> secondaryAttachments;
   final bool initiallyExpanded;
   final int connectionId;
   final RemoteMuxBackend configuredMuxBackend;
@@ -4122,6 +4126,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
               activeSession != null &&
               _badge.sessionName != null)
             ConnectionAgentOnboarding(
+              secondaryAttachments: widget.secondaryAttachments,
               session: activeSession,
               workspace: _badge.sessionName!,
               entries: entries,

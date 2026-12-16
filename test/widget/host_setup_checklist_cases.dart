@@ -217,7 +217,7 @@ void registerWidgetHostSetupChecklistTests() {
         child: const HostSetupChecklistSheet(hostId: 3),
       );
 
-      expect(find.text('Host Setup'), findsOneWidget);
+      expect(find.text('host setup'), findsOneWidget);
       expect(find.text('gpu-box · 0 of 4 done'), findsOneWidget);
       expect(find.text('Set Up Key Login'), findsOneWidget);
       expect(find.bySemanticsLabel('Key login: next'), findsOneWidget);
@@ -668,7 +668,7 @@ void registerWidgetHostSetupChecklistTests() {
             child: HostSetupChecklistSheet(hostId: 3, forAgentChat: true),
           ),
         );
-        expect(find.text('Sign in to an agent'), findsOneWidget);
+        expect(find.text('sign in to an agent'), findsOneWidget);
         expect(find.text('gpu-box · 2 of 3 done'), findsOneWidget);
         final start = find.text('Start Agent Chat');
         expect(start.hitTestable(), findsOneWidget);
