@@ -54,6 +54,22 @@ internal fun shareMetadata(lookup: () -> String?): String? = try {
     null
 }
 
+// A generic content provider type must not erase a video SEND type.
+// In particular, extensionless EBML can otherwise be mistaken for audio.
+internal fun shareMimeType(provider: String?, intent: String?): String {
+    val supplied = intent?.trim()?.takeIf { it.isNotEmpty() }
+    val resolved = provider?.trim()?.takeIf { it.isNotEmpty() }
+    val generic = resolved?.substringBefore(';')?.trim()?.lowercase() in
+        setOf("application/octet-stream", "*/*", "application/*")
+    val type = when {
+        resolved?.startsWith("video/", ignoreCase = true) == true -> resolved
+        supplied?.startsWith("video/", ignoreCase = true) == true -> supplied
+        generic -> supplied ?: resolved
+        else -> resolved ?: supplied
+    }
+    return type?.take(127).orEmpty()
+}
+
 internal fun shareFileName(label: String?): String =
     label?.trim()?.replace(':', '_')?.takeIf {
         it.isNotEmpty() && it.length <= 255 && it.toByteArray().size <= 255
@@ -218,7 +234,7 @@ internal class IncomingShares(private val context: Context) {
             }
             signal.throwIfCanceled()
             share["name"] = shareFileName(name)
-            share["mime"] = (shareMetadata { resolver.getType(uri) } ?: type)?.take(127) ?: ""
+            share["mime"] = shareMimeType(shareMetadata { resolver.getType(uri) }, type)
             signal.throwIfCanceled()
             val descriptor = requireNotNull(resolver.openAssetFileDescriptor(uri, "r", signal))
             share["bytes"] = descriptor.use {

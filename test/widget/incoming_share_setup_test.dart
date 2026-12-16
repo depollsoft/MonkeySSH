@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:monkeyssh/app/host_key_prompt.dart';
 import 'package:monkeyssh/app/incoming_share_bridge.dart';
 import 'package:monkeyssh/app/router.dart';
 import 'package:monkeyssh/app/routes.dart';
@@ -20,6 +21,7 @@ import 'package:monkeyssh/domain/models/acp_recent_session.dart';
 import 'package:monkeyssh/domain/services/acp_concurrency_policy.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/auth_service.dart';
+import 'package:monkeyssh/domain/services/host_key_verification.dart';
 import 'package:monkeyssh/domain/services/monetization_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
@@ -76,6 +78,7 @@ class _Hosts extends FakeHostRepository {
 class _DelayedConnection extends ActiveSessionsNotifier {
   final result = Completer<SshConnectionResult>();
   final holds = <int>[];
+  SshConnectionCancellationToken? token;
 
   @override
   void holdAutomaticForwardingUntilStarted(int hostId) => holds.add(hostId);
@@ -84,11 +87,15 @@ class _DelayedConnection extends ActiveSessionsNotifier {
   Map<int, SshConnectionState> build() => {};
 
   @override
-  Future<SshConnectionResult> connect(
+  Future<SshConnectionResult> connectWithCancellation(
     int hostId, {
+    required SshConnectionCancellationToken cancellationToken,
     bool forceNew = false,
     bool useHostThemeOverrides = true,
-  }) => result.future;
+  }) {
+    token = cancellationToken;
+    return result.future;
+  }
 }
 
 class _Flow {
@@ -105,10 +112,14 @@ class _Flow {
   Future<void> pump(
     WidgetTester tester, {
     _DelayedConnection? connection,
+    List<Host>? savedHosts,
     AcpPromptCapabilities prompt = const AcpPromptCapabilities(image: true),
   }) async {
     final fixture = HostEditFixture(host: testHost());
-    hosts = _Hosts(fixture, [if (withHost) testHost(id: 2, label: 'Orchard')]);
+    hosts = _Hosts(
+      fixture,
+      savedHosts ?? [if (withHost) testHost(id: 2, label: 'Orchard')],
+    );
     // A failed navigation assertion can leave a covered route's stream
     // paused until the widget binding tears it down.
     addTearDown(() {
@@ -390,72 +401,110 @@ void main() {
     },
   );
 
-  testWidgets(
-    'locked share removes connection progress and late success preserves the fresh picker',
-    (tester) async {
-      final connection = _DelayedConnection();
-      final flow = _Flow(withHost: true)..items.add(_photo());
-      await flow.pump(tester, connection: connection);
-      final picker = find.byType(IncomingSharePicker);
-      final register = tester
-          .widget<IncomingSharePicker>(picker)
-          .onSessionSheet;
-      SshConnectionResult? result;
-      var allowConnection = false;
-      final form = showAcpLaunchSheet<void>(
-        tester.element(picker),
-        register: (route) =>
-            (allowConnection || route is! DialogRoute<void>) && register(route),
-        builder: (_) => Consumer(
-          builder: (context, ref, _) => TextButton(
-            onPressed: () async {
-              result = await connectToHostWithProgressDialog(
-                context,
-                ref,
-                flow.hosts.hosts.single,
-              );
-            },
-            child: const Text('Start connection'),
+  for (final expires in [false, true]) {
+    testWidgets(
+      'share ${expires ? "expiry" : "lock"} cancels trust and preserves the fresh picker after late success',
+      (tester) async {
+        final connection = _DelayedConnection();
+        final flow = _Flow(withHost: true)
+          ..items.add({..._photo(), 'remainingMs': 15000});
+        await flow.pump(tester, connection: connection);
+        final picker = find.byType(IncomingSharePicker);
+        final register = tester
+            .widget<IncomingSharePicker>(picker)
+            .onSessionSheet;
+        SshConnectionResult? result;
+        var allowConnection = false;
+        final form = showAcpLaunchSheet<void>(
+          tester.element(picker),
+          register: (route, {onRevoke}) =>
+              (allowConnection || route is! DialogRoute<void>) &&
+              register(route, onRevoke: onRevoke),
+          builder: (_) => Consumer(
+            builder: (context, ref, _) => TextButton(
+              onPressed: () async {
+                result = await connectToHostWithProgressDialog(
+                  context,
+                  ref,
+                  flow.hosts.hosts.single,
+                );
+              },
+              child: const Text('Start connection'),
+            ),
           ),
-        ),
-      );
-      await _transition(tester);
-      await tester.tap(find.text('Start connection'));
-      await _transition(tester);
-      expect(result?.cancelled, isTrue);
-      expect(connection.holds, isEmpty);
-      expect(find.byType(AlertDialog), findsNothing);
-      result = null;
-      allowConnection = true;
-      await tester.tap(find.text('Start connection'));
-      await _transition(tester);
-      expect(result, isNull);
-      expect(connection.holds, [flow.hosts.hosts.single.id]);
-      expect(find.text('Connecting to Orchard'), findsOneWidget);
-      flow.auth.lockForAutoLock();
-      await _transition(tester);
-      expect(find.byType(AlertDialog), findsNothing);
-      expect(find.text('Start connection'), findsNothing);
-      expect(picker, findsNothing);
-      expect(appNavigatorKey.currentState!.canPop(), isFalse);
-      await form;
-      flow.auth.unlock();
-      await _transition(tester);
-      expect(picker, findsOneWidget);
-      connection.result.complete(
-        const SshConnectionResult(success: true, connectionId: 7),
-      );
-      await _transition(tester);
-      expect(result?.cancelled, isTrue);
-      expect(picker, findsOneWidget);
-      expect(find.text('Orchard.png'), findsOneWidget);
-      expect(flow.pulls, 1);
-      await tester.tap(find.text('Discard'));
-      await _transition(tester);
-      expect(picker, findsNothing);
-      await tester.pumpWidget(const SizedBox.shrink());
-    },
-  );
+        );
+        await _transition(tester);
+        await tester.tap(find.text('Start connection'));
+        await _transition(tester);
+        expect(result?.cancelled, isTrue);
+        expect(connection.holds, isEmpty);
+        expect(find.byType(AlertDialog), findsNothing);
+        result = null;
+        allowConnection = true;
+        await tester.tap(find.text('Start connection'));
+        await _transition(tester);
+        expect(result, isNull);
+        expect(connection.holds, [flow.hosts.hosts.single.id]);
+        expect(find.text('Connecting to Orchard'), findsOneWidget);
+        expect(connection.token?.isCancelled, isFalse);
+        final decision = createHostKeyPromptHandler()(
+          HostKeyVerificationRequest(
+            presentedHostKey: VerifiedHostKey(
+              hostname: 'orchard.example.org',
+              port: 22,
+              keyType: 'ssh-ed25519',
+              hostKeyBytes: Uint8List(32),
+            ),
+            existingKnownHost: null,
+            cancellation: connection.token!.cancelled,
+          ),
+        );
+        await _transition(tester);
+        expect(find.text('Verify host identity'), findsOneWidget);
+        if (expires) {
+          await tester.pump(const Duration(seconds: 16));
+        } else {
+          flow.auth.lockForAutoLock();
+        }
+        expect(connection.token?.isCancelled, isTrue);
+        await _transition(tester);
+        expect(find.byType(AlertDialog), findsNothing);
+        expect(await decision, HostKeyTrustDecision.reject);
+        expect(find.text('Start connection'), findsNothing);
+        expect(picker, findsNothing);
+        expect(appNavigatorKey.currentState!.canPop(), isFalse);
+        await form;
+        if (expires) {
+          flow.items.add({'text': 'Another share'});
+          tester.binding.handleAppLifecycleStateChanged(
+            AppLifecycleState.inactive,
+          );
+          tester.binding.handleAppLifecycleStateChanged(
+            AppLifecycleState.resumed,
+          );
+        } else {
+          flow.auth.unlock();
+        }
+        await _transition(tester);
+        expect(picker, findsOneWidget);
+        connection.result.complete(
+          const SshConnectionResult(success: true, connectionId: 7),
+        );
+        await _transition(tester);
+        expect(result?.cancelled, isTrue);
+        expect(picker, findsOneWidget);
+        expect(
+          find.text(expires ? 'Another share' : 'Orchard.png'),
+          findsOneWidget,
+        );
+        expect(flow.pulls, expires ? 3 : 1);
+        await tester.tap(find.text('Discard'));
+        await _transition(tester);
+        expect(picker, findsNothing);
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+  }
 
   testWidgets(
     'share expiry removes owned launch choices only, even before build',
@@ -506,6 +555,47 @@ void main() {
         ),
         isFalse,
       );
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'duplicate host labels show endpoints and distinguish matching recent sessions',
+    (tester) async {
+      final flow = _Flow(
+        recents: [
+          for (final id in [2, 3, 4])
+            AcpRecentSessionRef(
+              hostId: id,
+              providerId: 'builtin:copilot-cli',
+              bridgeId: 'old-$id',
+              acpSessionId: 'session-$id',
+              title: 'Review checkout',
+              createdAt: DateTime(2026),
+              lastActivityAt: DateTime(2026, 12, 13, 9, 40),
+            ),
+        ],
+      )..items.add(_photo());
+      await flow.pump(
+        tester,
+        savedHosts: [
+          for (final id in [2, 3, 4])
+            testHost(
+              id: id,
+              label: 'Orchard',
+              username: 'demo',
+              hostname: id == 2 ? 'build.example.org' : 'stage.example.org',
+            ),
+        ],
+      );
+      expect(find.text('build.example.org'), findsNWidgets(2));
+      expect(find.text('stage.example.org'), findsNWidgets(2));
+      final times = tester
+          .widgetList<Text>(find.textContaining('Recent · '))
+          .map((t) => t.data!)
+          .toSet();
+      expect(times, hasLength(3));
+      expect(times.where((line) => line.contains('#')), hasLength(2));
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );

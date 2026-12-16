@@ -91,7 +91,7 @@ final class IncomingShare {
         attachment?.name ??
         linkHost ??
         (RegExp(
-              r'https?:|(?:^|\s)[a-z][a-z0-9+.\-]*:',
+              r'https?:|(?:^|[^a-z0-9+.\-])[a-z][a-z0-9+.\-]*:',
               caseSensitive: false,
             ).hasMatch(text)
             ? 'Shared link'

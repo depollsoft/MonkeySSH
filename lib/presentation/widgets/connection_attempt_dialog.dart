@@ -25,14 +25,15 @@ Future<SshConnectionResult> connectToHostWithProgressDialog(
     MonetizationFeature.hostSpecificThemes,
   );
   final register = AcpLaunchScope.maybeOf(context);
+  final token = register == null ? null : SshConnectionCancellationToken();
   final dialog = DialogRoute<void>(
     context: context,
     themes: InheritedTheme.capture(from: context, to: navigator.context),
     barrierDismissible: false,
-    builder: (_) => _ConnectionAttemptDialog(host: host),
+    builder: (_) => _ConnectionAttemptDialog(host: host, token: token),
   );
 
-  if (register?.call(dialog) == false) {
+  if (register?.call(dialog, onRevoke: token?.cancel) == false) {
     return const SshConnectionResult.userCancelled();
   }
   final dialogFuture = navigator.push(dialog);
@@ -41,16 +42,23 @@ Future<SshConnectionResult> connectToHostWithProgressDialog(
   try {
     // Do not create a host-wide hold for a rejected share prompt or a
     // reused connection. The connection attempt owns its normal cleanup.
-    if (register != null) {
+    if (token != null) {
       sessionsNotifier.holdAutomaticForwardingUntilStarted(host.id);
+      result = await sessionsNotifier.connectWithCancellation(
+        host.id,
+        cancellationToken: token,
+        forceNew: forceNew,
+        useHostThemeOverrides: useHostThemeOverrides,
+      );
+    } else {
+      result = await sessionsNotifier.connect(
+        host.id,
+        forceNew: forceNew,
+        useHostThemeOverrides: useHostThemeOverrides,
+      );
     }
-    result = await sessionsNotifier.connect(
-      host.id,
-      forceNew: forceNew,
-      useHostThemeOverrides: useHostThemeOverrides,
-    );
   } catch (error, stackTrace) {
-    if (register != null && !dialog.isActive) {
+    if (token != null && (token.isCancelled || !dialog.isActive)) {
       return const SshConnectionResult.userCancelled();
     }
     // Everything caught here comes from connect, so raw transport failures
@@ -86,7 +94,7 @@ Future<SshConnectionResult> connectToHostWithProgressDialog(
       result.cancelled || (result.success && result.connectionId != null);
   // The route can be revoked on lock or expiry while SSH is connecting.
   // Never dismiss a later picker or clear its new connection attempt.
-  if (register != null && !dialog.isActive) {
+  if (token != null && (token.isCancelled || !dialog.isActive)) {
     return const SshConnectionResult.userCancelled();
   }
   if (closesDialog && navigator.mounted && dialog.isActive) {
@@ -103,9 +111,10 @@ Future<SshConnectionResult> connectToHostWithProgressDialog(
 }
 
 class _ConnectionAttemptDialog extends ConsumerWidget {
-  const _ConnectionAttemptDialog({required this.host});
+  const _ConnectionAttemptDialog({required this.host, this.token});
 
   final Host host;
+  final SshConnectionCancellationToken? token;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -121,6 +130,17 @@ class _ConnectionAttemptDialog extends ConsumerWidget {
     final wasCancelled = attempt?.cancelled ?? false;
     final isCancelling = attempt?.isCancelling ?? false;
     final canCancel = !canClose && !isCancelling;
+    void cancel() {
+      if (token != null) {
+        token!.cancel();
+        if (ModalRoute.isCurrentOf(context) == true) {
+          Navigator.of(context).pop();
+        }
+      } else {
+        sessionsNotifier.cancelConnectionAttempt(host.id);
+      }
+    }
+
     final title = switch (true) {
       _ when wasCancelled => 'Connection cancelled',
       _ when isCancelling => 'Cancelling connection',
@@ -134,7 +154,7 @@ class _ConnectionAttemptDialog extends ConsumerWidget {
         if (didPop || !canCancel) {
           return;
         }
-        sessionsNotifier.cancelConnectionAttempt(host.id);
+        cancel();
       },
       child: AlertDialog(
         title: Text(title),
@@ -217,9 +237,7 @@ class _ConnectionAttemptDialog extends ConsumerWidget {
             )
           else
             TextButton(
-              onPressed: canCancel
-                  ? () => sessionsNotifier.cancelConnectionAttempt(host.id)
-                  : null,
+              onPressed: canCancel ? cancel : null,
               child: Text(isCancelling ? 'Cancelling…' : 'Cancel'),
             ),
         ],

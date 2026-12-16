@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
@@ -8,12 +10,24 @@ Future<HostKeyTrustDecision> showHostKeyTrustDialog({
   required BuildContext context,
   required HostKeyVerificationRequest request,
 }) async {
-  final decision = await showDialog<HostKeyTrustDecision>(
+  final navigator = Navigator.of(context, rootNavigator: true);
+  final dialog = DialogRoute<HostKeyTrustDecision>(
     context: context,
+    themes: InheritedTheme.capture(from: context, to: navigator.context),
     barrierDismissible: false,
     builder: (context) => _HostKeyTrustDialog(request: request),
   );
-  return decision ?? HostKeyTrustDecision.reject;
+  final cancellation = request.cancellation;
+  if (cancellation != null) {
+    unawaited(
+      cancellation.then((_) {
+        if (navigator.mounted && dialog.isActive) {
+          navigator.removeRoute(dialog, HostKeyTrustDecision.reject);
+        }
+      }),
+    );
+  }
+  return await navigator.push(dialog) ?? HostKeyTrustDecision.reject;
 }
 
 class _HostKeyTrustDialog extends StatelessWidget {

@@ -2,6 +2,12 @@ import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
 
+/// Optional work to cancel synchronously when a share loses authorization.
+typedef ShareRouteRegistration = bool Function(
+  ModalRoute<Object?> route, {
+  VoidCallback? onRevoke,
+});
+
 /// A launch started by a share owns only the routes it registered.
 /// Ordinary session launches use the normal app navigation helpers.
 class AcpLaunchScope extends InheritedWidget {
@@ -13,10 +19,10 @@ class AcpLaunchScope extends InheritedWidget {
   });
 
   /// Returns false once the launch has expired or lost authorization.
-  final bool Function(ModalRoute<Object?>) register;
+  final ShareRouteRegistration register;
 
   /// Looks up the initiating share, if any, without watching unrelated routes.
-  static bool Function(ModalRoute<Object?>)? maybeOf(BuildContext context) =>
+  static ShareRouteRegistration? maybeOf(BuildContext context) =>
       context.getInheritedWidgetOfExactType<AcpLaunchScope>()?.register;
 
   /// Completes a delayed result without popping an intervening picker.
@@ -61,7 +67,7 @@ Future<T?> showAcpLaunchDialog<T>({
 Future<T?> showAcpLaunchSheet<T>(
   BuildContext context, {
   required WidgetBuilder builder,
-  bool Function(ModalRoute<Object?>)? register,
+  ShareRouteRegistration? register,
   Future<void>? cancellation,
 }) {
   final owner = register ?? AcpLaunchScope.maybeOf(context);

@@ -61,7 +61,7 @@ Future<void> _pumpPicker(
                   }),
                   expiresAt: DateTime(2026, 12, 13, 10, 37),
                   onAddHost: () {},
-                  onSessionSheet: (_) => true,
+                  onSessionSheet: (_, {onRevoke}) => true,
                 ),
               ),
             ),

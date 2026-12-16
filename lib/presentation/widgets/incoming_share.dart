@@ -118,8 +118,12 @@ class ShareEndpoint extends StatelessWidget {
     required this.username,
     required this.hostname,
     this.portNumber,
+    this.style,
     super.key,
   });
+
+  /// Match the containing row’s foreground and font size.
+  final TextStyle? style;
 
   /// SSH login name.
   final String username;
@@ -141,9 +145,11 @@ class ShareEndpoint extends StatelessWidget {
       textDirection: TextDirection.ltr,
       excludeSemantics: true,
       child: DefaultTextStyle(
-        style: FluttyTheme.monoStyle.copyWith(
-          color: Theme.of(context).colorScheme.onSurfaceVariant,
-        ),
+        style:
+            style ??
+            FluttyTheme.monoStyle.copyWith(
+              color: Theme.of(context).colorScheme.onSurfaceVariant,
+            ),
         child: Wrap(
           textDirection: TextDirection.ltr,
           alignment: Directionality.of(context) == TextDirection.rtl

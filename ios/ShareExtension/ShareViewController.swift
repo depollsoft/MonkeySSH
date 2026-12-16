@@ -76,7 +76,10 @@ final class ShareViewController: UIViewController {
 
   @objc private func saveShare() {
     let items = extensionContext?.inputItems as? [NSExtensionItem] ?? []
-    let providers = items.flatMap { $0.attachments ?? [] }
+    let attachments = items.flatMap { item in
+      (item.attachments ?? []).map { (provider: $0, caption: item.attributedContentText?.string) }
+    }
+    let providers = attachments.map(\.provider)
     if providers.isEmpty, items.count == 1, let text = items.first?.attributedContentText?.string {
       save.isEnabled = false
       isModalInPresentation = true
@@ -110,7 +113,7 @@ final class ShareViewController: UIViewController {
         }
       }
     } else {
-      load(source, from: provider, caption: nil)
+      load(source, from: provider, caption: attachments[index].caption)
     }
   }
 
@@ -119,8 +122,7 @@ final class ShareViewController: UIViewController {
     case .link:
       loading = provider.loadObject(ofClass: NSURL.self) { [weak self] value, _ in
         guard let url = value as? URL, !url.isFileURL else { self?.finish(nil); return }
-        let text = [caption, url.absoluteString].compactMap { $0 }.joined(separator: "\n")
-        self?.finish(try? SharedItem(text: text))
+        self?.finish(try? SharedItem(link: url, caption: caption))
       }
     case .text:
       loading = provider.loadObject(ofClass: NSString.self) { [weak self] value, _ in

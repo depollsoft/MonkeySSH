@@ -83,7 +83,11 @@ class HostKeyVerificationRequest {
   const HostKeyVerificationRequest({
     required this.presentedHostKey,
     required this.existingKnownHost,
+    this.cancellation,
   });
+
+  /// Completes when this specific connection attempt is abandoned.
+  final Future<void>? cancellation;
 
   /// The host key the server just presented.
   final VerifiedHostKey presentedHostKey;
@@ -196,12 +200,16 @@ class HostKeyVerificationService {
   const HostKeyVerificationService({
     required KnownHostsRepository knownHostsRepository,
     this.promptHandler,
+    this.cancellation,
   }) : _knownHostsRepository = knownHostsRepository;
 
   final KnownHostsRepository _knownHostsRepository;
 
   /// UI callback used for TOFU and changed-key prompts.
   final HostKeyPromptHandler? promptHandler;
+
+  /// Revokes both new and changed host-key dialogs for this connection.
+  final Future<void>? cancellation;
 
   /// Verifies [presentedHostKey] and returns a deferred persistence update.
   Future<PendingHostTrustUpdate> verify(
@@ -244,6 +252,7 @@ class HostKeyVerificationService {
 
     final decision = await handler(
       HostKeyVerificationRequest(
+        cancellation: cancellation,
         presentedHostKey: presentedHostKey,
         existingKnownHost: null,
       ),
@@ -270,6 +279,7 @@ class HostKeyVerificationService {
 
     final decision = await handler(
       HostKeyVerificationRequest(
+        cancellation: cancellation,
         presentedHostKey: presentedHostKey,
         existingKnownHost: existingKnownHost,
       ),

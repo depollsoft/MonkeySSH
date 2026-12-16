@@ -10584,6 +10584,42 @@ if(-not \$watcher.HasExited){& taskkill.exe /PID \$watcher.Id /T /F *> \$null}
       },
     );
 
+    test('cancelling a host key prompt ignores a late approval without saving trust', () async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      final repository = KnownHostsRepository(db);
+      final prompted = Completer<HostKeyVerificationRequest>();
+      final answer = Completer<HostKeyTrustDecision>();
+      final token = SshConnectionCancellationToken();
+      var sockets = 0;
+      final service = SshService(
+        knownHostsRepository: repository,
+        hostKeyPromptHandler: (request) {
+          prompted.complete(request);
+          return answer.future;
+        },
+        socketConnector: (host, port, {timeout}) async {
+          sockets++;
+          return _FakeHostKeySocket(_ed25519HostKeyBlob([1, 2, 3]));
+        },
+      );
+      const config = SshConnectionConfig(
+        hostname: 'staged.example.org',
+        port: 22,
+        username: 'demo',
+      );
+      final pending = service.connect(config, cancellationToken: token);
+      final request = await prompted.future;
+      expect(request.cancellation, same(token.cancelled));
+      token.cancel();
+      final result = await pending;
+      expect(result.cancelled, isTrue);
+      answer.complete(HostKeyTrustDecision.trust);
+      await Future<void>.delayed(Duration.zero);
+      expect(await repository.getByHost(config.hostname, config.port), isNull);
+      expect(sockets, 1);
+    });
+
     test('connect fails if host key changes after trust prompt', () async {
       final db = AppDatabase.forTesting(NativeDatabase.memory());
       addTearDown(db.close);

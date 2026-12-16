@@ -49,6 +49,11 @@ try check(inbox.take() == nil)
 
 // A small backwards clock correction can put a newly staged item in the future.
 let now = Date()
+let link = URL(string: "https://example.org")!
+try check(SharedItem(link: link, caption: attributed.string).text == "a text selection\nhttps://example.org")
+try check(SharedItem(link: link, caption: link.absoluteString).text == link.absoluteString)
+check((try? SharedItem(link: link, caption: tooLong)) == nil)
+try check(SharedItem(file: source, suggestedName: nil, mimeType: nil, caption: attributed.string).text == attributed.string)
 let record = directory.appendingPathComponent("share-0")
 func setRecordAge(_ age: TimeInterval) throws {
   try FileManager.default.setAttributes(

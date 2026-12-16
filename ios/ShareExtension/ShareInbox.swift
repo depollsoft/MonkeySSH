@@ -39,6 +39,12 @@ struct SharedItem: Codable {
     bytes = nil
   }
 
+  init(link: URL, caption: String?) throws {
+    let url = link.absoluteString
+    let label = caption?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    try self.init(text: label.isEmpty || label == url ? url : label + "\n" + url)
+  }
+
   init(file: URL, suggestedName: String?, mimeType: String?, caption: String? = nil) throws {
     if let caption, !caption.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
       text = try SharedItem(text: caption).text

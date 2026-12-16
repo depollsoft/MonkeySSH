@@ -2441,7 +2441,10 @@ class SshService {
           'timeoutSeconds': config.connectionTimeout.inSeconds,
         },
       );
-      final verificationService = _createHostKeyVerificationService(config);
+      final verificationService = _createHostKeyVerificationService(
+        config,
+        cancellationToken,
+      );
       final gate = _InteractiveAuthGate();
       authGate = gate;
       final authHandlers = _buildInteractiveAuthHandlers(config, gate);
@@ -2736,6 +2739,7 @@ class SshService {
         pendingHostTrustUpdate = await guard(
           verificationService.verify(presentedHostKey),
         );
+        cancellationToken?.throwIfCancelled();
         await pendingHostTrustUpdate!.persistTrustDecision(knownHosts);
         await authenticate(
           await openEndpointSocket(),
@@ -2795,6 +2799,7 @@ class SshService {
         SshConnectionState.connected,
         isJumpHost ? 'Jump host connected.' : 'SSH connection established.',
       );
+      cancellationToken?.throwIfCancelled();
       if (pendingHostTrustUpdate != null) {
         await pendingHostTrustUpdate.commitAfterAuthentication(knownHosts);
       } else {
@@ -3135,6 +3140,7 @@ class SshService {
 
   HostKeyVerificationService _createHostKeyVerificationService(
     SshConnectionConfig config,
+    SshConnectionCancellationToken? token,
   ) {
     final repository = knownHostsRepository;
     if (repository == null) {
@@ -3147,6 +3153,7 @@ class SshService {
     return HostKeyVerificationService(
       knownHostsRepository: repository,
       promptHandler: hostKeyPromptHandler,
+      cancellation: token?.cancelled,
     );
   }
 
@@ -8078,10 +8085,25 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
     int hostId, {
     bool forceNew = false,
     bool useHostThemeOverrides = true,
+  }) => connectWithCancellation(
+    hostId,
+    cancellationToken: SshConnectionCancellationToken(),
+    forceNew: forceNew,
+    useHostThemeOverrides: useHostThemeOverrides,
+  );
+
+  /// Starts an attempt whose owner can cancel just this connection, including
+  /// any host-key prompt. Other attempts to the same host are unaffected.
+  Future<SshConnectionResult> connectWithCancellation(
+    int hostId, {
+    required SshConnectionCancellationToken cancellationToken,
+    bool forceNew = false,
+    bool useHostThemeOverrides = true,
   }) async {
     try {
       return await _connectHost(
         hostId,
+        cancellationToken: cancellationToken,
         forceNew: forceNew,
         useHostThemeOverrides: useHostThemeOverrides,
       );
@@ -8095,10 +8117,10 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
 
   Future<SshConnectionResult> _connectHost(
     int hostId, {
+    required SshConnectionCancellationToken cancellationToken,
     required bool forceNew,
     required bool useHostThemeOverrides,
   }) async {
-    final cancellationToken = SshConnectionCancellationToken();
     _connectionCancellationTokens
         .putIfAbsent(hostId, () => <SshConnectionCancellationToken>{})
         .add(cancellationToken);

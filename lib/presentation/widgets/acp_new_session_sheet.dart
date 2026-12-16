@@ -75,7 +75,7 @@ Future<AcpNativeLaunch?> showAcpNewSessionSheet(
   bool lockHost = false,
   bool lockProvider = false,
   bool allowPresetPrompt = true,
-  bool Function(ModalRoute<Object?>)? registerShareRoute,
+  ShareRouteRegistration? registerShareRoute,
 }) => showAcpLaunchSheet<AcpNativeLaunch>(
   context,
   register: registerShareRoute,
@@ -1099,7 +1099,9 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
       final result = await _launch(
         replace: replace,
         reuseResolvedLaunch: reuseResolvedLaunch,
-        onSessionPublished: handOff,
+        // The share picker cannot enter a provisional chat. Keep its form
+        // alive to handle sign-in until setup returns a named session.
+        onSessionPublished: _fromShare ? null : handOff,
       );
       if (result case AcpSessionLaunchStarted(:final key)) {
         _settleStarted(key, manager: manager, prompt: prompt);

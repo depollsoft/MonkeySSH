@@ -45,7 +45,7 @@ class _IncomingShareBridgeState extends ConsumerState<IncomingShareBridge> {
   Object? _upload;
   GoRouter? _setupRouter;
   bool _returnedFromSetup = false;
-  final _sessionSheets = <ModalRoute<Object?>>{};
+  final _sessionSheets = <ModalRoute<Object?>, VoidCallback?>{};
   bool _busy = false;
   bool _requested = false;
   Timer? _expiry;
@@ -102,8 +102,9 @@ class _IncomingShareBridgeState extends ConsumerState<IncomingShareBridge> {
     final picker = _picker;
     if (picker == null) return;
     _picker = null;
-    for (final sheet in _sessionSheets.toList().reversed) {
-      _removeRoute(sheet);
+    for (final sheet in _sessionSheets.entries.toList().reversed) {
+      sheet.value?.call();
+      _removeRoute(sheet.key);
     }
     _sessionSheets.clear();
     _removeRoute(picker);
@@ -250,9 +251,9 @@ class _IncomingShareBridgeState extends ConsumerState<IncomingShareBridge> {
         item: item,
         expiresAt: expiresAt,
         onAddHost: _addHost,
-        onSessionSheet: (route) {
+        onSessionSheet: (route, {onRevoke}) {
           if (!_allowed || _expired || _picker != picker) return false;
-          _sessionSheets.add(route);
+          _sessionSheets[route] = onRevoke;
           unawaited(
             route.completed.then((_) {
               _sessionSheets.remove(route);

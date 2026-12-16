@@ -61,6 +61,11 @@ void main() {
       expect(preview('More\nHTTPS://example.org/private'), 'Shared link');
       expect(preview('mailto:demo@example.org?body=private'), 'Shared link');
       expect(preview('data:text/plain,private'), 'Shared link');
+      expect(
+        preview('Contact (mailto:demo@example.org?body=private)'),
+        'Shared link',
+      );
+      expect(preview('See [data:text/plain,private]'), 'Shared link');
       expect(preview('春' * 6000), '${'春' * 80}…');
       expect(preview('\u202eabc\u2067'), 'abc');
     });

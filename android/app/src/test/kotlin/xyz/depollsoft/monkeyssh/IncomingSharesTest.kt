@@ -40,6 +40,15 @@ class IncomingSharesTest {
     }
 
     @Test
+    fun preservesVideoWhenTheProviderReturnsGenericMetadata() {
+        for (provider in listOf(null, "*/*", "application/octet-stream", "audio/weba")) {
+            assertEquals("video/webm", shareMimeType(provider, "video/webm"))
+        }
+        assertEquals("video/mp4", shareMimeType("video/mp4", "application/octet-stream"))
+        assertEquals("text/plain", shareMimeType("text/plain", "*/*"))
+    }
+
+    @Test
     fun boundsFileNamesInBytes() {
         assertEquals("attachment", shareFileName(""))
         assertEquals("attachment", shareFileName("é".repeat(128)))

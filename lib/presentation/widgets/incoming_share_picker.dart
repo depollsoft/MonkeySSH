@@ -20,6 +20,7 @@ import '../models/incoming_share.dart';
 import '../providers/entity_list_providers.dart';
 import '../screens/settings/settings_components.dart'
     show SettingsGroupCard, SettingsSectionHeader;
+import 'acp_launch_routes.dart';
 import 'acp_new_session_sheet.dart';
 import 'acp_resource_chip.dart';
 import 'acp_session_presentation.dart';
@@ -46,7 +47,7 @@ class IncomingSharePicker extends ConsumerStatefulWidget {
   final VoidCallback onAddHost;
 
   /// Keeps the share-owned session form subject to lock and expiry.
-  final bool Function(ModalRoute<Object?>) onSessionSheet;
+  final ShareRouteRegistration onSessionSheet;
 
   /// Absolute deadline, including time in the native inbox.
   final DateTime expiresAt;
@@ -384,17 +385,30 @@ class _IncomingSharePickerState extends ConsumerState<IncomingSharePicker> {
                   (entry.session?.isLive ?? false) == live)
                 entry,
         ];
-        // Only add a short, stable identifier when even the displayed
-        // minute cannot distinguish two sessions on the same host.
+        Host hostFor(AcpSwitcherEntry entry) =>
+            byId[entry.session?.key.hostId ?? entry.recent!.hostId]!;
+        final hostLabels = <String, int>{};
+        for (final host in hosts) {
+          hostLabels.update(
+            host.label,
+            (count) => count + 1,
+            ifAbsent: () => 1,
+          );
+        }
+        // Compare the identity the user can actually see. Two saved hosts
+        // may have the same name, and two provider IDs the same label.
         Object minuteKey(AcpSwitcherEntry entry) {
-          final key = entry.session?.key ?? entry.recent!.key;
+          final host = hostFor(entry);
           final local =
               (entry.session?.lastActivityAt ?? entry.recent!.lastActivityAt)
                   .toLocal();
           return (
             entry.title,
-            key.hostId,
-            key.providerId,
+            host.label,
+            host.username,
+            host.hostname,
+            host.port,
+            _providerLabel(entry),
             acpCwdSummary(entry.session?.cwd ?? entry.recent?.cwd),
             local.year,
             local.month,
@@ -449,10 +463,11 @@ class _IncomingSharePickerState extends ConsumerState<IncomingSharePicker> {
                   for (final entry in ordered)
                     _chatRow(
                       entry,
-                      byId[entry.session?.key.hostId ?? entry.recent!.hostId]!,
+                      hostFor(entry),
                       current: entry.keyValue == state.selectedKey,
                       duplicateTitle: names[entry.title]! > 1,
                       sameMinute: minutes[minuteKey(entry)]! > 1,
+                      showEndpoint: hostLabels[hostFor(entry).label]! > 1,
                     ),
                 ],
               ),
@@ -480,14 +495,20 @@ class _IncomingSharePickerState extends ConsumerState<IncomingSharePicker> {
     );
   }
 
+  String? _providerLabel(AcpSwitcherEntry entry) =>
+      entry.session?.providerLabel ??
+      acpAppDefinedProviderLabel(
+        (entry.session?.key ?? entry.recent!.key).providerId,
+      );
+
   Widget _chatRow(
     AcpSwitcherEntry entry,
     Host host, {
     required bool current,
     required bool duplicateTitle,
     required bool sameMinute,
+    required bool showEndpoint,
   }) {
-    final key = entry.session?.key ?? entry.recent!.key;
     final live = entry.session?.isLive == true;
     final status = current && live
         ? 'Current'
@@ -507,9 +528,7 @@ class _IncomingSharePickerState extends ConsumerState<IncomingSharePicker> {
         ? scheme.primaryContainer
         : scheme.surfaceContainerHighest;
     final ink = current ? scheme.onPrimaryContainer : scheme.onSurfaceVariant;
-    final provider =
-        entry.session?.providerLabel ??
-        acpAppDefinedProviderLabel(key.providerId);
+    final provider = _providerLabel(entry);
     final identity = [host.label, ?provider].join(' · ');
     final folder = acpCwdSummary(entry.session?.cwd ?? entry.recent?.cwd);
     final suffix = sameMinute
@@ -565,12 +584,19 @@ class _IncomingSharePickerState extends ConsumerState<IncomingSharePicker> {
                 ],
               ),
             ),
+            if (showEndpoint)
+              ShareEndpoint(
+                username: host.username,
+                hostname: host.hostname,
+                portNumber: host.port,
+                style: detailStyle,
+              ),
             const SizedBox(height: FluttyTheme.spacingXs),
             Text('$status · $when$suffix', style: detailStyle),
           ],
         ),
         trailing: Icon(Icons.chevron_right, color: ink),
-        onTap: () => _select(key, host),
+        onTap: () => _select(entry.session?.key ?? entry.recent!.key, host),
       ),
     );
   }
