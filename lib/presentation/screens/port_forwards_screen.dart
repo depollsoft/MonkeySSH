@@ -313,7 +313,7 @@ class _HostGroup extends StatelessWidget {
           child: Text(
             hostLabel,
             style: FluttyTheme.displayMono(
-              fontSize: 14,
+              fontSize: 17,
               color: theme.colorScheme.onSurface,
             ),
           ),
@@ -335,6 +335,7 @@ class _HostGroup extends StatelessWidget {
             child: _PortForwardListTile(
               portForward: pf,
               onTap: () => onEdit(pf),
+              onDelete: () => onDelete(pf),
               onOpenBrowser: () => onOpenBrowser(pf),
             ),
           ),
@@ -349,11 +350,13 @@ class _PortForwardListTile extends ConsumerWidget {
   const _PortForwardListTile({
     required this.portForward,
     required this.onTap,
+    required this.onDelete,
     required this.onOpenBrowser,
   });
 
   final PortForward portForward;
   final VoidCallback onTap;
+  final VoidCallback onDelete;
   final VoidCallback onOpenBrowser;
 
   @override
@@ -375,79 +378,86 @@ class _PortForwardListTile extends ConsumerWidget {
         : isLocal
         ? 'L ${portForward.localHost}:${portForward.localPort} → ${portForward.remoteHost}:${portForward.remotePort}'
         : 'R ${portForward.remoteHost}:${portForward.remotePort} → ${portForward.localHost}:${portForward.localPort}';
-    // Muted Steel, the secondary-text token; the border colour (`outline`)
-    // is far below AA for text.
-    final subtitleStyle = FluttyTheme.monoStyle.copyWith(
-      fontSize: 12,
-      color: theme.textTheme.bodySmall?.color,
+    final scheme = theme.colorScheme;
+    final details = FluttyTheme.monoStyle.copyWith(
+      fontSize: 13,
+      color: scheme.onSurfaceVariant,
+      height: 1.45,
     );
-
-    return ListTile(
-      leading: CircleAvatar(
-        backgroundColor: isLocal || isDynamic
-            ? theme.colorScheme.primaryContainer
-            : theme.colorScheme.secondaryContainer,
-        child: Icon(
-          isDynamic
-              ? Icons.hub_outlined
-              : isLocal
-              ? Icons.arrow_forward
-              : Icons.arrow_back,
-          color: isLocal || isDynamic
-              ? theme.colorScheme.onPrimaryContainer
-              : theme.colorScheme.onSecondaryContainer,
-        ),
-      ),
-      title: Text(portForward.name),
-      subtitle: socksNote == null
-          ? Text(endpoint, style: subtitleStyle)
-          : Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+    return InkWell(
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsetsDirectional.fromSTEB(16, 6, 8, 14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
               children: [
-                Text(endpoint, style: subtitleStyle),
-                const SizedBox(height: 2),
-                Text(socksNote, style: theme.textTheme.bodySmall),
+                Expanded(
+                  child: Text(
+                    portForward.name,
+                    style: theme.textTheme.titleMedium?.copyWith(
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+                if (canOpenInBrowser)
+                  IconButton(
+                    tooltip: isDynamic
+                        ? 'Browse through ${portForward.name}'
+                        : 'Open in app browser',
+                    icon: const Icon(Icons.open_in_browser, size: 21),
+                    onPressed: onOpenBrowser,
+                  ),
+                PopupMenuButton<String>(
+                  tooltip: 'Forward actions',
+                  icon: const Icon(Icons.more_horiz),
+                  onSelected: (value) => value == 'edit' ? onTap() : onDelete(),
+                  itemBuilder: (_) => [
+                    const PopupMenuItem(value: 'edit', child: Text('Edit')),
+                    PopupMenuItem(
+                      value: 'delete',
+                      child: Text(
+                        'Delete',
+                        style: TextStyle(color: scheme.error),
+                      ),
+                    ),
+                  ],
+                ),
               ],
             ),
-      trailing: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          if (canOpenInBrowser)
-            IconButton(
-              tooltip: isDynamic
-                  ? 'Browse through ${portForward.name}'
-                  : 'Open in app browser',
-              icon: const Icon(Icons.open_in_browser),
-              onPressed: onOpenBrowser,
+            Text(endpoint, style: details),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 16,
+              runSpacing: 4,
+              children: [
+                Text(
+                  isDynamic
+                      ? 'SOCKS'
+                      : isLocal
+                      ? 'Local'
+                      : 'Remote',
+                  style: theme.textTheme.labelMedium?.copyWith(
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+                if (portForward.autoStart)
+                  Text(
+                    'Auto-start enabled',
+                    style: theme.textTheme.labelMedium?.copyWith(
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+              ],
             ),
-          if (portForward.autoStart)
-            Tooltip(
-              message: 'Auto-start enabled',
-              child: Icon(
-                Icons.play_circle_outline,
-                size: 20,
-                color: theme.colorScheme.primary,
-              ),
-            ),
-          const SizedBox(width: 8),
-          Chip(
-            label: Text(
-              isDynamic
-                  ? 'SOCKS'
-                  : isLocal
-                  ? 'Local'
-                  : 'Remote',
-              style: TextStyle(
-                fontSize: 10,
-                color: theme.colorScheme.onSurface,
-              ),
-            ),
-            visualDensity: VisualDensity.compact,
-            padding: EdgeInsets.zero,
-          ),
-        ],
+            if (socksNote != null) ...[
+              const SizedBox(height: 6),
+              Text(socksNote, style: theme.textTheme.bodySmall),
+            ],
+          ],
+        ),
       ),
-      onTap: onTap,
     );
   }
 }

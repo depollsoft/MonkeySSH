@@ -14,6 +14,7 @@ import '../models/acp_background_work.dart';
 import '../models/acp_client_capabilities.dart' as cap;
 import '../models/acp_content.dart';
 import '../models/acp_elicitation.dart';
+import '../models/acp_elicitation_questions.dart';
 import '../models/acp_handoff.dart';
 import '../models/acp_initial_config_options.dart';
 import '../models/acp_json.dart';
@@ -6148,12 +6149,31 @@ class _PendingQueueOp {
   String get op => message['op']! as String;
 }
 
-/// Rollback metadata for a model change recorded when a turn starts.
-typedef _TurnModelChange = ({
-  AcpActiveModel? activeModel,
-  AcpActiveModel? previousModel,
-  int? changeOrder,
-});
+/// The selection and any subsequent routing notices belong to the same
+/// prompt. A refusal can arrive after the router has picked several models.
+final class _TurnModelChange {
+  _TurnModelChange({required this.activeModel, required this.previousModel});
+
+  AcpActiveModel? activeModel;
+  final AcpActiveModel? previousModel;
+  final _markerOrders = Queue<int>();
+
+  bool get hasMarkers => _markerOrders.isNotEmpty;
+
+  void recordMarker(int order) {
+    _markerOrders.addLast(order);
+    // A long run can only roll back entries the timeline still retains.
+    if (_markerOrders.length > const AcpTimelineLimits().maxEntries) {
+      _markerOrders.removeFirst();
+    }
+  }
+
+  void removeMarkers(AcpTimelineBuilder timeline) {
+    for (final order in _markerOrders) {
+      timeline.removeModelChange(order);
+    }
+  }
+}
 
 /// A prompt the bridge sent from its queue, until its turn is reported.
 class _BridgeTurn {
@@ -7262,6 +7282,7 @@ class _SessionController {
   bool _needsInitialHistory = false;
   final Duration _detachedTurnPollInterval;
   AcpCopilotEventBridge? _copilotBridge;
+  _TurnModelChange? _currentModelChange;
   var _sessionSetupChangeCount = 0;
   void Function(AcpSessionNotification notification)? _onLoadReplayActivity;
   _PendingV2Turn? _pendingV2Turn;
@@ -8048,9 +8069,7 @@ class _SessionController {
       final refused = _rootOutputRevision == turn.outputAtDispatch;
       final messageId = turn.messageId;
       final rollbackModel = refused && turnModelChange != null;
-      if (rollbackModel && turnModelChange.changeOrder != null) {
-        _timelineBuilder.removeModelChange(turnModelChange.changeOrder!);
-      }
+      if (rollbackModel) turnModelChange.removeMarkers(_timelineBuilder);
       final timeline = refused && messageId != null
           ? _timelineBuilder.removeLocalUserPrompt(messageId)
           : _timelineBuilder.snapshot();
@@ -8212,9 +8231,7 @@ class _SessionController {
     }
     if (messageId == null && modelChange == null) return;
     _applyReceivedSessionUpdates();
-    if (modelChange?.changeOrder case final order?) {
-      _timelineBuilder.removeModelChange(order);
-    }
+    modelChange?.removeMarkers(_timelineBuilder);
     var timeline = messageId != null
         ? _timelineBuilder.removeLocalUserPrompt(messageId)
         : _timelineBuilder.snapshot();
@@ -8468,9 +8485,9 @@ class _SessionController {
         activeTurnToken: _activeTurnToken,
         clearLastStopReason: true,
         lastActivityAt: _clock(),
-        timeline: turnModelChange.changeOrder == null
-            ? null
-            : _timelineBuilder.snapshot(),
+        timeline: turnModelChange.hasMarkers
+            ? _timelineBuilder.snapshot()
+            : null,
       ),
     );
     _startDetachedTurnMonitor(refreshSetup: false);
@@ -9836,10 +9853,11 @@ class _SessionController {
       if (historyLoad != null && !replayIdleWon) await historyLoad.finish();
       _historyLoadLateWrites = null;
       await _drainHistoryReplayNotifications();
-      // Some live providers acknowledge load with only setup/usage. Keep
-      // the conversation the bridge delivered in that case.
+      // Local answers during setup do not mean the provider replayed the
+      // conversation. Restore the bridge tail before choosing a timeline.
       final replayed = loadingTimeline;
-      if (!(loaded && !historyLost && replayed != null && !replayed.isEmpty)) {
+      final hasHistory = replayed?.hasReplayedHistory ?? false;
+      if (!loaded || historyLost || !hasHistory) {
         // The load did not bring the conversation: keep what the bridge
         // replayed.
         for (final notification in replayedTail) {
@@ -9849,7 +9867,7 @@ class _SessionController {
       if (loaded &&
           !historyLost &&
           replayed != null &&
-          (!replayed.isEmpty || _timelineBuilder.isEmpty)) {
+          (hasHistory || _timelineBuilder.isEmpty)) {
         final loadedLabels = <String, AcpChildLabel>{
           ...replayed.childLabels,
           ...?_loadingChildLabels,
@@ -9902,8 +9920,11 @@ class _SessionController {
               for (final prompt in _promptQueue) prompt.localMessageId,
             },
           );
+      } else if (replayed != null) {
+        // Only the local answers survive a discarded replay. An adopted
+        // replay already has them in order among the provider's messages.
+        _timelineBuilder.retainQuestionResponsesFrom(replayed);
       }
-      // Failed loads discard the partial replay and retain the original.
       _loadingTimelineBuilder = null;
       _loadingChildLabels = null;
       _deferredLoadLabelFields = null;
@@ -10107,7 +10128,14 @@ class _SessionController {
     if (notification.method == kAcpCopilotSessionEventMethod) {
       final bridge = _ensureCopilotBridge();
       if (bridge == null) return;
-      final result = bridge.handleExtensionNotification(notification);
+      final result = bridge.handleExtensionNotification(
+        notification,
+        rootSessionId: _key.acpSessionId,
+        idle:
+            !_isPromptOpen &&
+            !_backgroundWork.state.agentTurn &&
+            !_isActivelyLoadingSession,
+      );
       for (final endedChildId in result.endedChildSessionIds) {
         attachment.capabilityService?.clearTrackedToolCalls(endedChildId);
       }
@@ -10116,9 +10144,11 @@ class _SessionController {
           _onSessionUpdate(synthesized);
         }
       }
-      if (result.foregroundSignal != null &&
-          result.foregroundSessionId == _key.acpSessionId &&
-          !_isActivelyLoadingSession) {
+      if (result.foregroundSessionId != _key.acpSessionId ||
+          _isActivelyLoadingSession) {
+        return;
+      }
+      if (result.foregroundSignal != null) {
         final hadTurn = _backgroundWork.state.agentTurn;
         if (_backgroundWork.observeForegroundSignal(
           running:
@@ -10128,16 +10158,70 @@ class _SessionController {
           if (hadTurn != _backgroundWork.state.agentTurn) {
             _unpromptedTurnGeneration++;
           }
+          // A new foreground run has no prompt dispatch to seed its model.
+          // Follow-up model calls within that run keep the current pick.
+          final started = !hadTurn && _backgroundWork.state.agentTurn;
+          if (started) _applyReceivedSessionUpdates();
+          final turn = started ? _beginTurnModel(recordChange: false) : null;
           _update(
-            (s) => s.copyWith(backgroundWork: _effectiveBackgroundWork()),
+            (s) => s.copyWith(
+              backgroundWork: _effectiveBackgroundWork(),
+              activeModel: turn?.activeModel,
+            ),
           );
         }
+      }
+      if (result.fusionModelId case final modelId?) {
+        _onCopilotFusionModel(modelId);
       }
       return;
     }
     if (notification.method == '_session/retrying') {
       _onSessionRetryingNotification(notification);
     }
+  }
+
+  void _onCopilotFusionModel(String modelId) {
+    if (!_isPromptOpen && !_backgroundWork.state.agentTurn) return;
+    _applyReceivedSessionUpdates();
+    final active = _state.activeModel;
+    // Fusion can publish the same pick in both resolution events and again
+    // at phase start. _beginTurnModel clears the pick on the next prompt.
+    if (active == null ||
+        active.id != kAcpCopilotFusionModelId ||
+        modelId == active.id ||
+        active.routedModel?.id == modelId) {
+      return;
+    }
+    final model = resolveAcpSessionModel(
+      providerId: _key.providerId,
+      configOptions: _state.configOptions,
+      modelState: _state.modelState,
+      overrideModelId: modelId,
+    );
+    final label = model?.label ?? modelId;
+    final order = _timelineBuilder.appendModelChange(
+      previousModelLabel: kAcpCopilotFusionLabel,
+      previousModelId: active.id,
+      modelLabel: label,
+      modelId: modelId,
+    );
+    final routed = AcpActiveModel(
+      id: active.id,
+      label: active.label,
+      routedModel: (id: modelId, label: label),
+    );
+    if (_isPromptOpen) {
+      _currentModelChange
+        ?..recordMarker(order)
+        ..activeModel = routed;
+    }
+    _update(
+      (s) => s.copyWith(
+        activeModel: routed,
+        timeline: _timelineBuilder.snapshot(),
+      ),
+    );
   }
 
   void _onSessionRetryingNotification(AcpExtensionNotification notification) {
@@ -10568,9 +10652,19 @@ class _SessionController {
           nextChildUsages = Map<String, AcpTokenUsage>.of(_state.childUsages)
             ..remove(child);
         }
+        Map<String, AcpLiveTool>? nextLiveTools;
+        if (hasStateField &&
+            status == 'idle' &&
+            _state.liveTools.values.any((tool) => tool.sessionId == child)) {
+          nextLiveTools = {
+            for (final entry in _state.liveTools.entries)
+              if (entry.value.sessionId != child) entry.key: entry.value,
+          };
+        }
         _state = _state.copyWith(
           childStates: nextChildStates,
           childUsages: nextChildUsages,
+          liveTools: nextLiveTools,
         );
       }
       if (!historical && fields.containsKey('cwd')) {
@@ -11629,6 +11723,14 @@ class _SessionController {
     AcpPermissionRequest permission,
   ) {
     if (permission.toolCall.toolCallId.isEmpty) return;
+    // An interaction already carries its question on the prompt and reply.
+    // During load, synthesizing a tool from it would look like replayed
+    // history and displace the bridge transcript. Real tool updates still
+    // arrive on the session stream.
+    if (_loadingTimelineBuilder != null &&
+        isAcpInteractionPermissionRequest(permission)) {
+      return;
+    }
     if (!_mergedPermissionToolCalls.add(requestKey)) return;
     _enqueueTimelineUpdate(
       AcpSessionNotification(
@@ -11661,16 +11763,16 @@ class _SessionController {
         awaiting,
   ];
 
-  /// The registry ID of the request whose card the user decided on.
+  /// The request whose card the user decided on.
   ///
   /// [requestKey] names that one request. Since the card was drawn, another
   /// device may have answered the request and the agent used its ID again:
   /// the decision is not for the later request, and nothing is answered.
-  static String _decidedRequestId(
+  static cap.AcpPendingClientRequest _decidedRequest(
     AcpClientCapabilityService service,
     String requestKey,
   ) =>
-      service.registry.forDecision(requestKey)?.id ??
+      service.registry.forDecision(requestKey) ??
       (throw StateError('No pending request for this decision'));
 
   Future<void> acceptElicitation(
@@ -11679,22 +11781,75 @@ class _SessionController {
   ) async {
     final service = attachment.capabilityService;
     if (service == null) return;
-    await service.acceptElicitation(
-      _decidedRequestId(service, requestKey),
-      content: content,
+    final pending = _decidedRequest(service, requestKey);
+    final owner = _responseOwner(pending.sessionId);
+    final submitted = content == null ? null : AcpJson.immutableObject(content);
+    await service.acceptElicitation(pending.id, content: submitted);
+    if (pending
+        case cap.AcpPendingElicitation(
+          elicitation: final AcpFormElicitation form,
+        )
+        when submitted != null) {
+      owner?._recordQuestionResponse(
+        form.scope.sessionId,
+        AcpElicitationQuestionnaire.of(form).answers(submitted),
+        toolCallId: form.scope.toolCallId,
+      );
+    }
+  }
+
+  // Resolve before sending. In-place resume can retire this controller
+  // while the answer is in flight. The loading chat already leases this
+  // attachment even though it is not yet published in the manager.
+  _SessionController? _responseOwner(String sessionId) {
+    if (sessionId.isEmpty || _ownsSession(sessionId)) return this;
+    if (sessionId != _replacementSessionId) return null;
+    return attachment._openSessions.entries
+        .firstWhereOrNull((entry) => entry.value == sessionId)
+        ?.key;
+  }
+
+  void _recordQuestionResponse(
+    String? sessionId,
+    List<AcpQuestionAnswer> answers, {
+    String? toolCallId,
+    String? parentToolCallId,
+  }) {
+    if (_disposed ||
+        answers.isEmpty ||
+        (sessionId != null && !_ownsSession(sessionId))) {
+      return;
+    }
+    final child = sessionId == null ? null : _childScope(sessionId);
+    _applyReceivedSessionUpdates();
+    final sentAt = _clock();
+    void append(AcpTimelineBuilder timeline) => timeline.appendQuestionResponse(
+      answers,
+      sentAt: sentAt,
+      childSessionId: child,
+      toolCallId: toolCallId,
+      parentToolCallId: parentToolCallId,
+    );
+    _historyLoadLateWrites?.add(append);
+    append(_loadingTimelineBuilder ?? _timelineBuilder);
+    _update(
+      (s) => s.copyWith(
+        lastActivityAt: sentAt,
+        timeline: _timelineBuilder.snapshot(),
+      ),
     );
   }
 
   Future<void> declineElicitation(String requestKey) async {
     final service = attachment.capabilityService;
     if (service == null) return;
-    await service.declineElicitation(_decidedRequestId(service, requestKey));
+    await service.declineElicitation(_decidedRequest(service, requestKey).id);
   }
 
   Future<void> cancelElicitation(String requestKey) async {
     final service = attachment.capabilityService;
     if (service == null) return;
-    await service.cancelElicitation(_decidedRequestId(service, requestKey));
+    await service.cancelElicitation(_decidedRequest(service, requestKey).id);
   }
 
   void dismissAwaitingElicitation(String elicitationId) =>
@@ -11703,10 +11858,33 @@ class _SessionController {
   Future<void> respondToPermission(String requestKey, String optionId) async {
     final service = attachment.capabilityService;
     if (service == null) return;
-    await service.selectPermission(
-      _decidedRequestId(service, requestKey),
-      optionId,
-    );
+    final pending = _decidedRequest(service, requestKey);
+    final owner = _responseOwner(pending.sessionId);
+    await service.selectPermission(pending.id, optionId);
+    if (pending case cap.AcpPendingPermission(:final permission)
+        when isAcpInteractionPermissionRequest(permission)) {
+      final option = permission.options.firstWhere(
+        (item) => item.id == optionId,
+      );
+      final tool = permission.toolCall;
+      final question =
+          [permission.title, tool.title, tool.reason, permission.description]
+              .whereType<String>()
+              .map((text) => text.trim())
+              .firstWhereOrNull((text) => text.isNotEmpty);
+      owner?._recordQuestionResponse(
+        permission.sessionId,
+        [
+          (
+            question: question ?? 'Choose an option',
+            answer: option.name.isEmpty ? option.id : option.name,
+            note: null,
+          ),
+        ],
+        toolCallId: tool.toolCallId,
+        parentToolCallId: acpMetaParentToolCallId(tool.meta),
+      );
+    }
     _diagnostics.debug(
       'acp.session',
       'permission_resolved',
@@ -11718,7 +11896,7 @@ class _SessionController {
   Future<void> cancelPermission(String requestKey) async {
     final service = attachment.capabilityService;
     if (service == null) return;
-    await service.cancelPermission(_decidedRequestId(service, requestKey));
+    await service.cancelPermission(_decidedRequest(service, requestKey).id);
     _diagnostics.debug(
       'acp.session',
       'permission_resolved',
@@ -11737,7 +11915,7 @@ class _SessionController {
   Future<void> approveWrite(String requestKey) async {
     final service = attachment.capabilityService;
     if (service == null) return;
-    await service.approveWrite(_decidedRequestId(service, requestKey));
+    await service.approveWrite(_decidedRequest(service, requestKey).id);
     _diagnostics.debug(
       'acp.session',
       'write_resolved',
@@ -11749,7 +11927,7 @@ class _SessionController {
   Future<void> rejectWrite(String requestKey) async {
     final service = attachment.capabilityService;
     if (service == null) return;
-    await service.rejectWrite(_decidedRequestId(service, requestKey));
+    await service.rejectWrite(_decidedRequest(service, requestKey).id);
     _diagnostics.debug(
       'acp.session',
       'write_resolved',
@@ -12321,9 +12499,7 @@ class _SessionController {
         !midTurn &&
         modelChange != null &&
         (turn == null || !turn.hasOlderInFlight(seq));
-    if (rollbackModel && modelChange.changeOrder != null) {
-      _timelineBuilder.removeModelChange(modelChange.changeOrder!);
-    }
+    if (rollbackModel) modelChange.removeMarkers(_timelineBuilder);
     final rolledBackTimeline = midTurn
         ? _timelineBuilder.snapshot()
         : _timelineBuilder.removeLocalUserPrompt(queued.localMessageId);
@@ -13696,34 +13872,38 @@ class _SessionController {
     required bool recordChange,
     String? beforeMessageId,
   }) {
+    _copilotBridge?.discardPendingFusion();
     _reseedActiveModelFromRemote = false;
     final previousModel = _state.activeModel;
-    final nextModel = _resolveReportedModel(_state);
-    if (nextModel == null) {
-      return (
-        activeModel: previousModel,
-        previousModel: previousModel,
-        changeOrder: null,
-      );
-    }
-    int? changeOrder;
+    final nextModel =
+        _resolveReportedModel(_state) ??
+        (previousModel?.routedModel == null
+            ? previousModel
+            : AcpActiveModel(
+                id: previousModel!.id,
+                label: previousModel.label,
+              ));
+    final change = _TurnModelChange(
+      activeModel: nextModel,
+      previousModel: previousModel,
+    );
+    _currentModelChange = recordChange ? change : null;
     if (recordChange &&
+        nextModel != null &&
         previousModel != null &&
         !previousModel.sameModelAs(nextModel) &&
         previousModel.label != nextModel.label) {
-      changeOrder = _timelineBuilder.appendModelChange(
-        previousModelLabel: previousModel.label,
-        modelLabel: nextModel.label,
-        previousModelId: previousModel.id,
-        modelId: nextModel.id,
-        beforeMessageId: beforeMessageId,
+      change.recordMarker(
+        _timelineBuilder.appendModelChange(
+          previousModelLabel: previousModel.label,
+          modelLabel: nextModel.label,
+          previousModelId: previousModel.id,
+          modelId: nextModel.id,
+          beforeMessageId: beforeMessageId,
+        ),
       );
     }
-    return (
-      activeModel: nextModel,
-      previousModel: previousModel,
-      changeOrder: changeOrder,
-    );
+    return change;
   }
 
   /// Seeds [AcpSessionState.activeModel] once a session has conversation
@@ -14958,6 +15138,9 @@ class _SessionController {
         _state.status == AcpConnectionStatus.authenticationRequired ||
         (_state.error?.kind.requiresAuthentication ?? false);
     _state = transform(_state);
+    if (!_state.attached || _state.promptStatus == AcpPromptStatus.idle) {
+      _currentModelChange = null;
+    }
     if (_state.lastStopReason != null) {
       _hadCompletedTurn = true;
     }

@@ -496,6 +496,7 @@ Future<void> _openAgentManagement(
     MaterialPageRoute<void>(
       builder: (context) => AgentManagementScreen(
         session: session,
+        hostLabel: host.label,
         onProvidersRefreshed: () =>
             tmuxService.invalidateInstalledAgentTools(session.connectionId),
       ),

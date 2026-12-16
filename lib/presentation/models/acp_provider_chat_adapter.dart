@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/foundation.dart';
 
+import '../../domain/models/acp_active_model.dart';
 import '../../domain/models/acp_protocol.dart';
 import '../../domain/models/acp_provider.dart';
 import '../../domain/models/acp_session_state.dart';
@@ -161,7 +162,7 @@ abstract class AcpProviderChatAdapter {
 }
 
 /// The model id Copilot CLI gives Copilot Fusion.
-const copilotFusionModelId = 'auto';
+const copilotFusionModelId = kAcpCopilotFusionModelId;
 
 /// The Copilot CLI command that sets the Copilot Fusion [tier].
 String copilotFusionTierCommand(String tier) => '/model fusion $tier';
@@ -324,19 +325,23 @@ final class CopilotAcpProviderChatAdapter extends AcpProviderChatAdapter {
     required String currentValue,
     required AcpProviderChatState? state,
   }) {
-    if (!choices.any((choice) => choice.value == copilotFusionModelId)) {
+    // Copilot can list Auto more than once. Keep its first position and
+    // leave every concrete model (including identically named ones) alone.
+    final first = choices.indexWhere(
+      (choice) => choice.value == copilotFusionModelId,
+    );
+    if (first < 0) {
       return (visible: choices, hidden: const <AcpQuickChoice>[]);
     }
     final relabeled = List<AcpQuickChoice>.unmodifiable([
-      for (final choice in choices)
-        if (choice.value == copilotFusionModelId)
-          const AcpQuickChoice(
-            value: copilotFusionModelId,
-            label: 'Copilot Fusion',
-            description: 'Copilot picks the models and workflow for each task.',
-          )
-        else
-          choice,
+      ...choices.take(first),
+      const AcpQuickChoice(
+        value: copilotFusionModelId,
+        label: kAcpCopilotFusionLabel,
+        description: 'Copilot picks the models and workflow for each task.',
+      ),
+      for (final choice in choices.skip(first + 1))
+        if (choice.value != copilotFusionModelId) choice,
     ]);
     return (visible: relabeled, hidden: const <AcpQuickChoice>[]);
   }

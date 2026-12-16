@@ -1,9 +1,116 @@
+import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../models/terminal_theme.dart';
 
 /// Result of applying a terminal color mutation OSC command.
 typedef TerminalOscColorMutation = ({bool handled, bool changed});
+
+class _AppliedThemeCache {
+  TerminalThemeData? base;
+  TerminalThemeData? result;
+}
+
+/// Immutable, value-equal snapshot of active remote OSC color overrides.
+@immutable
+class TerminalOscColorOverridesSnapshot {
+  /// Creates a [TerminalOscColorOverridesSnapshot].
+  TerminalOscColorOverridesSnapshot({
+    Map<int, Color> ansi = const <int, Color>{},
+    this.foreground,
+    this.background,
+    this.cursor,
+    this.selection,
+  }) : ansi = Map<int, Color>.unmodifiable(ansi);
+
+  /// Remote OSC 4 palette overrides keyed by palette index.
+  final Map<int, Color> ansi;
+
+  /// Remote OSC 10 foreground override, if set.
+  final Color? foreground;
+
+  /// Remote OSC 11 background override, if set.
+  final Color? background;
+
+  /// Remote OSC 12 cursor override, if set.
+  final Color? cursor;
+
+  /// Remote OSC 17 selection override, if set.
+  final Color? selection;
+
+  final _AppliedThemeCache _lastApplied = _AppliedThemeCache();
+
+  /// Applies active overrides to [base] without mutating it.
+  ///
+  /// Memoizes the last `(base -> result)` pair by identity so repeated preview
+  /// ticks reuse the same [TerminalThemeData] instance.
+  TerminalThemeData applyTo(TerminalThemeData base) {
+    if (identical(_lastApplied.base, base)) {
+      return _lastApplied.result!;
+    }
+    final applied = _applyOscColorOverrides(
+      base,
+      ansi: ansi,
+      foreground: foreground,
+      background: background,
+      cursor: cursor,
+      selection: selection,
+    );
+    _lastApplied
+      ..base = base
+      ..result = applied;
+    return applied;
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is TerminalOscColorOverridesSnapshot &&
+          mapEquals(ansi, other.ansi) &&
+          foreground == other.foreground &&
+          background == other.background &&
+          cursor == other.cursor &&
+          selection == other.selection;
+
+  @override
+  int get hashCode => Object.hash(
+    Object.hashAllUnordered(
+      ansi.entries.map((entry) => Object.hash(entry.key, entry.value)),
+    ),
+    foreground,
+    background,
+    cursor,
+    selection,
+  );
+}
+
+TerminalThemeData _applyOscColorOverrides(
+  TerminalThemeData base, {
+  required Map<int, Color> ansi,
+  required Color? foreground,
+  required Color? background,
+  required Color? cursor,
+  required Color? selection,
+}) {
+  final ansiColors = base.ansiColors;
+  final extendedPalette = <int, Color>{...base.paletteOverrides};
+  for (final entry in ansi.entries) {
+    if (entry.key < ansiColors.length) {
+      ansiColors[entry.key] = entry.value;
+    } else {
+      extendedPalette[entry.key] = entry.value;
+    }
+  }
+  return base
+      .copyWithAnsiColors(ansiColors)
+      .copyWith(
+        foreground: foreground,
+        background: background,
+        cursor: cursor,
+        selection: selection,
+        paletteOverrides: Map<int, Color>.unmodifiable(extendedPalette),
+      );
+}
 
 /// Per-session xterm color overrides set by remote OSC commands.
 ///
@@ -16,6 +123,7 @@ class TerminalOscColorOverrides {
   Color? _background;
   Color? _cursor;
   Color? _selection;
+  TerminalOscColorOverridesSnapshot? _cachedSnapshot;
 
   /// Whether any remote color override is active.
   bool get isNotEmpty =>
@@ -25,8 +133,30 @@ class TerminalOscColorOverrides {
       _cursor != null ||
       _selection != null;
 
+  /// Returns an immutable snapshot of active overrides, or `null` when empty.
+  TerminalOscColorOverridesSnapshot? snapshot() {
+    if (!isNotEmpty) {
+      return null;
+    }
+    return _cachedSnapshot ??= TerminalOscColorOverridesSnapshot(
+      ansi: _ansi,
+      foreground: _foreground,
+      background: _background,
+      cursor: _cursor,
+      selection: _selection,
+    );
+  }
+
   /// Applies a supported OSC setter/reset command.
   TerminalOscColorMutation handle(String code, List<String> args) {
+    final mutation = _handleMutation(code, args);
+    if (mutation.changed) {
+      _cachedSnapshot = null;
+    }
+    return mutation;
+  }
+
+  TerminalOscColorMutation _handleMutation(String code, List<String> args) {
     switch (code) {
       case '4':
         var handled = false;
@@ -90,30 +220,21 @@ class TerminalOscColorOverrides {
     _background = null;
     _cursor = null;
     _selection = null;
+    if (changed) {
+      _cachedSnapshot = null;
+    }
     return changed;
   }
 
   /// Applies active overrides to [base] without mutating it.
-  TerminalThemeData applyTo(TerminalThemeData base) {
-    final ansiColors = base.ansiColors;
-    final extendedPalette = <int, Color>{...base.paletteOverrides};
-    for (final entry in _ansi.entries) {
-      if (entry.key < ansiColors.length) {
-        ansiColors[entry.key] = entry.value;
-      } else {
-        extendedPalette[entry.key] = entry.value;
-      }
-    }
-    return base
-        .copyWithAnsiColors(ansiColors)
-        .copyWith(
-          foreground: _foreground,
-          background: _background,
-          cursor: _cursor,
-          selection: _selection,
-          paletteOverrides: Map<int, Color>.unmodifiable(extendedPalette),
-        );
-  }
+  TerminalThemeData applyTo(TerminalThemeData base) => _applyOscColorOverrides(
+    base,
+    ansi: _ansi,
+    foreground: _foreground,
+    background: _background,
+    cursor: _cursor,
+    selection: _selection,
+  );
 
   TerminalOscColorMutation _setDynamicColors(int firstRole, List<String> args) {
     var handled = false;

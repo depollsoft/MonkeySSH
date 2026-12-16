@@ -458,6 +458,33 @@ void registerAcpUnreadTests() {
       expect(_unread(marker, same), isNull);
     });
 
+    test('your own subagent answer does not create unread activity', () {
+      final builder = d.AcpTimelineBuilder()
+        ..apply(
+          const d.AcpToolCallUpdate(
+            toolCallId: 'select',
+            title: 'Which store?',
+            status: d.AcpToolStatus.completed,
+          ),
+          childSessionId: 'worker',
+        );
+      final marker = AcpLastSeenMarker.of(builder.snapshot())!;
+      builder.appendQuestionResponse([
+        (question: 'Which store?', answer: 'Postgres', note: null),
+      ], childSessionId: 'worker');
+      final after = builder.snapshot();
+      expect(_unread(marker, after), isNull);
+      expect(acpChangedSince(marker, after), isFalse);
+      builder.apply(
+        const d.AcpContentChunkUpdate(
+          kind: 'agent_message_chunk',
+          content: AcpTextContent('Done'),
+        ),
+        childSessionId: 'worker',
+      );
+      expect(_unread(marker, builder.snapshot()), isNotNull);
+    });
+
     test('counts nested subagent work and marks its block', () {
       final marker = AcpLastSeenMarker.of(
         _timeline([

@@ -47,18 +47,12 @@ class ReorderGrip extends StatelessWidget {
       index: index,
       child: Tooltip(
         message: 'Reorder',
-        child: DecoratedBox(
-          decoration: BoxDecoration(
-            color: colorScheme.surfaceContainerHighest,
-            borderRadius: BorderRadius.circular(999),
-          ),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
-            child: Icon(
-              Icons.drag_indicator,
-              size: 18,
-              color: colorScheme.onSurfaceVariant,
-            ),
+        child: SizedBox.square(
+          dimension: 48,
+          child: Icon(
+            Icons.drag_indicator,
+            size: 22,
+            color: colorScheme.onSurfaceVariant,
           ),
         ),
       ),
