@@ -108,7 +108,10 @@ void main() {
               return false;
             };
             await showUpgrade(tester);
-            await tester.scrollUntilVisible(find.text(link.button), 300);
+            await tester.scrollUntilVisible(
+              find.text(link.button).hitTestable(),
+              250,
+            );
             await tester.tap(find.text(link.button));
             await tester.pumpAndSettle();
 
@@ -127,7 +130,10 @@ void main() {
         final launch = Completer<bool>();
         launcher.launchResult = () => launch.future;
         await showUpgrade(tester);
-        await tester.scrollUntilVisible(find.text(link.button), 300);
+        await tester.scrollUntilVisible(
+          find.text(link.button).hitTestable(),
+          250,
+        );
         await tester.tap(find.text(link.button));
         await tester.pumpWidget(const SizedBox.shrink());
         launch.completeError(PlatformException(code: 'ACTIVITY_NOT_FOUND'));
@@ -142,7 +148,10 @@ void main() {
       'management launches when the visibility query would return false',
       (tester) async {
         await showUpgrade(tester);
-        await tester.scrollUntilVisible(find.text('Manage subscription'), 300);
+        await tester.scrollUntilVisible(
+          find.text('Manage subscription').hitTestable(),
+          250,
+        );
         await tester.tap(find.text('Manage subscription'));
         await tester.pumpAndSettle();
 

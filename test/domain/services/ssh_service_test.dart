@@ -8576,6 +8576,302 @@ if(-not \$watcher.HasExited){& taskkill.exe /PID \$watcher.Id /T /F *> \$null}
       expect(config.identityKeys, isNull);
     });
 
+    test('buildTestConnectionConfig uses Auto keys capped at 5 when no key or password is set', () async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      final encryptionService = SecretEncryptionService.forTesting();
+      final hostRepo = HostRepository(db, encryptionService);
+      final keyRepo = KeyRepository(db, encryptionService);
+      final service = SshService(
+        hostRepository: hostRepo,
+        keyRepository: keyRepo,
+      );
+
+      for (var i = 0; i < 7; i++) {
+        await keyRepo.insert(
+          SshKeysCompanion.insert(
+            name: 'Auto Key $i',
+            keyType: 'ed25519',
+            publicKey: 'ssh-ed25519 KEY$i',
+            privateKey: 'key-material-$i',
+          ),
+        );
+      }
+
+      final config = await service.buildTestConnectionConfig(
+        hostname: '10.0.0.40',
+        port: 22,
+        username: 'admin',
+      );
+
+      expect(config.password, isNull);
+      expect(config.privateKey, isNull);
+      expect(config.identityKeys, hasLength(5));
+      expect(config.identityKeys!.map((key) => key.name).toList(), [
+        'Auto Key 0',
+        'Auto Key 1',
+        'Auto Key 2',
+        'Auto Key 3',
+        'Auto Key 4',
+      ]);
+    });
+
+    test(
+      'buildTestConnectionConfig skips Auto keys when a password is set',
+      () async {
+        final db = AppDatabase.forTesting(NativeDatabase.memory());
+        addTearDown(db.close);
+        final encryptionService = SecretEncryptionService.forTesting();
+        final hostRepo = HostRepository(db, encryptionService);
+        final keyRepo = KeyRepository(db, encryptionService);
+        final service = SshService(
+          hostRepository: hostRepo,
+          keyRepository: keyRepo,
+        );
+
+        await keyRepo.insert(
+          SshKeysCompanion.insert(
+            name: 'Unused Auto Key',
+            keyType: 'ed25519',
+            publicKey: 'ssh-ed25519 UNUSED',
+            privateKey: 'unused-key-material',
+          ),
+        );
+
+        final config = await service.buildTestConnectionConfig(
+          hostname: '10.0.0.41',
+          port: 22,
+          username: 'admin',
+          password: 'secret',
+        );
+
+        expect(config.password, 'secret');
+        expect(config.privateKey, isNull);
+        expect(config.identityKeys, isNull);
+      },
+    );
+
+    test('buildTestConnectionConfig keeps explicit key override', () async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      final encryptionService = SecretEncryptionService.forTesting();
+      final hostRepo = HostRepository(db, encryptionService);
+      final keyRepo = KeyRepository(db, encryptionService);
+      final service = SshService(
+        hostRepository: hostRepo,
+        keyRepository: keyRepo,
+      );
+
+      final selectedKeyId = await keyRepo.insert(
+        SshKeysCompanion.insert(
+          name: 'Selected Key',
+          keyType: 'ed25519',
+          publicKey: 'ssh-ed25519 SELECTED',
+          privateKey: 'selected-key-material',
+          passphrase: const Value('key-pass'),
+        ),
+      );
+      await keyRepo.insert(
+        SshKeysCompanion.insert(
+          name: 'Other Key',
+          keyType: 'rsa',
+          publicKey: 'ssh-rsa OTHER',
+          privateKey: 'other-key-material',
+        ),
+      );
+
+      final config = await service.buildTestConnectionConfig(
+        hostname: '10.0.0.42',
+        port: 2222,
+        username: 'root',
+        keyId: selectedKeyId,
+      );
+
+      expect(config.privateKey, 'selected-key-material');
+      expect(config.passphrase, 'key-pass');
+      expect(config.identityKeys, isNull);
+    });
+
+    test('buildTestConnectionConfig falls back to Auto keys when selected key is missing', () async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      final encryptionService = SecretEncryptionService.forTesting();
+      final hostRepo = HostRepository(db, encryptionService);
+      final keyRepo = _CountingKeyRepository(
+        db,
+        encryptionService,
+        returnNullOnGetById: true,
+      );
+      final service = SshService(
+        hostRepository: hostRepo,
+        keyRepository: keyRepo,
+      );
+
+      final selectedKeyId = await keyRepo.insert(
+        SshKeysCompanion.insert(
+          name: 'Missing Key',
+          keyType: 'ed25519',
+          publicKey: 'ssh-ed25519 MISSING',
+          privateKey: 'missing-key-material',
+        ),
+      );
+      await keyRepo.insert(
+        SshKeysCompanion.insert(
+          name: 'Auto Key',
+          keyType: 'rsa',
+          publicKey: 'ssh-rsa AUTO',
+          privateKey: 'auto-key-material',
+        ),
+      );
+
+      final config = await service.buildTestConnectionConfig(
+        hostname: '10.0.0.43',
+        port: 22,
+        username: 'root',
+        keyId: selectedKeyId,
+      );
+
+      expect(config.privateKey, isNull);
+      expect(config.identityKeys, hasLength(2));
+    });
+
+    test('buildTestConnectionConfig throws FormatException for unreadable explicit key', () async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      final encryptionService = SecretEncryptionService.forTesting();
+      final hostRepo = HostRepository(db, encryptionService);
+      final keyRepo = KeyRepository(db, encryptionService);
+      final service = SshService(
+        hostRepository: hostRepo,
+        keyRepository: keyRepo,
+      );
+
+      final keyId = await db
+          .into(db.sshKeys)
+          .insert(
+            SshKeysCompanion.insert(
+              name: 'Unreadable Explicit Key',
+              keyType: 'ed25519',
+              publicKey: 'ssh-ed25519 BAD',
+              privateKey: _structurallyValidInvalidEncryptedSecret(),
+            ),
+          );
+
+      await expectLater(
+        () => service.buildTestConnectionConfig(
+          hostname: '10.0.0.44',
+          port: 22,
+          username: 'admin',
+          keyId: keyId,
+        ),
+        throwsA(isA<FormatException>()),
+      );
+    });
+
+    test(
+      'buildTestConnectionConfig fetches Auto keys once for host and jump host',
+      () async {
+        final db = AppDatabase.forTesting(NativeDatabase.memory());
+        addTearDown(db.close);
+        final encryptionService = SecretEncryptionService.forTesting();
+        final hostRepo = HostRepository(db, encryptionService);
+        final keyRepo = _CountingKeyRepository(db, encryptionService);
+        final service = SshService(
+          hostRepository: hostRepo,
+          keyRepository: keyRepo,
+        );
+
+        final jumpHostId = await db
+            .into(db.hosts)
+            .insert(
+              HostsCompanion.insert(
+                label: 'Jump Host',
+                hostname: '10.0.0.45',
+                username: 'jump',
+              ),
+            );
+        await keyRepo.insert(
+          SshKeysCompanion.insert(
+            name: 'Auto Key 1',
+            keyType: 'ed25519',
+            publicKey: 'ssh-ed25519 AAAA',
+            privateKey: 'key-material-1',
+          ),
+        );
+        await keyRepo.insert(
+          SshKeysCompanion.insert(
+            name: 'Auto Key 2',
+            keyType: 'rsa',
+            publicKey: 'ssh-rsa BBBB',
+            privateKey: 'key-material-2',
+          ),
+        );
+
+        final config = await service.buildTestConnectionConfig(
+          hostname: '10.0.0.46',
+          port: 22,
+          username: 'target',
+          jumpHostId: jumpHostId,
+        );
+
+        expect(config.identityKeys, hasLength(2));
+        expect(config.jumpHost, isNotNull);
+        expect(config.jumpHost!.identityKeys, hasLength(2));
+        expect(
+          identical(config.identityKeys, config.jumpHost!.identityKeys),
+          isTrue,
+        );
+        expect(keyRepo.getAllCallCount, 1);
+      },
+    );
+
+    test(
+      'buildTestConnectionConfig resolves jump host loop from edited host',
+      () async {
+        final db = AppDatabase.forTesting(NativeDatabase.memory());
+        addTearDown(db.close);
+        final encryptionService = SecretEncryptionService.forTesting();
+        final hostRepo = HostRepository(db, encryptionService);
+        final keyRepo = KeyRepository(db, encryptionService);
+        final service = SshService(
+          hostRepository: hostRepo,
+          keyRepository: keyRepo,
+        );
+
+        final editedId = await db
+            .into(db.hosts)
+            .insert(
+              HostsCompanion.insert(
+                label: 'Edited',
+                hostname: 'edited.example.com',
+                username: 'user',
+              ),
+            );
+        final jumpId = await db
+            .into(db.hosts)
+            .insert(
+              HostsCompanion.insert(
+                label: 'Jump',
+                hostname: 'jump.example.com',
+                username: 'jump',
+                jumpHostId: Value(editedId),
+              ),
+            );
+
+        final config = await service.buildTestConnectionConfig(
+          hostname: 'edited.example.com',
+          port: 22,
+          username: 'user',
+          jumpHostId: jumpId,
+          fromHostId: editedId,
+        );
+
+        expect(config.jumpHost, isNotNull);
+        expect(config.jumpHost!.hostname, 'jump.example.com');
+        expect(config.jumpHost!.jumpHost, isNull);
+      },
+    );
+
     test('connect fails with invalid hostname', () async {
       const config = SshConnectionConfig(
         hostname: 'nonexistent.invalid.host.test',

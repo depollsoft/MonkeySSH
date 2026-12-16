@@ -52,7 +52,7 @@ void registerWidgetKeyAddScreenTests() {
               );
             }
             final submit = find.text(importing ? 'Import Key' : 'Generate Key');
-            await tester.ensureVisible(submit);
+            expect(submit.hitTestable(), findsOneWidget);
             await tester.tap(submit);
             await tester.pump();
             await tester.ensureVisible(

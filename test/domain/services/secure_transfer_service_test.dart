@@ -12,8 +12,10 @@ import 'package:monkeyssh/data/repositories/host_repository.dart';
 import 'package:monkeyssh/data/repositories/key_repository.dart';
 import 'package:monkeyssh/data/repositories/snippet_repository.dart';
 import 'package:monkeyssh/data/security/secret_encryption_service.dart';
+import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
+import 'package:monkeyssh/domain/services/acp_inline_transcript_store.dart';
 import 'package:monkeyssh/domain/services/agent_launch_preset_service.dart';
 import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
 import 'package:monkeyssh/domain/services/host_key_verification.dart';
@@ -2731,9 +2733,23 @@ void main() {
       },
     );
 
-    test('unsent chat drafts never leave or enter through migration', () async {
+    test('chat drafts and terminal snapshots stay out of migration', () async {
       final settings = SettingsService(db);
       const draftKey = '${SettingKeys.acpComposerDraftPrefix}[1,"p","s"]';
+      final store = AcpInlineTranscriptStore(settings, encryptionService);
+      final session = AcpSessionKey.of(
+        hostId: 1,
+        providerId: 'p',
+        bridgeId: 'b',
+        acpSessionId: 's',
+      );
+      await store.save(session, 'run', {'output': 'private transcript'});
+      final terminalKey = (await settings.getKeysWithPrefix(
+        SettingKeys.acpInlineTranscriptPrefix,
+      )).single;
+      await settings.preload();
+      expect(settings.peekString(terminalKey), isNull);
+      settings.clearCache(); // The importer writes through its own service.
       await settings.setString(draftKey, '{"text":"private draft"}');
       await settings.setString(SettingKeys.themeMode, 'dark');
 
@@ -2741,16 +2757,22 @@ void main() {
       final exported = data['settings'] as Map<String, dynamic>;
       expect(exported, contains(SettingKeys.themeMode));
       expect(exported.keys.where(SettingKeys.isAcpComposerDraft), isEmpty);
+      expect(exported, isNot(contains(terminalKey)));
 
       const importedKey = '${SettingKeys.acpComposerDraftPrefix}[2,"p","s"]';
       await transferService.importMigrationData(
         data: {
           'settings': {
+            terminalKey: 'foreign transcript',
             importedKey: '{"text":"foreign draft"}',
             SettingKeys.themeMode: 'light',
           },
         },
         mode: MigrationImportMode.merge,
+      );
+      expect(
+        (await store.read(session)).single['output'],
+        'private transcript',
       );
       expect(await settings.getString(importedKey), isNull);
       expect(await settings.getString(draftKey), '{"text":"private draft"}');

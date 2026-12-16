@@ -3,7 +3,9 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
 import '../../domain/models/acp_provider.dart';
+import '../../domain/models/terminal_theme.dart' show legibleColor;
 import '../providers/continue_session.dart';
+import 'mux_window_label.dart';
 
 /// The single non-reorderable action above Home's saved hosts.
 class ContinueSessionTile extends ConsumerWidget {
@@ -37,6 +39,10 @@ class ContinueSessionTile extends ConsumerWidget {
     final number = row.choose || redact ? null : row.number;
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
+    final muted = legibleColor(
+      colors.onSurfaceVariant,
+      background: theme.scaffoldBackgroundColor,
+    );
     final host = redact ? 'Saved host' : row.hostLabel;
     void activate() {
       if (ModalRoute.isCurrentOf(context) == false ||
@@ -50,129 +56,108 @@ class ContinueSessionTile extends ConsumerWidget {
       }
     }
 
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(
-        FluttyTheme.spacingMd,
-        FluttyTheme.spacingXs,
-        FluttyTheme.spacingMd,
-        FluttyTheme.spacingSm,
-      ),
+    return Semantics(
+      container: true,
+      button: true,
+      label: [
+        title,
+        host,
+        label,
+        if (number != null) 'Window $number',
+        if (!row.choose && chat != null) 'Last viewed on this device',
+      ].join(', '),
       child: Material(
-        color: colors.primary.withValues(alpha: 0.08),
-        borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
-        clipBehavior: Clip.antiAlias,
-        child: Semantics(
-          container: true,
-          button: true,
-          label: [
-            title,
-            host,
-            label,
-            if (number != null) 'Window $number',
-            if (!row.choose && chat != null) 'Last viewed on this device',
-          ].join(', '),
-          child: InkWell(
-            onTap: activate,
-            child: ExcludeSemantics(
-              child: Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: FluttyTheme.spacingMd,
-                  vertical: FluttyTheme.spacingSm + FluttyTheme.spacingXs,
-                ),
-                child: Row(
-                  children: [
-                    Icon(
-                      row.choose
-                          ? Icons.link
-                          : chat == null
-                          ? Icons.terminal
-                          : Icons.chat_bubble_outline,
-                      color: colors.primary,
-                    ),
-                    const SizedBox(width: FluttyTheme.spacingMd),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(title, style: theme.textTheme.titleSmall),
-                          const SizedBox(height: FluttyTheme.spacingXs),
-                          Wrap(
-                            crossAxisAlignment: WrapCrossAlignment.center,
-                            spacing: FluttyTheme.spacingSm,
-                            runSpacing: FluttyTheme.spacingXs,
-                            children: [
-                              Text(
-                                host,
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
-                                style: FluttyTheme.displayMono(
-                                  fontSize: 14,
-                                  color: colors.onSurface,
-                                ),
-                              ),
-                              if (!row.choose)
-                                Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    if (number != null) ...[
-                                      _WindowNumber(number),
-                                      const SizedBox(
-                                        width: FluttyTheme.spacingXs,
-                                      ),
-                                    ],
-                                    Flexible(
-                                      child: Text(
-                                        label,
-                                        style: theme.textTheme.bodyMedium
-                                            ?.copyWith(
-                                              color: colors.onSurfaceVariant,
-                                            ),
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                            ],
-                          ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(width: FluttyTheme.spacingSm),
-                    Icon(Icons.chevron_right, color: colors.onSurfaceVariant),
-                  ],
+        color: Colors.transparent,
+        child: InkWell(
+          onTap: activate,
+          child: ExcludeSemantics(
+            child: Container(
+              constraints: const BoxConstraints(
+                minHeight: muxWindowRowMinHeight,
+              ),
+              padding: const EdgeInsetsDirectional.fromSTEB(14, 10, 16, 10),
+              decoration: BoxDecoration(
+                border: Border(
+                  bottom: BorderSide(color: colors.outlineVariant),
                 ),
               ),
+              child: Row(
+                children: [
+                  Icon(
+                    row.choose ? Icons.link : Icons.history_rounded,
+                    size: 20,
+                    color: muted,
+                  ),
+                  const SizedBox(width: FluttyTheme.spacingSm),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          title,
+                          style: FluttyTheme.itemTitle(
+                            theme,
+                            selected: true,
+                            fontSize: 15,
+                          ),
+                        ),
+                        const SizedBox(height: FluttyTheme.spacingXs),
+                        Wrap(
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          spacing: FluttyTheme.spacingSm,
+                          runSpacing: FluttyTheme.spacingXs,
+                          children: [
+                            Text(
+                              host,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: FluttyTheme.itemTitle(theme),
+                            ),
+                            if (!row.choose)
+                              Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  if (number != null) ...[
+                                    // Use the navigator's quiet number, even if
+                                    // another device selected a different window.
+                                    MuxWindowNumber(
+                                      index: number,
+                                      background:
+                                          colors.surfaceContainerHighest,
+                                      foreground: legibleColor(
+                                        colors.onSurfaceVariant,
+                                        background:
+                                            colors.surfaceContainerHighest,
+                                      ),
+                                    ),
+                                    const SizedBox(
+                                      width: FluttyTheme.spacingXs,
+                                    ),
+                                  ],
+                                  Flexible(
+                                    child: Text(
+                                      label,
+                                      style: theme.textTheme.bodySmall
+                                          ?.copyWith(
+                                            fontSize: 13,
+                                            height: 1.35,
+                                            color: muted,
+                                          ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: FluttyTheme.spacingSm),
+                  Icon(Icons.chevron_right, color: muted),
+                ],
+              ),
             ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-/// Mirrors the navigator's unselected window number. A numbered chat here
-/// is the local choice, not an assertion about the shared active terminal.
-class _WindowNumber extends StatelessWidget {
-  const _WindowNumber(this.number);
-  final int number;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return Container(
-      constraints: const BoxConstraints(minWidth: 24, minHeight: 24),
-      padding: const EdgeInsets.symmetric(horizontal: FluttyTheme.spacingXs),
-      decoration: BoxDecoration(
-        color: theme.colorScheme.surfaceContainerHighest,
-        borderRadius: BorderRadius.circular(6),
-      ),
-      child: Center(
-        widthFactor: 1,
-        heightFactor: 1,
-        child: Text(
-          '$number',
-          style: theme.textTheme.labelMedium?.copyWith(
-            color: theme.colorScheme.onSurfaceVariant,
-            fontWeight: FontWeight.bold,
           ),
         ),
       ),

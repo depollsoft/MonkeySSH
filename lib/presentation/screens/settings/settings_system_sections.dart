@@ -22,6 +22,7 @@ import '../../widgets/premium_badge.dart';
 import '../settings_labels.dart';
 import '../transfer_screen.dart';
 import 'settings_components.dart';
+import 'settings_selection.dart';
 
 const _githubUrl = 'https://github.com/depollsoft/MonkeySSH';
 
@@ -41,7 +42,7 @@ class TransferSettingsBody extends ConsumerWidget {
       MonetizationFeature.migrationImportExport,
     );
 
-    return ListView(
+    return SettingsDetailList(
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 32),
       children: [
         Padding(
@@ -78,7 +79,7 @@ class TransferSettingsBody extends ConsumerWidget {
                     )
                   : const PremiumBadge(),
               onTap: () => unawaited(_exportMigration(context, ref)),
-            ),
+            ).forSetting(SettingsControl.exportData),
             ListTile(
               leading: Icon(
                 Icons.download_for_offline_outlined,
@@ -103,7 +104,7 @@ class TransferSettingsBody extends ConsumerWidget {
                     )
                   : const PremiumBadge(),
               onTap: () => unawaited(_importMigration(context, ref)),
-            ),
+            ).forSetting(SettingsControl.importData),
           ],
         ),
       ],
@@ -337,7 +338,7 @@ class _DiagnosticsSettingsBodyState
     final appMetadata = ref.watch(appMetadataProvider).asData?.value;
     final entryCount = _diagnosticsLog.entryCount;
 
-    return ListView(
+    return SettingsDetailList(
       padding: const EdgeInsets.fromLTRB(16, 4, 16, 32),
       children: [
         const SettingsSectionHeader(title: 'troubleshooting', topPadding: 12),
@@ -363,7 +364,7 @@ class _DiagnosticsSettingsBodyState
               onTap: entryCount == 0
                   ? null
                   : () => unawaited(_copyDiagnostics(context, appMetadata)),
-            ),
+            ).forSetting(SettingsControl.diagnostics),
             ListTile(
               leading: Icon(Icons.delete_outline, size: 22, color: secondary),
               title: const Text('Clear diagnostics log'),
@@ -418,7 +419,7 @@ class AboutSettingsBody extends ConsumerWidget {
     final appName = ref.watch(appDisplayNameProvider);
     final previewBuildLabel = appMetadata.asData?.value.pullRequestLabel;
 
-    return ListView(
+    return SettingsDetailList(
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 32),
       children: [
         DecoratedBox(
@@ -477,7 +478,7 @@ class AboutSettingsBody extends ConsumerWidget {
                 settingsVersionLabel(appMetadata),
                 style: FluttyTheme.monoStyle.copyWith(color: secondary),
               ),
-            ),
+            ).forSetting(SettingsControl.about),
             if (previewBuildLabel != null)
               ListTile(
                 leading: Icon(

@@ -15,6 +15,7 @@ import 'package:monkeyssh/data/repositories/host_repository.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_recent_session.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
+import 'package:monkeyssh/domain/models/connection_attention.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/models/terminal_theme.dart';
@@ -32,6 +33,7 @@ import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/domain/services/terminal_theme_service.dart';
 import 'package:monkeyssh/domain/services/tmux_service.dart';
 import 'package:monkeyssh/domain/services/transfer_intent_service.dart';
+import 'package:monkeyssh/presentation/providers/connection_attention_provider.dart';
 import 'package:monkeyssh/presentation/providers/continue_session.dart';
 import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
 import 'package:monkeyssh/presentation/providers/host_row_providers.dart';
@@ -39,10 +41,12 @@ import 'package:monkeyssh/presentation/screens/agent_chat_screen.dart';
 import 'package:monkeyssh/presentation/screens/terminal_screen.dart';
 import 'package:monkeyssh/presentation/widgets/continue_session_tile.dart';
 import 'package:monkeyssh/presentation/widgets/monkey_terminal_view.dart';
+import 'package:monkeyssh/presentation/widgets/mux_window_label.dart';
 import 'package:monkeyssh/presentation/widgets/panel_header.dart';
 
 import '../helpers/mocks.dart';
 import '../helpers/test_fixtures.dart';
+import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
 
 class _Installer extends Mock implements MonkeyMuxInstallerService {
@@ -137,7 +141,18 @@ class _Sessions extends TestActiveSessionsNotifier {
       state.keys.where((id) => getSession(id)?.hostId == hostId).toList();
 
   @override
-  ActiveConnection? getActiveConnection(int connectionId) => null;
+  ActiveConnection? getActiveConnection(int connectionId) {
+    final session = getSession(connectionId);
+    final status = state[connectionId];
+    if (session == null || status == null) return null;
+    return ActiveConnection(
+      connectionId: connectionId,
+      hostId: session.hostId,
+      state: status,
+      createdAt: session.createdAt,
+      config: session.config,
+    );
+  }
 
   void close(int id) => state = {...state}..remove(id);
 }
@@ -228,6 +243,7 @@ void main() {
     MockMonkeyMuxService? mux,
     _Installer? installer,
     _DelayedTheme? theme,
+    List<WaitingOnYouItem>? requests,
   }) {
     sessions = _Sessions(cold ? [] : [first, second]);
     auth = _Auth();
@@ -243,7 +259,15 @@ void main() {
         hostRepositoryProvider.overrideWithValue(hosts),
         settingsServiceProvider.overrideWithValue(settings),
         acpSessionManagerProvider.overrideWithValue(manager),
-        allHostsProvider.overrideWith((_) => Stream.value([host])),
+        waitingOnYouProvider.overrideWithValue(
+          WaitingOnYouSnapshot(requests ?? const []),
+        ),
+        allHostsProvider.overrideWith(
+          (_) => Stream.value([
+            host,
+            if (requests != null) testHost(id: 2, label: 'Build runner'),
+          ]),
+        ),
         authStateProvider.overrideWith(() => auth),
         activeSessionsProvider.overrideWith(() => sessions),
         monkeyMuxSessionWindowStatesProvider.overrideWithValue(changes.stream),
@@ -294,6 +318,12 @@ void main() {
     addTearDown(manager.dispose);
     first = _Terminal(host, 4);
     second = _Terminal(host, 7);
+    for (final session in [first, second]) {
+      when(() => tmux.watchWindowChanges(session, _workspace))
+          .thenAnswer((_) => const Stream.empty());
+      when(() => tmux.listWindows(session, _workspace))
+          .thenAnswer((_) async => const []);
+    }
     container = makeContainer();
   });
 
@@ -331,6 +361,67 @@ void main() {
         .read(lastSessionProvider.notifier)
         .remember(host, first, serverId: 'daemon');
   }
+
+  testWidgets(
+    'Hosts keeps requests first and Continue out of search and Arrange',
+    (tester) async {
+      container = makeContainer(
+        requests: [
+          for (final (index, reason) in [
+            AttentionReason.permission,
+            AttentionReason.input,
+          ].indexed)
+            WaitingOnYouItem(
+              key: _chat(bridge: '${index + 1}' * 32).key,
+              reason: reason,
+              title: 'Request $index',
+              hostLabel: host.label,
+              providerLabel: 'Codex',
+              since: DateTime(2026),
+              tracked: true,
+            ),
+        ],
+      );
+      container.read(lastSessionProvider.notifier).remember(host, first);
+      await pumpHome(tester);
+      final all = find.text('View all 2 requests');
+      final resume = find.text(_title);
+      expect(find.text('Request 0'), findsOneWidget);
+      expect(find.text('Request 1'), findsNothing);
+      expect(
+        tester.getBottomLeft(all).dy,
+        lessThan(tester.getTopLeft(resume).dy),
+      );
+      expect(resume.hitTestable(), findsOneWidget);
+      expect(find.text('Add Host').hitTestable(), findsOneWidget);
+
+      await tester.tap(findTooltip('Search hosts'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), 'Alpha');
+      await tester.pumpAndSettle();
+      expect(resume, findsNothing);
+      expect(all, findsNothing);
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      expect(resume, findsOneWidget);
+
+      await tester.tap(findTooltip('More hosts actions'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Arrange'));
+      await tester.pumpAndSettle();
+      expect(resume, findsNothing);
+      expect(all, findsNothing);
+      await tester.tap(find.text('Done'));
+      await tester.pumpAndSettle();
+      expect(resume, findsOneWidget);
+      await tester.tap(all);
+      await tester.pumpAndSettle();
+      expect(find.text('Request 1'), findsOneWidget);
+      expect(resume, findsNothing);
+      expect(sessions.attempts, 0);
+      expect(first.commands, isEmpty);
+    },
+  );
 
   testWidgets('Home needs a real selection and hides it behind the lock', (
     tester,
@@ -488,6 +579,21 @@ void main() {
     },
   );
 
+  testWidgets('a cold bookmark cannot follow a renamed workspace', (
+    tester,
+  ) async {
+    rememberWindow();
+    await tester.pump();
+    expect(await settings.getString(SettingKeys.lastSession), isNotNull);
+    when(() => hosts.getById(host.id))
+        .thenAnswer((_) async => testHost(tmuxSessionName: 'replacement'));
+    container = makeContainer(cold: true);
+    await pumpHome(tester);
+    expect(container.read(lastSessionProvider), isNull);
+    expect(find.text(_title), findsNothing);
+    expect(sessions.attempts, 0);
+  });
+
   testWidgets(
     'reordered window survives restart, reused index or daemon does not',
     (tester) async {
@@ -585,8 +691,10 @@ void main() {
       expect(first.commands, isEmpty);
       expect(second.commands, isEmpty);
       expect(sessions.attempts, 0);
-      container.read(routerProvider).pop();
+      await tester.binding.handlePopRoute();
       await tester.pumpAndSettle();
+      expect(find.byType(TerminalScreen), findsNothing);
+      expect(find.text(_title), findsOneWidget);
     },
   );
 
@@ -603,9 +711,11 @@ void main() {
     expect(find.byType(TerminalScreen), findsNothing);
     expect(sessions.attempts, 0);
     expect(first.commands, isEmpty);
-    await tester.tap(find.textContaining('Return to Home'));
+    expect(find.text('Session Unavailable'), findsOneWidget);
+    await tester.tap(find.text('Return to Home'));
     await tester.pumpAndSettle();
-    expect(find.textContaining('Session unavailable'), findsNothing);
+    expect(find.text('Session Unavailable'), findsNothing);
+    expect(findTooltip('Search hosts'), findsOneWidget);
   });
 
   testWidgets(
@@ -763,6 +873,7 @@ void main() {
     await tester.tap(find.text(_title));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 400));
+    expect(find.text('resuming…'), findsOneWidget);
     await tester.tap(find.text('Cancel'));
     sessions.probe!.complete();
     await tester.pumpAndSettle();
@@ -1450,6 +1561,22 @@ void main() {
       expect(find.text('Alpha'), findsOneWidget);
       expect(find.text('Codex chat'), findsOneWidget);
       expect(find.text('3'), findsOneWidget);
+      final badge = tester.widget<MuxWindowNumber>(
+        find.byType(MuxWindowNumber),
+      );
+      expect(badge.index, 3);
+      expect(
+        contrastRatio(badge.foreground, badge.background),
+        greaterThanOrEqualTo(4.5),
+      );
+      expect(
+        tester.getSize(find.byType(ContinueSessionTile)).height,
+        greaterThanOrEqualTo(muxWindowRowMinHeight),
+      );
+      expect(
+        tester.widget<Text>(find.text('Alpha')).style?.fontFamily,
+        'Inter',
+      );
       expect(find.text('0'), findsNothing);
       expect(find.textContaining('private'), findsNothing);
       expect(

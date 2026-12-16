@@ -331,6 +331,112 @@ void main() {
     registerFallbackValue(_session());
   });
 
+  group('Arrange keeps the window list stationary', () {
+    for (final view in ['bar', 'sidebar', 'sheet']) {
+      for (final viewPosition in ['short', 'scrolled', 'bottom']) {
+        testWidgets('$view $viewPosition rows retain their positions', (
+          tester,
+        ) async {
+          if (viewPosition == 'bottom') {
+            tester.platformDispatcher.textScaleFactorTestValue = 1.3;
+            addTearDown(
+              tester.platformDispatcher.clearTextScaleFactorTestValue,
+            );
+          }
+          final count = viewPosition == 'short' ? 2 : 16;
+          final windows = [
+            for (var i = 0; i < count; i++)
+              _win(
+                '@$i',
+                i,
+                i == 1 || i == 6
+                    ? 'A long window title that wraps onto a second line $i'
+                    : 'Window $i',
+                active: i == 0,
+                pinned: i == 0,
+              ),
+          ];
+          final mux = _FakeLayoutMuxService(windows);
+          addTearDown(mux.dispose);
+          final sheet = view == 'sheet';
+          if (sheet) {
+            await _pumpNavigatorSheet(
+              tester,
+              mux: mux,
+              backend: RemoteMuxBackend.monkeyMux,
+              initialWindows: windows,
+            );
+          } else {
+            await _pumpBarHost(
+              tester,
+              mux: mux,
+              placement: view == 'sidebar'
+                  ? TmuxBarPlacement.sidebar
+                  : TmuxBarPlacement.bottomOverlay,
+              initiallyExpanded: true,
+            );
+          }
+          final toggle = find.byKey(
+            ValueKey(
+              sheet ? 'mux-navigator-arrange-button' : 'mux-bar-arrange-button',
+            ),
+          );
+          Finder tile(int i) =>
+              find.byKey(ValueKey('${sheet ? 'tmux' : 'monkeymux'}-window-$i'));
+          Finder title(int i) => find.descendant(
+            of: tile(i),
+            matching: find.text(windows[i].listTitle),
+          );
+          ScrollPosition pos(int i) =>
+              Scrollable.of(tester.element(tile(i))).position;
+          if (viewPosition != 'short') {
+            final start = pos(0);
+            start.jumpTo(
+              viewPosition == 'bottom' ? start.maxScrollExtent : 284,
+            );
+            await tester.pumpAndSettle();
+          }
+          final a = switch (viewPosition) {
+            'bottom' => count - 2,
+            'scrolled' => 5,
+            _ => 0,
+          };
+          final b = a + 1;
+          final offset = pos(a).pixels;
+          final bounds = {
+            for (final i in [a, b])
+              i: (tester.getRect(tile(i)), tester.getRect(title(i))),
+          };
+          for (final arranging in [true, false]) {
+            await tester.tap(toggle);
+            await tester.pumpAndSettle();
+            expect(pos(a).pixels, closeTo(offset, .1));
+            for (final i in [a, b]) {
+              expect(
+                tester.getRect(tile(i)),
+                bounds[i]!.$1,
+                reason: 'Window $i moved when arranging=$arranging',
+              );
+              expect(
+                tester.getRect(title(i)),
+                bounds[i]!.$2,
+                reason: 'Title $i shifted when arranging=$arranging',
+              );
+              expect(
+                find.descendant(
+                  of: tile(i),
+                  matching: findTooltip('Close window'),
+                ),
+                arranging ? findsNothing : findsOneWidget,
+              );
+            }
+            expect(tester.takeException(), isNull);
+          }
+        });
+      }
+    }
+  });
+
   group('Navigator sheet pin & reorder', () {
     testWidgets(
       'hides arrange and pin controls for older servers without window-layout-v1',
@@ -480,13 +586,11 @@ void main() {
 
         expect(find.text('Done'), findsOneWidget);
         expect(
-          find.byKey(const ValueKey('mux-arrange-section-pinned')),
+          find.byKey(const ValueKey('mux-pinned-partition-divider')),
           findsOneWidget,
         );
-        expect(
-          find.byKey(const ValueKey('mux-arrange-section-other')),
-          findsOneWidget,
-        );
+        expect(findTooltip('Unpin'), findsOneWidget);
+        expect(findTooltip('Pin to top'), findsNWidgets(3));
         // Close buttons replaced while arranging.
         expect(findTooltip('Close window'), findsNothing);
         // Single-window pinned partition can still pin/unpin, has no drag listener.
@@ -730,8 +834,7 @@ void main() {
           );
         }
 
-        // Verify Home-style context menu omits Arrange and uses "Pin window"
-        // instead of "Pin to top".
+        // Connections uses the same pinned section, without an Arrange action.
         await tester.pumpWidget(
           MaterialApp(
             home: Scaffold(
@@ -742,7 +845,6 @@ void main() {
                       showMuxWindowContextMenu(
                         context: context,
                         isPinned: false,
-                        pinMovesToTop: false,
                         showArrange: false,
                       ),
                     );
@@ -756,8 +858,7 @@ void main() {
         await tester.tap(find.text('HomeMenu'));
         await tester.pumpAndSettle();
 
-        expect(find.text('Pin window'), findsOneWidget);
-        expect(find.text('Pin to top'), findsNothing);
+        expect(find.text('Pin to top'), findsOneWidget);
         expect(find.text('Move up'), findsNothing);
         expect(find.text('Move down'), findsNothing);
         expect(find.text('Arrange windows'), findsNothing);

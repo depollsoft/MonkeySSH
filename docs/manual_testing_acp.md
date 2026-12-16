@@ -100,6 +100,18 @@ highlight should sweep across the text until the thought ends. Expand it while
 it streams: only the `Thinking…` label should shimmer, not the reasoning below.
 With Reduce Motion enabled, both should stay still as new text arrives.
 
+## Inline terminal commands
+
+1. In a native chat on a POSIX host, run `!printf 'first\n'`. Verify that the
+   agent receives the command, its output and exit status once. Start a second
+   command while the agent is busy and check that its result queues.
+2. Type `!pwd`, tap **Send output to agent** to switch to `!!pwd`, and run it.
+   Check that it produces a terminal card without starting or queuing a turn.
+   Tap **Run again without sending** and verify both runs stay in the thread.
+3. Send a follow-up, restart the app and reopen the window. Check the order of
+   messages and runs, search for `first`, and copy the output. No command or
+   agent turn should start on restore.
+
 ## Resume in place
 
 Use a real agent that has earlier sessions on the host (Claude Code or Codex).

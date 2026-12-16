@@ -1358,6 +1358,22 @@ void main() {
       expect(staleMetaChunk.sessionId, 'root-1');
     });
 
+    test('replayed Fusion decisions do not announce a live pick', () {
+      final result = AcpCopilotEventBridge().handleExtensionNotification(
+        const AcpExtensionNotification(
+          method: kAcpCopilotSessionEventMethod,
+          params: {
+            'sessionId': 'root',
+            'type': 'session.fusion_resolved',
+            'data': {'primaryModel': 'gpt-6-luna'},
+          },
+          raw: {},
+          isReplay: true,
+        ),
+      );
+      expect(result.fusionModelId, isNull);
+    });
+
     test('detects Copilot dead-session -32603 errors', () {
       expect(
         AcpCopilotEventBridge.isDeadSessionError(
@@ -1834,6 +1850,239 @@ void main() {
   });
 
   group('Manager Integration — Items 2, 3, 4, 6b, 7', () {
+    group('Copilot Fusion', () {
+      late _ScriptedAcpServer server;
+      late Object promptId;
+      late AcpSessionManager manager;
+      late AcpSessionKey key;
+      late DateTime now;
+
+      setUp(() async {
+        now = DateTime.utc(2026);
+        manager = AcpSessionManager(
+          clock: () => now,
+          connector: _FakeConnector(
+            serverFactory: (_, _) => server = _ScriptedAcpServer(
+              onRequest: (_, id, method, _) {
+                switch (method) {
+                  case 'initialize':
+                    return {'protocolVersion': 1, 'agentCapabilities': {}};
+                  case 'session/new':
+                    return {
+                      'sessionId': 'root',
+                      'configOptions': [
+                        {
+                          'id': 'model',
+                          'type': 'select',
+                          'name': 'Model',
+                          'category': 'model',
+                          'currentValue': 'auto',
+                          'options': [
+                            {'value': 'auto', 'name': 'Auto'},
+                            {'value': 'gpt-6-luna', 'name': 'GPT-6 Luna'},
+                          ],
+                        },
+                      ],
+                    };
+                  case 'session/prompt':
+                    promptId = id;
+                    return _deferResponse;
+                  default:
+                    return {};
+                }
+              },
+            ),
+          ),
+          recentSessions: _InMemoryRecentSessions(),
+          isProUnlocked: () => true,
+        );
+        addTearDown(manager.dispose);
+        final launched = await manager.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.copilotCli,
+          cwd: '/workspace',
+        );
+        key = (launched as AcpSessionLaunchStarted).key;
+      });
+
+      AcpSessionState current() => manager.state.byKeyValue(key.value)!;
+      Iterable<AcpModelChangeEntry> picks() =>
+          current().timeline.entries.whereType<AcpModelChangeEntry>();
+      void emit(
+        String type,
+        AcpJsonMap data, {
+        String? agentId,
+        String sessionId = 'root',
+        DateTime? timestamp,
+      }) => server.emitNotification(kAcpCopilotSessionEventMethod, {
+        'sessionId': sessionId,
+        'timestamp': ?timestamp?.toIso8601String(),
+        'agentId': ?agentId,
+        'type': type,
+        'data': data,
+      });
+
+      test('reports picks live without changing the model selection', () async {
+        final first = manager.prompt(key, const [AcpTextContent('First')]);
+        await _settle();
+        emit('session.auto_mode_resolved', {
+          'chosenModel': 'other',
+        }, sessionId: 'another');
+        emit('session.fusion_resolved', {
+          'primaryModel': 'child',
+        }, agentId: 'child-1');
+        emit('session.auto_mode_resolved', {'chosenModel': ' '});
+        emit('session.fusion_resolved', {'primaryModel': 'model\nforged'});
+        emit('assistant.fusion_phase_started', {
+          'model': 'child',
+          'parentToolCallId': 'task',
+        });
+        emit('session.fusion_resolved', {'primaryModel': 'auto'});
+        await _settle();
+        expect(picks(), isEmpty);
+
+        // CLI 1.0.126 emits both resolutions before assistant.turn_start.
+        emit('session.fusion_resolved', {
+          'primaryModel': 'gpt-6-luna',
+          'fallbackModel': 'unused',
+        });
+        await _settle();
+        expect(picks().single.previousModelLabel, 'Copilot Fusion');
+        emit('session.auto_mode_resolved', {'chosenModel': 'gpt-6-luna'});
+        emit('assistant.turn_start', {});
+        await _settle();
+        expect(picks().single.modelLabel, 'GPT-6 Luna');
+        expect(current().activeModel?.routedModel?.label, 'GPT-6 Luna');
+        expect(current().activeModel?.id, 'auto');
+        expect(
+          (current().configOptions.single as AcpSelectConfigOption)
+              .currentValue,
+          'auto',
+        );
+
+        emit('assistant.fusion_phase_started', {'model': 'gpt-6-luna'});
+        emit('assistant.fusion_phase_started', {'model': 'new-model'});
+        await _settle();
+        expect(picks().map((p) => p.modelLabel), ['GPT-6 Luna', 'new-model']);
+        emit('assistant.idle', {});
+        server.respondResult(promptId, {'stopReason': 'end_turn'});
+        await first;
+        emit('session.auto_mode_resolved', {'chosenModel': 'late'});
+        await _settle();
+        expect(current().activeModel?.routedModel?.id, 'new-model');
+        expect(picks(), hasLength(2));
+
+        final second = manager.prompt(key, const [AcpTextContent('Second')]);
+        await _settle();
+        expect(current().activeModel?.routedModel, isNull);
+        emit('session.auto_mode_resolved', {'chosenModel': 'new-model'});
+        await _settle();
+        expect(picks().map((p) => p.modelId), [
+          'gpt-6-luna',
+          'new-model',
+          'new-model',
+        ]);
+        server.respondResult(promptId, {'stopReason': 'end_turn'});
+        await second;
+      });
+
+      test(
+        'matches early picks to unprompted turns and resets at idle boundaries',
+        () async {
+          emit('session.fusion_resolved', {'primaryModel': 'gpt-6-luna'});
+          emit('session.auto_mode_resolved', {'chosenModel': 'gpt-6-luna'});
+          await _settle();
+          expect(picks(), isEmpty);
+          emit('assistant.turn_start', {});
+          await _settle();
+          expect(current().activeModel?.routedModel?.label, 'GPT-6 Luna');
+          expect(picks(), hasLength(1));
+
+          // A tool follow-up can start another model call within the same run.
+          emit('assistant.turn_start', {});
+          emit('assistant.fusion_phase_started', {'model': 'gpt-6-luna'});
+          await _settle();
+          expect(picks(), hasLength(1));
+          emit('assistant.idle', {});
+          emit('session.auto_mode_resolved', {'chosenModel': 'gpt-6-luna'});
+          emit('assistant.turn_start', {});
+          await _settle();
+          expect(picks(), hasLength(2));
+          expect(current().activeModel?.routedModel?.id, 'gpt-6-luna');
+
+          emit('assistant.idle', {});
+          emit('session.fusion_resolved', {'primaryModel': 'stale'});
+          await _settle();
+          now = now.add(const Duration(minutes: 1));
+          emit('assistant.fusion_phase_started', {'model': 'late-phase'});
+          emit('assistant.turn_start', {});
+          await _settle();
+          expect(current().activeModel?.routedModel, isNull);
+          expect(picks(), hasLength(2));
+          emit('session.auto_mode_resolved', {'chosenModel': 'gpt-6-luna'});
+          await _settle();
+          expect(picks(), hasLength(3));
+        },
+      );
+
+      test('a resolution from before idle cannot seed the next turn', () async {
+        emit('assistant.idle', {}, timestamp: now);
+        emit('session.auto_mode_resolved', {
+          'chosenModel': 'late',
+        }, timestamp: now.subtract(const Duration(seconds: 1)));
+        emit('assistant.turn_start', {});
+        await _settle();
+        expect(picks(), isEmpty);
+        expect(current().activeModel?.routedModel, isNull);
+      });
+
+      test(
+        'a failure after agent output keeps the pick with its reply',
+        () async {
+          final prompt = manager.prompt(key, const [AcpTextContent('First')]);
+          await _settle();
+          emit('session.fusion_resolved', {'primaryModel': 'gpt-6-luna'});
+          server.emitNotification('session/update', {
+            'sessionId': 'root',
+            'update': {
+              'sessionUpdate': 'agent_message_chunk',
+              'content': {'type': 'text', 'text': 'Partial reply'},
+            },
+          });
+          await _settle();
+          server.respondError(promptId, -32603, 'Interrupted');
+          await expectLater(
+            prompt,
+            throwsA(isA<AcpPromptFailedMidTurnException>()),
+          );
+          expect(picks().single.modelId, 'gpt-6-luna');
+          expect(current().activeModel?.routedModel?.id, 'gpt-6-luna');
+        },
+      );
+
+      test('a rejected prompt rolls back just its own Fusion picks', () async {
+        final accepted = manager.prompt(key, const [AcpTextContent('First')]);
+        await _settle();
+        emit('session.fusion_resolved', {'primaryModel': 'gpt-6-luna'});
+        server.respondResult(promptId, {'stopReason': 'end_turn'});
+        await accepted;
+        final previous = current().activeModel;
+        final previousEntries = current().timeline.entries;
+        expect(picks(), hasLength(1));
+
+        final rejected = manager.prompt(key, const [AcpTextContent('Second')]);
+        await _settle();
+        emit('session.fusion_resolved', {'primaryModel': 'gpt-6-luna'});
+        emit('assistant.fusion_phase_started', {'model': 'new-model'});
+        await _settle();
+        expect(picks(), hasLength(3));
+        server.respondError(promptId, -32602, 'Rejected');
+        await expectLater(rejected, throwsA(isA<AcpRemoteException>()));
+        expect(current().activeModel, previous);
+        expect(current().timeline.entries, previousEntries);
+      });
+    });
+
     test('Copilot opt-in meta, Antigravity systemPrompt.append, Mistral retrying & -31001, and unprompted cancel/resume guard', () async {
       final diagnostics = _CapturingDiagnostics();
       late _ScriptedAcpServer activeServer;
@@ -1896,6 +2145,14 @@ void main() {
       final copilotMeta =
           (clientCaps['_meta'] as Map?)?[kAcpCopilotNamespace] as Map?;
       expect(copilotMeta?['events'], kAcpCopilotSubscribedEvents);
+      expect(
+        copilotMeta?['events'],
+        containsAll([
+          'session.auto_mode_resolved',
+          'session.fusion_resolved',
+          'assistant.fusion_phase_started',
+        ]),
+      );
 
       final newSessionReq = activeServer.requestsReceived.firstWhere(
         (r) => r.method == 'session/new',

@@ -78,6 +78,16 @@ void registerAcpPermissionSurfaceTests() {
       await tester.pumpAndSettle();
       expect(find.text('Always allow'), findsOneWidget);
       expect(find.text('Cancel request'), findsOneWidget);
+      // The first system Back only closes the menu. It does not answer
+      // the request or pop the conversation.
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(find.text('Cancel request'), findsNothing);
+      expect(find.text('More'), findsOneWidget);
+      expect(selected, isEmpty);
+      await tester.tap(find.text('More'));
+      await tester.pumpAndSettle();
+      expect(find.text('Always allow'), findsOneWidget);
       // Close the menu before tapping Allow.
       await tester.tapAt(const Offset(5, 5));
       await tester.pumpAndSettle();

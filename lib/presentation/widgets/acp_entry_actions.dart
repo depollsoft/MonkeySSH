@@ -1,6 +1,7 @@
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../domain/models/terminal_theme.dart' show legibleColor;
 import '../models/acp_fork_points.dart';
 import '../models/acp_timeline.dart';
 
@@ -14,6 +15,7 @@ final class AcpEntryCorner {
   const AcpEntryCorner({
     this.time,
     this.sent = false,
+    this.inSubmittedPrompt = false,
     this.copyText,
     this.copyLabel = 'Message',
     this.fork,
@@ -24,6 +26,18 @@ final class AcpEntryCorner {
 
   /// Whether the user sent the entry, as opposed to receiving it.
   final bool sent;
+
+  /// Submitted prompts use a tinted bubble. Queued prompts and answers
+  /// keep the regular card background even though both count as sent.
+  final bool inSubmittedPrompt;
+
+  /// Ink for the time, overflow marker and expanded action icons.
+  Color foreground(ColorScheme scheme) => inSubmittedPrompt
+      ? legibleColor(
+          scheme.onSurfaceVariant,
+          background: scheme.primaryContainer,
+        )
+      : scheme.onSurfaceVariant;
 
   /// The text Copy puts on the clipboard, if the entry has any.
   final String? copyText;
@@ -66,8 +80,8 @@ final class AcpEntryActions {
   /// The current time, for labels such as "Yesterday".
   final DateTime Function() now;
 
-  /// The corner for a row that shows [entries]: a prompt, a reply or a
-  /// thought. Every other row, tool calls and their runs included, shows
+  /// The corner for a row that shows [entries]: a prompt, answer, reply
+  /// or thought. Every other row, tool calls and their runs included, shows
   /// nothing: their cards carry their own duration and copy.
   ///
   /// One fork point is offered: before the user's own message, after a
@@ -75,6 +89,14 @@ final class AcpEntryActions {
   AcpEntryCorner cornerFor(List<AcpTimelineEntry> entries) {
     if (entries.length != 1) return const AcpEntryCorner();
     final entry = entries.single;
+    if (entry is AcpQuestionResponseEntry) {
+      return AcpEntryCorner(
+        time: entry.sentAt,
+        sent: true,
+        copyText: onCopy == null ? null : entry.displayText,
+        copyLabel: entry.answers.length == 1 ? 'Answer' : 'Answers',
+      );
+    }
     if (entry is! AcpUserPromptEntry &&
         entry is! AcpAssistantMessageEntry &&
         entry is! AcpThoughtEntry) {
@@ -106,6 +128,7 @@ final class AcpEntryActions {
     return AcpEntryCorner(
       time: time,
       sent: entry is AcpUserPromptEntry,
+      inSubmittedPrompt: entry is AcpUserPromptEntry && !entry.queued,
       copyText: onCopy == null ? null : text,
       copyLabel: label,
       fork: onFork == null ? null : _fork(entry),
@@ -244,8 +267,8 @@ class _AcpEntryCornerToggleState extends State<AcpEntryCornerToggle> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final muted = theme.colorScheme.onSurfaceVariant;
     final corner = widget.corner;
+    final muted = corner.foreground(theme.colorScheme);
     final time = corner.time;
     final label = time == null
         ? null
@@ -344,7 +367,7 @@ class AcpEntryCornerIcons extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final muted = Theme.of(context).colorScheme.onSurfaceVariant;
+    final muted = corner.foreground(Theme.of(context).colorScheme);
     final copyText = corner.copyText;
     final onCopy = actions.onCopy;
     final fork = corner.fork;
@@ -368,9 +391,7 @@ class AcpEntryCornerIcons extends StatelessWidget {
               _CornerIcon(
                 key: const ValueKey('acp-entry-copy'),
                 icon: Icons.copy_rounded,
-                tooltip: corner.copyLabel == 'Thought'
-                    ? 'Copy thought'
-                    : 'Copy message',
+                tooltip: 'Copy ${corner.copyLabel.toLowerCase()}',
                 color: muted,
                 onPressed: () {
                   onCopy(copyText, corner.copyLabel);

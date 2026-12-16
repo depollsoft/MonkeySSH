@@ -31,6 +31,7 @@ import '../presentation/screens/snippets_screen.dart';
 import '../presentation/screens/ssh_config_import_screen.dart';
 import '../presentation/screens/terminal_screen.dart';
 import '../presentation/screens/upgrade_screen.dart';
+import '../presentation/widgets/brand_error_state.dart';
 import 'app_link_handler.dart';
 import 'keyboard_dismiss_route_observer.dart';
 import 'routes.dart';
@@ -357,6 +358,35 @@ HomeScreenTab _homeScreenTabFromRoute(String? tab) => switch (tab) {
   _ => HomeScreenTab.hosts,
 };
 
+class _UnavailableContinuation extends StatelessWidget {
+  const _UnavailableContinuation();
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    body: SafeArea(
+      child: Center(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.symmetric(vertical: 24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const BrandErrorState(
+                title: 'Session Unavailable',
+                message: 'Choose a session on Home to reconnect.',
+              ),
+              const SizedBox(height: 16),
+              FilledButton(
+                onPressed: () => context.go('/'),
+                child: const Text('Return to Home'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
 _LiveMaterialPage<void> _buildTerminalRoutePage({
   required GoRouterState state,
   required int? hostId,
@@ -375,19 +405,7 @@ _LiveMaterialPage<void> _buildTerminalRoutePage({
               initialNativeAcpSessionKey: target.chat,
               initialTmuxSessionName: target.window?.workspace,
             )
-          : Scaffold(
-              body: SafeArea(
-                child: Center(
-                  child: Builder(
-                    builder: (context) => TextButton(
-                      onPressed: () =>
-                          context.canPop() ? context.pop() : context.go('/'),
-                      child: const Text('Session unavailable. Return to Home'),
-                    ),
-                  ),
-                ),
-              ),
-            ),
+          : const _UnavailableContinuation(),
     );
   }
   final connectionId = int.tryParse(

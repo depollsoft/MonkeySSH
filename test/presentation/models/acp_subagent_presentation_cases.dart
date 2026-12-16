@@ -2074,5 +2074,169 @@ void registerAcpSubagentPresentationTests() {
         expect(switchedById['child-haiku']?.modelLabel, 'claude-haiku-4-5');
       },
     );
+
+    test(
+      'acpOngoingSubagents keeps active subagents and drops finished handoff, '
+      'native, historical, and completed legacy subagents while preserving '
+      'them in acpSessionSubagents',
+      () {
+        final now = DateTime(2026, 12, 13, 22);
+        final builder = AcpTimelineBuilder()
+          ..apply(
+            AcpActivityUpdate({
+              'sessionUpdate': 'subagent_update',
+              'sessionId': 'handoff-12345678-t1',
+              'title': 'Codex · Running handoff',
+              '_meta': {
+                'monkeyssh': {
+                  'agent': 'Codex',
+                  'agentId': 'codex',
+                  'providerId': AcpBuiltinProviderIds.codex,
+                },
+              },
+            }),
+          )
+          ..apply(
+            AcpActivityUpdate({
+              'sessionUpdate': 'subagent_update',
+              'sessionId': 'handoff-12345678-t2',
+              'title': 'Codex · Finished handoff',
+              '_meta': {
+                'monkeyssh': {
+                  'agent': 'Codex',
+                  'agentId': 'codex',
+                  'providerId': AcpBuiltinProviderIds.codex,
+                },
+              },
+            }),
+          )
+          ..apply(
+            AcpActivityUpdate({
+              'sessionUpdate': 'subagent_update',
+              'sessionId': 'native-needs-input',
+              'title': 'Blocked worker',
+            }),
+          )
+          ..apply(
+            AcpActivityUpdate({
+              'sessionUpdate': 'subagent_update',
+              'sessionId': 'historical-child',
+              'title': 'Historical worker',
+            }),
+          )
+          ..apply(
+            AcpToolCallUpdate.fromJson({
+              'sessionUpdate': 'tool_call',
+              'toolCallId': 'legacy-running',
+              'title': 'Legacy active',
+              'kind': 'other',
+              'status': 'in_progress',
+              '_meta': {'subagent': true},
+            }),
+          )
+          ..apply(
+            AcpToolCallUpdate.fromJson({
+              'sessionUpdate': 'tool_call',
+              'toolCallId': 'legacy-done',
+              'title': 'Legacy completed',
+              'kind': 'other',
+              'status': 'completed',
+              '_meta': {'subagent': true},
+            }),
+          )
+          ..apply(
+            AcpActivityUpdate({
+              'sessionUpdate': 'subagent_update',
+              'sessionId': 'idle-with-watch',
+              'title': 'Idle watcher',
+            }),
+          );
+
+        final state = _session(
+          builder.snapshot(),
+          children: {
+            'handoff-12345678-t1': _live('running'),
+            'handoff-12345678-t2': _live('idle', canCancel: false),
+            'native-needs-input': _live('requires_action'),
+            'idle-with-watch': _live('idle', canCancel: false),
+            'trimmed-running': _live('running'),
+            'trimmed-idle': _live('idle', canCancel: false),
+          },
+          tools: {
+            // Stale liveTool on an idle handoff child must not keep it active.
+            acpScopedToolId('handoff-12345678-t2', 'stale-tool'): AcpLiveTool(
+              sessionId: 'handoff-12345678-t2',
+              status: 'in_progress',
+              title: 'Stale command',
+            ),
+            'legacy-running': AcpLiveTool(
+              sessionId: 'root',
+              status: 'in_progress',
+              title: 'Legacy active',
+            ),
+          },
+          backgroundWork: AcpBackgroundWork(
+            watches: {
+              acpScopedToolId(
+                'idle-with-watch',
+                'watch-1',
+              ): AcpLiveBackgroundWatch(
+                sessionId: 'idle-with-watch',
+                taskId: 'mon-1',
+                description: 'CI run',
+                startedAt: now,
+              ),
+            },
+          ),
+        );
+
+        final entries = mapAcpSessionTimeline(state);
+        final items = acpOngoingActivity(state, entries, const []);
+        expect(
+          items.map((item) => item.title),
+          isNot(contains('Stale command')),
+        );
+
+        final allAgents = acpSessionSubagents(state, entries);
+        expect(
+          allAgents.map((agent) => agent.launchToolCallId),
+          containsAll([
+            acpChildGroup('handoff-12345678-t1'),
+            acpChildGroup('handoff-12345678-t2'),
+            acpChildGroup('native-needs-input'),
+            acpChildGroup('historical-child'),
+            'legacy-running',
+            'legacy-done',
+            acpChildGroup('idle-with-watch'),
+            acpChildGroup('trimmed-running'),
+            acpChildGroup('trimmed-idle'),
+          ]),
+        );
+
+        final ongoing = acpOngoingSubagents(state, entries, items: items);
+        expect(ongoing.map((agent) => agent.launchToolCallId), [
+          acpChildGroup('handoff-12345678-t1'),
+          acpChildGroup('native-needs-input'),
+          'legacy-running',
+          acpChildGroup('idle-with-watch'),
+          acpChildGroup('trimmed-running'),
+        ]);
+
+        // Disconnected sessions surface no ongoing subagents.
+        final disconnected = state.copyWith(attached: false);
+        expect(
+          acpOngoingSubagents(
+            disconnected,
+            mapAcpSessionTimeline(disconnected),
+            items: acpOngoingActivity(
+              disconnected,
+              mapAcpSessionTimeline(disconnected),
+              const [],
+            ),
+          ),
+          isEmpty,
+        );
+      },
+    );
   });
 }

@@ -34,6 +34,12 @@ export '../widgets/acp_markdown_virtualization.dart'
 bool shouldCollapseAcpComposerPaste(String text) =>
     shouldCollapseAcpUserText(text);
 
+/// Launches a command with the sharing choice made at submission time.
+typedef AcpShellCommandHandler = bool Function(
+  String command, {
+  required bool sendToAgent,
+});
+
 /// Coarse activity of the composer's primary action.
 enum AcpComposerActivity {
   /// Nothing is in flight; the primary action sends.
@@ -230,7 +236,7 @@ class AcpComposerController extends ChangeNotifier {
         const AcpAttachmentPreparationService(),
     AcpAttachmentUploader? Function()? uploaderBuilder,
     AcpSessionState? initialSession,
-    bool Function(String command)? onShellCommand,
+    AcpShellCommandHandler? onShellCommand,
   }) : _manager = manager,
        _sessionKey = sessionKey,
        _preparationService = preparationService,
@@ -253,7 +259,7 @@ class AcpComposerController extends ChangeNotifier {
   AcpSessionState? _session;
   List<AcpAvailableCommand> _clientCommands = const <AcpAvailableCommand>[];
   void Function(AcpAvailableCommand command)? _onClientCommand;
-  bool Function(String command)? _onShellCommand;
+  AcpShellCommandHandler? _onShellCommand;
   var _sendingPaused = false;
   var _text = '';
   var _caret = 0;
@@ -374,17 +380,19 @@ class AcpComposerController extends ChangeNotifier {
   /// Whether leading `!` shell commands are enabled on this composer.
   bool get supportsShellCommands => _onShellCommand != null;
 
-  /// Whether the draft currently has a leading `!` to run a command directly
-  /// in an inline terminal rather than prompting the agent.
+  /// Whether the draft runs in an inline terminal.
   bool get isShellCommandMode =>
       !isEditingQueuedPrompt &&
       _onShellCommand != null &&
       _text.startsWith('!');
 
-  /// The shell command text after the leading `!`, trimmed, or empty when not
-  /// in shell command mode or nothing follows `!`.
-  String get shellCommandText =>
-      isShellCommandMode ? _text.substring(1).trim() : '';
+  /// A single bang shares the finished transcript. Two keep it in the chat.
+  bool get sendsShellOutput => isShellCommandMode && !_text.startsWith('!!');
+
+  /// The shell script with only the command prefix and outer whitespace removed.
+  String get shellCommandText => isShellCommandMode
+      ? _text.substring(sendsShellOutput ? 1 : 2).trim()
+      : '';
 
   /// Attachment safety and resource limits in effect.
   AcpAttachmentLimits get limits => _preparationService.limits;
@@ -856,7 +864,7 @@ class AcpComposerController extends ChangeNotifier {
   ///
   /// Returning `true` clears the composer text while leaving any staged
   /// attachments untouched for the next agent prompt.
-  void setShellCommandHandler(bool Function(String command)? onRun) {
+  void setShellCommandHandler(AcpShellCommandHandler? onRun) {
     final hadHandler = _onShellCommand != null;
     _onShellCommand = onRun;
     if (_disposed) return;
@@ -1159,8 +1167,7 @@ class AcpComposerController extends ChangeNotifier {
     }
     final editingMessageId = _editingQueuedMessageId;
     final preservedBlocks = _editingPreservedBlocks;
-    // Before attachments are prepared: an app-owned command never reaches
-    // the agent, and its attachments stay in the draft for the next prompt.
+    // Both kinds of shell run leave staged attachments for the next prompt.
     if (editingMessageId == null) {
       if (isShellCommandMode) {
         final command = shellCommandText;
@@ -1168,7 +1175,7 @@ class AcpComposerController extends ChangeNotifier {
         if (command.isEmpty || handler == null) {
           return false;
         }
-        if (!handler(command) || _disposed) {
+        if (!handler(command, sendToAgent: sendsShellOutput) || _disposed) {
           return false;
         }
         _text = '';
