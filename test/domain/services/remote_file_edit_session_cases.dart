@@ -9,7 +9,38 @@ import 'package:monkeyssh/domain/services/remote_file_service.dart';
 
 import '../../helpers/in_memory_sftp.dart';
 
-class _StalledCleanupServer extends InMemorySftpClient {
+class _ShareStagingServer extends InMemorySftpClient {
+  int? directoryMode = 0x41C0; // Directory, 0700.
+  int opens = 0;
+  bool ignoresFileMode = false;
+  bool followedLinks = false;
+
+  @override
+  Future<SftpFileAttrs> stat(String path, {bool followLink = true}) async {
+    if (directories.contains(path) && path.contains('.monkeyssh-save-')) {
+      followedLinks |= followLink;
+      return SftpFileAttrs(
+        mode: directoryMode == null ? null : SftpFileMode.value(directoryMode!),
+      );
+    }
+    if (ignoresFileMode && path.endsWith('/new')) {
+      followedLinks |= followLink;
+      return SftpFileAttrs(mode: const SftpFileMode.value(0x81A4));
+    }
+    return super.stat(path, followLink: followLink);
+  }
+
+  @override
+  Future<SftpFile> open(
+    String path, {
+    SftpFileOpenMode mode = SftpFileOpenMode.read,
+  }) {
+    opens++;
+    return super.open(path, mode: mode);
+  }
+}
+
+class _StalledCleanupServer extends _ShareStagingServer {
   final cleanup = Completer<void>();
   int attempts = 0;
 
@@ -1008,6 +1039,20 @@ void registerDomainServicesRemoteFileEditSessionTests() {
         );
       });
 
+      test('incoming share verifies private scratch and file permissions before writing', () async {
+        final staging = _ShareStagingServer();
+        await const RemoteFileService().createFileBytes(
+          sftp: staging,
+          remotePath: newPath,
+          bytes: _bytes('report'),
+          requireStaging: true,
+        );
+        expect(staging.followedLinks, isFalse);
+        expect(staging.modes[newPath], 0x180);
+        expect(staging.modeAtFirstWrite.values.single, 0x180);
+        expect(_text(staging, newPath), 'report');
+      });
+
       testWidgets('incoming share commits before a stalled scratch rmdir', (
         tester,
       ) async {
@@ -1026,7 +1071,9 @@ void registerDomainServicesRemoteFileEditSessionTests() {
         // The pipelined writer finalizes on the next event-loop turn.
         await tester.pump(Duration.zero);
         expect(stalled.attempts, 1);
-        expect(_text(stalled, newPath), 'report');
+        expect(stalled.followedLinks, isFalse);
+        expect(stalled.opens, 1);
+        expect(stalled.files[newPath], _bytes('report'));
         expect(acknowledgments, 1);
         await upload;
         await tester.pump(const Duration(minutes: 3));
@@ -1036,6 +1083,59 @@ void registerDomainServicesRemoteFileEditSessionTests() {
         expect(_text(stalled, newPath), 'report');
         expect(stalled.writes, hasLength(1));
       });
+
+      for (final mode in [null, 0x41C8, 0x41C1, 0xA1C0]) {
+        test(
+          'incoming share rejects an unverifiable scratch directory before open, mode $mode',
+          () async {
+            final unsafe = _ShareStagingServer()..directoryMode = mode;
+            await expectLater(
+              const RemoteFileService().createFileBytes(
+                sftp: unsafe,
+                remotePath: newPath,
+                bytes: _bytes('report'),
+                requireStaging: true,
+              ),
+              throwsA(isA<RemoteFileRefusedException>()),
+            );
+            expect(unsafe.followedLinks, isFalse);
+            expect(unsafe.opens, 0);
+            expect(unsafe.files, isEmpty);
+            expect(
+              unsafe.directories.where((d) => d.contains('.monkeyssh-save-')),
+              isEmpty,
+            );
+          },
+        );
+      }
+      for (final omit in [false, true]) {
+        test(
+          'incoming share checks the staged file mode before writing, missing $omit',
+          () async {
+            final unsafe = _ShareStagingServer()
+              ..omitMode = omit
+              ..rejectFstat = !omit
+              ..ignoresFileMode = !omit;
+            await expectLater(
+              const RemoteFileService().createFileBytes(
+                sftp: unsafe,
+                remotePath: newPath,
+                bytes: _bytes('report'),
+                requireStaging: true,
+              ),
+              throwsA(isA<RemoteFileRefusedException>()),
+            );
+            expect(unsafe.followedLinks, isFalse);
+            expect(unsafe.opens, 1);
+            expect(unsafe.writes, isEmpty);
+            expect(unsafe.files, isEmpty);
+            expect(
+              unsafe.directories.where((d) => d.contains('.monkeyssh-save-')),
+              isEmpty,
+            );
+          },
+        );
+      }
 
       for (final denyMkdir in [true, false]) {
         test(

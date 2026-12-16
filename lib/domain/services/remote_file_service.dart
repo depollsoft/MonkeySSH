@@ -1253,6 +1253,19 @@ class RemoteFileService {
       } on SftpStatusError {
         return await writeInPlace();
       }
+      // Some servers acknowledge chmod without applying it. Check the
+      // directory itself (never a symlink) before creating a staged file.
+      if (requireStaging) {
+        final directory = await _statOrNull(sftp, scratch);
+        final mode = directory?.mode;
+        if (mode == null ||
+            mode.type != SftpFileType.directory ||
+            (mode.value & 0x1FF) != remoteUploadDirectoryMode.value) {
+          throw const RemoteFileRefusedException(
+            'Could not verify private staging directory permissions.',
+          );
+        }
+      }
       final temporaryFile = await sftp.open(
         temporaryPath,
         mode:
@@ -1278,6 +1291,21 @@ class RemoteFileService {
           temporaryFileOpen = false;
           await _cleanUpQuietly(temporaryFile.close());
           return await writeInPlace();
+        }
+        if (requireStaging) {
+          final staged = await _createdFileAttrs(
+            sftp,
+            temporaryFile,
+            temporaryPath,
+          );
+          final mode = staged?.mode;
+          if (mode == null ||
+              mode.type != SftpFileType.regularFile ||
+              (mode.value & 0xFFF) != remoteUploadFileMode.value) {
+            throw const RemoteFileRefusedException(
+              'Could not verify private upload permissions.',
+            );
+          }
         }
         temporaryFileOpen = false;
         await _writeAndClose(
