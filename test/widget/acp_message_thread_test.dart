@@ -7,6 +7,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/app/theme.dart';
+import 'package:monkeyssh/domain/models/terminal_theme.dart' show contrastRatio;
+import 'package:monkeyssh/domain/models/terminal_themes.dart';
 import 'package:monkeyssh/domain/services/acp_audio_clip_cache.dart';
 import 'package:monkeyssh/presentation/models/acp_timeline.dart';
 import 'package:monkeyssh/presentation/models/acp_transcript_search.dart';
@@ -61,6 +63,53 @@ Widget wrap(
 void main() {
   setUp(() => FluttyTheme.debugUseSystemFonts = true);
   tearDown(() => FluttyTheme.debugUseSystemFonts = false);
+
+  for (final terminal in [TerminalThemes.dracula, TerminalThemes.nord]) {
+    testWidgets('sent time contrasts with the actual ${terminal.name} bubble', (
+      tester,
+    ) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: FluttyTheme.fromTerminalTheme(
+            terminal,
+            brightness: Brightness.dark,
+          ),
+          home: Scaffold(
+            body: AcpMessageThread(
+              entryActions: const AcpEntryActions(),
+              entries: [
+                AcpUserPromptEntry(
+                  id: 'sent',
+                  startedAt: DateTime(2026),
+                  parts: const [AcpTextPart('Hello')],
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final timestamp = find.byKey(const ValueKey('acp-entry-time'));
+      final ink = tester.widget<Text>(timestamp).style!.color!;
+      final bubble = find.ancestor(
+        of: timestamp,
+        matching: find.byWidgetPredicate(
+          (w) =>
+              w is DecoratedBox &&
+              w.decoration is ShapeDecoration &&
+              (w.decoration as ShapeDecoration).shape
+                  is AcpUserPromptBubbleShape,
+        ),
+      );
+      final fill =
+          (tester.widget<DecoratedBox>(bubble).decoration as ShapeDecoration)
+              .color!;
+      expect(
+        contrastRatio(Color.alphaBlend(ink, fill), fill),
+        greaterThanOrEqualTo(4.5),
+      );
+    });
+  }
 
   testWidgets(
     'opens the reported plan file and reveals the compaction summary',

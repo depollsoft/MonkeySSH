@@ -5651,6 +5651,32 @@ void registerTerminalScreenTests({required int partIndex}) {
         expect(titleLeft - connectedRect.left, lessThan(40));
       });
 
+      testWidgets('connection details stay above the open keyboard', (
+        tester,
+      ) async {
+        tester.view
+          ..physicalSize = const Size(390, 844)
+          ..devicePixelRatio = 1
+          ..viewInsets = const FakeViewPadding(bottom: 336);
+        addTearDown(tester.view.reset);
+        await pumpScreen(tester);
+        await _settle(tester);
+        await tester.tap(find.text('Terminal test host'));
+        await _settle(tester);
+        final endpoint = find.byWidgetPredicate(
+          (widget) =>
+              widget is SelectableText &&
+              (widget.data?.contains('terminal.example.com') ?? false),
+        );
+        final close = findTooltip('Close connection details');
+        for (final target in [endpoint, close]) {
+          expect(tester.getBottomLeft(target).dy, lessThanOrEqualTo(508));
+        }
+        await tester.tap(close);
+        await _settle(tester);
+        expect(endpoint, findsNothing);
+      });
+
       testWidgets(
         'does not send synthetic terminal reports to an idle shell prompt',
         (tester) async {

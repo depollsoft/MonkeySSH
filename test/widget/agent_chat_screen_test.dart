@@ -4532,6 +4532,61 @@ void main() {
     await tester.pump(const Duration(seconds: 1));
   });
 
+  testWidgets('Back dismisses permission More before chat search', (
+    tester,
+  ) async {
+    tester.view
+      ..physicalSize = const Size(430, 920)
+      ..devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final manager = FakeAcpSessionManager(
+      sessions: [
+        fakeAcpSession(
+          timeline: fakeAcpTimeline('First reply'),
+          pendingPermissions: [
+            AcpPendingPermission(
+              requestKey: 'req-1',
+              sessionId: 'session-1',
+              toolCallId: 'tool-1',
+              options: const [
+                AcpPermissionOption(
+                  id: 'once',
+                  name: 'Allow once',
+                  kind: AcpPermissionOptionKind.allowOnce,
+                ),
+                AcpPermissionOption(
+                  id: 'always',
+                  name: 'Always allow',
+                  kind: AcpPermissionOptionKind.allowAlways,
+                ),
+              ],
+              requestedAt: DateTime(2026),
+            ),
+          ],
+        ),
+      ],
+    );
+    addTearDown(manager.dispose);
+    await tester.pumpWidget(_wrap(manager, connectOnMount: false));
+    await tester.pumpAndSettle();
+    await tester.tap(findTooltip('Search chat'));
+    await tester.pumpAndSettle();
+    final search = find.byType(AcpTranscriptSearchBar);
+    expect(search, findsOneWidget);
+    await tester.tap(find.text('More'));
+    await tester.pumpAndSettle();
+    expect(find.text('Always allow'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.text('Always allow'), findsNothing);
+    expect(search, findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(search, findsNothing);
+    expect(find.text('More'), findsOneWidget);
+    expect(manager.permissionResponses, isEmpty);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
   testWidgets('surfaces a pending permission and resolves with the exact '
       'option id', (tester) async {
     final manager = FakeAcpSessionManager(

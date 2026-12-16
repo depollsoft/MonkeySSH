@@ -223,11 +223,16 @@ class AcpPermissionSurface extends StatefulWidget {
   const AcpPermissionSurface({
     required this.prompts,
     this.anchorKey,
+    this.onMenuOpened,
     super.key,
   });
 
   /// Optional scroll anchor for a decision selected in the activity list.
   final Key? Function(String)? anchorKey;
+
+  /// When supplied, the enclosing chat handles Back for the open menu
+  /// before dismissing its other controls.
+  final ValueChanged<MenuController>? onMenuOpened;
 
   /// The prompts awaiting a decision.
   final List<AcpPermissionPrompt> prompts;
@@ -287,6 +292,7 @@ class _AcpPermissionSurfaceState extends State<AcpPermissionSurface> {
               key: widget.anchorKey?.call(prompt.stableKey),
               prompt: prompt,
               busy: _resolving.contains(prompt.stableKey),
+              onMenuOpened: widget.onMenuOpened,
               onResolve: (action) => _resolve(prompt.stableKey, action),
             ),
           ),
@@ -300,11 +306,13 @@ class _PermissionCard extends StatefulWidget {
     super.key,
     required this.prompt,
     required this.busy,
+    required this.onMenuOpened,
     required this.onResolve,
   });
 
   final AcpPermissionPrompt prompt;
   final bool busy;
+  final ValueChanged<MenuController>? onMenuOpened;
   final void Function(Future<void> Function() action) onResolve;
 
   @override
@@ -313,6 +321,7 @@ class _PermissionCard extends StatefulWidget {
 
 class _PermissionCardState extends State<_PermissionCard> {
   var _expandedContext = false;
+  late final _moreMenu = MenuController();
 
   AcpPermissionPrompt get prompt => widget.prompt;
   bool get busy => widget.busy;
@@ -775,6 +784,8 @@ class _PermissionCardState extends State<_PermissionCard> {
     final scheme = Theme.of(context).colorScheme;
     final style = TerminalMenuStyles.menuStyle(context);
     return MenuAnchor(
+      controller: _moreMenu,
+      onOpen: () => widget.onMenuOpened?.call(_moreMenu),
       childFocusNode: TerminalMenuStyles.anchorFocusNode,
       style: style,
       menuChildren: [
@@ -890,9 +901,11 @@ class _PermissionCardState extends State<_PermissionCard> {
       builder: (context, controller, child) => PopScope(
         // System Back dismisses persistent choices before leaving the chat.
         canPop: !controller.isOpen,
-        onPopInvokedWithResult: (didPop, _) {
-          if (!didPop && controller.isOpen) controller.close();
-        },
+        onPopInvokedWithResult: widget.onMenuOpened != null
+            ? null
+            : (didPop, _) {
+                if (!didPop && controller.isOpen) controller.close();
+              },
         child: OutlinedButton.icon(
           style: OutlinedButton.styleFrom(
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),

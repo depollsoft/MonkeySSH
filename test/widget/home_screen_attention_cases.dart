@@ -169,13 +169,14 @@ void registerWidgetHomeScreenAttentionTests() {
     var listCalls = 0;
     // The host poller uses the first SSH connection. Its newest attachment
     // carries the live window list, including the bridge with pending work.
-    final sessions = [
-      _session(7, 1),
-      _session(8, 2),
-      _session(9, 2, workspace: 'side'),
-    ];
+    late List<SshSession> sessions;
 
     setUp(() {
+      sessions = [
+        _session(7, 1),
+        _session(8, 2),
+        _session(9, 2, workspace: 'side'),
+      ];
       db = AppDatabase.forTesting(NativeDatabase.memory());
       monkeyMux = MockMonkeyMuxService();
       tmux = MockTmuxService();
@@ -188,38 +189,6 @@ void registerWidgetHomeScreenAttentionTests() {
         8: const [_shell],
         9: [_shell, _nativeWindow('bridge-b', 'builtin:claude-code')],
       };
-      for (final session in sessions) {
-        final workspace = session.remoteMuxSessionName!;
-        when(
-          () => monkeyMux.watchWindowChanges(
-            session,
-            workspace,
-            extraFlags: any(named: 'extraFlags'),
-          ),
-        ).thenAnswer((_) {
-          final controller = StreamController<TmuxWindowChangeEvent>(
-            onCancel: () async {},
-          );
-          addTearDown(controller.close);
-          return controller.stream;
-        });
-        when(
-          () => monkeyMux.listWindows(
-            session,
-            workspace,
-            extraFlags: any(named: 'extraFlags'),
-          ),
-        ).thenAnswer((_) async => windows[session.connectionId]!);
-        when(
-          () => monkeyMux.killWindow(
-            session,
-            workspace,
-            any(),
-            windowId: any(named: 'windowId'),
-            extraFlags: any(named: 'extraFlags'),
-          ),
-        ).thenAnswer((_) async {});
-      }
       Widget record(GoRouterState state) {
         opened.add(state.uri.toString());
         return const Scaffold(body: Text('opened'));
@@ -260,6 +229,38 @@ void registerWidgetHomeScreenAttentionTests() {
     });
 
     Future<void> pumpHome(WidgetTester tester) async {
+      for (final session in sessions) {
+        final workspace = session.remoteMuxSessionName ?? _workspace;
+        when(
+          () => monkeyMux.watchWindowChanges(
+            session,
+            workspace,
+            extraFlags: any(named: 'extraFlags'),
+          ),
+        ).thenAnswer((_) {
+          final controller = StreamController<TmuxWindowChangeEvent>(
+            onCancel: () async {},
+          );
+          addTearDown(controller.close);
+          return controller.stream;
+        });
+        when(
+          () => monkeyMux.listWindows(
+            session,
+            workspace,
+            extraFlags: any(named: 'extraFlags'),
+          ),
+        ).thenAnswer((_) async => windows[session.connectionId]!);
+        when(
+          () => monkeyMux.killWindow(
+            session,
+            workspace,
+            any(),
+            windowId: any(named: 'windowId'),
+            extraFlags: any(named: 'extraFlags'),
+          ),
+        ).thenAnswer((_) async {});
+      }
       // Tall enough that every connection row is built.
       tester.view
         ..physicalSize = const Size(1200, 6000)
@@ -302,26 +303,39 @@ void registerWidgetHomeScreenAttentionTests() {
       await tester.pump(const Duration(milliseconds: 100));
     }
 
-    testWidgets(
-      'one MonkeyMux workspace per host, with all SSH rows still available',
-      (tester) async {
-        await pumpHome(tester);
-        expect(find.text('Alpha'), findsOneWidget);
-        expect(find.text('Beta'), findsNWidgets(2));
-        expect(find.byKey(const ValueKey('tmux-badge-7')), findsOneWidget);
-        expect(find.byKey(const ValueKey('tmux-badge-8')), findsNothing);
-        expect(find.byKey(const ValueKey('tmux-badge-9')), findsOneWidget);
-        expect(find.text('side · 2 windows'), findsOneWidget);
-        await tester.tap(find.text('Beta').first);
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 50));
-        expect(opened.single, '/terminal/2?connectionId=8');
-      },
-    );
+    testWidgets('separate workspaces on one host each keep their windows', (
+      tester,
+    ) async {
+      await pumpHome(tester);
+      expect(find.text('Alpha'), findsOneWidget);
+      expect(find.text('Beta'), findsNWidgets(2));
+      expect(find.byKey(const ValueKey('tmux-badge-7')), findsOneWidget);
+      expect(find.byKey(const ValueKey('tmux-badge-8')), findsOneWidget);
+      expect(find.text('$_workspace · 1 window'), findsNWidgets(2));
+      expect(find.byKey(const ValueKey('tmux-badge-9')), findsOneWidget);
+      expect(find.text('side · 2 windows'), findsOneWidget);
+      await tester.tap(find.text('Beta').first);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(opened.single, '/terminal/2?connectionId=8');
+    });
+
+    testWidgets('unconfirmed MonkeyMux attachments keep their own lists', (
+      tester,
+    ) async {
+      for (final session in sessions) {
+        session.remoteMuxSessionName = null;
+      }
+      await pumpHome(tester);
+      for (final id in [7, 8, 9]) {
+        expect(find.byKey(ValueKey('tmux-badge-$id')), findsOneWidget);
+      }
+    });
 
     testWidgets(
       'one tap disconnects only that connection and moves its window list to the remaining one',
       (tester) async {
+        sessions[2].remoteMuxSessionName = _workspace;
         await pumpHome(tester);
         const older = ValueKey('tmux-badge-8');
         const newer = ValueKey('tmux-badge-9');

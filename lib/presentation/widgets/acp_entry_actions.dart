@@ -1,6 +1,7 @@
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../domain/models/terminal_theme.dart' show legibleColor;
 import '../models/acp_fork_points.dart';
 import '../models/acp_timeline.dart';
 
@@ -14,6 +15,7 @@ final class AcpEntryCorner {
   const AcpEntryCorner({
     this.time,
     this.sent = false,
+    this.inSubmittedPrompt = false,
     this.copyText,
     this.copyLabel = 'Message',
     this.fork,
@@ -24,6 +26,18 @@ final class AcpEntryCorner {
 
   /// Whether the user sent the entry, as opposed to receiving it.
   final bool sent;
+
+  /// Submitted prompts use a tinted bubble. Queued prompts and answers
+  /// keep the regular card background even though both count as sent.
+  final bool inSubmittedPrompt;
+
+  /// Ink for the time, overflow marker and expanded action icons.
+  Color foreground(ColorScheme scheme) => inSubmittedPrompt
+      ? legibleColor(
+          scheme.onSurfaceVariant,
+          background: scheme.primaryContainer,
+        )
+      : scheme.onSurfaceVariant;
 
   /// The text Copy puts on the clipboard, if the entry has any.
   final String? copyText;
@@ -114,6 +128,7 @@ final class AcpEntryActions {
     return AcpEntryCorner(
       time: time,
       sent: entry is AcpUserPromptEntry,
+      inSubmittedPrompt: entry is AcpUserPromptEntry && !entry.queued,
       copyText: onCopy == null ? null : text,
       copyLabel: label,
       fork: onFork == null ? null : _fork(entry),
@@ -252,8 +267,8 @@ class _AcpEntryCornerToggleState extends State<AcpEntryCornerToggle> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final muted = theme.colorScheme.onSurfaceVariant;
     final corner = widget.corner;
+    final muted = corner.foreground(theme.colorScheme);
     final time = corner.time;
     final label = time == null
         ? null
@@ -352,7 +367,7 @@ class AcpEntryCornerIcons extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final muted = Theme.of(context).colorScheme.onSurfaceVariant;
+    final muted = corner.foreground(Theme.of(context).colorScheme);
     final copyText = corner.copyText;
     final onCopy = actions.onCopy;
     final fork = corner.fork;

@@ -2094,49 +2094,30 @@ class _HostRow extends ConsumerWidget {
 class _ConnectionsPanel extends ConsumerWidget {
   const _ConnectionsPanel();
 
-  // A host's MonkeyMux workspace can be reached over several SSH
-  // connections. Keep every SSH row, but put the windows under one live
-  // attachment. Prefer a confirmed attachment over a configured fallback,
-  // then the newest connection, independent of terminal output.
-  Set<int> _secondaryAttachments(
-    WidgetRef ref,
-    List<int> ids,
-    Map<int, Host> hosts,
-  ) {
+  // Only confirmed attachments to the same workspace share a window list.
+  // A configured default cannot tell us which workspace is actually open.
+  Set<int> _secondaryAttachments(WidgetRef ref, List<int> ids) {
     if (ids.length < 2) return const {};
-    final owners = <int, ({int id, bool attached, DateTime opened})>{};
+    final owners = <(int, String), ({int id, DateTime opened})>{};
     final secondary = <int>{};
     for (final id in ids) {
       final candidate = ref.watch(
         activeConnectionProvider(id).select((c) {
-          if (c == null || c.state != SshConnectionState.connected) return null;
-          final backend =
-              c.remoteMuxBackend ??
-              RemoteMuxBackendPresentation.fromStorageValue(
-                hosts[c.hostId]?.remoteMuxBackend,
-              );
-          if (backend != RemoteMuxBackend.monkeyMux) return null;
-          return (
-            host: c.hostId,
-            opened: c.createdAt,
-            attached:
-                c.remoteMuxBackend == RemoteMuxBackend.monkeyMux &&
-                (c.remoteMuxSessionName?.trim().isNotEmpty ?? false),
-          );
+          if (c == null ||
+              c.state != SshConnectionState.connected ||
+              c.remoteMuxBackend != RemoteMuxBackend.monkeyMux) {
+            return null;
+          }
+          final name = c.remoteMuxSessionName?.trim();
+          if (name == null || name.isEmpty) return null;
+          return (workspace: (c.hostId, name), opened: c.createdAt);
         }),
       );
       if (candidate == null) continue;
-      final existing = owners[candidate.host];
-      if (existing == null ||
-          (candidate.attached != existing.attached
-              ? candidate.attached
-              : candidate.opened.isAfter(existing.opened))) {
+      final existing = owners[candidate.workspace];
+      if (existing == null || candidate.opened.isAfter(existing.opened)) {
         if (existing != null) secondary.add(existing.id);
-        owners[candidate.host] = (
-          id: id,
-          attached: candidate.attached,
-          opened: candidate.opened,
-        );
+        owners[candidate.workspace] = (id: id, opened: candidate.opened);
       } else {
         secondary.add(id);
       }
@@ -2149,7 +2130,7 @@ class _ConnectionsPanel extends ConsumerWidget {
     final connectionIds = ref.watch(connectionIdsProvider);
     final hosts = ref.watch(allHostsProvider).asData?.value ?? <Host>[];
     final hostLookup = {for (final host in hosts) host.id: host};
-    final secondary = _secondaryAttachments(ref, connectionIds, hostLookup);
+    final secondary = _secondaryAttachments(ref, connectionIds);
     final sessionsNotifier = ref.read(activeSessionsProvider.notifier);
 
     return Column(

@@ -460,6 +460,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       id == _selectedRequest ? _requestAnchor : null;
 
   final AcpTranscriptSearchController _search = AcpTranscriptSearchController();
+  MenuController? _permissionMenu;
   var _composerFocused = false;
   Timer? _previewPublishTimer;
   (int?, AcpSessionKey)? _previewTarget;
@@ -2392,13 +2393,20 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
             isWide: false,
             contentWrapper: wrapContent,
           );
-    // Android's back closes the find bar first, as find in page does. Apple
-    // platforms keep their back swipe; the bar has its own close button.
+    // Every PopScope receives a vetoed Back. Handle both layers here so
+    // closing More cannot also dismiss the search beneath it.
     return PopScope(
       canPop:
           !(_search.isOpen && defaultTargetPlatform == TargetPlatform.android),
       onPopInvokedWithResult: (didPop, _) {
-        if (!didPop && _search.isOpen) _search.close();
+        if (didPop) return;
+        final menu = _permissionMenu;
+        if (menu != null && menu.isOpen) {
+          menu.close();
+        } else if (_search.isOpen &&
+            defaultTargetPlatform == TargetPlatform.android) {
+          _search.close();
+        }
       },
       child: conversation,
     );
@@ -4015,6 +4023,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
             _elicitationSurface(session, toolTitles),
             AcpPermissionSurface(
               prompts: prompts,
+              onMenuOpened: (menu) => _permissionMenu = menu,
               anchorKey: _activityRequestKey,
             ),
           ],

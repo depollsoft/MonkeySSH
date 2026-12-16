@@ -427,6 +427,7 @@ class _MarkdownHost {
 Future<_MarkdownHost> _pumpMarkdownBrowser(
   WidgetTester tester, {
   String readme = _markdownReadme,
+  int extraFiles = 0,
   bool includeHtml = false,
   String html = '<p>Hello</p>',
   int? htmlListingSize,
@@ -456,6 +457,8 @@ Future<_MarkdownHost> _pumpMarkdownBrowser(
       if (includeHtml)
         _fileEntry('index.html', size: htmlListingSize ?? htmlBytes.length),
       _fileEntry('notes.txt', size: 5),
+      for (var i = 0; i < extraFiles; i++)
+        _fileEntry('z${i.toString().padLeft(2, '0')}.txt'),
     ])
     ..file('/home/demo/README.md', readmeBytes)
     ..file('/home/demo/index.html', htmlBytes)
@@ -3139,6 +3142,84 @@ void main() {
       await tester.pump(const Duration(seconds: 30));
       await tester.pump();
       expect(host.opened, contains(shot));
+      await _tearDownMarkdownBrowser(tester);
+    });
+
+    testWidgets('the folder filter searches beyond the browser filter', (
+      tester,
+    ) async {
+      tester.view
+        ..devicePixelRatio = 1
+        ..physicalSize = const Size(1120, 800);
+      addTearDown(tester.view.reset);
+      await _pumpMarkdownBrowser(tester, readme: '# Overview');
+      await tester.tap(findTooltip('Show filter bar'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), 'README');
+      await tester.pumpAndSettle();
+      expect(find.text('notes.txt'), findsNothing);
+      await tester.tap(find.text('README.md', findRichText: true));
+      await tester.pumpAndSettle();
+      final pane = find.byKey(const ValueKey('sftp-siblings'));
+      await tester.tap(
+        find.descendant(of: pane, matching: findTooltip('Filter files')),
+      );
+      await tester.pumpAndSettle();
+      final filter = find.descendant(
+        of: pane,
+        matching: find.byType(TextField),
+      );
+      await tester.enterText(filter, 'notes');
+      await tester.pumpAndSettle();
+      expect(
+        find.descendant(
+          of: pane,
+          matching: findTooltip('More actions for notes.txt'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: pane,
+          matching: findTooltip('More actions for README.md'),
+        ),
+        findsNothing,
+      );
+      await tester.tap(findTooltip('Back to file browser'));
+      await tester.pumpAndSettle();
+      expect(findTooltip('More actions for notes.txt'), findsNothing);
+      expect(findTooltip('More actions for README.md'), findsOneWidget);
+      await _tearDownMarkdownBrowser(tester);
+    });
+
+    testWidgets('the last folder action scrolls above the tablet keyboard', (
+      tester,
+    ) async {
+      tester.view
+        ..devicePixelRatio = 1
+        ..physicalSize = const Size(1120, 640);
+      addTearDown(tester.view.reset);
+      await _pumpMarkdownBrowser(tester, readme: '# Overview', extraFiles: 20);
+      await tester.tap(find.text('notes.txt'));
+      await tester.pumpAndSettle();
+      final pane = find.byKey(const ValueKey('sftp-siblings'));
+      await tester.tap(
+        find.descendant(of: pane, matching: findTooltip('Filter files')),
+      );
+      await tester.pumpAndSettle();
+      tester.view.viewInsets = const FakeViewPadding(bottom: 300);
+      await tester.pumpAndSettle();
+      final list = find.descendant(of: pane, matching: find.byType(ListView));
+      await tester.drag(list, const Offset(0, -1800));
+      await tester.pumpAndSettle();
+      final menu = find.descendant(
+        of: pane,
+        matching: findTooltip('More actions for z19.txt'),
+      );
+      expect(tester.getBottomLeft(menu).dy, lessThanOrEqualTo(340));
+      await tester.tap(menu);
+      await tester.pumpAndSettle();
+      expect(find.text('Rename'), findsOneWidget);
       await _tearDownMarkdownBrowser(tester);
     });
 

@@ -90,7 +90,9 @@ extension _SftpDocuments on _SftpScreenState {
         folder: _SiblingList(
           key: ValueKey(path),
           directory: _displaySftpPath(path),
-          files: _visibleFiles,
+          // The pane has its own filter. Keep the browser's sort and
+          // hidden-file settings without pre-filtering its search results.
+          files: _filesForFilter(''),
           current: directory == path ? fileName : null,
           host: _hostLabel,
           loading: loading,
@@ -256,6 +258,9 @@ class _SiblingListState extends State<_SiblingList> {
           border: Border(right: BorderSide(color: scheme.outline)),
         ),
         child: SafeArea(
+          minimum: EdgeInsets.only(
+            bottom: MediaQuery.viewInsetsOf(context).bottom,
+          ),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [

@@ -14200,11 +14200,15 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       showModalBottomSheet<void>(
         context: context,
         requestFocus: terminalOverlayRouteRequestFocus(context),
+        isScrollControlled: true,
         showDragHandle: true,
         builder: (context) {
           final theme = Theme.of(context);
           return SafeArea(
             top: false,
+            minimum: EdgeInsets.only(
+              bottom: MediaQuery.viewInsetsOf(context).bottom,
+            ),
             child: SingleChildScrollView(
               padding: const EdgeInsets.fromLTRB(20, 0, 20, 24),
               child: Column(

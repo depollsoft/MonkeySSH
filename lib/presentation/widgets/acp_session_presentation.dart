@@ -455,9 +455,11 @@ Map<AcpSessionKey, String> acpWindowFolderLabels(
   for (final group in groups.values) {
     if (group.length < 2) continue;
     group.updateAll((_, path) {
-      final normalized = path
-          .replaceAll(r'\', '/')
-          .replaceFirst(RegExp(r'/+$'), '');
+      // Backslashes are legal filename characters in absolute POSIX paths.
+      final separated = path.startsWith('/')
+          ? path
+          : path.replaceAll(r'\', '/');
+      final normalized = separated.replaceFirst(RegExp(r'/+$'), '');
       return normalized.isEmpty ? '/' : normalized;
     });
     final paths = group.values.toSet();

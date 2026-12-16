@@ -370,9 +370,10 @@ A card groups related work on Raised Slate or white with a 1px outline,
   creation tools. Reduce secondary actions to icons or overflow as space
   narrows. Keep search and manual ordering in separate modes.
 - **Connections** keeps the host and endpoint visible while its windows scroll.
-  A hairline joins the preview and window list to that connection. Show one
-  MonkeyMux workspace per host under its newest live attachment. Each SSH
-  connection retains its own preview and one-tap Disconnect button. Tap the
+  A hairline joins the preview and window list to that connection. Show each
+  MonkeyMux workspace under its newest confirmed attachment on that host.
+  Keep separate lists until the workspace is known. Each SSH connection
+  retains its own preview and one-tap Disconnect button. Tap the
   header or preview to open it. Closing a child window is a separate action.
 - **Remote windows** keep the switcher’s order and pinned section. Activity
   changes update status in place. Urgent requests also appear in the waiting

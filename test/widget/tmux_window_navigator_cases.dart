@@ -597,6 +597,11 @@ void registerTmuxWindowNavigatorTests() {
         });
         expect(acpWindowFolderLabels([(web, null), (copy, null)]), isEmpty);
         expect(acpWindowFolderLabels([(web, null), (unique, null)]), isEmpty);
+        final literal = task('e', r'/work/server\api');
+        expect(acpWindowFolderLabels([(server, null), (literal, null)]), {
+          server.key: 'api',
+          literal.key: r'server\api',
+        });
       });
 
       test(
