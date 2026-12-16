@@ -1570,6 +1570,62 @@ void main() {
     }
   });
 
+  testWidgets('keeps the resume view mounted across history load retries', (
+    tester,
+  ) async {
+    final session = fakeAcpSession(status: AcpConnectionStatus.initializing)
+        .copyWith(restoringSession: true);
+    final manager = FakeAcpSessionManager(sessions: [session]);
+    addTearDown(manager.dispose);
+    final previews = <String>[];
+    await tester.pumpWidget(
+      _wrap(
+        manager,
+        embedded: true,
+        connectOnMount: false,
+        onNativePreviewChanged: (_, preview) {
+          if (preview != null) previews.add(preview.lines.first.text);
+        },
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final starting = find.byKey(const ValueKey('native-agent-starting'));
+    final loader = tester.element(starting);
+    final composer = tester.element(find.byType(AcpComposer));
+    final bounds = tester.getRect(starting);
+    expect(find.text('resuming Copilot CLI'), findsOneWidget);
+    Future<void> show(AcpSessionState next) async {
+      manager.emit(AcpSessionManagerState(sessions: [next]));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+    }
+
+    for (final status in [
+      AcpConnectionStatus.reconnecting,
+      AcpConnectionStatus.initializing,
+      AcpConnectionStatus.reconnecting,
+      AcpConnectionStatus.initializing,
+    ]) {
+      await show(session.copyWith(status: status));
+      expect(find.byType(AcpMessageThread), findsNothing);
+      expect(find.text('reattaching session'), findsNothing);
+      expect(find.text('resuming Copilot CLI'), findsOneWidget);
+      expect(tester.element(starting), same(loader));
+      expect(tester.getRect(starting), bounds);
+      expect(tester.element(find.byType(AcpComposer)), same(composer));
+    }
+    expect(previews, ['resuming']);
+
+    final restored = fakeAcpSession(timeline: fakeAcpTimeline('Last reply'));
+    await show(restored);
+    expect(starting, findsNothing);
+    expect(find.text('Last reply', findRichText: true), findsOneWidget);
+    await show(restored.copyWith(status: AcpConnectionStatus.reconnecting));
+    expect(find.text('Last reply', findRichText: true), findsOneWidget);
+    expect(find.text('reattaching session'), findsOneWidget);
+  });
+
   group('a new session still being set up', () {
     final setupKey = fakeAcpKey(acpSessionId: '');
     final namedKey = fakeAcpKey(acpSessionId: 'session-9');
