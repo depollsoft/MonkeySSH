@@ -35,6 +35,7 @@ import 'package:monkeyssh/domain/services/local_notification_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_service.dart';
 import 'package:monkeyssh/domain/services/push/push_background_message.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
+import 'package:notification_privacy/notification_privacy.dart';
 
 import '../../helpers/acp_elicitation_fixtures.dart';
 import '../../helpers/acp_test_fakes.dart';
@@ -60,6 +61,25 @@ class _PausedRouteRead extends QueryInterceptor {
       await release.future;
     }
     return executor.runSelect(statement, args);
+  }
+}
+
+class _PausedHostReset extends SettingsService {
+  _PausedHostReset(super.db);
+
+  final started = Completer<void>();
+  final release = Completer<void>();
+
+  @override
+  Future<String?> getString(String key) async {
+    final value = await super.getString(key);
+    if (key == SettingKeys.pushPreviewHostResets &&
+        value != null &&
+        !started.isCompleted) {
+      started.complete();
+      await release.future;
+    }
+    return value;
   }
 }
 
@@ -576,6 +596,76 @@ void main() {
           if (!android) expect(opened, [original]);
         });
       }
+
+      test(
+        'deferred host reset during posting cannot deadlock enrollment cleanup',
+        () async {
+          await question();
+          final original = latest();
+          final settings = _PausedHostReset(database);
+          final container = ProviderContainer(
+            overrides: [
+              settingsServiceProvider.overrideWithValue(settings),
+              agentAlertReaderProvider.overrideWithValue(() async => options),
+            ],
+          );
+          addTearDown(container.dispose);
+          messenger.setMockMethodCallHandler(
+            notificationPrivacyChannel,
+            (_) async => true,
+          );
+          addTearDown(
+            () => messenger.setMockMethodCallHandler(
+              notificationPrivacyChannel,
+              null,
+            ),
+          );
+          final privacy = container.read(agentAlertOptionsProvider.notifier);
+          await privacy.refresh();
+          await pumpAcpEventLoop();
+          await settings.setString(
+            SettingKeys.pushPreviewHostResets,
+            jsonEncode([key.hostId]),
+          );
+          final post = service.showAcpNotification(
+            notificationId: acpNotificationIdFor(original),
+            title: 'Agent input',
+            body: 'Review in chat',
+            payload: original,
+            preview: 'Which color should I use?',
+            buttons: AcpNotificationButtons.input,
+            canPreview: () async => (await privacy.read(key.hostId)).previews,
+          );
+          await settings.started.future;
+          final clearing = Completer<void>();
+          privacy.clearDelivered = (id) {
+            final reset = service.requireAcpReview(original);
+            clearing.complete();
+            return reset;
+          };
+          var saved = false;
+          final edit = privacy.changeEnrollment(
+            key.hostId,
+            () async => saved = true,
+          );
+          await clearing.future;
+          settings.release.complete();
+          await Future.wait([post, edit]).timeout(const Duration(seconds: 3));
+          expect(saved, isTrue);
+          expect(service.pendingNotificationOperationCount, 0);
+          expectButtons(AcpNotificationButtons.review);
+          expect(
+            shown
+                .skip(1)
+                .any(
+                  (record) =>
+                      record[android ? 'question' : 'body'] ==
+                      'Which color should I use?',
+                ),
+            isFalse,
+          );
+        },
+      );
 
       for (final edit in ['full', 'fields', 'unrelated']) {
         test('gateway edit during unlock pauses dispatch for $edit', () async {

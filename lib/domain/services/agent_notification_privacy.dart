@@ -174,9 +174,10 @@ class AgentAlertPreferences extends Notifier<AgentAlertOptions> {
         (hostId != null && _changingHosts.containsKey(hostId));
     if (busy()) return const AgentAlertOptions();
     final start = current();
+    bool stillCurrent() => ref.mounted && !busy() && current() == start;
     try {
       var value = await ref.read(agentAlertReaderProvider)();
-      if (!value.previews || !ref.mounted || busy() || current() != start) {
+      if (!value.previews || !stillCurrent()) {
         return const AgentAlertOptions();
       }
       // Local alerts can start before the push controller or without FCM.
@@ -186,10 +187,12 @@ class AgentAlertPreferences extends Notifier<AgentAlertOptions> {
       }
       final pending = await _pendingHosts(settings);
       if (pending.isNotEmpty && (hostId == null || pending.contains(hostId))) {
+        // The post can hold this notification's slot while an enrollment
+        // change waits to clear it. A stale post must fall back to private
+        // display before joining the queue that owns that change.
+        if (!stillCurrent()) return const AgentAlertOptions();
         value = await _writes.run(() async {
-          if (!ref.mounted || busy() || current() != start) {
-            return const AgentAlertOptions();
-          }
+          if (!stillCurrent()) return const AgentAlertOptions();
           final latest = await ref.read(agentAlertReaderProvider)();
           if (!latest.previews || await _resetPending(settings, latest)) {
             return const AgentAlertOptions();
@@ -202,11 +205,11 @@ class AgentAlertPreferences extends Notifier<AgentAlertOptions> {
           return rotated;
         });
       }
-      if (ref.mounted && !busy() && current() == start) {
+      if (stillCurrent()) {
         return hostId == null ? value : value.forHost(hostId);
       }
     } on PlatformException catch (error) {
-      if (error.code == 'locked' && !busy() && current() == start) return null;
+      if (error.code == 'locked' && stillCurrent()) return null;
     } on Object {
       // An unreadable preference grants nothing.
     }
