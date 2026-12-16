@@ -2657,13 +2657,26 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                         session.status == AcpConnectionStatus.failed ||
                         session.status == AcpConnectionStatus.bridgeExpired ||
                         session.status == AcpConnectionStatus.providerExited;
+                    final isStartingStatus =
+                        session.status == AcpConnectionStatus.connecting ||
+                        session.status == AcpConnectionStatus.initializing ||
+                        session.status == AcpConnectionStatus.idle ||
+                        session.status == AcpConnectionStatus.reconnecting;
+                    // Providers such as Antigravity emit an initial
+                    // usage_update before any turn begins, and `reconnecting`
+                    // adds a synthetic `status-connection` entry; neither is
+                    // conversation history. Keep the starting view steady
+                    // instead of flickering to the top banner and an empty
+                    // thread while reattaching.
                     final showsStartingEmptyView =
-                        entries.every((entry) => entry is ui.AcpUsageEntry) &&
-                        (session.status == AcpConnectionStatus.connecting ||
-                            session.status ==
-                                AcpConnectionStatus.initializing ||
-                            session.status == AcpConnectionStatus.idle ||
-                            session.status == AcpConnectionStatus.reconnecting);
+                        isStartingStatus &&
+                        session.remoteWriter == null &&
+                        entries.every(
+                          (entry) =>
+                              entry is ui.AcpUsageEntry ||
+                              (entry is ui.AcpStatusEntry &&
+                                  entry.id == 'status-connection'),
+                        );
                     final composerVisible =
                         !(_search.isOpen &&
                             (_search.fieldFocused ||
@@ -3033,6 +3046,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                                     session,
                                     entries,
                                     unread,
+                                    showsStartingEmptyView:
+                                        showsStartingEmptyView,
                                     measure: measure,
                                     gutter: gutter,
                                     bottomInset: bottomInset,
@@ -3320,47 +3335,50 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     return null;
   }
 
+  Widget _buildStartingView(AcpSessionState session) {
+    final resumingExistingSession =
+        session.status == AcpConnectionStatus.reconnecting ||
+        session.key.acpSessionId.isNotEmpty;
+    return AcpNativeStartingView(
+      providerLabel: session.providerLabel,
+      resuming: resumingExistingSession,
+      detail: session.queuesPromptsDuringSetup
+          ? 'Connecting. Your first message will queue.'
+          : resumingExistingSession
+          ? 'Reattaching to remote session…'
+          : switch (session.status) {
+              AcpConnectionStatus.initializing =>
+                'Starting ${session.providerLabel}…',
+              _ => 'Connecting to ${session.providerLabel}…',
+            },
+    );
+  }
+
   Widget _buildTranscript(
     AcpSessionState session,
     List<ui.AcpTimelineEntry> entries,
     AcpUnreadState? unread, {
+    required bool showsStartingEmptyView,
     required double measure,
     required double gutter,
     required double bottomInset,
   }) => Stack(
     children: [
-      // Providers such as Antigravity emit an initial usage_update before any
-      // turn begins; usage alone is not conversation history.
-      if (entries.every((entry) => entry is ui.AcpUsageEntry))
+      if (showsStartingEmptyView)
         Padding(
           padding: EdgeInsets.only(bottom: bottomInset),
-          child:
-              session.status == AcpConnectionStatus.connecting ||
-                  session.status == AcpConnectionStatus.initializing ||
-                  session.status == AcpConnectionStatus.idle ||
-                  session.status == AcpConnectionStatus.reconnecting
-              ? AcpNativeStartingView(
-                  providerLabel: session.providerLabel,
-                  resuming:
-                      session.restoringSession ||
-                      session.status == AcpConnectionStatus.reconnecting,
-                  detail: session.restoringSession
-                      ? 'Restoring conversation…'
-                      : session.queuesPromptsDuringSetup
-                      ? 'Connecting. Your first message will queue.'
-                      : switch (session.status) {
-                          AcpConnectionStatus.reconnecting =>
-                            'Reattaching to remote session…',
-                          AcpConnectionStatus.initializing =>
-                            'Starting ${session.providerLabel}…',
-                          _ => 'Connecting to ${session.providerLabel}…',
-                        },
-                )
-              : _AcpEmptyConversation(
-                  providerLabel: session.providerLabel,
-                  cwd: acpCwdSummary(session.cwd),
-                  embedded: widget.embedded,
-                ),
+          child: _buildStartingView(session),
+        )
+      // Providers such as Antigravity emit an initial usage_update before any
+      // turn begins; usage alone is not conversation history.
+      else if (entries.every((entry) => entry is ui.AcpUsageEntry))
+        Padding(
+          padding: EdgeInsets.only(bottom: bottomInset),
+          child: _AcpEmptyConversation(
+            providerLabel: session.providerLabel,
+            cwd: acpCwdSummary(session.cwd),
+            embedded: widget.embedded,
+          ),
         )
       else
         NotificationListener<ScrollMetricsNotification>(

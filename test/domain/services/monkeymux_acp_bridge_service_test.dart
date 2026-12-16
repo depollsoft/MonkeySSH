@@ -3321,9 +3321,14 @@ touch "$HOME/installed"
       sessionProvider: () async => _sshSession(client),
       bridgeId: _bridgeId,
       providerId: 'copilot',
-      reconnectBackoff: const [Duration(milliseconds: 1)],
+      reconnectBackoff: const [],
     );
-    addTearDown(transport.close);
+    final statuses = <MonkeyMuxAcpTransportStatus>[];
+    final stateSub = transport.states.listen((s) => statuses.add(s.status));
+    addTearDown(() async {
+      await stateSub.cancel();
+      await transport.close();
+    });
 
     final incoming = jsonDecode(
       utf8.decode(await transport.incoming.first),
@@ -3333,6 +3338,7 @@ touch "$HOME/installed"
     expect(incoming['method'], 'live');
     expect(transport.lastDeliveredSequence, 40001);
     expect(transport.didSkipHistoricalReplay(), isTrue);
+    expect(statuses, isNot(contains(MonkeyMuxAcpTransportStatus.reconnecting)));
   });
 
   test(
