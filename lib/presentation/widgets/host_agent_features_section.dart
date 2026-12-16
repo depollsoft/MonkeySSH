@@ -33,78 +33,100 @@ class HostAgentFeaturesSection extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final usesMonkeyMux = sessionKind == HostSessionKind.monkeyMux;
     const capabilities =
-        'Let agents use MCP to create, read, prompt, and close windows';
+        'Let agents use MonkeyMux MCP to create, read, prompt, and close windows.';
     const scope =
         'All workspaces on this remote account use the setting from the '
         'last device or app installation to connect.';
 
     return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Text(
-          'agents',
-          style: FluttyTheme.displayMono(
-            fontSize: 15,
-            color: theme.colorScheme.onSurface,
+        const SettingsSectionHeader(title: 'agents', topPadding: 0),
+        ListTileTheme.merge(
+          contentPadding: const EdgeInsets.symmetric(
+            horizontal: FluttyTheme.spacingMd,
+            vertical: FluttyTheme.spacingXs,
           ),
-        ),
-        const SizedBox(height: 6),
-        Text(
-          'Choose what agents can do in MonkeyMux workspaces.',
-          style: theme.textTheme.bodySmall?.copyWith(
-            color: theme.colorScheme.onSurfaceVariant,
-          ),
-        ),
-        const SizedBox(height: 4),
-        SwitchListTile(
-          key: const ValueKey('host-agent-handoff'),
-          contentPadding: EdgeInsets.zero,
-          secondary: const Icon(Icons.swap_horiz),
-          title: const Row(
+          titleAlignment: ListTileTitleAlignment.top,
+          child: SettingsGroupCard(
             children: [
-              Flexible(child: Text('Agent handoff')),
-              SizedBox(width: 8),
-              SettingsValuePill(label: 'beta'),
+              SwitchListTile.adaptive(
+                key: const ValueKey('host-agent-handoff'),
+                title: const Wrap(
+                  spacing: FluttyTheme.spacingSm,
+                  runSpacing: FluttyTheme.spacingXs,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Text('Agent handoff'),
+                    SettingsValuePill(label: 'beta'),
+                  ],
+                ),
+                subtitle: const Text(
+                  'Let native chats delegate to other agents on this host '
+                  'and start “Any agent” chats.',
+                ),
+                value: features.agentHandoff,
+                onChanged: (enabled) =>
+                    onChanged(features.copyWith(agentHandoff: enabled)),
+              ),
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  SwitchListTile.adaptive(
+                    key: const ValueKey('host-agent-orchestrator'),
+                    title: const Text('Workspace orchestrator'),
+                    subtitle: const Text(
+                      capabilities,
+                      semanticsLabel: '$capabilities $scope',
+                    ),
+                    value: features.agentOrchestrator,
+                    onChanged: (enabled) => onChanged(
+                      features.copyWith(agentOrchestrator: enabled),
+                    ),
+                  ),
+                  // Announced once, as part of the switch's description.
+                  const ExcludeSemantics(child: _WorkspaceScopeNote(scope)),
+                ],
+              ),
+              if (sessionKind != HostSessionKind.monkeyMux)
+                _AgentsMonkeyMuxNote(onUseMonkeyMux: onUseMonkeyMux),
             ],
           ),
-          subtitle: const Text(
-            'Let native chats delegate tasks to other agents on this host and '
-            'start “Any agent” chats',
-          ),
-          value: features.agentHandoff,
-          onChanged: (enabled) =>
-              onChanged(features.copyWith(agentHandoff: enabled)),
         ),
-        SwitchListTile(
-          key: const ValueKey('host-agent-orchestrator'),
-          contentPadding: EdgeInsets.zero,
-          secondary: const Icon(Icons.hub_outlined),
-          title: const Text('Workspace orchestrator'),
-          subtitle: const Text(
-            capabilities,
-            semanticsLabel: '$capabilities. $scope',
-          ),
-          value: features.agentOrchestrator,
-          onChanged: (enabled) =>
-              onChanged(features.copyWith(agentOrchestrator: enabled)),
-        ),
-        // Read the full-width note once, after the switch description.
-        ExcludeSemantics(
-          child: Text(
-            scope,
-            style: theme.textTheme.bodySmall?.copyWith(
-              color: theme.colorScheme.onSurfaceVariant,
+      ],
+    );
+  }
+}
+
+class _WorkspaceScopeNote extends StatelessWidget {
+  const _WorkspaceScopeNote(this.text);
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    final secondary = settingsSecondaryColor(context);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(Icons.devices_outlined, size: 18, color: secondary),
+          const SizedBox(width: 12),
+          Flexible(
+            child: ConstrainedBox(
+              // About 70 characters per line on the wide host form.
+              constraints: const BoxConstraints(maxWidth: 460),
+              child: Text(
+                text,
+                style: Theme.of(context).textTheme.bodySmall
+                    ?.copyWith(fontSize: 13, color: secondary),
+              ),
             ),
           ),
-        ),
-        if (!usesMonkeyMux) ...[
-          const SizedBox(height: 12),
-          _AgentsMonkeyMuxNote(onUseMonkeyMux: onUseMonkeyMux),
         ],
-      ],
+      ),
     );
   }
 }
@@ -117,58 +139,29 @@ class _AgentsMonkeyMuxNote extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final colorScheme = theme.colorScheme;
     final onUse = onUseMonkeyMux;
-    return DecoratedBox(
+    return Padding(
       key: const ValueKey('host-agents-monkeymux-note'),
-      decoration: BoxDecoration(
-        border: Border.all(color: colorScheme.outlineVariant),
-        borderRadius: BorderRadius.circular(12),
-      ),
-      child: Padding(
-        padding: const EdgeInsetsDirectional.fromSTEB(16, 12, 8, 4),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Padding(
-              padding: const EdgeInsets.only(top: 2),
-              child: Icon(
-                Icons.view_carousel_outlined,
-                size: 20,
-                color: colorScheme.onSurfaceVariant,
+      padding: EdgeInsets.fromLTRB(16, 12, 16, onUse == null ? 12 : 4),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            'Both features use MonkeyMux.',
+            style: theme.textTheme.bodyMedium?.copyWith(
+              color: theme.colorScheme.onSurfaceVariant,
+            ),
+          ),
+          if (onUse != null)
+            Align(
+              alignment: AlignmentDirectional.centerEnd,
+              child: TextButton(
+                key: const ValueKey('host-agents-use-monkeymux'),
+                onPressed: onUse,
+                child: const Text('Use MonkeyMux'),
               ),
             ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Padding(
-                    padding: const EdgeInsetsDirectional.only(end: 8),
-                    child: Text(
-                      'Agent handoff and workspace orchestration run through '
-                      'MonkeyMux.',
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        color: colorScheme.onSurfaceVariant,
-                      ),
-                    ),
-                  ),
-                  if (onUse != null)
-                    Align(
-                      alignment: AlignmentDirectional.centerEnd,
-                      child: TextButton(
-                        key: const ValueKey('host-agents-use-monkeymux'),
-                        onPressed: onUse,
-                        child: const Text('Use MonkeyMux'),
-                      ),
-                    )
-                  else
-                    const SizedBox(height: 8),
-                ],
-              ),
-            ),
-          ],
-        ),
+        ],
       ),
     );
   }
