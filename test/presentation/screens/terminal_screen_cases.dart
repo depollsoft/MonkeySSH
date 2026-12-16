@@ -10110,6 +10110,56 @@ void registerTerminalScreenTests({required int partIndex}) {
       );
 
       testWidgets(
+        'incoming share escapes invisible characters in the exact terminal payload',
+        (tester) async {
+          const input = 'alpha\x1b[32m\u202Ebeta\u2069\t\\file\r\nend\x07';
+          var accepted = false;
+          await tester.pumpWidget(
+            buildScreen(
+              child: MaterialApp(
+                home: IncomingShareScope(
+                  item: IncomingShare.decode({'text': input}),
+                  destination: ShareDestination.host(
+                    host.id,
+                    upload: false,
+                    hostLabel: host.label,
+                  ),
+                  chooseAgain: () {},
+                  finish: () => accepted = true,
+                  child: TerminalScreen(
+                    hostId: host.id,
+                    connectionId: session.connectionId,
+                  ),
+                ),
+              ),
+            ),
+          );
+          await _settle(tester);
+          shellWrites.clear();
+          await tester.tap(find.text('Review paste'));
+          await _settle(tester);
+          final preview = tester.widget<SelectableText>(
+            find.descendant(
+              of: find.byType(AlertDialog),
+              matching: find.byType(SelectableText),
+            ),
+          );
+          expect(preview.data, r'alpha\u{202E}beta\u{2069}\t\\file\rend');
+          expect(
+            find.text('Hidden characters are shown as escapes.'),
+            findsOneWidget,
+          );
+          expect(accepted, isFalse);
+          expect(shellWrites, isEmpty);
+          await tester.tap(find.widgetWithText(FilledButton, 'Paste'));
+          await _settle(tester);
+          expect(accepted, isTrue);
+          expect(pastedText(), 'alpha\u202Ebeta\u2069\t\\file\rend');
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.android),
+      );
+
+      testWidgets(
         'the overflow menu opens working tree changes and pastes a hunk',
         (tester) async {
           const workingDirectory = '/Users/tester/project';

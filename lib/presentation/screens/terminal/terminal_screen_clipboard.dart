@@ -1,5 +1,28 @@
 part of '../terminal_screen.dart';
 
+// Display invisible characters literally, including bidi overrides and
+// isolates. Preserve the underlying text for the user's confirmed paste.
+final _hiddenShareCharacters = RegExp(
+  r'[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]',
+  unicode: true,
+);
+
+String _sharedPastePreview(String command) {
+  if (!_hiddenShareCharacters.hasMatch(command)) return command;
+  return command.replaceAll(r'\', r'\\').replaceAllMapped(
+    _hiddenShareCharacters,
+    (match) {
+      final character = match[0]!;
+      return switch (character) {
+        '\t' => r'\t',
+        '\r' => r'\r',
+        '\n' => r'\n',
+        _ => '\\u{${character.runes.single.toRadixString(16).toUpperCase()}}',
+      };
+    },
+  );
+}
+
 /// Shared clipboard sync, selection actions, paste/upload flows, and snippet insertion.
 extension _TerminalScreenClipboard on _TerminalScreenState {
   // iOS can prompt for paste permission on any clipboard content read. Never
@@ -531,6 +554,16 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
         return;
       }
 
+      final reviewedText = share == null
+          ? text
+          : pasteMode.terminal.normalizePasteText(text);
+      if (reviewedText.isEmpty) {
+        _showClipboardMessage(
+          'No text remains after terminal controls are removed.',
+        );
+        return;
+      }
+
       // A shell prompt always reviews. A hunk prompt is also reviewed in any
       // other program that is not a known agent (psql, a REPL, a nested
       // shell), where a line break without bracketed paste runs a line.
@@ -546,7 +579,7 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
         for (var reviewAttempt = 0; reviewAttempt < 2; reviewAttempt++) {
           var reviewShown = false;
           final shouldPaste = await _confirmTerminalInsertionIfNeeded(
-            insertedText: text,
+            insertedText: reviewedText,
             buildReview: (commandText) => assessClipboardPasteCommand(
               commandText,
               bracketedPasteModeEnabled: reviewedBracketedPasteMode,
@@ -615,7 +648,9 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
         return;
       }
 
-      if (_terminalUserInputGeneration != inputGeneration) {
+      if (_terminalUserInputGeneration != inputGeneration ||
+          (share != null &&
+              pasteMode.terminal.normalizePasteText(text) != reviewedText)) {
         DiagnosticsLogService.instance.warning(
           'terminal.clipboard',
           'text_input_skipped_intervening_input',
@@ -2163,7 +2198,9 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
     final config = share == null || _redactStoreScreenshotIdentities
         ? null
         : _activeSession()?.config;
-    final commandPreview = share != null || command.length <= maxPreviewLength
+    final commandPreview = share != null
+        ? _sharedPastePreview(command)
+        : command.length <= maxPreviewLength
         ? command
         : '${command.substring(0, maxPreviewLength)}\n'
               '... truncated ${command.length - maxPreviewLength} characters ...';
@@ -2182,6 +2219,10 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
                 portNumber: config.port,
               ),
             const SizedBox(height: FluttyTheme.spacingMd),
+          ],
+          if (share != null && commandPreview != command) ...[
+            const Text('Hidden characters are shown as escapes.'),
+            const SizedBox(height: FluttyTheme.spacingSm),
           ],
           Text(message),
           if (reasons.isNotEmpty) ...[
@@ -2216,6 +2257,7 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
             ),
             child: SelectableText(
               commandPreview,
+              textDirection: share == null ? null : TextDirection.ltr,
               style: FluttyTheme.monoStyle.copyWith(
                 color: Theme.of(context).colorScheme.onSurface,
               ),
