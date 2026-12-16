@@ -9,6 +9,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/app/theme.dart';
+import 'package:monkeyssh/data/security/secret_encryption_service.dart';
 import 'package:monkeyssh/domain/models/acp_attachment.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
@@ -22,6 +23,7 @@ import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/host_agent_features_service.dart';
 import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
+import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/controllers/acp_composer_controller.dart';
 import 'package:monkeyssh/presentation/controllers/acp_inline_terminal_controller.dart';
@@ -35,6 +37,7 @@ import 'package:xterm/xterm.dart';
 import '../helpers/mocks.dart';
 import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
+import '../support/memory_settings_service.dart';
 
 class _FakeConnector extends Fake implements AcpBridgeConnector {}
 
@@ -135,7 +138,7 @@ void main() {
           manager: manager,
           sessionKey: _key(),
           initialSession: _session(),
-          onShellCommand: (command) {
+          onShellCommand: (command, {required sendToAgent}) {
             ranCommands.add(command);
             return true;
           },
@@ -181,7 +184,18 @@ void main() {
           find.byKey(const ValueKey('acp-shell-mode-indicator')),
           findsOneWidget,
         );
-        expect(find.text('Terminal'), findsOneWidget);
+        expect(find.text('Send output to agent'), findsOneWidget);
+        await tester.enterText(find.byType(TextField), '!!  ');
+        await tester.pump();
+        expect(controller.canSend, isFalse);
+        expect(find.text('Keep in chat only'), findsOneWidget);
+        await tester.enterText(find.byType(TextField), '!!git status');
+        await tester.pump();
+        expect(controller.shellCommandText, 'git status');
+        await tester.tap(find.text('Keep in chat only'));
+        await tester.pump();
+        expect(controller.text, '!git status');
+        expect(controller.caret, controller.text.length);
         expect(findTooltip('Run command'), findsOneWidget);
 
         final shellSurface = tester.widget<DecoratedBox>(surfaceFinder);
@@ -228,7 +242,7 @@ void main() {
           manager: manager,
           sessionKey: _key(),
           initialSession: _session(promptStatus: AcpPromptStatus.streaming),
-          onShellCommand: (command) {
+          onShellCommand: (command, {required sendToAgent}) {
             ranCommands.add(command);
             return true;
           },
@@ -275,7 +289,7 @@ void main() {
           manager: manager,
           sessionKey: _key(),
           initialSession: _session(),
-          onShellCommand: (command) {
+          onShellCommand: (command, {required sendToAgent}) {
             ranCommands.add(command);
             return true;
           },
@@ -729,43 +743,46 @@ void main() {
         final launches = <({String command, String? cwd})>[];
         final processes = <_FakeInlineProcess>[];
 
-        await tester.pumpWidget(
-          ProviderScope(
-            overrides: [
-              acpSessionManagerProvider.overrideWithValue(manager),
-              sshServiceProvider.overrideWithValue(ssh),
-              hostAgentFeaturesProvider.overrideWith(
-                (_, _) => Stream.value(const HostAgentFeatures()),
-              ),
-              hostCliLaunchPreferencesServiceProvider.overrideWithValue(
-                launchPrefs,
-              ),
-            ],
-            child: MaterialApp(
-              theme: FluttyTheme.dark,
-              home: AgentChatScreen(
-                hostId: key.hostId,
-                providerId: key.providerId,
-                bridgeId: key.bridgeId,
-                acpSessionId: key.acpSessionId,
-                attachmentActionsBuilder: (_, _) =>
-                    const AcpComposerAttachmentActions(),
-                inlineTerminalStarter:
-                    ({
-                      required command,
-                      required columns,
-                      required rows,
-                      cwd,
-                    }) async {
-                      launches.add((command: command, cwd: cwd));
-                      final proc = _FakeInlineProcess();
-                      processes.add(proc);
-                      return proc;
-                    },
-              ),
+        final settings = MemorySettingsService();
+        final secrets = SecretEncryptionService.forTesting();
+        Widget openChat() => ProviderScope(
+          overrides: [
+            settingsServiceProvider.overrideWithValue(settings),
+            secretEncryptionServiceProvider.overrideWithValue(secrets),
+            acpSessionManagerProvider.overrideWithValue(manager),
+            sshServiceProvider.overrideWithValue(ssh),
+            hostAgentFeaturesProvider.overrideWith(
+              (_, _) => Stream.value(const HostAgentFeatures()),
+            ),
+            hostCliLaunchPreferencesServiceProvider.overrideWithValue(
+              launchPrefs,
+            ),
+          ],
+          child: MaterialApp(
+            theme: FluttyTheme.dark,
+            home: AgentChatScreen(
+              hostId: key.hostId,
+              providerId: key.providerId,
+              bridgeId: key.bridgeId,
+              acpSessionId: key.acpSessionId,
+              attachmentActionsBuilder: (_, _) =>
+                  const AcpComposerAttachmentActions(),
+              inlineTerminalStarter:
+                  ({
+                    required command,
+                    required columns,
+                    required rows,
+                    cwd,
+                  }) async {
+                    launches.add((command: command, cwd: cwd));
+                    final proc = _FakeInlineProcess();
+                    processes.add(proc);
+                    return proc;
+                  },
             ),
           ),
         );
+        await tester.pumpWidget(openChat());
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 100));
 
@@ -808,10 +825,63 @@ void main() {
         await tester.pump();
         expect(processes.first.writtenText, contains('a'));
 
+        processes.first.emit('\r\n\x1b[32mDone\x1b[0m');
         processes.first.exit.complete(0);
         await processes.first.outputController.close();
         await tester.pump();
         expect(find.text('exit 0'), findsOneWidget);
+        expect(manager.sentPromptKeys, [key]);
+        final text = (manager.sentPrompts.single.single as AcpTextContent).text;
+        expect(text, contains('read name'));
+        expect(text, contains('Name?'));
+        expect(text, contains('Done'));
+        expect(text, isNot(contains('\x1b')));
+        expect(find.text('Sent to agent'), findsOneWidget);
+
+        await tester.tap(field);
+        await tester.pumpAndSettle();
+        await tester.enterText(field, '!!pwd');
+        await tester.pump();
+        await tester.tap(find.bySemanticsLabel('Run command'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 150));
+        expect(launches.last.command, 'pwd');
+        processes.last.emit('private output');
+        processes.last.exit.complete(1);
+        await processes.last.outputController.close();
+        await tester.pumpAndSettle();
+        expect(manager.sentPrompts, hasLength(1));
+        expect(find.text('Only in this chat'), findsOneWidget);
+
+        await tester.tap(findTooltip('Run again without sending'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 150));
+        expect(launches, hasLength(3));
+        expect(launches.last.command, 'pwd');
+        processes.last.emit('new output');
+        processes.last.exit.complete(0);
+        await processes.last.outputController.close();
+        await tester.pumpAndSettle();
+        expect(manager.sentPrompts, hasLength(1));
+        expect(find.text('Only in this chat'), findsNWidgets(2));
+
+        // A fresh provider scope has no retained terminals, only encrypted rows.
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pumpWidget(openChat());
+        await tester.pumpAndSettle();
+        expect(find.text('Sent to agent'), findsOneWidget);
+        expect(find.text('Only in this chat'), findsNWidgets(2));
+        final restored = tester.widgetList<MonkeyTerminalView>(
+          find.byType(MonkeyTerminalView),
+        );
+        expect(
+          restored.map(
+            (view) => view.terminal.buffer.lines[0].getText().trim(),
+          ),
+          ['Name?', 'private output', 'new output'],
+        );
+        expect(launches, hasLength(3));
+        expect(manager.sentPrompts, hasLength(1));
       },
     );
 

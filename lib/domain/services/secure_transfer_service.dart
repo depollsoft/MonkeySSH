@@ -259,6 +259,7 @@ class SecureTransferService {
   static bool _isDeviceLocalSetting(String key) =>
       _deviceLocalSettingsKeys.contains(key) ||
       SettingKeys.isAcpComposerDraft(key) ||
+      key.startsWith(SettingKeys.acpInlineTranscriptPrefix) ||
       key.startsWith(SettingKeys.acpWorkspaceInstructionsPrefix) ||
       key.startsWith(SettingKeys.acpModelProvidersPrefix);
 

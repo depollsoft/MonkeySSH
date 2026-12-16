@@ -467,7 +467,7 @@ class _UpgradeScreenState extends ConsumerState<UpgradeScreen> {
                                       '${activeOffer.planLabel} is active on this device.',
                                     null => 'MonkeySSH Pro is already unlocked on this device.',
                                   }
-                          : 'No trial traps, fake urgency, or hidden close buttons. You can restore or manage your subscription from Settings at any time.',
+                          : 'One connected native chat is free. You can restore purchases or manage your plan from Settings.',
                       style: priceCardEmphasisStyle,
                     ),
                     if (state.lastError case final error?

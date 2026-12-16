@@ -172,12 +172,58 @@ class KeyboardListNavigationState extends State<KeyboardListNavigation> {
   }
 
   void _requestFocus(FocusNode node, {required bool forward}) {
+    final context = node.context!;
+    if (forward &&
+        context.findAncestorWidgetOfExactType<SliverMainAxisGroup>() != null) {
+      // A group's pinned header subtracts its extent from the reveal offset
+      // at both edges. It covers only the leading edge. Use actual viewport
+      // bounds at the trailing edge or the focused row can stay offscreen.
+      final target = context.findRenderObject();
+      final viewport = RenderAbstractViewport.maybeOf(target);
+      final position = Scrollable.maybeOf(context)?.position;
+      if (target != null &&
+          viewport != null &&
+          position != null &&
+          position.axisDirection == AxisDirection.down) {
+        final rect = MatrixUtils.transformRect(
+          target.getTransformTo(viewport),
+          target.paintBounds,
+        );
+        final overhang = rect.bottom - viewport.paintBounds.bottom;
+        if (overhang > 0) {
+          node.requestFocus();
+          position.jumpTo(
+            (position.pixels + overhang).clamp(
+              position.minScrollExtent,
+              position.maxScrollExtent,
+            ),
+          );
+          return;
+        }
+      }
+    }
     FocusTraversalPolicy.defaultTraversalRequestFocusCallback(
       node,
       alignmentPolicy: forward
           ? ScrollPositionAlignmentPolicy.keepVisibleAtEnd
           : ScrollPositionAlignmentPolicy.keepVisibleAtStart,
     );
+  }
+
+  // A pinned owner occupies the same screen space as a row scrolling
+  // underneath. Use its position in the content for keyboard traversal.
+  Rect _traversalRect(FocusNode node) {
+    final rect = node.rect;
+    final context = node.context!;
+    if (context.findAncestorWidgetOfExactType<PinnedHeaderSliver>() == null) {
+      return rect;
+    }
+    final header = context.findAncestorRenderObjectOfType<RenderSliver>();
+    if (header == null ||
+        header.constraints.axisDirection != AxisDirection.down) {
+      return rect;
+    }
+    return rect.translate(0, -header.constraints.scrollOffset);
   }
 
   /// Focusable descendants grouped into visual rows, top to bottom. Each row
@@ -189,18 +235,18 @@ class KeyboardListNavigationState extends State<KeyboardListNavigation> {
             node.context != null &&
             node.context!.mounted &&
             !node.rect.isEmpty)
-          node,
+          (node: node, rect: _traversalRect(node)),
     ]..sort((a, b) => a.rect.center.dy.compareTo(b.rect.center.dy));
     final rows = <List<FocusNode>>[];
     Rect? band;
-    for (final node in nodes) {
-      final center = node.rect.center.dy;
+    for (final (:node, :rect) in nodes) {
+      final center = rect.center.dy;
       if (band != null && center >= band.top && center <= band.bottom) {
         rows.last.add(node);
-        band = band.expandToInclude(node.rect);
+        band = band.expandToInclude(rect);
       } else {
         rows.add([node]);
-        band = node.rect;
+        band = rect;
       }
     }
     for (final row in rows) {

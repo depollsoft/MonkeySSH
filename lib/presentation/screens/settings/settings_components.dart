@@ -107,9 +107,9 @@ class SettingsSectionHeader extends StatelessWidget {
       child: Text(
         title,
         style: FluttyTheme.displayMono(
-          fontSize: 12,
-          color: settingsSecondaryColor(context),
-          letterSpacing: 0.2,
+          fontSize: 14,
+          color: Theme.of(context).colorScheme.onSurface,
+          letterSpacing: 0,
         ),
       ),
     ),
@@ -174,7 +174,7 @@ class SettingsGroupCard extends StatelessWidget {
   }
 }
 
-/// Quiet 36x36 recessed icon container used in hub and category rows.
+/// Consistent icon slot for settings rows, without a second card surface.
 class SettingsIconBadge extends StatelessWidget {
   /// Creates a [SettingsIconBadge].
   const SettingsIconBadge({
@@ -198,26 +198,14 @@ class SettingsIconBadge extends StatelessWidget {
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
     final secondary = settingsSecondaryColor(context);
-    final backgroundColor = warning
-        ? colorScheme.tertiary.withAlpha(28)
-        : accent
-        ? colorScheme.primary.withAlpha(28)
-        : colorScheme.surfaceContainerLow;
     final foregroundColor = warning
-        ? colorScheme.tertiary
+        ? colorScheme.onTertiaryContainer
         : accent
-        ? colorScheme.primary
+        ? colorScheme.onPrimaryContainer
         : secondary;
-
-    return Container(
-      width: 36,
-      height: 36,
-      decoration: BoxDecoration(
-        color: backgroundColor,
-        borderRadius: BorderRadius.circular(10),
-      ),
-      alignment: Alignment.center,
-      child: Icon(icon, size: 20, color: foregroundColor),
+    return SizedBox.square(
+      dimension: 28,
+      child: Icon(icon, size: 23, color: foregroundColor),
     );
   }
 }
@@ -253,18 +241,18 @@ class SettingsValuePill extends StatelessWidget {
         colorScheme.outlineVariant,
       ),
       SettingsPillTone.accent => (
-        colorScheme.primary.withAlpha(26),
-        colorScheme.primary,
+        colorScheme.primaryContainer,
+        colorScheme.onPrimaryContainer,
         colorScheme.primary.withAlpha(70),
       ),
       SettingsPillTone.warning => (
-        colorScheme.tertiary.withAlpha(26),
-        colorScheme.tertiary,
+        colorScheme.tertiaryContainer,
+        colorScheme.onTertiaryContainer,
         colorScheme.tertiary.withAlpha(80),
       ),
       SettingsPillTone.error => (
-        colorScheme.error.withAlpha(26),
-        colorScheme.error,
+        colorScheme.errorContainer,
+        colorScheme.onErrorContainer,
         colorScheme.error.withAlpha(80),
       ),
     };
@@ -377,7 +365,7 @@ class SettingsHubTile extends StatelessWidget {
       child: InkWell(
         onTap: onTap,
         child: Container(
-          color: selected ? colorScheme.primary.withAlpha(22) : null,
+          color: selected ? colorScheme.primaryContainer : null,
           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
           constraints: const BoxConstraints(minHeight: 60),
           child: Row(
@@ -395,17 +383,15 @@ class SettingsHubTile extends StatelessWidget {
                   children: [
                     Text(
                       title,
-                      maxLines: 1,
+                      maxLines: 2,
                       overflow: TextOverflow.ellipsis,
                       style: theme.textTheme.titleMedium?.copyWith(
-                        fontSize: 15,
-                        fontWeight: selected
-                            ? FontWeight.w600
-                            : FontWeight.w500,
+                        fontSize: 16,
+                        fontWeight: FontWeight.w600,
                         color: colorScheme.onSurface,
                       ),
                     ),
-                    const SizedBox(height: 2),
+                    const SizedBox(height: 3),
                     Text(
                       summary,
                       maxLines: summaryMaxLines,

@@ -8,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/data/database/database.dart';
+import 'package:monkeyssh/data/repositories/key_repository.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/models/agent_worktree.dart';
 import 'package:monkeyssh/domain/models/monetization.dart';
@@ -19,6 +20,7 @@ import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
 import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
 import 'package:monkeyssh/domain/services/monetization_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
+import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/domain/services/telemetry_service.dart';
 import 'package:monkeyssh/domain/services/wifi_network_service.dart';
 import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
@@ -32,6 +34,8 @@ Host _testHost({
   required int id,
   required String label,
   required bool autoConnectRequiresConfirmation,
+  String? password,
+  int? keyId,
   String? autoConnectCommand,
   int? autoConnectSnippetId,
   String? tmuxSessionName,
@@ -47,6 +51,8 @@ Host _testHost({
   hostname: 'imported.example.com',
   port: 22,
   username: 'root',
+  password: password,
+  keyId: keyId,
   isFavorite: false,
   createdAt: DateTime(2024),
   updatedAt: DateTime(2024),
@@ -132,6 +138,26 @@ class _MissingChannelWifiNetworkService extends WifiNetworkService {
   @override
   Future<WifiPermissionStatus> requestPermission() async =>
       throw MissingPluginException('No implementation found');
+}
+
+class _CapturingTestConnectionSshService extends SshService {
+  _CapturingTestConnectionSshService({
+    super.hostRepository,
+    super.keyRepository,
+  });
+
+  SshConnectionConfig? capturedConfig;
+
+  @override
+  Future<SshConnectionResult> connect(
+    SshConnectionConfig config, {
+    ConnectionProgressCallback? onProgress,
+    bool isJumpHost = false,
+    SshConnectionCancellationToken? cancellationToken,
+  }) async {
+    capturedConfig = config;
+    return const SshConnectionResult(success: false, error: 'captured');
+  }
 }
 
 class _RecordingTelemetryService extends TelemetryService {
@@ -1909,6 +1935,42 @@ void main() {
       },
     );
 
+    testWidgets(
+      'host actions stay in reach and address fields adapt without losing input',
+      (tester) async {
+        tester.view
+          ..physicalSize = const Size(412, 884)
+          ..devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+        await _pumpHostCreateScreen(tester);
+        await tester.binding.setSurfaceSize(null);
+        await tester.pump();
+        final host = find.byKey(const Key('host-hostname-field'));
+        final port = find.byKey(const Key('host-port-field'));
+        final save = find.byKey(const Key('host-save-button'));
+        expect(tester.getRect(host).top, tester.getRect(port).top);
+        expect(
+          tester.getRect(host).right,
+          lessThanOrEqualTo(tester.getRect(port).left),
+        );
+        await tester.enterText(host, 'build.example.org');
+        tester.view.viewInsets = const FakeViewPadding(bottom: 300);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+        expect(find.text('Test Connection').hitTestable(), findsOneWidget);
+        expect(save.hitTestable(), findsOneWidget);
+        expect(tester.getRect(save).bottom, lessThanOrEqualTo(584));
+        tester.view.physicalSize = const Size(320, 740);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+        expect(
+          tester.getRect(port).top,
+          greaterThanOrEqualTo(tester.getRect(host).bottom),
+        );
+        expect(find.text('build.example.org'), findsOneWidget);
+        expect(save.hitTestable(), findsOneWidget);
+      },
+    );
     testWidgets('explains launch behavior without plan-gating copy', (
       tester,
     ) async {
@@ -1916,7 +1978,7 @@ void main() {
 
       expect(
         find.text(
-          'Choose what MonkeySSH starts after SSH connects. MonkeyMux is recommended: windows survive reconnects, and it adds the window switcher, native agent chats, and alerts when MonkeySSH is closed. Agent, command, and snippet options start a workflow automatically.',
+          'Choose MonkeyMux to keep windows and agent chats across reconnects.',
         ),
         findsOneWidget,
       );
@@ -2257,6 +2319,168 @@ void main() {
         findsOneWidget,
       );
       expect(notice, findsNothing);
+    });
+  });
+
+  group('Test Connection', () {
+    Future<void> tapTestConnection(WidgetTester tester) async {
+      final button = find.widgetWithText(OutlinedButton, 'Test Connection');
+      await tester.scrollUntilVisible(
+        button,
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.ensureVisible(button);
+      await tester.tap(button);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+    }
+
+    testWidgets('passes Auto keys when SSH key is Auto and password is empty', (
+      tester,
+    ) async {
+      final fixture = HostEditFixture(
+        host: _testHost(
+          id: 1,
+          label: 'Auto Key Host',
+          autoConnectRequiresConfirmation: false,
+        ),
+      );
+      final keyRepo = KeyRepository(
+        fixture.database,
+        fixture.encryptionService,
+      );
+      await keyRepo.insert(
+        SshKeysCompanion.insert(
+          name: 'First Key',
+          keyType: 'ed25519',
+          publicKey: 'ssh-ed25519 FIRST',
+          privateKey: 'first-private-key',
+        ),
+      );
+      await keyRepo.insert(
+        SshKeysCompanion.insert(
+          name: 'Second Key',
+          keyType: 'rsa',
+          publicKey: 'ssh-rsa SECOND',
+          privateKey: 'second-private-key',
+        ),
+      );
+      final sshService = _CapturingTestConnectionSshService(
+        hostRepository: fixture.hostRepository,
+        keyRepository: keyRepo,
+      );
+
+      await fixture.setSurfaceSize(tester);
+      await fixture.pump(
+        tester,
+        keyRepository: keyRepo,
+        overrides: [sshServiceProvider.overrideWithValue(sshService)],
+      );
+
+      await tapTestConnection(tester);
+
+      final config = sshService.capturedConfig;
+      expect(config, isNotNull);
+      expect(config!.password, isNull);
+      expect(config.privateKey, isNull);
+      expect(config.identityKeys?.map((key) => key.name).toList(), [
+        'First Key',
+        'Second Key',
+      ]);
+    });
+
+    testWidgets('skips Auto keys when a password is present', (tester) async {
+      final fixture = HostEditFixture(
+        host: _testHost(
+          id: 1,
+          label: 'Password Host',
+          password: 'secret',
+          autoConnectRequiresConfirmation: false,
+        ),
+      );
+      final keyRepo = KeyRepository(
+        fixture.database,
+        fixture.encryptionService,
+      );
+      await keyRepo.insert(
+        SshKeysCompanion.insert(
+          name: 'Unused Auto Key',
+          keyType: 'ed25519',
+          publicKey: 'ssh-ed25519 UNUSED',
+          privateKey: 'unused-private-key',
+        ),
+      );
+      final sshService = _CapturingTestConnectionSshService(
+        hostRepository: fixture.hostRepository,
+        keyRepository: keyRepo,
+      );
+
+      await fixture.setSurfaceSize(tester);
+      await fixture.pump(
+        tester,
+        keyRepository: keyRepo,
+        overrides: [sshServiceProvider.overrideWithValue(sshService)],
+      );
+
+      await tapTestConnection(tester);
+
+      final config = sshService.capturedConfig;
+      expect(config, isNotNull);
+      expect(config!.password, 'secret');
+      expect(config.identityKeys, isNull);
+    });
+
+    testWidgets('uses explicit key instead of Auto keys when selected', (
+      tester,
+    ) async {
+      final fixture = HostEditFixture(
+        host: _testHost(
+          id: 1,
+          label: 'Explicit Key Host',
+          keyId: 1,
+          autoConnectRequiresConfirmation: false,
+        ),
+      );
+      final keyRepo = KeyRepository(
+        fixture.database,
+        fixture.encryptionService,
+      );
+      final selectedKeyId = await keyRepo.insert(
+        SshKeysCompanion.insert(
+          name: 'Pinned Key',
+          keyType: 'ed25519',
+          publicKey: 'ssh-ed25519 PINNED',
+          privateKey: 'pinned-private-key',
+        ),
+      );
+      expect(selectedKeyId, 1);
+      await keyRepo.insert(
+        SshKeysCompanion.insert(
+          name: 'Other Key',
+          keyType: 'rsa',
+          publicKey: 'ssh-rsa OTHER',
+          privateKey: 'other-private-key',
+        ),
+      );
+      final sshService = _CapturingTestConnectionSshService(
+        hostRepository: fixture.hostRepository,
+        keyRepository: keyRepo,
+      );
+
+      await fixture.setSurfaceSize(tester);
+      await fixture.pump(
+        tester,
+        keyRepository: keyRepo,
+        overrides: [sshServiceProvider.overrideWithValue(sshService)],
+      );
+
+      await tapTestConnection(tester);
+
+      final config = sshService.capturedConfig;
+      expect(config, isNotNull);
+      expect(config!.privateKey, 'pinned-private-key');
+      expect(config.identityKeys, isNull);
     });
   });
 }

@@ -35,7 +35,7 @@ AgentStatusPresentation agentStatusPresentation(
   AgentRuntimeStatus.updateAvailable => AgentStatusPresentation(
     'Update v${runtime.installedVersion ?? '?'} → v${runtime.latestVersion ?? '?'}',
     Icons.upgrade_rounded,
-    scheme.onSurface,
+    scheme.onPrimaryContainer,
   ),
   AgentRuntimeStatus.notInstalled => AgentStatusPresentation(
     'Not installed${runtime.latestVersion == null ? '' : ' · latest v${runtime.latestVersion}'}',

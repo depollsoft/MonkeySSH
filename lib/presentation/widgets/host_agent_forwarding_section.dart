@@ -192,13 +192,19 @@ class _HostAgentForwardingSectionState
       children: [
         Row(
           children: [
-            Icon(Icons.key_rounded, size: 20, color: colorScheme.primary),
+            Icon(
+              Icons.key_rounded,
+              size: 20,
+              color: colorScheme.onSurfaceVariant,
+            ),
             const SizedBox(width: 8),
-            Text(
-              'agent forwarding',
-              style: FluttyTheme.displayMono(
-                fontSize: 15,
-                color: colorScheme.onSurface,
+            Flexible(
+              child: Text(
+                'agent forwarding',
+                style: FluttyTheme.displayMono(
+                  fontSize: 15,
+                  color: colorScheme.onSurface,
+                ),
               ),
             ),
             if (!hasAccess) ...[const SizedBox(width: 8), const PremiumBadge()],
