@@ -1288,18 +1288,18 @@ class SshConnectionConfig {
     jumpHostId: configuredJumpHostId,
   );
 
+  /// A snapshot that can outlive this connection without retaining secrets.
+  NotificationRoute get notificationRoute => NotificationRoute([
+    for (SshConnectionConfig? hop = this; hop != null; hop = hop.jumpHost)
+      hop.notificationEndpoint,
+  ]);
+
   /// Check every hop actually used by this connection. A configured jump
   /// skipped by the Wi-Fi rule has an ID but no live gateway to compare.
   bool matchesNotificationRoute(
     int hostId,
     Map<int, HostNotificationSettings> saved,
-  ) {
-    if (notificationEndpoint != saved[hostId]?.endpoint) return false;
-    final gateway = jumpHost;
-    if (gateway == null) return true;
-    final id = configuredJumpHostId;
-    return id != null && gateway.matchesNotificationRoute(id, saved);
-  }
+  ) => notificationRoute.matches(NotificationRoute.saved(hostId, saved));
 
   /// Serves the app's keys to this endpoint over SSH agent forwarding; null
   /// when forwarding is off. Never set on a jump host.

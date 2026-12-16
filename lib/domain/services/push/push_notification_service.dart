@@ -2093,6 +2093,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       requestSequence: event.requestSequence,
       connectionId: connectionId,
       obsoleteConnections: Set.unmodifiable(obsolete),
+      route: NotificationRoute.saved(hostId, saved),
       alertCategories: event.alertCategories,
       timestamp: event.timestamp,
     );

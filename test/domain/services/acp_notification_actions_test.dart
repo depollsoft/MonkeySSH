@@ -229,6 +229,15 @@ void main() {
       late bool prefsFail;
       Map<String, Object?>? launch;
       Completer<bool>? unlockCheck;
+      Completer<void>? prefsGate;
+      NotificationRoute route(int port) => NotificationRoute([
+        (
+          hostname: 'demo.example',
+          port: port,
+          username: 'dev',
+          jumpHostId: null,
+        ),
+      ]);
 
       setUp(() async {
         debugDefaultTargetPlatformOverride = platform;
@@ -240,6 +249,7 @@ void main() {
         allowSecondChat = false;
         revision = 0;
         prefsFail = false;
+        prefsGate = null;
         options = const AgentAlertOptions(
           epoch: 'test-epoch',
           quickReply: true,
@@ -315,10 +325,13 @@ void main() {
           },
           isAuthEnabled: () async => authEnabled,
           isAuthUnconfigured: () => authKnownOff,
-          resolveNotificationPrefs: (_) async =>
-              HostNotificationPrefs(agentAttention: allowed),
+          resolveNotificationPrefs: (_) async {
+            if (prefsGate case final gate?) await gate.future;
+            return HostNotificationPrefs(agentAttention: allowed);
+          },
           resolveHostLabel: (_) async => 'Private host',
-          resolveMuxWindow: (_, _) => (sessionName: 'work', windowId: '@7'),
+          resolveMuxWindow: (_, _) =>
+              (sessionName: 'work', windowId: '@7', route: route(22)),
         )..start();
         addTearDown(() async {
           await subscription.cancel();
@@ -785,6 +798,38 @@ void main() {
         await tap('acp.reply', target: original, input: 'yes');
         expect(agent.replyCount, 0);
       });
+
+      for (final posting in [false, true]) {
+        for (final same in [true, false]) {
+          test('window close route same=$same posting=$posting', () async {
+            if (posting) prefsGate = Completer<void>();
+            await question();
+            expect(shown.isEmpty, posting);
+            windows.add(
+              MonkeyMuxSessionWindowState(
+                hostId: key.hostId,
+                sessionName: 'work',
+                connectionId: 99,
+                route: route(same ? 22 : 2222),
+                closedWindowIds: const {'@7'},
+              ),
+            );
+            await pumpAcpEventLoop();
+            prefsGate?.complete();
+            await pumpAcpEventLoop();
+            if (same && posting) {
+              expect(shown, isEmpty);
+              return;
+            }
+            expect(shown, hasLength(1));
+            expect(lifecycle.routeForRequest(latest().requestRef!), route(22));
+            expect(latest().encode().contains('demo.example'), isFalse);
+            expect(service.isAcpRequestResolved(latest()), same);
+            await tap('acp.reply', input: 'blue');
+            expect(agent.replyCount, same ? 0 : 1);
+          });
+        }
+      }
 
       test('closure of the originating window retires the alert', () async {
         await permission();

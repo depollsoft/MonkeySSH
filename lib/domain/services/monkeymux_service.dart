@@ -10,6 +10,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../models/agent_catalog.dart';
 import '../models/agent_launch_preset.dart';
+import '../models/host_notifications.dart';
 import '../models/monkeymux_acp_bridge.dart';
 import '../models/remote_multiplexer.dart';
 import '../models/terminal_backend.dart';
@@ -153,6 +154,7 @@ class MonkeyMuxSessionWindowState {
     required this.hostId,
     required this.sessionName,
     this.connectionId,
+    this.route,
     this.liveWindowIds,
     this.closedWindowIds = const <String>{},
     this.closedBridgeIds = const <String>{},
@@ -161,6 +163,14 @@ class MonkeyMuxSessionWindowState {
 
   /// The local source of a live update. Remote clear pushes have no client.
   final int? connectionId;
+
+  /// The original route even if the issuing client has since disconnected.
+  final NotificationRoute? route;
+
+  /// A missing route preserves legacy bridge and window matching. Modern
+  /// local snapshots carry the original hops, even after disconnection.
+  bool matchesRoute(NotificationRoute? owner) =>
+      owner == null || route == null || route!.matches(owner);
 
   /// The saved host owning the MonkeyMux session.
   final int hostId;
@@ -841,7 +851,7 @@ class MonkeyMuxService
       final result = _applyConfirmedWindowList(
         key,
         response.windows,
-        hostId: session.hostId,
+        session: session,
         serverId: response.serverId,
         connectionEpoch: response.connectionEpoch,
         orderRevision: response.orderRevision,
@@ -932,7 +942,7 @@ class MonkeyMuxService
             final result = _applyConfirmedWindowList(
               key,
               windows,
-              hostId: session.hostId,
+              session: session,
               serverId: serverId,
               connectionEpoch: connectionEpoch,
               orderRevision: orderRevision,
@@ -960,7 +970,7 @@ class MonkeyMuxService
             final result = _applyConfirmedWindowList(
               key,
               windows,
-              hostId: session.hostId,
+              session: session,
               serverId: serverId,
               connectionEpoch: connectionEpoch,
               orderRevision: orderRevision,
@@ -3374,7 +3384,7 @@ class MonkeyMuxService
   _applyConfirmedWindowList(
     _MonkeyMuxWatchKey key,
     List<TmuxWindow> windows, {
-    int? hostId,
+    required SshSession session,
     String? serverId,
     int? connectionEpoch,
     int? orderRevision,
@@ -3395,9 +3405,6 @@ class MonkeyMuxService
       return result;
     }
     state.confirmedWindowListVersion++;
-    if (hostId == null) {
-      return result;
-    }
     final confirmedWindows = state.layoutController.confirmedWindows ?? windows;
     final allHaveIds = confirmedWindows.every(
       (window) => window.id != null && window.id!.trim().isNotEmpty,
@@ -3436,9 +3443,10 @@ class MonkeyMuxService
     if (shouldEmit && !_sessionWindowStates.isClosed) {
       _sessionWindowStates.add(
         MonkeyMuxSessionWindowState(
-          hostId: hostId,
+          hostId: session.hostId,
           sessionName: key.sessionName,
           connectionId: key.connectionId,
+          route: session.config.notificationRoute,
           liveWindowIds: liveIds,
           closedWindowIds: closedIds,
           closedBridgeIds: closedBridges,
@@ -3463,6 +3471,7 @@ class MonkeyMuxService
       MonkeyMuxSessionWindowState(
         hostId: session.hostId,
         connectionId: session.connectionId,
+        route: session.config.notificationRoute,
         sessionName: sessionName,
         closedWindowIds: hasWindow ? {trimmedWindow} : const <String>{},
         closedBridgeIds: hasBridge ? {trimmedBridge} : const <String>{},

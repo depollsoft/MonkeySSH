@@ -3124,9 +3124,16 @@ void registerDomainServicesPushPushNotificationServiceTests() {
         );
         expect(
           target,
-          const PushNavigationTarget(
+          PushNavigationTarget(
             hostId: 2,
             kind: PushEventKind.permission,
+            route: NotificationRoute.saved(2, {
+              2: (
+                endpoint: link.endpoint,
+                sessionName: 'main',
+                prefs: const HostNotificationPrefs(),
+              ),
+            }),
             sessionName: 'main',
             windowId: '@4',
             bridgeId: '0123456789abcdef0123456789abcdef',

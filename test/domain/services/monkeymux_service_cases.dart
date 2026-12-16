@@ -4060,6 +4060,7 @@ exit 17
         expect(states, hasLength(1));
         expect(states.single.hostId, session.hostId);
         expect(states.single.connectionId, session.connectionId);
+        expect(states.single.route, session.config.notificationRoute);
         expect(states.single.sessionName, 'work');
         expect(states.single.liveWindowIds, {'@1', '@2'});
         expect(states.single.closedWindowIds, isEmpty);
@@ -4112,6 +4113,7 @@ exit 17
         await pumpEventQueue();
         expect(states, hasLength(3));
         expect(states.last.connectionId, session.connectionId);
+        expect(states.last.route, session.config.notificationRoute);
         expect(states.last.closedWindowIds, {'@2'});
         expect(states.last.closedBridgeIds, {bridge});
 

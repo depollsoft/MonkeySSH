@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 
+import '../../models/host_notifications.dart';
 import '../../models/monkeymux_acp_bridge.dart'
     show isValidMonkeyMuxAcpBridgeId;
 import '../../models/tmux_state.dart';
@@ -266,6 +267,7 @@ class PushNavigationTarget {
     this.requestSequence,
     this.connectionId,
     this.obsoleteConnections = const {},
+    this.route,
     this.alertCategories,
     this.timestamp,
   });
@@ -293,6 +295,9 @@ class PushNavigationTarget {
 
   /// An existing connection to reuse, when one is attached to that session.
   final int? connectionId;
+
+  /// In-memory destination for matching window updates after a disconnect.
+  final NotificationRoute? route;
 
   /// Local connections to the previous destination of this host. Never
   /// serialized. Another connection to the same destination is still valid.
@@ -324,6 +329,7 @@ class PushNavigationTarget {
       other.acpSessionRef == acpSessionRef &&
       other.requestSequence == requestSequence &&
       other.connectionId == connectionId &&
+      other.route == route &&
       setEquals(other.obsoleteConnections, obsoleteConnections);
 
   @override
@@ -336,6 +342,7 @@ class PushNavigationTarget {
     acpSessionRef,
     requestSequence,
     connectionId,
+    route,
     Object.hashAllUnordered(obsoleteConnections),
   );
 }

@@ -562,6 +562,76 @@ void registerAppPushNotificationBridgeTests() {
       });
     }
 
+    for (final same in [false, true]) {
+      testWidgets('retained close after disconnect on same route=$same', (
+        tester,
+      ) async {
+        NotificationEndpoint endpoint(int port) => (
+          hostname: 'demo.example',
+          port: port,
+          username: 'dev',
+          jumpHostId: null,
+        );
+        final states =
+            StreamController<MonkeyMuxSessionWindowState>.broadcast();
+        addTearDown(states.close);
+        final (gateway, controller, _) = await _pump(
+          tester,
+          windowStates: states.stream,
+        );
+        final close = MonkeyMuxSessionWindowState(
+          hostId: 4,
+          sessionName: 'main',
+          connectionId: 20,
+          route: NotificationRoute([endpoint(same ? 22 : 2222)]),
+          closedWindowIds: const {'@4'},
+        );
+        states.add(close);
+        const local = AcpNotificationPayload(
+          kind: AcpNotificationKind.input,
+          hostId: 4,
+          providerId: 'codex',
+          bridgeId: 'bridge',
+          acpSessionId: 'a',
+          tmuxSessionName: 'main',
+          tmuxWindowId: '@4',
+          requestRef: '11111111-2222-4333-8444-555555555555',
+        );
+        expect(
+          pushClosedStateMatchesLocalNotification(
+            close,
+            local.encode(),
+            routeForRequest: (_) => NotificationRoute([endpoint(22)]),
+          ),
+          same,
+        );
+        expect(
+          pushClosedStateMatchesLocalNotification(close, local.encode()),
+          isTrue,
+        );
+        await tester.pumpAndSettle();
+        // The resolver now only sees the new client. There are no live
+        // obsolete connection IDs to exclude.
+        controller.target = PushNavigationTarget(
+          hostId: 4,
+          kind: PushEventKind.input,
+          sessionName: 'main',
+          windowId: '@4',
+          connectionId: 10,
+          route: NotificationRoute.saved(4, {
+            4: (
+              endpoint: endpoint(22),
+              sessionName: 'main',
+              prefs: const HostNotificationPrefs(),
+            ),
+          }),
+        );
+        gateway.messages.add(_message);
+        await tester.pumpAndSettle();
+        expect(find.byType(SnackBar), same ? findsNothing : findsOneWidget);
+      });
+    }
+
     testWidgets('only current focus dismisses a delivered push and snackbar', (
       tester,
     ) async {

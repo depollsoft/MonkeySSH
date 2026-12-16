@@ -5,6 +5,7 @@ import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../domain/models/host_notifications.dart';
+import '../domain/services/acp_lifecycle_service.dart';
 import '../domain/services/agent_notification_privacy.dart';
 import '../domain/services/auth_service.dart';
 import '../domain/services/host_notification_prefs_reader.dart';
@@ -145,7 +146,8 @@ bool pushClosedStateMatchesTarget(
   if (target.kind == PushEventKind.test ||
       target.kind == PushEventKind.clear ||
       target.hostId != state.hostId ||
-      (state.connectionId != null && !target.canViewOn(state.connectionId))) {
+      (state.connectionId != null && !target.canViewOn(state.connectionId)) ||
+      !state.matchesRoute(target.route)) {
     return false;
   }
   if (state.maxTimestamp != null &&
@@ -166,10 +168,14 @@ bool pushClosedStateMatchesTarget(
 /// behind a local notification [payload] has been closed.
 bool pushClosedStateMatchesLocalNotification(
   MonkeyMuxSessionWindowState state,
-  String payload,
-) {
+  String payload, {
+  NotificationRoute? Function(String)? routeForRequest,
+}) {
   if (AcpNotificationPayload.decode(payload) case final chat?) {
     if (chat.hostId != state.hostId) return false;
+    if (chat.requestRef case final reference?) {
+      if (!state.matchesRoute(routeForRequest?.call(reference))) return false;
+    }
     if (state.closedBridgeIds.contains(chat.bridgeId)) return true;
     return chat.tmuxSessionName == state.sessionName &&
         chat.tmuxWindowId != null &&
@@ -493,7 +499,8 @@ class _PushNotificationBridgeState
       for (var i = _closedStates.length - 1; i >= 0; i--) {
         final existing = _closedStates[i];
         if (existing.hostId != state.hostId ||
-            existing.sessionName != state.sessionName) {
+            existing.sessionName != state.sessionName ||
+            !existing.matchesRoute(state.route)) {
           continue;
         }
         final remainingClosed = {
@@ -506,6 +513,7 @@ class _PushNotificationBridgeState
           _closedStates[i] = MonkeyMuxSessionWindowState(
             hostId: existing.hostId,
             connectionId: existing.connectionId,
+            route: existing.route,
             sessionName: existing.sessionName,
             closedWindowIds: remainingClosed,
             closedBridgeIds: existing.closedBridgeIds,
@@ -519,6 +527,7 @@ class _PushNotificationBridgeState
       MonkeyMuxSessionWindowState(
         hostId: state.hostId,
         connectionId: state.connectionId,
+        route: state.route,
         sessionName: state.sessionName,
         closedWindowIds: state.closedWindowIds,
         closedBridgeIds: state.closedBridgeIds,
@@ -629,6 +638,9 @@ class _PushNotificationBridgeState
       // The user may have moved on while the pushes were opened.
       final focus = _viewedFocus();
       if (focus == null && closedStates.isEmpty) return;
+      final routeForRequest = ref.read(acpLifecycleServiceProvider.exists)
+          ? ref.read(acpLifecycleServiceProvider).routeForRequest
+          : null;
       final removable = [
         for (final notification in delivered)
           if (switch (notification) {
@@ -645,8 +657,11 @@ class _PushNotificationBridgeState
               (focus != null &&
                       pushFocusShowsLocalNotification(focus, payload)) ||
                   closedStates.any(
-                    (state) =>
-                        pushClosedStateMatchesLocalNotification(state, payload),
+                    (state) => pushClosedStateMatchesLocalNotification(
+                      state,
+                      payload,
+                      routeForRequest: routeForRequest,
+                    ),
                   ),
             _ => false,
           })
@@ -757,6 +772,7 @@ class _PushNotificationBridgeState
           _handleWindowState(
             MonkeyMuxSessionWindowState(
               hostId: target.hostId,
+              route: target.route,
               sessionName: target.sessionName!,
               closedWindowIds: {target.windowId!},
               closedBridgeIds: {?target.bridgeId},

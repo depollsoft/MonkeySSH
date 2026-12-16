@@ -60,10 +60,7 @@ class AcpLifecycleService {
     Future<String?> Function(int hostId)? resolveHostLabel,
     Future<HostNotificationPrefs> Function(int hostId)?
     resolveNotificationPrefs,
-    ({String sessionName, String windowId})? Function(
-      int hostId,
-      String bridgeId,
-    )?
+    AcpNotificationWindow? Function(int hostId, String bridgeId)?
     resolveMuxWindow,
     Stream<MonkeyMuxSessionWindowState>? windowStates,
     DiagnosticsLogger? diagnostics,
@@ -94,10 +91,7 @@ class AcpLifecycleService {
 
   /// Looks up the MonkeyMux session and window id owning a native bridge so
   /// reconnect sweeps can remove stale ACP notifications after the app restarts.
-  final ({String sessionName, String windowId})? Function(
-    int hostId,
-    String bridgeId,
-  )?
+  final AcpNotificationWindow? Function(int hostId, String bridgeId)?
   _resolveMuxWindow;
   final Stream<MonkeyMuxSessionWindowState>? _windowStates;
   final LocalNotificationService _notificationService;
@@ -284,26 +278,37 @@ class AcpLifecycleService {
   }
 
   void _onWindowStateChanged(MonkeyMuxSessionWindowState state) {
+    bool closes(int hostId, String bridgeId, AcpNotificationWindow? window) =>
+        hostId == state.hostId &&
+        state.matchesRoute(window?.route) &&
+        (state.closedBridgeIds.contains(bridgeId) ||
+            (window != null &&
+                window.sessionName == state.sessionName &&
+                state.isWindowClosed(window.windowId)));
+
     for (final decision in _decisions.values) {
       final payload = decision.payload;
-      if (payload.hostId == state.hostId &&
-          (state.closedBridgeIds.contains(payload.bridgeId) ||
-              (payload.tmuxSessionName == state.sessionName &&
-                  payload.tmuxWindowId != null &&
-                  state.isWindowClosed(payload.tmuxWindowId!)))) {
+      if (closes(payload.hostId, payload.bridgeId, decision.window)) {
         decision.disarm();
         unawaited(_notificationService.retireAcpRequest(payload));
       }
     }
     for (final pending in _pendingNotifications) {
-      if (pending.hostId != state.hostId) continue;
-      if (state.closedBridgeIds.contains(pending.bridgeId) ||
-          (pending.sessionName == state.sessionName &&
-              pending.windowId != null &&
-              state.isWindowClosed(pending.windowId!))) {
+      if (closes(pending.hostId, pending.bridgeId, pending.window)) {
         pending.invalidated = true;
       }
     }
+  }
+
+  /// Lets a notification-center sweep use the same local owner check. A cold
+  /// launch has no in-memory owner and keeps the legacy cleanup behavior.
+  NotificationRoute? routeForRequest(String reference) {
+    final decision = _decisions[reference];
+    if (decision != null) return decision.window?.route;
+    for (final pending in _pendingNotifications) {
+      if (pending.reference == reference) return pending.window?.route;
+    }
+    return null;
   }
 
   /// Call when the app returns to the foreground. Healthy attachments remain
@@ -581,8 +586,7 @@ class AcpLifecycleService {
     final pending = _PendingAcpNotification(
       hostId: session.key.hostId,
       bridgeId: session.key.bridgeId,
-      sessionName: muxWindow?.sessionName,
-      windowId: muxWindow?.windowId,
+      window: muxWindow,
     );
     _pendingNotifications.add(pending);
     try {
@@ -608,6 +612,7 @@ class AcpLifecycleService {
             ? null
             : _sessionManager.notificationSequence(session.key, requestKey),
       );
+      pending.reference = payload.requestRef;
       final id = acpNotificationIdFor(payload);
       AcpNotificationDecision? decision;
       if (requestKey != null && cardKey != null) {
@@ -625,6 +630,7 @@ class AcpLifecycleService {
         }
         decision = AcpNotificationDecision(
           payload: payload,
+          window: muxWindow,
           key: session.key,
           requestKey: requestKey,
           cardKey: cardKey,
@@ -752,7 +758,7 @@ class AcpLifecycleService {
   AcpNotificationPayload _payload(
     AcpSessionState session,
     AcpNotificationKind kind, {
-    ({String sessionName, String windowId})? muxWindow,
+    AcpNotificationWindow? muxWindow,
     String? requestRef,
     int? requestSequence,
   }) => AcpNotificationPayload(
@@ -772,14 +778,13 @@ final class _PendingAcpNotification {
   _PendingAcpNotification({
     required this.hostId,
     required this.bridgeId,
-    this.sessionName,
-    this.windowId,
+    this.window,
   });
 
   final int hostId;
   final String bridgeId;
-  final String? sessionName;
-  final String? windowId;
+  final AcpNotificationWindow? window;
+  String? reference;
   bool invalidated = false;
 }
 
@@ -828,13 +833,24 @@ final acpLifecycleServiceProvider = Provider<AcpLifecycleService>((ref) {
     resolveHostLabel: (hostId) async =>
         (await hostRepository.getById(hostId))?.label,
     resolveNotificationPrefs: ref.watch(hostNotificationPrefsReaderProvider),
-    resolveMuxWindow: (hostId, bridgeId) =>
-        MonkeyMuxService.cachedWindowForAcpBridge(
-          sshService
-              .getSessionsForHost(hostId)
-              .map((session) => session.connectionId),
-          bridgeId,
-        ),
+    resolveMuxWindow: (hostId, bridgeId) {
+      AcpNotificationWindow? owner;
+      for (final session in sshService.getSessionsForHost(hostId)) {
+        final window = MonkeyMuxService.cachedWindowForAcpBridge([
+          session.connectionId,
+        ], bridgeId);
+        if (window == null) continue;
+        final candidate = (
+          sessionName: window.sessionName,
+          windowId: window.windowId,
+          route: session.config.notificationRoute,
+        );
+        // Never pick an arbitrary route for a duplicated bridge.
+        if (owner != null && owner != candidate) return null;
+        owner = candidate;
+      }
+      return owner;
+    },
     windowStates: MonkeyMuxService.sessionWindowStates,
   )..start();
   ref

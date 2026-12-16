@@ -613,16 +613,25 @@ void registerDomainServicesAcpLifecycleServiceTests() {
         final prefsLookup = Completer<HostNotificationPrefs>();
         final windowStates =
             StreamController<MonkeyMuxSessionWindowState>.broadcast();
-        ({String sessionName, String windowId})? muxWindow = (
+        final initialWindow = (
           sessionName: 'main',
           windowId: '@3',
+          route: NotificationRoute(const [
+            (
+              hostname: 'demo.example',
+              port: 22,
+              username: 'dev',
+              jumpHostId: null,
+            ),
+          ]),
         );
+        var cached = true;
         final testLifecycle = AcpLifecycleService(
           sessionManager: fakeManager,
           hasActiveSshSession: (_) => true,
           notificationService: notifications,
           resolveNotificationPrefs: (_) => prefsLookup.future,
-          resolveMuxWindow: (_, _) => muxWindow,
+          resolveMuxWindow: (_, _) => cached ? initialWindow : null,
           windowStates: windowStates.stream,
           diagnostics: const NoopDiagnosticsLogger(),
         )..start();
@@ -654,7 +663,7 @@ void registerDomainServicesAcpLifecycleServiceTests() {
         expect(notifications.calls, isEmpty);
 
         // The window closes and leaves the cache while the preference read is pending.
-        muxWindow = null;
+        cached = false;
         windowStates.add(
           MonkeyMuxSessionWindowState(
             hostId: key.hostId,

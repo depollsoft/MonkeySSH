@@ -2,6 +2,7 @@ import '../models/acp_client_capabilities.dart';
 import '../models/acp_elicitation.dart';
 import '../models/acp_session_keys.dart';
 import '../models/acp_updates.dart';
+import '../models/host_notifications.dart';
 import 'acp_json_rpc_connection.dart';
 import 'acp_notification_buttons.dart';
 import 'acp_question_preview.dart';
@@ -21,6 +22,13 @@ String? acpNotificationToolLabel(AcpToolKind? kind) => switch (kind) {
   _ => null,
 };
 
+/// A local alert's window owner at the instant the request arrived.
+typedef AcpNotificationWindow = ({
+  String sessionName,
+  String windowId,
+  NotificationRoute route,
+});
+
 /// One local notification's link to a card. Only a random reference to this
 /// object goes in the payload. Neither a cold start nor a remote push can
 /// reconstruct an answer from a provider's reusable JSON-RPC id.
@@ -28,6 +36,7 @@ final class AcpNotificationDecision {
   /// Captures the live responder without keeping the request content alive.
   AcpNotificationDecision({
     required this.payload,
+    required this.window,
     required this.key,
     required this.requestKey,
     required this.cardKey,
@@ -61,6 +70,9 @@ final class AcpNotificationDecision {
 
   /// Session, window, kind and one-off reference posted to the OS.
   final AcpNotificationPayload payload;
+
+  /// Local window owner captured before posting, never placed in the payload.
+  final AcpNotificationWindow? window;
 
   /// Exact chat that displayed the request.
   final AcpSessionKey key;
