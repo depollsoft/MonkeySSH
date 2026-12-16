@@ -21,6 +21,7 @@ import '../providers/connection_attention_provider.dart';
 import 'acp_session_presentation.dart';
 import 'agent_tool_icon.dart';
 import 'attention_presentation.dart';
+import 'mux_window_status_badge.dart';
 
 /// Opens a route for a waiting row.
 typedef WaitingOnYouOpener = void Function(
@@ -32,10 +33,18 @@ typedef WaitingOnYouOpener = void Function(
 /// subscriptions and keeps the last layout for the back gesture.
 class ConnectionsWaitingSection extends ConsumerStatefulWidget {
   /// Creates the section.
-  const ConnectionsWaitingSection({this.onOpen, this.now, super.key});
+  const ConnectionsWaitingSection({
+    this.onOpen,
+    this.onShowAll,
+    this.now,
+    super.key,
+  });
 
   /// Navigates to a row's session.
   final WaitingOnYouOpener? onOpen;
+
+  /// On Hosts, show the first decision with a link to the full queue.
+  final VoidCallback? onShowAll;
 
   /// Clock override for tests.
   final DateTime Function()? now;
@@ -104,9 +113,7 @@ class _ConnectionsWaitingSectionState
   WaitingOnYouSnapshot _snapshot = WaitingOnYouSnapshot.empty;
   Object? _opening;
   final _conversations = <Object, _Conversation>{};
-  bool _showAll = false;
   int _lastOrdinal = 0;
-  static const _previewLimit = 3;
 
   void _navigate(String location, {Object? extra}) {
     if (widget.onOpen case final open?) {
@@ -190,7 +197,7 @@ class _ConnectionsWaitingSectionState
   }
 
   // Preserve positions across metadata updates. Give each host its first
-  // turn in the preview before filling remaining slots with its other chats.
+  // turn in the queue before showing more conversations on that host.
   List<_Conversation> _group(List<WaitingEntry> items) {
     final groups = <Object, List<WaitingEntry>>{};
     for (final item in items) {
@@ -222,7 +229,7 @@ class _ConnectionsWaitingSectionState
     // newest card resolves. A newly blocked conversation can still surface.
     for (final reason in AttentionReason.values) {
       for (final group in byReason[reason] ?? const <_Conversation>[]) {
-        if (first.length < _previewLimit && hosts.add(_hostId(group.summary))) {
+        if (hosts.add(_hostId(group.summary))) {
           first.add(group);
         } else {
           others.add(group);
@@ -253,7 +260,15 @@ class _ConnectionsWaitingSectionState
               : () => unawaited(_open(item)),
         ),
         if (group.expanded)
-          for (final request in group.requests)
+          for (final request in group.requests) ...[
+            if (request != group.requests.first)
+              Divider(
+                height: 1,
+                thickness: 1,
+                indent: 46,
+                endIndent: 14,
+                color: Theme.of(context).colorScheme.outline,
+              ),
             _DecisionRow(
               key: ValueKey(request.identity),
               item: request,
@@ -263,6 +278,7 @@ class _ConnectionsWaitingSectionState
               now: now,
               onOpen: () => unawaited(_open(request)),
             ),
+          ],
       ],
     );
   }
@@ -276,15 +292,47 @@ class _ConnectionsWaitingSectionState
     final items = _snapshot.items;
     final unavailable = _snapshot.unavailable;
     final groups = _group(items);
-    if (groups.length <= _previewLimit) _showAll = false;
-    final shown = _showAll || groups.length <= _previewLimit
-        ? groups.length
-        : _previewLimit;
     _syncAgeTicker(active: visible && items.any((item) => item.since != null));
-    if (items.isEmpty && unavailable.isEmpty) return const SizedBox.shrink();
+    if (items.isEmpty && (widget.onShowAll != null || unavailable.isEmpty)) {
+      return const SizedBox.shrink();
+    }
 
     final scheme = Theme.of(context).colorScheme;
     final now = widget.now?.call() ?? DateTime.now();
+    if (widget.onShowAll case final showAll?) {
+      final item = groups.first.summary;
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(16, 10, 16, 6),
+        child: Material(
+          color: scheme.surfaceContainerHighest,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(12),
+            side: BorderSide(color: scheme.outline),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              WaitingOnYouRow(
+                key: const ValueKey('hosts-top-request'),
+                item: item,
+                now: now,
+                conversationTitle: groups.first.title,
+                opening: _opening == item.identity,
+                onOpen: () => unawaited(_open(item)),
+              ),
+              if (items.length > 1) ...[
+                const Divider(height: 1),
+                TextButton(
+                  onPressed: showAll,
+                  child: Text('View all ${items.length} requests'),
+                ),
+              ],
+            ],
+          ),
+        ),
+      );
+    }
     return Padding(
       key: const ValueKey('connections-waiting-section'),
       padding: const EdgeInsets.fromLTRB(
@@ -351,7 +399,7 @@ class _ConnectionsWaitingSectionState
                   ),
                 ),
               ),
-            for (var index = 0; index < shown; index++) ...[
+            for (var index = 0; index < groups.length; index++) ...[
               if (index > 0)
                 Divider(
                   height: 1,
@@ -362,15 +410,6 @@ class _ConnectionsWaitingSectionState
                 ),
               _conversation(groups[index], now),
             ],
-            if (groups.length > _previewLimit)
-              TextButton(
-                onPressed: () => setState(() => _showAll = !_showAll),
-                child: Text(
-                  _showAll
-                      ? 'Show fewer conversations'
-                      : 'Show all ${groups.length} conversations',
-                ),
-              ),
             if (unavailable.isNotEmpty)
               Padding(
                 padding: const EdgeInsets.fromLTRB(14, 10, 14, 8),
@@ -474,26 +513,61 @@ class WaitingOnYouRow extends StatelessWidget {
     final title = conversationTitle ?? item.title;
     final date = since ?? item.since;
     final age = date == null ? null : acpRelativeTime(date, now: now);
-    final status = count > 1 ? 'Needs review' : _status(item);
+    final reason = item.reason;
     final countText = count == 1 ? '1 request' : '$count requests';
-    final details = [
-      item.hostLabel,
-      if (native?.reported ?? false) 'reported by host',
-      if (item.providerLabel != item.title) item.providerLabel,
-    ].join(' · ');
-    final detailStyle = FluttyTheme.monoStyle.copyWith(
-      fontSize: 12,
-      height: 1.35,
+    final detailStyle = theme.textTheme.bodySmall?.copyWith(
       color: scheme.onSurfaceVariant,
+      fontSize: 13,
+    );
+    final (reasonForeground, reasonBackground) = attentionToneColors(
+      scheme,
+      reason.tone,
+    );
+    final reasonPill = DecoratedBox(
+      key: ValueKey('waiting-reason-${reason.name}'),
+      decoration: BoxDecoration(
+        color: reasonBackground,
+        borderRadius: BorderRadius.circular(999),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              reason.icon,
+              size: statusPillIconSize(context),
+              color: reasonForeground,
+            ),
+            const SizedBox(width: 3),
+            Flexible(
+              child: Text(
+                reason.label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: FluttyTheme.monoStyle.copyWith(
+                  fontSize: 12,
+                  height: 1.2,
+                  fontWeight: FontWeight.w600,
+                  color: reasonForeground,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
     );
     final action = switch (expanded) {
       true => 'Hide $countText for',
       false => 'Show $countText for',
       null => opening ? 'Opening' : 'Open',
     };
+    final description = native?.alsoNeedsInput == true
+        ? 'needs permission and input'
+        : reason.description;
     final label =
-        '$action $title. ${item.providerLabel} on ${item.hostLabel}. '
-        '$status${native?.reported ?? false ? ', reported by host' : ''}'
+        '$action $title. ${item.providerLabel} on ${item.hostLabel} '
+        '$description${native?.reported ?? false ? ', reported by host' : ''}'
         '${age == null ? '' : ', $age'}.';
     return _InboxButton(
       label: label,
@@ -508,56 +582,44 @@ class WaitingOnYouRow extends StatelessWidget {
             : Icons.smart_toy_outlined,
       ),
       child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
         children: [
+          Text(
+            title,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: theme.textTheme.bodyMedium?.copyWith(
+              fontSize: 16,
+              color: scheme.onSurface,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          const SizedBox(height: FluttyTheme.spacingXs),
           Wrap(
-            alignment: WrapAlignment.spaceBetween,
+            spacing: 6,
+            runSpacing: FluttyTheme.spacingXs,
             crossAxisAlignment: WrapCrossAlignment.center,
-            spacing: FluttyTheme.spacingSm,
             children: [
-              Text(
-                title,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: theme.textTheme.titleMedium?.copyWith(
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-              if (age != null) Text(age, style: theme.textTheme.bodySmall),
-            ],
-          ),
-          const SizedBox(height: FluttyTheme.spacingXs),
-          Wrap(
-            spacing: FluttyTheme.spacingSm,
-            children: [
-              Text(details, style: detailStyle),
+              reasonPill,
+              if (expanded != null)
+                Text(countText, style: theme.textTheme.labelMedium),
+              if (native?.alsoNeedsInput ?? false)
+                Text('and input', style: theme.textTheme.labelMedium),
+              Text([item.hostLabel, ?age].join(' · '), style: detailStyle),
+              if (item.providerLabel != item.title)
+                Text(item.providerLabel, style: detailStyle),
+              if (native?.reported ?? false)
+                Text('reported by host', style: detailStyle),
               if (native?.cwdSummary case final folder?)
-                Text(folder, style: detailStyle),
-            ],
-          ),
-          const SizedBox(height: FluttyTheme.spacingXs),
-          Row(
-            children: [
-              Icon(
-                count > 1 ? Icons.pending_actions : item.reason.icon,
-                size: 16,
-                color: acpStatusColor(
-                  scheme,
-                  AcpStatusTone.warning,
-                  background: scheme.surfaceContainerHighest,
-                ),
-              ),
-              const SizedBox(width: 6),
-              Flexible(
-                child: Text(
-                  expanded != null ? '$status · $countText' : status,
-                  style: theme.textTheme.labelMedium?.copyWith(
-                    color: scheme.onSurface,
-                    fontSize: 13,
-                    fontWeight: FontWeight.w600,
+                Text(
+                  folder,
+                  style: FluttyTheme.monoStyle.copyWith(
+                    fontSize: 12,
+                    height: 1.3,
+                    color: scheme.onSurfaceVariant,
                   ),
                 ),
-              ),
             ],
           ),
         ],
@@ -600,11 +662,15 @@ class _DecisionRow extends StatelessWidget {
             '$title, ${item.providerLabel} on ${item.hostLabel}.',
         opening: opening,
         onTap: onOpen,
-        leading: Text(
-          '$number',
-          style: FluttyTheme.displayMono(
-            fontSize: 13,
-            color: scheme.onSurfaceVariant,
+        leading: ConstrainedBox(
+          constraints: const BoxConstraints(minWidth: 20),
+          child: Text(
+            '$number',
+            textAlign: TextAlign.center,
+            style: FluttyTheme.displayMono(
+              fontSize: 13,
+              color: scheme.onSurfaceVariant,
+            ),
           ),
         ),
         child: Wrap(
@@ -651,24 +717,21 @@ class _InboxButton extends StatelessWidget {
       child: ConstrainedBox(
         constraints: const BoxConstraints(minHeight: 56),
         child: Padding(
-          padding: const EdgeInsets.symmetric(
-            horizontal: FluttyTheme.spacingMd,
-            vertical: 12,
-          ),
+          padding: const EdgeInsets.fromLTRB(14, 12, 10, 12),
           child: Row(
             children: [
-              ConstrainedBox(
-                constraints: const BoxConstraints(minWidth: 20),
-                child: leading,
-              ),
+              leading,
               const SizedBox(width: 12),
               Expanded(child: child),
               const SizedBox(width: FluttyTheme.spacingSm),
               if (opening)
-                const SizedBox.square(
-                  key: ValueKey('waiting-on-you-opening'),
-                  dimension: 18,
-                  child: CircularProgressIndicator(strokeWidth: 2),
+                const Padding(
+                  padding: EdgeInsets.all(4),
+                  child: SizedBox.square(
+                    key: ValueKey('waiting-on-you-opening'),
+                    dimension: 16,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  ),
                 )
               else
                 Icon(
@@ -680,6 +743,7 @@ class _InboxButton extends StatelessWidget {
                   key: expanded == null
                       ? const ValueKey('waiting-on-you-chevron')
                       : null,
+                  size: 24,
                   color: Theme.of(context).colorScheme.onSurfaceVariant,
                 ),
             ],

@@ -12,6 +12,7 @@ class AgentUsageSummary extends StatelessWidget {
     required this.usage,
     this.checking = false,
     this.expanded = false,
+    this.onExpand,
     this.now,
     this.usageId,
     this.onRedeem,
@@ -27,6 +28,9 @@ class AgentUsageSummary extends StatelessWidget {
 
   /// Whether to include counts, snapshot age, and reset credits.
   final bool expanded;
+
+  /// Opens the details in the enclosing runtime row.
+  final VoidCallback? onExpand;
 
   /// Installed CLI whose account is shown.
   final String? usageId;
@@ -46,6 +50,19 @@ class AgentUsageSummary extends StatelessWidget {
     final scheme = Theme.of(context).colorScheme;
     final style = Theme.of(context).textTheme.bodySmall
         ?.copyWith(color: scheme.onSurfaceVariant);
+    Widget more(int count) {
+      if (onExpand == null) return Text(_moreDetailsLabel(count), style: style);
+      return TextButton(
+        onPressed: onExpand,
+        style: TextButton.styleFrom(
+          padding: EdgeInsets.zero,
+          minimumSize: const Size(48, 48),
+          foregroundColor: scheme.onSurfaceVariant,
+        ),
+        child: Text('Show $count more ${count == 1 ? 'detail' : 'details'}'),
+      );
+    }
+
     final clock = now ?? DateTime.now();
     final retryAt = snapshot?.retryAt;
     String? retryLabel;
@@ -102,8 +119,6 @@ class AgentUsageSummary extends StatelessWidget {
                       ),
                     ),
                   ),
-                  // Holds the reset line's height; an empty Text lays out at 0.
-                  Text(' ', style: style),
                 ],
               ),
             ),
@@ -129,8 +144,7 @@ class AgentUsageSummary extends StatelessWidget {
                 '${notice.provider} · ${_statusLabel(notice.status)}',
                 style: style,
               ),
-          if (!checking && hidden > 0)
-            Text(_moreDetailsLabel(hidden), style: style),
+          if (!checking && hidden > 0) more(hidden),
           if (retryLabel != null) Text(retryLabel, style: style),
         ],
       );
@@ -138,13 +152,26 @@ class AgentUsageSummary extends StatelessWidget {
     final resets = usageId == null
         ? const <AgentUsageReset>[]
         : agentUsageResets(usageId!, snapshot, clock);
-    final windows = expanded ? snapshot.windows : snapshot.windows.take(3);
+    // Show one normal allowance, but never hide a limit that requires a
+    // decision. The open view retains the provider's original order.
+    bool atLimit(AgentUsageWindow window) =>
+        !window.unlimited &&
+        (window.restricted == true || (window.usedPercent ?? 0) >= 100) &&
+        (window.resetsAt?.isAfter(clock) ?? true);
+    final reached = snapshot.windows.where(atLimit).toList(growable: false);
+    final windows = expanded
+        ? snapshot.windows
+        : reached.isNotEmpty
+        ? reached
+        : snapshot.windows.take(1);
+    final showInventory = expanded || reached.isNotEmpty || resets.length <= 1;
     final notices = expanded ? snapshot.notices : snapshot.notices.take(1);
     final hidden =
         snapshot.windows.length +
         snapshot.notices.length -
         windows.length -
-        notices.length;
+        notices.length +
+        (showInventory ? 0 : resets.length);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -153,10 +180,7 @@ class AgentUsageSummary extends StatelessWidget {
             builder: (context) {
               final resetPassed =
                   window.resetsAt != null && !window.resetsAt!.isAfter(clock);
-              final exhausted =
-                  !resetPassed &&
-                  ((window.usedPercent ?? 0) >= 100 ||
-                      (window.restricted ?? false));
+              final exhausted = atLimit(window);
               final remainingPercent = window.usedPercent == null
                   ? null
                   : (100 - window.usedPercent!).clamp(0.0, 100.0);
@@ -183,7 +207,7 @@ class AgentUsageSummary extends StatelessWidget {
                       style: FluttyTheme.monoStyle.copyWith(
                         fontSize: 12,
                         color: exhausted
-                            ? scheme.onSurface
+                            ? scheme.onTertiaryContainer
                             : scheme.onSurfaceVariant,
                         fontWeight: exhausted ? FontWeight.w600 : null,
                       ),
@@ -201,7 +225,9 @@ class AgentUsageSummary extends StatelessWidget {
                             ),
                             color: resetPassed
                                 ? scheme.outline
-                                : scheme.primary,
+                                : remainingPercent <= 15
+                                ? scheme.onTertiaryContainer
+                                : scheme.onSurfaceVariant,
                             semanticsLabel:
                                 '${window.label} allowance remaining',
                             semanticsValue: '${_number(remainingPercent)}%',
@@ -213,7 +239,8 @@ class AgentUsageSummary extends StatelessWidget {
                         '${_number(window.usedPercent!)}% used including overage',
                         style: style,
                       ),
-                    if (!window.unlimited &&
+                    if ((expanded || resetPassed || exhausted) &&
+                        !window.unlimited &&
                         (window.remaining == null ||
                             window.usedPercent != null ||
                             window.used != null ||
@@ -245,29 +272,31 @@ class AgentUsageSummary extends StatelessWidget {
               style: style,
             ),
           ),
-        if (hidden > 0) Text(_moreDetailsLabel(hidden), style: style),
+        if (hidden > 0) more(hidden),
         if (retryLabel != null) Text(retryLabel, style: style),
-        for (final reset in resets)
-          AgentUsageResetRow(
-            key: ValueKey((
-              reset.account,
-              reset.grant?.group,
-              reset.exhausted?.label,
-              reset.exhausted?.resetsAt,
-            )),
-            reset: reset,
-            expanded: expanded,
-            primary:
-                resets.firstWhere((r) => r.account == reset.account) == reset,
-            onRedeem: checking || resettingKey != null ? null : onRedeem,
-            busy: resettingKey != null && resettingKey == reset.key,
-          ),
+        if (showInventory)
+          for (final reset in resets)
+            AgentUsageResetRow(
+              key: ValueKey((
+                reset.account,
+                reset.grant?.group,
+                reset.exhausted?.label,
+                reset.exhausted?.resetsAt,
+              )),
+              reset: reset,
+              expanded: expanded,
+              primary:
+                  resets.firstWhere((r) => r.account == reset.account) == reset,
+              onRedeem: checking || resettingKey != null ? null : onRedeem,
+              busy: resettingKey != null && resettingKey == reset.key,
+            ),
         if (resets.isEmpty && expanded && snapshot.resetCredits != null)
           Text(
             '${snapshot.resetCredits} ${snapshot.resetCredits == 1 ? 'reset' : 'resets'} available',
             style: style,
           ),
-        if (snapshot.checkedAt != null)
+        if (snapshot.checkedAt != null &&
+            (expanded || checking || snapshot.isRateLimited))
           Text(
             checking
                 ? 'Updating usage…'

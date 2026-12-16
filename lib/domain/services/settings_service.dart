@@ -151,6 +151,9 @@ abstract final class SettingKeys {
   /// Canonical key of the last selected ACP session (JSON string).
   static const acpLastSelectedSession = 'acp_last_selected_session';
 
+  /// Encrypted inline terminal snapshots, kept on this device only.
+  static const acpInlineTranscriptPrefix = 'acp_inline_transcript:';
+
   /// Device-local encrypted instructions for a host and working directory.
   static const acpWorkspaceInstructionsPrefix = 'acp_workspace_instructions:';
 
@@ -237,6 +240,7 @@ class SettingsService {
       identical(Zone.current[_inTransactionZoneKey], this);
 
   static const _uncachedPrefixes = <String>[
+    SettingKeys.acpInlineTranscriptPrefix,
     SettingKeys.acpComposerDraftPrefix,
     SettingKeys.acpComposerDraftChipsPrefix,
     SettingKeys.acpWorkspaceInstructionsPrefix,

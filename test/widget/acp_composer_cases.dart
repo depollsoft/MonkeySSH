@@ -323,7 +323,7 @@ void registerWidgetAcpComposerTests() {
       'Markdown ignores escapes, identifiers, code and shell commands',
       (tester) async {
         final controller = _makeController(_RecordingManager())
-          ..setShellCommandHandler((_) => true);
+          ..setShellCommandHandler((_, {required sendToAgent}) => true);
         addTearDown(controller.dispose);
         await _pump(tester, controller);
         const source =
@@ -2000,7 +2000,7 @@ void registerWidgetAcpComposerTests() {
       expect(canOpenOptions(), isTrue);
 
       controller
-        ..setShellCommandHandler((_) => true)
+        ..setShellCommandHandler((_, {required sendToAgent}) => true)
         ..setText('!pwd');
       await tester.pump();
       final shell = tester.getSemantics(find.bySemanticsLabel('Run command'));

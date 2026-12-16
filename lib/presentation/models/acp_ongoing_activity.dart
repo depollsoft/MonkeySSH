@@ -1,5 +1,7 @@
 import 'package:flutter/foundation.dart' show immutable;
 
+import '../../domain/models/acp_session_activity.dart'
+    show acpChildActivityIsActive;
 import '../../domain/models/acp_session_state.dart';
 import '../../domain/models/acp_terminal_display.dart';
 import '../../domain/models/acp_timeline.dart'
@@ -13,6 +15,7 @@ import 'acp_background_activity.dart';
 import 'acp_request_focus.dart';
 import 'acp_subagent_presentation.dart';
 import 'acp_timeline.dart';
+import 'acp_timeline_mapper.dart' show acpSessionSubagents;
 
 /// Where the user can inspect or act on an activity.
 sealed class AcpActivityTarget {
@@ -656,7 +659,8 @@ List<AcpOngoingItem> acpOngoingActivity(
   }
   for (final entry in session.liveTools.entries) {
     final tool = entry.value;
-    if (acpIsBackgroundActivity(session, entry.key) ||
+    if (session.childStates[tool.sessionId]?.status == 'idle' ||
+        acpIsBackgroundActivity(session, entry.key) ||
         blockedTools.contains(entry.key) ||
         attachedTools.contains(entry.key) ||
         tool.terminalIds.any(
@@ -733,5 +737,43 @@ List<AcpOngoingItem> acpOngoingActivity(
     ...decisions,
     ...work.where((i) => i.phase == AcpActivityPhase.needsInput),
     ...work.where((i) => i.phase != AcpActivityPhase.needsInput),
+  ];
+}
+
+/// Active child conversations to show in the ongoing activity bar and sheet.
+///
+/// Finished, historical, and unconfirmed subagents remain openable from their
+/// inline transcript rows and session links via [acpSessionSubagents], while
+/// dropping out of the live subagent list once they stop working and own no
+/// remaining ongoing items.
+List<AcpSubagentTranscriptEntry> acpOngoingSubagents(
+  AcpSessionState session,
+  List<AcpTimelineEntry> entries, {
+  List<AcpOngoingItem> items = const [],
+}) {
+  if (!session.attached || session.status != AcpConnectionStatus.ready) {
+    return const [];
+  }
+  final ownedGroups = <String>{
+    for (final item in items)
+      if (item.kind != AcpActivityKind.subagent && item.ownerGroupId != null)
+        item.ownerGroupId!,
+  };
+  bool isOngoing(AcpSubagentTranscriptEntry agent) {
+    if (ownedGroups.contains(agent.launchToolCallId)) return true;
+    final childId = acpChildSessionId(agent.launchToolCallId);
+    if (childId != null) {
+      final live = session.childStates[childId];
+      return live != null && acpChildActivityIsActive(live);
+    }
+    if (agent.toolActivity != null) return true;
+    final liveTool = session.liveTools[agent.launchToolCallId];
+    return liveTool != null &&
+        session.childStates[liveTool.sessionId]?.status != 'idle';
+  }
+
+  return [
+    for (final agent in acpSessionSubagents(session, entries))
+      if (isOngoing(agent)) agent,
   ];
 }

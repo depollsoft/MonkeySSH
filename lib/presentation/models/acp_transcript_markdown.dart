@@ -235,6 +235,8 @@ final class _ExportWriter {
         _block('_${_escapeInline(_oneLine(entry.displayText))}_');
         continue;
       }
+      // Answers may contain private form values. Keep them in the chat.
+      if (entry is AcpQuestionResponseEntry) continue;
       if (entry is AcpUsageEntry ||
           entry is AcpInlineTerminalEntry ||
           (entry is AcpStatusEntry && entry.id == 'status-connection')) {
@@ -299,6 +301,7 @@ final class _ExportWriter {
         return;
       case AcpUsageEntry():
       case AcpInlineTerminalEntry():
+      case AcpQuestionResponseEntry():
       case AcpModelChangeEntry():
         return;
       case AcpAssistantMessageEntry():
@@ -370,6 +373,7 @@ final class _ExportWriter {
       case AcpUserPromptEntry():
       case AcpUsageEntry():
       case AcpInlineTerminalEntry():
+      case AcpQuestionResponseEntry():
       case AcpModelChangeEntry():
         break;
     }

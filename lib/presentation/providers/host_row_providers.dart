@@ -144,6 +144,43 @@ final activeConnectionProvider = Provider.autoDispose
           .getActiveConnection(connectionId);
     });
 
+/// Attachments whose workspace is already visible on a newer connection.
+/// The window list and waiting queue must share the owner. A configured
+/// default cannot tell us which workspace is actually open.
+final secondaryMuxAttachmentsProvider = Provider.autoDispose<Set<int>>((ref) {
+  final ids = ref.watch(connectionIdsProvider);
+  if (ids.length < 2) return const {};
+  // A saved host can be edited while its old SSH connection is still live.
+  final owners = <(int, String, String), ({int id, DateTime opened})>{};
+  final secondary = <int>{};
+  for (final id in ids) {
+    final candidate = ref.watch(
+      activeConnectionProvider(id).select((c) {
+        if (c == null ||
+            c.state != SshConnectionState.connected ||
+            c.remoteMuxBackend != RemoteMuxBackend.monkeyMux) {
+          return null;
+        }
+        final name = c.remoteMuxSessionName?.trim();
+        if (name == null || name.isEmpty) return null;
+        return (
+          workspace: (c.hostId, c.endpointKey, name),
+          opened: c.createdAt,
+        );
+      }),
+    );
+    if (candidate == null) continue;
+    final existing = owners[candidate.workspace];
+    if (existing == null || candidate.opened.isAfter(existing.opened)) {
+      if (existing != null) secondary.add(existing.id);
+      owners[candidate.workspace] = (id: id, opened: candidate.opened);
+    } else {
+      secondary.add(id);
+    }
+  }
+  return Set.unmodifiable(secondary);
+});
+
 /// Value-equal preview shared by host and connection rows.
 final connectionPreviewProvider = Provider.autoDispose
     .family<ConnectionPreviewStackEntry, ConnectionPreviewProviderArgs>((
@@ -158,6 +195,7 @@ final connectionPreviewProvider = Provider.autoDispose
             previewSnapshot: connection?.previewSnapshot,
             nativeAcpPreviewSnapshot: connection?.nativeAcpPreviewSnapshot,
             terminalTheme: connection?.terminalTheme,
+            terminalColorOverrides: connection?.terminalColorOverrides,
             sessionTitle: connection?.sessionTitle,
             windowTitle: connection?.windowTitle,
             iconName: connection?.iconName,
@@ -175,18 +213,19 @@ final connectionPreviewProvider = Provider.autoDispose
       final hasHostThemeAccess = monetizationState.allowsFeature(
         MonetizationFeature.hostSpecificThemes,
       );
+      final themesAsync = ref.watch(allTerminalThemesProvider);
       return buildConnectionPreviewStackEntry(
         connectionId: args.connectionId,
         state: source.state,
         brightness: args.isDark ? Brightness.dark : Brightness.light,
         themeSettings: ref.watch(terminalThemeSettingsProvider),
-        availableThemes:
-            ref.watch(allTerminalThemesProvider).asData?.value ??
-            TerminalThemes.all,
+        availableThemes: themesAsync.asData?.value ?? TerminalThemes.all,
+        availableThemesLoaded: themesAsync.hasValue,
         preview: source.preview,
         previewSnapshot: source.previewSnapshot,
         nativeAcpPreviewSnapshot: source.nativeAcpPreviewSnapshot,
         activeTerminalTheme: source.terminalTheme,
+        terminalColorOverrides: source.terminalColorOverrides,
         sessionTitle: source.sessionTitle,
         windowTitle: source.windowTitle,
         iconName: source.iconName,

@@ -269,7 +269,9 @@ void registerWidgetSnippetsScreenTests() {
 
         verify(() => snippetRepository.deleteFolder(10)).called(1);
         expect(find.text('Deploy (1)'), findsNothing);
-        expect(find.text('No folder (1)'), findsOneWidget);
+        // All remaining snippets are unfiled. Both filters would be identical.
+        expect(find.text('No folder (1)'), findsNothing);
+        expect(find.text('All (1)'), findsNothing);
         expect(find.text('Deleted folder "Deploy"'), findsOneWidget);
       });
 
@@ -305,6 +307,51 @@ void registerWidgetSnippetsScreenTests() {
               ),
               findsOneWidget,
             );
+            expect(tester.takeException(), isNull);
+          },
+        );
+      }
+
+      for (final editing in [false, true]) {
+        testWidgets(
+          '${editing ? 'Edit' : 'Add'} Snippet has one command label and grows with the text',
+          (tester) async {
+            final repository = MockSnippetRepository();
+            when(repository.keyTokensReady).thenAnswer((_) async => true);
+            when(repository.getAllFolders).thenAnswer((_) async => []);
+            when(() => repository.getById(7)).thenAnswer(
+              (_) async => _buildSnippet(id: 7, name: 'Build', sortOrder: 0),
+            );
+            await tester.pumpWidget(
+              ProviderScope(
+                overrides: [
+                  snippetRepositoryProvider.overrideWithValue(repository),
+                ],
+                child: MaterialApp(
+                  home: SnippetEditScreen(snippetId: editing ? 7 : null),
+                ),
+              ),
+            );
+            await tester.pumpAndSettle();
+            final label = find.textContaining(
+              RegExp(r'^command$', caseSensitive: false),
+            );
+            expect(label, findsOneWidget);
+            final field = find.widgetWithText(TextFormField, 'Command');
+            final initialHeight = tester.getSize(field).height;
+            final script = List.generate(
+              8,
+              (index) => 'echo $index',
+            ).join('\n');
+            await tester.enterText(field, script);
+            await tester.pumpAndSettle();
+            expect(label, findsOneWidget);
+            expect(tester.getSize(field).height, greaterThan(initialHeight));
+            final editor = tester.widget<EditableText>(
+              find.descendant(of: field, matching: find.byType(EditableText)),
+            );
+            expect(editor.controller.text, script);
+            expect(editor.maxLines, 6);
             expect(tester.takeException(), isNull);
           },
         );
@@ -740,6 +787,9 @@ void registerWidgetSnippetsScreenTests() {
         );
         await tester.pumpAndSettle();
 
+        expect(findTooltip('Reorder'), findsNothing);
+        await tester.tap(find.text('Arrange'));
+        await tester.pumpAndSettle();
         expect(findTooltip('Reorder'), findsNWidgets(2));
 
         final list = tester.widget<ReorderableListView>(

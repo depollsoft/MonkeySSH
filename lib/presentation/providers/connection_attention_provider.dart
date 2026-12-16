@@ -38,6 +38,7 @@ import '../models/acp_request_focus.dart';
 import '../widgets/acp_session_presentation.dart';
 import 'agent_usage_rings_provider.dart';
 import 'entity_list_providers.dart';
+import 'host_row_providers.dart';
 
 /// How often visible attention surfaces refresh host-reported bridge state.
 ///
@@ -1196,7 +1197,7 @@ Iterable<WaitingTerminal> _terminalItems(
   Iterable<SshSession> connections,
   Map<int, String> hostLabels,
 ) sync* {
-  final workspaces = <(int, String)>{};
+  final secondary = ref.watch(secondaryMuxAttachmentsProvider);
   for (final session in connections) {
     final id = session.connectionId;
     final hostId = session.hostId;
@@ -1217,7 +1218,7 @@ Iterable<WaitingTerminal> _terminalItems(
     if (backend != RemoteMuxBackend.monkeyMux ||
         name == null ||
         name.isEmpty ||
-        !workspaces.add((hostId, name))) {
+        secondary.contains(id)) {
       continue;
     }
     final windows = ref.watch(_blockedWindows((session, name))).asData?.value;

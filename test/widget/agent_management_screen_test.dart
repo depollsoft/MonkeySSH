@@ -296,7 +296,8 @@ void main() {
       await pumpScreen(tester);
       expect(find.text('1 Fable reset available'), findsOneWidget);
       expect(find.text('2 Weekly resets available'), findsOneWidget);
-      expect(find.text('Use reset'), findsOneWidget);
+      expect(find.text('Later'), findsOneWidget);
+      expect(find.widgetWithText(OutlinedButton, 'Use reset'), findsOneWidget);
       await tester.ensureVisible(find.text('Use reset'));
       await tester.tap(find.text('Use reset'));
       await tester.pumpAndSettle();

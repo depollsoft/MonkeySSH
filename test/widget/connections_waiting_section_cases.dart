@@ -138,15 +138,14 @@ void registerWidgetConnectionsWaitingSectionTests() {
       expect(find.text('2'), findsOneWidget);
       expect(find.text('Fix the flaky test'), findsOneWidget);
       // Reasons carry an icon and a word, never color alone.
-      expect(find.text('Needs review'), findsOneWidget);
+      expect(find.text('permission'), findsOneWidget);
       expect(find.byIcon(Icons.pending_actions), findsOneWidget);
-      expect(find.text('Sign in'), findsOneWidget);
+      expect(find.text('sign-in'), findsOneWidget);
       expect(find.byIcon(Icons.key), findsOneWidget);
-      expect(find.text('Beta · Claude Code'), findsOneWidget);
+      expect(find.text('Beta · 5m ago'), findsNWidgets(2));
       expect(find.text('…/api'), findsNWidgets(2));
-      expect(find.text('5m ago'), findsNWidgets(2));
       // The provider is not repeated when it is already the title.
-      expect(find.text('Beta'), findsOneWidget);
+      expect(find.text('Claude Code'), findsNWidgets(2));
       expect(_chevron, findsNWidgets(2));
 
       await tester.tap(find.text('Fix the flaky test'));
@@ -156,7 +155,7 @@ void registerWidgetConnectionsWaitingSectionTests() {
     });
 
     testWidgets(
-      'preview keeps a second host visible and never combines sibling forks',
+      'full queue puts a second host ahead of separate sibling forks',
       (tester) async {
         final siblings = [
           for (var i = 0; i < 3; i++)
@@ -171,9 +170,10 @@ void registerWidgetConnectionsWaitingSectionTests() {
           _harness(items: [...siblings, question], opened: []),
         );
         expect(find.text('Release'), findsOneWidget);
-        expect(find.textContaining('Same title'), findsNWidgets(2));
-        await tester.tap(find.text('Show all 4 conversations'));
-        await tester.pump();
+        expect(
+          tester.getTopLeft(find.text('Release')).dy,
+          lessThan(tester.getTopLeft(find.text('Same title · 2')).dy),
+        );
         expect(find.textContaining('Same title'), findsNWidgets(3));
         for (var n = 1; n <= 3; n++) {
           expect(
@@ -181,10 +181,6 @@ void registerWidgetConnectionsWaitingSectionTests() {
             findsOneWidget,
           );
         }
-        await tester.tap(find.text('Show fewer conversations'));
-        await tester.pump();
-        expect(find.text('Release'), findsOneWidget);
-        expect(find.textContaining('Same title'), findsNWidgets(2));
       },
     );
 
@@ -200,7 +196,7 @@ void registerWidgetConnectionsWaitingSectionTests() {
         tester.getSemantics(row),
         matchesSemantics(
           label:
-              'Open Fix the flaky test. Claude Code on Beta. Needs review, '
+              'Open Fix the flaky test. Claude Code on Beta needs permission, '
               '5m ago.',
           isButton: true,
           hasTapAction: true,
@@ -247,9 +243,7 @@ void registerWidgetConnectionsWaitingSectionTests() {
       final folder = find.text('…/api');
       expect(
         tester.getTopLeft(folder).dy,
-        greaterThanOrEqualTo(
-          tester.getBottomLeft(find.text('Beta · Claude Code')).dy,
-        ),
+        greaterThanOrEqualTo(tester.getBottomLeft(find.text('Claude Code')).dy),
       );
       final paragraph = tester.renderObject<RenderParagraph>(folder);
       final boxes = paragraph.getBoxesForSelection(

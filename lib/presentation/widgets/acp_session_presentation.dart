@@ -9,6 +9,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../domain/models/acp_background_work.dart';
 import '../../domain/models/acp_session_activity.dart';
+import '../../domain/models/acp_session_keys.dart';
 import '../../domain/models/acp_session_state.dart';
 import '../../domain/models/acp_timeline.dart' show AcpActivityRecord;
 import '../../domain/models/acp_updates.dart';
@@ -321,7 +322,7 @@ AcpStatusDisplay acpActivitySnapshotDisplay(AcpActivitySnapshot snapshot) {
     return const AcpStatusDisplay(
       label: 'waiting for input',
       icon: Icons.pending_actions,
-      tone: AcpStatusTone.warning,
+      tone: AcpStatusTone.error,
       needsInput: true,
     );
   }
@@ -394,19 +395,21 @@ AcpStatusDisplay _muxStatusSnapshotDisplay(AcpActivitySnapshot snapshot) {
   if (snapshot.status != AcpConnectionStatus.ready) {
     return acpStatusDisplay(snapshot.status);
   }
+  // Reserve waiting for an actionable request. A ready agent with no work
+  // has the same neutral idle state as on Connections.
   if (snapshot.needsInput) {
     return const AcpStatusDisplay(
       label: 'waiting',
       icon: Icons.pending_actions,
-      tone: AcpStatusTone.warning,
+      tone: AcpStatusTone.error,
       needsInput: true,
     );
   }
   return switch (snapshot.promptStatus) {
     AcpPromptStatus.idle when !snapshot.activeWork => const AcpStatusDisplay(
-      label: 'waiting',
-      icon: Icons.hourglass_bottom,
-      tone: AcpStatusTone.warning,
+      label: 'idle',
+      icon: Icons.circle_outlined,
+      tone: AcpStatusTone.neutral,
       isReady: true,
     ),
     AcpPromptStatus.idle ||
@@ -433,6 +436,60 @@ TerminalProgress? acpActivityTerminalProgress(AcpStatusDisplay activity) {
   return activity.indeterminate
       ? const TerminalProgress(state: TerminalProgressState.indeterminate)
       : null;
+}
+
+/// Gives duplicate window titles the shortest directory suffix that
+/// distinguishes their projects. Compute this once for the visible group.
+/// A Windows remote may use backslashes even on a Unix client.
+Map<AcpSessionKey, String> acpWindowFolderLabels(
+  Iterable<(AcpSessionState, String?)> windows,
+) {
+  final groups = <String, Map<AcpSessionKey, String>>{};
+  for (final (session, windowTitle) in windows) {
+    final name = acpSessionDisplayTitle(session, windowTitle: windowTitle);
+    if (session.cwd.isEmpty) continue;
+    (groups[name] ??= {})[session.key] = session.cwd;
+  }
+
+  final labels = <AcpSessionKey, String>{};
+  for (final group in groups.values) {
+    if (group.length < 2) continue;
+    group.updateAll((_, path) {
+      // Backslashes are legal filename characters in absolute POSIX paths.
+      final separated = path.startsWith('/')
+          ? path
+          : path.replaceAll(r'\', '/');
+      final normalized = separated.replaceFirst(RegExp(r'/+$'), '');
+      return normalized.isEmpty ? '/' : normalized;
+    });
+    final paths = group.values.toSet();
+    if (paths.length < 2) continue;
+
+    // Count each path once, even when several windows share it.
+    final counts = <String, int>{};
+    for (final path in paths) {
+      for (final part in _folderSuffixes(path)) {
+        counts[part] = (counts[part] ?? 0) + 1;
+      }
+    }
+    for (final entry in group.entries) {
+      labels[entry.key] = _folderSuffixes(entry.value)
+          .firstWhere((part) => counts[part] == 1, orElse: () => entry.value);
+    }
+  }
+  return labels;
+}
+
+Iterable<String> _folderSuffixes(String path) sync* {
+  if (path == '/') {
+    yield path;
+    return;
+  }
+  var start = path.length;
+  while (start > 0) {
+    start = path.lastIndexOf('/', start - 1);
+    yield path.substring(start + 1);
+  }
 }
 
 /// Returns a compact, content-safe working-directory summary.

@@ -4,7 +4,6 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
-import '../../app/theme.dart';
 import '../../domain/models/tmux_state.dart';
 import '../../domain/services/monkeymux_window_layout.dart';
 import '../../domain/services/remote_multiplexer_service.dart';
@@ -46,7 +45,6 @@ Future<MuxWindowContextAction?> showMuxWindowContextMenu({
   Offset? globalPosition,
   bool showPin = true,
   bool showArrange = true,
-  bool pinMovesToTop = true,
   bool showOpenInNativeChat = false,
   bool canOpenInNativeChat = false,
   String? openInNativeChatDisabledReason,
@@ -73,9 +71,7 @@ Future<MuxWindowContextAction?> showMuxWindowContextMenu({
     TargetPlatform.iOS || TargetPlatform.macOS => 44.0,
     _ => kMinInteractiveDimension,
   };
-  final pinLabel = isPinned
-      ? 'Unpin'
-      : (pinMovesToTop ? 'Pin to top' : 'Pin window');
+  final pinLabel = isPinned ? 'Unpin' : 'Pin to top';
   final hasBridgeAction = showOpenInNativeChat || showDropToTerminal;
   final hasLayoutAction = showPin || showArrange;
 
@@ -223,43 +219,54 @@ Widget buildMuxPartitionDivider(ThemeData theme) => Padding(
   ),
 );
 
-/// Monospace lowercase section heading shown in Arrange mode (`pinned`, `other`).
-Widget buildMuxArrangeSectionHeader(
-  ThemeData theme,
-  String label, {
-  Key? key,
+/// Keep the footer in layout when swapping actions for Arrange guidance.
+/// The scroll extent (and the top of a shrink-wrapped sheet) stays fixed.
+Widget buildMuxWindowFooter({
+  required ThemeData theme,
+  required List<TmuxWindow> windows,
+  required bool arranging,
+  required Widget child,
   double horizontalPadding = 16,
-}) => Padding(
-  key: key,
-  padding: EdgeInsets.fromLTRB(horizontalPadding, 8, horizontalPadding, 4),
-  child: Text(
-    label,
-    style: FluttyTheme.monoStyle.copyWith(
-      color: theme.colorScheme.onSurfaceVariant,
-      fontSize: 11,
-      fontWeight: FontWeight.w600,
-    ),
-  ),
-);
-
-/// Concise boundary explanation shown once at the top of Arrange mode.
-Widget buildMuxArrangeHintBanner(
-  ThemeData theme, {
-  double horizontalPadding = 16,
-  bool canDrag = true,
-}) => Padding(
-  key: const ValueKey('mux-arrange-hint'),
-  padding: EdgeInsets.fromLTRB(horizontalPadding, 6, horizontalPadding, 4),
-  child: Text(
-    canDrag
-        ? 'Drag handles to reorder. Pin a window to move it into pinned.'
-        : 'Tap a pin to move windows between pinned and other.',
-    style: theme.textTheme.bodySmall?.copyWith(
-      color: theme.colorScheme.onSurfaceVariant,
-      fontSize: 11,
-    ),
-  ),
-);
+}) {
+  final canDrag =
+      windows.length > 2 ||
+      (windows.length == 2 && windows.first.isPinned == windows.last.isPinned);
+  return Stack(
+    fit: StackFit.passthrough,
+    children: [
+      Visibility(
+        visible: !arranging,
+        maintainSize: true,
+        maintainState: true,
+        maintainAnimation: true,
+        child: child,
+      ),
+      if (arranging)
+        Positioned.fill(
+          child: Padding(
+            padding: EdgeInsets.symmetric(
+              horizontal: horizontalPadding,
+              vertical: 4,
+            ),
+            child: Align(
+              alignment: AlignmentDirectional.centerStart,
+              child: Text(
+                canDrag
+                    ? 'Drag to reorder. Tap a pin to move between groups.'
+                    : 'Tap a pin to move windows between pinned and other.',
+                key: const ValueKey('mux-arrange-hint'),
+                overflow: TextOverflow.ellipsis,
+                maxLines: 2,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: theme.colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ),
+          ),
+        ),
+    ],
+  );
+}
 
 /// Inline transient error notice for failed window pin or move operations.
 Widget buildMuxLayoutErrorBanner(
@@ -299,7 +306,7 @@ Widget buildMuxArrangeHeaderButton(
   onPressed: onPressed,
   style: TextButton.styleFrom(
     foregroundColor: arranging
-        ? theme.colorScheme.primary
+        ? theme.colorScheme.onPrimaryContainer
         : theme.colorScheme.onSurfaceVariant,
     visualDensity: compact ? VisualDensity.compact : VisualDensity.standard,
     padding: EdgeInsets.symmetric(horizontal: compact ? 8 : 10),
@@ -310,7 +317,7 @@ Widget buildMuxArrangeHeaderButton(
     arranging ? 'Done' : 'Arrange',
     style: theme.textTheme.labelMedium?.copyWith(
       color: arranging
-          ? theme.colorScheme.primary
+          ? theme.colorScheme.onPrimaryContainer
           : theme.colorScheme.onSurfaceVariant,
       fontWeight: arranging ? FontWeight.w600 : FontWeight.w500,
     ),
@@ -506,13 +513,9 @@ class MuxPartitionReorderCoordinator {
 Key muxWindowRowKey(TmuxWindow window) =>
     ValueKey(('server-window', window.stableKey));
 
-/// Builds the resting (non-Arrange) server-window children for a `Column`
-/// inside a `SingleChildScrollView`.
-///
-/// Keeping the expandable bar on `SingleChildScrollView` + `Column` at rest
-/// keeps every row eagerly laid out when the viewport shrinks or sits behind
-/// the keyboard, while keyed rows ([muxWindowRowKey]) still preserve element
-/// identity and keyboard focus across remote reorders.
+/// Eager rows for the expandable bar at rest. All rows stay available for
+/// keyboard navigation when the viewport shrinks behind the keyboard.
+/// Stable keys preserve focus across remote reorders.
 List<Widget> buildMuxServerWindowColumnChildren({
   required ThemeData theme,
   required List<TmuxWindow> windows,
@@ -559,7 +562,6 @@ List<Widget> buildMuxServerWindowSlivers({
   required ThemeData theme,
   required List<TmuxWindow> windows,
   required bool arranging,
-  required double horizontalPadding,
   required Widget Function(
     TmuxWindow window, {
     required int? reorderIndex,
@@ -667,47 +669,20 @@ List<Widget> buildMuxServerWindowSlivers({
     );
   }
 
-  final canDragAny = pinned.length >= 2 || unpinned.length >= 2;
   return <Widget>[
-    SliverToBoxAdapter(
-      child: buildMuxArrangeHintBanner(
-        theme,
-        horizontalPadding: horizontalPadding,
-        canDrag: canDragAny,
-      ),
-    ),
-    if (pinned.isNotEmpty) ...[
-      SliverToBoxAdapter(
-        child: buildMuxArrangeSectionHeader(
-          theme,
-          'pinned',
-          key: const ValueKey('mux-arrange-section-pinned'),
-          horizontalPadding: horizontalPadding,
-        ),
-      ),
+    if (pinned.isNotEmpty)
       buildPartitionSliver(
         pinned,
         isPinned: true,
         listKey: const ValueKey('mux-pinned-reorder-list'),
       ),
-    ],
     if (pinned.isNotEmpty && unpinned.isNotEmpty)
       SliverToBoxAdapter(child: buildMuxPartitionDivider(theme)),
-    if (unpinned.isNotEmpty) ...[
-      if (pinned.isNotEmpty)
-        SliverToBoxAdapter(
-          child: buildMuxArrangeSectionHeader(
-            theme,
-            'other',
-            key: const ValueKey('mux-arrange-section-other'),
-            horizontalPadding: horizontalPadding,
-          ),
-        ),
+    if (unpinned.isNotEmpty)
       buildPartitionSliver(
         unpinned,
         isPinned: false,
         listKey: const ValueKey('mux-unpinned-reorder-list'),
       ),
-    ],
   ];
 }

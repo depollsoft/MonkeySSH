@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 
+import 'package:flutter/rendering.dart' show OverflowBoxFit;
 import 'package:material_ui/material_ui.dart';
 import 'package:xterm/xterm.dart' hide TerminalThemes;
 
@@ -10,6 +11,7 @@ import '../../domain/models/terminal_theme.dart';
 import '../../domain/models/terminal_themes.dart';
 import '../../domain/services/settings_service.dart';
 import '../../domain/services/ssh_service.dart';
+import '../../domain/services/terminal_osc_color_overrides.dart';
 import 'monkey_terminal_view.dart';
 
 /// Called once per styled-preview fitting search for measurement tests.
@@ -30,7 +32,6 @@ typedef _StackCardLayout = ({
   _StyledPreviewMeasurement? styledMeasurement,
 });
 typedef _StyledFitKey = ({
-  TerminalThemeData theme,
   int columnCount,
   double maxWidth,
   TextScaler textScaler,
@@ -47,6 +48,7 @@ const _styledPreviewMaxFontSize = 18.0;
 const _previewLineHeight = 1.22;
 const _stackPreviewCardHeight = 198.0;
 const _stackPreviewMetadataHeight = 18.0;
+// 6px padding and 1px border above and below the measured content.
 const _stackPreviewCardVerticalPadding = 14.0;
 // 10px padding + 1px border on each side.
 const _stackPreviewCardHorizontalPadding = 22.0;
@@ -54,25 +56,67 @@ const _stackPreviewTitleGap = 3.0;
 const _stackPreviewMetadataGap = 3.0;
 const _stackPreviewTextTopInset = 3.0;
 const _stackPreviewMinCardHeight = 72.0;
+const _nativeFontSize = 9.5;
+const _nativeLineHeight = 1.18;
+const _nativeMaxLines = 2;
+const _nativeIconSize = 11.0;
+const _nativeRowGap = 3.0;
 
 /// Resolves the terminal theme that should be reflected in a preview chip.
+///
+/// Follows the same fallback order as the live terminal: connection override,
+/// host override, global default, then the built-in default for [brightness].
+/// When [availableThemesLoaded] is `false`, [activeTerminalTheme] is used if
+/// its ID matches an unresolved candidate while custom themes are still
+/// loading.
 TerminalThemeData resolveConnectionPreviewTheme({
   required Brightness brightness,
   required TerminalThemeSettings themeSettings,
   required Iterable<TerminalThemeData> availableThemes,
+  bool availableThemesLoaded = true,
+  String? connectionLightThemeId,
+  String? connectionDarkThemeId,
   String? lightThemeId,
   String? darkThemeId,
+  TerminalThemeData? activeTerminalTheme,
+  TerminalOscColorOverridesSnapshot? terminalColorOverrides,
 }) {
   final isDark = brightness == Brightness.dark;
-  final preferredThemeId = isDark
-      ? darkThemeId ?? themeSettings.darkThemeId
-      : lightThemeId ?? themeSettings.lightThemeId;
+  final candidates = isDark
+      ? <String?>[connectionDarkThemeId, darkThemeId, themeSettings.darkThemeId]
+      : <String?>[
+          connectionLightThemeId,
+          lightThemeId,
+          themeSettings.lightThemeId,
+        ];
 
-  return TerminalThemes.resolveById(
-    brightness: brightness,
-    themeId: preferredThemeId,
-    additionalThemes: availableThemes,
-  );
+  TerminalThemeData? baseTheme;
+  for (final candidateId in candidates) {
+    if (candidateId == null) {
+      continue;
+    }
+    final matchedTheme = TerminalThemes.getById(
+      candidateId,
+      additionalThemes: availableThemes,
+    );
+    if (matchedTheme != null) {
+      baseTheme = matchedTheme;
+      break;
+    }
+    if (!availableThemesLoaded &&
+        activeTerminalTheme != null &&
+        activeTerminalTheme.id == candidateId) {
+      baseTheme = activeTerminalTheme;
+      break;
+    }
+  }
+
+  final resolvedBase =
+      baseTheme ?? TerminalThemes.defaultThemeForBrightness(brightness);
+  if (terminalColorOverrides != null) {
+    return terminalColorOverrides.applyTo(resolvedBase);
+  }
+  return resolvedBase;
 }
 
 /// Fallback status text for a connection preview with no terminal output yet.
@@ -106,10 +150,12 @@ ConnectionPreviewStackEntry buildConnectionPreviewStackEntry({
   required Brightness brightness,
   required TerminalThemeSettings themeSettings,
   required Iterable<TerminalThemeData> availableThemes,
+  bool availableThemesLoaded = true,
   String? preview,
   TerminalPreviewSnapshot? previewSnapshot,
   AcpNativePreviewSnapshot? nativeAcpPreviewSnapshot,
   TerminalThemeData? activeTerminalTheme,
+  TerminalOscColorOverridesSnapshot? terminalColorOverrides,
   String? sessionTitle,
   String? windowTitle,
   String? iconName,
@@ -152,18 +198,29 @@ ConnectionPreviewStackEntry buildConnectionPreviewStackEntry({
   return ConnectionPreviewStackEntry(
     title: titleSegments.join(' • '),
     body: body,
+    hasPreview:
+        state != SshConnectionState.connected ||
+        (resolvedPreview?.isNotEmpty ?? false) ||
+        previewSnapshot != null ||
+        nativeAcpPreviewSnapshot != null ||
+        metadataSegments.isNotEmpty,
     previewSnapshot: previewSnapshot,
     nativeAcpPreviewSnapshot: nativeAcpPreviewSnapshot,
     metadata: metadataSegments.isEmpty ? null : metadataSegments.join(' • '),
-    terminalTheme:
-        activeTerminalTheme ??
-        resolveConnectionPreviewTheme(
-          brightness: brightness,
-          themeSettings: themeSettings,
-          availableThemes: availableThemes,
-          lightThemeId: connectionLightThemeId ?? hostLightThemeId,
-          darkThemeId: connectionDarkThemeId ?? hostDarkThemeId,
-        ),
+    terminalTheme: resolveConnectionPreviewTheme(
+      brightness: brightness,
+      themeSettings: themeSettings,
+      availableThemes: availableThemes,
+      availableThemesLoaded: availableThemesLoaded,
+      connectionLightThemeId: connectionLightThemeId,
+      connectionDarkThemeId: connectionDarkThemeId,
+      lightThemeId: hostLightThemeId,
+      darkThemeId: hostDarkThemeId,
+      activeTerminalTheme: activeTerminalTheme,
+      terminalColorOverrides: nativeAcpPreviewSnapshot == null
+          ? terminalColorOverrides
+          : null,
+    ),
   );
 }
 
@@ -245,8 +302,11 @@ class ConnectionPreviewSnippet extends StatelessWidget {
       previewTheme,
       colorScheme,
     );
-    final previewTextColor =
-        previewTheme?.foreground.withAlpha(230) ?? colorScheme.onSurfaceVariant;
+    final previewTextColor = _previewReadableTextColor(
+      previewTheme,
+      previewBackgroundBase,
+      colorScheme,
+    );
     final borderColor = _previewBorderColor(previewTheme, colorScheme);
 
     return Column(
@@ -261,7 +321,7 @@ class ConnectionPreviewSnippet extends StatelessWidget {
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: theme.textTheme.labelSmall?.copyWith(
-              color: previewTextColor,
+              color: colorScheme.onSurface,
               fontWeight: FontWeight.w600,
             ),
           ),
@@ -304,6 +364,7 @@ class ConnectionPreviewSnippet extends StatelessWidget {
                   )
                 : _NativeAcpConnectionPreview(
                     snapshot: nativeAcpPreviewSnapshot!,
+                    terminalTheme: previewTheme,
                   ),
           ),
         ],
@@ -319,6 +380,7 @@ class ConnectionPreviewStackEntry {
   const ConnectionPreviewStackEntry({
     required this.title,
     required this.body,
+    this.hasPreview = true,
     this.previewSnapshot,
     this.nativeAcpPreviewSnapshot,
     this.metadata,
@@ -327,6 +389,9 @@ class ConnectionPreviewStackEntry {
 
   /// Short title shown at the top of the stacked card.
   final String title;
+
+  /// Skip a full preview box until the terminal or agent has produced content.
+  final bool hasPreview;
 
   /// Main preview or status text shown inside the card.
   final String body;
@@ -349,6 +414,7 @@ class ConnectionPreviewStackEntry {
       other is ConnectionPreviewStackEntry &&
           other.title == title &&
           other.body == body &&
+          other.hasPreview == hasPreview &&
           other.previewSnapshot == previewSnapshot &&
           other.nativeAcpPreviewSnapshot == nativeAcpPreviewSnapshot &&
           other.metadata == metadata &&
@@ -358,6 +424,7 @@ class ConnectionPreviewStackEntry {
   int get hashCode => Object.hash(
     title,
     body,
+    hasPreview,
     previewSnapshot,
     nativeAcpPreviewSnapshot,
     metadata,
@@ -368,7 +435,15 @@ class ConnectionPreviewStackEntry {
 /// Renders one or more connection preview cards in a visibly offset stack.
 class ConnectionPreviewStack extends StatefulWidget {
   /// Creates a [ConnectionPreviewStack].
-  const ConnectionPreviewStack({required this.entries, this.onTap, super.key});
+  const ConnectionPreviewStack({
+    required this.entries,
+    this.onTap,
+    this.compact = false,
+    super.key,
+  });
+
+  /// Show just the tail on short host lists. Connections retains the full preview.
+  final bool compact;
 
   /// Cards to render in the stack, ordered from oldest to newest.
   final List<ConnectionPreviewStackEntry> entries;
@@ -387,7 +462,12 @@ class _ConnectionPreviewStackState extends State<ConnectionPreviewStack> {
 
   // Last measured inputs; entries equal to their previous counterpart reuse
   // the previous layout instead of re-measuring the card chrome.
-  ({double cardWidth, TextScaler textScaler, TextDirection textDirection})?
+  ({
+    double cardWidth,
+    TextScaler textScaler,
+    TextDirection textDirection,
+    bool compact,
+  })?
   _measuredContext;
   List<ConnectionPreviewStackEntry> _measuredEntries = const [];
   List<_StackCardLayout> _measuredLayouts = const [];
@@ -395,6 +475,7 @@ class _ConnectionPreviewStackState extends State<ConnectionPreviewStack> {
   List<_StackCardLayout> _layoutCards(BuildContext context, double cardWidth) {
     final entries = widget.entries;
     final layoutContext = (
+      compact: widget.compact,
       cardWidth: cardWidth,
       textScaler: MediaQuery.textScalerOf(context),
       textDirection: Directionality.of(context),
@@ -412,7 +493,7 @@ class _ConnectionPreviewStackState extends State<ConnectionPreviewStack> {
             entry: entries[index],
             cardWidth: cardWidth,
             maxHeight:
-                _stackPreviewCardHeight +
+                (widget.compact ? 96.0 : _stackPreviewCardHeight) +
                 (entries[index].metadata != null
                     ? _stackPreviewMetadataHeight
                     : 0),
@@ -506,13 +587,16 @@ class _ConnectionPreviewStackCard extends StatelessWidget {
     final previewTheme = entry.terminalTheme;
     final backgroundColor = _previewSurfaceColor(previewTheme, colorScheme);
     final borderColor = _previewBorderColor(previewTheme, colorScheme);
-    final textColor =
-        previewTheme?.foreground.withAlpha(230) ?? colorScheme.onSurfaceVariant;
+    final textColor = _previewReadableTextColor(
+      previewTheme,
+      backgroundColor,
+      colorScheme,
+    );
 
     final effectiveOpacity = opacity.clamp(0.7, 1).toDouble();
     final container = Container(
       height: height,
-      padding: const EdgeInsets.fromLTRB(10, 7, 10, 7),
+      padding: const EdgeInsets.fromLTRB(10, 6, 10, 6),
       decoration: BoxDecoration(
         color: backgroundColor,
         border: Border.all(color: borderColor),
@@ -527,7 +611,7 @@ class _ConnectionPreviewStackCard extends StatelessWidget {
             overflow: TextOverflow.ellipsis,
             style: theme.textTheme.labelSmall?.copyWith(
               color: textColor,
-              fontWeight: FontWeight.w700,
+              fontWeight: FontWeight.w500,
             ),
           ),
           const SizedBox(height: 3),
@@ -557,6 +641,7 @@ class _ConnectionPreviewStackCard extends StatelessWidget {
                       )
                     : _NativeAcpConnectionPreview(
                         snapshot: entry.nativeAcpPreviewSnapshot!,
+                        terminalTheme: previewTheme,
                       ),
               ),
             ),
@@ -587,76 +672,96 @@ class _ConnectionPreviewStackCard extends StatelessWidget {
 }
 
 class _NativeAcpConnectionPreview extends StatelessWidget {
-  const _NativeAcpConnectionPreview({required this.snapshot});
+  const _NativeAcpConnectionPreview({
+    required this.snapshot,
+    this.terminalTheme,
+  });
 
   final AcpNativePreviewSnapshot snapshot;
+  final TerminalThemeData? terminalTheme;
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    return Column(
+    final previewTheme = terminalTheme;
+    final effectiveTheme = previewTheme == null
+        ? Theme.of(context)
+        : FluttyTheme.fromTerminalTheme(
+            previewTheme,
+            brightness: previewTheme.isDark
+                ? Brightness.dark
+                : Brightness.light,
+          );
+    final scheme = effectiveTheme.colorScheme;
+    final content = Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        ClipRect(
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.end,
-            children: [
-              for (final line in snapshot.lines)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 3),
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Icon(
-                        switch (line.kind) {
-                          AcpNativePreviewKind.user => Icons.person_outline,
-                          AcpNativePreviewKind.agent =>
-                            Icons.smart_toy_outlined,
-                          AcpNativePreviewKind.tool => Icons.terminal,
-                          AcpNativePreviewKind.status => Icons.info_outline,
-                        },
-                        size: 11,
-                        color: switch (line.kind) {
-                          AcpNativePreviewKind.user => scheme.primary,
-                          AcpNativePreviewKind.agent => scheme.onSurface,
-                          AcpNativePreviewKind.tool => scheme.tertiary,
-                          AcpNativePreviewKind.status =>
-                            scheme.onSurfaceVariant,
-                        },
-                      ),
-                      const SizedBox(width: 5),
-                      Expanded(
-                        child: Text(
-                          line.text,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: FluttyTheme.monoStyle.copyWith(
-                            fontSize: 9.5,
-                            height: 1.18,
-                            color: scheme.onSurface,
-                            fontWeight: line.kind == AcpNativePreviewKind.user
-                                ? FontWeight.w600
-                                : FontWeight.w400,
+        Flexible(
+          child: ClipRect(
+            child: OverflowBox(
+              alignment: Alignment.bottomLeft,
+              maxHeight: double.infinity,
+              fit: OverflowBoxFit.deferToChild,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  for (final line in snapshot.lines)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: _nativeRowGap),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Icon(
+                            switch (line.kind) {
+                              AcpNativePreviewKind.user => Icons.person_outline,
+                              AcpNativePreviewKind.agent =>
+                                Icons.smart_toy_outlined,
+                              AcpNativePreviewKind.tool => Icons.terminal,
+                              AcpNativePreviewKind.status => Icons.info_outline,
+                            },
+                            size: _nativeIconSize,
+                            color: switch (line.kind) {
+                              AcpNativePreviewKind.user => scheme.primary,
+                              AcpNativePreviewKind.agent => scheme.onSurface,
+                              AcpNativePreviewKind.tool => scheme.tertiary,
+                              AcpNativePreviewKind.status =>
+                                scheme.onSurfaceVariant,
+                            },
                           ),
-                        ),
-                      ),
-                      if (line.active)
-                        Padding(
-                          padding: const EdgeInsets.only(left: 4, top: 3),
-                          child: SizedBox.square(
-                            dimension: 7,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 1.2,
-                              color: scheme.primary,
+                          const SizedBox(width: 5),
+                          Expanded(
+                            child: Text(
+                              line.text,
+                              maxLines: _nativeMaxLines,
+                              overflow: TextOverflow.ellipsis,
+                              style: FluttyTheme.monoStyle.copyWith(
+                                fontSize: _nativeFontSize,
+                                height: _nativeLineHeight,
+                                color: scheme.onSurface,
+                                fontWeight:
+                                    line.kind == AcpNativePreviewKind.user
+                                    ? FontWeight.w600
+                                    : FontWeight.w400,
+                              ),
                             ),
                           ),
-                        ),
-                    ],
-                  ),
-                ),
-            ],
+                          if (line.active)
+                            Padding(
+                              padding: const EdgeInsets.only(left: 4, top: 3),
+                              child: SizedBox.square(
+                                dimension: 7,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 1.2,
+                                  color: scheme.primary,
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                ],
+              ),
+            ),
           ),
         ),
         if (snapshot.indeterminate || snapshot.progressFraction != null) ...[
@@ -669,6 +774,10 @@ class _NativeAcpConnectionPreview extends StatelessWidget {
         ],
       ],
     );
+    if (previewTheme == null) {
+      return content;
+    }
+    return Theme(data: effectiveTheme, child: content);
   }
 }
 
@@ -676,6 +785,21 @@ Color _previewSurfaceColor(
   TerminalThemeData? previewTheme,
   ColorScheme colorScheme,
 ) => previewTheme?.background ?? colorScheme.surfaceContainerHighest;
+
+Color _previewReadableTextColor(
+  TerminalThemeData? previewTheme,
+  Color background,
+  ColorScheme colorScheme,
+) {
+  if (previewTheme == null) {
+    return colorScheme.onSurfaceVariant;
+  }
+  final blended = Color.alphaBlend(
+    previewTheme.foreground.withAlpha(230),
+    background,
+  );
+  return legibleColor(blended, background: background);
+}
 
 Color _previewBorderColor(
   TerminalThemeData? previewTheme,
@@ -687,8 +811,12 @@ Color _previewBorderColor(
       colorScheme.outlineVariant,
     );
   }
+  final borderForeground = legibleColor(
+    previewTheme.foreground,
+    background: previewTheme.background,
+  );
   return Color.alphaBlend(
-    previewTheme.foreground.withAlpha(previewTheme.isDark ? 46 : 64),
+    borderForeground.withAlpha(previewTheme.isDark ? 46 : 64),
     previewTheme.background,
   );
 }
@@ -704,7 +832,7 @@ _StackCardLayout _measureStackPreviewCard({
   final textScaler = MediaQuery.textScalerOf(context);
   final theme = Theme.of(context);
   final titleHeight = _singleLineTextHeight(
-    style: theme.textTheme.labelSmall?.copyWith(fontWeight: FontWeight.w700),
+    style: theme.textTheme.labelSmall?.copyWith(fontWeight: FontWeight.w500),
     textDirection: textDirection,
     textScaler: textScaler,
   );
@@ -732,8 +860,30 @@ _StackCardLayout _measureStackPreviewCard({
     cardWidth - _stackPreviewCardHorizontalPadding,
   );
 
-  if (entry.nativeAcpPreviewSnapshot != null) {
-    return (height: maxHeight, styledMeasurement: null);
+  final native = entry.nativeAcpPreviewSnapshot;
+  if (native != null) {
+    // Reserve both lines per entry and the progress track. Wrapping a
+    // streaming reply or toggling progress must not move the windows below.
+    final rowHeight =
+        math.max(
+          _nativeIconSize,
+          textScaler.scale(_nativeFontSize) *
+              _nativeLineHeight *
+              _nativeMaxLines,
+        ) +
+        _nativeRowGap;
+    final height =
+        chromeHeight +
+        _stackPreviewTextTopInset +
+        native.lines.length * rowHeight +
+        6;
+    return (
+      height: height.ceilToDouble().clamp(
+        _stackPreviewMinCardHeight,
+        maxHeight,
+      ),
+      styledMeasurement: null,
+    );
   }
 
   final styledSnapshot = entry.previewSnapshot;
@@ -747,7 +897,6 @@ _StackCardLayout _measureStackPreviewCard({
     );
     final columnCount = _styledContentColumns(styledSnapshot);
     styledMeasurement = _measureStyledPreview(
-      terminalTheme: styledTheme,
       columnCount: columnCount,
       maxWidth: previewTextMaxWidth,
       textScaler: textScaler,
@@ -829,7 +978,6 @@ class _AdaptiveTerminalPreviewText extends StatelessWidget {
           measurement:
               styledMeasurement ??
               _measureStyledPreview(
-                terminalTheme: resolvedTerminalTheme,
                 columnCount: _styledContentColumns(styledPreview),
                 maxWidth: constraints.maxWidth,
                 textScaler: MediaQuery.textScalerOf(context),
@@ -853,12 +1001,34 @@ class _AdaptiveTerminalPreviewText extends StatelessWidget {
         constraints: constraints,
       );
 
+      final textStyle = style.copyWith(fontSize: fontSize);
+      final scaler = MediaQuery.textScalerOf(context);
+      var visible = text;
+      // At large text sizes prefer a tail of whole lines to a clipped final
+      // prompt. Do not scale the text back down against the user's preference.
+      if (constraints.hasBoundedHeight && scaler.scale(fontSize) > fontSize) {
+        final lineHeight = _singleLineTextHeight(
+          style: textStyle,
+          textDirection: Directionality.of(context),
+          textScaler: scaler,
+        );
+        if (lineHeight > 0) {
+          final count = (constraints.maxHeight / lineHeight).floor().clamp(
+            1,
+            maxLines,
+          );
+          final lines = text.split('\n');
+          if (lines.length > count) {
+            visible = lines.skip(lines.length - count).join('\n');
+          }
+        }
+      }
       return Text(
-        text,
+        visible,
         maxLines: maxLines,
         overflow: TextOverflow.clip,
         softWrap: false,
-        style: style.copyWith(fontSize: fontSize),
+        style: textStyle,
       );
     },
   );
@@ -981,7 +1151,6 @@ class _StyledTerminalPreviewTextState
 }
 
 double _fitStyledPreviewFontSize({
-  required TerminalThemeData terminalTheme,
   required int columnCount,
   required double maxWidth,
   required TextScaler textScaler,
@@ -996,7 +1165,7 @@ double _fitStyledPreviewFontSize({
   for (var index = 0; index < 14; index++) {
     final midpoint = (low + high) / 2;
     final painter = _buildStyledPreviewPainter(
-      terminalTheme: terminalTheme,
+      terminalTheme: TerminalThemes.defaultDarkTheme,
       fontSize: midpoint,
       textScaler: textScaler,
     );
@@ -1027,14 +1196,12 @@ MonkeyTerminalPainter _buildStyledPreviewPainter({
 );
 
 _StyledPreviewMeasurement _measureStyledPreview({
-  required TerminalThemeData terminalTheme,
   required int columnCount,
   required double maxWidth,
   required TextScaler textScaler,
   _StyledFitCache? cache,
 }) {
   final key = (
-    theme: terminalTheme,
     columnCount: columnCount,
     maxWidth: maxWidth,
     textScaler: textScaler,
@@ -1045,13 +1212,12 @@ _StyledPreviewMeasurement _measureStyledPreview({
   }
   debugOnStyledPreviewFontFit?.call();
   final fontSize = _fitStyledPreviewFontSize(
-    terminalTheme: terminalTheme,
     columnCount: columnCount,
     maxWidth: maxWidth,
     textScaler: textScaler,
   );
   final painter = _buildStyledPreviewPainter(
-    terminalTheme: terminalTheme,
+    terminalTheme: TerminalThemes.defaultDarkTheme,
     fontSize: fontSize,
     textScaler: textScaler,
   );

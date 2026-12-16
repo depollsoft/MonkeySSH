@@ -41,6 +41,7 @@ class AcpInlineTerminalScope extends InheritedWidget {
   const AcpInlineTerminalScope({
     required this.resolve,
     required super.child,
+    this.onRunAgain,
     super.key,
     this.focusController,
     this.keyboardToolbarController,
@@ -50,6 +51,9 @@ class AcpInlineTerminalScope extends InheritedWidget {
 
   /// Resolves the live session for an [AcpInlineTerminalEntry.id].
   final AcpInlineTerminalSession? Function(String id) resolve;
+
+  /// Runs a fresh command at the current end of the conversation.
+  final ValueChanged<AcpInlineTerminalSession>? onRunAgain;
 
   /// Optional focus bridge shared with the enclosing terminal shell.
   final AcpComposerFocusController? focusController;
@@ -74,6 +78,7 @@ class AcpInlineTerminalScope extends InheritedWidget {
   @override
   bool updateShouldNotify(AcpInlineTerminalScope oldWidget) =>
       resolve != oldWidget.resolve ||
+      onRunAgain != oldWidget.onRunAgain ||
       focusController != oldWidget.focusController ||
       keyboardToolbarController != oldWidget.keyboardToolbarController ||
       terminalTheme != oldWidget.terminalTheme ||
@@ -328,6 +333,15 @@ class _AcpInlineTerminalCardState extends State<AcpInlineTerminalCard> {
     _inputController.clearImeBuffer();
   }
 
+  void _runAgain(AcpInlineTerminalSession session) {
+    final launch = _scope?.onRunAgain;
+    if (launch != null) {
+      launch(session);
+    } else {
+      unawaited(session.restart());
+    }
+  }
+
   Future<void> _copyOutput() async {
     final session = _attachedSession;
     final text = session?.plainTextSnapshot().trim() ?? '';
@@ -541,52 +555,75 @@ class _AcpInlineTerminalCardState extends State<AcpInlineTerminalCard> {
                         Expanded(
                           child: Padding(
                             padding: const EdgeInsets.symmetric(vertical: 8),
-                            child: Text.rich(
-                              TextSpan(
-                                children: [
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text.rich(
                                   TextSpan(
-                                    text: '! ',
-                                    style: mono.copyWith(
-                                      fontSize: 11.5,
-                                      height: 1.3,
-                                      fontWeight: FontWeight.w700,
-                                      color: active || focused
-                                          ? accentOnHeader
-                                          : surfaces.mutedText,
-                                    ),
+                                    children: [
+                                      TextSpan(
+                                        text: '${widget.entry.prefix} ',
+                                        style: mono.copyWith(
+                                          fontSize: 11.5,
+                                          height: 1.3,
+                                          fontWeight: FontWeight.w700,
+                                          color: active || focused
+                                              ? accentOnHeader
+                                              : surfaces.mutedText,
+                                        ),
+                                      ),
+                                      TextSpan(
+                                        text: widget.entry.command,
+                                        style: mono.copyWith(
+                                          fontSize: 11.5,
+                                          height: 1.3,
+                                          fontWeight: FontWeight.w600,
+                                          color: scheme.onSurface,
+                                        ),
+                                      ),
+                                    ],
                                   ),
-                                  TextSpan(
-                                    text: widget.entry.command,
-                                    style: mono.copyWith(
-                                      fontSize: 11.5,
-                                      height: 1.3,
-                                      fontWeight: FontWeight.w600,
-                                      color: scheme.onSurface,
-                                    ),
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                                if (session != null) ...[
+                                  const SizedBox(height: 3),
+                                  Wrap(
+                                    spacing: 6,
+                                    runSpacing: 3,
+                                    crossAxisAlignment:
+                                        WrapCrossAlignment.center,
+                                    children: [
+                                      if (session.phase ==
+                                          AcpInlineTerminalPhase.starting)
+                                        CursorBlock(
+                                          color: accentOnHeader,
+                                          size: 10,
+                                        )
+                                      else if (interactive && focused)
+                                        _FocusedBadge(
+                                          surface: surfaces.header,
+                                          accent: scheme.tertiary,
+                                        )
+                                      else if (exitBadge != null)
+                                        _InlineExitPill(
+                                          exit: exitBadge,
+                                          color: exitColor,
+                                          scheme: scheme,
+                                        ),
+                                      _DeliveryStatus(
+                                        session: session,
+                                        color: surfaces.mutedText,
+                                      ),
+                                    ],
                                   ),
                                 ],
-                              ),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
+                              ],
                             ),
                           ),
                         ),
                         const SizedBox(width: 6),
-                        if (session?.phase ==
-                            AcpInlineTerminalPhase.starting) ...[
-                          CursorBlock(color: accentOnHeader, size: 10),
-                          const SizedBox(width: 4),
-                        ] else if (interactive && focused) ...[
-                          _FocusedBadge(
-                            surface: surfaces.header,
-                            accent: scheme.tertiary,
-                          ),
-                        ] else if (exitBadge != null)
-                          _InlineExitPill(
-                            exit: exitBadge,
-                            color: exitColor,
-                            scheme: scheme,
-                          ),
                         if (session != null && active)
                           _HeaderActionButton(
                             tooltip: 'Stop command',
@@ -600,10 +637,14 @@ class _AcpInlineTerminalCardState extends State<AcpInlineTerminalCard> {
                           )
                         else if (session != null)
                           _HeaderActionButton(
-                            tooltip: 'Run again',
+                            tooltip: _scope?.onRunAgain == null
+                                ? 'Run again'
+                                : session.sendToAgent
+                                ? 'Run again and send output to agent'
+                                : 'Run again without sending',
                             icon: Icons.replay_rounded,
                             color: surfaces.mutedText,
-                            onTap: () => unawaited(session.restart()),
+                            onTap: () => _runAgain(session),
                           ),
                         _HeaderActionButton(
                           tooltip: _copied ? 'Copied' : 'Copy output',
@@ -636,6 +677,16 @@ class _AcpInlineTerminalCardState extends State<AcpInlineTerminalCard> {
                   ),
                 ),
               ),
+              if (session != null &&
+                  session.delivery == AcpTranscriptDelivery.failed)
+                Align(
+                  alignment: AlignmentDirectional.centerStart,
+                  child: TextButton.icon(
+                    onPressed: session.retrySend,
+                    icon: const Icon(Icons.send_outlined, size: 16),
+                    label: const Text('Retry sending output'),
+                  ),
+                ),
               if (hasBody) Divider(height: 1, color: surfaces.divider),
               if (showUnavailablePlaceholder)
                 Padding(
@@ -665,7 +716,7 @@ class _AcpInlineTerminalCardState extends State<AcpInlineTerminalCard> {
                         ),
                       ),
                       TextButton(
-                        onPressed: () => unawaited(session.restart()),
+                        onPressed: () => _runAgain(session),
                         child: const Text('Run again'),
                       ),
                     ],
@@ -770,6 +821,34 @@ final class _InlineTerminalInputBridge implements AcpInlineTerminalInputTarget {
   @override
   void onExternalToolbarKeyPressed() =>
       _state._inputController.clearImeBuffer();
+}
+
+class _DeliveryStatus extends StatelessWidget {
+  const _DeliveryStatus({required this.session, required this.color});
+
+  final AcpInlineTerminalSession session;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    final label = !session.sendToAgent
+        ? 'Only in this chat'
+        : switch (session.delivery) {
+            AcpTranscriptDelivery.none =>
+              session.isActive ? 'Sends output on exit' : 'Output not sent',
+            AcpTranscriptDelivery.sending => 'Sending to agent…',
+            AcpTranscriptDelivery.sent => 'Sent to agent',
+            AcpTranscriptDelivery.failed => 'Output not sent',
+            AcpTranscriptDelivery.unconfirmed => 'Delivery unconfirmed',
+          };
+    return Semantics(
+      liveRegion: true,
+      child: Text(
+        label,
+        style: Theme.of(context).textTheme.labelSmall?.copyWith(color: color),
+      ),
+    );
+  }
 }
 
 class _FocusedBadge extends StatelessWidget {
