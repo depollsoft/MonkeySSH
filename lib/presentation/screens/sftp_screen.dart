@@ -284,12 +284,12 @@ class SftpScreen extends ConsumerStatefulWidget {
     this.openInEditor = false,
     this.createIfMissing = false,
     this.showCloseButton = false,
-    this.openedFromShare = false,
+    this.shareId,
     super.key,
   });
 
-  /// A share may connect to browse files without starting port forwarding.
-  final bool openedFromShare;
+  /// Initial upload handoff to validate before opening this browser.
+  final String? shareId;
 
   /// The host ID to connect to.
   final int hostId;
@@ -427,7 +427,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       widget.tmuxPaneDirectory,
     );
     unawaited(_loadViewSettings());
-    _connect();
+    _connect(initial: true);
   }
 
   @override
@@ -479,15 +479,26 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     super.dispose();
   }
 
-  IncomingShareScope? get _shareHandoff => widget.openedFromShare
-      ? IncomingShareScope.forHost(context, widget.hostId, upload: true)
-      : null;
-
   /// Cancel the operation this browser started even if its share expired.
   void _cancelConnectionAttempt() => _connectionAttempt?.cancel();
 
-  Future<void> _connect() async {
-    final shareConnect = _shareHandoff?.connect;
+  Future<void> _connect({bool initial = false}) async {
+    final handoff = IncomingShareScope.forHost(
+      context,
+      widget.hostId,
+      upload: true,
+      shareId: widget.shareId,
+    );
+    final shareConnect = handoff?.connect;
+    if (initial &&
+        widget.shareId != null &&
+        (shareConnect == null || handoff?.isCurrent?.call() != true)) {
+      setState(() {
+        _isLoading = false;
+        _error = 'Share no longer available. Retry to open Files.';
+      });
+      return;
+    }
     setState(() {
       _isLoading = true;
       _error = null;

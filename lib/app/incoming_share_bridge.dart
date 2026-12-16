@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:uuid/uuid.dart';
 
 import '../domain/services/auth_service.dart';
 import '../domain/services/local_notification_service.dart';
@@ -38,6 +39,7 @@ class _IncomingShareBridgeState extends ConsumerState<IncomingShareBridge> {
   );
   IncomingShare? _item;
   ShareDestination? _destination;
+  String? _shareId;
   SshConnectionCancellationToken? _connecting;
   ModalBottomSheetRoute<ShareDestination>? _picker;
   DialogRoute<bool>? _review;
@@ -117,6 +119,7 @@ class _IncomingShareBridgeState extends ConsumerState<IncomingShareBridge> {
     _connecting?.cancel();
     _connecting = null;
     _destination = null;
+    _shareId = null;
     _owner = null;
     final review = _review;
     _review = null;
@@ -284,7 +287,11 @@ class _IncomingShareBridgeState extends ConsumerState<IncomingShareBridge> {
       _returnedFromSetup = false;
       ScaffoldMessenger.maybeOf(context)?.hideCurrentSnackBar();
     }
-    setState(() => _destination = target);
+    final id = const Uuid().v4();
+    setState(() {
+      _destination = target;
+      _shareId = id;
+    });
     final session = target.session;
     if (session != null && ref.read(acpOpenChatsProvider).contains(session)) {
       return;
@@ -315,7 +322,9 @@ class _IncomingShareBridgeState extends ConsumerState<IncomingShareBridge> {
     // Preserve the current page (including any unsaved editor) underneath.
     // A chat already on screen was handled above without duplicating it.
     unawaited(
-      router.push<Object?>(location, extra: incomingShareLaunch).then((_) {
+      router.push<Object?>(location, extra: {incomingShareLaunch: id}).then((
+        _,
+      ) {
         if (mounted && _destination == target) _leaveDestination();
       }),
     );
@@ -386,6 +395,7 @@ class _IncomingShareBridgeState extends ConsumerState<IncomingShareBridge> {
     return IncomingShareScope(
       item: unlocked ? _item : null,
       destination: unlocked ? target : null,
+      shareId: unlocked ? _shareId : null,
       isCurrent: current,
       connect:
           ({

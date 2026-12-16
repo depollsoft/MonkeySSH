@@ -797,6 +797,7 @@ class TerminalScreen extends ConsumerStatefulWidget {
     this.openedFromNotification = false,
     this.openedFromLink = false,
     this.openedFromShare = false,
+    this.shareId,
     this.startPresetAgent = false,
     this.initiallyExpandTmuxWindows = false,
     this.initiallyShowKeyboard = false,
@@ -845,6 +846,9 @@ class TerminalScreen extends ConsumerStatefulWidget {
 
   /// A share authorizes only the requested connection or chat.
   final bool openedFromShare;
+
+  /// Required only for initial navigation to a staged item.
+  final String? shareId;
 
   /// Whether the user just confirmed this host's launch preset in a link's
   /// review, so the screen's first connection runs it without asking again
@@ -3905,7 +3909,15 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
   Future<void> _loadHostAndConnect() async {
     if (!mounted) return;
-    final shareConnect = _shareHandoff?.connect;
+    final initialGeneration = _connectGeneration;
+    final handoff = _shareHandoff;
+    final shareConnect = handoff?.connect;
+    final current = handoff?.isCurrent;
+    if (widget.shareId != null &&
+        (shareConnect == null || current?.call() != true)) {
+      _cancelConnectionAttempt();
+      return;
+    }
     // Load host data first for theme
     final hostRepo = ref.read(hostRepositoryProvider);
     final presetService = ref.read(agentLaunchPresetServiceProvider);
@@ -4007,10 +4019,14 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         }
       }
     }
+    // A cancellation or explicit retry may have superseded the initial
+    // lookup while the host, theme or existing mux sessions were loading.
+    if (_connectionCancelled || initialGeneration != _connectGeneration) return;
     await _connect(
       preferredConnectionId: connectionId,
       forceNew: forceNew,
       shareConnect: shareConnect,
+      initialShareCurrent: current,
     );
   }
 
@@ -4121,10 +4137,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   Future<void> _connect({
     int? preferredConnectionId,
     ShareConnect? shareConnect,
+    bool Function()? initialShareCurrent,
     bool forceNew = false,
     bool showProgressDialog = false,
   }) async {
-    if (!mounted) return;
+    if (!mounted || _connectionCancelled) return;
     final connectGeneration = ++_connectGeneration;
     bool isCurrentConnect() =>
         mounted &&
@@ -4134,7 +4151,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
     // Clean up any previous connection state before reconnecting.
     await _releaseShellStreams(awaitCancel: true);
-    if (!mounted || connectGeneration != _connectGeneration) return;
+    if (!isCurrentConnect()) return;
+    if (initialShareCurrent?.call() == false) {
+      _cancelConnectionAttempt();
+      return;
+    }
     _hideShellCompletionPopup();
     _clearOwnedTerminalCallbacks(dropHeldInput: true);
     _shell = null;
@@ -4143,7 +4164,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
     setState(() {
       _isConnecting = true;
-      _connectionCancelled = false;
       _error = null;
       _connectionOpenedWorkingDirectory = null;
     });
@@ -13775,9 +13795,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     );
   }
 
-  IncomingShareScope? get _shareHandoff => widget.openedFromShare
-      ? IncomingShareScope.forHost(context, widget.hostId, upload: false)
-      : null;
+  IncomingShareScope? get _shareHandoff => IncomingShareScope.forHost(
+    context,
+    widget.hostId,
+    upload: false,
+    shareId: widget.shareId,
+  );
 
   /// Abandons the in-flight connection attempt for this terminal's host.
   void _cancelConnectionAttempt() {

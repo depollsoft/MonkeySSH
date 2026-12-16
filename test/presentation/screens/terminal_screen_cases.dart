@@ -24480,6 +24480,63 @@ void registerTerminalScreenTests({required int partIndex}) {
       }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
       testWidgets(
+        'incoming share rejects a revoked launch before terminal startup',
+        (tester) async {
+          final active = _TestActiveSessionsNotifier(session);
+          await tester.pumpWidget(
+            buildScreen(
+              activeSessions: active,
+              child: MaterialApp(
+                home: TerminalScreen(
+                  hostId: host.id,
+                  openedFromShare: true,
+                  shareId: 'expired',
+                ),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+          expect(active.connectForceNewValues, isEmpty);
+          expect(active.automaticForwardHolds, isEmpty);
+          expect(find.text('Connection cancelled'), findsOneWidget);
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.android),
+      );
+
+      testWidgets(
+        'incoming share Cancel during host lookup prevents a late terminal connect',
+        (tester) async {
+          final pending = Completer<Host?>();
+          when(() => hostRepository.getById(host.id))
+              .thenAnswer((_) => pending.future);
+          final active = _TestActiveSessionsNotifier(session);
+          await tester.pumpWidget(
+            buildScreen(
+              activeSessions: active,
+              child: MaterialApp(
+                home: TerminalScreen(hostId: host.id, openedFromShare: true),
+              ),
+            ),
+          );
+          await tester.pump();
+          await tester.tap(find.text('Cancel'));
+          await tester.pump();
+          pending.complete(host);
+          for (var frame = 0; frame < 10; frame++) {
+            await tester.pump(const Duration(milliseconds: 100));
+          }
+          expect(active.connectForceNewValues, isEmpty);
+          expect(active.automaticForwardHolds, isEmpty);
+          expect(find.text('Connection cancelled'), findsOneWidget);
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.android),
+      );
+
+      testWidgets(
         'incoming share skips saved automation and holds port forwarding',
         (tester) async {
           host = _buildHost(

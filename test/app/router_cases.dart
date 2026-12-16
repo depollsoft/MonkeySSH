@@ -471,6 +471,15 @@ void registerRouterTests() {
             route: route,
             uri: uri,
           );
+          final handoff = _terminalScreenFor(
+            router: router,
+            route: route,
+            uri: uri,
+            extra: const {incomingShareLaunch: 'handoff-id'},
+          );
+          expect(handoff.shareId, 'handoff-id');
+          expect(handoff.openedFromShare, isTrue);
+          expect(shared.shareId, isNull);
           expect(shared.openedFromShare, isTrue);
           expect(normal.openedFromShare, isFalse);
           expect(shared.key, isNot(normal.key));

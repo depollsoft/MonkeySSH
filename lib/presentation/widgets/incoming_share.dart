@@ -25,6 +25,7 @@ class IncomingShareScope extends InheritedWidget {
     this.isCurrent,
     this.onReview,
     this.connect,
+    this.shareId,
     this.onVisible,
     this.onReconnect,
     this.onAgentExit,
@@ -84,6 +85,9 @@ class IncomingShareScope extends InheritedWidget {
         Navigator.of(context, rootNavigator: true).push(dialog);
   }
 
+  /// Opaque route identifier for this choice only.
+  final String? shareId;
+
   /// Connection starter for initial navigation. Capture it before the page
   /// starts asynchronous setup so an expired share cannot start fresh SSH.
   final ShareConnect? connect;
@@ -93,8 +97,10 @@ class IncomingShareScope extends InheritedWidget {
     BuildContext context,
     int hostId, {
     required bool upload,
+    required String? shareId,
   }) {
     final scope = context.getInheritedWidgetOfExactType<IncomingShareScope>();
+    if (shareId == null || scope?.shareId != shareId) return null;
     final target = scope?.destination;
     return target != null && target.hostId == hostId && target.upload == upload
         ? scope
@@ -107,7 +113,9 @@ class IncomingShareScope extends InheritedWidget {
 
   @override
   bool updateShouldNotify(IncomingShareScope oldWidget) =>
-      oldWidget.destination != destination || oldWidget.item != item;
+      oldWidget.destination != destination ||
+      oldWidget.item != item ||
+      oldWidget.shareId != shareId;
 }
 
 // Display invisible characters literally, including bidi overrides and

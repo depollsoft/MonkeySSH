@@ -128,6 +128,7 @@ class _Flow {
   Future<void> pump(
     WidgetTester tester, {
     _DelayedConnection? connection,
+    String? staleId,
     List<Host>? savedHosts,
     AcpPromptCapabilities prompt = const AcpPromptCapabilities(image: true),
   }) async {
@@ -180,7 +181,7 @@ class _Flow {
               ? const Scaffold()
               : SftpScreen(
                   hostId: 2,
-                  openedFromShare: state.extra == incomingShareLaunch,
+                  shareId: staleId ?? incomingShareId(state.extra),
                 ),
         ),
         GoRoute(
@@ -422,6 +423,24 @@ void main() {
       await tester.binding.handlePopRoute();
       await _transition(tester);
       expect(find.byType(IncomingSharePicker), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'a stale Files page cannot claim another handoff for the same host',
+    (tester) async {
+      final connection = _DelayedConnection();
+      final flow = _Flow(withHost: true)..items.add(_photo());
+      await flow.pump(tester, connection: connection, staleId: 'previous');
+      await tester.tap(find.text('Upload file with SFTP…'));
+      await _transition(tester);
+      await tester.tap(find.text('Orchard'));
+      await _transition(tester);
+      expect(find.textContaining('Share no longer available'), findsOneWidget);
+      expect(connection.holds, isEmpty);
+      expect(connection.token, isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 1));
     },
   );
 
