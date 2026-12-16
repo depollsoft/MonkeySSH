@@ -214,6 +214,7 @@ extension _TerminalContinuation on _TerminalScreenState {
           // the bridge before stopping any other session.
           knownRemoteBridge: replace.isEmpty ? bridge : null,
           selectOnSuccess: false,
+          onResumeReady: (finish) => _finishContinueDispatch = finish,
           verifyResume: () async {
             if (!_continuationCurrent) return false;
             final found =
@@ -469,9 +470,15 @@ extension _TerminalContinuation on _TerminalScreenState {
         rethrow;
       }
     } finally {
-      if (!opened) {
-        _leaveContinuation();
-        if (created != null) await _disconnectConnection(created);
+      final finish = _finishContinueDispatch;
+      _finishContinueDispatch = null;
+      try {
+        if (finish != null) await finish(committed: opened);
+      } finally {
+        if (!opened) {
+          _leaveContinuation();
+          if (created != null) await _disconnectConnection(created);
+        }
       }
     }
   }

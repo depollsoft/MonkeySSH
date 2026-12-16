@@ -12,6 +12,7 @@ import 'package:monkeyssh/app/router.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/data/repositories/host_repository.dart';
+import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_recent_session.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
@@ -44,6 +45,7 @@ import 'package:monkeyssh/presentation/widgets/monkey_terminal_view.dart';
 import 'package:monkeyssh/presentation/widgets/mux_window_label.dart';
 import 'package:monkeyssh/presentation/widgets/panel_header.dart';
 
+import '../helpers/acp_test_fakes.dart';
 import '../helpers/mocks.dart';
 import '../helpers/test_fixtures.dart';
 import '../helpers/tooltip_finder.dart';
@@ -261,6 +263,7 @@ void main() {
     _Installer? installer,
     _DelayedTheme? theme,
     List<WaitingOnYouItem>? requests,
+    AcpSessionManager? chatManager,
   }) {
     sessions = _Sessions(cold ? [] : [first, second]);
     auth = _Auth();
@@ -275,7 +278,7 @@ void main() {
           monkeyMuxInstallerServiceProvider.overrideWithValue(installer),
         hostRepositoryProvider.overrideWithValue(hosts),
         settingsServiceProvider.overrideWithValue(settings),
-        acpSessionManagerProvider.overrideWithValue(manager),
+        acpSessionManagerProvider.overrideWithValue(chatManager ?? manager),
         waitingOnYouProvider.overrideWithValue(
           WaitingOnYouSnapshot(requests ?? const []),
         ),
@@ -1036,8 +1039,104 @@ void main() {
     },
   );
 
+  testWidgets(
+    'cancelling during theme restoration parks real queued chat input',
+    (tester) async {
+      final selected = _chat();
+      final recent = container.read(acpRecentSessionsServiceProvider);
+      await recent.record(selected);
+      container
+          .read(lastSessionProvider.notifier)
+          .remember(host, first, chat: selected.key);
+      await tester.pump();
+      prepareRemoteChat(selected);
+      final connector =
+          FakeAcpBridgeConnector(
+              metadataBuilder: (_) => manager.remoteBridges.single,
+            )
+            ..availableBridges.add(selected.bridgeId)
+            ..isTransportConnectedByBridge[selected.bridgeId] = true;
+      final realManager = AcpSessionManager(
+        connector: connector,
+        recentSessions: recent,
+        isProUnlocked: () => true,
+      );
+      // Bridge stream cancellation also uses the real event loop.
+      Future<void> settleBridge(bool Function() done) async {
+        for (var i = 0; i < 16 && !done(); i++) {
+          await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+          await tester.pump(const Duration(milliseconds: 100));
+        }
+      }
+
+      var disposed = false;
+      try {
+        final theme = _DelayedTheme(settings);
+        container = makeContainer(
+          cold: true,
+          theme: theme,
+          chatManager: realManager,
+        );
+        final remote = _Terminal(host, 19, cold: true)
+          ..terminalThemeLightId = 'delayed'
+          ..terminalThemeDarkId = 'delayed';
+        sessions.nextConnection = remote;
+        await pumpHome(tester);
+        await tester.tap(find.text(_title));
+        for (var i = 0; i < 15 && !theme.restoring; i++) {
+          await tester.pump(const Duration(milliseconds: 100));
+        }
+        expect(theme.restoring, isTrue);
+        expect(realManager.liveSessionLease(selected.key), isNotNull);
+        final transport = connector.transportList.single;
+        realManager.prompt(selected.key, const [
+          AcpTextContent('queued'),
+        ]).ignore();
+        await tester.pump();
+        expect(transport.params['session/prompt'], isNull);
+        expect(
+          realManager.state
+              .byKeyValue(selected.key.value)!
+              .timeline
+              .queuedPrompts,
+          hasLength(1),
+        );
+        await tester.pump(const Duration(milliseconds: 400));
+        await tester.tap(find.text('Cancel'));
+        await tester.pumpAndSettle();
+        await settleBridge(() => transport.closed);
+        expect(sessions.token!.isCancelled, isTrue);
+        expect(
+          realManager.state.byKeyValue(selected.key.value)?.status,
+          AcpConnectionStatus.detached,
+        );
+        expect(transport.closed, isTrue);
+        theme.result.complete(null);
+        await tester.pumpAndSettle();
+        expect(transport.params['session/prompt'], isNull);
+        expect(connector.started, isEmpty);
+        expect(container.read(lastSessionProvider)?.chat, selected.key);
+        expect(sessions.forwardingReleases, 0);
+        expect(remote.clipboardAccessSuspended, isTrue);
+        expect(sessions.disconnected, [19]);
+      } finally {
+        await tester.pumpWidget(const SizedBox.shrink());
+        container.dispose();
+        await tester.pump();
+        unawaited(realManager.dispose().then((_) => disposed = true));
+        await settleBridge(() => disposed);
+      }
+      expect(
+        disposed,
+        isTrue,
+        reason: 'The session manager must finish disposal',
+      );
+    },
+  );
+
   for (final loss in [
     'during theme',
+    'cancel during theme',
     'same key reattached',
     'still loading',
     'before first frame',
@@ -1099,6 +1198,14 @@ void main() {
         );
       }
 
+      expect(manager.resumeDecisions, isEmpty);
+      if (loss == 'cancel during theme') {
+        await tester.tap(find.text('Cancel'));
+        await tester.pumpAndSettle();
+        expect(manager.resumeDecisions, [false]);
+        expect(sessions.forwardingReleases, 0);
+        expect(remote.clipboardAccessSuspended, isTrue);
+      }
       if (loss == 'during theme') failChat();
       if (loss == 'still loading') {
         manager.emit(
@@ -1140,6 +1247,7 @@ void main() {
       }
       expect(manager.reconnects, hasLength(1));
       expect(sessions.ordinaryConnects, 0);
+      expect(manager.resumeDecisions, [reachesChat]);
       expect(manager.starts, isEmpty);
       expect(manager.sentPrompts, isEmpty);
       expect(sessions.attempts, 1);

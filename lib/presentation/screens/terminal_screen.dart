@@ -1077,6 +1077,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   late final _continuationToken = SshConnectionCancellationToken();
   bool _leaveContinueWhenVisible = false;
   Object? _continuationChatLease;
+  AcpResumeDecision? _finishContinueDispatch;
   AcpSessionKey? _pendingInitialNativeAcpSessionKey;
   String? _pendingInitialNativeAcpBridgeId;
   String? _pendingInitialNativeAcpSessionRef;
@@ -4623,13 +4624,18 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       waitForInitialSync: false,
     );
     if (!stillOwnsSession()) return false;
-    await _restoreSessionThemeOverride(
+    final restoring = _restoreSessionThemeOverride(
       session,
       forceRemoteRefresh: true,
       reason: reusedTerminal
           ? 'open_existing_restore_override'
           : 'open_new_restore_override',
     );
+    if (_continuationTarget?.chat != null) {
+      await _continuationToken.guard(restoring);
+    } else {
+      await restoring;
+    }
     if (!stillOwnsSession()) return false;
     final target = _continuationTarget;
     if (target != null && target.window != null && target.chat == null) {

@@ -613,9 +613,13 @@ void registerDomainServicesAcpSessionManagerSharedQueueTests() {
       waiting.second.ignore();
     });
 
-    for (final confirmed in [false, true]) {
+    for (final (confirmed, committed) in [
+      (false, false),
+      (true, false),
+      (true, true),
+    ]) {
       test(
-        'Continue defers an unanswered add until verified (confirmed=$confirmed)',
+        'Continue defers an unanswered add (verified=$confirmed, committed=$committed)',
         () async {
           final key = await start();
           await anotherDevicesTurn(key);
@@ -632,7 +636,9 @@ void registerDomainServicesAcpSessionManagerSharedQueueTests() {
           addTearDown(() {
             if (!result.isCompleted) result.complete(false);
           });
+          AcpResumeDecision? finish;
           final reconnecting = manager.reconnectSession(
+            onResumeReady: (decision) => finish = decision,
             hostId: key.hostId,
             providerId: key.providerId,
             bridgeId: key.bridgeId,
@@ -664,7 +670,20 @@ void registerDomainServicesAcpSessionManagerSharedQueueTests() {
           result.complete(confirmed);
           await reconnecting;
           await _pump();
-          expect(ops(key), [add, if (confirmed) add]);
+          expect(ops(key), [add]);
+          if (confirmed) {
+            // Theme restoration can still be pending when the bridge is ready.
+            expect(stateOf(key).status, AcpConnectionStatus.ready);
+            transportIs(key, MonkeyMuxAcpTransportStatus.reconnecting);
+            await _pump();
+            transportIs(key, MonkeyMuxAcpTransportStatus.connected);
+            await _pump();
+            expect(ops(key), [add]);
+            await finish!(committed: committed);
+            await _pump();
+          }
+          expect(stateOf(key).attached, committed);
+          expect(ops(key), [add, if (committed) add]);
           expect(promptTexts, isEmpty);
         },
       );

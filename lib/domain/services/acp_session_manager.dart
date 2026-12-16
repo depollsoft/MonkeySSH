@@ -70,6 +70,9 @@ import 'serial_task_queue.dart';
 import 'ssh_service.dart';
 import 'telemetry_service.dart';
 
+/// Completes a Continue handoff. Until called, queued input stays on hold.
+typedef AcpResumeDecision = Future<void> Function({required bool committed});
+
 /// Result of a request to start or reconnect a live ACP session.
 @immutable
 sealed class AcpSessionLaunchResult {
@@ -945,7 +948,9 @@ class AcpSessionManager {
   /// [verifyResume] requests a user-initiated, existing-bridge-only attach.
   /// It can undo a lock detach once unlocked. Selection is still deferred
   /// until the caller verifies the foreground. Queued prompts stay held
-  /// through verification, and a user detach still wins.
+  /// through verification, and a user detach still wins. [onResumeReady]
+  /// takes ownership of the hold for a newly attached conversation. The
+  /// caller must complete the decision when its foreground handoff ends.
   Future<AcpSessionLaunchResult> reconnectSession({
     required int hostId,
     required String providerId,
@@ -960,6 +965,7 @@ class AcpSessionManager {
     AcpPermissionPolicy? permissionPolicy,
     bool selectOnSuccess = true,
     Future<bool> Function()? verifyResume,
+    ValueChanged<AcpResumeDecision>? onResumeReady,
     MonkeyMuxAcpBridgeMetadata? knownRemoteBridge,
     List<AcpSessionKey> replace = const <AcpSessionKey>[],
     AcpSessionWorkspaceOptions? workspace,
@@ -1001,10 +1007,64 @@ class AcpSessionManager {
       stillWanted: stillWanted,
     );
     if (background == null) return result;
-    return result.whenComplete(() {
+    return _finishBackgroundAttach(result, background, onResumeReady);
+  }
+
+  Future<AcpSessionLaunchResult> _finishBackgroundAttach(
+    Future<AcpSessionLaunchResult> result,
+    _BackgroundAttach background,
+    ValueChanged<AcpResumeDecision>? onResumeReady,
+  ) async {
+    void release() {
       _backgroundAttaches.remove(background);
       _releaseDispatch(background.held);
-    });
+    }
+
+    var handedOff = false;
+    try {
+      final outcome = await result;
+      final controller = background.held.singleOrNull;
+      final lease = controller?._attachmentLease;
+      if (onResumeReady == null ||
+          outcome is! AcpSessionLaunchStarted ||
+          controller == null ||
+          lease == null) {
+        return outcome;
+      }
+
+      // Keep the hold through the caller's asynchronous theme and frame work.
+      // Only the newly attached chat belongs to this handoff.
+      var finished = false;
+      onResumeReady(({required committed}) async {
+        if (finished) return;
+        finished = true;
+        try {
+          if (committed || _disposed || background.adopted) return;
+          await _runOnBridges<void>([background.bridge], () async {
+            // A later visit or a replacement lease can win while we wait.
+            if (!background.adopted &&
+                identical(_controllers[outcome.key.value], controller) &&
+                identical(controller._attachmentLease, lease)) {
+              await controller.detach(
+                _appLocked
+                    ? AcpDetachReason.authLock
+                    : background.priorDetachReason ??
+                          AcpDetachReason.connectionLost,
+              );
+            }
+            return const _Done(null);
+          });
+        } on AcpConnectionClosedException {
+          if (!_disposed) rethrow;
+        } finally {
+          release();
+        }
+      });
+      handedOff = true;
+      return outcome;
+    } finally {
+      if (!handedOff) release();
+    }
   }
 
   /// Nudges a live session currently in [AcpConnectionStatus.reconnecting] to
@@ -1355,7 +1415,7 @@ class AcpSessionManager {
       // possible. Its history load runs outside the queue.
       if (existing != null && !heldElsewhere) {
         final selectedBefore = _selectedKeyValue;
-        background?.hold(existing);
+        background?.hold(existing, priorReason: existing.state.detachReason);
         // A failed session does not count until it is reattaching.
         final reservation = existing.state.isOpenMuxWindow
             ? null
@@ -2778,6 +2838,7 @@ class AcpSessionManager {
   void _releaseDispatch(List<_SessionController> held) {
     for (final controller in held) {
       controller._dispatchHolds--;
+      if (_disposed) continue;
       if (controller._dispatchHolds == 0 && controller._queueResendDeferred) {
         controller._queueResendDeferred = false;
         if (!controller._disposed &&
@@ -5663,9 +5724,11 @@ final class _BackgroundAttach {
   final bool Function()? stillWanted;
   bool get userInitiated => verifyResume != null;
   final held = <_SessionController>[];
+  AcpDetachReason? priorDetachReason;
 
-  void hold(_SessionController controller) {
+  void hold(_SessionController controller, {AcpDetachReason? priorReason}) {
     if (!userInitiated) return;
+    priorDetachReason = priorReason;
     controller._dispatchHolds++;
     held.add(controller);
   }

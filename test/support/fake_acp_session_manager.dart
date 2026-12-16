@@ -801,6 +801,9 @@ class FakeAcpSessionManager extends AcpSessionManager {
     authenticationChoices.add(await chooser(request));
   }
 
+  /// Outcomes of deferred Continue handoffs in the test.
+  final resumeDecisions = <bool>[];
+
   @override
   Future<AcpSessionLaunchResult> reconnectSession({
     required int hostId,
@@ -816,6 +819,7 @@ class FakeAcpSessionManager extends AcpSessionManager {
     AcpPermissionPolicy? permissionPolicy,
     bool selectOnSuccess = true,
     Future<bool> Function()? verifyResume,
+    ValueChanged<AcpResumeDecision>? onResumeReady,
     MonkeyMuxAcpBridgeMetadata? knownRemoteBridge,
     List<AcpSessionKey> replace = const <AcpSessionKey>[],
     AcpSessionWorkspaceOptions? workspace,
@@ -851,6 +855,9 @@ class FakeAcpSessionManager extends AcpSessionManager {
     final resumedState = reconnectSessionState;
     if (resumedState != null && result is AcpSessionLaunchStarted) {
       emit(AcpSessionManagerState(sessions: [resumedState]));
+      onResumeReady?.call(({required committed}) async {
+        resumeDecisions.add(committed);
+      });
     }
     return result;
   }

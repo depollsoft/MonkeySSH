@@ -8822,6 +8822,39 @@ void registerDomainServicesAcpSessionManagerTests() {
           expect(server.closed, isTrue);
         });
 
+        test(
+          'Continue parks a queued prompt when cancelled after verification',
+          () async {
+            final key = await startCopilot();
+            manager.setAppLocked(locked: true);
+            await manager.detachSession(key, reason: AcpDetachReason.authLock);
+            manager.setAppLocked(locked: false);
+            late AcpResumeDecision finish;
+            final result = await manager.reconnectSession(
+              hostId: key.hostId,
+              providerId: key.providerId,
+              bridgeId: key.bridgeId,
+              acpSessionId: key.acpSessionId,
+              cwd: '/repo',
+              knownRemoteBridge: busyFork(key),
+              verifyResume: () async => true,
+              onResumeReady: (decision) => finish = decision,
+            );
+            expect(result, isA<AcpSessionLaunchStarted>());
+            final server = connector.servers[key.bridgeId]!;
+            manager.prompt(key, const [AcpTextContent('queued')]).ignore();
+            await _pump();
+            expect(server.promptSessionIds, isEmpty);
+            await finish(committed: false);
+            expect(
+              manager.state.byKeyValue(key.value)?.detachReason,
+              AcpDetachReason.authLock,
+            );
+            expect(server.closed, isTrue);
+            expect(server.promptSessionIds, isEmpty);
+          },
+        );
+
         test('Continue fails closed when a fork-only provider cannot load the parent', () async {
           final custom = _FakeConnector(
             serverFactory: (_, _) =>
