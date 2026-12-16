@@ -16,6 +16,7 @@ import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/services/acp_bridge_connector.dart';
 import 'package:monkeyssh/domain/services/acp_client_capability_service.dart';
+import 'package:monkeyssh/domain/services/acp_copilot_event_bridge.dart';
 import 'package:monkeyssh/domain/services/acp_history_load_worker.dart';
 import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
@@ -220,6 +221,46 @@ void registerDomainServicesAcpSessionManagerSubagentTests() {
         await _pump();
         expect(child()?.description, isNull);
         expect(child()?.title, 'Renamed');
+      },
+    );
+
+    test(
+      'only live Copilot turn starts refresh work after an idle gap',
+      () async {
+        var now = DateTime.utc(2026);
+        final (:manager, :wire, connector: _) = build(clock: () => now);
+        final key = await start(manager);
+        final transport = wire(key.bridgeId);
+        AcpSessionState state() => manager.state.byKeyValue(key.value)!;
+        Future<void> send(String type, {bool replay = false}) async {
+          transport
+            ..replaying = replay
+            ..notify(kAcpCopilotSessionEventMethod, {
+              'sessionId': key.acpSessionId,
+              'type': type,
+              'data': <String, Object?>{},
+            });
+          await _pump();
+        }
+
+        final original = state().workObservedAt;
+        now = now.add(const Duration(minutes: 3));
+        await send('assistant.turn_start', replay: true);
+        expect(state().backgroundWork.agentTurn, isFalse);
+        expect(state().workObservedAt, original);
+
+        await send('assistant.turn_start');
+        expect(state().backgroundWork.agentTurn, isTrue);
+        expect(state().workObservedAt, now);
+        now = now.add(const Duration(minutes: 1));
+        await send('assistant.turn_start');
+        expect(state().workObservedAt, now);
+
+        final lastStart = now;
+        now = now.add(const Duration(minutes: 1));
+        await send('assistant.idle');
+        expect(state().backgroundWork.agentTurn, isFalse);
+        expect(state().workObservedAt, lastStart);
       },
     );
 

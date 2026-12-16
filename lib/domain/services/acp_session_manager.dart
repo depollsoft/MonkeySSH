@@ -10156,11 +10156,16 @@ class _SessionController {
       }
       if (result.foregroundSignal != null) {
         final hadTurn = _backgroundWork.state.agentTurn;
-        if (_backgroundWork.observeForegroundSignal(
-          running:
-              result.foregroundSignal == AcpCopilotForegroundSignal.running,
+        final running =
+            result.foregroundSignal == AcpCopilotForegroundSignal.running;
+        // The bridge excludes replay. Each live start confirms work even
+        // if this model call belongs to an already-running turn.
+        final observed = running ? _clock() : null;
+        final changed = _backgroundWork.observeForegroundSignal(
+          running: running,
           promptOpen: _isPromptOpen,
-        )) {
+        );
+        if (changed || running) {
           if (hadTurn != _backgroundWork.state.agentTurn) {
             _unpromptedTurnGeneration++;
           }
@@ -10172,6 +10177,7 @@ class _SessionController {
           _update(
             (s) => s.copyWith(
               backgroundWork: _effectiveBackgroundWork(),
+              workObservedAt: observed,
               activeModel: turn?.activeModel,
             ),
           );
