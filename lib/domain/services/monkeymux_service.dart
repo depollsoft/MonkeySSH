@@ -111,7 +111,7 @@ typedef MonkeyMuxOrchestratorPolicy = ({bool? enabled, bool unverified});
 String _orchestratorMode(bool enabled, bool unverified, String? version) {
   if (!unverified) return enabled ? 'on' : 'off';
   final parsed = _parseMonkeyMuxSemver(version);
-  return parsed != null && _compareMonkeyMuxSemver(parsed, (0, 1, 317)) >= 0
+  return parsed != null && _compareMonkeyMuxSemver(parsed, (0, 1, 322)) >= 0
       ? 'unverified'
       : 'off';
 }

@@ -3561,8 +3561,16 @@ final class MonkeyMuxAcpTransport
       if (_lastDeliveredSequence > 0) {
         // An older, already-running bridge daemon cannot negotiate pending-only
         // mode. Its full replay is already queued, so close this channel before
-        // draining it and reconnect from the safe no-pending high-water mark.
-        _handleChannelLoss(_generation, null);
+        // draining it and reopen immediately from the safe no-pending
+        // high-water mark without entering failure reconnect backoff.
+        final reopenGeneration = _generation;
+        _dropChannel();
+        scheduleMicrotask(() {
+          if (_closed || _terminalFailure || reopenGeneration != _generation) {
+            return;
+          }
+          unawaited(_openChannel());
+        });
         return;
       }
     }

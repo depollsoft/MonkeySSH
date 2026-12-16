@@ -62,6 +62,15 @@ func TestBundledConPtyPreservesKittyGraphics(t *testing.T) {
 }
 
 func TestBundledConPtyPreservesBracketedPasteInWin32InputMode(t *testing.T) {
+	testConPtyVTPaste(t, false)
+}
+
+func TestBundledConPtyPreservesPasteWithWin32KeyReports(t *testing.T) {
+	testConPtyVTPaste(t, true)
+}
+
+func testConPtyVTPaste(t *testing.T, reportKeys bool) {
+	t.Helper()
 	if os.Getenv("MONKEYMUX_CONPTY_BRACKETED_PASTE_TEST_HELPER") == "1" {
 		runConPtyBracketedPasteTestHelper()
 		os.Exit(0)
@@ -70,6 +79,9 @@ func TestBundledConPtyPreservesBracketedPasteInWin32InputMode(t *testing.T) {
 	backend := loadTestConPtyBackend(t)
 	commandLine := conPtyTestCommand(t)
 	env := append(os.Environ(), conPtyBracketedPasteHelperEnvironment, "MONKEYMUX_CONPTY_VT_INPUT=1")
+	if reportKeys {
+		env = append(env, "MONKEYMUX_CONPTY_REPORT_KEYS=1")
+	}
 	writeHandle, readHandle, hpcon, processHandle, pid, err :=
 		startConPtyWithBackend(
 			backend,
@@ -104,7 +116,14 @@ func TestBundledConPtyPreservesBracketedPasteInWin32InputMode(t *testing.T) {
 		t.Fatalf("write bracketed paste: %v", err)
 	}
 	data := consoleFixture.finish(true)
-	want := "INPUT_HEX:" + hex.EncodeToString([]byte(reply+paste))
+	wantInput := reply + paste
+	if reportKeys {
+		// Codex enables both VT input and Win32 key reporting. A mix of
+		// key reports and literal bytes in the opener leaves it waiting
+		// for a literal terminator, swallowing the following key.
+		wantInput = win32EncodeSequence(reply+"\x1b[200~") + "hello" + win32EncodeSequence("\x1b[201~") + "!"
+	}
+	want := "INPUT_HEX:" + hex.EncodeToString([]byte(wantInput))
 	if got := string(data); !strings.Contains(got, want) {
 		t.Fatalf("bundled ConPTY input does not contain %q; output=%q", want, got)
 	}
@@ -278,6 +297,9 @@ func runConPtyBracketedPasteTestHelper() {
 			inputMode |= windows.ENABLE_VIRTUAL_TERMINAL_INPUT
 		}
 		_ = windows.SetConsoleMode(stdin, inputMode)
+	}
+	if os.Getenv("MONKEYMUX_CONPTY_REPORT_KEYS") == "1" {
+		_, _ = os.Stdout.WriteString("\x1b[?9001h")
 	}
 	_, _ = os.Stdout.WriteString("\x1b[?2004hREADY\r\n")
 

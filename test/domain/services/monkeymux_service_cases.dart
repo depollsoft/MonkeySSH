@@ -407,7 +407,9 @@ exit 17
         );
         for (final (version, mode) in [
           ('0.1.316', 'off'),
-          ('0.1.317', 'unverified'),
+          ('0.1.317', 'off'),
+          ('0.1.321', 'off'),
+          ('0.1.322', 'unverified'),
         ]) {
           expect(
             buildMonkeyMuxAttachCommand(
@@ -3519,7 +3521,9 @@ exit 17
 
       for (final (version, expected) in [
         ('0.1.316', 'off'),
-        ('0.1.317', 'unverified'),
+        ('0.1.317', 'off'),
+        ('0.1.321', 'off'),
+        ('0.1.322', 'unverified'),
       ]) {
         test(
           'a failed preference check safely uses $expected on $version',
