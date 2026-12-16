@@ -112,8 +112,18 @@ class _Connections extends ActiveSessionsNotifier {
   @override
   Map<int, SshConnectionState> build() => {42: SshConnectionState.connected};
 
+  final _additional = <int, SshSession>{};
+
   @override
-  SshSession? getSession(int connectionId) => session;
+  SshSession? getSession(int connectionId) =>
+      connectionId == session.connectionId
+      ? session
+      : _additional[connectionId];
+
+  void attach(SshSession other) {
+    _additional[other.connectionId] = other;
+    state = {...state, other.connectionId: SshConnectionState.connected};
+  }
 
   void dropConnection() => state = {};
 }
@@ -1202,6 +1212,94 @@ void main() {
       expect(await BackgroundSshService.liveActivitiesEnabled(), isFalse);
     },
   );
+
+  testWidgets('matching window IDs on edited SSH endpoints remain separate', (
+    tester,
+  ) async {
+    final auth = _Auth();
+    final enabled = _Enabled();
+    final connections = _Connections();
+    final manager = FakeAcpSessionManager();
+    addTearDown(manager.dispose);
+    final mux = MockMonkeyMuxService();
+    void report(SshSession session) {
+      session
+        ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+        ..remoteMuxSessionName = 'workspace';
+      when(() => mux.hasLiveControlChannel(session, 'workspace'))
+          .thenReturn(true);
+      when(
+        () =>
+            mux.windowStatusObservedAt(session.connectionId, 'workspace', '@1'),
+      ).thenReturn(clock.now());
+      when(() => mux.confirmedWindowSnapshot(session, 'workspace')).thenReturn((
+        version: 1,
+        windows: const [
+          TmuxWindow(
+            index: 1,
+            name: 'private',
+            id: '@1',
+            isActive: true,
+            programStatus: TerminalProgramStatus(
+              state: TerminalProgramState.blocked,
+            ),
+          ),
+        ],
+      ));
+    }
+
+    report(connections.session);
+    final container =
+        ProviderContainer(
+            overrides: [
+              authStateProvider.overrideWith(() => auth),
+              agentLiveActivityEnabledProvider.overrideWith(() => enabled),
+              liveActivitiesAvailableProvider.overrideWith((_) async => true),
+              activeSessionsProvider.overrideWith(() => connections),
+              acpSessionManagerProvider.overrideWithValue(manager),
+              hostNotificationPrefsProvider(1).overrideWith(
+                (_) => Stream.value(const HostNotificationPrefs()),
+              ),
+              connectionBridgeListerProvider.overrideWithValue((_) async => []),
+              monkeyMuxServiceProvider.overrideWithValue(mux),
+            ],
+          )
+          ..read(authStateProvider)
+          ..read(agentLiveActivityEnabledProvider);
+    addTearDown(container.dispose);
+    auth.current = AuthState.notConfigured;
+    enabled.current = true;
+    final activity = container.listen(agentActivityReportProvider, (_, _) {});
+    await tester.pump(Duration.zero);
+    final original = activity.read();
+    expect(original.summary.requests, 1);
+    expect(original.tapId, isNotNull);
+
+    for (final port in [22, 2222]) {
+      final session = SshSession(
+        hostId: 1,
+        connectionId: port,
+        client: _Client(),
+        config: SshConnectionConfig(
+          hostname: 'secret.test',
+          port: port,
+          username: 'private',
+        ),
+      );
+      report(session);
+      connections.attach(session);
+      await tester.pump(Duration.zero);
+      final current = activity.read();
+      if (port == 22) {
+        expect(current.summary.requests, 1, reason: 'Same live workspace');
+        expect(current.tapId, original.tapId);
+      } else {
+        expect(current.summary.requests, 2);
+        expect(current.tapId, isNull);
+        expect(current.resolve(original.tapId), isNull);
+      }
+    }
+  });
 
   testWidgets(
     'a cached terminal report stays expired until the window is confirmed',

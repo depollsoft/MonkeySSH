@@ -47,6 +47,7 @@ AgentActivitySummary summarizeAgentActivity({
   required Map<int, HostNotificationPrefs> connectedHosts,
   required Iterable<ActivityWorkspace> workspaces,
   void Function(DateTime)? onObservation,
+  String? Function(int connectionId)? workspaceEndpointKey,
   DateTime? Function(int, String, String)? windowObservedAt,
 }) {
   final waiting = <String?>[];
@@ -74,11 +75,19 @@ AgentActivitySummary summarizeAgentActivity({
   }
 
   final nativeWindows = <(int, String), (ActivityWorkspace, TmuxWindow)>{};
-  final seenWindows = <(int, String, String)>{};
+  final seenWindows = <(int, String?, String, String)>{};
   for (final workspace in workspaces) {
     final hostId = workspace.hostId;
+    // Editing a saved host can leave connections to both endpoints alive.
+    // Match Connections' grouping, keeping endpoint details local to this pass.
+    final endpoint = workspaceEndpointKey?.call(workspace.connectionId);
     for (final window in workspace.windows) {
-      if (!seenWindows.add((hostId, workspace.name, window.stableKey))) {
+      if (!seenWindows.add((
+        hostId,
+        endpoint,
+        workspace.name,
+        window.stableKey,
+      ))) {
         continue;
       }
       if (window.isNativeAcp) {
@@ -591,6 +600,7 @@ AgentActivityReport _observe(Ref ref, AgentActivityReport? previous) {
   final now = clock.now();
   var observedAt = now;
   final summary = summarizeAgentActivity(
+    workspaceEndpointKey: (id) => active.getSession(id)?.endpointKey,
     windowObservedAt: (connectionId, name, windowKey) {
       final time = mux.windowStatusObservedAt(connectionId, name, windowKey);
       if (visible && time != null && now.difference(time) >= _refreshInterval) {
