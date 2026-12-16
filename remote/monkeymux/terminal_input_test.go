@@ -115,9 +115,9 @@ func TestEncodeTerminalInputForWin32InputMode(t *testing.T) {
 func TestEncodeBracketedPasteInputForWin32InputMode(t *testing.T) {
 	t.Parallel()
 	input := "\x1b[200~hello\x1b[?62;4c\x1b[201~"
-	want := win32InputModeEscapeCharacterEvent + "[200~hello" +
+	want := win32EncodeSequence("\x1b[200~") + "hello" +
 		win32InputModeEscapeCharacterEvent + "[?62;4c" +
-		win32InputModeEscapeCharacterEvent + "[201~"
+		win32EncodeSequence("\x1b[201~")
 	got := string(encodeBracketedPasteInputForWin32InputMode([]byte(input)))
 	if got != want {
 		t.Fatalf(
@@ -126,6 +126,29 @@ func TestEncodeBracketedPasteInputForWin32InputMode(t *testing.T) {
 			got,
 			want,
 		)
+	}
+}
+
+func TestWin32LargePasteAcrossAttachReads(t *testing.T) {
+	t.Parallel()
+	pty := &consoleModeRecordingPty{vtInput: true}
+	window := &muxWindow{id: "@1", pty: pty, win32InputMode: true}
+	server := newMuxServer("test")
+	server.windows = []*muxWindow{window}
+	client := &attachClient{}
+	body := bytes.Repeat([]byte("line\twith spaces and Unicode \xf0\x9f\x90\x92\r\n"), 2048)
+	for _, chunk := range [][]byte{
+		[]byte("\x1b[20"), []byte("0~"), body[:32768], body[32768:], []byte("\x1b[201~!"),
+	} {
+		for _, action := range client.routeInput(chunk).actions {
+			if err := server.writeWindowInput(window.id, action.data, action.bracketedPaste); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	want := win32EncodeSequence("\x1b[200~") + string(body) + win32EncodeSequence("\x1b[201~") + "!"
+	if got := pty.String(); got != want {
+		t.Fatalf("paste framing, payload or following key changed: got %d bytes, want %d", len(got), len(want))
 	}
 }
 
