@@ -35,7 +35,7 @@ final class AcpTimelineLimits {
   /// Creates timeline limits.
   const AcpTimelineLimits({
     this.maxEntries = 500,
-    this.maxEntryBytes = 512 * 1024,
+    this.maxEntryBytes = 1024 * 1024,
     this.maxRetainedImageBytes = kAcpAttachmentImageDisplayMaxBytes,
     this.maxRetainedAudioBytes = kAcpAttachmentAudioMaxBytes,
     this.maxRetainedMcpUiBytes = kMcpUiMaxResourceBytes,

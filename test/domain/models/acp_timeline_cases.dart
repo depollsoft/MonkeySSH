@@ -742,7 +742,8 @@ void registerDomainModelsAcpTimelineTests() {
       });
 
       test('matches an oversized steer and interleaved attachment echoes', () {
-        final large = 'x' * (600 * 1024);
+        final large =
+            'x' * (const AcpTimelineLimits().maxEntryBytes + 100 * 1024);
         const image = AcpImageContent(data: 'AQ==', mimeType: 'image/png');
         final blocks = [
           AcpTextContent(large),

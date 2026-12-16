@@ -832,10 +832,10 @@ void registerDomainServicesAcpAttachmentServiceTests() {
             ),
           );
 
-          // Two 200 KiB blobs each fit under the 256 KiB per-file cap, but
-          // their combined base64 (~546 KiB) exceeds the 384 KiB prompt cap,
+          // Two 400 KiB blobs each fit under the 768 KiB per-file cap, but
+          // their combined base64 (~1,067 KiB) exceeds the 900 KiB prompt cap,
           // so the second attachment falls back to SFTP upload.
-          final blobBytes = Uint8List(200 * 1024);
+          final blobBytes = Uint8List(400 * 1024);
           await expectLater(
             const AcpAttachmentPreparationService().prepare(
               draft: AcpPromptDraft([
@@ -888,6 +888,63 @@ void registerDomainServicesAcpAttachmentServiceTests() {
           expect(blocks[0], isA<AcpResourceContent>());
           expect(blocks[1], isA<AcpResourceLinkContent>());
           expect(uploader.calls, 1);
+        },
+      );
+
+      test(
+        'uploads oversized pasted text over SFTP when fallback is selected',
+        () async {
+          final uploader = _RecordingUploader();
+          final oversizedPaste = Uint8List.fromList(utf8.encode('x' * 64));
+          const service = AcpAttachmentPreparationService(
+            limits: AcpAttachmentLimits(maxEmbeddedBytes: 16),
+          );
+
+          await expectLater(
+            service.prepare(
+              draft: AcpPromptDraft([
+                AcpAttachmentDraft(
+                  candidate: AcpAttachmentCandidate.memory(
+                    name: 'Pasted text · 10 lines',
+                    bytes: oversizedPaste,
+                    mimeType: kAcpPastedTextMimeType,
+                  ),
+                ),
+              ]),
+              capabilities: capabilities,
+              uploader: uploader,
+            ),
+            throwsA(
+              isA<AcpAttachmentException>().having(
+                (error) => error.failure,
+                'failure',
+                AcpAttachmentFailure.inlineSizeLimit,
+              ),
+            ),
+          );
+          expect(uploader.calls, 0);
+
+          final blocks = await service.prepare(
+            draft: AcpPromptDraft([
+              AcpAttachmentDraft(
+                candidate: AcpAttachmentCandidate.memory(
+                  name: 'Pasted text · 10 lines',
+                  bytes: oversizedPaste,
+                  mimeType: kAcpPastedTextMimeType,
+                ),
+                fallback: AcpAttachmentFallback.remoteUpload,
+              ),
+            ]),
+            capabilities: capabilities,
+            uploader: uploader,
+          );
+
+          expect(uploader.calls, 1);
+          expect(uploader.uploadedPayloads, [oversizedPaste]);
+          final link = blocks.single as AcpResourceLinkContent;
+          expect(link.name, 'pasted-text.txt');
+          expect(link.mimeType, 'text/plain');
+          expect(link.size, oversizedPaste.length);
         },
       );
 

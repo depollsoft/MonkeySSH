@@ -12,18 +12,18 @@ const int kAcpAttachmentAudioMaxBytes = 10 * 1024 * 1024;
 
 /// Default maximum raw bytes for a single inline embedded resource or paste.
 ///
-/// Even after base64 expansion (~341 KiB), one embedded resource stays inside
-/// both the 512 KiB timeline entry budget and agent turn input caps such as
-/// Codex's 1,048,576-character limit; larger files upload over SFTP as compact
-/// resource links instead.
-const int kAcpAttachmentMaxEmbeddedBytes = 256 * 1024;
+/// Stays inside the 1 MiB timeline entry budget and leaves headroom below
+/// agent turn text ceilings such as Codex's 1,048,576-character limit; larger
+/// files and pastes upload over SFTP as compact resource links instead.
+const int kAcpAttachmentMaxEmbeddedBytes = 768 * 1024;
 
 /// Default prompt-wide ceiling for serialized inline embedded content.
 ///
 /// Counts UTF-8 bytes of inline text and base64 bytes of inline blobs so
-/// multi-attachment prompts stay below timeline and agent input ceilings,
-/// falling back to SFTP upload for additional resources.
-const int kAcpAttachmentMaxTotalEmbeddedBytes = 384 * 1024;
+/// multi-attachment prompts stay below Codex's 1,048,576-character ceiling
+/// with room for `<context>` wrappers and user text, falling back to SFTP
+/// upload for additional resources.
+const int kAcpAttachmentMaxTotalEmbeddedBytes = 900 * 1024;
 
 /// Normalizes common non-canonical audio MIME aliases.
 ///
@@ -258,8 +258,8 @@ final class AcpAttachmentLimits {
   /// Creates attachment limits.
   const AcpAttachmentLimits({
     this.maxCount = 10,
-    this.maxFileBytes = 50 * 1024 * 1024,
-    this.maxTotalBytes = 100 * 1024 * 1024,
+    this.maxFileBytes = 250 * 1024 * 1024,
+    this.maxTotalBytes = 500 * 1024 * 1024,
     this.maxEmbeddedBytes = kAcpAttachmentMaxEmbeddedBytes,
     this.maxTotalEmbeddedBytes,
     this.maxImageBytes = kAcpAttachmentImageDisplayMaxBytes,

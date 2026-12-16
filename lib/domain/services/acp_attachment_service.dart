@@ -419,7 +419,17 @@ final class AcpAttachmentPreparationService {
     return switch (candidate) {
       AcpRemoteFileAttachmentCandidate() => _prepareRemote(candidate),
       AcpMemoryAttachmentCandidate() when candidate.isPastedText =>
-        _preparePastedText(candidate),
+        _preparePastedText(
+          draft: draft,
+          candidate: candidate,
+          uploader: uploader,
+          cancellation: cancellation,
+          attachmentIndex: attachmentIndex,
+          attachmentCount: attachmentCount,
+          remainingTotalBytes: remainingTotalBytes,
+          remainingEmbeddedWireBytes: remainingEmbeddedWireBytes,
+          onUploadProgress: onUploadProgress,
+        ),
       AcpMemoryAttachmentCandidate() => _prepareBytes(
         draft: draft,
         bytes: candidate.bytes,
@@ -447,26 +457,74 @@ final class AcpAttachmentPreparationService {
     };
   }
 
-  ({AcpContentBlock block, int bytes, int embeddedWireBytes})
-  _preparePastedText(AcpMemoryAttachmentCandidate candidate) {
-    if (candidate.bytes.length > limits.maxEmbeddedBytes) {
-      throw const AcpAttachmentException(
-        AcpAttachmentFailure.inlineSizeLimit,
-        'Pasted text exceeds the inline byte limit.',
-      );
-    }
+  Future<({AcpContentBlock block, int bytes, int embeddedWireBytes})>
+  _preparePastedText({
+    required AcpAttachmentDraft draft,
+    required AcpMemoryAttachmentCandidate candidate,
+    required AcpAttachmentUploader? uploader,
+    required AcpAttachmentCancellationToken cancellation,
+    required int attachmentIndex,
+    required int attachmentCount,
+    required int remainingTotalBytes,
+    required int remainingEmbeddedWireBytes,
+    required void Function(AcpAttachmentUploadProgress progress)?
+    onUploadProgress,
+  }) async {
+    _validateSize(candidate.bytes.length, remainingTotalBytes);
+    final String text;
     try {
-      return (
-        block: AcpTextContent(utf8.decode(candidate.bytes)),
-        bytes: candidate.bytes.length,
-        embeddedWireBytes: candidate.bytes.length,
-      );
+      text = utf8.decode(candidate.bytes);
     } on FormatException {
       throw const AcpAttachmentException(
         AcpAttachmentFailure.invalidUtf8,
         'Pasted text is not valid UTF-8.',
       );
     }
+    final maxInlineBytes = math.min(
+      limits.maxEmbeddedBytes,
+      remainingEmbeddedWireBytes,
+    );
+    if (candidate.bytes.length <= maxInlineBytes) {
+      return (
+        block: AcpTextContent(text),
+        bytes: candidate.bytes.length,
+        embeddedWireBytes: candidate.bytes.length,
+      );
+    }
+    if (draft.fallback != AcpAttachmentFallback.remoteUpload) {
+      throw const AcpAttachmentException(
+        AcpAttachmentFailure.inlineSizeLimit,
+        'Pasted text exceeds the inline byte limit.',
+      );
+    }
+    if (uploader == null) {
+      throw const AcpAttachmentException(
+        AcpAttachmentFailure.uploadUnavailable,
+        'Remote upload is unavailable.',
+      );
+    }
+    final uploaded = await uploader.upload(
+      originalName: 'pasted-text.txt',
+      mimeType: 'text/plain',
+      stream: Stream<List<int>>.value(candidate.bytes),
+      totalBytes: candidate.bytes.length,
+      maxBytes: math.min(limits.maxFileBytes, remainingTotalBytes),
+      attachmentIndex: attachmentIndex,
+      attachmentCount: attachmentCount,
+      cancellationToken: cancellation,
+      onProgress: onUploadProgress,
+    );
+    _validateSize(uploaded.sizeBytes, remainingTotalBytes);
+    return (
+      block: _resourceLink(
+        name: 'pasted-text.txt',
+        remotePath: uploaded.remotePath,
+        mimeType: uploaded.mimeType,
+        sizeBytes: uploaded.sizeBytes,
+      ),
+      bytes: uploaded.sizeBytes,
+      embeddedWireBytes: 0,
+    );
   }
 
   ({AcpContentBlock block, int bytes, int embeddedWireBytes}) _prepareRemote(
