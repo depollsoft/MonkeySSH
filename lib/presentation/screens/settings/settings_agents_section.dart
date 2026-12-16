@@ -10,6 +10,7 @@ import '../../widgets/premium_badge.dart';
 import '../acp_custom_providers_screen.dart';
 import '../acp_mcp_servers_screen.dart';
 import 'settings_components.dart';
+import 'settings_selection.dart';
 
 /// Agents category body: default agent window mode, update indicators,
 /// custom ACP agents, and MCP servers.
@@ -33,7 +34,7 @@ class AgentsSettingsBody extends ConsumerWidget {
       agentUpdateNotificationsNotifierProvider,
     );
 
-    return ListView(
+    return SettingsDetailList(
       padding: const EdgeInsets.fromLTRB(16, 4, 16, 32),
       children: [
         const SettingsSectionHeader(title: 'sessions', topPadding: 12),
@@ -62,7 +63,7 @@ class AgentsSettingsBody extends ConsumerWidget {
               ),
               onTap: () =>
                   _showAgentWindowModeDialog(context, ref, agentWindowMode),
-            ),
+            ).forSetting(SettingsControl.agentMode),
             SwitchListTile(
               key: const ValueKey('settings-agent-update-notifications'),
               secondary: Icon(
@@ -97,14 +98,18 @@ class AgentsSettingsBody extends ConsumerWidget {
                     .read(agentUpdateNotificationsNotifierProvider.notifier)
                     .setEnabled(enabled: value);
               },
-            ),
+            ).forSetting(SettingsControl.agentUpdates),
           ],
         ),
         const SettingsSectionHeader(title: 'extensions'),
-        const SettingsGroupCard(
+        SettingsGroupCard(
           children: [
-            AcpCustomProvidersSettingsTile(),
-            AcpMcpServersSettingsTile(),
+            const AcpCustomProvidersSettingsTile().forSetting(
+              SettingsControl.customAgents,
+            ),
+            const AcpMcpServersSettingsTile().forSetting(
+              SettingsControl.mcpServers,
+            ),
           ],
         ),
         Padding(

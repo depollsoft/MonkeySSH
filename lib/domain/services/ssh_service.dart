@@ -1215,6 +1215,7 @@ class SshConnectionConfig {
     required this.hostname,
     required this.port,
     required this.username,
+    this.hostLabel,
     this.password,
     this.privateKey,
     this.passphrase,
@@ -1234,6 +1235,7 @@ class SshConnectionConfig {
     SshAgentForwarding? agentForwarding,
   }) => SshConnectionConfig(
     hostname: host.hostname,
+    hostLabel: host.label,
     port: host.port,
     username: host.username,
     password: host.password,
@@ -1246,6 +1248,10 @@ class SshConnectionConfig {
 
   /// Hostname or IP address.
   final String hostname;
+
+  /// Display name at connection time for views such as the file browser.
+  /// Never used to identify the server or in diagnostics.
+  final String? hostLabel;
 
   /// SSH port.
   final int port;
@@ -1844,21 +1850,13 @@ class SshService {
       }
 
       // Get SSH key if explicitly selected, otherwise use auto keys.
-      SshKey? key;
-      List<SshKey>? identityKeys;
-      if (host.keyId != null && keyRepository != null) {
-        preflightPhase = 'load_host_key';
-        key = await keyRepository!.getById(host.keyId!);
-        if (keyRepository!.hasUnreadablePrivateKey(host.keyId!) ||
-            keyRepository!.hasUnreadablePassphrase(host.keyId!)) {
-          throw const FormatException('Unreadable SSH key secret');
-        }
-        if (key == null && host.password == null) {
-          identityKeys = await loadAutoKeys();
-        }
-      } else if (host.password == null) {
-        identityKeys = await loadAutoKeys();
-      }
+      final (:key, :identityKeys) = await _resolveKeyCredentials(
+        keyId: host.keyId,
+        password: host.password,
+        loadAutoKeys: loadAutoKeys,
+        setPhase: (phase) => preflightPhase = phase,
+        keyLoadPhase: 'load_host_key',
+      );
 
       // Get jump host config if specified, unless the device is currently
       // connected to a Wi-Fi network on the host's skip list (in which case
@@ -1989,10 +1987,37 @@ class SshService {
     }
   }
 
+  /// Resolves an explicit SSH key or falls back to auto keys when no password
+  /// is configured, matching [connectToHost] for both target and jump hops.
+  Future<({SshKey? key, List<SshKey>? identityKeys})> _resolveKeyCredentials({
+    required int? keyId,
+    required String? password,
+    required Future<List<SshKey>?> Function() loadAutoKeys,
+    required void Function(String phase) setPhase,
+    required String keyLoadPhase,
+  }) async {
+    SshKey? key;
+    List<SshKey>? identityKeys;
+    if (keyId != null && keyRepository != null) {
+      setPhase(keyLoadPhase);
+      key = await keyRepository!.getById(keyId);
+      if (keyRepository!.hasUnreadablePrivateKey(keyId) ||
+          keyRepository!.hasUnreadablePassphrase(keyId)) {
+        throw const FormatException('Unreadable SSH key secret');
+      }
+      if (key == null && password == null) {
+        identityKeys = await loadAutoKeys();
+      }
+    } else if (password == null) {
+      identityKeys = await loadAutoKeys();
+    }
+    return (key: key, identityKeys: identityKeys);
+  }
+
   /// Loads the saved keys tried automatically for a host with no key or
   /// password, capped so servers don't drop the attempt for too many
   /// authentication failures.
-  Future<List<SshKey>?> _loadAutoKeyIdentities(int hostId) async {
+  Future<List<SshKey>?> _loadAutoKeyIdentities(int? hostId) async {
     if (keyRepository == null) {
       return null;
     }
@@ -2002,7 +2027,7 @@ class SshService {
         'ssh.connect',
         'auto_key_load_skipped_unreadable',
         fields: {
-          'hostId': hostId,
+          'hostId': ?hostId,
           'unreadableCount': keyLoadResult.unreadableCount,
           'loadedCount': keyLoadResult.keys.length,
           'errorType': keyLoadResult.firstUnreadableErrorType,
@@ -2023,6 +2048,68 @@ class SshService {
     return sortedKeys.length > _maxAutoKeysPerAttempt
         ? sortedKeys.take(_maxAutoKeysPerAttempt).toList(growable: false)
         : sortedKeys;
+  }
+
+  /// Builds the [SshConnectionConfig] for Test Connection on a host that may
+  /// not be saved yet, using the same key, auto-key, and jump-host chain
+  /// resolution as [connectToHost].
+  ///
+  /// Throws [JumpHostChainTooLongException] for a jump-host chain longer than
+  /// a connection follows, and [FormatException] when an explicitly selected
+  /// SSH key cannot be decrypted.
+  Future<SshConnectionConfig> buildTestConnectionConfig({
+    required String hostname,
+    required int port,
+    required String username,
+    String? password,
+    int? keyId,
+    int? jumpHostId,
+    int? fromHostId,
+  }) async {
+    final effectivePassword = (password == null || password.isEmpty)
+        ? null
+        : password;
+    List<SshKey>? cachedAutoKeys;
+    var didLoadAutoKeys = false;
+    Future<List<SshKey>?> loadAutoKeys() async {
+      if (didLoadAutoKeys) {
+        return cachedAutoKeys;
+      }
+      didLoadAutoKeys = true;
+      return cachedAutoKeys = await _loadAutoKeyIdentities(fromHostId);
+    }
+
+    final (:key, :identityKeys) = await _resolveKeyCredentials(
+      keyId: keyId,
+      password: effectivePassword,
+      loadAutoKeys: loadAutoKeys,
+      setPhase: (_) {},
+      keyLoadPhase: 'load_host_key',
+    );
+
+    final jumpHostConfig = jumpHostId == null
+        ? null
+        : await _resolveJumpHostChain(
+            fromHostId: fromHostId,
+            jumpHostId: jumpHostId,
+            skipJumpHostOnSsids: null,
+            context: _JumpChainContext(
+              originHostId: fromHostId ?? jumpHostId,
+              loadAutoKeys: loadAutoKeys,
+              setPhase: (_) {},
+            ),
+          );
+
+    return SshConnectionConfig(
+      hostname: hostname,
+      port: port,
+      username: username,
+      password: effectivePassword,
+      privateKey: key?.privateKey,
+      passphrase: key?.passphrase,
+      identityKeys: identityKeys,
+      jumpHost: jumpHostConfig,
+    );
   }
 
   /// Builds the jump host config a connection through [jumpHostId] uses,
@@ -2192,21 +2279,16 @@ class SshService {
     if (jumpHost == null) {
       return null;
     }
-    SshKey? jumpKey;
-    List<SshKey>? jumpIdentityKeys;
-    if (jumpHost.keyId != null && keyRepository != null) {
-      context.setPhase('load_jump_host_key');
-      jumpKey = await keyRepository!.getById(jumpHost.keyId!);
-      if (keyRepository!.hasUnreadablePrivateKey(jumpHost.keyId!) ||
-          keyRepository!.hasUnreadablePassphrase(jumpHost.keyId!)) {
-        throw const FormatException('Unreadable SSH key secret');
-      }
-      if (jumpKey == null && jumpHost.password == null) {
-        jumpIdentityKeys = await context.loadAutoKeys();
-      }
-    } else if (jumpHost.password == null) {
-      jumpIdentityKeys = await context.loadAutoKeys();
-    }
+    final (
+      key: jumpKey,
+      identityKeys: jumpIdentityKeys,
+    ) = await _resolveKeyCredentials(
+      keyId: jumpHost.keyId,
+      password: jumpHost.password,
+      loadAutoKeys: context.loadAutoKeys,
+      setPhase: context.setPhase,
+      keyLoadPhase: 'load_jump_host_key',
+    );
     final nextJumpHostConfig = followChain
         ? await _resolveJumpHop(
             jumpHostId: jumpHost.jumpHostId,
@@ -4381,6 +4463,13 @@ class SshSession {
 
   /// The active terminal theme used to answer remote OSC color queries.
   TerminalThemeData? get terminalTheme => _terminalTheme;
+
+  /// The user-configured base terminal theme without remote OSC color overrides.
+  TerminalThemeData? get configuredTerminalTheme => _configuredTerminalTheme;
+
+  /// Immutable snapshot of active remote OSC color overrides, if any.
+  TerminalOscColorOverridesSnapshot? get terminalColorOverridesSnapshot =>
+      _terminalColorOverrides.snapshot();
 
   /// Updates the active terminal theme and notifies preview listeners.
   set terminalTheme(TerminalThemeData? theme) {
@@ -7577,6 +7666,7 @@ class ActiveConnection {
     this.previewSnapshot,
     this.nativeAcpPreviewSnapshot,
     this.terminalTheme,
+    this.terminalColorOverrides,
     this.sessionTitle,
     this.windowTitle,
     this.iconName,
@@ -7604,6 +7694,10 @@ class ActiveConnection {
   /// SSH endpoint details.
   final SshConnectionConfig config;
 
+  /// Identity of the live account, endpoint and jump chain. For in-memory
+  /// comparisons only. Contains connection details and must never be logged.
+  String get endpointKey => _sshEndpointKey(config);
+
   /// The latest terminal preview snippet, when available.
   final String? preview;
 
@@ -7615,6 +7709,9 @@ class ActiveConnection {
 
   /// The active terminal theme resolved for this connection.
   final TerminalThemeData? terminalTheme;
+
+  /// Active remote OSC color overrides applied on top of the session theme.
+  final TerminalOscColorOverridesSnapshot? terminalColorOverrides;
 
   /// The active coding-agent session title, when available.
   final String? sessionTitle;
@@ -8777,7 +8874,12 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
       nativeAcpPreviewSnapshot: nativeFocusTitle == null
           ? null
           : session.activeNativeAcpPreviewSnapshot,
-      terminalTheme: session.terminalTheme,
+      terminalTheme: nativeFocusTitle == null
+          ? session.terminalTheme
+          : session.configuredTerminalTheme,
+      terminalColorOverrides: nativeFocusTitle == null
+          ? session.terminalColorOverridesSnapshot
+          : null,
       sessionTitle: nativeFocusTitle ?? _connectionSessionTitles[connectionId],
       windowTitle: nativeFocusTitle == null ? session.windowTitle : null,
       iconName: nativeFocusTitle == null ? session.iconName : null,

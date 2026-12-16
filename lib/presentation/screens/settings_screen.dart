@@ -24,6 +24,7 @@ import 'settings/settings_components.dart';
 import 'settings/settings_notifications_section.dart';
 import 'settings/settings_search.dart';
 import 'settings/settings_security_section.dart';
+import 'settings/settings_selection.dart';
 import 'settings/settings_system_sections.dart';
 import 'settings/settings_terminal_section.dart';
 import 'settings_labels.dart';
@@ -51,6 +52,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   late SettingsCategory _selectedCategory;
   SettingsCategory? _narrowActiveCategory;
   var _searchQuery = '';
+  SettingsControl? _match;
 
   @override
   void initState() {
@@ -67,16 +69,31 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
 
   void _clearSearch() {
     _searchController.clear();
-    setState(() => _searchQuery = '');
+    _changeSearch('');
   }
 
-  void _selectCategory(SettingsCategory category, {required bool isTwoPane}) {
+  void _changeSearch(String value) => setState(() {
+    _searchQuery = value;
+    _match = null;
+  });
+
+  void _openMatch(SettingsSearchEntry entry) {
+    _searchFocusNode.unfocus();
+    setState(() {
+      _match = entry.target;
+      _selectedCategory = entry.category;
+      _narrowActiveCategory = entry.category;
+    });
+  }
+
+  void _selectCategory(SettingsCategory category) {
     if (_searchQuery.isNotEmpty) {
       _searchController.clear();
     }
     _searchFocusNode.unfocus();
     setState(() {
       _searchQuery = '';
+      _match = null;
       _selectedCategory = category;
       _narrowActiveCategory = category;
     });
@@ -86,20 +103,26 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     final activeCategory = _narrowActiveCategory;
     if (activeCategory != null &&
         page.key == ValueKey('settings-narrow-${activeCategory.name}')) {
-      setState(() => _narrowActiveCategory = null);
+      setState(() {
+        _narrowActiveCategory = null;
+        _match = null;
+      });
     }
   }
 
-  Widget _buildCategoryBody(SettingsCategory category) => switch (category) {
-    SettingsCategory.appearance => const AppearanceSettingsBody(),
-    SettingsCategory.terminal => const TerminalSettingsBody(),
-    SettingsCategory.agents => const AgentsSettingsBody(),
-    SettingsCategory.notifications => const NotificationsSettingsBody(),
-    SettingsCategory.security => const SecurityPrivacySettingsBody(),
-    SettingsCategory.transfer => const TransferSettingsBody(),
-    SettingsCategory.diagnostics => const DiagnosticsSettingsBody(),
-    SettingsCategory.about => const AboutSettingsBody(),
-  };
+  Widget _buildCategoryBody(SettingsCategory category) => SettingsSelection(
+    target: _match,
+    child: switch (category) {
+      SettingsCategory.appearance => const AppearanceSettingsBody(),
+      SettingsCategory.terminal => const TerminalSettingsBody(),
+      SettingsCategory.agents => const AgentsSettingsBody(),
+      SettingsCategory.notifications => const NotificationsSettingsBody(),
+      SettingsCategory.security => const SecurityPrivacySettingsBody(),
+      SettingsCategory.transfer => const TransferSettingsBody(),
+      SettingsCategory.diagnostics => const DiagnosticsSettingsBody(),
+      SettingsCategory.about => const AboutSettingsBody(),
+    },
+  );
 
   Widget _buildDetailHeading(BuildContext context, SettingsCategory category) {
     final colorScheme = Theme.of(context).colorScheme;
@@ -151,14 +174,22 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                 SettingsSearchResultsView(
                   query: _searchQuery,
                   entries: searchEntries,
-                  onSelectCategory: (category) =>
-                      _selectCategory(category, isTwoPane: true),
+                  onSelect: _openMatch,
                 ),
               ],
             )
           : Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
+                if (_match != null)
+                  Align(
+                    alignment: AlignmentDirectional.centerStart,
+                    child: TextButton.icon(
+                      onPressed: () => setState(() => _match = null),
+                      icon: const Icon(Icons.arrow_back_rounded),
+                      label: const Text('Search results'),
+                    ),
+                  ),
                 if (showHeading)
                   _buildDetailHeading(context, _selectedCategory),
                 Expanded(child: _buildCategoryBody(_selectedCategory)),
@@ -191,7 +222,6 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             ),
             body: SafeArea(
               top: false,
-              bottom: false,
               right: false,
               child: DecoratedBox(
                 decoration: BoxDecoration(
@@ -210,8 +240,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                       controller: _searchController,
                       focusNode: _searchFocusNode,
                       query: _searchQuery,
-                      onChanged: (value) =>
-                          setState(() => _searchQuery = value),
+                      onChanged: _changeSearch,
                       onClear: _clearSearch,
                     ),
                     const SizedBox(height: 12),
@@ -219,8 +248,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                     _HubCategories(
                       isTwoPane: true,
                       selectedCategory: _selectedCategory,
-                      onSelect: (category) =>
-                          _selectCategory(category, isTwoPane: true),
+                      onSelect: _selectCategory,
                     ),
                   ],
                 ),
@@ -234,7 +262,6 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             ),
             body: SafeArea(
               top: false,
-              bottom: false,
               left: false,
               child: Padding(
                 padding: const EdgeInsets.only(left: displayFoldContentGutter),
@@ -264,7 +291,6 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
           ),
           body: SafeArea(
             top: false,
-            bottom: false,
             child: ListView(
               padding: const EdgeInsets.fromLTRB(
                 16,
@@ -277,15 +303,14 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                   controller: _searchController,
                   focusNode: _searchFocusNode,
                   query: _searchQuery,
-                  onChanged: (value) => setState(() => _searchQuery = value),
+                  onChanged: _changeSearch,
                   onClear: _clearSearch,
                 ),
                 if (isSearching)
                   SettingsSearchResultsView(
                     query: _searchQuery,
                     entries: searchEntries,
-                    onSelectCategory: (category) =>
-                        _selectCategory(category, isTwoPane: true),
+                    onSelect: _openMatch,
                   )
                 else ...[
                   const SizedBox(height: 12),
@@ -293,8 +318,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                   _HubCategories(
                     isTwoPane: true,
                     selectedCategory: _selectedCategory,
-                    onSelect: (category) =>
-                        _selectCategory(category, isTwoPane: true),
+                    onSelect: _selectCategory,
                   ),
                 ],
               ],
@@ -308,7 +332,6 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
           ),
           body: SafeArea(
             top: false,
-            bottom: false,
             child: Padding(
               padding: const EdgeInsets.only(top: displayFoldContentGutter),
               child: _buildDetailPane(
@@ -330,7 +353,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     final searchEntries = buildSettingsSearchIndex(
       pushAvailable: pushAvailable,
     );
-    final isSearching = _searchQuery.trim().isNotEmpty;
+    final isSearching = _searchQuery.trim().isNotEmpty && _match == null;
     final fold = resolveDisplayFold(MediaQuery.of(context));
     final parentNavigator = Navigator.maybeOf(context);
     final canPopParent = parentNavigator?.canPop() ?? false;
@@ -365,7 +388,6 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
               ),
               body: SafeArea(
                 top: false,
-                bottom: false,
                 child: ListView(
                   padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
                   children: [
@@ -373,16 +395,14 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                       controller: _searchController,
                       focusNode: _searchFocusNode,
                       query: _searchQuery,
-                      onChanged: (value) =>
-                          setState(() => _searchQuery = value),
+                      onChanged: _changeSearch,
                       onClear: _clearSearch,
                     ),
-                    if (isSearching)
+                    if (_searchQuery.trim().isNotEmpty)
                       SettingsSearchResultsView(
                         query: _searchQuery,
                         entries: searchEntries,
-                        onSelectCategory: (category) =>
-                            _selectCategory(category, isTwoPane: false),
+                        onSelect: _openMatch,
                       )
                     else ...[
                       const SizedBox(height: 14),
@@ -390,8 +410,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                       _HubCategories(
                         isTwoPane: false,
                         selectedCategory: _selectedCategory,
-                        onSelect: (category) =>
-                            _selectCategory(category, isTwoPane: false),
+                        onSelect: _selectCategory,
                       ),
                       const SizedBox(height: 8),
                       const MessageOfTheDay(),
@@ -414,7 +433,6 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             ),
             body: SafeArea(
               top: false,
-              bottom: false,
               child: Row(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
@@ -434,8 +452,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                             controller: _searchController,
                             focusNode: _searchFocusNode,
                             query: _searchQuery,
-                            onChanged: (value) =>
-                                setState(() => _searchQuery = value),
+                            onChanged: _changeSearch,
                             onClear: _clearSearch,
                           ),
                           const SizedBox(height: 12),
@@ -443,8 +460,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                           _HubCategories(
                             isTwoPane: true,
                             selectedCategory: _selectedCategory,
-                            onSelect: (category) =>
-                                _selectCategory(category, isTwoPane: true),
+                            onSelect: _selectCategory,
                           ),
                         ],
                       ),
@@ -484,7 +500,6 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                   ),
                   body: SafeArea(
                     top: false,
-                    bottom: false,
                     child: Align(
                       alignment: Alignment.topCenter,
                       child: ConstrainedBox(
@@ -573,6 +588,7 @@ class _SubscriptionCard extends ConsumerWidget {
           title: 'MonkeySSH Pro',
           summary: settingsSubscriptionLabel(state),
           summaryMaxLines: 2,
+          showChevron: false,
           accentIcon: true,
           trailing: state.isProUnlocked
               ? PremiumBadge(
@@ -648,7 +664,7 @@ class _HubCategories extends ConsumerWidget {
       children: [
         const SettingsSectionHeader(title: 'workspace'),
         SettingsGroupCard(
-          dividerIndent: 64,
+          dividerIndent: 56,
           children: [
             buildCategoryTile(
               SettingsCategory.appearance,
@@ -684,7 +700,7 @@ class _HubCategories extends ConsumerWidget {
         ),
         const SettingsSectionHeader(title: 'security & data'),
         SettingsGroupCard(
-          dividerIndent: 64,
+          dividerIndent: 56,
           children: [
             buildCategoryTile(
               SettingsCategory.security,
@@ -705,7 +721,7 @@ class _HubCategories extends ConsumerWidget {
         ),
         const SettingsSectionHeader(title: 'system'),
         SettingsGroupCard(
-          dividerIndent: 64,
+          dividerIndent: 56,
           children: [
             if (isDiagnosticsLoggingEnabled)
               _DiagnosticsHubTile(

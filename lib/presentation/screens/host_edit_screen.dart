@@ -8,7 +8,6 @@ import 'package:material_ui/material_ui.dart';
 import '../../app/theme.dart';
 import '../../data/database/database.dart';
 import '../../data/repositories/host_repository.dart';
-import '../../data/repositories/key_repository.dart';
 import '../../data/repositories/port_forward_repository.dart';
 import '../../domain/models/agent_launch_preset.dart';
 import '../../domain/models/auto_connect_command.dart';
@@ -48,6 +47,7 @@ import '../widgets/system_vertical_bar.dart';
 import '../widgets/terminal_theme_picker.dart';
 import '../widgets/theme_preview_card.dart';
 import '../widgets/unsaved_changes_guard.dart';
+import '../widgets/workspace_form.dart';
 import 'host_edit_logic.dart';
 import 'transfer_screen.dart';
 
@@ -485,283 +485,215 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
                 ? const Center(child: CircularProgressIndicator())
                 : Form(
                     key: _formKey,
-                    child: SingleChildScrollView(
+                    child: WorkspaceForm(
                       controller: _scrollController,
-                      padding: const EdgeInsets.all(16),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          // Label
-                          KeyedSubtree(
-                            key: _labelFieldLocationKey,
-                            child: TextFormField(
-                              key: const Key('host-label-field'),
-                              controller: _labelController,
-                              focusNode: _labelFocusNode,
-                              decoration: const InputDecoration(
-                                labelText: 'Label',
-                                hintText: 'My Server',
-                                prefixIcon: Icon(Icons.label),
-                              ),
-                              textInputAction: TextInputAction.next,
-                              validator: (value) {
-                                if (value == null || value.isEmpty) {
-                                  return 'Please enter a label';
-                                }
-                                if (value.length > 255) {
-                                  return 'Label must be 255 characters or fewer';
-                                }
-                                return null;
-                              },
+                      actions: [
+                        OutlinedButton(
+                          onPressed: _isBusy ? null : _testConnection,
+                          style: OutlinedButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 14,
                             ),
                           ),
-                          const SizedBox(height: 16),
-
-                          // Hostname
-                          KeyedSubtree(
-                            key: _hostnameFieldLocationKey,
-                            child: TextFormField(
-                              key: const Key('host-hostname-field'),
-                              controller: _hostnameController,
-                              focusNode: _hostnameFocusNode,
-                              decoration: const InputDecoration(
-                                labelText: 'Hostname',
-                                hintText: 'example.com or 192.168.1.1',
-                                prefixIcon: Icon(Icons.dns),
-                              ),
-                              keyboardType: TextInputType.url,
-                              textInputAction: TextInputAction.next,
-                              autocorrect: false,
-                              validator: (value) {
-                                if (value == null || value.isEmpty) {
-                                  return 'Please enter a hostname';
-                                }
-                                if (value.length > 255) {
-                                  return 'Hostname must be 255 characters or fewer';
-                                }
-                                return null;
-                              },
+                          child: const Text('Test Connection'),
+                        ),
+                        FilledButton(
+                          key: const Key('host-save-button'),
+                          style: FilledButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 14,
                             ),
                           ),
-                          const SizedBox(height: 16),
-
-                          // Port
-                          KeyedSubtree(
-                            key: _portFieldLocationKey,
-                            child: TextFormField(
-                              key: const Key('host-port-field'),
-                              controller: _portController,
-                              focusNode: _portFocusNode,
-                              decoration: const InputDecoration(
-                                labelText: 'Port',
-                                hintText: '22',
-                                prefixIcon: Icon(Icons.numbers),
-                              ),
-                              keyboardType: TextInputType.number,
-                              textInputAction: TextInputAction.next,
-                              validator: (value) {
-                                if (value == null || value.isEmpty) {
-                                  return 'Please enter a port';
-                                }
-                                final port = int.tryParse(value);
-                                if (port == null || port < 1 || port > 65535) {
-                                  return 'Port must be between 1 and 65535';
-                                }
-                                return null;
-                              },
-                            ),
-                          ),
-                          const SizedBox(height: 16),
-
-                          // Username
-                          KeyedSubtree(
-                            key: _usernameFieldLocationKey,
-                            child: TextFormField(
-                              key: const Key('host-username-field'),
-                              controller: _usernameController,
-                              focusNode: _usernameFocusNode,
-                              decoration: const InputDecoration(
-                                labelText: 'Username',
-                                hintText: 'root',
-                                prefixIcon: Icon(Icons.person),
-                              ),
-                              textInputAction: TextInputAction.next,
-                              autocorrect: false,
-                              validator: (value) {
-                                if (value == null || value.isEmpty) {
-                                  return 'Please enter a username';
-                                }
-                                if (value.length > 255) {
-                                  return 'Username must be 255 characters or fewer';
-                                }
-                                return null;
-                              },
-                            ),
-                          ),
-                          const SizedBox(height: 16),
-
-                          TextFormField(
-                            controller: _tagsController,
-                            decoration: const InputDecoration(
-                              labelText: 'Tags (optional)',
-                              hintText: 'prod, db, eu-west',
-                              prefixIcon: Icon(Icons.sell_outlined),
-                              helperText: 'Comma-separated tags for search/organization',
-                              helperMaxLines: _hostFieldHelperMaxLines,
-                            ),
-                            textInputAction: TextInputAction.next,
-                            autocorrect: false,
-                          ),
-                          const SizedBox(height: 24),
-
-                          // Authentication section
-                          Text(
-                            'authentication',
-                            style: FluttyTheme.displayMono(
-                              fontSize: 15,
-                              color: Theme.of(context).colorScheme.onSurface,
-                            ),
-                          ),
-                          const SizedBox(height: 12),
-
-                          // Password
-                          TextFormField(
-                            controller: _passwordController,
-                            decoration: InputDecoration(
-                              labelText: 'Password (optional)',
-                              hintText: 'Leave empty for key-only auth',
-                              helperText:
-                                  widget.hostId != null &&
-                                      ref
-                                          .read(hostRepositoryProvider)
-                                          .hasUnreadablePassword(widget.hostId!)
-                                  ? 'Saved password could not be read. Re-enter it to connect.'
-                                  : null,
-                              helperMaxLines: _hostFieldHelperMaxLines,
-                              prefixIcon: const Icon(Icons.lock),
-                              suffixIcon: IconButton(
-                                icon: Icon(
-                                  _showPassword
-                                      ? Icons.visibility_off
-                                      : Icons.visibility,
+                          onPressed: _isBusy ? null : _saveHost,
+                          child: _isBusy
+                              ? SizedBox.square(
+                                  dimension: 20,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                    color: Theme.of(context)
+                                        .colorScheme
+                                        .onPrimary,
+                                  ),
+                                )
+                              : Text(isEditing ? 'Save Changes' : 'Add Host'),
+                        ),
+                      ],
+                      children: [
+                        const FormSectionTitle('connection'),
+                        WorkspaceFieldGroup(
+                          children: [
+                            KeyedSubtree(
+                              key: _labelFieldLocationKey,
+                              child: TextFormField(
+                                style: FluttyTheme.monoStyle.copyWith(
+                                  fontSize: 15,
                                 ),
-                                onPressed: () => setState(
-                                  () => _showPassword = !_showPassword,
-                                ),
-                              ),
-                            ),
-                            obscureText: !_showPassword,
-                            textInputAction: TextInputAction.done,
-                          ),
-                          const SizedBox(height: 16),
-
-                          // SSH Key dropdown
-                          keysAsync.when(
-                            loading: () => const LinearProgressIndicator(),
-                            error: (_, _) => const Text('Error loading keys'),
-                            data: (keys) {
-                              // Validate selected key still exists
-                              final validKeyId =
-                                  _selectedKeyId != null &&
-                                      keys.any((k) => k.id == _selectedKeyId)
-                                  ? _selectedKeyId
-                                  : null;
-                              if (validKeyId != _selectedKeyId) {
-                                // Schedule state update for next frame
-                                WidgetsBinding.instance.addPostFrameCallback((
-                                  _,
-                                ) {
-                                  if (mounted) {
-                                    setState(() => _selectedKeyId = null);
-                                    _updateDirtyState();
-                                  }
-                                });
-                              }
-                              return DropdownButtonFormField<int?>(
-                                // ignore: deprecated_member_use
-                                value: validKeyId,
-                                isExpanded: true,
+                                key: const Key('host-label-field'),
+                                controller: _labelController,
+                                focusNode: _labelFocusNode,
                                 decoration: const InputDecoration(
-                                  labelText: 'SSH Key (optional)',
-                                  prefixIcon: Icon(Icons.key),
-                                  helperText: 'Auto tries up to 5 installed keys when password is empty',
-                                  helperMaxLines: _hostFieldHelperMaxLines,
+                                  labelText: 'Label',
+                                  hintText: 'My Server',
                                 ),
-                                items: [
-                                  const DropdownMenuItem<int?>(
-                                    child: Text('Auto'),
-                                  ),
-                                  ...keys.map(
-                                    (key) => DropdownMenuItem(
-                                      value: key.id,
-                                      child: Text(
-                                        key.name,
-                                        style: FluttyTheme.monoStyle,
-                                      ),
-                                    ),
-                                  ),
-                                ],
-                                onChanged: (value) {
-                                  setState(() => _selectedKeyId = value);
-                                  _updateDirtyState();
+                                textInputAction: TextInputAction.next,
+                                validator: (value) {
+                                  if (value == null || value.isEmpty) {
+                                    return 'Please enter a label';
+                                  }
+                                  if (value.length > 255) {
+                                    return 'Label must be 255 characters or fewer';
+                                  }
+                                  return null;
                                 },
-                              );
-                            },
-                          ),
-                          const SizedBox(height: 24),
-
-                          KeyedSubtree(
-                            key: _startupSectionKey,
-                            child: _buildStartupSection(
-                              context: context,
-                              hasAutomationAccess: hasAutomationAccess,
-                              hasAgentPresetAccess: hasAgentPresetAccess,
-                              snippetsAsync: snippetsAsync,
+                              ),
                             ),
-                          ),
-                          const SizedBox(height: 24),
+                            _EndpointFields(
+                              hostname: KeyedSubtree(
+                                key: _hostnameFieldLocationKey,
+                                child: TextFormField(
+                                  style: FluttyTheme.monoStyle.copyWith(
+                                    fontSize: 15,
+                                  ),
+                                  key: const Key('host-hostname-field'),
+                                  controller: _hostnameController,
+                                  focusNode: _hostnameFocusNode,
+                                  decoration: const InputDecoration(
+                                    labelText: 'Hostname',
+                                    hintText: 'example.com',
+                                  ),
+                                  keyboardType: TextInputType.url,
+                                  textInputAction: TextInputAction.next,
+                                  autocorrect: false,
+                                  validator: (value) {
+                                    if (value == null || value.isEmpty) {
+                                      return 'Please enter a hostname';
+                                    }
+                                    if (value.length > 255) {
+                                      return 'Hostname must be 255 characters or fewer';
+                                    }
+                                    return null;
+                                  },
+                                ),
+                              ),
+                              port: KeyedSubtree(
+                                key: _portFieldLocationKey,
+                                child: TextFormField(
+                                  style: FluttyTheme.monoStyle.copyWith(
+                                    fontSize: 15,
+                                  ),
+                                  key: const Key('host-port-field'),
+                                  controller: _portController,
+                                  focusNode: _portFocusNode,
+                                  decoration: const InputDecoration(
+                                    labelText: 'Port',
+                                    hintText: '22',
+                                  ),
+                                  keyboardType: TextInputType.number,
+                                  textInputAction: TextInputAction.next,
+                                  validator: (value) {
+                                    if (value == null || value.isEmpty) {
+                                      return 'Please enter a port';
+                                    }
+                                    final port = int.tryParse(value);
+                                    if (port == null ||
+                                        port < 1 ||
+                                        port > 65535) {
+                                      return 'Port must be between 1 and 65535';
+                                    }
+                                    return null;
+                                  },
+                                ),
+                              ),
+                            ),
+                            KeyedSubtree(
+                              key: _usernameFieldLocationKey,
+                              child: TextFormField(
+                                style: FluttyTheme.monoStyle.copyWith(
+                                  fontSize: 15,
+                                ),
+                                key: const Key('host-username-field'),
+                                controller: _usernameController,
+                                focusNode: _usernameFocusNode,
+                                decoration: const InputDecoration(
+                                  labelText: 'Username',
+                                  hintText: 'root',
+                                ),
+                                textInputAction: TextInputAction.next,
+                                autocorrect: false,
+                                validator: (value) {
+                                  if (value == null || value.isEmpty) {
+                                    return 'Please enter a username';
+                                  }
+                                  if (value.length > 255) {
+                                    return 'Username must be 255 characters or fewer';
+                                  }
+                                  return null;
+                                },
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 24),
+                        const FormSectionTitle('authentication'),
+                        WorkspaceFieldGroup(
+                          children: [
+                            TextFormField(
+                              controller: _passwordController,
+                              decoration: InputDecoration(
+                                labelText: 'Password (optional)',
+                                hintText: 'Leave empty for key-only auth',
+                                helperText:
+                                    widget.hostId != null &&
+                                        ref
+                                            .read(hostRepositoryProvider)
+                                            .hasUnreadablePassword(
+                                              widget.hostId!,
+                                            )
+                                    ? 'Saved password could not be read. Re-enter it to connect.'
+                                    : null,
+                                helperMaxLines: _hostFieldHelperMaxLines,
 
-                          _buildNotificationsSection(
-                            hasAgentPresetAccess: hasAgentPresetAccess,
-                          ),
-                          const SizedBox(height: 24),
-
-                          _buildAgentFeaturesSection(
-                            hasAgentPresetAccess: hasAgentPresetAccess,
-                          ),
-                          const SizedBox(height: 24),
-
-                          // Advanced section
-                          ExpansionTile(
-                            key: const Key('host-advanced-tile'),
-                            title: const Text('Advanced'),
-                            initiallyExpanded: _selectedJumpHostId != null,
-                            children: [
-                              const SizedBox(height: 8),
-                              // Jump host dropdown
-                              hostsAsync.when(
+                                suffixIcon: IconButton(
+                                  tooltip: _showPassword
+                                      ? 'Hide password'
+                                      : 'Show password',
+                                  icon: Icon(
+                                    _showPassword
+                                        ? Icons.visibility_off
+                                        : Icons.visibility,
+                                  ),
+                                  onPressed: () => setState(
+                                    () => _showPassword = !_showPassword,
+                                  ),
+                                ),
+                              ),
+                              obscureText: !_showPassword,
+                              textInputAction: TextInputAction.done,
+                            ),
+                            Padding(
+                              padding: const EdgeInsets.only(bottom: 12),
+                              child: keysAsync.when(
                                 loading: () => const LinearProgressIndicator(),
                                 error: (_, _) =>
-                                    const Text('Error loading hosts'),
-                                data: (hosts) {
-                                  // Filter out current host from jump host options
-                                  final availableHosts = hosts
-                                      .where((h) => h.id != widget.hostId)
-                                      .toList();
-                                  // Validate selected jump host still exists
-                                  final validJumpHostId =
-                                      _selectedJumpHostId != null &&
-                                          availableHosts.any(
-                                            (h) => h.id == _selectedJumpHostId,
+                                    const Text('Error loading keys'),
+                                data: (keys) {
+                                  // Validate selected key still exists
+                                  final validKeyId =
+                                      _selectedKeyId != null &&
+                                          keys.any(
+                                            (k) => k.id == _selectedKeyId,
                                           )
-                                      ? _selectedJumpHostId
+                                      ? _selectedKeyId
                                       : null;
-                                  if (validJumpHostId != _selectedJumpHostId) {
+                                  if (validKeyId != _selectedKeyId) {
+                                    // Schedule state update for next frame
                                     WidgetsBinding.instance
                                         .addPostFrameCallback((_) {
                                           if (mounted) {
                                             setState(
-                                              () => _selectedJumpHostId = null,
+                                              () => _selectedKeyId = null,
                                             );
                                             _updateDirtyState();
                                           }
@@ -769,156 +701,232 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
                                   }
                                   return DropdownButtonFormField<int?>(
                                     // ignore: deprecated_member_use
-                                    value: validJumpHostId,
+                                    value: validKeyId,
                                     isExpanded: true,
                                     decoration: const InputDecoration(
-                                      labelText: 'Jump Host (optional)',
-                                      prefixIcon: Icon(Icons.hub),
-                                      helperText: 'Connect through another host (bastion)',
+                                      labelText: 'SSH Key (optional)',
+
+                                      helperText: 'Auto tries up to 5 installed keys when password is empty',
                                       helperMaxLines: _hostFieldHelperMaxLines,
                                     ),
                                     items: [
-                                      const DropdownMenuItem(
-                                        child: Text('None'),
+                                      const DropdownMenuItem<int?>(
+                                        child: Text('Auto'),
                                       ),
-                                      ...availableHosts.map(
-                                        (host) => DropdownMenuItem(
-                                          value: host.id,
+                                      ...keys.map(
+                                        (key) => DropdownMenuItem(
+                                          value: key.id,
                                           child: Text(
-                                            host.label,
+                                            key.name,
                                             style: FluttyTheme.monoStyle,
                                           ),
                                         ),
                                       ),
                                     ],
                                     onChanged: (value) {
-                                      setState(
-                                        () => _selectedJumpHostId = value,
-                                      );
+                                      setState(() => _selectedKeyId = value);
                                       _updateDirtyState();
                                     },
                                   );
                                 },
                               ),
-                              if (_selectedJumpHostId != null) ...[
-                                const SizedBox(height: 16),
-                                _SkipJumpHostOnWifiSection(
-                                  ssids: _skipJumpHostOnSsids,
-                                  onChanged: (next) {
-                                    setState(() => _skipJumpHostOnSsids = next);
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 24),
+
+                        KeyedSubtree(
+                          key: _startupSectionKey,
+                          child: _buildStartupSection(
+                            context: context,
+                            hasAutomationAccess: hasAutomationAccess,
+                            hasAgentPresetAccess: hasAgentPresetAccess,
+                            snippetsAsync: snippetsAsync,
+                          ),
+                        ),
+                        const SizedBox(height: 24),
+
+                        TextFormField(
+                          controller: _tagsController,
+                          decoration: const InputDecoration(
+                            labelText: 'Tags (optional)',
+                            hintText: 'prod, db, eu-west',
+                            prefixIcon: Icon(Icons.sell_outlined),
+                            helperText: 'Separate tags with commas.',
+                            helperMaxLines: _hostFieldHelperMaxLines,
+                          ),
+                          textInputAction: TextInputAction.next,
+                          autocorrect: false,
+                        ),
+                        const SizedBox(height: 24),
+
+                        _buildNotificationsSection(
+                          hasAgentPresetAccess: hasAgentPresetAccess,
+                        ),
+                        const SizedBox(height: 24),
+
+                        _buildAgentFeaturesSection(
+                          hasAgentPresetAccess: hasAgentPresetAccess,
+                        ),
+                        const SizedBox(height: 24),
+
+                        // Advanced section
+                        ExpansionTile(
+                          key: const Key('host-advanced-tile'),
+                          title: const Text('Advanced'),
+                          initiallyExpanded: _selectedJumpHostId != null,
+                          children: [
+                            const SizedBox(height: 8),
+                            // Jump host dropdown
+                            hostsAsync.when(
+                              loading: () => const LinearProgressIndicator(),
+                              error: (_, _) =>
+                                  const Text('Error loading hosts'),
+                              data: (hosts) {
+                                // Filter out current host from jump host options
+                                final availableHosts = hosts
+                                    .where((h) => h.id != widget.hostId)
+                                    .toList();
+                                // Validate selected jump host still exists
+                                final validJumpHostId =
+                                    _selectedJumpHostId != null &&
+                                        availableHosts.any(
+                                          (h) => h.id == _selectedJumpHostId,
+                                        )
+                                    ? _selectedJumpHostId
+                                    : null;
+                                if (validJumpHostId != _selectedJumpHostId) {
+                                  WidgetsBinding.instance.addPostFrameCallback((
+                                    _,
+                                  ) {
+                                    if (mounted) {
+                                      setState(
+                                        () => _selectedJumpHostId = null,
+                                      );
+                                      _updateDirtyState();
+                                    }
+                                  });
+                                }
+                                return DropdownButtonFormField<int?>(
+                                  // ignore: deprecated_member_use
+                                  value: validJumpHostId,
+                                  isExpanded: true,
+                                  decoration: const InputDecoration(
+                                    labelText: 'Jump Host (optional)',
+                                    prefixIcon: Icon(Icons.hub),
+                                    helperText: 'Connect through another host (bastion)',
+                                    helperMaxLines: _hostFieldHelperMaxLines,
+                                  ),
+                                  items: [
+                                    const DropdownMenuItem(child: Text('None')),
+                                    ...availableHosts.map(
+                                      (host) => DropdownMenuItem(
+                                        value: host.id,
+                                        child: Text(
+                                          host.label,
+                                          style: FluttyTheme.monoStyle,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                  onChanged: (value) {
+                                    setState(() => _selectedJumpHostId = value);
                                     _updateDirtyState();
                                   },
-                                ),
-                              ],
-                              const SizedBox(height: 24),
-                              // Terminal theme section
-                              Row(
-                                children: [
-                                  Text(
-                                    'terminal theme',
-                                    style: FluttyTheme.displayMono(
-                                      fontSize: 14,
-                                      color: Theme.of(context)
-                                          .colorScheme
-                                          .onSurface,
-                                    ),
+                                );
+                              },
+                            ),
+                            if (_selectedJumpHostId != null) ...[
+                              const SizedBox(height: 16),
+                              _SkipJumpHostOnWifiSection(
+                                ssids: _skipJumpHostOnSsids,
+                                onChanged: (next) {
+                                  setState(() => _skipJumpHostOnSsids = next);
+                                  _updateDirtyState();
+                                },
+                              ),
+                            ],
+                            const SizedBox(height: 24),
+                            // Terminal theme section
+                            Row(
+                              children: [
+                                Text(
+                                  'terminal theme',
+                                  style: FluttyTheme.displayMono(
+                                    fontSize: 14,
+                                    color: Theme.of(context)
+                                        .colorScheme
+                                        .onSurface,
                                   ),
-                                  const SizedBox(width: 8),
-                                  const PremiumBadge(),
-                                ],
+                                ),
+                                const SizedBox(width: 8),
+                                const PremiumBadge(),
+                              ],
+                            ),
+                            const SizedBox(height: 12),
+                            if (!hasHostThemeAccess) ...[
+                              Text(
+                                'MonkeySSH Pro unlocks per-host theme overrides. App-wide default themes stay free in Settings.',
+                                style: Theme.of(context).textTheme.bodySmall,
                               ),
                               const SizedBox(height: 12),
-                              if (!hasHostThemeAccess) ...[
-                                Text(
-                                  'MonkeySSH Pro unlocks per-host theme overrides. App-wide default themes stay free in Settings.',
-                                  style: Theme.of(context).textTheme.bodySmall,
-                                ),
-                                const SizedBox(height: 12),
-                              ],
-                              // Light mode theme
-                              _ThemeSelectionTile(
-                                label: 'Light Mode Theme',
-                                themeId: _selectedLightThemeId,
-                                themes: terminalThemes,
-                                defaultLabel: 'Use default',
-                                onTap: () =>
-                                    _handleThemeSelectionTap(isLight: true),
-                                onClear: () {
-                                  setState(() {
-                                    _selectedLightThemeId = null;
-                                  });
-                                  _updateDirtyState();
-                                },
-                              ),
-                              const SizedBox(height: 8),
-                              // Dark mode theme
-                              _ThemeSelectionTile(
-                                label: 'Dark Mode Theme',
-                                themeId: _selectedDarkThemeId,
-                                themes: terminalThemes,
-                                defaultLabel: 'Use default',
-                                onTap: () =>
-                                    _handleThemeSelectionTap(isLight: false),
-                                onClear: () {
-                                  setState(() {
-                                    _selectedDarkThemeId = null;
-                                  });
-                                  _updateDirtyState();
-                                },
-                              ),
-                              const SizedBox(height: 16),
-                              // Terminal font section
-                              _FontSelectionTile(
-                                fontFamily: _selectedFontFamily,
-                                defaultLabel: 'Use default',
-                                onTap: _selectFont,
-                                onClear: () {
-                                  setState(() => _selectedFontFamily = null);
-                                  _updateDirtyState();
-                                },
-                              ),
-                              const SizedBox(height: 16),
                             ],
-                          ),
-                          const SizedBox(height: 32),
-
-                          HostAgentForwardingSection(
-                            hostId: widget.hostId,
-                            hostKeyId: _selectedKeyId,
-                          ),
-                          const SizedBox(height: 32),
-
-                          // Port Forwards section
-                          _buildPortForwardsSection(context, isEditing),
-                          const SizedBox(height: 32),
-
-                          // Save button
-                          FilledButton.icon(
-                            key: const Key('host-save-button'),
-                            onPressed: _isBusy ? null : _saveHost,
-                            icon: _isBusy
-                                ? const SizedBox(
-                                    width: 18,
-                                    height: 18,
-                                    child: CircularProgressIndicator(
-                                      strokeWidth: 2,
-                                    ),
-                                  )
-                                : const Icon(Icons.save),
-                            label: Text(
-                              isEditing ? 'Save Changes' : 'Add Host',
+                            // Light mode theme
+                            _ThemeSelectionTile(
+                              label: 'Light Mode Theme',
+                              themeId: _selectedLightThemeId,
+                              themes: terminalThemes,
+                              defaultLabel: 'Use default',
+                              onTap: () =>
+                                  _handleThemeSelectionTap(isLight: true),
+                              onClear: () {
+                                setState(() {
+                                  _selectedLightThemeId = null;
+                                });
+                                _updateDirtyState();
+                              },
                             ),
-                          ),
-                          const SizedBox(height: 16),
+                            const SizedBox(height: 8),
+                            // Dark mode theme
+                            _ThemeSelectionTile(
+                              label: 'Dark Mode Theme',
+                              themeId: _selectedDarkThemeId,
+                              themes: terminalThemes,
+                              defaultLabel: 'Use default',
+                              onTap: () =>
+                                  _handleThemeSelectionTap(isLight: false),
+                              onClear: () {
+                                setState(() {
+                                  _selectedDarkThemeId = null;
+                                });
+                                _updateDirtyState();
+                              },
+                            ),
+                            const SizedBox(height: 16),
+                            // Terminal font section
+                            _FontSelectionTile(
+                              fontFamily: _selectedFontFamily,
+                              defaultLabel: 'Use default',
+                              onTap: _selectFont,
+                              onClear: () {
+                                setState(() => _selectedFontFamily = null);
+                                _updateDirtyState();
+                              },
+                            ),
+                            const SizedBox(height: 16),
+                          ],
+                        ),
+                        const SizedBox(height: 32),
 
-                          // Test connection button
-                          OutlinedButton.icon(
-                            onPressed: _isBusy ? null : _testConnection,
-                            icon: const Icon(Icons.network_check),
-                            label: const Text('Test Connection'),
-                          ),
-                        ],
-                      ),
+                        HostAgentForwardingSection(
+                          hostId: widget.hostId,
+                          hostKeyId: _selectedKeyId,
+                        ),
+                        const SizedBox(height: 32),
+
+                        // Port Forwards section
+                        _buildPortForwardsSection(context, isEditing),
+                      ],
                     ),
                   ),
           ),
@@ -982,21 +990,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(
-          'launch after connect',
-          style: FluttyTheme.displayMono(
-            fontSize: 15,
-            color: colorScheme.onSurface,
-          ),
-        ),
-        const SizedBox(height: 8),
-        Text(
-          'Choose what MonkeySSH starts after SSH connects. MonkeyMux is recommended: windows survive reconnects, and it adds the window switcher, native agent chats, and alerts when MonkeySSH is closed. Agent, command, and snippet options start a workflow automatically.',
-          style: theme.textTheme.bodySmall?.copyWith(
-            color: colorScheme.onSurfaceVariant,
-          ),
-        ),
-        const SizedBox(height: 16),
+        const FormSectionTitle('launch after connect'),
         DropdownButtonFormField<HostStartupMode>(
           key: const Key('host-startup-mode-field'),
           // ignore: deprecated_member_use
@@ -1033,6 +1027,15 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
             unawaited(_handleStartupModeSelection(value));
           },
         ),
+        if (_selectedStartupMode == HostStartupMode.none) ...[
+          const SizedBox(height: 8),
+          Text(
+            'Choose MonkeyMux to keep windows and agent chats across reconnects.',
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: colorScheme.onSurfaceVariant,
+            ),
+          ),
+        ],
         switch (_selectedStartupMode) {
           HostStartupMode.none => const SizedBox.shrink(),
           HostStartupMode.muxAuto ||
@@ -1056,13 +1059,14 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
         const SizedBox(height: 12),
         CheckboxListTile(
           key: const Key('host-cli-yolo-mode-checkbox'),
+          titleAlignment: ListTileTitleAlignment.top,
           value: _startClisInYoloMode,
           contentPadding: EdgeInsets.zero,
           controlAffinity: ListTileControlAffinity.leading,
           title: const Text('Start supported coding CLIs in YOLO mode'),
           subtitle: Text(
             hasAgentPresetAccess
-                ? 'Applies to coding CLI launches on this host. Supported agents use their startup permission settings.'
+                ? 'Uses each supported agent’s startup permissions on this host.'
                 : 'MonkeySSH Pro unlocks host-specific coding CLI defaults like YOLO mode.',
           ),
           onChanged: hasAgentPresetAccess
@@ -2086,8 +2090,11 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
     if (_isBusy) {
       return;
     }
-    if (!_formKey.currentState!.validate()) return;
-
+    if (!_formKey.currentState!.validate()) {
+      await _showValidationFailure(_firstInvalidHostField());
+      return;
+    }
+    FocusManager.instance.primaryFocus?.unfocus();
     setState(() => _isBusy = true);
     final cancellationToken = SshConnectionCancellationToken();
     final messenger = ScaffoldMessenger.of(context);
@@ -2103,34 +2110,22 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
     );
 
     try {
-      final keyRepo = ref.read(keyRepositoryProvider);
       final sshService = ref.read(sshServiceProvider);
-
-      SshKey? key;
-      if (_selectedKeyId != null) {
-        key = await keyRepo.getById(_selectedKeyId!);
-      }
-
-      // The same chain a real connection follows, including the jump
-      // host's own jump hosts.
-      final jumpHostConfig = _selectedJumpHostId == null
-          ? null
-          : await sshService.buildJumpHostChainConfig(
-              _selectedJumpHostId!,
-              fromHostId: widget.hostId,
-            );
-
-      final config = SshConnectionConfig(
+      final config = await sshService.buildTestConnectionConfig(
         hostname: _hostnameController.text.trim(),
         port: int.parse(_portController.text),
         username: _usernameController.text.trim(),
         password: _passwordController.text.isEmpty
             ? null
             : _passwordController.text,
-        privateKey: key?.privateKey,
-        passphrase: key?.passphrase,
-        jumpHost: jumpHostConfig,
+        keyId: _selectedKeyId,
+        jumpHostId: _selectedJumpHostId,
+        fromHostId: widget.hostId,
       );
+      if (!mounted) {
+        testingSnackBar.close();
+        return;
+      }
 
       final SshConnectionResult result;
       try {
@@ -2587,6 +2582,45 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
       }
     }
   }
+}
+
+/// The two address fields share a row when a complete port and the
+/// hostname label both fit. Keep the same field keys as the device rotates.
+class _EndpointFields extends StatelessWidget {
+  const _EndpointFields({required this.hostname, required this.port});
+  final Widget hostname;
+  final Widget port;
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, bounds) {
+      final scale = MediaQuery.textScalerOf(context).scale(15) / 15;
+      if (bounds.maxWidth < 310 * scale) {
+        return Column(
+          children: [
+            hostname,
+            const Divider(height: 1, indent: 16, endIndent: 16),
+            port,
+          ],
+        );
+      }
+      return Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Expanded(child: hostname),
+          Container(
+            width: 100 * scale,
+            decoration: BoxDecoration(
+              border: BorderDirectional(
+                start: BorderSide(color: Theme.of(context).colorScheme.outline),
+              ),
+            ),
+            child: port,
+          ),
+        ],
+      );
+    },
+  );
 }
 
 class _ThemeSelectionTile extends StatelessWidget {

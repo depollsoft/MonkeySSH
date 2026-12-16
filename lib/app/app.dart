@@ -110,19 +110,25 @@ ThemeData buildTerminalAppTheme({
   required List<TerminalThemeData> terminalThemes,
   TerminalAppThemeOverride? terminalAppThemeOverride,
 }) {
-  final themeId = switch (brightness) {
-    Brightness.light =>
-      terminalAppThemeOverride?.lightThemeId ??
-          terminalThemeSettings.lightThemeId,
-    Brightness.dark =>
-      terminalAppThemeOverride?.darkThemeId ??
-          terminalThemeSettings.darkThemeId,
+  final overrideThemeId = switch (brightness) {
+    Brightness.light => terminalAppThemeOverride?.lightThemeId,
+    Brightness.dark => terminalAppThemeOverride?.darkThemeId,
+  };
+  final globalThemeId = switch (brightness) {
+    Brightness.light => terminalThemeSettings.lightThemeId,
+    Brightness.dark => terminalThemeSettings.darkThemeId,
   };
   final terminalTheme =
       terminalAppThemeOverride?.previewTheme ??
+      (overrideThemeId == null
+          ? null
+          : TerminalThemes.getById(
+              overrideThemeId,
+              additionalThemes: terminalThemes,
+            )) ??
       TerminalThemes.resolveById(
         brightness: brightness,
-        themeId: themeId,
+        themeId: globalThemeId,
         additionalThemes: terminalThemes,
       );
   return FluttyTheme.fromTerminalTheme(terminalTheme, brightness: brightness);

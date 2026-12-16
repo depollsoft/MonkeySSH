@@ -68,7 +68,15 @@ final class AcpChatActivityChip {
 /// conversation; its overflow menu calls these hooks when a native agent window
 /// is active. Calls are ignored while no conversation is attached.
 class AcpChatActionsController {
+  /// Set [parentHandlesBack] when the host forwards a vetoed Back through
+  /// [dismissOverlay] before handling its own controls.
+  AcpChatActionsController({this.parentHandlesBack = false});
+
+  /// Whether the embedding route owns Back dispatch.
+  final bool parentHandlesBack;
+
   Object? _owner;
+  bool Function()? _dismissOverlay;
   Object? _chipOwner;
   VoidCallback? _openSearch;
   VoidCallback? _openTasks;
@@ -125,6 +133,9 @@ class AcpChatActionsController {
     }
   }
 
+  /// Closes a permission menu or chat search, if one is handling Back.
+  bool dismissOverlay() => _dismissOverlay?.call() ?? false;
+
   /// Opens the find bar over the transcript.
   void openSearch() => _openSearch?.call();
 
@@ -170,6 +181,7 @@ class AcpChatActionsController {
     required VoidCallback openSearch,
     required VoidCallback exportTranscript,
     required VoidCallback resumeSession,
+    bool Function()? dismissOverlay,
     VoidCallback? restartSession,
     VoidCallback? openTasks,
     VoidCallback? openSettings,
@@ -184,6 +196,7 @@ class AcpChatActionsController {
     final ownerChanged = !identical(_owner, owner);
     _owner = owner;
     _openSearch = openSearch;
+    _dismissOverlay = dismissOverlay;
     _openTasks = openTasks;
     _exportTranscript = exportTranscript;
     _resumeSession = resumeSession;
@@ -206,6 +219,7 @@ class AcpChatActionsController {
     if (!identical(_owner, owner)) return;
     _owner = null;
     _openSearch = null;
+    _dismissOverlay = null;
     _openTasks = null;
     _exportTranscript = null;
     _resumeSession = null;
@@ -224,6 +238,7 @@ class AcpChatActionsController {
   /// Releases the underlying listenables when the owning shell disposes.
   void dispose() {
     _disposed = true;
+    _dismissOverlay = null;
     _owner = null;
     _chipOwner = null;
     _activityChip.dispose();

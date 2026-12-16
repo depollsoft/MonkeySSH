@@ -44,7 +44,7 @@ class AcpAgentWorkSheet extends StatefulWidget {
   /// Live activity items (decisions, tools, terminals, background work).
   final List<AcpOngoingItem> items;
 
-  /// Retained child conversations.
+  /// Active child conversations.
   final List<AcpSubagentTranscriptEntry> agents;
 
   /// All agent task lists and plan documents in the session.

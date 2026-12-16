@@ -21,6 +21,7 @@ class SftpHtmlPreviewServer {
     this._document,
     this._siteRoot,
     this._maxBytes,
+    this._maxDocumentBytes,
     this._draft,
     this._timeout,
   ) {
@@ -42,11 +43,13 @@ class SftpHtmlPreviewServer {
 
   /// Binds only to loopback. [draft] shadows the entry file in the editor,
   /// including when the file has never been saved. [siteRoot] keeps links
-  /// relative to the same site when editing a nested page.
+  /// relative to the same site when editing a nested page. [maxDocumentBytes]
+  /// overrides [maxBytes] only for the selected, saved HTML document.
   static Future<SftpHtmlPreviewServer> start({
     required SftpClient sftp,
     required String remotePath,
     required int maxBytes,
+    int? maxDocumentBytes,
     String? draft,
     String? siteRoot,
     Duration requestTimeout = const Duration(seconds: 30),
@@ -63,6 +66,7 @@ class SftpHtmlPreviewServer {
       remotePath,
       root,
       maxBytes,
+      maxDocumentBytes ?? maxBytes,
       draft,
       requestTimeout,
     );
@@ -73,6 +77,7 @@ class SftpHtmlPreviewServer {
   final String _document;
   final String _siteRoot;
   final int _maxBytes;
+  final int _maxDocumentBytes;
   final String? _draft;
   final Duration _timeout;
   bool _closed = false;
@@ -80,6 +85,7 @@ class SftpHtmlPreviewServer {
   // The SFTP client is shared with the editor. Reopening a preview must not
   // reset the limit while operations from its predecessor are still pending.
   static final _pending = Expando<int>();
+  static final _largeDocument = Expando<HttpResponse>();
 
   /// URL of the selected file, including a random per-view capability.
   late final Uri entry;
@@ -184,6 +190,13 @@ class SftpHtmlPreviewServer {
         await operation
             .whenComplete(() {
               _pending[_sftp] = _pending[_sftp]! - 1;
+              if (identical(_largeDocument[_sftp], response)) {
+                // Keep the extra allowance reserved until both SFTP and
+                // the HTTP write finish, even when one side times out.
+                response.done
+                    .whenComplete(() => _largeDocument[_sftp] = null)
+                    .ignore();
+              }
             })
             .timeout(_timeout);
       } finally {
@@ -243,10 +256,15 @@ class SftpHtmlPreviewServer {
     if (target == null) return _missing(response);
     final mime = lookupMimeType(target);
     final draft = _draft;
-    final Uint8List bytes;
+    final chunks = <Uint8List>[];
+    var length = 0;
     final isDraft = target == _document && draft != null;
     if (isDraft) {
-      bytes = utf8.encode(draft);
+      if (draft.length > _maxBytes) return _tooLarge(response);
+      final bytes = utf8.encode(draft);
+      if (bytes.length > _maxBytes) return _tooLarge(response);
+      chunks.add(bytes);
+      length = bytes.length;
     } else {
       // Never follow a symlink in a page-supplied path, including a link
       // masquerading as a directory partway down the tree.
@@ -270,17 +288,33 @@ class SftpHtmlPreviewServer {
       if (!attrs.isFile || !_allowedType(mime)) {
         return _missing(response);
       }
-      if ((attrs.size ?? 0) > _maxBytes) return _tooLarge(response);
+      final limit = target == _document && mime == 'text/html'
+          ? _maxDocumentBytes
+          : _maxBytes;
+      if ((attrs.size ?? 0) > limit) return _tooLarge(response);
+      if (!_reserveSpace(response, attrs.size ?? 0)) return;
       final file = await _sftp.open(target);
       try {
         if (cancelled()) return;
-        bytes = await file.readBytes(length: _maxBytes + 1);
+        // Validate the entire response before exposing any executable
+        // content. Sizes may be absent or stale. Keep the original chunks
+        // so a large gallery needs no second contiguous copy.
+        await for (final chunk in file.read(
+          length: limit + 1,
+          maxPendingRequests: 16,
+        )) {
+          if (cancelled()) return;
+          length += chunk.length;
+          if (length > limit) break;
+          if (!_reserveSpace(response, length)) return;
+          chunks.add(chunk);
+        }
       } finally {
         await file.close();
       }
+      if (cancelled()) return;
+      if (length > limit) return _tooLarge(response);
     }
-    if (cancelled()) return;
-    if (bytes.length > _maxBytes) return _tooLarge(response);
     // Module and font loads from an opaque sandbox require CORS. Only
     // authorize those resource destinations, never a script's fetch/XHR.
     final destination = request.headers.value('Sec-Fetch-Dest');
@@ -291,20 +325,39 @@ class SftpHtmlPreviewServer {
                 mime.startsWith('font/')))) {
       response.headers.set('Access-Control-Allow-Origin', 'null');
     }
-    final body = switch (mime) {
-      'text/html' => _rootedLinks(bytes, _htmlRoots),
-      'text/css' => _rootedLinks(bytes, _cssRoots),
-      _ => bytes,
+    // Only editor text was encoded here. Saved pages can declare their
+    // own encoding, which an HTTP charset would override.
+    response.headers.contentType = isDraft
+        ? ContentType.html
+        : ContentType.parse(mime!);
+    // Never decode or build a DOM for a large standalone document. Its
+    // relative URLs still resolve normally, and rooted requests still
+    // require a referring URL with the preview token.
+    final roots = switch (mime) {
+      'text/html' => _htmlRoots,
+      'text/css' => _cssRoots,
+      _ => null,
     };
-    if (body.length > _maxBytes) return _tooLarge(response);
-    response
-      // Only editor text was encoded here. Saved HTML and CSS can declare
-      // their own encoding, which an HTTP charset would override.
-      ..headers.contentType = isDraft
-          ? ContentType.html
-          : ContentType.parse(mime!)
-      ..contentLength = body.length
-      ..add(body);
+    if (length <= _maxBytes && roots != null) {
+      final bytes = BytesBuilder(copy: false);
+      chunks.forEach(bytes.add);
+      final body = _rootedLinks(bytes.takeBytes(), roots);
+      response
+        ..contentLength = body.length
+        ..add(body);
+    } else {
+      response.contentLength = length;
+      chunks.forEach(response.add);
+    }
+  }
+
+  // A page can request itself repeatedly. Let only one request per SFTP
+  // client exceed the normal resource budget, including across previews.
+  bool _reserveSpace(HttpResponse response, int size) {
+    if (size <= _maxBytes) return true;
+    if (identical(_largeDocument[_sftp] ??= response, response)) return true;
+    response.statusCode = HttpStatus.serviceUnavailable;
+    return false;
   }
 
   // Sandboxed documents can omit the referrer needed for a root-relative
