@@ -12,8 +12,11 @@ import '../../domain/services/remote_file_service.dart';
 import '../widgets/syntax_highlight_language.dart';
 import 'remote_markdown_targets.dart';
 
-/// Largest file the SFTP browser will preview inline.
+/// Size limit for image previews and individual HTML preview resources.
 const maxSftpPreviewBytes = 10 * 1024 * 1024;
+
+/// Only the selected, saved HTML page can exceed the normal resource limit.
+const maxSftpHtmlPreviewBytes = 32 * 1024 * 1024;
 
 /// Maximum remote video size cached for inline preview playback.
 const maxRemoteVideoPreviewBytes = 100 * 1024 * 1024;

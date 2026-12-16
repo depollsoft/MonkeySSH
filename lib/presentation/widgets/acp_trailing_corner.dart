@@ -29,6 +29,7 @@ class AcpTrailingCorner extends MultiChildRenderObjectWidget {
     Widget? corner,
     Widget? actions,
     this.reserveTapArea = false,
+    this.shrinkWrap = false,
     super.key,
   }) : assert(actions == null || corner != null),
        super(children: [child, ?corner, if (corner != null) ?actions]);
@@ -38,12 +39,17 @@ class AcpTrailingCorner extends MultiChildRenderObjectWidget {
   /// that draws a border around it, such as a bubble.
   final bool reserveTapArea;
 
+  /// Fits a standalone message and its timestamp inside the available width.
+  /// Segments of a longer message need the same width as one another.
+  final bool shrinkWrap;
+
   @override
   RenderAcpTrailingCorner createRenderObject(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     return RenderAcpTrailingCorner(
       textDirection: Directionality.of(context),
       reserveTapArea: reserveTapArea,
+      shrinkWrap: shrinkWrap,
       popoverColor: scheme.surfaceContainerHigh,
       popoverBorderColor: scheme.outlineVariant,
     );
@@ -58,6 +64,7 @@ class AcpTrailingCorner extends MultiChildRenderObjectWidget {
     renderObject
       ..textDirection = Directionality.of(context)
       ..reserveTapArea = reserveTapArea
+      ..shrinkWrap = shrinkWrap
       ..popoverColor = scheme.surfaceContainerHigh
       ..popoverBorderColor = scheme.outlineVariant;
   }
@@ -78,10 +85,12 @@ class RenderAcpTrailingCorner extends RenderBox
   RenderAcpTrailingCorner({
     required TextDirection textDirection,
     bool reserveTapArea = false,
+    bool shrinkWrap = false,
     Color popoverColor = const Color(0xFFFFFFFF),
     Color popoverBorderColor = const Color(0x1F000000),
   }) : _textDirection = textDirection,
        _reserveTapArea = reserveTapArea,
+       _shrinkWrap = shrinkWrap,
        _popoverColor = popoverColor,
        _popoverBorderColor = popoverBorderColor;
 
@@ -134,6 +143,16 @@ class RenderAcpTrailingCorner extends RenderBox
   set reserveTapArea(bool value) {
     if (value == _reserveTapArea) return;
     _reserveTapArea = value;
+    markNeedsLayout();
+  }
+
+  bool _shrinkWrap;
+
+  /// Whether to fit the content and corner instead of filling the row.
+  bool get shrinkWrap => _shrinkWrap;
+  set shrinkWrap(bool value) {
+    if (value == _shrinkWrap) return;
+    _shrinkWrap = value;
     markNeedsLayout();
   }
 
@@ -243,11 +262,7 @@ class RenderAcpTrailingCorner extends RenderBox
       BoxConstraints(maxWidth: constraints.maxWidth),
       parentUsesSize: true,
     );
-    final width = constraints.hasBoundedWidth
-        ? constraints.maxWidth
-        : math.max(content.size.width, corner.size.width);
     final rtl = _textDirection == TextDirection.rtl;
-    final x = rtl ? 0.0 : width - corner.size.width;
     // Reading the geometry of the child's descendants is outside the usual
     // parent-reads-child rule, which a layout callback permits. Any
     // descendant that changes size relays this out, since every box between
@@ -260,6 +275,23 @@ class RenderAcpTrailingCorner extends RenderBox
         visible = _visibleRect(corner);
       });
     }
+    var width = constraints.hasBoundedWidth
+        ? constraints.maxWidth
+        : math.max(content.size.width, corner.size.width);
+    if (_shrinkWrap) {
+      // Leave room beside the timestamp for Copy and Fork even while closed.
+      // An attachment below the last line already gives the time its own row.
+      const actionsWidth = 2 * 32.0;
+      final line = geometry?.line;
+      final beforeCorner =
+          line != null && line.bottom >= content.size.height - bottomSlack
+          ? math.max(actionsWidth, line.end.ceilToDouble() + gap)
+          : actionsWidth;
+      width = constraints.constrainWidth(
+        math.max(content.size.width, beforeCorner + corner.size.width),
+      );
+    }
+    final x = rtl ? 0.0 : width - corner.size.width;
     final shared = _sharedLineTop(geometry, content.size, x, visible);
     final y = shared ?? content.size.height;
     _sharesLastLine = shared != null;

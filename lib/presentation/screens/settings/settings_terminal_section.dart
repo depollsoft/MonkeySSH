@@ -11,6 +11,7 @@ import '../../../domain/services/ssh_service.dart';
 import '../../shortcuts/app_shortcuts.dart';
 import '../../widgets/keyboard_shortcuts_sheet.dart';
 import 'settings_components.dart';
+import 'settings_selection.dart';
 
 /// Terminal & Input category body: session behavior, links, clipboard sharing,
 /// keyboard controls, and Android background reliability.
@@ -32,7 +33,7 @@ class TerminalSettingsBody extends ConsumerWidget {
     final hasShortcutScheme =
         appShortcutSchemeFor(defaultTargetPlatform) != null;
 
-    return ListView(
+    return SettingsDetailList(
       padding: const EdgeInsets.fromLTRB(16, 4, 16, 32),
       children: [
         const SettingsSectionHeader(title: 'session', topPadding: 12),
@@ -45,7 +46,7 @@ class TerminalSettingsBody extends ConsumerWidget {
               subtitle: 'Hold a wake lock while a terminal is active',
               setEnabled: (notifier, {required enabled}) =>
                   notifier.setEnabled(enabled: enabled),
-            ),
+            ).forSetting(SettingsControl.keepAwake),
             SettingsSwitchRow(
               provider: confirmMuxWindowCloseNotifierProvider,
               icon: Icons.warning_amber_rounded,
@@ -53,7 +54,7 @@ class TerminalSettingsBody extends ConsumerWidget {
               subtitle: 'Ask before closing a tmux or MonkeyMux window',
               setEnabled: (notifier, {required enabled}) =>
                   notifier.setEnabled(enabled: enabled),
-            ),
+            ).forSetting(SettingsControl.confirmClose),
             SettingsSwitchRow(
               provider: shellCompletionsNotifierProvider,
               icon: Icons.auto_awesome_motion_outlined,
@@ -61,9 +62,11 @@ class TerminalSettingsBody extends ConsumerWidget {
               subtitle: 'Suggest commands and paths while typing at a prompt',
               setEnabled: (notifier, {required enabled}) =>
                   notifier.setEnabled(enabled: enabled),
-            ),
+            ).forSetting(SettingsControl.shellCompletions),
             if (BackgroundSshService.supportsBatteryOptimizationControls)
-              const _AndroidBatteryOptimizationTile(),
+              const _AndroidBatteryOptimizationTile().forSetting(
+                SettingsControl.battery,
+              ),
           ],
         ),
         const SettingsSectionHeader(title: 'links'),
@@ -89,7 +92,7 @@ class TerminalSettingsBody extends ConsumerWidget {
                     .read(terminalPathLinksNotifierProvider.notifier)
                     .setEnabled(enabled: value),
               ),
-            ),
+            ).forSetting(SettingsControl.paths),
             SwitchListTile(
               contentPadding: const EdgeInsetsDirectional.only(
                 start: 28,
@@ -118,7 +121,7 @@ class TerminalSettingsBody extends ConsumerWidget {
                           .setEnabled(enabled: value),
                     )
                   : null,
-            ),
+            ).forSetting(SettingsControl.underlinePaths),
             if (isPortForwardBrowserSupported())
               SettingsSwitchRow(
                 provider: sftpPreviewHtmlByDefaultNotifierProvider,
@@ -127,7 +130,7 @@ class TerminalSettingsBody extends ConsumerWidget {
                 subtitle: 'Open SFTP HTML files in the browser with local JavaScript enabled',
                 setEnabled: (notifier, {required enabled}) =>
                     notifier.setEnabled(enabled: enabled),
-              ),
+              ).forSetting(SettingsControl.htmlPreview),
             SettingsSwitchRow(
               provider: portForwardBrowserLinksNotifierProvider,
               icon: Icons.open_in_browser_outlined,
@@ -136,7 +139,7 @@ class TerminalSettingsBody extends ConsumerWidget {
                   'Keep SSH alive in-app; turn off to use the system browser',
               setEnabled: (notifier, {required enabled}) =>
                   notifier.setEnabled(enabled: enabled),
-            ),
+            ).forSetting(SettingsControl.openLinks),
           ],
         ),
         const SettingsSectionHeader(title: 'clipboard (osc 52)'),
@@ -171,7 +174,7 @@ class TerminalSettingsBody extends ConsumerWidget {
                           value && sharedClipboardLocalRead,
                     );
               },
-            ),
+            ).forSetting(SettingsControl.copyClipboard),
             SwitchListTile(
               contentPadding: const EdgeInsetsDirectional.only(
                 start: 28,
@@ -211,7 +214,7 @@ class TerminalSettingsBody extends ConsumerWidget {
                           );
                     }
                   : null,
-            ),
+            ).forSetting(SettingsControl.readClipboard),
           ],
         ),
         const SettingsSectionHeader(title: 'keyboard'),
@@ -225,8 +228,11 @@ class TerminalSettingsBody extends ConsumerWidget {
                   'Show keyboard on terminal tap; otherwise use the toolbar',
               setEnabled: (notifier, {required enabled}) =>
                   notifier.setEnabled(enabled: enabled),
-            ),
-            if (hasShortcutScheme) const KeyboardShortcutsSettingsTile(),
+            ).forSetting(SettingsControl.tapKeyboard),
+            if (hasShortcutScheme)
+              const KeyboardShortcutsSettingsTile().forSetting(
+                SettingsControl.shortcuts,
+              ),
           ],
         ),
       ],

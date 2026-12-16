@@ -691,10 +691,12 @@ void registerPresentationScreensRemoteTextEditorConflictTests() {
     });
 
     group('readableDestructiveColor', () {
-      test('darkens the light theme red until it reads on the dialog', () {
-        final scheme = FluttyTheme.light.colorScheme;
+      test('darkens a pale theme red until it reads on the dialog', () {
+        // Exercise a custom pale red. The app theme is already readable.
+        final scheme = FluttyTheme.light.colorScheme.copyWith(
+          error: const Color(0xFFFF4757),
+        );
         final background = FluttyTheme.light.dialogTheme.backgroundColor!;
-        // The theme red alone is too pale on a white dialog.
         expect(contrastRatio(scheme.error, background), lessThan(4.5));
 
         final color = readableDestructiveColor(scheme, background);

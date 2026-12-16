@@ -258,7 +258,10 @@ double resolveFloatingChatBottomSafeInset(
       platform == TargetPlatform.android &&
       (gestureInsets.left > 0 || gestureInsets.right > 0) &&
       fullBottom <= _kFloatingGestureBarMaxInset;
-  if (!isIosHomeIndicator && !isAndroidGestureBar) {
+  // Android tablets can put the gesture pill above the phone's 16 dp
+  // clearance. Respect the reported inset there, including during IME motion.
+  if (!isIosHomeIndicator &&
+      (!isAndroidGestureBar || mediaQuery.size.shortestSide >= 600)) {
     return safeBottom;
   }
 
@@ -458,8 +461,10 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       id == _selectedRequest ? _requestAnchor : null;
 
   final AcpTranscriptSearchController _search = AcpTranscriptSearchController();
+  MenuController? _permissionMenu;
   var _composerFocused = false;
   Timer? _previewPublishTimer;
+  (int?, AcpSessionKey)? _previewTarget;
   AcpSessionState? _pendingPreviewSession;
   List<ui.AcpTimelineEntry>? _pendingPreviewEntries;
   AcpStatusDisplay? _pendingPreviewActivity;
@@ -1014,6 +1019,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   void _attachChatActions(AcpChatActionsController? actions) => actions?.attach(
     this,
     openSearch: _openSearch,
+    dismissOverlay: _dismissChatOverlay,
     openTasks: _openTasks,
     exportTranscript: () => unawaited(_exportTranscript()),
     resumeSession: () => unawaited(_resumeStoredSession()),
@@ -1273,35 +1279,58 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     _pendingPreviewSession = session;
     _pendingPreviewEntries = entries;
     _pendingPreviewActivity = activity;
-    _previewPublishTimer ??= Timer(const Duration(milliseconds: 250), () {
+    // Focus changes clear the connection's copy. Republish even when the
+    // provisional chat and its named successor have identical content.
+    final target = (widget.connectionId, _key);
+    if (_previewTarget != target) {
+      _previewTarget = target;
+      _lastPublishedPreview = null;
+      _lastPublishedNativePreview = null;
+      _previewPublishTimer?.cancel();
       _previewPublishTimer = null;
-      final nextSession = _pendingPreviewSession;
-      final nextEntries = _pendingPreviewEntries;
-      final nextActivity = _pendingPreviewActivity;
-      _pendingPreviewSession = null;
-      _pendingPreviewEntries = null;
-      _pendingPreviewActivity = null;
-      if (!mounted ||
-          nextSession == null ||
-          nextEntries == null ||
-          nextActivity == null) {
-        return;
+      // A quick Back can dispose the chat before a 250 ms timer fires.
+      // Publish the first frame outside build, then throttle streaming.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _previewTarget == target) _publishPendingPreview();
+      });
+      return;
+    }
+    _previewPublishTimer ??= Timer(
+      const Duration(milliseconds: 250),
+      _publishPendingPreview,
+    );
+  }
+
+  void _publishPendingPreview() {
+    _previewPublishTimer?.cancel();
+    _previewPublishTimer = null;
+    final nextSession = _pendingPreviewSession;
+    final nextEntries = _pendingPreviewEntries;
+    final nextActivity = _pendingPreviewActivity;
+    _pendingPreviewSession = null;
+    _pendingPreviewEntries = null;
+    _pendingPreviewActivity = null;
+    if (!mounted ||
+        nextSession == null ||
+        nextSession.key != _key ||
+        nextEntries == null ||
+        nextActivity == null) {
+      return;
+    }
+    if (widget.onPreviewChanged != null) {
+      final nextText = _timelineMapperCache.preview(nextSession);
+      if (nextText != _lastPublishedPreview) {
+        _lastPublishedPreview = nextText;
+        widget.onPreviewChanged?.call(_key, nextText);
       }
-      if (widget.onPreviewChanged != null) {
-        final nextText = _timelineMapperCache.preview(nextSession);
-        if (nextText != _lastPublishedPreview) {
-          _lastPublishedPreview = nextText;
-          widget.onPreviewChanged?.call(_key, nextText);
-        }
+    }
+    if (widget.onNativePreviewChanged != null) {
+      final nextNative = _buildNativePreview(nextEntries, nextActivity);
+      if (nextNative != _lastPublishedNativePreview) {
+        _lastPublishedNativePreview = nextNative;
+        widget.onNativePreviewChanged?.call(_key, nextNative);
       }
-      if (widget.onNativePreviewChanged != null) {
-        final nextNative = _buildNativePreview(nextEntries, nextActivity);
-        if (nextNative != _lastPublishedNativePreview) {
-          _lastPublishedNativePreview = nextNative;
-          widget.onNativePreviewChanged?.call(_key, nextNative);
-        }
-      }
-    });
+    }
   }
 
   AcpAttachmentUploader? _buildUploader() {
@@ -2422,24 +2451,38 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         ? share?.onAgentExit
         : null;
     if (_leaveSharedChat == null) previousExit?.call();
-    // Android's back closes the find bar first, as find in page does. Apple
-    // platforms keep their back swipe; the bar has its own close button.
+    // All scopes receive a vetoed Back. Let the terminal dispatch it once
+    // when it owns the route, so it cannot also collapse the window picker.
     return PopScope(
       canPop:
           !(_search.isOpen && defaultTargetPlatform == TargetPlatform.android),
       onPopInvokedWithResult: (didPop, _) {
-        if (didPop &&
-            share != null &&
-            share.destination?.matches(_key) == true) {
-          share.finish();
+        if (didPop) {
+          if (share != null && share.destination?.matches(_key) == true) {
+            share.finish();
+          }
+        } else if (widget.chatActions?.parentHandlesBack != true) {
+          _dismissChatOverlay();
         }
-        if (!didPop && _search.isOpen) _search.close();
       },
       child: conversation,
     );
   }
 
-  AcpNativePreviewSnapshot? _buildNativePreview(
+  bool _dismissChatOverlay() {
+    final menu = _permissionMenu;
+    if (menu != null && menu.isOpen) {
+      menu.close();
+      return true;
+    }
+    if (_search.isOpen && defaultTargetPlatform == TargetPlatform.android) {
+      _search.close();
+      return true;
+    }
+    return false;
+  }
+
+  AcpNativePreviewSnapshot _buildNativePreview(
     List<ui.AcpTimelineEntry> entries,
     AcpStatusDisplay activity,
   ) {
@@ -2517,7 +2560,20 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       }
       if (lines.length >= 6) break;
     }
-    if (lines.isEmpty && activity.isReady) return null;
+    // An empty chat is still the selected window. Never substitute another
+    // conversation's output or the terminal that is paused underneath.
+    if (lines.isEmpty) {
+      add(
+        AcpNativePreviewLine(
+          kind: AcpNativePreviewKind.status,
+          text:
+              activity.label == 'ready' &&
+                  entries.every((entry) => entry is ui.AcpUsageEntry)
+              ? 'No messages yet'
+              : activity.label,
+        ),
+      );
+    }
     return AcpNativePreviewSnapshot(
       lines: lines,
       progressFraction: activity.progressFraction,
@@ -3079,6 +3135,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
     final canTapTitle = !widget.embedded && !isWide;
+    final scaler = MediaQuery.textScalerOf(context);
+    final titleHeight = scaler.scale(15) * 1.3;
+    final subtitleHeight = scaler.scale(12) * 1.3;
     final statusColor = acpStatusColor(
       colorScheme,
       activity.isReady && !activity.needsInput
@@ -3088,6 +3147,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     );
     return AppBar(
       automaticallyImplyLeading: showBack,
+      toolbarHeight: math.max(
+        kToolbarHeight,
+        titleHeight + subtitleHeight + 14,
+      ),
+      leadingWidth: showBack ? 48 : null,
       titleSpacing: 0,
       title: Tooltip(
         message: canTapTitle ? 'Switch agent session' : '',
@@ -3097,7 +3161,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
               : null,
           child: Padding(
             padding: const EdgeInsets.symmetric(
-              horizontal: FluttyTheme.spacingSm,
+              horizontal: 4,
               vertical: FluttyTheme.spacingXs,
             ),
             child: Row(
@@ -3110,40 +3174,66 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                     children: [
                       Text(
                         acpSessionDisplayTitle(session),
-                        style: FluttyTheme.displayMono(fontSize: 16),
+                        style: FluttyTheme.displayMono(
+                          fontSize: 15,
+                          color: colorScheme.onSurface,
+                        ).copyWith(height: 1.3),
+                        maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                       ),
                       LayoutBuilder(
                         builder: (context, subtitleConstraints) {
-                          final maxWidth = subtitleConstraints.maxWidth;
+                          final style = FluttyTheme.monoStyle.copyWith(
+                            height: 1.3,
+                            fontSize: 12,
+                            color: colorScheme.onSurfaceVariant,
+                          );
+                          final status = style.copyWith(
+                            color: statusColor,
+                            fontWeight: activity.isReady
+                                ? FontWeight.w400
+                                : FontWeight.w600,
+                          );
+                          // Drop whole context segments before shortening the
+                          // activity. Never put an ellipsis against the status.
+                          final prefix = '${session.providerLabel} · ';
+                          final full =
+                              '$prefix${acpCwdSummary(session.cwd)} · ';
+                          bool fits(String text) {
+                            final painter = TextPainter(
+                              text: TextSpan(
+                                style: style,
+                                children: [
+                                  TextSpan(text: text),
+                                  TextSpan(text: activity.label, style: status),
+                                ],
+                              ),
+                              textScaler: scaler,
+                              textDirection: Directionality.of(context),
+                              maxLines: 1,
+                            )..layout();
+                            final fits =
+                                painter.width <= subtitleConstraints.maxWidth;
+                            painter.dispose();
+                            return fits;
+                          }
+
+                          final contextLabel = fits(full)
+                              ? full
+                              : fits(prefix)
+                              ? prefix
+                              : null;
                           return Row(
                             mainAxisSize: MainAxisSize.min,
                             children: [
+                              if (contextLabel != null)
+                                Text(contextLabel, style: style, maxLines: 1),
                               Flexible(
                                 child: Text(
-                                  '${session.providerLabel} · '
-                                  '${acpCwdSummary(session.cwd)} · ',
-                                  style: FluttyTheme.monoStyle.copyWith(
-                                    color: colorScheme.onSurfaceVariant,
-                                    fontSize: 12,
-                                  ),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                ),
-                              ),
-                              ConstrainedBox(
-                                constraints: BoxConstraints(maxWidth: maxWidth),
-                                child: Text(
                                   activity.label,
+                                  style: status,
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
-                                  style: FluttyTheme.monoStyle.copyWith(
-                                    color: statusColor,
-                                    fontSize: 12,
-                                    fontWeight: activity.isReady
-                                        ? FontWeight.w400
-                                        : FontWeight.w600,
-                                  ),
                                 ),
                               ),
                             ],
@@ -3447,16 +3537,14 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       // would sit over the newest match.
       if (_showJumpToLatest && !_search.isOpen)
         Positioned(
-          right: FluttyTheme.spacingMd + gutter,
+          right: gutter + kAcpMessageThreadPadding.right,
           bottom: bottomInset + FluttyTheme.spacingMd,
-          child: SizedBox.square(
-            dimension: 44,
-            child: FloatingActionButton.small(
-              heroTag: 'acp-jump-latest',
-              tooltip: 'Jump to latest',
-              onPressed: _jumpToLatest,
-              child: const Icon(Icons.arrow_downward),
-            ),
+          child: FloatingActionButton.small(
+            heroTag: 'acp-jump-latest',
+            tooltip: 'Jump to latest',
+            materialTapTargetSize: MaterialTapTargetSize.padded,
+            onPressed: _jumpToLatest,
+            child: const Icon(Icons.arrow_downward),
           ),
         ),
     ],
@@ -3663,11 +3751,15 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                       _timelineMapperCache.map(session),
                       _inlineTerminals.sessionsFor(_key),
                     );
-              final agents = acpSessionSubagents(session, entries);
               final items = acpOngoingActivity(
                 session,
                 entries,
                 manager.runningTerminals(session.key),
+              );
+              final agents = acpOngoingSubagents(
+                session,
+                entries,
+                items: items,
               );
               final board = acpTaskBoard(session, entries);
               final turnActive =
@@ -3743,12 +3835,12 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     final hostedInBottomBar =
         widget.hostsActivityInBottomBar && widget.chatActions != null;
     Widget buildBar() {
-      final agents = acpSessionSubagents(session, entries);
       final items = acpOngoingActivity(
         session,
         entries,
         manager.runningTerminals(session.key),
       );
+      final agents = acpOngoingSubagents(session, entries, items: items);
       final board = acpTaskBoard(session, entries);
       final turnActive =
           session.promptStatus != AcpPromptStatus.idle || session.hasActiveWork;
@@ -4002,6 +4094,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
             _elicitationSurface(session, toolTitles),
             AcpPermissionSurface(
               prompts: prompts,
+              onMenuOpened: (menu) => _permissionMenu = menu,
               anchorKey: _activityRequestKey,
             ),
           ],

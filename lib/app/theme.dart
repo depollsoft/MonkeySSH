@@ -16,7 +16,7 @@ abstract final class FluttyTheme {
   static const _cardDark = Color(0xFF1C1C26);
   static const _borderDark = Color(0xFF2A2A3A);
   static const _textPrimary = Color(0xFFF0F0F5);
-  static const _textSecondary = Color(0xFF8A8A9A);
+  static const _textSecondary = Color(0xFFA3A3B3);
   static const _errorColor = Color(0xFFFF4757);
   static const _warningColor = Color(0xFFFFBE00);
 
@@ -131,7 +131,7 @@ abstract final class FluttyTheme {
     final textPrimary =
         terminalTheme?.foreground ?? (isDark ? _textPrimary : Colors.black87);
     final rawTextSecondary = terminalTheme == null
-        ? (isDark ? _textSecondary : Colors.black54)
+        ? (isDark ? _textSecondary : const Color(0xFF5D6170))
         : _blend(background, textPrimary, isDark ? 0.62 : 0.84);
     final surface =
         terminalTheme?.background ?? (isDark ? _surfaceDark : _surfaceLight);
@@ -147,7 +147,11 @@ abstract final class FluttyTheme {
     final primarySoft = terminalTheme == null
         ? _accentTealSoft
         : _blend(background, primary, isDark ? 0.55 : 0.28);
-    final error = terminalTheme?.red ?? _errorColor;
+    // Error is also used directly as text on forms and in menus.
+    final error = legibleColor(
+      terminalTheme?.red ?? _errorColor,
+      background: isDark ? card : background,
+    );
     final warning = terminalTheme?.yellow ?? _warningColor;
     final inputFill = terminalTheme == null
         ? (isDark ? _cardDark : Colors.grey.shade50)
@@ -166,9 +170,7 @@ abstract final class FluttyTheme {
     final onTertiary = terminalTheme == null
         ? Colors.black
         : _readableTextColor(warning);
-    final onError = terminalTheme == null
-        ? Colors.white
-        : _readableTextColor(error);
+    final onError = _readableTextColor(error);
 
     // Chips, badges, bars and the composer sit on this tone. Unset, the
     // container roles fall back to `surface`, which in light themes is the
@@ -195,16 +197,35 @@ abstract final class FluttyTheme {
     );
     final onSelectedChip = _readableTextColor(primarySoft);
 
+    // Keep a tint distinct from a solid action. Resolving these pairs once
+    // here keeps labels readable even with a light ANSI accent on a dark
+    // terminal, and avoids repeated compositing in scrolling window lists.
+    Color tint(Color accent) =>
+        Color.alphaBlend(accent.withAlpha(isDark ? 34 : 24), card);
+    Color label(Color accent, Color fill) => legibleColor(
+      isDark ? Color.lerp(accent, textPrimary, .24)! : accent,
+      background: fill,
+    );
+    final selected = tint(primary);
+    final caution = tint(warning);
+    final alert = tint(error);
+
     final colorScheme = ColorScheme(
       brightness: brightness,
       primary: primary,
       onPrimary: onPrimary,
+      primaryContainer: selected,
+      onPrimaryContainer: label(primary, selected),
       secondary: card,
       onSecondary: textPrimary,
       tertiary: warning,
       onTertiary: onTertiary,
+      tertiaryContainer: caution,
+      onTertiaryContainer: label(warning, caution),
       error: error,
       onError: onError,
+      errorContainer: alert,
+      onErrorContainer: label(error, alert),
       surface: surface,
       onSurface: textPrimary,
       onSurfaceVariant: textSecondary,
@@ -217,7 +238,7 @@ abstract final class FluttyTheme {
       outlineVariant: border.withAlpha(isDark ? 128 : 180),
     );
 
-    // Use JetBrains Mono for that terminal feel, Inter for UI
+    // Inter for prose and controls, JetBrains Mono for titles and machine output.
     final baseTextTheme = isDark
         ? ThemeData.dark().textTheme
         : ThemeData.light().textTheme;
@@ -272,7 +293,7 @@ abstract final class FluttyTheme {
         color: textPrimary,
       ),
     );
-    final navigationIndicator = colorScheme.primary.withAlpha(isDark ? 35 : 30);
+    final navigationIndicator = colorScheme.primary.withAlpha(isDark ? 38 : 30);
 
     return ThemeData(
       useMaterial3: true,
@@ -282,7 +303,7 @@ abstract final class FluttyTheme {
       scaffoldBackgroundColor: background,
       pageTransitionsTheme: _buildPageTransitionsTheme(background),
 
-      // App bar with subtle blur effect vibe
+      // App bar
       appBarTheme: AppBarTheme(
         backgroundColor: background,
         foregroundColor: textPrimary,
@@ -297,7 +318,7 @@ abstract final class FluttyTheme {
         ),
       ),
 
-      // Cards with subtle glow on dark theme
+      // Grouped surfaces
       cardTheme: CardThemeData(
         color: card,
         elevation: isDark ? 0 : 1,
@@ -309,15 +330,15 @@ abstract final class FluttyTheme {
         margin: EdgeInsets.zero,
       ),
 
-      // Glowing FAB
+      // Primary floating action
       floatingActionButtonTheme: FloatingActionButtonThemeData(
         backgroundColor: colorScheme.primary,
         foregroundColor: colorScheme.onPrimary,
-        elevation: isDark ? 8 : 4,
+        elevation: isDark ? 0 : 2,
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
       ),
 
-      // Modern input fields
+      // Inputs
       inputDecorationTheme: InputDecorationTheme(
         filled: true,
         fillColor: inputFill,
@@ -342,12 +363,18 @@ abstract final class FluttyTheme {
           horizontal: 16,
           vertical: 16,
         ),
-        labelStyle: TextStyle(color: textSecondary),
-        hintStyle: TextStyle(color: textSecondary),
+        labelStyle: _inter(color: textSecondary),
+        floatingLabelStyle: _inter(
+          color: textPrimary,
+          fontWeight: FontWeight.w600,
+        ),
+        hintStyle: _inter(color: textSecondary),
+        helperStyle: _inter(color: textSecondary, fontSize: 12),
+        errorStyle: _inter(color: error, fontSize: 12),
         prefixIconColor: textSecondary,
       ),
 
-      // Buttons with glow
+      // Buttons
       filledButtonTheme: FilledButtonThemeData(
         style: FilledButton.styleFrom(
           backgroundColor: colorScheme.primary,
@@ -365,8 +392,7 @@ abstract final class FluttyTheme {
         style: ElevatedButton.styleFrom(
           backgroundColor: colorScheme.primary,
           foregroundColor: colorScheme.onPrimary,
-          elevation: isDark ? 4 : 2,
-          shadowColor: isDark ? primary.withAlpha(80) : Colors.black26,
+          elevation: isDark ? 0 : 2,
           padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(12),
@@ -484,9 +510,9 @@ abstract final class FluttyTheme {
 
       // Tab bar
       tabBarTheme: TabBarThemeData(
-        labelColor: colorScheme.primary,
+        labelColor: primaryText,
         unselectedLabelColor: textSecondary,
-        indicatorColor: colorScheme.primary,
+        indicatorColor: primaryText,
         indicatorSize: TabBarIndicatorSize.label,
         labelStyle: _inter(fontSize: 14, fontWeight: FontWeight.w600),
         unselectedLabelStyle: _inter(fontSize: 14, fontWeight: FontWeight.w500),
@@ -530,6 +556,9 @@ abstract final class FluttyTheme {
       navigationBarTheme: NavigationBarThemeData(
         backgroundColor: surface,
         indicatorColor: navigationIndicator,
+        indicatorShape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(12),
+        ),
         labelTextStyle: WidgetStateProperty.resolveWith((states) {
           final selected = states.contains(WidgetState.selected);
           return _inter(
@@ -544,10 +573,10 @@ abstract final class FluttyTheme {
         iconTheme: WidgetStateProperty.resolveWith((states) {
           final selected = states.contains(WidgetState.selected);
           return IconThemeData(
-            size: 22,
+            size: 23,
             color: selected
                 ? legibleColor(
-                    colorScheme.primary,
+                    colorScheme.onPrimaryContainer,
                     background: Color.alphaBlend(navigationIndicator, surface),
                     minimumContrast: 3,
                   )
@@ -724,12 +753,35 @@ abstract final class FluttyTheme {
       ? Colors.white
       : Colors.black;
 
+  /// Quiet, readable row title. Section headings keep the display face.
+  static TextStyle itemTitle(
+    ThemeData theme, {
+    Color? background,
+    bool selected = false,
+    double fontSize = 14,
+  }) {
+    final scheme = theme.colorScheme;
+    final ink = selected
+        ? scheme.onSurface
+        : Color.lerp(scheme.onSurfaceVariant, scheme.onSurface, .68)!;
+    return (theme.textTheme.bodyMedium ?? const TextStyle()).copyWith(
+      fontSize: fontSize,
+      fontWeight: selected ? FontWeight.w500 : FontWeight.w400,
+      letterSpacing: 0,
+      height: 1.35,
+      color: legibleColor(
+        ink,
+        background: background ?? theme.scaffoldBackgroundColor,
+      ),
+    );
+  }
+
   /// Monospace text style for terminal/code content.
   static TextStyle get monoStyle =>
       _mono(fontSize: 13, fontWeight: FontWeight.w400);
 
   /// Monospace **display** text style: the brand/identity voice for screen
-  /// titles, host names, numerals, and status badges.
+  /// titles, numerals, and status badges.
   ///
   /// JetBrains Mono at title scale is the signature of the design system; use
   /// this where a surface announces what it is. Keep dense, explanatory body
