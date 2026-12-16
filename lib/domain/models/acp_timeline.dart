@@ -1474,6 +1474,16 @@ int approximateTimelineEntryBytes(AcpTimelineEntry entry) => switch (entry) {
   AcpToolCallEntry() => _approximateToolCallBytes(entry),
 };
 
+const _assistantOnlyAnnotations = AcpAnnotations(audience: ['assistant']);
+
+AcpAnnotations? _preservedRestrictedAnnotations(AcpAnnotations? annotations) {
+  final audience = annotations?.audience;
+  if (audience != null && audience.isNotEmpty && !audience.contains('user')) {
+    return _assistantOnlyAnnotations;
+  }
+  return null;
+}
+
 /// Truncates the text of [block] to at most [maxBytes] UTF-8 bytes, appending
 /// a safe marker. Embedded resources drop their oversized payload while
 /// keeping their URI and MIME metadata when that compact shell fits; other
@@ -1484,18 +1494,25 @@ AcpContentBlock _truncatedContentBlock(
   int maxBytes, {
   int? maxMetadataBytes,
 }) {
+  final preservedAnnotations = _preservedRestrictedAnnotations(
+    block.annotations,
+  );
   if (block is AcpTextContent) {
     final bytes = utf8.encode(block.text);
-    final minimal = AcpTextContent(block.text);
+    final minimal = AcpTextContent(
+      block.text,
+      annotations: preservedAnnotations,
+    );
     if (approximateContentBlockBytes(minimal) <= maxBytes) return minimal;
     final markerBytes = approximateContentBlockBytes(
-      const AcpTextContent(_truncationMarkerText),
+      AcpTextContent(_truncationMarkerText, annotations: preservedAnnotations),
     );
     var keep = math.min(bytes.length, math.max(0, maxBytes - markerBytes));
     while (true) {
       final truncated = AcpTextContent(
         utf8.decode(bytes.sublist(0, keep), allowMalformed: true) +
             _truncationMarkerText,
+        annotations: preservedAnnotations,
       );
       final excess = approximateContentBlockBytes(truncated) - maxBytes;
       if (excess <= 0 || keep == 0) return truncated;
@@ -1507,16 +1524,21 @@ AcpContentBlock _truncatedContentBlock(
       block,
       maxBytes,
       maxMetadataBytes: maxMetadataBytes ?? maxBytes,
+      annotations: preservedAnnotations,
     );
     if (compacted != null) return compacted;
   }
-  return const AcpTextContent('[content omitted to stay within memory limits]');
+  return AcpTextContent(
+    '[content omitted to stay within memory limits]',
+    annotations: preservedAnnotations,
+  );
 }
 
 AcpResourceContent? _compactedResourceContent(
   AcpResourceContent block,
   int maxBytes, {
   required int maxMetadataBytes,
+  AcpAnnotations? annotations,
 }) {
   final originalBytes = approximateContentBlockBytes(block);
   final resource = block.resource;
@@ -1527,6 +1549,7 @@ AcpResourceContent? _compactedResourceContent(
         blob: '',
         mimeType: resource.mimeType,
       ),
+      annotations: annotations,
     );
     final strippedBytes = approximateContentBlockBytes(stripped);
     if (strippedBytes < originalBytes && strippedBytes <= maxMetadataBytes) {
@@ -1541,6 +1564,7 @@ AcpResourceContent? _compactedResourceContent(
         text: '',
         mimeType: resource.mimeType,
       ),
+      annotations: annotations,
     );
     final emptyBytes = approximateContentBlockBytes(empty);
     if (emptyBytes > maxMetadataBytes) {
@@ -1553,6 +1577,7 @@ AcpResourceContent? _compactedResourceContent(
         text: _truncationMarkerText,
         mimeType: resource.mimeType,
       ),
+      annotations: annotations,
     );
     final markerOnlyBytes = approximateContentBlockBytes(markerOnly);
     var compacted = empty;
@@ -1567,6 +1592,7 @@ AcpResourceContent? _compactedResourceContent(
                 _truncationMarkerText,
             mimeType: resource.mimeType,
           ),
+          annotations: annotations,
         );
         final excess = approximateContentBlockBytes(candidate) - maxBytes;
         if (excess <= 0) {
@@ -1604,7 +1630,8 @@ _largestShrinkableNonTextBlock(
     // Leave already-compacted resource shells alone so their attachment chip
     // stays intact while remaining blocks are evaluated.
     if (block is AcpResourceContent &&
-        block.annotations == null &&
+        block.annotations ==
+            _preservedRestrictedAnnotations(block.annotations) &&
         block.meta.isEmpty &&
         block.extensions.isEmpty) {
       final resource = block.resource;

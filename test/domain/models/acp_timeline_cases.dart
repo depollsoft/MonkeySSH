@@ -1363,6 +1363,47 @@ void registerDomainModelsAcpTimelineTests() {
         expect(compacted.text, contains('truncated'));
       });
 
+      test('preserves assistant-only audience restriction when compacting resources', () {
+        final builder = AcpTimelineBuilder(
+          limits: const AcpTimelineLimits(
+            maxEntryBytes: 512,
+            maxTotalBytes: 8192,
+          ),
+        );
+        const assistantOnly = AcpAnnotations(audience: ['assistant']);
+        final hiddenText = AcpResourceContent(
+          resource: AcpTextResource(
+            uri: 'internal://context/secret.txt',
+            mimeType: 'text/plain',
+            text: 'internal context ' * 200,
+          ),
+          annotations: assistantOnly,
+        );
+        final hiddenBlob = AcpResourceContent(
+          resource: AcpBlobResource(
+            uri: 'internal://context/blob.bin',
+            mimeType: 'application/octet-stream',
+            blob: 'A' * 4096,
+          ),
+          annotations: assistantOnly,
+        );
+
+        final timeline =
+            (builder..appendLocalUserPrompt([
+                  const AcpTextContent('visible prompt'),
+                  hiddenText,
+                  hiddenBlob,
+                ]))
+                .snapshot();
+        final entry = timeline.entries.single as AcpMessageEntry;
+
+        expect(timeline.overflowed, isTrue);
+        expect(approximateTimelineEntryBytes(entry), lessThanOrEqualTo(512));
+        expect((entry.content[0] as AcpTextContent).text, 'visible prompt');
+        expect(entry.content[1].annotations?.audience, ['assistant']);
+        expect(entry.content[2].annotations?.audience, ['assistant']);
+      });
+
       test('omits over-budget audio in place without dropping prompt text', () {
         final builder = AcpTimelineBuilder(
           limits: const AcpTimelineLimits(
