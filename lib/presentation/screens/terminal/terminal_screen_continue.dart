@@ -242,6 +242,8 @@ extension _TerminalContinuation on _TerminalScreenState {
       }
       if (result is! AcpSessionLaunchStarted || result.key != key) return false;
     }
+    final lease = manager.liveSessionLease(key);
+    if (lease == null) return false;
     // A bridge can close or move while its history loads. Recheck the
     // original id, daemon and chat key without selecting the placeholder.
     if (!verified &&
@@ -249,14 +251,25 @@ extension _TerminalContinuation on _TerminalScreenState {
         await _findContinueWindow(target, session) == null) {
       return false;
     }
-    if (!_continuationCurrent ||
-        ref.read(lastSessionProvider) != target ||
-        manager.state.byKeyValue(key.value)?.isLive != true) {
-      return false;
-    }
-    _pendingInitialNativeAcpSessionKey = null;
-    _openNativeAcpSession(key, allowWithoutMux: target.window == null);
-    return _activeNativeAcpSessionKey == key;
+    _continuationChatLease = lease;
+    return _continuationCurrent &&
+        ref.read(lastSessionProvider) == target &&
+        _ownsChatLease(key);
+  }
+
+  bool _ownsChatLease(AcpSessionKey key) =>
+      _continuationChatLease != null &&
+      identical(
+        _continuationChatLease,
+        ref.read(acpSessionManagerProvider).liveSessionLease(key),
+      );
+
+  // Resume in the frame that will mount the chat. A failure after the last
+  // async theme read but before this frame must still leave the bookmark on Home.
+  Future<void> _waitForChatFrame() {
+    final frame = Completer<void>();
+    WidgetsBinding.instance.scheduleFrameCallback((_) => frame.complete());
+    return _continuationToken.guard(frame.future);
   }
 
   // Keep the connecting screen up through the actual window switch and
@@ -407,14 +420,33 @@ extension _TerminalContinuation on _TerminalScreenState {
         return;
       }
       _connectionId = session.connectionId;
-      if (!await _openShell(session) ||
-          !_continuationCurrent ||
+      final reusedTerminal = session.terminal != null;
+      if (!await _openShell(session) || !_continuationCurrent) return;
+      final chat = target.chat;
+      if (chat != null) {
+        if (!_ownsChatLease(chat)) return;
+        await _waitForChatFrame();
+      }
+      if (!_continuationCurrent ||
           _error != null ||
+          session.isClosing ||
+          sessions.getState(session.connectionId) !=
+              SshConnectionState.connected ||
           _shell == null ||
           !identical(_shell, session.resumableShell?.channel) ||
           !identical(session, _activeSession()) ||
           ref.read(lastSessionProvider) != target) {
         return;
+      }
+      if (chat != null) {
+        // A retryable error deliberately retains the bookmark. Only the
+        // attachment verified before theme restoration authorizes handoff.
+        if (!_ownsChatLease(chat)) return;
+        _pendingInitialNativeAcpSessionKey = null;
+        _openNativeAcpSession(chat, allowWithoutMux: target.window == null);
+        if (_activeNativeAcpSessionKey != chat) return;
+        _showOpenedShell(session, reusedTerminal: reusedTerminal);
+        unawaited(ref.read(acpSessionManagerProvider).selectSession(chat));
       }
       opened = true;
       _updateState(() => _continuationTarget = null);

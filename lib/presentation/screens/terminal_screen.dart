@@ -1076,6 +1076,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   late ContinueTarget? _continuationTarget = widget.continueTarget;
   late final _continuationToken = SshConnectionCancellationToken();
   bool _leaveContinueWhenVisible = false;
+  Object? _continuationChatLease;
   AcpSessionKey? _pendingInitialNativeAcpSessionKey;
   String? _pendingInitialNativeAcpBridgeId;
   String? _pendingInitialNativeAcpSessionRef;
@@ -4630,6 +4631,15 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           : 'open_new_restore_override',
     );
     if (!stillOwnsSession()) return false;
+    // A continued chat still has to prove it owns the same live attachment.
+    // Keep the connecting screen up and defer focus and background work.
+    if (_continuationTarget?.chat == null) {
+      _showOpenedShell(session, reusedTerminal: reusedTerminal);
+    }
+    return true;
+  }
+
+  void _showOpenedShell(SshSession session, {required bool reusedTerminal}) {
     // A fresh MonkeyMux shell and the active-window report arrive on
     // separate channels. Leave the connecting view in place until the bar
     // chooses the initial surface. Do not block forwarding or detection.
@@ -4665,7 +4675,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       _focusOpenedTerminal();
     }
     _scheduleAgentUpdateCheck(session, initialCheck: !reusedTerminal);
-    return true;
   }
 
   void _focusOpenedTerminal() {
@@ -12243,6 +12252,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         _host?.terminalFontFamily ??
         ref.watch(fontFamilyNotifierProvider) ??
         'monospace';
+    // Continue already attached this exact chat. A post-frame reconnect
+    // could replace it if the bridge drops between verification and mount.
+    // Later visits to the same key use the normal connection path.
+    final initialContinue =
+        widget.continueTarget?.chat == key &&
+        !_nativeAgentViewKeys.containsKey(key.value);
     return AgentChatScreen(
       connectionId: _connectionId,
       key: _nativeAgentViewKeys.putIfAbsent(key.value, GlobalKey.new),
@@ -12253,6 +12268,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       embedded: true,
       // A new session still being set up belongs to its launch.
       connectOnMount:
+          !initialContinue &&
           _nativeAcpReconnectOwnedKeyValue != key.value &&
           key.acpSessionId.isNotEmpty,
       composerFocusController: _nativeComposerFocusController,

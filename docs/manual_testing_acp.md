@@ -323,6 +323,11 @@ the concurrency choice must not stop an already running session.
    host. The navigator should show the chat attached again without a tap or
    a change to the selected window. Repeat after explicitly detaching the
    chat. This time it should stay detached.
+7. Reopen a MonkeyMux host whose selected chat has a long history. During
+   replay, briefly interrupt the connection and restore it. The chat and
+   window bar should keep showing `resuming` without flashing an empty
+   transcript or a reconnect warning. Once loaded, interrupt it again.
+   The transcript should stay visible with the reconnect status.
 
 ## Real-provider matrix
 

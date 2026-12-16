@@ -422,6 +422,7 @@ class FakeAcpSessionManager extends AcpSessionManager {
       <(AcpSessionKey, String)>[];
 
   void emit(AcpSessionManagerState state) {
+    _leases.removeWhere((key, _) => state.byKeyValue(key)?.isLive != true);
     _current = state;
     _emitter.add(state);
   }
@@ -432,6 +433,14 @@ class FakeAcpSessionManager extends AcpSessionManager {
 
   @override
   AcpSessionManagerState get state => _current;
+
+  final _leases = <String, Object>{};
+
+  @override
+  Object? liveSessionLease(AcpSessionKey key) =>
+      _current.byKeyValue(key.value)?.isLive == true
+      ? _leases.putIfAbsent(key.value, Object.new)
+      : null;
 
   @override
   AcpSessionKey resolveCurrentKey(AcpSessionKey key) =>

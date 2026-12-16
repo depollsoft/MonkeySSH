@@ -80,6 +80,23 @@ class _Sessions extends TestActiveSessionsNotifier {
   _Sessions(List<SshSession> sessions) : super(sessions: sessions);
 
   int attempts = 0;
+  int ordinaryConnects = 0;
+
+  @override
+  Future<SshConnectionResult> connect(
+    int hostId, {
+    bool forceNew = false,
+    bool useHostThemeOverrides = true,
+  }) async {
+    ordinaryConnects++;
+    final id = getConnectionsForHost(hostId).single;
+    return SshConnectionResult(
+      success: true,
+      connectionId: id,
+      reusedConnection: true,
+    );
+  }
+
   int hostCancellations = 0;
   int forwardingReleases = 0;
   final disconnected = <int>[];
@@ -1017,6 +1034,135 @@ void main() {
     },
   );
 
+  for (final loss in [
+    'during theme',
+    'same key reattached',
+    'before first frame',
+    'on first frame',
+    'after mount',
+  ]) {
+    testWidgets('Continue chat handoff ($loss)', (tester) async {
+      final reachesChat = loss == 'after mount' || loss == 'on first frame';
+      final selected = _chat();
+      await container.read(acpRecentSessionsServiceProvider).record(selected);
+      container
+          .read(lastSessionProvider.notifier)
+          .remember(host, first, chat: selected.key);
+      await tester.pump();
+      prepareRemoteChat(selected, latest: 'fork');
+      final theme = _DelayedTheme(settings);
+      container = makeContainer(cold: true, theme: theme);
+      final remote = _Terminal(host, 19, cold: true)
+        ..terminalThemeLightId = 'delayed'
+        ..terminalThemeDarkId = 'delayed';
+      sessions.nextConnection = remote;
+      await pumpHome(tester);
+      final bookmark = container.read(lastSessionProvider)!;
+      final saved = await settings.getString(SettingKeys.lastSession);
+      expect(saved, isNotNull);
+      await tester.tap(find.text(_title));
+      for (var i = 0; i < 12 && !theme.restoring; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      expect(theme.restoring, isTrue);
+      expect(manager.reconnects.single.acpSessionId, selected.acpSessionId);
+      expect(manager.reconnectUserInitiated, [true]);
+      expect(sessions.forwardingReleases, 0);
+      expect(remote.clipboardAccessSuspended, isTrue);
+      expect(find.byType(AgentChatScreen), findsNothing);
+
+      void failChat() {
+        manager.emit(
+          AcpSessionManagerState(
+            sessions: [
+              fakeAcpSession(
+                key: selected.key,
+                status: AcpConnectionStatus.failed,
+                error: const AcpSessionError(
+                  kind: AcpSessionErrorKind.transport,
+                  message: 'Connection interrupted',
+                  retryable: true,
+                ),
+              ),
+              fakeAcpSession(
+                key: fakeAcpKey(
+                  providerId: selected.providerId,
+                  bridgeId: selected.bridgeId,
+                  acpSessionId: 'fork',
+                ),
+              ),
+            ],
+          ),
+        );
+      }
+
+      if (loss == 'during theme') failChat();
+      if (loss == 'same key reattached') {
+        failChat();
+        manager.emit(
+          AcpSessionManagerState(sessions: [fakeAcpSession(key: selected.key)]),
+        );
+      }
+      theme.result.complete(null);
+      await tester.idle();
+      if (loss == 'before first frame') failChat();
+      if (loss == 'on first frame') {
+        // Run before any reconnect callback registered by the chat's initState.
+        tester.binding.addPostFrameCallback((_) {
+          final view = tester.widget<AgentChatScreen>(
+            find.byType(AgentChatScreen),
+          );
+          expect(view.connectOnMount, isFalse);
+          failChat();
+        });
+      }
+      for (var i = 0; i < 6; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+        if (!reachesChat) {
+          expect(find.byType(AgentChatScreen), findsNothing);
+          expect(find.byType(MonkeyTerminalView), findsNothing);
+        }
+      }
+      expect(manager.reconnects, hasLength(1));
+      expect(sessions.ordinaryConnects, 0);
+      expect(manager.starts, isEmpty);
+      expect(manager.sentPrompts, isEmpty);
+      expect(sessions.attempts, 1);
+      expect(remote.commands, [null]);
+      expect(remote.loginFallbacks, [false]);
+      if (!reachesChat) {
+        expect(sessions.disconnected, [19]);
+        expect(sessions.forwardingReleases, 0);
+        expect(remote.clipboardAccessSuspended, isTrue);
+        expect(manager.selected, isEmpty);
+        expect(container.read(lastSessionProvider), bookmark);
+        expect(await settings.getString(SettingKeys.lastSession), saved);
+        expect(find.text(_title), findsOneWidget);
+        return;
+      }
+
+      final view = tester.widget<AgentChatScreen>(find.byType(AgentChatScreen));
+      expect(view.bridgeId, selected.bridgeId);
+      expect(view.acpSessionId, selected.acpSessionId);
+      expect(sessions.disconnected, isEmpty);
+      expect(sessions.forwardingReleases, 1);
+      expect(remote.clipboardAccessSuspended, isFalse);
+      expect(manager.selected, [selected.key.value]);
+      if (loss == 'after mount') failChat();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(manager.reconnects, hasLength(1));
+      await tester.tap(find.text('Reconnect').hitTestable().first);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(sessions.ordinaryConnects, 1);
+      expect(manager.reconnects, hasLength(2));
+      expect(manager.reconnects.last.acpSessionId, selected.acpSessionId);
+      container.read(routerProvider).pop();
+      await tester.pumpAndSettle();
+    });
+  }
+
   for (final cancel in [false, true]) {
     testWidgets(
       'cold chat only releases the verified connection (cancel=$cancel)',
@@ -1326,7 +1472,13 @@ void main() {
         for (var i = 0; i < 8; i++) {
           await tester.pump(const Duration(milliseconds: 100));
         }
-        expect(find.byType(AgentChatScreen), findsOneWidget);
+        expect(
+          tester
+              .widget<AgentChatScreen>(find.byType(AgentChatScreen))
+              .connectOnMount,
+          isTrue,
+          reason: 'An ordinary open still owns its initial reconnect.',
+        );
         expect(first.activeMuxWindowId, '@1');
         final saved = container.read(lastSessionProvider);
         expect(saved?.chat, selected.key);

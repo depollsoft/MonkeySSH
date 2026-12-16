@@ -788,7 +788,7 @@ class AcpComposerController extends ChangeNotifier {
   bool addPastedText(String text) {
     if (!isEditable || text.isEmpty) return false;
     final bytes = Uint8List.fromList(utf8.encode(text));
-    if (bytes.length > limits.maxEmbeddedBytes) {
+    if (bytes.length > limits.maxFileBytes) {
       _setError(
         const AcpComposerError(
           AcpComposerErrorKind.attachment,

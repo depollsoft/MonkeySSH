@@ -2957,6 +2957,38 @@ void registerTmuxWindowNavigatorTests() {
           },
         );
 
+        testWidgets('native handle keeps one label through restore retries', (
+          tester,
+        ) async {
+          final chat = fakeAcpSession(
+            key: fakeAcpKey(hostId: session.hostId),
+            title: 'Review',
+            status: AcpConnectionStatus.initializing,
+          ).copyWith(restoringSession: true);
+          final manager = FakeAcpSessionManager(sessions: [chat]);
+          addTearDown(manager.dispose);
+          await pumpBar(
+            tester,
+            activeMuxBackend: RemoteMuxBackend.monkeyMux,
+            activeNativeAcpSessionKey: chat.key,
+            acpManager: manager,
+            initiallyExpanded: false,
+          );
+          expect(find.text('Review · resuming'), findsOneWidget);
+          final retry = chat.copyWith(status: AcpConnectionStatus.reconnecting);
+          manager.emit(AcpSessionManagerState(sessions: [retry]));
+          await tester.pumpAndSettle();
+          expect(find.text('Review · resuming'), findsOneWidget);
+
+          manager.emit(
+            AcpSessionManagerState(
+              sessions: [retry.copyWith(restoringSession: false)],
+            ),
+          );
+          await tester.pumpAndSettle();
+          expect(find.text('Review · reconnecting'), findsOneWidget);
+        });
+
         testWidgets(
           'native handle stays aligned with the composer as usage loads',
           (tester) async {

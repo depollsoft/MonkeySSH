@@ -8258,6 +8258,10 @@ void registerDomainServicesAcpSessionManagerTests() {
         // Transport flaps while session/load is still awaiting its response:
         // reconnecting is published even while history replay is held, and
         // recovery restores connecting rather than prematurely marking ready.
+        expect(
+          gatedManager.state.byKeyValue(key.value)!.restoringSession,
+          isTrue,
+        );
         gatedConnector
             .statesFor(key.bridgeId)
             .add(
@@ -8271,6 +8275,10 @@ void registerDomainServicesAcpSessionManagerTests() {
         expect(
           gatedManager.state.byKeyValue(key.value)!.status,
           AcpConnectionStatus.reconnecting,
+        );
+        expect(
+          gatedManager.state.byKeyValue(key.value)!.restoringSession,
+          isTrue,
         );
         gatedConnector
             .statesFor(key.bridgeId)
@@ -8352,6 +8360,10 @@ void registerDomainServicesAcpSessionManagerTests() {
         final outcome = await reconnecting;
         expect(outcome, isA<AcpSessionLaunchStarted>());
         // Must remain reconnecting rather than overwriting with ready.
+        expect(
+          gatedManager.state.byKeyValue(key.value)!.restoringSession,
+          isFalse,
+        );
         expect(
           gatedManager.state.byKeyValue(key.value)!.status,
           AcpConnectionStatus.reconnecting,
@@ -8836,7 +8848,11 @@ void registerDomainServicesAcpSessionManagerTests() {
           isPro = true;
           final parent = await startCopilot();
           final other = await startCopilot();
+          connector.isTransportConnectedByBridge[parent.bridgeId] = true;
+          final originalLease = manager.liveSessionLease(parent);
+          expect(originalLease, isNotNull);
           manager.setAppLocked(locked: true);
+          expect(manager.liveSessionLease(parent), isNull);
           await manager.detachSession(parent, reason: AcpDetachReason.authLock);
           connector.remoteMetadata = [busyFork(parent)];
           Future<AcpSessionLaunchResult> resume() => manager.reconnectSession(
@@ -8859,6 +8875,9 @@ void registerDomainServicesAcpSessionManagerTests() {
           );
           expect(manager.state.selectedKey, other.value);
           expect(manager.state.byKeyValue(parent.value)?.isLive, isTrue);
+          final attached = manager.liveSessionLease(parent);
+          expect(attached, isNotNull);
+          expect(attached, isNot(same(originalLease)));
           final server = connector.servers[parent.bridgeId]!;
           expect(server.methods, isNot(contains('session/new')));
           expect(
@@ -10868,6 +10887,28 @@ void registerDomainServicesAcpSessionManagerTests() {
         expect(declared, hasLength(told));
       });
 
+      test('Continue lease tracks one live chat on a shared transport', () async {
+        isPro = true;
+        final parent = await startCopilot();
+        final fork =
+            (await manager.forkSession(parent) as AcpSessionLaunchStarted).key;
+        connector.isTransportConnectedByBridge[parent.bridgeId] = true;
+        final lease = manager.liveSessionLease(parent);
+        expect(lease, isNotNull);
+        expect(manager.liveSessionLease(fork), isNot(same(lease)));
+        await manager.selectSession(fork);
+        expect(manager.liveSessionLease(parent), same(lease));
+
+        // A transport can go away before the manager publishes a failed state.
+        connector.isTransportConnectedByBridge[parent.bridgeId] = false;
+        expect(manager.state.byKeyValue(parent.value)?.isLive, isTrue);
+        expect(manager.liveSessionLease(parent), isNull);
+        connector.isTransportConnectedByBridge[parent.bridgeId] = true;
+        await manager.detachSession(parent);
+        expect(manager.liveSessionLease(parent), isNull);
+        expect(manager.liveSessionLease(fork), isNotNull);
+      });
+
       test(
         'detaching the original never stops a bridge still used by a fork',
         () async {
@@ -11767,6 +11808,7 @@ void registerDomainServicesAcpSessionManagerTests() {
         }
         expect(provisional, isNotNull);
         expect(provisional!.status, AcpConnectionStatus.initializing);
+        expect(provisional.restoringSession, isTrue);
         expect(reconnectCompleted, isFalse);
 
         // An unrelated live session may emit while this replay's working state
@@ -11787,6 +11829,10 @@ void registerDomainServicesAcpSessionManagerTests() {
         final result = await reconnect;
         expect(result, isA<AcpSessionLaunchStarted>());
         final reloadedKey = (result as AcpSessionLaunchStarted).key;
+        expect(
+          replayManager.state.byKeyValue(reloadedKey.value)!.restoringSession,
+          isFalse,
+        );
         AcpMessageEntry? message;
         for (var turn = 0; turn < 400; turn++) {
           await Future<void>.delayed(const Duration(milliseconds: 5));
