@@ -948,6 +948,115 @@ void registerDomainServicesAcpAttachmentServiceTests() {
         },
       );
 
+      test('reserves trailing prompt text bytes before inlining earlier attachments', () async {
+        final uploader = _RecordingUploader();
+        final textFile = Uint8List.fromList(List<int>.filled(700 * 1024, 0x61));
+        final trailingPrompt = 'b' * (400 * 1024);
+
+        await expectLater(
+          const AcpAttachmentPreparationService().prepare(
+            draft: AcpPromptDraft([
+              AcpAttachmentDraft(
+                candidate: AcpAttachmentCandidate.memory(
+                  name: 'report.txt',
+                  bytes: textFile,
+                ),
+              ),
+              AcpPromptTextDraft(trailingPrompt),
+            ]),
+            capabilities: capabilities,
+            uploader: uploader,
+          ),
+          throwsA(
+            isA<AcpAttachmentException>().having(
+              (error) => error.failure,
+              'failure',
+              AcpAttachmentFailure.inlineSizeLimit,
+            ),
+          ),
+        );
+
+        final blocks = await const AcpAttachmentPreparationService().prepare(
+          draft: AcpPromptDraft([
+            AcpAttachmentDraft(
+              candidate: AcpAttachmentCandidate.memory(
+                name: 'report.txt',
+                bytes: textFile,
+              ),
+              fallback: AcpAttachmentFallback.remoteUpload,
+            ),
+            AcpPromptTextDraft(trailingPrompt),
+          ]),
+          capabilities: capabilities,
+          uploader: uploader,
+        );
+
+        expect(blocks, hasLength(2));
+        expect(blocks[0], isA<AcpResourceLinkContent>());
+        expect((blocks[1] as AcpTextContent).text, trailingPrompt);
+        expect(uploader.calls, 1);
+      });
+
+      test('checks inline paste budget before decoding and validates upload UTF-8 in chunks', () async {
+        final uploader = _RecordingUploader();
+        final invalidOversized = Uint8List.fromList([
+          ...List<int>.filled(64, 0x61),
+          0xC3,
+          0x28,
+        ]);
+        const service = AcpAttachmentPreparationService(
+          limits: AcpAttachmentLimits(maxEmbeddedBytes: 16),
+        );
+
+        await expectLater(
+          service.prepare(
+            draft: AcpPromptDraft([
+              AcpAttachmentDraft(
+                candidate: AcpAttachmentCandidate.memory(
+                  name: 'Pasted text',
+                  bytes: invalidOversized,
+                  mimeType: kAcpPastedTextMimeType,
+                ),
+              ),
+            ]),
+            capabilities: capabilities,
+            uploader: uploader,
+          ),
+          throwsA(
+            isA<AcpAttachmentException>().having(
+              (error) => error.failure,
+              'failure',
+              AcpAttachmentFailure.inlineSizeLimit,
+            ),
+          ),
+        );
+
+        await expectLater(
+          service.prepare(
+            draft: AcpPromptDraft([
+              AcpAttachmentDraft(
+                candidate: AcpAttachmentCandidate.memory(
+                  name: 'Pasted text',
+                  bytes: invalidOversized,
+                  mimeType: kAcpPastedTextMimeType,
+                ),
+                fallback: AcpAttachmentFallback.remoteUpload,
+              ),
+            ]),
+            capabilities: capabilities,
+            uploader: uploader,
+          ),
+          throwsA(
+            isA<AcpAttachmentException>().having(
+              (error) => error.failure,
+              'failure',
+              AcpAttachmentFailure.invalidUtf8,
+            ),
+          ),
+        );
+        expect(uploader.calls, 0);
+      });
+
       test('diagnostics contain no names, paths, or content', () async {
         final diagnostics = RecordingDiagnosticsLogger();
         await AcpAttachmentPreparationService(diagnostics: diagnostics).prepare(

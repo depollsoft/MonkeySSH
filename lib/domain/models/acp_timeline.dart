@@ -1547,30 +1547,39 @@ AcpResourceContent? _compactedResourceContent(
       return null;
     }
     final bytes = utf8.encode(resource.text);
-    final textBudget = math.max(0, maxBytes - emptyBytes);
-    final markerBytes = _utf8ByteLength(_truncationMarkerText);
-    var text = '';
-    if (textBudget >= markerBytes) {
-      var keep = math.min(bytes.length, textBudget - markerBytes);
+    final markerOnly = AcpResourceContent(
+      resource: AcpTextResource(
+        uri: resource.uri,
+        text: _truncationMarkerText,
+        mimeType: resource.mimeType,
+      ),
+    );
+    final markerOnlyBytes = approximateContentBlockBytes(markerOnly);
+    var compacted = empty;
+    if (markerOnlyBytes <= maxBytes) {
+      var keep = math.min(bytes.length, maxBytes - markerOnlyBytes);
       while (true) {
-        final candidate =
-            utf8.decode(bytes.sublist(0, keep), allowMalformed: true) +
-            _truncationMarkerText;
-        final excess = _utf8ByteLength(candidate) - textBudget;
-        if (excess <= 0 || keep == 0) {
-          text = excess <= 0 ? candidate : '';
+        final candidate = AcpResourceContent(
+          resource: AcpTextResource(
+            uri: resource.uri,
+            text:
+                utf8.decode(bytes.sublist(0, keep), allowMalformed: true) +
+                _truncationMarkerText,
+            mimeType: resource.mimeType,
+          ),
+        );
+        final excess = approximateContentBlockBytes(candidate) - maxBytes;
+        if (excess <= 0) {
+          compacted = candidate;
+          break;
+        }
+        if (keep == 0) {
+          compacted = empty;
           break;
         }
         keep = math.max(0, keep - excess);
       }
     }
-    final compacted = AcpResourceContent(
-      resource: AcpTextResource(
-        uri: resource.uri,
-        text: text,
-        mimeType: resource.mimeType,
-      ),
-    );
     final compactedBytes = approximateContentBlockBytes(compacted);
     if (compactedBytes < originalBytes && compactedBytes <= maxMetadataBytes) {
       return compacted;

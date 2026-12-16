@@ -1335,6 +1335,34 @@ void registerDomainModelsAcpTimelineTests() {
         expect(resLog.text.length, lessThan(2048));
       });
 
+      test('measures JSON-encoded bytes when truncating an oversized text resource', () {
+        final builder = AcpTimelineBuilder(
+          limits: const AcpTimelineLimits(
+            maxEntryBytes: 256,
+            maxTotalBytes: 8192,
+          ),
+        );
+        final textResource = AcpResourceContent(
+          resource: AcpTextResource(
+            uri: 'attachment://local/escaped.txt',
+            mimeType: 'text/plain',
+            text: '"line\\1"\n' * 100,
+          ),
+        );
+
+        final timeline = (builder..appendLocalUserPrompt([textResource]))
+            .snapshot();
+        final entry = timeline.entries.single as AcpMessageEntry;
+        final compacted =
+            (entry.content.single as AcpResourceContent).resource
+                as AcpTextResource;
+
+        expect(timeline.overflowed, isTrue);
+        expect(approximateTimelineEntryBytes(entry), lessThanOrEqualTo(256));
+        expect(compacted.uri, 'attachment://local/escaped.txt');
+        expect(compacted.text, contains('truncated'));
+      });
+
       test('omits over-budget audio in place without dropping prompt text', () {
         final builder = AcpTimelineBuilder(
           limits: const AcpTimelineLimits(

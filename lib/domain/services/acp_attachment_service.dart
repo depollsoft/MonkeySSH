@@ -329,6 +329,11 @@ final class AcpAttachmentPreparationService {
     );
     var totalBytes = 0;
     var embeddedWireBytes = 0;
+    for (final item in draft.items) {
+      if (item case AcpPromptTextDraft(:final text)) {
+        embeddedWireBytes += utf8.encode(text).length;
+      }
+    }
     var attachmentIndex = 0;
     final blocks = <AcpContentBlock>[];
     try {
@@ -336,7 +341,6 @@ final class AcpAttachmentPreparationService {
         cancellation._throwIfCancelled();
         switch (item) {
           case AcpPromptTextDraft(:final text):
-            embeddedWireBytes += utf8.encode(text).length;
             blocks.add(AcpTextContent(text));
           case AcpAttachmentDraft():
             final remainingTotal = limits.maxTotalBytes - totalBytes;
@@ -471,25 +475,23 @@ final class AcpAttachmentPreparationService {
     onUploadProgress,
   }) async {
     _validateSize(candidate.bytes.length, remainingTotalBytes);
-    final String text;
-    try {
-      text = utf8.decode(candidate.bytes);
-    } on FormatException {
-      throw const AcpAttachmentException(
-        AcpAttachmentFailure.invalidUtf8,
-        'Pasted text is not valid UTF-8.',
-      );
-    }
     final maxInlineBytes = math.min(
       limits.maxEmbeddedBytes,
       remainingEmbeddedWireBytes,
     );
     if (candidate.bytes.length <= maxInlineBytes) {
-      return (
-        block: AcpTextContent(text),
-        bytes: candidate.bytes.length,
-        embeddedWireBytes: candidate.bytes.length,
-      );
+      try {
+        return (
+          block: AcpTextContent(utf8.decode(candidate.bytes)),
+          bytes: candidate.bytes.length,
+          embeddedWireBytes: candidate.bytes.length,
+        );
+      } on FormatException {
+        throw const AcpAttachmentException(
+          AcpAttachmentFailure.invalidUtf8,
+          'Pasted text is not valid UTF-8.',
+        );
+      }
     }
     if (draft.fallback != AcpAttachmentFallback.remoteUpload) {
       throw const AcpAttachmentException(
@@ -503,6 +505,7 @@ final class AcpAttachmentPreparationService {
         'Remote upload is unavailable.',
       );
     }
+    _validatePastedTextUtf8(candidate.bytes);
     final uploaded = await uploader.upload(
       originalName: 'pasted-text.txt',
       mimeType: 'text/plain',
@@ -1105,6 +1108,23 @@ final class AcpAttachmentPreparationService {
     return resolved;
   }
 
+  void _validatePastedTextUtf8(Uint8List bytes) {
+    const chunkSize = 64 * 1024;
+    final sink = utf8.decoder.startChunkedConversion(_Utf8ValidationSink());
+    try {
+      for (var offset = 0; offset < bytes.length; offset += chunkSize) {
+        final end = math.min(offset + chunkSize, bytes.length);
+        sink.add(Uint8List.sublistView(bytes, offset, end));
+      }
+      sink.close();
+    } on FormatException {
+      throw const AcpAttachmentException(
+        AcpAttachmentFailure.invalidUtf8,
+        'Pasted text is not valid UTF-8.',
+      );
+    }
+  }
+
   String _decodeUtf8(Uint8List bytes) {
     try {
       return utf8.decode(bytes, allowMalformed: false);
@@ -1118,6 +1138,14 @@ final class AcpAttachmentPreparationService {
 }
 
 enum _AcpInlineKind { image, audio, textResource, blobResource }
+
+final class _Utf8ValidationSink implements Sink<String> {
+  @override
+  void add(String data) {}
+
+  @override
+  void close() {}
+}
 
 bool _isAudioMimeType(String mimeType) => mimeType.startsWith('audio/');
 
