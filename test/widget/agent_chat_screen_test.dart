@@ -231,6 +231,7 @@ Widget _wrap(
   VoidCallback? onExitEmbedded,
   VoidCallback? onEmbeddedSetupRemoved,
   AcpChatActionsController? chatActions,
+  VoidCallback? onBlockedBack,
   bool hostsActivityInBottomBar = false,
   SftpClient? sftpClient,
   SshService? sshService,
@@ -283,6 +284,15 @@ Widget _wrap(
   // An embedded chat leaves the keyboard to the terminal screen, whose
   // Scaffold shrinks the chat above it.
   if (embedded && keyboardInset != null) chat = Scaffold(body: chat);
+  if (onBlockedBack != null) {
+    chat = PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) onBlockedBack();
+      },
+      child: chat,
+    );
+  }
 
   Widget media(EdgeInsets viewInsets) => MediaQuery(
     data: MediaQueryData(
@@ -4532,60 +4542,89 @@ void main() {
     await tester.pump(const Duration(seconds: 1));
   });
 
-  testWidgets('Back dismisses permission More before chat search', (
-    tester,
-  ) async {
-    tester.view
-      ..physicalSize = const Size(430, 920)
-      ..devicePixelRatio = 1;
-    addTearDown(tester.view.reset);
-    final manager = FakeAcpSessionManager(
-      sessions: [
-        fakeAcpSession(
-          timeline: fakeAcpTimeline('First reply'),
-          pendingPermissions: [
-            AcpPendingPermission(
-              requestKey: 'req-1',
-              sessionId: 'session-1',
-              toolCallId: 'tool-1',
-              options: const [
-                AcpPermissionOption(
-                  id: 'once',
-                  name: 'Allow once',
-                  kind: AcpPermissionOptionKind.allowOnce,
-                ),
-                AcpPermissionOption(
-                  id: 'always',
-                  name: 'Always allow',
-                  kind: AcpPermissionOptionKind.allowAlways,
+  for (final embedded in [false, true]) {
+    testWidgets(
+      'Back dismisses permission More before chat search (embedded=$embedded)',
+      (tester) async {
+        tester.view
+          ..physicalSize = const Size(430, 920)
+          ..devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+        final manager = FakeAcpSessionManager(
+          sessions: [
+            fakeAcpSession(
+              timeline: fakeAcpTimeline('First reply'),
+              pendingPermissions: [
+                AcpPendingPermission(
+                  requestKey: 'req-1',
+                  sessionId: 'session-1',
+                  toolCallId: 'tool-1',
+                  options: const [
+                    AcpPermissionOption(
+                      id: 'once',
+                      name: 'Allow once',
+                      kind: AcpPermissionOptionKind.allowOnce,
+                    ),
+                    AcpPermissionOption(
+                      id: 'always',
+                      name: 'Always allow',
+                      kind: AcpPermissionOptionKind.allowAlways,
+                    ),
+                  ],
+                  requestedAt: DateTime(2026),
                 ),
               ],
-              requestedAt: DateTime(2026),
             ),
           ],
-        ),
-      ],
+        );
+        addTearDown(manager.dispose);
+        var terminalBacks = 0;
+        final actions = AcpChatActionsController(parentHandlesBack: embedded);
+        addTearDown(actions.dispose);
+        await tester.pumpWidget(
+          _wrap(
+            manager,
+            connectOnMount: false,
+            embedded: embedded,
+            chatActions: actions,
+            onBlockedBack: embedded
+                ? () {
+                    if (!actions.dismissOverlay()) terminalBacks++;
+                  }
+                : null,
+          ),
+        );
+        await tester.pumpAndSettle();
+        if (embedded) {
+          actions.openSearch();
+        } else {
+          await tester.tap(findTooltip('Search chat'));
+        }
+        await tester.pumpAndSettle();
+        final search = find.byType(AcpTranscriptSearchBar);
+        expect(search, findsOneWidget);
+        await tester.tap(find.text('More'));
+        await tester.pumpAndSettle();
+        expect(find.text('Always allow'), findsOneWidget);
+        await tester.binding.handlePopRoute();
+        await tester.pumpAndSettle();
+        expect(find.text('Always allow'), findsNothing);
+        expect(search, findsOneWidget);
+        await tester.binding.handlePopRoute();
+        await tester.pumpAndSettle();
+        expect(search, findsNothing);
+        expect(find.text('More'), findsOneWidget);
+        expect(manager.permissionResponses, isEmpty);
+        expect(terminalBacks, 0);
+        if (embedded) {
+          await tester.binding.handlePopRoute();
+          await tester.pumpAndSettle();
+          expect(terminalBacks, 1);
+        }
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.android),
     );
-    addTearDown(manager.dispose);
-    await tester.pumpWidget(_wrap(manager, connectOnMount: false));
-    await tester.pumpAndSettle();
-    await tester.tap(findTooltip('Search chat'));
-    await tester.pumpAndSettle();
-    final search = find.byType(AcpTranscriptSearchBar);
-    expect(search, findsOneWidget);
-    await tester.tap(find.text('More'));
-    await tester.pumpAndSettle();
-    expect(find.text('Always allow'), findsOneWidget);
-    await tester.binding.handlePopRoute();
-    await tester.pumpAndSettle();
-    expect(find.text('Always allow'), findsNothing);
-    expect(search, findsOneWidget);
-    await tester.binding.handlePopRoute();
-    await tester.pumpAndSettle();
-    expect(search, findsNothing);
-    expect(find.text('More'), findsOneWidget);
-    expect(manager.permissionResponses, isEmpty);
-  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+  }
 
   testWidgets('surfaces a pending permission and resolves with the exact '
       'option id', (tester) async {

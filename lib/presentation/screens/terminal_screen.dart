@@ -947,7 +947,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   final _systemKeyboardVisibilityController =
       SystemKeyboardVisibilityController.instance;
   final _nativeComposerFocusController = AcpComposerFocusController();
-  final _nativeChatActions = AcpChatActionsController();
+  final _nativeChatActions = AcpChatActionsController(parentHandlesBack: true);
   bool _keyboardVisibilityRebuildScheduled = false;
   int _terminalFocusRestoreGeneration = 0;
   final _toolbarController = KeyboardToolbarController();
@@ -15148,6 +15148,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           _offerAppReviewAfterLeaving();
           return;
         }
+        if (showsNativeAgent && _nativeChatActions.dismissOverlay()) return;
         // One layer per Back: the find bar, Arrange mode, then the mux bar.
         if (showsFindBar) {
           _closeScrollbackSearch();

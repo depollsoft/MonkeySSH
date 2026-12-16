@@ -7694,6 +7694,10 @@ class ActiveConnection {
   /// SSH endpoint details.
   final SshConnectionConfig config;
 
+  /// Identity of the live account, endpoint and jump chain. For in-memory
+  /// comparisons only. Contains connection details and must never be logged.
+  String get endpointKey => _sshEndpointKey(config);
+
   /// The latest terminal preview snippet, when available.
   final String? preview;
 

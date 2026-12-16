@@ -974,6 +974,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   void _attachChatActions(AcpChatActionsController? actions) => actions?.attach(
     this,
     openSearch: _openSearch,
+    dismissOverlay: _dismissChatOverlay,
     openTasks: _openTasks,
     exportTranscript: () => unawaited(_exportTranscript()),
     resumeSession: () => unawaited(_resumeStoredSession()),
@@ -2393,23 +2394,31 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
             isWide: false,
             contentWrapper: wrapContent,
           );
-    // Every PopScope receives a vetoed Back. Handle both layers here so
-    // closing More cannot also dismiss the search beneath it.
+    // All scopes receive a vetoed Back. Let the terminal dispatch it once
+    // when it owns the route, so it cannot also collapse the window picker.
     return PopScope(
       canPop:
           !(_search.isOpen && defaultTargetPlatform == TargetPlatform.android),
-      onPopInvokedWithResult: (didPop, _) {
-        if (didPop) return;
-        final menu = _permissionMenu;
-        if (menu != null && menu.isOpen) {
-          menu.close();
-        } else if (_search.isOpen &&
-            defaultTargetPlatform == TargetPlatform.android) {
-          _search.close();
-        }
-      },
+      onPopInvokedWithResult: widget.chatActions?.parentHandlesBack == true
+          ? null
+          : (didPop, _) {
+              if (!didPop) _dismissChatOverlay();
+            },
       child: conversation,
     );
+  }
+
+  bool _dismissChatOverlay() {
+    final menu = _permissionMenu;
+    if (menu != null && menu.isOpen) {
+      menu.close();
+      return true;
+    }
+    if (_search.isOpen && defaultTargetPlatform == TargetPlatform.android) {
+      _search.close();
+      return true;
+    }
+    return false;
   }
 
   AcpNativePreviewSnapshot _buildNativePreview(

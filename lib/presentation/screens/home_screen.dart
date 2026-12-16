@@ -2098,7 +2098,8 @@ class _ConnectionsPanel extends ConsumerWidget {
   // A configured default cannot tell us which workspace is actually open.
   Set<int> _secondaryAttachments(WidgetRef ref, List<int> ids) {
     if (ids.length < 2) return const {};
-    final owners = <(int, String), ({int id, DateTime opened})>{};
+    // A saved host can be edited while its old SSH connection is still live.
+    final owners = <(int, String, String), ({int id, DateTime opened})>{};
     final secondary = <int>{};
     for (final id in ids) {
       final candidate = ref.watch(
@@ -2110,7 +2111,10 @@ class _ConnectionsPanel extends ConsumerWidget {
           }
           final name = c.remoteMuxSessionName?.trim();
           if (name == null || name.isEmpty) return null;
-          return (workspace: (c.hostId, name), opened: c.createdAt);
+          return (
+            workspace: (c.hostId, c.endpointKey, name),
+            opened: c.createdAt,
+          );
         }),
       );
       if (candidate == null) continue;

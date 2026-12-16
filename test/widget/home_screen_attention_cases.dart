@@ -91,6 +91,7 @@ SshSession _session(
   int connectionId,
   int hostId, {
   String workspace = _workspace,
+  String username = 'dev',
 }) =>
     SshSession(
         connectionId: connectionId,
@@ -99,7 +100,7 @@ SshSession _session(
         config: SshConnectionConfig(
           hostname: 'host$hostId.example.com',
           port: 22,
-          username: 'dev',
+          username: username,
         ),
       )
       ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
@@ -319,6 +320,18 @@ void registerWidgetHomeScreenAttentionTests() {
       await tester.pump(const Duration(milliseconds: 50));
       expect(opened.single, '/terminal/2?connectionId=8');
     });
+
+    testWidgets(
+      'editing a saved host keeps the old account’s workspace visible',
+      (tester) async {
+        sessions[2] = _session(9, 2, username: 'another-account');
+        await pumpHome(tester);
+        expect(find.byKey(const ValueKey('tmux-badge-8')), findsOneWidget);
+        expect(find.byKey(const ValueKey('tmux-badge-9')), findsOneWidget);
+        expect(find.text('$_workspace · 1 window'), findsNWidgets(2));
+        expect(find.text('$_workspace · 2 windows'), findsOneWidget);
+      },
+    );
 
     testWidgets('unconfirmed MonkeyMux attachments keep their own lists', (
       tester,
