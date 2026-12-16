@@ -387,35 +387,32 @@ class _IncomingShareBridgeState extends ConsumerState<IncomingShareBridge> {
       item: unlocked ? _item : null,
       destination: unlocked ? target : null,
       isCurrent: current,
-      connect: ({required forceNew, required useHostThemeOverrides}) async {
-        if (!current() || target == null || _connecting != null) {
-          return const SshConnectionResult.userCancelled();
-        }
-        final sessions = ref.read(activeSessionsProvider.notifier);
-        final token = _connecting = SshConnectionCancellationToken();
-        try {
-          sessions.holdAutomaticForwardingUntilStarted(target.hostId);
-          final result = await sessions.connectWithCancellation(
-            target.hostId,
-            cancellationToken: token,
-            forceNew: forceNew,
-            useHostThemeOverrides: useHostThemeOverrides,
-          );
-          return token.isCancelled
-              ? const SshConnectionResult.userCancelled()
-              : result;
-        } finally {
-          if (identical(token, _connecting)) _connecting = null;
-        }
-      },
-      cancelConnection: () {
-        final token = _connecting;
-        if (token == null || target == null || target != _destination) {
-          return false;
-        }
-        token.cancel();
-        return true;
-      },
+      connect:
+          ({
+            required cancellationToken,
+            required forceNew,
+            required useHostThemeOverrides,
+          }) async {
+            if (!current() || target == null || _connecting != null) {
+              return const SshConnectionResult.userCancelled();
+            }
+            final sessions = ref.read(activeSessionsProvider.notifier);
+            final token = _connecting = cancellationToken;
+            try {
+              sessions.holdAutomaticForwardingUntilStarted(target.hostId);
+              final result = await sessions.connect(
+                target.hostId,
+                cancellationToken: token,
+                forceNew: forceNew,
+                useHostThemeOverrides: useHostThemeOverrides,
+              );
+              return token.isCancelled
+                  ? const SshConnectionResult.userCancelled()
+                  : result;
+            } finally {
+              if (identical(token, _connecting)) _connecting = null;
+            }
+          },
       upload: (write) => _uploadFile(target, write),
       onAgentExit: () {
         // An embedded chat may be replaced without the terminal page

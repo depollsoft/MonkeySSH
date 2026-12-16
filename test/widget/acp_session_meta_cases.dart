@@ -81,6 +81,7 @@ class _ConnectedSessions extends ActiveSessionsNotifier {
   @override
   Future<SshConnectionResult> connect(
     int hostId, {
+    SshConnectionCancellationToken? cancellationToken,
     bool forceNew = false,
     bool useHostThemeOverrides = true,
   }) async => const SshConnectionResult(success: true, connectionId: 1);

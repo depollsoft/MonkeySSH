@@ -8098,29 +8098,19 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
   /// The cancellation token is registered before any `await` so a cancel
   /// request that arrives while the attempt is still warming up is honored,
   /// and it is torn down again once the attempt settles.
+  /// Pass a fresh [cancellationToken] when a single screen or dialog owns
+  /// this attempt. Cancelling it leaves other same-host attempts alone.
   Future<SshConnectionResult> connect(
     int hostId, {
-    bool forceNew = false,
-    bool useHostThemeOverrides = true,
-  }) => connectWithCancellation(
-    hostId,
-    cancellationToken: SshConnectionCancellationToken(),
-    forceNew: forceNew,
-    useHostThemeOverrides: useHostThemeOverrides,
-  );
-
-  /// Starts an attempt whose owner can cancel just this connection, including
-  /// any host-key prompt. Other attempts to the same host are unaffected.
-  Future<SshConnectionResult> connectWithCancellation(
-    int hostId, {
-    required SshConnectionCancellationToken cancellationToken,
+    SshConnectionCancellationToken? cancellationToken,
     bool forceNew = false,
     bool useHostThemeOverrides = true,
   }) async {
     try {
       return await _connectHost(
         hostId,
-        cancellationToken: cancellationToken,
+        cancellationToken:
+            cancellationToken ?? SshConnectionCancellationToken(),
         forceNew: forceNew,
         useHostThemeOverrides: useHostThemeOverrides,
       );

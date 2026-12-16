@@ -345,6 +345,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
   /// A refresh of the directory on screen is in flight; its rows stay up.
   bool _isRefreshingInPlace = false;
   bool _isConnectingSession = false;
+  SshConnectionCancellationToken? _connectionAttempt;
   String? _error;
   final List<String> _pathHistory = ['/'];
   String? _hostLabel;
@@ -464,6 +465,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
   void dispose() {
     // Work started here stops with the browser rather than running on with
     // no progress, Cancel or results.
+    _connectionAttempt?.cancel();
     _shareReceipt?.dispose();
     _batchProgress?.cancel();
     _flushPendingFilterSave();
@@ -481,13 +483,8 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       ? IncomingShareScope.forHost(context, widget.hostId, upload: true)
       : null;
 
-  /// Abandons the in-flight SSH connection attempt for this browser's host.
-  void _cancelConnectionAttempt() {
-    if (_shareHandoff?.cancelConnection?.call() == true) return;
-    ref
-        .read(activeSessionsProvider.notifier)
-        .cancelConnectionAttempt(widget.hostId);
-  }
+  /// Cancel the operation this browser started even if its share expired.
+  void _cancelConnectionAttempt() => _connectionAttempt?.cancel();
 
   Future<void> _connect() async {
     final shareConnect = _shareHandoff?.connect;
@@ -517,18 +514,22 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       // Connect if not already connected
       if (session == null) {
         setState(() => _isConnectingSession = true);
+        final token = _connectionAttempt = SshConnectionCancellationToken();
         final SshConnectionResult result;
         try {
           result = shareConnect != null
               ? await shareConnect(
+                  cancellationToken: token,
                   forceNew: false,
                   useHostThemeOverrides: useHostThemeOverrides,
                 )
               : await sessionsNotifier.connect(
                   widget.hostId,
+                  cancellationToken: token,
                   useHostThemeOverrides: useHostThemeOverrides,
                 );
         } finally {
+          if (identical(_connectionAttempt, token)) _connectionAttempt = null;
           if (mounted) {
             setState(() => _isConnectingSession = false);
           }

@@ -6160,7 +6160,7 @@ if(-not \$watcher.HasExited){& taskkill.exe /PID \$watcher.Id /T /F *> \$null}
       addTearDown(local.dispose);
       final notifier = local.read(activeSessionsProvider.notifier);
       final token = SshConnectionCancellationToken();
-      final first = notifier.connectWithCancellation(
+      final first = notifier.connect(
         42,
         cancellationToken: token,
         forceNew: true,

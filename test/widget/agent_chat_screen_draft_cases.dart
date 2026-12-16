@@ -179,7 +179,9 @@ void registerWidgetAgentChatScreenDraftTests() {
         final add = find.widgetWithText(TextButton, 'Add to draft');
         expect(composer.text, pending);
         expect(composer.isShellCommandMode, isTrue);
-        expect(tester.widget<TextButton>(add).onPressed, isNull);
+        expect(add, findsNothing);
+        expect(find.text('Change destination').hitTestable(), findsOneWidget);
+        expect(find.text('Finish the current command first.'), findsOneWidget);
         expect(
           tester
               .widget<IncomingShareScope>(find.byType(IncomingShareScope))
@@ -192,6 +194,8 @@ void registerWidgetAgentChatScreenDraftTests() {
 
         await tester.enterText(find.byType(TextField), '');
         await tester.pumpAndSettle();
+        expect(find.text('Change destination'), findsNothing);
+        expect(add.hitTestable(), findsOneWidget);
         await tester.tap(add);
         await tester.pumpAndSettle();
         expect(composer.isShellCommandMode, isFalse);

@@ -979,6 +979,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   bool _suppressTerminalAutoScrollFromTerminalRefresh = false;
   bool _isConnecting = true;
   bool _connectionCancelled = false;
+  SshConnectionCancellationToken? _connectionAttempt;
   String? _error;
   bool _showKeyboardToolbar = !_hideStoreScreenshotKeyboardToolbar;
   bool _detectedSensitiveKeyboardPrompt = false;
@@ -4218,23 +4219,32 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       final useHostThemeOverrides = monetizationState.allowsFeature(
         MonetizationFeature.hostSpecificThemes,
       );
-      final result = shareConnect != null
-          ? await shareConnect(
-              forceNew: shouldForceNew,
-              useHostThemeOverrides: useHostThemeOverrides,
-            )
-          : showProgressDialog && _host != null
-          ? await connectToHostWithProgressDialog(
-              context,
-              ref,
-              _host!,
-              forceNew: shouldForceNew,
-            )
-          : await _sessionsNotifier!.connect(
-              widget.hostId,
-              forceNew: shouldForceNew,
-              useHostThemeOverrides: useHostThemeOverrides,
-            );
+      final token = _connectionAttempt = SshConnectionCancellationToken();
+      final SshConnectionResult result;
+      try {
+        result = shareConnect != null
+            ? await shareConnect(
+                forceNew: shouldForceNew,
+                cancellationToken: token,
+                useHostThemeOverrides: useHostThemeOverrides,
+              )
+            : showProgressDialog && _host != null
+            ? await connectToHostWithProgressDialog(
+                context,
+                ref,
+                _host!,
+                forceNew: shouldForceNew,
+                cancellationToken: token,
+              )
+            : await _sessionsNotifier!.connect(
+                widget.hostId,
+                forceNew: shouldForceNew,
+                cancellationToken: token,
+                useHostThemeOverrides: useHostThemeOverrides,
+              );
+      } finally {
+        if (identical(_connectionAttempt, token)) _connectionAttempt = null;
+      }
 
       if (!mounted || connectGeneration != _connectGeneration) return;
 
@@ -13773,11 +13783,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   void _cancelConnectionAttempt() {
     _forcedMonkeyMuxReloadRequest?.cancel();
     _forcedMonkeyMuxReloadRequest = null;
-    if (_shareHandoff?.cancelConnection?.call() == true) return;
-    final cancelled = ref
-        .read(activeSessionsProvider.notifier)
-        .cancelConnectionAttempt(widget.hostId);
-    if (!cancelled && mounted) {
+    final token = _connectionAttempt;
+    if (token != null) {
+      token.cancel();
+    } else if (mounted) {
       setState(() {
         _isConnecting = false;
         _connectionCancelled = true;
@@ -13868,6 +13877,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
   @override
   void dispose() {
+    _connectionAttempt?.cancel();
     // A launch whose command may already be running is kept and checked,
     // never removed blind.
     _settleWorktreeLaunch(launched: true);

@@ -81,6 +81,9 @@ class _DelayedConnection extends ActiveSessionsNotifier {
   final holds = <int>[];
   SshConnectionCancellationToken? token;
   Object _owner = Object();
+  @override
+  bool cancelConnectionAttempt(int hostId) =>
+      fail('Must not cancel the whole host');
 
   @override
   Object connectionProgressOwner(int hostId) => _owner;
@@ -100,9 +103,9 @@ class _DelayedConnection extends ActiveSessionsNotifier {
   Map<int, SshConnectionState> build() => {};
 
   @override
-  Future<SshConnectionResult> connectWithCancellation(
+  Future<SshConnectionResult> connect(
     int hostId, {
-    required SshConnectionCancellationToken cancellationToken,
+    SshConnectionCancellationToken? cancellationToken,
     bool forceNew = false,
     bool useHostThemeOverrides = true,
   }) {
@@ -482,6 +485,13 @@ void main() {
       expect(token.isCancelled, isTrue);
       expect(await decision, HostKeyTrustDecision.reject);
       expect(find.byType(AlertDialog), findsNothing);
+      // Cancel is still visible until the transport acknowledges expiry.
+      connection.failNewerAttempt(2);
+      await tester.tap(find.text('Cancel connection'));
+      expect(
+        connection.getConnectionAttempt(2)?.latestMessage,
+        'New attempt failed',
+      );
       connection.result.complete(
         const SshConnectionResult(success: true, connectionId: 7),
       );

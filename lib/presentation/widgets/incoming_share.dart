@@ -8,6 +8,7 @@ import 'acp_floating_surface.dart';
 
 /// Starts only the connection needed to reach the selected destination.
 typedef ShareConnect = Future<SshConnectionResult> Function({
+  required SshConnectionCancellationToken cancellationToken,
   required bool forceNew,
   required bool useHostThemeOverrides,
 });
@@ -24,7 +25,6 @@ class IncomingShareScope extends InheritedWidget {
     this.isCurrent,
     this.onReview,
     this.connect,
-    this.cancelConnection,
     this.onVisible,
     this.onReconnect,
     this.onAgentExit,
@@ -87,9 +87,6 @@ class IncomingShareScope extends InheritedWidget {
   /// Connection starter for initial navigation. Capture it before the page
   /// starts asynchronous setup so an expired share cannot start fresh SSH.
   final ShareConnect? connect;
-
-  /// Abandons only the pending connection created by this handoff.
-  final bool Function()? cancelConnection;
 
   /// Reads the matching handoff, including during initState.
   static IncomingShareScope? forHost(
