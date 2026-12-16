@@ -1499,6 +1499,71 @@ void main() {
       variant: TargetPlatformVariant.only(TargetPlatform.iOS),
     );
 
+    testWidgets(
+      'incoming share completion cannot replace a pending folder navigation',
+      (tester) async {
+        final ssh = ClosableMockSshClient();
+        final session = _sftpSession(ssh);
+        addTearDown(session.close);
+        final sftp = _MockSftpClient();
+        final files = MockRemoteFileService();
+        final listing = Completer<List<SftpName>>();
+        final written = Completer<void>();
+        when(ssh.sftp).thenAnswer((_) async => sftp);
+        when(() => files.resolveInitialDirectory(sftp))
+            .thenAnswer((_) async => '/home/demo');
+        when(() => sftp.listdir('/home/demo'))
+            .thenAnswer((_) async => [_directoryEntry('docs')]);
+        when(() => sftp.listdir('/home/demo/docs'))
+            .thenAnswer((_) => listing.future);
+        final item = IncomingShare.decode({
+          'name': 'shot.png',
+          'bytes': Uint8List(3),
+        });
+        when(
+          () => files.createFileBytes(
+            sftp: sftp,
+            remotePath: '/home/demo/shot.png',
+            bytes: item.attachment!.bytes,
+            requireStaging: true,
+          ),
+        ).thenAnswer((_) => written.future);
+        var finished = 0;
+        await tester.pumpWidget(
+          _buildSftpTestApp(
+            session: session,
+            remoteFileService: files,
+            child: IncomingShareScope(
+              item: item,
+              destination: const ShareDestination.host(1, upload: true),
+              chooseAgain: () {},
+              finish: () {
+                finished++;
+                return true;
+              },
+              child: const SftpScreen(hostId: 1, connectionId: 7),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Upload here'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.widgetWithText(FilledButton, 'Upload'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+        await tester.tap(find.text('docs'));
+        await tester.pump();
+        verify(() => sftp.listdir('/home/demo/docs')).called(1);
+        written.complete();
+        await tester.pump();
+        listing.complete([_fileEntry('guide.md')]);
+        await tester.pumpAndSettle();
+        expect(finished, 1);
+        verify(() => sftp.listdir('/home/demo')).called(1);
+        expect(find.text('guide.md'), findsOneWidget);
+      },
+    );
+
     testWidgets('incoming share confirms the SFTP path and never overwrites', (
       tester,
     ) async {
@@ -1520,6 +1585,7 @@ void main() {
         sftp: sftp,
         remotePath: '/home/demo/shot.png',
         bytes: item.attachment!.bytes,
+        requireStaging: true,
       );
       var finished = 0;
       when(create).thenThrow(const RemoteFileAlreadyExistsException());
@@ -1563,6 +1629,21 @@ void main() {
       );
       expect(finished, 0);
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      final stalled = Completer<void>();
+      when(create).thenAnswer((_) => stalled.future);
+      await tester.tap(find.text('Upload here'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, 'Upload'));
+      await tester.pump();
+      await tester.pump(const Duration(minutes: 2, seconds: 1));
+      await tester.pumpAndSettle();
+      verify(sftp.close).called(1);
+      verify(create).called(1);
+      expect(finished, 0);
+      expect(find.textContaining('Upload timed out'), findsOneWidget);
+      stalled.complete();
+      await tester.pump();
+      expect(finished, 0);
       final written = Completer<void>();
       when(create).thenAnswer((_) => written.future);
       await tester.tap(find.text('Upload here'));

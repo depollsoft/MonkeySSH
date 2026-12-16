@@ -995,6 +995,37 @@ void registerDomainServicesRemoteFileEditSessionTests() {
         );
       });
 
+      for (final denyMkdir in [true, false]) {
+        test(
+          'incoming share refuses an in-place fallback when ${denyMkdir ? "mkdir" : "chmod"} is denied',
+          () async {
+            final denied = SftpStatusError(
+              SftpStatusCode.permissionDenied,
+              'denied',
+            );
+            if (denyMkdir) {
+              server.mkdirFailure = denied;
+            } else {
+              server.setStatFailure = denied;
+            }
+            await expectLater(
+              const RemoteFileService().createFileBytes(
+                sftp: server,
+                remotePath: newPath,
+                bytes: _bytes('report'),
+                requireStaging: true,
+              ),
+              throwsA(isA<RemoteFileRefusedException>()),
+            );
+            expect(server.files.containsKey(newPath), isFalse);
+            expect(
+              server.directories.where((d) => d.contains('.monkeyssh-save-')),
+              isEmpty,
+            );
+          },
+        );
+      }
+
       test('in-place fallback enforces owner-only creation and never truncates or deletes a target', () async {
         // Host denies scratch mkdir and creates files as 0644 -> refused before
         // writing any content, without removing the public target path.

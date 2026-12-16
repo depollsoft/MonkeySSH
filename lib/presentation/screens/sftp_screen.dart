@@ -284,8 +284,12 @@ class SftpScreen extends ConsumerStatefulWidget {
     this.openInEditor = false,
     this.createIfMissing = false,
     this.showCloseButton = false,
+    this.openedFromShare = false,
     super.key,
   });
+
+  /// A share may connect to browse files without starting port forwarding.
+  final bool openedFromShare;
 
   /// The host ID to connect to.
   final int hostId;
@@ -509,6 +513,9 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         setState(() => _isConnectingSession = true);
         final SshConnectionResult result;
         try {
+          if (widget.openedFromShare) {
+            sessionsNotifier.holdAutomaticForwardingUntilStarted(widget.hostId);
+          }
           result = await sessionsNotifier.connect(
             widget.hostId,
             useHostThemeOverrides: useHostThemeOverrides,
@@ -2715,8 +2722,14 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     SftpClient sftp,
     String directory,
     ModalRoute<Object?>? route,
+    int request,
   ) async {
-    if (!mounted || _sftp != sftp || _currentPath != directory) return;
+    if (!mounted ||
+        _sftp != sftp ||
+        _currentPath != directory ||
+        request != _directoryRequest) {
+      return;
+    }
     if (WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
       _shareReceipt?.dispose();
       _shareReceipt = AppLifecycleListener(
@@ -2727,7 +2740,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
             _shareReceipt = null;
             final auth = ref.read(authStateProvider);
             if (auth == AuthState.unlocked || auth == AuthState.notConfigured) {
-              unawaited(_uploadedShare(sftp, directory, route));
+              unawaited(_uploadedShare(sftp, directory, route, request));
             }
           });
         },
@@ -2808,8 +2821,15 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     final session = connectionId == null
         ? null
         : ref.read(activeSessionsProvider.notifier).getSession(connectionId);
-    final config = _redactStoreScreenshotIdentities ? null : session?.config;
+    if (session == null ||
+        session.isClosing ||
+        session.hostId != widget.hostId) {
+      _showMessage('Reconnect before uploading this file.');
+      return;
+    }
+    final config = _redactStoreScreenshotIdentities ? null : session.config;
     final host = share.destination?.hostLabel ?? _hostLabel;
+    final request = _directoryRequest;
     final reviewRoute = ModalRoute.of(source);
     final confirmed = await share.confirm(
       source,
@@ -2856,7 +2876,9 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         confirmed != true ||
         !source.mounted ||
         reviewRoute?.isCurrent != true ||
+        request != _directoryRequest ||
         connectionId != _connectionId ||
+        session.isClosing ||
         sftp != _sftp ||
         _selectionActive ||
         _movingFiles != null ||
@@ -2866,18 +2888,62 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         share.isCurrent?.call() == false) {
       return;
     }
-    final request = _directoryRequest;
     _shareError = null;
     _setUploadingShare(true);
     try {
-      Future<void> write() => ref
-          .read(remoteFileServiceProvider)
-          .createFileBytes(sftp: sftp, remotePath: path, bytes: file.bytes);
+      Future<void> write() async {
+        try {
+          await withSftpOperationTimeout(
+            ref
+                .read(remoteFileServiceProvider)
+                .createFileBytes(
+                  sftp: sftp,
+                  remotePath: path,
+                  bytes: file.bytes,
+                  requireStaging: true,
+                ),
+            // Allow a full 10 MiB transfer on a slow connection.
+            timeout: const Duration(minutes: 2),
+          );
+        } on TimeoutException {
+          // Retire the exact channel before releasing the handoff for retry.
+          // Closing it also stops queued writes from publishing a staged file.
+          session.discardSftpClient(sftp);
+          if (mounted && identical(_sftp, sftp)) {
+            setState(() => _sftp = null);
+          }
+          rethrow;
+        }
+      }
+
       final upload = share.upload;
       final showReceipt = upload != null
           ? await upload(write)
           : await write().then((_) => share.finish());
-      if (showReceipt) await _uploadedShare(sftp, directory, reviewRoute);
+      if (showReceipt) {
+        await _uploadedShare(sftp, directory, reviewRoute, request);
+      }
+    } on TimeoutException {
+      if (mounted &&
+          request == _directoryRequest &&
+          share.isCurrent?.call() != false) {
+        _shareError = (
+          target: share.destination,
+          request: request,
+          message: 'Upload timed out. Check the folder before retrying.',
+        );
+        if (_sftp == null) {
+          await _reconnectSftpAndLoadDirectory(directory, request: request);
+        }
+      }
+    } on RemoteFileRefusedException {
+      if (mounted && share.isCurrent?.call() != false) {
+        _shareError = (
+          target: share.destination,
+          request: request,
+          message: 'Can’t stage this file privately. Choose another folder.',
+        );
+      }
     } on RemoteFileAlreadyExistsException {
       if (mounted && share.isCurrent?.call() != false) {
         _shareError = (

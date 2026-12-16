@@ -17,6 +17,7 @@ import 'package:monkeyssh/data/repositories/snippet_repository.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_recent_session.dart';
+import 'package:monkeyssh/domain/services/acp_concurrency_policy.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/auth_service.dart';
 import 'package:monkeyssh/domain/services/monetization_service.dart';
@@ -24,6 +25,7 @@ import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/presentation/screens/agent_chat_screen.dart';
 import 'package:monkeyssh/presentation/screens/host_edit_screen.dart';
 import 'package:monkeyssh/presentation/widgets/acp_composer.dart';
+import 'package:monkeyssh/presentation/widgets/acp_concurrency_choice.dart';
 import 'package:monkeyssh/presentation/widgets/incoming_share.dart';
 import 'package:monkeyssh/presentation/widgets/incoming_share_picker.dart';
 
@@ -306,12 +308,66 @@ void main() {
   );
 
   testWidgets(
+    'share expiry removes owned launch choices only, even before build',
+    (tester) async {
+      final flow = _Flow(withHost: true)
+        ..items.add({..._photo(), 'remainingMs': 10000});
+      await flow.pump(tester);
+      final picker = find.byType(IncomingSharePicker);
+      final register = tester
+          .widget<IncomingSharePicker>(picker)
+          .onSessionSheet;
+      final context = tester.element(picker);
+      final form = showAcpLaunchSheet<void>(
+        context,
+        register: register,
+        builder: (_) => const Text('session form'),
+      );
+      await _transition(tester);
+      final choice = showAcpConcurrencyChoice(
+        context,
+        decision: AcpConcurrencyRequiresChoice(
+          blockingSessionKeys: [fakeAcpKey(hostId: 2).value],
+        ),
+        managerState: flow.manager.state,
+        register: register,
+      );
+      final unrelated = showDialog<void>(
+        context: context,
+        builder: (_) => const AlertDialog(title: Text('Other dialog')),
+      );
+      await tester.pump(const Duration(seconds: 11));
+      await _transition(tester);
+      expect(find.text('Other dialog'), findsOneWidget);
+      await tester.binding.handlePopRoute();
+      await _transition(tester);
+      await unrelated;
+      expect(find.text('session form'), findsNothing);
+      expect(find.text('one native chat on free'), findsNothing);
+      expect(picker, findsNothing);
+      expect(appNavigatorKey.currentState!.canPop(), isFalse);
+      await form;
+      expect(await choice, isNull);
+      expect(
+        register(
+          DialogRoute<void>(
+            context: appNavigatorKey.currentContext!,
+            builder: (_) => const SizedBox.shrink(),
+          ),
+        ),
+        isFalse,
+      );
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
     'identical recent titles expose distinct activity and host identity',
     (tester) async {
       final flow = _Flow(
         withHost: true,
         recents: [
-          for (final hour in [8, 9])
+          for (final hour in [8, 9, 10])
             AcpRecentSessionRef(
               hostId: 2,
               providerId: 'builtin:copilot-cli',
@@ -319,18 +375,26 @@ void main() {
               acpSessionId: 'session-$hour',
               title: 'Review checkout',
               createdAt: DateTime(2026),
-              lastActivityAt: DateTime(2026, 12, 13, hour),
+              lastActivityAt: DateTime(
+                2026,
+                12,
+                13,
+                hour == 10 ? 9 : hour,
+                0,
+                hour,
+              ),
             ),
         ],
       )..items.add(_photo());
       await flow.pump(tester);
-      expect(find.text('Review checkout'), findsNWidgets(2));
+      expect(find.text('Review checkout'), findsNWidgets(3));
       final times = tester
           .widgetList<Text>(find.textContaining('Recent · '))
           .map((text) => text.data)
           .toSet();
-      expect(times, hasLength(2));
-      expect(find.textContaining('Orchard · '), findsNWidgets(3));
+      expect(times, hasLength(3));
+      expect(times.where((line) => line!.contains('#')), hasLength(2));
+      expect(find.textContaining('Orchard · '), findsNWidgets(4));
       await tester.ensureVisible(find.text('Discard'));
       await tester.tap(find.text('Discard'));
       await _transition(tester);

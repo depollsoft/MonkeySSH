@@ -1,4 +1,7 @@
 import 'dart:async';
+import 'dart:convert';
+
+import 'package:crypto/crypto.dart';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
@@ -43,7 +46,7 @@ class IncomingSharePicker extends ConsumerStatefulWidget {
   final VoidCallback onAddHost;
 
   /// Keeps the share-owned session form subject to lock and expiry.
-  final ValueChanged<ModalRoute<Object?>> onSessionSheet;
+  final bool Function(ModalRoute<Object?>) onSessionSheet;
 
   /// Absolute deadline, including time in the native inbox.
   final DateTime expiresAt;
@@ -83,7 +86,7 @@ class _IncomingSharePickerState extends ConsumerState<IncomingSharePicker> {
         initialHostId: host.id,
         lockHost: true,
         allowPresetPrompt: false,
-        onSheetOpened: widget.onSessionSheet,
+        registerShareRoute: widget.onSessionSheet,
       );
       if (launch == null || !_current) return;
       var key = launch.key;
@@ -381,8 +384,34 @@ class _IncomingSharePickerState extends ConsumerState<IncomingSharePicker> {
                   (entry.session?.isLive ?? false) == live)
                 entry,
         ];
+        // Only add a short, stable identifier when even the displayed
+        // minute cannot distinguish two sessions on the same host.
+        Object minuteKey(AcpSwitcherEntry entry) {
+          final key = entry.session?.key ?? entry.recent!.key;
+          final local =
+              (entry.session?.lastActivityAt ?? entry.recent!.lastActivityAt)
+                  .toLocal();
+          return (
+            entry.title,
+            key.hostId,
+            key.providerId,
+            acpCwdSummary(entry.session?.cwd ?? entry.recent?.cwd),
+            local.year,
+            local.month,
+            local.day,
+            local.hour,
+            local.minute,
+          );
+        }
+
+        final minutes = <Object, int>{};
         final names = <String, int>{};
         for (final entry in ordered) {
+          minutes.update(
+            minuteKey(entry),
+            (count) => count + 1,
+            ifAbsent: () => 1,
+          );
           names.update(entry.title, (count) => count + 1, ifAbsent: () => 1);
         }
         final newLabel = hosts.length == 1
@@ -423,6 +452,7 @@ class _IncomingSharePickerState extends ConsumerState<IncomingSharePicker> {
                       byId[entry.session?.key.hostId ?? entry.recent!.hostId]!,
                       current: entry.keyValue == state.selectedKey,
                       duplicateTitle: names[entry.title]! > 1,
+                      sameMinute: minutes[minuteKey(entry)]! > 1,
                     ),
                 ],
               ),
@@ -455,6 +485,7 @@ class _IncomingSharePickerState extends ConsumerState<IncomingSharePicker> {
     Host host, {
     required bool current,
     required bool duplicateTitle,
+    required bool sameMinute,
   }) {
     final key = entry.session?.key ?? entry.recent!.key;
     final live = entry.session?.isLive == true;
@@ -481,6 +512,9 @@ class _IncomingSharePickerState extends ConsumerState<IncomingSharePicker> {
         acpAppDefinedProviderLabel(key.providerId);
     final identity = [host.label, ?provider].join(' · ');
     final folder = acpCwdSummary(entry.session?.cwd ?? entry.recent?.cwd);
+    final suffix = sameMinute
+        ? '  #${sha256.convert(utf8.encode(entry.keyValue)).toString().substring(0, 6)}'
+        : '';
     final detailStyle = FluttyTheme.monoStyle.copyWith(
       color: ink,
       fontSize: 12,
@@ -532,7 +566,7 @@ class _IncomingSharePickerState extends ConsumerState<IncomingSharePicker> {
               ),
             ),
             const SizedBox(height: FluttyTheme.spacingXs),
-            Text('$status · $when', style: detailStyle),
+            Text('$status · $when$suffix', style: detailStyle),
           ],
         ),
         trailing: Icon(Icons.chevron_right, color: ink),

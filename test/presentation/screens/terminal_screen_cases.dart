@@ -2193,6 +2193,7 @@ void registerTerminalScreenTests({required int partIndex}) {
       bool sharedClipboardLocalRead = false,
       bool openedFromNotification = false,
       bool openedFromLink = false,
+      bool openedFromShare = false,
       bool appShortcuts = false,
       SystemVerticalBar? verticalBar,
       List<Override> overrides = const [],
@@ -2260,6 +2261,7 @@ void registerTerminalScreenTests({required int partIndex}) {
                         initialTmuxWindowRequiresVisibleSession,
                     openedFromNotification: openedFromNotification,
                     openedFromLink: openedFromLink,
+                    openedFromShare: openedFromShare,
                   ),
                 )
               : MaterialApp.router(
@@ -10023,9 +10025,12 @@ void registerTerminalScreenTests({required int partIndex}) {
         'incoming share reviews even plain terminal text and respects Cancel',
         (tester) async {
           var confirmations = 0;
+          var coverTerminal = false;
+          final key = GlobalKey<NavigatorState>();
           await tester.pumpWidget(
             buildScreen(
               child: MaterialApp(
+                navigatorKey: key,
                 home: IncomingShareScope(
                   item: IncomingShare.decode({'text': 'ordinary text'}),
                   destination: ShareDestination.host(
@@ -10034,6 +10039,20 @@ void registerTerminalScreenTests({required int partIndex}) {
                     hostLabel: host.label,
                   ),
                   chooseAgain: () {},
+                  onReview: (dialog) async {
+                    final answer = await key.currentState!.push(dialog);
+                    if (coverTerminal) {
+                      unawaited(
+                        key.currentState!.push(
+                          MaterialPageRoute<void>(
+                            builder: (_) =>
+                                const Scaffold(body: Text('Notification')),
+                          ),
+                        ),
+                      );
+                    }
+                    return answer;
+                  },
                   finish: () {
                     confirmations++;
                     return true;
@@ -10058,7 +10077,8 @@ void registerTerminalScreenTests({required int partIndex}) {
             ),
           );
           shellWrites.clear();
-          for (final choice in ['Cancel', 'Paste']) {
+          for (final choice in ['Cancel', 'Covered', 'Paste']) {
+            coverTerminal = choice == 'Covered';
             await tester.tap(find.text('Review paste'));
             await _settle(tester);
             expect(find.text('Review shared text'), findsOneWidget);
@@ -10071,10 +10091,17 @@ void registerTerminalScreenTests({required int partIndex}) {
             await tester.tap(
               find.descendant(
                 of: find.byType(AlertDialog),
-                matching: find.text(choice),
+                matching: find.text(coverTerminal ? 'Paste' : choice),
               ),
             );
             await _settle(tester);
+            if (coverTerminal) {
+              expect(find.text('Notification'), findsOneWidget);
+              expect(confirmations, 0);
+              expect(shellWrites, isEmpty);
+              key.currentState!.pop();
+              await _settle(tester);
+            }
           }
           expect(confirmations, 1);
           expect(pastedText(), 'ordinary text');
@@ -24313,6 +24340,40 @@ void registerTerminalScreenTests({required int partIndex}) {
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump();
       }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+      testWidgets(
+        'incoming share skips saved automation and holds port forwarding',
+        (tester) async {
+          host = _buildHost(
+            id: host.id,
+            autoForwardPorts: true,
+            autoConnectCommand: 'echo saved',
+          );
+          session = SshSession(
+            connectionId: 7,
+            hostId: host.id,
+            client: sshClient,
+            config: session.config,
+          );
+          final active = _TestActiveSessionsNotifier(session);
+          await pumpScreen(
+            tester,
+            activeSessions: active,
+            resolveConnection: true,
+            openedFromShare: true,
+          );
+          await tester.pump(const Duration(milliseconds: 300));
+          expect(active.automaticForwardHolds, [host.id]);
+          expect(active.automaticForwardReleases, isEmpty);
+          expect(
+            shellWrites.map(utf8.decode).join(),
+            isNot(contains('echo saved')),
+          );
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+      );
 
       for (final (openedFromLink, detectionOn) in [
         (true, true),

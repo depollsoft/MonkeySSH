@@ -54,6 +54,11 @@ void main() {
         preview('https://example.org/private?code=demo#test'),
         'example.org',
       );
+      expect(
+        preview('See (https://example.org/private?key=secret)'),
+        'Shared link',
+      );
+      expect(preview('More\nHTTPS://example.org/private'), 'Shared link');
       expect(preview('mailto:demo@example.org?body=private'), 'Shared link');
       expect(preview('data:text/plain,private'), 'Shared link');
       expect(preview('春' * 6000), '${'春' * 80}…');
@@ -139,6 +144,32 @@ void main() {
         expect(composer.text, 'draft');
       },
     );
+
+    test('encoded prompt budget keeps the second shared image pending', () {
+      final manager = FakeAcpSessionManager();
+      addTearDown(manager.dispose);
+      final composer = AcpComposerController(
+        manager: manager,
+        sessionKey: fakeAcpKey(),
+      )..setText('Existing draft');
+      addTearDown(composer.dispose);
+      composer.updateSession(
+        fakeAcpSession(
+          capabilities: const AcpAgentCapabilities(
+            prompt: AcpPromptCapabilities(image: true),
+          ),
+        ),
+      );
+      final file = IncomingShare.decode({
+        'name': 'image.png',
+        'bytes': Uint8List(8 * 1024 * 1024),
+      }).attachment!;
+      expect(composer.appendShare('', file), isTrue);
+      expect(composer.sharedDraftProblem(file), contains('too large'));
+      expect(composer.appendShare('caption', file), isFalse);
+      expect(composer.attachments, hasLength(1));
+      expect(composer.text, 'Existing draft');
+    });
 
     test('a non-UTF-8 text share stays available for SFTP without editing the draft', () {
       final manager = FakeAcpSessionManager();

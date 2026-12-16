@@ -35,6 +35,9 @@ import 'keyboard_dismiss_route_observer.dart';
 import 'routes.dart';
 import 'telemetry_route_observer.dart';
 
+/// In-process navigation marker. Shared content never enters the location.
+const incomingShareLaunch = 'incomingShareLaunch';
+
 /// Root navigator key used for global modal prompts.
 final appNavigatorKey = GlobalKey<NavigatorState>(debugLabel: 'appNavigator');
 
@@ -160,6 +163,7 @@ final routerProvider = Provider<GoRouter>((ref) {
               openInEditor: openInEditor,
               createIfMissing: createIfMissing,
               showCloseButton: true,
+              openedFromShare: state.extra == incomingShareLaunch,
             ),
           );
         },
@@ -427,6 +431,7 @@ _LiveMaterialPage<void> _buildTerminalRoutePage({
           initialNativeAcpSessionRef,
           state.uri.queryParameters['notificationTap'],
           linkTap,
+          state.extra == incomingShareLaunch,
           startPresetAgent,
           initiallyExpandTmuxWindows,
           initiallyShowKeyboard,
@@ -447,6 +452,7 @@ _LiveMaterialPage<void> _buildTerminalRoutePage({
       openedFromNotification:
           state.uri.queryParameters['notificationTap'] != null,
       openedFromLink: linkTap != null,
+      openedFromShare: state.extra == incomingShareLaunch,
       startPresetAgent: startPresetAgent,
       initiallyExpandTmuxWindows: initiallyExpandTmuxWindows,
       initiallyShowKeyboard: initiallyShowKeyboard,

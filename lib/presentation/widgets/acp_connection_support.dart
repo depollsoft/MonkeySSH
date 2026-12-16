@@ -1059,6 +1059,7 @@ Future<AcpSessionLaunchResult?> runAcpLaunchWithConcurrencyResolution(
   bool Function(AcpConcurrencyRequiresChoice decision)? allowStopAndContinue,
   bool Function()? isCurrent,
   Future<void>? cancellation,
+  bool Function(ModalRoute<Object?>)? register,
 }) async {
   final result = await launch(const <AcpSessionKey>[]);
   if (isCurrent != null && !isCurrent()) {
@@ -1072,6 +1073,7 @@ Future<AcpSessionLaunchResult?> runAcpLaunchWithConcurrencyResolution(
       relaunch: launch,
       allowStopAndContinue: allowStopAndContinue?.call(result.decision) ?? true,
       cancellation: cancellation,
+      register: register,
     );
   }
   return result;

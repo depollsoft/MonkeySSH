@@ -292,12 +292,44 @@ final class AcpAttachmentPreparationService {
 
   // Memory candidates are immutable. Do not re-decode a multi-megabyte
   // text file on every composer keystroke while the user decides.
-  static final _validText = Expando<bool>();
+  static final _encodedTextSize = Expando<int>();
 
-  /// Checks the same representation that Send would construct. A rejected
-  /// share stays available for SFTP, including malformed text resources.
-  AcpAttachmentFailure? embedFailure(
-    AcpMemoryAttachmentCandidate file,
+  int _jsonTextBytes(AcpMemoryAttachmentCandidate file) {
+    final cached = _encodedTextSize[file];
+    if (cached != null) return cached;
+    try {
+      return _encodedTextSize[file] = utf8
+          .encode(jsonEncode(_decodeUtf8(file.bytes)))
+          .length;
+    } on AcpAttachmentException {
+      return _encodedTextSize[file] = -1;
+    }
+  }
+
+  /// Payload bytes for share admission, without reading streams or allocating
+  /// base64 copies. Returns -1 for unreadable text. Send checks the exact
+  /// frame after resolving local files.
+  int inlinePayloadBytes(
+    AcpAttachmentCandidate file,
+    AcpPromptCapabilities capabilities,
+  ) {
+    if (file is AcpRemoteFileAttachmentCandidate) {
+      return utf8.encode(jsonEncode(file.remotePath)).length;
+    }
+    final size = file.sizeBytes ?? 0;
+    if (file is AcpMemoryAttachmentCandidate && file.isPastedText) {
+      return _jsonTextBytes(file);
+    }
+    final kind = _candidateKind(file, capabilities);
+    if (kind == null) return 0;
+    if (kind == _AcpInlineKind.textResource) {
+      return file is AcpMemoryAttachmentCandidate ? _jsonTextBytes(file) : size;
+    }
+    return ((size + 2) ~/ 3) * 4;
+  }
+
+  _AcpInlineKind? _candidateKind(
+    AcpAttachmentCandidate file,
     AcpPromptCapabilities capabilities,
   ) {
     final mimeType = _inlineMimeType(
@@ -305,26 +337,29 @@ final class AcpAttachmentPreparationService {
       resolved: _resolveMimeType(
         name: file.name,
         supplied: file.mimeType,
-        headerBytes: file.bytes.take(limits.mimeSniffBytes).toList(),
+        headerBytes: file is AcpMemoryAttachmentCandidate
+            ? file.bytes.take(limits.mimeSniffBytes).toList()
+            : const <int>[],
       ),
       capabilities: capabilities,
     );
-    final kind = _inlineKind(
+    return _inlineKind(
       mimeType: mimeType,
-      sizeBytes: file.bytes.length,
+      sizeBytes: file.sizeBytes ?? 0,
       capabilities: capabilities,
     );
+  }
+
+  /// Checks the same representation that Send would construct. A rejected
+  /// share stays available for SFTP, including malformed text resources.
+  AcpAttachmentFailure? embedFailure(
+    AcpMemoryAttachmentCandidate file,
+    AcpPromptCapabilities capabilities,
+  ) {
+    final kind = _candidateKind(file, capabilities);
     if (kind == null) return AcpAttachmentFailure.unsupportedCapability;
-    if (kind == _AcpInlineKind.textResource) {
-      if (_validText[file] == null) {
-        try {
-          _decodeUtf8(file.bytes);
-          _validText[file] = true;
-        } on AcpAttachmentException {
-          _validText[file] = false;
-        }
-      }
-      if (_validText[file] == false) return AcpAttachmentFailure.invalidUtf8;
+    if (kind == _AcpInlineKind.textResource && _jsonTextBytes(file) < 0) {
+      return AcpAttachmentFailure.invalidUtf8;
     }
     return null;
   }

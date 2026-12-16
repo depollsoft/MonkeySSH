@@ -30,6 +30,49 @@ enum AcpConcurrencyChoice {
   upgrade,
 }
 
+/// Presents the session form or a launch choice. A revocable owner must
+/// know the exact route before its first frame, even under another dialog.
+Future<T?> showAcpLaunchSheet<T>(
+  BuildContext context, {
+  required WidgetBuilder builder,
+  bool Function(ModalRoute<Object?>)? register,
+  Future<void>? cancellation,
+}) {
+  if (register == null && cancellation == null) {
+    return showModalBottomSheet<T>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      showDragHandle: true,
+      builder: builder,
+    );
+  }
+  final navigator = Navigator.of(context);
+  final labels = MaterialLocalizations.of(context);
+  final route = ModalBottomSheetRoute<T>(
+    capturedThemes: InheritedTheme.capture(
+      from: context,
+      to: navigator.context,
+    ),
+    isScrollControlled: true,
+    useSafeArea: true,
+    showDragHandle: true,
+    barrierLabel: labels.scrimLabel,
+    barrierOnTapHint: labels.scrimOnTapHint(labels.bottomSheetLabel),
+    modalBarrierColor: Theme.of(context).bottomSheetTheme.modalBarrierColor,
+    builder: builder,
+  );
+  if (register?.call(route) == false) return Future<T?>.value();
+  if (cancellation != null) {
+    unawaited(
+      cancellation.then((_) {
+        if (navigator.mounted && route.isActive) navigator.removeRoute(route);
+      }),
+    );
+  }
+  return navigator.push(route);
+}
+
 /// Presents the concurrency resolution sheet for [decision].
 ///
 /// [managerState] is used to describe the blocking session(s) with safe,
@@ -40,17 +83,16 @@ Future<AcpConcurrencyChoice?> showAcpConcurrencyChoice(
   required AcpSessionManagerState managerState,
   bool allowStopAndContinue = true,
   Future<void>? cancellation,
+  bool Function(ModalRoute<Object?>)? register,
 }) {
   final blocking = decision.blockingSessionKeys
       .map(managerState.byKeyValue)
       .whereType<AcpSessionState>()
       .toList(growable: false);
-  final navigator = Navigator.of(context);
-  final sheet = showModalBottomSheet<AcpConcurrencyChoice>(
-    context: context,
-    isScrollControlled: true,
-    useSafeArea: true,
-    showDragHandle: true,
+  return showAcpLaunchSheet<AcpConcurrencyChoice>(
+    context,
+    register: register,
+    cancellation: cancellation,
     builder: (context) => _ConcurrencyChoiceSheet(
       feature: decision.requiredFeature,
       blocking: blocking,
@@ -58,17 +100,6 @@ Future<AcpConcurrencyChoice?> showAcpConcurrencyChoice(
       allowStopAndContinue: allowStopAndContinue,
     ),
   );
-  if (cancellation == null) return sheet;
-
-  var sheetOpen = true;
-  unawaited(
-    cancellation.then((_) {
-      if (sheetOpen && navigator.mounted && navigator.canPop()) {
-        navigator.pop();
-      }
-    }),
-  );
-  return sheet.whenComplete(() => sheetOpen = false);
 }
 
 /// Resolves a free-tier concurrency block the shared way: offer the choice
@@ -85,6 +116,7 @@ Future<AcpSessionLaunchResult?> resolveAcpConcurrencyBlock(
   relaunch,
   bool allowStopAndContinue = true,
   Future<void>? cancellation,
+  bool Function(ModalRoute<Object?>)? register,
 }) async {
   final manager = ref.read(acpSessionManagerProvider);
   final choice = await showAcpConcurrencyChoice(
@@ -93,6 +125,7 @@ Future<AcpSessionLaunchResult?> resolveAcpConcurrencyBlock(
     managerState: manager.state,
     allowStopAndContinue: allowStopAndContinue,
     cancellation: cancellation,
+    register: register,
   );
   if (choice == null || !context.mounted) {
     return null;

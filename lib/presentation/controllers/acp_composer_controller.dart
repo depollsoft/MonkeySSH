@@ -738,7 +738,10 @@ class AcpComposerController extends ChangeNotifier {
   }
 
   /// Checks the whole shared item before changing any part of a draft.
-  String? sharedDraftProblem(AcpMemoryAttachmentCandidate? file) {
+  String? sharedDraftProblem(
+    AcpMemoryAttachmentCandidate? file, {
+    String text = '',
+  }) {
     if (!isSessionReady) return 'Connect to this agent first.';
     if (!isEditable ||
         isEditingQueuedPrompt ||
@@ -748,28 +751,53 @@ class AcpComposerController extends ChangeNotifier {
     if (isShellCommandMode || _clientCommandForDraft() != null) {
       return 'Finish the current command first.';
     }
-    if (file == null) return null;
-    final used = _attachments.fold<int>(
-      0,
-      (sum, item) => sum + (item.candidate.sizeBytes ?? 0),
-    );
-    if (!canAddAttachment ||
-        file.bytes.length > limits.maxFileBytes ||
-        used + file.bytes.length > limits.maxTotalBytes) {
-      return 'Remove an attachment to make room.';
+    if (file != null) {
+      final used = _attachments.fold<int>(
+        0,
+        (sum, item) => sum + (item.candidate.sizeBytes ?? 0),
+      );
+      if (!canAddAttachment ||
+          file.bytes.length > limits.maxFileBytes ||
+          used + file.bytes.length > limits.maxTotalBytes) {
+        return 'Remove an attachment to make room.';
+      }
+      final problem = switch (_preparationService.embedFailure(
+        file,
+        promptCapabilities,
+      )) {
+        null => null,
+        AcpAttachmentFailure.invalidUtf8 =>
+          'This file isn’t UTF-8. Upload it with SFTP.',
+        _ => 'This agent can’t embed the file. Choose another agent or SFTP.',
+      };
+      if (problem != null) return problem;
     }
-    return switch (_preparationService.embedFailure(file, promptCapabilities)) {
-      null => null,
-      AcpAttachmentFailure.invalidUtf8 =>
-        'This file isn’t UTF-8. Upload it with SFTP.',
-      _ => 'This agent can’t embed the file. Choose another agent or SFTP.',
-    };
+    // Include framing, escaped text, file metadata and base64 expansion before
+    // consuming the share. Local streams stay unopened until Send.
+    var bytes =
+        4096 +
+        utf8.encode(jsonEncode(_text)).length +
+        utf8.encode(jsonEncode(text)).length;
+    for (final candidate in [
+      for (final item in _attachments) item.candidate,
+      ?file,
+    ]) {
+      final size = _preparationService.inlinePayloadBytes(
+        candidate,
+        promptCapabilities,
+      );
+      if (size < 0) return 'Remove the unreadable attachment first.';
+      bytes += 1024 + size;
+    }
+    return bytes > acpPromptQueueMaxBytes
+        ? 'This draft would be too large to send. Shorten it or remove an attachment.'
+        : null;
   }
 
   /// Appends an external share verbatim, keeping it out of shell and slash
   /// command mode. There is deliberately no send or queue operation here.
   bool appendShare(String text, AcpMemoryAttachmentCandidate? file) {
-    if (sharedDraftProblem(file) != null) return false;
+    if (sharedDraftProblem(file, text: text) != null) return false;
     if (file != null && !addAttachment(file)) return false;
     if (text.isNotEmpty) {
       final separator = _text.isEmpty ? '' : '\n\n';

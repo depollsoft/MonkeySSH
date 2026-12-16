@@ -631,7 +631,12 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
       final usedBracketedPaste = _effectiveTerminalBracketedPasteMode(
         pasteMode,
       );
-      if (share != null && (!mounted || !share.finish())) return;
+      if (share != null &&
+          (!mounted ||
+              ModalRoute.isCurrentOf(context) != true ||
+              !share.finish())) {
+        return;
+      }
       _followLiveOutput();
       pasteTerminalTextWithBracketedPasteMode(
         terminal: pasteMode.terminal,

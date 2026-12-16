@@ -52,6 +52,7 @@ import '../../domain/services/monkeymux_service.dart';
 import '../../domain/services/ssh_service.dart';
 import '../providers/entity_list_providers.dart';
 import 'acp_auth_method_sheet.dart';
+import 'acp_concurrency_choice.dart' show showAcpLaunchSheet;
 import 'acp_connection_support.dart';
 import 'acp_custom_agent_launch.dart';
 import 'acp_new_session_options_section.dart';
@@ -74,23 +75,19 @@ Future<AcpNativeLaunch?> showAcpNewSessionSheet(
   bool lockHost = false,
   bool lockProvider = false,
   bool allowPresetPrompt = true,
-  ValueChanged<ModalRoute<Object?>>? onSheetOpened,
-}) => showModalBottomSheet<AcpNativeLaunch>(
-  context: context,
-  isScrollControlled: true,
-  useSafeArea: true,
-  showDragHandle: true,
-  builder: (context) {
-    onSheetOpened?.call(ModalRoute.of(context)!);
-    return _NewSessionSheet(
-      initialHostId: initialHostId,
-      initialProviderId: initialProviderId,
-      initialWorkingDirectory: initialWorkingDirectory,
-      lockHost: lockHost,
-      lockProvider: lockProvider,
-      allowPresetPrompt: allowPresetPrompt,
-    );
-  },
+  bool Function(ModalRoute<Object?>)? registerShareRoute,
+}) => showAcpLaunchSheet<AcpNativeLaunch>(
+  context,
+  register: registerShareRoute,
+  builder: (context) => _NewSessionSheet(
+    registerShareRoute: registerShareRoute,
+    initialHostId: initialHostId,
+    initialProviderId: initialProviderId,
+    initialWorkingDirectory: initialWorkingDirectory,
+    lockHost: lockHost,
+    lockProvider: lockProvider,
+    allowPresetPrompt: allowPresetPrompt,
+  ),
 );
 
 /// A native session started from the sheet, whose chat opens at once.
@@ -232,6 +229,7 @@ class _NewSessionSheet extends ConsumerStatefulWidget {
     this.lockHost = false,
     this.lockProvider = false,
     this.allowPresetPrompt = true,
+    this.registerShareRoute,
   });
 
   final int? initialHostId;
@@ -240,6 +238,7 @@ class _NewSessionSheet extends ConsumerStatefulWidget {
   final bool lockHost;
   final bool lockProvider;
   final bool allowPresetPrompt;
+  final bool Function(ModalRoute<Object?>)? registerShareRoute;
 
   @override
   ConsumerState<_NewSessionSheet> createState() => _NewSessionSheetState();
@@ -748,7 +747,12 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
     final router = GoRouter.of(context);
     Navigator.of(context).pop();
     router.go(buildTmuxAlertHomeLocation());
-    unawaited(router.push<void>('/terminal/$hostId'));
+    unawaited(
+      router.push<void>(
+        '/terminal/$hostId',
+        extra: widget.registerShareRoute == null ? null : incomingShareLaunch,
+      ),
+    );
   }
 
   String _providerDisplayLabel(String providerId) {
@@ -839,6 +843,11 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
         ?.value
         .where((host) => host.id == hostId)
         .firstOrNull;
+    if (widget.registerShareRoute != null) {
+      ref
+          .read(activeSessionsProvider.notifier)
+          .holdAutomaticForwardingUntilStarted(hostId);
+    }
     final connection = await ensureAcpHostConnection(
       context,
       ref,
@@ -1047,6 +1056,11 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
         ?.value
         .where((host) => host.id == hostId)
         .firstOrNull;
+    if (widget.registerShareRoute != null) {
+      ref
+          .read(activeSessionsProvider.notifier)
+          .holdAutomaticForwardingUntilStarted(hostId);
+    }
     final connection = await ensureAcpHostConnection(
       context,
       ref,
@@ -1081,8 +1095,16 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
       _handedOff = true;
       _settleStarted(key, manager: manager, prompt: prompt);
       if (mounted) {
-        Navigator.of(context)
-            .pop(AcpNativeLaunch(key: key, outcome: outcome.future));
+        final result = AcpNativeLaunch(key: key, outcome: outcome.future);
+        final route = ModalRoute.of(context);
+        if (widget.registerShareRoute != null && route?.isCurrent != true) {
+          // An unrelated route can appear while the agent starts.
+          if (route != null && route.isActive) {
+            Navigator.of(context).removeRoute(route, result);
+          }
+          return;
+        }
+        Navigator.of(context).pop(result);
       }
     }
 
@@ -1105,6 +1127,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
       final result = await runAcpLaunchWithConcurrencyResolution(
         context,
         ref,
+        register: widget.registerShareRoute,
         launch: (replace) => launchAndSettle(
           replace: replace,
           reuseResolvedLaunch: replace.isEmpty && afterSignIn,
@@ -1221,7 +1244,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
         : AcpSessionErrorKind.authenticationRequired;
     final hasCommand =
         acpTerminalAuthCommandFor(providerId, errorKind: errorKind) != null;
-    final confirmed = await showDialog<bool>(
+    final dialog = DialogRoute<bool>(
       context: context,
       builder: (context) => AlertDialog(
         title: Text(
@@ -1265,6 +1288,11 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
         ],
       ),
     );
+    if (widget.registerShareRoute?.call(dialog) == false) return;
+    final confirmed = await Navigator.of(
+      context,
+      rootNavigator: true,
+    ).push(dialog);
     if ((confirmed ?? false) && mounted) {
       await _openTerminalForAuth(
         providerId,

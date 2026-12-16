@@ -45,6 +45,15 @@ internal fun acceptsShareGrant(flags: Int, stream: String, clip: String?, data: 
     flags and Intent.FLAG_GRANT_READ_URI_PERMISSION != 0 &&
         (clip == stream || (clip == null && data == stream))
 
+// Metadata queries are optional even when the granted stream is readable.
+internal fun shareMetadata(lookup: () -> String?): String? = try {
+    lookup()?.takeIf { it.isNotBlank() }
+} catch (error: android.os.OperationCanceledException) {
+    throw error
+} catch (_: Exception) {
+    null
+}
+
 internal fun shareFileName(label: String?): String =
     label?.trim()?.replace(':', '_')?.takeIf {
         it.isNotEmpty() && it.length <= 255 && it.toByteArray().size <= 255
@@ -200,13 +209,16 @@ internal class IncomingShares(private val context: Context) {
                 uri, Process.myPid(), Process.myUid(), Intent.FLAG_GRANT_READ_URI_PERMISSION
             ) == PackageManager.PERMISSION_GRANTED)
             val resolver = context.contentResolver
-            val name = resolver.query(
-                uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null, signal
-            )?.use {
-                if (it.moveToFirst() && it.columnCount > 0) it.getString(0) else null
+            val name = shareMetadata {
+                resolver.query(
+                    uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null, signal
+                )?.use {
+                    if (it.moveToFirst() && it.columnCount > 0) it.getString(0) else null
+                }
             }
+            signal.throwIfCanceled()
             share["name"] = shareFileName(name)
-            share["mime"] = (resolver.getType(uri) ?: type)?.take(127) ?: ""
+            share["mime"] = (shareMetadata { resolver.getType(uri) } ?: type)?.take(127) ?: ""
             signal.throwIfCanceled()
             val descriptor = requireNotNull(resolver.openAssetFileDescriptor(uri, "r", signal))
             share["bytes"] = descriptor.use {

@@ -31,6 +31,15 @@ class IncomingSharesTest {
     }
 
     @Test
+    fun unreadableMetadataFallsBackWithoutRejectingTheStream() {
+        assertEquals("attachment", shareFileName(shareMetadata { throw SecurityException() }))
+        val type = shareMetadata { throw UnsupportedOperationException() } ?: "image/png"
+        assertEquals("image/png", type)
+        assertNull(shareMetadata { "  " })
+        assertEquals("image/jpeg", shareMetadata { "image/jpeg" })
+    }
+
+    @Test
     fun boundsFileNamesInBytes() {
         assertEquals("attachment", shareFileName(""))
         assertEquals("attachment", shareFileName("é".repeat(128)))

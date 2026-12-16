@@ -603,7 +603,10 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       child: ListenableBuilder(
         listenable: _composer,
         builder: (context, _) {
-          final problem = _composer.sharedDraftProblem(item.attachment);
+          final problem = _composer.sharedDraftProblem(
+            item.attachment,
+            text: item.text,
+          );
           return IncomingShareBar(
             share: share,
             inDock: true,
@@ -621,7 +624,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                     }
                     if (share.destination?.matches(_composer.sessionKey) !=
                             true ||
-                        _composer.sharedDraftProblem(item.attachment) != null ||
+                        _composer.sharedDraftProblem(
+                              item.attachment,
+                              text: item.text,
+                            ) !=
+                            null ||
                         !share.finish()) {
                       return;
                     }

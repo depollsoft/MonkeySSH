@@ -8,6 +8,7 @@ import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/app/router.dart';
 import 'package:monkeyssh/app/routes.dart';
 import 'package:monkeyssh/domain/services/auth_service.dart';
+import 'package:monkeyssh/domain/services/local_notification_service.dart';
 import 'package:monkeyssh/presentation/screens/terminal_screen.dart';
 
 import '../helpers/mocks.dart';
@@ -444,6 +445,38 @@ void registerRouterTests() {
         expect(router.configuration.topOnEnter, isNull);
       });
 
+      test('share launches mark terminal and embedded agent routes only', () {
+        final router = container.read(routerProvider);
+        final route = router.configuration.routes
+            .whereType<GoRoute>()
+            .singleWhere((route) => route.name == Routes.terminal);
+        for (final location in [
+          '/terminal/3',
+          buildAgentChatLocation(
+            hostId: 3,
+            providerId: 'test',
+            bridgeId: 'bridge',
+            acpSessionId: 'chat',
+          ),
+        ]) {
+          final uri = Uri.parse(location);
+          final shared = _terminalScreenFor(
+            router: router,
+            route: route,
+            uri: uri,
+            extra: incomingShareLaunch,
+          );
+          final normal = _terminalScreenFor(
+            router: router,
+            route: route,
+            uri: uri,
+          );
+          expect(shared.openedFromShare, isTrue);
+          expect(normal.openedFromShare, isFalse);
+          expect(shared.key, isNot(normal.key));
+        }
+      });
+
       test('link-opened terminal routes review automation and refresh', () {
         final router = container.read(routerProvider);
         final route = router.configuration.routes
@@ -601,12 +634,14 @@ TerminalScreen _terminalScreenFor({
   required GoRouter router,
   required GoRoute route,
   required Uri uri,
+  Object? extra,
 }) {
   final page = route.pageBuilder!(
     _MockBuildContext(),
     GoRouterState(
       router.configuration,
       uri: uri,
+      extra: extra,
       matchedLocation: '/terminal/1',
       name: Routes.terminal,
       path: '/terminal/:hostId',

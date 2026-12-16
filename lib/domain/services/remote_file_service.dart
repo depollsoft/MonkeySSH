@@ -1161,12 +1161,14 @@ class RemoteFileService {
   /// exclusive in-place create (`O_CREAT | O_EXCL`) after verifying the server
   /// did not open the file with wider permissions than [newFileMode]. Throws
   /// [RemoteFileAlreadyExistsException] when an entry already exists.
+  /// With [requireStaging], never leave an in-place partial file on failure.
   Future<void> createFileBytes({
     required SftpClient sftp,
     required String remotePath,
     required Uint8List bytes,
     SftpFileMode? newFileMode,
     int? newFileGroupID,
+    bool requireStaging = false,
   }) async {
     final targetMode = newFileMode ?? remoteUploadFileMode;
     if (await exists(sftp, remotePath)) {
@@ -1174,6 +1176,11 @@ class RemoteFileService {
     }
 
     Future<void> writeInPlace() async {
+      if (requireStaging) {
+        throw const RemoteFileRefusedException(
+          'This folder does not support private staging.',
+        );
+      }
       final SftpFile file;
       try {
         file = await sftp.open(

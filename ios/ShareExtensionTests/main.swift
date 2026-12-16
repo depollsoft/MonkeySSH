@@ -25,6 +25,12 @@ check(ShareSource.choose([.fileURL, .plainText], name: "report.txt") == .file(.p
 check(ShareSource.choose([.plainText], name: nil) == .text)
 check((try? SharedItem(text: "  ")) == nil)
 try Data([1, 2, 3]).write(to: source)
+let blankCaption = try SharedItem(file: source, suggestedName: nil, mimeType: nil, caption: " \n ")
+check(blankCaption.text == nil && blankCaption.bytes == Data([1, 2, 3]))
+let tooLong = String(repeating: "é", count: 32769)
+check((try? SharedItem(file: source, suggestedName: nil, mimeType: nil, caption: tooLong)) == nil)
+let attributed = NSAttributedString(string: "a text selection")
+try check(SharedItem(text: attributed.string).text == "a text selection")
 do {
   _ = try SharedItem(file: source, suggestedName: "../source.png", mimeType: "image/png")
   fatalError("path accepted as a file name")

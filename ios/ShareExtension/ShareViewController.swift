@@ -77,6 +77,12 @@ final class ShareViewController: UIViewController {
   @objc private func saveShare() {
     let items = extensionContext?.inputItems as? [NSExtensionItem] ?? []
     let providers = items.flatMap { $0.attachments ?? [] }
+    if providers.isEmpty, items.count == 1, let text = items.first?.attributedContentText?.string {
+      save.isEnabled = false
+      isModalInPresentation = true
+      finish(try? SharedItem(text: text))
+      return
+    }
     guard (1...2).contains(providers.count) else {
       message.text = "Share one item at a time."
       return

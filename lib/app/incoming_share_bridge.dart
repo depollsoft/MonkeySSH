@@ -45,7 +45,7 @@ class _IncomingShareBridgeState extends ConsumerState<IncomingShareBridge> {
   Object? _upload;
   GoRouter? _setupRouter;
   bool _returnedFromSetup = false;
-  ModalRoute<Object?>? _sessionSheet;
+  final _sessionSheets = <ModalRoute<Object?>>{};
   bool _busy = false;
   bool _requested = false;
   Timer? _expiry;
@@ -102,9 +102,10 @@ class _IncomingShareBridgeState extends ConsumerState<IncomingShareBridge> {
     final picker = _picker;
     if (picker == null) return;
     _picker = null;
-    final sessionSheet = _sessionSheet;
-    _sessionSheet = null;
-    if (sessionSheet != null) _removeRoute(sessionSheet);
+    for (final sheet in _sessionSheets.toList().reversed) {
+      _removeRoute(sheet);
+    }
+    _sessionSheets.clear();
     _removeRoute(picker);
   }
 
@@ -250,7 +251,14 @@ class _IncomingShareBridgeState extends ConsumerState<IncomingShareBridge> {
         expiresAt: expiresAt,
         onAddHost: _addHost,
         onSessionSheet: (route) {
-          if (_picker == picker) _sessionSheet = route;
+          if (!_allowed || _expired || _picker != picker) return false;
+          _sessionSheets.add(route);
+          unawaited(
+            route.completed.then((_) {
+              _sessionSheets.remove(route);
+            }),
+          );
+          return true;
         },
       ),
     );
@@ -258,7 +266,7 @@ class _IncomingShareBridgeState extends ConsumerState<IncomingShareBridge> {
     final target = await navigator.push(picker);
     if (!mounted || _picker != picker) return;
     _picker = null;
-    _sessionSheet = null;
+    _sessionSheets.clear();
     if (!_allowed || _item != item || _expired) return;
     if (target == null) {
       _clear();
@@ -301,7 +309,7 @@ class _IncomingShareBridgeState extends ConsumerState<IncomingShareBridge> {
     // Preserve the current page (including any unsaved editor) underneath.
     // A chat already on screen was handled above without duplicating it.
     unawaited(
-      router.push<Object?>(location).then((_) {
+      router.push<Object?>(location, extra: incomingShareLaunch).then((_) {
         if (mounted && _destination == target) _leaveDestination();
       }),
     );

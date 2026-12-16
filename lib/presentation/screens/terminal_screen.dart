@@ -796,6 +796,7 @@ class TerminalScreen extends ConsumerStatefulWidget {
     this.initialTmuxWindowRequiresVisibleSession = false,
     this.openedFromNotification = false,
     this.openedFromLink = false,
+    this.openedFromShare = false,
     this.startPresetAgent = false,
     this.initiallyExpandTmuxWindows = false,
     this.initiallyShowKeyboard = false,
@@ -841,6 +842,9 @@ class TerminalScreen extends ConsumerStatefulWidget {
   /// running MonkeyMux preset workspace without starting the agent. A target
   /// window that no longer exists is reported, not ignored.
   final bool openedFromLink;
+
+  /// A share authorizes only the requested connection or chat.
+  final bool openedFromShare;
 
   /// Whether the user just confirmed this host's launch preset in a link's
   /// review, so the screen's first connection runs it without asking again
@@ -6071,10 +6075,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
   }
 
-  /// Whether a link or a link's preset review opened this terminal and the
-  /// user has not started its port forwarding yet.
+  /// External handoffs need a separate decision to start forwarding.
   bool get _holdsLinkPortForwards =>
-      (widget.openedFromLink || widget.startPresetAgent) &&
+      (widget.openedFromLink ||
+          widget.startPresetAgent ||
+          widget.openedFromShare) &&
       !_linkPortForwardsReleased;
 
   /// Spends the launch the user confirmed in a link's preset review and
@@ -6112,9 +6117,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _linkPortForwardOfferShown = true;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: const Text(
-          'A link opened this connection, so port forwarding is off until '
-          'you start it.',
+        content: Text(
+          widget.openedFromShare
+              ? 'A share opened this connection. Port forwarding is off until you start it.'
+              : 'A link opened this connection, so port forwarding is off until '
+                    'you start it.',
         ),
         action: SnackBarAction(
           label: 'Start',
@@ -6177,6 +6184,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       _applyPreparedRemoteMuxCommand(session, attachCommand);
       return (command: attachCommand, handled: true);
     }
+
+    // Neither a terminal paste review nor opening a specific chat grants
+    // permission to run this host's command, snippet, preset or tmux flags.
+    if (widget.openedFromShare) return (command: null, handled: true);
 
     var tmuxSession = _initialTmuxSessionName ?? host.tmuxSessionName;
     if ((tmuxSession == null || tmuxSession.isEmpty) &&

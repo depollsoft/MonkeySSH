@@ -10,7 +10,9 @@ SSH host, tap **Add Host**. Saving a host or cancelling the editor returns you
 to the same item. **Discard** removes it. Demo hosts are excluded.
 
 Choose an active or recent agent, or start a new session. Host preset
-prompts are skipped when starting a session from a share.
+prompts are skipped when starting a session from a share. A terminal opened
+for sharing skips host startup commands and holds automatic port forwarding.
+If the encoded draft would be too large, the share stays available.
 For a new chat, wait for the agent to assign its session ID. If the chat
 becomes unavailable, use **Choose agent** to select a different destination.
 **Add to draft** appends to the existing composer. Review it and tap **Send**
@@ -25,7 +27,9 @@ tap **Upload**. Cancelling the review keeps the file staged for another choice.
 Existing files are preserved.
 If the file isn’t valid UTF-8 text or the agent can’t embed it, you can still
 upload the original bytes with SFTP. If a file with that name already exists,
-choose another folder and retry. A successful upload is never offered again,
+choose another folder and retry. The server must allow private staging in
+that folder. If the upload times out, check the directory before retrying
+in case the server already published the file. A successful upload is never offered again,
 even if the app locked during the transfer.
 
 ## Storage and expiry

@@ -70,13 +70,13 @@ final class IncomingShare {
 
   String? _linkHost() {
     if (attachment != null) return null;
-    for (final line in text.split('\n')) {
-      final uri = Uri.tryParse(line.trim());
-      if (uri != null &&
-          (uri.isScheme('https') || uri.isScheme('http')) &&
-          uri.host.isNotEmpty) {
-        return uri.host;
-      }
+    final value = text.trim();
+    if (RegExp(r'\s').hasMatch(value)) return null;
+    final uri = Uri.tryParse(value);
+    if (uri != null &&
+        (uri.isScheme('https') || uri.isScheme('http')) &&
+        uri.host.isNotEmpty) {
+      return uri.host;
     }
     return null;
   }
@@ -89,7 +89,10 @@ final class IncomingShare {
     final label =
         attachment?.name ??
         linkHost ??
-        (RegExp(r'(?:^|\s)[a-zA-Z][a-zA-Z0-9+.\-]*:').hasMatch(text)
+        (RegExp(
+              r'https?:|(?:^|\s)[a-z][a-z0-9+.\-]*:',
+              caseSensitive: false,
+            ).hasMatch(text)
             ? 'Shared link'
             : text);
     final visible = label

@@ -40,7 +40,11 @@ struct SharedItem: Codable {
   }
 
   init(file: URL, suggestedName: String?, mimeType: String?, caption: String? = nil) throws {
-    text = try caption.map { try SharedItem(text: $0) }.flatMap { $0.text }
+    if let caption, !caption.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      text = try SharedItem(text: caption).text
+    } else {
+      text = nil
+    }
     let original = (suggestedName?.isEmpty == false ? suggestedName : nil) ?? file.lastPathComponent
     let trimmed = original.trimmingCharacters(in: .whitespaces)
     let unsafe = CharacterSet.controlCharacters
