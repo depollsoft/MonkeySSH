@@ -111,6 +111,7 @@ final class AcpActivitySnapshot {
     required this.needsInput,
     required this.planItemCount,
     required this.completedPlanItemCount,
+    this.restoringSession = false,
     this.watchingCount = 0,
     this.scheduledCount = 0,
     this.swarmCount = 0,
@@ -134,6 +135,7 @@ final class AcpActivitySnapshot {
     final planProgress = acpCurrentPlanProgress(session);
     return AcpActivitySnapshot(
       status: session.status,
+      restoringSession: session.restoringSession,
       promptStatus: session.promptStatus,
       activeWork: session.hasActiveWork,
       needsInput:
@@ -150,6 +152,9 @@ final class AcpActivitySnapshot {
 
   /// Connection state.
   final AcpConnectionStatus status;
+
+  /// Whether this session is still loading its existing conversation.
+  final bool restoringSession;
 
   /// Current turn state.
   final AcpPromptStatus promptStatus;
@@ -181,6 +186,7 @@ final class AcpActivitySnapshot {
       identical(this, other) ||
       other is AcpActivitySnapshot &&
           status == other.status &&
+          restoringSession == other.restoringSession &&
           promptStatus == other.promptStatus &&
           activeWork == other.activeWork &&
           needsInput == other.needsInput &&
@@ -193,6 +199,7 @@ final class AcpActivitySnapshot {
   @override
   int get hashCode => Object.hash(
     status,
+    restoringSession,
     promptStatus,
     activeWork,
     needsInput,
@@ -237,6 +244,13 @@ Color acpStatusColor(
   };
   return background == null ? raw : legibleColor(raw, background: background);
 }
+
+/// The session's activity while the bridge is loading its conversation.
+const acpResumingDisplay = AcpStatusDisplay(
+  label: 'resuming',
+  icon: Icons.sync,
+  tone: AcpStatusTone.warning,
+);
 
 /// Maps a coarse [status] onto a display descriptor.
 AcpStatusDisplay acpStatusDisplay(AcpConnectionStatus status) =>
@@ -316,7 +330,9 @@ const _readOnlyStatusDisplay = AcpStatusDisplay(
 /// Resolves a coarse activity snapshot without reading transcript content.
 AcpStatusDisplay acpActivitySnapshotDisplay(AcpActivitySnapshot snapshot) {
   if (snapshot.status != AcpConnectionStatus.ready) {
-    return acpStatusDisplay(snapshot.status);
+    return snapshot.restoringSession
+        ? acpResumingDisplay
+        : acpStatusDisplay(snapshot.status);
   }
   if (snapshot.needsInput) {
     return const AcpStatusDisplay(
@@ -393,7 +409,7 @@ AcpStatusDisplay acpSessionMuxStatusDisplay(AcpSessionState session) =>
 /// Resolves mux waiting/running status from a coarse activity snapshot.
 AcpStatusDisplay _muxStatusSnapshotDisplay(AcpActivitySnapshot snapshot) {
   if (snapshot.status != AcpConnectionStatus.ready) {
-    return acpStatusDisplay(snapshot.status);
+    return acpActivitySnapshotDisplay(snapshot);
   }
   // Reserve waiting for an actionable request. A ready agent with no work
   // has the same neutral idle state as on Connections.

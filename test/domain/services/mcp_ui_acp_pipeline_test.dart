@@ -405,9 +405,11 @@ void main() {
       expect(absorbed.mcpUiAttachments.single.serverId, 'srv-1');
     });
 
-    test('retains 1 MiB MCP UI HTML resources intact while still truncating 1 MiB non-UI payloads', () {
+    test('retains 1 MiB MCP UI HTML resources intact while still truncating oversized non-UI payloads', () {
       final builder = AcpTimelineBuilder();
       final largeHtml = '<html><body>${'x' * (900 * 1024)}</body></html>';
+      final oversizedPlainBytes =
+          const AcpTimelineLimits().maxEntryBytes + (256 * 1024);
 
       builder
         ..apply(
@@ -433,7 +435,7 @@ void main() {
             toolCallId: 'plain-large',
             isInitial: true,
             title: 'Huge Dump',
-            rawOutput: {'blob': 'y' * (900 * 1024)},
+            rawOutput: {'blob': 'y' * oversizedPlainBytes},
           ),
         );
 
@@ -445,7 +447,10 @@ void main() {
       expect(uiTool.mcpUiAttachments.single.inlineResource?.html, largeHtml);
       final plainOutput = plainTool.rawOutput! as Map<String, Object?>;
       expect(plainOutput['_truncated'], isTrue);
-      expect((plainOutput['blob']! as String).length, lessThan(900 * 1024));
+      expect(
+        (plainOutput['blob']! as String).length,
+        lessThan(oversizedPlainBytes),
+      );
       expect(
         approximateTimelineEntryBytes(plainTool),
         lessThanOrEqualTo(const AcpTimelineLimits().maxEntryBytes),

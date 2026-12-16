@@ -818,10 +818,10 @@ void registerPresentationControllersAcpComposerControllerTests() {
 
       expect(
         controller.addAttachment(
-          const AcpAttachmentCandidate.remoteFile(
+          AcpAttachmentCandidate.remoteFile(
             name: 'huge.bin',
             remotePath: '/huge.bin',
-            sizeBytes: 200 * 1024 * 1024,
+            sizeBytes: controller.limits.maxFileBytes + 1,
           ),
         ),
         isFalse,
