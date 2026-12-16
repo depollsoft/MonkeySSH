@@ -39,12 +39,17 @@ class ConnectionsWaitingSection extends ConsumerStatefulWidget {
   /// Creates the section.
   const ConnectionsWaitingSection({
     this.onOpen = _pushLocation,
+    this.onShowAll,
     this.now,
     super.key,
   });
 
   /// Navigates to a row's session.
   final WaitingOnYouOpener onOpen;
+
+  /// When supplied, show only the highest-priority request with a path to
+  /// the full queue. Both layouts use the same resolver at tap time.
+  final VoidCallback? onShowAll;
 
   /// Clock override for tests.
   final DateTime Function()? now;
@@ -126,6 +131,39 @@ class _ConnectionsWaitingSectionState
 
     final scheme = Theme.of(context).colorScheme;
     final now = widget.now?.call() ?? DateTime.now();
+    if (widget.onShowAll case final showAll?) {
+      final item = items.first;
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(16, 10, 16, 6),
+        child: Material(
+          color: scheme.surfaceContainerHighest,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(12),
+            side: BorderSide(color: scheme.outline),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              WaitingOnYouRow(
+                key: const ValueKey('hosts-top-request'),
+                item: item,
+                now: now,
+                opening: _opening == item.key,
+                onOpen: () => unawaited(_open(item)),
+              ),
+              if (items.length > 1) ...[
+                const Divider(height: 1),
+                TextButton(
+                  onPressed: showAll,
+                  child: Text('View all ${items.length} requests'),
+                ),
+              ],
+            ],
+          ),
+        ),
+      );
+    }
     return Padding(
       key: const ValueKey('connections-waiting-section'),
       padding: const EdgeInsets.fromLTRB(
@@ -251,12 +289,18 @@ class WaitingOnYouRow extends StatelessWidget {
     final age = acpRelativeTime(item.since, now: now);
     // Host and age first: they decide which to open, and long lines elide
     // from the end.
-    final details = [
+    final contextLabel = [
       item.hostLabel,
       age,
       if (item.providerLabel != item.title) item.providerLabel,
-      ?item.cwdSummary,
     ].join(' · ');
+    final cwd = item.cwdSummary;
+    final details = [contextLabel, ?cwd].join(' · ');
+    final detailStyle = FluttyTheme.monoStyle.copyWith(
+      fontSize: 12,
+      height: 1.3,
+      color: scheme.onSurfaceVariant,
+    );
     final reasonPill = DecoratedBox(
       key: ValueKey('waiting-reason-${reason.name}'),
       decoration: BoxDecoration(
@@ -280,7 +324,7 @@ class WaitingOnYouRow extends StatelessWidget {
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: FluttyTheme.monoStyle.copyWith(
-                  fontSize: 11,
+                  fontSize: 12,
                   height: 1.2,
                   fontWeight: FontWeight.w600,
                   color: reasonForeground,
@@ -300,6 +344,7 @@ class WaitingOnYouRow extends StatelessWidget {
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
           style: theme.textTheme.bodyMedium?.copyWith(
+            fontSize: 16,
             color: scheme.onSurface,
             fontWeight: FontWeight.w600,
           ),
@@ -312,18 +357,34 @@ class WaitingOnYouRow extends StatelessWidget {
           crossAxisAlignment: WrapCrossAlignment.center,
           children: [
             reasonPill,
-            // Two lines, so the working directory, often the only thing
-            // that tells two sessions of one agent apart, is not elided.
-            Text(
-              details,
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              style: FluttyTheme.monoStyle.copyWith(
-                fontSize: 11,
-                height: 1.2,
-                color: scheme.onSurfaceVariant,
+            // Let a short absolute directory wrap as a unit, e.g. /api.
+            // A normal line break after the slash separates it from its name.
+            if (cwd != null && cwd.startsWith('/'))
+              Wrap(
+                spacing: 8,
+                runSpacing: 3,
+                children: [
+                  Text(
+                    contextLabel,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: detailStyle,
+                  ),
+                  Text(
+                    cwd,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: detailStyle,
+                  ),
+                ],
+              )
+            else
+              Text(
+                details,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: detailStyle,
               ),
-            ),
           ],
         ),
       ],
@@ -359,7 +420,7 @@ class WaitingOnYouRow extends StatelessWidget {
         child: ConstrainedBox(
           constraints: const BoxConstraints(minHeight: 56),
           child: Padding(
-            padding: const EdgeInsets.fromLTRB(14, 8, 10, 8),
+            padding: const EdgeInsets.fromLTRB(14, 12, 10, 12),
             child: Row(
               children: [
                 icon,

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
 import 'package:drift/native.dart';
@@ -100,9 +101,18 @@ class _SftpFilePicker extends FilePickerPlatform {
   List<PlatformFile> files = [];
   Uri? saveDestination;
   Uint8List? savedBytes;
+  Uint8List? streamSavedBytes;
+  int streamSaveChunkCount = 0;
+  String? savedFileName;
+  String? savedMimeType;
+  bool supportsStreamSave = false;
   bool failSave = false;
+  Completer<void>? streamOpenGate;
   Exception? pickError;
   Exception? saveError;
+
+  @override
+  bool get supportsSaveFileFromStream => supportsStreamSave;
 
   @override
   Future<List<PlatformFile>> pickFiles({
@@ -133,10 +143,13 @@ class _SftpFilePicker extends FilePickerPlatform {
     String? initialDirectory,
     List<String>? allowedExtensions,
     Function(FilePickerStatus)? onFileSaving,
+    DarwinOptions darwinOptions = const DarwinOptions(),
     WindowsOptions windowsOptions = const WindowsOptions(),
     LinuxOptions linuxOptions = const LinuxOptions(),
     WebOptions webOptions = const WebOptions(),
   }) async {
+    savedFileName = fileName;
+    savedMimeType = mimeType;
     savedBytes = bytes;
     if (saveError != null) {
       throw saveError!;
@@ -146,6 +159,44 @@ class _SftpFilePicker extends FilePickerPlatform {
     }
     if (saveDestination?.scheme == 'file') {
       await File.fromUri(saveDestination!).writeAsBytes(bytes);
+    }
+    return saveDestination;
+  }
+
+  @override
+  Future<Uri?> saveFileFromStream({
+    required String fileName,
+    required Stream<Uint8List> data,
+    required String mimeType,
+    String? dialogTitle,
+    String? initialDirectory,
+    Function(FilePickerStatus)? onFileSaving,
+    DarwinOptions darwinOptions = const DarwinOptions(),
+    WindowsOptions windowsOptions = const WindowsOptions(),
+    LinuxOptions linuxOptions = const LinuxOptions(),
+    WebOptions webOptions = const WebOptions(),
+  }) async {
+    savedFileName = fileName;
+    savedMimeType = mimeType;
+    if (saveError != null) {
+      throw saveError!;
+    }
+    if (failSave) {
+      throw const FileSystemException('provider rejected save');
+    }
+    await streamOpenGate?.future;
+    if (saveDestination == null) {
+      return null;
+    }
+    final builder = BytesBuilder(copy: false);
+    await for (final chunk in data) {
+      streamSaveChunkCount++;
+      builder.add(chunk);
+    }
+    final collected = builder.takeBytes();
+    streamSavedBytes = collected;
+    if (saveDestination?.scheme == 'file') {
+      await File.fromUri(saveDestination!).writeAsBytes(collected);
     }
     return saveDestination;
   }
@@ -376,8 +427,10 @@ class _MarkdownHost {
 Future<_MarkdownHost> _pumpMarkdownBrowser(
   WidgetTester tester, {
   String readme = _markdownReadme,
+  int extraFiles = 0,
   bool includeHtml = false,
   String html = '<p>Hello</p>',
+  int? htmlListingSize,
   bool previewHtmlByDefault = false,
   bool openInEditor = false,
   String? initialPath,
@@ -401,8 +454,11 @@ Future<_MarkdownHost> _pumpMarkdownBrowser(
     ..directory('/home/demo', [
       _directoryEntry('docs'),
       _fileEntry('README.md', size: readmeBytes.length),
-      if (includeHtml) _fileEntry('index.html', size: htmlBytes.length),
+      if (includeHtml)
+        _fileEntry('index.html', size: htmlListingSize ?? htmlBytes.length),
       _fileEntry('notes.txt', size: 5),
+      for (var i = 0; i < extraFiles; i++)
+        _fileEntry('z${i.toString().padLeft(2, '0')}.txt'),
     ])
     ..file('/home/demo/README.md', readmeBytes)
     ..file('/home/demo/index.html', htmlBytes)
@@ -1830,6 +1886,11 @@ void main() {
       addTearDown(session.close);
       final reopening = Completer<SftpClient>();
       var sftpOpenAttempts = 0;
+      // Exercise the phone's animated floating Add button during reconnect.
+      tester.view
+        ..devicePixelRatio = 1
+        ..physicalSize = const Size(390, 844);
+      addTearDown(tester.view.reset);
       when(sshClient.sftp).thenAnswer((_) {
         sftpOpenAttempts++;
         return sftpOpenAttempts == 1
@@ -2062,9 +2123,323 @@ void main() {
         }
       });
     }
+
+    for (final scenario in ['small', 'large', 'cancel', 'failure']) {
+      testWidgets(
+        'android streamed save writes to Files instead of share sheet: $scenario',
+        (tester) async {
+          final cacheDirectory = Directory.systemTemp.createTempSync(
+            'sftp-stream-export-test-',
+          );
+          addTearDown(() => cacheDirectory.deleteSync(recursive: true));
+          final cachedFile = File('${cacheDirectory.path}/cached-preview.mp4')
+            ..writeAsBytesSync([1, 2, 3]);
+          final large = scenario == 'large';
+          if (large) {
+            cachedFile.openSync(mode: FileMode.append)
+              ..truncateSync(10 * 1024 * 1024 + 1)
+              ..closeSync();
+          }
+          final picker = _SftpFilePicker()
+            ..supportsStreamSave = true
+            ..saveError = scenario == 'failure'
+                ? PlatformException(code: 'Error while saving file')
+                : null
+            ..saveDestination = scenario == 'cancel'
+                ? null
+                : Uri.parse('content://documents/primary/cached-preview.mp4');
+          final previous = FilePickerPlatform.instance;
+          FilePickerPlatform.instance = picker;
+          addTearDown(() => FilePickerPlatform.instance = previous);
+          final shareCalls = <MethodCall>[];
+          const shareChannel = MethodChannel('dev.fluttercommunity.plus/share');
+          tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+            shareChannel,
+            (call) async {
+              shareCalls.add(call);
+              return 'shared';
+            },
+          );
+          addTearDown(
+            () => tester.binding.defaultBinaryMessenger
+                .setMockMethodCallHandler(shareChannel, null),
+          );
+
+          await tester.pumpWidget(
+            MaterialApp(
+              theme: ThemeData(platform: TargetPlatform.android),
+              home: buildRemoteVideoPreviewErrorForTesting(
+                fileName: 'cached-preview.mp4',
+                remotePath: '/home/depoll/cached-preview.mp4',
+                localPath: cachedFile.path,
+                errorMessage: 'Unsupported codec',
+                sizeBytes: large ? 10 * 1024 * 1024 + 1 : 3,
+                mimeType: 'video/mp4',
+              ),
+            ),
+          );
+          final saveButton = tester.widget<OutlinedButton>(
+            find.widgetWithText(OutlinedButton, 'Save copy'),
+          );
+          await tester.runAsync(
+            saveButton.onPressed! as Future<void> Function(),
+          );
+          await tester.pumpAndSettle();
+
+          expect(shareCalls, isEmpty);
+          expect(picker.savedBytes, isNull);
+          expect(picker.savedFileName, 'cached-preview.mp4');
+          expect(picker.savedMimeType, 'video/mp4');
+          if (scenario == 'small') {
+            expect(picker.streamSavedBytes, [1, 2, 3]);
+            expect(picker.streamSaveChunkCount, 1);
+            expect(find.text('Saved "cached-preview.mp4"'), findsOneWidget);
+          } else if (scenario == 'large') {
+            expect(picker.streamSavedBytes?.length, 10 * 1024 * 1024 + 1);
+            expect(picker.streamSavedBytes?.take(3), [1, 2, 3]);
+            expect(picker.streamSaveChunkCount, greaterThan(1));
+            expect(find.text('Saved "cached-preview.mp4"'), findsOneWidget);
+          } else if (scenario == 'cancel') {
+            expect(picker.streamSavedBytes, isNull);
+            expect(find.text('Saved "cached-preview.mp4"'), findsNothing);
+          } else {
+            expect(
+              find.text('Could not export the file. Try again.'),
+              findsOneWidget,
+            );
+          }
+          await tester.pumpWidget(const SizedBox.shrink());
+          expect(cachedFile.existsSync(), isFalse);
+        },
+      );
+    }
+
+    testWidgets(
+      'android Open/Share button still opens share sheet when stream save is supported',
+      (tester) async {
+        final cacheDirectory = Directory.systemTemp.createTempSync(
+          'sftp-explicit-share-test-',
+        );
+        addTearDown(() => cacheDirectory.deleteSync(recursive: true));
+        final cachedFile = File('${cacheDirectory.path}/cached-preview.mp4')
+          ..writeAsBytesSync([1, 2, 3]);
+        final picker = _SftpFilePicker()
+          ..supportsStreamSave = true
+          ..saveDestination = Uri.parse(
+            'content://documents/primary/cached-preview.mp4',
+          );
+        final previous = FilePickerPlatform.instance;
+        FilePickerPlatform.instance = picker;
+        addTearDown(() => FilePickerPlatform.instance = previous);
+        final shareCalls = <MethodCall>[];
+        const shareChannel = MethodChannel('dev.fluttercommunity.plus/share');
+        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          shareChannel,
+          (call) async {
+            shareCalls.add(call);
+            return 'shared';
+          },
+        );
+        addTearDown(
+          () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+            shareChannel,
+            null,
+          ),
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: ThemeData(platform: TargetPlatform.android),
+            home: buildRemoteVideoPreviewErrorForTesting(
+              fileName: 'cached-preview.mp4',
+              remotePath: '/home/depoll/cached-preview.mp4',
+              localPath: cachedFile.path,
+              errorMessage: 'Unsupported codec',
+              sizeBytes: 3,
+              mimeType: 'video/mp4',
+            ),
+          ),
+        );
+        final shareButton = tester.widget<FilledButton>(
+          find.widgetWithText(FilledButton, 'Open/Share'),
+        );
+        await tester.runAsync(() async {
+          shareButton.onPressed!();
+          for (var i = 0; i < 200 && shareCalls.isEmpty; i++) {
+            await Future<void>.delayed(const Duration(milliseconds: 10));
+          }
+        });
+        await tester.pumpAndSettle();
+
+        expect(shareCalls, hasLength(1));
+        expect(picker.streamSavedBytes, isNull);
+        await tester.pumpWidget(const SizedBox.shrink());
+        expect(cachedFile.existsSync(), isTrue);
+      },
+    );
+
+    testWidgets(
+      'video preview defers cache cleanup until in-flight streamed save finishes',
+      (tester) async {
+        final cacheDirectory = Directory.systemTemp.createTempSync(
+          'sftp-dispose-export-test-',
+        );
+        addTearDown(() => cacheDirectory.deleteSync(recursive: true));
+        final cachedFile = File('${cacheDirectory.path}/cached-preview.mp4')
+          ..writeAsBytesSync([9, 8, 7, 6]);
+        final streamGate = Completer<void>();
+        final picker = _SftpFilePicker()
+          ..supportsStreamSave = true
+          ..streamOpenGate = streamGate
+          ..saveDestination = Uri.parse(
+            'content://documents/primary/cached-preview.mp4',
+          );
+        final previous = FilePickerPlatform.instance;
+        FilePickerPlatform.instance = picker;
+        addTearDown(() => FilePickerPlatform.instance = previous);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: ThemeData(platform: TargetPlatform.android),
+            home: buildRemoteVideoPreviewErrorForTesting(
+              fileName: 'cached-preview.mp4',
+              remotePath: '/home/depoll/cached-preview.mp4',
+              localPath: cachedFile.path,
+              errorMessage: 'Unsupported codec',
+              sizeBytes: 4,
+              mimeType: 'video/mp4',
+            ),
+          ),
+        );
+        final saveButton = tester.widget<OutlinedButton>(
+          find.widgetWithText(OutlinedButton, 'Save copy'),
+        );
+        late final Future<void> exportFuture;
+        await tester.runAsync(() async {
+          exportFuture = (saveButton.onPressed! as Future<void> Function())();
+          await Future<void>.delayed(Duration.zero);
+        });
+
+        // Dispose the preview screen while the system document picker is open.
+        await tester.pumpWidget(const SizedBox.shrink());
+        expect(cachedFile.existsSync(), isTrue);
+
+        // Once the picker returns, the stream still reads the cached file and
+        // deletes it afterward.
+        await tester.runAsync(() async {
+          streamGate.complete();
+          await exportFuture;
+          for (var i = 0; i < 100 && cachedFile.existsSync(); i++) {
+            await Future<void>.delayed(const Duration(milliseconds: 10));
+          }
+        });
+        expect(picker.streamSavedBytes, [9, 8, 7, 6]);
+        expect(cachedFile.existsSync(), isFalse);
+      },
+    );
   });
 
   group('SFTP HTML documents', () {
+    testWidgets(
+      'large HTML file links offer a one-time preview before running scripts',
+      (tester) async {
+        final platform = PreviewWebView();
+        await platform.run(() async {
+          final host = await _pumpMarkdownBrowser(
+            tester,
+            includeHtml: true,
+            htmlListingSize: 18197054,
+            initialPath: '/home/demo/index.html',
+          );
+          expect(find.textContaining('JavaScript'), findsOneWidget);
+          expect(platform.controllers, isEmpty);
+          expect(host.opened, isEmpty);
+          await tester.tap(find.text('Cancel'));
+          await tester.pumpAndSettle();
+          expect(platform.controllers, isEmpty);
+
+          await tester.tap(find.text('index.html'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Preview HTML'));
+          await tester.pumpAndSettle();
+          expect(
+            platform.controllers.single.requests.single.pathSegments.last,
+            'index.html',
+          );
+          expect(find.text('Preview HTML by default?'), findsOneWidget);
+          expect(find.byType(RemoteTextEditorScreen), findsNothing);
+          expect(host.opened, isEmpty);
+          await _tearDownMarkdownBrowser(tester);
+        });
+      },
+    );
+
+    testWidgets('large HTML respects an enabled preview default', (
+      tester,
+    ) async {
+      final platform = PreviewWebView();
+      await platform.run(() async {
+        final host = await _pumpMarkdownBrowser(
+          tester,
+          includeHtml: true,
+          htmlListingSize: 18197054,
+          initialPath: '/home/demo/index.html',
+          previewHtmlByDefault: true,
+        );
+        expect(find.byType(RemoteHtmlPreview), findsOneWidget);
+        expect(find.byType(AlertDialog), findsNothing);
+        expect(host.opened, isEmpty);
+        await _tearDownMarkdownBrowser(tester);
+      });
+    });
+
+    testWidgets('a stale HTML size still offers preview after a bounded read', (
+      tester,
+    ) async {
+      final platform = PreviewWebView();
+      await platform.run(() async {
+        final host = await _pumpMarkdownBrowser(
+          tester,
+          readme: '[Open gallery](index.html#gallery)',
+        );
+        const path = '/home/demo/index.html';
+        host.file(path, Uint8List(maxSftpEditableBytes + 1));
+        when(() => host.sftp.stat(path))
+            .thenAnswer((_) async => _fileAttrs(size: 5));
+        await _openReadme(tester);
+        // Markdown's progress indicator runs until the dialog is answered.
+        await tester.tapOnText(find.textRange.ofSubstring('Open gallery'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(platform.controllers, isEmpty);
+        await tester.tap(find.text('Preview HTML'));
+        await tester.pumpAndSettle();
+        expect(platform.controllers.single.requests.single.fragment, 'gallery');
+        expect(host.opened, ['/home/demo/README.md', path]);
+        await _tearDownMarkdownBrowser(tester);
+      });
+    });
+
+    testWidgets(
+      'HTML beyond the preview limit stops before opening a WebView',
+      (tester) async {
+        final platform = PreviewWebView();
+        await platform.run(() async {
+          final host = await _pumpMarkdownBrowser(
+            tester,
+            includeHtml: true,
+            htmlListingSize: maxSftpHtmlPreviewBytes + 1,
+            initialPath: '/home/demo/index.html',
+            previewHtmlByDefault: true,
+          );
+          expect(find.textContaining('too large to preview'), findsOneWidget);
+          expect(platform.controllers, isEmpty);
+          expect(host.opened, isEmpty);
+          await _tearDownMarkdownBrowser(tester);
+        });
+      },
+    );
+
     testWidgets(
       'accepting the preview offer changes later opens but keeps Edit available',
       (tester) async {
@@ -2077,7 +2452,7 @@ void main() {
           await tester.tap(findTooltip('Preview'));
           await tester.pumpAndSettle();
           expect(find.text('Preview HTML by default?'), findsOneWidget);
-          await tester.tap(find.text('Enable'));
+          await tester.tap(find.text('Enable for all'));
           await tester.pumpAndSettle();
           expect(find.text('Preview HTML by default?'), findsNothing);
           expect(platform.controllers, hasLength(1));
@@ -2245,7 +2620,7 @@ void main() {
           expect(find.text('page.htm'), findsOneWidget);
           await tester.tap(findTooltip('Edit source'));
           await tester.pumpAndSettle();
-          expect(find.text('Edit /home/demo/docs/page.htm'), findsOneWidget);
+          expect(findTooltip('Edit /home/demo/docs/page.htm'), findsOneWidget);
           expect(platform.controllers, hasLength(1));
           await tester.tap(findTooltip('Preview'));
           await tester.pumpAndSettle();
@@ -2671,13 +3046,13 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.byType(RemoteTextEditorScreen), findsOneWidget);
-      expect(find.text('Edit /home/demo/README.md'), findsOneWidget);
+      expect(findTooltip('Edit /home/demo/README.md'), findsOneWidget);
       expect(host.opened, ['/home/demo/README.md', '/home/demo/README.md']);
 
       await tester.tap(findTooltip('Preview'));
       await tester.pumpAndSettle();
 
-      expect(find.text('Edit /home/demo/README.md'), findsOneWidget);
+      expect(findTooltip('Edit /home/demo/README.md'), findsOneWidget);
       expect(
         find.descendant(
           of: find.byType(RemoteTextEditorScreen),
@@ -2767,6 +3142,304 @@ void main() {
       await tester.pump(const Duration(seconds: 30));
       await tester.pump();
       expect(host.opened, contains(shot));
+      await _tearDownMarkdownBrowser(tester);
+    });
+
+    testWidgets('the folder filter searches beyond the browser filter', (
+      tester,
+    ) async {
+      tester.view
+        ..devicePixelRatio = 1
+        ..physicalSize = const Size(1120, 800);
+      addTearDown(tester.view.reset);
+      await _pumpMarkdownBrowser(tester, readme: '# Overview');
+      await tester.tap(findTooltip('Show filter bar'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), 'README');
+      await tester.pumpAndSettle();
+      expect(find.text('notes.txt'), findsNothing);
+      await tester.tap(find.text('README.md', findRichText: true));
+      await tester.pumpAndSettle();
+      final pane = find.byKey(const ValueKey('sftp-siblings'));
+      await tester.tap(
+        find.descendant(of: pane, matching: findTooltip('Filter files')),
+      );
+      await tester.pumpAndSettle();
+      final filter = find.descendant(
+        of: pane,
+        matching: find.byType(TextField),
+      );
+      await tester.enterText(filter, 'notes');
+      await tester.pumpAndSettle();
+      expect(
+        find.descendant(
+          of: pane,
+          matching: findTooltip('More actions for notes.txt'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: pane,
+          matching: findTooltip('More actions for README.md'),
+        ),
+        findsNothing,
+      );
+      await tester.tap(findTooltip('Back to file browser'));
+      await tester.pumpAndSettle();
+      expect(findTooltip('More actions for notes.txt'), findsNothing);
+      expect(findTooltip('More actions for README.md'), findsOneWidget);
+      await _tearDownMarkdownBrowser(tester);
+    });
+
+    testWidgets('the last folder action scrolls above the tablet keyboard', (
+      tester,
+    ) async {
+      tester.view
+        ..devicePixelRatio = 1
+        ..physicalSize = const Size(1120, 640);
+      addTearDown(tester.view.reset);
+      await _pumpMarkdownBrowser(tester, readme: '# Overview', extraFiles: 20);
+      await tester.tap(find.text('notes.txt'));
+      await tester.pumpAndSettle();
+      final pane = find.byKey(const ValueKey('sftp-siblings'));
+      await tester.tap(
+        find.descendant(of: pane, matching: findTooltip('Filter files')),
+      );
+      await tester.pumpAndSettle();
+      tester.view.viewInsets = const FakeViewPadding(bottom: 300);
+      await tester.pumpAndSettle();
+      final list = find.descendant(of: pane, matching: find.byType(ListView));
+      await tester.drag(list, const Offset(0, -1800));
+      await tester.pumpAndSettle();
+      final menu = find.descendant(
+        of: pane,
+        matching: findTooltip('More actions for z19.txt'),
+      );
+      expect(tester.getBottomLeft(menu).dy, lessThanOrEqualTo(340));
+      await tester.tap(menu);
+      await tester.pumpAndSettle();
+      expect(find.text('Rename'), findsOneWidget);
+      await _tearDownMarkdownBrowser(tester);
+    });
+
+    testWidgets(
+      'the folder pane keeps the same draft through resize and only switches after discard',
+      (tester) async {
+        tester.view
+          ..devicePixelRatio = 1
+          ..physicalSize = const Size(1120, 800);
+        addTearDown(tester.view.reset);
+        await _pumpMarkdownBrowser(tester, readme: '# Overview');
+        await tester.tap(find.text('notes.txt'));
+        await tester.pumpAndSettle();
+        final pane = find.byKey(const ValueKey('sftp-siblings'));
+        final editor = find.byType(RemoteTextEditorScreen);
+        expect(pane, findsOneWidget);
+        expect(
+          tester.getRect(pane).right,
+          lessThanOrEqualTo(tester.getRect(editor).left),
+        );
+        final controller =
+            tester.widget<RemoteTextEditorScreen>(editor).controller
+              ..value = const TextEditingValue(
+                text: 'draft',
+                selection: TextSelection.collapsed(offset: 3),
+              );
+        await tester.pump();
+        tester.view.physicalSize = const Size(390, 780);
+        await tester.pumpAndSettle();
+        expect(pane, findsNothing);
+        expect(find.textContaining('Unsaved'), findsOneWidget);
+        tester.view.physicalSize = const Size(1120, 800);
+        await tester.pumpAndSettle();
+        expect(
+          tester.widget<RemoteTextEditorScreen>(editor).controller,
+          same(controller),
+        );
+        expect(controller.text, 'draft');
+        expect(controller.selection.baseOffset, 3);
+        final next = find.descendant(
+          of: pane,
+          matching: find.text('README.md'),
+        );
+        await tester.tap(next);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Keep editing'));
+        await tester.pumpAndSettle();
+        expect(controller.text, 'draft');
+        expect(editor, findsOneWidget);
+        await tester.tap(next);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Discard'));
+        await tester.pumpAndSettle();
+        expect(editor, findsNothing);
+        expect(find.byType(RemoteMarkdownViewerScreen), findsOneWidget);
+        expect(pane, findsOneWidget);
+        await tester.binding.handlePopRoute();
+        await tester.pumpAndSettle();
+        expect(pane, findsNothing);
+        expect(find.text('notes.txt'), findsOneWidget);
+        await _tearDownMarkdownBrowser(tester);
+      },
+    );
+
+    testWidgets(
+      'wide file actions clear the list and folder navigation keeps a draft',
+      (tester) async {
+        tester.view
+          ..devicePixelRatio = 1
+          ..physicalSize = const Size(1120, 700);
+        addTearDown(tester.view.reset);
+        final host = await _pumpMarkdownBrowser(tester, readme: '# Overview');
+        final add = findTooltip('Add to folder');
+        expect(add.hitTestable(), findsOneWidget);
+        expect(
+          tester.getBottomLeft(add).dy,
+          lessThan(tester.getTopLeft(find.text('docs')).dy),
+        );
+        await tester.tap(find.text('notes.txt'));
+        await tester.pumpAndSettle();
+        final editor = find.byType(RemoteTextEditorScreen);
+        final controller =
+            tester.widget<RemoteTextEditorScreen>(editor).controller
+              ..text = 'preserve this draft';
+        await tester.pump();
+        await tester.tap(find.text('docs'));
+        await tester.pumpAndSettle();
+        expect(find.text('guide.md'), findsOneWidget);
+        expect(
+          tester.widget<RemoteTextEditorScreen>(editor).controller,
+          same(controller),
+        );
+        await tester.tap(findTooltip('Refresh folder'));
+        await tester.pumpAndSettle();
+        verify(() => host.sftp.listdir('/home/demo/docs')).called(2);
+        await tester.tap(findTooltip('Parent folder'));
+        await tester.pumpAndSettle();
+        final options = findTooltip('More actions for README.md');
+        expect(options.hitTestable(), findsOneWidget);
+        await tester.tap(options);
+        await tester.pumpAndSettle();
+        expect(find.text('Download'), findsOneWidget);
+        expect(find.text('Rename'), findsOneWidget);
+        expect(find.text('Delete'), findsOneWidget);
+        await tester.tap(find.text('Edit'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Keep editing'));
+        await tester.pumpAndSettle();
+        expect(controller.text, 'preserve this draft');
+        expect(host.opened, isNot(contains('/home/demo/README.md')));
+        await tester.tap(options);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Edit'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Discard'));
+        await tester.pumpAndSettle();
+        expect(
+          tester.widget<RemoteTextEditorScreen>(editor).fileName,
+          'README.md',
+        );
+        expect(host.opened.last, '/home/demo/README.md');
+        await _tearDownMarkdownBrowser(tester);
+      },
+    );
+
+    testWidgets('opening a sibling from another folder resolves its own path', (
+      tester,
+    ) async {
+      tester.view
+        ..devicePixelRatio = 1
+        ..physicalSize = const Size(1024, 800);
+      addTearDown(tester.view.reset);
+      final host = await _pumpMarkdownBrowser(tester, readme: '# Overview');
+      await _openReadme(tester);
+      verifyNever(() => host.sftp.listdir('/home/demo/docs'));
+      await tester.tap(find.text('docs'));
+      await tester.pumpAndSettle();
+      expect(find.text('Overview'), findsOneWidget);
+      await tester.tap(find.text('guide.md'));
+      await tester.pumpAndSettle();
+      expect(host.opened.last, '/home/demo/docs/guide.md');
+      expect(find.byKey(const ValueKey('sftp-siblings')), findsOneWidget);
+      await tester.tap(findTooltip('Back to file browser'));
+      await tester.pumpAndSettle();
+      expect(find.text('guide.md'), findsOneWidget);
+      expect(find.byType(RemoteMarkdownViewerScreen), findsNothing);
+      await _tearDownMarkdownBrowser(tester);
+    });
+
+    testWidgets(
+      'Edit from Markdown keeps the folder, Back returns to the preview, and a sibling replaces both',
+      (tester) async {
+        tester.view
+          ..devicePixelRatio = 1
+          ..physicalSize = const Size(1120, 790);
+        addTearDown(tester.view.reset);
+        final host = await _pumpMarkdownBrowser(tester, readme: '# Overview');
+        await _openReadme(tester);
+        final pane = find.byKey(const ValueKey('sftp-siblings'));
+        final editor = find.byType(RemoteTextEditorScreen);
+        await tester.tap(find.text('Edit'));
+        await tester.pumpAndSettle();
+        expect(editor, findsOneWidget);
+        expect(pane, findsOneWidget);
+        await tester.tap(find.text('docs'));
+        await tester.pumpAndSettle();
+        await tester.tap(findTooltip('Close editor'));
+        await tester.pumpAndSettle();
+        expect(find.byType(RemoteMarkdownViewerScreen), findsOneWidget);
+        expect(find.text('guide.md'), findsOneWidget);
+        await tester.tap(findTooltip('Parent folder'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Edit'));
+        await tester.pumpAndSettle();
+        final controller =
+            tester.widget<RemoteTextEditorScreen>(editor).controller
+              ..text = 'unsaved draft';
+        await tester.pump();
+        final next = find.descendant(
+          of: pane,
+          matching: find.text('notes.txt'),
+        );
+        await tester.tap(next);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Keep editing'));
+        await tester.pumpAndSettle();
+        expect(controller.text, 'unsaved draft');
+        expect(host.opened, isNot(contains('/home/demo/notes.txt')));
+        await tester.tap(next);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Discard'));
+        await tester.pumpAndSettle();
+        expect(
+          tester.widget<RemoteTextEditorScreen>(editor).fileName,
+          'notes.txt',
+        );
+        expect(pane, findsOneWidget);
+        await tester.tap(findTooltip('Back to file browser'));
+        await tester.pumpAndSettle();
+        expect(editor, findsNothing);
+        expect(find.byType(RemoteMarkdownViewerScreen), findsNothing);
+        expect(pane, findsNothing);
+        expect(findTooltip('Add to folder'), findsOneWidget);
+        await _tearDownMarkdownBrowser(tester);
+      },
+    );
+
+    testWidgets('opens selection and view options without entering a filter', (
+      tester,
+    ) async {
+      await _pumpMarkdownBrowser(tester);
+      await tester.tap(findTooltip('Folder options'));
+      await tester.pumpAndSettle();
+      expect(find.text('Sort and view'), findsOneWidget);
+      await tester.tap(find.text('Select files'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('notes.txt'));
+      await tester.pumpAndSettle();
+      expect(find.byType(RemoteTextEditorScreen), findsNothing);
+      expect(find.text('1 file selected'), findsOneWidget);
       await _tearDownMarkdownBrowser(tester);
     });
 

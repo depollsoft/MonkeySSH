@@ -109,6 +109,7 @@ class HostEditFixture {
     List<Snippet> snippets = const [],
     List<Override> overrides = const [],
     HostRepository? hostRepository,
+    KeyRepository? keyRepository,
   }) async {
     final router = GoRouter(
       routes: [
@@ -132,10 +133,11 @@ class HostEditFixture {
             hostRepository ?? this.hostRepository,
           ),
           keyRepositoryProvider.overrideWithValue(
-            FakeKeyRepository(
-              database: database,
-              encryptionService: encryptionService,
-            ),
+            keyRepository ??
+                FakeKeyRepository(
+                  database: database,
+                  encryptionService: encryptionService,
+                ),
           ),
           snippetRepositoryProvider.overrideWithValue(
             FakeSnippetRepository(snippets: snippets, database: database),

@@ -9,6 +9,7 @@ import '../../data/database/database.dart';
 import '../../domain/services/push/push_messaging_gateway.dart';
 import '../../domain/services/push/push_notification_service.dart';
 import '../providers/entity_list_providers.dart';
+import '../screens/settings/settings_selection.dart';
 
 /// Settings for closed-app agent notifications.
 ///
@@ -83,6 +84,12 @@ class PushNotificationSettingsSection extends ConsumerWidget {
               : (value) => unawaited(
                   value ? controller.enable() : controller.disable(),
                 ),
+        ).forSetting(
+          state.enabled
+              ? SettingsControl.push
+              : SettingsSelection.of(context) == SettingsControl.sendTest
+              ? SettingsControl.sendTest
+              : SettingsControl.push,
         ),
         if (state.failure case final failure? when !state.enabled)
           _FailureNote(failure: failure),
@@ -149,7 +156,10 @@ class PushNotificationSettingsSection extends ConsumerWidget {
               indent: 16,
               color: theme.colorScheme.outlineVariant,
             ),
-          _SendTestTile(enabled: !state.busy, controller: controller),
+          _SendTestTile(
+            enabled: !state.busy,
+            controller: controller,
+          ).forSetting(SettingsControl.sendTest),
         ],
       ],
     );

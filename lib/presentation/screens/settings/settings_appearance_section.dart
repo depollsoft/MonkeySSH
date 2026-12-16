@@ -14,6 +14,7 @@ import '../../widgets/terminal_theme_picker.dart';
 import '../../widgets/theme_preview_card.dart';
 import '../settings_labels.dart';
 import 'settings_components.dart';
+import 'settings_selection.dart';
 
 /// Appearance category body: live terminal preview, app color mode, terminal
 /// themes, typography, and cursor style.
@@ -52,7 +53,7 @@ class AppearanceSettingsBody extends ConsumerWidget {
         ? lightTheme
         : darkTheme;
 
-    return ListView(
+    return SettingsDetailList(
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 32),
       children: [
         _LiveTerminalPreviewCard(
@@ -69,7 +70,7 @@ class AppearanceSettingsBody extends ConsumerWidget {
               onChanged: (mode) => unawaited(
                 ref.read(themeModeNotifierProvider.notifier).setThemeMode(mode),
               ),
-            ),
+            ).forSetting(SettingsControl.theme),
             SettingsSwitchRow(
               provider: terminalThemesApplyToAppNotifierProvider,
               icon: Icons.color_lens_outlined,
@@ -78,7 +79,7 @@ class AppearanceSettingsBody extends ConsumerWidget {
                   'Apply your terminal light and dark palettes to app chrome',
               setEnabled: (notifier, {required enabled}) =>
                   notifier.setEnabled(enabled: enabled),
-            ),
+            ).forSetting(SettingsControl.terminalPalette),
             ListTile(
               leading: Icon(
                 Icons.light_mode_outlined,
@@ -108,7 +109,7 @@ class AppearanceSettingsBody extends ConsumerWidget {
               onTap: () => unawaited(
                 showSettingsTerminalThemePicker(context, ref, isLight: true),
               ),
-            ),
+            ).forSetting(SettingsControl.lightTheme),
             ListTile(
               leading: Icon(
                 Icons.dark_mode_outlined,
@@ -138,7 +139,7 @@ class AppearanceSettingsBody extends ConsumerWidget {
               onTap: () => unawaited(
                 showSettingsTerminalThemePicker(context, ref, isLight: false),
               ),
-            ),
+            ).forSetting(SettingsControl.darkTheme),
           ],
         ),
         const SettingsSectionHeader(title: 'typography & cursor'),
@@ -166,7 +167,7 @@ class AppearanceSettingsBody extends ConsumerWidget {
               onTap: () => unawaited(
                 showSettingsFontFamilyDialog(context, ref, fontFamily),
               ),
-            ),
+            ).forSetting(SettingsControl.fontFamily),
             ListTile(
               leading: Icon(
                 Icons.format_size,
@@ -183,7 +184,7 @@ class AppearanceSettingsBody extends ConsumerWidget {
               ),
               trailing: SettingsValuePill(label: '${fontSize.round()} pt'),
               onTap: () => showSettingsFontSizeDialog(context, ref, fontSize),
-            ),
+            ).forSetting(SettingsControl.fontSize),
             _CursorStyleRow(
               cursorStyle: cursorStyle,
               onChanged: (style) => unawaited(
@@ -191,7 +192,7 @@ class AppearanceSettingsBody extends ConsumerWidget {
                     .read(cursorStyleNotifierProvider.notifier)
                     .setCursorStyle(style),
               ),
-            ),
+            ).forSetting(SettingsControl.cursor),
           ],
         ),
       ],
@@ -464,12 +465,15 @@ class _ThemeModeRow extends StatelessWidget {
               ),
               const SizedBox(width: 8),
               Flexible(
-                child: Text(
-                  settingsThemeModeLabel(themeMode),
-                  textAlign: TextAlign.end,
-                  style: FluttyTheme.monoStyle.copyWith(
-                    fontSize: 12,
-                    color: settingsSecondaryColor(context),
+                child: Align(
+                  alignment: AlignmentDirectional.centerEnd,
+                  child: Text(
+                    settingsThemeModeLabel(themeMode),
+                    textAlign: TextAlign.end,
+                    style: FluttyTheme.monoStyle.copyWith(
+                      fontSize: 12,
+                      color: settingsSecondaryColor(context),
+                    ),
                   ),
                 ),
               ),

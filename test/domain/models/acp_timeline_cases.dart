@@ -2009,6 +2009,79 @@ void registerDomainModelsAcpTimelineTests() {
         );
       });
 
+      test(
+        'editing a message before an answer leaves the next chunk after it',
+        () {
+          final builder = AcpTimelineBuilder()
+            ..apply(_chunk('agent_message_chunk', 'Draft', messageId: 'm'))
+            ..appendQuestionResponse([
+              (question: 'Continue?', answer: 'Yes', note: null),
+            ])
+            ..apply(
+              const AcpMessageUpdate(
+                kind: 'agent_message',
+                messageId: 'm',
+                hasContent: true,
+                content: [AcpTextContent('Edited')],
+              ),
+            )
+            ..apply(_chunk('agent_message_chunk', 'After', messageId: 'm'));
+          expect(builder.snapshot().entries, [
+            isA<AcpMessageEntry>(),
+            isA<AcpQuestionResponseEntry>(),
+            isA<AcpMessageEntry>(),
+          ]);
+        },
+      );
+
+      for (final clear in [false, true]) {
+        test(
+          'a whole message ${clear ? 'clears' : 'replaces'} all response-separated segments',
+          () {
+            final builder = AcpTimelineBuilder();
+            for (final text in ['Before', 'Middle', 'After']) {
+              if (text != 'Before') {
+                builder.appendQuestionResponse([
+                  (question: 'Continue?', answer: 'Yes', note: null),
+                ]);
+              }
+              builder.apply(
+                _chunk('agent_message_chunk', text, messageId: 'm'),
+              );
+            }
+            const update = {'sessionUpdate': 'agent_message', 'messageId': 'm'};
+            builder.apply(AcpSessionUpdate.fromJson(update));
+            expect(
+              builder.snapshot().entries.whereType<AcpMessageEntry>(),
+              hasLength(3),
+            );
+
+            builder.apply(
+              AcpSessionUpdate.fromJson({
+                ...update,
+                'content': clear
+                    ? null
+                    : [
+                        {'type': 'text', 'text': 'BeforeMiddleAfter'},
+                      ],
+              }),
+            );
+            final entries = builder.snapshot().entries;
+            expect(entries.whereType<AcpQuestionResponseEntry>(), hasLength(2));
+            final message = entries.whereType<AcpMessageEntry>().single;
+            expect(
+              message.content.map((block) => (block as AcpTextContent).text),
+              clear ? isEmpty : ['BeforeMiddleAfter'],
+            );
+            builder.apply(_chunk('agent_message_chunk', '!', messageId: 'm'));
+            expect(
+              builder.snapshot().entries.whereType<AcpMessageEntry>(),
+              hasLength(1),
+            );
+          },
+        );
+      }
+
       test('applies v2 whole-message upserts keyed by (role, messageId) with 3-state semantics', () {
         final builder = AcpTimelineBuilder()
           ..apply(
