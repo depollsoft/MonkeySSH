@@ -10,6 +10,7 @@ import 'package:webview_flutter/webview_flutter.dart';
 import '../../domain/services/settings_service.dart';
 import '../../domain/services/sftp_html_preview_server.dart';
 import '../../domain/services/socks_browser_proxy_service.dart';
+import '../widgets/adaptive_button_row.dart';
 import '../widgets/brand_error_state.dart';
 import '../widgets/system_vertical_bar.dart';
 import 'sftp_browser_logic.dart';
@@ -250,46 +251,58 @@ class _RemoteHtmlPreviewState extends ConsumerState<RemoteHtmlPreview> {
     }
   }
 
-  Widget _buildDefaultOffer(BuildContext context) => Material(
-    color: Theme.of(context).colorScheme.surfaceContainerHigh,
-    child: Padding(
-      padding: const EdgeInsetsDirectional.only(
-        start: 16,
-        end: 4,
-        top: 6,
-        bottom: 6,
-      ),
-      child: Row(
-        children: [
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(
-                  'Preview HTML by default?',
-                  style: Theme.of(context).textTheme.titleSmall,
+  Widget _buildDefaultOffer(BuildContext context) {
+    final theme = Theme.of(context);
+    return Material(
+      color: theme.colorScheme.surfaceContainerHigh,
+      child: SafeArea(
+        top: false,
+        bottom: false,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 10),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                'Preview HTML by default?',
+                style: theme.textTheme.titleMedium?.copyWith(
+                  fontWeight: FontWeight.w600,
                 ),
-                Text(
-                  'Includes local JavaScript on all SFTP hosts.',
-                  style: Theme.of(context).textTheme.bodySmall,
-                ),
-              ],
-            ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                'HTML previews run local JavaScript. This setting applies to all SFTP hosts.',
+                style: theme.textTheme.bodyMedium,
+              ),
+              const SizedBox(height: 12),
+              AdaptiveButtonRow(
+                children: [
+                  Tooltip(
+                    message: 'Dismiss offer',
+                    child: OutlinedButton(
+                      onPressed: () => setState(() => _offerDismissed = true),
+                      child: const Text('Not now'),
+                    ),
+                  ),
+                  FilledButton(
+                    style: FilledButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 14,
+                      ),
+                    ),
+                    onPressed: _enableDefaultPreview,
+                    child: const Text('Enable for all'),
+                  ),
+                ],
+              ),
+            ],
           ),
-          TextButton(
-            onPressed: _enableDefaultPreview,
-            child: const Text('Enable'),
-          ),
-          IconButton(
-            tooltip: 'Dismiss offer',
-            onPressed: () => setState(() => _offerDismissed = true),
-            icon: const Icon(Icons.close),
-          ),
-        ],
+        ),
       ),
-    ),
-  );
+    );
+  }
 
   Future<void> _enableDefaultPreview() async {
     try {
@@ -351,44 +364,51 @@ class _RemoteHtmlPreviewState extends ConsumerState<RemoteHtmlPreview> {
     ];
     final body = SafeArea(
       top: false,
-      child: Column(
-        children: [
-          if (widget.draft != null)
-            Row(
-              children: [
-                const SizedBox(width: 16),
-                Expanded(child: title),
-                ...controls,
-              ],
-            ),
-          Expanded(
-            child: Stack(
-              fit: StackFit.expand,
-              children: [
-                if (controller != null) WebViewWidget(controller: controller),
-                if (_error case final message?)
-                  ColoredBox(
-                    color: Theme.of(context).colorScheme.surface,
-                    child: BrandErrorState(
-                      title: 'HTML preview unavailable',
-                      message: message,
-                      onRetry: _refresh,
+      child: LayoutBuilder(
+        builder: (context, limits) => Column(
+          children: [
+            if (widget.draft != null)
+              Row(
+                children: [
+                  const SizedBox(width: 16),
+                  Expanded(child: title),
+                  ...controls,
+                ],
+              ),
+            Expanded(
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  if (controller != null) WebViewWidget(controller: controller),
+                  if (_error case final message?)
+                    ColoredBox(
+                      color: Theme.of(context).colorScheme.surface,
+                      child: BrandErrorState(
+                        title: 'HTML preview unavailable',
+                        message: message,
+                        onRetry: _refresh,
+                      ),
+                    )
+                  else if (_loading)
+                    const Align(
+                      alignment: Alignment.topCenter,
+                      child: LinearProgressIndicator(),
                     ),
-                  )
-                else if (_loading)
-                  const Align(
-                    alignment: Alignment.topCenter,
-                    child: LinearProgressIndicator(),
-                  ),
-              ],
+                ],
+              ),
             ),
-          ),
-          if (controller != null &&
-              _error == null &&
-              !previewByDefault &&
-              !_offerDismissed)
-            _buildDefaultOffer(context),
-        ],
+            if (controller != null &&
+                _error == null &&
+                !previewByDefault &&
+                !_offerDismissed)
+              ConstrainedBox(
+                constraints: BoxConstraints(maxHeight: limits.maxHeight * .45),
+                child: SingleChildScrollView(
+                  child: _buildDefaultOffer(context),
+                ),
+              ),
+          ],
+        ),
       ),
     );
     if (widget.draft != null) return body;

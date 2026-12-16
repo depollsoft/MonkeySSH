@@ -28,6 +28,7 @@ class AgentManagementScreen extends ConsumerStatefulWidget {
   /// Creates the management screen for [session].
   const AgentManagementScreen({
     required this.session,
+    this.hostLabel,
     this.service,
     this.onProvidersRefreshed,
     this.onRuntimesRefreshed,
@@ -36,6 +37,9 @@ class AgentManagementScreen extends ConsumerStatefulWidget {
 
   /// Active remote SSH session.
   final SshSession session;
+
+  /// The host whose tools are managed, when opened from a live connection.
+  final String? hostLabel;
 
   /// Optional service override used by tests and embedded callers.
   final AgentManagementService? service;
@@ -54,6 +58,10 @@ class AgentManagementScreen extends ConsumerStatefulWidget {
 class _AgentManagementScreenState extends ConsumerState<AgentManagementScreen> {
   late final AgentManagementViewModel _model;
   final Set<AgentRuntimeKind> _absentExpanded = <AgentRuntimeKind>{};
+
+  // Prioritize actionable runtimes after discovery. Keep these slots for
+  // the rest of the visit, including while an update or recheck completes.
+  Set<String>? _priority;
 
   @override
   void initState() {
@@ -81,6 +89,19 @@ class _AgentManagementScreenState extends ConsumerState<AgentManagementScreen> {
   // install instead of folding it away under the user's thumb.
   void _modelChanged() => setState(() {
     if (_nothingInstalled) _absentExpanded.addAll(AgentRuntimeKind.values);
+    if (!_model.isRefreshing &&
+        _model.runtimes.isNotEmpty &&
+        !_model.runtimes.any(
+          (runtime) => runtime.status == AgentRuntimeStatus.checking,
+        )) {
+      _priority ??= {
+        for (final runtime in _model.runtimes)
+          if (runtime.hasUpdate ||
+              runtime.status == AgentRuntimeStatus.needsRepair ||
+              runtime.status == AgentRuntimeStatus.failed)
+            runtime.definition.id,
+      };
+    }
   });
 
   @override
@@ -235,9 +256,14 @@ class _AgentManagementScreenState extends ConsumerState<AgentManagementScreen> {
       title: title,
       singular: singular,
       subtitle: subtitle,
-      runtimes: _model.runtimes
-          .where((runtime) => runtime.definition.kind == kind)
-          .toList(),
+      runtimes: [
+        for (final priority in [true, false])
+          for (final runtime in _model.runtimes)
+            if (runtime.definition.kind == kind &&
+                (_priority?.contains(runtime.definition.id) ?? false) ==
+                    priority)
+              runtime,
+      ],
       showAbsentInline: nothingInstalled,
       absentExpanded: _absentExpanded.contains(kind),
       onToggleAbsent: () => setState(() {
@@ -270,7 +296,32 @@ class _AgentManagementScreenState extends ConsumerState<AgentManagementScreen> {
     return Scaffold(
       appBar: VerticalBarAppBar(
         AppBar(
-          title: Text('Agent Management', style: FluttyTheme.displayMono()),
+          titleSpacing: 0,
+          title: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                'Agent Management',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: FluttyTheme.displayMono(fontSize: 18),
+              ),
+              if (widget.hostLabel case final label?)
+                Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: FluttyTheme.monoStyle.copyWith(
+                    fontSize: 12,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+            ],
+          ),
+          toolbarHeight: MediaQuery.textScalerOf(context)
+              .scale(34)
+              .clamp(56.0, 120.0),
           actions: [
             IconButton(
               key: const ValueKey('agent-management-refresh'),
@@ -339,7 +390,7 @@ class _AgentManagementScreenState extends ConsumerState<AgentManagementScreen> {
                     )
                   else
                     Padding(
-                      padding: const EdgeInsets.only(bottom: 20),
+                      padding: const EdgeInsets.only(bottom: 14),
                       child: _LayoutSize(
                         child: Semantics(
                           key: const ValueKey('agent-usage-announcement'),
@@ -714,7 +765,7 @@ class _RuntimeSection extends StatelessWidget {
           ),
         ),
         Material(
-          color: scheme.surfaceContainerLow,
+          color: scheme.surfaceContainerHighest,
           clipBehavior: Clip.antiAlias,
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(12),
@@ -994,7 +1045,7 @@ class _RuntimeRowState extends State<_RuntimeRow> {
     }
     return Padding(
       key: ValueKey('agent-runtime-${runtime.definition.id}'),
-      padding: const EdgeInsets.all(12),
+      padding: const EdgeInsets.fromLTRB(14, 8, 12, 12),
       // Usage, status, and details arrive after the row; ease each height
       // change so rows below slide instead of jump.
       child: _LayoutSize(
@@ -1024,7 +1075,7 @@ class _RuntimeRowState extends State<_RuntimeRow> {
                       Expanded(
                         child: Text(
                           runtime.definition.label,
-                          style: Theme.of(context).textTheme.titleSmall
+                          style: Theme.of(context).textTheme.titleMedium
                               ?.copyWith(fontWeight: FontWeight.w600),
                         ),
                       ),
@@ -1083,6 +1134,7 @@ class _RuntimeRowState extends State<_RuntimeRow> {
                             AgentRuntimeStatus.updateAvailable)) ...[
                   const SizedBox(height: 8),
                   AgentUsageSummary(
+                    onExpand: () => setState(() => _expanded = true),
                     usage: widget.usage,
                     usageId: runtime.definition.usageId,
                     onRedeem: widget.locked ? null : widget.onRedeem,

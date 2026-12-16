@@ -6,6 +6,9 @@ import 'dart:math' as math;
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/foundation.dart' show listEquals;
 import 'package:material_ui/material_ui.dart';
+import 'package:path/path.dart' as path;
+
+import '../../app/theme.dart';
 
 import '../../domain/models/terminal_theme.dart';
 import '../../domain/services/diagnostics_log_service.dart';
@@ -1212,9 +1215,54 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
                       ? null
                       : () => unawaited(Navigator.of(context).maybePop()),
                 ),
-                title: SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
-                  child: Text(title),
+                titleSpacing: 0,
+                toolbarHeight: math.max(
+                  kToolbarHeight,
+                  MediaQuery.textScalerOf(context).scale(32) + 12,
+                ),
+                title: Tooltip(
+                  message: title,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        child: Text(
+                          widget.filePath == null ? title : widget.fileName,
+                          style: FluttyTheme.displayMono(
+                            fontSize: 16,
+                            color: colors.foreground,
+                          ),
+                        ),
+                      ),
+                      if (widget.filePath != null || _hasUnsavedChanges)
+                        SingleChildScrollView(
+                          scrollDirection: Axis.horizontal,
+                          child: Text(
+                            [
+                              if (_isNewFile)
+                                'New file'
+                              else if (_hasUnsavedChanges)
+                                'Unsaved',
+                              if (widget.filePath case final location?)
+                                path.posix.dirname(location),
+                            ].join(' · '),
+                            style: FluttyTheme.monoStyle.copyWith(
+                              fontSize: 12,
+                              color: legibleColor(
+                                Color.lerp(
+                                  colors.background,
+                                  colors.foreground,
+                                  .7,
+                                )!,
+                                background: colors.background,
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
                 ),
                 actions: [
                   if (previewBuilder != null)
@@ -1256,9 +1304,26 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
                       icon: const Icon(Icons.zoom_in),
                       tooltip: 'Zoom in',
                     ),
-                  TextButton(
-                    onPressed: _saving ? null : _save,
-                    child: const Text('Save'),
+                  Padding(
+                    padding: const EdgeInsetsDirectional.only(end: 8),
+                    child: TextButton(
+                      onPressed: _saving ? null : _save,
+                      style: TextButton.styleFrom(
+                        backgroundColor: _hasUnsavedChanges || _isNewFile
+                            ? theme.colorScheme.primary
+                            : null,
+                        foregroundColor: _hasUnsavedChanges || _isNewFile
+                            ? theme.colorScheme.onPrimary
+                            : legibleColor(
+                                previewing
+                                    ? theme.colorScheme.onSurfaceVariant
+                                    : theme.colorScheme.primary,
+                                background: colors.background,
+                              ),
+                        padding: const EdgeInsets.symmetric(horizontal: 14),
+                      ),
+                      child: const Text('Save'),
+                    ),
                   ),
                 ],
               ),
@@ -1308,7 +1373,6 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
     required double displayedFontSize,
   }) => SafeArea(
     top: false,
-    bottom: false,
     child: Padding(
       padding: const EdgeInsets.all(12),
       child: SizedBox.expand(
@@ -1383,7 +1447,15 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
                                       left: _remoteEditorGutterLeftPadding,
                                       right: _remoteEditorGutterRightPadding,
                                     ),
-                                    color: colors.gutterBackground,
+                                    decoration: BoxDecoration(
+                                      color: colors.gutterBackground,
+                                      border: Border(
+                                        right: BorderSide(
+                                          color: colors.gutterForeground
+                                              .withValues(alpha: .22),
+                                        ),
+                                      ),
+                                    ),
                                     child: IgnorePointer(
                                       child: ListView.builder(
                                         controller: _lineNumberScrollController,
@@ -1500,7 +1572,7 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
       child: ClipRect(
         child: Scrollbar(
           controller: _horizontalScrollController,
-          thumbVisibility: true,
+          thumbVisibility: false,
           notificationPredicate: (notification) =>
               notification.metrics.axis == Axis.horizontal,
           child: SingleChildScrollView(

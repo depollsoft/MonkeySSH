@@ -268,6 +268,40 @@ void main() {
       expect(find.text('Bell sound'), findsOneWidget);
     });
 
+    for (final width in [390.0, 900.0]) {
+      testWidgets(
+        'a search reveals the matching row and preserves results at $width',
+        (tester) async {
+          final db = AppDatabase.forTesting(NativeDatabase.memory());
+          addTearDown(db.close);
+          await _pumpSettingsScreen(tester, db: db, viewport: Size(width, 620));
+          final search = find.byKey(const ValueKey('settings-search-field'));
+          await tester.enterText(search, 'clipboard');
+          await tester.pumpAndSettle();
+          final result = find.text('Remote can read clipboard');
+          await tester.tap(result);
+          await tester.pumpAndSettle();
+          expect(result.hitTestable(), findsOneWidget);
+          expect(
+            find.ancestor(of: result, matching: find.byType(SwitchListTile)),
+            findsOneWidget,
+          );
+          if (width < 720) {
+            await tester.binding.handlePopRoute();
+          } else {
+            await tester.tap(find.text('Search results'));
+          }
+          await tester.pumpAndSettle();
+          expect(
+            tester.widget<TextField>(search).controller!.text,
+            'clipboard',
+          );
+          expect(find.text('Remote can update clipboard'), findsOneWidget);
+          expect(result, findsOneWidget);
+        },
+      );
+    }
+
     testWidgets('search shows empty state and clears cleanly', (tester) async {
       final db = AppDatabase.forTesting(NativeDatabase.memory());
       addTearDown(db.close);

@@ -117,32 +117,32 @@ extension _SftpScreenMarkdown on _SftpScreenState {
       return;
     }
     _markdownSessionCount++;
-    await Navigator.of(context).push<void>(
-      MaterialPageRoute(
-        fullscreenDialog: !fromLink,
-        builder: (context) => RemoteMarkdownViewerScreen(
-          remotePath: remotePath,
-          initialText: text,
-          actions: _markdownDocumentActions,
-          // A refresh also reloads images: the files behind them may have
-          // changed even when the document's text has not.
-          reload: () {
-            _markdownImageCache.clear();
-            return _readMarkdownText(remotePath);
-          },
-          // The size the listing reported goes stale once the file is
-          // edited; the editor checks what it reads.
-          edit: () => _editTextFile(
-            SftpName(
-              filename: file.filename,
-              longname: '',
-              attr: SftpFileAttrs(),
-            ),
-            directory: folder,
+    await _showDocument(
+      directory: folder,
+      fileName: file.filename,
+      fullscreenDialog: !fromLink,
+      document: RemoteMarkdownViewerScreen(
+        remotePath: remotePath,
+        initialText: text,
+        actions: _markdownDocumentActions,
+        // A refresh also reloads images: the files behind them may have
+        // changed even when the document's text has not.
+        reload: () {
+          _markdownImageCache.clear();
+          return _readMarkdownText(remotePath);
+        },
+        // The size the listing reported goes stale once the file is
+        // edited; the editor checks what it reads.
+        edit: () => _editTextFile(
+          SftpName(
+            filename: file.filename,
+            longname: '',
+            attr: SftpFileAttrs(),
           ),
-          initialFragment: fragment,
-          closeButton: !fromLink,
+          directory: folder,
         ),
+        initialFragment: fragment,
+        closeButton: !fromLink,
       ),
     );
     _endMarkdownSession();

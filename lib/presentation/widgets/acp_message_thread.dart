@@ -2954,6 +2954,24 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         corner: corner,
       );
     }
+    // Keep the user's side of the conversation recognizable during fast
+    // scrolling. Every virtualized segment keeps exactly the same width.
+    // Leave queued controls and narrow split panes the full working width.
+    if (entry is AcpUserPromptEntry && !entry.queued) {
+      final prompt = content;
+      content = LayoutBuilder(
+        builder: (context, constraints) {
+          final inset = (constraints.maxWidth - 300).clamp(0.0, 48.0);
+          return Padding(
+            padding: EdgeInsetsDirectional.only(start: inset),
+            child: Align(
+              alignment: AlignmentDirectional.centerEnd,
+              child: prompt,
+            ),
+          );
+        },
+      );
+    }
     // User bubbles and thoughts place their corner inside their own box. Every
     // other top-level row keeps the wrapper, so a corner appearing never
     // remounts it.

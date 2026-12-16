@@ -226,6 +226,17 @@ void registerWidgetHostsScreenTests() {
       );
       await tester.pumpAndSettle();
 
+      expect(findTooltip('Reorder'), findsNothing);
+      await tester.tap(findTooltip('Search hosts'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), 'BETA');
+      await tester.pumpAndSettle();
+      expect(find.text('Beta'), findsOneWidget);
+      expect(find.text('Alpha'), findsNothing);
+      await tester.tap(findTooltip('Close search'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Arrange'));
+      await tester.pumpAndSettle();
       expect(findTooltip('Reorder'), findsNWidgets(2));
 
       final list = tester.widget<ReorderableListView>(
