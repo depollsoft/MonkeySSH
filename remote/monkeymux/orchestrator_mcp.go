@@ -47,9 +47,10 @@ const (
 )
 
 var (
-	errOrchestratorOff        = errors.New(orchestratorMcpDisabledErrMsg)
-	errOrchestratorSessionOff = errors.New("Workspace controls are off for this session.")
-	errOrchestratorUnverified = errors.New("Couldn’t verify workspace access. Try again.")
+	errOrchestratorOff         = errors.New(orchestratorMcpDisabledErrMsg)
+	errOrchestratorSessionOff  = errors.New("Workspace controls are off for this session.")
+	errOrchestratorUnverified  = errors.New("Couldn’t verify workspace access. Try again.")
+	errOrchestratorUnavailable = errors.New("Workspace controls are unavailable. Check the host setting and reconnect.")
 
 	osEnvironSlice = os.Environ
 
@@ -432,6 +433,11 @@ func checkOrchestratorPolicy(socket string, deny *orchestratorMcpDeny, allowMiss
 		return errOrchestratorUnverified
 	}
 	if !policy.Enabled {
+		// Legacy helpers wrote the same boolean for an explicit opt-out
+		// and a fallback revoke after a failed preference check.
+		if policy.Revision == "" {
+			return errOrchestratorUnavailable
+		}
 		return errOrchestratorOff
 	}
 	if deny.blocks(policy) {

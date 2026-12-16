@@ -987,12 +987,14 @@ func TestOrchestratorDelayedHostSyncAfterNativeAttach(t *testing.T) {
 	}
 }
 
+const legacyOrchestratorDenial = "Workspace controls are unavailable. Check the host setting and reconnect."
+
 func TestOrchestratorAccessMessages(t *testing.T) {
 	t.Setenv(orchestratorMcpEnableEnvVar, "")
 	server, sock := startOrchestratorTestServer(t, "messages")
 	client := newOrchestratorClient(sock, server.session, "@1", "")
 	const off = "Workspace controls are off for this host."
-	const unavailable = "Couldn’t verify workspace access. Try again."
+	const unverified = "Couldn’t verify workspace access. Try again."
 	check := func(want string) {
 		t.Helper()
 		for _, tool := range []string{"list_windows", "list_workspaces"} {
@@ -1009,18 +1011,33 @@ func TestOrchestratorAccessMessages(t *testing.T) {
 	if err := syncHostOrchestratorPolicy(false, true); err != nil {
 		t.Fatal(err)
 	}
-	check(unavailable)
+	check(unverified)
 	file := filepath.Join(filepath.Dir(sock), orchestratorMcpPolicyFileName)
+	// Genuine opt-outs written by older helpers have no reason or revision.
+	for _, tc := range []struct{ saved, want string }{
+		{`{"enabled":false}`, legacyOrchestratorDenial},
+		{`{"enabled":true}`, ""},
+		{`{"enabled":false,"unverified":true}`, unverified},
+		{`{"enabled":false,"revision":"r1"}`, off},
+	} {
+		if err := os.WriteFile(file, []byte(tc.saved), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		check(tc.want)
+		if got, err := os.ReadFile(file); err != nil || string(got) != tc.saved {
+			t.Fatal("access check changed the saved policy")
+		}
+	}
 	for _, bad := range []string{"{", "null", "{}", `{"enabled":null}`, `{"enabled":"true"}`, `{"enabled":true,"unverified":true}`} {
 		if err := os.WriteFile(file, []byte(bad), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		check(unavailable)
+		check(unverified)
 	}
 	if err := os.Remove(file); err != nil {
 		t.Fatal(err)
 	}
-	check(unavailable)
+	check(unverified)
 	if err := server.setOrchestratorMcpEnabled(true); err != nil {
 		t.Fatal(err)
 	}
@@ -1032,7 +1049,7 @@ func TestOrchestratorAccessMessages(t *testing.T) {
 	if resp.Status != "ok" {
 		t.Fatal("unverified control policy was not accepted")
 	}
-	check(unavailable)
+	check(unverified)
 	if err := server.setOrchestratorMcpEnabled(true); err != nil {
 		t.Fatal(err)
 	}
@@ -1128,18 +1145,12 @@ func TestOrchestratorLateDenyCannotReplaceAnotherRevoke(t *testing.T) {
 	}
 }
 
-func TestOrchestratorLegacyBridgeRevoke(t *testing.T) {
-	t.Setenv("XDG_RUNTIME_DIR", shortTempDir(t))
-	sock, err := acpSocketPath("0123456789abcdef0123456789abcdef")
-	if err != nil {
-		t.Fatal(err)
-	}
+func serveLegacyOrchestratorBridge(t *testing.T, sock string, onReload, onRevoke func()) {
+	t.Helper()
 	listener, err := net.Listen("unix", sock)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var revokes atomic.Int32
-	var replace atomic.Bool
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -1151,26 +1162,41 @@ func TestOrchestratorLegacyBridgeRevoke(t *testing.T) {
 			req, _ := readAcpWireFrame(bufio.NewReader(conn))
 			switch req.Command {
 			case orchestratorReloadPolicyCommand:
-				if replace.Load() {
-					if err := writeOrchestratorMcpPolicy(filepath.Dir(sock), true); err != nil {
-						t.Error(err)
-					}
+				if onReload != nil {
+					onReload()
 				}
 				_ = writeAcpWireFrame(conn, acpWireMessage{Type: "error", Error: "unknown ACP bridge command"})
 			case orchestratorSetPolicyCommand:
 				if req.OrchestratorMcp == nil || *req.OrchestratorMcp {
 					t.Error("unexpected legacy grant")
 				}
-				revokes.Add(1)
+				onRevoke()
 				_ = writeAcpWireFrame(conn, acpWireMessage{Type: req.Command})
 			}
 			_ = conn.Close()
 		}
 	}()
-	defer func() {
+	t.Cleanup(func() {
 		_ = listener.Close()
 		<-done
-	}()
+	})
+}
+
+func TestOrchestratorLegacyBridgeRevoke(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", shortTempDir(t))
+	sock, err := acpSocketPath("0123456789abcdef0123456789abcdef")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var revokes atomic.Int32
+	var replace atomic.Bool
+	serveLegacyOrchestratorBridge(t, sock, func() {
+		if replace.Load() {
+			if err := writeOrchestratorMcpPolicy(filepath.Dir(sock), true); err != nil {
+				t.Error(err)
+			}
+		}
+	}, func() { revokes.Add(1) })
 	for _, newerGrant := range []bool{false, true} {
 		replace.Store(newerGrant)
 		if err := setHostOrchestratorMcpPolicy(false); err != nil {
@@ -1194,6 +1220,53 @@ func TestOrchestratorLegacyBridgeRevoke(t *testing.T) {
 	}
 	if revokes.Load() != 1 || checkOrchestratorPolicy(sock, nil, false) != errOrchestratorUnverified {
 		t.Fatal("legacy workspace fallback lost the unverified reason")
+	}
+}
+
+func TestOrchestratorUnidentifiedLegacyBridges(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", shortTempDir(t))
+	t.Setenv(orchestratorMcpEnableEnvVar, "")
+	list := orchestratorListSessions
+	t.Cleanup(func() { orchestratorListSessions = list })
+	orchestratorListSessions = func() ([]runningSessionInfo, error) { return nil, nil }
+
+	// Discovery missed a workspace, but both old bridge sockets still answer.
+	// One setter rewrites the shared file. The other revokes a cached grant.
+	workspace, err := acpSocketPath("fedcba9876543210fedcba9876543210")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bridge := newTestAcpBridge()
+	bridge.setOrchestratorMcpEnabled(true)
+	standalone, err := acpSocketPath(bridge.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(filepath.Dir(workspace), orchestratorMcpPolicyFileName)
+	const legacy = `{"enabled":false}` + "\n"
+	serveLegacyOrchestratorBridge(t, workspace, nil, func() {
+		if err := os.WriteFile(file, []byte(legacy), 0o600); err != nil {
+			t.Error(err)
+		}
+	})
+	serveLegacyOrchestratorBridge(t, standalone, nil, func() {
+		bridge.setOrchestratorMcpEnabled(false)
+	})
+
+	if err := syncHostOrchestratorPolicy(false, true); err != nil {
+		t.Fatal(err)
+	}
+	if got := bridge.orchestratorAccess(); got != errOrchestratorOff {
+		t.Fatalf("standalone revoke = %v, want explicit denial", got)
+	}
+	if got := checkOrchestratorPolicy(workspace, nil, false); got == nil || got.Error() != legacyOrchestratorDenial {
+		t.Errorf("legacy workspace denial = %v, want neutral explanation", got)
+	}
+	if got := orchestratorAccessForSocket(workspace, []string{orchestratorMcpEnableEnvVar + "=0"}); got != errOrchestratorSessionOff {
+		t.Errorf("session opt-out = %v, want session denial", got)
+	}
+	if got, err := os.ReadFile(file); err != nil || string(got) != legacy {
+		t.Fatal("expected the legacy setter to leave its boolean-only denial on disk")
 	}
 }
 
