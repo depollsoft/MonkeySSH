@@ -240,6 +240,7 @@ Widget _wrap(
   Map<String, String>? routeArguments,
   PushNavigationTarget? foregroundReview,
   Size size = const Size(390, 800),
+  TextScaler textScaler = TextScaler.noScaling,
   AcpSessionKey? routeKey,
   bool hasActiveSshSession = false,
   bool embedded = false,
@@ -324,6 +325,7 @@ Widget _wrap(
   Widget media(EdgeInsets viewInsets) => MediaQuery(
     data: MediaQueryData(
       size: size,
+      textScaler: textScaler,
       padding: EdgeInsets.fromLTRB(
         mediaPadding.left,
         mediaPadding.top,
@@ -1654,6 +1656,101 @@ void main() {
         find.textContaining('This request is no longer available.'),
         findsOneWidget,
       );
+    },
+  );
+
+  testWidgets(
+    'narrow notification review keeps the subject, scope and decisions visible',
+    (tester) async {
+      const size = Size(320, 720);
+      tester.view
+        ..physicalSize = size
+        ..devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      final key = fakeAcpKey();
+      const path = '/atlas/lib/calendar.dart';
+      final manager = _ReplayingManager(
+        sessions: [
+          fakeAcpSession(
+            key: key,
+            cwd: '/atlas',
+            pendingPermissions: [
+              AcpPendingPermission(
+                requestKey: 'read',
+                sessionId: key.acpSessionId,
+                toolCallId: 'calendar',
+                title: 'reading this file',
+                fullSubject: path,
+                requestedAt: DateTime(2026),
+                options: const [
+                  AcpPermissionOption(
+                    id: 'once',
+                    name: 'Allow once',
+                    kind: AcpPermissionOptionKind.allowOnce,
+                  ),
+                  AcpPermissionOption(
+                    id: 'deny',
+                    name: 'Deny',
+                    kind: AcpPermissionOptionKind.rejectOnce,
+                  ),
+                  AcpPermissionOption(
+                    id: 'always',
+                    name: 'Always allow',
+                    kind: AcpPermissionOptionKind.allowAlways,
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ],
+      )..card = 'session:${key.acpSessionId}:read';
+      addTearDown(manager.dispose);
+      await tester.pumpWidget(
+        _wrap(
+          manager,
+          size: size,
+          connectOnMount: false,
+          textScaler: const TextScaler.linear(1.4),
+          overrides: [databaseProvider.overrideWithValue(db)],
+          foregroundReview: PushNavigationTarget(
+            hostId: key.hostId,
+            kind: PushEventKind.permission,
+            bridgeId: key.bridgeId,
+            acpSessionRef: pushNativeChat(
+              key.bridgeId,
+              key.acpSessionId,
+            )!.sessionRef,
+            requestSequence: 42,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      for (final text in [
+        path,
+        'Allow once applies only to this request.',
+        'Allow once',
+        'Deny',
+        'More',
+      ]) {
+        expect(find.text(text).hitTestable(), findsOneWidget);
+      }
+      expect(find.text('Always allow'), findsNothing);
+      await tester.tap(find.text('More'));
+      await tester.pumpAndSettle();
+      final explanation = tester.getRect(
+        find.text('Approve similar requests automatically'),
+      );
+      expect(explanation.right, lessThanOrEqualTo(size.width));
+      expect(explanation.left, greaterThanOrEqualTo(0));
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(manager.permissionResponses, isEmpty);
+      expect(find.text('Always allow'), findsNothing);
+      await tester.tap(find.text('Deny'));
+      await tester.pumpAndSettle();
+      expect(manager.permissionResponses, [('read', 'deny')]);
     },
   );
 

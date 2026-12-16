@@ -434,8 +434,8 @@ class _PermissionCardState extends State<_PermissionCard> {
       fontWeight: FontWeight.w600,
     );
     final previewStyle = mono.copyWith(
-      color: scheme.onSurfaceVariant,
-      fontSize: 12,
+      color: widget.reviewing ? scheme.onSurface : scheme.onSurfaceVariant,
+      fontSize: widget.reviewing ? 13 : 12,
     );
     final toolLineStyle = mono.copyWith(
       color: scheme.onSurface,
@@ -753,11 +753,7 @@ class _PermissionCardState extends State<_PermissionCard> {
       scheme.tertiary.withValues(alpha: 0.12),
       scheme.surfaceContainerHigh,
     );
-    final warningColor = legibleColor(
-      scheme.tertiary,
-      background: fill,
-      minimumContrast: 3,
-    );
+    final warningColor = legibleColor(scheme.tertiary, background: fill);
     final textColor = legibleColor(scheme.onSurface, background: fill);
     final optionLabel = option.name.isEmpty ? option.id : option.name;
     return DecoratedBox(
@@ -814,15 +810,22 @@ class _PermissionCardState extends State<_PermissionCard> {
     List<AcpPermissionOption> overflowOptions,
   ) {
     final scheme = Theme.of(context).colorScheme;
-    final style = TerminalMenuStyles.menuStyle(context);
+    final menuItemStyle = TerminalMenuStyles.overflowItemButtonStyle(context);
+    final menuSurface = TerminalMenuStyles.surfaceColor(context);
+    final warningInk = legibleColor(scheme.tertiary, background: menuSurface);
     return MenuAnchor(
       controller: _moreMenu,
       onOpen: () => widget.onMenuOpened?.call(_moreMenu),
       childFocusNode: TerminalMenuStyles.anchorFocusNode,
-      style: style,
+      // Keep persistent scopes and warnings inside the safe area even with
+      // large text. The menu scrolls vertically when its rows need to wrap.
+      crossAxisUnconstrained: false,
+      style: TerminalMenuStyles.overflowMenuStyle(context),
       menuChildren: [
         for (final option in overflowOptions)
           MenuItemButton(
+            overflowAxis: Axis.vertical,
+            style: menuItemStyle,
             leadingIcon: Icon(
               switch (option.kind) {
                 AcpPermissionOptionKind.allowAlways => Icons.all_inclusive,
@@ -850,7 +853,7 @@ class _PermissionCardState extends State<_PermissionCard> {
                     color:
                         option.kind == AcpPermissionOptionKind.rejectAlways ||
                             option.kind == AcpPermissionOptionKind.rejectOnce
-                        ? scheme.error
+                        ? legibleColor(scheme.error, background: menuSurface)
                         : scheme.onSurface,
                   ),
                 ),
@@ -880,11 +883,7 @@ class _PermissionCardState extends State<_PermissionCard> {
                           child: Icon(
                             Icons.warning_amber_rounded,
                             size: 14,
-                            color: legibleColor(
-                              scheme.tertiary,
-                              background: scheme.surfaceContainerHigh,
-                              minimumContrast: 3,
-                            ),
+                            color: warningInk,
                           ),
                         ),
                         const SizedBox(width: 4),
@@ -892,13 +891,7 @@ class _PermissionCardState extends State<_PermissionCard> {
                           child: Text(
                             warning.displayText,
                             style: Theme.of(context).textTheme.bodySmall
-                                ?.copyWith(
-                                  color: legibleColor(
-                                    scheme.tertiary,
-                                    background: scheme.surfaceContainerHigh,
-                                    minimumContrast: 3,
-                                  ),
-                                ),
+                                ?.copyWith(color: warningInk),
                           ),
                         ),
                       ],
@@ -910,6 +903,8 @@ class _PermissionCardState extends State<_PermissionCard> {
           ),
         if (overflowOptions.isNotEmpty) const Divider(height: 1),
         MenuItemButton(
+          overflowAxis: Axis.vertical,
+          style: menuItemStyle,
           leadingIcon: Icon(
             Icons.close_rounded,
             size: 18,
@@ -1048,8 +1043,12 @@ class _PermissionCardState extends State<_PermissionCard> {
             padding: const EdgeInsets.only(top: FluttyTheme.spacingXs),
             child: Text(
               detail,
-              style: AcpChatTypography.monoStyleOf(context)
-                  .copyWith(color: scheme.onSurfaceVariant, fontSize: 12),
+              style: AcpChatTypography.monoStyleOf(context).copyWith(
+                color: detail == prompt.fullPath
+                    ? scheme.onSurface
+                    : scheme.onSurfaceVariant,
+                fontSize: 13,
+              ),
             ),
           ),
         Padding(
@@ -1070,14 +1069,23 @@ class _PermissionCardState extends State<_PermissionCard> {
               onPressed: busy ? null : () => onResolve(prompt.onApprove),
               child: const Text('Approve write'),
             ),
-            TextButton.icon(
-              style: TextButton.styleFrom(
-                foregroundColor: theme.colorScheme.error,
+            if (widget.reviewing)
+              OutlinedButton(
+                onPressed: busy ? null : () => onResolve(prompt.onReject),
+                child: const Text('Reject write'),
+              )
+            else
+              TextButton.icon(
+                style: TextButton.styleFrom(
+                  foregroundColor: legibleColor(
+                    scheme.error,
+                    background: resolveAcpFloatingSurfaceColor(scheme),
+                  ),
+                ),
+                onPressed: busy ? null : () => onResolve(prompt.onReject),
+                icon: const Icon(Icons.close, size: 16),
+                label: const Text('Reject write'),
               ),
-              onPressed: busy ? null : () => onResolve(prompt.onReject),
-              icon: const Icon(Icons.close, size: 16),
-              label: const Text('Reject write'),
-            ),
           ],
         ),
       ],

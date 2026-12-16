@@ -459,7 +459,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   List<ui.AcpTimelineEntry>? _mergedEntries;
   final _requestAnchor = GlobalKey();
   String? _selectedRequest;
-  String? _focusedNotification;
+  ({String tap, AcpSessionKey owner, String? card})? _focusedNotification;
   ({String tap, Object token})? _pendingReview;
   AcpThreadSearchFocus? _activityFocus;
   AcpSessionKey? _activitySession;
@@ -2719,6 +2719,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                               prompts,
                               toolTitles,
                               gutter: gutter,
+                              availableHeight: constraints.maxHeight,
                             ),
                             // Search sits just above the composer, in thumb reach.
                             // In a short chat (a phone with its keyboard up) the
@@ -3963,7 +3964,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     final sequence = int.tryParse(args[acpReviewSequenceKey] ?? '');
     if (reference == null && sequence == null) return;
     final tap = args['notificationTap'] ?? reference ?? '$sequence';
-    if (_focusedNotification == tap) return;
+    if (_focusedNotification?.tap == tap) return;
     final key = session.key;
     if (args[acpAgentChatBridgeQueryKey] != key.bridgeId ||
         (args[acpAgentChatHostQueryKey] ?? '${key.hostId}') !=
@@ -4009,7 +4010,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         card = lookup();
       }
       _pendingReview = null;
-      _focusedNotification = tap;
+      _focusedNotification = (tap: tap, owner: key, card: card);
       if (card != null) {
         _selectActivity(AcpActivityRequestTarget(card));
         return;
@@ -4107,34 +4108,51 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     List<AcpPermissionPrompt> prompts,
     Map<String, String> toolTitles, {
     required double gutter,
-  }) => Padding(
-    padding: EdgeInsets.symmetric(
-      horizontal: gutter + kAcpMessageThreadPadding.left,
-    ),
-    child: ConstrainedBox(
-      constraints: BoxConstraints(
-        maxHeight: MediaQuery.sizeOf(context).height * 0.34,
+    required double availableHeight,
+  }) {
+    // A subsequent activity selection, a different session or a withdrawn
+    // request must not inherit the notification's expanded review.
+    final focus = _focusedNotification;
+    final reviewKey =
+        focus?.owner == session.key && focus?.card == _selectedRequest
+        ? focus?.card
+        : null;
+    final reviewing =
+        reviewKey != null &&
+        prompts.any((prompt) => prompt.stableKey == reviewKey);
+    return Padding(
+      padding: EdgeInsets.symmetric(
+        horizontal: gutter + kAcpMessageThreadPadding.left,
       ),
-      child: SingleChildScrollView(
-        // The gaps between and under the cards stay open to the transcript
-        // behind them. Each card takes the hits inside it.
-        hitTestBehavior: HitTestBehavior.deferToChild,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            _elicitationSurface(session, toolTitles),
-            AcpPermissionSurface(
-              prompts: prompts,
-              reviewKey: _focusedNotification == null ? null : _selectedRequest,
-              onMenuOpened: (menu) => _permissionMenu = menu,
-              anchorKey: _activityRequestKey,
-            ),
-          ],
+      child: ConstrainedBox(
+        // An unlocked review includes the full target. Leave room for stacked
+        // choices at large text sizes, using the space above the keyboard.
+        constraints: BoxConstraints(
+          maxHeight: reviewing
+              ? availableHeight * .62
+              : MediaQuery.sizeOf(context).height * .34,
+        ),
+        child: SingleChildScrollView(
+          // The gaps between and under the cards stay open to the transcript
+          // behind them. Each card takes the hits inside it.
+          hitTestBehavior: HitTestBehavior.deferToChild,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _elicitationSurface(session, toolTitles),
+              AcpPermissionSurface(
+                prompts: prompts,
+                reviewKey: reviewKey,
+                onMenuOpened: (menu) => _permissionMenu = menu,
+                anchorKey: _activityRequestKey,
+              ),
+            ],
+          ),
         ),
       ),
-    ),
-  );
+    );
+  }
 
   Widget _buildSessionStatusBanner(
     AcpSessionState session, {

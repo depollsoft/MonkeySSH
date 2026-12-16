@@ -6,6 +6,13 @@ import '../../../app/theme.dart';
 import '../../../domain/services/agent_notification_privacy.dart';
 import '../../../domain/services/auth_service.dart';
 import 'settings_components.dart';
+import 'settings_selection.dart';
+
+/// Local agent alerts work on mobile even without closed-app push support.
+bool get agentQuestionSettingsAvailable =>
+    !kIsWeb &&
+    (defaultTargetPlatform == TargetPlatform.android ||
+        defaultTargetPlatform == TargetPlatform.iOS);
 
 /// Device-local privacy controls, independent of push delivery.
 class AgentQuestionSettings extends ConsumerStatefulWidget {
@@ -48,15 +55,24 @@ class _AgentQuestionSettingsState extends ConsumerState<AgentQuestionSettings> {
           context: context,
           builder: (context) => AlertDialog(
             scrollable: true,
+            insetPadding: const EdgeInsets.symmetric(
+              horizontal: FluttyTheme.spacingMd,
+              vertical: FluttyTheme.spacingLg,
+            ),
             title: Text(
-              reply
-                  ? 'Reply from notifications?'
-                  : 'Show questions on this device?',
+              reply ? 'Reply from notifications?' : 'Show agent questions?',
             ),
             content: Text(
               reply
-                  ? 'An unlocked device can send your reply straight to the agent in a connected chat. Only complete, supported questions offer Reply. Never enter secrets here. Permissions always open in the app.'
-                  : 'Questions can contain private project details. Filters can miss sensitive text. Anyone who sees your notifications, lock screen or notification history may read it.\n\nFor closed-app alerts, enrolled hosts encrypt the question for this device. Your system settings control where it appears.',
+                  ? 'After you unlock this device, Reply sends your answer '
+                        'directly to a connected chat. Never send secrets.\n\n'
+                        'Only simple text questions offer Reply. Review choices '
+                        'and permissions in the app.'
+                  : 'Questions can include private project details that filters '
+                        'miss. Anyone who sees your lock screen or notification '
+                        'history may read them.\n\n'
+                        'For closed-app alerts, enrolled hosts encrypt questions '
+                        'for this device. System settings control where they appear.',
             ),
             actions: [
               TextButton(
@@ -65,7 +81,10 @@ class _AgentQuestionSettingsState extends ConsumerState<AgentQuestionSettings> {
               ),
               FilledButton(
                 onPressed: () => Navigator.pop(context, true),
-                child: Text(reply ? 'Allow quick replies' : 'Show questions'),
+                child: Text(
+                  reply ? 'Allow quick replies' : 'Show questions',
+                  textAlign: TextAlign.center,
+                ),
               ),
             ],
           ),
@@ -96,16 +115,21 @@ class _AgentQuestionSettingsState extends ConsumerState<AgentQuestionSettings> {
 
   @override
   Widget build(BuildContext context) {
-    if (kIsWeb ||
-        (defaultTargetPlatform != TargetPlatform.android &&
-            defaultTargetPlatform != TargetPlatform.iOS)) {
-      return const SizedBox.shrink();
-    }
+    if (!agentQuestionSettingsAvailable) return const SizedBox.shrink();
     final options = ref.watch(agentAlertOptionsProvider);
     final locked = ref.watch(authStateProvider) != AuthState.notConfigured;
     final show = options.previews && !locked;
     final theme = Theme.of(context);
     final muted = settingsSecondaryColor(context);
+    final subtitle = theme.textTheme.bodySmall?.copyWith(
+      fontSize: 13,
+      color: muted,
+    );
+    // Keep the prerequisite readable even when the switch is disabled.
+    final unavailable = TextStyle(color: muted);
+    final compact =
+        MediaQuery.sizeOf(context).width < 360 &&
+        MediaQuery.textScalerOf(context).scale(16) > 18;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -114,34 +138,41 @@ class _AgentQuestionSettingsState extends ConsumerState<AgentQuestionSettings> {
           children: [
             SwitchListTile(
               key: const ValueKey('agent-question-preview'),
-              secondary: Icon(
-                Icons.visibility_outlined,
-                color: muted,
-                size: 22,
+              secondary: compact
+                  ? null
+                  : Icon(Icons.visibility_outlined, color: muted, size: 22),
+              title: Text(
+                'Preview questions',
+                style: locked ? unavailable : null,
               ),
-              title: const Text('Preview questions'),
               subtitle: Text(
-                locked ? 'App lock keeps requests private.' : 'Show short questions, including encrypted alerts from enrolled hosts.',
+                locked
+                    ? 'App lock keeps questions private.'
+                    : 'Show short agent questions on this device.',
+                style: subtitle,
               ),
               value: show,
               onChanged: locked || _saving
                   ? null
                   : (value) => _change(previews: value, reply: false),
-            ),
+            ).forSetting(SettingsControl.previewQuestions),
             SwitchListTile(
               key: const ValueKey('agent-quick-reply'),
-              secondary: Icon(Icons.reply, color: muted, size: 22),
-              title: const Text('Quick replies'),
+              secondary: compact
+                  ? null
+                  : Icon(Icons.reply, color: muted, size: 22),
+              title: Text('Quick replies', style: show ? null : unavailable),
               subtitle: Text(
                 show
-                    ? 'Reply to a connected chat after device unlock.'
+                    ? 'Unlock to reply to a connected chat.'
                     : 'Requires question previews.',
+                style: subtitle,
               ),
               value: show && options.quickReply,
               onChanged: !show || _saving
                   ? null
                   : (value) => _change(previews: true, reply: value),
-            ),
+            ).forSetting(SettingsControl.quickReplies),
             Padding(
               padding: const EdgeInsets.all(FluttyTheme.spacingMd),
               child: Column(
@@ -165,12 +196,26 @@ class _AgentQuestionSettingsState extends ConsumerState<AgentQuestionSettings> {
         ),
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-          child: Text(
-            _failure ?? 'Permissions always open for review. Closed-app alerts never send an answer.',
-            style: theme.textTheme.bodySmall?.copyWith(
-              color: _failure == null ? muted : theme.colorScheme.error,
-            ),
-          ),
+          child: _failure == null
+              ? Text(
+                  'Review permissions in the app. Closed-app alerts never send replies.',
+                  style: theme.textTheme.bodySmall?.copyWith(color: muted),
+                )
+              : Semantics(
+                  liveRegion: true,
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Icon(
+                        Icons.error_outline,
+                        size: 18,
+                        color: theme.colorScheme.error,
+                      ),
+                      const SizedBox(width: FluttyTheme.spacingSm),
+                      Expanded(child: Text(_failure!, style: subtitle)),
+                    ],
+                  ),
+                ),
         ),
       ],
     );

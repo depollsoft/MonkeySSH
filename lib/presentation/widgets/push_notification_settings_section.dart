@@ -34,6 +34,11 @@ class PushNotificationSettingsSection extends ConsumerWidget {
     final state = ref.watch(pushNotificationControllerProvider);
     final controller = ref.read(pushNotificationControllerProvider.notifier);
     final theme = Theme.of(context);
+    final secondary = theme.colorScheme.onSurfaceVariant;
+    final subtitle = theme.textTheme.bodySmall?.copyWith(
+      fontSize: 13,
+      color: secondary,
+    );
     final hosts = state.enabled
         ? ref.watch(allHostsProvider).asData?.value ?? const <Host>[]
         : const <Host>[];
@@ -67,9 +72,13 @@ class PushNotificationSettingsSection extends ConsumerWidget {
           ),
         SwitchListTile(
           key: const ValueKey('push-settings-enabled'),
-          secondary: const Icon(Icons.notifications_active_outlined),
+          secondary: Icon(
+            Icons.notifications_active_outlined,
+            size: 22,
+            color: secondary,
+          ),
           title: const Text('Notify me when the app is closed'),
-          subtitle: Text(_subtitle(state)),
+          subtitle: Text(_subtitle(state), style: subtitle),
           value: state.enabled,
           onChanged: !state.loaded || state.busy
               ? null
@@ -104,14 +113,13 @@ class PushNotificationSettingsSection extends ConsumerWidget {
                 host.label,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: FluttyTheme.displayMono(
+                style: FluttyTheme.itemTitle(
+                  theme,
                   fontSize: 15,
-                  fontWeight: FontWeight.w500,
-                  letterSpacing: 0,
-                  color: theme.colorScheme.onSurface,
+                  background: theme.colorScheme.surfaceContainerHighest,
                 ),
               ),
-              subtitle: Text(pushHostStatus(state, host.id)),
+              subtitle: Text(pushHostStatus(state, host.id), style: subtitle),
               value: !state.disabledHostIds.contains(host.id),
               onChanged: state.busy
                   ? null

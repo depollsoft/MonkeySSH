@@ -78,6 +78,12 @@ enum SettingsControl {
   /// Desktop notifications.
   desktopNotifications,
 
+  /// Show agent questions in notifications on this device.
+  previewQuestions,
+
+  /// Answer supported questions in a live notification.
+  quickReplies,
+
   /// Notify me when the app is closed.
   push,
 

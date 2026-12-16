@@ -249,6 +249,13 @@ void main() {
       await capture('03-preview-only');
       await tester.tap(find.text('Quick replies'));
       await tester.pumpAndSettle();
+      expect(find.textContaining('Never send secrets'), findsOneWidget);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(AgentAlertOptions.decode(stored).previews, isTrue);
+      expect(AgentAlertOptions.decode(stored).quickReply, isFalse);
+      await tester.tap(find.text('Quick replies'));
+      await tester.pumpAndSettle();
       await tester.tap(find.text('Allow quick replies'));
       await tester.pumpAndSettle();
       expect(AgentAlertOptions.decode(stored).quickReply, isTrue);
