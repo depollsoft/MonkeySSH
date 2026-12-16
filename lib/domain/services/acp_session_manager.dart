@@ -360,6 +360,11 @@ class AcpSessionManager {
       StreamController<AcpSessionManagerState>.broadcast();
   final StreamController<AcpSessionRekey> _rekeys =
       StreamController<AcpSessionRekey>.broadcast();
+  final _stops = StreamController<AcpSessionKey>.broadcast();
+
+  /// Confirmed stops of individual chats, including when a sibling still
+  /// owns the bridge. Detach, restart and controller replacement are silent.
+  Stream<AcpSessionKey> get sessionStops => _stops.stream;
 
   /// Sessions shown under a key that changed: a setup that named its
   /// session, or a failed setup started again. Reported whether or not a
@@ -3713,6 +3718,7 @@ class AcpSessionManager {
     // choice that nothing here can answer.
     await _stateController.close();
     await _rekeys.close();
+    await _stops.close();
   }
 
   // ---- internal lifecycle ------------------------------------------------
@@ -4835,6 +4841,13 @@ class AcpSessionManager {
         }
 
         _controllers.remove(key.value);
+        // A mux close has its own confirmation. Restarts temporarily remove
+        // their controller while retaining the conversation.
+        if (stopRemoteBridges &&
+            controller._replacementSessionId == null &&
+            !_disposed) {
+          _stops.add(key);
+        }
         // Cancel only this session's own pending permission/write requests
         // before releasing its lease. A sibling fork keeps its own requests
         // and terminals through the shared capability service.

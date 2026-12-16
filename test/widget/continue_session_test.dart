@@ -552,6 +552,61 @@ void main() {
     },
   );
 
+  for (final stopParent in [true, false]) {
+    testWidgets(
+      'windowless Continue follows an exact stop on a shared bridge (parent=$stopParent)',
+      (tester) async {
+        final recent = _chat();
+        final parent = recent.key;
+        final fork = fakeAcpKey(
+          providerId: parent.providerId,
+          bridgeId: parent.bridgeId,
+          acpSessionId: 'fork',
+        );
+        final both = AcpSessionManagerState(
+          sessions: [
+            fakeAcpSession(key: parent),
+            fakeAcpSession(key: fork),
+          ],
+        );
+        manager.emit(both);
+        await container.read(acpRecentSessionsServiceProvider).record(recent);
+        first.activeNativeAcpSessionKey = parent;
+        container
+            .read(lastSessionProvider.notifier)
+            .remember(host, first, chat: parent);
+        await pumpHome(tester);
+
+        // A controller can disappear and return during a replacement.
+        manager.emit(AcpSessionManagerState());
+        await tester.pumpAndSettle();
+        expect(container.read(lastSessionProvider)?.chat, parent);
+        manager.emit(both);
+        await tester.pumpAndSettle();
+        expect(find.text(_title), findsOneWidget);
+
+        await manager.stopSession(stopParent ? parent : fork);
+        manager.emit(
+          AcpSessionManagerState(
+            sessions: [fakeAcpSession(key: stopParent ? fork : parent)],
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          container.read(lastSessionProvider)?.chat,
+          stopParent ? null : parent,
+        );
+        expect(find.text(_title), stopParent ? findsNothing : findsOneWidget);
+        expect(
+          await settings.getString(SettingKeys.lastSession),
+          stopParent ? isNull : isNotNull,
+        );
+        expect(manager.reconnects, isEmpty);
+        expect(first.commands, isEmpty);
+      },
+    );
+  }
+
   testWidgets(
     'closed chat cannot fall through to another session or its terminal',
     (tester) async {

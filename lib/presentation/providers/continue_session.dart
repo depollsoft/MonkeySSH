@@ -164,10 +164,20 @@ class LastSession extends Notifier<ContinueTarget?> {
   SshSession? _observed;
   StreamSubscription<void>? _shellDone;
   ProviderSubscription<bool>? _chatStatus;
+  StreamSubscription<AcpSessionKey>? _chatStops;
 
   void _observeChat(AcpSessionKey? key) {
     _chatStatus?.close();
+    unawaited(_chatStops?.cancel());
+    _chatStops = null;
     if (key == null) return;
+    // A missing controller alone is ambiguous during cold start or restart.
+    _chatStops = ref.read(acpSessionManagerProvider).sessionStops.listen((
+      stopped,
+    ) {
+      final current = state;
+      if (current != null && current.chat == stopped) forget(current);
+    });
     _chatStatus = ref.listen(
       acpSessionManagerStateProvider.select(
         (value) => canContinueChat(value.asData?.value.byKeyValue(key.value)),
@@ -190,6 +200,7 @@ class LastSession extends Notifier<ContinueTarget?> {
   @override
   ContinueTarget? build() {
     ref.onDispose(_stopObserving);
+    ref.onDispose(() => unawaited(_chatStops?.cancel()));
     void restore() {
       // Never restore over a selection (or a close) made during async reads.
       _restore(++_revision).ignore();

@@ -1079,7 +1079,10 @@ void registerDomainServicesAcpSessionManagerTests() {
 
     test('starts a fresh session on restart after sign-in when no messages were sent', () async {
       final key = await startCopilot();
+      final stops = <AcpSessionKey>[];
+      addTearDown(manager.sessionStops.listen(stops.add).cancel);
       final restarted = await manager.restartAfterSignIn(key);
+      expect(stops, isEmpty);
 
       expect(restarted, isA<AcpSessionLaunchStarted>());
       final next = (restarted as AcpSessionLaunchStarted).key;
@@ -9567,6 +9570,8 @@ void registerDomainServicesAcpSessionManagerTests() {
         'remote stop failure keeps the live session and recent retry handle',
         () async {
           final key = await startCopilot();
+          final stops = <AcpSessionKey>[];
+          addTearDown(manager.sessionStops.listen(stops.add).cancel);
           connector.stopError = Exception('SSH unavailable');
 
           await expectLater(
@@ -9574,6 +9579,7 @@ void registerDomainServicesAcpSessionManagerTests() {
             throwsA(isA<Exception>()),
           );
 
+          expect(stops, isEmpty);
           expect(manager.state.byKeyValue(key.value)?.isLive, isTrue);
           expect(
             (await recentSessions.list()).map((recent) => recent.key),
@@ -10872,9 +10878,13 @@ void registerDomainServicesAcpSessionManagerTests() {
           expect(forkKey.bridgeId, key.bridgeId);
 
           // Detach the original twice, then explicitly stop it.
+          final stops = <AcpSessionKey>[];
+          addTearDown(manager.sessionStops.listen(stops.add).cancel);
           await manager.detachSession(key);
           await manager.detachSession(key);
+          expect(stops, isEmpty);
           await manager.stopSession(key);
+          expect(stops, [key]);
 
           // The shared bridge must not be stopped while the fork still uses it.
           expect(connector.stoppedBridges, isEmpty);

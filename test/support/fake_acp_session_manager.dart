@@ -536,9 +536,15 @@ class FakeAcpSessionManager extends AcpSessionManager {
     return AcpSessionLaunchStarted(next.key);
   }
 
+  final _stops = StreamController<AcpSessionKey>.broadcast();
+
+  @override
+  Stream<AcpSessionKey> get sessionStops => _stops.stream;
+
   @override
   Future<void> stopSession(AcpSessionKey key) async {
     stopped.add(key.value);
+    _stops.add(key);
   }
 
   /// Reasons passed to [detachSession], in call order.
@@ -1175,6 +1181,7 @@ class FakeAcpSessionManager extends AcpSessionManager {
   @override
   Future<void> dispose() async {
     await _emitter.close();
+    await _stops.close();
   }
 }
 
