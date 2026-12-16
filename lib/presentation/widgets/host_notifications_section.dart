@@ -10,6 +10,7 @@ import '../../domain/services/push/push_messaging_gateway.dart';
 import '../../domain/services/push/push_notification_service.dart';
 import '../../domain/services/settings_service.dart';
 import 'push_notification_settings_section.dart';
+import 'workspace_form.dart';
 
 /// The `notifications` section of the host edit form.
 ///
@@ -43,26 +44,19 @@ class HostNotificationsSection extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final theme = Theme.of(context);
     final push = ref.watch(pushNotificationControllerProvider);
     final offersPush = push.available && sessionKind.canPushWhenClosed;
-    final blocked =
-        push.enabled && push.failure == PushSetupFailure.permissionDenied;
     final reachesWhenClosed =
-        offersPush && push.enabled && !blocked && prefs.pushWhenClosed;
+        offersPush &&
+        push.enabled &&
+        push.failure == null &&
+        prefs.pushWhenClosed;
     final animate = !MediaQuery.disableAnimationsOf(context);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(
-          'notifications',
-          style: FluttyTheme.displayMono(
-            fontSize: 15,
-            color: theme.colorScheme.onSurface,
-          ),
-        ),
-        const SizedBox(height: 6),
+        const FormSectionTitle('notifications'),
         _ScopeLine(
           sessionKind: sessionKind,
           sessionName: sessionName,
@@ -86,10 +80,11 @@ class HostNotificationsSection extends ConsumerWidget {
                 ),
               if (offersPush) ...[
                 const Divider(height: 17),
-                if (blocked)
-                  const PushSetupFailureText(
-                    PushSetupFailure.permissionDenied,
+                if (push.failure case final failure? when push.enabled)
+                  PushSetupFailureText(
+                    failure,
                     enabled: true,
+                    inHostForm: true,
                   ),
                 _WhenClosedRow(
                   prefs: prefs,
@@ -305,11 +300,19 @@ class _WhenClosedRow extends ConsumerWidget {
       return SwitchListTile(
         key: const ValueKey('host-notify-push'),
         contentPadding: EdgeInsets.zero,
+        activeTrackColor: push.failure == null
+            ? null
+            : Theme.of(context).colorScheme.onSurfaceVariant,
+        activeThumbColor: push.failure == null
+            ? null
+            : Theme.of(context).colorScheme.surfaceContainerHighest,
         secondary: icon,
         title: title,
         subtitle: Text(
           push.failure == PushSetupFailure.permissionDenied
               ? 'Saved choice · Notifications blocked'
+              : push.failure != null
+              ? 'Saved choice · Delivery unconfirmed'
               : nothingToSend && prefs.pushWhenClosed
               ? 'Nothing to send: every kind above is off'
               : 'Encrypted push through the MonkeySSH relay',
@@ -328,7 +331,10 @@ class _WhenClosedRow extends ConsumerWidget {
         children: [
           title,
           SizedBox(height: FluttyTheme.spacingSm),
-          PushSetupFailureText(PushSetupFailure.permissionDenied),
+          PushSetupFailureText(
+            PushSetupFailure.permissionDenied,
+            inHostForm: true,
+          ),
         ],
       );
     }

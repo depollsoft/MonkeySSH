@@ -138,6 +138,11 @@ void registerPresentationWidgetsHostNotificationsSectionTests() {
       );
       expect(find.text('Check again'), findsOneWidget);
       expect(
+        find.widgetWithText(OutlinedButton, 'Open Settings'),
+        findsOneWidget,
+      );
+      expect(find.byType(FilledButton), findsNothing);
+      expect(
         tester.getTopLeft(find.text('Open Settings')).dy,
         lessThan(
           tester.getTopLeft(find.byKey(const ValueKey('host-notify-push'))).dy,

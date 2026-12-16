@@ -1,17 +1,27 @@
 import 'dart:async';
 
+import 'package:drift/native.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/data/database/database.dart';
+import 'package:monkeyssh/domain/models/terminal_theme.dart' show contrastRatio;
+import 'package:monkeyssh/domain/models/terminal_themes.dart';
+import 'package:monkeyssh/domain/services/auth_service.dart';
 import 'package:monkeyssh/domain/services/push/push_messaging_gateway.dart';
 import 'package:monkeyssh/domain/services/push/push_notification_service.dart';
 import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
+import 'package:monkeyssh/presentation/screens/settings/settings_components.dart';
+import 'package:monkeyssh/presentation/screens/settings/settings_selection.dart';
+import 'package:monkeyssh/presentation/screens/settings_screen.dart';
+import 'package:monkeyssh/presentation/widgets/adaptive_button_row.dart';
 import 'package:monkeyssh/presentation/widgets/push_notification_settings_section.dart';
 
 import '../../helpers/permission_channel_test_helper.dart';
+import '../../support/settings_import_test_helpers.dart'
+    show FakeAuthService, MockAuthStateNotifier;
 
 class _FakeController extends PushNotificationController {
   _FakeController(this.initial);
@@ -84,6 +94,7 @@ Future<_FakeController> _pump(
   WidgetTester tester, {
   required bool available,
   bool embedded = false,
+  bool inSettings = false,
   double textScale = 1,
   ThemeData? theme,
   PushNotificationState state = const PushNotificationState(
@@ -92,9 +103,18 @@ Future<_FakeController> _pump(
   ),
 }) async {
   final controller = _FakeController(state);
+  final db = inSettings
+      ? AppDatabase.forTesting(NativeDatabase.memory())
+      : null;
+  if (db != null) addTearDown(db.close);
   await tester.pumpWidget(
     ProviderScope(
       overrides: [
+        if (db != null) ...[
+          databaseProvider.overrideWithValue(db),
+          authServiceProvider.overrideWithValue(FakeAuthService()),
+          authStateProvider.overrideWith(MockAuthStateNotifier.new),
+        ],
         pushNotificationsAvailableProvider.overrideWithValue(available),
         pushNotificationControllerProvider.overrideWith(() => controller),
         allHostsProvider.overrideWith(
@@ -107,12 +127,20 @@ Future<_FakeController> _pump(
           builder: (context) => MediaQuery(
             data: MediaQuery.of(context)
                 .copyWith(textScaler: TextScaler.linear(textScale)),
-            child: Scaffold(
-              body: ListView(
-                padding: embedded ? const EdgeInsets.all(16) : EdgeInsets.zero,
-                children: [PushNotificationSettingsSection(embedded: embedded)],
-              ),
-            ),
+            child: inSettings
+                ? const SettingsScreen(
+                    initialCategory: SettingsCategory.notifications,
+                  )
+                : Scaffold(
+                    body: ListView(
+                      padding: embedded
+                          ? const EdgeInsets.all(16)
+                          : EdgeInsets.zero,
+                      children: [
+                        PushNotificationSettingsSection(embedded: embedded),
+                      ],
+                    ),
+                  ),
           ),
         ),
       ),
@@ -125,6 +153,123 @@ Future<_FakeController> _pump(
 /// Registers tests from push_notification_settings_section_test.dart.
 void registerPresentationWidgetsPushNotificationSettingsSectionTests() {
   group('push_notification_settings_section', () {
+    for (final enabled in [false, true]) {
+      testWidgets(
+        'Settings search reveals the test action or its prerequisite without sending (enabled=$enabled)',
+        (tester) async {
+          tester.view
+            ..devicePixelRatio = 1
+            ..physicalSize = const Size(390, 650);
+          addTearDown(tester.view.reset);
+          final controller = await _pump(
+            tester,
+            available: true,
+            inSettings: true,
+            state: PushNotificationState(
+              available: true,
+              loaded: true,
+              enabled: enabled,
+            ),
+          );
+          final search = find.byKey(const ValueKey('settings-search-field'));
+          await tester.enterText(search, 'send test notification');
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Send test notification'));
+          await tester.pumpAndSettle();
+          final anchor = find.byKey(const ValueKey(SettingsControl.sendTest));
+          final target = find.byKey(
+            ValueKey(enabled ? 'push-settings-test' : 'push-settings-enabled'),
+          );
+          expect(find.descendant(of: anchor, matching: target), findsOneWidget);
+          expect(
+            target.hitTestable(),
+            findsOneWidget,
+            reason: 'Control bounds ${tester.getRect(target)}',
+          );
+          expect(controller.calls, isEmpty);
+        },
+      );
+    }
+
+    testWidgets(
+      'a narrow Settings detail pane keeps blocked push recovery separate from editable saved choices',
+      (tester) async {
+        tester.view
+          ..devicePixelRatio = 1
+          ..physicalSize = const Size(720, 910);
+        addTearDown(tester.view.reset);
+        final controller = await _pump(
+          tester,
+          available: true,
+          inSettings: true,
+          theme: FluttyTheme.fromTerminalTheme(
+            TerminalThemes.tokyoNightNight,
+            brightness: Brightness.dark,
+          ),
+          textScale: 1.4,
+          state: const PushNotificationState(
+            available: true,
+            loaded: true,
+            enabled: true,
+            registeredHostIds: {1},
+            failure: PushSetupFailure.permissionDenied,
+          ),
+        );
+        final hub = find.byKey(SettingsCategory.notifications.hubKey);
+        expect(tester.widget<SettingsHubTile>(hub).selected, isTrue);
+        expect(
+          tester.widget<SettingsHubTile>(hub).summaryMaxLines,
+          greaterThan(1),
+        );
+        final summary = tester.widget<Text>(
+          find.descendant(
+            of: hub,
+            matching: find.textContaining('Push blocked'),
+          ),
+        );
+        final colors = Theme.of(tester.element(hub)).colorScheme;
+        expect(
+          contrastRatio(summary.style!.color!, colors.primaryContainer),
+          greaterThanOrEqualTo(4.5),
+        );
+        final header = find.text('saved choices');
+        expect(
+          find.ancestor(
+            of: header,
+            matching: find.byType(SettingsSectionHeader),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.ancestor(of: header, matching: find.byType(SettingsGroupCard)),
+          findsOneWidget,
+        );
+        final actions = find.byType(AdaptiveButtonRow);
+        expect(
+          find.descendant(of: actions, matching: find.byType(FilledButton)),
+          findsOneWidget,
+        );
+        expect(
+          tester.getTopLeft(find.text('Check again')).dy,
+          greaterThan(tester.getBottomLeft(find.text('Open Settings')).dy),
+        );
+        final first = find.byKey(const ValueKey('push-settings-host-1'));
+        await tester.ensureVisible(first);
+        await tester.pumpAndSettle();
+        expect(
+          tester.widget<Text>(find.text('build-box')).style?.fontFamily,
+          'Inter',
+        );
+        await tester.tap(first);
+        await tester.pumpAndSettle();
+        expect(controller.calls, ['host:1:false']);
+        expect(tester.widget<SwitchListTile>(first).value, isFalse);
+        expect(find.text('Blocked by iOS'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+    );
+
     testWidgets('builds without push support render nothing', (tester) async {
       await _pump(tester, available: false);
       expect(find.text('Notify me when the app is closed'), findsNothing);
@@ -226,7 +371,7 @@ void registerPresentationWidgetsPushNotificationSettingsSectionTests() {
             ),
           );
           if (enabled) {
-            expect(find.text('Saved choices'), findsOneWidget);
+            expect(find.text('saved choices'), findsOneWidget);
             expect(find.textContaining('workspace to register'), findsNothing);
             expect(
               find.textContaining('Registered with this host'),
@@ -250,7 +395,7 @@ void registerPresentationWidgetsPushNotificationSettingsSectionTests() {
             await tester.pumpAndSettle();
             expect(controller.calls, ['recheckPermission']);
             expect(find.text('Open Settings'), findsNothing);
-            expect(find.text('Saved choices'), findsNothing);
+            expect(find.text('saved choices'), findsNothing);
             expect(find.text('Waiting for a workspace'), findsOneWidget);
             final testTile = find.byKey(const ValueKey('push-settings-test'));
             expect(tester.widget<ListTile>(testTile).enabled, isTrue);
@@ -376,9 +521,7 @@ void registerPresentationWidgetsPushNotificationSettingsSectionTests() {
       expect(
         find.descendant(
           of: first,
-          matching: find.text(
-            'Registered with this host’s MonkeyMux workspace',
-          ),
+          matching: find.text('Registered with this host’s workspace'),
         ),
         findsOneWidget,
       );
@@ -459,13 +602,10 @@ void registerPresentationWidgetsPushNotificationSettingsSectionTests() {
         disabledHostIds: {3},
         registeredHostIds: {1, 3},
       );
-      expect(
-        pushHostStatus(state, 1),
-        'Registered with this host’s MonkeyMux workspace',
-      );
+      expect(pushHostStatus(state, 1), 'Registered with this host’s workspace');
       expect(
         pushHostStatus(state, 2),
-        'Open this host’s MonkeyMux workspace to register',
+        'Open a MonkeyMux workspace to register',
       );
       expect(pushHostStatus(state, 3), 'Off');
     });

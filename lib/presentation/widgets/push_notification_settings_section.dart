@@ -10,7 +10,9 @@ import '../../domain/services/app_permission_service.dart';
 import '../../domain/services/push/push_messaging_gateway.dart';
 import '../../domain/services/push/push_notification_service.dart';
 import '../providers/entity_list_providers.dart';
+import '../screens/settings/settings_components.dart';
 import '../screens/settings/settings_selection.dart';
+import 'adaptive_button_row.dart';
 
 /// Settings for closed-app agent notifications.
 ///
@@ -20,7 +22,7 @@ import '../screens/settings/settings_selection.dart';
 class PushNotificationSettingsSection extends ConsumerWidget {
   /// Creates the section.
   ///
-  /// When [embedded] is true, omits the standalone `push` header so the caller
+  /// When [embedded] is true, omits the standalone header and group so the caller
   /// can place this section inside a grouped card under its own section title.
   const PushNotificationSettingsSection({this.embedded = false, super.key});
 
@@ -40,75 +42,55 @@ class PushNotificationSettingsSection extends ConsumerWidget {
     final savedOnly = state.enabled && state.failure != null;
     final blocked = state.failure == PushSetupFailure.permissionDenied;
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
+    final colors = theme.colorScheme;
+    final detail = theme.textTheme.bodySmall?.copyWith(
+      fontSize: 13,
+      color: settingsSecondaryColor(context),
+    );
+    final selection = SettingsSelection.of(context);
+    // When push is off the test action is absent. Reveal the prerequisite
+    // without ever switching it on as a side effect of a search.
+    final switchTarget = !state.enabled && selection == SettingsControl.sendTest
+        ? SettingsControl.sendTest
+        : SettingsControl.push;
+    final divider = Divider(
+      height: 1,
+      thickness: 1,
+      indent: 16,
+      color: colors.outlineVariant,
+    );
+    final content = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        if (!embedded)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 28, 16, 8),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  'push',
-                  style: FluttyTheme.displayMono(
-                    fontSize: 13,
-                    color: theme.colorScheme.onSurface,
-                    letterSpacing: 0,
-                  ),
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  'Agent alerts while MonkeySSH is closed',
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: theme.colorScheme.onSurfaceVariant,
-                  ),
-                ),
-              ],
-            ),
-          ),
         _DeliveryStatus(state: state, hosts: hostList),
-        Divider(height: 1, indent: 16, color: theme.colorScheme.outlineVariant),
+        divider,
         if (savedOnly)
-          Padding(
-            padding: const EdgeInsetsDirectional.fromSTEB(16, 16, 16, 0),
-            child: Semantics(
-              header: true,
-              child: Text(
-                'Saved choices',
-                style: theme.textTheme.titleSmall?.copyWith(
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
+          const Padding(
+            padding: EdgeInsetsDirectional.symmetric(horizontal: 12),
+            child: SettingsSectionHeader(
+              title: 'saved choices',
+              topPadding: 12,
             ),
           ),
         SwitchListTile(
           key: const ValueKey('push-settings-enabled'),
           contentPadding: const EdgeInsets.symmetric(horizontal: 16),
           title: const Text('Notify me when the app is closed'),
-          subtitle: savedOnly && !state.busy ? null : Text(_subtitle(state)),
+          subtitle: savedOnly && !state.busy
+              ? null
+              : Text(_subtitle(state), style: detail),
+          activeTrackColor: savedOnly ? colors.onSurfaceVariant : null,
+          activeThumbColor: savedOnly ? colors.surfaceContainerHighest : null,
           value: state.enabled,
           onChanged: !state.loaded || state.busy
               ? null
               : (value) => unawaited(
                   value ? controller.enable() : controller.disable(),
                 ),
-        ).forSetting(
-          state.enabled
-              ? SettingsControl.push
-              : SettingsSelection.of(context) == SettingsControl.sendTest
-              ? SettingsControl.sendTest
-              : SettingsControl.push,
-        ),
+        ).forSetting(switchTarget),
         if (state.enabled) ...[
-          if (embedded)
-            Divider(
-              height: 1,
-              thickness: 1,
-              indent: 16,
-              color: theme.colorScheme.outlineVariant,
-            ),
-          for (final host in hosts)
+          for (final host in hosts) ...[
+            divider,
             SwitchListTile(
               key: ValueKey('push-settings-host-${host.id}'),
               contentPadding: const EdgeInsetsDirectional.only(
@@ -117,16 +99,21 @@ class PushNotificationSettingsSection extends ConsumerWidget {
               ),
               title: Text(
                 host.label,
-                maxLines: 1,
+                maxLines: 2,
                 overflow: TextOverflow.ellipsis,
-                style: FluttyTheme.displayMono(
+                style: FluttyTheme.itemTitle(
+                  theme,
                   fontSize: 15,
-                  fontWeight: FontWeight.w500,
-                  letterSpacing: 0,
-                  color: theme.colorScheme.onSurface,
+                  background: colors.surfaceContainerHighest,
                 ),
               ),
-              subtitle: savedOnly ? null : Text(pushHostStatus(state, host.id)),
+              subtitle: savedOnly
+                  ? null
+                  : Text(pushHostStatus(state, host.id), style: detail),
+              activeTrackColor: savedOnly ? colors.onSurfaceVariant : null,
+              activeThumbColor: savedOnly
+                  ? colors.surfaceContainerHighest
+                  : null,
               value: !state.disabledHostIds.contains(host.id),
               onChanged: state.busy
                   ? null
@@ -134,38 +121,45 @@ class PushNotificationSettingsSection extends ConsumerWidget {
                       controller.setHostEnabled(host.id, enabled: value),
                     ),
             ),
+          ],
           if (hosts.isNotEmpty && !savedOnly)
             Padding(
               padding: const EdgeInsetsDirectional.fromSTEB(32, 4, 16, 12),
               child: Text(
                 'Choose alert types in each host’s settings.',
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: theme.colorScheme.onSurfaceVariant,
-                ),
+                style: detail,
               ),
             ),
-          if (embedded)
-            Divider(
-              height: 1,
-              thickness: 1,
-              indent: 16,
-              color: theme.colorScheme.outlineVariant,
-            ),
-          _SendTestTile(
-            enabled: !state.busy && !blocked,
-            blocked: blocked,
-            controller: controller,
-          ).forSetting(SettingsControl.sendTest),
+          // Search reveals its target on the first frame. Wait until the
+          // host rows above it have a height so they cannot push it away.
+          if (hostList?.asData != null || (hostList?.hasError ?? false)) ...[
+            divider,
+            _SendTestTile(
+              enabled: !state.busy && !blocked,
+              blocked: blocked,
+              controller: controller,
+            ).forSetting(SettingsControl.sendTest),
+          ],
         ],
       ],
+    );
+    if (embedded) return content;
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: FluttyTheme.spacingMd),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const SettingsSectionHeader(title: 'background push', topPadding: 12),
+          SettingsGroupCard(children: [content]),
+        ],
+      ),
     );
   }
 
   static String _subtitle(PushNotificationState state) {
     if (state.busy) return 'Updating…';
     if (state.enabled) {
-      return 'Alerts are encrypted. The relay can read the event type, '
-          'such as “approval needed”.';
+      return 'Alerts are encrypted. The relay can read the event type.';
     }
     return 'Uses the MonkeySSH Firebase relay. Prompts, output, paths '
         'and names stay private.';
@@ -213,17 +207,21 @@ class _SendTestTileState extends State<_SendTestTile> {
   @override
   Widget build(BuildContext context) => ListTile(
     key: const ValueKey('push-settings-test'),
-    leading: const Icon(Icons.send_outlined),
-    title: const Text('Send test notification'),
+    leading: const SettingsIconBadge(icon: Icons.send_outlined),
+    title: Text(
+      'Send test notification',
+      style: widget.blocked
+          ? TextStyle(color: settingsSecondaryColor(context))
+          : null,
+    ),
     subtitle: Text(
       widget.blocked
-          ? 'Unavailable while notifications are blocked'
+          ? 'Requires notification permission'
           : _sending
           ? 'Sending…'
           : 'Uses a connected MonkeyMux host',
-      style: widget.blocked
-          ? TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant)
-          : null,
+      style: Theme.of(context).textTheme.bodySmall
+          ?.copyWith(fontSize: 13, color: settingsSecondaryColor(context)),
     ),
     enabled: widget.enabled && !_sending,
     onTap: widget.enabled && !_sending ? () => unawaited(_send()) : null,
@@ -235,9 +233,9 @@ class _SendTestTileState extends State<_SendTestTile> {
 String pushHostStatus(PushNotificationState state, int hostId) {
   if (state.disabledHostIds.contains(hostId)) return 'Off';
   if (state.registeredHostIds.contains(hostId)) {
-    return 'Registered with this host’s MonkeyMux workspace';
+    return 'Registered with this host’s workspace';
   }
-  return 'Open this host’s MonkeyMux workspace to register';
+  return 'Open a MonkeyMux workspace to register';
 }
 
 /// User-facing text for a test notification outcome.
@@ -361,8 +359,8 @@ class _DeliveryStatus extends StatelessWidget {
                 Expanded(
                   child: Text(
                     title,
-                    style: FluttyTheme.displayMono(
-                      fontSize: 17,
+                    style: theme.textTheme.titleMedium?.copyWith(
+                      fontWeight: FontWeight.w600,
                       color: theme.colorScheme.onSurface,
                     ),
                   ),
@@ -392,6 +390,7 @@ class PushSetupFailureText extends ConsumerStatefulWidget {
   const PushSetupFailureText(
     this.failure, {
     this.enabled = false,
+    this.inHostForm = false,
     this.style,
     super.key,
   });
@@ -401,6 +400,9 @@ class PushSetupFailureText extends ConsumerStatefulWidget {
 
   /// Whether the device is already opted in.
   final bool enabled;
+
+  /// The host form already has a filled Save button.
+  final bool inHostForm;
 
   /// Text style of the surrounding settings row.
   final TextStyle? style;
@@ -462,20 +464,23 @@ class _PushSetupFailureTextState extends ConsumerState<PushSetupFailureText> {
           _openFailed
               ? 'Couldn’t open Settings. Go to Settings → Notifications → MonkeySSH and turn on Allow Notifications.'
               : widget.enabled
-              ? 'To receive alerts, allow notifications for MonkeySSH in Settings.'
+              ? 'Allow notifications for MonkeySSH in Settings to receive alerts.'
               : 'Allow notifications for MonkeySSH in Settings, then turn on push here.',
           style: widget.style,
         ),
-        const SizedBox(height: FluttyTheme.spacingSm),
-        Wrap(
-          crossAxisAlignment: WrapCrossAlignment.center,
-          spacing: FluttyTheme.spacingSm,
-          runSpacing: FluttyTheme.spacingSm,
+        const SizedBox(height: 12),
+        AdaptiveButtonRow(
           children: [
-            FilledButton(
-              onPressed: () => unawaited(_openSettings()),
-              child: const Text('Open Settings'),
-            ),
+            if (widget.inHostForm)
+              OutlinedButton(
+                onPressed: () => unawaited(_openSettings()),
+                child: const Text('Open Settings'),
+              )
+            else
+              FilledButton(
+                onPressed: () => unawaited(_openSettings()),
+                child: const Text('Open Settings'),
+              ),
             TextButton(
               onPressed: _checking ? null : () => unawaited(_check()),
               child: Text(_checking ? 'Checking…' : 'Check again'),

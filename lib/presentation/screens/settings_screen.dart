@@ -654,6 +654,9 @@ class _HubCategories extends ConsumerWidget {
       title: category.title,
       summary: summary,
       summaryMono: summaryMono,
+      // Keep the push status visible beside the in-session alert summary.
+      summaryMaxLines:
+          category == SettingsCategory.notifications && pushAvailable ? 2 : 1,
       trailing: trailing,
       showChevron: !isTwoPane,
       selected: isTwoPane && selectedCategory == category,
