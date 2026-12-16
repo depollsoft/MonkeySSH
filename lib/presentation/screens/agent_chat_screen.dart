@@ -4080,6 +4080,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         (!transitioning &&
             (session.error?.kind.requiresAuthentication ?? false));
     final (message, icon, tone) = switch (status) {
+      _ when session.restoringSession => (
+        '${acpResumingDisplay.label} ${session.providerLabel}',
+        acpResumingDisplay.icon,
+        acpResumingDisplay.tone,
+      ),
       AcpConnectionStatus.idle => (
         'agent is getting ready',
         Icons.schedule,

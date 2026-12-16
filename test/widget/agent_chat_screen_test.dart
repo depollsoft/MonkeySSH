@@ -1570,6 +1570,60 @@ void main() {
     }
   });
 
+  testWidgets('keeps the preview and retained history steady across retries', (
+    tester,
+  ) async {
+    final session = fakeAcpSession(status: AcpConnectionStatus.initializing)
+        .copyWith(restoringSession: true);
+    final manager = FakeAcpSessionManager(sessions: [session]);
+    addTearDown(manager.dispose);
+    final previews = <String>[];
+    await tester.pumpWidget(
+      _wrap(
+        manager,
+        embedded: true,
+        connectOnMount: false,
+        onNativePreviewChanged: (_, preview) {
+          if (preview != null) previews.add(preview.lines.first.text);
+        },
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    Future<void> show(AcpSessionState next) async {
+      manager.emit(AcpSessionManagerState(sessions: [next]));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+    }
+
+    final starting = find.byKey(const ValueKey('native-agent-starting'));
+    final loader = tester.element(starting);
+    await show(session.copyWith(status: AcpConnectionStatus.reconnecting));
+    await show(session);
+    expect(tester.element(starting), same(loader));
+    expect(previews, ['resuming']);
+
+    // An in-place restore can already have a transcript. A transport retry
+    // shouldn't add and remove a row under the last reply.
+    final retained = session.copyWith(
+      status: AcpConnectionStatus.connecting,
+      timeline: fakeAcpTimeline('Last reply'),
+    );
+    await show(retained);
+    final reply = find.text('Last reply', findRichText: true);
+    final bounds = tester.getRect(reply);
+    final retry = retained.copyWith(status: AcpConnectionStatus.reconnecting);
+    await show(retry);
+    expect(find.text('resuming Copilot CLI'), findsOneWidget);
+    expect(find.text('Reconnecting to the agent…'), findsNothing);
+    expect(tester.getRect(reply), bounds);
+
+    // If setup completes offline, the ongoing outage is now actionable.
+    await show(retry.copyWith(restoringSession: false));
+    expect(find.text('reattaching session'), findsOneWidget);
+    expect(find.text('Reconnecting to the agent…'), findsOneWidget);
+  });
+
   group('a new session still being set up', () {
     final setupKey = fakeAcpKey(acpSessionId: '');
     final namedKey = fakeAcpKey(acpSessionId: 'session-9');
