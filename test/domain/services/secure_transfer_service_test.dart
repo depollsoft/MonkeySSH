@@ -625,6 +625,50 @@ void main() {
         );
       });
 
+      for (final mode in MigrationImportMode.values) {
+        test(
+          'migration $mode cannot export, finish or inject a pending notification reset',
+          () async {
+            const localOnly = {
+              SettingKeys.pushPreviewResetPending: 'true',
+              SettingKeys.pushOptOutPending: 'true',
+              SettingKeys.pushPreviewHostResets: '[7,9]',
+              SettingKeys.pushRegistrationRemovalPending: 'true',
+              SettingKeys.pushAutoInitDisablePending: 'true',
+              SettingKeys.pushPendingUnregister: '{"7":["pending-removal"]}',
+            };
+            final settings = SettingsService(db);
+            for (final entry in localOnly.entries) {
+              await settings.setString(entry.key, entry.value);
+            }
+            final data = await transferService.createMigrationData();
+            final exported = data['settings']! as Map;
+            for (final key in localOnly.keys) {
+              expect(exported.containsKey(key), isFalse);
+            }
+            // Even a clean replacement must leave outstanding local work intact.
+            await transferService.importMigrationData(data: data, mode: mode);
+            for (final entry in localOnly.entries) {
+              expect(await settings.getString(entry.key), entry.value);
+              exported[entry.key] =
+                  entry.key == SettingKeys.pushPendingUnregister
+                  ? '{}'
+                  : 'false';
+            }
+            await transferService.importMigrationData(data: data, mode: mode);
+            for (final entry in localOnly.entries) {
+              expect(await settings.getString(entry.key), entry.value);
+              await settings.delete(entry.key);
+              exported[entry.key] = entry.value;
+            }
+            await transferService.importMigrationData(data: data, mode: mode);
+            for (final key in localOnly.keys) {
+              expect(await settings.getString(key), isNull);
+            }
+          },
+        );
+      }
+
       test('agent runtime snapshots stay on this device', () async {
         final localSnapshot = <String, Object?>{
           '1': {

@@ -67,6 +67,8 @@ dependencies:
   # Parses the HTML that READMEs mix into Markdown (<img>, <p align>,
   # <details>) so the SFTP document view renders it instead of dropping it.
   html: ^0.15.7
+  notification_privacy:
+    path: packages/notification_privacy
   flutter_local_notifications: ^23.0.4
   webview_flutter: ^4.14.1
   webview_flutter_android: ^4.14.1

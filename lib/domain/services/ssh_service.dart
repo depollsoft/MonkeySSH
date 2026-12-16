@@ -23,6 +23,7 @@ import '../../data/repositories/known_hosts_repository.dart';
 import '../../data/repositories/port_forward_repository.dart';
 import '../models/acp_native_preview.dart';
 import '../models/acp_session_keys.dart';
+import '../models/host_notifications.dart';
 import '../models/port_forward_type.dart';
 import '../models/port_proxy_name.dart';
 import '../models/remote_multiplexer.dart';
@@ -1221,6 +1222,7 @@ class SshConnectionConfig {
     this.passphrase,
     this.identityKeys,
     this.jumpHost,
+    this.configuredJumpHostId,
     this.agentForwarding,
     this.keepAliveInterval = const Duration(seconds: 30),
     this.connectionTimeout = const Duration(seconds: 30),
@@ -1243,6 +1245,7 @@ class SshConnectionConfig {
     passphrase: key?.passphrase,
     identityKeys: identityKeys,
     jumpHost: jumpHostConfig,
+    configuredJumpHostId: host.jumpHostId,
     agentForwarding: agentForwarding,
   );
 
@@ -1273,6 +1276,30 @@ class SshConnectionConfig {
 
   /// Jump host configuration for proxy connections.
   final SshConnectionConfig? jumpHost;
+
+  /// The saved route, including when a Wi-Fi rule bypassed the jump.
+  final int? configuredJumpHostId;
+
+  /// Only the non-secret parts needed to compare a live route locally.
+  NotificationEndpoint get notificationEndpoint => (
+    hostname: hostname,
+    port: port,
+    username: username,
+    jumpHostId: configuredJumpHostId,
+  );
+
+  /// A snapshot that can outlive this connection without retaining secrets.
+  NotificationRoute get notificationRoute => NotificationRoute([
+    for (SshConnectionConfig? hop = this; hop != null; hop = hop.jumpHost)
+      hop.notificationEndpoint,
+  ]);
+
+  /// Check every hop actually used by this connection. A configured jump
+  /// skipped by the Wi-Fi rule has an ID but no live gateway to compare.
+  bool matchesNotificationRoute(
+    int hostId,
+    Map<int, HostNotificationSettings> saved,
+  ) => notificationRoute.matches(NotificationRoute.saved(hostId, saved));
 
   /// Serves the app's keys to this endpoint over SSH agent forwarding; null
   /// when forwarding is off. Never set on a jump host.

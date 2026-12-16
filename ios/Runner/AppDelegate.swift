@@ -211,7 +211,53 @@ import UserNotifications
     setupClipboardChannel(with: registrar)
     socksBrowserProxyChannel = SocksBrowserProxyChannel.register(with: registrar)
     setupPushNotificationContextChannel(with: registrar)
+    let privacy = FlutterMethodChannel(
+      name: "xyz.depollsoft.monkeyssh/notification_privacy",
+      binaryMessenger: registrar.messenger()
+    )
+    privacy.setMethodCallHandler { call, result in
+      guard let group = PushNotificationContextKeychain.accessGroup() else {
+        if call.method == "disable" { result(true) } else { result(nil) }
+        return
+      }
+      switch call.method {
+      case "read":
+        guard UIApplication.shared.isProtectedDataAvailable else {
+          result(FlutterError(code: "locked", message: "Unlock the device first.", details: nil))
+          return
+        }
+        var status: OSStatus = errSecSuccess
+        let data = PushNotificationContextKeychain.read(accessGroup: group, consent: true, onStatus: { status = $0 })
+        if status != errSecSuccess && status != errSecItemNotFound {
+          result(FlutterError(code: "unavailable", message: "Notification preferences unavailable.", details: nil))
+        } else {
+          result(data.flatMap { String(data: $0, encoding: .utf8) })
+        }
+      case "disable":
+        result(PushNotificationContextKeychain.delete(accessGroup: group, consent: true) == errSecSuccess)
+      case "write":
+        guard let json = call.arguments as? String, UIApplication.shared.isProtectedDataAvailable else {
+          result(false)
+          return
+        }
+        result(PushNotificationContextKeychain.write(Data(json.utf8), accessGroup: group, consent: true) == errSecSuccess)
+      default: result(FlutterMethodNotImplemented)
+      }
+    }
     setupDeliveredPushChannel(with: registrar)
+    let actions = FlutterMethodChannel(
+      name: "xyz.depollsoft.monkeyssh/acp_notification_actions",
+      binaryMessenger: registrar.messenger()
+    )
+    actions.setMethodCallHandler { call, result in
+      guard call.method == "isDeviceUnlocked" else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
+      // The category requires device authentication. Fail closed if protected
+      // data became unavailable while Dart checked the app lock.
+      result(UIApplication.shared.isProtectedDataAvailable)
+    }
     registrar.addSceneDelegate(self)
   }
 

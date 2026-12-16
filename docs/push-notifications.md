@@ -32,9 +32,9 @@ agent's short command name and the window's title as the window bar shows it.
 The title is whatever the agent, the program or the user named the window (an
 agent's summary of its task, a window name, a folder's name), so it can say
 what the window is working on; MonkeyMux leaves out titles that are only a
-path, a host name or a shell's `user@host`. The payload never contains
-prompts, the agent's messages, terminal output or full paths, and only the
-device can read it. The coarse kind is sent in clear text so a phone that
+path, a host name or a shell's `user@host`. Except for the opt-in question below, the payload
+excludes conversation text, terminal output and full paths. Only the device
+can read it. The coarse kind is sent in clear text so a phone that
 cannot open the payload can still say something useful. The phone adds the
 host's label itself, from its own saved hosts.
 
@@ -724,9 +724,19 @@ The endpoint is `https://us-central1-monkeyssh.cloudfunctions.net/pushNotify`.
   FID never comes back with a new device key.
 - **Per host:** turning a saved host off takes effect for a sync already
   running, waits for it, then sends `push_unregister` with that host's
-  reference now, or on its next attach if it is not connected. Deleting a saved
-  host leaves its registration on the machine until it expires (30 days without
-  a refresh).
+  reference now, or on its next attach if it is not connected.
+- **Destination changes.** Editing the address, port, SSH account or jump
+  host rotates question grants for that host and any routes through it.
+  Renaming a host keeps its grant. The app checks each hop used by the live
+  connection against saved settings locally. A jump intentionally skipped on
+  Wi-Fi keeps its configured ID. These checks send no SSH settings to the
+  helper or relay.
+  When an edited or deleted destination still has its original live client,
+  the app retires that client's acknowledged registration using its device
+  and host reference. It retries only through that client and refreshes the
+  current registration in case both routes reach the same helper. If the
+  original client is gone, the old registration can remain on that machine
+  until it expires after 30 days without a refresh.
 - **Kinds per host:** each saved host stores which kinds it may raise (agent
   needs you, agent finished, window alerts, shell notifications) and whether
   it pushes while MonkeySSH is closed; they live on the host row and travel
@@ -740,7 +750,9 @@ The endpoint is `https://us-central1-monkeyssh.cloudfunctions.net/pushNotify`.
   can let an alert through twice.
 - **Tap:** decrypt `p`, map `hostRef` back to a host by recomputing the HMAC for
   each saved host, and open `/terminal/<hostId>` at that MonkeyMux workspace and
-  window. A live connection is reused only when it is attached to that
+  window. A terminal still connected to an obsolete destination cannot
+  consume or dismiss a push for the new destination. A live connection on
+  the current route is reused only when it is attached to that
   MonkeyMux workspace, or when it has no terminal yet (an earlier tap replaced
   the terminal that was opening it), see `resolveMuxSessionConnection`.
   Otherwise the terminal opens a new connection that attaches to the workspace,
@@ -941,3 +953,158 @@ job runs it.
 ## Follow-ups
 
 - Live Activity push updates for #922.
+
+## Optional questions and request review (0.1.320)
+
+Preview questions and Quick replies start off separately on every device. Ordinary push enrollment enables neither. Enabling Preview questions covers supported local alerts and, if push is enabled, hosts enrolled for attention on this device. Displayed questions may be visible to the recipient, the OS, notification listeners, history and anyone who can see these surfaces. Disabling previews invalidates in-flight grants but cannot recall prior disclosures. Raw permission subjects, commands, file names, credentials and user replies stay out of this channel.
+
+A fresh push_register for a saved host and workspace can include questionGrant, a lowercase hex HMAC-SHA256 under a device-only, rotating UUID epoch. Its UTF-8 input is question-v1, device id, host reference and exact workspace name joined by newlines. No fallback from general opt-in, a missing category list, failed preference reads or legacy helpers is allowed. The device checks the current protected choice again on presentation. Each saved host has an independent grant, even when two aliases share a server and device. A change to the host identity, configured workspace or attention enrollment rotates only that host’s epoch. Editing labels or notes does not require access to the protected choice. The shared iOS consent item is accessible only while unlocked. The Android background engine checks keyguard independently.
+
+An app that is closed can still show an eligible question when the device is
+unlocked. A protected preference must be accessible and current at delivery.
+The Android background engine and iOS extension verify the effective host
+epoch again before releasing text. Device lock, app lock, a missing key or
+changed consent leaves the question private. Opening an alert can still
+take the user through authentication to review the pending request.
+A previously displayed notification can remain visible on system surfaces
+according to OS settings. Unlocking does not replay a suppressed preview.
+
+Turning off previews or closed-app push, or enabling app lock, disarms
+local replies and revokes the device choice. The app records a pending reset
+before deleting protected consent, including when the user turns off only
+question previews. If protected deletion fails, the app also tries to remove
+the delivery context. Local alerts check outstanding resets even before push
+starts and in builds without Firebase. A fresh explicit choice creates a new
+epoch. It cannot cancel a pending push opt-out. Push startup and re-enrollment
+retry outstanding cleanup before issuing grants.
+
+A destination or notification-policy edit can still be saved if protected
+storage is locked. The app records the affected host IDs for rotation and
+drops the closed-app delivery context. It rotates those grants before they
+can be used again after unlock. This does not change the other hosts’ epochs.
+Deleting the delivery context also invalidates the writer's cache. The next
+eligible sync restores decryption for the other hosts even if the context
+encodes to the same bytes. A delayed write cannot undo a later deletion.
+
+Reset markers, queued host unregistrations, pending registration removal
+and pending auto-init shutdown stay on this installation. Neither a merge
+nor a replacement import can supply, erase or complete them. App lock also
+redacts local questions when Firebase is unavailable.
+
+The app tries to remove displayed questions on revocation. On Android,
+where the notification list can omit the tap payload, an opaque group
+identifier with a random nonce and a digest of the nonce and host reference
+identifies each displayed push preview. Removal rechecks the identifier so
+a replacement notification survives. For a sequenced alert without a
+preview, the app can show the recognized agent, saved host label and
+workspace. It omits the chat title, which may contain a prompt.
+
+Only a supported native `elicitation/create` form can supply a question.
+The app and bridge inspect the complete original message, up to 96 Unicode
+scalar values. They do not infer eligibility from a particular language,
+opening word, field name or final punctuation. They reject ambiguous forms,
+credentials, control characters, command and tool payloads, links, paths and
+signs of truncation. Checks for these risks are best effort. The question
+itself may reveal private project details to a recipient or to anyone who
+can see the OS notification surface, even when encrypted in transit.
+
+Command syntax is checked against the original text. For example, a
+command and its argument must not be inferred by splitting a product name.
+Credential checks inspect both the original and the component words of
+identifiers. Ordinary Unicode spacing, including French nonbreaking spaces,
+is preserved in the displayed message.
+
+The shared risk checks live in `lib/domain/services/agent_question_text.dart`.
+Run `dart run tool/sync_question_policy.dart` after editing them. Use
+`--check` to verify the Go and Swift copies. The extension sees only
+the encrypted event and repeats the text checks after decryption.
+
+- For a plain field or simple choice, the question comes from the message.
+  A short field label and description can provide context inside the app
+  but are never appended to the notification.
+- For a single Claude Code choice with its optional custom answer, use the
+  message. For a single Codex choice with a linked user note, use the
+  primary title that the answer sheet shows, never the generic introduction.
+  The app checks the questionnaire interpretation against the raw form.
+  Missing or conflicting signals require private review.
+- The encrypted preview contains the selected question, the existing event
+  identifiers, consent fields and the canonical agent ID when the bridge
+  identifies a known built-in provider. The app and extension map that ID
+  to a fixed name. Custom labels, commands and titles are never used for
+  attribution. No preview text is copied into the transcript, diagnostics,
+  tap payload or generic alert. Option labels and IDs,
+  notes, defaults, descriptions and raw schema data stay out. Choices always
+  open in the app. Optional fields, hidden guidance, operational decisions
+  and questions without enough context also require review. A local alert
+  can offer Reply only for one required text field with its full prompt
+  visible. There is no language, subject or phrasing allowlist. Very short
+  fragments, multiple instructions, references to unseen choices and
+  operational decisions stay review-only. For example, a server port can
+  be shown while the network setting itself is reviewed in the app.
+  These checks are conservative heuristics. They cannot infer every intent
+  or detect every secret in untrusted text.
+  Property names can veto a reply and identify the field for submission.
+  They never grant permission. Sensitive key and card indicators in the
+  prompt, property, label or option keep the entire preview private.
+
+The shared `questionCases` in `push-notification-vectors.json` contain
+synthetic test inputs and ciphertext. Test keys and nonces use the public
+labels `monkeyssh example preview <case>` and
+`monkeyssh example preview nonce <case>` with the existing vector derivation.
+`attributedQuestionFixture` uses the same procedure with case
+`attributed-v1` and includes the canonical Codex ID.
+
+The bridge checks the original event sequence, generation, fork reference, age, pending status and enrolled recipient, then seals the event directly to the registered public key. The workspace process gets ciphertext, never question text in status, metadata, diagnostic output or persistent registration records. The v1 envelope can carry requestSequence for navigation, and for eligible input events only, question, asked (original Unix seconds) and questionGrant. No partial or truncated questions. Devices fall back to private presentation after five minutes. The existing 3072-character payload and 4096-byte request limits stand. Relay configuration and generic alert text are unchanged.
+
+An open SSH session can outlive a change to its saved destination. Before
+selecting a registrant, compare the live hostname, port and username with
+the saved row. An unmatched link cannot become a fallback when another
+connection closes. The comparison uses a projection without passwords.
+The endpoint stays in memory and is never added to the push or diagnostics.
+
+When integrating #1205, keep its targeted acknowledgment and its fresh
+settings from the final queued sync, including on a test retry. Apply the
+endpoint match before selecting a connection for registration or testing.
+Cached settings can support presence but cannot authorize a registration,
+question grant or test. A missing row is not an opt-in.
+
+For each native question delivery attempt, including retries, finish any
+blocking bridge lookup before reading the registration again without the
+poller's cache. The same snapshot must still allow attention for this
+workspace, saved host, device, ticket and public key before either payload
+can be posted. A preview additionally requires the original running bridge,
+fork, request generation, sequence, grant and enrollment time. Removing and
+recreating a registration with the same grant cannot revive an older preview.
+An alias with its own valid grant has no effect. Duplicate exact recipients
+are rejected. A grant reused by two different registrations cannot release
+the question. If only the preview authorization changed, send the generic
+alert. A disabled, missing or replaced recipient receives neither. No
+registration lock spans a bridge lookup or HTTP request.
+
+When integrating #1204, evaluate the current host mute in this final check
+as well. A mute can start during bridge I/O, after the poller admitted
+the job. Run the fresh attempt-target check after the bridge lookup, then
+check the mute deadline in the exact recipient snapshot as well. Never use
+the alternate-alias delivery path for an encrypted question. Exercise the
+transition on the first attempt and on retry.
+
+A push never answers. A tap routes to the exact bridge, fork and original sequence after authentication. Replayed sequences support review only. Quick replies additionally require an unlocked device, no app lock, the current host preference, the original live responder and a writer supporting both `sequenced_answer` and `answer_receipt`. The bridge checks the output sequence and ID under the request claim lock. A lost connection never retries the answer. Permissions always require in-app review.
+
+The client claims and sends a live answer synchronously. After forwarding it
+to the provider, the bridge sends only that connection an `answer_receipt`
+with the original request sequence. Both peers must advertise support. The
+receipt contains no question, field names or answer. It is never replayed.
+Only a matching receipt on that live connection appends the same in-memory
+question and answer as an in-app submission, in the owning session. If the
+connection drops or confirmation times out, the app cannot know whether
+delivery succeeded. It neither retries the answer nor adds a transcript entry.
+When the same attachment reloads its history, confirmed answers keep their
+send time and position relative to a uniquely matched following message.
+An outstanding receipt stays bound to the same delivery and attachment
+through the handoff. No answer is persisted or resent to reconstruct history.
+
+On Android the OS notification tag is the opaque request reference. The app
+keeps the matching navigation identifiers in encrypted device storage so the
+background engine can clear a closed window even after a restart. The next
+post prunes dismissed entries. The index contains no question or answer and
+cannot authorize a reply. Cleanup checks both the slot and the reference.

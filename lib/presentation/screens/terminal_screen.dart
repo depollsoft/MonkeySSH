@@ -1111,6 +1111,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   var _nativeAcpWindowRequestGeneration = 0;
   var _nativeAcpNavigationGeneration = 0;
   int? _foregroundPushLookupGeneration;
+  ({int generation, PushNavigationTarget target})? _foregroundReview;
   Completer<void>? _nativeAcpWindowCancellation;
   final Map<String, AcpChatScrollState> _nativeAcpScrollStates = {};
   String? _connectionOpenedWorkingDirectory;
@@ -3895,6 +3896,17 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
   }
 
+  Future<Map<int, HostNotificationSettings>> _notificationRoutes() async {
+    try {
+      return await ref
+          .read(hostRepositoryProvider)
+          .getHostNotificationSettings();
+    } on Object {
+      // A failed lookup cannot establish that a live client is still current.
+      return const {};
+    }
+  }
+
   Future<void> _loadHostAndConnect() async {
     if (!mounted) return;
     // Load host data first for theme
@@ -3935,8 +3947,20 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       connectionId: widget.connectionId,
     );
     if (!mounted) return;
+    // Notification routes can omit a connection ID when only a previous
+    // destination is open. Do not rediscover it by host or window ID.
+    final routes = widget.openedFromNotification
+        ? await _notificationRoutes()
+        : null;
+    if (!mounted) return;
     bool isReusableLiveSession(SshSession session) =>
         !session.isClosing &&
+        (routes == null ||
+            (session.hostId == widget.hostId &&
+                session.config.matchesNotificationRoute(
+                  widget.hostId,
+                  routes,
+                ))) &&
         sessions.getState(session.connectionId) == SshConnectionState.connected;
     List<SshSession> liveActiveSessions() => [
       for (final id in ref.read(activeSessionsProvider).keys)
@@ -4138,6 +4162,24 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _unconfirmedNotificationReuseConnectionId = null;
 
     Future<bool> openReusedSession(SshSession reusedSession) async {
+      // A bridge probe may have awaited I/O, or connect() may have found a
+      // session by saved host ID alone. Recheck before opening its shell.
+      if (widget.openedFromNotification) {
+        final routes = await _notificationRoutes();
+        if (!isCurrentConnect()) return true;
+        if (reusedSession.hostId != widget.hostId ||
+            !reusedSession.config.matchesNotificationRoute(
+              widget.hostId,
+              routes,
+            ) ||
+            reusedSession.isClosing ||
+            !identical(
+              _sessionsNotifier!.getSession(reusedSession.connectionId),
+              reusedSession,
+            )) {
+          return false;
+        }
+      }
       _connectionId = reusedSession.connectionId;
       if (widget.openedFromNotification && !_retriedNotificationReconnect) {
         _unconfirmedNotificationReuseConnectionId = reusedSession.connectionId;
@@ -7950,6 +7992,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _pushFocus?.report((
       hostId: widget.hostId,
       connectionId: _connectionId,
+      route: session?.config.notificationRoute,
       sessionName: monkeyMux ? session?.activeMuxWindowSessionName : null,
       windowId: monkeyMux ? session?.activeMuxWindowId : null,
       bridgeId: _activeNativeAcpSessionKey?.bridgeId,
@@ -7969,6 +8012,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         _activeMuxBackend != RemoteMuxBackend.monkeyMux ||
         _tmuxStateConnectionId != session.connectionId ||
         target.hostId != session.hostId ||
+        !target.canViewOn(
+          session.connectionId,
+          liveRoute: session.config.notificationRoute,
+        ) ||
         (target.connectionId != null &&
             target.connectionId != session.connectionId) ||
         !target.hasWindow ||
@@ -8048,7 +8095,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
 
     if (window.isNativeAcp) {
-      await _openNativeWindowFromSnapshot(
+      final opening = _openNativeWindowFromSnapshot(
         session,
         window,
         requestedSessionRef: target.bridgeId == null
@@ -8056,6 +8103,17 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             : target.acpSessionRef,
         showLiveChatImmediately: true,
       );
+      // The open selects a live chat synchronously, before the remote
+      // selection completes. Bind the review to this navigation only.
+      if (mounted && target.requestSequence != null) {
+        setState(() {
+          _foregroundReview = (
+            generation: _nativeAcpNavigationGeneration,
+            target: target,
+          );
+        });
+      }
+      await opening;
     } else {
       await _handleTmuxAction(
         TmuxSwitchWindowAction(window.index, windowId: window.id),
@@ -12171,8 +12229,15 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         _host?.terminalFontFamily ??
         ref.watch(fontFamilyNotifierProvider) ??
         'monospace';
+    final review = _foregroundReview;
     return AgentChatScreen(
       connectionId: _connectionId,
+      foregroundReview:
+          review != null &&
+              review.generation == _nativeAcpNavigationGeneration &&
+              _activeNativeAcpSessionKey == key
+          ? review.target
+          : null,
       key: _nativeAgentViewKeys.putIfAbsent(key.value, GlobalKey.new),
       hostId: key.hostId,
       providerId: key.providerId,

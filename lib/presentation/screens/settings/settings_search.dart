@@ -8,6 +8,7 @@ import '../../../domain/services/background_ssh_service.dart';
 import '../../../domain/services/port_forward_browser_service.dart';
 import '../../shortcuts/app_shortcuts.dart';
 import '../../widgets/cursor_block.dart';
+import 'agent_question_settings.dart';
 import 'settings_components.dart';
 import 'settings_selection.dart';
 
@@ -292,6 +293,24 @@ List<SettingsSearchEntry> buildSettingsSearchIndex({
       icon: Icons.notifications_active_outlined,
       keywords: ['osc', '9', '777', '99', 'alert', 'shell'],
     ),
+    if (agentQuestionSettingsAvailable) ...[
+      const SettingsSearchEntry(
+        target: SettingsControl.previewQuestions,
+        title: 'Preview questions',
+        subtitle: 'Show short agent questions on this device',
+        category: SettingsCategory.notifications,
+        icon: Icons.visibility_outlined,
+        keywords: ['privacy', 'previews', 'lock screen', 'encrypted'],
+      ),
+      const SettingsSearchEntry(
+        target: SettingsControl.quickReplies,
+        title: 'Quick replies',
+        subtitle: 'Reply to an agent from a notification after unlocking',
+        category: SettingsCategory.notifications,
+        icon: Icons.reply,
+        keywords: ['direct', 'answer', 'chat', 'questions'],
+      ),
+    ],
     if (pushAvailable) ...[
       const SettingsSearchEntry(
         target: SettingsControl.push,

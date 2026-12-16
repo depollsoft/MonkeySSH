@@ -75,6 +75,9 @@ type pushDeviceRecord struct {
 	Ticket    string `json:"ticket"`
 	PublicKey string `json:"publicKey"`
 	HostRef   string `json:"hostRef"`
+	// Only a new, explicit registration of this host may supply this grant.
+	QuestionGrant string `json:"questionGrant,omitempty"`
+	QuestionSince int64  `json:"questionSince,omitempty"`
 	// SessionKey names the MonkeyMux session without writing its name here:
 	// pushSessionKey of the session whose server received push_register
 	// (never the app's claim). Records written before sessions were recorded
@@ -158,6 +161,9 @@ func prunePushState(state *pushStateFile, now time.Time) {
 func upsertPushRecord(state *pushStateFile, record pushDeviceRecord, now time.Time) {
 	record.UpdatedAt = now.Unix()
 	record.RegisteredAt = record.UpdatedAt
+	if record.QuestionGrant != "" {
+		record.QuestionSince = now.UnixNano()
+	}
 	// A saved host attaches to one MonkeyMux session (its configured one), so
 	// it keeps one registration: attaching through another session moves it.
 	// Saved hosts that reach the same machine on different sessions stay
@@ -180,6 +186,9 @@ func upsertPushRecord(state *pushStateFile, record pushDeviceRecord, now time.Ti
 		}
 		if existing.HostRef == record.HostRef && existing.SessionKey == record.SessionKey {
 			record.RegisteredAt = existing.RegisteredAt
+			if existing.QuestionGrant == record.QuestionGrant && existing.PublicKey == record.PublicKey && existing.QuestionSince > 0 {
+				record.QuestionSince = existing.QuestionSince
+			}
 			state.Devices[index] = record
 			replaced = true
 			continue
@@ -187,6 +196,10 @@ func upsertPushRecord(state *pushStateFile, record pushDeviceRecord, now time.Ti
 		// One device has one ticket and key; keep its other saved hosts on
 		// the newest ones.
 		state.Devices[index].Ticket = record.Ticket
+		if existing.PublicKey != record.PublicKey {
+			state.Devices[index].QuestionGrant = ""
+			state.Devices[index].QuestionSince = 0
+		}
 		state.Devices[index].PublicKey = record.PublicKey
 	}
 	if !replaced {

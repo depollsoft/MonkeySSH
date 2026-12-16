@@ -258,6 +258,7 @@ type pushViewedTarget struct {
 
 // pushControlRequest carries push fields on a control message.
 type pushControlRequest struct {
+	QuestionGrant string `json:"questionGrant,omitempty"`
 	pushNativeChat
 	DeviceID  string `json:"deviceId,omitempty"`
 	Ticket    string `json:"ticket,omitempty"`
@@ -382,12 +383,22 @@ type pushServerView struct {
 
 // pushJob is one event addressed to one device.
 type pushJob struct {
-	deviceID string
-	hostRef  string
-	ticket   string
-	kind     string
-	collapse string
-	payload  string
+	// Both alternatives are sealed. Only the current matching enrollment
+	// may receive the question, including on a retry.
+	questionPayload    string
+	questionKey        string
+	questionBridge     string
+	questionSequence   uint64
+	questionSessionRef string
+	questionGeneration uint64
+	questionSince      int64
+	questionGrant      string
+	deviceID           string
+	hostRef            string
+	ticket             string
+	kind               string
+	collapse           string
+	payload            string
 	// session and windowID name the window the push is for.
 	session  string
 	windowID string
@@ -559,6 +570,9 @@ func (s *muxServer) pushControlResponse(request controlMessage) controlResponse 
 			PublicKey: strings.TrimSpace(push.PublicKey),
 			HostRef:   strings.TrimSpace(push.HostRef),
 			Events:    normalizePushEvents(push.Events),
+		}
+		if record.Events != nil && record.wants(pushEventAttention) && validQuestionGrant.MatchString(push.QuestionGrant) {
+			record.QuestionGrant = push.QuestionGrant
 		}
 		// The session is this server's, never the app's claim: the
 		// registration only receives this session's events.
@@ -1798,6 +1812,7 @@ func (s *muxServer) raisePushAttention(
 	kind string,
 	generation uint64,
 	bridgeDelivered map[string]uint64,
+	requestSequence ...uint64,
 ) {
 	notifier := s.pushNotifier()
 	devices, salt := notifier.store.snapshotFor(s.session)
@@ -1842,9 +1857,25 @@ func (s *muxServer) raisePushAttention(
 	notifier.mu.Unlock()
 
 	for _, entry := range admitted {
-		job, err := buildPushJob(entry.record, salt, view.session, windowID, chat, view.agents[windowID], view.titles[windowID], kind, 0, false, now)
+		job, err := buildPushJob(entry.record, salt, view.session, windowID, chat, view.agents[windowID], view.titles[windowID], kind, 0, false, now, requestSequence...)
 		if err != nil {
 			continue
+		}
+		// Even a generic question may have waited on a bridge before posting.
+		if kind == pushKindInput {
+			job.questionKey = entry.record.PublicKey
+		}
+		if kind == pushKindInput && len(requestSequence) == 1 && requestSequence[0] > 0 && validQuestionGrant.MatchString(entry.record.QuestionGrant) {
+			if sealed := encryptedPushQuestion(entry.record, chat, view.session, windowID, generation, requestSequence[0]); sealed != "" &&
+				len(sealed) <= 3072 && len(entry.record.Ticket)+len(sealed)+160 <= 4096 {
+				job.questionPayload = sealed
+				job.questionGrant = entry.record.QuestionGrant
+				job.questionBridge = chat.BridgeID
+				job.questionSequence = requestSequence[0]
+				job.questionSessionRef = chat.SessionRef
+				job.questionGeneration = generation
+				job.questionSince = entry.record.QuestionSince
+			}
 		}
 		key, previous := entry.key, entry.previous
 		// Recorded in the bridge before sending, so a successor server does not
@@ -2075,6 +2106,7 @@ func buildPushJob(
 	alerts pushAlertCategories,
 	request bool,
 	now time.Time,
+	requestSequence ...uint64,
 ) (pushJob, error) {
 	publicKey, err := parsePushPublicKey(device.PublicKey)
 	if err != nil {
@@ -2089,10 +2121,17 @@ func buildPushJob(
 	if alerts&pushAlertNotice != 0 {
 		alertNames = append(alertNames, pushEventNotice)
 	}
+	var sequence uint64
+	if len(requestSequence) == 1 {
+		sequence = requestSequence[0]
+		// Native attention alerts must never use a generated chat title as a preview.
+		title = ""
+	}
 	plaintext, err := json.Marshal(struct {
-		V       int    `json:"v"`
-		HostRef string `json:"hostRef"`
-		Window  string `json:"window"`
+		Sequence uint64 `json:"requestSequence,omitempty"`
+		V        int    `json:"v"`
+		HostRef  string `json:"hostRef"`
+		Window   string `json:"window"`
 		pushNativeChat
 		SessionID string   `json:"sessionId"`
 		Kind      string   `json:"kind"`
@@ -2103,7 +2142,7 @@ func buildPushJob(
 		// the user, which the app shows in the window's request slot.
 		Request bool  `json:"request,omitempty"`
 		TS      int64 `json:"ts"`
-	}{1, device.HostRef, windowID, chat, session, kind, agent, title, alertNames, request, now.Unix()})
+	}{sequence, 1, device.HostRef, windowID, chat, session, kind, agent, title, alertNames, request, now.Unix()})
 	if err != nil {
 		return pushJob{}, err
 	}
@@ -2179,7 +2218,38 @@ func (n *pushNotifier) deliverWithRetriesContext(ctx context.Context, job pushJo
 		if ctx.Err() != nil {
 			return pushResultFailed
 		}
-		status, retryAfter, err := n.postOnceContext(ctx, body)
+		delivery := body
+		preview := false
+		if job.questionPayload != "" {
+			info, err := pushBridgeStatus(job.questionBridge)
+			if err == nil && (info.ID != job.questionBridge || info.State != "running" ||
+				info.InputSequence != job.questionSequence || info.InputSessionRef != job.questionSessionRef ||
+				info.OldestPendingInput != job.questionGeneration) {
+				return pushResultRejected
+			}
+			preview = err == nil && info.PendingInput == 1 && job.questionSequence != 0 &&
+				job.questionGeneration != 0 && pushSessionRefPattern.MatchString(job.questionSessionRef)
+		}
+		if job.questionKey != "" || job.questionPayload != "" {
+			// Bridge I/O can block while a different server revokes this
+			// registration. Decide both alert and preview from ONE fresh
+			// snapshot after that I/O on every attempt, including retries.
+			record, ok := currentAttentionRecipient(job.session, job.deviceID, job.hostRef, n.now)
+			if !ok || record.Ticket != job.ticket || record.PublicKey != job.questionKey {
+				// Roll back admission so a new registration can be considered.
+				return pushResultFailed
+			}
+			// Opt-out followed by re-enrollment can restore the same grant.
+			// Only the enrollment that admitted this event can release it.
+			if preview && job.questionSince > 0 && record.QuestionSince == job.questionSince &&
+				validQuestionGrant.MatchString(job.questionGrant) && record.QuestionGrant == job.questionGrant {
+				enriched, _ := json.Marshal(map[string]string{"ticket": job.ticket, "kind": job.kind, "collapse": job.collapse, "payload": job.questionPayload})
+				if len(enriched) > 0 && len(enriched) <= 4096 && len(job.questionPayload) <= 3072 {
+					delivery = enriched
+				}
+			}
+		}
+		status, retryAfter, err := n.postOnceContext(ctx, delivery)
 		switch {
 		case err == nil && status == http.StatusAccepted:
 			if job.windowID != "" && job.kind != pushKindTest && job.kind != pushKindClear {
@@ -2394,10 +2464,10 @@ func (s *muxServer) pollPushBridges() {
 		}
 		pendingPermission, pendingInput := pushPendingRequests(info)
 		if notifier.pendingHeld(target.bridgeID, pushKindPermission, pendingPermission) {
-			s.raisePushAttention(target.windowID, pushNativeChat{target.bridgeID, info.PermissionSessionRef}, pushKindPermission, pendingPermission, info.PushDelivered)
+			s.raisePushAttention(target.windowID, pushNativeChat{target.bridgeID, info.PermissionSessionRef}, pushKindPermission, pendingPermission, info.PushDelivered, info.PermissionSequence)
 		}
 		if notifier.pendingHeld(target.bridgeID, pushKindInput, pendingInput) {
-			s.raisePushAttention(target.windowID, pushNativeChat{target.bridgeID, info.InputSessionRef}, pushKindInput, pendingInput, info.PushDelivered)
+			s.raisePushAttention(target.windowID, pushNativeChat{target.bridgeID, info.InputSessionRef}, pushKindInput, pendingInput, info.PushDelivered, info.InputSequence)
 		}
 	}
 	notifier.mu.Lock()

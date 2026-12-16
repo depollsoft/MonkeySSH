@@ -2060,6 +2060,7 @@ final class MonkeyMuxAcpTransport
     implements
         AcpDecodedTransport,
         AcpDecodedOutputTransport,
+        AcpLiveResponseTransport,
         AcpAuthBrowserTransport {
   MonkeyMuxAcpTransport._({
     required MonkeyMuxInstallerService installer,
@@ -2317,6 +2318,11 @@ final class MonkeyMuxAcpTransport
   /// Whether the bridge's last hello advertised the agent handoff tools.
   bool get supportsAgentHandoff => _supportsAgentHandoff;
   var _supportsAgentHandoff = false;
+  var _supportsSequencedAnswers = false;
+
+  // A receipt is local to this channel. It carries no content and is never
+  // replayed. Rejection, loss and timeout leave no successful history entry.
+  final _answerReceipts = <int, ({Timer expiry, void Function() accept})>{};
 
   /// Whether the bridge's last hello advertised `shared_attach`, so other
   /// devices may be attached to it at the same time.
@@ -2487,6 +2493,67 @@ final class MonkeyMuxAcpTransport
       maxPayloadBytes: maxPayloadBytes,
       maxBytes: _maxFrameBytes,
     );
+  }
+
+  @override
+  int? get responseGeneration =>
+      _supportsSequencedAnswers &&
+          _connected &&
+          !_closed &&
+          !_terminalFailure &&
+          _channel != null &&
+          !_acceptsPendingFrames &&
+          !_directReplayInProgress &&
+          _lastDeliveredSequence >= (_handshakeHighWaterSequence ?? 0)
+      ? _generation
+      : null;
+
+  @override
+  bool tryWriteResponse(
+    AcpJsonMap response, {
+    required AcpLiveRequest request,
+    required int maxPayloadBytes,
+    void Function()? onAccepted,
+  }) {
+    final generation = responseGeneration;
+    if (generation == null ||
+        request.generation != generation ||
+        request.sequence <= 0 ||
+        _answerReceipts.containsKey(request.sequence) ||
+        _pendingInputFrames.isNotEmpty) {
+      return false;
+    }
+    if (_utf8EncodedByteLength(jsonEncode(response)) > maxPayloadBytes) {
+      return false;
+    }
+    // A distinct frame type prevents a bridge that doesn't understand the
+    // sequence check from ever interpreting this as ordinary input.
+    final frame = _encodeWire({
+      'version': monkeyMuxAcpBridgeProtocolVersion,
+      'type': 'answer',
+      'sequence': request.sequence,
+      'data': response,
+    }, maxBytes: _maxFrameBytes);
+    // Unlike ordinary input, this decision cannot follow an id to a new
+    // attachment. A throw is ambiguous, so never put it on the retry queue.
+    try {
+      _channel!.write(frame);
+      _channelInputCount++;
+      if (onAccepted != null && responseGeneration == generation) {
+        final sequence = request.sequence;
+        _answerReceipts[sequence] = (
+          expiry: Timer(
+            const Duration(seconds: 30),
+            () => _answerReceipts.remove(sequence),
+          ),
+          accept: onAccepted,
+        );
+      }
+      return true;
+    } on Object catch (error) {
+      _handleChannelLoss(generation, error);
+      return false;
+    }
   }
 
   @override
@@ -2699,6 +2766,7 @@ final class MonkeyMuxAcpTransport
           monkeyMuxAcpWriterLeaseCapability,
           monkeyMuxAcpSharedAttachCapability,
           monkeyMuxAcpSharedQueueCapability,
+          monkeyMuxAcpAnswerReceiptCapability,
           kAcpBackgroundWorkBridgeCapability,
           monkeyMuxAcpOpenUrlCapability,
           monkeyMuxAcpSessionSetupCapability,
@@ -2942,6 +3010,10 @@ final class MonkeyMuxAcpTransport
   }
 
   void _discardWireInput() {
+    for (final receipt in _answerReceipts.values) {
+      receipt.expiry.cancel();
+    }
+    _answerReceipts.clear();
     _wireFrame.clear();
     _wireInputChunks.clear();
     _wireInputQueuedBytes = 0;
@@ -3388,6 +3460,12 @@ final class MonkeyMuxAcpTransport
           _handleOutput(message, prepared.output);
         case 'pending':
           _handlePending(message, prepared.output);
+        case monkeyMuxAcpAnswerReceiptCapability:
+          if (!_matchesCurrentBridge(message)) return;
+          final sequence = _readNonNegativeInt(message['requestSequence']);
+          final receipt = _answerReceipts.remove(sequence);
+          receipt?.expiry.cancel();
+          receipt?.accept();
         case 'replay_end':
           _handleReplayEnd(message);
         case 'state':
@@ -3451,6 +3529,10 @@ final class MonkeyMuxAcpTransport
     }
     final leaseAware = _advertisesWriterLease(message['capabilities']);
     final capabilities = message['capabilities'];
+    _supportsSequencedAnswers =
+        capabilities is List &&
+        capabilities.contains(monkeyMuxAcpSequencedAnswerCapability) &&
+        capabilities.contains(monkeyMuxAcpAnswerReceiptCapability);
     _supportsAgentHandoff =
         capabilities is List &&
         capabilities.contains(kAcpAgentHandoffCapability);
@@ -3786,7 +3868,20 @@ final class MonkeyMuxAcpTransport
           AcpDecodedFrame(
             message: output!.message,
             byteLength: output.byteLength,
+            reviewSequence: sequence,
             isReplay: true,
+          ),
+        );
+      } else if (_supportsSequencedAnswers &&
+          data['id'] != null &&
+          data['method'] != null) {
+        // The exact sequence comes from the outer bridge frame. A provider
+        // cannot supply it in params, and a later event cannot replace it.
+        _deliverOutput(
+          AcpDecodedFrame(
+            message: output!.message,
+            byteLength: output.byteLength,
+            liveRequest: (generation: _generation, sequence: sequence),
           ),
         );
       } else {
@@ -3837,7 +3932,15 @@ final class MonkeyMuxAcpTransport
     // baseline. Otherwise an automatic response could release it remotely,
     // followed by a channel loss that leaves the client at ACK 0 with nothing
     // left for the helper to replay.
-    _pendingReplayFrames.add(output!);
+    final sequence = _readNonNegativeInt(message['requestSequence']);
+    _pendingReplayFrames.add(
+      AcpDecodedFrame(
+        message: output!.message,
+        byteLength: output.byteLength,
+        isReplay: output.isReplay,
+        reviewSequence: sequence,
+      ),
+    );
   }
 
   void _deliverOutput(AcpDecodedFrame output) => _incoming.add(output);

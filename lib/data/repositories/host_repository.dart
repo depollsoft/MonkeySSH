@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../domain/models/host_agent_features.dart';
 import '../../domain/models/host_notifications.dart';
 import '../../domain/models/port_proxy_name.dart';
+import '../../domain/services/agent_notification_privacy.dart';
 import '../../domain/services/auth_service.dart';
 import '../../domain/services/diagnostics_log_service.dart';
 import '../../domain/services/settings_service.dart';
@@ -18,9 +19,12 @@ class HostRepository {
   HostRepository(
     this._db,
     this._secretEncryptionService, {
+    AgentAlertPreferences? alertPreferences,
     DiagnosticsLogService? diagnosticsLog,
-  }) : _diagnosticsLog = diagnosticsLog ?? DiagnosticsLogService.instance;
+  }) : _alertPreferences = alertPreferences,
+       _diagnosticsLog = diagnosticsLog ?? DiagnosticsLogService.instance;
 
+  final AgentAlertPreferences? _alertPreferences;
   final AppDatabase _db;
   final SecretEncryptionService _secretEncryptionService;
   final DiagnosticsLogService _diagnosticsLog;
@@ -88,13 +92,16 @@ class HostRepository {
     };
   }
 
-  /// Returns each host's mux session name and notification preferences without
-  /// reading or decrypting secrets.
-  Future<Map<int, ({String? sessionName, HostNotificationPrefs prefs})>>
+  /// Reads destinations and notification settings without selecting secrets.
+  Future<Map<int, HostNotificationSettings>>
   getHostNotificationSettings() async {
     final rows =
         await (_db.selectOnly(_db.hosts)..addColumns([
               _db.hosts.id,
+              _db.hosts.hostname,
+              _db.hosts.port,
+              _db.hosts.username,
+              _db.hosts.jumpHostId,
               _db.hosts.tmuxSessionName,
               _db.hosts.notifyAgentAttention,
               _db.hosts.notifyAgentFinished,
@@ -106,6 +113,12 @@ class HostRepository {
     return {
       for (final row in rows)
         row.read(_db.hosts.id)!: (
+          endpoint: (
+            hostname: row.read(_db.hosts.hostname)!,
+            port: row.read(_db.hosts.port)!,
+            username: row.read(_db.hosts.username)!,
+            jumpHostId: row.read(_db.hosts.jumpHostId),
+          ),
           sessionName: switch (row.read(_db.hosts.tmuxSessionName)?.trim()) {
             final String name when name.isNotEmpty => name,
             _ => null,
@@ -353,10 +366,70 @@ class HostRepository {
     return duplicateHostId;
   });
 
+  Future<T> _guardRouteEdit<T>(int id, Future<T> Function() edit) =>
+      _alertPreferences?.guardRouteEdit(id, edit) ?? edit();
+
   /// Update an existing host.
-  Future<bool> update(Host host) async {
+  Future<bool> update(Host host) => _guardRouteEdit(host.id, () async {
     final generation = _decryptCache.generation;
-    final previousStoredPassword = await _storedPasswordForHost(host.id);
+    final previous = await (_db.select(
+      _db.hosts,
+    )..where((h) => h.id.equals(host.id))).getSingleOrNull();
+    if (previous == null) return false;
+    Future<bool> write() => _update(host, previous.password, generation);
+    return _withEnrollmentCheck(previous, host, write);
+  });
+
+  // A label or notes edit neither reads protected consent nor rotates a
+  // grant. A change to the route also affects hosts reached via this gateway.
+  Future<T> _withEnrollmentCheck<T>(
+    Host previous,
+    Host host,
+    Future<T> Function() write,
+  ) {
+    if (previous.hostname != host.hostname ||
+        previous.port != host.port ||
+        previous.username != host.username ||
+        previous.jumpHostId != host.jumpHostId) {
+      return _changeRoute(host.id, write);
+    }
+    if (previous.remoteMuxBackend != host.remoteMuxBackend ||
+        previous.tmuxSessionName != host.tmuxSessionName ||
+        previous.notifyAgentAttention != host.notifyAgentAttention ||
+        previous.pushWhenClosed != host.pushWhenClosed) {
+      return _alertPreferences?.changeEnrollment(host.id, write) ?? write();
+    }
+    return write();
+  }
+
+  Future<T> _changeRoute<T>(int id, Future<T> Function() write) async {
+    final privacy = _alertPreferences;
+    if (privacy == null) return write();
+    final hosts = _db.hosts;
+    final rows =
+        await (_db.selectOnly(hosts)
+              ..addColumns([hosts.id, hosts.jumpHostId])
+              ..where(hosts.jumpHostId.isNotNull()))
+            .get();
+    final dependents = <int, List<int>>{};
+    for (final row in rows) {
+      final jumpId = row.read(hosts.jumpHostId)!;
+      dependents.putIfAbsent(jumpId, () => []).add(row.read(hosts.id)!);
+    }
+    final affected = <int>{};
+    final pending = [id];
+    while (pending.isNotEmpty) {
+      final hop = pending.removeLast();
+      if (affected.add(hop)) pending.addAll(dependents[hop] ?? const []);
+    }
+    return privacy.changeEnrollment(id, write, dependentHosts: affected);
+  }
+
+  Future<bool> _update(
+    Host host,
+    String? previousStoredPassword,
+    int generation,
+  ) async {
     final preservesUnreadablePassword =
         _undecryptablePasswordHostIds.contains(host.id) &&
         (host.password == null || host.password!.isEmpty) &&
@@ -377,7 +450,10 @@ class HostRepository {
   }
 
   /// Delete a host.
-  Future<int> delete(int id) async {
+  Future<int> delete(int id) =>
+      _guardRouteEdit(id, () => _changeRoute(id, () => _delete(id)));
+
+  Future<int> _delete(int id) async {
     final host = await (_db.select(
       _db.hosts,
     )..where((h) => h.id.equals(id))).getSingleOrNull();
@@ -415,7 +491,37 @@ class HostRepository {
   /// stale in-memory [Host] snapshot cannot clobber fields changed elsewhere.
   /// The `password` column is always left untouched here; use [update] for
   /// credential changes so the secret is encrypted and cached correctly.
-  Future<bool> updateFields(int id, HostsCompanion changes) async {
+  Future<bool> updateFields(int id, HostsCompanion changes) {
+    final editsRoute =
+        changes.hostname.present ||
+        changes.port.present ||
+        changes.username.present ||
+        changes.jumpHostId.present;
+    if (!editsRoute &&
+        !changes.remoteMuxBackend.present &&
+        !changes.pushWhenClosed.present &&
+        !changes.notifyAgentAttention.present &&
+        !changes.tmuxSessionName.present) {
+      return _updateFields(id, changes);
+    }
+    Future<bool> apply() async {
+      final previous = await (_db.select(
+        _db.hosts,
+      )..where((h) => h.id.equals(id))).getSingleOrNull();
+      if (previous == null) return false;
+      return _withEnrollmentCheck(
+        previous,
+        previous.copyWithCompanion(changes),
+        () => _updateFields(id, changes),
+      );
+    }
+
+    if (editsRoute) return _guardRouteEdit(id, apply);
+    _alertPreferences?.invalidateHost(id);
+    return apply();
+  }
+
+  Future<bool> _updateFields(int id, HostsCompanion changes) async {
     final updatedRows =
         await (_db.update(_db.hosts)..where((h) => h.id.equals(id))).write(
           changes.copyWith(
@@ -501,13 +607,6 @@ class HostRepository {
     return storedPassword;
   }
 
-  Future<String?> _storedPasswordForHost(int id) async {
-    final row = await (_db.select(
-      _db.hosts,
-    )..where((h) => h.id.equals(id))).getSingleOrNull();
-    return row?.password;
-  }
-
   Future<HostsCompanion> _encryptHostCompanion(HostsCompanion host) async {
     if (!host.password.present || host.password.value == null) {
       return host;
@@ -577,6 +676,7 @@ final hostRepositoryProvider = Provider<HostRepository>((ref) {
   final repository = HostRepository(
     ref.watch(databaseProvider),
     ref.watch(secretEncryptionServiceProvider),
+    alertPreferences: ref.watch(agentAlertOptionsProvider.notifier),
   );
   ref.listen<AuthState>(authStateProvider, (_, next) {
     if (next == AuthState.locked) {

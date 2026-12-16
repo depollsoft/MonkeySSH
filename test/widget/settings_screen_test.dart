@@ -25,6 +25,7 @@ import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
 import 'package:monkeyssh/presentation/screens/settings/settings_components.dart';
 import 'package:monkeyssh/presentation/screens/settings/settings_search.dart';
+import 'package:monkeyssh/presentation/screens/settings/settings_selection.dart';
 import 'package:monkeyssh/presentation/screens/settings_screen.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
@@ -1091,6 +1092,75 @@ void main() {
         isFalse,
       );
     });
+
+    for (final (query, title, control, key) in [
+      (
+        'question previews',
+        'Preview questions',
+        SettingsControl.previewQuestions,
+        'agent-question-preview',
+      ),
+      (
+        'direct reply',
+        'Quick replies',
+        SettingsControl.quickReplies,
+        'agent-quick-reply',
+      ),
+    ]) {
+      testWidgets(
+        'search reveals $title without granting consent',
+        (tester) async {
+          final db = AppDatabase.forTesting(NativeDatabase.memory());
+          addTearDown(db.close);
+          final entries = buildSettingsSearchIndex(pushAvailable: false);
+          expect(
+            entries.any((e) => e.target == control && e.matches(query)),
+            isTrue,
+          );
+          await _pumpSettingsScreen(
+            tester,
+            db: db,
+            viewport: const Size(320, 640),
+          );
+          await tester.enterText(
+            find.byKey(const ValueKey('settings-search-field')),
+            query,
+          );
+          await tester.pumpAndSettle();
+          await tester.tap(find.text(title));
+          await tester.pumpAndSettle();
+          final row = find.descendant(
+            of: find.byKey(ValueKey(control)),
+            matching: find.byKey(ValueKey(key)),
+          );
+          expect(row.hitTestable(), findsOneWidget);
+          final tile = tester.widget<SwitchListTile>(row);
+          expect(tile.value, isFalse);
+          if (control == SettingsControl.quickReplies) {
+            expect(tile.onChanged, isNull);
+          }
+          expect(find.byType(AlertDialog), findsNothing);
+        },
+        variant: const TargetPlatformVariant({
+          TargetPlatform.android,
+          TargetPlatform.iOS,
+        }),
+      );
+    }
+
+    testWidgets('desktop search omits mobile-only question controls', (
+      tester,
+    ) async {
+      final entries = buildSettingsSearchIndex(pushAvailable: true);
+      expect(
+        entries.map((e) => e.target),
+        isNot(contains(SettingsControl.quickReplies)),
+      );
+      expect(
+        entries.map((e) => e.target),
+        isNot(contains(SettingsControl.previewQuestions)),
+      );
+    }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
 
     testWidgets('toggles desktop notifications from notifications settings', (
       tester,

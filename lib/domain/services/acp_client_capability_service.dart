@@ -918,6 +918,7 @@ final class AcpClientCapabilityService {
   // Routing outlives the stream callback. Permanent teardown invalidates these
   // continuations before awaiting cleanup; soft detach deliberately keeps them.
   final _activeRequests = <AcpJsonRpcServerRequest, String?>{};
+  final _reviewWaiters = <AcpJsonRpcServerRequest, Completer<void>>{};
   // Count overlapping teardowns so admission resumes only after all finish.
   final _closingSessions = <String, int>{};
   var _closed = false;
@@ -1424,6 +1425,24 @@ final class AcpClientCapabilityService {
     }
   }
 
+  /// A replayed permission or write may still be checking its paths before
+  /// registering a card. Wait only for this exact request, never unrelated
+  /// terminal work or a newer request reusing the same JSON-RPC id.
+  Future<void> waitForReviewRouting(int sequence) async {
+    final request = _activeRequests.keys
+        .where(
+          (r) =>
+              r.reviewSequence == sequence &&
+              !r.isAnswered &&
+              (r.method == 'session/request_permission' ||
+                  r.method == 'fs/write_text_file' ||
+                  r.method == 'elicitation/create'),
+        )
+        .singleOrNull;
+    if (request == null) return;
+    await _reviewWaiters.putIfAbsent(request, Completer<void>.new).future;
+  }
+
   void _handle(AcpJsonRpcServerRequest request) {
     unawaited(_route(request));
   }
@@ -1482,6 +1501,7 @@ final class AcpClientCapabilityService {
       await _respondRequestError(request, 'Remote operation failed');
     } finally {
       _activeRequests.remove(request);
+      _reviewWaiters.remove(request)?.complete();
     }
   }
 

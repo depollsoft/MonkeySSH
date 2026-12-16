@@ -111,6 +111,7 @@ type acpWireMessage struct {
 	WindowID          string          `json:"windowId,omitempty"`
 	ClientID          string          `json:"clientId,omitempty"`
 	Sequence          uint64          `json:"sequence,omitempty"`
+	RequestSequence   uint64          `json:"requestSequence,omitempty"`
 	Ack               uint64          `json:"ack,omitempty"`
 	LastAck           uint64          `json:"lastAck,omitempty"`
 	RetainedFrom      uint64          `json:"retainedFrom,omitempty"`
@@ -213,6 +214,8 @@ type acpBridgeInfo struct {
 	CompletedSessionSince   uint64 `json:"completedSessionSince,omitempty"`
 	PermissionSessionRef    string `json:"permissionSessionRef,omitempty"`
 	InputSessionRef         string `json:"inputSessionRef,omitempty"`
+	InputSequence           uint64 `json:"inputSequence,omitempty"`
+	PermissionSequence      uint64 `json:"permissionSequence,omitempty"`
 	// LegacyPendingAttention is the combined count an earlier build of this
 	// branch reported; read only so a bridge preserved across an upgrade keeps
 	// raising its pending requests.
@@ -2601,13 +2604,14 @@ const (
 // again. Any other response claims its request before the write, so a racing
 // provider cancellation cannot also answer it.
 func (b *acpBridge) claimClientResponse(envelope acpEnvelope) acpResponseClaim {
-	return b.claimClientResponseFrom(nil, envelope)
+	return b.claimClientResponseFrom(nil, envelope, 0)
 }
 
 // claimClientResponseFrom is claimClientResponse for an answer client sent.
 func (b *acpBridge) claimClientResponseFrom(
 	client *acpBridgeClient,
 	envelope acpEnvelope,
+	requestSequence uint64,
 ) acpResponseClaim {
 	if len(envelope.ID) == 0 || len(envelope.Method) > 0 {
 		return acpClaimForward
@@ -2615,6 +2619,21 @@ func (b *acpBridge) claimClientResponseFrom(
 	key := acpRequestKey(envelope.ID)
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	// Check the latest pinned request while holding the same lock that
+	// claims it. Another device may have answered and the provider reused
+	// this id while the response was in flight, even on a live channel.
+	if requestSequence != 0 {
+		var latest uint64
+		for i := len(b.replay) - 1; i >= 0; i-- {
+			if b.replay[i].pendingID == key {
+				latest = b.replay[i].message.Sequence
+				break
+			}
+		}
+		if latest != requestSequence {
+			return acpClaimDuplicate
+		}
+	}
 	if _, cancelled := b.cancelledRequests[key]; cancelled {
 		return acpClaimCancelled
 	}
@@ -3318,6 +3337,10 @@ func (b *acpBridge) publishRouted(
 		State:             state,
 		ExitCode:          exitCode,
 	}
+	if request, tracked := b.push.attention[pendingID]; tracked && pendingID != "" && acpBroadcastRequestMethod(envelope.method) {
+		request.sequence, request.requestedAt = message.Sequence, now
+		b.push.attention[pendingID] = request
+	}
 	b.appendReplayLocked(message, pendingID, route)
 	if isStateUpdate && !b.childInLoadLocked(stateUpdate.SessionID) {
 		if _, isChild := b.childIndex[stateUpdate.SessionID]; !isChild {
@@ -3629,6 +3652,8 @@ func (b *acpBridge) handleCommand(conn net.Conn, message acpWireMessage) {
 		if b.shouldIdleShutdown(time.Now()) {
 			b.stop()
 		}
+	case pushQuestionCommand:
+		b.handlePushQuestion(conn, message)
 	case acpPushDeliveredCommand:
 		b.handlePushDeliveredCommand(conn, message)
 	case acpOrchestratorTranscriptCommand:
@@ -3894,10 +3919,11 @@ func (b *acpBridge) handleAttach(
 				continue
 			}
 			primed = append(primed, acpWireMessage{
-				Version:  acpBridgeProtocolVersion,
-				Type:     "pending",
-				BridgeID: b.id,
-				Data:     event.message.Data,
+				Version:         acpBridgeProtocolVersion,
+				Type:            "pending",
+				RequestSequence: event.message.Sequence,
+				BridgeID:        b.id,
+				Data:            event.message.Data,
 			})
 		}
 		// The client commits and ACKs the high-water baseline only after this
@@ -3977,7 +4003,7 @@ func (b *acpBridge) handleAttach(
 		switch message.Type {
 		case "ack":
 			b.recordAck(clientID, message.Ack)
-		case "input":
+		case "input", "answer":
 			if b.clientInputRefused(clientID) {
 				b.enqueue(client, acpWireMessage{
 					Version: acpBridgeProtocolVersion,
@@ -4008,11 +4034,18 @@ func (b *acpBridge) handleAttach(
 				})
 				continue
 			}
-			if b.handleHandoffClientMessage(client, message.Data) ||
+			envelope := parseAcpEnvelope(message.Data)
+			var requestSequence uint64
+			if message.Type == "answer" {
+				// Never let an incomplete guarded answer become ordinary input.
+				if message.Sequence == 0 || len(envelope.ID) == 0 || len(envelope.Method) != 0 || len(envelope.Result) == 0 {
+					continue
+				}
+				requestSequence = message.Sequence
+			} else if b.handleHandoffClientMessage(client, message.Data) ||
 				b.handleHandoffChildInput(message.Data) {
 				continue
 			}
-			envelope := parseAcpEnvelope(message.Data)
 			if b.handleMcpUiClientRequest(client, message.Data, envelope) {
 				continue
 			}
@@ -4021,7 +4054,7 @@ func (b *acpBridge) handleAttach(
 				b.publish("output", response, "", nil)
 				continue
 			}
-			switch b.claimClientResponseFrom(client, envelope) {
+			switch b.claimClientResponseFrom(client, envelope, requestSequence) {
 			case acpClaimCancelled:
 				// The provider already received -32800 for this request.
 				b.observeClientMessage(envelope)
@@ -4044,6 +4077,14 @@ func (b *acpBridge) handleAttach(
 					Error:   "ACP provider is unavailable",
 				})
 				continue
+			}
+			if requestSequence != 0 && slices.Contains(hello.Capabilities, acpAnswerReceiptCapability) {
+				// A connection-local receipt, never replayed or sent to peers.
+				// No client gets one for a failed, cancelled or duplicate answer.
+				b.enqueue(client, acpWireMessage{
+					Version: acpBridgeProtocolVersion, Type: acpAnswerReceiptCapability,
+					BridgeID: b.id, RequestSequence: requestSequence,
+				})
 			}
 			b.observeHandoffClientInput(message.Data)
 			if broadcastAnswer {
@@ -4633,6 +4674,7 @@ func (b *acpBridge) snapshotLocked() acpBridgeInfo {
 	pending := b.push.pendingAttentionLocked(b.pendingRequests)
 	info.PendingPermission, info.PendingInput = pending.permission, pending.input
 	info.OldestPendingPermission, info.OldestPendingInput = pending.oldestPermission.generation, pending.oldestInput.generation
+	info.PermissionSequence, info.InputSequence = pending.oldestPermission.sequence, pending.oldestInput.sequence
 	info.PermissionSessionRef, info.InputSessionRef = pending.oldestPermission.sessionRef, pending.oldestInput.sessionRef
 	info.CompletedSessionRef, info.CompletedSessionSince = b.push.completedSessionRef, b.push.completedSessionSince
 	info.PushDelivered = b.push.deliveredSnapshotLocked()

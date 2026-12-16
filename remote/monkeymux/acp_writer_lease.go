@@ -16,12 +16,20 @@ import (
 // it over, and receives a `lease` frame when another client takes it.
 const acpWriterLeaseCapability = "writer_lease"
 
+// A notification answer names the original output sequence as well as
+// the provider's reusable JSON-RPC id.
+const acpSequencedAnswerCapability = "sequenced_answer"
+
+// Both peers opt in. Only the originating writer receives this confirmation,
+// after the bridge successfully forwards the exact answer.
+const acpAnswerReceiptCapability = "answer_receipt"
+
 // capabilities is what the bridge's hello advertises.
 func (b *acpBridge) capabilities() []string {
 	if b.offersHandoff() {
-		return []string{acpWriterLeaseCapability, acpSharedAttachCapability, acpSharedQueueCapability, acpAgentHandoffCapability, acpBackgroundWorkCapability, acpOpenURLCapability, acpSessionSetupCapability}
+		return []string{acpWriterLeaseCapability, acpSharedAttachCapability, acpSharedQueueCapability, acpAgentHandoffCapability, acpBackgroundWorkCapability, acpOpenURLCapability, acpSessionSetupCapability, acpSequencedAnswerCapability, acpAnswerReceiptCapability}
 	}
-	return []string{acpWriterLeaseCapability, acpSharedAttachCapability, acpSharedQueueCapability, acpBackgroundWorkCapability, acpOpenURLCapability, acpSessionSetupCapability}
+	return []string{acpWriterLeaseCapability, acpSharedAttachCapability, acpSharedQueueCapability, acpBackgroundWorkCapability, acpOpenURLCapability, acpSessionSetupCapability, acpSequencedAnswerCapability, acpAnswerReceiptCapability}
 }
 
 const acpDeviceLabelMaxRunes = 48

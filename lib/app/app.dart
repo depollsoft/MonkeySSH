@@ -9,6 +9,7 @@ import '../domain/models/terminal_theme.dart';
 import '../domain/models/terminal_themes.dart';
 import '../domain/services/acp_composer_draft_store.dart';
 import '../domain/services/acp_lifecycle_service.dart';
+import '../domain/services/agent_notification_privacy.dart';
 import '../domain/services/auth_service.dart';
 import '../domain/services/background_ssh_service.dart';
 import '../domain/services/home_screen_shortcut_service.dart';
@@ -187,11 +188,13 @@ class _BackgroundLifecycleBridgeState
         canNavigate: () =>
             mounted &&
             _canOpenTmuxAlertNotification(ref.read(authStateProvider)),
-        open: (payload) => openAcpNotificationStack(
-          router: ref.read(routerProvider),
-          payload: payload,
-          notificationTapId: '${DateTime.now().microsecondsSinceEpoch}',
-        ),
+        open: (payload) {
+          openAcpNotificationStack(
+            router: ref.read(routerProvider),
+            payload: payload,
+            notificationTapId: '${DateTime.now().microsecondsSinceEpoch}',
+          );
+        },
       );
 
   @override
@@ -358,6 +361,7 @@ class _BackgroundLifecycleBridgeState
   }
 
   Future<void> _syncForegroundBackgroundStatus() async {
+    unawaited(ref.read(agentAlertOptionsProvider.notifier).refresh());
     await BackgroundSshService.setForegroundState(isForeground: true);
     await ref.read(activeSessionsProvider.notifier).syncBackgroundStatus();
     await ref.read(acpLifecycleServiceProvider).handleForeground();

@@ -230,6 +230,15 @@ class SecureTransferService {
   static const _minEpochMilliseconds = -8640000000000000;
   static const _maxEpochMilliseconds = 8640000000000000;
   static const _schemaVersion = 1;
+  // Only this installation can confirm completion of a pending revocation.
+  static const _pendingRevocations = {
+    SettingKeys.pushOptOutPending,
+    SettingKeys.pushPreviewResetPending,
+    SettingKeys.pushPreviewHostResets,
+    SettingKeys.pushPendingUnregister,
+    SettingKeys.pushRegistrationRemovalPending,
+    SettingKeys.pushAutoInitDisablePending,
+  };
   static const _hostScopedSettingsKeys = {
     SettingKeys.agentLaunchPresets,
     SettingKeys.agentWorktrees,
@@ -246,6 +255,7 @@ class SecureTransferService {
   /// turns it on. SOCKS browser store ids name website data stores that only
   /// exist on this device.
   static const _deviceLocalSettingsKeys = {
+    ..._pendingRevocations,
     monkeyMuxOfferPendingSettingKey,
     SettingKeys.hostAgentForwarding,
     SettingKeys.socksBrowserStores,
@@ -1205,7 +1215,9 @@ class SecureTransferService {
       SettingKeys.acpCustomProviders,
     );
     if (clearExisting) {
-      await _db.customStatement('DELETE FROM settings');
+      await (_db.delete(
+        _db.settings,
+      )..where((row) => row.key.isNotIn(_pendingRevocations))).go();
     }
     for (final entry in preparedSettings.entries) {
       final value = entry.key == SettingKeys.acpCustomProviders

@@ -28,6 +28,7 @@ class MonkeySshApplication : Application() {
         engine.plugins.add(AppPermissionsPlugin())
         SshServiceChannelHandler.attachToEngine(engine, applicationContext)
         DeviceDebugChannelHandler.attachToEngine(engine, applicationContext)
+        AcpNotificationReceiver.attachToEngine(engine, applicationContext)
         SocksBrowserProxyChannelHandler.attachToEngine(engine)
         SafFileExportChannelHandler.attachToEngine(engine, applicationContext)
         engine.dartExecutor.executeDartEntrypoint(

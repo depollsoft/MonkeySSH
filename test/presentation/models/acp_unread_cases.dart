@@ -71,6 +71,53 @@ void registerAcpUnreadTests() {
     final source = Object();
     final seen = [_user(0, 'Fix the build'), _agent(1, 'Looking.')];
 
+    for (final delayed in [false, true]) {
+      test(
+        'replayed answer keeps following output unread, delayed = $delayed',
+        () {
+          d.AcpContentChunkUpdate message(String id) => d.AcpContentChunkUpdate(
+            kind: 'agent_message_chunk',
+            messageId: id,
+            content: AcpTextContent(id),
+          );
+          final history = d.AcpQuestionHistory();
+          final original = d.AcpTimelineBuilder()..apply(message('A'));
+          final position = original.prepareQuestionReply();
+          original
+            ..markQuestionSent(position, history: history)
+            ..apply(message('B'));
+          void confirm(d.AcpTimelineBuilder builder) =>
+              builder.appendQuestionResponse(
+                const [(question: 'Which theme?', answer: 'Light', note: null)],
+                history: history,
+                position: position,
+              );
+          if (!delayed) confirm(original);
+          final replay = d.AcpTimelineBuilder()
+            ..apply(message('A'))
+            ..apply(message('B'))
+            ..retainQuestionResponsesFrom(
+              original,
+              history: history,
+              replaySource: original,
+            );
+          if (delayed) confirm(replay);
+          final timeline = replay.snapshot();
+          final answer = timeline.entries
+              .whereType<d.AcpQuestionResponseEntry>()
+              .single;
+          final marker = AcpLastSeenMarker.of(
+            timeline,
+            upToOrder: answer.order,
+          );
+          final unread = _unread(marker, timeline);
+          expect(unread?.dividerEntryIndex, 2);
+          expect(unread?.digest?.replies, 1);
+          expect(timeline.entries.map((entry) => entry.order), [0, 1, 2]);
+        },
+      );
+    }
+
     test('without a marker there is no divider', () {
       expect(_unread(null, _timeline(seen, source: source)), isNull);
     });

@@ -1,5 +1,7 @@
 import 'dart:async';
 
+import 'package:drift/native.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
@@ -7,7 +9,9 @@ import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/app/push_notification_bridge.dart';
 import 'package:monkeyssh/app/router.dart';
 import 'package:monkeyssh/app/swipe_snack_bar_messenger.dart';
+import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/models/host_notifications.dart';
+import 'package:monkeyssh/domain/services/agent_notification_privacy.dart';
 import 'package:monkeyssh/domain/services/auth_service.dart';
 import 'package:monkeyssh/domain/services/host_notification_prefs_reader.dart';
 import 'package:monkeyssh/domain/services/local_notification_service.dart';
@@ -18,6 +22,7 @@ import 'package:monkeyssh/domain/services/push/push_notification_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/providers/push_page_focus.dart';
+import 'package:notification_privacy/notification_privacy.dart';
 
 class _TerminalNotifications extends TerminalNotificationsNotifier {
   _TerminalNotifications({required this.enabled});
@@ -43,6 +48,12 @@ class _ActivityNotifications extends LocalNotificationService {
   List<DeliveredNotification> delivered = [];
   final removed = <DeliveredNotification>[];
   int listings = 0;
+  final reviewed = <AcpNotificationPayload>[];
+
+  @override
+  Future<void> requireAcpReview(AcpNotificationPayload payload) async {
+    reviewed.add(payload);
+  }
 
   @override
   Future<List<DeliveredNotification>> deliveredNotifications() async {
@@ -67,9 +78,14 @@ class _ActivityNotifications extends LocalNotificationService {
   }
 }
 
-class _UnlockedAuth extends AuthStateNotifier {
+class _TestAuth extends AuthStateNotifier {
+  _TestAuth({this.initiallyLocked = false});
+
+  final bool initiallyLocked;
+
   @override
-  AuthState build() => AuthState.notConfigured;
+  AuthState build() =>
+      initiallyLocked ? AuthState.locked : AuthState.notConfigured;
 }
 
 class _Gateway implements PushMessagingGateway {
@@ -123,6 +139,10 @@ class _Controller extends PushNotificationController {
 
   /// What each delivered push names, by its payload.
   final delivered = <String, PushNavigationTarget>{};
+
+  @override
+  Future<bool> carriesQuestionPreview(String payload) async =>
+      payload == 'question';
   bool suppress = false;
 
   /// When set, the only targets on screen.
@@ -201,6 +221,8 @@ final _routerHolder = NotifierProvider<_RouterHolder, GoRouter>(
 Future<(_Gateway, _Controller, GoRouter)> _pump(
   WidgetTester tester, {
   bool available = true,
+  bool initiallyLocked = false,
+  SettingsService? settings,
   PushRemoteMessage? initial,
   PushNavigationTarget? target,
   HostNotificationPrefs prefs = const HostNotificationPrefs(),
@@ -216,11 +238,15 @@ Future<(_Gateway, _Controller, GoRouter)> _pump(
   await tester.pumpWidget(
     ProviderScope(
       overrides: [
+        if (settings != null)
+          settingsServiceProvider.overrideWithValue(settings),
         pushNotificationsAvailableProvider.overrideWithValue(available),
         pushMessagingGatewayProvider.overrideWithValue(gateway),
         pushNotificationControllerProvider.overrideWith(() => controller),
         routerProvider.overrideWithValue(router),
-        authStateProvider.overrideWith(_UnlockedAuth.new),
+        authStateProvider.overrideWith(
+          () => _TestAuth(initiallyLocked: initiallyLocked),
+        ),
         hostNotificationPrefsReaderProvider.overrideWithValue(
           readPrefs ?? (_) async => prefs,
         ),
@@ -304,6 +330,34 @@ void registerAppPushNotificationBridgeTests() {
       });
     });
 
+    test('native question tap only carries the exact review address', () {
+      final location = Uri.parse(
+        buildPushNotificationTerminalLocation(
+          PushNavigationTarget(
+            hostId: 6,
+            kind: PushEventKind.input,
+            sessionName: 'main',
+            windowId: '@4',
+            bridgeId: 'a' * 32,
+            acpSessionRef: 'b' * 64,
+            requestSequence: 42,
+          ),
+          notificationTapId: 'tap',
+        ),
+      );
+      expect(location.path, '/terminal/6');
+      expect(location.queryParameters, {
+        'tmuxSession': 'main',
+        'tmuxWindow': '0',
+        'tmuxWindowId': '@4',
+        'h': '6',
+        'b': 'a' * 32,
+        'sr': 'b' * 64,
+        'acpReviewSequence': '42',
+        'notificationTap': 'tap',
+      });
+    });
+
     testWidgets('without push support the bridge is inert', (tester) async {
       final (gateway, controller, _) = await _pump(tester, available: false);
       expect(gateway.messages.hasListener, isFalse);
@@ -374,7 +428,7 @@ void registerAppPushNotificationBridgeTests() {
             pushMessagingGatewayProvider.overrideWithValue(gateway),
             pushNotificationControllerProvider.overrideWith(() => controller),
             routerProvider.overrideWith((ref) => ref.watch(_routerHolder)),
-            authStateProvider.overrideWith(_UnlockedAuth.new),
+            authStateProvider.overrideWith(_TestAuth.new),
             hostNotificationPrefsReaderProvider.overrideWithValue(
               (_) async => const HostNotificationPrefs(),
             ),
@@ -411,6 +465,285 @@ void registerAppPushNotificationBridgeTests() {
       gateway.opened.add(_message);
       await tester.pumpAndSettle();
       expect(find.text('home connections'), findsOneWidget);
+    });
+
+    for (final kind in [
+      PushEventKind.alert,
+      PushEventKind.finished,
+      PushEventKind.input,
+    ]) {
+      for (final obsolete in [true, false]) {
+        testWidgets('stale focus check $kind obsolete=$obsolete', (
+          tester,
+        ) async {
+          final visible = PushNavigationTarget(
+            hostId: 4,
+            kind: kind,
+            sessionName: 'main',
+            windowId: '@3',
+            connectionId: 10,
+            obsoleteConnections: obsolete ? {20} : {},
+          );
+          final (gateway, _, router) = await _pump(tester, target: visible);
+          unawaited(router.push<void>('/terminal/4'));
+          await tester.pumpAndSettle();
+          final focus = ProviderScope.containerOf(
+            tester.element(find.byType(PushNotificationBridge)),
+          ).read(pushPageFocusProvider(router.state.pageKey).notifier);
+          const details = (
+            bridgeId: null,
+            acpSessionId: null,
+            route: null,
+            hostId: 4,
+            connectionId: 20,
+            sessionName: 'main',
+            windowId: '@3',
+          );
+          focus.report(details);
+          await tester.pumpAndSettle();
+          gateway.messages.add(_message);
+          await tester.pumpAndSettle();
+          expect(
+            [
+              pushFocusShowsTarget(details, visible),
+              find.text(pushForegroundMessage(kind)).evaluate().isEmpty,
+            ],
+            [!obsolete, !obsolete],
+            reason: 'only a matching destination should suppress a notice',
+          );
+        });
+      }
+    }
+
+    for (final stale in [true, false]) {
+      testWidgets('in-place tap with only a stale connection: $stale', (
+        tester,
+      ) async {
+        final (gateway, _, router) = await _pump(
+          tester,
+          target: PushNavigationTarget(
+            hostId: 4,
+            kind: PushEventKind.input,
+            sessionName: 'main',
+            windowId: '@4',
+            connectionId: stale ? null : 20,
+            obsoleteConnections: stale ? {20} : {},
+          ),
+        );
+        unawaited(router.push<void>('/terminal/4'));
+        await tester.pumpAndSettle();
+        var handled = 0;
+        ProviderScope.containerOf(
+              tester.element(find.byType(PushNotificationBridge)),
+            )
+            .read(pushPageFocusProvider(router.state.pageKey).notifier)
+            .report(
+              (
+                hostId: 4,
+                connectionId: 20,
+                sessionName: 'main',
+                windowId: '@3',
+                bridgeId: null,
+                acpSessionId: null,
+                route: null,
+              ),
+              onOpen: (_) {
+                handled++;
+                return true;
+              },
+            );
+        await tester.pumpAndSettle();
+        gateway.messages.add(_message);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Open'));
+        await tester.pumpAndSettle();
+        expect(handled, stale ? 0 : 1);
+        final query = router.state.uri.queryParameters;
+        expect(query['connectionId'], isNull);
+        expect(query['tmuxWindowId'], stale ? '@4' : null);
+      });
+    }
+
+    for (final same in [false, true]) {
+      testWidgets('retained close after disconnect on same route=$same', (
+        tester,
+      ) async {
+        NotificationEndpoint endpoint(int port) => (
+          hostname: 'demo.example',
+          port: port,
+          username: 'dev',
+          jumpHostId: null,
+        );
+        final states =
+            StreamController<MonkeyMuxSessionWindowState>.broadcast();
+        addTearDown(states.close);
+        final (gateway, controller, _) = await _pump(
+          tester,
+          windowStates: states.stream,
+        );
+        final close = MonkeyMuxSessionWindowState(
+          hostId: 4,
+          sessionName: 'main',
+          connectionId: 20,
+          route: NotificationRoute([endpoint(same ? 22 : 2222)]),
+          closedWindowIds: const {'@4'},
+        );
+        states.add(close);
+        const local = AcpNotificationPayload(
+          kind: AcpNotificationKind.input,
+          hostId: 4,
+          providerId: 'codex',
+          bridgeId: 'bridge',
+          acpSessionId: 'a',
+          tmuxSessionName: 'main',
+          tmuxWindowId: '@4',
+          requestRef: '11111111-2222-4333-8444-555555555555',
+        );
+        expect(
+          pushClosedStateMatchesLocalNotification(
+            close,
+            local.encode(),
+            routeForRequest: (_) => NotificationRoute([endpoint(22)]),
+          ),
+          same,
+        );
+        expect(
+          pushClosedStateMatchesLocalNotification(close, local.encode()),
+          isTrue,
+        );
+        await tester.pumpAndSettle();
+        // The resolver now only sees the new client. There are no live
+        // obsolete connection IDs to exclude.
+        controller.target = PushNavigationTarget(
+          hostId: 4,
+          kind: PushEventKind.input,
+          sessionName: 'main',
+          windowId: '@4',
+          connectionId: 10,
+          route: NotificationRoute.saved(4, {
+            4: (
+              endpoint: endpoint(22),
+              sessionName: 'main',
+              prefs: const HostNotificationPrefs(),
+            ),
+          }),
+        );
+        gateway.messages.add(_message);
+        await tester.pumpAndSettle();
+        expect(find.byType(SnackBar), same ? findsNothing : findsOneWidget);
+      });
+    }
+
+    testWidgets('a late obsolete attachment cannot consume a cached push', (
+      tester,
+    ) async {
+      NotificationRoute route(int port) => NotificationRoute([
+        (
+          hostname: 'demo.example',
+          port: port,
+          username: 'dev',
+          jumpHostId: null,
+        ),
+      ]);
+      final target = PushNavigationTarget(
+        hostId: 4,
+        kind: PushEventKind.input,
+        sessionName: 'main',
+        windowId: '@4',
+        route: route(22),
+      );
+      final notifications = _ActivityNotifications()
+        ..delivered = [const DeliveredNotification.remote('key', 'sealed')];
+      addTearDown(notifications.dispose);
+      final (gateway, controller, router) = await _pump(
+        tester,
+        notifications: notifications,
+        target: target,
+      );
+      unawaited(router.push<void>('/terminal/4'));
+      await tester.pumpAndSettle();
+      final focus = ProviderScope.containerOf(
+        tester.element(find.byType(PushNotificationBridge)),
+      ).read(pushPageFocusProvider(router.state.pageKey).notifier);
+      void show(int id, int port, String window) => focus.report((
+        hostId: 4,
+        connectionId: id,
+        sessionName: 'main',
+        windowId: window,
+        route: route(port),
+        bridgeId: null,
+        acpSessionId: null,
+      ), onOpen: (_) => true);
+      show(10, 22, '@2');
+      await tester.pumpAndSettle();
+      gateway.messages.add(_message);
+      await tester.pumpAndSettle();
+      expect(notifications.listings, greaterThan(0));
+      controller.target = null; // Only the cached target can match from now on.
+      show(20, 2222, '@4');
+      await tester.pumpAndSettle();
+      expect(focus.tryOpen(target), isFalse);
+      expect(notifications.removed, isEmpty);
+      expect(find.byType(SnackBar), findsOneWidget);
+      show(30, 22, '@4');
+      await tester.pumpAndSettle();
+      expect(focus.tryOpen(target), isTrue);
+      expect(notifications.removed, hasLength(1));
+      expect(find.byType(SnackBar), findsNothing);
+    });
+
+    testWidgets('only current focus dismisses a delivered push and snackbar', (
+      tester,
+    ) async {
+      final windowStates =
+          StreamController<MonkeyMuxSessionWindowState>.broadcast();
+      addTearDown(windowStates.close);
+      final notifications = _ActivityNotifications()
+        ..delivered = [const DeliveredNotification.remote('key', 'sealed')];
+      addTearDown(notifications.dispose);
+      final (gateway, _, router) = await _pump(
+        tester,
+        notifications: notifications,
+        windowStates: windowStates.stream,
+        target: const PushNavigationTarget(
+          hostId: 4,
+          kind: PushEventKind.input,
+          sessionName: 'main',
+          windowId: '@4',
+          connectionId: 10,
+          obsoleteConnections: {20},
+        ),
+      );
+      unawaited(router.push<void>('/terminal/4'));
+      await tester.pumpAndSettle();
+      final focus = ProviderScope.containerOf(
+        tester.element(find.byType(PushNotificationBridge)),
+      ).read(pushPageFocusProvider(router.state.pageKey).notifier);
+      gateway.messages.add(_message);
+      await tester.pumpAndSettle();
+      windowStates.add(
+        const MonkeyMuxSessionWindowState(
+          hostId: 4,
+          sessionName: 'main',
+          connectionId: 20,
+          closedWindowIds: {'@4'},
+        ),
+      );
+      await tester.pumpAndSettle();
+      for (final id in [20, 10]) {
+        focus.report((
+          hostId: 4,
+          connectionId: id,
+          sessionName: 'main',
+          windowId: '@4',
+          bridgeId: null,
+          acpSessionId: null,
+          route: null,
+        ));
+        await tester.pumpAndSettle();
+        expect(find.byType(SnackBar), id == 20 ? findsOneWidget : findsNothing);
+        expect(notifications.removed.length, id == 20 ? 0 : 1);
+      }
     });
 
     testWidgets('a foreground push offers to open it', (tester) async {
@@ -520,6 +853,7 @@ void registerAppPushNotificationBridgeTests() {
           ).read(pushPageFocusProvider(router.state.pageKey).notifier)..report((
             bridgeId: null,
             acpSessionId: null,
+            route: null,
             hostId: 4,
             connectionId: 21,
             sessionName: 'main',
@@ -535,6 +869,7 @@ void registerAppPushNotificationBridgeTests() {
       focus.report((
         bridgeId: null,
         acpSessionId: null,
+        route: null,
         hostId: 4,
         connectionId: 21,
         sessionName: 'main',
@@ -571,6 +906,7 @@ void registerAppPushNotificationBridgeTests() {
             connectionId: null,
             bridgeId: bridge,
             acpSessionId: 'chat-a',
+            route: null,
             sessionName: null,
             windowId: null,
           ));
@@ -598,6 +934,7 @@ void registerAppPushNotificationBridgeTests() {
         connectionId: null,
         bridgeId: bridge,
         acpSessionId: 'chat-b',
+        route: null,
         sessionName: null,
         windowId: null,
       ));
@@ -661,6 +998,7 @@ void registerAppPushNotificationBridgeTests() {
         focus.report((
           bridgeId: null,
           acpSessionId: null,
+          route: null,
           hostId: 4,
           connectionId: 21,
           sessionName: 'main',
@@ -768,7 +1106,156 @@ void registerAppPushNotificationBridgeTests() {
         windowId: window,
         bridgeId: chat == null ? null : bridge,
         acpSessionId: chat,
+        route: null,
       );
+
+      for (final (initiallyLocked, available) in [
+        (false, false),
+        (true, false),
+        (false, true),
+        (true, true),
+      ]) {
+        testWidgets(
+          'app lock redacts old questions, push = $available, locked at start = $initiallyLocked',
+          (tester) async {
+            final notifications = _ActivityNotifications();
+            addTearDown(notifications.dispose);
+            const input = AcpNotificationPayload(
+              kind: AcpNotificationKind.input,
+              hostId: 4,
+              providerId: 'claude',
+              bridgeId: bridge,
+              acpSessionId: 'chat-a',
+              requestRef: '11111111-2222-4333-8444-555555555555',
+            );
+            const remote = DeliveredNotification.remote('previous', 'question');
+            notifications.delivered = [
+              if (available) remote,
+              DeliveredNotification.local(21, payload: input.encode()),
+              chat,
+              bell,
+            ];
+            final (gateway, controller, _) = await _pump(
+              tester,
+              available: available,
+              initiallyLocked: initiallyLocked,
+              notifications: notifications,
+            );
+            if (!initiallyLocked) {
+              final container = ProviderScope.containerOf(
+                tester.element(find.byType(PushNotificationBridge)),
+              );
+              container.read(authStateProvider.notifier).lockForAutoLock();
+            }
+            await tester.pumpAndSettle();
+            expect(notifications.reviewed.single.encode(), input.encode());
+            expect(notifications.removed, [if (available) remote]);
+            expect(gateway.messages.hasListener, available);
+            expect(gateway.opened.hasListener, available);
+            if (!available) expect(controller.visibility, isEmpty);
+          },
+          variant: const TargetPlatformVariant({
+            TargetPlatform.android,
+            TargetPlatform.iOS,
+          }),
+        );
+      }
+
+      for (final (available, replaced) in [
+        (false, false),
+        (true, false),
+        (true, true),
+      ]) {
+        testWidgets(
+          'revocation redacts local questions and removes only visible previews, push = $available, replaced = $replaced',
+          (tester) async {
+            final notifications = _ActivityNotifications();
+            addTearDown(notifications.dispose);
+            String? stored = 'v1:aaaaaaaa-2222-4333-8444-555555555555:1';
+            final messenger =
+                TestDefaultBinaryMessengerBinding
+                    .instance
+                    .defaultBinaryMessenger
+                  ..setMockMethodCallHandler(notificationPrivacyChannel, (
+                    call,
+                  ) async {
+                    if (call.method == 'read') return stored;
+                    if (call.method == 'disable') stored = null;
+                    return true;
+                  });
+            addTearDown(
+              () => messenger.setMockMethodCallHandler(
+                notificationPrivacyChannel,
+                null,
+              ),
+            );
+            const input = AcpNotificationPayload(
+              kind: AcpNotificationKind.input,
+              hostId: 4,
+              providerId: 'claude',
+              bridgeId: bridge,
+              acpSessionId: 'chat-a',
+              requestRef: '11111111-2222-4333-8444-555555555555',
+            );
+            final db = AppDatabase.forTesting(NativeDatabase.memory());
+            final settings = SettingsService(db);
+            await tester.runAsync(settings.preload);
+            addTearDown(db.close);
+            final (gateway, _, _) = await _pump(
+              tester,
+              settings: settings,
+              available: available,
+              notifications: notifications,
+            );
+            final privacy = ProviderScope.containerOf(
+              tester.element(find.byType(PushNotificationBridge)),
+            ).read(agentAlertOptionsProvider.notifier);
+            await privacy.refresh();
+            final visible = defaultTargetPlatform == TargetPlatform.iOS
+                ? const DeliveredNotification.remote('original', 'question')
+                : const DeliveredNotification.local(
+                    42,
+                    pushPayload: 'question',
+                  );
+            const generic = DeliveredNotification.remote('generic', 'private');
+            const unrelated = DeliveredNotification.local(
+              12,
+              pushPayload: 'finished',
+            );
+            final question = DeliveredNotification.local(
+              21,
+              payload: input.encode(),
+            );
+            notifications.delivered = [
+              question,
+              chat,
+              bell,
+              if (available) visible,
+              generic,
+              unrelated,
+            ];
+            if (replaced) notifications.replaced.add(visible);
+            await privacy.revoke();
+            await tester.pumpAndSettle();
+            expect(notifications.reviewed.single.encode(), input.encode());
+            expect(gateway.messages.hasListener, available);
+            expect(gateway.opened.hasListener, available);
+            expect(notifications.delivered, [
+              question,
+              chat,
+              bell,
+              if (replaced) visible,
+              generic,
+              unrelated,
+            ]);
+            expect(stored, isNull);
+          },
+          variant: const TargetPlatformVariant({
+            TargetPlatform.iOS,
+            TargetPlatform.android,
+          }),
+        );
+      }
 
       testWidgets('opening a window removes what was delivered for it', (
         tester,
@@ -1195,6 +1682,7 @@ void registerAppPushNotificationBridgeTests() {
         windowId: '@3',
         bridgeId: null,
         acpSessionId: null,
+        route: null,
       );
       const PushPageFocus shell = (
         hostId: 4,
@@ -1203,6 +1691,7 @@ void registerAppPushNotificationBridgeTests() {
         windowId: null,
         bridgeId: null,
         acpSessionId: null,
+        route: null,
       );
       String notice({
         int connection = 21,

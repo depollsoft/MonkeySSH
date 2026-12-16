@@ -201,8 +201,10 @@ type acpAttentionRequest struct {
 	method string
 	// generation is the request's number among requests of its kind: the
 	// kind's counter just after the request.
-	generation uint64
-	sessionRef string
+	generation  uint64
+	sequence    uint64
+	requestedAt time.Time
+	sessionRef  string
 }
 
 // acpPendingAttention counts the pending requests of each kind and names the

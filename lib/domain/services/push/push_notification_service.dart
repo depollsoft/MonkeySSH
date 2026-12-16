@@ -14,6 +14,8 @@ import '../../models/acp_session_state.dart';
 import '../../models/host_notifications.dart';
 import '../../models/remote_multiplexer.dart';
 import '../acp_session_manager.dart';
+import '../agent_notification_privacy.dart';
+import '../auth_service.dart';
 import '../diagnostics_log_service.dart';
 import '../monkeymux_service.dart';
 import '../serial_task_queue.dart';
@@ -27,6 +29,7 @@ import 'push_event.dart';
 import 'push_local_alerts.dart';
 import 'push_messaging_gateway.dart';
 import 'push_notification_context.dart';
+import 'push_tap_payload.dart';
 
 /// Android channel for closed-app events that wait on the user (approvals,
 /// questions). The Firebase Function names the same id.
@@ -65,12 +68,11 @@ const pushUnsupportedRetryInterval = Duration(minutes: 10);
 
 const _enabledSettingKey = 'push_notifications_enabled';
 const _registeredHostsSettingKey = 'push_notifications_registered_hosts';
-const _pendingUnregisterSettingKey = 'push_notifications_pending_unregister';
+const _pendingUnregisterSettingKey = SettingKeys.pushPendingUnregister;
 // Named for the FCM token deletion it replaced, so a pending one carries over.
-const _unregisterPendingKey = 'push_notifications_token_delete_pending';
-const _optOutPendingKey = 'push_notifications_opt_out_pending';
-const _autoInitDisablePendingKey =
-    'push_notifications_auto_init_disable_pending';
+const _unregisterPendingKey = SettingKeys.pushRegistrationRemovalPending;
+const _optOutPendingKey = SettingKeys.pushOptOutPending;
+const _autoInitDisablePendingKey = SettingKeys.pushAutoInitDisablePending;
 const _diagnosticsCategory = 'push';
 
 /// Whether this run can offer push notifications: a Firebase build on iOS or
@@ -128,9 +130,8 @@ final pushHostIdsProvider = Provider<Future<List<int>> Function()>((ref) {
   return repository.getHostIds;
 });
 
-/// A saved host's configured MonkeyMux session (null when it has none) and
-/// its notification preferences.
-typedef PushHostSettings = ({String? sessionName, HostNotificationPrefs prefs});
+/// A saved host's current destination, workspace and notification settings.
+typedef PushHostSettings = HostNotificationSettings;
 
 /// Every saved host's [PushHostSettings].
 final pushHostSettingsProvider =
@@ -244,6 +245,12 @@ Future<void> installPushNotificationChannels() async {
 
 /// One live MonkeyMux attachment the app can send push operations to.
 abstract interface class PushHostLink {
+  /// Compare the live account to the current saved destination before registering.
+  NotificationEndpoint get endpoint;
+
+  /// Whether this exact server understands device-bound question grants.
+  bool get supportsQuestions;
+
   /// The SSH connection.
   int get connectionId;
 
@@ -269,11 +276,18 @@ abstract interface class PushHostLink {
 class _SshPushHostLink implements PushHostLink {
   _SshPushHostLink(this._session, this._monkeyMux);
 
+  @override
+  bool get supportsQuestions =>
+      _monkeyMux.supportsPushQuestions(_session, sessionName);
+
   final SshSession _session;
   final MonkeyMuxService _monkeyMux;
 
   @override
   int get connectionId => _session.connectionId;
+
+  @override
+  NotificationEndpoint get endpoint => _session.config.notificationEndpoint;
 
   @override
   int get hostId => _session.hostId;
@@ -378,7 +392,17 @@ class PushNotificationState {
   );
 }
 
-typedef _LinkKey = ({int connectionId, String sessionName});
+typedef _LinkKey = ({
+  int connectionId,
+  String clientId,
+  int hostId,
+  NotificationEndpoint endpoint,
+  String sessionName,
+});
+typedef _Registration = ({
+  ({String deviceId, String ticket, String events, int revision}) scope,
+  String? grant,
+});
 
 /// What a link last told its host about this device.
 enum _Presence { idle, viewing, local }
@@ -399,26 +423,29 @@ class PushNotificationController extends Notifier<PushNotificationState> {
   StreamSubscription<void>? _hostChanges;
   Map<int, PushHostSettings>? _lastHostSettings;
   late Future<void> Function() _installChannel;
-  late PushNotificationContextStore _contextStore;
+  late PushNotificationContextWriter _contextWriter;
   late Future<Map<int, String>> Function() _hostLabels;
 
   /// Whether the stored notification context may be out of date: after a
   /// load, an opt-in, or a change to the saved hosts.
   bool _contextDirty = true;
-  String? _lastContext;
+  ({String encoded, int generation})? _lastContext;
   late DateTime Function() _now;
   late bool _localPresenceSupported;
   late bool Function(int) _hasAlertListener;
   late List<String> Function(int) _localBridges;
 
   PushDeviceSecrets? _secrets;
-  final _registered = <_LinkKey, String>{};
+  final _registered = <_LinkKey, _Registration>{};
+  // Keep the scope of each acknowledged registration even after it loses
+  // registrant status. Retirement is only safe via that same live client.
+  final _enrollments = <_LinkKey, String>{};
   final _lastPresence = <_LinkKey, _Presence>{};
   final _unsupported = <_LinkKey, DateTime>{};
   Set<int> _registeredHostIds = <int>{};
   Map<int, Set<String>> _pendingUnregister = <int, Set<String>>{};
   final _operations = SerialTaskQueue();
-  Future<void>? _syncFuture;
+  Future<Map<int, PushHostSettings>?>? _syncFuture;
   bool _syncQueued = false;
   bool _optingOut = false;
   bool _foreground = true;
@@ -459,7 +486,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       pushTerminalNotificationsEnabledProvider,
     );
     _installChannel = ref.watch(pushNotificationChannelInstallerProvider);
-    _contextStore = ref.watch(pushNotificationContextStoreProvider);
+    _contextWriter = ref.watch(pushNotificationContextWriterProvider);
     _hostLabels = ref.watch(pushHostLabelsProvider);
     _now = ref.watch(pushClockProvider);
     _localPresenceSupported = ref.watch(pushLocalPresenceSupportedProvider);
@@ -473,6 +500,11 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       unawaited(_hostChanges?.cancel());
     });
     if (available) {
+      ref.listen(agentAlertOptionsProvider, (_, _) {
+        _lastContext = null;
+        _contextDirty = true;
+        if (state.loaded && state.enabled) scheduleSync();
+      });
       Future.microtask(_load);
       // A host's settings change in its edit screen as well as here.
       _hostChanges = ref.watch(pushHostChangesProvider)().listen((_) {
@@ -507,7 +539,15 @@ class PushNotificationController extends Notifier<PushNotificationState> {
 
   Future<void> _load() async {
     if (_disposed) return;
-    final enabled = await _settings.getBool(_enabledSettingKey);
+    final interrupted = await _settings.getBool(_optOutPendingKey);
+    final pendingReset = await _settings.getBool(
+      SettingKeys.pushPreviewResetPending,
+    );
+    if (_disposed) return;
+    if (interrupted || pendingReset) {
+      ref.read(agentAlertOptionsProvider.notifier).disarm();
+    }
+    final enabled = !interrupted && await _settings.getBool(_enabledSettingKey);
     final disabledHosts = await _readDisabledHosts() ?? const <int>{};
     _registeredHostIds = _decodeIds(
       await _settings.getString(_registeredHostsSettingKey),
@@ -520,8 +560,11 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       _autoInitDisablePendingKey,
     );
     final prunedHosts = await _pruneDeletedHosts(disabledHosts);
-    if (!enabled && await _settings.getBool(_optOutPendingKey)) {
+    if (interrupted) {
+      await _settings.setBool(_enabledSettingKey, value: false);
       await _finishInterruptedOptOut();
+    } else if (pendingReset) {
+      await _revokePreviewConsent();
     }
     var registered = false;
     if (enabled) {
@@ -581,6 +624,8 @@ class PushNotificationController extends Notifier<PushNotificationState> {
   /// that held the registration is unregistered on its next attach, the
   /// FCM registration is retired and the device key deleted.
   Future<void> _finishInterruptedOptOut() async {
+    await _clearNotificationContext();
+    final resetRecorded = await _revokePreviewConsent();
     final deviceId = (await _loadSecrets())?.deviceId;
     if (deviceId != null) {
       for (final hostId in _registeredHostIds) {
@@ -601,7 +646,9 @@ class PushNotificationController extends Notifier<PushNotificationState> {
         fields: {'errorType': error.runtimeType},
       );
     }
-    await _settings.setBool(_optOutPendingKey, value: false);
+    if (resetRecorded) {
+      await _settings.setBool(_optOutPendingKey, value: false);
+    }
     _log.info(
       _diagnosticsCategory,
       'opt_out_resumed',
@@ -619,9 +666,14 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       _autoInitDisablePending = false;
       await _settings.setBool(_autoInitDisablePendingKey, value: false);
     }
-    // An opt-out finished at start; nothing left to resume.
-    await _settings.setBool(_optOutPendingKey, value: false);
     try {
+      if (await _settings.getBool(_optOutPendingKey) ||
+          await _settings.getBool(SettingKeys.pushPreviewResetPending)) {
+        if (!await _revokePreviewConsent()) {
+          throw const PushSetupException(PushSetupFailure.tokenUnavailable);
+        }
+      }
+      await _settings.setBool(_optOutPendingKey, value: false);
       // Push is still on from an earlier run whose keys this run could not
       // read (a keychain error at start, say), so hosts may hold tickets for
       // its FID. Retire it like an opt-out that could not finish.
@@ -804,17 +856,44 @@ class PushNotificationController extends Notifier<PushNotificationState> {
     }
   }
 
+  // If neither store could persist revocation, leave the original opt-out
+  // marker set. Ordinary opt-in must not be able to forget the obligation.
+  Future<bool> _revokePreviewConsent() async {
+    try {
+      await ref.read(agentAlertOptionsProvider.notifier).revoke();
+      return true;
+    } on Object {
+      // A protected store can be unavailable. The durable reset obligation
+      // survives a restart and blocks grants on the next opt-in.
+      _log.warning(_diagnosticsCategory, 'consent_reset_unavailable');
+      try {
+        return await _settings.getBool(SettingKeys.pushPreviewResetPending);
+      } on Object {
+        return false;
+      }
+    }
+  }
+
   /// Turns closed-app notifications off: unregisters from reachable hosts,
   /// unregisters from FCM and deletes the device key.
-  Future<void> disable() => _operations.run(() async {
+  Future<void> disable() {
+    if (state.enabled) ref.read(agentAlertOptionsProvider.notifier).disarm();
+    return _operations.run(_disable);
+  }
+
+  Future<void> _disable() async {
     if (!state.enabled) return;
     state = state.copyWith(busy: true);
     _optingOut = true;
     // Saved before any remote work, so an app killed mid-way finishes the
     // opt-out at its next start instead of resuming push.
-    await _settings.setBool(_optOutPendingKey, value: true);
-    await _settings.setBool(_enabledSettingKey, value: false);
     try {
+      await _settings.setBool(_optOutPendingKey, value: true);
+      await _settings.setBool(_enabledSettingKey, value: false);
+      // Removing the key and finishing push opt-out must still run if
+      // protected consent storage is unavailable.
+      await _clearNotificationContext();
+      final resetRecorded = await _revokePreviewConsent();
       await _quiesceSync();
       await _pruneDeletedHosts(state.disabledHostIds);
       final deviceId = _secrets?.deviceId;
@@ -851,7 +930,9 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       }
       _secrets = null;
       _refreshNeeded = false;
-      await _settings.setBool(_optOutPendingKey, value: false);
+      if (resetRecorded) {
+        await _settings.setBool(_optOutPendingKey, value: false);
+      }
       _log.info(
         _diagnosticsCategory,
         'opt_out',
@@ -863,10 +944,11 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       unawaited(_telemetry.logPushNotificationsToggled(enabled: false));
       state = state.copyWith(enabled: false, busy: false, clearFailure: true);
     } finally {
+      if (!_disposed && state.busy) state = state.copyWith(busy: false);
       _optingOut = false;
       _restartHeartbeat();
     }
-  });
+  }
 
   /// Turns push on or off for one saved host, saving it on the host.
   Future<void> setHostEnabled(int hostId, {required bool enabled}) async {
@@ -989,7 +1071,10 @@ class PushNotificationController extends Notifier<PushNotificationState> {
             .timeout(const Duration(seconds: 8));
         // A helper that refused it may share the machine with a newer one
         // that holds the registration, so only a removal counts.
-        if (result.ok) reached.add(link.hostId);
+        if (result.ok) {
+          reached.add(link.hostId);
+          _enrollments.remove(_keyOf(link));
+        }
       } on Object catch (error) {
         _log.debug(
           _diagnosticsCategory,
@@ -1004,26 +1089,65 @@ class PushNotificationController extends Notifier<PushNotificationState> {
     return reached;
   }
 
-  /// Sends a test notification through the first connected host.
+  NotificationRoute _liveRoute(PushHostLink link) => link is _SshPushHostLink
+      ? link._session.config.notificationRoute
+      : NotificationRoute([link.endpoint]);
+
+  bool _matchesRoute(PushHostLink link, Map<int, PushHostSettings> saved) =>
+      _liveRoute(link).matches(NotificationRoute.saved(link.hostId, saved));
+
+  bool _enabledEndpoint(PushHostLink link, Map<int, PushHostSettings> saved) =>
+      _matchesRoute(link, saved) &&
+      saved[link.hostId]!.prefs.pushWhenClosed &&
+      !state.disabledHostIds.contains(link.hostId);
+
+  /// Sends a test only through a current, registered connection.
   Future<PushTestOutcome> sendTest() async {
     final secrets = _secrets;
     if (!state.enabled || secrets == null || !secrets.isRegistered) {
       return PushTestOutcome.failed;
     }
-    await syncNow();
+    bool current() =>
+        !_disposed &&
+        !_optingOut &&
+        state.enabled &&
+        identical(secrets, _secrets) &&
+        secrets.ticket != _refusedTicket;
+    final settings = await _syncWithSettings();
+    if (!current()) return PushTestOutcome.failed;
     final all = _links();
     if (all.isEmpty) return PushTestOutcome.noConnectedHost;
+    if (settings == null) return PushTestOutcome.failed;
     final links = all
-        .where((link) => !state.disabledHostIds.contains(link.hostId))
+        .where((link) => _enabledEndpoint(link, settings))
         .toList();
-    if (links.isEmpty) return PushTestOutcome.noEnabledHost;
-    final link = links.firstWhere(
-      (candidate) => _registered.containsKey(_keyOf(candidate)),
-      orElse: () => links.first,
-    );
-    if (_unsupported.containsKey(_keyOf(link))) {
-      return PushTestOutcome.hostNeedsUpdate;
+    if (links.isEmpty) {
+      return all.every(
+            (link) => settings[link.hostId]?.prefs.pushWhenClosed == false,
+          )
+          ? PushTestOutcome.noEnabledHost
+          : PushTestOutcome.failed;
     }
+    bool registered(PushHostLink candidate) {
+      final key = _keyOf(candidate);
+      final scope = _registered[key]?.scope;
+      return !_unsupported.containsKey(key) &&
+          scope != null &&
+          scope.deviceId == secrets.deviceId &&
+          scope.ticket == secrets.ticket &&
+          scope.revision ==
+              ref
+                  .read(agentAlertOptionsProvider.notifier)
+                  .enrollmentRevisionFor(key.hostId);
+    }
+
+    final link = links.where(registered).firstOrNull;
+    if (link == null) {
+      return links.every((link) => _unsupported.containsKey(_keyOf(link)))
+          ? PushTestOutcome.hostNeedsUpdate
+          : PushTestOutcome.failed;
+    }
+    final key = _keyOf(link);
     try {
       final command = <String, Object?>{
         'type': 'push_test',
@@ -1031,12 +1155,18 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       };
       var result = await link.send(command);
       if (result.result == 'not_registered') {
-        // The machine holds no registration for this saved host's session:
-        // it moved to another session, or the helper started a fresh file.
-        // The ticket is fine, so register again rather than renew it.
-        _registered.remove(_keyOf(link));
-        await syncNow();
-        result = await link.send(command);
+        // Retry only if the same destination is still saved, enabled and
+        // acknowledged on the live connection after the final sync pass.
+        _registered.remove(key);
+        final latest = await _syncWithSettings();
+        if (!current() || latest == null) return PushTestOutcome.failed;
+        final retry = _liveLink(key);
+        if (retry == null ||
+            !_enabledEndpoint(retry, latest) ||
+            !registered(retry)) {
+          return PushTestOutcome.failed;
+        }
+        result = await retry.send(command);
       }
       if (result.unsupported) return PushTestOutcome.hostNeedsUpdate;
       final outcome = switch (result.result) {
@@ -1050,9 +1180,9 @@ class PushNotificationController extends Notifier<PushNotificationState> {
         'test_sent',
         fields: {'connectionId': link.connectionId, 'outcome': outcome.name},
       );
-      if (outcome == PushTestOutcome.registrationRejected) {
+      if (outcome == PushTestOutcome.registrationRejected && current()) {
         // The host dropped the ticket; fetch a new one and register again.
-        _registered.remove(_keyOf(link));
+        _registered.remove(key);
         _requestRefresh(reregister: result.result == 'unregistered');
       }
       return outcome;
@@ -1239,8 +1369,12 @@ class PushNotificationController extends Notifier<PushNotificationState> {
   ///
   /// A call while a sync runs queues one more pass and completes with it.
   @visibleForTesting
-  Future<void> syncNow() {
-    if (_disposed) return Future<void>.value();
+  Future<void> syncNow() => _syncWithSettings();
+
+  // A test may use only the last pass, including a sync queued while the
+  // first one was awaiting a host. A failed final read discards earlier ones.
+  Future<Map<int, PushHostSettings>?> _syncWithSettings() {
+    if (_disposed) return Future.value();
     final running = _syncFuture;
     if (running != null) {
       _syncQueued = true;
@@ -1249,13 +1383,15 @@ class PushNotificationController extends Notifier<PushNotificationState> {
     return _syncFuture = _runSyncs();
   }
 
-  Future<void> _runSyncs() async {
+  Future<Map<int, PushHostSettings>?> _runSyncs() async {
+    Map<int, PushHostSettings>? fresh;
     try {
       do {
         _syncQueued = false;
         try {
-          await _sync();
+          fresh = await _sync();
         } on Object catch (error) {
+          fresh = null;
           _log.warning(
             _diagnosticsCategory,
             'sync_failed',
@@ -1263,15 +1399,39 @@ class PushNotificationController extends Notifier<PushNotificationState> {
           );
         }
       } while (_syncQueued && !_disposed);
+      return fresh;
     } finally {
       _syncFuture = null;
     }
   }
 
-  Future<void> _sync() async {
+  Future<void> _retireOldDestinations(Map<int, PushHostSettings> saved) async {
+    for (final key in _enrollments.keys.toList()) {
+      if (_disposed) return;
+      final link = _liveLink(key);
+      if (link == null || _matchesRoute(link, saved)) continue;
+      final entry = _enrollments[key];
+      if (entry == null) continue;
+      try {
+        final result = await link
+            .send(_unregisterCommand(entry))
+            .timeout(const Duration(seconds: 8));
+        if (result.ok) _enrollments.remove(key);
+      } on Object {
+        // Retry only while this same attachment is still open.
+      } finally {
+        // Aliases may address the same helper. A timeout can also mean the
+        // response was lost. Restore the current enrollment after removal.
+        _registered.removeWhere((k, _) => k.hostId == key.hostId);
+      }
+    }
+  }
+
+  Future<Map<int, PushHostSettings>?> _sync() async {
     final links = _links();
     final liveKeys = {for (final link in links) _keyOf(link)};
     _registered.removeWhere((key, _) => !liveKeys.contains(key));
+    _enrollments.removeWhere((key, _) => !liveKeys.contains(key));
     _lastPresence.removeWhere((key, _) => !liveKeys.contains(key));
     final now = _now();
     _unsupported.removeWhere(
@@ -1329,25 +1489,30 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       if (pending.isEmpty) _pendingUnregister.remove(link.hostId);
     }
 
-    Map<int, PushHostSettings>? hostSettings;
+    final privacy = ref.read(agentAlertOptionsProvider.notifier);
+    final settingsRevision = privacy.revision;
+    Map<int, PushHostSettings>? fresh;
     try {
-      hostSettings = await _hostSettings();
-      _lastHostSettings = hostSettings;
+      fresh = await _hostSettings();
+      _lastHostSettings = fresh;
     } on Object {
-      // Registering from defaults would turn kinds and hosts back on; keep
-      // the last good read, and register nothing until there is one.
-      hostSettings = _lastHostSettings;
+      // Cached settings can maintain presence, never authorize registration.
+      _contextDirty = true;
     }
-    final canRegister = hostSettings != null;
-    hostSettings ??= const {};
+    if (fresh != null) await _retireOldDestinations(fresh);
+    final hostSettings =
+        fresh ?? _lastHostSettings ?? const <int, PushHostSettings>{};
     final configuredSessions = {
       for (final MapEntry(:key, :value) in hostSettings.entries)
         key: value.sessionName,
     };
-    // A helper too old for push cannot hold the registration, so another
-    // connection of its saved host registers instead.
+    // An open SSH session survives edits to the saved host. Filter before
+    // choosing a registrant so a stale link can neither win nor be a fallback.
+    final eligibleLinks = links
+        .where((link) => _enabledEndpoint(link, hostSettings))
+        .toList();
     final registrants = pushRegistrantConnections(
-      links.where((link) => !_unsupported.containsKey(_keyOf(link))),
+      eligibleLinks.where((link) => !_unsupported.containsKey(_keyOf(link))),
       configuredSessions,
     );
     // A connection that is no longer its saved host's registrant may have
@@ -1358,9 +1523,11 @@ class PushNotificationController extends Notifier<PushNotificationState> {
     );
     // A MonkeyMux server keeps one presence record per device. When two
     // connections attach to it, the viewing report must follow any idle one.
-    final viewed = links.where((link) => _isViewed(link, links)).firstOrNull;
+    final viewed = eligibleLinks
+        .where((link) => _isViewed(link, links))
+        .firstOrNull;
     for (final link in [
-      ...links.where((link) => !identical(link, viewed)),
+      ...eligibleLinks.where((link) => !identical(link, viewed)),
       ?viewed,
     ]) {
       final secrets = _secrets;
@@ -1374,22 +1541,73 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       if (state.disabledHostIds.contains(link.hostId)) continue;
       final key = _keyOf(link);
       if (_unsupported.containsKey(key)) continue;
-      final prefs =
-          hostSettings[link.hostId]?.prefs ?? const HostNotificationPrefs();
+      final prefs = hostSettings[link.hostId]!.prefs;
       final events = _pushEventsFor(prefs);
       // The registration carries the host's notification kinds, so a change
       // to them registers again.
-      final registration = '${secrets.ticket}#${events.join(',')}';
-      if (canRegister &&
-          _registered[key] != registration &&
+      final (grant, locked) =
+          link.supportsQuestions &&
+              fresh != null &&
+              settingsRevision == privacy.revision &&
+              prefs.agentAttention &&
+              (configuredSessions[link.hostId] == null ||
+                  configuredSessions[link.hostId] == link.sessionName)
+          ? await _questionGrant(link, secrets)
+          : (null, false);
+      if (_disposed ||
+          _optingOut ||
+          state.disabledHostIds.contains(link.hostId)) {
+        continue;
+      }
+      if (privacy.revision != settingsRevision) {
+        _syncQueued = true;
+        break;
+      }
+      final previous = _registered[key];
+      final scope = (
+        deviceId: secrets.deviceId!,
+        ticket: secrets.ticket!,
+        events: events.join(','),
+        revision: privacy.enrollmentRevisionFor(link.hostId),
+      );
+      final registration = (scope: scope, grant: grant);
+      // A rename can trigger sync while protected data is locked. Never
+      // copy a grant to a new registration. Leave an unchanged enrollment
+      // alone until unlock. The device still presents privately while locked.
+      final defer = locked && previous?.scope == scope;
+      if (locked) _contextDirty = true;
+      if (fresh != null &&
+          !defer &&
+          previous != registration &&
           registrants.contains(link.connectionId)) {
         if (secrets.ticket == _refusedTicket) continue;
-        if (!await _registerLink(link, secrets, events)) continue;
-        if (_optingOut || state.disabledHostIds.contains(link.hostId)) {
+        // A previous acknowledgment cannot cover a changed registration.
+        _registered.remove(key);
+        if (!await _registerLink(
+          key,
+          secrets,
+          events,
+          grant,
+          settingsRevision,
+        )) {
           continue;
         }
+        if (_disposed || !identical(secrets, _secrets)) continue;
+        // An accepted registration still needs cleanup if the link closed
+        // during the acknowledgment. It cannot authorize a test or presence.
+        if (_registeredHostIds.add(key.hostId)) bookkeepingChanged = true;
+        if (_optingOut ||
+            state.disabledHostIds.contains(key.hostId) ||
+            _liveLink(key) == null) {
+          continue;
+        }
+        if (privacy.revision != settingsRevision) {
+          _syncQueued = true;
+          break;
+        }
+        // Protected data may have become available since a previous sync.
+        if (grant != null) _contextDirty = true;
         _registered[key] = registration;
-        if (_registeredHostIds.add(link.hostId)) bookkeepingChanged = true;
       }
       await _sendPresence(link, links, secrets, prefs);
     }
@@ -1402,6 +1620,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       _heartbeat?.cancel();
       _heartbeat = null;
     }
+    return privacy.revision == settingsRevision ? fresh : null;
   }
 
   /// Stores what the phone needs to show a push while the app is not running
@@ -1409,15 +1628,19 @@ class PushNotificationController extends Notifier<PushNotificationState> {
   /// changed since it was last stored.
   Future<void> _refreshNotificationContext() async {
     final secrets = _secrets;
-    if (!_contextDirty || secrets == null) return;
+    if (secrets == null || _disposed) return;
+    final generation = _contextWriter.generation;
+    if (!_contextDirty && _lastContext?.generation == generation) return;
     // Cleared before reading, so a host change that lands while this runs
     // marks the context again instead of being lost.
     _contextDirty = false;
     try {
       final labels = await _hostLabels();
       Map<int, PushHostSettings>? settings;
+      var freshSettings = false;
       try {
         settings = await _hostSettings();
+        freshSettings = true;
         _lastHostSettings = settings;
       } on Object {
         // The last good read can predate a change; a later sync writes the
@@ -1437,22 +1660,46 @@ class PushNotificationController extends Notifier<PushNotificationState> {
         hostIds[hostRef] = hostId;
         // What the host's registration would ask for now; without a good
         // read of the settings the host is not filtered.
-        if (settings?[hostId] case (:final prefs, sessionName: _)) {
+        if (settings?[hostId]?.prefs case final prefs?) {
           allowed[hostRef] =
               prefs.pushWhenClosed && !state.disabledHostIds.contains(hostId)
               ? {..._pushEventsFor(prefs)}
               : const <String>{};
         }
       }
+      var mayPreview = false;
+      if (freshSettings && !_optingOut && state.enabled) {
+        try {
+          final privacy = ref.read(agentAlertOptionsProvider.notifier);
+          final revision = privacy.revision;
+          mayPreview =
+              !await _settings.getBool(SettingKeys.pushPreviewResetPending) &&
+              !await _settings.getBool(_optOutPendingKey) &&
+              (await privacy.read()).previews &&
+              !await ref.read(authServiceProvider).isAuthEnabled() &&
+              revision == privacy.revision;
+          if (!mayPreview && ref.read(agentAlertOptionsProvider).previews) {
+            _contextDirty = true;
+          }
+        } on Object {
+          // Publish a private context and try again after protected data returns.
+          _contextDirty = true;
+        }
+      }
       final encoded = PushNotificationContext(
         seed: secrets.keyPair.seed,
+        deviceId: mayPreview && !_optingOut && state.enabled
+            ? secrets.deviceId
+            : null,
         hosts: hosts,
         hostIds: hostIds,
         allowed: allowed,
       ).encode();
-      if (encoded != _lastContext) {
-        await _contextStore.write(encoded);
-        _lastContext = encoded;
+      if (_disposed || _optingOut || !identical(secrets, _secrets)) return;
+      final next = (encoded: encoded, generation: generation);
+      if (next != _lastContext &&
+          await _contextWriter.writeIfCurrent(encoded, generation)) {
+        _lastContext = next;
       }
     } on PlatformException catch (error) {
       if (error.code == 'unavailable') {
@@ -1483,7 +1730,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
     _lastContext = null;
     _contextDirty = true;
     try {
-      await _contextStore.delete();
+      await _contextWriter.delete();
     } on PlatformException catch (error) {
       // An unsigned or simulator iOS build has no shared keychain group, so
       // there is nothing to delete.
@@ -1510,16 +1757,64 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       if (event != 'notice' || _terminalNotificationsEnabled()) event,
   ];
 
-  Future<bool> _registerLink(
+  Future<(String?, bool)> _questionGrant(
     PushHostLink link,
     PushDeviceSecrets secrets,
-    List<String> events,
   ) async {
     try {
+      if (!link.supportsQuestions ||
+          await _settings.getBool(SettingKeys.pushPreviewResetPending) ||
+          await _settings.getBool(_optOutPendingKey)) {
+        return (null, false);
+      }
+      final choices = ref.read(agentAlertOptionsProvider.notifier);
+      final revision = choices.revision;
+      final options = await choices.readForRegistration(link.hostId);
+      if (options == null) return (null, true);
+      if (!options.previews ||
+          await ref.read(authServiceProvider).isAuthEnabled()) {
+        return (null, false);
+      }
       final hostRef = await derivePushHostRef(
         hostRefKey: secrets.hostRefKey,
         hostId: link.hostId,
       );
+      if (revision != choices.revision || _disposed || _optingOut) {
+        return (null, false);
+      }
+      return (
+        options.grant(secrets.deviceId, hostRef, link.sessionName),
+        false,
+      );
+    } on Object {
+      return (null, false);
+    }
+  }
+
+  Future<bool> _registerLink(
+    _LinkKey key,
+    PushDeviceSecrets secrets,
+    List<String> events,
+    String? grant,
+    int settingsRevision,
+  ) async {
+    try {
+      final hostRef = await derivePushHostRef(
+        hostRefKey: secrets.hostRefKey,
+        hostId: key.hostId,
+      );
+      if (_disposed ||
+          _optingOut ||
+          !identical(secrets, _secrets) ||
+          state.disabledHostIds.contains(key.hostId) ||
+          settingsRevision !=
+              ref.read(agentAlertOptionsProvider.notifier).revision) {
+        return false;
+      }
+      // Consent and host-reference derivation can both outlive an attach.
+      // Reacquire the precise live client immediately before dispatch.
+      final link = _liveLink(key);
+      if (link == null) return false;
       final result = await link.send(<String, Object?>{
         'type': 'push_register',
         'push': {
@@ -1528,21 +1823,25 @@ class PushNotificationController extends Notifier<PushNotificationState> {
           'publicKey': secrets.keyPair.encodedPublicKey,
           'hostRef': hostRef,
           'events': events,
+          'questionGrant': ?grant,
         },
       });
       if (result.unsupported) {
-        _unsupported[_keyOf(link)] = _now();
+        _unsupported[key] = _now();
       }
       final stale = switch (result.result) {
         'stale_ticket' => true,
         'token_unregistered' => true,
         _ => false,
       };
+      if (result.ok && !stale) {
+        _enrollments[key] = _pendingEntry(secrets.deviceId!, hostRef);
+      }
       _log.info(
         _diagnosticsCategory,
         'host_register',
         fields: {
-          'connectionId': link.connectionId,
+          'connectionId': key.connectionId,
           'ok': result.ok && !stale,
           'unsupported': result.unsupported,
           'stale': stale,
@@ -1563,11 +1862,11 @@ class PushNotificationController extends Notifier<PushNotificationState> {
         // and would push them anyway. Take the registration back and treat
         // the helper as needing an update rather than send what the user
         // turned off.
-        _unsupported[_keyOf(link)] = _now();
+        _unsupported[key] = _now();
         _log.info(
           _diagnosticsCategory,
           'host_register_unfiltered',
-          fields: {'connectionId': link.connectionId},
+          fields: {'connectionId': key.connectionId},
         );
         final entry = _pendingEntry(deviceId, hostRef);
         var removed = false;
@@ -1576,10 +1875,12 @@ class PushNotificationController extends Notifier<PushNotificationState> {
         } on Object {
           // Queued below.
         }
-        if (!removed) {
+        if (removed) {
+          _enrollments.remove(key);
+        } else {
           // Retried from later syncs and attaches, like any opt-out.
           _pendingUnregister
-              .putIfAbsent(link.hostId, () => <String>{})
+              .putIfAbsent(key.hostId, () => <String>{})
               .add(entry);
           await _persistHostBookkeeping();
         }
@@ -1591,7 +1892,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
         _diagnosticsCategory,
         'host_register_failed',
         fields: {
-          'connectionId': link.connectionId,
+          'connectionId': key.connectionId,
           'errorType': error.runtimeType,
         },
       );
@@ -1703,6 +2004,34 @@ class PushNotificationController extends Notifier<PushNotificationState> {
     );
   }
 
+  /// A host-specific privacy change leaves all other previews alone.
+  Future<bool> previewBelongsToHost(String group, int hostId) async {
+    final secrets = _secrets ?? await _loadSecrets();
+    if (secrets == null) return false;
+    final hostRef = await derivePushHostRef(
+      hostRefKey: secrets.hostRefKey,
+      hostId: hostId,
+    );
+    return isQuestionPreviewGroup(group, hostRef: hostRef);
+  }
+
+  /// Identifies an already delivered question without exposing its content.
+  /// Age and current consent cannot tell us what the OS is still showing.
+  Future<bool> carriesQuestionPreview(String payload) async {
+    try {
+      final secrets = _secrets ?? await _loadSecrets();
+      if (secrets == null) return false;
+      final plain = await openPushPayload(
+        device: secrets.keyPair,
+        payload: payload,
+      );
+      final event = plain == null ? null : PushEvent.tryParse(plain);
+      return event?.kind == PushEventKind.input && event?.question != null;
+    } on Object {
+      return false;
+    }
+  }
+
   /// Decrypts a message and works out where its tap should go. Returns null
   /// when the message is not ours, cannot be decrypted, or names no saved
   /// host.
@@ -1721,9 +2050,9 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       return null;
     }
     int? hostId;
-    final List<int> hostIds;
+    final Map<int, PushHostSettings> saved;
     try {
-      hostIds = await _hostIds();
+      saved = await _hostSettings();
     } on Object catch (error) {
       _log.warning(
         _diagnosticsCategory,
@@ -1732,7 +2061,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       );
       return null;
     }
-    for (final candidate in hostIds) {
+    for (final candidate in saved.keys) {
       final hostRef = await derivePushHostRef(
         hostRefKey: secrets.hostRefKey,
         hostId: candidate,
@@ -1747,10 +2076,13 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       return null;
     }
     int? connectionId;
+    final obsolete = <int>{};
     for (final link in _links()) {
-      if (link.hostId == hostId && link.sessionName == event.sessionName) {
-        connectionId = link.connectionId;
-        break;
+      if (link.hostId != hostId) continue;
+      if (!_matchesRoute(link, saved)) {
+        obsolete.add(link.connectionId);
+      } else if (link.sessionName == event.sessionName) {
+        connectionId ??= link.connectionId;
       }
     }
     return PushNavigationTarget(
@@ -1760,7 +2092,10 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       windowId: event.windowId,
       bridgeId: event.bridgeId,
       acpSessionRef: event.acpSessionRef,
+      requestSequence: event.requestSequence,
       connectionId: connectionId,
+      obsoleteConnections: Set.unmodifiable(obsolete),
+      route: NotificationRoute.saved(hostId, saved),
       alertCategories: event.alertCategories,
       timestamp: event.timestamp,
     );
@@ -1772,12 +2107,17 @@ class PushNotificationController extends Notifier<PushNotificationState> {
   /// raised it.
   bool shouldSuppressInForeground(PushNavigationTarget target) {
     if (target.kind == PushEventKind.test ||
-        target.kind == PushEventKind.clear) {
+        target.kind == PushEventKind.clear ||
+        !target.canViewOn(_viewedConnectionId)) {
       return false;
     }
     final links = _links();
     for (final link in links) {
-      if (link.hostId != target.hostId || !_isViewed(link, links)) continue;
+      if (link.hostId != target.hostId ||
+          !_isViewed(link, links) ||
+          !target.canViewOn(link.connectionId, liveRoute: _liveRoute(link))) {
+        continue;
+      }
       if (!target.hasWindow) return true;
       if (link.sessionName != target.sessionName) continue;
       if (link.activeWindowId == target.windowId ||
@@ -1788,8 +2128,16 @@ class PushNotificationController extends Notifier<PushNotificationState> {
     return false;
   }
 
-  _LinkKey _keyOf(PushHostLink link) =>
-      (connectionId: link.connectionId, sessionName: link.sessionName);
+  PushHostLink? _liveLink(_LinkKey key) =>
+      _links().where((candidate) => _keyOf(candidate) == key).firstOrNull;
+
+  _LinkKey _keyOf(PushHostLink link) => (
+    connectionId: link.connectionId,
+    clientId: link.clientId,
+    hostId: link.hostId,
+    endpoint: link.endpoint,
+    sessionName: link.sessionName,
+  );
 
   static String _fingerprint(String fid) =>
       crypto.sha256.convert(utf8.encode(fid)).toString();

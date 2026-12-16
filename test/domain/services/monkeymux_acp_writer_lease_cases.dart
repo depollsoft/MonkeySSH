@@ -199,6 +199,7 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
         'writer_lease',
         'shared_attach',
         'shared_queue',
+        'answer_receipt',
         'background_work',
         'open_url',
         'session_setup',

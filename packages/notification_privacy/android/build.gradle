@@ -1,0 +1,8 @@
+plugins {
+    id 'com.android.library'
+}
+android {
+    namespace 'xyz.depollsoft.notification_privacy'
+    compileSdk 37
+    defaultConfig { minSdk 24 }
+}

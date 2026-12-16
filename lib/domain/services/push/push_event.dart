@@ -3,9 +3,12 @@ import 'dart:convert';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 
+import '../../models/host_notifications.dart';
 import '../../models/monkeymux_acp_bridge.dart'
     show isValidMonkeyMuxAcpBridgeId;
 import '../../models/tmux_state.dart';
+import '../agent_notification_privacy.dart';
+import '../agent_question_text.dart';
 
 /// Identifies one conversation among the forks sharing a native agent bridge.
 typedef PushNativeChat = ({String bridgeId, String sessionRef});
@@ -48,7 +51,7 @@ enum PushEventKind {
   }
 }
 
-/// A decrypted push payload. Holds opaque identifiers only.
+/// A decrypted event. Keep optional preview fields out of routes and logs.
 @immutable
 class PushEvent {
   /// Creates an event.
@@ -59,11 +62,15 @@ class PushEvent {
     this.windowId,
     this.bridgeId,
     this.acpSessionRef,
+    this.requestSequence,
     this.sessionName,
     this.alertCategories,
     this.agent,
     this.windowTitle,
     this.request = false,
+    this.question,
+    this.questionGrant,
+    this.asked,
   });
 
   /// The host reference this device registered on the host.
@@ -84,6 +91,9 @@ class PushEvent {
   /// SHA-256 of the originating ACP session id, if the event names one chat.
   final String? acpSessionRef;
 
+  /// Original bridge output sequence, used only to locate a review card.
+  final int? requestSequence;
+
   /// MonkeyMux session owning [windowId], when the event names one.
   final String? sessionName;
 
@@ -102,6 +112,40 @@ class PushEvent {
   /// For an `alert`, whether the window's program was waiting on the user,
   /// so it belongs in the window's request slot (from 0.1.243 on).
   final bool request;
+
+  /// Untrusted encrypted fields. Only [preview] can release display text.
+  final String? question;
+
+  /// Recipient-bound grant from this registration.
+  final String? questionGrant;
+
+  /// Original request time in seconds.
+  final int? asked;
+
+  /// No preview for a stale event or a different enrollment, workspace or device.
+  String? preview(AgentAlertOptions options, String? device, DateTime now) {
+    final text = question;
+    final issued = asked;
+    final seconds = now.millisecondsSinceEpoch ~/ 1000;
+    final emitted = timestamp.millisecondsSinceEpoch ~/ 1000;
+    if (kind != PushEventKind.input ||
+        bridgeId == null ||
+        acpSessionRef == null ||
+        requestSequence == null ||
+        windowId == null ||
+        sessionName == null ||
+        text == null ||
+        !isPlainAgentQuestion(text) ||
+        issued == null ||
+        issued > emitted ||
+        emitted > seconds + 30 ||
+        seconds - issued > 300 ||
+        questionGrant == null ||
+        options.grant(device, hostRef, sessionName) != questionGrant) {
+      return null;
+    }
+    return text;
+  }
 
   /// Parses decrypted payload bytes, returning null for anything malformed.
   static PushEvent? tryParse(List<int> plaintext) {
@@ -142,9 +186,32 @@ class PushEvent {
     final alert = decoded['alert'];
     final agent = decoded['agent'];
     final title = decoded['title'];
+    final sequence = decoded['requestSequence'];
     return PushEvent(
       hostRef: hostRef,
       kind: kind,
+      requestSequence:
+          sequence is int &&
+              sequence > 0 &&
+              bridge is String &&
+              isValidMonkeyMuxAcpBridgeId(bridge) &&
+              sessionRef is String &&
+              isValidPushSessionRef(sessionRef) &&
+              (kind == PushEventKind.input || kind == PushEventKind.permission)
+          ? sequence
+          : null,
+      question: switch (decoded['question']) {
+        final String value => value,
+        _ => null,
+      },
+      questionGrant: switch (decoded['questionGrant']) {
+        final String value => value,
+        _ => null,
+      },
+      asked: switch (decoded['asked']) {
+        final int value => value,
+        _ => null,
+      },
       timestamp: DateTime.fromMillisecondsSinceEpoch(ts * 1000, isUtc: true),
       windowId: windowId,
       acpSessionRef:
@@ -197,7 +264,10 @@ class PushNavigationTarget {
     this.windowId,
     this.bridgeId,
     this.acpSessionRef,
+    this.requestSequence,
     this.connectionId,
+    this.obsoleteConnections = const {},
+    this.route,
     this.alertCategories,
     this.timestamp,
   });
@@ -220,8 +290,25 @@ class PushNavigationTarget {
   /// SHA-256 of the originating ACP session id, if the event names one chat.
   final String? acpSessionRef;
 
+  /// Original bridge output sequence, used only to locate a review card.
+  final int? requestSequence;
+
   /// An existing connection to reuse, when one is attached to that session.
   final int? connectionId;
+
+  /// In-memory destination for matching window updates after a disconnect.
+  final NotificationRoute? route;
+
+  /// Local connections to the previous destination of this host. Never
+  /// serialized. Another connection to the same destination is still valid.
+  final Set<int> obsoleteConnections;
+
+  /// A reused session and window ID alone cannot distinguish destinations.
+  bool canViewOn(int? id, {NotificationRoute? liveRoute}) =>
+      (obsoleteConnections.isEmpty ||
+          (id != null && !obsoleteConnections.contains(id))) &&
+      // A cached target may predate the terminal that just took focus.
+      (liveRoute == null || route == null || route!.matches(liveRoute));
 
   /// For an `alert`, its categories when the host said; see
   /// [PushEvent.alertCategories].
@@ -242,7 +329,10 @@ class PushNavigationTarget {
       other.windowId == windowId &&
       other.bridgeId == bridgeId &&
       other.acpSessionRef == acpSessionRef &&
-      other.connectionId == connectionId;
+      other.requestSequence == requestSequence &&
+      other.connectionId == connectionId &&
+      other.route == route &&
+      setEquals(other.obsoleteConnections, obsoleteConnections);
 
   @override
   int get hashCode => Object.hash(
@@ -252,6 +342,9 @@ class PushNavigationTarget {
     windowId,
     bridgeId,
     acpSessionRef,
+    requestSequence,
     connectionId,
+    route,
+    Object.hashAllUnordered(obsoleteConnections),
   );
 }

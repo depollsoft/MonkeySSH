@@ -64,6 +64,85 @@ let ephemeral = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: epheme
 let payload = string("payload")
 let plaintext = string("plaintext")
 
+// Use boolean checks so a failure never prints a decrypted question.
+let questionFixture = vectors["questionFixture"] as! String
+let fixtureHost = "fixture-host"
+let fixtureDevice = "fixture-device-000001"
+let fixtureConsent = "v1:11111111-2222-4333-8444-555555555555:0"
+func visibleQuestion(_ consent: String?, device: String = fixtureDevice, allowed: Bool = true,
+                     now: Int64 = 1800000000) -> Bool {
+  let context = PushNotificationContext(seed: deviceSeed, hosts: [fixtureHost: "Box"],
+    hostIds: [fixtureHost: 7], deviceId: device, allowed: [fixtureHost: allowed ? ["attention"] : []])
+  return PushNotificationPresentation.make(payload: questionFixture, context: context,
+    originalBody: "Private", consent: { consent }, now: now)?.body == "Which color should I use?"
+}
+check(visibleQuestion(fixtureConsent), "eligible question did not open")
+check(!visibleQuestion(nil), "locked or private device showed a question")
+let otherEpoch = "aaaaaaaa-2222-4333-8444-555555555555"
+check(visibleQuestion(fixtureConsent + ",8:" + otherEpoch), "unrelated host revoked this grant")
+check(!visibleQuestion(fixtureConsent + ",7:" + otherEpoch), "changed enrollment reused a grant")
+check(!visibleQuestion(fixtureConsent + ",8:" + otherEpoch + ",8:" + otherEpoch), "ambiguous consent")
+check(!visibleQuestion(fixtureConsent, device: "different"), "wrong device")
+check(!visibleQuestion(fixtureConsent, allowed: false), "muted host")
+check(!visibleQuestion(fixtureConsent, now: 1800000301), "stale question")
+check(!visibleQuestion("v1:aaaaaaaa-2222-4333-8444-555555555555:1"), "replaced consent")
+
+// The bridge has already reduced each form to one encrypted prompt. Verify
+// both display decisions without printing that prompt on failure.
+let samples = vectors["questionCases"] as! [String: [String: Any]]
+check(samples.count >= 6, "missing question samples")
+let questionContext = PushNotificationContext(seed: deviceSeed, hosts: [fixtureHost: "Box"],
+  hostIds: [fixtureHost: 7], deviceId: fixtureDevice, allowed: [fixtureHost: ["attention"]])
+func presentQuestion(_ payload: String, _ consent: String?) -> PushNotificationPresentation? {
+  PushNotificationPresentation.make(payload: payload, context: questionContext,
+    originalBody: "Private", consent: { consent }, now: 1800000000)
+}
+// The service extension starts with no app process. Device lock makes
+// the protected item unavailable. PIN setup removes the choice entirely.
+let attributed = vectors["attributedQuestionFixture"] as! String
+for state in ["unlocked", "locked", "PIN", "revoked", "other alias", "same alias"] {
+  var reads = 0
+  let item = PushNotificationPresentation.make(payload: attributed, context: questionContext,
+    originalBody: "Private", consent: {
+      reads += 1
+      if state == "locked" || state == "PIN" { return nil }
+      if reads > 1 {
+        if state == "revoked" { return nil }
+        if state == "same alias" { return fixtureConsent + ",7:" + otherEpoch }
+        if state == "other alias" { return fixtureConsent + ",8:" + otherEpoch }
+      }
+      return fixtureConsent
+    }, now: 1800000000)
+  let eligible = state == "unlocked" || state == "other alias"
+  check(item?.title == "Codex has a question", "lost safe agent identifier")
+  check(item?.body == (eligible ? "Which color should I use?" : "Box · main"),
+        "closed-app privacy mismatch for \(state)")
+}
+for sample in samples.values {
+  let sealed = sample["payload"] as! String
+  let prompt = sample["question"] as! String
+  let shown = presentQuestion(sealed, fixtureConsent)
+  check(shown?.body == prompt && shown?.title == "Input needed" && shown?.threadIdentifier == fixtureHost,
+        "unexpected provider preview or metadata")
+  check(presentQuestion(sealed, nil)?.body == "Box · main", "opted-out recipient saw a preview")
+}
+let plainFixture = PushPayloadCipher.open(payload: questionFixture, seed: deviceSeed)!
+var privateEvent = try JSONSerialization.jsonObject(with: plainFixture) as! [String: Any]
+for sample in vectors["plainQuestionCases"] as! [[String: Any]] {
+  let text = sample["text"] as! String
+  privateEvent["question"] = text
+  let message = try JSONSerialization.data(withJSONObject: privateEvent)
+  let sealed = seal(String(decoding: message, as: UTF8.self), to: device.publicKey)
+  check(presentQuestion(sealed, fixtureConsent)?.body == text, "localized prompt changed")
+  check(presentQuestion(sealed, nil)?.body == "Box · main", "private mode exposed a localized prompt")
+}
+for text in vectors["privateQuestions"] as! [String] {
+  privateEvent["question"] = text
+  let message = try JSONSerialization.data(withJSONObject: privateEvent)
+  let sealed = seal(String(decoding: message, as: UTF8.self), to: device.publicKey)
+  check(presentQuestion(sealed, fixtureConsent)?.body == "Box · main", "unsafe preview")
+}
+
 // Key derivation matches the other implementations.
 equal(encode(device.publicKey.rawRepresentation), string("devicePublic"), "device public key")
 equal(encode(ephemeral.publicKey.rawRepresentation), string("ephemeralPublic"), "ephemeral public key")

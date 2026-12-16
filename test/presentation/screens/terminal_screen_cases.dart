@@ -41,6 +41,7 @@ import 'package:monkeyssh/domain/models/agent_worktree.dart';
 import 'package:monkeyssh/domain/models/git_working_tree.dart';
 import 'package:monkeyssh/domain/models/host_agent_features.dart';
 import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
+import 'package:monkeyssh/domain/models/host_notifications.dart';
 import 'package:monkeyssh/domain/models/monetization.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
@@ -2025,6 +2026,15 @@ void registerTerminalScreenTests({required int partIndex}) {
           .thenAnswer((_) async => true);
 
       when(() => hostRepository.getById(host.id)).thenAnswer((_) async => host);
+      when(hostRepository.getHostNotificationSettings).thenAnswer(
+        (_) async => {
+          host.id: (
+            endpoint: SshConnectionConfig.fromHost(host).notificationEndpoint,
+            sessionName: host.tmuxSessionName,
+            prefs: const HostNotificationPrefs(),
+          ),
+        },
+      );
       when(() => hostRepository.getAgentFeatures(any()))
           .thenAnswer((_) async => const HostAgentFeatures());
       when(() => hostRepository.watchAgentFeatures(any()))
@@ -12335,6 +12345,10 @@ void registerTerminalScreenTests({required int partIndex}) {
                   ? session.connectionId + 1
                   : session.connectionId,
               kind: PushEventKind.input,
+              requestSequence:
+                  scenario == 'cached window' || scenario == 'new window'
+                  ? 42
+                  : null,
               sessionName: scenario == 'another workspace' ? 'other' : 'work',
               windowId: '@5',
               bridgeId: bridge,
@@ -12488,6 +12502,13 @@ void registerTerminalScreenTests({required int partIndex}) {
             // Neither an outstanding select nor the earlier list's late
             // response should hide the live chat or reopen its sibling.
             expect(visibleChat(), waiting.acpSessionId);
+            if (target.requestSequence != null) {
+              final chat = tester.widget<AgentChatScreen>(
+                find.byType(AgentChatScreen),
+              );
+              expect(chat.foregroundReview, target);
+              expect(chat.foregroundReview?.requestSequence, 42);
+            }
             expect(session.activeNativeAcpSessionKey, waiting);
             verify(selectWaiting).called(1);
             final selected = TmuxWindowListEvent([
@@ -13316,6 +13337,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           final focus = pushPageFocusProvider(router.state.pageKey);
           expect(container.read(focus), (
             hostId: host.id,
+            route: session.config.notificationRoute,
             connectionId: session.connectionId,
             sessionName: 'work',
             windowId: '@3',
@@ -15902,6 +15924,39 @@ void registerTerminalScreenTests({required int partIndex}) {
         expect(find.byKey(const ValueKey('tmux-handle-bar')), findsOneWidget);
         expect(find.byType(AgentChatScreen), findsOneWidget);
       });
+
+      for (final named in [true, false]) {
+        testWidgets(
+          'notification tap skips an obsolete terminal (named=$named)',
+          (tester) async {
+            session
+              ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+              ..remoteMuxSessionName = 'work';
+            host = host.copyWith(port: 2222);
+            final activeSessions = _TestActiveSessionsNotifier(
+              session,
+              connectCompleter: Completer<void>(),
+              reuseExistingOnConnect: true,
+            );
+            await pumpScreen(
+              tester,
+              openedFromNotification: true,
+              resolveConnection: true,
+              initialTmuxSessionName: named ? 'work' : null,
+              initialTmuxWindowIndex: named ? 0 : null,
+              initialTmuxWindowId: named ? '@4' : null,
+              activeSessions: activeSessions,
+            );
+            await tester.pump();
+            expect(activeSessions.connectForceNewValues, [
+              if (!named) false,
+              true,
+            ]);
+            expect(shellWrites, isEmpty);
+            await tester.pumpWidget(const SizedBox());
+          },
+        );
+      }
 
       testWidgets(
         'notification tap tracks reusedConnection from connect(forceNew: '

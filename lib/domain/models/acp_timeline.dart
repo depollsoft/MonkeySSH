@@ -666,15 +666,16 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
       );
 
   /// Returns a copy with updated [mcpUiAttachments] and optional status/raw
-  /// payload overrides.
+  /// payload overrides. A replacement history may also reassign [order].
   AcpToolCallEntry withMcpUiAttachments(
     List<McpUiAttachment> attachments, {
+    int? order,
     AcpToolStatus? status,
     Object? rawInput,
     Object? rawOutput,
   }) => AcpToolCallEntry(
     toolCallId: toolCallId,
-    order: order,
+    order: order ?? this.order,
     title: title,
     name: name,
     reason: reason,
@@ -1820,6 +1821,36 @@ final class _DisplacedRemoteUserEcho {
   int get retainedBytes => binding.retainedBytes + (partialEcho?.bytes ?? 0);
 }
 
+/// Identity of the answers owned by a single chat attachment lease.
+/// Neither entries nor outstanding receipts are kept alive by this index.
+final class AcpQuestionHistory {
+  final _confirmed = Expando<Object>();
+  final _pending = <WeakReference<AcpQuestionPosition>>[];
+
+  void _track(AcpQuestionPosition position) {
+    // A provisional worker builder may take the same position repeatedly.
+    _pending.removeWhere(
+      (ref) => ref.target?._pending != true || identical(ref.target, position),
+    );
+    _pending.add(WeakReference(position));
+  }
+}
+
+/// A content-free position for a synchronous submission awaiting confirmation.
+final class AcpQuestionPosition {
+  AcpQuestionPosition._(this._source, this._order, this.sentAt);
+
+  Object _source;
+  int _order;
+  bool _pending = false;
+  // On a discarded load the original timeline still owns a reserved slot.
+  // Weak keys avoid retaining past builders or snapshots.
+  final _priorOrders = Expando<int>();
+
+  /// Local send time, independent of when the receipt arrives.
+  final DateTime sentAt;
+}
+
 /// Incrementally builds an [AcpTimeline] from streamed ACP session updates.
 ///
 /// The builder groups user/agent/thought content chunks by message identifier
@@ -1851,6 +1882,7 @@ class AcpTimelineBuilder {
   int _nextOrder = 0;
   // Avoid scanning the history for local answers during ordinary replays.
   int _lastResponseOrder = -1;
+  int _lastSubmittedReplyOrder = -1;
   int _nextActivityUpdateSequence = 0;
   int _legacyPlanUpdateSequence = 0;
   final _openMessages = <String?, ({int index, int order, bool plain})>{};
@@ -1971,6 +2003,34 @@ class AcpTimelineBuilder {
     return messageId;
   }
 
+  /// Location of a write queued while the worker builds this history.
+  int get nextHistoryOrder => _nextOrder;
+
+  /// A pre-load receipt stays with its original builder until direct
+  /// replay has supplied the earlier messages.
+  bool ownsQuestionPosition(AcpQuestionPosition position) =>
+      identical(position._source, _source);
+
+  /// Capture the insertion point without changing the transcript on refusal.
+  AcpQuestionPosition prepareQuestionReply() =>
+      AcpQuestionPosition._(_source, _nextOrder, _clock());
+
+  /// A synchronous write succeeded. Keep subsequent root output separate
+  /// even if the provider reuses a message ID before the receipt arrives.
+  /// There is no visible entry until [appendQuestionResponse] confirms it.
+  void markQuestionSent(
+    AcpQuestionPosition position, {
+    AcpQuestionHistory? history,
+  }) {
+    if (!identical(position._source, _source) ||
+        position._order != _nextOrder) {
+      return;
+    }
+    position._pending = true;
+    history?._track(position);
+    _lastSubmittedReplyOrder = _nextOrder++;
+  }
+
   /// Records a delivered reply between the agent's preceding and following
   /// output. The prompt queue and the current turn are unaffected.
   void appendQuestionResponse(
@@ -1979,8 +2039,16 @@ class AcpTimelineBuilder {
     String? toolCallId,
     String? parentToolCallId,
     DateTime? sentAt,
+    AcpQuestionPosition? position,
+    AcpQuestionHistory? history,
+    AcpQuestionResponseEntry? retainedFrom,
+    int? beforeOrder,
   }) {
     if (answers.isEmpty) return;
+    if (position != null) {
+      if (!position._pending || !identical(position._source, _source)) return;
+      position._pending = false;
+    }
     // A legacy subagent shares the root session. The agent can name its
     // parent on the initial tool call and omit it on the question itself.
     var parent = parentToolCallId;
@@ -1989,24 +2057,52 @@ class AcpTimelineBuilder {
     } else if (_toolCallIndex[toolCallId] case final index?) {
       parent ??= (_entries[index] as AcpToolCallEntry).parentToolCallId;
     }
+    final delivery = retainedFrom == null
+        ? position
+        : history?._confirmed[retainedFrom];
+    final reserved =
+        position?._order ??
+        (delivery is AcpQuestionPosition
+            ? delivery._priorOrders[_source]
+            : null);
     final entry = AcpQuestionResponseEntry(
-      order: _nextOrder++,
+      order:
+          reserved ??
+          (beforeOrder != null && history != null
+              ? _reserveReplayOrder(beforeOrder, history)
+              : _nextOrder++),
       answers: answers,
       toolCallId: toolCallId,
       parentToolCallId: parent,
-      sentAt: sentAt ?? _clock(),
+      sentAt: position?.sentAt ?? sentAt ?? _clock(),
     );
     final bytes = approximateTimelineEntryBytes(entry);
     if (bytes > _limits.maxEntryBytes) {
       _overflowed = true;
       return;
     }
-    _entries.add(entry);
+    if (history != null) {
+      // A load that is discarded returns to the existing history. Match by
+      // delivery identity, never question text, timestamps or reusable IDs.
+      history._confirmed[entry] = delivery ?? Object();
+    }
+    if ((reserved != null || beforeOrder != null) &&
+        _entries.isNotEmpty &&
+        _entries.last.order > entry.order) {
+      final index = _entries.lastIndexWhere(
+        (prior) => prior.order < entry.order,
+      );
+      _entries.insert(index + 1, entry);
+      _rebuildIndexes();
+    } else {
+      _entries.add(entry);
+    }
     _totalBytes += bytes;
-    _lastResponseOrder = entry.order;
+    _lastResponseOrder = math.max(_lastResponseOrder, entry.order);
     if (_openMessages[childSessionId] case final open?
-        when (_entries[open.index] as AcpMessageEntry).parentToolCallId ==
-            parent) {
+        when open.order < entry.order &&
+            (_entries[open.index] as AcpMessageEntry).parentToolCallId ==
+                parent) {
       _openMessages.remove(childSessionId);
     }
     _enforceLimits();
@@ -3046,18 +3142,225 @@ class AcpTimelineBuilder {
     legacyPlanUpdateSequence: _legacyPlanUpdateSequence,
   );
 
-  /// Keeps replies sent during a load whose replay we did not adopt.
-  void retainQuestionResponsesFrom(AcpTimelineBuilder loading) {
+  // Replay can merge several live messages into one. Find the next
+  // unambiguous provider message, which may follow several submissions.
+  int? _followingReplayOrder(
+    AcpTimelineBuilder original,
+    AcpQuestionHistory history,
+    Object delivery, {
+    required int minimum,
+    required Set<int> skipped,
+  }) {
+    final index = original._entries.indexWhere(
+      (entry) =>
+          entry is AcpQuestionResponseEntry &&
+          identical(history._confirmed[entry], delivery),
+    );
+    final priorOrder = delivery is AcpQuestionPosition
+        ? delivery._priorOrders[original._source]
+        : null;
+    if (index < 0 && priorOrder == null) return null;
+    for (final after
+        in original._entries.skip(index + 1).whereType<AcpMessageEntry>()) {
+      if (after.isLocalPrompt ||
+          skipped.contains(after.order) ||
+          index < 0 && after.order <= priorOrder!) {
+        continue;
+      }
+      bool matches(AcpMessageEntry entry) =>
+          entry.role == after.role &&
+          entry.parentToolCallId == after.parentToolCallId &&
+          entry.messageId == after.messageId &&
+          !entry.isLocalPrompt &&
+          (after.messageId != null ||
+              _contentBlocksEqual(entry.content, after.content));
+      AcpMessageEntry? unique(AcpTimelineBuilder builder) => builder._entries
+          .whereType<AcpMessageEntry>()
+          .where(matches)
+          .singleOrNull;
+      final order = unique(original) == null ? null : unique(this)?.order;
+      if (order != null && order >= minimum) return order;
+      // Don't rescan missing or ambiguous candidates for every answer.
+      skipped.add(after.order);
+    }
+    return null;
+  }
+
+  // Only used during adoption of an unpublished replacement transcript.
+  // Make a real slot now, even for an outstanding receipt. A tail order
+  // inserted earlier in the list would move unread cursors past the next
+  // message and lose the insertion point on another reload.
+  int _reserveReplayOrder(int before, AcpQuestionHistory history) {
+    int shift(int order) => order >= before ? order + 1 : order;
+    AcpMessageEntry move(AcpMessageEntry message) => AcpMessageEntry(
+      order: shift(message.order),
+      role: message.role,
+      messageId: message.messageId,
+      parentToolCallId: message.parentToolCallId,
+      queued: message.queued,
+      droppedSize: message.droppedSize,
+      startedAt: message.startedAt,
+      content: message.content,
+    );
+    for (var i = 0; i < _entries.length; i++) {
+      final entry = _entries[i];
+      if (entry.order < before) continue;
+      final order = entry.order + 1;
+      switch (entry) {
+        case AcpMessageEntry():
+          _entries[i] = move(entry);
+        case AcpToolCallEntry():
+          _entries[i] = entry.withMcpUiAttachments(
+            entry.mcpUiAttachments,
+            order: order,
+          );
+        case AcpActivityRecord():
+          _entries[i] = AcpActivityRecord(
+            order: order,
+            kind: entry.kind,
+            id: entry.id,
+            scope: entry.scope,
+            fields: entry.fields,
+            body: move(entry.body),
+            contentRevision: entry.contentRevision,
+            updateSequence: entry.updateSequence,
+          );
+        case AcpModelChangeEntry():
+          _entries[i] = AcpModelChangeEntry(
+            order: order,
+            previousModelLabel: entry.previousModelLabel,
+            modelLabel: entry.modelLabel,
+            previousModelId: entry.previousModelId,
+            modelId: entry.modelId,
+            changedAt: entry.changedAt,
+          );
+        case AcpQuestionResponseEntry():
+          final shifted = AcpQuestionResponseEntry(
+            order: order,
+            answers: entry.answers,
+            sentAt: entry.sentAt,
+            toolCallId: entry.toolCallId,
+            parentToolCallId: entry.parentToolCallId,
+          );
+          history._confirmed[shifted] = history._confirmed[entry];
+          _entries[i] = shifted;
+      }
+    }
+    for (final ref in history._pending) {
+      final pending = ref.target;
+      if (pending != null &&
+          pending._pending &&
+          identical(pending._source, _source)) {
+        pending._order = shift(pending._order);
+      }
+    }
+    _openMessages.updateAll(
+      (_, open) =>
+          (index: open.index, order: shift(open.order), plain: open.plain),
+    );
+    if (_lastChunkOrder case final last?) {
+      _lastChunkOrder = shift(last);
+    }
+    if (_ambiguousReplayEcho case final echo?) {
+      _ambiguousReplayEcho = (
+        order: shift(echo.order),
+        target: shift(echo.target),
+      );
+    }
+    _lastResponseOrder = shift(_lastResponseOrder);
+    _lastSubmittedReplyOrder = shift(_lastSubmittedReplyOrder);
+    _reconciledThroughOrder = shift(_reconciledThroughOrder);
+    _turnStartOrder = shift(_turnStartOrder);
+    _nextOrder++;
+    return before;
+  }
+
+  /// Transfer only local answers and outstanding positions from the same
+  /// chat. Keep submission order even if confirmations arrive out of order.
+  /// A discarded load can return to a builder already holding some answers.
+  void retainQuestionResponsesFrom(
+    AcpTimelineBuilder previous, {
+    required AcpQuestionHistory history,
+    AcpTimelineBuilder? replaySource,
+    void Function(int order)? beforeReply,
+  }) {
+    if (identical(this, previous)) return;
+    final existing = {
+      for (final entry in _entries.whereType<AcpQuestionResponseEntry>())
+        ?history._confirmed[entry],
+    };
+    final positions =
+        history._pending
+            .map((ref) => ref.target)
+            .nonNulls
+            .where(
+              (position) =>
+                  position._pending &&
+                  identical(position._source, previous._source),
+            )
+            .toList()
+          ..sort((a, b) => a._order.compareTo(b._order));
+    final skipped = <int>{};
+    var minimum = 0;
+    int? boundary(Object delivery) {
+      if (replaySource == null) return null;
+      final before = _followingReplayOrder(
+        replaySource,
+        history,
+        delivery,
+        minimum: minimum,
+        skipped: skipped,
+      );
+      // Inserting a slot moves its following message up one order. Even
+      // reordered provider output must not reverse local submission order.
+      minimum = (before ?? _nextOrder) + 1;
+      return before;
+    }
+
+    var next = 0;
+    void transferBefore(int limit) {
+      while (next < positions.length && positions[next]._order < limit) {
+        final position = positions[next++];
+        beforeReply?.call(position._order);
+        position._priorOrders[previous._source] = position._order;
+        final reserved = position._priorOrders[_source];
+        final before = boundary(position);
+        final order =
+            reserved ??
+            (before == null
+                ? _nextOrder
+                : _reserveReplayOrder(before, history));
+        position
+          .._source = _source
+          .._order = order;
+        if (reserved == null && before == null) {
+          markQuestionSent(position);
+        } else {
+          // While the receipt is outstanding there is no visible response
+          // to prevent a continuation joining a pre-submission message.
+          _lastSubmittedReplyOrder = math.max(_lastSubmittedReplyOrder, order);
+        }
+      }
+    }
+
     for (final entry
-        in loading._entries.whereType<AcpQuestionResponseEntry>()) {
+        in previous._entries.whereType<AcpQuestionResponseEntry>()) {
+      transferBefore(entry.order);
+      final id = history._confirmed[entry];
+      if (id == null || !existing.add(id)) continue;
+      beforeReply?.call(entry.order);
       appendQuestionResponse(
         entry.answers,
+        history: history,
+        retainedFrom: entry,
+        beforeOrder: boundary(id),
         childSessionId: acpChildSessionId(entry.parentToolCallId),
         toolCallId: entry.toolCallId,
         parentToolCallId: entry.parentToolCallId,
         sentAt: entry.sentAt,
       );
     }
+    transferBefore(previous._nextOrder);
   }
 
   /// Carries unsent local prompts into a replacement history after a reload.
@@ -3159,6 +3462,9 @@ class AcpTimelineBuilder {
     if (tail != null) {
       final open = _entries[tail.index];
       if (open is AcpMessageEntry &&
+          (open.order > _lastSubmittedReplyOrder ||
+              open.parentToolCallId != null ||
+              role == AcpMessageRole.user) &&
           open.role == role &&
           open.messageId == messageId &&
           ((messageId != null &&
@@ -3210,7 +3516,12 @@ class AcpTimelineBuilder {
             (entry.parentToolCallId == parentToolCallId ||
                 (parentToolCallId == null &&
                     acpChildSessionId(entry.parentToolCallId) == null))) {
-          if (crossedLocalPrompt && entry.parentToolCallId == null) break;
+          if (entry.parentToolCallId == null &&
+              (crossedLocalPrompt ||
+                  entry.order < _lastSubmittedReplyOrder &&
+                      role != AcpMessageRole.user)) {
+            break;
+          }
           if (answered?.contains(entry.parentToolCallId) ?? false) {
             // The continuation still belongs to the same legacy subagent
             // when it omits its parent after the user's answer.

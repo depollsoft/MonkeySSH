@@ -5,6 +5,8 @@ import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../domain/models/host_notifications.dart';
+import '../domain/services/acp_lifecycle_service.dart';
+import '../domain/services/agent_notification_privacy.dart';
 import '../domain/services/auth_service.dart';
 import '../domain/services/host_notification_prefs_reader.dart';
 import '../domain/services/local_notification_service.dart';
@@ -43,6 +45,10 @@ String buildPushNotificationTerminalLocation(
     },
     if (target.bridgeId case final String bridgeId) ...<String, String>{
       acpAgentChatBridgeQueryKey: bridgeId,
+      if (target.requestSequence != null && target.acpSessionRef != null) ...{
+        acpReviewSequenceKey: '${target.requestSequence}',
+        acpAgentChatHostQueryKey: '${target.hostId}',
+      },
       if (target.acpSessionRef case final String sessionRef)
         acpAgentChatSessionRefQueryKey: sessionRef,
     },
@@ -82,7 +88,8 @@ String pushForegroundMessage(PushEventKind kind) => switch (kind) {
 bool pushFocusShowsTarget(PushPageFocus focus, PushNavigationTarget target) {
   if (target.kind == PushEventKind.test ||
       target.kind == PushEventKind.clear ||
-      focus.hostId != target.hostId) {
+      focus.hostId != target.hostId ||
+      !target.canViewOn(focus.connectionId, liveRoute: focus.route)) {
     return false;
   }
   // A chat covers its page's terminal, whose window the page still names.
@@ -138,7 +145,9 @@ bool pushClosedStateMatchesTarget(
 ) {
   if (target.kind == PushEventKind.test ||
       target.kind == PushEventKind.clear ||
-      target.hostId != state.hostId) {
+      target.hostId != state.hostId ||
+      (state.connectionId != null && !target.canViewOn(state.connectionId)) ||
+      !state.matchesRoute(target.route)) {
     return false;
   }
   if (state.maxTimestamp != null &&
@@ -159,10 +168,14 @@ bool pushClosedStateMatchesTarget(
 /// behind a local notification [payload] has been closed.
 bool pushClosedStateMatchesLocalNotification(
   MonkeyMuxSessionWindowState state,
-  String payload,
-) {
+  String payload, {
+  NotificationRoute? Function(String)? routeForRequest,
+}) {
   if (AcpNotificationPayload.decode(payload) case final chat?) {
     if (chat.hostId != state.hostId) return false;
+    if (chat.requestRef case final reference?) {
+      if (!state.matchesRoute(routeForRequest?.call(reference))) return false;
+    }
     if (state.closedBridgeIds.contains(chat.bridgeId)) return true;
     return chat.tmuxSessionName == state.sessionName &&
         chat.tmuxWindowId != null &&
@@ -231,6 +244,7 @@ class _PushNotificationBridgeState
   /// the message was awaiting decryption or preference reads.
   final _inFlightForeground = <List<MonkeyMuxSessionWindowState>>[];
   static const _maxClosedStates = 64;
+  AgentAlertPreferences? _privacy;
   bool _active = false;
   bool _foreground = true;
 
@@ -297,10 +311,22 @@ class _PushNotificationBridgeState
         .read(monkeyMuxSessionWindowStatesProvider)
         .listen(_handleWindowState);
     WidgetsBinding.instance.addPostFrameCallback((_) => _reportVisibility());
-    if (!ref.read(pushNotificationsAvailableProvider)) return;
-    _active = true;
-    // Builds the controller, which loads settings and starts host sync.
-    ref.read(pushNotificationControllerProvider);
+    // Local questions can outlive the app even on builds without FCM.
+    final privacy = ref.read(agentAlertOptionsProvider.notifier)
+      ..clearDelivered = _clearDeliveredQuestions;
+    _privacy = privacy;
+    // A locked startup must inspect remote alerts too, but local cleanup
+    // must never initialize push on a build without Firebase.
+    _active = ref.read(pushNotificationsAvailableProvider);
+    if (_active) ref.read(pushNotificationControllerProvider);
+    _authSubscription = ref.listenManual<AuthState>(authStateProvider, (
+      _,
+      next,
+    ) {
+      if (_active) _navigation.flush();
+      if (next == AuthState.locked) unawaited(_clearDeliveredQuestions(null));
+    }, fireImmediately: true);
+    if (!_active) return;
     final gateway = ref.read(pushMessagingGatewayProvider);
     _foregroundMessages = gateway.onMessage.listen(_handleForegroundMessage);
     _openedMessages = gateway.onMessageOpenedApp.listen(_handleOpenedMessage);
@@ -312,10 +338,6 @@ class _PushNotificationBridgeState
       (payload) => unawaited(_handleOpenedMessage(_localPushMessage(payload))),
     );
     unawaited(_handleLaunchPush(notifications));
-    _authSubscription = ref.listenManual<AuthState>(
-      authStateProvider,
-      (_, _) => _navigation.flush(),
-    );
   }
 
   @override
@@ -325,11 +347,14 @@ class _PushNotificationBridgeState
     _focus?.close();
     _router?.routerDelegate.removeListener(_reportVisibility);
     unawaited(_windowStates?.cancel());
+    if (_privacy?.clearDelivered == _clearDeliveredQuestions) {
+      _privacy?.clearDelivered = null;
+    }
+    _authSubscription?.close();
     if (_active) {
       unawaited(_foregroundMessages?.cancel());
       unawaited(_openedMessages?.cancel());
       unawaited(_localPushTaps?.cancel());
-      _authSubscription?.close();
     }
     super.dispose();
   }
@@ -474,7 +499,8 @@ class _PushNotificationBridgeState
       for (var i = _closedStates.length - 1; i >= 0; i--) {
         final existing = _closedStates[i];
         if (existing.hostId != state.hostId ||
-            existing.sessionName != state.sessionName) {
+            existing.sessionName != state.sessionName ||
+            !existing.matchesRoute(state.route)) {
           continue;
         }
         final remainingClosed = {
@@ -486,6 +512,8 @@ class _PushNotificationBridgeState
         } else {
           _closedStates[i] = MonkeyMuxSessionWindowState(
             hostId: existing.hostId,
+            connectionId: existing.connectionId,
+            route: existing.route,
             sessionName: existing.sessionName,
             closedWindowIds: remainingClosed,
             closedBridgeIds: existing.closedBridgeIds,
@@ -498,6 +526,8 @@ class _PushNotificationBridgeState
     _closedStates.add(
       MonkeyMuxSessionWindowState(
         hostId: state.hostId,
+        connectionId: state.connectionId,
+        route: state.route,
         sessionName: state.sessionName,
         closedWindowIds: state.closedWindowIds,
         closedBridgeIds: state.closedBridgeIds,
@@ -519,6 +549,47 @@ class _PushNotificationBridgeState
       arrivedDuringAwait.any(
         (state) => pushClosedStateMatchesTarget(state, target),
       );
+
+  // Settings need not have a focused terminal. Sweep while the device key
+  // is still available. Removal rechecks each exact delivered payload.
+  Future<void> _clearDeliveredQuestions(int? hostId) async {
+    if (!mounted) return;
+    final notifications = ref.read(localNotificationServiceProvider);
+    final controller = _active
+        ? ref.read(pushNotificationControllerProvider.notifier)
+        : null;
+    try {
+      final matches = <DeliveredNotification>[];
+      for (final item in await notifications.deliveredNotifications()) {
+        if (!mounted) return;
+        final payload = item.pushPayload;
+        if (item.previewGroup case final group?) {
+          if (hostId == null ||
+              (controller != null &&
+                  await controller.previewBelongsToHost(group, hostId))) {
+            matches.add(item);
+          }
+        } else if (payload != null && controller != null) {
+          if (!await controller.carriesQuestionPreview(payload)) continue;
+          if (hostId != null) {
+            final target = await controller.resolve(_localPushMessage(payload));
+            if (target?.hostId != hostId) continue;
+          }
+          matches.add(item);
+        } else if (AcpNotificationPayload.decode(item.payload) case final local?
+            when local.kind == AcpNotificationKind.input &&
+                local.requestRef != null &&
+                (hostId == null || hostId == local.hostId)) {
+          await notifications.requireAcpReview(local);
+        }
+      }
+      if (mounted && matches.isNotEmpty) {
+        await notifications.removeDeliveredNotifications(matches);
+      }
+    } on Object {
+      // An unavailable notification center must not block revocation.
+    }
+  }
 
   void _startSweep() {
     _sweeping = true;
@@ -567,6 +638,9 @@ class _PushNotificationBridgeState
       // The user may have moved on while the pushes were opened.
       final focus = _viewedFocus();
       if (focus == null && closedStates.isEmpty) return;
+      final routeForRequest = ref.read(acpLifecycleServiceProvider.exists)
+          ? ref.read(acpLifecycleServiceProvider).routeForRequest
+          : null;
       final removable = [
         for (final notification in delivered)
           if (switch (notification) {
@@ -583,8 +657,11 @@ class _PushNotificationBridgeState
               (focus != null &&
                       pushFocusShowsLocalNotification(focus, payload)) ||
                   closedStates.any(
-                    (state) =>
-                        pushClosedStateMatchesLocalNotification(state, payload),
+                    (state) => pushClosedStateMatchesLocalNotification(
+                      state,
+                      payload,
+                      routeForRequest: routeForRequest,
+                    ),
                   ),
             _ => false,
           })
@@ -618,7 +695,10 @@ class _PushNotificationBridgeState
   ) {
     final focus = _viewedFocus();
     if (focus != null && target.kind != PushEventKind.test) {
-      if (focus.hostId != target.hostId) return false;
+      if (focus.hostId != target.hostId ||
+          !target.canViewOn(focus.connectionId, liveRoute: focus.route)) {
+        return false;
+      }
       if (target.bridgeId != null ||
           (focus.bridgeId != null && target.kind != PushEventKind.alert)) {
         final chat = pushNativeChat(focus.bridgeId, focus.acpSessionId);
@@ -692,6 +772,7 @@ class _PushNotificationBridgeState
           _handleWindowState(
             MonkeyMuxSessionWindowState(
               hostId: target.hostId,
+              route: target.route,
               sessionName: target.sessionName!,
               closedWindowIds: {target.windowId!},
               closedBridgeIds: {?target.bridgeId},

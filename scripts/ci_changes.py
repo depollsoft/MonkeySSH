@@ -97,6 +97,11 @@ MOBILE_PATHS = [
     '!remote/monkeymux/**/*_test.go',
     'remote/monkeymux/conpty/**',
     '!remote/monkeymux/README.md',
+    'packages/*/pubspec.yaml',
+    'packages/*/lib/**',
+    'packages/*/android/**',
+    '!packages/*/android/src/test/**',
+    'packages/*/ios/**',
     'third_party/**',
     '!third_party/**/test/**',
     '!third_party/**/android/src/test/**',
@@ -179,10 +184,16 @@ def classify(paths):
         # native toolchain; go-test and the monkeymux-assets build already
         # validate it. It still needs the Dart checks (run_check below) because
         # the blob is bundled as a Flutter asset.
+        # Native code in Flutter path plugins lives in packages/<name>/<platform>/.
+        # A plugin manifest can affect dependency resolution on every platform.
+        package_path = path.split('/', 2)
+        plugin = (package_path[2] if len(package_path) == 3 and package_path[0] == 'packages'
+                  else '')
         global_build = (
             path.startswith('.github/actions/apple-cache-')
             or path.startswith('.github/actions/flutter-setup/')
             or path.startswith('third_party/')
+            or plugin == 'pubspec.yaml'
             or (path.startswith('assets/')
                 and not path.startswith('assets/monkeymux/'))
             or path in {
@@ -197,7 +208,8 @@ def classify(paths):
         native = False
         for platform in PLATFORMS:
             platform_source = (
-                path.startswith(f'{platform}/') and '/fastlane/' not in path
+                (path.startswith(f'{platform}/') or plugin.startswith(f'{platform}/'))
+                and '/fastlane/' not in path
             ) or (platform == 'ios' and path in IOS_TEST_INPUTS) or (
                 platform == 'windows' and path == 'scripts/fetch_windows_firebase_sdk.py'
             )

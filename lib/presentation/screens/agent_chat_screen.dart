@@ -54,6 +54,7 @@ import '../../domain/models/terminal_theme.dart';
 import '../../domain/models/tmux_state.dart';
 import '../../domain/services/acp_attachment_service.dart';
 import '../../domain/services/acp_composer_draft_store.dart';
+import '../../domain/services/acp_lifecycle_service.dart';
 import '../../domain/services/acp_pending_draft_service.dart';
 import '../../domain/services/acp_session_manager.dart';
 import '../../domain/services/agent_management_service.dart';
@@ -62,6 +63,8 @@ import '../../domain/services/git_working_tree_service.dart';
 import '../../domain/services/host_agent_features_service.dart';
 import '../../domain/services/host_cli_launch_preferences_service.dart';
 import '../../domain/services/local_notification_service.dart';
+import '../../domain/services/push/push_event.dart'
+    show PushNavigationTarget, pushNativeChat;
 import '../../domain/services/settings_service.dart';
 import '../../domain/services/ssh_service.dart';
 import '../controllers/acp_chat_actions_controller.dart';
@@ -288,6 +291,7 @@ class AgentChatScreen extends ConsumerStatefulWidget {
     this.composerFocusController,
     this.embedded = false,
     this.connectionId,
+    this.foregroundReview,
     this.connectOnMount = true,
     this.preferredFontSize,
     this.preferredFontFamily,
@@ -307,6 +311,9 @@ class AgentChatScreen extends ConsumerStatefulWidget {
     this.suppressStatusBanner = false,
     super.key,
   });
+
+  /// A foreground push handled in-place by the owning terminal page.
+  final PushNavigationTarget? foregroundReview;
 
   /// Saved host identifier.
   final int hostId;
@@ -452,6 +459,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   List<ui.AcpTimelineEntry>? _mergedEntries;
   final _requestAnchor = GlobalKey();
   String? _selectedRequest;
+  ({String tap, AcpSessionKey owner, String? card})? _focusedNotification;
+  ({String tap, Object token})? _pendingReview;
   AcpThreadSearchFocus? _activityFocus;
   AcpSessionKey? _activitySession;
   int _activitySerial = 0;
@@ -647,6 +656,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   @override
   void didUpdateWidget(covariant AgentChatScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.foregroundReview != widget.foregroundReview) {
+      _pendingReview = null;
+    }
     if (!identical(oldWidget.chatActions, widget.chatActions)) {
       oldWidget.chatActions?.detach(this);
       _attachChatActions(widget.chatActions);
@@ -1860,6 +1872,10 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
           stableKey: 'write:${write.sessionId}:${write.requestKey}',
           owner: _childLabel(session, write.sessionId),
           fileName: _basename(write.path),
+          fullPath: write.path,
+          locationLine: write.sessionId == session.key.acpSessionId
+              ? parentLocationLine
+              : foreignLocationLine,
           contentBytes: write.contentByteLength,
           onApprove: () => manager.approveWrite(_key, write.requestKey),
           onReject: () => manager.rejectWrite(_key, write.requestKey),
@@ -2236,6 +2252,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       ref.watch(pushPageFocusProvider(pageKey).notifier).report((
         hostId: _key.hostId,
         connectionId: null,
+        route: null,
         sessionName: null,
         windowId: null,
         bridgeId: _key.bridgeId,
@@ -2618,6 +2635,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     _queuePreviewPublish(session, entries, activity);
     final toolTitles = _toolTitles(session);
     final prompts = _prompts(session, toolTitles, entries);
+    _focusNotification(session);
     final isMobile =
         Theme.of(context).platform == TargetPlatform.iOS ||
         Theme.of(context).platform == TargetPlatform.android;
@@ -2722,6 +2740,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                               prompts,
                               toolTitles,
                               gutter: gutter,
+                              availableHeight: constraints.maxHeight,
                             ),
                             // Search sits just above the composer, in thumb reach.
                             // In a short chat (a phone with its keyboard up) the
@@ -3959,6 +3978,83 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     return fallbackIndex;
   }
 
+  void _focusNotification(AcpSessionState session) {
+    final foreground = widget.foregroundReview;
+    final args = foreground == null
+        ? ModalRoute.settingsOf(context)?.arguments
+        : <String, String>{
+            acpAgentChatHostQueryKey: '${foreground.hostId}',
+            acpAgentChatBridgeQueryKey: foreground.bridgeId ?? '',
+            acpAgentChatSessionRefQueryKey: foreground.acpSessionRef ?? '',
+            acpReviewSequenceKey: '${foreground.requestSequence}',
+            'notificationTap': 'foreground-${foreground.requestSequence}',
+          };
+    if (args is! Map<String, String>) return;
+    final reference = args[acpNotificationRequestQueryKey];
+    final sequence = int.tryParse(args[acpReviewSequenceKey] ?? '');
+    if (reference == null && sequence == null) return;
+    final tap = args['notificationTap'] ?? reference ?? '$sequence';
+    if (_focusedNotification?.tap == tap) return;
+    final key = session.key;
+    if (args[acpAgentChatBridgeQueryKey] != key.bridgeId ||
+        (args[acpAgentChatHostQueryKey] ?? '${key.hostId}') !=
+            '${key.hostId}' ||
+        (args[acpAgentChatSessionQueryKey] ?? key.acpSessionId) !=
+            key.acpSessionId ||
+        (args[acpAgentChatProviderQueryKey] ?? key.providerId) !=
+            key.providerId ||
+        (args[acpAgentChatSessionRefQueryKey] != null &&
+            args[acpAgentChatSessionRefQueryKey] !=
+                pushNativeChat(key.bridgeId, key.acpSessionId)?.sessionRef)) {
+      return;
+    }
+    if (session.status != AcpConnectionStatus.ready || !session.attached) {
+      _pendingReview = null;
+      return;
+    }
+    final manager = ref.read(acpSessionManagerProvider);
+    // Pending requests may surface before the replay barrier finishes.
+    // Focus as soon as this exact sequence appears, even on a slow link.
+    if (_pendingReview?.tap == tap &&
+        (sequence == null || manager.reviewCard(key, sequence) == null)) {
+      return;
+    }
+    final token = Object();
+    _pendingReview = (tap: tap, token: token);
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      bool current() => _key == key && _pendingReview?.token == token;
+      if (!mounted || !current()) return;
+      String? lookup() => sequence != null
+          ? manager.reviewCard(key, sequence)
+          : ref
+                .read(acpLifecycleServiceProvider)
+                .takeNotificationCard(key, reference!);
+      var card = lookup();
+      if (card == null) {
+        final complete = await manager.waitForNotificationReplay(key, sequence);
+        if (!mounted || !current()) return;
+        if (!complete) {
+          _pendingReview = null;
+          return;
+        }
+        card = lookup();
+      }
+      _pendingReview = null;
+      _focusedNotification = (tap: tap, owner: key, card: card);
+      if (card != null) {
+        _selectActivity(AcpActivityRequestTarget(card));
+        return;
+      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'This request is no longer available. Showing the current session.',
+          ),
+        ),
+      );
+    });
+  }
+
   void _selectActivity(AcpActivityTarget target) {
     if (!mounted) return;
     switch (target) {
@@ -4042,33 +4138,51 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     List<AcpPermissionPrompt> prompts,
     Map<String, String> toolTitles, {
     required double gutter,
-  }) => Padding(
-    padding: EdgeInsets.symmetric(
-      horizontal: gutter + kAcpMessageThreadPadding.left,
-    ),
-    child: ConstrainedBox(
-      constraints: BoxConstraints(
-        maxHeight: MediaQuery.sizeOf(context).height * 0.34,
+    required double availableHeight,
+  }) {
+    // A subsequent activity selection, a different session or a withdrawn
+    // request must not inherit the notification's expanded review.
+    final focus = _focusedNotification;
+    final reviewKey =
+        focus?.owner == session.key && focus?.card == _selectedRequest
+        ? focus?.card
+        : null;
+    final reviewing =
+        reviewKey != null &&
+        prompts.any((prompt) => prompt.stableKey == reviewKey);
+    return Padding(
+      padding: EdgeInsets.symmetric(
+        horizontal: gutter + kAcpMessageThreadPadding.left,
       ),
-      child: SingleChildScrollView(
-        // The gaps between and under the cards stay open to the transcript
-        // behind them. Each card takes the hits inside it.
-        hitTestBehavior: HitTestBehavior.deferToChild,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            _elicitationSurface(session, toolTitles),
-            AcpPermissionSurface(
-              prompts: prompts,
-              onMenuOpened: (menu) => _permissionMenu = menu,
-              anchorKey: _activityRequestKey,
-            ),
-          ],
+      child: ConstrainedBox(
+        // An unlocked review includes the full target. Leave room for stacked
+        // choices at large text sizes, using the space above the keyboard.
+        constraints: BoxConstraints(
+          maxHeight: reviewing
+              ? availableHeight * .62
+              : MediaQuery.sizeOf(context).height * .34,
+        ),
+        child: SingleChildScrollView(
+          // The gaps between and under the cards stay open to the transcript
+          // behind them. Each card takes the hits inside it.
+          hitTestBehavior: HitTestBehavior.deferToChild,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _elicitationSurface(session, toolTitles),
+              AcpPermissionSurface(
+                prompts: prompts,
+                reviewKey: reviewKey,
+                onMenuOpened: (menu) => _permissionMenu = menu,
+                anchorKey: _activityRequestKey,
+              ),
+            ],
+          ),
         ),
       ),
-    ),
-  );
+    );
+  }
 
   Widget _buildSessionStatusBanner(
     AcpSessionState session, {

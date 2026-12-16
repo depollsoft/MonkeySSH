@@ -13,6 +13,7 @@ import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/host_notifications.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/services/acp_lifecycle_service.dart';
+import 'package:monkeyssh/domain/services/acp_notification_buttons.dart';
 import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
@@ -43,12 +44,15 @@ class _RecordingAcpNotificationService extends LocalNotificationService {
       >[];
 
   @override
-  Future<void> showAcpNotification({
+  Future<bool> showAcpNotification({
     required int notificationId,
     required String title,
     required String body,
     required AcpNotificationPayload payload,
     String? subtitle,
+    AcpNotificationButtons? buttons,
+    String? preview,
+    Future<bool> Function()? canPreview,
   }) async {
     calls.add((
       id: notificationId,
@@ -57,6 +61,7 @@ class _RecordingAcpNotificationService extends LocalNotificationService {
       body: body,
       payload: payload,
     ));
+    return true;
   }
 }
 
@@ -393,55 +398,52 @@ void registerDomainServicesAcpLifecycleServiceTests() {
       },
     );
 
-    test(
-      'background alerts name the host and session in the subtitle',
-      () async {
-        final key = fakeAcpKey();
-        final initial = fakeAcpSession(key: key, title: 'Fix login bug');
-        final fakeManager = FakeAcpSessionManager(sessions: [initial]);
-        final notifications = _RecordingAcpNotificationService();
-        final testLifecycle = AcpLifecycleService(
-          sessionManager: fakeManager,
-          hasActiveSshSession: (_) => true,
-          notificationService: notifications,
-          resolveHostLabel: (hostId) async =>
-              hostId == key.hostId ? 'devbox' : null,
-          diagnostics: const NoopDiagnosticsLogger(),
-        )..start();
-        addTearDown(testLifecycle.dispose);
-        addTearDown(fakeManager.dispose);
-        addTearDown(notifications.dispose);
+    test('write requests omit host, session and path', () async {
+      final key = fakeAcpKey();
+      final initial = fakeAcpSession(key: key, title: 'Fix login bug');
+      final fakeManager = FakeAcpSessionManager(sessions: [initial]);
+      final notifications = _RecordingAcpNotificationService();
+      final testLifecycle = AcpLifecycleService(
+        sessionManager: fakeManager,
+        hasActiveSshSession: (_) => true,
+        notificationService: notifications,
+        resolveHostLabel: (hostId) async =>
+            hostId == key.hostId ? 'devbox' : null,
+        diagnostics: const NoopDiagnosticsLogger(),
+      )..start();
+      addTearDown(testLifecycle.dispose);
+      addTearDown(fakeManager.dispose);
+      addTearDown(notifications.dispose);
 
-        await _pump();
-        await testLifecycle.handleBackground();
-        fakeManager.emit(
-          AcpSessionManagerState(
-            sessions: [
-              initial.copyWith(
-                pendingWrites: [
-                  AcpPendingWrite(
-                    requestKey: 's:write-1',
-                    sessionId: key.acpSessionId,
-                    path: '/private/path-never-notified',
-                    contentByteLength: 7,
-                    requestedAt: DateTime(2026),
-                  ),
-                ],
-              ),
-            ],
-          ),
-        );
-        await _pump();
+      await _pump();
+      await testLifecycle.handleBackground();
+      fakeManager.emit(
+        AcpSessionManagerState(
+          sessions: [
+            initial.copyWith(
+              pendingWrites: [
+                AcpPendingWrite(
+                  requestKey: 's:write-1',
+                  sessionId: key.acpSessionId,
+                  path: '/private/path-never-notified',
+                  contentByteLength: 7,
+                  requestedAt: DateTime(2026),
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+      await _pump();
 
-        expect(notifications.calls, hasLength(1));
-        final call = notifications.calls.single;
-        expect(call.title, 'Copilot CLI needs write approval');
-        expect(call.subtitle, 'devbox · Fix login bug');
-        expect(call.body, 'Open the app to review and respond.');
-        // The working directory and write path never reach the notification.
-        expect(call.subtitle, isNot(contains('/')));
-      },
-    );
+      expect(notifications.calls, hasLength(1));
+      final call = notifications.calls.single;
+      expect(call.title, 'Copilot CLI needs write approval');
+      expect(call.subtitle, isNull);
+      expect(call.body, 'Open the app to review and respond.');
+      // The working directory and write path never reach the notification.
+      expect(call.body, isNot(contains('/')));
+    });
 
     test(
       'a host whose "agent needs you" is off raises no approval alert',
@@ -558,12 +560,12 @@ void registerDomainServicesAcpLifecycleServiceTests() {
         final initial = fakeAcpSession(key: key);
         final fakeManager = FakeAcpSessionManager(sessions: [initial]);
         final notifications = _RecordingAcpNotificationService();
-        final hostLookup = Completer<String?>();
+        final prefsLookup = Completer<HostNotificationPrefs>();
         final testLifecycle = AcpLifecycleService(
           sessionManager: fakeManager,
           hasActiveSshSession: (_) => true,
           notificationService: notifications,
-          resolveHostLabel: (_) => hostLookup.future,
+          resolveNotificationPrefs: (_) => prefsLookup.future,
           diagnostics: const NoopDiagnosticsLogger(),
         )..start();
         addTearDown(testLifecycle.dispose);
@@ -592,9 +594,9 @@ void registerDomainServicesAcpLifecycleServiceTests() {
         await _pump();
         expect(notifications.calls, isEmpty);
 
-        // The user opens the app while the label is still resolving.
+        // The user opens the app while the preference read is pending.
         await testLifecycle.handleForeground();
-        hostLookup.complete('devbox');
+        prefsLookup.complete(const HostNotificationPrefs());
         await _pump();
 
         expect(notifications.calls, isEmpty);
@@ -608,19 +610,28 @@ void registerDomainServicesAcpLifecycleServiceTests() {
         final initial = fakeAcpSession(key: key);
         final fakeManager = FakeAcpSessionManager(sessions: [initial]);
         final notifications = _RecordingAcpNotificationService();
-        final hostLookup = Completer<String?>();
+        final prefsLookup = Completer<HostNotificationPrefs>();
         final windowStates =
             StreamController<MonkeyMuxSessionWindowState>.broadcast();
-        ({String sessionName, String windowId})? muxWindow = (
+        final initialWindow = (
           sessionName: 'main',
           windowId: '@3',
+          route: NotificationRoute(const [
+            (
+              hostname: 'demo.example',
+              port: 22,
+              username: 'dev',
+              jumpHostId: null,
+            ),
+          ]),
         );
+        var cached = true;
         final testLifecycle = AcpLifecycleService(
           sessionManager: fakeManager,
           hasActiveSshSession: (_) => true,
           notificationService: notifications,
-          resolveHostLabel: (_) => hostLookup.future,
-          resolveMuxWindow: (_, _) => muxWindow,
+          resolveNotificationPrefs: (_) => prefsLookup.future,
+          resolveMuxWindow: (_, _) => cached ? initialWindow : null,
           windowStates: windowStates.stream,
           diagnostics: const NoopDiagnosticsLogger(),
         )..start();
@@ -651,8 +662,8 @@ void registerDomainServicesAcpLifecycleServiceTests() {
         await _pump();
         expect(notifications.calls, isEmpty);
 
-        // The window closes and leaves the cache while the host lookup runs.
-        muxWindow = null;
+        // The window closes and leaves the cache while the preference read is pending.
+        cached = false;
         windowStates.add(
           MonkeyMuxSessionWindowState(
             hostId: key.hostId,
@@ -661,7 +672,7 @@ void registerDomainServicesAcpLifecycleServiceTests() {
             closedBridgeIds: {key.bridgeId},
           ),
         );
-        hostLookup.complete('devbox');
+        prefsLookup.complete(const HostNotificationPrefs());
         await _pump();
 
         expect(notifications.calls, isEmpty);

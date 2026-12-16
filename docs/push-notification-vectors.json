@@ -1,4 +1,654 @@
 {
+  "questionCases": {
+    "claude": {
+      "form": {
+        "mode": "form",
+        "message": "Which store?",
+        "requestedSchema": {
+          "type": "object",
+          "properties": {
+            "question_0": {
+              "type": "string",
+              "title": "Sessions",
+              "oneOf": [
+                {
+                  "const": "Redis",
+                  "title": "Redis"
+                },
+                {
+                  "const": "Postgres",
+                  "title": "Postgres"
+                }
+              ]
+            },
+            "question_0_custom": {
+              "type": "string",
+              "title": "Other"
+            }
+          },
+          "required": []
+        }
+      },
+      "question": "Which store?",
+      "payload": "g-Br_2N-u3RM2LnPHFHQxlTQRx8mg6pPN7AQzM_5mwymdI6-Lk3U9PoRq8u1oNR4yJwzqMIZT-ta7L_cP9522ekz5T8Ws_gDKzy_Hng18j-BvLz8_7_jIdnDQ3xV_Rszuuv5cLN6zOtx-p0WsDvTq0q7MoybaExmhUWJl8JMBVpA01txWVT5L8aNaQ9PLHU2mcvcaMGfD8czKqdxIAvPYaH5rbnKpWLEuNxo1cjdNBxs3o1j4Pv_k8iDAqWv3pzJ1Xcr0dtrKd3D52s_9Ry0GafSne8EHJOv1M6F7ByNrXFOSLjoujdxSQRHy_gbXDhJCq611SuH3Fftv09ELwzlynMaD2qHbESOyNSUhDepFtjhfdKcVSza6voiyDgYTbovPz5YAuhpVPScyq13d-npKs9p7BK2XX7mSm50XZHNy_OkOsvNKHcEhehTdO_eRbSdo3mH1j66RSdlcJzgJbQn0ICGydk5TFU2yot5MgzdeOvY34M6sWjAFg2KisPpIEmV5v6If47qHMpLWlkWYACvFP8Pw2Ptydbz8WvTkw4Qo8cNIo9eO58tKZabRgT2JsmVRg"
+    },
+    "codex": {
+      "form": {
+        "mode": "form",
+        "message": "Codex needs your input to continue.",
+        "requestedSchema": {
+          "type": "object",
+          "properties": {
+            "migration": {
+              "type": "string",
+              "title": "How should I run the migration?",
+              "description": "Migration",
+              "oneOf": [
+                {
+                  "const": "Online",
+                  "title": "Online"
+                },
+                {
+                  "const": "None of the above",
+                  "title": "None of the above"
+                }
+              ]
+            },
+            "migration_note": {
+              "type": "string",
+              "title": "Additional answer or note",
+              "_meta": {
+                "codex": {
+                  "questionId": "migration",
+                  "role": "user_note"
+                }
+              }
+            }
+          },
+          "required": [
+            "migration"
+          ]
+        }
+      },
+      "question": "How should I run the migration?",
+      "payload": "UEVud8MlXhUAFxrpzXLx33Znolx-CldRrpFuRBLNTSAv2tJKpDZlHY8RG_kAvxu3BhO1EtmzcbtvT7N_oQBTd34ZvSRhC0CKcsqRAgrJrG7FYdSO0PiCBcbJUx9SCngyuXcUSJjGPw2Bz1ulyEJb0vQsyTkhRzVAjb6PBYusLmBOEkJJj_tp7VIGyNbK7TuQmKs0X2E1tqJLXOR5FJ6M8mn46GkgYdb8wjqHC3qvW3TJnKkl-Njdgpuva8Yn-tLo_CCFoyR4w--ikWcoQpHH8jbl8LOQ6c9IbLe-qPKO6QNzmTlgiuJzuAW8D5I7plyC56HlYEqlF6CcS--Cbp0abIljhDWe0lJ--fo0pYK_JgqXxBc1nrQM6lp8mT00qcr73js5hc-VSuckEIfIQ-cU8M9PI8RZCnA-6pERwexe47Espi26BEiGFZc5jJ46qdSB1DP5fYlLkilIqB_SZbalfrpT_FVfMijCsUya2jYbY2SC0OF7rkdvON7m_ODhJvdwduK4ug1JahppUY6S7a3HIRIQq9vLDDnE5Y_N-LlsC90pP9XYfTjA6NEzZi1DhQUk4WRnx50V8WRAtZado_MAkomLzJU"
+    },
+    "environment": {
+      "form": {
+        "mode": "form",
+        "message": "Which environment should I deploy to?",
+        "requestedSchema": {
+          "type": "object",
+          "properties": {
+            "env": {
+              "type": "string",
+              "title": "Environment",
+              "description": "staging or prod"
+            }
+          },
+          "required": [
+            "env"
+          ]
+        }
+      },
+      "question": "Which environment should I deploy to?",
+      "payload": "BTGcvu4YnrPd2vvS6KH2DLFKCVkg7LLGsYbHCnMCqxuNcXu6e8DyeLxUvCQFB8BKbti3xPnB3olebuw7TNNCxi-1-Kb8ffEHGc7gayLRVQ3uX1jpKInTNLDPCNPX7kshS7akKNoK3LJopgqAMab--Z_tp8fDxtZJcF4T3uI77BCaQxXHYHvDHOVFTHuh89M6H0hE9P7vHjIJQQCrICBprzrNOTqHfVsWYGyUjB4BnPumvVKfKmivfl34twqPt_ZS0skcNdd1BMajPguH7t_POTVa_zlxB_9S_08jL5kpZnrdmu4dUcbEnhTYmtyYLpl70CwOd4xMfRhGBj-3_iyHO_O2SFhuyWG8IFfL6_qAEjVB6x8uKyng2DxU_k3vz8F-ntk72CGE_ECzY3zcNelJFce-_A0QhEnj9npvzkQdzWm3vQBgufWV6KhvVU2_thmydcmxYV4e8kZsEpfJz5LuTh9HX_1ZMqAKjMFyNJGhYvRyU4vHbkUPlDZbx4LQb7a49LLjap-C38YmmP3rI8RJSrHQejtwMwSR67PoO0Sgc87vhwLlu4tikpgsaFohjxceB2HyA91qdBVl0M4r46XR5Zp0UOOccbQ9Y-s"
+    },
+    "spanish": {
+      "form": {
+        "mode": "form",
+        "message": "¿Qué rama prefieres?",
+        "requestedSchema": {
+          "type": "object",
+          "properties": {
+            "answer": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "answer"
+          ]
+        }
+      },
+      "question": "¿Qué rama prefieres?",
+      "payload": "hnO50RG21XgQg8nuWJMbCmhxMWCrFCqvWtECdEDtEHjPOui8nvOitC7k03bcVjMUt2fZ50l6bASBwBgFQvQElcF0KDlGGs54-HqIkvy6lfe1rttaX30K9_MbdCMtOIr8HikTZ8ZbYZYY-jQen_vKvSuuvByTQg4y27YJN2RjYh2It-Q-hSaqNAdtWfdtxn6SxDbTS1kdQAgEQ6XXKpDiGPyWEEwm0tYHo5B8G21P4FRBgpi2pBz2BV5ejWOfSN8at8D_KFtNPMtcA4swuV1JveXfxqjQO7EolmvitOxYbSMjkB2_cBvpSWXdZZ-OWEx4uIdcBAJtz1NDPjd5TcNWZXZ07bxo_SgSYe0cCCprBzhgc0dt8108nD7FEizM8ZthFQv-fr7MCplgiDljLXgzRXZ4_kBE4MI6aFy74eXQLLMF9-XPnWj2mLUVWFaRTTiOW2FP9ouq978uv1BmLU0iORug4RT1HnR75lqoQdVK2PTpK3-S9cUoqkl0vfVkxEdYwjYlYy0u2Q5KmiDxCTMoe3E_S2uI4Jyvix-IoQfQAZu5mnFCiPx4ZG2SGVROmToCerLwqISd8MWQ2ls",
+      "reply": false
+    },
+    "japanese": {
+      "form": {
+        "mode": "form",
+        "message": "どのブランチを使いますか？",
+        "requestedSchema": {
+          "type": "object",
+          "properties": {
+            "answer": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "answer"
+          ]
+        }
+      },
+      "question": "どのブランチを使いますか？",
+      "payload": "UKtMWk5rmuIZ4OzRy4XjIp9xXDuNZM27GL3YxvTLYgub0T7ECBm7REN8UKz_n7JWgn9yq6qqapJWGRyZIvQp0-pHAyhtogu9vZ4eK-MnqEn5UrUh74A7nlXLsf4ngZKkhhVVfIXDfqSBE00RD7JGvZN9NnFGPK66sLhyCErenx3C9H9y4kxSolpZh5M79TlAzZ-zo-FDCz1Asqwap19hib-3B0YDvZ1d0czkJewuHSLC29evxVwIYM4-TPqZQq_SwKdJ1CvxKBte6mVgHMJibX1E6SaVm1tDmBpZOOa14ygXh1nHlyQVsRsONb46cJgRQ0QuXJA3SHUTD6Ge0hiAAfBFhHHq1DUDy_JRsPSYntGk32IklrneHPN2gfyFj3Wmfw5tTnUunT6TVkd-bGebNS6ZBbREC1pWR12_NOqYeOvcGZ5bGG0M_I8Rz2zMhEK8MX2Sfxgh5YInvf-dSHYUIi0IRIkFTIkcMeWVJ9wl15_TolG-E8-fauYrIBkJusYxa_Z7zQPvX0ryGwNXzfxcNw6zBkxQuOU90FUJ1SZ1sWShBoKe89eZulWHVzmDZF2Q0aRqHlHMMJmUooaTOv8QH42RfRgNmH0eYUcGMw",
+      "reply": false
+    },
+    "choice": {
+      "form": {
+        "mode": "form",
+        "message": "Which theme should I use?",
+        "requestedSchema": {
+          "type": "object",
+          "properties": {
+            "theme": {
+              "type": "string",
+              "oneOf": [
+                {
+                  "const": "Blue",
+                  "title": "Blue"
+                },
+                {
+                  "const": "Green",
+                  "title": "Green"
+                }
+              ]
+            }
+          },
+          "required": [
+            "theme"
+          ]
+        }
+      },
+      "question": "Which theme should I use?",
+      "payload": "-hjLiWVHdUNAblU3MrKHEK8UjjyBM6NJfqqO1fXIcmV7DiOZxgVKS71W55CmovHZvggHbdv7iliwsjSRobsIDwuOp6Xi9le7XCArFMCbS5KL2jW_EkzJY5MPnbQ1y_YJcsAh79sIS0164_nrnSjbaDlbL2_n8gi_bseICjbPE_tJ_YLECydu5PzVCLdCtsrxC1krMo3S-EmuI-BTIBTfFJujQEIWnA9sxHoX0b7vtDeymZtDZDcMnMJ4LnG07G7Qwe1LO3LqkkyEtJQWHdz_xtjXF14Y7bZ4gtREnNUZKKIS9cyJ9yTDjU0gNQCzuXZyx09hRwXHaM4RevkETd-HH5_e50umi6Y-cudYKroll6gfkrEdl93XmO_xG7gwZ_wagfGLg0OM28vZjNUy-XZniIPgMnOi26fI89cvi5C4BKurwCnHavWyO52STKJJaCWAIc7tt2yvw2wdCJJCGtIBHSELnajaERdIwVd1B03kq279qwfG1xLJIGLrEgnIIWFJ29KfqcmE95uoZyPHR1sx4qWvHpif0jIbcM0God2uJRHMw043TXfSbCsVQhiuyV4hUNBa1TDKK1WVc7yHwjs"
+    },
+    "release": {
+      "form": {
+        "mode": "form",
+        "message": "Where should the Aurora release notes appear",
+        "requestedSchema": {
+          "type": "object",
+          "properties": {
+            "releaseNotesTarget": {
+              "type": "string",
+              "title": "Publication location",
+              "description": "Pick the section people will see first."
+            }
+          },
+          "required": [
+            "releaseNotesTarget"
+          ],
+          "title": "Release notes",
+          "description": "Choose one destination.",
+          "additionalProperties": false
+        }
+      },
+      "question": "Where should the Aurora release notes appear",
+      "reply": false,
+      "payload": "UO2DrgXaOiepV2f3yzzHhK8spOuVmHAnSdlP-4_LfiabcOLMXDkFT89VNXnKi8idfQ1CgjLFSSxbLfv-mSStfRHz-yPDVaM9zexLWVQeg0GN2eZh5EPnWol7Sq3Kn5mb6W2g6PVJ1VTjBYyuI3YVCjqtUVD4hSSBLHmVKaBbWl5forpLJ4cNy_J-yEbN3nMAB7yRlof8WTupl-iabDzDMOmTmEi_11c8KAkGti9CxRyxcPvny-CViAlGXYa1DkJxPMjGP5tHm04PIoaExBZrssbZFan85v4521-iuIYRv8eDTstwOQ3D1k6Pv1kQRDM4TnJExAzeQs0Bn5TUBIyCzSEMu9DZXtzDp5-OT8v-_XAYJq4Pma7slMAb67hpyWHMvsgfgTg84R92_DAg6qOVQJGoVIeJh9g3q6DFOJssMbgzWm7EwiTIUqo0gpZ3sKr0AXL8ZtaaKWprlrAfFVAots0eNvcmjWsOjHxquz4sGF0ImEHg-PvK2j5G1fHG_YsQiDc_xBZNkDBUsDQyJnVGjS46mbkccbLQTG28fdi7RtSvnvnl3TY_CKrtLUcMMzTmdVI5CHoyWOIJqT7wyEK_3F85Fhi3TPD827JOB5OxU4gi"
+    },
+    "korean": {
+      "form": {
+        "mode": "form",
+        "message": "첫 화면에 어떤 문구를 넣을까요",
+        "requestedSchema": {
+          "type": "object",
+          "properties": {
+            "시작문구": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 80
+            }
+          },
+          "required": [
+            "시작문구"
+          ]
+        }
+      },
+      "question": "첫 화면에 어떤 문구를 넣을까요",
+      "reply": true,
+      "payload": "4gWXGe42pnkc7VllBmRlvqLs2MZo02IV0CVEvNkASCSOaeawxAQPmETDlIaHsJCEC6RkJppfGSDjKeyC9Wb5e1uUafow4lpD2HF36z1oPOse9LVyKeFJ7sdecRuerdV8n38JP7H0M6lEb_y5MSnXUWLR7vzJvGHkAH1YfuJA_HZWEyFOPHRhYui73PkWIVfftD7hMOQoXBq2I4wDsLmqyJz51Rs1c2aAHkdHKKIC8XE4waAP-t4cX58kMPc9CyyKNGx8dxk7PscvoE2Ab8s2xNB46AO8JTkcuJglbcm1aCAt-aEPcKBZb_rZTRfu0M5oY8BFOEWlYeVT0DrvEVqNpAnBXCZgtJFfhgfw0t_MP5e8S1RHEgoOZd1ZwIaUXFpfC8KOAFGENUsAua3E7cT9Uk00aS7umE9zWfoH84q2dPTe8Rox5P8UmBEPm_0oSiKn5ZMoggDki7zKE4uGwKw2PclLOJBZ4-Ao-ibhRNGb87dQT7jHvuILUIljkbA5hsTlGXQyXF7qc6ef6OSn905O7lyu6lDP3iZl9qvAa1WIUpixvtdMcs5Helsj5CQBuctSi689ArJye0k_rcW2IppjsKF5LvcqwVNkBtyi533t7HQ"
+    },
+    "hindi": {
+      "form": {
+        "mode": "form",
+        "message": "रिपोर्ट का शीर्षक क्या रखें",
+        "requestedSchema": {
+          "type": "object",
+          "properties": {
+            "report-title": {
+              "type": "string",
+              "title": "शीर्षक",
+              "description": "रिपोर्ट का छोटा शीर्षक दें।"
+            }
+          },
+          "required": [
+            "report-title"
+          ]
+        }
+      },
+      "question": "रिपोर्ट का शीर्षक क्या रखें",
+      "reply": false,
+      "payload": "bKRTlbeuvZKOuPge15rqDmtI96urJKxrkXbPeBAhfB6X2fA9tueqyZHZ89965hMg5oVqp1YBwEjQ784CgSCOFA6vgbtxNQ6pEU1OOcmqLTz5cWrFvC_CJBiHojwf6ODcQaIm-B7_S04Djiu7izZlk-aq_DvCa-YTXxJfH8Kwvwt1ym_pYGmQqEiysEUwQivraWJ8x2nmVqokngy_TxiKEN4tIZ_ZFhBxSf2GTf_KhYNqDyfndalB00fDKm0BuKTpF7iwBAThtZ3AgCtUxLU5MHLWZ7EYR6jYClJEm4yA_GwUNT7uCQJ83IWbQvUU0SbFfTqkSucuETaFC78DDKR_kqE5DTnsLdm8BfG15f988dQIKnwxLb1ohVrGbzDaK9dHFUt2rKI7RZd9ozE7hPgj-Yan1raObaGm0oTkbO2T8pi3CJ0ggEBRjwf3OMg1bulTv06WRJ0Vg29RiHWSd7SbiikkpOvu4Jg0nAce1CNQb7Qzrl1zUBjuBWmGQ00qGP98mf7AUMip1Zdxh7z_mfBmBmPVJPSOzvgxByZMWi21WSKtqD0-BXEq8XaVU_J_oGKd1xm6ntH47pAMTZErl8mrlGzO2jDV_kT-rxw7yM70-WU3FaWEM4Eqcp0q4fg4MpkCCAhrqJhq2t1dRAykVJI"
+    },
+    "arabic": {
+      "form": {
+        "mode": "form",
+        "message": "ما اللون المناسب للواجهة الجديدة؟",
+        "requestedSchema": {
+          "type": "object",
+          "properties": {
+            "واجهة_رئيسية": {
+              "type": "string",
+              "oneOf": [
+                {
+                  "const": "sky",
+                  "title": "سماوي",
+                  "description": "لون فاتح"
+                },
+                {
+                  "const": "sea",
+                  "title": "أزرق"
+                }
+              ]
+            }
+          },
+          "required": [
+            "واجهة_رئيسية"
+          ]
+        }
+      },
+      "question": "ما اللون المناسب للواجهة الجديدة؟",
+      "reply": false,
+      "payload": "JIlj1GQdujlgsHruoGF-l7dJwad46aU-eciF5tQR_VBBBPkXwVvbBg6wvPPmRwkshZ9W6ecCx0WuwncNEvfMr3x1x1_rfbanG7q8f0MEqTnLIH6cpHEiZTPnKDxNFgpK4wp1r8nlE1htsLPbXXB1QAZnVi_LXrV6Cjd7HnDTxffTAQ3Rn9Wd0Gh2U9yaUF2sBUwU3CV-9UZXUnje9IfdkQEH5nSDGyQE6vc85BUdUjC1AprvX9-7ClAXqvbtp21tPcgGUc-1cXA-avJ4g5RjjZ-5RXukciug5bdbWY9b2VWpidQ-1zBFaSt_NfJxOozBlCCDYelBUIyuXgaNxPPgyJNMXIHxVEoryhSFkaSMkxmmNmNKQoibdNBOJ9pKnUCTFsZ5ViIbcOcy1tMzZfCcXCK6ZpDi9gokt9o5cbRDKSkNhVNc7UC0waF_0FlUk6Yn0KsPBzn2p83wOQ8MjWD1NU-aBhK5cK8IFizjgpVmYS7ClenBzbIlGoEoJynAcpzpzQhpjiN2C0w5hT8UUE4xMD-5XAjTuRNoqXxqJ18-Ps3u6szDsdwbZPpnAgtnKaDFB776Gtc1f2h6E7wQuYsdk-gu3_ZDXF4wDWoJLvD5ffdCp6OYzotFHTkwNVddAaprwg7q"
+    },
+    "swedish": {
+      "form": {
+        "mode": "form",
+        "message": "Vilken rubrik passar bäst för startsidan",
+        "requestedSchema": {
+          "type": "object",
+          "properties": {
+            "heroHeadline": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "heroHeadline"
+          ]
+        }
+      },
+      "question": "Vilken rubrik passar bäst för startsidan",
+      "reply": true,
+      "payload": "bPteh5rx4_S5GoONpXXs90a76cYqr-aDe6TtkLfVaGgR_20xkL8wir3D1FOY9aAaPkbFkCT2kMR96t8_uVsuDoLIop22_1PY8422hVvzhtpQqqzgQgiVSdp5MdkcTLzUd3TX2jXYNQ_rKTtz5fSzUYt20TWrw_iaG2glfUU6pm1TPRr2oHBg7FzEpAmML85mAqQHiuMO-m6_-o7SjM0liZUH9LKQyWeCUEzbSAIPmOjjLamHj6WK_gTnYlL0VSgwcUntL-hci88f84QEsqNauWD9k5uCwSSlEuBxnXQ6pdRE2WctpX47Bs-NY0l4zN4x8Lkp3O7xcm-g72liA4CNznGO6fBEEs-PTQM__7bhTsNra4KApmdzs7IXnb63ixz5cFzk6-2C6HJ8PDS187rpF4bDE8HwxYq6-AyRytBQCzSFx1zqXQYUrxAgUft1CSS1UEDvoTnAnlLVsk8YDVgcnSLipeJosv_Zo1h9YOeuNv_06cOgfAxwBlGpfIGnDWOR_hGwXPJEBuwqgZ8je6M1fEa31ZR8DovCfMwHBYiRLOpMuXVeTySUxfs-RKv252AX5sn9t-68MSdR1J8ZkVMbrYDn3_OZuhSX7gwNiHysJg"
+    },
+    "optional": {
+      "form": {
+        "mode": "form",
+        "message": "Indica el tono de la introducción",
+        "requestedSchema": {
+          "type": "object",
+          "properties": {
+            "tone.choice": {
+              "type": "string",
+              "enum": [
+                "Formal",
+                "Cercano"
+              ]
+            }
+          }
+        }
+      },
+      "question": "Indica el tono de la introducción",
+      "reply": false,
+      "payload": "wza4Hs0pSWZXh8wUcOEZUuKf8s6ENiXJpAHs5_A0nTBU4F4SdCDPe_YHVzE4g7UFXAbDpOAYE7zV-Ev_5yR4DdjFGZybUjxIuH_TwsOhCp34FiJXXB3MdyPh_mFlaRhv5qMfB1FlDsCscZ2RmFFwXdqWvEfw4Fa1WsBbLT_5s8vb3MMhHLbHrp1KjVgLUgY0zKWVAp5HFaG5F8hK4ATB18tOS9Mi0S5ZENJeQGfnKcg-GZ7GIoPoASPP_vmLxV3PqFCRZPNGPj98G3CPhxkEnOG7WhTzOb6XqOjltHcA__--LMF0de9F9GIBHhr2wAYBHZE_am-H6nFkSp1GR6gakZtnfchJ88KCp0Xljq40hFKupHCJHB89yJSnKhWM3pXVl_1sX5X6VmasnUUbfRWqzpNBBYOMfBrByxtTXa6LYHPipnXVfDs56M5o67Gsq0AfZB_vMta7_8zfkPX77ovCWREqMMWUZd-f01KR6RBdINumWfJfDZHPcYnxOwDhhSi5jcjr7C3EQdfW4cFvLOjnPE-byhmkA5z2rPU_0mOIVeG4ktnoW_hXPDRxMocRMdJP1tZ0_WKtjGoiMMXBwrfsbwf7aJf1P-Q"
+    },
+    "custom": {
+      "form": {
+        "mode": "form",
+        "message": "Pick a nickname for the demo workspace",
+        "requestedSchema": {
+          "type": "object",
+          "properties": {
+            "workspaceNickname": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "workspaceNickname"
+          ]
+        }
+      },
+      "question": "Pick a nickname for the demo workspace",
+      "reply": true,
+      "payload": "ulnd6nmoolh832YHPuR9eSSxNba-P0i0OQbSM9vshmNexA9NibdbSFk6ylGhAUR3fu8hRHzg7iWFSsWTxASIqNxV8VSFO-V4mXjDdUmGfXF9wLM9yP-jwX0hIYi43Bg19Wi5OA2VHhE3nBb2PK-lfhxiRuDdTjnb_mQWkYdgskiGzJs_BdsR-tk6UXHLLvKycrKNbtUvnSZIG-dXRR415ZGD2DHPKKbLUYm2uj0vs1eHwMKaj3txz0rQWnlYC8jMvof85K1S87STlk5wMSOWI7qtlU-RA4gfWoqMbwueAyYx5Fp3Q-RKE-hIr3rEhrk6JJKmLI62t0Beutn9Se22Y8G37ylQyfVcqqh3irhQriOqhUQZmLIxALccv6nat3QKkq14u0GI41LPmtjraEdZrHEXV77DfqjSQHibuKldXa3XN6KENgS3rww6Q1x8ErlBYrSc98pi2i4d197s_zJAmHFsQa-OUpc7ECAThiuSi3zOOAlPeOWLSLYCYOD3M5EpDctI9_Up79YdnlhZchyElK7jlDPSArVm5tQEwjG9ygIm_n9Uxhb3SE2r1SjF-uuzoAZs9uOcfGpRkJBaNuVCNXEuhn1sO6hdvs0z"
+    },
+    "cyrillic": {
+      "form": {
+        "mode": "form",
+        "message": "Как назвать раздел отчёта",
+        "requestedSchema": {
+          "type": "object",
+          "properties": {
+            "reportSection": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "reportSection"
+          ]
+        }
+      },
+      "question": "Как назвать раздел отчёта",
+      "reply": true,
+      "payload": "oVj762jH3qEXRDCEFiRuvDduRQPAc3LewDgcyY12_Q9jmcgmKCDCybU5iU3esNcVq9NtNXIHoaLtjoXo72KlFHFBkNcQShtsLRPu7VZKgPzMq322YBUK--QWiqSO5jNXJv-QuKKtBThBbzD8mSyQsWQgmgK5AUbF14Xs-qVfXrpRnphRNn6DN6havpZdFhBctjn3a-cAXgLCGtTcGENGaRrXNvdiX5T8Yg6NurAUlEVqvFL4LW1CL65ju8TW5gMNHOoQWJ0SXcHWBJLAuMfuNtVFz9FbF8WjvQHdw8ZV508bJajxjyY-3oocv-3_v4pJ5wqDFFz4AKwLMJHoOSNVYDApG3fHmuDEexok9PQPx-YLxBCKNXeBJ2LAMf6BYs2levT1QvFEVtbcaw27W6afNDGojmhF8XCVSTDYWEimBsxZ9YvU1Kq5qW-9ywmzBn2IWLddjRmyfWnmmBXrvyD5qAPXPkMOG5nuwJj7qumluLvWmLVQSlHD0TjtQNU0M73SAJMT_wlwWaU_eBS4K0RUK_Esz7grTJKW0QBE3TBh9G-U9unfDDzN3M0AnfdgA7sPsFkIEOr3yvDWE0qjdZSPAPHIbDSkI31ExsKMRx9qMafrphia"
+    },
+    "multiSelect": {
+      "form": {
+        "mode": "form",
+        "message": "Elige los idiomas para la guía de inicio",
+        "requestedSchema": {
+          "type": "object",
+          "required": [
+            "guideLanguages"
+          ],
+          "properties": {
+            "guideLanguages": {
+              "type": "array",
+              "title": "Idiomas",
+              "minItems": 1,
+              "maxItems": 2,
+              "items": {
+                "type": "string",
+                "enum": [
+                  "Français",
+                  "Italiano",
+                  "Español"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "question": "Elige los idiomas para la guía de inicio",
+      "reply": false,
+      "payload": "wEyZmhdZ72qgMvco_Ho6DX1QCkuEq6_qI6oFfq7fD2cetU_f7FUXVZVTh6T-Irlca9fUuz7vvNG8NEb0qwqcRLNiRjEbCPPINNUOq_44dwdXj9838Hi3ZG0gWkPUuA_sc83faFrC9vb4_yey_I5k7qT5QA0Fgl3PTfhGx-XX2sXSPrwPdEk97NMj8oUyI9eXL2uaK2QCGNeRnq9S9K9cjfTo1wHtS8218KnGY6fKYYBSThFq0BiItpHnaBUWc5tw6-vY4wc7rhih0ashVzHtP6FMIKFjtm8SNGwRAiMM3lNVVnd0lpZ_i4fsAVb7aPRO3TBomCD970AYveIeZdUsTIb0S18ymkZ66_EyRHnneMSFWhdHyxTuqPREpY5PdYpOfpG-pOaMwswCpJILxgmBRWF6dTSoOC8eHNp3HmF5ThgbL63YlWGl3tWinE5n46B4dlKroPTmddGBO9lXvTgV8PbDGvwtcyNdNMtZPIhd-kJ0oDrRVJ5WKR0HmGfO-iGCMCb6UAzhCfMNVo2SPVBHxe-lmxdt6tEmlZWNyt_hClTeK5FuiCslKzqiLCbkoTsdQSxw5m0NCE54Pxse3IXAfoxAAYAOinzlcXoOsX1G"
+    },
+    "serverPort": {
+      "form": {
+        "mode": "form",
+        "message": "Which port should the server listen on?",
+        "requestedSchema": {
+          "type": "object",
+          "properties": {
+            "listenPort": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "listenPort"
+          ]
+        }
+      },
+      "question": "Which port should the server listen on?",
+      "reply": false,
+      "payload": "BkO5VFOxe3k8s_zAML__3vS7AnaOY_tlpOYAFAXaxCJ5ykg3zXp2pR5DQdbTyVmCfF5-r6K2s25Oc3Nz6HRJSaAZGksWv5jC6i7P2fcDK4SJOsy-1QDOTibAT7TZgSTbn0G1HdvtNH2Oe4uswQU4SGU8NreLOPIrRg-KmB8Myhmf8jn8qPR3kzIMaSk3u-HdMFV9NpdpLZ9fwBdQvBxb1nq_GUw3TYQqO9NKweSDBNYFKxouuIL6gRWD3qaTR_EYKVwxFJoF4tx2OFVDLconEEPSKh-C8w5of6dHeq0o2RE5ZpdtbVK_0eIkmMoOSxkSSFrXm7ox3BbS2kRs-dw_rgjVAvNwokSo0HgrS5ivGYHiGi1ZOO_zlk7wARj5kOP2A8H7ky1G_heGhfe86L0QiTbFLgdWzQd6oH5Yj2EO6Al7Qk8v7AFFUpci63iZg9yBTboYSd5GSvg8kwbgSuxbxs-r1N7mMWkTIH8p3QKdBe4KoYoj4kW_1wUbOYq9IqLVuV5nH4tGO2KCUQR_7SZxexxouYKv0hmVp2Bw9aRxDN-j-IfadEZZZEJYR0jIcxLSDLkxO65zcUFEl8tVf1WeQKBgF5iOPKxu2saPlg"
+    },
+    "german": {
+      "form": {
+        "mode": "form",
+        "message": "Welche Farbe soll ich verwenden?",
+        "requestedSchema": {
+          "type": "object",
+          "properties": {
+            "schriftFarbe": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "schriftFarbe"
+          ]
+        }
+      },
+      "question": "Welche Farbe soll ich verwenden?",
+      "reply": true,
+      "payload": "HFLhX_OIf5DF4gWFrTtc0IiamKjB3Pe3krOyGGn04RxXoR4_ZXBVD3VulgUC_G4xw2s_tU-4EjklTHS7j-HbnDZDBpa8S9A4iQZBnZIt74ITQuT7ArvhPZdIGlD8UJsr4O3soH3VsnRUIWKCAv_BVuwhMrIu7hCkXUTSZBchix4ta_hHw426NmLstZO60IfNMBwl08GYg4B_Eh8fy7mvPKD404i21AE-PpBqE_3MRGtItt0x6SDYNNlRyurlmRs0pSIV3BuJ5pyCgkJwHW7mf6m4nEp71d5eJ0xloxCjBW4n0wDq_u_zR2E65O9WghWMa7CtNj6yI4yinCTpDiyo8L08Y7JQjz7kM2CqG0ZhfkRDtIlrBwJYGaku9XBlBC8CpXi-gYVQllKELrHUulftTfDoyMv00rpl3rZ6DjoE0AuUerS7G2-wxuNfbH40DhIapumIaJ8TcxFdo6QtewpODjhzXZwQ48rct08KwvvRFgBTnxa6s-SXRlhmOkNu6ek03hLPh7D7jS9pJZsvr2OGkrmQoCoGkaDw3SXU2M-8DbVkoJdgsmo_pPcgvC2gJe_pNOh7nRQ1HJrp1nfPNkSk165U2GNX"
+    },
+    "japaneseColor": {
+      "form": {
+        "mode": "form",
+        "message": "どの色を使いますか？",
+        "requestedSchema": {
+          "type": "object",
+          "properties": {
+            "色": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "色"
+          ]
+        }
+      },
+      "question": "どの色を使いますか？",
+      "reply": true,
+      "payload": "Dp1Sso9eOFUUcNXqxohccPkQhpdbXin20LSBr38XiCOUZRLFwo9KYpajqOEMZ2DrJg3hgyaHSZPrA-8kO0eBt9llKQOXQXcSxcIerJVtB18bmXTGi_HrHCHr_i-8CoHvu0tWN2V9pS085zmQWg2Mxe9rVIRgegJ7JRpcJ9LFwotV0uNGYwxO0BHZY8tZdtbO8Pa6oO1BCpwJADgfm0Val-Te_83VBxPn3B6T7JvAQrW-zn3Uk6-NrZgYMPTPHJMoe3UrZ4xmMF4lR8bEPEDxMrMFp3hitS1mqmwWyI2F5RdlPh1Wu-wNVR-K-boLgo1D4hJqC04qMnNm4nw-dsMsm-ddde5dL-gts3K3-LY0--1K5cAEZJsAV8pHmeCyksoWY84RAqxCY5dpHalAxvpmoXhH9EiI5w4pBPIH3jdhxDNNoXq7M6r7dbPg2OUaoYIdLo9D_2J498Y4Hi0zTMnQmRtiVFXZrVETANWQuwPDU8pxNUKw_CTGlA5zzsAs-nbVI84aLgHrUWMSaQXJT9s-1nhW6w8QrWyAIzfh5KhOu4dZ36Wgq0J1TN1r8GO1jKTMmAVrC1_pgK9k76pCWUJjofKHWQ"
+    },
+    "frenchSpace": {
+      "form": {
+        "mode": "form",
+        "message": "Quelle nuance conviendrait au bandeau\u00a0?",
+        "requestedSchema": {
+          "type": "object",
+          "properties": {
+            "nuance": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "nuance"
+          ]
+        }
+      },
+      "question": "Quelle nuance conviendrait au bandeau\u00a0?",
+      "reply": true,
+      "payload": "5e7SasEYG4CGYGcYlYiQf-5QW7-nE710KoxP90PwMiUYJXZXnvuvH6VjlbpsU0bLakOJg9pp1fbhbl9xwbLKYmQ0BHfeN2Oa0X15tkONXCTB6sRKj0pdwlhNlVLF6Tap9iQt5YB8rlxY-TVwQjKn8IL-MAYoH-WVzwVH8pSBUEVXVeI4d9THUNtfYpDIA2-q5aCvFXcdJ7NW6eOcWTNbu-jh8XbLLEH65qMhmrHGYnWRgENR_RWQkIgjEMMccQS6Z5dQENpoj2XKizaxIs4FWjA3-eRRlMxSl-h5et1pFOekcNcKNxr6fOLNjKgjfrS9RkR5q_Ve6SM5JKfL3KDT-PWDH2nxF01p2tKrjmz6YlrIOPVuEmiQvjashpjOm0DLFVHdSNnRbCi3m594h16SKY6FCSmiYMfGtvUrZVx5Da1Uy3TwxqfhI_kGMN1qwqFzvOekqBoCy-4zFwDGYDNatul7hbaboz9psKWzdaWZ5_ryE3NHH5H9VUZngNJufBA8yRJ3mfrqU-w8VWMI5yjb9bvYQ5HgEsfk7oFmIHW7Fyq8f_elBK6DupCVS-66HnB6EbWnaAocsSOWAT73J0eyjqV26YQAVQ8pMgqE8kk"
+    },
+    "polish": {
+      "form": {
+        "mode": "form",
+        "message": "Jaki podpis umieścić pod zdjęciem?",
+        "requestedSchema": {
+          "type": "object",
+          "properties": {
+            "podpis": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "podpis"
+          ]
+        }
+      },
+      "question": "Jaki podpis umieścić pod zdjęciem?",
+      "reply": true,
+      "payload": "4kZ9YN1sLJfi7gXUDlPoK-6HEhp0TZQItPcCy1k2kXkoO5r8gX9VLybuBDaRdlrZV1tM2m9lCIbTN3keAjMRCdhAIKab95vWtVvXzME9zvJHTIK64k2UrfcmQwVxRVzVFcvyNHHpzFDlvHSSSd6Jxa4bEGw7WGYZ6nVA9gp9HE8SenmdDHJQlHMj6A_rHKnhoh5eOPMIkpa9UVzXiOJiwuum--MD5woKVNAUbrkEsyZokWgrjpC9sCSI6anr7MoZEEtY6w1mkST1Td4RuhOqtIH-4RLBwM7GqlNmnZAHaQGxUkU_pl81df02trlBagpD5WdHMuVIFxDYe4LKbo5-GdEFm8gs4LW7u7q2UvM3uW5lkPcooar776Ox9JTfkXDFs3XDyTrn_RiAG0nSBGkdw4FfMpG9mE9tkWHvXeDX1WGsXzyW9rwvP-dUNr2pWlcGhTn_c5BK5YAxRqCRfMjluFUPG2xecWDmMzvd29crkat4ZWMegnveCP6e5ehV9s2FZmoY4p0OPOSn-kV2w5_QMLXnZzlJ9NYI_8WWwYMc4Lenth7Zf5LLxOd5rz2TkX43qP4NPcvr8Vc2fmW15o-g59Y2jzfc0VjBwyY"
+    },
+    "thai": {
+      "form": {
+        "mode": "form",
+        "message": "ใช้โทนสีแบบไหนดี",
+        "requestedSchema": {
+          "type": "object",
+          "properties": {
+            "โทนสี": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "โทนสี"
+          ]
+        }
+      },
+      "question": "ใช้โทนสีแบบไหนดี",
+      "reply": true,
+      "payload": "9e96hseH4aTUKGDcTLWonQLO7IdXphLuHnh2G3eIZQS1XnC4OXkwelXiboRKoW5HYkum1jHV2rcdnts0IIHOJ17DMmoiiEK5sX8qO875O-NaH3VuyyPIlcw3k7R4_uIEZk1l7_7Giiuy96UVwVwSAdeNo5oDLDsrO_lCrlB1OzsiXLX0CHUWhtZKnp5oLxbuCK6yUvhs0VgOk_GqNFMNfTzZ4esvSoNYdcsrs6NVmZVGh5el8dhXJZsVGYgF_fwskmMXp7CpYGSa5estwxfHYSo6Wmiichg62E66Lpk0hns-sprW-CPK9YxUDSe5t_xkaeWfUbHYNoZM6I1_UXPtOzPLfC_c3MjpgbJQiikgGLokfoAwhbrFontzN5OJFnzI80LthXcrHgurR21IR1qUaJz3V5dVucE4Uc7NyTuODcjBHywljq5uy4gcDemTplNLVPTsh5_qNUHuLO2pRGCSU3W8JdHPOpRp2yxa2m7AvpFiYPFzIMLdEv5DenLIGyoRUlZIJaOeH5-qikDBdyRfLaM9xsEvigbSwLGQ1_N3ZIhiiAL80Zf8YlwIC721rOq87LdKHPo8BOb53R-MFRyoSo97WnRxzlGUOF67j-4KDd6djhvlJg"
+    },
+    "technicalLabels": {
+      "form": {
+        "mode": "form",
+        "message": "Which platform do you prefer?",
+        "requestedSchema": {
+          "type": "object",
+          "properties": {
+            "preferredPlatform": {
+              "type": "string",
+              "title": "Step 1",
+              "description": "staging, prod",
+              "enum": [
+                "Mapping",
+                "Alpine",
+                "PostgreSQL (recommended)",
+                "Node.js 22",
+                "GitHub",
+                "GitLab",
+                "DockerCompose",
+                "BrewFile"
+              ]
+            }
+          },
+          "required": [
+            "preferredPlatform"
+          ]
+        }
+      },
+      "question": "Which platform do you prefer?",
+      "reply": false,
+      "payload": "3Ow2VOzc8zPqlWzpY6pN0staKM1GqoAiqrO4w0NAZSXabArDvy13V6D3H7QKhH3Tz3xklp2gOPREeD-GpQMl0ImZayOtPm6orh-sHX3M24TPanPnCbCgfNgjl11iYUAhN2xcWeo2wtwwhY6IPNIQubr06dvSYzM1YqcUgIw7-nb9Y7hPv0MCghmWgONAN3IgeETGzmfuJYFRKgEpzcUeR8IoWJVezT8UXxHU4V5_Y5gWeC0AtkQfcZv33DmN8cdOyWB6Sg1x9KhUE3uy7_HIHwAv5TVYQ9IAPNILJldJ1nJlfho_YRSmry96WQk3X19RgOm9D71y3K21X2SlNkbrowGLxGrHSKkz9uo4XuTL2wgePGGMWgm7joa5T_S52E_yeYGLtJMFCFR1kg4Q1AGZRPetbqb84cpej5DxOoqWhr0SqnUJT4ArHrvcOfYnlesGeG4cQ4QULy5gu5EpZIu1eVgmbZFuZWSCOXj3NMvkU-MVMu2r2qw4JItsvb12hi2Cpl_JYFxWFKzFE45ArcuxXFBouqMCDiJK4V9BtTtryp4uuVois97aHNv_4qtdmJ2xW1_bwyhy5DWsEQ5bKgm45Ijg"
+    }
+  },
+  "plainQuestionCases": [
+    {"text": "Which port should the server listen on?", "reply": false},
+    {"text": "Qué rama prefieres?", "reply": false},
+    {"text": "Welche Farbe soll ich verwenden?", "reply": true},
+    {"text": "どの色を使いますか？", "reply": true},
+    {"text": "Quelle couleur préférez-vous\u00a0?", "reply": true},
+    {"text": "Quelle couleur préférez-vous\u202f?", "reply": true},
+    {"text": "Qual cor você prefere?", "reply": true},
+    {"text": "你喜欢哪种颜色？", "reply": true},
+    {"text": "哪种颜色？", "reply": false},
+    {"text": "How should I run the migration", "reply": false},
+    {"text": "Choose a caption for the welcome panel.", "reply": true},
+    {"text": "Какой оттенок выбрать для обложки", "reply": true},
+    {"text": "Escribe una breve descripción del prototipo", "reply": true},
+    {"text": "新しい提案の見出しを入力してください", "reply": true},
+    {"text": "Quale titolo preferisci per il riepilogo", "reply": true},
+    {"text": "Café claro ou escuro", "reply": false},
+    {"text": "Which option should I choose?", "reply": false},
+    {"text": "Pick a location for the database backup", "reply": false},
+    {"text": "Pick the tone for the welcome message", "reply": true},
+    {"text": "Welke titel past bij de samenvatting?", "reply": true},
+    {"text": "Quel ton préférez-vous pour le résumé\u202f?", "reply": true},
+    {"text": "Hva skal overskriften være", "reply": true},
+    {"text": "ما عنوان الصفحة المناسب؟", "reply": true},
+    {"text": "রঙের কোন ছায়াটি পছন্দ করেন", "reply": true},
+    {"text": "Hangi yazı tipini tercih edersiniz?", "reply": true},
+    {"text": "Which GitHub project should I check?", "reply": false},
+    {"text": "Which DockerCompose project should I check?", "reply": false},
+    {"text": "Which one looks better?", "reply": false},
+    {"text": "Which service should I restart?", "reply": false},
+    {"text": "Welche Version soll ich bereitstellen?", "reply": false},
+    {"text": "どの環境にデプロイしますか？", "reply": false},
+    {"text": "该部署到哪个环境？", "reply": false}
+  ],
+  "privateQuestions": [
+    "Provide the encryptionKeys",
+    "Choose the clientSSHKey",
+    "Enter your deviceOTPValue",
+    "Send the savedCardDetails",
+    "Enter the access keys",
+    "Which gift cards should I use?",
+    "Share both license keys",
+    "Send cardNumber to the agent",
+    "Which signing keys should I use?",
+    "Quelle couleur préférez-vous\u200b?",
+    "Which port should the server listen on? What is your password?",
+    "What is your password?",
+    "¿Cuál es tu contraseña?",
+    "哪个密码？",
+    "Which store? Which color?",
+    "Which store?\n",
+    "Which \u202estore?",
+    "Which https://example.org should I use?",
+    "Which /tmp/file?",
+    "What should I do next?",
+    "Can I update the project?",
+    "Which environment should I",
+    "How should I run the migration? ",
+    "Codex needs your input to continue.",
+    "How should I run sudo?",
+    "Which branch should I use; echo?",
+    "Which store?\u200b",
+    "Approve the migration?",
+    "Which migration do you want to authorize?",
+    "What is the API key",
+    "Введите пароль",
+    "أدخل كلمة المرور",
+    "비밀번호를 입력해 주세요",
+    "पासवर्ड बताएँ",
+    "Enter your verification code",
+    "Choose a value for sk-test_1234567890123456",
+    "Choose a value for abcdef0123456789abcdef0123456789",
+    "Open demo.example.org",
+    "Select www.example.org",
+    "Pick a setting in .env",
+    "Which main.dart should load",
+    "git status",
+    "rm -rf test",
+    "npm install demo",
+    "cat credentials",
+    "curl example.org",
+    "python -c pass",
+    "What about `whoami`",
+    "Plan A\u2028Plan B",
+    "A\u2066B",
+    "Which item…",
+    "Choose a title...",
+    "Plan A\u0000B",
+    "What\u00adever",
+    "code: { \"action\": \"ok\" }",
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "  New title",
+    "Pick one\tvalue",
+    "Enter your pass phrase",
+    "Use this one-time code",
+    "Retrieve the social security number",
+    "echo hello",
+    "uname -a",
+    "Follow customapp:login",
+    "Choose a value for your user name",
+    "Enter the OTP code",
+    "Which MFA code is current",
+    "Provide your PIN value",
+    "Which user2FA should I use?",
+    "Enter device2FAValue",
+    "What is your passport number?",
+    "What is your routing number?",
+    "Use git status here?",
+    "Use docker build here?",
+    "Use brew list here?",
+    "Do you grant access?",
+    "Proceed with these changes (yes or no)?",
+    "Which title\u2060should I use?",
+    "Quelle teinte\u00a0? Quel style\u00a0?",
+    "What is your PIN\u00a0?",
+    "Which value for foo.txt?",
+    "GitHub access keys",
+    "What is the session token?"
+  ],
+  "attributedQuestionFixture": "j2CxUoDm8ZNP8MwLaXE59VQKsyoEM4R4iOlL3dP4bC6pYc5dCJiHDnAtmE5fP7_zE-qbfF1oEa1xA0QCQ4UpmYu5vBlhqkcQmuuDbu-lVLMCQ2RFl5HpHRteF0d1Cu0xQcoHq8S0yDYMDUwnxLJ4AljobLkNCrMTnNwg4VbaTXU85lMOOagyj28USlfbaEj2K_dvsCWneVsEZUDn8TgQB4DgHB0Eh-xR-kwd5Tz-yiZuY74QUBG5Elo4jSCiMQve3EsUGa_Bb9NfFFIwot4bgorYRVemxR5ilP41S_xrMiSDjJjDP-aFmyVc_L1cygyqnmwWVgd5eQkGdy4PqmAhcrAIuedbCdQTnM2IwjIk1tsxAYNNZqMrd1yCDmH_mZc6pENjBMBTIkqzkq2ebis16zMRUREi3i9eU16ZFdKP7JCOIInymNX_AsR__4rUa8bp6H6F0YndVvsh6esZRWb3if-74oQWGx1JDg80l-2XbUb-ha-SWV4q6Wth0rrfhpYVl_j9G0sqapPuVi_nyYmiZB6y0PqbX-HjN1VkT6pnpeLY2BqH-Z32GMjrtjIk0yFeLXI7sz1Hd2bVexrPMSqW69CBzm2D20iCzGicqRKH",
+  "questionFixture": "KTBz4S7IKwMveLCCpil7K31Ehds1aI7VpCu_1cNJQBq_QO7MLgbAHG7FU9cO1OBq9MchXBXbqfLK91tG3dfWa3MZc6YVBllfojI5f9PL3OsSyixnjO1oDvOBipVqskVFWUa3iX5A0n_9WIFiVP1XvEysk9pRuS7N99v0kAmNFkEQPQqkQU2AUrLW3wFnucNemVrMwqSjdD_DbNKoYLY6VPNo-ouFRDcf-NCovJiivNKYei5pHNRps0u3Mhga1Hn8_r41ZvJbyCFjHA_YuGSeAf7f-XjxBjPURwwO2du_t58j5VhpUunLpTJjbzkQFfvNK8qFJOueLGN4qMokYZnAA0dJxuZwvrDVFRN04tlUA3Krqy7EPTZQLZevDRmbNt4usB0uEYF60KZaNXgcuobA4n0Iwo6kBeRVSeaYqA19qiEyhbmNjhI_4e5jlyfhklRRwjiLh0wLns7-m0Qlykml4Lg7of-BfvLRxD4GcLD2CZr3ZUVgIUnZ2GXpC2TGyHpq1ZWBhQErkJ8DkXC3fZINEJYRgLsYPrV6oh2Qp7lziYVF5_h7dKNLnP424ViVdEA_VNdtDzKkHZ3tRhV5KjA",
   "description": "Shared test vectors for docs/push-notifications.md. Every key and nonce is derived at test time as SHA-256 of a public label (nonces take the first 12 bytes), so this file holds no key material. Binary values are unpadded base64url; *Digest values are hex SHA-256 of an intermediate result. Consumed by the Go (remote/monkeymux), TypeScript (functions/) and Dart (test/) suites; regenerate all three together if this file changes.",
   "payload": {
     "info": "monkeyssh-push-v1",

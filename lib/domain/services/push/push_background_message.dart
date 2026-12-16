@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 
+import '../agent_notification_privacy.dart';
 import '../local_notification_service.dart';
 import 'push_crypto.dart';
 import 'push_event.dart';
@@ -40,6 +41,8 @@ class PushNotificationPost {
     required this.title,
     required this.body,
     required this.tapPayload,
+    this.preview,
+    this.previewGroup,
     this.timestamp,
     this.replaces = const [],
   });
@@ -68,6 +71,13 @@ class PushNotificationPost {
 
   /// What a tap hands back to the app (see [pushTapPayload]).
   final String tapPayload;
+
+  /// Resolve only at presentation, after channel setup and replacement work.
+  /// The generic body and tap payload never contain decrypted questions.
+  final Future<String?> Function()? preview;
+
+  /// Opaque removal marker used only when a preview is displayed.
+  final String? previewGroup;
 
   /// When the host saw the event.
   final DateTime? timestamp;
@@ -128,6 +138,8 @@ Future<void> showPushNotificationFromData(
   Map<String, dynamic> data, {
   PushNotificationContextStore store =
       const PlatformPushNotificationContextStore(),
+  Future<AgentAlertOptions> Function() readOptions = readAgentAlertOptions,
+  DateTime Function()? now,
   PushNotificationPoster? post,
   PushNotificationClearer? clear,
 }) async {
@@ -198,6 +210,39 @@ Future<void> showPushNotificationFromData(
       title: text.title,
       body: text.body,
       tapPayload: pushTapPayload(payload),
+      previewGroup: opened?.event.question == null
+          ? null
+          : questionPreviewGroup(opened!.event.hostRef),
+      preview:
+          clearKind != PushEventKind.input || opened?.event.question == null
+          ? null
+          : () async {
+              try {
+                // A background engine has no live app state. Bracket the
+                // final context read with fresh protected consent for this
+                // host. Revocation, a PIN or a lock can race decryption.
+                final hostId = opened?.hostId;
+                if (hostId == null) return null;
+                final before = (await readOptions()).forHost(hostId);
+                if (!before.previews) return null;
+                final current = await _openPayload(store, payload);
+                if (current == null ||
+                    !current.allowed ||
+                    current.hostId != hostId ||
+                    !current.previewAllowed) {
+                  return null;
+                }
+                final after = (await readOptions()).forHost(hostId);
+                if (before.epoch != after.epoch) return null;
+                return current.event.preview(
+                  after,
+                  current.deviceId,
+                  (now ?? DateTime.now)(),
+                );
+              } on Object {
+                return null;
+              }
+            },
       timestamp: timestamp,
       replaces: replaces,
     ),
@@ -211,6 +256,8 @@ Future<
     String? hostLabel,
     int? hostId,
     bool allowed,
+    String? deviceId,
+    bool previewAllowed,
   })?
 >
 _openPayload(PushNotificationContextStore store, String payload) async {
@@ -227,6 +274,10 @@ _openPayload(PushNotificationContextStore store, String payload) async {
       hostLabel: context.hosts[event.hostRef],
       hostId: context.hostIds[event.hostRef],
       allowed: context.allows(event),
+      deviceId: context.deviceId,
+      previewAllowed:
+          context.hosts.containsKey(event.hostRef) &&
+          context.allowed[event.hostRef]?.contains('attention') == true,
     );
   } on Object {
     return null;
@@ -318,12 +369,12 @@ Future<void> _clearWithPlugin(PushNotificationClearRequest request) async {
         android: AndroidInitializationSettings('ic_notification_monkey'),
       ),
     );
-    final active = await plugin.getActiveNotifications();
+    final active = await activeNotificationsWithRoutes(plugin);
     final matched = await matchingActiveNotificationsForClear(active, request);
     if (matched.isEmpty) return;
     // Revalidate immediately before cancelling each notification so a newer
     // push that took the same (id, tag) during decryption stays.
-    final latest = await plugin.getActiveNotifications();
+    final latest = await activeNotificationsWithRoutes(plugin);
     for (final notification in confirmedActiveNotificationsForClear(
       matched,
       latest,
@@ -359,8 +410,8 @@ Future<void> _postWithPlugin(PushNotificationPost post) async {
     if (post.replaces.isNotEmpty) {
       try {
         final active = await plugin.getActiveNotifications();
-        for (final id in localNotificationSlots(active, post.replaces)) {
-          await plugin.cancel(id: id);
+        for (final slot in localNotificationSlots(active, post.replaces)) {
+          await plugin.cancel(id: slot.id!, tag: slot.tag);
         }
       } on PlatformException {
         // Without the list, leave the other slot as it is.
@@ -374,10 +425,11 @@ Future<void> _postWithPlugin(PushNotificationPost post) async {
       PushEventKind.alert ||
       PushEventKind.clear => false,
     };
+    final preview = await post.preview?.call();
     await plugin.show(
       id: post.id,
       title: post.title,
-      body: post.body,
+      body: preview ?? post.body,
       notificationDetails: NotificationDetails(
         android: AndroidNotificationDetails(
           attention ? pushAgentAttentionChannelId : pushAgentUpdatesChannelId,
@@ -386,6 +438,11 @@ Future<void> _postWithPlugin(PushNotificationPost post) async {
               ? Importance.high
               : Importance.defaultImportance,
           priority: attention ? Priority.high : Priority.defaultPriority,
+          groupKey: preview == null ? null : post.previewGroup,
+          visibility: preview == null ? null : NotificationVisibility.secret,
+          styleInformation: preview == null
+              ? null
+              : BigTextStyleInformation(preview),
           icon: 'ic_notification_monkey',
           category: attention
               ? AndroidNotificationCategory.reminder
@@ -396,6 +453,21 @@ Future<void> _postWithPlugin(PushNotificationPost post) async {
       ),
       payload: post.tapPayload,
     );
+    // Close the race with a revocation that completed while show() was in
+    // flight. Never remove a replacement using the same notification ID.
+    if (preview != null &&
+        post.previewGroup != null &&
+        await post.preview?.call() == null) {
+      final active = await plugin.getActiveNotifications();
+      if (active.any(
+        (item) =>
+            item.id == post.id &&
+            item.tag == null &&
+            item.groupKey == post.previewGroup,
+      )) {
+        await plugin.cancel(id: post.id);
+      }
+    }
   } on MissingPluginException {
     // Tests run without platform plugins.
   }

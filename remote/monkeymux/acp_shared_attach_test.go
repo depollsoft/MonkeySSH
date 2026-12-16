@@ -258,6 +258,94 @@ func TestAcpSharedAttachSendsTheFirstAnswerToARequestForEveryDevice(t *testing.T
 	expectNoProviderLine(t, lines)
 }
 
+func TestAcpDelayedNotificationAnswerCannotClaimReusedID(t *testing.T) {
+	for _, tc := range []struct{ method, stale, fresh string }{
+		{acpPermissionRequestMethod, `{"outcome":{"outcome":"selected","optionId":"once"}}`, `{"outcome":{"outcome":"selected","optionId":"deny"}}`},
+		{acpElicitationMethod, `{"action":"accept","content":{"note":"old"}}`, `{"action":"accept","content":{"note":"new"}}`},
+	} {
+		t.Run(tc.method, func(t *testing.T) {
+			bridge, lines := newCancelTestBridge(t)
+			newTestLeaseClock(bridge)
+			phone, reader := attachTestClient(t, bridge, acpWireMessage{
+				Capabilities: []string{acpWriterLeaseCapability, acpSharedAttachCapability, acpAnswerReceiptCapability},
+				DeviceLabel:  "phone", ClientToken: testTokenIPhone, ReplayMode: testSharedReplayAll,
+			})
+			hello := readTestAcpFrame(t, reader, phone)
+			if !slices.Contains(hello.Capabilities, "sequenced_answer") || !slices.Contains(hello.Capabilities, "answer_receipt") {
+				t.Fatal("bridge did not advertise sequence-checked answers")
+			}
+			peer, peerReader, _ := attachSharedClient(t, bridge, "tablet", testTokenIPad, 0)
+			request := `{"jsonrpc":"2.0","id":1,"method":"` + tc.method + `","params":{"sessionId":"s"}}`
+			reply := func(result string) string { return `{"jsonrpc":"2.0","id":1,"result":` + result + `}` }
+			publishTestProviderFrame(t, bridge, request)
+			first := readTestAcpFrame(t, reader, phone)
+			readSharedOutput(t, peerReader, peer, 1)
+			sendTestClientInput(t, peer, reply(tc.fresh))
+			if got := nextProviderLine(t, lines); got != reply(tc.fresh) {
+				t.Fatal("peer answer did not reach provider")
+			}
+			readSharedPassive(t, peerReader, peer, 2)
+
+			// The agent reused the id before the first device learned of the peer's
+			// answer. Even the bytes of the two requests can be identical.
+			publishTestProviderFrame(t, bridge, request)
+			send := func(sequence uint64, result string) {
+				t.Helper()
+				_ = phone.SetWriteDeadline(time.Now().Add(time.Second))
+				if err := writeAcpWireFrame(phone, acpWireMessage{
+					Version: acpBridgeProtocolVersion, Type: "answer",
+					Sequence: sequence, Data: json.RawMessage(reply(result)),
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			send(first.Sequence, tc.stale)
+			send(0, tc.stale)
+			readSharedOutput(t, reader, phone, 2)
+			second := readTestAcpFrame(t, reader, phone)
+			readSharedOutput(t, peerReader, peer, 3)
+			if first.Sequence != 1 || second.Sequence != 3 {
+				t.Fatal("missing request sequence")
+			}
+			send(second.Sequence, tc.fresh)
+			if got := nextProviderLine(t, lines); got != reply(tc.fresh) {
+				t.Fatal("delayed answer claimed the replacement request")
+			}
+			// The stale and malformed sends generated no receipt. Only the
+			// successful write is confirmed, once, on its originating channel.
+			receipt := readTestAcpFrame(t, reader, phone)
+			if receipt.Type != "answer_receipt" || receipt.BridgeID != bridge.id ||
+				receipt.RequestSequence != second.Sequence || receipt.Sequence != 0 || len(receipt.Data) != 0 {
+				t.Fatal("expected a content-free receipt for the accepted sequence only")
+			}
+			readSharedPassive(t, reader, phone, 4)
+			readSharedOutput(t, peerReader, peer, 4)
+		})
+	}
+}
+
+func TestAcpAnswerReceiptRequiresSuccessfulProviderWrite(t *testing.T) {
+	bridge, _ := newCancelTestBridge(t)
+	newTestLeaseClock(bridge)
+	phone, reader := attachTestClient(t, bridge, acpWireMessage{
+		Capabilities: []string{acpWriterLeaseCapability, acpSharedAttachCapability, acpAnswerReceiptCapability},
+		DeviceLabel:  "phone", ClientToken: testTokenIPhone, ReplayMode: testSharedReplayAll,
+	})
+	readTestAcpFrame(t, reader, phone) // hello
+	publishTestProviderFrame(t, bridge, `{"jsonrpc":"2.0","id":1,"method":"elicitation/create","params":{"sessionId":"s"}}`)
+	request := readTestAcpFrame(t, reader, phone)
+	bridge.closeProviderInput()
+	if err := writeAcpWireFrame(phone, acpWireMessage{
+		Version: acpBridgeProtocolVersion, Type: "answer", Sequence: request.Sequence,
+		Data: json.RawMessage(`{"jsonrpc":"2.0","id":1,"result":{"action":"accept","content":{"note":"test"}}}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if message := readTestAcpFrame(t, reader, phone); message.Type != "error" || message.Error != "ACP provider is unavailable" {
+		t.Fatal("a refused write must report a provider failure without a receipt")
+	}
+}
+
 func TestAcpSharedAttachGivesAFileRequestToThePrimaryAlone(t *testing.T) {
 	t.Parallel()
 	bridge, lines := newCancelTestBridge(t)

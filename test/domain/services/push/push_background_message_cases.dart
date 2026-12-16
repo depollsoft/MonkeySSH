@@ -1,9 +1,12 @@
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:monkeyssh/domain/services/agent_notification_privacy.dart';
 import 'package:monkeyssh/domain/services/local_notification_service.dart';
 import 'package:monkeyssh/domain/services/push/push_background_message.dart';
 import 'package:monkeyssh/domain/services/push/push_crypto.dart';
@@ -11,6 +14,7 @@ import 'package:monkeyssh/domain/services/push/push_event.dart';
 import 'package:monkeyssh/domain/services/push/push_notification_context.dart';
 import 'package:monkeyssh/domain/services/push/push_notification_text.dart';
 import 'package:monkeyssh/domain/services/push/push_tap_payload.dart';
+import 'package:notification_privacy/notification_privacy.dart';
 
 class _MemoryContextStore implements PushNotificationContextStore {
   _MemoryContextStore([this.stored]);
@@ -32,6 +36,262 @@ void registerDomainServicesPushPushBackgroundMessageTests() {
   group('push_background_message', () {
     final seed = List<int>.generate(32, (index) => index + 1);
     late PushDeviceKeyPair device;
+
+    for (final state in [
+      'closed and unlocked',
+      'device locked',
+      'PIN enabled',
+      'opt out during read',
+      'other alias changed',
+      'this alias changed',
+      'muted during read',
+      'context removed',
+    ]) {
+      test('closed Android question delivery, $state', () async {
+        TestWidgetsFlutterBinding.ensureInitialized();
+        debugDefaultTargetPlatformOverride = TargetPlatform.android;
+        final vectors = jsonDecode(
+          File('docs/push-notification-vectors.json').readAsStringSync(),
+        ) as Map;
+        final sealed = vectors['attributedQuestionFixture']! as String;
+        const host = 'fixture-host';
+        const consent = 'v1:11111111-2222-4333-8444-555555555555:0';
+        const changed = 'aaaaaaaa-2222-4333-8444-555555555555';
+        String context({bool muted = false}) => PushNotificationContext(
+          seed: Uint8List.fromList(
+            sha256
+                .convert(utf8.encode('monkeyssh push vector device key'))
+                .bytes,
+          ),
+          deviceId: 'fixture-device-000001',
+          hosts: const {host: 'Box', 'other': 'Alias'},
+          hostIds: const {host: 7, 'other': 8},
+          allowed: {
+            host: {if (!muted) 'attention'},
+            'other': const {'attention'},
+          },
+        ).encode();
+        final store = _MemoryContextStore(context());
+        var stored = state == 'PIN enabled' ? null : consent;
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+              ..setMockMethodCallHandler(notificationPrivacyChannel, (
+                call,
+              ) async {
+                if (call.method != 'read') throw MissingPluginException();
+                if (state == 'device locked') {
+                  throw PlatformException(code: 'locked');
+                }
+                final before = stored;
+                switch (state) {
+                  case 'opt out during read':
+                    stored = null;
+                  case 'this alias changed':
+                    stored = '$consent,7:$changed';
+                  case 'other alias changed':
+                    stored = '$consent,8:$changed';
+                  case 'muted during read':
+                    store.stored = context(muted: true);
+                  case 'context removed':
+                    store.stored = null;
+                }
+                return before;
+              });
+        addTearDown(() {
+          messenger.setMockMethodCallHandler(notificationPrivacyChannel, null);
+          debugDefaultTargetPlatformOverride = null;
+        });
+        // No running session, app controller or in-memory consent. The
+        // background entry point must consult the platform's protected item.
+        late PushNotificationPost notification;
+        await showPushNotificationFromData(
+          {'v': '1', 'p': sealed, 'k': 'input'},
+          store: store,
+          now: () =>
+              DateTime.fromMillisecondsSinceEpoch(1800000000000, isUtc: true),
+          post: (item) async {
+            notification = item;
+          },
+        );
+        final visible = await notification.preview?.call();
+        final eligible =
+            state == 'closed and unlocked' || state == 'other alias changed';
+        expect(visible != null, eligible);
+        if (eligible) expect(visible == 'Which color should I use?', isTrue);
+        expect(notification.title == 'Codex has a question', isTrue);
+        expect(notification.body == 'Box · main', isTrue);
+        expect(decodePushTapPayload(notification.tapPayload) == sealed, isTrue);
+      });
+    }
+
+    test(
+      'encrypted question requires current recipient consent at posting',
+      () async {
+        final vectors = jsonDecode(
+          File('docs/push-notification-vectors.json').readAsStringSync(),
+        ) as Map;
+        final payload = vectors['questionFixture'] as String;
+        const host = 'fixture-host';
+        const consent = AgentAlertOptions(
+          epoch: '11111111-2222-4333-8444-555555555555',
+        );
+        const sample = 'Which color should I use?';
+        var options = consent;
+        var seconds = 1800000000;
+        String context({
+          bool muted = false,
+          String id = 'fixture-device-000001',
+        }) => PushNotificationContext(
+          seed: Uint8List.fromList(
+            sha256
+                .convert(utf8.encode('monkeyssh push vector device key'))
+                .bytes,
+          ),
+          hosts: const {host: 'Box'},
+          hostIds: const {host: 7},
+          deviceId: id,
+          allowed: {
+            host: {if (!muted) 'attention'},
+          },
+        ).encode();
+        final store = _MemoryContextStore(context());
+        for (final sample
+            in (vectors['questionCases'] as Map).values.cast<Map>()) {
+          final question = sample['question']! as String;
+          final sealed = sample['payload']! as String;
+          late PushNotificationPost item;
+          options = const AgentAlertOptions();
+          await showPushNotificationFromData(
+            {'v': '1', 'p': sealed, 'k': 'input'},
+            store: store,
+            post: (value) async {
+              item = value;
+            },
+            readOptions: () async => options,
+            now: () => DateTime.fromMillisecondsSinceEpoch(
+              seconds * 1000,
+              isUtc: true,
+            ),
+          );
+          expect(await item.preview!() == null, isTrue);
+          options = consent;
+          expect(await item.preview!() == question, isTrue);
+          expect(
+            item.body.contains(question) ||
+                item.title.contains(question) ||
+                item.tapPayload.contains(question),
+            isFalse,
+          );
+          options = const AgentAlertOptions();
+          expect(await item.preview!() == null, isTrue);
+        }
+        // Exercise the recipient even if a host encrypts unsafe text with
+        // the right key, grant and route. Never dump the text on failure.
+        final recipient = await pushDeviceKeyPairFromSeed(
+          PushNotificationContext.decode(store.stored)!.seed,
+        );
+        final original = await openPushPayload(
+          device: recipient,
+          payload: payload,
+        );
+        final event = jsonDecode(utf8.decode(original!)) as Map;
+        var serial = 0;
+        for (final text
+            in (vectors['privateQuestions'] as List).cast<String>()) {
+          final unsafe = await sealPushPayloadForTesting(
+            devicePublicKey: recipient.publicKey,
+            plaintext: utf8.encode(jsonEncode({...event, 'question': text})),
+            ephemeralSeed: List<int>.filled(32, 12),
+            nonce: List<int>.filled(12, ++serial),
+          );
+          late PushNotificationPost fallback;
+          await showPushNotificationFromData(
+            {'v': '1', 'p': unsafe, 'k': 'input'},
+            store: store,
+            post: (item) async {
+              fallback = item;
+            },
+            readOptions: () async => consent,
+            now: () => DateTime.fromMillisecondsSinceEpoch(
+              seconds * 1000,
+              isUtc: true,
+            ),
+          );
+          expect(await fallback.preview?.call() == null, isTrue);
+          expect(fallback.body == 'Box · main', isTrue);
+        }
+        options = consent;
+        late PushNotificationPost notification;
+        await showPushNotificationFromData(
+          {'v': '1', 'p': payload, 'k': 'input'},
+          store: store,
+          post: (item) async {
+            notification = item;
+          },
+          readOptions: () async => options,
+          now: () =>
+              DateTime.fromMillisecondsSinceEpoch(seconds * 1000, isUtc: true),
+        );
+        expect(
+          notification.body.contains(sample) ||
+              notification.title.contains(sample) ||
+              notification.tapPayload.contains(sample),
+          isFalse,
+        );
+        expect(notification.body, 'Box · main');
+        expect(
+          isQuestionPreviewGroup(notification.previewGroup, hostRef: host),
+          isTrue,
+        );
+        expect(
+          isQuestionPreviewGroup(notification.previewGroup, hostRef: 'alias'),
+          isFalse,
+        );
+        expect(notification.previewGroup!.contains(host), isFalse);
+        final read = notification.preview!;
+        expect(await read() == sample, isTrue);
+        const nonce = 'aaaaaaaa-2222-4333-8444-555555555555';
+        options = AgentAlertOptions.decode('${consent.encoded},8:$nonce');
+        expect(await read() == sample, isTrue);
+        options = AgentAlertOptions.decode('${consent.encoded},7:$nonce');
+        expect(await read(), isNull);
+        options = AgentAlertOptions.decode(
+          '${consent.encoded},8:$nonce,8:$nonce',
+        );
+        expect(await read(), isNull);
+        options = const AgentAlertOptions();
+        expect(await read() == null, isTrue);
+        options = consent;
+        store.stored = context(muted: true);
+        expect(await read() == null, isTrue);
+        store.stored = context(id: 'other-device');
+        expect(await read() == null, isTrue);
+        store.stored = context();
+        seconds += 301;
+        expect(await read() == null, isTrue);
+        store.stored = null;
+        expect(await read() == null, isTrue);
+      },
+    );
+
+    test('private request fallback preserves agent and workspace but no provider title', () {
+      for (final kind in [PushEventKind.permission, PushEventKind.input]) {
+        final fallback = pushNotificationText(
+          PushEvent(
+            kind: kind,
+            hostRef: 'reference',
+            timestamp: DateTime(2026),
+            agent: 'codex',
+            sessionName: 'main',
+            windowTitle: 'Private title',
+            requestSequence: 1,
+          ),
+          hostLabel: 'Box',
+        );
+        expect(fallback.title, startsWith('Codex'));
+        expect(fallback.body, 'Box · main');
+      }
+    });
 
     setUpAll(() async {
       device = await pushDeviceKeyPairFromSeed(seed);

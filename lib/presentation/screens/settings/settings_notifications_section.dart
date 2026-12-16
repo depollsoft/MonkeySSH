@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../../domain/services/push/push_notification_service.dart';
 import '../../../domain/services/settings_service.dart';
 import '../../widgets/push_notification_settings_section.dart';
+import 'agent_question_settings.dart';
 import 'settings_components.dart';
 import 'settings_selection.dart';
 
@@ -42,6 +43,7 @@ class NotificationsSettingsBody extends ConsumerWidget {
             ).forSetting(SettingsControl.desktopNotifications),
           ],
         ),
+        const AgentQuestionSettings(),
         if (pushAvailable) ...[
           const SettingsSectionHeader(title: 'background push'),
           const SettingsGroupCard(

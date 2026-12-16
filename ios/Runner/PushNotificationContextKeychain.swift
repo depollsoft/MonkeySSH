@@ -33,23 +33,25 @@ enum PushNotificationContextKeychain {
     return group
   }
 
-  static func read(accessGroup: String) -> Data? {
-    var query = itemQuery(accessGroup: accessGroup)
+  static func read(accessGroup: String, consent: Bool = false, onStatus: ((OSStatus) -> Void)? = nil) -> Data? {
+    var query = itemQuery(accessGroup: accessGroup, consent: consent)
     query[kSecReturnData as String] = true
     query[kSecMatchLimit as String] = kSecMatchLimitOne
     var result: CFTypeRef?
-    guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess else {
+    let status = SecItemCopyMatching(query as CFDictionary, &result)
+    onStatus?(status)
+    guard status == errSecSuccess else {
       return nil
     }
     return result as? Data
   }
 
   /// Stores [data], replacing any earlier value.
-  static func write(_ data: Data, accessGroup: String) -> OSStatus {
-    let query = itemQuery(accessGroup: accessGroup)
+  static func write(_ data: Data, accessGroup: String, consent: Bool = false) -> OSStatus {
+    let query = itemQuery(accessGroup: accessGroup, consent: consent)
     let attributes: [String: Any] = [
       kSecValueData as String: data,
-      kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+      kSecAttrAccessible as String: consent ? kSecAttrAccessibleWhenUnlockedThisDeviceOnly : kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
     ]
     let status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
     guard status == errSecItemNotFound else {
@@ -59,16 +61,16 @@ enum PushNotificationContextKeychain {
   }
 
   /// Removes the item. Succeeds when there is none.
-  static func delete(accessGroup: String) -> OSStatus {
-    let status = SecItemDelete(itemQuery(accessGroup: accessGroup) as CFDictionary)
+  static func delete(accessGroup: String, consent: Bool = false) -> OSStatus {
+    let status = SecItemDelete(itemQuery(accessGroup: accessGroup, consent: consent) as CFDictionary)
     return status == errSecItemNotFound ? errSecSuccess : status
   }
 
-  private static func itemQuery(accessGroup: String) -> [String: Any] {
+  private static func itemQuery(accessGroup: String, consent: Bool) -> [String: Any] {
     [
       kSecClass as String: kSecClassGenericPassword,
       kSecAttrService as String: service,
-      kSecAttrAccount as String: account,
+      kSecAttrAccount as String: consent ? "agent-question-consent-v1" : account,
       kSecAttrAccessGroup as String: accessGroup,
     ]
   }

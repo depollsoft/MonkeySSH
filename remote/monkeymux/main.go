@@ -78,7 +78,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.317"
+	monkeyMuxVersion                  = "0.1.320"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -386,6 +386,7 @@ var capabilities = []string{
 	"acp-window-v1",
 	"native-acp-upgrade-handoff-v1",
 	"push-v1",
+	"push-question-v1",
 	"client-visibility",
 	"active-window-replay",
 	attachOutputDeliveryCapability,

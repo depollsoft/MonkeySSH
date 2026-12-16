@@ -8,6 +8,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import '../../../data/repositories/host_repository.dart';
 import '../../models/host_notifications.dart';
 import '../host_notification_prefs_reader.dart';
+import '../serial_task_queue.dart';
 import 'push_crypto.dart';
 import 'push_event.dart';
 
@@ -21,9 +22,13 @@ class PushNotificationContext {
   const PushNotificationContext({
     required this.seed,
     required this.hosts,
+    this.deviceId,
     this.hostIds = const {},
     this.allowed = const {},
   });
+
+  /// Present only after a fresh read of the host selections.
+  final String? deviceId;
 
   /// The device's 32-byte X25519 private key.
   final Uint8List seed;
@@ -66,6 +71,7 @@ class PushNotificationContext {
   String encode() => jsonEncode({
     'v': 1,
     'seed': encodePushBase64(seed),
+    'deviceId': ?deviceId,
     'hosts': hosts,
     if (hostIds.isNotEmpty) 'ids': hostIds,
     if (allowed.isNotEmpty)
@@ -88,6 +94,7 @@ class PushNotificationContext {
       if (seed == null || seed.length != 32 || hosts is! Map) return null;
       return PushNotificationContext(
         seed: seed,
+        deviceId: decoded['deviceId'] as String?,
         hosts: {
           for (final MapEntry(:key, :value) in hosts.entries)
             if (key is String && value is String) key: value,
@@ -175,6 +182,43 @@ final pushNotificationContextStoreProvider =
     Provider<PushNotificationContextStore>(
       (ref) => const PlatformPushNotificationContextStore(),
     );
+
+/// Both the controller and privacy cleanup mutate the same platform item.
+/// Neither party can infer whether that item exists from its previous bytes.
+final pushNotificationContextWriterProvider =
+    Provider<PushNotificationContextWriter>(
+      (ref) => PushNotificationContextWriter(
+        ref.watch(pushNotificationContextStoreProvider),
+      ),
+    );
+
+/// Orders app-side writes and deletes without holding a copy of the key.
+final class PushNotificationContextWriter {
+  /// Coordinates mutations of one notification context store.
+  PushNotificationContextWriter(this._store);
+
+  final PushNotificationContextStore _store;
+  final _updates = SerialTaskQueue();
+  int _generation = 0;
+
+  /// Capture before preparing a context, including before any async reads.
+  int get generation => _generation;
+
+  /// Invalidate cached and queued writes immediately. A write already in
+  /// platform storage must finish before deletion, even if consent is lost.
+  Future<void> delete() {
+    _generation++;
+    return _updates.run(_store.delete);
+  }
+
+  /// Only publish and cache a snapshot prepared after the last invalidation.
+  Future<bool> writeIfCurrent(String encoded, int generation) =>
+      _updates.run(() async {
+        if (_generation != generation) return false;
+        await _store.write(encoded);
+        return _generation == generation;
+      });
+}
 
 /// Saved host labels by host id, read when the context is refreshed.
 final pushHostLabelsProvider = Provider<Future<Map<int, String>> Function()>(
