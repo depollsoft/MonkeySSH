@@ -323,6 +323,7 @@ void main() {
           .widget<AcpComposer>(find.byType(AcpComposer))
           .controller;
       expect(composer.attachments, isEmpty);
+      expect(findTooltip('Change destination'), findsOneWidget);
       await tester.tap(find.text('Add to draft'));
       await _transition(tester);
       expect(composer.attachments.single.candidate.name, 'Orchard.png');
@@ -368,8 +369,10 @@ void main() {
           tester.widget<AcpComposer>(find.byType(AcpComposer)).controller
             ..setText('Keep my draft');
       await _transition(tester);
-      final add = find.widgetWithText(TextButton, 'Add to draft');
-      expect(tester.widget<TextButton>(add).onPressed, isNull);
+      expect(find.text('Add to draft'), findsNothing);
+      expect(findTooltip('Change destination'), findsNothing);
+      final change = find.text('Change destination').hitTestable();
+      expect(change, findsOneWidget);
       expect(find.textContaining('Choose SFTP'), findsOneWidget);
       IncomingShareScope pending() =>
           tester.widget<IncomingShareScope>(find.byType(IncomingShareScope));
@@ -377,7 +380,7 @@ void main() {
       expect(original?.attachment?.bytes, bytes);
       expect(pending().destination?.upload, isFalse);
       expect(flow.manager.sentPrompts, isEmpty);
-      await tester.tap(findTooltip('Change destination'));
+      await tester.tap(change);
       await _transition(tester);
       expect(find.text('capture.webm'), findsOneWidget);
       expect(pending().destination, isNull);

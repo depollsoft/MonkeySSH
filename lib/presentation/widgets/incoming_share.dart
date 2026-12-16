@@ -277,9 +277,11 @@ class IncomingShareBar extends StatelessWidget {
         ),
       ],
     );
+    const changeLabel = 'Change destination';
+    const changeIcon = Icon(Icons.swap_horiz, size: 20);
     final change = IconButton(
-      tooltip: 'Change destination',
-      icon: const Icon(Icons.swap_horiz, size: 20),
+      tooltip: changeLabel,
+      icon: changeIcon,
       onPressed: share.chooseAgain,
     );
     final discard = IconButton(
@@ -288,19 +290,29 @@ class IncomingShareBar extends StatelessWidget {
       onPressed: share.finish,
     );
     // The composer's Send remains the primary action in chat.
-    final action = inDock
-        ? TextButton(onPressed: onPressed, child: Text(label))
-        : FilledButton(
-            style: FilledButton.styleFrom(
-              minimumSize: const Size(48, 44),
-              padding: const EdgeInsets.symmetric(
-                horizontal: FluttyTheme.spacingMd,
-                vertical: 10,
-              ),
-            ),
-            onPressed: onPressed,
-            child: Text(label),
-          );
+    final offerChange = inDock && message != null && onPressed == null;
+    final Widget action;
+    if (offerChange) {
+      action = TextButton.icon(
+        onPressed: share.chooseAgain,
+        icon: changeIcon,
+        label: const Text(changeLabel),
+      );
+    } else if (inDock) {
+      action = TextButton(onPressed: onPressed, child: Text(label));
+    } else {
+      action = FilledButton(
+        style: FilledButton.styleFrom(
+          minimumSize: const Size(48, 44),
+          padding: const EdgeInsets.symmetric(
+            horizontal: FluttyTheme.spacingMd,
+            vertical: 10,
+          ),
+        ),
+        onPressed: onPressed,
+        child: Text(label),
+      );
+    }
     final controls = Padding(
       padding: const EdgeInsets.all(FluttyTheme.spacingXs),
       child: LayoutBuilder(
@@ -326,7 +338,7 @@ class IncomingShareBar extends StatelessWidget {
             children: [
               Row(
                 children: [
-                  change,
+                  if (offerChange) const SizedBox(width: 12) else change,
                   Expanded(child: detail),
                   discard,
                 ],
