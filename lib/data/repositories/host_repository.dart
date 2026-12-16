@@ -366,9 +366,11 @@ class HostRepository {
     return duplicateHostId;
   });
 
+  Future<T> _guardRouteEdit<T>(int id, Future<T> Function() edit) =>
+      _alertPreferences?.guardRouteEdit(id, edit) ?? edit();
+
   /// Update an existing host.
-  Future<bool> update(Host host) async {
-    _alertPreferences?.invalidateHost(host.id);
+  Future<bool> update(Host host) => _guardRouteEdit(host.id, () async {
     final generation = _decryptCache.generation;
     final previous = await (_db.select(
       _db.hosts,
@@ -376,7 +378,7 @@ class HostRepository {
     if (previous == null) return false;
     Future<bool> write() => _update(host, previous.password, generation);
     return _withEnrollmentCheck(previous, host, write);
-  }
+  });
 
   // A label or notes edit neither reads protected consent nor rotates a
   // grant. A change to the route also affects hosts reached via this gateway.
@@ -448,10 +450,8 @@ class HostRepository {
   }
 
   /// Delete a host.
-  Future<int> delete(int id) {
-    _alertPreferences?.invalidateHost(id);
-    return _changeRoute(id, () => _delete(id));
-  }
+  Future<int> delete(int id) =>
+      _guardRouteEdit(id, () => _changeRoute(id, () => _delete(id)));
 
   Future<int> _delete(int id) async {
     final host = await (_db.select(
@@ -491,16 +491,20 @@ class HostRepository {
   /// stale in-memory [Host] snapshot cannot clobber fields changed elsewhere.
   /// The `password` column is always left untouched here; use [update] for
   /// credential changes so the secret is encrypted and cached correctly.
-  Future<bool> updateFields(int id, HostsCompanion changes) async {
-    if (changes.hostname.present ||
+  Future<bool> updateFields(int id, HostsCompanion changes) {
+    final editsRoute =
+        changes.hostname.present ||
         changes.port.present ||
         changes.username.present ||
-        changes.jumpHostId.present ||
-        changes.remoteMuxBackend.present ||
-        changes.pushWhenClosed.present ||
-        changes.notifyAgentAttention.present ||
-        changes.tmuxSessionName.present) {
-      _alertPreferences?.invalidateHost(id);
+        changes.jumpHostId.present;
+    if (!editsRoute &&
+        !changes.remoteMuxBackend.present &&
+        !changes.pushWhenClosed.present &&
+        !changes.notifyAgentAttention.present &&
+        !changes.tmuxSessionName.present) {
+      return _updateFields(id, changes);
+    }
+    Future<bool> apply() async {
       final previous = await (_db.select(
         _db.hosts,
       )..where((h) => h.id.equals(id))).getSingleOrNull();
@@ -511,7 +515,10 @@ class HostRepository {
         () => _updateFields(id, changes),
       );
     }
-    return _updateFields(id, changes);
+
+    if (editsRoute) return _guardRouteEdit(id, apply);
+    _alertPreferences?.invalidateHost(id);
+    return apply();
   }
 
   Future<bool> _updateFields(int id, HostsCompanion changes) async {

@@ -51,6 +51,13 @@ final class NotificationRoute {
     return List.unmodifiable(hops);
   }
 
+  /// Whether an edit could affect this live route. A Wi-Fi bypass leaves
+  /// the remaining configured hops unknown until the database read finishes.
+  bool mayUseGateway(int id) =>
+      _hops.isEmpty ||
+      _hops.last.jumpHostId != null ||
+      _hops.any((hop) => hop.jumpHostId == id);
+
   /// Compare two live owners exactly. Against saved settings compare every
   /// used hop, allowing an intentional Wi-Fi bypass at the last live hop.
   bool matches(NotificationRoute other) {

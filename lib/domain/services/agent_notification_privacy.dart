@@ -8,6 +8,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:notification_privacy/notification_privacy.dart';
 import 'package:uuid/uuid.dart';
 
+import '../models/host_notifications.dart';
 import 'auth_service.dart';
 import 'push/push_notification_context.dart';
 import 'serial_task_queue.dart';
@@ -123,6 +124,7 @@ class AgentAlertPreferences extends Notifier<AgentAlertOptions> {
   final _hostRevisions = <int, int>{};
   final _enrollmentRevisions = <int, int>{};
   final _changingHosts = <int, int>{};
+  final _routeEdits = <Object, int>{};
   bool _revoked = false;
   // A new local choice may be made before an interrupted push opt-out
   // finishes. It cannot clear that opt-out or authorize push enrollment.
@@ -323,6 +325,25 @@ class AgentAlertPreferences extends Notifier<AgentAlertOptions> {
 
   /// Only the owner of an outstanding edit loses permission to answer.
   void invalidateHost(int id) => _hostRevisions[id] = ++_revision;
+
+  /// Protect dependent replies before even the first read of the old host.
+  /// Each edit has its own token so overlapping edits cannot release each
+  /// other. Only changeEnrollment rotates grants after checking the rows.
+  Future<T> guardRouteEdit<T>(int id, Future<T> Function() edit) async {
+    invalidateHost(id);
+    final token = Object();
+    _routeEdits[token] = id;
+    try {
+      return await edit();
+    } finally {
+      _routeEdits.remove(token);
+    }
+  }
+
+  /// A final synchronous check. When the live window has no route snapshot,
+  /// defer to in-app review while the destination is uncertain.
+  bool blocksReply(int hostId, NotificationRoute? route) => _routeEdits.values
+      .any((id) => id == hostId || route == null || route.mayUseGateway(id));
 
   void _invalidateEnrollment(int id) {
     invalidateHost(id);

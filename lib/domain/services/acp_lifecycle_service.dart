@@ -223,6 +223,13 @@ class AcpLifecycleService {
         decision.disarm();
         return false;
       }
+      // A gateway edit may still be discovering which hosts use it. Do
+      // not await anything between this guard and the live write.
+      if (_privacy?.blocksReply(payload.hostId, decision.window?.route) ==
+          true) {
+        decision.disarm();
+        return false;
+      }
       return decision.answer(_sessionManager, action, input);
     } on Object {
       // Never retry a response after an ambiguous write or log user input.

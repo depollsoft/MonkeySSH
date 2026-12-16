@@ -4,13 +4,17 @@ import 'dart:io';
 
 import 'package:clock/clock.dart' as time;
 import 'package:collection/collection.dart';
+import 'package:drift/drift.dart' show QueryExecutor, QueryInterceptor, Value;
 import 'package:drift/native.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/data/database/database.dart';
+import 'package:monkeyssh/data/repositories/host_repository.dart';
+import 'package:monkeyssh/data/security/secret_encryption_service.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_peer.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
@@ -35,6 +39,29 @@ import 'package:monkeyssh/domain/services/settings_service.dart';
 import '../../helpers/acp_elicitation_fixtures.dart';
 import '../../helpers/acp_test_fakes.dart';
 import '../../helpers/permission_channel_test_helper.dart';
+
+// Pause only the edit's query. Consent and the unlock callback must be able
+// to finish independently, as they can with already-loaded settings.
+class _PausedRouteRead extends QueryInterceptor {
+  _PausedRouteRead(this.index);
+
+  int index;
+  final started = Completer<void>();
+  final release = Completer<void>();
+
+  @override
+  Future<List<Map<String, Object?>>> runSelect(
+    QueryExecutor executor,
+    String statement,
+    List<Object?> args,
+  ) async {
+    if (--index == 0) {
+      started.complete();
+      await release.future;
+    }
+    return executor.runSelect(statement, args);
+  }
+}
 
 const _plugin = MethodChannel('dexterous.com/flutter/local_notifications');
 const _actions = MethodChannel(
@@ -206,6 +233,7 @@ void main() {
       final android = platform == TargetPlatform.android;
       late FakeAcpBridgeConnector connector;
       late AcpSessionManager manager;
+      late AppDatabase database;
       late AcpLifecycleService lifecycle;
       late LocalNotificationService service;
       late AcpSessionKey key;
@@ -229,6 +257,7 @@ void main() {
       late bool prefsFail;
       Map<String, Object?>? launch;
       Completer<bool>? unlockCheck;
+      Completer<void>? unlockStarted;
       Completer<void>? prefsGate;
       NotificationRoute route(int port) => NotificationRoute([
         (
@@ -264,6 +293,7 @@ void main() {
         addTearDown(windows.close);
         launch = null;
         unlockCheck = null;
+        unlockStarted = null;
         answerPermissionChannel((_) async => AppPermissionStatus.granted.name);
         messenger
           ..setMockMethodCallHandler(_plugin, (call) async {
@@ -277,6 +307,9 @@ void main() {
           })
           ..setMockMethodCallHandler(_actions, (call) async {
             if (call.method == 'isDeviceUnlocked') {
+              if (unlockStarted case final started? when !started.isCompleted) {
+                started.complete();
+              }
               return unlockCheck == null ? unlocked : await unlockCheck!.future;
             }
             if (call.method == 'remove' || call.method == 'review') {
@@ -287,7 +320,7 @@ void main() {
             if (nativeActions) shown.add(call.arguments as Map);
             return nativeActions;
           });
-        final database = AppDatabase.forTesting(NativeDatabase.memory());
+        database = AppDatabase.forTesting(NativeDatabase.memory());
         agent = _Agent();
         history = null;
         connector = FakeAcpBridgeConnector(
@@ -541,6 +574,101 @@ void main() {
           await pumpAcpEventLoop();
           expect(agent.responses, isEmpty);
           if (!android) expect(opened, [original]);
+        });
+      }
+
+      for (final edit in ['full', 'fields', 'unrelated']) {
+        test('gateway edit during unlock pauses dispatch for $edit', () async {
+          final container = ProviderContainer(
+            overrides: [
+              databaseProvider.overrideWithValue(database),
+              agentAlertReaderProvider.overrideWithValue(() async => options),
+            ],
+          );
+          addTearDown(container.dispose);
+          final privacy = container.read(agentAlertOptionsProvider.notifier);
+          final repo = HostRepository(
+            database,
+            SecretEncryptionService.forTesting(),
+            alertPreferences: privacy,
+          );
+          Future<int> add(int id, {int? via}) => repo.insert(
+            HostsCompanion.insert(
+              id: Value(id),
+              label: 'Demo',
+              hostname: 'demo.example',
+              username: 'dev',
+              jumpHostId: Value(via),
+            ),
+          );
+          final gateway = await add(1);
+          final other = await add(2);
+          await add(key.hostId, via: gateway);
+          final host = (await repo.getById(
+            edit == 'unrelated' ? other : gateway,
+          ))!;
+          await lifecycle.dispose();
+          lifecycle = AcpLifecycleService(
+            sessionManager: manager,
+            hasActiveSshSession: (_) => true,
+            notificationService: service,
+            privacy: privacy,
+            strictPreferences: repo.getNotificationPrefs,
+            isAuthEnabled: () async => false,
+            isAuthUnconfigured: () => true,
+            resolveMuxWindow: (_, _) => (
+              sessionName: 'work',
+              windowId: '@7',
+              route: NotificationRoute([
+                (
+                  hostname: 'demo.example',
+                  port: 22,
+                  username: 'dev',
+                  jumpHostId: gateway,
+                ),
+                (
+                  hostname: 'demo.example',
+                  port: 22,
+                  username: 'dev',
+                  jumpHostId: null,
+                ),
+              ]),
+            ),
+          )..start();
+          await lifecycle.handleBackground();
+          await pumpAcpEventLoop();
+          await question();
+          expectButtons(AcpNotificationButtons.input);
+          unlockCheck = Completer<bool>();
+          unlockStarted = Completer<void>();
+          final submitted = tap('acp.reply', input: 'blue');
+          await unlockStarted!.future;
+          // Full update pauses on the first read. The field update pauses on
+          // the following read of the dependent host IDs.
+          final gate = _PausedRouteRead(edit == 'fields' ? 2 : 1);
+          final updating = database.runWithInterceptor(
+            () => edit == 'fields'
+                ? repo.updateFields(
+                    host.id,
+                    const HostsCompanion(port: Value(2222)),
+                  )
+                : repo.update(host.copyWith(port: 2222)),
+            interceptor: gate,
+          );
+          await gate.started.future;
+          try {
+            unlockCheck!.complete(true);
+            await submitted;
+            await pumpAcpEventLoop();
+            expect(agent.replyCount, edit == 'unrelated' ? 1 : 0);
+          } finally {
+            gate.release.complete();
+            await updating;
+          }
+          expect(
+            privacy.enrollmentRevisionFor(key.hostId) != 0,
+            edit != 'unrelated',
+          );
         });
       }
 
