@@ -693,88 +693,111 @@ void main() {
       addTearDown(tester.view.reset);
     }
 
-    testWidgets('narrow Home keeps large tab labels on one accessible line', (
-      tester,
-    ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-      const size = Size(320, 740);
-      useViewSize(tester, size);
-      // Ahem makes every glyph a full em wide, including the panel headings.
-      await tester.runAsync(() async {
-        for (final (name, file) in const [
-          ('JetBrains Mono', 'JetBrainsMono'),
-          ('Inter', 'Inter'),
-        ]) {
-          final loader = FontLoader(name)
-            ..addFont(rootBundle.load('assets/fonts/$file.ttf'));
-          await loader.load();
-        }
-      });
-      await tester.pumpWidget(
-        buildMobileHomeScreen(
-          db: db,
-          size: size,
-          child: MaterialApp(theme: FluttyTheme.dark, home: const HomeScreen()),
-          mediaQueryData: const MediaQueryData(
-            textScaler: TextScaler.linear(1.45),
-          ),
-          overrides: [
-            activeSessionsProvider.overrideWith(
-              _TestActiveSessionsNotifier.new,
+    for (final width in [300.0, 320.0, 360.0, 390.0, 420.0]) {
+      testWidgets(
+        'narrow Home at $width keeps Connections on one accessible line',
+        (tester) async {
+          final db = AppDatabase.forTesting(NativeDatabase.memory());
+          addTearDown(db.close);
+          final size = Size(width, 740);
+          useViewSize(tester, size);
+          // Ahem makes every glyph a full em wide, including the panel headings.
+          await tester.runAsync(() async {
+            for (final (name, file) in const [
+              ('JetBrains Mono', 'JetBrainsMono'),
+              ('Inter', 'Inter'),
+            ]) {
+              final loader = FontLoader(name)
+                ..addFont(rootBundle.load('assets/fonts/$file.ttf'));
+              await loader.load();
+            }
+          });
+          await tester.pumpWidget(
+            buildMobileHomeScreen(
+              db: db,
+              size: size,
+              child: MaterialApp(
+                theme: FluttyTheme.dark,
+                home: const HomeScreen(),
+              ),
+              mediaQueryData: const MediaQueryData(
+                textScaler: TextScaler.linear(1.45),
+              ),
+              overrides: [
+                activeSessionsProvider.overrideWith(
+                  _TestActiveSessionsNotifier.new,
+                ),
+                allHostsProvider.overrideWith(
+                  (ref) => Stream.value([
+                    _buildHost(id: 1, label: 'Alpha', sortOrder: 0),
+                  ]),
+                ),
+              ],
             ),
-            allHostsProvider.overrideWith(
-              (ref) => Stream.value([
-                _buildHost(id: 1, label: 'Alpha', sortOrder: 0),
-              ]),
-            ),
-          ],
-        ),
-      );
-      await tester.pump();
+          );
+          await tester.pump();
 
-      final add = findTooltip('Add Host');
-      final button = find.ancestor(of: add, matching: find.byType(IconButton));
-      expect(tester.getSize(button).shortestSide, greaterThanOrEqualTo(44));
-      final plus = tester.widget<Icon>(
-        find.descendant(of: add, matching: find.byIcon(Icons.add)),
-      );
-      expect(
-        contrastRatio(plus.color!, FluttyTheme.dark.colorScheme.primary),
-        greaterThanOrEqualTo(3),
-      );
-      expect(
-        tester.getTopLeft(find.text('Alpha.example.com:22')).dy,
-        greaterThan(tester.getTopLeft(find.text('root@')).dy),
-      );
-      expect(
-        tester.getSemantics(find.text('root@')).label,
-        contains('root@Alpha.example.com:22'),
-      );
+          final add = findTooltip('Add Host');
+          final button = find.ancestor(
+            of: add,
+            matching: find.byType(IconButton),
+          );
+          expect(tester.getSize(button).shortestSide, greaterThanOrEqualTo(44));
+          final plus = tester.widget<Icon>(
+            find.descendant(of: add, matching: find.byIcon(Icons.add)),
+          );
+          expect(
+            contrastRatio(plus.color!, FluttyTheme.dark.colorScheme.primary),
+            greaterThanOrEqualTo(3),
+          );
+          if (width == 320) {
+            expect(
+              tester.getTopLeft(find.text('Alpha.example.com:22')).dy,
+              greaterThan(tester.getTopLeft(find.text('root@')).dy),
+            );
+            expect(
+              tester.getSemantics(find.text('root@')).label,
+              contains('root@Alpha.example.com:22'),
+            );
+          }
 
-      final bar = find.byType(NavigationBar);
-      final label = find.descendant(
-        of: bar,
-        matching: find.text('Connections'),
-      );
-      final target = findTooltip('Connections');
-      void checkLabel() {
-        final paragraph = tester.renderObject<RenderParagraph>(label);
-        expect(paragraph.maxLines, 1);
-        expect(paragraph.didExceedMaxLines, isTrue);
-        expect(paragraph.overflow, TextOverflow.ellipsis);
-        expect(paragraph.textScaler.scale(12), greaterThan(12));
-        expect(tester.getSemantics(label).label, contains('Connections'));
-        expect(tester.getSize(target).shortestSide, greaterThanOrEqualTo(48));
-      }
+          final bar = find.byType(NavigationBar);
+          final label = find.descendant(
+            of: bar,
+            matching: find.text('Connections'),
+          );
+          final target = findTooltip('Connections');
+          void checkLabel() {
+            final paragraph = tester.renderObject<RenderParagraph>(label);
+            expect(paragraph.maxLines, 1);
+            final rect = tester.getRect(label);
+            final bounds = tester.getRect(bar);
+            expect(rect.top, greaterThanOrEqualTo(bounds.top));
+            expect(rect.bottom, lessThanOrEqualTo(bounds.bottom));
+            expect(rect.left, greaterThanOrEqualTo(bounds.left));
+            expect(rect.right, lessThanOrEqualTo(bounds.right));
+            expect(paragraph.didExceedMaxLines, width == 300);
+            expect(paragraph.overflow, TextOverflow.ellipsis);
+            expect(paragraph.textScaler.scale(12), greaterThanOrEqualTo(12));
+            if (width >= 360) {
+              expect(paragraph.textScaler.scale(12), greaterThan(12));
+            }
+            expect(tester.getSemantics(label).label, contains('Connections'));
+            expect(
+              tester.getSize(target).shortestSide,
+              greaterThanOrEqualTo(48),
+            );
+          }
 
-      checkLabel();
-      await tester.tap(target);
-      await tester.pumpAndSettle();
-      expect(tester.widget<NavigationBar>(bar).selectedIndex, 1);
-      checkLabel();
-      expect(tester.takeException(), isNull);
-    });
+          checkLabel();
+          await tester.tap(target);
+          await tester.pumpAndSettle();
+          expect(tester.widget<NavigationBar>(bar).selectedIndex, 1);
+          checkLabel();
+          expect(tester.takeException(), isNull);
+        },
+      );
+    }
 
     for (final (size, scale) in [
       (const Size(640, 320), 1.0),

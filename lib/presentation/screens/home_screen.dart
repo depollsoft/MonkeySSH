@@ -774,21 +774,47 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
             setState(() => _selectedIndex = indexes[tab]),
         labelBehavior: NavigationDestinationLabelBehavior.alwaysShow,
         height: 65,
-        destinations: [
-          for (final index in indexes)
-            // Keep icons aligned on narrow screens. The destination retains
-            // its full name for semantics and the long-press tooltip.
-            DefaultTextStyle.merge(
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              child: NavigationDestination(
-                icon: _destinationIcon(index, selected: false),
-                selectedIcon: _destinationIcon(index, selected: true),
-                label: _homeTabs[index].label,
-              ),
-            ),
-        ],
+        destinations: [for (final index in indexes) _mobileDestination(index)],
       ),
+    );
+  }
+
+  Widget _mobileDestination(int index) {
+    final label = _homeTabs[index].label;
+    final destination = DefaultTextStyle.merge(
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      child: NavigationDestination(
+        icon: _destinationIcon(index, selected: false),
+        selectedIcon: _destinationIcon(index, selected: true),
+        label: label,
+      ),
+    );
+    // At large text sizes the last letter of Connections can wrap below
+    // the fixed bar. Scale the label up only as far as its own tab permits.
+    final style = NavigationBarTheme.of(context).labelTextStyle
+        ?.resolve(const {WidgetState.selected});
+    final size = style?.fontSize;
+    if (size == null || MediaQuery.textScalerOf(context).scale(size) <= size) {
+      return destination;
+    }
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final painter = TextPainter(
+          text: TextSpan(
+            text: label,
+            style: DefaultTextStyle.of(context).style.merge(style),
+          ),
+          textDirection: Directionality.of(context),
+          maxLines: 1,
+        )..layout();
+        final width = painter.width.ceilToDouble();
+        painter.dispose();
+        return MediaQuery.withClampedTextScaling(
+          maxScaleFactor: max(1, constraints.maxWidth / width),
+          child: destination,
+        );
+      },
     );
   }
 
