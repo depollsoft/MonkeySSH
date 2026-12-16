@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -7,6 +8,18 @@ import 'package:monkeyssh/domain/services/remote_file_edit_session.dart';
 import 'package:monkeyssh/domain/services/remote_file_service.dart';
 
 import '../../helpers/in_memory_sftp.dart';
+
+class _StalledCleanupServer extends InMemorySftpClient {
+  final cleanup = Completer<void>();
+  int attempts = 0;
+
+  @override
+  Future<void> rmdir(String dirname) async {
+    attempts++;
+    await cleanup.future;
+    await super.rmdir(dirname);
+  }
+}
 
 const _path = '/home/demo/notes.txt';
 
@@ -993,6 +1006,35 @@ void registerDomainServicesRemoteFileEditSessionTests() {
           server.directories.where((d) => d.contains('.monkeyssh-save-')),
           isEmpty,
         );
+      });
+
+      testWidgets('incoming share commits before a stalled scratch rmdir', (
+        tester,
+      ) async {
+        final stalled = _StalledCleanupServer();
+        var acknowledgments = 0;
+        final upload = const RemoteFileService()
+            .createFileBytes(
+              sftp: stalled,
+              remotePath: newPath,
+              bytes: _bytes('report'),
+              requireStaging: true,
+            )
+            .then((_) {
+              acknowledgments++;
+            });
+        // The pipelined writer finalizes on the next event-loop turn.
+        await tester.pump(Duration.zero);
+        expect(stalled.attempts, 1);
+        expect(_text(stalled, newPath), 'report');
+        expect(acknowledgments, 1);
+        await upload;
+        await tester.pump(const Duration(minutes: 3));
+        stalled.cleanup.completeError(StateError('late cleanup failure'));
+        await tester.pump();
+        expect(acknowledgments, 1);
+        expect(_text(stalled, newPath), 'report');
+        expect(stalled.writes, hasLength(1));
       });
 
       for (final denyMkdir in [true, false]) {

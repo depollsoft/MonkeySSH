@@ -1244,6 +1244,7 @@ class RemoteFileService {
 
     final temporaryPath = '$scratch/new';
     var temporaryExists = false;
+    var published = false;
     try {
       try {
         // A server may ignore mkdir's mode. The directory is still empty, so
@@ -1301,17 +1302,37 @@ class RemoteFileService {
         rethrow;
       }
       temporaryExists = false;
+      published = true;
     } finally {
       if (temporaryExists) await _cleanUpQuietly(sftp.remove(temporaryPath));
-      await _cleanUpQuietly(sftp.rmdir(scratch));
+      if (requireStaging && published) {
+        // The no-replace rename has committed the share. A stalled or
+        // failed removal of the empty directory cannot undo that receipt.
+        unawaited(
+          _cleanUpQuietly(
+            Future<void>.sync(() => sftp.rmdir(scratch))
+                .timeout(_cancelDrainTimeout),
+            published: true,
+          ),
+        );
+      } else {
+        await _cleanUpQuietly(sftp.rmdir(scratch));
+      }
     }
   }
 
-  Future<void> _cleanUpQuietly(Future<void> removal) async {
+  Future<void> _cleanUpQuietly(
+    Future<void> removal, {
+    bool published = false,
+  }) async {
     try {
       await removal;
     } on Object catch (error) {
-      if (error is! Exception && !isExpectedSshOperationError(error)) rethrow;
+      if (!published &&
+          error is! Exception &&
+          !isExpectedSshOperationError(error)) {
+        rethrow;
+      }
       DiagnosticsLogService.instance.warning(
         'sftp.upload',
         'cleanup_failed',
