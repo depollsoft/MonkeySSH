@@ -2927,6 +2927,8 @@ void registerDomainServicesPushPushNotificationServiceTests() {
         'same-destination',
         'obsolete',
         'obsolete-only',
+        'obsolete-late',
+        'same-destination-late',
       ]) {
         for (final kind in ['input', 'alert', 'finished']) {
           test('endpoint visibility $which $kind', () async {
@@ -2948,12 +2950,16 @@ void registerDomainServicesPushPushNotificationServiceTests() {
               hostId: 2,
               activeWindowId: '@4',
             );
-            h.links.addAll([if (which != 'obsolete-only') current, first]);
+            h.links.addAll([
+              if (which != 'obsolete-only') current,
+              if (!which.endsWith('-late')) first,
+            ]);
             await h.start();
             await h.controller.enable();
             final msg = await sealedMessage(hostId: 2, kind: kind);
             final target = await h.controller.resolve(msg);
             expect(target, isNotNull);
+            if (which.endsWith('-late')) h.links.add(first);
             expect(
               target!.connectionId,
               which == 'obsolete-only' ? null : 10,

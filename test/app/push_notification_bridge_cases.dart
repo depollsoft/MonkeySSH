@@ -493,6 +493,7 @@ void registerAppPushNotificationBridgeTests() {
           const details = (
             bridgeId: null,
             acpSessionId: null,
+            route: null,
             hostId: 4,
             connectionId: 20,
             sessionName: 'main',
@@ -544,6 +545,7 @@ void registerAppPushNotificationBridgeTests() {
                 windowId: '@3',
                 bridgeId: null,
                 acpSessionId: null,
+                route: null,
               ),
               onOpen: (_) {
                 handled++;
@@ -632,6 +634,64 @@ void registerAppPushNotificationBridgeTests() {
       });
     }
 
+    testWidgets('a late obsolete attachment cannot consume a cached push', (
+      tester,
+    ) async {
+      NotificationRoute route(int port) => NotificationRoute([
+        (
+          hostname: 'demo.example',
+          port: port,
+          username: 'dev',
+          jumpHostId: null,
+        ),
+      ]);
+      final target = PushNavigationTarget(
+        hostId: 4,
+        kind: PushEventKind.input,
+        sessionName: 'main',
+        windowId: '@4',
+        route: route(22),
+      );
+      final notifications = _ActivityNotifications()
+        ..delivered = [const DeliveredNotification.remote('key', 'sealed')];
+      addTearDown(notifications.dispose);
+      final (gateway, controller, router) = await _pump(
+        tester,
+        notifications: notifications,
+        target: target,
+      );
+      unawaited(router.push<void>('/terminal/4'));
+      await tester.pumpAndSettle();
+      final focus = ProviderScope.containerOf(
+        tester.element(find.byType(PushNotificationBridge)),
+      ).read(pushPageFocusProvider(router.state.pageKey).notifier);
+      void show(int id, int port, String window) => focus.report((
+        hostId: 4,
+        connectionId: id,
+        sessionName: 'main',
+        windowId: window,
+        route: route(port),
+        bridgeId: null,
+        acpSessionId: null,
+      ), onOpen: (_) => true);
+      show(10, 22, '@2');
+      await tester.pumpAndSettle();
+      gateway.messages.add(_message);
+      await tester.pumpAndSettle();
+      expect(notifications.listings, greaterThan(0));
+      controller.target = null; // Only the cached target can match from now on.
+      show(20, 2222, '@4');
+      await tester.pumpAndSettle();
+      expect(focus.tryOpen(target), isFalse);
+      expect(notifications.removed, isEmpty);
+      expect(find.byType(SnackBar), findsOneWidget);
+      show(30, 22, '@4');
+      await tester.pumpAndSettle();
+      expect(focus.tryOpen(target), isTrue);
+      expect(notifications.removed, hasLength(1));
+      expect(find.byType(SnackBar), findsNothing);
+    });
+
     testWidgets('only current focus dismisses a delivered push and snackbar', (
       tester,
     ) async {
@@ -678,6 +738,7 @@ void registerAppPushNotificationBridgeTests() {
           windowId: '@4',
           bridgeId: null,
           acpSessionId: null,
+          route: null,
         ));
         await tester.pumpAndSettle();
         expect(find.byType(SnackBar), id == 20 ? findsOneWidget : findsNothing);
@@ -792,6 +853,7 @@ void registerAppPushNotificationBridgeTests() {
           ).read(pushPageFocusProvider(router.state.pageKey).notifier)..report((
             bridgeId: null,
             acpSessionId: null,
+            route: null,
             hostId: 4,
             connectionId: 21,
             sessionName: 'main',
@@ -807,6 +869,7 @@ void registerAppPushNotificationBridgeTests() {
       focus.report((
         bridgeId: null,
         acpSessionId: null,
+        route: null,
         hostId: 4,
         connectionId: 21,
         sessionName: 'main',
@@ -843,6 +906,7 @@ void registerAppPushNotificationBridgeTests() {
             connectionId: null,
             bridgeId: bridge,
             acpSessionId: 'chat-a',
+            route: null,
             sessionName: null,
             windowId: null,
           ));
@@ -870,6 +934,7 @@ void registerAppPushNotificationBridgeTests() {
         connectionId: null,
         bridgeId: bridge,
         acpSessionId: 'chat-b',
+        route: null,
         sessionName: null,
         windowId: null,
       ));
@@ -933,6 +998,7 @@ void registerAppPushNotificationBridgeTests() {
         focus.report((
           bridgeId: null,
           acpSessionId: null,
+          route: null,
           hostId: 4,
           connectionId: 21,
           sessionName: 'main',
@@ -1040,6 +1106,7 @@ void registerAppPushNotificationBridgeTests() {
         windowId: window,
         bridgeId: chat == null ? null : bridge,
         acpSessionId: chat,
+        route: null,
       );
 
       for (final (initiallyLocked, available) in [
@@ -1615,6 +1682,7 @@ void registerAppPushNotificationBridgeTests() {
         windowId: '@3',
         bridgeId: null,
         acpSessionId: null,
+        route: null,
       );
       const PushPageFocus shell = (
         hostId: 4,
@@ -1623,6 +1691,7 @@ void registerAppPushNotificationBridgeTests() {
         windowId: null,
         bridgeId: null,
         acpSessionId: null,
+        route: null,
       );
       String notice({
         int connection = 21,

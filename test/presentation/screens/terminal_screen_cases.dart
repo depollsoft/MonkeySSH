@@ -13337,6 +13337,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           final focus = pushPageFocusProvider(router.state.pageKey);
           expect(container.read(focus), (
             hostId: host.id,
+            route: session.config.notificationRoute,
             connectionId: session.connectionId,
             sessionName: 'work',
             windowId: '@3',

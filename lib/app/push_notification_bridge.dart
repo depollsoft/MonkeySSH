@@ -89,7 +89,7 @@ bool pushFocusShowsTarget(PushPageFocus focus, PushNavigationTarget target) {
   if (target.kind == PushEventKind.test ||
       target.kind == PushEventKind.clear ||
       focus.hostId != target.hostId ||
-      !target.canViewOn(focus.connectionId)) {
+      !target.canViewOn(focus.connectionId, liveRoute: focus.route)) {
     return false;
   }
   // A chat covers its page's terminal, whose window the page still names.
@@ -696,7 +696,7 @@ class _PushNotificationBridgeState
     final focus = _viewedFocus();
     if (focus != null && target.kind != PushEventKind.test) {
       if (focus.hostId != target.hostId ||
-          !target.canViewOn(focus.connectionId)) {
+          !target.canViewOn(focus.connectionId, liveRoute: focus.route)) {
         return false;
       }
       if (target.bridgeId != null ||

@@ -2245,6 +2245,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       ref.watch(pushPageFocusProvider(pageKey).notifier).report((
         hostId: _key.hostId,
         connectionId: null,
+        route: null,
         sessionName: null,
         windowId: null,
         bridgeId: _key.bridgeId,

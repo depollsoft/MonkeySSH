@@ -7992,6 +7992,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _pushFocus?.report((
       hostId: widget.hostId,
       connectionId: _connectionId,
+      route: session?.config.notificationRoute,
       sessionName: monkeyMux ? session?.activeMuxWindowSessionName : null,
       windowId: monkeyMux ? session?.activeMuxWindowId : null,
       bridgeId: _activeNativeAcpSessionKey?.bridgeId,
@@ -8011,7 +8012,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         _activeMuxBackend != RemoteMuxBackend.monkeyMux ||
         _tmuxStateConnectionId != session.connectionId ||
         target.hostId != session.hostId ||
-        !target.canViewOn(session.connectionId) ||
+        !target.canViewOn(
+          session.connectionId,
+          liveRoute: session.config.notificationRoute,
+        ) ||
         (target.connectionId != null &&
             target.connectionId != session.connectionId) ||
         !target.hasWindow ||

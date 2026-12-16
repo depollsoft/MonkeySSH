@@ -304,9 +304,11 @@ class PushNavigationTarget {
   final Set<int> obsoleteConnections;
 
   /// A reused session and window ID alone cannot distinguish destinations.
-  bool canViewOn(int? id) =>
-      obsoleteConnections.isEmpty ||
-      (id != null && !obsoleteConnections.contains(id));
+  bool canViewOn(int? id, {NotificationRoute? liveRoute}) =>
+      (obsoleteConnections.isEmpty ||
+          (id != null && !obsoleteConnections.contains(id))) &&
+      // A cached target may predate the terminal that just took focus.
+      (liveRoute == null || route == null || route!.matches(liveRoute));
 
   /// For an `alert`, its categories when the host said; see
   /// [PushEvent.alertCategories].

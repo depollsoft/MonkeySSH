@@ -1089,10 +1089,12 @@ class PushNotificationController extends Notifier<PushNotificationState> {
     return reached;
   }
 
+  NotificationRoute _liveRoute(PushHostLink link) => link is _SshPushHostLink
+      ? link._session.config.notificationRoute
+      : NotificationRoute([link.endpoint]);
+
   bool _matchesRoute(PushHostLink link, Map<int, PushHostSettings> saved) =>
-      link is _SshPushHostLink
-      ? link._session.config.matchesNotificationRoute(link.hostId, saved)
-      : saved[link.hostId]?.endpoint == link.endpoint;
+      _liveRoute(link).matches(NotificationRoute.saved(link.hostId, saved));
 
   bool _enabledEndpoint(PushHostLink link, Map<int, PushHostSettings> saved) =>
       _matchesRoute(link, saved) &&
@@ -2112,8 +2114,8 @@ class PushNotificationController extends Notifier<PushNotificationState> {
     final links = _links();
     for (final link in links) {
       if (link.hostId != target.hostId ||
-          !target.canViewOn(link.connectionId) ||
-          !_isViewed(link, links)) {
+          !_isViewed(link, links) ||
+          !target.canViewOn(link.connectionId, liveRoute: _liveRoute(link))) {
         continue;
       }
       if (!target.hasWindow) return true;
