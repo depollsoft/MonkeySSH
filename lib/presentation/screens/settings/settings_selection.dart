@@ -1,5 +1,9 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../../../app/theme.dart';
+import '../../../domain/models/terminal_theme.dart'
+    show contrastRatio, legibleColor;
+
 /// A stable destination shared by the search index and its actual control.
 /// Keep it independent of the visible label, which can change with app state.
 enum SettingsControl {
@@ -77,6 +81,9 @@ enum SettingsControl {
 
   /// Desktop notifications.
   desktopNotifications,
+
+  /// Show agent activity on iOS.
+  agentActivity,
 
   /// Notify me when the app is closed.
   push,
@@ -201,20 +208,42 @@ class _SearchMatchState extends State<_SearchMatch> {
   }
 
   @override
-  Widget build(BuildContext context) => Focus(
-    focusNode: _focus,
-    child: TweenAnimationBuilder<double>(
-      tween: Tween(begin: 1, end: 0),
-      duration: MediaQuery.disableAnimationsOf(context)
-          ? Duration.zero
-          : const Duration(milliseconds: 1800),
-      curve: const Interval(.5, 1, curve: Curves.easeOut),
-      builder: (context, amount, child) => Ink(
-        color: Theme.of(context).colorScheme.primary
-            .withValues(alpha: .14 * amount),
-        child: child,
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final tint = colors.primary.withValues(alpha: .14);
+    final highlighted = Color.alphaBlend(tint, colors.surfaceContainerHighest);
+    // A bright terminal accent can wash out the row's secondary text.
+    // In that case mark the match without changing its background.
+    final outline = contrastRatio(colors.onSurfaceVariant, highlighted) < 4.5
+        ? legibleColor(
+            colors.primary,
+            background: colors.surfaceContainerHighest,
+            minimumContrast: 3,
+          )
+        : null;
+    return Focus(
+      focusNode: _focus,
+      child: TweenAnimationBuilder<double>(
+        tween: Tween(begin: 1, end: 0),
+        duration: MediaQuery.disableAnimationsOf(context)
+            ? Duration.zero
+            : const Duration(milliseconds: 1800),
+        curve: const Interval(.5, 1, curve: Curves.easeOut),
+        builder: (context, amount, child) => outline != null
+            ? DecoratedBox(
+                position: DecorationPosition.foreground,
+                decoration: BoxDecoration(
+                  border: Border.all(color: outline.withValues(alpha: amount)),
+                  borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
+                ),
+                child: child,
+              )
+            : Ink(
+                color: tint.withValues(alpha: tint.a * amount),
+                child: child,
+              ),
+        child: widget.child,
       ),
-      child: widget.child,
-    ),
-  );
+    );
+  }
 }

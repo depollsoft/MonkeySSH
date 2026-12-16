@@ -3,6 +3,7 @@ import 'dart:collection';
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:clock/clock.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
@@ -611,6 +612,12 @@ class MonkeyMuxService
   final Duration _clientVisibilityRetryDelay;
 
   static final _states = <_MonkeyMuxWatchKey, _MonkeyMuxSessionState>{};
+  static final _windowChanges = StreamController<void>.broadcast();
+
+  /// Invalidates passive readers of [confirmedWindowSnapshot] without opening
+  /// another control channel or extending the lifetime of a window observer.
+  static Stream<void> get confirmedWindowsChanged => _windowChanges.stream;
+
   static final _sessionWindowStates =
       StreamController<MonkeyMuxSessionWindowState>.broadcast();
   static final _controlChannelReady =
@@ -727,6 +734,7 @@ class MonkeyMuxService
       states.add(state);
       return true;
     });
+    if (states.isNotEmpty) _windowChanges.add(null);
     for (final state in states) {
       await state.dispose();
     }
@@ -769,6 +777,15 @@ class MonkeyMuxService
     }
     return (version: state.confirmedWindowListVersion, windows: confirmed);
   }
+
+  /// When the server last confirmed this window. A refresh of a different
+  /// window or replay of the cached layout does not count as evidence.
+  DateTime? windowStatusObservedAt(
+    int connectionId,
+    String sessionName,
+    String windowKey,
+  ) => _states[_MonkeyMuxWatchKey(connectionId, sessionName)]
+      ?.windowReportTimes[windowKey];
 
   /// Fetches a new window snapshot without reusing an older in-flight request.
   ///
@@ -1054,6 +1071,8 @@ class MonkeyMuxService
                 orderRevision: null,
               );
             }
+            state.windowReportTimes[window.stableKey] = clock.now();
+            _windowChanges.add(null);
             final windows = state.layoutController.confirmedWindows;
             if (windows != null) {
               final panePids = _monkeyMuxAgentPanePids(windows);
@@ -3358,7 +3377,12 @@ class MonkeyMuxService
     });
   }
 
-  static ({bool accepted, bool changed, List<TmuxWindow>? displayed})
+  static ({
+    bool accepted,
+    bool incorporated,
+    bool changed,
+    List<TmuxWindow>? displayed,
+  })
   _applyConfirmedWindowList(
     _MonkeyMuxWatchKey key,
     List<TmuxWindow> windows, {
@@ -3383,6 +3407,15 @@ class MonkeyMuxService
       return result;
     }
     state.confirmedWindowListVersion++;
+    if (result.incorporated) {
+      final observedAt = clock.now();
+      state.windowReportTimes
+        ..clear()
+        ..addEntries(
+          windows.map((window) => MapEntry(window.stableKey, observedAt)),
+        );
+      _windowChanges.add(null);
+    }
     if (hostId == null) {
       return result;
     }
@@ -3500,6 +3533,7 @@ class _MonkeyMuxSessionState {
 
   final layoutController = MonkeyMuxWindowLayoutController();
   int confirmedWindowListVersion = 0;
+  final windowReportTimes = <String, DateTime>{};
   final windowLayoutSupported = ValueNotifier<bool>(false);
   final layoutMutationQueue = Queue<_QueuedMonkeyMuxLayoutMutation>();
   bool drainingLayoutMutations = false;
@@ -3563,6 +3597,7 @@ class _MonkeyMuxSessionState {
     cancelAgentMetadataPeriodicRefresh();
     _failLayoutMutationQueue();
     layoutController.resetAll();
+    windowReportTimes.clear();
     windowListRequest?.ignore();
     agentMetadataRequest?.ignore();
     agentMetadataLastPanePids = null;
@@ -4626,6 +4661,7 @@ class _MonkeyMuxWindowChangeObserver {
     _stdoutSubscription = null;
     _doneSubscription = null;
     _controlSession = null;
+    if (controlSession != null) MonkeyMuxService._windowChanges.add(null);
     await Future.wait([
       if (stdoutSubscription != null) stdoutSubscription.cancel(),
       if (doneSubscription != null) doneSubscription.cancel(),

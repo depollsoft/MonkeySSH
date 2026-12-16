@@ -400,6 +400,7 @@ final class AcpSessionState {
     required this.status,
     required this.createdAt,
     required this.lastActivityAt,
+    DateTime? workObservedAt,
     this.sessionUpdatedAt,
     this.title,
     this.attached = true,
@@ -425,6 +426,7 @@ final class AcpSessionState {
     List<AcpNoticeUpdate>? notices,
     AcpNoticeUpdate? notice,
     Map<String, AcpChildActivity> childStates = const {},
+    Map<String, DateTime> blockedChildReports = const {},
     Map<String, AcpTokenUsage> childUsages = const {},
     Map<String, AcpLiveTool> liveTools = const {},
     this.backgroundWork = AcpBackgroundWork.none,
@@ -447,7 +449,8 @@ final class AcpSessionState {
     this.error,
     this.warning,
     this.timeline = const AcpTimeline.empty(),
-  }) : permissionPolicy =
+  }) : workObservedAt = workObservedAt ?? lastActivityAt,
+       permissionPolicy =
            permissionPolicy ??
            (autoApprovePermissions
                ? AcpPermissionPolicy.yolo
@@ -459,6 +462,9 @@ final class AcpSessionState {
                  : <AcpNoticeUpdate>[notice]),
        ),
        childStates = Map.unmodifiable(childStates),
+       blockedChildReports = blockedChildReports.isEmpty
+           ? const {}
+           : Map.unmodifiable(blockedChildReports),
        childUsages = Map.unmodifiable(childUsages),
        liveTools = Map.unmodifiable(liveTools),
        v2BackgroundWork = List<AcpBackgroundWorkRef>.unmodifiable(
@@ -521,6 +527,10 @@ final class AcpSessionState {
 
   /// Most recent local activity timestamp.
   final DateTime lastActivityAt;
+
+  /// Last local evidence of a turn or change in work status. A local
+  /// queue edit, title change or history replay must not advance this.
+  final DateTime workObservedAt;
 
   /// Optional agent-reported session update timestamp from
   /// `session_info_update.updatedAt`, kept separate from [lastActivityAt].
@@ -587,6 +597,10 @@ final class AcpSessionState {
 
   /// Activity confirmed by child announcements on the current connection.
   final Map<String, AcpChildActivity> childStates;
+
+  /// Last explicit live requires_action report for each still-blocked child.
+  /// Label changes and output from siblings do not confirm these reports.
+  final Map<String, DateTime> blockedChildReports;
 
   /// Per-child token usage reported on subagent `idle` states (unstable
   /// `Usage`), keyed by child session id.
@@ -755,6 +769,7 @@ final class AcpSessionState {
     AcpDetachReason? detachReason,
     bool clearDetachReason = false,
     DateTime? lastActivityAt,
+    DateTime? workObservedAt,
     DateTime? sessionUpdatedAt,
     bool clearSessionUpdatedAt = false,
     AcpInitializeResult? initialization,
@@ -779,6 +794,7 @@ final class AcpSessionState {
     AcpNoticeUpdate? notice,
     bool clearNotice = false,
     Map<String, AcpChildActivity>? childStates,
+    Map<String, DateTime>? blockedChildReports,
     Map<String, AcpTokenUsage>? childUsages,
     Map<String, AcpLiveTool>? liveTools,
     AcpBackgroundWork? backgroundWork,
@@ -815,6 +831,7 @@ final class AcpSessionState {
         : (detachReason ?? this.detachReason),
     createdAt: createdAt,
     lastActivityAt: lastActivityAt ?? this.lastActivityAt,
+    workObservedAt: workObservedAt ?? this.workObservedAt,
     sessionUpdatedAt: clearSessionUpdatedAt
         ? null
         : (sessionUpdatedAt ?? this.sessionUpdatedAt),
@@ -843,6 +860,11 @@ final class AcpSessionState {
         ? null
         : (lastTurnUsage ?? this.lastTurnUsage),
     childStates: childStates ?? this.childStates,
+    blockedChildReports:
+        blockedChildReports ??
+        (childStates != null && childStates.isEmpty
+            ? const {}
+            : this.blockedChildReports),
     childUsages: childUsages ?? this.childUsages,
     liveTools: liveTools ?? this.liveTools,
     backgroundWork: backgroundWork ?? this.backgroundWork,
@@ -890,6 +912,7 @@ final class AcpSessionState {
           detachReason == other.detachReason &&
           createdAt == other.createdAt &&
           lastActivityAt == other.lastActivityAt &&
+          workObservedAt == other.workObservedAt &&
           sessionUpdatedAt == other.sessionUpdatedAt &&
           initialization == other.initialization &&
           pendingAuthentication == other.pendingAuthentication &&
@@ -901,6 +924,10 @@ final class AcpSessionState {
           const ListEquality<AcpNoticeUpdate>().equals(
             notices,
             other.notices,
+          ) &&
+          const MapEquality<String, DateTime>().equals(
+            blockedChildReports,
+            other.blockedChildReports,
           ) &&
           const MapEquality<String, AcpChildActivity>().equals(
             childStates,
@@ -987,6 +1014,7 @@ final class AcpSessionState {
     Object.hash(
       promptStatus,
       activeTurnToken,
+      workObservedAt,
       steeringMessageId,
       editingQueuedMessageId,
       sessionUpdatedAt,
@@ -1004,6 +1032,7 @@ final class AcpSessionState {
       detachReason,
       authStatus,
       const MapEquality<String, AcpChildActivity>().hash(childStates),
+      const MapEquality<String, DateTime>().hash(blockedChildReports),
       const MapEquality<String, AcpTokenUsage>().hash(childUsages),
       const MapEquality<String, AcpLiveTool>().hash(liveTools),
       backgroundWork,

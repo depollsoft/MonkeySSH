@@ -292,6 +292,22 @@ List<SettingsSearchEntry> buildSettingsSearchIndex({
       icon: Icons.notifications_active_outlined,
       keywords: ['osc', '9', '777', '99', 'alert', 'shell'],
     ),
+    if (defaultTargetPlatform == TargetPlatform.iOS)
+      const SettingsSearchEntry(
+        target: SettingsControl.agentActivity,
+        title: 'Show agent activity',
+        subtitle: 'Live Activity counts',
+        category: SettingsCategory.notifications,
+        icon: Icons.dynamic_feed_outlined,
+        keywords: [
+          'lock screen',
+          'dynamic island',
+          'requests',
+          'live activities',
+          'ssh',
+          'snapshot',
+        ],
+      ),
     if (pushAvailable) ...[
       const SettingsSearchEntry(
         target: SettingsControl.push,

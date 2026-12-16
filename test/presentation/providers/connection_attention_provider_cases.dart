@@ -607,6 +607,98 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
         });
       });
 
+      for (final (seconds, inFlight) in [(2, false), (32, false), (32, true)]) {
+        test('a Live Activity keeps its report while Connections revalidates '
+            'after ${seconds}s covered (in flight: $inFlight)', () {
+          fakeAsync((async) {
+            final sessions = _Sessions([_session(connectionId: 10, hostId: 1)]);
+            final manager = FakeAcpSessionManager();
+            final old = Completer<List<MonkeyMuxAcpBridgeMetadata>>();
+            final fresh = Completer<List<MonkeyMuxAcpBridgeMetadata>>();
+            var answered = false;
+            var calls = 0;
+            final container = _container(
+              sessions: sessions,
+              manager: manager,
+              lister: (_) async {
+                calls++;
+                if (answered) return fresh.future;
+                if (inFlight && calls > 1) return old.future;
+                return [_bridge(pending: 1)];
+              },
+            );
+            final activity = container.listen(
+              activityBridgeReportsProvider,
+              (_, _) {},
+            );
+            var visible = container.listen(waitingOnYouProvider, (_, _) {});
+            async.flushMicrotasks();
+            expect(calls, 1);
+            expect(visible.read().items, hasLength(1));
+            // Cover Connections past the pause. A slower activity-only
+            // check may have finished, still be in flight, or not begun.
+            visible.close();
+            async.elapse(Duration(seconds: seconds));
+            final before = seconds > 30 ? 2 : 1;
+            expect(calls, before);
+            final lastReport = activity.read();
+            expect(lastReport.bridge(1, 'bridge-1')?.pendingRequestCount, 1);
+            answered = true;
+            visible = container.listen(waitingOnYouProvider, (_, _) {});
+            expect(
+              visible.read().items,
+              isEmpty,
+              reason: 'An old request must never be actionable on return.',
+            );
+            async.flushMicrotasks();
+            if (inFlight) {
+              expect(calls, before, reason: 'Do not overlap SSH reads.');
+              old.complete([_bridge(pending: 1)]);
+              async.flushMicrotasks();
+            }
+            expect(
+              calls,
+              before + 1,
+              reason: 'Revalidate immediately and just once.',
+            );
+            expect(visible.read().items, isEmpty);
+            expect(activity.read(), same(lastReport));
+            fresh.complete([_bridge()]);
+            async.flushMicrotasks();
+            expect(visible.read().items, isEmpty);
+            expect(
+              activity.read().bridge(1, 'bridge-1')?.pendingRequestCount,
+              0,
+            );
+            async.elapse(const Duration(seconds: 1));
+            expect(
+              calls,
+              before + 1,
+              reason: 'Rebuilding must not refresh again.',
+            );
+            async.elapse(
+              connectionAttentionPollInterval - const Duration(seconds: 1),
+            );
+            expect(
+              calls,
+              before + 2,
+              reason: 'Resume the visible cadence once.',
+            );
+            visible.close();
+            async.elapse(const Duration(seconds: 1));
+            activity.close();
+            async.elapse(const Duration(minutes: 1));
+            expect(
+              calls,
+              before + 2,
+              reason: 'No timer survives the last client.',
+            );
+            container.dispose();
+            unawaited(manager.dispose());
+          });
+        });
+      }
+
       test('a watcher rebuilt by each result does not trigger extra polls', () {
         fakeAsync((async) {
           final sessions = _Sessions([_session(connectionId: 10, hostId: 1)]);

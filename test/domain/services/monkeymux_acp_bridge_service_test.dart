@@ -2472,7 +2472,11 @@ touch "$HOME/installed"
                 'version': 1,
                 'type': 'list',
                 'bridges': [
-                  bridge('a' * 32, {'pendingPermissionCount': 1}),
+                  bridge('a' * 32, {
+                    'pendingPermissionCount': 1,
+                    'permissionSessionRef': 'a' * 64,
+                    'inputSessionRef': 'not-a-reference',
+                  }),
                   bridge('b' * 32, {'permissionRequestCount': 3}),
                   bridge('c' * 32, const {}),
                   bridge('d' * 32, {
@@ -2502,6 +2506,8 @@ touch "$HOME/installed"
         (null, null),
       ],
     );
+    expect(bridges.first.permissionSessionRef, 'a' * 64);
+    expect(bridges.first.inputSessionRef, isNull);
   });
 
   test('reads working subagents, none from a helper that omits them', () async {

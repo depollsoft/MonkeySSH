@@ -7138,6 +7138,13 @@ const _backgroundSessionUpdateTurnTimeBudget = Duration(milliseconds: 2);
 /// Pause after each background turn, leaving most of each frame to the UI.
 const _backgroundSessionUpdatePause = Duration(milliseconds: 8);
 
+// A yielded update pump may resume minutes later. Keep the time of the
+// live work evidence with its frame, without dating replayed history.
+typedef _QueuedSessionUpdate = ({
+  AcpSessionNotification notification,
+  DateTime? workObservedAt,
+});
+
 /// Owns the normalized state and streaming lifecycle for one ACP session.
 class _SessionController {
   _SessionController({
@@ -7331,8 +7338,7 @@ class _SessionController {
   List<_TimelineWrite>? _historyLoadLateWrites;
   // The attachment whose notifications currently confirm live activity.
   _BridgeAttachment? _liveActivityAttachment;
-  final Queue<AcpSessionNotification> _pendingSessionUpdates =
-      Queue<AcpSessionNotification>();
+  final _pendingSessionUpdates = Queue<_QueuedSessionUpdate>();
   final Queue<({int afterEnqueued, AcpSessionSetupResult setup})>
   _pendingBridgeSessionSetups =
       Queue<({int afterEnqueued, AcpSessionSetupResult setup})>();
@@ -9665,11 +9671,11 @@ class _SessionController {
       // applied as before.
       if (_pendingPermissionRequests.isEmpty) {
         while (_pendingSessionUpdates.isNotEmpty) {
-          final notification = _pendingSessionUpdates.removeFirst();
+          final queued = _pendingSessionUpdates.removeFirst();
           _sessionUpdatesApplied += 1;
-          _applySessionUpdate(notification, toTimeline: false);
+          _applySessionUpdate(queued, toTimeline: false);
           _drainDueBridgeSessionSetups();
-          replayedTail.add(notification);
+          replayedTail.add(queued.notification);
         }
         _drainDueBridgeSessionSetups();
       } else {
@@ -10167,11 +10173,16 @@ class _SessionController {
       }
       if (result.foregroundSignal != null) {
         final hadTurn = _backgroundWork.state.agentTurn;
-        if (_backgroundWork.observeForegroundSignal(
-          running:
-              result.foregroundSignal == AcpCopilotForegroundSignal.running,
+        final running =
+            result.foregroundSignal == AcpCopilotForegroundSignal.running;
+        // The bridge excludes replay. Each live start confirms work even
+        // if this model call belongs to an already-running turn.
+        final observed = running ? _clock() : null;
+        final changed = _backgroundWork.observeForegroundSignal(
+          running: running,
           promptOpen: _isPromptOpen,
-        )) {
+        );
+        if (changed || running) {
           if (hadTurn != _backgroundWork.state.agentTurn) {
             _unpromptedTurnGeneration++;
           }
@@ -10183,6 +10194,7 @@ class _SessionController {
           _update(
             (s) => s.copyWith(
               backgroundWork: _effectiveBackgroundWork(),
+              workObservedAt: observed,
               activeModel: turn?.activeModel,
             ),
           );
@@ -10678,8 +10690,17 @@ class _SessionController {
               if (entry.value.sessionId != child) entry.key: entry.value,
           };
         }
+        final observed = hasStateField ? _clock() : null;
         _state = _state.copyWith(
           childStates: nextChildStates,
+          workObservedAt: status == 'running' ? observed : null,
+          blockedChildReports: observed == null
+              ? null
+              : {
+                  for (final entry in _state.blockedChildReports.entries)
+                    if (entry.key != child) entry.key: entry.value,
+                  if (status == 'requires_action') child: observed,
+                },
           childUsages: nextChildUsages,
           liveTools: nextLiveTools,
         );
@@ -10728,7 +10749,10 @@ class _SessionController {
       if (hadAgentTurnBeforeObserve != _backgroundWork.state.agentTurn) {
         _unpromptedTurnGeneration++;
       }
-      _state = _state.copyWith(backgroundWork: _effectiveBackgroundWork());
+      _state = _state.copyWith(
+        backgroundWork: _effectiveBackgroundWork(),
+        workObservedAt: _clock(),
+      );
     }
     // Classify a suggestion list on arrival: the update pump can apply it
     // after the load response has already ended the load, and a replayed or
@@ -11047,31 +11071,44 @@ class _SessionController {
     _state = _state.copyWith(liveTools: tools..[id] = next);
   }
 
-  bool _isRootOutputNotification(AcpSessionNotification notification) {
-    final update = notification.update;
-    return notification.sessionId == _key.acpSessionId &&
-        (update is AcpToolCallUpdate ||
-            update is AcpToolCallContentChunkUpdate ||
-            update is AcpTerminalUpdate ||
-            update is AcpTerminalOutputChunkUpdate ||
-            update.kind == 'agent_message_chunk' ||
-            update.kind == 'agent_thought_chunk' ||
-            update.kind == 'agent_message' ||
-            update.kind == 'agent_thought');
-  }
+  static bool _isAgentOutput(AcpSessionUpdate update) =>
+      update is AcpToolCallUpdate ||
+      update is AcpToolCallContentChunkUpdate ||
+      update is AcpTerminalUpdate ||
+      update is AcpTerminalOutputChunkUpdate ||
+      update.kind == 'agent_message_chunk' ||
+      update.kind == 'agent_thought_chunk' ||
+      update.kind == 'agent_message' ||
+      update.kind == 'agent_thought';
 
   void _enqueueTimelineUpdate(AcpSessionNotification notification) {
     // Judged on arrival: publication may be held for other reasons, such as
     // reattaching to a running turn, while its new output is still live.
+    final root = notification.sessionId == _key.acpSessionId;
+    final update = notification.update;
+    final output = _isAgentOutput(update);
+    if (root && output) _rootOutputRevision++;
+    DateTime? observed;
     if (notification.isReplay ||
         _loadingTimelineBuilder != null ||
         _isActivelyLoadingSession) {
       _historicalNotifications[notification] = true;
+    } else {
+      final running =
+          root &&
+          update is AcpStateUpdate &&
+          update.state == AcpSessionExecutionState.running;
+      // Children can keep working after the parent prompt returns.
+      final liveOutput =
+          output &&
+          (root ||
+              _state.childStates[notification.sessionId]?.status == 'running');
+      if (running || liveOutput) observed = _clock();
     }
-    if (_isRootOutputNotification(notification)) {
-      _rootOutputRevision++;
-    }
-    _pendingSessionUpdates.addLast(notification);
+    _pendingSessionUpdates.addLast((
+      notification: notification,
+      workObservedAt: observed,
+    ));
     _sessionUpdatesEnqueued += 1;
     _scheduleSessionUpdatePump();
   }
@@ -11103,11 +11140,11 @@ class _SessionController {
         var turnCount = 0;
         var turnHadToolUpdate = false;
         do {
-          final notification = _pendingSessionUpdates.removeFirst();
-          if (notification.update is AcpToolCallUpdate) {
+          final queued = _pendingSessionUpdates.removeFirst();
+          if (queued.notification.update is AcpToolCallUpdate) {
             turnHadToolUpdate = true;
           }
-          _applySessionUpdate(notification);
+          _applySessionUpdate(queued);
           _sessionUpdatesApplied += 1;
           _drainDueBridgeSessionSetups();
           updateCount += 1;
@@ -11339,12 +11376,13 @@ class _SessionController {
     recordTimestamps: _historicalNotifications[notification] != true,
   );
 
-  /// Applies [notification] to the session's state and, unless [toTimeline]
+  /// Applies [queued] to the session's state and, unless [toTimeline]
   /// is false, to its timeline.
   void _applySessionUpdate(
-    AcpSessionNotification notification, {
+    _QueuedSessionUpdate queued, {
     bool toTimeline = true,
   }) {
+    final (:notification, :workObservedAt) = queued;
     final update = notification.update;
     if (toTimeline) {
       // State-only updates never reach a timeline, and a worker stops before
@@ -11422,7 +11460,17 @@ class _SessionController {
         (update is AcpConfigOptionsUpdate || update is AcpCurrentModelUpdate);
     _update(
       (s) {
-        var next = s.copyWith(lastActivityAt: _clock());
+        final now = _clock();
+        final live =
+            _historicalNotifications[notification] != true &&
+            !notification.isReplay;
+        var next = s.copyWith(
+          lastActivityAt: now,
+          workObservedAt:
+              workObservedAt != null && workObservedAt.isAfter(s.workObservedAt)
+              ? workObservedAt
+              : null,
+        );
         if (update is AcpNoticeUpdate) {
           if (update.title.trim().isNotEmpty) {
             next = next.copyWith(notices: _enqueueNotice(next.notices, update));
@@ -11565,8 +11613,7 @@ class _SessionController {
             final previousApplied = _appliedRootExecutionState;
             _appliedRootExecutionState = state;
             final distinctTurnCompletedWithoutUsage =
-                !notification.isReplay &&
-                _historicalNotifications[notification] != true &&
+                live &&
                 state == AcpSessionExecutionState.idle &&
                 usage == null &&
                 (previousApplied == AcpSessionExecutionState.running ||
@@ -15152,6 +15199,7 @@ class _SessionController {
     bool fromRemoteBaseline = false,
   }) {
     final previousStatus = _state.status;
+    final previousTurn = _state.activeTurnToken;
     final previousNeedsAuth =
         _state.status == AcpConnectionStatus.authenticationRequired ||
         (_state.error?.kind.requiresAuthentication ?? false);
@@ -15175,6 +15223,11 @@ class _SessionController {
     final nextNeedsAuth =
         _state.status == AcpConnectionStatus.authenticationRequired ||
         (_state.error?.kind.requiresAuthentication ?? false);
+    if ((nextNeedsAuth && !previousNeedsAuth) ||
+        (_state.activeTurnToken != previousTurn &&
+            _state.promptStatus == AcpPromptStatus.streaming)) {
+      _state = _state.copyWith(workObservedAt: _clock());
+    }
     if (!nextNeedsAuth) {
       _authRequiredQuerySequence = null;
       _authRequiredUpdateCount = null;

@@ -16,6 +16,7 @@ import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/services/acp_bridge_connector.dart';
 import 'package:monkeyssh/domain/services/acp_client_capability_service.dart';
+import 'package:monkeyssh/domain/services/acp_copilot_event_bridge.dart';
 import 'package:monkeyssh/domain/services/acp_history_load_worker.dart';
 import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
@@ -117,6 +118,7 @@ void registerDomainServicesAcpSessionManagerSubagentTests() {
       _FramedTransport Function(String bridgeId) wire,
     })
     build({
+      DateTime Function() clock = DateTime.now,
       FutureOr<bool> Function(
         FakeAcpTransport,
         Object,
@@ -134,6 +136,7 @@ void registerDomainServicesAcpSessionManagerSubagentTests() {
         ),
       );
       final manager = AcpSessionManager(
+        clock: clock,
         connector: connector,
         recentSessions: recents,
         isProUnlocked: () => true,
@@ -218,6 +221,177 @@ void registerDomainServicesAcpSessionManagerSubagentTests() {
         await _pump();
         expect(child()?.description, isNull);
         expect(child()?.title, 'Renamed');
+      },
+    );
+
+    test(
+      'only live Copilot turn starts refresh work after an idle gap',
+      () async {
+        var now = DateTime.utc(2026);
+        final (:manager, :wire, connector: _) = build(clock: () => now);
+        final key = await start(manager);
+        final transport = wire(key.bridgeId);
+        AcpSessionState state() => manager.state.byKeyValue(key.value)!;
+        Future<void> send(String type, {bool replay = false}) async {
+          transport
+            ..replaying = replay
+            ..notify(kAcpCopilotSessionEventMethod, {
+              'sessionId': key.acpSessionId,
+              'type': type,
+              'data': <String, Object?>{},
+            });
+          await _pump();
+        }
+
+        final original = state().workObservedAt;
+        now = now.add(const Duration(minutes: 3));
+        await send('assistant.turn_start', replay: true);
+        expect(state().backgroundWork.agentTurn, isFalse);
+        expect(state().workObservedAt, original);
+
+        await send('assistant.turn_start');
+        expect(state().backgroundWork.agentTurn, isTrue);
+        expect(state().workObservedAt, now);
+        now = now.add(const Duration(minutes: 1));
+        await send('assistant.turn_start');
+        expect(state().workObservedAt, now);
+
+        final lastStart = now;
+        now = now.add(const Duration(minutes: 1));
+        await send('assistant.idle');
+        expect(state().backgroundWork.agentTurn, isFalse);
+        expect(state().workObservedAt, lastStart);
+      },
+    );
+
+    test('queued work keeps its receipt time across suspension', () async {
+      var now = DateTime.utc(2026);
+      final (:manager, :wire, connector: _) = build(clock: () => now);
+      final key = await start(manager);
+      final transport = wire(key.bridgeId);
+      AcpSessionState state() => manager.state.byKeyValue(key.value)!;
+      void running() => transport.notify('session/update', {
+        'sessionId': key.acpSessionId,
+        'update': {'sessionUpdate': 'state_update', 'state': 'running'},
+      });
+      running();
+      await _pump();
+      // The transport delivers synchronously, but the timeline pump runs
+      // later. Advancing only the clock simulates a suspended isolate.
+      now = now.add(const Duration(minutes: 1));
+      final received = now;
+      running();
+      now = now.add(const Duration(minutes: 3));
+      await _pump();
+      expect(state().workObservedAt, received);
+      running();
+      await _pump();
+      expect(state().workObservedAt, now);
+    });
+
+    test(
+      'repeated live root running reports renew work, replay does not',
+      () async {
+        var now = DateTime.utc(2026);
+        final (:manager, :wire, connector: _) = build(clock: () => now);
+        final key = await start(manager);
+        final transport = wire(key.bridgeId);
+        DateTime observed() =>
+            manager.state.byKeyValue(key.value)!.workObservedAt;
+        Future<void> running({required bool replay}) async {
+          transport
+            ..replaying = replay
+            ..notify('session/update', {
+              'sessionId': key.acpSessionId,
+              'update': {'sessionUpdate': 'state_update', 'state': 'running'},
+            });
+          await _pump();
+        }
+
+        await running(replay: false);
+        final first = observed();
+        now = now.add(const Duration(minutes: 3));
+        await running(replay: true);
+        expect(observed(), first);
+        await running(replay: false);
+        expect(observed(), now);
+      },
+    );
+
+    test(
+      'only live output from a running child confirms continued work',
+      () async {
+        var now = DateTime.utc(2026);
+        final (:manager, :wire, connector: _) = build(clock: () => now);
+        final key = await start(manager);
+        final transport = wire(key.bridgeId);
+        AcpSessionState state() => manager.state.byKeyValue(key.value)!;
+        Future<void> output(String child, {bool replay = false}) async {
+          transport
+            ..replaying = replay
+            ..notify('session/update', {
+              'sessionId': child,
+              'update': {
+                'sessionUpdate': 'agent_message_chunk',
+                'content': {'type': 'text', 'text': 'step'},
+              },
+            });
+          await _pump();
+        }
+
+        for (final status in ['running', 'idle']) {
+          announce(transport, key.acpSessionId, status, {
+            'state': {'state': status},
+          });
+        }
+        await _pump();
+        expect(state().promptStatus, AcpPromptStatus.idle);
+        final before = state().workObservedAt;
+        now = now.add(const Duration(minutes: 3));
+        await output('running', replay: true);
+        expect(state().workObservedAt, before);
+        await output('idle');
+        expect(state().workObservedAt, before);
+        final received = now;
+        final draining = output('running');
+        now = now.add(const Duration(minutes: 3));
+        await draining;
+        expect(state().workObservedAt, received);
+      },
+    );
+
+    test(
+      'only explicit live child state refreshes a blocked observation',
+      () async {
+        var now = DateTime.utc(2026);
+        final (:manager, :wire, connector: _) = build(clock: () => now);
+        final key = await start(manager);
+        final transport = wire(key.bridgeId);
+        AcpSessionState state() => manager.state.byKeyValue(key.value)!;
+        const blocked = {
+          'state': {'state': 'requires_action'},
+        };
+        announce(transport, key.acpSessionId, 'child', blocked);
+        await _pump();
+        final original = state().blockedChildReports['child']!;
+        final work = state().workObservedAt;
+        now = now.add(const Duration(minutes: 3));
+        announce(transport, key.acpSessionId, 'child', {'title': 'changed'});
+        await _pump();
+        expect(state().workObservedAt, work);
+        announce(transport, key.acpSessionId, 'sibling', {
+          'state': {'state': 'running'},
+        });
+        await _pump();
+        expect(state().blockedChildReports, {'child': original});
+        announce(transport, key.acpSessionId, 'child', blocked);
+        await _pump();
+        expect(state().blockedChildReports['child'], now);
+        announce(transport, key.acpSessionId, 'child', {
+          'state': {'state': 'idle'},
+        });
+        await _pump();
+        expect(state().blockedChildReports, isEmpty);
       },
     );
 
@@ -762,7 +936,8 @@ void registerDomainServicesAcpSessionManagerSubagentTests() {
     test(
       'idle subagent_update clears lingering liveTools for that child only',
       () async {
-        final (:manager, connector: _, :wire) = build();
+        var now = DateTime.utc(2026);
+        final (:manager, connector: _, :wire) = build(clock: () => now);
         final result = await manager.resumeProviderSession(
           hostId: 1,
           providerId: AcpBuiltinProviderIds.claudeAgent,
@@ -814,11 +989,22 @@ void registerDomainServicesAcpSessionManagerSubagentTests() {
           'unfinished',
         );
         final otherToolId = acpScopedToolId('other-child', 'still-running');
+        final lastWork = manager.state.byKeyValue(key.value)!.workObservedAt;
+        now = now.add(const Duration(minutes: 1));
+        announce(transport, 'root', 'handoff-12345678-t1', {
+          'state': {'state': 'requires_action'},
+        });
+        await _pump();
+        final blocked = manager.state.byKeyValue(key.value)!;
+        expect(blocked.blockedChildReports, {'handoff-12345678-t1': now});
         expect(
-          manager.state.byKeyValue(key.value)!.liveTools.keys,
+          blocked.liveTools.keys,
           containsAll([handoffToolId, otherToolId]),
         );
 
+        // The sibling is still running, but this idle report cannot
+        // renew its expired observation.
+        now = now.add(const Duration(minutes: 3));
         announce(transport, 'root', 'handoff-12345678-t1', {
           'state': {'state': 'idle', 'stopReason': 'end_turn'},
         });
@@ -827,7 +1013,10 @@ void registerDomainServicesAcpSessionManagerSubagentTests() {
         final updated = manager.state.byKeyValue(key.value)!;
         expect(updated.childStates['handoff-12345678-t1']?.status, 'idle');
         expect(updated.liveTools.containsKey(handoffToolId), isFalse);
-        expect(updated.liveTools.containsKey(otherToolId), isTrue);
+        expect(updated.blockedChildReports, isEmpty);
+        expect(updated.liveTools[otherToolId], blocked.liveTools[otherToolId]);
+        expect(updated.childStates['other-child']?.status, 'running');
+        expect(updated.workObservedAt, lastWork);
       },
     );
   });

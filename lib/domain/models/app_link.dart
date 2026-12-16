@@ -33,6 +33,9 @@ abstract final class AppLinkQueryKeys {
 
 /// What a link asks MonkeySSH to do.
 enum AppLinkAction {
+  /// Return to work mentioned by the SSH Live Activity.
+  activity,
+
   /// Open a saved host, optionally focusing one remote window.
   open,
 
@@ -87,6 +90,18 @@ sealed class AppLink {
 
   /// Coarse category safe for diagnostics.
   String get diagnosticsAction;
+}
+
+/// Opens Connections, or the current Live Activity's unique target.
+final class LiveActivityAppLink extends AppLink {
+  /// Creates a Live Activity link.
+  const LiveActivityAppLink(this.tapId);
+
+  /// Ephemeral identifier resolved in memory after authentication.
+  final String? tapId;
+
+  @override
+  String get diagnosticsAction => AppLinkAction.activity.name;
 }
 
 /// Opens saved host [hostId], focusing remote window [windowIndex] if given.
@@ -258,6 +273,10 @@ AppLink parseAppLink(Uri uri) {
   }
 }
 
+final _activityId = RegExp(
+  r'^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$',
+);
+
 AppLink _parseMonkeySshLink(Uri uri) {
   if (uri.userInfo.isNotEmpty) {
     return RejectedAppLink(
@@ -285,6 +304,17 @@ AppLink _parseMonkeySshLink(Uri uri) {
   }
 
   switch (action) {
+    case 'activity':
+      if (uri.hasFragment || query.keys.any((key) => key != 'id')) {
+        return const RejectedAppLink(AppLinkRejection.unexpectedComponent);
+      }
+      final id = _readParameter(
+        query,
+        AppLinkQueryKeys.id,
+        (value) => _activityId.hasMatch(value) ? value : null,
+        required: false,
+      );
+      return _firstRejection([id]) ?? LiveActivityAppLink(id.value);
     case 'open':
       final host = _readParameter(query, AppLinkQueryKeys.host, _readId);
       final window = _readParameter(

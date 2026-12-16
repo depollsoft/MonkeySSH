@@ -359,7 +359,15 @@ void main() {
         orderRevision: 2,
         appliedRequestId: 'r1',
       );
+      expect(delayedBroadcast.accepted, isTrue);
+      expect(delayedBroadcast.incorporated, isFalse);
       expect(delayedBroadcast.changed, isFalse);
+      final confirmation = controller.applyConfirmedWindowList(
+        controller.confirmedWindows!,
+        orderRevision: 2,
+      );
+      expect(confirmation.changed, isFalse);
+      expect(confirmation.incorporated, isTrue);
       expect(controller.displayedWindows!.first.isActive, isTrue);
       expect(controller.displayedWindows!.first.paneTitle, 'fresh');
     });

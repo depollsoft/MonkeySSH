@@ -4331,6 +4331,10 @@ class SshSession {
   /// The connection configuration.
   final SshConnectionConfig config;
 
+  /// Same live account, endpoint and jump chain identity as [ActiveConnection.endpointKey].
+  /// For in-memory comparisons only. Never log or publish this value.
+  String get endpointKey => _sshEndpointKey(config);
+
   /// Stable marker inherited by remote descendants from this host endpoint.
   late final String shellLineageToken = buildSshShellLineageToken(
     config,

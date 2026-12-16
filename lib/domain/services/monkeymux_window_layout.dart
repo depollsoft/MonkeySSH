@@ -393,7 +393,14 @@ class MonkeyMuxWindowLayoutController {
 
   /// Applies an authoritative window list (`window_list`,
   /// `active_window_changed`, or `list_windows` response).
-  ({bool accepted, bool changed, List<TmuxWindow>? displayed})
+  /// An accepted companion broadcast can be ignored. Only incorporated
+  /// frames confirm the status of their windows, even if unchanged.
+  ({
+    bool accepted,
+    bool incorporated,
+    bool changed,
+    List<TmuxWindow>? displayed,
+  })
   applyConfirmedWindowList(
     List<TmuxWindow> incoming, {
     String? serverId,
@@ -406,12 +413,22 @@ class MonkeyMuxWindowLayoutController {
       serverId: serverId,
       connectionEpoch: connectionEpoch,
     )) {
-      return (accepted: false, changed: false, displayed: _displayedWindows);
+      return (
+        accepted: false,
+        incorporated: false,
+        changed: false,
+        displayed: _displayedWindows,
+      );
     }
     if (orderRevision != null &&
         _confirmedOrderRevision != null &&
         orderRevision < _confirmedOrderRevision!) {
-      return (accepted: false, changed: false, displayed: _displayedWindows);
+      return (
+        accepted: false,
+        incorporated: false,
+        changed: false,
+        displayed: _displayedWindows,
+      );
     }
     if ((orderRevision == null ||
             _confirmedOrderRevision == null ||
@@ -419,7 +436,12 @@ class MonkeyMuxWindowLayoutController {
         stateRevision != null &&
         _confirmedStateRevision != null &&
         stateRevision < _confirmedStateRevision!) {
-      return (accepted: false, changed: false, displayed: _displayedWindows);
+      return (
+        accepted: false,
+        incorporated: false,
+        changed: false,
+        displayed: _displayedWindows,
+      );
     }
 
     final trimmedRequestId = appliedRequestId?.trim();
@@ -435,7 +457,12 @@ class MonkeyMuxWindowLayoutController {
       if (_retiredRequestIdSet.contains(trimmedRequestId) &&
           orderRevision != null &&
           orderRevision == _confirmedOrderRevision) {
-        return (accepted: true, changed: false, displayed: _displayedWindows);
+        return (
+          accepted: true,
+          incorporated: false,
+          changed: false,
+          displayed: _displayedWindows,
+        );
       }
     }
 
@@ -465,6 +492,7 @@ class MonkeyMuxWindowLayoutController {
     _recomputeDisplayed();
     return (
       accepted: true,
+      incorporated: true,
       changed: !_sameWindowLists(previousDisplayed, _displayedWindows),
       displayed: _displayedWindows,
     );
