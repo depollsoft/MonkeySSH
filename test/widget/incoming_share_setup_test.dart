@@ -74,6 +74,10 @@ class _Hosts extends FakeHostRepository {
 
 class _DelayedConnection extends ActiveSessionsNotifier {
   final result = Completer<SshConnectionResult>();
+  final holds = <int>[];
+
+  @override
+  void holdAutomaticForwardingUntilStarted(int hostId) => holds.add(hostId);
 
   @override
   Map<int, SshConnectionState> build() => {};
@@ -340,9 +344,11 @@ void main() {
           .widget<IncomingSharePicker>(picker)
           .onSessionSheet;
       SshConnectionResult? result;
+      var allowConnection = false;
       final form = showAcpLaunchSheet<void>(
         tester.element(picker),
-        register: register,
+        register: (route) =>
+            (allowConnection || route is! DialogRoute<void>) && register(route),
         builder: (_) => Consumer(
           builder: (context, ref, _) => TextButton(
             onPressed: () async {
@@ -359,6 +365,15 @@ void main() {
       await _transition(tester);
       await tester.tap(find.text('Start connection'));
       await _transition(tester);
+      expect(result?.cancelled, isTrue);
+      expect(connection.holds, isEmpty);
+      expect(find.byType(AlertDialog), findsNothing);
+      result = null;
+      allowConnection = true;
+      await tester.tap(find.text('Start connection'));
+      await _transition(tester);
+      expect(result, isNull);
+      expect(connection.holds, [flow.hosts.hosts.single.id]);
       expect(find.text('Connecting to Orchard'), findsOneWidget);
       flow.auth.lockForAutoLock();
       await _transition(tester);

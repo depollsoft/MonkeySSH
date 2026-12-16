@@ -270,6 +270,28 @@ class FastfileDeliveryTest < Minitest::Test
     assert_raises(RuntimeError) { @harness.signing_app_ids(scheme: 'Staging') }
   end
 
+  def test_share_resigning_requires_the_matching_group_on_both_profiles
+    %w[app.production app.private].each do |app_id|
+      group = "group.#{app_id}.share"
+      profiles = { 'runner' => [group], 'share' => [group] }
+      @harness.lanes[:profile_app_groups] = proc { |options| profiles.fetch(options.fetch(:entitlements_path)) }
+      validate = lambda do
+        @harness.verify_share_profiles(app_identifier: app_id, runner_path: 'runner', share_path: 'share')
+      end
+      validate.call
+      profiles.keys.each do |path|
+        [nil, [], ['group.wrong.share'], group].each do |invalid|
+          profiles[path] = invalid
+          error = assert_raises(RuntimeError) { validate.call }
+          assert_includes error.message, path.capitalize
+          assert_includes error.message, group
+          assert_includes error.message, 'Regenerate iOS Provisioning Profiles'
+        end
+        profiles[path] = [group]
+      end
+    end
+  end
+
   def test_resigned_app_keeps_the_profiles_keychain_groups_first
     # The first group is where keychain items written without one live, and
     # re-signed builds have always used the profile's list, so it must not move.

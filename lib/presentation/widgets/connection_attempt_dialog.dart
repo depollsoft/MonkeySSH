@@ -39,6 +39,11 @@ Future<SshConnectionResult> connectToHostWithProgressDialog(
 
   late final SshConnectionResult result;
   try {
+    // Do not create a host-wide hold for a rejected share prompt or a
+    // reused connection. The connection attempt owns its normal cleanup.
+    if (register != null) {
+      sessionsNotifier.holdAutomaticForwardingUntilStarted(host.id);
+    }
     result = await sessionsNotifier.connect(
       host.id,
       forceNew: forceNew,

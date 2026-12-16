@@ -845,11 +845,6 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
         ?.value
         .where((host) => host.id == hostId)
         .firstOrNull;
-    if (_fromShare) {
-      ref
-          .read(activeSessionsProvider.notifier)
-          .holdAutomaticForwardingUntilStarted(hostId);
-    }
     final connection = await ensureAcpHostConnection(
       context,
       ref,
@@ -1058,11 +1053,6 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
         ?.value
         .where((host) => host.id == hostId)
         .firstOrNull;
-    if (_fromShare) {
-      ref
-          .read(activeSessionsProvider.notifier)
-          .holdAutomaticForwardingUntilStarted(hostId);
-    }
     final connection = await ensureAcpHostConnection(
       context,
       ref,

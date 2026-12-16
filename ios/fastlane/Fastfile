@@ -446,6 +446,30 @@ platform :ios do
     format == 'json' ? JSON.parse(output) : output.chomp
   end
 
+  # Resigning uses the installed profiles, which may predate App Groups.
+  # Read the whole dictionary because plutil treats dots as key separators.
+  private_lane :profile_app_groups do |options|
+    output, _error, status = Open3.capture3(
+      'plutil', '-convert', 'json', '-o', '-', options.fetch(:entitlements_path),
+    )
+    next nil unless status.success?
+
+    JSON.parse(output)['com.apple.security.application-groups']
+  end
+
+  private_lane :verify_share_profiles do |options|
+    expected = "group.#{options.fetch(:app_identifier)}.share"
+    { 'Runner' => options.fetch(:runner_path), 'Share' => options.fetch(:share_path) }.each do |target, path|
+      groups = profile_app_groups(entitlements_path: path)
+      next if groups.is_a?(Array) && groups.include?(expected)
+
+      UI.user_error!(
+        "#{target} profile is missing the #{expected} App Group. Check the App Group assignments " \
+        'and refresh both profiles with Regenerate iOS Provisioning Profiles.',
+      )
+    end
+  end
+
   # The keychain access group the app shares with its notification service
   # extension: `<AppIdentifierPrefix><app bundle id>.push`, the value Xcode
   # writes into both Info.plists and entitlements when it signs.
@@ -692,8 +716,15 @@ platform :ios do
         extract_profile_entitlements(profile_path: profile_path, output_path: entitlements_path)
         # Profiles can contain a wildcard keychain group. The Share target
         # needs only its App Group, even on the re-sign path.
-        if target == 'ShareExtension' && plist_value(path: entitlements_path, key: 'keychain-access-groups', format: 'json')
-          sh(['plutil', '-remove', 'keychain-access-groups', entitlements_path].shelljoin)
+        if target == 'ShareExtension'
+          verify_share_profiles(
+            app_identifier: app_id,
+            runner_path: app_entitlements_path,
+            share_path: entitlements_path,
+          )
+          if plist_value(path: entitlements_path, key: 'keychain-access-groups', format: 'json')
+            sh(['plutil', '-remove', 'keychain-access-groups', entitlements_path].shelljoin)
+          end
         end
         if PUSH_KEYCHAIN_EXTENSIONS.include?(target)
           apply_push_keychain_group(
