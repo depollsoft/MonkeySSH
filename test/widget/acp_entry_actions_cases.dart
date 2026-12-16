@@ -8,10 +8,12 @@ import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/presentation/models/acp_fork_points.dart';
 import 'package:monkeyssh/presentation/models/acp_timeline.dart';
 import 'package:monkeyssh/presentation/widgets/acp_entry_actions.dart';
+import 'package:monkeyssh/presentation/widgets/acp_inline_image.dart';
 import 'package:monkeyssh/presentation/widgets/acp_message_thread.dart';
 import 'package:monkeyssh/presentation/widgets/acp_trailing_corner.dart';
 import 'package:monkeyssh/presentation/widgets/acp_user_prompt.dart';
 
+import '../helpers/test_png.dart';
 import '../helpers/tooltip_finder.dart';
 
 final _now = DateTime(2026, 11, 29, 22, 5);
@@ -120,6 +122,67 @@ List<Rect> _glyphBoxes(WidgetTester tester) {
 /// Registers tests for the time and actions in transcript entry corners.
 void registerWidgetAcpEntryActionsTests() {
   group('entry corner actions', () {
+    testWidgets(
+      'short outgoing prompts fit their contents and keep the time tappable',
+      (tester) async {
+        await _pumpThread(
+          tester,
+          [
+            AcpUserPromptEntry(
+              id: 'msg-0',
+              startedAt: _sent,
+              parts: const [AcpTextPart('Okay')],
+            ),
+          ],
+          forkPoints: {
+            'msg-0': [_point('before', AcpForkSide.before)],
+          },
+        );
+        final prompt = find.byType(AcpUserPromptView);
+        final bubble = tester.getRect(prompt);
+        expect(bubble.right, closeTo(400 - kAcpMessageThreadPadding.right, .1));
+        expect(bubble.width, lessThan(255));
+        expect(_layout(tester).debugSharesLastLine, isTrue);
+        await _open(tester);
+        expect(findTooltip('Copy message'), findsOneWidget);
+        expect(findTooltip('Fork before this message'), findsOneWidget);
+        expect(tester.getRect(prompt), bubble);
+      },
+    );
+
+    testWidgets(
+      'a portrait attachment shares its caption inset without stretching the prompt',
+      (tester) async {
+        await _pumpThread(tester, [
+          AcpUserPromptEntry(
+            id: 'msg-0',
+            startedAt: _sent,
+            parts: [
+              const AcpTextPart('A note'),
+              AcpImagePart(
+                AcpImageContent(bytes: buildTestPng(112, 244), label: 'Screen'),
+              ),
+            ],
+          ),
+        ]);
+        final prompt = tester.getRect(find.byType(AcpUserPromptView));
+        final image = tester.getRect(find.byType(AcpInlineImage));
+        expect(prompt.right, closeTo(400 - kAcpMessageThreadPadding.right, .1));
+        expect(prompt.width, lessThan(235));
+        expect(
+          image.left,
+          closeTo(tester.getTopLeft(find.text('A note')).dx, .1),
+        );
+        expect(
+          image.top,
+          greaterThan(tester.getBottomLeft(find.text('A note')).dy),
+        );
+        expect(tester.getTopLeft(_time).dy, greaterThanOrEqualTo(image.bottom));
+        expect(tester.getTopRight(_time).dx, lessThanOrEqualTo(prompt.right));
+        expect(tester.takeException(), isNull);
+      },
+    );
+
     testWidgets('shows only the time until tapped, then its actions', (
       tester,
     ) async {

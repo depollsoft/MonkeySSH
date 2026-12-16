@@ -341,10 +341,11 @@ class _AcpCodeBlockState extends State<AcpCodeBlock> {
               copied: _copied,
               onCopy: _copy,
             ),
+            Divider(height: 1, color: scheme.outlineVariant),
             Padding(
               padding: const EdgeInsets.fromLTRB(
                 FluttyTheme.spacingMd,
-                FluttyTheme.spacingSm,
+                12,
                 FluttyTheme.spacingMd,
                 FluttyTheme.spacingMd,
               ),
@@ -448,19 +449,20 @@ class _CodeBlockHeader extends StatelessWidget {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     return Padding(
-      padding: const EdgeInsets.fromLTRB(
-        FluttyTheme.spacingMd,
-        FluttyTheme.spacingSm,
-        FluttyTheme.spacingSm,
-        0,
+      padding: const EdgeInsetsDirectional.only(
+        start: FluttyTheme.spacingMd,
+        end: 4,
       ),
       child: Row(
         children: [
           Expanded(
             child: Text(
               language != null && language!.isNotEmpty ? language! : 'text',
-              style: AcpChatTypography.monoStyleOf(context)
-                  .copyWith(fontSize: 11, color: scheme.onSurfaceVariant),
+              style: AcpChatTypography.monoStyleOf(context).copyWith(
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+                color: scheme.onSurfaceVariant,
+              ),
             ),
           ),
           Tooltip(
@@ -468,12 +470,14 @@ class _CodeBlockHeader extends StatelessWidget {
             child: InkWell(
               onTap: onCopy,
               borderRadius: BorderRadius.circular(FluttyTheme.radiusSm),
-              child: Padding(
-                padding: const EdgeInsets.all(FluttyTheme.spacingSm),
+              child: SizedBox.square(
+                dimension: 48,
                 child: Icon(
                   copied ? Icons.check : Icons.copy_rounded,
                   size: 18,
-                  color: copied ? scheme.primary : scheme.onSurfaceVariant,
+                  color: copied
+                      ? scheme.onPrimaryContainer
+                      : scheme.onSurfaceVariant,
                   semanticLabel: copied ? 'Copied' : 'Copy code',
                 ),
               ),

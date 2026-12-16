@@ -1,9 +1,9 @@
 /// Copilot CLI `github.com/copilot/sessionEvent` extension bridge.
 ///
-/// Opts into Copilot's 9 session events during `initialize`, correlates
+/// Opts into Copilot's session events during `initialize`, correlates
 /// subagent deltas and tool calls onto synthetic `copilot-task:<toolCallId>`
 /// child sessions, enriches flattened search/MCP tool calls, synthesizes
-/// `compaction_update` records, and forwards foreground turn signals.
+/// `compaction_update` records, and forwards foreground turn and routing signals.
 ///
 /// Provider-supplied payloads may contain user/code text and are never logged.
 library;
@@ -28,7 +28,7 @@ const String kAcpCopilotSessionEventMethod = 'github.com/copilot/sessionEvent';
 /// Prefix for synthetic child sessions representing Copilot subagent tasks.
 const String kAcpCopilotTaskSessionPrefix = 'copilot-task:';
 
-/// The 9 Copilot session events requested via `clientCapabilities._meta`.
+/// Copilot session events requested via `clientCapabilities._meta`.
 const List<String> kAcpCopilotSubscribedEvents = <String>[
   'subagent.started',
   'subagent.completed',
@@ -36,6 +36,9 @@ const List<String> kAcpCopilotSubscribedEvents = <String>[
   'assistant.message_delta',
   'assistant.reasoning_delta',
   'session.compaction_complete',
+  'session.auto_mode_resolved',
+  'session.fusion_resolved',
+  'assistant.fusion_phase_started',
   'assistant.turn_start',
   'assistant.idle',
   'tool.execution_start',
@@ -85,6 +88,7 @@ final class AcpCopilotEventResult {
     this.endedChildSessionIds = const <String>[],
     this.foregroundSessionId,
     this.foregroundSignal,
+    this.fusionModelId,
   });
 
   /// Empty result when an event only updated internal correlation state or
@@ -99,11 +103,14 @@ final class AcpCopilotEventResult {
   /// this event so callers can drop any per-session tracker state for them.
   final List<String> endedChildSessionIds;
 
-  /// Root session id associated with [foregroundSignal], when present.
+  /// Root session id associated with [foregroundSignal] or [fusionModelId].
   final String? foregroundSessionId;
 
   /// Foreground turn liveness signal, when present.
   final AcpCopilotForegroundSignal? foregroundSignal;
+
+  /// Concrete model chosen for the foreground Fusion turn or phase.
+  final String? fusionModelId;
 }
 
 final class _PendingCopilotDelta {
@@ -166,6 +173,22 @@ final class AcpCopilotEventBridge {
       LinkedHashMap<String, _CopilotToolHint>();
   var _compactionCounter = 0;
 
+  // The CLI uses different turn IDs for routing and generation. Hold at
+  // most one early resolution for the next foreground start on this session.
+  ({String sessionId, String modelId, DateTime receivedAt})? _pendingFusion;
+  static const _fusionStartWindow = Duration(seconds: 5);
+  DateTime? _lastForegroundIdle;
+
+  // Compare timestamps from the same provider only. Host and client clocks
+  // can disagree, especially across SSH.
+  static DateTime? _eventTime(AcpJsonMap params) {
+    final stamp = AcpJson.identifier(params, 'timestamp');
+    return stamp == null ? null : DateTime.tryParse(stamp);
+  }
+
+  /// A prompt dispatched here will report its own routing decision.
+  void discardPendingFusion() => _pendingFusion = null;
+
   /// Whether [error] is a Copilot `-32603` dead-session / lock-timeout error
   /// requiring session recovery (process restart).
   static bool isDeadSessionError(AcpRemoteException error) {
@@ -195,9 +218,13 @@ final class AcpCopilotEventBridge {
   }
 
   /// Processes one extension notification from `AcpClient.extensionNotifications`.
+  /// For an idle [rootSessionId], wait for a foreground start before
+  /// publishing a routing decision.
   AcpCopilotEventResult handleExtensionNotification(
-    AcpExtensionNotification notification,
-  ) {
+    AcpExtensionNotification notification, {
+    String? rootSessionId,
+    bool idle = false,
+  }) {
     if (notification.method != kAcpCopilotSessionEventMethod) {
       return AcpCopilotEventResult.empty;
     }
@@ -251,16 +278,74 @@ final class AcpCopilotEventBridge {
           data: data,
           isReplay: notification.isReplay,
         );
-      case 'assistant.turn_start':
-      case 'assistant.idle':
+      case 'session.auto_mode_resolved':
+      case 'session.fusion_resolved':
+      case 'assistant.fusion_phase_started':
         if (notification.isReplay ||
-            (agentId != null && agentId.isNotEmpty) ||
-            data['aborted'] == true) {
+            params['agentId'] != null ||
+            data['parentToolCallId'] != null) {
+          return AcpCopilotEventResult.empty;
+        }
+        // A route also lists possible fallback and follow-up models. Only
+        // report the primary pick and phases that actually start.
+        final field = switch (type) {
+          'session.auto_mode_resolved' => 'chosenModel',
+          'session.fusion_resolved' => 'primaryModel',
+          _ => 'model',
+        };
+        final model = AcpJson.identifier(data, field)?.trim();
+        if (model == null ||
+            model.isEmpty ||
+            model.contains(RegExp(r'[\x00-\x1f\x7f]'))) {
+          return AcpCopilotEventResult.empty;
+        }
+        if (rootSessionId != null && rootSessionId != sessionId) {
+          return AcpCopilotEventResult.empty;
+        }
+        final lastIdle = _lastForegroundIdle;
+        if (lastIdle != null &&
+            (_eventTime(params)?.isBefore(lastIdle) ?? false)) {
+          return AcpCopilotEventResult.empty;
+        }
+        if (idle) {
+          // A phase belongs to an existing run and cannot start a new one.
+          if (type != 'assistant.fusion_phase_started') {
+            _pendingFusion = (
+              sessionId: sessionId,
+              modelId: model,
+              receivedAt: _clock(),
+            );
+          }
           return AcpCopilotEventResult.empty;
         }
         return AcpCopilotEventResult(
           foregroundSessionId: sessionId,
-          foregroundSignal: type == 'assistant.turn_start'
+          fusionModelId: model,
+        );
+      case 'assistant.turn_start':
+      case 'assistant.idle':
+        if (notification.isReplay ||
+            (agentId != null && agentId.isNotEmpty) ||
+            (rootSessionId != null && rootSessionId != sessionId)) {
+          return AcpCopilotEventResult.empty;
+        }
+        final pending = _pendingFusion;
+        final running = type == 'assistant.turn_start';
+        if (!running) _lastForegroundIdle = _eventTime(params);
+        String? earlyPick;
+        if (pending != null && pending.sessionId == sessionId) {
+          discardPendingFusion();
+          if (running &&
+              idle &&
+              _clock().difference(pending.receivedAt) < _fusionStartWindow) {
+            earlyPick = pending.modelId;
+          }
+        }
+        if (data['aborted'] == true) return AcpCopilotEventResult.empty;
+        return AcpCopilotEventResult(
+          foregroundSessionId: sessionId,
+          fusionModelId: earlyPick,
+          foregroundSignal: running
               ? AcpCopilotForegroundSignal.running
               : AcpCopilotForegroundSignal.idle,
         );
@@ -288,6 +373,8 @@ final class AcpCopilotEventBridge {
 
   /// Clears all correlation state (for example on reconnect/dispose).
   void reset() {
+    discardPendingFusion();
+    _lastForegroundIdle = null;
     _taskByAgentId.clear();
     _activeTasks.clear();
     _pendingDeltas.clear();

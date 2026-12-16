@@ -553,7 +553,12 @@ void registerPresentationScreensRemoteTextEditorScreenTests() {
         );
         await tester.pumpAndSettle();
 
-        expect(find.text('Edit /home/demo/project/notes.txt'), findsOneWidget);
+        expect(find.text('notes.txt'), findsOneWidget);
+        expect(find.text('/home/demo/project'), findsOneWidget);
+        expect(
+          findTooltip('Edit /home/demo/project/notes.txt'),
+          findsOneWidget,
+        );
       });
 
       testWidgets('close affordance warns before discarding unsaved edits', (

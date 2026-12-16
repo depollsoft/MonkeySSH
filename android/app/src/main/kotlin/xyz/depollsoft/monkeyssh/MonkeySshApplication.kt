@@ -29,6 +29,7 @@ class MonkeySshApplication : Application() {
         SshServiceChannelHandler.attachToEngine(engine, applicationContext)
         DeviceDebugChannelHandler.attachToEngine(engine, applicationContext)
         SocksBrowserProxyChannelHandler.attachToEngine(engine)
+        SafFileExportChannelHandler.attachToEngine(engine, applicationContext)
         engine.dartExecutor.executeDartEntrypoint(
             DartExecutor.DartEntrypoint.createDefault()
         )

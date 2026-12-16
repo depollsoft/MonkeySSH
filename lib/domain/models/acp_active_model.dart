@@ -7,11 +7,18 @@ import 'agent_catalog.dart';
 /// Model identifier used by GitHub Copilot CLI for its automatic router.
 const String kAcpCopilotFusionModelId = 'auto';
 
+/// Label for Copilot's automatic router in the picker and transcript.
+const String kAcpCopilotFusionLabel = 'Copilot Fusion';
+
 /// Resolved model identity and human-readable display label for an ACP session.
 @immutable
 final class AcpActiveModel {
   /// Creates a resolved active model.
-  const AcpActiveModel({required this.id, required this.label});
+  const AcpActiveModel({
+    required this.id,
+    required this.label,
+    this.routedModel,
+  });
 
   /// Canonical model identifier from `configOptions` or legacy `modelState`
   /// (for Any-agent sessions this is `<agent>/<model>`).
@@ -20,6 +27,10 @@ final class AcpActiveModel {
   /// Human-readable label shown in the usage indicator and model-change log.
   final String label;
 
+  /// The model the router picked for this turn. The selected [id] stays
+  /// unchanged so future turns can continue routing automatically.
+  final ({String id, String label})? routedModel;
+
   /// Whether [other] refers to the same underlying model identifier.
   bool sameModelAs(AcpActiveModel other) =>
       id.trim().toLowerCase() == other.id.trim().toLowerCase();
@@ -27,10 +38,13 @@ final class AcpActiveModel {
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
-      other is AcpActiveModel && id == other.id && label == other.label;
+      other is AcpActiveModel &&
+          id == other.id &&
+          label == other.label &&
+          routedModel == other.routedModel;
 
   @override
-  int get hashCode => Object.hash(id, label);
+  int get hashCode => Object.hash(id, label, routedModel);
 
   @override
   String toString() => 'AcpActiveModel(id: $id)';
@@ -44,7 +58,7 @@ String? normalizeAcpProviderModelLabel(
 ) {
   if (providerId == AcpBuiltinProviderIds.copilotCli &&
       rawId.trim() == kAcpCopilotFusionModelId) {
-    return 'Copilot Fusion';
+    return kAcpCopilotFusionLabel;
   }
   return resolved;
 }
@@ -75,11 +89,13 @@ AgentDescriptor? _agentDescriptorForToken(String? value) {
 ///
 /// When [overrideOptionValues] contains a config option identifier (for example
 /// the value an agent reported before a deferred mid-turn choice), that value
-/// is resolved in place of the option's `currentValue`.
+/// is resolved in place of the option's `currentValue`. [overrideModelId]
+/// looks up a specific model in the same catalog, including legacy sessions.
 AcpActiveModel? resolveAcpSessionModel({
   required String providerId,
   required List<AcpSessionConfigOption> configOptions,
   AcpModelState? modelState,
+  String? overrideModelId,
   Map<String, String> overrideOptionValues = const <String, String>{},
 }) {
   if (providerId == kAgentAnyProviderId) {
@@ -88,8 +104,11 @@ AcpActiveModel? resolveAcpSessionModel({
           option.id != kAcpAnyAgentModelOptionId) {
         continue;
       }
-      final current = (overrideOptionValues[option.id] ?? option.currentValue)
-          .trim();
+      final current =
+          (overrideModelId ??
+                  overrideOptionValues[option.id] ??
+                  option.currentValue)
+              .trim();
       if (current.isEmpty) return null;
       final slash = current.indexOf('/');
       final agentPrefix = slash > 0 ? current.substring(0, slash) : '';
@@ -162,7 +181,9 @@ AcpActiveModel? resolveAcpSessionModel({
       }
     }
     final current =
-        (overrideOptionValues[modelOption.id] ?? modelOption.currentValue)
+        (overrideModelId ??
+                overrideOptionValues[modelOption.id] ??
+                modelOption.currentValue)
             .trim();
     if (current.isNotEmpty) {
       final label = normalizeAcpProviderModelLabel(
@@ -180,7 +201,7 @@ AcpActiveModel? resolveAcpSessionModel({
     for (final model in modelState.availableModels) {
       recordModel(model.id, model.name);
     }
-    final current = modelState.currentModelId.trim();
+    final current = (overrideModelId ?? modelState.currentModelId).trim();
     if (current.isNotEmpty) {
       final label = normalizeAcpProviderModelLabel(
         providerId,

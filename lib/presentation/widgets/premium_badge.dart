@@ -13,7 +13,7 @@ class PremiumBadge extends StatelessWidget {
     final colorScheme = Theme.of(context).colorScheme;
     return DecoratedBox(
       decoration: BoxDecoration(
-        color: colorScheme.primary.withAlpha(24),
+        color: colorScheme.primaryContainer,
         borderRadius: BorderRadius.circular(999),
       ),
       child: Padding(
@@ -21,7 +21,7 @@ class PremiumBadge extends StatelessWidget {
         child: Text(
           label,
           style: Theme.of(context).textTheme.labelMedium?.copyWith(
-            color: colorScheme.primary,
+            color: colorScheme.onPrimaryContainer,
             fontWeight: FontWeight.w700,
           ),
         ),
