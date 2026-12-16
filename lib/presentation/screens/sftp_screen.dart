@@ -2970,45 +2970,33 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       if (showReceipt) {
         await _uploadedShare(sftp, directory, reviewRoute, request);
       }
-    } on TimeoutException {
-      if (mounted && request == _directoryRequest) {
-        // The bar exposes this only to the original destination and folder.
-        _shareError = (
-          target: share.destination,
-          request: request,
-          message: 'Upload timed out. Check the folder before retrying.',
-        );
-        if (_sftp == null &&
-            share.isCurrent?.call() != false &&
-            WidgetsBinding.instance.lifecycleState ==
-                AppLifecycleState.resumed) {
-          await _reconnectSftpAndLoadDirectory(directory, request: request);
-        }
+    } on Object catch (error) {
+      if (!mounted ||
+          request != _directoryRequest ||
+          connectionId != _connectionId ||
+          directory != _currentPath) {
+        return;
       }
-    } on RemoteFileRefusedException {
-      if (mounted && share.isCurrent?.call() != false) {
-        _shareError = (
-          target: share.destination,
-          request: request,
-          message: 'Can’t stage this file privately. Choose another folder.',
-        );
-      }
-    } on RemoteFileAlreadyExistsException {
-      if (mounted && share.isCurrent?.call() != false) {
-        _shareError = (
-          target: share.destination,
-          request: request,
-          message:
-              'A file with that name already exists. Choose another folder.',
-        );
-      }
-    } on Object {
-      if (mounted && share.isCurrent?.call() != false) {
-        _shareError = (
-          target: share.destination,
-          request: request,
-          message: 'Upload failed. Check the connection and try again.',
-        );
+      // A failure can arrive while suspended. Keep only a fixed message.
+      // The bar checks the original destination and request when it returns.
+      _shareError = (
+        target: share.destination,
+        request: request,
+        message: switch (error) {
+          TimeoutException() =>
+            'Upload timed out. Check the folder before retrying.',
+          RemoteFileRefusedException() =>
+            'Can’t stage this file privately. Choose another folder.',
+          RemoteFileAlreadyExistsException() =>
+            'A file with that name already exists. Choose another folder.',
+          _ => 'Upload failed. Check the connection and try again.',
+        },
+      );
+      if (error is TimeoutException &&
+          _sftp == null &&
+          share.isCurrent?.call() != false &&
+          WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
+        await _reconnectSftpAndLoadDirectory(directory, request: request);
       }
     } finally {
       if (mounted) _setUploadingShare(false);

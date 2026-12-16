@@ -1643,6 +1643,42 @@ void main() {
         findsOneWidget,
       );
       expect(finished, 0);
+      for (final (error, message) in [
+        (
+          const RemoteFileRefusedException('server detail'),
+          'Can’t stage this file privately. Choose another folder.',
+        ),
+        (
+          const RemoteFileAlreadyExistsException(),
+          'A file with that name already exists. Choose another folder.',
+        ),
+        (
+          Exception('server detail'),
+          'Upload failed. Check the connection and try again.',
+        ),
+      ]) {
+        final pending = Completer<void>();
+        when(create).thenAnswer((_) => pending.future);
+        await tester.tap(find.text('Upload here'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.widgetWithText(FilledButton, 'Upload'));
+        await tester.pump();
+        verify(create).called(1);
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.inactive,
+        );
+        pending.completeError(error);
+        await tester.pump();
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+        await tester.pumpAndSettle();
+        expect(find.text(message), findsOneWidget);
+        expect(find.textContaining('server detail'), findsNothing);
+        expect(find.text('Upload here').hitTestable(), findsOneWidget);
+        expect(finished, 0);
+        verifyNever(create);
+      }
       for (final inactive in [false, true]) {
         final stalled = Completer<void>();
         when(create).thenAnswer((_) => stalled.future);
