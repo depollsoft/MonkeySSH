@@ -1,13 +1,20 @@
 import 'dart:async';
 
+import 'package:drift/native.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/data/database/database.dart';
+import 'package:monkeyssh/domain/models/terminal_themes.dart';
 import 'package:monkeyssh/domain/services/auth_service.dart';
 import 'package:monkeyssh/domain/services/push/push_messaging_gateway.dart';
 import 'package:monkeyssh/domain/services/push/push_notification_service.dart';
 import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
+import 'package:monkeyssh/presentation/screens/settings/settings_components.dart';
+import 'package:monkeyssh/presentation/screens/settings/settings_notifications_section.dart';
+import 'package:monkeyssh/presentation/screens/settings/settings_selection.dart';
 import 'package:monkeyssh/presentation/widgets/push_notification_settings_section.dart';
 
 class _TestAuth extends AuthStateNotifier {
@@ -29,7 +36,7 @@ class _FakeController extends PushNotificationController {
   @override
   Future<PushSetupFailure?> enable() async {
     calls.add('enable');
-    state = state.copyWith(enabled: true);
+    state = state.copyWith(enabled: true, clearFailure: true);
     return null;
   }
 
@@ -85,15 +92,23 @@ Host _host(int id, String label) => Host(
 Future<_FakeController> _pump(
   WidgetTester tester, {
   required bool available,
+  SettingsControl? selection,
+  ThemeData? theme,
+  double textScale = 1,
   PushNotificationState state = const PushNotificationState(
     available: true,
     loaded: true,
   ),
 }) async {
   final controller = _FakeController(state);
+  final db = selection == null
+      ? null
+      : AppDatabase.forTesting(NativeDatabase.memory());
+  if (db != null) addTearDown(db.close);
   await tester.pumpWidget(
     ProviderScope(
       overrides: [
+        if (db != null) databaseProvider.overrideWithValue(db),
         authStateProvider.overrideWith(_TestAuth.new),
         pushNotificationsAvailableProvider.overrideWithValue(available),
         pushNotificationControllerProvider.overrideWith(() => controller),
@@ -102,9 +117,19 @@ Future<_FakeController> _pump(
         ),
       ],
       child: MaterialApp(
-        theme: ThemeData.dark(),
+        theme: theme ?? FluttyTheme.dark,
+        builder: (context, child) => MediaQuery(
+          data: MediaQuery.of(context)
+              .copyWith(textScaler: TextScaler.linear(textScale)),
+          child: child!,
+        ),
         home: Scaffold(
-          body: ListView(children: const [PushNotificationSettingsSection()]),
+          body: selection == null
+              ? ListView(children: const [PushNotificationSettingsSection()])
+              : SettingsSelection(
+                  target: selection,
+                  child: const NotificationsSettingsBody(),
+                ),
         ),
       ),
     ),
@@ -185,6 +210,118 @@ void registerPresentationWidgetsPushNotificationSettingsSectionTests() {
       expect(icon.semanticLabel, 'Error');
     });
 
+    testWidgets('search moves from setup to the test without sending', (
+      tester,
+    ) async {
+      final controller = await _pump(
+        tester,
+        available: true,
+        selection: SettingsControl.sendTest,
+      );
+      final match = find.byKey(const ValueKey(SettingsControl.sendTest));
+      final toggle = find.byKey(const ValueKey('push-settings-enabled'));
+      expect(find.descendant(of: match, matching: toggle), findsOneWidget);
+      expect(controller.calls, isEmpty);
+      await tester.tap(toggle);
+      await tester.pumpAndSettle();
+      final tile = find.byKey(const ValueKey('push-settings-test'));
+      expect(find.descendant(of: match, matching: tile), findsOneWidget);
+      expect(tile.hitTestable(), findsOneWidget);
+      expect(controller.calls, ['enable']);
+      expect(
+        find.ancestor(of: tile, matching: find.byType(SettingsGroupCard)),
+        findsOneWidget,
+      );
+      expect(find.text('background push'), findsOneWidget);
+    });
+
+    testWidgets(
+      'setup failure announces the error and retries from the keyboard',
+      (tester) async {
+        final semantics = tester.ensureSemantics();
+        final controller = await _pump(
+          tester,
+          available: true,
+          theme: FluttyTheme.light,
+          state: const PushNotificationState(
+            available: true,
+            loaded: true,
+            failure: PushSetupFailure.appCheckFailed,
+          ),
+        );
+        final message = find.text(
+          pushSetupFailureMessage(PushSetupFailure.appCheckFailed),
+        );
+        expect(
+          tester.getSemantics(message).flagsCollection.isLiveRegion,
+          isTrue,
+        );
+        final retry = find.widgetWithText(FilledButton, 'Try again');
+        expect(tester.getSize(retry).height, greaterThanOrEqualTo(48));
+        await expectLater(tester, meetsGuideline(textContrastGuideline));
+        semantics.dispose();
+        Focus.of(tester.element(find.text('Try again'))).requestFocus();
+        await tester.pumpAndSettle();
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        await tester.pumpAndSettle();
+        expect(controller.calls, ['enable']);
+        expect(retry, findsNothing);
+        expect(
+          find.byKey(const ValueKey('push-settings-test')),
+          findsOneWidget,
+        );
+      },
+    );
+
+    testWidgets(
+      'a narrow custom-theme pane keeps the verified destination readable',
+      (tester) async {
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = const Size(332, 762);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        addTearDown(tester.view.resetPhysicalSize);
+        final semantics = tester.ensureSemantics();
+        final theme = FluttyTheme.fromTerminalTheme(
+          TerminalThemes.nord,
+          brightness: Brightness.dark,
+        );
+        await _pump(
+          tester,
+          available: true,
+          theme: theme,
+          selection: SettingsControl.sendTest,
+          textScale: 1.4,
+          state: const PushNotificationState(
+            available: true,
+            loaded: true,
+            enabled: true,
+            disabledHostIds: {1},
+            registeredHostIds: {2},
+          ),
+        );
+        final tile = find.byKey(const ValueKey('push-settings-test'));
+        await tester.ensureVisible(tile);
+        await tester.pumpAndSettle();
+        await tester.tap(tile);
+        await tester.pumpAndSettle();
+        await tester.ensureVisible(tile);
+        await tester.pumpAndSettle();
+        final via = find.text('Via gpu-rig');
+        expect(tester.getSemantics(via).flagsCollection.isLiveRegion, isTrue);
+        semantics.dispose();
+        expect(
+          tester.widget<Text>(via).style?.fontFamily,
+          theme.textTheme.bodyMedium?.fontFamily,
+        );
+        expect(
+          tester.widget<Text>(find.text('gpu-rig')).style?.fontWeight,
+          FontWeight.w400,
+        );
+        expect(find.text('Off'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
     testWidgets('hosts can be turned off one by one', (tester) async {
       final controller = await _pump(
         tester,
@@ -209,7 +346,7 @@ void registerPresentationWidgetsPushNotificationSettingsSectionTests() {
       expect(
         find.descendant(
           of: first,
-          matching: find.text('On for the MonkeyMux workspace this host opens'),
+          matching: find.text('On for this workspace'),
         ),
         findsOneWidget,
       );
@@ -400,13 +537,10 @@ void registerPresentationWidgetsPushNotificationSettingsSectionTests() {
         disabledHostIds: {3},
         registeredHostIds: {1, 3},
       );
-      expect(
-        pushHostStatus(state, 1),
-        'On for the MonkeyMux workspace this host opens',
-      );
+      expect(pushHostStatus(state, 1), 'On for this workspace');
       expect(
         pushHostStatus(state, 2),
-        'On once this host opens a MonkeyMux workspace',
+        'Open a MonkeyMux workspace to register',
       );
       expect(pushHostStatus(state, 3), 'Off');
     });

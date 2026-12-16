@@ -44,9 +44,7 @@ class NotificationsSettingsBody extends ConsumerWidget {
         ),
         if (pushAvailable) ...[
           const SettingsSectionHeader(title: 'background push'),
-          const SettingsGroupCard(
-            children: [PushNotificationSettingsSection(embedded: true)],
-          ),
+          const PushNotificationSettingsSection(embedded: true),
         ],
       ],
     );

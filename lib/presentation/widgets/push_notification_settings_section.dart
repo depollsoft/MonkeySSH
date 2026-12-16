@@ -10,6 +10,7 @@ import '../../domain/services/auth_service.dart';
 import '../../domain/services/push/push_messaging_gateway.dart';
 import '../../domain/services/push/push_notification_service.dart';
 import '../providers/entity_list_providers.dart';
+import '../screens/settings/settings_components.dart';
 import '../screens/settings/settings_selection.dart';
 
 /// Settings for closed-app agent notifications.
@@ -20,11 +21,10 @@ import '../screens/settings/settings_selection.dart';
 class PushNotificationSettingsSection extends ConsumerWidget {
   /// Creates the section.
   ///
-  /// When [embedded] is true, omits the standalone `push` header so the caller
-  /// can place this section inside a grouped card under its own section title.
+  /// When [embedded] is true, the parent supplies the section header.
   const PushNotificationSettingsSection({this.embedded = false, super.key});
 
-  /// Whether this section is embedded inside a grouped settings container.
+  /// Whether the caller already supplied a section header.
   final bool embedded;
 
   @override
@@ -39,124 +39,114 @@ class PushNotificationSettingsSection extends ConsumerWidget {
         ? ref.watch(allHostsProvider).asData?.value ?? const <Host>[]
         : const <Host>[];
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
+    final secondary = settingsSecondaryColor(context);
+    final supporting = _supportingText(context);
+    final editable = state.loaded && !state.busy;
+    final target =
+        !state.enabled &&
+            SettingsSelection.of(context) == SettingsControl.sendTest
+        ? SettingsControl.sendTest
+        : SettingsControl.push;
+    final group = SettingsGroupCard(
       children: [
-        if (!embedded)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 28, 16, 8),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  'push',
-                  style: FluttyTheme.displayMono(
-                    fontSize: 13,
-                    color: theme.colorScheme.onSurface,
-                    letterSpacing: 0,
-                  ),
+        Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            SwitchListTile(
+              key: const ValueKey('push-settings-enabled'),
+              secondary: Icon(
+                Icons.notifications_active_outlined,
+                size: 22,
+                color: secondary,
+              ),
+              title: const Text('Notify me when the app is closed'),
+              subtitle: Text(_subtitle(state), style: supporting),
+              value: state.enabled,
+              onChanged: editable
+                  ? (value) => unawaited(
+                      value ? controller.enable() : controller.disable(),
+                    )
+                  : null,
+            ).forSetting(target),
+            if (state.failure case final failure?
+                when !state.enabled && !state.busy)
+              Padding(
+                padding: const EdgeInsetsDirectional.fromSTEB(16, 0, 16, 16),
+                child: PushSetupFailureNotice(
+                  failure: failure,
+                  onRetry: editable
+                      ? () => unawaited(controller.enable())
+                      : null,
                 ),
-                const SizedBox(height: 2),
-                Text(
-                  'Agent alerts while MonkeySSH is closed',
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: theme.colorScheme.onSurfaceVariant,
-                  ),
-                ),
-              ],
-            ),
-          ),
-        SwitchListTile(
-          key: const ValueKey('push-settings-enabled'),
-          secondary: const Icon(Icons.notifications_active_outlined),
-          title: const Text('Notify me when the app is closed'),
-          subtitle: Text(_subtitle(state)),
-          value: state.enabled,
-          onChanged: !state.loaded || state.busy
-              ? null
-              : (value) => unawaited(
-                  value ? controller.enable() : controller.disable(),
-                ),
-        ).forSetting(
-          state.enabled
-              ? SettingsControl.push
-              : SettingsSelection.of(context) == SettingsControl.sendTest
-              ? SettingsControl.sendTest
-              : SettingsControl.push,
+              ),
+          ],
         ),
-        if (state.failure case final failure? when !state.enabled)
-          _FailureNote(failure: failure),
         if (state.enabled) ...[
-          if (embedded)
-            Divider(
-              height: 1,
-              thickness: 1,
-              indent: 16,
-              color: theme.colorScheme.outlineVariant,
-            ),
           for (final host in hosts)
             SwitchListTile(
               key: ValueKey('push-settings-host-${host.id}'),
-              contentPadding: const EdgeInsetsDirectional.only(
-                start: 72,
-                end: 16,
+              // Align with the text following the leading settings icons.
+              contentPadding: const EdgeInsetsDirectional.fromSTEB(
+                56,
+                4,
+                16,
+                4,
               ),
               title: Text(
                 host.label,
-                maxLines: 1,
+                maxLines: 3,
                 overflow: TextOverflow.ellipsis,
-                style: FluttyTheme.displayMono(
+                style: FluttyTheme.itemTitle(
+                  theme,
                   fontSize: 15,
-                  fontWeight: FontWeight.w500,
-                  letterSpacing: 0,
-                  color: theme.colorScheme.onSurface,
+                  background: theme.colorScheme.surfaceContainerHighest,
                 ),
               ),
-              subtitle: Text(pushHostStatus(state, host.id)),
+              subtitle: Text(pushHostStatus(state, host.id), style: supporting),
               value: !state.disabledHostIds.contains(host.id),
-              onChanged: state.busy
-                  ? null
-                  : (value) => unawaited(
+              onChanged: editable
+                  ? (value) => unawaited(
                       controller.setHostEnabled(host.id, enabled: value),
-                    ),
-            ),
-          if (hosts.isNotEmpty)
-            Padding(
-              padding: const EdgeInsetsDirectional.fromSTEB(72, 4, 16, 8),
-              child: Text(
-                "Each host's own settings choose which notifications it "
-                'sends.',
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: theme.colorScheme.onSurfaceVariant,
-                ),
-              ),
-            ),
-          if (embedded)
-            Divider(
-              height: 1,
-              thickness: 1,
-              indent: 16,
-              color: theme.colorScheme.outlineVariant,
+                    )
+                  : null,
             ),
           _SendTestTile(
-            enabled: !state.busy,
+            enabled: editable,
             controller: controller,
           ).forSetting(SettingsControl.sendTest),
         ],
       ],
     );
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (!embedded) const SettingsSectionHeader(title: 'background push'),
+        group,
+        if (hosts.isNotEmpty)
+          Padding(
+            padding: const EdgeInsetsDirectional.fromSTEB(4, 8, 4, 0),
+            child: Text(
+              'Choose alert types in each host’s settings.',
+              style: supporting,
+            ),
+          ),
+      ],
+    );
   }
 
   static String _subtitle(PushNotificationState state) {
+    if (!state.loaded) return 'Checking settings…';
     if (state.busy) return 'Updating…';
     if (state.enabled) {
-      return 'Alerts are encrypted to this device. Only the event type, such '
-          'as "approval needed", is readable on the way.';
+      return 'Alerts are encrypted for this device. The relay sees the event type.';
     }
-    return 'Relayed by a MonkeySSH Firebase service. Prompts, output, paths '
-        'and names stay on your hosts.';
+    return 'Uses the MonkeySSH Firebase relay. Prompts, output, paths and names stay private.';
   }
 }
+
+TextStyle? _supportingText(BuildContext context) =>
+    Theme.of(context).textTheme.bodySmall
+        ?.copyWith(fontSize: 13, color: settingsSecondaryColor(context));
 
 /// "Send test notification", disabled while a test is on its way.
 class _SendTestTile extends ConsumerStatefulWidget {
@@ -221,10 +211,35 @@ class _SendTestTileState extends ConsumerState<_SendTestTile> {
           .trim();
     }
     final theme = Theme.of(context);
+    final secondary = settingsSecondaryColor(context);
+    final icon = switch (result?.outcome) {
+      PushTestOutcome.registrationRejected => Icons.autorenew_rounded,
+      PushTestOutcome.noEnabledHost => Icons.notifications_off_outlined,
+      PushTestOutcome.noConnectedHost => Icons.link_off_rounded,
+      PushTestOutcome.rateLimited => Icons.schedule_outlined,
+      PushTestOutcome.hostNeedsUpdate => Icons.system_update_alt_outlined,
+      PushTestOutcome.registrationChanged ||
+      PushTestOutcome.registrationUnavailable ||
+      PushTestOutcome.targetUnverified => Icons.info_outline,
+      PushTestOutcome.failed => Icons.error_outline,
+      _ => Icons.send_outlined,
+    };
+    final canSend = widget.enabled && !_sending;
     return ListTile(
       key: const ValueKey('push-settings-test'),
-      leading: const Icon(Icons.send_outlined),
-      title: const Text('Send test notification'),
+      leading: Icon(
+        icon,
+        size: 22,
+        color: result?.outcome == PushTestOutcome.failed
+            ? theme.colorScheme.error
+            : secondary,
+      ),
+      title: Text(
+        'Send test notification',
+        style: canSend
+            ? null
+            : theme.textTheme.bodyLarge?.copyWith(color: secondary),
+      ),
       subtitle: Semantics(
         liveRegion: true,
         child: Column(
@@ -233,26 +248,25 @@ class _SendTestTileState extends ConsumerState<_SendTestTile> {
             if (label != null && label.isNotEmpty)
               Text(
                 'Via $label',
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: FluttyTheme.displayMono(
-                  fontSize: 14,
-                  letterSpacing: 0,
-                  color: theme.colorScheme.onSurface,
+                style: FluttyTheme.itemTitle(
+                  theme,
+                  selected: true,
+                  background: theme.colorScheme.surfaceContainerHighest,
                 ),
               ),
             Text(
               _sending
                   ? 'Sending…'
                   : result == null
-                  ? 'Send to this device through a connected MonkeyMux host.'
+                  ? 'Uses a connected MonkeyMux host'
                   : pushTestOutcomeMessage(result.outcome),
+              style: _supportingText(context),
             ),
           ],
         ),
       ),
-      enabled: widget.enabled && !_sending,
-      onTap: () => unawaited(_send()),
+      enabled: canSend,
+      onTap: canSend ? () => unawaited(_send()) : null,
     );
   }
 }
@@ -262,9 +276,9 @@ class _SendTestTileState extends ConsumerState<_SendTestTile> {
 String pushHostStatus(PushNotificationState state, int hostId) {
   if (state.disabledHostIds.contains(hostId)) return 'Off';
   if (state.registeredHostIds.contains(hostId)) {
-    return 'On for the MonkeyMux workspace this host opens';
+    return 'On for this workspace';
   }
-  return 'On once this host opens a MonkeyMux workspace';
+  return 'Open a MonkeyMux workspace to register';
 }
 
 /// User-facing text for a test notification outcome.
@@ -303,9 +317,8 @@ String pushSetupFailureMessage(PushSetupFailure failure) => switch (failure) {
     // docs/push-notifications.md). A network or Play services failure lands
     // here too, so the text offers a retry before blaming the install.
     TargetPlatform.android =>
-      'Google Play could not verify this copy of MonkeySSH. Check your '
-          'connection and try again. Copies from outside Google Play may not '
-          'be able to use push.',
+      'Google Play could not verify MonkeySSH. Check your connection. '
+          'Push may be unavailable outside Google Play.',
     _ =>
       'This copy of MonkeySSH could not be verified, so push is unavailable.',
   },
@@ -313,39 +326,66 @@ String pushSetupFailureMessage(PushSetupFailure failure) => switch (failure) {
     'Push registration failed. Try again later.',
 };
 
-class _FailureNote extends StatelessWidget {
-  const _FailureNote({required this.failure});
+/// An inline setup error and explicit retry in Settings or the host editor.
+class PushSetupFailureNotice extends StatelessWidget {
+  /// Creates a notice with an optional heading in a host form.
+  const PushSetupFailureNotice({
+    required this.failure,
+    required this.onRetry,
+    this.title,
+    super.key,
+  });
 
+  /// The setup stage that failed.
   final PushSetupFailure failure;
+
+  /// Retries the user's opt-in, when available.
+  final VoidCallback? onRetry;
+
+  /// The host form's setting name, when the switch isn't already shown.
+  final Widget? title;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    return Padding(
-      padding: const EdgeInsetsDirectional.fromSTEB(72, 0, 16, 12),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Padding(
-            padding: const EdgeInsets.only(top: 1),
-            child: Icon(
-              Icons.error_outline,
-              size: 18,
-              color: theme.colorScheme.error,
-              semanticLabel: 'Error',
-            ),
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        SizedBox(
+          width: 24,
+          child: Icon(
+            Icons.error_outline,
+            size: 22,
+            color: theme.colorScheme.error,
+            semanticLabel: 'Error',
           ),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Text(
-              pushSetupFailureMessage(failure),
-              style: theme.textTheme.bodySmall?.copyWith(
-                color: theme.colorScheme.onSurface,
+        ),
+        const SizedBox(width: FluttyTheme.spacingMd),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (title != null) ...[
+                DefaultTextStyle(
+                  style: theme.textTheme.bodyLarge!,
+                  child: title!,
+                ),
+                const SizedBox(height: FluttyTheme.spacingXs),
+              ],
+              Semantics(
+                liveRegion: true,
+                child: Text(
+                  pushSetupFailureMessage(failure),
+                  style: _supportingText(context)
+                      ?.copyWith(color: theme.colorScheme.onSurface),
+                ),
               ),
-            ),
+              const SizedBox(height: FluttyTheme.spacingSm),
+              FilledButton(onPressed: onRetry, child: const Text('Try again')),
+            ],
           ),
-        ],
-      ),
+        ),
+      ],
     );
   }
 }

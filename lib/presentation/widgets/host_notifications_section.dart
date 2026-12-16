@@ -308,24 +308,25 @@ class _WhenClosedRow extends ConsumerWidget {
       );
     }
     final controller = ref.read(pushNotificationControllerProvider.notifier);
-    final failure = push.failure;
+    final canEnable = push.loaded && !push.busy;
+    void enable() => unawaited(controller.enable());
+    if (push.failure case final failure? when !push.busy) {
+      return PushSetupFailureNotice(
+        key: const ValueKey('host-notify-push-setup'),
+        title: title,
+        failure: failure,
+        onRetry: canEnable ? enable : null,
+      );
+    }
     return ListTile(
       key: const ValueKey('host-notify-push-setup'),
       contentPadding: EdgeInsets.zero,
       leading: icon,
       title: title,
-      subtitle: Text(
-        push.busy
-            ? 'Turning on…'
-            : failure != null
-            ? pushSetupFailureMessage(failure)
-            : 'Push is off on this device',
-      ),
+      subtitle: Text(push.busy ? 'Turning on…' : 'Push is off on this device'),
       trailing: TextButton(
-        onPressed: !push.loaded || push.busy
-            ? null
-            : () => unawaited(controller.enable()),
-        child: Text(failure == null ? 'Turn on' : 'Try again'),
+        onPressed: canEnable ? enable : null,
+        child: const Text('Turn on'),
       ),
     );
   }
