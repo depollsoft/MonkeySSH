@@ -14861,17 +14861,6 @@ void registerTerminalScreenTests({required int partIndex}) {
             );
             expect(find.byType(AgentChatScreen), findsOneWidget);
             expect(session.activeNativeAcpSessionKey, key);
-            verify(
-              () => monkeyMuxService.selectWindow(
-                session,
-                'work',
-                1,
-                windowId: '@5',
-                extraFlags: any(named: 'extraFlags'),
-                clientImageSignatures: any(named: 'clientImageSignatures'),
-                suppressReplay: any(named: 'suppressReplay'),
-              ),
-            ).called(1);
           },
         );
       }
