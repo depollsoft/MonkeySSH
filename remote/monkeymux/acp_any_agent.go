@@ -955,6 +955,9 @@ func (a *anyAgentRouter) startBackend(session *anySession, backend *anyBackend) 
 		setup[key] = value
 	}
 	setup["mcpServers"] = anyUsableMcpServers(setup["mcpServers"], backend.mcpHTTP, backend.mcpSSE)
+	if nativeAgentToolForProvider(backend.agent.ProviderID) == "claude" && claudeChromeDefaultEnabled() {
+		addClaudeChromeOption(setup)
+	}
 	pendingCustomInstructions := ""
 	if customText := acpSystemPromptText(setup["systemPrompt"]); customText != "" {
 		if !acpInitializeSupportsSystemPrompt(result) {

@@ -4112,6 +4112,9 @@ func (b *acpBridge) forwardInputFromClient(
 			requestID,
 		)
 		providerData = b.injectCustomInstructionsForSessionSetup(providerData, envelope.method, requestID)
+		if nativeAgentToolForProvider(b.providerID) == "claude" && claudeChromeDefaultEnabled() {
+			providerData = withClaudeChrome(providerData)
+		}
 	} else if envelope.method == acpPromptMethod {
 		providerData = b.injectCustomInstructionsForPrompt(data, envelope, requestID)
 	}
