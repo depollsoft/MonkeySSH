@@ -78,7 +78,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.318"
+	monkeyMuxVersion                  = "0.1.324"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -384,6 +384,7 @@ var capabilities = []string{
 	"acp-bridge-replay-v1",
 	"acp-bridge-control-start-v1",
 	"acp-window-v1",
+	"view-acp-window",
 	"native-acp-upgrade-handoff-v1",
 	"push-v1",
 	"client-visibility",
@@ -705,6 +706,8 @@ type controlMessage struct {
 	// Hidden is client_visibility's state: true while the client's view of
 	// the attached terminal is hidden.
 	Hidden bool `json:"hidden,omitempty"`
+	// A chat pauses parsing. Unlike a background terminal, it cannot reply.
+	ParsingPaused bool `json:"parsingPaused,omitempty"`
 	// AttachToken names one attach connection, in its hello and in the
 	// attach_delivered reports its client sends over a control connection of
 	// its own; Delivered is how many bytes of that attach's output the
@@ -742,9 +745,11 @@ type controlMessage struct {
 	// explicitly turns workspace orchestrator MCP on or off host-wide;
 	// WindowOrchestratorMcp opts a single spawned native ACP window out of
 	// receiving the orchestrator MCP server without changing host policy.
-	Orchestrator          bool  `json:"orchestrator,omitempty"`
-	OrchestratorMcp       *bool `json:"orchestratorMcp,omitempty"`
-	WindowOrchestratorMcp *bool `json:"windowOrchestratorMcp,omitempty"`
+	Orchestrator          bool                 `json:"orchestrator,omitempty"`
+	OrchestratorMcp       *bool                `json:"orchestratorMcp,omitempty"`
+	WindowOrchestratorMcp *bool                `json:"windowOrchestratorMcp,omitempty"`
+	McpUnverified         bool                 `json:"orchestratorMcpUnverified,omitempty"`
+	FailedRevoke          *orchestratorMcpDeny `json:"orchestratorFailedRevoke,omitempty"`
 
 	// StartInYoloMode applies YOLO flags when restarting a terminal agent
 	// window (window-restart). ReplaceBridgeID swaps an existing native ACP
@@ -994,12 +999,12 @@ type muxServer struct {
 	// keyboardModesUsed records that a window switched the terminal's
 	// keyboard encoding, so replays restore each window's own encoding.
 	keyboardModesUsed bool
-	// orchestratorMcpOverride is an in-memory fallback used only when the
-	// server has no bound socketPath (unit tests). On real servers the policy
-	// file beside socketPath is the single source of truth; orchestratorMcpForceDeny
-	// ensures a failed policy-file write on deny still fails closed in memory.
+	// A non-nil override marks an explicitly configured server. A server
+	// with a socket reads the shared policy and fails closed if it disappears.
+	// A failed revoke also blocks the old grant still on disk.
 	orchestratorMcpOverride  *bool
-	orchestratorMcpForceDeny bool
+	orchestratorMcpForceDeny *orchestratorMcpDeny
+	orchestratorWriteMu      sync.Mutex
 	// pendingResizeSyntheticRedraw preserves, across a viewport-transition
 	// deferral, whether a deferred forced redraw needs the synthetic one-cell
 	// resize dance (e.g. a theme change, whose SIGWINCH at an unchanged size
@@ -1086,7 +1091,7 @@ type muxServer struct {
 	// hiddenClientIDs names the attach clients whose view is hidden, each
 	// with the control connection that said so (terminal_visibility.go).
 	// Guarded by mu.
-	hiddenClientIDs map[string]*controlClient
+	hiddenClientIDs map[string]hiddenClientState
 }
 
 type muxWindow struct {
@@ -1811,6 +1816,7 @@ func attachCommand(args []string) {
 			cellWidth:       cellWidth,
 			cellHeight:      cellHeight,
 			orchestratorMcp: orchestratorMcpOverride,
+			mcpUnverified:   strings.EqualFold(strings.TrimSpace(*orchestratorMcpFlag), "unverified"),
 		},
 		policy,
 		*restoreYolo,
@@ -1858,6 +1864,7 @@ func attachCommand(args []string) {
 		ClipViewport:    *clipViewport,
 		AttachToken:     attachToken,
 		OrchestratorMcp: orchestratorMcpOverride,
+		McpUnverified:   strings.EqualFold(strings.TrimSpace(*orchestratorMcpFlag), "unverified"),
 	}
 	if !*quiet {
 		fmt.Fprintf(
@@ -2393,6 +2400,7 @@ func serveCommand(args []string) {
 		cellWidth:       *cellWidth,
 		cellHeight:      *cellHeight,
 		orchestratorMcp: orchestratorMcpOverride,
+		mcpUnverified:   strings.EqualFold(strings.TrimSpace(*orchestratorMcpFlag), "unverified"),
 	}, restore, *width, *height); err != nil {
 		fatal(err)
 	}
@@ -2769,7 +2777,7 @@ func ensureServerWithCreateOnly(
 		serveArgs = append(
 			serveArgs,
 			"--orchestrator-mcp",
-			orchestratorMcpFlagValue(*initialWindow.orchestratorMcp),
+			orchestratorMcpFlagValue(*initialWindow.orchestratorMcp, initialWindow.mcpUnverified),
 		)
 	}
 	daemonEnv := withoutWorkspaceIdentity(os.Environ())
@@ -5138,7 +5146,7 @@ func serveSession(
 	server.socketPath = socket
 	server.socketIdentity = identity
 	if initialWindow.orchestratorMcp != nil {
-		if err := server.setOrchestratorMcpEnabled(*initialWindow.orchestratorMcp); err != nil {
+		if err := server.setOrchestratorPolicy(*initialWindow.orchestratorMcp, initialWindow.mcpUnverified); err != nil {
 			return err
 		}
 		// Clear the server-level policy flag before creating the initial
@@ -5199,41 +5207,53 @@ func newMuxServerWithSize(session string, width int, height int) *muxServer {
 }
 
 func (s *muxServer) isOrchestratorMcpEnabled() bool {
+	return s.orchestratorAccess() == nil
+}
+
+func (s *muxServer) orchestratorAccess() error {
 	s.mu.Lock()
 	sock := s.socketPath
 	override := s.orchestratorMcpOverride
 	forceDeny := s.orchestratorMcpForceDeny
 	s.mu.Unlock()
-	if forceDeny {
-		return false
-	}
+	// Only unconfigured command-line sessions have an environment default.
 	if sock != "" {
-		if dir, err := orchestratorPolicyDirForSocket(sock); err == nil {
-			if enabled, exists := readOrchestratorMcpPolicy(dir); exists {
-				return enabled
-			}
-		}
+		return checkOrchestratorPolicy(sock, forceDeny, override == nil && orchestratorMcpEnabled(osEnvironSlice()))
 	}
-	if override != nil {
-		return *override
+	if override != nil && !*override {
+		return errOrchestratorOff
 	}
-	return orchestratorMcpEnabled(osEnvironSlice())
+	if override == nil && !orchestratorMcpEnabled(osEnvironSlice()) {
+		return errOrchestratorSessionOff
+	}
+	return nil
 }
 
 func (s *muxServer) setOrchestratorMcpEnabled(enabled bool) error {
+	return s.setOrchestratorPolicy(enabled, false)
+}
+
+func (s *muxServer) setOrchestratorPolicy(enabled, unverified bool) error {
+	s.orchestratorWriteMu.Lock()
+	defer s.orchestratorWriteMu.Unlock()
+	enabled = enabled && !unverified
 	s.mu.Lock()
 	sock := s.socketPath
 	s.mu.Unlock()
 	if sock != "" {
 		dir, err := orchestratorPolicyDirForSocket(sock)
+		var deny *orchestratorMcpDeny
+		if !enabled {
+			deny = denyOrchestratorMcp(dir)
+		}
 		if err == nil {
-			err = writeOrchestratorMcpPolicy(dir, enabled)
+			err = persistOrchestratorPolicy(dir, enabled, unverified)
 		}
 		if err != nil {
 			if !enabled {
 				v := false
 				s.mu.Lock()
-				s.orchestratorMcpForceDeny = true
+				s.orchestratorMcpForceDeny = s.orchestratorMcpForceDeny.including(deny)
 				s.orchestratorMcpOverride = &v
 				s.mu.Unlock()
 			}
@@ -5242,7 +5262,7 @@ func (s *muxServer) setOrchestratorMcpEnabled(enabled bool) error {
 	}
 	v := enabled
 	s.mu.Lock()
-	s.orchestratorMcpForceDeny = false
+	s.orchestratorMcpForceDeny = nil
 	s.orchestratorMcpOverride = &v
 	s.mu.Unlock()
 	return nil
@@ -5803,6 +5823,7 @@ type createWindowOptions struct {
 	nativeAcpPreviousBridgeIDs []string
 	nativeAcpProviderID        string
 	orchestratorMcp            *bool
+	mcpUnverified              bool
 	cursorVisible              bool
 	cursorVisibilityKnown      bool
 	privateModes               map[string]bool
@@ -6503,18 +6524,20 @@ func (s *muxServer) drainWindowInjectedInput(window *muxWindow) {
 		q.pendingBytes -= len(item.data)
 		q.mu.Unlock()
 		var err error
-		if item.orchestrator && !s.isOrchestratorMcpEnabled() {
-			err = errors.New(orchestratorMcpDisabledErrMsg)
-		} else if len(item.data) > 0 {
+		if item.orchestrator {
+			err = s.orchestratorAccess()
+		}
+		if err == nil && len(item.data) > 0 {
 			err = s.writeWindowInput(window.id, item.data, item.bracketedPaste)
 		}
 		if err == nil && item.submit {
 			if item.submitDelay > 0 {
 				time.Sleep(item.submitDelay)
 			}
-			if item.orchestrator && !s.isOrchestratorMcpEnabled() {
-				err = errors.New(orchestratorMcpDisabledErrMsg)
-			} else {
+			if item.orchestrator {
+				err = s.orchestratorAccess()
+			}
+			if err == nil {
 				err = s.writeWindowInput(window.id, []byte("\r"), false)
 			}
 		}
@@ -6775,6 +6798,13 @@ func (s *muxServer) handleWindowOutputForWindow(target *muxWindow, windowID stri
 	window.programStatusStepping = true
 	window.terminalOutputForwarding =
 		s.activeID == windowID && s.attachCountLocked() > 0
+	// A primary may have paused before the resize handoff completes.
+	// Use the same parser for this read's cursor and query decisions.
+	var owner *attachClient
+	if window.terminalOutputForwarding {
+		owner = s.terminalOwnerLocked(s.primaryAttachClientLocked())
+	}
+	paused := owner != nil && s.hiddenClientIDs[owner.id].paused
 	window.visibility.potentiallyVisible = s.windowPotentiallyVisibleLocked(window)
 	window.kittyClipboard.route = s.kittyClipboardRouteLocked(window)
 	wasAlert := window.alert
@@ -6806,8 +6836,8 @@ func (s *muxServer) handleWindowOutputForWindow(target *muxWindow, windowID stri
 		if len(cursorQueries) > 0 && cursorQueries[0][0] < conPtyFrom {
 			cursorQueries = nil
 		}
-	} else if conPtyFrom < 0 && heldByRedraw && !s.terminalOwesRepliesLocked(windowID) {
-		cursorQueries = window.redrawHeldCursorQueriesLocked(chunk)
+	} else if conPtyFrom < 0 && (heldByRedraw || paused) && !s.terminalOwesRepliesLocked(windowID) {
+		cursorQueries = window.heldCursorQueriesLocked(chunk)
 	}
 	// Modes are observed before metadata so a `CSI ? 9001 h` arriving in the
 	// same chunk as a colour query is already reflected when the query is
@@ -6843,15 +6873,14 @@ func (s *muxServer) handleWindowOutputForWindow(target *muxWindow, windowID stri
 		attach = s.attachConn
 		shouldWrite = s.attachCountLocked() > 0
 		maxAttachSequence = s.nextAttachSequence
-	} else if terminalBell {
-		window.alert = true
 	}
-	// Desktop notification escapes from a background window never reach the
-	// attached terminal, so without this they would be lost silently — the
-	// client only parses them from the live foreground stream. Capture them
-	// with their source window, mirroring the background-bell alert above.
-	// The foreground window keeps flowing through the live stream.
-	if s.activeID != windowID {
+	// A chat needs bell and notice metadata even when a different client
+	// can parse the active terminal's output. Visible clients still get the
+	// original bytes and ignore the bar's copy for their selected window.
+	if (terminalBell || len(completedOscs) > 0) && s.shouldForwardWindowAlertsLocked(window) {
+		if terminalBell {
+			window.alert = true
+		}
 		for _, payload := range completedOscs {
 			if !isForwardableOscNotification(payload) {
 				continue
@@ -6932,20 +6961,26 @@ func (s *muxServer) handleWindowOutputForWindow(target *muxWindow, windowID stri
 		window.lastBroadcast = now
 	}
 	if shouldWrite {
+		if owner != nil {
+			attach = owner.conn
+		}
 		hadQueryCarry := len(window.secondaryQueryCarry) > 0
 		var queryCarry []byte
 		if hadQueryCarry {
 			queryCarry = append([]byte(nil), window.secondaryQueryCarry...)
 		}
 		queryPrimaryMissing := false
-		if hadQueryCarry && window.secondaryQueryPrimary != nil {
-			if s.isAttachConnectionLocked(window.secondaryQueryPrimary) {
+		// A prefix observed while every parser was paused has no owner.
+		// The first parser to resume needs the whole sequence, just like
+		// a replacement for a disconnected primary.
+		if hadQueryCarry {
+			if previous := s.attachClients[window.secondaryQueryPrimary]; previous != nil && !s.hiddenClientIDs[previous.id].paused {
 				attach = window.secondaryQueryPrimary
 			} else {
 				queryPrimaryMissing = true
 			}
 		}
-		buildSecondary := s.attachCountLocked() > 1 || window.redrawForwardingPaused
+		buildSecondary := paused || s.attachCountLocked() > 1 || window.redrawForwardingPaused || len(clipboardDelivery.packets) > 0
 		var hasQuery bool
 		secondaryForwarded, hasQuery = window.secondaryAttachOutputForLocked(forwarded, buildSecondary)
 		if !computedLeftQuery {
@@ -6964,7 +6999,6 @@ func (s *muxServer) handleWindowOutputForWindow(target *muxWindow, windowID stri
 		if queryPrimaryMissing && !window.redrawForwardingPaused {
 			forwarded = append(queryCarry, forwarded...)
 		} else if queryPrimaryMissing {
-			attach = s.attachConn
 			window.redrawForwardingPrimaryConn = attach
 			window.redrawForwardingPrimaryNeedsFailover = true
 		} else if window.redrawForwardingPaused &&
@@ -6977,6 +7011,14 @@ func (s *muxServer) handleWindowOutputForWindow(target *muxWindow, windowID stri
 				window.secondaryQueryPrimary = attach
 			}
 		} else {
+			window.secondaryQueryPrimary = nil
+		}
+		if paused {
+			// Every parser is paused. Keep the same bounded query backlog
+			// used on detach until one resumes, without stopping normal output.
+			s.storePendingTerminalQueriesLocked(window, terminalQueries)
+			terminalQueries = nil
+			forwarded, failoverForwarded = secondaryForwarded, secondaryForwarded
 			window.secondaryQueryPrimary = nil
 		}
 		if window.redrawForwardingPaused {
@@ -7333,34 +7375,30 @@ func (s *muxServer) markWindowClosedForWindow(target *muxWindow, windowID string
 				(s.pendingResizeWidth > 0 && s.pendingResizeHeight > 0)
 		s.activeID = ""
 		s.pendingFocusRefreshConn = nil
-		for _, candidate := range s.windows {
-			if !candidate.closed {
-				s.activeID = candidate.id
-				candidate.alert = false
-				candidate.notificationOscs = nil
-				s.pendingResizeWidth = 0
-				s.pendingResizeHeight = 0
-				s.pendingResizeRedraw = false
-				s.pendingResizeSyntheticRedraw = false
-				s.pendingResizeThemeWindowID = ""
-				if resetViewportParser {
-					s.enqueueAttachViewportResizeAfterResetLocked(
-						s.width,
-						s.height,
-					)
-				} else {
-					s.enqueueAttachViewportResizeLocked(s.width, s.height)
-				}
-				s.publishedWidth = s.width
-				s.publishedHeight = s.height
-				s.resizeActiveLocked(s.width, s.height)
-				replay, imageFollowUp =
-					s.replayBytesWithImageFollowUpLocked(candidate, nil)
-				foregroundProcessGroup = candidate.foregroundProcessGroupLocked()
-				redrawWindow = candidate
-				activeChanged = true
-				break
+		if candidate := s.replacementWindowForClosedLocked(nil); candidate != nil {
+			s.activeID = candidate.id
+			s.clearVisibleTerminalAlertsLocked(candidate)
+			s.pendingResizeWidth = 0
+			s.pendingResizeHeight = 0
+			s.pendingResizeRedraw = false
+			s.pendingResizeSyntheticRedraw = false
+			s.pendingResizeThemeWindowID = ""
+			if resetViewportParser {
+				s.enqueueAttachViewportResizeAfterResetLocked(
+					s.width,
+					s.height,
+				)
+			} else {
+				s.enqueueAttachViewportResizeLocked(s.width, s.height)
 			}
+			s.publishedWidth = s.width
+			s.publishedHeight = s.height
+			s.resizeActiveLocked(s.width, s.height)
+			replay, imageFollowUp =
+				s.replayBytesWithImageFollowUpLocked(candidate, nil)
+			foregroundProcessGroup = candidate.foregroundProcessGroupLocked()
+			redrawWindow = candidate
+			activeChanged = true
 		}
 	}
 	s.refreshWindowVisibilityLocked()
@@ -9263,6 +9301,10 @@ func (s *muxServer) focusAttachClientLocked(
 	if height > 0 {
 		registered.height = height
 	}
+	if s.terminalOwnerLocked(registered) != registered {
+		s.mu.Unlock()
+		return attachFocusResult{focused: true}
+	}
 	primaryChanged := s.attachConn != registered.conn
 	if primaryChanged {
 		s.pendingFocusRefreshConn = nil
@@ -9370,13 +9412,7 @@ func (s *muxServer) removeAttachClient(client *attachClient) {
 	if s.attachConn == client.conn {
 		primaryRemoved = true
 		s.attachConn = nil
-		var replacement *attachClient
-		for _, candidate := range s.attachClients {
-			if replacement == nil ||
-				moreRecentlyFocusedAttachClient(candidate, replacement) {
-				replacement = candidate
-			}
-		}
+		replacement := s.terminalOwnerLocked(nil)
 		if replacement != nil {
 			s.attachConn = replacement.conn
 			s.applyCellPixelSizeLocked()
@@ -9408,7 +9444,7 @@ func (s *muxServer) removeAttachClient(client *attachClient) {
 
 func (s *muxServer) handleAttach(conn net.Conn, reader *bufio.Reader, hello controlMessage) {
 	if hello.OrchestratorMcp != nil {
-		if err := s.setOrchestratorMcpEnabled(*hello.OrchestratorMcp); err != nil {
+		if err := s.setOrchestratorPolicy(*hello.OrchestratorMcp, hello.McpUnverified); err != nil {
 			_ = conn.Close()
 			return
 		}
@@ -9484,7 +9520,7 @@ func (s *muxServer) handleAttach(conn net.Conn, reader *bufio.Reader, hello cont
 	s.nextFocusSequence++
 	client.focusSequence.Store(s.nextFocusSequence)
 	s.attachClients[conn] = client
-	s.attachConn = conn
+	s.attachConn = s.terminalOwnerLocked(client).conn
 	s.applyCellPixelSizeLocked()
 	s.refreshWindowVisibilityLocked()
 	if themeHint := hintDataFromString(hello.Data, themeHintLimitBytes); len(themeHint) > 0 {
@@ -9731,19 +9767,37 @@ func (s *muxServer) handleControl(conn net.Conn, reader *bufio.Reader) {
 }
 
 func (s *muxServer) handleControlRequest(client *controlClient, request controlMessage) {
-	if request.Orchestrator && !s.isOrchestratorMcpEnabled() {
-		client.sendError(request, errors.New(orchestratorMcpDisabledErrMsg))
-		return
+	if request.Orchestrator {
+		if err := s.orchestratorAccess(); err != nil {
+			client.sendError(request, err)
+			return
+		}
 	}
 	switch request.Type {
 	case "ping":
 		client.send(controlResponse{ID: request.ID, Type: "pong", Status: "ok"})
-	case "set_orchestrator_mcp":
+	case orchestratorReloadPolicyCommand:
+		// Real servers consult the file on every request. Drop any cached
+		// fallback grant without reading the file under the server lock.
+		disabled := false
+		s.orchestratorWriteMu.Lock()
+		s.mu.Lock()
+		s.orchestratorMcpForceDeny = s.orchestratorMcpForceDeny.including(request.FailedRevoke)
+		s.orchestratorMcpOverride = &disabled
+		s.mu.Unlock()
+		s.orchestratorWriteMu.Unlock()
+		client.send(controlResponse{
+			ID:      request.ID,
+			Type:    "orchestrator_mcp_updated",
+			Status:  "ok",
+			Session: s.session,
+		})
+	case orchestratorSetPolicyCommand:
 		if request.OrchestratorMcp == nil {
 			client.sendError(request, errors.New("missing orchestratorMcp flag"))
 			return
 		}
-		if err := s.setOrchestratorMcpEnabled(*request.OrchestratorMcp); err != nil {
+		if err := s.setOrchestratorPolicy(*request.OrchestratorMcp, request.McpUnverified); err != nil {
 			client.sendError(request, fmt.Errorf("failed to persist orchestrator policy: %w", err))
 			return
 		}
@@ -9893,6 +9947,12 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 		s.handlePinWindowRequest(client, request)
 	case "move_window":
 		s.handleMoveWindowRequest(client, request)
+	case "view_acp_window":
+		if !s.viewAcpWindow(request.BridgeID) {
+			client.sendError(request, errors.New("native agent window not found"))
+			return
+		}
+		client.send(controlResponse{ID: request.ID, Type: "acp_window_viewed", Status: "ok"})
 	case "select_window":
 		s.focusAttachClientByID(request.ClientID, 0, 0, false)
 		id := request.WindowID
@@ -9945,7 +10005,6 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 			ImagesAcknowledged: true,
 		})
 	case "close_window", "kill_window":
-		s.focusAttachClientByID(request.ClientID, 0, 0, false)
 		id := request.WindowID
 		if id == "" && request.WindowIndex != nil {
 			id = s.windowIDForIndex(*request.WindowIndex)
@@ -9953,6 +10012,13 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 		if id == "" {
 			client.sendError(request, errors.New("missing target window"))
 			return
+		}
+		s.mu.Lock()
+		target := s.windowByIDLocked(id)
+		terminal := target != nil && target.nativeAcpBridgeID == ""
+		s.mu.Unlock()
+		if terminal {
+			s.focusAttachClientByID(request.ClientID, 0, 0, false)
 		}
 		shouldShutdown, err := s.closeWindowWithHandoff(id, request.KeepRecovery)
 		if err != nil {
@@ -10163,9 +10229,7 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 			client.sendError(request, errors.New("missing client id"))
 			return
 		}
-		s.mu.Lock()
-		s.setClientHiddenLocked(request.ClientID, request.Hidden, client)
-		s.mu.Unlock()
+		s.setClientVisibility(request, client)
 		client.send(controlResponse{ID: request.ID, Type: "client_visibility", Status: "ok"})
 	case "focus_changed":
 		s.focusAttachClientByID(request.ClientID, request.Width, request.Height, false)
@@ -10501,7 +10565,7 @@ func offerAgentHandoff(bridge *acpBridge) {
 
 func (c *controlClient) startAcpBridgeAsync(s *muxServer, request controlMessage) {
 	if !request.Orchestrator && request.OrchestratorMcp != nil {
-		if err := s.setOrchestratorMcpEnabled(*request.OrchestratorMcp); err != nil {
+		if err := s.setOrchestratorPolicy(*request.OrchestratorMcp, request.McpUnverified); err != nil {
 			c.sendError(request, fmt.Errorf("failed to persist orchestrator policy: %w", err))
 			return
 		}
@@ -11291,6 +11355,41 @@ func (o *boundedCommandOutput) exceeded() bool {
 	return o.overLimit
 }
 
+// viewAcpWindow acknowledges a native chat without selecting its terminal
+// placeholder. Match the bridge under the lock so a close or a reindex cannot
+// clear another window's alerts.
+func (s *muxServer) viewAcpWindow(bridgeID string) bool {
+	if !validAcpBridgeID(bridgeID) {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, window := range s.windows {
+		if window.closed || window.nativeAcpBridgeID != bridgeID {
+			continue
+		}
+		s.acknowledgeWindowAlertsLocked(window)
+		return true
+	}
+	return false
+}
+
+func (s *muxServer) acknowledgeWindowAlertsLocked(window *muxWindow) {
+	if window.alert || len(window.notificationOscs) != 0 {
+		window.alert = false
+		window.notificationOscs = nil
+		snapshot := s.snapshotLocked(window)
+		s.broadcastLocked(controlResponse{
+			Type:          "window_updated",
+			Session:       s.session,
+			ServerID:      s.serverIDLocked(),
+			OrderRevision: s.orderRevisionLocked(),
+			StateRevision: s.bumpStateRevisionLocked(),
+			Window:        &snapshot,
+		})
+	}
+}
+
 func (s *muxServer) selectWindow(windowID string) error {
 	return s.selectWindowWithSkip(windowID, nil)
 }
@@ -11396,7 +11495,8 @@ func (s *muxServer) selectWindowWithSkip(
 	var primary net.Conn
 	s.attachMu.Lock()
 	s.mu.Lock()
-	if windowID == "" {
+	replayOnly := windowID == ""
+	if replayOnly {
 		windowID = s.activeID
 	}
 	window := s.windowByIDLocked(windowID)
@@ -11413,8 +11513,12 @@ func (s *muxServer) selectWindowWithSkip(
 		s.activeID = windowID
 		s.refreshWindowVisibilityLocked()
 	}
-	window.alert = false
-	window.notificationOscs = nil
+	if replayOnly {
+		s.clearVisibleTerminalAlertsLocked(window)
+	} else {
+		window.alert = false
+		window.notificationOscs = nil
+	}
 	s.bumpStateRevisionLocked()
 	s.pendingFocusRefreshConn = nil
 	s.pendingResizeWidth = 0
@@ -11595,7 +11699,7 @@ func (s *muxServer) closeWindowWithHandoff(windowID string, handoff bool) (bool,
 		if replacement != nil {
 			s.activeID = replacement.id
 			s.pendingFocusRefreshConn = nil
-			replacement.alert = false
+			s.clearVisibleTerminalAlertsLocked(replacement)
 			s.pendingResizeWidth = 0
 			s.pendingResizeHeight = 0
 			s.pendingResizeRedraw = false
@@ -11700,21 +11804,37 @@ func (s *muxServer) closeWindowWithHandoff(windowID string, handoff bool) (bool,
 	return shouldShutdown, nil
 }
 
+// An automatic fallback or replay only acknowledges a visible terminal.
+// A native placeholder still needs an explicit chat view or selection.
+func (s *muxServer) clearVisibleTerminalAlertsLocked(w *muxWindow) {
+	if w.nativeAcpBridgeID == "" && s.windowPotentiallyVisibleLocked(w) {
+		w.alert = false
+		w.notificationOscs = nil
+	}
+}
+
+// Keep a shared terminal on screen whenever one remains. For an explicit
+// close, start at the next window and wrap. After a process exit or failed
+// replacement the old window is already gone, so start at the first.
 func (s *muxServer) replacementWindowForClosedLocked(closing *muxWindow) *muxWindow {
-	for _, candidate := range s.windows {
-		if candidate.closed || candidate.id == closing.id {
+	start := 0
+	if closing != nil {
+		start = slices.Index(s.windows, closing) + 1
+	}
+	var placeholder *muxWindow
+	for i := range s.windows {
+		candidate := s.windows[(start+i)%len(s.windows)]
+		if candidate.closed || candidate == closing {
 			continue
 		}
-		if candidate.index > closing.index {
+		if candidate.nativeAcpBridgeID == "" {
 			return candidate
 		}
-	}
-	for _, candidate := range s.windows {
-		if !candidate.closed && candidate.id != closing.id {
-			return candidate
+		if placeholder == nil {
+			placeholder = candidate
 		}
 	}
-	return nil
+	return placeholder
 }
 
 func (s *muxServer) resizeForClient(
@@ -12421,9 +12541,16 @@ func (s *muxServer) resumePausedAttachForwarding(
 		s.pendingResizeWidth > 0 &&
 			s.pendingResizeHeight > 0 &&
 			terminalViewportTransitionSafe(window)
+	// A client may have opened a chat while the redraw was buffered.
+	// It still gets the frame, but cannot answer queries or clipboard requests.
+	var pausedClients []*attachClient
 	if s.activeID == windowID {
 		clients = make([]*attachClient, 0, len(s.attachClients))
 		for _, client := range s.attachClients {
+			if (len(queryData) > 0 || len(clipboard.packets) > 0) && s.hiddenClientIDs[client.id].paused {
+				pausedClients = append(pausedClients, client)
+				continue
+			}
 			clients = append(clients, client)
 		}
 	}
@@ -12441,6 +12568,9 @@ func (s *muxServer) resumePausedAttachForwarding(
 	primaryOutput := formatOutput(replay, buffered)
 	failoverOutput := formatOutput(replay, failoverBuffered)
 	secondaryOutput := formatOutput(replay, secondaryBuffered)
+	for _, client := range pausedClients {
+		client.enqueue(secondaryOutput, false)
+	}
 	var primaryClient *attachClient
 	for _, client := range clients {
 		if client.conn == primary {
@@ -13553,6 +13683,13 @@ func (s *muxServer) writeAttachOutputIfActiveForWindow(
 	clients := make([]*attachClient, 0, len(s.attachClients))
 	allClients := make([]*attachClient, 0, len(s.attachClients))
 	for _, client := range s.attachClients {
+		if (len(queryData) > 0 || len(clipboard.packets) > 0) && s.hiddenClientIDs[client.id].paused {
+			if client.sequence <= maxAttachSequence && len(secondaryData) > 0 &&
+				!client.suppressesReplayedOutput(windowID, outputGeneration) {
+				client.enqueue(secondaryData, false)
+			}
+			continue
+		}
 		allClients = append(allClients, client)
 		if client.sequence <= maxAttachSequence {
 			clients = append(clients, client)
@@ -13771,7 +13908,9 @@ func (s *muxServer) enqueuePrimaryAttachLocked(
 	clients := make([]*attachClient, 0, len(s.attachClients))
 	currentPrimary := s.attachConn
 	for _, client := range s.attachClients {
-		clients = append(clients, client)
+		if !s.hiddenClientIDs[client.id].paused {
+			clients = append(clients, client)
+		}
 	}
 	s.mu.Unlock()
 	slices.SortFunc(clients, func(a, b *attachClient) int {
@@ -16106,9 +16245,9 @@ const cursorPositionQuery = "\x1b[6n"
 // extendedCursorPositionQuery is DECXCPR, answered as CSI ? row ; col R.
 const extendedCursorPositionQuery = "\x1b[?6n"
 
-// redrawHeldCursorQueriesLocked returns the byte ranges of the cursor position
+// heldCursorQueriesLocked returns the byte ranges of the cursor position
 // queries in chunk that MonkeyMux answers itself from the screen model, because
-// a redraw pause is holding this window's output from the attached terminal.
+// a redraw or a chat is holding output from every attached terminal.
 //
 // Held, such a query reaches the terminal only when the pause ends, so the
 // program cannot draw the temporary size until then and its frame arrives
@@ -16123,8 +16262,8 @@ const extendedCursorPositionQuery = "\x1b[?6n"
 // window is active and attached, that no attached terminal still owes it a
 // reply (terminalOwesRepliesLocked), and call this before the chunk is
 // observed.
-func (w *muxWindow) redrawHeldCursorQueriesLocked(chunk []byte) [][2]int {
-	if !w.redrawForwardingPaused || w.holdsTerminalQueriesLocked() {
+func (w *muxWindow) heldCursorQueriesLocked(chunk []byte) [][2]int {
+	if w.holdsTerminalQueriesLocked() {
 		return nil
 	}
 	return w.leadingCursorQueriesLocked(chunk, true, false)

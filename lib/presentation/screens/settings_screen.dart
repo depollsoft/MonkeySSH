@@ -629,8 +629,9 @@ class _HubCategories extends ConsumerWidget {
       terminalNotificationsNotifierProvider,
     );
     final pushAvailable = ref.watch(pushNotificationsAvailableProvider);
-    final pushEnabled =
-        pushAvailable && ref.watch(pushNotificationControllerProvider).enabled;
+    final push = pushAvailable
+        ? ref.watch(pushNotificationControllerProvider)
+        : null;
     final authState = ref.watch(authStateProvider);
     final telemetryService = ref.watch(telemetryServiceProvider);
     final telemetryEnabled = ref.watch(telemetryCollectionNotifierProvider);
@@ -653,6 +654,9 @@ class _HubCategories extends ConsumerWidget {
       title: category.title,
       summary: summary,
       summaryMono: summaryMono,
+      // Keep the push status visible beside the in-session alert summary.
+      summaryMaxLines:
+          category == SettingsCategory.notifications && pushAvailable ? 2 : 1,
       trailing: trailing,
       showChevron: !isTwoPane,
       selected: isTwoPane && selectedCategory == category,
@@ -693,7 +697,8 @@ class _HubCategories extends ConsumerWidget {
                 bellSound: bellSound,
                 desktopNotifications: desktopNotifications,
                 pushAvailable: pushAvailable,
-                pushEnabled: pushEnabled,
+                pushEnabled: push?.enabled ?? false,
+                pushFailure: push?.failure,
               ),
             ),
           ],

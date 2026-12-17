@@ -43,6 +43,7 @@ import 'package:monkeyssh/domain/services/tmux_service.dart';
 import 'package:monkeyssh/domain/services/transfer_intent_service.dart';
 import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
 import 'package:monkeyssh/presentation/providers/host_row_providers.dart';
+import 'package:monkeyssh/presentation/providers/hidden_agent_tools_provider.dart';
 import 'package:monkeyssh/presentation/screens/home_screen.dart';
 import 'package:monkeyssh/presentation/screens/snippet_edit_screen.dart';
 import 'package:monkeyssh/presentation/widgets/acp_native_badge.dart';
@@ -65,6 +66,13 @@ import '../support/fake_agent_worktree.dart';
 import '../support/settings_import_test_helpers.dart'
     show FakeAuthService, MockAuthStateNotifier;
 import '../helpers/tooltip_finder.dart';
+
+MockMonkeyMuxService _homeMonkeyMuxService() {
+  final service = MockMonkeyMuxService();
+  when(() => service.watchWindowStatusChanges(any(), any()))
+      .thenAnswer((_) => _idleWindowChanges());
+  return service;
+}
 
 Stream<TmuxWindowChangeEvent> _idleWindowChanges() {
   // Keep cancellation futures in the widget test's fake-async zone. Empty
@@ -449,6 +457,7 @@ const _proMonetizationState = MonetizationState(
 void main() {
   setUpAll(() {
     registerFallbackValue(<int>[]);
+    registerFallbackValue(MockSshSession());
     registerFallbackValue(MonetizationFeature.agentLaunchPresets);
   });
 
@@ -2462,7 +2471,7 @@ void main() {
       final db = AppDatabase.forTesting(NativeDatabase.memory());
       addTearDown(db.close);
       final tmux = MockTmuxService();
-      final monkeyMux = MockMonkeyMuxService();
+      final monkeyMux = _homeMonkeyMuxService();
       final session = _badgeSession()
         ..remoteMuxBackend = backend
         ..remoteMuxSessionName = 'work';
@@ -2536,7 +2545,7 @@ void main() {
         final settings = _CountingSettingsService(db);
         final presets = AgentLaunchPresetService(settings);
         final tmux = MockTmuxService();
-        final monkeyMux = MockMonkeyMuxService();
+        final monkeyMux = _homeMonkeyMuxService();
         final session = _badgeSession();
         final sessions = _MutableActiveSessionsNotifier(
           initialConnections: [
@@ -2769,7 +2778,7 @@ void main() {
         final db = AppDatabase.forTesting(NativeDatabase.memory());
         addTearDown(db.close);
         final tmuxService = MockTmuxService();
-        final monkeyMuxService = MockMonkeyMuxService();
+        final monkeyMuxService = _homeMonkeyMuxService();
         final acpManager = FakeAcpSessionManager();
         addTearDown(acpManager.dispose);
         const sessionName = 'work';
@@ -2904,7 +2913,7 @@ void main() {
       final db = AppDatabase.forTesting(NativeDatabase.memory());
       addTearDown(db.close);
       final tmuxService = MockTmuxService();
-      final monkeyMuxService = MockMonkeyMuxService();
+      final monkeyMuxService = _homeMonkeyMuxService();
       final acpManager = FakeAcpSessionManager();
       addTearDown(acpManager.dispose);
       const sessionName = 'work';
@@ -3148,7 +3157,7 @@ void main() {
       final db = AppDatabase.forTesting(NativeDatabase.memory());
       addTearDown(db.close);
       final tmuxService = MockTmuxService();
-      final monkeyMuxService = MockMonkeyMuxService();
+      final monkeyMuxService = _homeMonkeyMuxService();
 
       final acpManager = FakeAcpSessionManager(
         sessions: [
@@ -3260,7 +3269,7 @@ void main() {
       final db = AppDatabase.forTesting(NativeDatabase.memory());
       addTearDown(db.close);
       final tmuxService = MockTmuxService();
-      final monkeyMuxService = MockMonkeyMuxService();
+      final monkeyMuxService = _homeMonkeyMuxService();
       final acpManager = FakeAcpSessionManager();
       addTearDown(acpManager.dispose);
 
@@ -4055,7 +4064,7 @@ void main() {
       addTearDown(db.close);
       final settingsService = SettingsService(db);
       final tmuxService = MockTmuxService();
-      final monkeyMuxService = MockMonkeyMuxService();
+      final monkeyMuxService = _homeMonkeyMuxService();
       final discoveryService = MockAgentSessionDiscoveryService();
       final monetizationService = MockMonetizationService();
 
@@ -4162,6 +4171,19 @@ void main() {
         find.descendant(of: piProviderRow, matching: find.text('ready')),
         findsOneWidget,
       );
+
+      final container = ProviderScope.containerOf(
+        tester.element(piProviderRow),
+      );
+      final visibility = container.read(
+        hiddenAgentToolsProvider(host.id).notifier,
+      );
+      await visibility.setHidden(AgentLaunchTool.pi, hidden: true);
+      await tester.pumpAndSettle();
+      expect(piProviderRow, findsNothing);
+      expect(find.text('work · 1 window'), findsOneWidget);
+      await visibility.setHidden(AgentLaunchTool.pi, hidden: false);
+      await tester.pumpAndSettle();
 
       await tester.tap(piProviderRow);
       await tester.pumpAndSettle();
