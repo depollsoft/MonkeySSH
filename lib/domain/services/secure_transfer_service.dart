@@ -234,6 +234,7 @@ class SecureTransferService {
     SettingKeys.agentLaunchPresets,
     SettingKeys.agentWorktrees,
     SettingKeys.hostCliLaunchPreferences,
+    SettingKeys.hiddenAgentTools,
     SettingKeys.hostSetupChecklist,
     SettingKeys.sftpBrowserViews,
     SettingKeys.sftpBrowserFilters,
