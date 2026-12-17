@@ -389,6 +389,13 @@ class _KeyboardToolbarState extends State<KeyboardToolbar> {
   static const _menuScreenMargin = TerminalMenuStyles.screenMargin;
   static const _keyMenuListWidth = 200.0;
 
+  /// Minimum inset on the edge opposite a system vertical bar so the outer
+  /// keys (Esc and Left) clear the hinge bezel and a case lip on iPhone Duo's
+  /// closed display, where the 8 pt hinge corner only provides ~2.3 pt of
+  /// corner padding. Wider corners (open display, landscape) already exceed
+  /// this.
+  static const _verticalBarOppositeEdgeMinInset = 8.0;
+
   late final KeyboardToolbarController _fallbackController;
   final _pasteButtonKey = GlobalKey();
   final _menuKeyAnchors = <_MenuKey, GlobalKey>{
@@ -537,6 +544,8 @@ class _KeyboardToolbarState extends State<KeyboardToolbar> {
     final colorScheme = theme.colorScheme;
     final bottomInset = resolveSystemBottomInset(mediaQuery);
     final useSingleRow = shouldUseSingleRowKeyboardToolbar(mediaQuery);
+    final verticalBar = SystemVerticalBarScope.maybeOf(context);
+    final barOnLeft = verticalBar?.edge == SystemVerticalBarEdge.left;
 
     final toolbar = DecoratedBox(
       decoration: BoxDecoration(
@@ -546,6 +555,11 @@ class _KeyboardToolbarState extends State<KeyboardToolbar> {
       child: SafeArea(
         top: false,
         bottom: false,
+        minimum: verticalBar == null
+            ? EdgeInsets.zero
+            : barOnLeft
+            ? const EdgeInsets.only(right: _verticalBarOppositeEdgeMinInset)
+            : const EdgeInsets.only(left: _verticalBarOppositeEdgeMinInset),
         child: Padding(
           padding: EdgeInsets.only(bottom: bottomInset),
           child: useSingleRow
@@ -557,11 +571,9 @@ class _KeyboardToolbarState extends State<KeyboardToolbar> {
         ),
       ),
     );
-    final verticalBar = SystemVerticalBarScope.maybeOf(context);
     if (verticalBar == null) return toolbar;
     // The screen's controls sit in the vertical bar's strip, so the toolbar
     // stops at the bar instead of running its divider under them.
-    final barOnLeft = verticalBar.edge == SystemVerticalBarEdge.left;
     return Padding(
       padding: barOnLeft
           ? EdgeInsets.only(left: mediaQuery.padding.left)

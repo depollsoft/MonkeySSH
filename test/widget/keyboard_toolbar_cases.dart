@@ -240,6 +240,125 @@ void registerKeyboardToolbarTests() {
         expect(tester.getTopLeft(findTooltip('Escape')).dx, notchEscapeLeft);
       });
 
+      testWidgets(
+        'insets keys away from the edge opposite a vertical bar when corner '
+        'padding is narrow',
+        (tester) async {
+          Future<Rect> pumpToolbar({
+            required Size size,
+            required EdgeInsets padding,
+            required SystemVerticalBar? bar,
+          }) async {
+            await tester.binding.setSurfaceSize(size);
+            await tester.pumpWidget(
+              MaterialApp(
+                home: MediaQuery(
+                  data: MediaQueryData(
+                    size: size,
+                    padding: padding,
+                    viewPadding: padding,
+                  ),
+                  child: SystemVerticalBarScope(
+                    bar: bar,
+                    child: Scaffold(
+                      body: Align(
+                        alignment: Alignment.bottomCenter,
+                        child: KeyboardToolbar(terminal: terminal),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            );
+            return tester.getRect(
+              find
+                  .descendant(
+                    of: find.byType(KeyboardToolbar),
+                    matching: find.byWidgetPredicate(
+                      (widget) =>
+                          widget is DecoratedBox &&
+                          widget.decoration is BoxDecoration &&
+                          (widget.decoration as BoxDecoration).border != null,
+                    ),
+                  )
+                  .first,
+            );
+          }
+
+          addTearDown(() => tester.binding.setSurfaceSize(null));
+
+          // iPhone Duo closed portrait: right vertical bar (84 pt), 8 pt hinge
+          // corners on the left (~2.34 pt corner padding).
+          const rightBar = SystemVerticalBar(
+            edge: SystemVerticalBarEdge.right,
+            itemColumn: Rect.fromLTRB(396, 174, 440, 644),
+          );
+          final closedSurface = await pumpToolbar(
+            size: const Size(466, 678),
+            padding: const EdgeInsets.fromLTRB(2.34, 2.34, 84, 34),
+            bar: rightBar,
+          );
+          expect(closedSurface.left, 0);
+          expect(closedSurface.right, 382);
+          expect(tester.getTopLeft(findTooltip('Escape')).dx, 8);
+          expect(tester.getTopLeft(findTooltip('Left')).dx, 8);
+          expect(
+            tester.getTopRight(findTooltip('Paste')).dx,
+            moreOrLessEquals(382),
+          );
+          expect(
+            tester.getTopRight(findTooltip('Enter')).dx,
+            moreOrLessEquals(382),
+          );
+
+          // iPhone Duo open wide: 55 pt corners already provide ~16.1 pt on the
+          // left, which exceeds the minimum inset and is kept as-is.
+          await pumpToolbar(
+            size: const Size(951, 669),
+            padding: const EdgeInsets.fromLTRB(16.1, 16.1, 84, 34),
+            bar: const SystemVerticalBar(
+              edge: SystemVerticalBarEdge.right,
+              itemColumn: Rect.fromLTRB(881, 124, 925, 635),
+            ),
+          );
+          expect(
+            tester.getTopLeft(findTooltip('Escape')).dx,
+            moreOrLessEquals(16.1),
+          );
+
+          // Mirrored bar on the left insets the right edge instead.
+          await pumpToolbar(
+            size: const Size(466, 678),
+            padding: const EdgeInsets.fromLTRB(84, 2.34, 2.34, 34),
+            bar: const SystemVerticalBar(
+              edge: SystemVerticalBarEdge.left,
+              itemColumn: Rect.fromLTRB(26, 174, 70, 644),
+            ),
+          );
+          expect(tester.getTopLeft(findTooltip('Escape')).dx, 84);
+          expect(
+            tester.getTopRight(findTooltip('Paste')).dx,
+            moreOrLessEquals(458),
+          );
+          expect(
+            tester.getTopRight(findTooltip('Enter')).dx,
+            moreOrLessEquals(458),
+          );
+
+          // Without a vertical bar, regular phones keep edge-to-edge keys.
+          await pumpToolbar(
+            size: const Size(402, 874),
+            padding: const EdgeInsets.only(top: 59, bottom: 34),
+            bar: null,
+          );
+          expect(tester.getTopLeft(findTooltip('Escape')).dx, 0);
+          expect(
+            tester.getTopRight(findTooltip('Paste')).dx,
+            moreOrLessEquals(402),
+          );
+        },
+      );
+
       testWidgets('keeps the landscape Enter key fully on screen', (
         tester,
       ) async {
