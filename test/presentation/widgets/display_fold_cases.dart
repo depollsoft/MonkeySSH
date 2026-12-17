@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'dart:ui' show DisplayFeature, DisplayFeatureState, DisplayFeatureType;
 
 import 'package:flutter/services.dart';
@@ -5,6 +6,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/presentation/controllers/platform_display_features_controller.dart';
 import 'package:monkeyssh/presentation/screens/terminal/terminal_screen_policy.dart';
+import 'package:monkeyssh/presentation/widgets/display_corners.dart';
 import 'package:monkeyssh/presentation/widgets/display_fold.dart';
 import 'package:monkeyssh/presentation/widgets/system_vertical_bar.dart';
 
@@ -18,6 +20,21 @@ const _bookFold = DisplayFeature(
 
 MediaQueryData _window(Size size, List<DisplayFeature> features) =>
     MediaQueryData(size: size, displayFeatures: features);
+
+// The corner radii iOS 27.1 reports for iPhone Duo's displays: 55 pt all round
+// on the inner one; on the outer one 59 pt away from the hinge and 8 pt beside
+// it, shown here held upright with the hinge on the left.
+const _innerCorners = BorderRadius.all(Radius.circular(55));
+const _outerUprightCorners = BorderRadius.only(
+  topLeft: Radius.circular(8),
+  bottomLeft: Radius.circular(8),
+  topRight: Radius.circular(59),
+  bottomRight: Radius.circular(59),
+);
+
+/// Where the curve of a corner with [radius] crosses the corner's diagonal,
+/// measured in from either edge.
+double _diagonalInset(double radius) => radius * (1 - math.sqrt1_2);
 
 /// Registers tests from display_fold_test.dart.
 void registerPresentationWidgetsDisplayFoldTests() {
@@ -249,6 +266,94 @@ void registerPresentationWidgetsDisplayFoldTests() {
           reason: '$bar',
         );
       }
+    });
+
+    test('parses the corner radii and skips malformed ones', () {
+      expect(
+        parsePlatformDisplayState({
+          'features': const <Object?>[],
+          'corners': {
+            'topLeft': 55,
+            'topRight': 59.5,
+            'bottomLeft': -1,
+            'bottomRight': 'x',
+          },
+        }).cornerRadius,
+        const BorderRadius.only(
+          topLeft: Radius.circular(55),
+          topRight: Radius.circular(59.5),
+        ),
+      );
+      expect(parsePlatformDisplayState({}).cornerRadius, BorderRadius.zero);
+      expect(
+        parsePlatformDisplayState({'corners': 'x'}).cornerRadius,
+        BorderRadius.zero,
+      );
+      expect(
+        parsePlatformDisplayState({
+          'corners': {'topLeft': double.infinity, 'topRight': double.nan},
+        }).cornerRadius,
+        BorderRadius.zero,
+      );
+    });
+
+    group('resolveDisplayCornerPadding', () {
+      test('clears the inner display corners the vertical bar leaves bare', () {
+        // Held wide, the bar takes the status bar off the top: the top left
+        // corner has no inset on either side.
+        final inset = _diagonalInset(55);
+        expect(inset, closeTo(16.1, 0.01));
+        expect(
+          resolveDisplayCornerPadding(
+            const EdgeInsets.only(right: 84, bottom: 34),
+            _innerCorners,
+          ),
+          EdgeInsets.fromLTRB(inset, inset, 84, 34),
+        );
+      });
+
+      test('keeps insets that already clear a corner on one side', () {
+        // The inner display turned upright, the safe area of any iPhone held
+        // upright: the status bar clears the top corners and the home
+        // indicator inset the bottom ones.
+        const upright = EdgeInsets.only(top: 82, bottom: 34);
+        expect(resolveDisplayCornerPadding(upright, _innerCorners), upright);
+        // Square corners need nothing.
+        expect(
+          resolveDisplayCornerPadding(EdgeInsets.zero, BorderRadius.zero),
+          EdgeInsets.zero,
+        );
+      });
+
+      test('clears the outer display corner beside the hinge', () {
+        final inset = _diagonalInset(8);
+        expect(
+          resolveDisplayCornerPadding(
+            const EdgeInsets.only(right: 84, bottom: 34),
+            _outerUprightCorners,
+          ),
+          EdgeInsets.fromLTRB(inset, inset, 84, 34),
+        );
+      });
+
+      test('clears the far top corner of the outer display turned on its '
+          'side', () {
+        // Turned with the camera on the left, the bar runs down the left and
+        // the 59 pt corners are along the top.
+        final inset = _diagonalInset(59);
+        expect(
+          resolveDisplayCornerPadding(
+            const EdgeInsets.only(left: 84, bottom: 34),
+            const BorderRadius.only(
+              topLeft: Radius.circular(59),
+              topRight: Radius.circular(59),
+              bottomLeft: Radius.circular(8),
+              bottomRight: Radius.circular(8),
+            ),
+          ),
+          EdgeInsets.fromLTRB(84, inset, inset, 34),
+        );
+      });
     });
 
     testWidgets('DisplayFoldSpread keeps a page when the keyboard covers the '
@@ -541,6 +646,74 @@ void registerPresentationWidgetsDisplayFoldTests() {
             );
         await tester.pump();
         expect(fold?.isVertical, isTrue);
+      });
+
+      testWidgets('keeps content inside rounded corners the safe area leaves '
+          'bare', (tester) async {
+        // The inner display held wide, the vertical bar down the right.
+        tester.view
+          ..physicalSize = _openWide
+          ..devicePixelRatio = 1
+          ..padding = const FakeViewPadding(right: 84, bottom: 34)
+          ..viewPadding = const FakeViewPadding(right: 84, bottom: 34);
+        addTearDown(tester.view.reset);
+        await tester.pumpWidget(
+          const Directionality(
+            textDirection: TextDirection.ltr,
+            child: PlatformDisplayFeaturesMediaQuery(
+              child: SafeArea(
+                child: Align(
+                  alignment: Alignment.topLeft,
+                  child: SizedBox(key: Key('content'), width: 40, height: 20),
+                ),
+              ),
+            ),
+          ),
+        );
+        Rect content() => tester.getRect(find.byKey(const Key('content')));
+        expect(content().topLeft, Offset.zero);
+
+        controller.debugSetState(cornerRadius: _innerCorners);
+        await tester.pump();
+        // The content's corner sits on the display's curve, not under it.
+        const radius = 55.0;
+        final corner = content().topLeft;
+        expect(
+          (const Offset(radius, radius) - corner).distance,
+          lessThanOrEqualTo(radius + 1e-9),
+        );
+      });
+
+      testWidgets('leaves the keyboard to cancel the bottom padding', (
+        tester,
+      ) async {
+        MediaQueryData? seen;
+        await tester.pumpWidget(
+          MediaQuery(
+            // A window with no home indicator inset, so its bottom corners
+            // are bare too, under a keyboard.
+            data: const MediaQueryData(
+              size: _openWide,
+              padding: EdgeInsets.only(right: 84),
+              viewPadding: EdgeInsets.only(right: 84),
+              viewInsets: EdgeInsets.only(bottom: 300),
+            ),
+            child: PlatformDisplayFeaturesMediaQuery(
+              child: Builder(
+                builder: (context) {
+                  seen = MediaQuery.of(context);
+                  return const SizedBox.shrink();
+                },
+              ),
+            ),
+          ),
+        );
+
+        controller.debugSetState(cornerRadius: _innerCorners);
+        await tester.pump();
+        final inset = _diagonalInset(55);
+        expect(seen!.viewPadding, EdgeInsets.fromLTRB(inset, inset, 84, inset));
+        expect(seen!.padding, EdgeInsets.fromLTRB(inset, inset, 84, 0));
       });
     });
   });
