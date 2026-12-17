@@ -27,6 +27,7 @@ import '../../domain/services/acp_session_manager.dart';
 import '../../domain/services/agent_launch_preset_service.dart';
 import '../../domain/services/agent_session_discovery_service.dart';
 import '../../domain/services/diagnostics_log_service.dart';
+import '../../domain/services/hidden_agent_tools.dart';
 import '../../domain/services/host_agent_features_service.dart';
 import '../../domain/services/monkeymux_service.dart';
 import '../../domain/services/monkeymux_window_layout.dart';
@@ -37,7 +38,6 @@ import '../../domain/services/ssh_service.dart';
 import '../../domain/services/telemetry_service.dart';
 import '../../domain/services/tmux_service.dart';
 import '../models/acp_resumable_sessions.dart';
-import '../providers/hidden_agent_tools_provider.dart';
 import '../shortcuts/app_shortcuts.dart';
 import 'acp_mux_window_status_badge.dart';
 import 'acp_native_badge.dart';
@@ -799,9 +799,9 @@ Future<TmuxNavigatorAction?> pickTmuxNewWindowAction({
   bool logTelemetry = false,
 }) async {
   final tmuxService = ref.read(tmuxServiceProvider);
-  final hiddenTools = remoteMuxBackend == RemoteMuxBackend.monkeyMux
-      ? await ref.read(hiddenAgentToolsProvider(session.hostId).future)
-      : const <AgentLaunchTool>{};
+  final hiddenTools = await ref.read(
+    hiddenAgentToolsProvider(session.hostId).future,
+  );
   if (!context.mounted || !ref.context.mounted) return null;
   final installedToolsFuture = tmuxService.detectInstalledAgentTools(session);
   if (logTelemetry) {
@@ -3833,12 +3833,10 @@ class _MuxRecentSessionsSectionState
       : _tmuxNavigatorGroupTilePadding;
 
   Widget _buildExpandedContent(ThemeData theme) {
-    final hiddenTools = widget.remoteMuxBackend == RemoteMuxBackend.monkeyMux
-        ? ref
-              .watch(hiddenAgentToolsProvider(widget.session.hostId))
-              .asData
-              ?.value
-        : const <AgentLaunchTool>{};
+    final hiddenTools = ref
+        .watch(hiddenAgentToolsProvider(widget.session.hostId))
+        .asData
+        ?.value;
     if (hiddenTools == null ||
         (_detectingInstalledTools && _installedTools == null)) {
       return Padding(

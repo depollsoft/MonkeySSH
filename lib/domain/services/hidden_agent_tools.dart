@@ -1,7 +1,7 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../domain/models/agent_catalog.dart';
-import '../../domain/services/settings_service.dart';
+import '../models/agent_catalog.dart';
+import 'settings_service.dart';
 
 /// Visibility belongs to the saved host, independent of SSH connections and
 /// of the remote installation cache. A CLI and its adapter share one identity.

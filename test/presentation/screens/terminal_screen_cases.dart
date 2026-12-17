@@ -62,6 +62,7 @@ import 'package:monkeyssh/domain/services/app_review_prompt_service.dart';
 import 'package:monkeyssh/domain/services/auth_service.dart';
 import 'package:monkeyssh/domain/services/device_debug_service.dart';
 import 'package:monkeyssh/domain/services/git_working_tree_service.dart';
+import 'package:monkeyssh/domain/services/hidden_agent_tools.dart';
 import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
 import 'package:monkeyssh/domain/services/kitty_clipboard_protocol.dart';
 import 'package:monkeyssh/domain/services/kitty_clipboard_service.dart';
@@ -4559,6 +4560,50 @@ void registerTerminalScreenTests({required int partIndex}) {
           verifyNever(() => management.checkForUpdates(session));
         },
       );
+
+      testWidgets('agent update dot follows visibility without another probe', (
+        tester,
+      ) async {
+        session = SshSession(
+          connectionId: session.connectionId,
+          hostId: session.hostId,
+          client: sshClient,
+          config: session.config,
+        );
+        final management = _MockAgentManagementService();
+        final cli = agentCliRuntimeDefinitions.first;
+        final adapter = agentStandaloneAcpRuntimeDefinitions.firstWhere(
+          (definition) => definition.tool == cli.tool,
+        );
+        when(() => management.checkForUpdates(session)).thenAnswer(
+          (_) async => [
+            for (final definition in [cli, adapter])
+              AgentRuntimeInfo(
+                definition: definition,
+                status: AgentRuntimeStatus.updateAvailable,
+              ),
+          ],
+        );
+        bool dotVisible() => tester
+            .widget<Badge>(
+              find.byKey(const ValueKey('terminal-agent-updates-dot')),
+            )
+            .isLabelVisible;
+        await pumpScreen(tester, agentManagementService: management);
+        await tester.pump(const Duration(seconds: 10));
+        await _settle(tester);
+        expect(dotVisible(), isTrue);
+        final visibility = ProviderScope.containerOf(
+          tester.element(find.byType(TerminalScreen)),
+        ).read(hiddenAgentToolsProvider(session.hostId).notifier);
+        await visibility.setHidden(cli.tool!, hidden: true);
+        await _settle(tester);
+        expect(dotVisible(), isFalse);
+        await visibility.setHidden(cli.tool!, hidden: false);
+        await _settle(tester);
+        expect(dotVisible(), isTrue);
+        verify(() => management.checkForUpdates(session)).called(1);
+      });
 
       testWidgets(
         'agent update dot polls without overlap and pauses when hidden',
@@ -18019,19 +18064,12 @@ void registerTerminalScreenTests({required int partIndex}) {
                       await tester.tap(find.text('Any agent'));
                       await tester.pump();
                       await gatedLaunchManager!.startRequested.future;
-                      await tester.drag(
-                        find.byKey(
-                          boundWindow
-                              ? const ValueKey('tmux-sidebar-window-1')
-                              : ValueKey(
-                                  'monkeymux-sidebar-acp-${closingKey.value}',
-                                ),
-                        ),
-                        const Offset(80, 0),
-                        kind: PointerDeviceKind.mouse,
-                        touchSlopX: 0,
+                      // Launching a new window from the wide sidebar leaves it
+                      // expanded so the remaining windows stay reachable.
+                      expect(
+                        find.byKey(const ValueKey('tmux-window-list')),
+                        findsOneWidget,
                       );
-                      await tester.pump();
                     } else {
                       await tester.drag(
                         find.byKey(
@@ -22254,8 +22292,195 @@ void registerTerminalScreenTests({required int partIndex}) {
               .right,
           tmuxSidebarExpandedWidth - 4,
         );
+        // With the extra-keys toolbar hidden, the expanded sidebar clears the
+        // bottom home-indicator inset on its own.
+        await tester.tap(findTooltip('Hide extra keys'));
+        await tester.pump();
+        expect(
+          tester
+              .getSize(
+                find.descendant(
+                  of: find.byKey(const ValueKey('tmux-window-list')),
+                  matching: find.byKey(
+                    const ValueKey('tmux-window-bottom-inset'),
+                  ),
+                ),
+              )
+              .height,
+          20,
+        );
         await tester.pump(const Duration(seconds: 3));
       }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+      testWidgets(
+        'keeps the MonkeyMux sidebar open across terminal and native windows '
+        'on unfolded iPhone Duo',
+        (tester) async {
+          useFoldedDisplay(
+            tester,
+            size: const Size(951, 669),
+            fold: const Rect.fromLTWH(475, 0, 0, 669),
+            state: DisplayFeatureState.postureFlat,
+          );
+          tester.view
+            ..padding = const FakeViewPadding(right: 84, bottom: 34)
+            ..viewPadding = const FakeViewPadding(right: 84, bottom: 34);
+          const innerVerticalBar = SystemVerticalBar(
+            edge: SystemVerticalBarEdge.right,
+            itemColumn: Rect.fromLTRB(881, 124, 925, 635),
+          );
+
+          final tmuxService = _MockTmuxService();
+          final monkeyMuxService = _MockMonkeyMuxService();
+          final windowEvents = StreamController<TmuxWindowChangeEvent>();
+          addTearDown(windowEvents.close);
+          const claudeBridgeId = '11111111111111111111111111111111';
+          final claudeKey = fakeAcpKey(
+            hostId: host.id,
+            providerId: AcpBuiltinProviderIds.claudeAgent,
+            bridgeId: claudeBridgeId,
+            acpSessionId: 'claude-duo-session',
+          );
+          final acpManager = FakeAcpSessionManager(
+            sessions: [
+              fakeAcpSession(key: claudeKey, providerLabel: 'Claude Code'),
+            ],
+          );
+          addTearDown(acpManager.dispose);
+
+          var windows = <TmuxWindow>[
+            const TmuxWindow(index: 0, id: '@1', name: 'shell', isActive: true),
+            const TmuxWindow(index: 1, id: '@2', name: 'logs', isActive: false),
+            const TmuxWindow(
+              index: 2,
+              id: '@3',
+              name: 'Claude Code',
+              isActive: false,
+              currentPath: '/home/dev/project',
+              nativeAcpBridgeId: claudeBridgeId,
+              nativeAcpProviderId: AcpBuiltinProviderIds.claudeAgent,
+            ),
+          ];
+          host = _buildHost(
+            id: host.id,
+            tmuxSessionName: 'work',
+            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+          );
+          when(
+            () => monkeyMuxService.hasForegroundClientOrThrow(session, 'work'),
+          ).thenAnswer((_) async => true);
+          when(() => monkeyMuxService.listWindows(session, 'work'))
+              .thenAnswer((_) async => windows);
+          when(() => monkeyMuxService.watchWindowChanges(session, 'work'))
+              .thenAnswer((_) => windowEvents.stream);
+          when(
+            () => monkeyMuxService.selectWindow(
+              session,
+              'work',
+              any(),
+              windowId: any(named: 'windowId'),
+              extraFlags: any(named: 'extraFlags'),
+              clientImageSignatures: any(named: 'clientImageSignatures'),
+              suppressReplay: any(named: 'suppressReplay'),
+            ),
+          ).thenAnswer((invocation) async {
+            final selectedIndex = invocation.positionalArguments[2] as int;
+            windows = [
+              for (final window in windows)
+                window.copyWith(isActive: window.index == selectedIndex),
+            ];
+            windowEvents.add(TmuxWindowListEvent(windows));
+          });
+          when(() => tmuxService.prefetchInstalledAgentTools(session))
+              .thenAnswer((_) async {});
+
+          final activeSessions = _TestActiveSessionsNotifier(session);
+          await pumpScreen(
+            tester,
+            activeSessions: activeSessions,
+            tmuxService: tmuxService,
+            monkeyMuxService: monkeyMuxService,
+            acpSessionManager: acpManager,
+            verticalBar: innerVerticalBar,
+          );
+          await _settle(tester);
+
+          final handleFinder = find.byKey(const ValueKey('tmux-handle-bar'));
+          expect(tester.getSize(handleFinder).width, tmuxSidebarCollapsedWidth);
+
+          // Open the MonkeyMux pane as a split screen beside the terminal.
+          await tester.tap(handleFinder);
+          await _settle(tester);
+          expect(tester.getSize(handleFinder).width, tmuxSidebarExpandedWidth);
+          expect(find.text('shell'), findsOneWidget);
+          expect(find.text('logs'), findsOneWidget);
+          expect(find.text('Claude Code'), findsOneWidget);
+          expect(
+            tester.getRect(find.byType(MonkeyTerminalView)).left,
+            closeTo(tmuxSidebarExpandedWidth, 0.1),
+          );
+          final popScope = find.byWidgetPredicate(
+            (widget) => widget is PopScope,
+          );
+          expect(tester.widget<PopScope<Object?>>(popScope).canPop, isTrue);
+
+          // Choosing another terminal window keeps the MonkeyMux pane open.
+          await tester.tap(find.text('logs'));
+          await _settle(tester);
+          verify(
+            () => monkeyMuxService.selectWindow(
+              session,
+              'work',
+              1,
+              windowId: '@2',
+              extraFlags: any(named: 'extraFlags'),
+              clientImageSignatures: any(named: 'clientImageSignatures'),
+              suppressReplay: any(named: 'suppressReplay'),
+            ),
+          ).called(1);
+          expect(tester.getSize(handleFinder).width, tmuxSidebarExpandedWidth);
+          expect(find.text('shell'), findsOneWidget);
+          expect(find.byType(MonkeyTerminalView), findsOneWidget);
+
+          // Re-tapping the active window also keeps the sidebar open.
+          await tester.tap(find.text('logs'));
+          await _settle(tester);
+          expect(tester.getSize(handleFinder).width, tmuxSidebarExpandedWidth);
+
+          // Choosing a native ACP window opens it beside the open pane.
+          await tester.tap(find.text('Claude Code'));
+          await _settle(tester);
+          expect(find.byType(AgentChatScreen), findsOneWidget);
+          expect(
+            tester.getRect(find.byType(AgentChatScreen)).left,
+            closeTo(tmuxSidebarExpandedWidth, 0.1),
+          );
+          expect(tester.getSize(handleFinder).width, tmuxSidebarExpandedWidth);
+          expect(find.text('shell'), findsOneWidget);
+
+          // Using the native chat composer keeps the MonkeyMux pane open.
+          final composerField = find.byKey(
+            const ValueKey('acp-composer-field'),
+          );
+          await tester.enterText(composerField, 'check status');
+          await _settle(tester);
+          expect(tester.getSize(handleFinder).width, tmuxSidebarExpandedWidth);
+          expect(find.text('check status'), findsOneWidget);
+
+          // Switching back to a terminal window keeps the pane open.
+          await tester.tap(find.text('shell'));
+          await _settle(tester);
+          expect(find.byType(MonkeyTerminalView), findsOneWidget);
+          expect(tester.getSize(handleFinder).width, tmuxSidebarExpandedWidth);
+
+          // Tapping the sidebar handle still collapses it on demand.
+          await tester.tap(handleFinder);
+          await _settle(tester);
+          expect(tester.getSize(handleFinder).width, tmuxSidebarCollapsedWidth);
+          await tester.pump(const Duration(seconds: 3));
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+      );
 
       testWidgets('touching the terminal dismisses the expanded tmux bar', (
         tester,

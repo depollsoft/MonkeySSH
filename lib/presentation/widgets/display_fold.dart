@@ -4,6 +4,7 @@ import 'dart:ui' show DisplayFeature, DisplayFeatureState, DisplayFeatureType;
 import 'package:flutter/widgets.dart';
 
 import '../controllers/platform_display_features_controller.dart';
+import 'display_corners.dart';
 import 'system_vertical_bar.dart';
 
 /// A fold or hinge that currently splits the window into two pages.
@@ -179,14 +180,16 @@ bool _separatesContent(DisplayFeature feature) => switch (feature.type) {
   DisplayFeatureType.cutout || DisplayFeatureType.unknown => false,
 };
 
-/// Adds natively reported display features to [MediaQueryData] and provides
-/// the system vertical bar through [SystemVerticalBarScope].
+/// Adds natively reported display features to [MediaQueryData], widens its
+/// padding to clear rounded corners the safe area leaves bare
+/// ([displayCornerMediaQuery]), and provides the system vertical bar through
+/// [SystemVerticalBarScope].
 ///
 /// Installed once above the app's navigator, next to the keyboard inset
-/// guard, so every route, dialog, and popup sees the fold. Flutter's dialogs
-/// and menus already keep to one side of a display feature, and fold-aware
-/// layouts read [resolveDisplayFold] from the same data. Features the engine
-/// reported itself (Android) pass through untouched.
+/// guard, so every route, dialog, and popup sees the fold and the corners.
+/// Flutter's dialogs and menus already keep to one side of a display feature,
+/// and fold-aware layouts read [resolveDisplayFold] from the same data.
+/// Features the engine reported itself (Android) pass through untouched.
 class PlatformDisplayFeaturesMediaQuery extends StatefulWidget {
   /// Creates a display feature boundary for [child].
   const PlatformDisplayFeaturesMediaQuery({required this.child, super.key});
@@ -229,7 +232,10 @@ class _PlatformDisplayFeaturesMediaQueryState
   @override
   Widget build(BuildContext context) {
     final platformFeatures = _controller.features;
-    final mediaQuery = MediaQuery.of(context);
+    final mediaQuery = displayCornerMediaQuery(
+      MediaQuery.of(context),
+      _controller.cornerRadius,
+    );
     // The MediaQuery stays whether or not there is a fold, so opening or
     // closing the device changes data only and the app below keeps its state.
     return MediaQuery(

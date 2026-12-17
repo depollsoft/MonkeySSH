@@ -166,6 +166,7 @@ class _TmuxExpandableBar extends StatefulWidget {
     this.pinnedOpen = false,
     this.pinnedHeader,
     this.onPinnedEscape,
+    this.onSidebarSelectionComplete,
     this.tmuxExtraFlags,
     this.hostLabel,
     this.scopeWorkingDirectory,
@@ -213,7 +214,7 @@ class _TmuxExpandableBar extends StatefulWidget {
   /// Keeps the sidebar window list open on a page of its own, as when a fold
   /// splits the screen. The handle and drags no longer collapse it.
   ///
-  /// The expanded state underneath still follows selections, so the bar
+  /// The expanded state underneath is preserved across selections, so the bar
   /// returns to it once the page goes away.
   final bool pinnedOpen;
 
@@ -225,6 +226,10 @@ class _TmuxExpandableBar extends StatefulWidget {
   /// [pinnedOpen] and so cannot collapse; the screen takes keyboard focus
   /// back for its input.
   final VoidCallback? onPinnedEscape;
+
+  /// Called after an already-active window is re-selected in sidebar mode so
+  /// keyboard focus inside the sidebar can return to the terminal or chat.
+  final VoidCallback? onSidebarSelectionComplete;
 
   /// Riverpod ref.
   final WidgetRef ref;
@@ -375,6 +380,10 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
   bool get _canEditLayout => _supportsWindowLayout && _layoutService != null;
 
   bool get _isSidebar => widget.placement == TmuxBarPlacement.sidebar;
+
+  /// Whether this bar is currently rendered as a docked sidebar rather than a
+  /// bottom overlay.
+  bool get isSidebar => _isSidebar;
 
   List<TmuxWindow>? get currentWindowsSnapshot => _windows;
 
@@ -1229,6 +1238,17 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
     }
   }
 
+  /// Collapses the bar when it overlays the viewport on a narrow layout.
+  /// Docked sidebars stay open across window picks so the navigator and
+  /// terminal or native chat work side by side.
+  void _collapseOverlayAfterSelection() {
+    if (_isSidebar || !_expanded) {
+      return;
+    }
+    setState(() => _expanded = false);
+    widget.onExpandedChanged(false);
+  }
+
   bool collapseIfExpanded() {
     if (!_expanded || widget.pinnedOpen) {
       return false;
@@ -1903,7 +1923,9 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
 
   /// Opens the new-window picker, as the list's "New window" row does.
   Future<void> showNewWindowPickerFromKeyboard() {
-    collapseIfExpanded();
+    if (!_isSidebar) {
+      collapseIfExpanded();
+    }
     return _showNewWindowPicker();
   }
 
@@ -2877,7 +2899,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
       return const SizedBox.shrink();
     }
 
-    final bottomPadding = widget.pinnedOpen
+    final bottomPadding = _isSidebar
         ? MediaQuery.paddingOf(context).bottom
         : 0.0;
 
@@ -2998,11 +3020,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
                   ),
                   title: const Text('New window'),
                   onTap: () {
-                    final wasExpanded = _expanded;
-                    setState(() => _expanded = false);
-                    if (wasExpanded) {
-                      widget.onExpandedChanged(false);
-                    }
+                    _collapseOverlayAfterSelection();
                     unawaited(_showNewWindowPicker());
                   },
                 ),
@@ -3044,9 +3062,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
     loadModePreference: _loadAgentWindowModePreference,
     inBar: true,
     onAction: (action) {
-      final wasExpanded = _expanded;
-      setState(() => _expanded = false);
-      if (wasExpanded) widget.onExpandedChanged(false);
+      _collapseOverlayAfterSelection();
       unawaited(widget.onAction(action));
     },
     headerBuilder: (context, toggle, {required expanded}) => ListTile(
@@ -3314,22 +3330,14 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
       promoteEligibility: promoteEligibility,
       onPromoteToNativeChat: promoteEligibility.canPromote
           ? () {
-              final wasExpanded = _expanded;
-              if (wasExpanded) {
-                setState(() => _expanded = false);
-                widget.onExpandedChanged(false);
-              }
+              _collapseOverlayAfterSelection();
               unawaited(widget.onAction(TmuxPromoteWindowToAcpAction(window)));
             }
           : null,
       demoteEligibility: demoteEligibility,
       onDropToTerminal: demoteEligibility.canDemote
           ? () {
-              final wasExpanded = _expanded;
-              if (wasExpanded) {
-                setState(() => _expanded = false);
-                widget.onExpandedChanged(false);
-              }
+              _collapseOverlayAfterSelection();
               unawaited(
                 widget.onAction(
                   TmuxDemoteAcpWindowToTerminalAction(
@@ -3344,20 +3352,25 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
       onClose: () => unawaited(_confirmCloseWindow(window)),
       onTap: isActive
           ? () {
-              final wasExpanded = _expanded;
-              setState(() => _expanded = false);
-              if (wasExpanded) {
-                widget.onExpandedChanged(false);
+              if (_isSidebar) {
+                widget.onSidebarSelectionComplete?.call();
+              } else {
+                _collapseOverlayAfterSelection();
               }
             }
           : () {
               unawaited(HapticFeedback.selectionClick());
               final targetKey = window.stableKey;
+              final shouldCollapse = !_isSidebar && _expanded;
               setState(() {
                 _pendingSelectedWindowKey = targetKey;
-                _expanded = false;
+                if (shouldCollapse) {
+                  _expanded = false;
+                }
               });
-              widget.onExpandedChanged(false);
+              if (shouldCollapse) {
+                widget.onExpandedChanged(false);
+              }
               _startPendingSelectionTimer(targetKey);
               unawaited(
                 widget.onAction(

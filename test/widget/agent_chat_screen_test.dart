@@ -48,6 +48,7 @@ import 'package:monkeyssh/domain/services/acp_handoff_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/agent_management_service.dart';
 import 'package:monkeyssh/domain/services/git_working_tree_service.dart';
+import 'package:monkeyssh/domain/services/hidden_agent_tools.dart';
 import 'package:monkeyssh/domain/services/host_agent_features_service.dart';
 import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
@@ -448,15 +449,21 @@ class _HandoffManager extends FakeAcpSessionManager {
 /// Overrides that turn agent handoff on for a host with [agents].
 List<Override> _handoffOverrides(
   FakeAcpSessionManager manager,
-  List<AcpHandoffAgent> agents,
-) => [
+  List<AcpHandoffAgent> agents, {
+  SettingsService? settings,
+}) => [
+  settingsServiceProvider.overrideWithValue(
+    settings ?? MemorySettingsService(),
+  ),
   hostAgentFeaturesProvider.overrideWith(
     (_, _) => Stream.value(const HostAgentFeatures(agentHandoff: true)),
   ),
-  acpHandoffServiceProvider.overrideWithValue(
-    AcpHandoffService(
+  acpHandoffServiceProvider.overrideWith(
+    (ref) => AcpHandoffService(
       manager: manager,
       agents: _FixedHandoffAgents(agents),
+      hiddenToolsForHost: (hostId) =>
+          ref.read(hiddenAgentToolsProvider(hostId).future),
       isEnabledForHost: (_) => true,
     ),
   ),
@@ -471,13 +478,13 @@ const _handoffAgents = [
   ),
   AcpHandoffAgent(
     id: 'codex',
-    providerId: 'builtin:codex',
+    providerId: AcpBuiltinProviderIds.codex,
     label: 'Codex',
     command: 'codex-acp',
   ),
   AcpHandoffAgent.unavailable(
     id: 'pi',
-    providerId: 'builtin:pi',
+    providerId: AcpBuiltinProviderIds.pi,
     label: 'Pi',
     problem: 'Not set up.',
   ),
@@ -2628,6 +2635,8 @@ void main() {
 
   testWidgets('a chat hands its conversation to another agent from the model '
       'menu while agent handoff is on', (tester) async {
+    final database = AppDatabase.forTesting(NativeDatabase.memory());
+    addTearDown(database.close);
     final key = fakeAcpKey();
     final manager = _HandoffManager(
       sessions: [
@@ -2673,12 +2682,30 @@ void main() {
         routeKey: key,
         embedded: true,
         onSessionChanged: opened.add,
-        overrides: _handoffOverrides(manager, _handoffAgents),
+        overrides: _handoffOverrides(
+          manager,
+          _handoffAgents,
+          settings: SettingsService(database),
+        ),
       ),
     );
     await tester.pumpAndSettle();
     await _openComposer(tester);
 
+    final visibility = ProviderScope.containerOf(
+      tester.element(find.byType(AgentChatScreen)),
+    ).read(hiddenAgentToolsProvider(key.hostId).notifier);
+    await visibility.setHidden(AgentLaunchTool.codex, hidden: true);
+    await tester.pumpAndSettle();
+    await tester.tap(findTooltip('Change model'));
+    await tester.pumpAndSettle();
+    expect(find.text('Hand off to'), findsNothing);
+    expect(find.text('Codex'), findsNothing);
+    await tester.tapAt(const Offset(5, 5));
+    await tester.pumpAndSettle();
+
+    await visibility.setHidden(AgentLaunchTool.codex, hidden: false);
+    await tester.pumpAndSettle();
     await tester.tap(findTooltip('Change model'));
     await tester.pumpAndSettle();
     // The agents that can take over, below this agent's own models. The
@@ -3752,6 +3779,52 @@ void main() {
       findsOneWidget,
     );
     verify(() => sftp.open(path)).called(1);
+  });
+
+  testWidgets('session rail filters hidden history and keeps open chats', (
+    tester,
+  ) async {
+    final now = DateTime(2026);
+    final manager = FakeAcpSessionManager(
+      sessions: [fakeAcpSession(title: 'Active conversation')],
+      recents: [
+        for (final provider in [
+          AcpBuiltinProviderIds.copilotCli,
+          AcpBuiltinProviderIds.codex,
+        ])
+          AcpRecentSessionRef(
+            hostId: 1,
+            providerId: provider,
+            bridgeId: 'old-bridge',
+            acpSessionId: 'old-session',
+            title: 'Recent $provider',
+            createdAt: now,
+            lastActivityAt: now,
+          ),
+      ],
+    );
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.binding.setSurfaceSize(const Size(1100, 800));
+    await tester.pumpWidget(
+      _wrap(
+        manager,
+        size: const Size(1100, 800),
+        overrides: [
+          settingsServiceProvider.overrideWithValue(
+            MemorySettingsService({
+              SettingKeys.hiddenAgentTools: '{"1":["copilotCli"]}',
+            }),
+          ),
+        ],
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Active conversation'), findsWidgets);
+    expect(
+      find.text('Recent ${AcpBuiltinProviderIds.copilotCli}'),
+      findsNothing,
+    );
+    expect(find.text('Recent ${AcpBuiltinProviderIds.codex}'), findsOneWidget);
   });
 
   testWidgets('renders a persistent session rail on wide layouts', (

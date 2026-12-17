@@ -783,7 +783,8 @@ void main() {
       expect(find.text('1 hidden · 1 not installed'), findsOneWidget);
       expect(find.text('1 hidden'), findsOneWidget);
       expect(find.text('1/2'), findsOneWidget);
-      expect(find.text('1 update available'), findsOneWidget);
+      expect(find.text('1 update available'), findsNothing);
+      expect(find.byKey(const ValueKey('agent-update-all')), findsNothing);
       expect(find.text('Claude Code hidden on this host'), findsOneWidget);
       await tester.pump(const Duration(seconds: 6));
       await tester.pumpAndSettle();
@@ -813,6 +814,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('Hidden · Hold to unhide'), findsNothing);
       expect(adapter, findsOneWidget);
+      expect(find.text('1 update available'), findsOneWidget);
       await tester.tap(fold);
       await tester.pumpAndSettle();
       expect(cli, findsOneWidget);
@@ -1179,7 +1181,8 @@ void main() {
       findsOneWidget,
     );
     expect(find.text('Weekly · 75% remaining'), findsOneWidget);
-    expect(find.byKey(const ValueKey('agent-update-all')), findsOneWidget);
+    // A cached probe can arrive before this host's visibility preferences.
+    expect(find.byKey(const ValueKey('agent-update-all')), findsNothing);
     Rect at(String key) => tester.getRect(find.byKey(ValueKey(key)));
     final toggle = at('agent-absent-toggle-cli');
     final acp = at('agent-runtime-acp:claude');
@@ -1400,6 +1403,43 @@ void main() {
       );
     },
   );
+
+  testWidgets('Update all skips hidden CLIs and adapters even when expanded', (
+    tester,
+  ) async {
+    final hidden = runtimes.first;
+    final visible = secondUpdate();
+    final adapter = AgentRuntimeInfo(
+      definition: runtimes.last.definition,
+      status: AgentRuntimeStatus.updateAvailable,
+      managedByPackageManager: true,
+    );
+    runtimes = [hidden, visible, adapter];
+    for (final runtime in runtimes) {
+      when(() => updateRuntime(runtime)).thenAnswer((_) async {
+        replaceRuntime(installedFrom(runtime));
+        return const AgentRuntimeActionResult(succeeded: true, output: 'ok');
+      });
+    }
+    await pumpScreen(tester);
+    expect(find.text('3 updates available'), findsOneWidget);
+    await tester.longPress(find.text('Claude Code'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('agent-absent-toggle-cli')));
+    await tester.pumpAndSettle();
+    expect(find.text('1 update available'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('agent-update-all')));
+    await tester.pumpAndSettle();
+    verify(() => updateRuntime(visible)).called(1);
+    verifyNever(() => updateRuntime(hidden));
+    verifyNever(() => updateRuntime(adapter));
+    expect(find.byKey(const ValueKey('agent-update-all')), findsNothing);
+
+    await tester.tap(find.byKey(const ValueKey('agent-action-cli:claude')));
+    await tester.pumpAndSettle();
+    verify(() => updateRuntime(hidden)).called(1);
+    verifyNever(() => updateRuntime(adapter));
+  });
 
   testWidgets('Update all runs every confirmed update', (tester) async {
     final second = secondUpdate();

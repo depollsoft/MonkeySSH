@@ -116,7 +116,7 @@ abstract final class SettingKeys {
   /// Saved host IDs pinned into the app's home-screen shortcut set.
   static const homeScreenShortcutHostIds = 'home_screen_shortcut_host_ids';
 
-  /// Agent tool names hidden from the manager's main list and MonkeyMux, by host.
+  /// Agent tools hidden from update prompts, launchers and handoff, by host.
   static const hiddenAgentTools = 'hidden_agent_tools';
 
   /// Saved host-scoped coding CLI launch preferences.

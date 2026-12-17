@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import '../models/acp_handoff.dart';
+import '../models/agent_catalog.dart';
 import 'acp_session_manager.dart';
 import 'diagnostics_log_service.dart';
 
@@ -34,6 +35,7 @@ class AcpHandoffService implements AcpHandoffHost {
     required AcpSessionManager manager,
     required AcpHandoffAgents agents,
     required FutureOr<bool> Function(int hostId) isEnabledForHost,
+    this.hiddenToolsForHost,
     DiagnosticsLogger? diagnostics,
     this.cacheFor = const Duration(minutes: 2),
     DateTime Function() clock = DateTime.now,
@@ -48,6 +50,9 @@ class AcpHandoffService implements AcpHandoffHost {
   /// How long a host's agent list is reused. Listing asks the host what is
   /// installed, and every chat that opens or reconnects needs the list.
   final Duration cacheFor;
+
+  /// Read after discovery so edits apply to cached and in-flight lookups.
+  final Future<Set<AgentLaunchTool>> Function(int hostId)? hiddenToolsForHost;
 
   final AcpSessionManager _manager;
   final AcpHandoffAgents _agents;
@@ -91,6 +96,16 @@ class AcpHandoffService implements AcpHandoffHost {
     List<AcpHandoffAgent> agents;
     try {
       agents = await listing;
+      final hidden = await hiddenToolsForHost?.call(hostId);
+      if (hidden != null && hidden.isNotEmpty) {
+        agents = [
+          for (final agent in agents)
+            if (!hidden.contains(
+              agentToolForBuiltinAcpProviderId(agent.providerId),
+            ))
+              agent,
+        ];
+      }
     } on Object catch (error) {
       // The agent is told nothing is installed; the next chat asks again.
       if (identical(_cache[key]?.agents, listing)) _cache.remove(key);
