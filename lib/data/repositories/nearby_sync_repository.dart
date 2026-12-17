@@ -1,0 +1,554 @@
+import 'dart:convert';
+
+import 'package:collection/collection.dart';
+import 'package:crypto/crypto.dart';
+import 'package:drift/drift.dart';
+import 'package:uuid/uuid.dart';
+
+import '../../domain/models/auto_connect_command.dart';
+import '../../domain/services/settings_service.dart';
+import '../../domain/services/sync_snapshot.dart';
+import '../database/database.dart';
+import '../security/secret_encryption_service.dart';
+import 'host_repository.dart';
+import 'key_repository.dart';
+import 'snippet_repository.dart';
+
+typedef _Row = Map<String, dynamic>;
+
+// Explicitly list portable columns. Future fields, usage, device preferences,
+// approvals and host key trust cannot start travelling by accident.
+enum _Kind {
+  group(['name', 'color', 'icon', 'sortOrder'], {'parentId': 'group'}),
+  key([
+    'name',
+    'keyType',
+    'publicKey',
+    'privateKey',
+    'passphrase',
+    'fingerprint',
+  ], {}),
+  folder(['name', 'sortOrder'], {'parentId': 'folder'}),
+  snippet(
+    ['name', 'command', 'description', 'sortOrder'],
+    {'folderId': 'folder'},
+  ),
+  host(
+    [
+      'label',
+      'hostname',
+      'port',
+      'username',
+      'password',
+      'isFavorite',
+      'color',
+      'notes',
+      'tags',
+      'terminalThemeLightId',
+      'terminalThemeDarkId',
+      'terminalFontFamily',
+      'autoConnectCommand',
+      'tmuxSessionName',
+      'tmuxWorkingDirectory',
+      'remoteMuxBackend',
+      'sortOrder',
+    ],
+    {
+      'keyId': 'key',
+      'groupId': 'group',
+      'jumpHostId': 'host',
+      'autoConnectSnippetId': 'snippet',
+    },
+  ),
+  forward(
+    [
+      'name',
+      'forwardType',
+      'localHost',
+      'localPort',
+      'remoteHost',
+      'remotePort',
+    ],
+    {'hostId': 'host'},
+  );
+
+  const _Kind(this.columns, this.refs);
+  final List<String> columns;
+  final Map<String, String> refs;
+
+  static _Kind of(String id) => values.byName(id.split(':').first);
+}
+
+const _equal = DeepCollectionEquality();
+
+/// Maps portable identities to this installation's SQLite IDs. Only a digest
+/// and a version per row are retained, encrypted with the device database key.
+class NearbySyncRepository {
+  /// Creates the sync projection over the existing local repositories.
+  NearbySyncRepository(this.db, this.hosts, this.keys, this.secrets);
+
+  /// Database owning the transaction.
+  final AppDatabase db;
+
+  /// Handles password encryption.
+  final HostRepository hosts;
+
+  /// Handles private key encryption.
+  final KeyRepository keys;
+
+  /// Device-local secret storage.
+  final SecretEncryptionService secrets;
+
+  /// Table changes which could change the portable library.
+  Stream<void> get changes => db.tableUpdates(
+    TableUpdateQuery.onAllTables([
+      db.hosts,
+      db.groups,
+      db.sshKeys,
+      db.snippetFolders,
+      db.snippets,
+      db.portForwards,
+    ]),
+  );
+
+  /// Also observes a full migration replacing this installation's settings.
+  Stream<String?> get enrollment =>
+      SettingsService(db).watchString(SettingKeys.nearbySyncKey);
+
+  Future<String?> _read(String key) async => (await (db.select(
+    db.settings,
+  )..where((s) => s.key.equals(key))).getSingleOrNull())?.value;
+
+  Future<void> _write(String key, String value) => db
+      .into(db.settings)
+      .insertOnConflictUpdate(SettingsCompanion.insert(key: key, value: value));
+
+  /// Enrolls a new device. The group key is never exported in an archive.
+  Future<void> enroll(String key) => db.transaction(() async {
+    if (await _read(SettingKeys.nearbySyncKey) != null) {
+      throw StateError('Already enrolled');
+    }
+    await _write(SettingKeys.nearbySyncKey, await secrets.encryptRequired(key));
+    await _write(
+      SettingKeys.nearbySyncState,
+      await secrets.encryptRequired(
+        jsonEncode({
+          'writer': const Uuid().v4(),
+          'counter': 0,
+          'rows': <String, dynamic>{},
+        }),
+      ),
+    );
+  });
+
+  /// Stops sharing without deleting the user's records.
+  Future<void> forget() async {
+    await (db.delete(db.settings)..where(
+          (s) => s.key.isIn([
+            SettingKeys.nearbySyncKey,
+            SettingKeys.nearbySyncState,
+          ]),
+        ))
+        .go();
+  }
+
+  Future<Map<String, _Row>> _rows() async {
+    await escapeLegacySnippetKeyTokensIn(db);
+    final savedHosts = await hosts.getAll();
+    final savedKeys = await keys.getAll();
+    if (savedHosts.any((host) => hosts.hasUnreadablePassword(host.id)) ||
+        savedKeys.any(
+          (key) =>
+              keys.hasUnreadablePassphrase(key.id) ||
+              keys.hasUnreadablePrivateKey(key.id),
+        )) {
+      throw const UnreadableSyncSecrets();
+    }
+    return {
+      for (final row in await db.select(db.groups).get())
+        'group:${row.id}': row.toJson(),
+      for (final row in savedKeys) 'key:${row.id}': row.toJson(),
+      for (final row in await db.select(db.snippetFolders).get())
+        'folder:${row.id}': row.toJson(),
+      for (final row in await db.select(db.snippets).get())
+        'snippet:${row.id}': row.toJson(),
+      for (final row in savedHosts) 'host:${row.id}': row.toJson(),
+      for (final row in await db.select(db.portForwards).get())
+        'forward:${row.id}': row.toJson(),
+    };
+  }
+
+  /// Captures edits, including deletions, and applies peer changes atomically.
+  /// No network I/O or decision dialog runs while the transaction is open.
+  Future<SyncLibrary> reconcile({
+    required String enrollment,
+    required bool Function() active,
+    SyncLibrary remote = const {},
+    Map<String, String> decisions = const {},
+  }) => db.transaction(() async {
+    if (!active() || await _read(SettingKeys.nearbySyncKey) != enrollment) {
+      throw StateError('Sync stopped');
+    }
+    final previous = jsonDecode(
+      (await secrets.decryptNullable(
+        await _read(SettingKeys.nearbySyncState),
+      ))!,
+    ) as _Row;
+    final writer = previous['writer'] as String;
+    final counter = (previous['counter'] as int) + 1;
+    final baseline = (previous['rows'] as Map).cast<String, _Row>();
+    final rows = await _rows();
+    final ids = <String, int>{
+      for (final entry in baseline.entries)
+        if (entry.value['id'] case final int id) entry.key: id,
+    };
+    final known = {
+      for (final entry in ids.entries)
+        '${_Kind.of(entry.key).name}:${entry.value}': entry.key,
+    };
+    final local = <String, SyncRecord>{};
+    final mapping = <String, String>{};
+    final visiting = <String>{};
+    Map<String, int> version(String id) =>
+        (baseline[id]?['v'] as Map?)?.cast<String, int>() ?? {};
+    String identify(String ref) {
+      final resolved = mapping[ref];
+      if (resolved != null) return resolved;
+      final row = rows[ref];
+      if (row == null || !visiting.add(ref)) {
+        throw const FormatException('Missing or circular reference');
+      }
+      final kind = _Kind.of(ref);
+      final value = <String, dynamic>{
+        for (final column in kind.columns) column: row[column],
+        for (final field in kind.refs.entries)
+          field.key: row[field.key] == null
+              ? null
+              : identify('${field.value}:${row[field.key]}'),
+        'createdAt': row['createdAt'],
+      };
+      // Two devices seeded by the same migration can recognize identical
+      // originals. Subsequent edits keep the assigned identity, and duplicate
+      // rows or re-creations never reuse a deleted identity.
+      final hash = _digest(value);
+      var id = known[ref] ?? '${kind.name}:$hash';
+      if (known[ref] == null &&
+          (baseline.containsKey(id) || local.containsKey(id))) {
+        id = '${kind.name}:${const Uuid().v4()}';
+      }
+      mapping[ref] = id;
+      ids[id] = row['id'] as int;
+      local[id] = SyncRecord(
+        hash == baseline[id]?['hash']
+            ? version(id)
+            : {...version(id), writer: counter},
+        value,
+      );
+      visiting.remove(ref);
+      return id;
+    }
+
+    for (final ref in rows.keys) {
+      identify(ref);
+    }
+    for (final id in baseline.keys.where((id) => !local.containsKey(id))) {
+      local[id] = SyncRecord({
+        ...version(id),
+        if (ids.remove(id) != null) writer: counter,
+      }, null);
+    }
+    final merged = mergeSyncLibraries(
+      [local, remote],
+      writer: writer,
+      counter: counter,
+      decisions: decisions,
+    );
+    _resolveDependencies(merged, local, remote, writer, counter, decisions);
+    await _apply(merged, local, rows, ids);
+    final next = {
+      for (final entry in merged.entries)
+        entry.key: {
+          'id': ids[entry.key],
+          'v': entry.value.version,
+          'hash': entry.value.value == null
+              ? null
+              : _digest(entry.value.value!),
+        },
+    };
+    if (!_equal.equals(next, baseline)) {
+      await _write(
+        SettingKeys.nearbySyncState,
+        await secrets.encryptRequired(
+          jsonEncode({'writer': writer, 'counter': counter, 'rows': next}),
+        ),
+      );
+    }
+    if (!active()) throw StateError('Sync stopped');
+    return merged;
+  });
+
+  String _digest(_Row value) =>
+      sha256.convert(utf8.encode(jsonEncode(value))).toString();
+
+  // A concurrent new reference can outlive its target, e.g. a new host
+  // points at a key another device deleted. Never silently resurrect that key
+  // or detach it (which would change which credentials the host uses).
+  void _resolveDependencies(
+    SyncLibrary merged,
+    SyncLibrary local,
+    SyncLibrary remote,
+    String writer,
+    int counter,
+    Map<String, String> decisions,
+  ) {
+    final pending = merged.keys.toList();
+    while (pending.isNotEmpty) {
+      final id = pending.removeLast();
+      final record = merged[id]!;
+      for (final field in _Kind.of(id).refs.keys) {
+        final target = record.value?[field] as String?;
+        if (target == null || merged[target]?.value != null) continue;
+        final deleted = merged[target];
+        final source = local[target]?.value != null ? local : remote;
+        final live = source[target]?.value;
+        if (deleted == null || live == null) {
+          throw const FormatException('Missing dependency');
+        }
+        final other = identical(source, local) ? remote : local;
+        final fallback = other[id]?.value;
+        if (fallback?[field] == target) {
+          throw const FormatException('Broken dependency');
+        }
+        final digest = _digest({
+          'id': id,
+          'record': record,
+          'target': target,
+          'deleted': deleted,
+          'live': live,
+          'fallback': fallback,
+        });
+        final label = live['label'] ?? live['name'];
+        final owner = record.value?['label'] ?? record.value?['name'];
+        switch (decisions[target]) {
+          case final decision when decision == '$digest-restore':
+            merged[target] = SyncRecord({
+              ...deleted.version,
+              writer: counter,
+            }, live);
+            pending.add(target);
+          case final decision when decision == '$digest-remove':
+            merged[id] = SyncRecord({
+              ...record.version,
+              writer: counter,
+            }, fallback);
+          default:
+            throw SyncConflict(
+              target,
+              {
+                '$digest-restore': 'Restore $label',
+                '$digest-remove': fallback == null
+                    ? 'Delete $owner'
+                    : 'Undo changes to $owner',
+              },
+              explanation:
+                  '$owner still needs $label, which was deleted on another device.',
+            );
+        }
+        pending.add(id);
+        break;
+      }
+    }
+  }
+
+  Future<void> _apply(
+    SyncLibrary merged,
+    SyncLibrary local,
+    Map<String, _Row> rows,
+    Map<String, int> ids,
+  ) async {
+    final visiting = <String>{};
+    final done = <String>{};
+    Future<int> apply(String id) async {
+      if (done.contains(id)) return ids[id]!;
+      final kind = _Kind.of(id);
+      final value = merged[id]?.value;
+      if (value == null || !visiting.add(id)) {
+        throw const FormatException('Broken reference');
+      }
+      final resolved = <String, dynamic>{};
+      for (final field in kind.refs.entries) {
+        final ref = value[field.key] as String?;
+        if (ref != null && !ref.startsWith('${field.value}:')) {
+          throw const FormatException('Wrong reference type');
+        }
+        resolved[field.key] = ref == null ? null : await apply(ref);
+      }
+      final oldId = ids[id];
+      final old = rows['${kind.name}:$oldId'];
+      if (!_equal.equals(value, local[id]?.value)) {
+        final row = <String, dynamic>{
+          ...?old,
+          'id': oldId ?? 0,
+          'createdAt': value['createdAt'],
+          for (final field in kind.columns) field: value[field],
+          ...resolved,
+        };
+        ids[id] = await _save(kind, row, old);
+      }
+      visiting.remove(id);
+      done.add(id);
+      return ids[id]!;
+    }
+
+    for (final entry in merged.entries) {
+      if (entry.value.value != null) await apply(entry.key);
+    }
+    for (final kind in _Kind.values.reversed) {
+      for (final entry in merged.entries) {
+        if (entry.value.value != null || _Kind.of(entry.key) != kind) continue;
+        final id = ids.remove(entry.key);
+        if (id != null) await _delete(kind, id);
+      }
+    }
+  }
+
+  Future<int> _save(_Kind kind, _Row row, _Row? old) async {
+    final id = row['id'] as int;
+    switch (kind) {
+      case _Kind.key:
+        final key = SshKey.fromJson(row);
+        if (old == null) {
+          return keys.insert(
+            key.toCompanion(false).copyWith(id: const Value.absent()),
+          );
+        }
+        await keys.update(key);
+      case _Kind.host:
+        final command = row['autoConnectCommand'] as String?;
+        if (command != null) validateImportedAutoConnectCommandText(command);
+        final endpointChanged =
+            old == null ||
+            [
+              'hostname',
+              'port',
+              'username',
+              'jumpHostId',
+            ].any((k) => row[k] != old[k]);
+        final host = Host.fromJson({
+          'notifyAgentAttention': true,
+          'notifyAgentFinished': true,
+          'notifyWindowAlerts': true,
+          'notifyShellNotifications': true,
+          'pushWhenClosed': true,
+          ...row,
+          'updatedAt': DateTime.now().millisecondsSinceEpoch,
+          'autoConnectRequiresConfirmation': importedAutoConnectRequiresReview(
+            command: command,
+            snippetId: row['autoConnectSnippetId'] as int?,
+          ),
+          if (endpointChanged) ...{
+            'agentHandoff': false,
+            'agentOrchestrator': false,
+            'autoForwardPorts': false,
+            'skipJumpHostOnSsids': null,
+            'tmuxExtraFlags': null,
+          },
+        });
+        if (old == null) {
+          return hosts.insert(
+            host.toCompanion(false).copyWith(id: const Value.absent()),
+          );
+        }
+        if (endpointChanged) {
+          final forwarding = await SettingsService(db)
+              .getJson(SettingKeys.hostAgentForwarding);
+          final policy = forwarding?['$id'];
+          if (policy is Map && policy['enabled'] == true) {
+            throw const SyncForwardingEnabled();
+          }
+          await (db.update(db.portForwards)..where((p) => p.hostId.equals(id)))
+              .write(const PortForwardsCompanion(autoStart: Value(false)));
+        }
+        await hosts.update(host);
+      case _Kind.group:
+        final group = Group.fromJson(row);
+        if (old == null) {
+          return db
+              .into(db.groups)
+              .insert(
+                group.toCompanion(false).copyWith(id: const Value.absent()),
+              );
+        }
+        await db.update(db.groups).replace(group);
+      case _Kind.folder:
+        final folder = SnippetFolder.fromJson(row);
+        if (old == null) {
+          return db
+              .into(db.snippetFolders)
+              .insert(
+                folder.toCompanion(false).copyWith(id: const Value.absent()),
+              );
+        }
+        await db.update(db.snippetFolders).replace(folder);
+      case _Kind.snippet:
+        final snippet = Snippet.fromJson({
+          'usageCount': 0,
+          ...row,
+          'autoExecute': false,
+        });
+        if (old == null) {
+          return db
+              .into(db.snippets)
+              .insert(
+                snippet.toCompanion(false).copyWith(id: const Value.absent()),
+              );
+        }
+        await db.update(db.snippets).replace(snippet);
+        if (old['command'] != snippet.command) {
+          await (db.update(
+            db.hosts,
+          )..where((h) => h.autoConnectSnippetId.equals(id))).write(
+            const HostsCompanion(autoConnectRequiresConfirmation: Value(true)),
+          );
+        }
+      case _Kind.forward:
+        final forward = PortForward.fromJson({...row, 'autoStart': false});
+        if (old == null) {
+          return db
+              .into(db.portForwards)
+              .insert(
+                forward.toCompanion(false).copyWith(id: const Value.absent()),
+              );
+        }
+        await db.update(db.portForwards).replace(forward);
+    }
+    return id;
+  }
+
+  Future<int> _delete(_Kind kind, int id) => switch (kind) {
+    _Kind.host => hosts.delete(id),
+    _Kind.key => keys.delete(id),
+    _Kind.forward => (db.delete(
+      db.portForwards,
+    )..where((r) => r.id.equals(id))).go(),
+    _Kind.group => (db.delete(db.groups)..where((r) => r.id.equals(id))).go(),
+    _Kind.folder => (db.delete(
+      db.snippetFolders,
+    )..where((r) => r.id.equals(id))).go(),
+    _Kind.snippet => (db.delete(
+      db.snippets,
+    )..where((r) => r.id.equals(id))).go(),
+  };
+}
+
+/// Sync pauses instead of sharing placeholders for unreadable credentials.
+class UnreadableSyncSecrets implements Exception {
+  /// Creates the error.
+  const UnreadableSyncSecrets();
+}
+
+/// A changed address must not inherit a local agent-forwarding grant.
+class SyncForwardingEnabled implements Exception {
+  /// Creates the error.
+  const SyncForwardingEnabled();
+}

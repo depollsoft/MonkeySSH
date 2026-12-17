@@ -9,6 +9,7 @@ import '../../domain/models/monetization.dart';
 import '../../domain/services/auth_service.dart';
 import '../../domain/services/diagnostics_log_service.dart';
 import '../../domain/services/monetization_service.dart';
+import '../../domain/services/nearby_sync_controller.dart';
 import '../../domain/services/push/push_notification_service.dart';
 import '../../domain/services/settings_service.dart';
 import '../../domain/services/telemetry_service.dart';
@@ -717,7 +718,9 @@ class _HubCategories extends ConsumerWidget {
             ),
             buildCategoryTile(
               SettingsCategory.transfer,
-              summary: 'Encrypted .monkeysshx file',
+              summary: supportsNearbySync
+                  ? 'Nearby sync and encrypted backups'
+                  : 'Encrypted .monkeysshx file',
               trailing: hasTransferAccess || isTwoPane
                   ? null
                   : const PremiumBadge(),

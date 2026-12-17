@@ -81,10 +81,18 @@ MonkeySSH Pro is a monthly or annual subscription. It unlocks:
 - SSH agent forwarding
 - auto-connect automation
 - encrypted host and key transfers
-- full migration import/export
+- encrypted backups and [nearby device sync](docs/nearby-sync.md)
 - host-specific terminal themes
 
 Core SSH, terminal, SFTP, the agent window mode choice, and one connected native chat with supported chat and tool controls stay available without Pro.
+
+## Backup and sync
+
+On iPhone, iPad and Android, open **Settings → Import & Export → Nearby sync**.
+Start a group on one device, then scan its private QR code from your other
+devices. Keep MonkeySSH open on the same Wi-Fi to sync edits automatically or
+tap **Sync now**. Use **Export app data** to keep a separate encrypted recovery
+copy in Files. See [pairing, conflicts and recovery](docs/nearby-sync.md).
 
 ## Privacy and telemetry
 
