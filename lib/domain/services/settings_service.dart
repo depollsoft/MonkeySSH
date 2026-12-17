@@ -110,6 +110,9 @@ abstract final class SettingKeys {
   /// Saved host IDs pinned into the app's home-screen shortcut set.
   static const homeScreenShortcutHostIds = 'home_screen_shortcut_host_ids';
 
+  /// Agent tool names hidden from the manager's main list and MonkeyMux, by host.
+  static const hiddenAgentTools = 'hidden_agent_tools';
+
   /// Saved host-scoped coding CLI launch preferences.
   static const hostCliLaunchPreferences = 'host_cli_launch_preferences';
 
@@ -133,6 +136,9 @@ abstract final class SettingKeys {
   /// opens immediately after reconnects and restarts while refreshing in the
   /// background. Device-local only; never exported or imported.
   static const agentRuntimeSnapshots = 'agent_runtime_snapshots';
+
+  /// Hosts that rejected this device's push ticket and await a replacement.
+  static const pushAwaitingHosts = 'push_notifications_awaiting_hosts';
 
   /// Each host's SFTP browser sort and hidden-file choices, by host id.
   static const sftpBrowserViews = 'sftp_browser_views';

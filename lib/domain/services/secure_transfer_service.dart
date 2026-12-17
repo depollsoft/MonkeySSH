@@ -234,6 +234,7 @@ class SecureTransferService {
     SettingKeys.agentLaunchPresets,
     SettingKeys.agentWorktrees,
     SettingKeys.hostCliLaunchPreferences,
+    SettingKeys.hiddenAgentTools,
     SettingKeys.hostSetupChecklist,
     SettingKeys.sftpBrowserViews,
     SettingKeys.sftpBrowserFilters,
@@ -251,6 +252,7 @@ class SecureTransferService {
     SettingKeys.hostAgentForwarding,
     SettingKeys.socksBrowserStores,
     SettingKeys.agentRuntimeSnapshots,
+    SettingKeys.pushAwaitingHosts,
   };
 
   /// Whether [key] is a setting that stays on this device: onboarding state

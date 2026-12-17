@@ -7,6 +7,7 @@ import '../../app/app_metadata.dart';
 import '../../domain/models/host_cli_launch_preferences.dart';
 import '../../domain/models/monetization.dart';
 import '../../domain/services/auth_service.dart';
+import '../../domain/services/push/push_messaging_gateway.dart';
 import '../../domain/services/telemetry_service.dart';
 
 String settingsThemeModeLabel(ThemeMode mode) => switch (mode) {
@@ -133,6 +134,7 @@ String settingsNotificationsSummary({
   required bool desktopNotifications,
   required bool pushAvailable,
   required bool pushEnabled,
+  PushSetupFailure? pushFailure,
 }) {
   final inSession = switch ((bellSound, desktopNotifications)) {
     (true, true) => 'Bell & desktop',
@@ -142,6 +144,12 @@ String settingsNotificationsSummary({
   };
   if (!pushAvailable) {
     return inSession;
+  }
+  if (pushFailure == PushSetupFailure.permissionDenied) {
+    return '$inSession · Push blocked';
+  }
+  if (pushEnabled && pushFailure != null) {
+    return '$inSession · Push unconfirmed';
   }
   return '$inSession · Push ${pushEnabled ? 'on' : 'off'}';
 }

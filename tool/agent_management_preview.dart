@@ -2,10 +2,12 @@
 // flutter run --flavor private -t tool/agent_management_preview.dart -d <device>
 // Use --dart-define=AGENT_PREVIEW_PRO=false to preview the locked state.
 
+import 'package:drift/native.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/app/theme.dart';
+import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/models/agent_runtime_info.dart';
 import 'package:monkeyssh/domain/models/agent_usage.dart';
 import 'package:monkeyssh/domain/models/monetization.dart';
@@ -38,6 +40,9 @@ void runAgentManagementPreview({
   runApp(
     ProviderScope(
       overrides: [
+        databaseProvider.overrideWithValue(
+          AppDatabase.forTesting(NativeDatabase.memory()),
+        ),
         monetizationServiceProvider.overrideWithValue(_PreviewBilling()),
         monetizationStateProvider.overrideWith((ref) => Stream.value(_access)),
       ],
@@ -62,7 +67,10 @@ class _PreviewBilling extends Fake implements MonetizationService {
   Future<bool> canUseFeature(MonetizationFeature feature) async => _pro;
 }
 
-class _PreviewSession extends Fake implements SshSession {}
+class _PreviewSession extends Fake implements SshSession {
+  @override
+  int get hostId => 1;
+}
 
 class _PreviewManagement extends Fake implements AgentManagementService {
   _PreviewManagement({this.claudeRateLimited = false});

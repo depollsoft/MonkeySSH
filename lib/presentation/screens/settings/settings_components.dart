@@ -356,7 +356,9 @@ class SettingsHubTile extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
-    final secondary = settingsSecondaryColor(context);
+    final secondary = selected
+        ? colorScheme.onPrimaryContainer
+        : settingsSecondaryColor(context);
 
     return Semantics(
       container: true,

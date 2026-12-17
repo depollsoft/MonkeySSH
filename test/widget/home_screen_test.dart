@@ -43,6 +43,7 @@ import 'package:monkeyssh/domain/services/tmux_service.dart';
 import 'package:monkeyssh/domain/services/transfer_intent_service.dart';
 import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
 import 'package:monkeyssh/presentation/providers/host_row_providers.dart';
+import 'package:monkeyssh/presentation/providers/hidden_agent_tools_provider.dart';
 import 'package:monkeyssh/presentation/screens/home_screen.dart';
 import 'package:monkeyssh/presentation/screens/snippet_edit_screen.dart';
 import 'package:monkeyssh/presentation/widgets/acp_native_badge.dart';
@@ -4252,6 +4253,19 @@ void main() {
         find.descendant(of: piProviderRow, matching: find.text('ready')),
         findsOneWidget,
       );
+
+      final container = ProviderScope.containerOf(
+        tester.element(piProviderRow),
+      );
+      final visibility = container.read(
+        hiddenAgentToolsProvider(host.id).notifier,
+      );
+      await visibility.setHidden(AgentLaunchTool.pi, hidden: true);
+      await tester.pumpAndSettle();
+      expect(piProviderRow, findsNothing);
+      expect(find.text('work · 1 window'), findsOneWidget);
+      await visibility.setHidden(AgentLaunchTool.pi, hidden: false);
+      await tester.pumpAndSettle();
 
       await tester.tap(piProviderRow);
       await tester.pumpAndSettle();
