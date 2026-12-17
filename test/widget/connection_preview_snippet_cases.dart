@@ -90,6 +90,112 @@ void registerWidgetConnectionPreviewSnippetTests() {
       expect(previewText.style?.height, 1.22);
     });
 
+    testWidgets('a native status alone uses the compact preview height', (
+      tester,
+    ) async {
+      final preview = AcpNativePreviewSnapshot(
+        lines: const [
+          AcpNativePreviewLine(
+            kind: AcpNativePreviewKind.status,
+            text: 'No messages yet',
+          ),
+        ],
+      );
+      final entry = buildConnectionPreviewStackEntry(
+        connectionId: 1,
+        state: SshConnectionState.connected,
+        brightness: Brightness.dark,
+        themeSettings: const TerminalThemeSettings(
+          lightThemeId: TerminalThemes.defaultLightThemeId,
+          darkThemeId: TerminalThemes.defaultDarkThemeId,
+        ),
+        availableThemes: TerminalThemes.all,
+        sessionTitle: 'Agent · native',
+        nativeAcpPreviewSnapshot: preview,
+      );
+      expect(entry.hasPreview, isTrue);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Align(
+              alignment: Alignment.topCenter,
+              child: SizedBox(
+                width: 360,
+                child: ConnectionPreviewStack(entries: [entry]),
+              ),
+            ),
+          ),
+        ),
+      );
+      expect(find.text('No messages yet'), findsOneWidget);
+      expect(tester.getSize(find.byType(ConnectionPreviewStack)).height, 72);
+    });
+
+    testWidgets(
+      'native rows reserve wrapping space and keep the newest activity visible',
+      (tester) async {
+        Future<double> measure(
+          int count, {
+          bool compact = false,
+          double scale = 1,
+        }) async {
+          final snapshot = AcpNativePreviewSnapshot(
+            lines: [
+              for (var index = 0; index < count; index++)
+                AcpNativePreviewLine(
+                  kind: AcpNativePreviewKind.agent,
+                  text:
+                      'Reply $index with enough text to wrap over two lines in the narrower card.',
+                ),
+            ],
+            progressFraction: .4,
+          );
+          await tester.pumpWidget(
+            MaterialApp(
+              home: MediaQuery(
+                data: MediaQueryData(textScaler: TextScaler.linear(scale)),
+                child: Scaffold(
+                  body: Align(
+                    child: SizedBox(
+                      width: 280,
+                      child: ConnectionPreviewStack(
+                        compact: compact,
+                        entries: [
+                          ConnectionPreviewStackEntry(
+                            title: 'Agent',
+                            body: '',
+                            nativeAcpPreviewSnapshot: snapshot,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          );
+          final stack = find.byType(ConnectionPreviewStack);
+          final last = find.textContaining('Reply ${count - 1} ');
+          final bar = find.byType(LinearProgressIndicator);
+          expect(
+            tester.getBottomLeft(last).dy,
+            lessThan(tester.getTopLeft(bar).dy),
+          );
+          expect(
+            tester.getBottomLeft(bar).dy,
+            lessThan(tester.getBottomLeft(stack).dy),
+          );
+          expect(tester.takeException(), isNull);
+          return tester.getSize(stack).height;
+        }
+
+        expect(await measure(1), 72);
+        expect(await measure(3), inExclusiveRange(72, 198));
+        expect(await measure(6, compact: true, scale: 1.65), 96);
+        expect(await measure(6, scale: 1.65), 198);
+      },
+    );
+
     testWidgets('renders role-aware live native content and progress', (
       tester,
     ) async {
@@ -637,6 +743,44 @@ void registerWidgetConnectionPreviewSnippetTests() {
         expect(tester.getSize(find.byType(ConnectionPreviewStack)).height, 198);
         expect(previewText.softWrap, isFalse);
         expect(previewText.overflow, TextOverflow.clip);
+      },
+    );
+
+    testWidgets(
+      'a large text preview shows the last full line including the prompt',
+      (tester) async {
+        final preview = '${previewLines(12)}\nready>';
+        await tester.pumpWidget(
+          MaterialApp(
+            home: MediaQuery(
+              data: const MediaQueryData(textScaler: TextScaler.linear(2)),
+              child: Scaffold(
+                body: ConnectionPreviewStack(
+                  entries: [
+                    ConnectionPreviewStackEntry(
+                      title: 'Connection #1',
+                      body: preview,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+        final text = find.textContaining('ready>');
+        final label = tester.widget<Text>(text);
+        expect(label.data, endsWith('ready>'));
+        expect(label.data!.split('\n').length, lessThan(13));
+        final bounds = tester.getRect(text);
+        final paragraph = tester.renderObject<RenderParagraph>(text);
+        final boxes = paragraph.getBoxesForSelection(
+          TextSelection(
+            baseOffset: label.data!.length - 1,
+            extentOffset: label.data!.length,
+          ),
+        );
+        expect(boxes.last.bottom, lessThanOrEqualTo(bounds.height + .5));
+        expect(tester.takeException(), isNull);
       },
     );
 

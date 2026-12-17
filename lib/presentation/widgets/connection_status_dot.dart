@@ -25,13 +25,12 @@ class ConnectionStatusDot extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
-    final isDark = theme.brightness == Brightness.dark;
 
     final (Color color, bool filled, String label) = isConnected
-        ? (colorScheme.primary, true, 'Connected')
+        ? (colorScheme.onPrimaryContainer, true, 'Connected')
         : isConnecting
-        ? (colorScheme.tertiary, false, 'Connecting')
-        : (colorScheme.onSurface.withAlpha(70), false, 'Not connected');
+        ? (colorScheme.onTertiaryContainer, false, 'Connecting')
+        : (colorScheme.onSurfaceVariant, false, 'Not connected');
 
     return Tooltip(
       message: label,
@@ -42,9 +41,6 @@ class ConnectionStatusDot extends StatelessWidget {
           shape: BoxShape.circle,
           color: filled ? color : Colors.transparent,
           border: filled ? null : Border.all(color: color, width: 1.5),
-          boxShadow: filled && isDark
-              ? [BoxShadow(color: color.withAlpha(100), blurRadius: 6)]
-              : null,
         ),
       ),
     );

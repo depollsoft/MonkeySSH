@@ -92,24 +92,14 @@ class _AgentUsageResetRowState extends State<AgentUsageResetRow> {
                 spacing: 8,
                 children: [
                   if (direct)
-                    FilledButton.icon(
+                    OutlinedButton.icon(
                       onPressed: onRedeem == null
                           ? null
                           : () => reviewUsageReset(context, reset, onRedeem),
-                      style: FilledButton.styleFrom(
+                      style: OutlinedButton.styleFrom(
                         minimumSize: const Size(0, 48),
-                        padding: const EdgeInsets.symmetric(horizontal: 14),
-                        backgroundColor: highlighted
-                            ? null
-                            : theme.colorScheme.surface,
-                        foregroundColor: highlighted
-                            ? null
-                            : theme.colorScheme.onSurface,
-                        side: highlighted
-                            ? null
-                            : BorderSide(
-                                color: theme.colorScheme.outlineVariant,
-                              ),
+                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                        foregroundColor: theme.colorScheme.onSurface,
                       ),
                       icon: busy
                           ? const SizedBox.square(
@@ -136,10 +126,17 @@ class _AgentUsageResetRowState extends State<AgentUsageResetRow> {
                       ),
                     ),
                   if (!expanded && !busy)
-                    IconButton(
-                      tooltip: 'Dismiss reset offer',
-                      onPressed: () => setState(() => _dismissed = true),
-                      icon: const Icon(Icons.close_rounded, size: 18),
+                    Tooltip(
+                      message: 'Dismiss reset offer',
+                      child: TextButton(
+                        style: TextButton.styleFrom(
+                          minimumSize: const Size(48, 48),
+                          padding: const EdgeInsets.symmetric(horizontal: 6),
+                          foregroundColor: theme.colorScheme.onSurfaceVariant,
+                        ),
+                        onPressed: () => setState(() => _dismissed = true),
+                        child: const Text('Later'),
+                      ),
                     ),
                 ],
               ),

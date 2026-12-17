@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
 import '../../domain/services/monkeymux_service.dart';
+import 'adaptive_button_row.dart';
 import 'agent_tool_icon.dart';
 
 /// Lets the user recognize a stopped workspace before restarting any agents.
@@ -10,11 +11,15 @@ class MonkeyMuxRecoveryDialog extends StatefulWidget {
   const MonkeyMuxRecoveryDialog({
     required this.sessionName,
     required this.offer,
+    this.hostLabel,
     super.key,
   });
 
   /// Name of the stopped MonkeyMux session.
   final String sessionName;
+
+  /// Host that will reopen the windows.
+  final String? hostLabel;
 
   /// The snapshot this decision will apply to.
   final MonkeyMuxRecoveryOffer offer;
@@ -49,75 +54,138 @@ class _MonkeyMuxRecoveryDialogState extends State<MonkeyMuxRecoveryDialog> {
     final count = offer.windows == 1 ? '1 window' : '${offer.windows} windows';
     final canExpand = offer.windows > _previewLimit;
     final agents = switch (offer.agents) {
-      0 => 'Programs and scrollback won’t return.',
-      1 => 'MonkeyMux will try to resume 1 CLI agent. Other programs and scrollback won’t return.',
-      final n =>
-        'MonkeyMux will try to resume $n CLI agents. Other programs and scrollback won’t return.',
+      0 => '',
+      1 => ' MonkeyMux will try to resume 1 CLI agent.',
+      final n => ' MonkeyMux will try to resume $n CLI agents.',
     };
-    return AlertDialog(
-      scrollable: true,
-      insetPadding: const EdgeInsets.all(20),
-      title: Text(
-        'Restore $count?',
-        style: FluttyTheme.displayMono(color: colors.onSurface),
-      ),
-      contentPadding: const EdgeInsets.fromLTRB(24, 8, 24, 20),
-      content: SizedBox(
-        width: 360,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Text(
-              'MonkeyMux workspace “${widget.sessionName}” ended.',
-              style: muted,
-            ),
-            const SizedBox(height: 16),
-            const Divider(height: 1),
-            const SizedBox(height: 8),
-            for (final window in _visibleWindows)
-              _SavedWindowRow(window: window, compact: canExpand && !_expanded),
-            if (canExpand)
-              Semantics(
-                expanded: _expanded,
-                child: TextButton.icon(
-                  style: TextButton.styleFrom(
-                    alignment: Alignment.centerLeft,
-                    foregroundColor: colors.onSurface,
-                    padding: EdgeInsets.zero,
-                    minimumSize: const Size(48, 48),
+    final compact = MediaQuery.sizeOf(context).width < 600;
+    final content = Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Flexible(
+          fit: compact ? FlexFit.tight : FlexFit.loose,
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(24, 24, 24, 12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Align(
+                  alignment: AlignmentDirectional.centerStart,
+                  child: Icon(
+                    Icons.restore_rounded,
+                    size: 32,
+                    color: colors.onPrimaryContainer,
                   ),
-                  icon: Icon(
-                    _expanded ? Icons.expand_less : Icons.expand_more,
-                    size: 20,
-                  ),
-                  label: Text(_expanded ? 'Show fewer' : 'Show all $count'),
-                  onPressed: () => setState(() => _expanded = !_expanded),
                 ),
-              )
-            else
-              const SizedBox(height: 8),
-            const Divider(height: 1),
-            const SizedBox(height: 16),
-            Text(
-              'Windows reopen in their last directories. $agents',
-              style: muted,
+                const SizedBox(height: 20),
+                Semantics(
+                  namesRoute: true,
+                  header: true,
+                  child: Text(
+                    'Restore $count?',
+                    style: FluttyTheme.displayMono(
+                      fontSize: 22,
+                      color: colors.onSurface,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  widget.hostLabel == null
+                      ? 'MonkeyMux workspace “${widget.sessionName}” ended.'
+                      : 'MonkeyMux workspace “${widget.sessionName}” on ${widget.hostLabel} ended.',
+                  style: muted,
+                ),
+                const SizedBox(height: 18),
+                const Divider(height: 1),
+                if (canExpand)
+                  Semantics(
+                    expanded: _expanded,
+                    child: TextButton.icon(
+                      style: TextButton.styleFrom(
+                        alignment: Alignment.centerLeft,
+                        foregroundColor: colors.onSurface,
+                        padding: EdgeInsets.zero,
+                        minimumSize: const Size(48, 48),
+                      ),
+                      icon: Icon(
+                        _expanded ? Icons.expand_less : Icons.expand_more,
+                        size: 20,
+                      ),
+                      label: Text(_expanded ? 'Show fewer' : 'Show all $count'),
+                      onPressed: () => setState(() => _expanded = !_expanded),
+                    ),
+                  ),
+                for (final window in _visibleWindows)
+                  _SavedWindowRow(
+                    window: window,
+                    compact: canExpand && !_expanded,
+                  ),
+                const Divider(height: 1),
+                const SizedBox(height: 16),
+                Text(
+                  'Windows reopen in their last directories.$agents',
+                  style: muted,
+                ),
+                const SizedBox(height: 12),
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Icon(
+                      Icons.warning_amber_rounded,
+                      color: colors.onTertiaryContainer,
+                      size: 20,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        offer.agents == 0
+                            ? 'Programs and scrollback won’t return.'
+                            : 'Other programs and scrollback won’t return.',
+                        style: theme.textTheme.bodyMedium?.copyWith(
+                          color: colors.onSurface,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
             ),
-          ],
+          ),
         ),
-      ),
-      actionsOverflowButtonSpacing: 8,
-      actions: [
-        TextButton(
-          style: TextButton.styleFrom(foregroundColor: colors.onSurface),
-          onPressed: () => Navigator.pop(context, false),
-          child: const Text('Start fresh'),
-        ),
-        FilledButton(
-          onPressed: () => Navigator.pop(context, true),
-          child: const Text('Restore'),
+        if (compact) Divider(height: 1, color: colors.outlineVariant),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
+          child: AdaptiveButtonRow(
+            children: [
+              OutlinedButton(
+                onPressed: () => Navigator.pop(context, false),
+                child: const Text('Start fresh'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(context, true),
+                child: const Text('Restore'),
+              ),
+            ],
+          ),
         ),
       ],
+    );
+    if (compact) {
+      return Dialog.fullscreen(
+        backgroundColor: theme.scaffoldBackgroundColor,
+        child: SafeArea(child: content),
+      );
+    }
+    return Dialog(
+      insetPadding: const EdgeInsets.all(16),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 480),
+        child: content,
+      ),
     );
   }
 }
@@ -134,7 +202,7 @@ class _SavedWindowRow extends StatelessWidget {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 8),
+      padding: const EdgeInsets.symmetric(vertical: 13),
       child: Row(
         children: [
           AgentToolIcon(
@@ -162,7 +230,7 @@ class _SavedWindowRow extends StatelessWidget {
               child: Text(
                 'Last active',
                 style: theme.textTheme.labelMedium?.copyWith(
-                  color: colors.onSurfaceVariant,
+                  color: colors.onPrimaryContainer,
                 ),
               ),
             ),

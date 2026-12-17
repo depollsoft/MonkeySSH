@@ -555,7 +555,9 @@ void main() {
             await tester.pump(const Duration(milliseconds: 300));
             await tester.tap(find.text('Export Encrypted File (Pro)'));
           } else {
-            await tester.tap(findTooltip('Export encrypted'));
+            await tester.tap(findTooltip('Key actions'));
+            await tester.pumpAndSettle();
+            await tester.tap(find.text('Export encrypted'));
           }
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 300));
@@ -691,6 +693,60 @@ void main() {
       addTearDown(tester.view.reset);
     }
 
+    for (final (size, scale) in [
+      (const Size(640, 320), 1.0),
+      (const Size(844, 390), 2.0),
+      (const Size(1024, 768), 2.0),
+      (const Size(320, 568), 1.5),
+      (const Size(390, 844), 2.0),
+    ]) {
+      testWidgets('Home fits $size with text scale $scale', (tester) async {
+        final db = AppDatabase.forTesting(NativeDatabase.memory());
+        addTearDown(db.close);
+        useViewSize(tester, size);
+        await tester.pumpWidget(
+          buildMobileHomeScreen(
+            db: db,
+            size: size,
+            mediaQueryData: MediaQueryData(
+              textScaler: TextScaler.linear(scale),
+            ),
+            overrides: [
+              activeSessionsProvider.overrideWith(
+                _TestActiveSessionsNotifier.new,
+              ),
+              allHostsProvider.overrideWith(
+                (ref) => Stream.value([
+                  _buildHost(
+                    id: 1,
+                    label: 'production-build-runner',
+                    sortOrder: 0,
+                  ),
+                ]),
+              ),
+            ],
+            child: MaterialApp(
+              theme: FluttyTheme.dark,
+              home: const HomeScreen(),
+            ),
+          ),
+        );
+        await tester.pump();
+        expect(tester.takeException(), isNull);
+        if (size.width >= 600) {
+          final settings = find.text('Settings');
+          await tester.ensureVisible(settings);
+          await tester.pump();
+          expect(settings.hitTestable(), findsOneWidget);
+          expect(
+            tester.getRect(settings).bottom,
+            lessThanOrEqualTo(size.height),
+          );
+        }
+        expect(tester.takeException(), isNull);
+      });
+    }
+
     testWidgets('keeps rows clear of a side status bar strip', (tester) async {
       final db = AppDatabase.forTesting(NativeDatabase.memory());
       addTearDown(db.close);
@@ -719,7 +775,7 @@ void main() {
       await tester.pump();
 
       expect(
-        tester.getRect(findTooltip('Reorder')).right,
+        tester.getRect(findTooltip('Host actions')).right,
         lessThanOrEqualTo(466 - 84),
       );
       expect(
@@ -2382,7 +2438,7 @@ void main() {
     await tester.pump();
     await tester.pumpAndSettle();
 
-    expect(find.text('wrong-session · 1 windows'), findsOneWidget);
+    expect(find.text('wrong-session · 1 window'), findsOneWidget);
 
     hostsController.add([
       _buildHost(
@@ -2396,8 +2452,8 @@ void main() {
     await tester.pump();
     await tester.pumpAndSettle();
 
-    expect(find.text('correct-session · 1 windows'), findsOneWidget);
-    expect(find.text('wrong-session · 1 windows'), findsNothing);
+    expect(find.text('correct-session · 1 window'), findsOneWidget);
+    expect(find.text('wrong-session · 1 window'), findsNothing);
   });
 
   for (final backend in [RemoteMuxBackend.tmux, RemoteMuxBackend.monkeyMux]) {
@@ -2469,7 +2525,7 @@ void main() {
       await tester.pump(const Duration(seconds: 10));
       await tester.pumpAndSettle();
       expect(queries, 2);
-      expect(find.text('work · 1 windows'), findsOneWidget);
+      expect(find.text('work · 1 window'), findsOneWidget);
       await tester.pumpWidget(const SizedBox.shrink());
     });
 
@@ -2527,7 +2583,7 @@ void main() {
           ),
         );
         await tester.pumpAndSettle();
-        expect(find.text('shell · 1 windows'), findsOneWidget);
+        expect(find.text('shell · 1 window'), findsOneWidget);
         expect(queries, 1);
         expect(settings.preferenceReads, 0);
         expect(settings.presetSubscriptions, 1);
@@ -2553,7 +2609,7 @@ void main() {
         );
         await presets.setPresetForHost(1, preset);
         await tester.pumpAndSettle();
-        expect(find.text('saved-session · 1 windows'), findsOneWidget);
+        expect(find.text('saved-session · 1 window'), findsOneWidget);
         expect(queries, 2);
         if (backend == RemoteMuxBackend.monkeyMux) {
           verify(() => monkeyMux.listWindows(session, 'saved-session'))
@@ -2576,7 +2632,7 @@ void main() {
         expect(settings.presetSubscriptions, 1);
         await presets.deletePresetForHost(1);
         await tester.pumpAndSettle();
-        expect(find.text('shell · 1 windows'), findsOneWidget);
+        expect(find.text('shell · 1 window'), findsOneWidget);
         expect(queries, 3);
         await tester.pumpWidget(const SizedBox.shrink());
         // Cancelling the real settings stream schedules Drift's zero-duration
@@ -2800,6 +2856,12 @@ void main() {
         await tester.tap(find.text('Connections').first);
         await tester.pump();
         await tester.pumpAndSettle();
+        // A sole connection exposes the switcher on arrival. Users can
+        // still collapse and reopen it without changing the active window.
+        expect(find.text('target'), findsOneWidget);
+        await tester.tap(find.text('$sessionName · 2 windows'));
+        await tester.pump();
+        expect(find.text('target'), findsNothing);
         await tester.tap(find.text('$sessionName · 2 windows'));
         await tester.pump();
 
@@ -2930,8 +2992,7 @@ void main() {
       await tester.tap(find.text('Connections').first);
       await tester.pump();
       await tester.pumpAndSettle();
-      await tester.tap(find.textContaining('$sessionName · 1 '));
-      await tester.pump();
+      expect(find.text('$sessionName · 1 window'), findsOneWidget);
 
       final row = find
           .ancestor(of: find.text('target'), matching: find.byType(InkWell))
@@ -3061,10 +3122,9 @@ void main() {
         await tester.pump();
         await tester.pump();
         verify(() => tmuxService.listWindows(session, 'new-session')).called(1);
-        expect(find.text('new-session · 1 windows'), findsOneWidget);
-        expect(find.text('old-session · 1 windows'), findsNothing);
-        await tester.tap(find.text('new-session · 1 windows'));
-        await tester.pump();
+        expect(find.text('new-session · 1 window'), findsOneWidget);
+        expect(find.text('old-session · 1 window'), findsNothing);
+        expect(find.text('new-session · 1 window'), findsOneWidget);
         expect(find.text('current-window'), findsOneWidget);
         expect(find.text('stale-window'), findsNothing);
         expect(tester.takeException(), isNull);
@@ -3164,8 +3224,6 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('$sessionName · 2 windows'), findsOneWidget);
-      await tester.tap(find.text('$sessionName · 2 windows'));
-      await tester.pump();
       expect(find.text('Native task'), findsOneWidget);
       final nativeIndicator = find.byKey(
         ValueKey('connection-native-acp-indicator-${fakeAcpKey().value}'),
@@ -3278,8 +3336,7 @@ void main() {
       await tester.pump();
       await tester.pumpAndSettle();
 
-      await tester.tap(find.text('$sessionName · 2 windows'));
-      await tester.pump();
+      expect(find.text('$sessionName · 2 windows'), findsOneWidget);
 
       final badgeFinder = find.byKey(
         ValueKey(
@@ -3435,7 +3492,7 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 100));
 
-      expect(find.text('correct-session · 1 windows'), findsOneWidget);
+      expect(find.text('correct-session · 1 window'), findsOneWidget);
       verifyNever(() => tmuxService.currentSessionName(session));
       verify(() => tmuxService.listWindows(session, 'correct-session'))
           .called(1);
@@ -3503,9 +3560,7 @@ void main() {
     await tester.pump();
     await tester.pumpAndSettle();
 
-    expect(find.text('work · 1 windows'), findsOneWidget);
-    await tester.tap(find.text('work · 1 windows'));
-    await tester.pump();
+    expect(find.text('work · 1 window'), findsOneWidget);
     await tester.pumpAndSettle();
     expect(find.text('old-server'), findsOneWidget);
 
@@ -3641,21 +3696,20 @@ void main() {
       await tester.pump();
       await tester.pumpAndSettle();
 
-      expect(find.text('work · 1 windows'), findsOneWidget);
+      expect(find.text('work · 1 window'), findsOneWidget);
 
       await cliLaunchPreferencesService.setPreferencesForHost(
         host.id,
         const HostCliLaunchPreferences(startInYoloMode: true),
       );
 
-      await tester.tap(find.text('work · 1 windows'));
-      await tester.pump();
+      expect(find.text('work · 1 window'), findsOneWidget);
       await tester.pumpAndSettle();
       await tester.tap(find.text('AI Sessions'));
       await tester.pump();
       await tester.pumpAndSettle();
       expect(find.text('Claude Code'), findsNothing);
-      await tester.drag(find.text('work · 1 windows'), const Offset(0, -120));
+      await tester.drag(find.text('work · 1 window'), const Offset(0, -120));
       await tester.pump();
       await tester.tap(find.text('Codex'));
       await tester.pump();
@@ -3802,13 +3856,12 @@ void main() {
     await tester.pump();
     await tester.pumpAndSettle();
 
-    await tester.tap(find.text('work · 1 windows'));
-    await tester.pump();
+    expect(find.text('work · 1 window'), findsOneWidget);
     await tester.pumpAndSettle();
     await tester.tap(find.text('AI Sessions'));
     await tester.pump();
     await tester.pumpAndSettle();
-    await tester.drag(find.text('work · 1 windows'), const Offset(0, -120));
+    await tester.drag(find.text('work · 1 window'), const Offset(0, -120));
     await tester.pump();
     await tester.tap(find.text('Codex'));
     await tester.pump();
@@ -3941,7 +3994,7 @@ void main() {
 
       await tester.tap(find.text('Connections').first);
       await tester.pumpAndSettle();
-      await tester.tap(find.text('work · 1 windows'));
+      expect(find.text('work · 1 window'), findsOneWidget);
       await tester.pumpAndSettle();
 
       verifyNever(() => tmuxService.detectInstalledAgentTools(session));
@@ -4097,7 +4150,7 @@ void main() {
 
       await tester.tap(find.text('Connections').first);
       await tester.pumpAndSettle();
-      await tester.tap(find.text('work · 1 windows'));
+      expect(find.text('work · 1 window'), findsOneWidget);
       await tester.pumpAndSettle();
       await tester.tap(find.text('AI Sessions'));
       await tester.pumpAndSettle();
@@ -4217,7 +4270,7 @@ void main() {
         matching: find.byType(ConnectionPreviewStack),
       );
       final beforeA = tester.widget<ConnectionPreviewStack>(previewA);
-      final list = find.ancestor(of: previewA, matching: find.byType(ListView));
+      final list = find.byKey(const PageStorageKey('home-connections'));
       final beforeList = tab == HomeScreenTab.connections
           ? tester.widget(list)
           : null;

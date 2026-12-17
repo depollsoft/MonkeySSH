@@ -16,7 +16,9 @@ extension _SftpScreenBatchActions on _SftpScreenState {
   bool get _batchRunning => _batchProgress != null;
 
   /// Entries after hidden-file, filter and sort settings.
-  List<SftpName> get _visibleFiles {
+  List<SftpName> get _visibleFiles => _filesForFilter(_filterQuery);
+
+  List<SftpName> _filesForFilter(String filter) {
     final alwaysShow = _highlightedDirectoryPath == _currentPath
         ? _highlightedFileName
         : null;
@@ -24,20 +26,20 @@ extension _SftpScreenBatchActions on _SftpScreenState {
     if (cache != null &&
         identical(cache.files, _files) &&
         cache.settings == _viewSettings &&
-        cache.filter == _filterQuery &&
+        cache.filter == filter &&
         cache.alwaysShow == alwaysShow) {
       return cache.visible;
     }
     final visible = applySftpBrowserView(
       _files,
       _viewSettings,
-      filter: _filterQuery,
+      filter: filter,
       alwaysShow: alwaysShow,
     );
     _visibleFilesCache = (
       files: _files,
       settings: _viewSettings,
-      filter: _filterQuery,
+      filter: filter,
       alwaysShow: alwaysShow,
       visible: visible,
     );

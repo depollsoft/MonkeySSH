@@ -4,6 +4,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:dartssh2/dartssh2.dart';
+import 'package:drift/native.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -14,6 +15,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/app/router.dart';
 import 'package:monkeyssh/app/theme.dart';
+import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/data/repositories/host_repository.dart';
 import 'package:monkeyssh/domain/models/acp_active_model.dart';
 import 'package:monkeyssh/domain/models/acp_attachment.dart';
@@ -229,6 +231,7 @@ Widget _wrap(
   VoidCallback? onExitEmbedded,
   VoidCallback? onEmbeddedSetupRemoved,
   AcpChatActionsController? chatActions,
+  VoidCallback? onBlockedBack,
   bool hostsActivityInBottomBar = false,
   SftpClient? sftpClient,
   SshService? sshService,
@@ -281,6 +284,15 @@ Widget _wrap(
   // An embedded chat leaves the keyboard to the terminal screen, whose
   // Scaffold shrinks the chat above it.
   if (embedded && keyboardInset != null) chat = Scaffold(body: chat);
+  if (onBlockedBack != null) {
+    chat = PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) onBlockedBack();
+      },
+      child: chat,
+    );
+  }
 
   Widget media(EdgeInsets viewInsets) => MediaQuery(
     data: MediaQueryData(
@@ -1558,6 +1570,60 @@ void main() {
     }
   });
 
+  testWidgets('keeps the preview and retained history steady across retries', (
+    tester,
+  ) async {
+    final session = fakeAcpSession(status: AcpConnectionStatus.initializing)
+        .copyWith(restoringSession: true);
+    final manager = FakeAcpSessionManager(sessions: [session]);
+    addTearDown(manager.dispose);
+    final previews = <String>[];
+    await tester.pumpWidget(
+      _wrap(
+        manager,
+        embedded: true,
+        connectOnMount: false,
+        onNativePreviewChanged: (_, preview) {
+          if (preview != null) previews.add(preview.lines.first.text);
+        },
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    Future<void> show(AcpSessionState next) async {
+      manager.emit(AcpSessionManagerState(sessions: [next]));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+    }
+
+    final starting = find.byKey(const ValueKey('native-agent-starting'));
+    final loader = tester.element(starting);
+    await show(session.copyWith(status: AcpConnectionStatus.reconnecting));
+    await show(session);
+    expect(tester.element(starting), same(loader));
+    expect(previews, ['resuming']);
+
+    // An in-place restore can already have a transcript. A transport retry
+    // shouldn't add and remove a row under the last reply.
+    final retained = session.copyWith(
+      status: AcpConnectionStatus.connecting,
+      timeline: fakeAcpTimeline('Last reply'),
+    );
+    await show(retained);
+    final reply = find.text('Last reply', findRichText: true);
+    final bounds = tester.getRect(reply);
+    final retry = retained.copyWith(status: AcpConnectionStatus.reconnecting);
+    await show(retry);
+    expect(find.text('resuming Copilot CLI'), findsOneWidget);
+    expect(find.text('Reconnecting to the agent…'), findsNothing);
+    expect(tester.getRect(reply), bounds);
+
+    // If setup completes offline, the ongoing outage is now actionable.
+    await show(retry.copyWith(restoringSession: false));
+    expect(find.text('reattaching session'), findsOneWidget);
+    expect(find.text('Reconnecting to the agent…'), findsOneWidget);
+  });
+
   group('a new session still being set up', () {
     final setupKey = fakeAcpKey(acpSessionId: '');
     final namedKey = fakeAcpKey(acpSessionId: 'session-9');
@@ -1572,6 +1638,51 @@ void main() {
     Finder composerField() => find.descendant(
       of: find.byType(AcpComposer),
       matching: find.byType(EditableText),
+    );
+
+    testWidgets(
+      'publishes the same native preview again when setup names the chat',
+      (tester) async {
+        final manager = FakeAcpSessionManager(
+          sessions: [
+            fakeAcpSession(
+              key: setupKey,
+              timeline: fakeAcpTimeline('Same reply'),
+            ),
+          ],
+        );
+        addTearDown(manager.dispose);
+        final keys = <AcpSessionKey>[];
+        await tester.pumpWidget(
+          _wrap(
+            manager,
+            routeKey: setupKey,
+            embedded: true,
+            connectOnMount: false,
+            onNativePreviewChanged: (key, preview) {
+              if (preview?.lines.any((line) => line.text == 'Same reply') ??
+                  false) {
+                keys.add(key);
+              }
+            },
+          ),
+        );
+        await pumpSetup(tester);
+        expect(keys, [setupKey]);
+        manager.emit(
+          AcpSessionManagerState(
+            sessions: [
+              fakeAcpSession(
+                key: namedKey,
+                timeline: fakeAcpTimeline('Same reply'),
+              ),
+            ],
+            selectedKey: namedKey.value,
+          ),
+        );
+        await pumpSetup(tester);
+        expect(keys, [setupKey, namedKey]);
+      },
     );
 
     testWidgets('queues a prompt and keeps the composer when setup names '
@@ -2293,6 +2404,57 @@ void main() {
     await tester.tap(find.text('YOLO').last);
     await tester.pumpAndSettle();
     expect(manager.autoApprovePermissionSets, [true]);
+  });
+
+  testWidgets('empty native chat has a preview before a quick trip back', (
+    tester,
+  ) async {
+    final manager = FakeAcpSessionManager(sessions: [fakeAcpSession()]);
+    addTearDown(manager.dispose);
+    final snapshots = <AcpNativePreviewSnapshot?>[];
+    await tester.pumpWidget(
+      _wrap(
+        manager,
+        embedded: true,
+        connectOnMount: false,
+        onNativePreviewChanged: (_, snapshot) => snapshots.add(snapshot),
+      ),
+    );
+    await tester.pump();
+    expect(snapshots, hasLength(1));
+    expect(snapshots.single!.lines.single.kind, AcpNativePreviewKind.status);
+    expect(snapshots.single!.lines.single.text, 'No messages yet');
+    manager.emit(
+      AcpSessionManagerState(
+        sessions: [fakeAcpSession(timeline: fakeAcpTimeline('First reply'))],
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(snapshots.last!.lines.last.text, 'First reply');
+    expect(snapshots.last!.lines.length, 1);
+  });
+
+  testWidgets('a working agent with no transcript names its activity', (
+    tester,
+  ) async {
+    final manager = FakeAcpSessionManager(
+      sessions: [fakeAcpSession(promptStatus: AcpPromptStatus.streaming)],
+    );
+    addTearDown(manager.dispose);
+    final snapshots = <AcpNativePreviewSnapshot?>[];
+    await tester.pumpWidget(
+      _wrap(
+        manager,
+        embedded: true,
+        connectOnMount: false,
+        onNativePreviewChanged: (_, snapshot) => snapshots.add(snapshot),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(snapshots.last!.indeterminate, isTrue);
+    expect(snapshots.last!.lines.single.text, 'working');
   });
 
   testWidgets('publishes a throttled native connection preview', (
@@ -3097,6 +3259,39 @@ void main() {
       },
     );
   }
+
+  testWidgets('Copilot offers Fusion once when Auto is repeated', (
+    tester,
+  ) async {
+    final manager = FakeAcpSessionManager(
+      sessions: [
+        fakeAcpSession(
+          configOptions: const [
+            AcpSelectConfigOption(
+              id: 'model',
+              name: 'Model',
+              category: 'model',
+              currentValue: 'sonnet',
+              options: [
+                AcpConfigValue(value: 'auto', name: 'Auto'),
+                AcpConfigValue(value: 'auto', name: 'Copilot Fusion'),
+                AcpConfigValue(value: 'sonnet', name: 'Sonnet'),
+              ],
+            ),
+          ],
+        ),
+      ],
+    );
+    await tester.pumpWidget(_wrap(manager));
+    await tester.pumpAndSettle();
+    await _openComposer(tester);
+    await tester.tap(findTooltip('Change model'));
+    await tester.pumpAndSettle();
+    expect(find.text('Copilot Fusion'), findsOneWidget);
+    await tester.tap(find.text('Copilot Fusion'));
+    await tester.pumpAndSettle();
+    expect(manager.configOptionSets, [('model', 'auto')]);
+  });
 
   testWidgets('Copilot Fusion tier is set with the model command', (
     tester,
@@ -4400,6 +4595,90 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(seconds: 1));
   });
+
+  for (final embedded in [false, true]) {
+    testWidgets(
+      'Back dismisses permission More before chat search (embedded=$embedded)',
+      (tester) async {
+        tester.view
+          ..physicalSize = const Size(430, 920)
+          ..devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+        final manager = FakeAcpSessionManager(
+          sessions: [
+            fakeAcpSession(
+              timeline: fakeAcpTimeline('First reply'),
+              pendingPermissions: [
+                AcpPendingPermission(
+                  requestKey: 'req-1',
+                  sessionId: 'session-1',
+                  toolCallId: 'tool-1',
+                  options: const [
+                    AcpPermissionOption(
+                      id: 'once',
+                      name: 'Allow once',
+                      kind: AcpPermissionOptionKind.allowOnce,
+                    ),
+                    AcpPermissionOption(
+                      id: 'always',
+                      name: 'Always allow',
+                      kind: AcpPermissionOptionKind.allowAlways,
+                    ),
+                  ],
+                  requestedAt: DateTime(2026),
+                ),
+              ],
+            ),
+          ],
+        );
+        addTearDown(manager.dispose);
+        var terminalBacks = 0;
+        final actions = AcpChatActionsController(parentHandlesBack: embedded);
+        addTearDown(actions.dispose);
+        await tester.pumpWidget(
+          _wrap(
+            manager,
+            connectOnMount: false,
+            embedded: embedded,
+            chatActions: actions,
+            onBlockedBack: embedded
+                ? () {
+                    if (!actions.dismissOverlay()) terminalBacks++;
+                  }
+                : null,
+          ),
+        );
+        await tester.pumpAndSettle();
+        if (embedded) {
+          actions.openSearch();
+        } else {
+          await tester.tap(findTooltip('Search chat'));
+        }
+        await tester.pumpAndSettle();
+        final search = find.byType(AcpTranscriptSearchBar);
+        expect(search, findsOneWidget);
+        await tester.tap(find.text('More'));
+        await tester.pumpAndSettle();
+        expect(find.text('Always allow'), findsOneWidget);
+        await tester.binding.handlePopRoute();
+        await tester.pumpAndSettle();
+        expect(find.text('Always allow'), findsNothing);
+        expect(search, findsOneWidget);
+        await tester.binding.handlePopRoute();
+        await tester.pumpAndSettle();
+        expect(search, findsNothing);
+        expect(find.text('More'), findsOneWidget);
+        expect(manager.permissionResponses, isEmpty);
+        expect(terminalBacks, 0);
+        if (embedded) {
+          await tester.binding.handlePopRoute();
+          await tester.pumpAndSettle();
+          expect(terminalBacks, 1);
+        }
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.android),
+    );
+  }
 
   testWidgets('surfaces a pending permission and resolves with the exact '
       'option id', (tester) async {
@@ -6308,6 +6587,123 @@ void main() {
         );
       },
     );
+
+    testWidgets(
+      'keeps the starting view steady without flashing the reattach banner '
+      'when an empty existing session reconnects before history loads',
+      (tester) async {
+        final key = fakeAcpKey(providerId: 'builtin:codex');
+        final initializing = fakeAcpSession(
+          key: key,
+          providerLabel: 'Codex',
+          status: AcpConnectionStatus.initializing,
+        );
+        final manager = FakeAcpSessionManager(sessions: [initializing]);
+        addTearDown(manager.dispose);
+
+        await tester.pumpWidget(
+          _wrap(manager, routeKey: key, embedded: true, connectOnMount: false),
+        );
+        await tester.pump();
+        await tester.pump();
+
+        expect(
+          find.byKey(const ValueKey<String>('native-agent-starting')),
+          findsOneWidget,
+        );
+        expect(find.text('resuming Codex'), findsOneWidget);
+        expect(find.text('Reattaching to remote session…'), findsOneWidget);
+        expect(find.text('reattaching session'), findsNothing);
+        expect(find.text('Reconnecting to the agent…'), findsNothing);
+        expect(find.byType(AcpMessageThread), findsNothing);
+
+        // A transient transport reconnect before history loads must not tear
+        // down the centered starting view to flash the banner and an empty
+        // thread containing only the synthetic reconnecting status entry.
+        manager.emit(
+          AcpSessionManagerState(
+            sessions: [
+              initializing.copyWith(status: AcpConnectionStatus.reconnecting),
+            ],
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+
+        expect(
+          find.byKey(const ValueKey<String>('native-agent-starting')),
+          findsOneWidget,
+        );
+        expect(find.text('resuming Codex'), findsOneWidget);
+        expect(find.text('Reattaching to remote session…'), findsOneWidget);
+        expect(find.text('reattaching session'), findsNothing);
+        expect(find.text('Reconnecting to the agent…'), findsNothing);
+        expect(find.byType(AcpMessageThread), findsNothing);
+
+        // Returning to initializing while history is still loading keeps the
+        // exact same starting view without flickering.
+        manager.emit(AcpSessionManagerState(sessions: [initializing]));
+        await tester.pump();
+        await tester.pump();
+
+        expect(
+          find.byKey(const ValueKey<String>('native-agent-starting')),
+          findsOneWidget,
+        );
+        expect(find.text('resuming Codex'), findsOneWidget);
+        expect(find.text('reattaching session'), findsNothing);
+        expect(find.byType(AcpMessageThread), findsNothing);
+
+        // Once replayed history arrives, transition straight into the thread.
+        final loaded = initializing.copyWith(
+          status: AcpConnectionStatus.ready,
+          timeline: AcpTimeline(
+            entries: [
+              AcpMessageEntry(
+                order: 0,
+                role: AcpMessageRole.user,
+                content: const [AcpTextContent('Ship the fix')],
+              ),
+              AcpMessageEntry(
+                order: 1,
+                role: AcpMessageRole.agent,
+                content: const [AcpTextContent('Merged and verified.')],
+              ),
+            ],
+          ),
+        );
+        manager.emit(AcpSessionManagerState(sessions: [loaded]));
+        await tester.pump();
+        await tester.pump();
+
+        expect(
+          find.byKey(const ValueKey<String>('native-agent-starting')),
+          findsNothing,
+        );
+        expect(find.byType(AcpMessageThread), findsOneWidget);
+        expect(find.text('Merged and verified.'), findsOneWidget);
+
+        // A mid-session reconnect after history is loaded still keeps the
+        // transcript visible and surfaces the reattaching banner.
+        manager.emit(
+          AcpSessionManagerState(
+            sessions: [
+              loaded.copyWith(status: AcpConnectionStatus.reconnecting),
+            ],
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+
+        expect(
+          find.byKey(const ValueKey<String>('native-agent-starting')),
+          findsNothing,
+        );
+        expect(find.byType(AcpMessageThread), findsOneWidget);
+        expect(find.text('reattaching session'), findsOneWidget);
+        expect(find.text('Reconnecting to the agent…'), findsOneWidget);
+      },
+    );
   });
 
   testWidgets(
@@ -6826,6 +7222,10 @@ void main() {
           await tester.pump();
 
           final scrollViewRect = tester.getRect(find.byType(CustomScrollView));
+          double overlayHeight() => tester
+              .widget<AcpMessageThread>(find.byType(AcpMessageThread))
+              .bottomOverlayInset;
+          final initialHeight = overlayHeight();
           final activityRect = tester.getRect(
             find.byType(AcpOngoingActivityBar),
           );
@@ -6868,11 +7268,102 @@ void main() {
           await tester.pumpAndSettle();
 
           expect(tester.getRect(newest).bottom, greaterThan(activityRect.top));
-          final jumpRect = tester.getRect(findTooltip('Jump to latest'));
-          expect(jumpRect.bottom, lessThanOrEqualTo(activityRect.top));
+          final jump = findTooltip('Jump to latest');
+          expect(
+            overlayHeight(),
+            initialHeight,
+            reason: 'The floating arrow must not make the composer taller.',
+          );
+          expect(find.text('Jump to latest'), findsNothing);
+          expect(
+            find.descendant(
+              of: jump,
+              matching: find.byIcon(Icons.arrow_downward),
+            ),
+            findsOneWidget,
+          );
+          final jumpRect = tester.getRect(jump);
+          expect(jumpRect.size.shortestSide, greaterThanOrEqualTo(48));
+          expect(jumpRect.center.dx, greaterThan(composerRect.center.dx));
+          final surface = tester.getRect(
+            find.byKey(const ValueKey('acp-composer-surface')),
+          );
+          expect(jumpRect.right, closeTo(surface.right, .5));
+          expect(jumpRect.bottom, lessThan(activityRect.top));
+          await tester.tap(findTooltip('Jump to latest'));
+          await tester.pumpAndSettle();
+          expect(findTooltip('Jump to latest'), findsNothing);
+          expect(
+            tester.getRect(newest).bottom,
+            lessThanOrEqualTo(activityRect.top),
+          );
         },
       );
     }
+
+    testWidgets('messages paint through the gap below the floating composer', (
+      tester,
+    ) async {
+      const screen = Size(390, 800);
+      const capture = ValueKey('chat-capture');
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      final manager = FakeAcpSessionManager(
+        sessions: [longSessionWithActivity()],
+      );
+      addTearDown(manager.dispose);
+      tester.view
+        ..physicalSize = screen
+        ..devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+
+      await tester.pumpWidget(
+        RepaintBoundary(
+          key: capture,
+          child: _wrap(
+            manager,
+            mediaPadding: const EdgeInsets.only(bottom: 34),
+            overrides: [databaseProvider.overrideWithValue(db)],
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Check actual paint. A clipped transcript can have the same scroll
+      // extent and row positions as one visible through the safe area.
+      Future<Uint8List> bottomStrip() async {
+        final bytes = await tester.runAsync(() async {
+          final image = await captureImage(tester.element(find.byKey(capture)));
+          try {
+            final data = (await image.toByteData())!.buffer.asUint8List();
+            return data.sublist((image.height - 24) * image.width * 4);
+          } finally {
+            image.dispose();
+          }
+        });
+        return bytes!;
+      }
+
+      final viewport = find.byType(CustomScrollView);
+      await tester.drag(viewport, const Offset(0, 180));
+      await tester.pumpAndSettle();
+      final before = await bottomStrip();
+      final scroll = tester
+          .state<ScrollableState>(
+            find
+                .descendant(of: viewport, matching: find.byType(Scrollable))
+                .first,
+          )
+          .position;
+      scroll.jumpTo(scroll.pixels - 16);
+      await tester.pumpAndSettle();
+      expect(
+        listEquals(await bottomStrip(), before),
+        isFalse,
+        reason:
+            'Scrolling must change the visible transcript below the composer.',
+      );
+    });
 
     testWidgets(
       'expanding and collapsing the activity bar keeps the newest line anchored',
@@ -7021,6 +7512,21 @@ void main() {
         );
         await tester.pumpAndSettle();
         expect(find.text('Hidden tool output 24'), findsNothing);
+
+        // The exposed transcript next to the arrow is still interactive.
+        final jump = tester.getRect(findTooltip('Jump to latest'));
+        position.jumpTo(
+          position.pixels + tester.getCenter(hiddenTool).dy - jump.center.dy,
+        );
+        await tester.pump();
+        expect(tester.getCenter(hiddenTool).dx, lessThan(jump.left));
+        expect(tester.getCenter(hiddenTool).dy, closeTo(jump.center.dy, 1));
+        await tester.tap(hiddenTool);
+        await tester.pumpAndSettle();
+        expect(
+          find.text('Hidden tool output 24', findRichText: true),
+          findsWidgets,
+        );
       },
     );
 
@@ -7240,10 +7746,12 @@ void main() {
         bool hidden(Finder finder) =>
             tester.semantics.find(finder).flagsCollection.isHidden;
 
-        // Scroll up until the last card sits wholly behind the dock.
-        await tester.drag(
-          find.byType(CustomScrollView),
-          Offset(0, dockTop() + 40 - tester.getRect(card(24)).top),
+        // Scroll away from the tail, then place the last card behind the dock.
+        await tester.drag(find.byType(CustomScrollView), const Offset(0, 80));
+        await tester.pumpAndSettle();
+        final position = Scrollable.of(tester.element(card(24))).position;
+        position.jumpTo(
+          position.pixels + tester.getRect(card(24)).top - dockTop() - 16,
         );
         await tester.pumpAndSettle();
         expect(tester.getRect(card(24)).top, greaterThan(dockTop()));
@@ -7457,6 +7965,20 @@ void main() {
             platform: TargetPlatform.android,
           ),
           8,
+        );
+
+        // The Android tablet handle can sit higher than on a phone.
+        expect(
+          resolveFloatingChatBottomSafeInset(
+            const MediaQueryData(
+              size: Size(1200, 853),
+              padding: EdgeInsets.only(bottom: 24),
+              viewPadding: EdgeInsets.only(bottom: 24),
+              systemGestureInsets: EdgeInsets.fromLTRB(24, 0, 24, 32),
+            ),
+            platform: TargetPlatform.android,
+          ),
+          24,
         );
 
         // A short bottom inset with no back-gesture insets may be a compact

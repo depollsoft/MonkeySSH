@@ -78,7 +78,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.316"
+	monkeyMuxVersion                  = "0.1.317"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -14712,29 +14712,37 @@ func encodeTerminalInputForWin32InputMode(data []byte) []byte {
 	return []byte(win32InputModeEscapeKeyEvents)
 }
 
-// encodeBracketedPasteInputForWin32InputMode re-encodes every ESC in an
-// already-classified bracketed paste as a generic Unicode character event.
-// ConPTY otherwise consumes the CSI 200~/201~ framing (and can interpret escape
-// sequences inside the paste body) before the child sees it.
+// ConPTY can pass Win32 key reports through to a VT reader. If only the ESC
+// of CSI 200~ is a key report, Codex sees the literal trailing '~' and waits
+// for a literal CSI 201~ that never arrives. Encode the entire opener (which
+// the attach router reassembles) so the reader decodes reports through the
+// end of the paste. A split closer still works: its ESC is a character event
+// and the remaining bytes are ordinary text, just like escapes in the body.
 func encodeBracketedPasteInputForWin32InputMode(data []byte) []byte {
-	if !bytes.Contains(data, []byte{0x1b}) {
-		return data
-	}
 	var output bytes.Buffer
-	cursor := 0
-	for index := 0; index < len(data); index++ {
-		if data[index] != 0x1b {
-			continue
+	for {
+		index := bytes.IndexByte(data, '\x1b')
+		if index < 0 {
+			if output.Len() == 0 {
+				return data
+			}
+			output.Write(data)
+			return output.Bytes()
 		}
-		output.Write(data[cursor:index])
-		output.WriteString(win32InputModeEscapeCharacterEvent)
-		cursor = index + 1
+		output.Write(data[:index])
+		data = data[index:]
+		switch {
+		case bytes.HasPrefix(data, bracketedPasteStart7Bit):
+			writeWin32InputModeKeyEvents(&output, bracketedPasteStart7Bit)
+			data = data[len(bracketedPasteStart7Bit):]
+		case bytes.HasPrefix(data, bracketedPasteEnd7Bit):
+			writeWin32InputModeKeyEvents(&output, bracketedPasteEnd7Bit)
+			data = data[len(bracketedPasteEnd7Bit):]
+		default:
+			output.WriteString(win32InputModeEscapeCharacterEvent)
+			data = data[1:]
+		}
 	}
-	if cursor == 0 {
-		return data
-	}
-	output.Write(data[cursor:])
-	return output.Bytes()
 }
 
 // win32InputModeRequests are the DEC private mode 9001 (win32-input-mode)

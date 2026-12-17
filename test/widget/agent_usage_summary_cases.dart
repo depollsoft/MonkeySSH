@@ -197,14 +197,31 @@ void registerWidgetAgentUsageSummaryTests() {
         windows: [
           AgentUsageWindow(label: 'A', unlimited: true),
           AgentUsageWindow(label: 'B', unlimited: true),
-          AgentUsageWindow(label: 'C', unlimited: true),
-          AgentUsageWindow(label: 'D', unlimited: true),
         ],
       );
       await pump(tester, usage, expanded: false);
       expect(find.text('1 more usage detail · expand above'), findsOneWidget);
       await pump(tester, usage);
       expect(find.text('1 reset available'), findsOneWidget);
+    });
+
+    testWidgets('a limit reached outside the first window stays visible', (
+      tester,
+    ) async {
+      const usage = AgentUsage(
+        status: AgentUsageStatus.available,
+        windows: [
+          AgentUsageWindow(label: 'Weekly', usedPercent: 12),
+          AgentUsageWindow(label: 'Hourly', usedPercent: 100),
+        ],
+      );
+      await pump(tester, usage, expanded: false);
+      expect(
+        find.textContaining('Hourly · 0% remaining · Limit reached'),
+        findsOneWidget,
+      );
+      await pump(tester, usage);
+      expect(find.textContaining('Weekly · 88% remaining'), findsOneWidget);
     });
 
     testWidgets('past reset does not claim quota has been replenished', (
@@ -382,9 +399,11 @@ void registerWidgetAgentUsageSummaryTests() {
             home: Scaffold(body: AgentUsageSummary(usage: usage)),
           ),
         );
+        expect(find.text('Quota 1 · 80% remaining'), findsOneWidget);
+        expect(find.text('Quota 2 · 80% remaining'), findsNothing);
         expect(find.text('Quota 4 · 80% remaining'), findsNothing);
         expect(
-          find.text('2 more usage details · expand above'),
+          find.text('4 more usage details · expand above'),
           findsOneWidget,
         );
         await pump(tester, usage);
