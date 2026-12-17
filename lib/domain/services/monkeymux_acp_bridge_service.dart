@@ -656,10 +656,17 @@ String buildMonkeyMuxAcpExecutableProbeCommand(
       '$_acpExecutableProbeSeparator'
       r'%s\n" "$c" "$p"; fi;; esac; '
       'done; echo $acpExecutableProbeCompleteMarker';
-  final quotedInner = shellEscapePosixArg(inner);
-  return '$remoteProfileSourcingPrefix'
-      r'SH="${SHELL:-/bin/sh}"; "$SH" -ic '
-      '$quotedInner 2>/dev/null || true';
+  // Keep interactive environment overrides (e.g. CODEX_PATH) in scope.
+  // zsh needs login startup too, as in remoteInteractivePathPrefix.
+  final probe = shellEscapePosixArg(
+    r'printf "\n"; '
+    '$remoteFallbackPathPrefix$inner',
+  );
+  return '$remoteProfileEnvironmentPrefix'
+      r'SH="${SHELL:-/bin/sh}"; '
+      '__fl_probe=$probe; '
+      r'case "${SH##*/}" in zsh) "$SH" -lic "$__fl_probe";; '
+      r'*) "$SH" -ic "$__fl_probe";; esac </dev/null 2>/dev/null || true';
 }
 
 /// Builds the equivalent profile-aware Windows PowerShell probe.

@@ -6639,6 +6639,7 @@ class SshSession {
   }
 
   String _posixAutomaticPortListenerCommand() =>
+      '$remoteSystemPathPrefix'
       'LC_ALL=C; export LC_ALL; '
       'if command -v ss >/dev/null 2>&1 && '
       'ss -H -ltnp 2>/dev/null; then :; '
