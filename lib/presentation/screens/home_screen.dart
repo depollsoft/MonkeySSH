@@ -84,10 +84,10 @@ import '../widgets/tmux_window_navigator.dart'
         MuxWindowRow,
         MuxWindowPresentation,
         builtinNativeAcpProvidersByTool,
-        confirmMuxWindowClose;
+        confirmMuxWindowClose,
+        isMuxWindowSelectedHere;
 import '../widgets/tmux_window_policy.dart'
     show
-        WindowListLabels,
         liveMonkeyMuxResumableAgentTools,
         mergeLiveMonkeyMuxAgentSessions,
         resolveResumableInstalledAgentTools;
@@ -3762,9 +3762,17 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
     }
 
     final windows = _badge.windows!;
-    final activeSession = ref
-        .read(activeSessionsProvider.notifier)
-        .getSession(widget.connectionId);
+    final connections = ref.read(activeSessionsProvider.notifier);
+    final activeSession = connections.getSession(widget.connectionId);
+    final selectedChat = _badge.muxBackend == RemoteMuxBackend.monkeyMux
+        ? ref.watch(
+            activeSessionsProvider.select(
+              (_) => connections
+                  .getSession(widget.connectionId)
+                  ?.activeNativeAcpSessionKey,
+            ),
+          )
+        : null;
     final nativeAcpSessions = _badge.muxBackend == RemoteMuxBackend.monkeyMux
         ? () {
             final manager = ref.watch(acpSessionManagerProvider);
@@ -3887,7 +3895,16 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
                           entry.window != null &&
                           !entry.window!.isPinned)
                         buildMuxPartitionDivider(theme),
-                      _buildWindowRow(entry, folders[entry.session?.key]),
+                      _buildWindowRow(
+                        entry,
+                        folders[entry.session?.key],
+                        selected: entry.session != null
+                            ? entry.session!.key == selectedChat
+                            : isMuxWindowSelectedHere(
+                                entry.window!,
+                                selectedChat,
+                              ),
+                      ),
                     ],
                   ],
                 ),
@@ -4155,11 +4172,11 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
     return Icon(Icons.window_outlined, size: 14, color: color);
   }
 
-  Future<void> _closeWindow(TmuxWindow window) async {
+  Future<void> _closeWindow(TmuxWindow window, String title) async {
     final confirmed = await confirmMuxWindowClose(
       context: context,
       ref: ref,
-      title: window.listTitle,
+      title: title,
       isPinned: window.isPinned,
     );
     if (!confirmed || !mounted) return;
@@ -4251,6 +4268,31 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
         .read(activeSessionsProvider.notifier)
         .getSession(widget.connectionId);
     if (session != null && _badge.sessionName != null) {
+      if (window.isNativeAcp) {
+        // The window can be listed before this device has attached its chat.
+        _openTerminalRoute(
+          context,
+          buildAgentChatLocation(
+            hostId: session.hostId,
+            connectionId: session.connectionId,
+            tmuxSessionName: _badge.sessionName,
+            tmuxWindowIndex: window.index,
+            tmuxWindowId: window.id,
+            providerId: window.nativeAcpProviderId!,
+            bridgeId: window.nativeAcpBridgeId!,
+            acpSessionId: window.nativeAcpSessionId ?? '',
+          ),
+        );
+        return;
+      }
+      if (session.activeNativeAcpSessionKey != null) {
+        // The shared terminal replays during selectWindow, before its route
+        // can finish opening. Start accepting that frame now.
+        session.setTerminalParsingPaused(paused: false);
+        ref
+            .read(activeSessionsProvider.notifier)
+            .updateSessionNativeAcpFocus(session.connectionId, key: null);
+      }
       final mux = _serviceForBackend(_badge.muxBackend);
       _runTmuxPreviewAction(
         mux.selectWindow(
@@ -4608,7 +4650,11 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
     }
   }
 
-  Widget _buildWindowRow(ConnectionWindowEntry entry, String? folder) {
+  Widget _buildWindowRow(
+    ConnectionWindowEntry entry,
+    String? folder, {
+    required bool selected,
+  }) {
     final window = entry.window;
     final session = entry.session;
     final key = session?.key;
@@ -4617,14 +4663,14 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
         ? MuxWindowPresentation.session(
             session!,
             index: entry.index,
-            isActive: false,
+            isActive: selected,
             folder: folder,
           )
         : MuxWindowPresentation.window(
             window,
             session: session,
             folder: folder,
-            isActive: window.isActive,
+            isActive: selected,
             fallbackTitle: entry.bridge?.sessionTitle,
             showProgress: _badge.muxBackend == RemoteMuxBackend.monkeyMux,
           );
@@ -4655,8 +4701,10 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
       // Closing a bound session goes through the remote window's normal
       // confirmation and cleanup. Only an unbound session stops directly.
       onClose: window != null
-          ? () => unawaited(_closeWindow(window))
-          : () => unawaited(_closeUnboundSession(session!, presentation.title)),
+          ? () => unawaited(_closeWindow(window, presentation.actionTitle))
+          : () => unawaited(
+              _closeUnboundSession(session!, presentation.actionTitle),
+            ),
     );
   }
 

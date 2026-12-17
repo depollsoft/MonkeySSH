@@ -47,7 +47,11 @@ Widget buildNativeAcpHandleIcon({
   required ThemeData theme,
   required AgentLaunchTool? tool,
 }) {
-  final color = theme.colorScheme.primary;
+  final scheme = theme.colorScheme;
+  final color = legibleColor(
+    scheme.primary,
+    background: scheme.surfaceContainerHighest,
+  );
   return SizedBox.square(
     dimension: AcpCardMetrics.leadingExtent,
     child: Stack(
@@ -65,7 +69,7 @@ Widget buildNativeAcpHandleIcon({
           bottom: -2,
           child: AcpNativeBadge(
             key: const ValueKey('native-acp-handle-indicator'),
-            color: color,
+            color: legibleColor(color, background: scheme.surfaceContainerHigh),
             size: 10,
           ),
         ),
@@ -822,19 +826,6 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
   AcpSessionState? _sessionForNativeWindow(TmuxWindow window) =>
       _projection.sessionForWindow(window);
 
-  TerminalProgress? _progressForWindow(TmuxWindow window) {
-    if (widget.activeMuxBackend != RemoteMuxBackend.monkeyMux) {
-      return null;
-    }
-    if (window.isNativeAcp) {
-      final session = _sessionForNativeWindow(window);
-      if (session != null) {
-        return acpActivityTerminalProgress(acpSessionActivityDisplay(session));
-      }
-    }
-    return window.activityProgress;
-  }
-
   TmuxOpenAcpWindowAction _openNativeWindowAction(TmuxWindow window) =>
       TmuxOpenAcpWindowAction(
         windowIndex: window.index,
@@ -842,6 +833,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
         bridgeId: window.nativeAcpBridgeId!,
         providerId: window.nativeAcpProviderId!,
         workingDirectory: window.currentPath,
+        requestedSessionId: _projection.liveSessionIdForWindow(window),
       );
 
   int _nativeAcpWindowIndex(AcpSessionState session) =>
@@ -1071,9 +1063,23 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
     final previousTerminalModeSignature = activeTmuxWindowTerminalModeSignature(
       _windows,
     );
+    // The shared active terminal may be hidden behind this device's chat.
+    // Only project local focus for notifications. Keep the server snapshot
+    // intact for terminal input, replay and its window-change events.
+    final chat = widget.activeNativeAcpSessionKey;
+    final notificationWindows =
+        widget.activeMuxBackend != RemoteMuxBackend.monkeyMux
+        ? windows
+        : [
+            for (final window in windows)
+              if (window.isActive != isMuxWindowSelectedHere(window, chat))
+                window.copyWith(isActive: !window.isActive)
+              else
+                window,
+          ];
     // A request slot a closed bar left showing goes once its window's program
     // no longer waits on the request, or once the window is viewed.
-    for (final window in windows) {
+    for (final window in notificationWindows) {
       if (!window.isActive &&
           window.programStatus?.state == TerminalProgramState.blocked) {
         continue;
@@ -1094,7 +1100,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
     final newAlerts =
         <({TmuxWindow window, int notificationId, String? windowId})>[];
     final hasNewAlert = _alertTracker.applyWindows(
-      windows,
+      notificationWindows,
       hostId: widget.session.hostId,
       tmuxSessionName: widget.tmuxSessionName,
       onAlert: (window, _, notificationId, windowId) => newAlerts.add((
@@ -1109,7 +1115,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
         !(MediaQuery.maybeDisableAnimationsOf(context) ?? false)) {
       unawaited(_bounceController.forward(from: 0));
     }
-    final notifiedWindowKeys = _syncForwardedNotifications(windows);
+    final notifiedWindowKeys = _syncForwardedNotifications(notificationWindows);
     for (final alert in newAlerts) {
       final key = _tmuxAlertWindowKey(alert.window);
       if (notifiedWindowKeys.contains(key)) continue;
@@ -1783,9 +1789,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
     if (pending != null) {
       return window.stableKey == pending;
     }
-    return window.isNativeAcp
-        ? activeNativeKey?.bridgeId == window.nativeAcpBridgeId
-        : window.isActive && activeNativeKey == null;
+    return isMuxWindowSelectedHere(window, activeNativeKey);
   }
 
   ({TmuxWindow? window, AcpSessionState? session})? get _activeKeyboardTarget =>
@@ -1808,6 +1812,9 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
     if (window != null &&
         window.isNativeAcp &&
         window.nativeAcpBridgeId == key.bridgeId) {
+      // The local viewport confirms a native choice. No active-window
+      // broadcast will follow it.
+      _clearPendingSelectedWindow(notify: false);
       return;
     }
     _queuedKeyboardWindow = null;
@@ -1915,7 +1922,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
     final session = target.session!;
     await _confirmCloseNativeAcpSession(
       session.key,
-      acpSessionDisplayTitle(session),
+      _projection.sessionTitle(session),
     );
   }
 
@@ -1979,6 +1986,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
       widget.activeMuxBackend == RemoteMuxBackend.monkeyMux
           ? _nativeAcpSessions
           : const [],
+      selectedChat: widget.activeNativeAcpSessionKey,
     );
     if (_isSidebar) {
       return _buildSidebar(context);
@@ -2151,9 +2159,8 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
     }
   }
 
-  ({String label, String tooltip, Widget icon}) _resolveHandlePresentation(
-    ThemeData theme,
-  ) {
+  ({String label, String title, String tooltip, Widget icon})
+  _resolveHandlePresentation(ThemeData theme) {
     final displayedWindows = _displayedWindows;
     final activeNative = _activeNativeAcpEntry;
     final String label;
@@ -2186,8 +2193,24 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
           : _nativeAcpWindowIndex(activeNative),
       nativeWindowTool: activeNativeTool,
     );
-    return (label: label, tooltip: tooltip, icon: icon);
+    // Expanded rows already show activity. Keep the full accessible name
+    // stable as the handle toggles, and show just the workspace above them.
+    final title = _expanded || widget.pinnedOpen
+        ? widget.tmuxSessionName
+        : label;
+    return (label: label, title: title, tooltip: tooltip, icon: icon);
   }
+
+  TextStyle? _handleTitleStyle(ThemeData theme) =>
+      _expanded || widget.pinnedOpen
+      ? FluttyTheme.displayMono(
+          fontSize: 14,
+          color: theme.colorScheme.onSurface,
+        )
+      : theme.textTheme.labelMedium?.copyWith(
+          color: theme.colorScheme.onSurfaceVariant,
+          fontWeight: FontWeight.w600,
+        );
 
   Widget _buildHandleBar(ThemeData theme) {
     final presentation = _resolveHandlePresentation(theme);
@@ -2263,13 +2286,10 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
                             Expanded(
                               child: ExcludeSemantics(
                                 child: Text(
-                                  presentation.label,
+                                  presentation.title,
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
-                                  style: theme.textTheme.labelMedium?.copyWith(
-                                    color: theme.colorScheme.onSurfaceVariant,
-                                    fontWeight: FontWeight.w600,
-                                  ),
+                                  style: _handleTitleStyle(theme),
                                 ),
                               ),
                             ),
@@ -2369,13 +2389,10 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
                         const SizedBox(width: 10),
                         Expanded(
                           child: Text(
-                            presentation.label,
+                            presentation.title,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
-                            style: theme.textTheme.labelMedium?.copyWith(
-                              color: theme.colorScheme.onSurfaceVariant,
-                              fontWeight: FontWeight.w600,
-                            ),
+                            style: _handleTitleStyle(theme),
                           ),
                         ),
                       ],
@@ -2443,13 +2460,10 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
                           const SizedBox(width: 10),
                           Expanded(
                             child: Text(
-                              presentation.label,
+                              presentation.title,
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
-                              style: theme.textTheme.labelMedium?.copyWith(
-                                color: theme.colorScheme.onSurfaceVariant,
-                                fontWeight: FontWeight.w600,
-                              ),
+                              style: _handleTitleStyle(theme),
                             ),
                           ),
                         ],
@@ -2483,7 +2497,10 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
     required int? nativeWindowIndex,
     required AgentLaunchTool? nativeWindowTool,
   }) {
-    final color = theme.colorScheme.primary;
+    final color = legibleColor(
+      theme.colorScheme.primary,
+      background: theme.colorScheme.surfaceContainerHighest,
+    );
     Widget withUsage(
       Widget icon,
       AgentLaunchTool? tool, {
@@ -2574,6 +2591,11 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
     );
   }
 
+  Color _railTileFill(ColorScheme scheme, bool selected) => Color.alphaBlend(
+    selected ? scheme.primaryContainer : scheme.surfaceContainerHigh,
+    scheme.surfaceContainerHighest,
+  );
+
   Widget _buildCollapsedSidebarTile(
     ThemeData theme, {
     required Key itemKey,
@@ -2581,10 +2603,11 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
     required Key tileKey,
     required String tooltip,
     required bool isActive,
-    required Widget centerIcon,
+    required Color fill,
+    required Widget Function(Color) centerIcon,
     required Widget indexBadge,
     required VoidCallback? onTap,
-    String? semanticsLabel,
+    required String semanticsLabel,
     BoxBorder? border,
     Widget? topLeftBadge,
     Widget? topRightBadge,
@@ -2592,6 +2615,13 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
     Key? progressKey,
     String? progressSemanticsLabel,
   }) {
+    final target = muxNavigatorMinTouchTarget(theme.platform);
+    final foreground = legibleColor(
+      isActive
+          ? theme.colorScheme.onPrimaryContainer
+          : theme.colorScheme.onSurfaceVariant,
+      background: fill,
+    );
     final tile = InkWell(
       key: tapKey,
       customBorder: RoundedRectangleBorder(
@@ -2601,12 +2631,10 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
       child: KeyedSubtree(
         key: tileKey,
         child: Ink(
-          width: 44,
-          height: 44,
+          width: target,
+          height: target,
           decoration: BoxDecoration(
-            color: isActive
-                ? theme.colorScheme.primaryContainer
-                : theme.colorScheme.surfaceContainerHigh,
+            color: fill,
             border: border,
             borderRadius: BorderRadius.circular(12),
           ),
@@ -2615,11 +2643,22 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
             fit: StackFit.expand,
             alignment: Alignment.center,
             children: [
-              Center(child: centerIcon),
+              Center(child: centerIcon(foreground)),
               if (topLeftBadge != null)
                 Positioned(left: 2, top: 2, child: topLeftBadge),
               Positioned(right: 3, bottom: 3, child: indexBadge),
               ?topRightBadge,
+              if (isActive)
+                Positioned(
+                  left: 1,
+                  bottom: 4,
+                  child: Icon(
+                    Icons.check_rounded,
+                    key: const ValueKey('mux-rail-selected'),
+                    size: 12,
+                    color: foreground,
+                  ),
+                ),
               if (progress != null)
                 Positioned(
                   left: 5,
@@ -2628,6 +2667,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
                   child: MuxWindowProgressIndicator(
                     key: progressKey,
                     progress: progress,
+                    background: fill,
                     semanticsWindowLabel: progressSemanticsLabel,
                     compact: true,
                   ),
@@ -2639,17 +2679,16 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
     );
     return Padding(
       key: itemKey,
-      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+      padding: const EdgeInsets.all(FluttyTheme.spacingXs),
       child: Tooltip(
         message: tooltip,
-        child: semanticsLabel == null
-            ? tile
-            : Semantics(
-                button: true,
-                selected: isActive,
-                label: semanticsLabel,
-                child: tile,
-              ),
+        excludeFromSemantics: true,
+        child: Semantics(
+          button: true,
+          selected: isActive,
+          label: semanticsLabel,
+          child: tile,
+        ),
       ),
     );
   }
@@ -2659,27 +2698,16 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
     TmuxWindow window,
   ) {
     final activeNativeKey = widget.activeNativeAcpSessionKey;
-    final isActive = window.isNativeAcp
-        ? activeNativeKey?.bridgeId == window.nativeAcpBridgeId
-        : window.isActive && activeNativeKey == null;
+    final isActive = isMuxWindowSelectedHere(window, activeNativeKey);
     final windowTool = window.displayAgentTool;
-    final nativeSession = window.isNativeAcp
-        ? _sessionForNativeWindow(window)
-        : null;
-    final progress = _progressForWindow(window);
-    final title = _redactStoreScreenshotIdentities
-        ? storeScreenshotWindowTitle(window)
-        : nativeSession == null
-        ? (window.agentSessionDisplayTitle ??
-              _recentNativeWindowTitle(window) ??
-              window.listTitle)
-        : acpSessionDisplayTitle(
-            nativeSession,
-            windowTitle: window.agentSessionDisplayTitle,
-          );
-    final identityColor = agentWindowIdentityColor(
-      theme.colorScheme,
-      isActive: isActive,
+    final presentation = _windowPresentation(window);
+    final progress = presentation.progress;
+    final title = presentation.actionTitle;
+    final scheme = theme.colorScheme;
+    final fill = _railTileFill(scheme, isActive);
+    final identityColor = legibleColor(
+      agentWindowIdentityColor(scheme, isActive: isActive),
+      background: scheme.surfaceContainerHigh,
     );
 
     return _buildCollapsedSidebarTile(
@@ -2717,9 +2745,10 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
                 ),
               );
             },
-      centerIcon: AgentToolIcon(
+      fill: fill,
+      centerIcon: (color) => AgentToolIcon(
         tool: windowTool,
-        color: isActive ? theme.colorScheme.onPrimaryContainer : identityColor,
+        color: color,
         fallbackIcon: window.isNativeAcp
             ? Icons.smart_toy_outlined
             : Icons.terminal,
@@ -2742,7 +2771,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
               child: Icon(
                 Icons.notifications_active,
                 size: 14,
-                color: theme.colorScheme.error,
+                color: legibleColor(scheme.error, background: fill),
               ),
             )
           : window.isPinned
@@ -2753,7 +2782,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
                 Icons.push_pin,
                 key: ValueKey('monkeymux-sidebar-pinned-${window.stableKey}'),
                 size: 10,
-                color: theme.colorScheme.onSurfaceVariant,
+                color: legibleColor(scheme.onSurfaceVariant, background: fill),
               ),
             )
           : null,
@@ -2774,9 +2803,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
     return DecoratedBox(
       key: ValueKey('tmux-sidebar-window-index-${window.index}'),
       decoration: BoxDecoration(
-        color: isActive
-            ? colorScheme.primary
-            : colorScheme.surfaceContainerHigh,
+        color: colorScheme.surfaceContainerHigh,
         border: Border.all(
           color: theme.colorScheme.surfaceContainerHighest,
           width: 1.5,
@@ -2788,9 +2815,10 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
         child: Text(
           '${window.index}',
           style: theme.textTheme.labelSmall?.copyWith(
-            color: isActive
-                ? colorScheme.onPrimary
-                : colorScheme.onSurfaceVariant,
+            color: legibleColor(
+              isActive ? colorScheme.onSurface : colorScheme.onSurfaceVariant,
+              background: colorScheme.surfaceContainerHigh,
+            ),
             fontSize: 10,
             fontWeight: FontWeight.w700,
           ),
@@ -2801,7 +2829,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
 
   Widget _buildCollapsedSidebarNewWindowButton(ThemeData theme) => Builder(
     builder: (buttonContext) => Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+      padding: const EdgeInsets.all(FluttyTheme.spacingXs),
       child: Tooltip(
         message: 'New tmux window',
         child: InkWell(
@@ -2812,12 +2840,15 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
           onTap: () =>
               unawaited(_showNewWindowPicker(anchorContext: buttonContext)),
           child: SizedBox(
-            width: 44,
-            height: 44,
+            width: muxNavigatorMinTouchTarget(theme.platform),
+            height: muxNavigatorMinTouchTarget(theme.platform),
             child: Icon(
               Icons.add_circle_outline,
               size: 22,
-              color: theme.colorScheme.primary,
+              color: legibleColor(
+                theme.colorScheme.primary,
+                background: theme.colorScheme.surfaceContainerHighest,
+              ),
             ),
           ),
         ),
@@ -2994,9 +3025,8 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
     );
   }
 
-  // A navigator pinned to its own page has room for full-size targets.
   double _actionTileHeight(ThemeData theme) =>
-      widget.pinnedOpen ? muxNavigatorMinTouchTarget(theme.platform) : 42;
+      muxNavigatorMinTouchTarget(theme.platform);
 
   Widget _buildSessionsSection(ThemeData theme) => MuxRecentSessionsSection(
     session: widget.session,
@@ -3050,30 +3080,34 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
     final agentTool = agentToolForBuiltinAcpProviderId(key.providerId);
     final isActive = widget.activeNativeAcpSessionKey == key;
     final activity = acpSessionActivityDisplay(entry);
-    final identityColor = agentWindowIdentityColor(
-      theme.colorScheme,
-      isActive: isActive,
+    final scheme = theme.colorScheme;
+    final fill = _railTileFill(scheme, isActive);
+    final identityColor = legibleColor(
+      agentWindowIdentityColor(scheme, isActive: isActive),
+      background: scheme.surfaceContainerHigh,
     );
-    final activityColor = acpStatusColor(theme.colorScheme, activity.tone);
+    final activityColor = acpStatusColor(
+      scheme,
+      activity.tone,
+      background: fill,
+    );
     final progress = acpActivityTerminalProgress(activity);
-    final displayTitle = acpSessionDisplayTitle(entry);
+    final displayTitle = _projection.sessionTitle(entry);
     return _buildCollapsedSidebarTile(
       theme,
       itemKey: ValueKey('monkeymux-sidebar-acp-item-${key.value}'),
       tapKey: ValueKey('monkeymux-sidebar-acp-tap-${key.value}'),
       tileKey: ValueKey('monkeymux-sidebar-acp-${key.value}'),
       tooltip: 'Open $displayTitle',
+      semanticsLabel: 'Native chat $windowIndex: $displayTitle',
       isActive: isActive,
-      border: isActive ? Border.all(color: theme.colorScheme.primary) : null,
       onTap: () {
         unawaited(HapticFeedback.selectionClick());
         unawaited(widget.onAction(TmuxOpenAcpSessionAction(key)));
       },
-      centerIcon: AgentToolIcon(
-        tool: agentTool,
-        size: 22,
-        color: isActive ? theme.colorScheme.onPrimaryContainer : identityColor,
-      ),
+      fill: fill,
+      centerIcon: (color) =>
+          AgentToolIcon(tool: agentTool, size: 22, color: color),
       topLeftBadge: AcpNativeBadge(
         key: ValueKey('monkeymux-sidebar-acp-native-${key.value}'),
         color: identityColor,
@@ -3131,7 +3165,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
         onClose: () => unawaited(
           _confirmCloseNativeAcpSession(
             session.key,
-            acpSessionDisplayTitle(session),
+            _projection.sessionTitle(session),
           ),
         ),
         onTap: () {
@@ -3155,10 +3189,28 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
     await widget.onAction(TmuxCloseAcpSessionAction(key));
   }
 
+  MuxWindowPresentation _windowPresentation(TmuxWindow window) {
+    final session = _sessionForNativeWindow(window);
+    return MuxWindowPresentation.window(
+      window,
+      session: session,
+      folder: _redactStoreScreenshotIdentities
+          ? null
+          : _projection.folderLabels[session?.key],
+      isActive: isMuxWindowSelectedHere(
+        window,
+        widget.activeNativeAcpSessionKey,
+      ),
+      showProgress: widget.activeMuxBackend == RemoteMuxBackend.monkeyMux,
+      displayTitle: _redactStoreScreenshotIdentities
+          ? storeScreenshotWindowTitle(window)
+          : null,
+      fallbackTitle: _recentNativeWindowTitle(window),
+    );
+  }
+
   Future<void> _confirmCloseWindow(TmuxWindow window) async {
-    final title = _redactStoreScreenshotIdentities
-        ? storeScreenshotWindowTitle(window)
-        : window.listTitle;
+    final title = _windowPresentation(window).actionTitle;
     final confirmed = await confirmMuxWindowClose(
       context: context,
       ref: widget.ref,
@@ -3208,9 +3260,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
     bool canMoveLater = false,
   }) {
     final activeNativeKey = widget.activeNativeAcpSessionKey;
-    final isActive = window.isNativeAcp
-        ? activeNativeKey?.bridgeId == window.nativeAcpBridgeId
-        : window.isActive && activeNativeKey == null;
+    final isActive = isMuxWindowSelectedHere(window, activeNativeKey);
     final hasWindowId = window.id != null && window.id!.trim().isNotEmpty;
     final canEdit = _canEditLayout && hasWindowId;
     final nativeSession = _sessionForNativeWindow(window);
@@ -3290,17 +3340,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
               );
             }
           : null,
-      presentation: MuxWindowPresentation.window(
-        window,
-        session: nativeSession,
-        folder: _projection.folderLabels[nativeSession?.key],
-        isActive: isActive,
-        showProgress: widget.activeMuxBackend == RemoteMuxBackend.monkeyMux,
-        displayTitle: _redactStoreScreenshotIdentities
-            ? storeScreenshotWindowTitle(window)
-            : null,
-        fallbackTitle: _recentNativeWindowTitle(window),
-      ),
+      presentation: _windowPresentation(window),
       onClose: () => unawaited(_confirmCloseWindow(window)),
       onTap: isActive
           ? () {

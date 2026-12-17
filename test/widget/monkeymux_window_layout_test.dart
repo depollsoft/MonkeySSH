@@ -10,12 +10,14 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
+import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/host_notifications.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/models/terminal_backend.dart';
+import 'package:monkeyssh/domain/models/terminal_progress.dart';
 import 'package:monkeyssh/domain/models/terminal_theme.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
@@ -30,12 +32,19 @@ import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/domain/services/tmux_service.dart';
 import 'package:monkeyssh/presentation/screens/terminal_screen.dart';
 import 'package:monkeyssh/presentation/shortcuts/app_shortcuts.dart';
+import 'package:monkeyssh/presentation/widgets/agent_tool_icon.dart';
+import 'package:monkeyssh/presentation/widgets/mono_header_title.dart';
 import 'package:monkeyssh/presentation/widgets/mux_window_layout_controls.dart';
+import 'package:monkeyssh/presentation/widgets/panel_header.dart';
 import 'package:monkeyssh/presentation/widgets/tmux_window_navigator.dart';
 
 import '../helpers/mocks.dart';
 import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
+
+Finder _windowsHeader() => find.byWidgetPredicate(
+  (widget) => widget is PanelHeader && widget.title == 'windows',
+);
 
 class _AlwaysConfirmCloseNotifier extends ConfirmMuxWindowCloseNotifier {
   @override
@@ -425,7 +434,7 @@ void main() {
               expect(
                 find.descendant(
                   of: tile(i),
-                  matching: findTooltip('Close window'),
+                  matching: findTooltip(RegExp('^Close window “')),
                 ),
                 arranging ? findsNothing : findsOneWidget,
               );
@@ -438,6 +447,51 @@ void main() {
   });
 
   group('Navigator sheet pin & reorder', () {
+    testWidgets('large type keeps all switcher actions below the heading', (
+      tester,
+    ) async {
+      await tester.binding.setSurfaceSize(const Size(320, 670));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      tester.platformDispatcher.textScaleFactorTestValue = 2;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      final mux = _FakeLayoutMuxService([
+        _win('@1', 0, 'shell', active: true),
+        _win('@2', 1, 'agent'),
+      ]);
+      addTearDown(mux.dispose);
+      await _pumpNavigatorSheet(
+        tester,
+        mux: mux,
+        backend: RemoteMuxBackend.monkeyMux,
+        initialWindows: mux.windows,
+      );
+      final heading = find.descendant(
+        of: _windowsHeader(),
+        matching: find.byType(MonoHeaderTitle),
+      );
+      expect(heading, findsOneWidget);
+      for (final action in [
+        find.byKey(const ValueKey('mux-shortcuts-toggle')),
+        find.byKey(const ValueKey('mux-navigator-arrange-button')),
+        find.descendant(
+          of: _windowsHeader(),
+          matching: find.widgetWithIcon(IconButton, Icons.close),
+        ),
+      ]) {
+        expect(action.hitTestable(), findsOneWidget);
+        expect(
+          tester.getTopLeft(action).dy,
+          greaterThanOrEqualTo(tester.getBottomLeft(heading).dy),
+        );
+        expect(
+          tester.getSize(action).shortestSide,
+          greaterThanOrEqualTo(48),
+          reason: action.toString(),
+        );
+      }
+      expect(tester.takeException(), isNull);
+    });
+
     testWidgets(
       'hides arrange and pin controls for older servers without window-layout-v1',
       (tester) async {
@@ -502,7 +556,7 @@ void main() {
 
         expect(mux.pinCalls, [(windowId: '@3', pinned: true)]);
         expect(action, isNull);
-        expect(find.text('windows'), findsOneWidget);
+        expect(_windowsHeader(), findsOneWidget);
         expect(
           find.byKey(const ValueKey('tmux-window-pin-indicator-@3')),
           findsOneWidget,
@@ -528,7 +582,7 @@ void main() {
 
         expect(find.text('Done'), findsOneWidget);
         // Sheet still open.
-        expect(find.text('windows'), findsOneWidget);
+        expect(_windowsHeader(), findsOneWidget);
       },
     );
 
@@ -592,7 +646,7 @@ void main() {
         expect(findTooltip('Unpin'), findsOneWidget);
         expect(findTooltip('Pin to top'), findsNWidgets(3));
         // Close buttons replaced while arranging.
-        expect(findTooltip('Close window'), findsNothing);
+        expect(findTooltip(RegExp('^Close window “')), findsNothing);
         // Single-window pinned partition can still pin/unpin, has no drag listener.
         expect(
           find.byKey(const ValueKey('mux-arrange-pin-@1')),
@@ -645,12 +699,12 @@ void main() {
         await tester.sendKeyEvent(LogicalKeyboardKey.escape);
         await tester.pumpAndSettle();
         expect(find.text('Arrange'), findsOneWidget);
-        expect(find.text('windows'), findsOneWidget);
+        expect(_windowsHeader(), findsOneWidget);
 
         // Second Escape closes the sheet.
         await tester.sendKeyEvent(LogicalKeyboardKey.escape);
         await tester.pumpAndSettle();
-        expect(find.text('windows'), findsNothing);
+        expect(_windowsHeader(), findsNothing);
       },
     );
 
@@ -691,7 +745,7 @@ void main() {
           find.byKey(const ValueKey('mux-navigator-arrange-button')),
         );
         await tester.pumpAndSettle();
-        await tester.tap(findTooltip('Close window').first);
+        await tester.tap(findTooltip(RegExp('^Close window “')).first);
         await tester.pumpAndSettle();
         expect(find.text('Close pinned window?'), findsOneWidget);
       },
@@ -1049,6 +1103,78 @@ void main() {
 
   group('Expandable bar & sidebar layout affordances', () {
     testWidgets(
+      'RTL rail keeps selection, progress and window number separate',
+      (tester) async {
+        final mux = _FakeLayoutMuxService([
+          const TmuxWindow(
+            index: 3,
+            id: '@4',
+            name: 'build',
+            isActive: true,
+            terminalProgress: TerminalProgress(
+              state: TerminalProgressState.normal,
+              percentage: 50,
+            ),
+          ),
+        ]);
+        addTearDown(mux.dispose);
+        await _pumpBarHost(
+          tester,
+          mux: mux,
+          placement: TmuxBarPlacement.sidebar,
+          initiallyExpanded: false,
+          direction: TextDirection.rtl,
+          theme: FluttyTheme.dark.copyWith(
+            platform: defaultTargetPlatform,
+            colorScheme: FluttyTheme.dark.colorScheme.copyWith(
+              primaryContainer: const Color(0xff253735),
+              onPrimaryContainer: const Color(0xff334844),
+            ),
+          ),
+        );
+        final check = tester.getRect(
+          find.byKey(const ValueKey('mux-rail-selected')),
+        );
+        final number = tester.getRect(
+          find.byKey(const ValueKey('tmux-sidebar-window-index-3')),
+        );
+        final progress = tester.getRect(
+          find.byKey(const ValueKey('monkeymux-sidebar-progress-3')),
+        );
+        expect(check.overlaps(number), isFalse);
+        expect(check.overlaps(progress), isFalse);
+        final tile = find.byKey(const ValueKey('tmux-sidebar-window-3'));
+        final ink = tester.widget<Ink>(
+          find.descendant(of: tile, matching: find.byType(Ink)).first,
+        );
+        final fill = (ink.decoration! as BoxDecoration).color!;
+        final mark = tester.widget<Icon>(
+          find.byKey(const ValueKey('mux-rail-selected')),
+        );
+        final icon = tester.widget<AgentToolIcon>(
+          find.descendant(of: tile, matching: find.byType(AgentToolIcon)),
+        );
+        for (final color in [mark.color!, icon.color!]) {
+          expect(contrastRatio(color, fill), greaterThanOrEqualTo(4.5));
+        }
+        expect(tester.getSemantics(tile), isSemantics(isSelected: true));
+        final minimum = defaultTargetPlatform == TargetPlatform.iOS
+            ? 44.0
+            : 48.0;
+        expect(
+          tester.getSize(tile).shortestSide,
+          greaterThanOrEqualTo(minimum),
+        );
+        final add = find.byKey(const ValueKey('tmux-sidebar-new-window'));
+        expect(tester.getSize(add).shortestSide, greaterThanOrEqualTo(minimum));
+      },
+      variant: const TargetPlatformVariant(<TargetPlatform>{
+        TargetPlatform.android,
+        TargetPlatform.iOS,
+      }),
+    );
+
+    testWidgets(
       'collapsed sidebar rail shows pinned divider + indicator without drag; expanded Arrange blocks diagonal sidebar collapse',
       (tester) async {
         final mux = _FakeLayoutMuxService([
@@ -1117,7 +1243,7 @@ void main() {
         await tester.pumpAndSettle();
 
         // Opened modal sheet directly in Arrange mode ("windows" + "Done").
-        expect(find.text('windows'), findsOneWidget);
+        expect(_windowsHeader(), findsOneWidget);
         expect(find.text('Done'), findsOneWidget);
       },
     );
@@ -1233,6 +1359,8 @@ Future<_BarHostResult> _pumpBarHost(
   required _FakeLayoutMuxService mux,
   required TmuxBarPlacement placement,
   required bool initiallyExpanded,
+  TextDirection direction = TextDirection.ltr,
+  ThemeData? theme,
   double availableHeight = 420,
 }) async {
   final result = _BarHostResult();
@@ -1274,6 +1402,9 @@ Future<_BarHostResult> _pumpBarHost(
         ),
       ],
       child: MaterialApp(
+        theme: theme,
+        builder: (_, child) =>
+            Directionality(textDirection: direction, child: child!),
         home: Scaffold(
           body: StatefulBuilder(
             builder: (context, setHostState) => Consumer(

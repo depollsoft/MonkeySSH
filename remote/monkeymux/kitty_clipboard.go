@@ -262,15 +262,21 @@ func (s *muxServer) kittyClipboardRouteLocked(window *muxWindow) kittyClipboardR
 	if window == nil || !window.terminalOutputForwarding {
 		return kittyClipboardRoute{}
 	}
-	primary := s.attachConn
-	if len(window.secondaryQueryCarry) > 0 &&
-		s.isAttachConnectionLocked(window.secondaryQueryPrimary) {
-		primary = window.secondaryQueryPrimary
+	// A chat drops terminal output. Answer EBUSY here instead of tracking
+	// a request that secondary output will strip from a mixed read.
+	client := s.terminalOwnerLocked(s.primaryAttachClientLocked())
+	if client == nil || s.hiddenClientIDs[client.id].paused {
+		return kittyClipboardRoute{}
+	}
+	if len(window.secondaryQueryCarry) > 0 {
+		if previous := s.attachClients[window.secondaryQueryPrimary]; previous != nil && !s.hiddenClientIDs[previous.id].paused {
+			client = previous
+		}
 	}
 	return kittyClipboardRoute{
 		onScreen: true,
-		primary:  primary,
-		client:   s.attachClients[primary],
+		primary:  client.conn,
+		client:   client,
 	}
 }
 

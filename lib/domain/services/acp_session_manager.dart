@@ -383,10 +383,6 @@ class AcpSessionManager {
     yield* _stateController.stream;
   }
 
-  /// Whether a launch has checked the concurrency limit but not yet tracked
-  /// its session, so a bridge it started may not belong to a session yet.
-  bool get hasPendingLaunches => _reservedSlots.isNotEmpty;
-
   /// Says how agents are started for the sessions whose agents can hand
   /// tasks to them. While it is `null`, or does not offer handoff, no session
   /// is given the handoff tools.
@@ -2727,6 +2723,16 @@ class AcpSessionManager {
   ///
   /// A provisional setup key can be replaced when the agent names its session.
   AcpSessionKey resolveCurrentKey(AcpSessionKey key) => _currentKey(key);
+
+  /// Whether the chat is waiting for its own replacement bridge to start.
+  /// Losing the old window during that operation does not dismiss the chat.
+  bool isReplacingBridge(AcpSessionKey key) {
+    final controller = _controllerFor(key);
+    // A restart reserves the current conversation. A different id means
+    // resumeSessionInPlace is loading another conversation on this bridge.
+    return controller != null &&
+        controller._replacementSessionId == controller.state.key.acpSessionId;
+  }
 
   /// Notes that the user is closing [bridgeId]'s MonkeyMux window, before
   /// the close is sent. Nothing queued in its sessions is sent from now on,
