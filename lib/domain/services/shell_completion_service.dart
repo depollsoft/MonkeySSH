@@ -8,6 +8,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'diagnostics_log_service.dart';
 import 'monkeymux_service.dart';
 import 'remote_file_service.dart' show shellEscapePosix;
+import 'shell_quoting.dart' show remoteFastPathPrefix;
 import 'ssh_exec_queue.dart';
 import 'ssh_service.dart';
 import 'windows_remote_powershell.dart';
@@ -2011,8 +2012,10 @@ source_if_readable() {
 TRAPEXIT() {
   rm -f "\${FLUTTY_ZSH_COMPLETION_SETUP:-}" 2>/dev/null || :
 }
+source_if_readable /etc/zprofile
 source_if_readable "\$HOME/.zprofile"
 source_if_readable "\$HOME/.zshrc"
+$remoteFastPathPrefix
 # The startup files may change directory; complete where the prompt is.
 if [ -n "\$FLUTTY_CWD" ]; then
   builtin cd -q -- "\$FLUTTY_CWD" 2>/dev/null || builtin cd -q -- "\$HOME" 2>/dev/null || :
@@ -2174,10 +2177,11 @@ case "\$FLUTTY_MODE:\$FLUTTY_PROFILE_KIND" in
       . "\$1" >/dev/null 2>&1 || :
     }
     case "\$FLUTTY_PROFILE_KIND" in
-      zsh) source_if_readable "\$HOME/.zprofile"; source_if_readable "\$HOME/.zshrc" ;;
+      zsh) source_if_readable /etc/zprofile; source_if_readable "\$HOME/.zprofile"; source_if_readable "\$HOME/.zshrc" ;;
       bash) source_if_readable "\$HOME/.bash_profile"; source_if_readable "\$HOME/.bash_login"; source_if_readable "\$HOME/.profile"; source_if_readable "\$HOME/.bashrc" ;;
       *) source_if_readable "\$HOME/.profile" ;;
     esac
+    $remoteFastPathPrefix
     ;;
 esac
 emulate -L sh >/dev/null 2>&1 || :

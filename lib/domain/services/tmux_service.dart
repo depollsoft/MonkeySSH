@@ -2517,7 +2517,10 @@ class TmuxService implements RemoteMultiplexerService {
     final profilePrefix = needsProfile
         ? _profilePrefix(session.connectionId)
         : '';
-    return '$profilePrefix'
+    final tmuxPathSetup = needsProfile && utf8Command.startsWith('tmux ')
+        ? '${cachedPath == null ? remoteZshLoginPathPrefix : ''}$remoteFastPathPrefix'
+        : '';
+    return '$profilePrefix$tmuxPathSetup'
         'export LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8; '
         '$prefixedCommand';
   }
@@ -2978,6 +2981,8 @@ class TmuxService implements RemoteMultiplexerService {
         'bash) { . ~/.bash_profile; . ~/.profile; } >/dev/null 2>&1;; '
         '*) { . ~/.profile; } >/dev/null 2>&1;; '
         'esac; '
+        '$remoteZshLoginPathPrefix'
+        '$remoteFastPathPrefix'
         r'echo "$SHELL_NAME"; '
         'command -v tmux',
         priority: SshExecPriority.low,
@@ -3225,9 +3230,8 @@ const _profileFreeTmuxSubcommands = <String>{
 /// simple tmux read/control invocation that needs nothing beyond the cached
 /// binary and the explicit locale. Anything else keeps the profile because it
 /// may rely on the login PATH:
-///  - agent-tool detection reads PATH from `"$SHELL" -ic`. The
-///    interactive shell sources `~/.zshrc` but not `~/.zprofile`, where Homebrew
-///    typically puts the PATH the CLIs live on, so the outer profile is required;
+///  - agent detection needs login exports as well as the interactive shell
+///    (for example bash -ic reads .bashrc but skips .bash_profile);
 ///  - the foreground-client check and theme client-report use `$(...)` shell
 ///    substitution and external tools;
 ///  - window-spawning subcommands (new-window, run-shell, ...) want the login
@@ -4891,7 +4895,7 @@ AgentLaunchTool? agentToolForBinaryName(String binaryName) {
 /// - Loops one binary at a time so it works on POSIX-strict shells like
 ///   `dash`, where `command -v a b c` rejects the extra operands and
 ///   prints nothing.
-/// - Re-invokes the user's interactive `$SHELL` (`zsh -ic`, `bash -ic`,
+/// - Re-invokes the user's interactive `$SHELL` (`zsh -lic`, `bash -ic`,
 ///   …) so PATH additions made from `~/.zshrc` / `~/.bashrc` (where
 ///   tools like `claude` and other npm-global / asdf / mise / pyenv
 ///   installs are commonly added) are picked up. Login-only profile
@@ -4932,15 +4936,10 @@ String buildAgentToolDetectionCommand({AgentLaunchTool? tool}) {
       '$lookup'
       r'[ -n "$p" ] && printf "%s\n" "$p"; '
       'done';
-  // Ask the interactive shell only for its PATH. A separate descriptor
-  // keeps startup chatter out of the results, even without a final newline.
-  // If the rc file exits early without a TTY, we can still check the same
-  // install directories as Agent Management. Keep the user's PATH first.
-  return r'SH="${SHELL:-/bin/sh}"; '
-      r'''__fl_path=$("$SH" -ic 'printf "%s" "$PATH" >&3' '''
-      '3>&1 </dev/null >/dev/null 2>&1 || true); '
+  // The PATH probe runs separately so even an rc file that exits without
+  // a TTY cannot prevent lookup in the standard install directories.
+  return '$remoteInteractivePathPrefix'
       '$remoteFastPathPrefix'
-      r'[ -z "$__fl_path" ] || export PATH="$__fl_path:$PATH"; '
       '/bin/sh -c ${shellEscapePosixArg(inner)} 2>/dev/null || true';
 }
 

@@ -45,6 +45,10 @@ const _commonRemotePosixPathEntries = <String>[
   r'$HOME/.cargo/bin',
   r'$HOME/homebrew/bin',
   r'$HOME/homebrew/sbin',
+  ..._systemPosixPathEntries,
+];
+
+const _systemPosixPathEntries = <String>[
   '/opt/homebrew/bin',
   '/usr/local/bin',
   '/usr/bin',
@@ -53,12 +57,47 @@ const _commonRemotePosixPathEntries = <String>[
   '/sbin',
 ];
 
-/// Fast PATH export that prepends agent-specific, user, and Homebrew tool
-/// directories without sourcing interactive shell startup files.
+/// Common system utilities for frequent SSH probes that cannot afford a
+/// shell startup on every poll. Never put a fallback ahead of the user PATH.
+final String remoteSystemPathPrefix =
+    r'export PATH="${PATH:+$PATH:}'
+    '${_systemPosixPathEntries.join(':')}"; ';
+
+/// Add known install directories after the user's PATH, so a managed
+/// install never shadows the executable selected by their shell.
 final String remoteFastPathPrefix =
-    'export PATH="'
-    '${[...agentPosixPathEntries, ..._commonRemotePosixPathEntries].join(':')}'
-    r'${PATH:+:$PATH}"; ';
+    r'export PATH="${PATH:+$PATH:}'
+    '${[...agentPosixPathEntries, ..._commonRemotePosixPathEntries].join(':')}"; ';
+
+/// macOS runs path_helper from /etc/zprofile. Sourcing ~/.zprofile or
+/// starting zsh with -ic alone misses that and any login-only directories.
+/// Keep in sync with MonkeyMux's POSIX launch prefix (shared fixture).
+final String remoteZshLoginPathPrefix =
+    r'case "${SHELL##*/}" in zsh) '
+    '$_zshLoginPath'
+    ';; esac; ';
+
+final String _zshLoginPath = _captureShellPath(r'"$SHELL" -lic');
+
+/// Interactive PATH for the picker. Bash login shells can skip .bashrc.
+final String remoteInteractivePathPrefix =
+    r'case "${SHELL##*/}" in zsh) '
+    '$_zshLoginPath'
+    r';; *) SH="${SHELL:-/bin/sh}"; '
+    '${_captureShellPath(r'"$SH" -ic')}'
+    ';; esac; ';
+
+// A background job in an rc file can keep a pipe open indefinitely. Use a
+// private file, unlinked before startup, so we only wait for the shell itself.
+// fd 3 receives PATH and fd 4 reads the same file from the beginning.
+String _captureShellPath(String invocation) =>
+    r'if __fl_tmp=$(mktemp 2>/dev/null); then { '
+    r'rm -f -- "$__fl_tmp"; '
+    '$invocation '
+    r"""'printf "%s" "$PATH" >&3' </dev/null >/dev/null 2>&1 || true; """
+    r'__fl_login=$(cat <&4); '
+    r'[ -z "$__fl_login" ] || export PATH="$__fl_login"; '
+    r'} 3>"$__fl_tmp" 4<"$__fl_tmp"; unset __fl_tmp __fl_login; fi';
 
 /// POSIX command prefix that sources login and interactive shell startup files
 /// quietly and ensures [remoteFastPathPrefix] directories are on `PATH`.
@@ -67,6 +106,12 @@ final String remoteFastPathPrefix =
 /// `BASH_VERSION` / `ZSH_VERSION`) so POSIX `/bin/sh` / `dash` does not abort
 /// on missing dotfiles or incompatible zsh/bash syntax.
 final String remoteProfileSourcingPrefix =
+    '$remoteProfileEnvironmentPrefix'
+    '$remoteZshLoginPathPrefix'
+    '$remoteFastPathPrefix';
+
+/// Profile exports for commands that enter the interactive shell themselves.
+final String remoteProfileEnvironmentPrefix =
     '$remoteFastPathPrefix'
     '{ [ -r ~/.profile ] && . ~/.profile; '
     r'[ -n "${BASH_VERSION:-}" ] && [ -r ~/.bash_profile ] && . ~/.bash_profile; '
@@ -74,5 +119,4 @@ final String remoteProfileSourcingPrefix =
     r'case "${SHELL##*/}" in '
     r'zsh) [ -n "${ZSH_VERSION:-}" ] && [ -r ~/.zshrc ] && { . ~/.zshrc; :; } >/dev/null 2>&1;; '
     r'bash) [ -n "${BASH_VERSION:-}" ] && [ -r ~/.bashrc ] && { . ~/.bashrc; :; } >/dev/null 2>&1;; '
-    'esac; '
-    '$remoteFastPathPrefix';
+    'esac; ';

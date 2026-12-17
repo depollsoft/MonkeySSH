@@ -715,6 +715,9 @@ func newRunCommand(command string) *exec.Cmd {
 	return cmd
 }
 
+// Windows resolves commands with the PowerShell profile and PATHEXT.
+func configureAgentSearchPath(_ bool) {}
+
 func commandShellPath() string {
 	if comspec := strings.TrimSpace(os.Getenv("ComSpec")); comspec != "" {
 		return comspec

@@ -8,6 +8,9 @@ import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/models/terminal_backend.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
+import 'package:monkeyssh/domain/services/agent_management_service.dart'
+    show remoteProfilePathPrefix;
+import 'package:monkeyssh/domain/services/monkeymux_acp_bridge_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_service.dart';
 import 'package:monkeyssh/domain/services/ssh_exec_queue.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
@@ -86,9 +89,69 @@ void registerDomainServicesTmuxServiceAgentDetectionTests() {
           expect(paths, isNot(contains('${brew.path}/claude')));
           expect(paths, isNot(contains('/fake/codex')));
           expect(await probe('exit 0'), contains('${brew.path}/copilot'));
+
+          // Even with its stdout/stderr redirected this job inherits fd 3.
+          final background = await probe(
+            'sleep 5 >/dev/null 2>&1 &'
+            '\n'
+            r'export PATH="$HOME/custom bin:$PATH"',
+          ).timeout(const Duration(seconds: 3));
+          expect(background, contains('${custom.path}/claude'));
         },
         skip: Platform.isWindows,
       );
+
+      test('login-only tool directories reach the picker, management and native chat', () async {
+        final home = await Directory.systemTemp.createTemp('login-path-');
+        addTearDown(() => home.delete(recursive: true));
+        final bin = Directory('${home.path}/login bin')..createSync();
+        final cli = '${bin.path}/copilot';
+        Link(cli).createSync('/bin/sh');
+        // Model /etc/zprofile without modifying the test machine. This
+        // directory is deliberately absent from the standard fallbacks.
+        final shell = File('${home.path}/zsh')
+          ..writeAsStringSync(r'''
+#!/bin/sh
+[ "$1" = -lic ] || exit 1
+export PATH="$HOME/login bin:$PATH"
+exec /bin/sh -c "$2"
+''');
+        final chmod = await Process.run('chmod', ['+x', shell.path]);
+        expect(chmod.exitCode, 0);
+        Future<String> run(String command) async {
+          final result = await Process.run(
+            '/bin/sh',
+            ['-c', command],
+            environment: {
+              'HOME': home.path,
+              'SHELL': shell.path,
+              'PATH': '/usr/bin:/bin',
+            },
+            includeParentEnvironment: false,
+          );
+          expect(result.exitCode, 0, reason: '${result.stderr}');
+          return (result.stdout as String).trim();
+        }
+
+        expect(
+          await run(
+            buildAgentToolDetectionCommand(tool: AgentLaunchTool.copilotCli),
+          ),
+          contains(cli),
+        );
+        expect(await run('${remoteProfilePathPrefix}command -v copilot'), cli);
+        final paths = parseMonkeyMuxAcpExecutableProbeOutput(
+          await run(buildMonkeyMuxAcpExecutableProbeCommand({'copilot'})),
+          {'copilot'},
+        );
+        expect(paths['copilot'], cli);
+        final launch = buildMonkeyMuxAcpProviderCommand(const [
+          '/bin/sh',
+          '-c',
+          'command -v copilot',
+        ], isWindows: false);
+        expect(await run(launch), cli);
+      }, skip: Platform.isWindows);
 
       test('loops per-binary so it works on POSIX-strict shells (dash)', () {
         // dash and other strict POSIX shells reject `command -v a b c`

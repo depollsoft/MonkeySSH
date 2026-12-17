@@ -210,6 +210,7 @@ final String _profilePrefix = [
   '__fl_profile_path=\$( set +e; ${_profileSourcing()} ); ',
   r'[ -n "$__fl_profile_path" ] && export PATH="$__fl_profile_path"; ',
   'unset __fl_rc __fl_p __fl_profile_path; ',
+  remoteZshLoginPathPrefix,
   _defaultPathExport,
 ].join();
 
@@ -228,7 +229,8 @@ final String _userPathPrefix = [
   '__fl_profile_path=\$( set +e; ${_profileSourcing()} ); ',
   r'[ -n "$__fl_profile_path" ] && export PATH="$__fl_profile_path"; ',
   'unset __fl_rc __fl_p __fl_profile_path; ',
-  r'export PATH="${PATH:+$PATH:}/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"; ',
+  remoteZshLoginPathPrefix,
+  remoteSystemPathPrefix,
 ].join();
 const _pathMarker = '__monkeyssh_agent_path__=';
 const _envPathMarker = '__monkeyssh_agent_env_path__=';

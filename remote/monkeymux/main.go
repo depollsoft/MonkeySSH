@@ -78,7 +78,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.326"
+	monkeyMuxVersion                  = "0.1.327"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -1639,6 +1639,7 @@ func main() {
 	case "control":
 		controlCommand(os.Args[2:])
 	case "serve":
+		configureAgentSearchPath(true)
 		serveCommand(os.Args[2:])
 	case "prune-builds":
 		pruneInstalledBuilds()
@@ -1659,6 +1660,7 @@ func main() {
 	case "pi-agent":
 		piAgentCommand(os.Args[2:])
 	case "agent-launch":
+		configureAgentSearchPath(false)
 		runAgentLaunchWrapper(os.Args[2:])
 	case "program-resume-exec":
 		programResumeExecCommand(os.Args[2:])
