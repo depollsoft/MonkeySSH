@@ -50,6 +50,35 @@ void registerPermissionPlatformConfigurationTests() {
       }
     });
 
+    test('notification offer checks never enter the permission request flow', () {
+      final android = File(_androidPlugin).readAsStringSync();
+      expect(
+        android,
+        contains(
+          '"canOfferNotifications" -> result.success(canOfferNotifications())',
+        ),
+      );
+      final check = android
+          .split('private fun canOfferNotifications()')
+          .last
+          .split('private fun')
+          .first;
+      expect(check, contains('areNotificationsEnabled()'));
+      expect(check, contains('!wasDeniedBefore('));
+      expect(check, isNot(contains('enqueue(')));
+
+      final ios = File(_iosPlugin).readAsStringSync();
+      final status = ios
+          .split('case "canOfferNotifications":')
+          .last
+          .split('case "openAppSettings":')
+          .first;
+      expect(status, contains('getNotificationSettings'));
+      expect(status, contains('.notDetermined'));
+      expect(status, isNot(contains('requestAuthorization')));
+      expect(status, isNot(contains('requestNotifications')));
+    });
+
     test('android registers the plugin on the shared engine', () {
       final application = File(
         'android/app/src/main/kotlin/xyz/depollsoft/monkeyssh/MonkeySshApplication.kt',

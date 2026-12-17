@@ -36,9 +36,29 @@ class PushNotificationSettingsSection extends ConsumerWidget {
     }
     final state = ref.watch(pushNotificationControllerProvider);
     final controller = ref.read(pushNotificationControllerProvider.notifier);
-    final theme = Theme.of(context);
     final hostList = state.enabled ? ref.watch(allHostsProvider) : null;
+    return LayoutBuilder(
+      builder: (context, constraints) => _content(
+        context,
+        state,
+        controller,
+        hostList,
+        compact:
+            constraints.maxWidth < MediaQuery.textScalerOf(context).scale(360),
+      ),
+    );
+  }
+
+  Widget _content(
+    BuildContext context,
+    PushNotificationState state,
+    PushNotificationController controller,
+    AsyncValue<List<Host>>? hostList, {
+    required bool compact,
+  }) {
+    final theme = Theme.of(context);
     final hosts = hostList?.asData?.value ?? const <Host>[];
+    final hostInset = compact ? FluttyTheme.spacingMd : 32.0;
     final savedOnly = state.enabled && state.failure != null;
     final blocked = state.failure == PushSetupFailure.permissionDenied;
 
@@ -93,8 +113,8 @@ class PushNotificationSettingsSection extends ConsumerWidget {
             divider,
             SwitchListTile(
               key: ValueKey('push-settings-host-${host.id}'),
-              contentPadding: const EdgeInsetsDirectional.only(
-                start: 32,
+              contentPadding: EdgeInsetsDirectional.only(
+                start: hostInset,
                 end: 16,
               ),
               title: Text(
@@ -124,7 +144,7 @@ class PushNotificationSettingsSection extends ConsumerWidget {
           ],
           if (hosts.isNotEmpty && !savedOnly)
             Padding(
-              padding: const EdgeInsetsDirectional.fromSTEB(32, 4, 16, 12),
+              padding: EdgeInsetsDirectional.fromSTEB(hostInset, 4, 16, 12),
               child: Text(
                 'Choose alert types in each host’s settings.',
                 style: detail,
@@ -137,6 +157,7 @@ class PushNotificationSettingsSection extends ConsumerWidget {
             _SendTestTile(
               enabled: !state.busy && !blocked,
               blocked: blocked,
+              compact: compact,
               controller: controller,
             ).forSetting(SettingsControl.sendTest),
           ],
@@ -145,7 +166,9 @@ class PushNotificationSettingsSection extends ConsumerWidget {
     );
     if (embedded) return content;
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: FluttyTheme.spacingMd),
+      padding: EdgeInsets.symmetric(
+        horizontal: compact ? 0 : FluttyTheme.spacingMd,
+      ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -172,9 +195,11 @@ class _SendTestTile extends StatefulWidget {
     required this.enabled,
     required this.controller,
     required this.blocked,
+    required this.compact,
   });
 
   final bool blocked;
+  final bool compact;
 
   final bool enabled;
   final PushNotificationController controller;
@@ -185,43 +210,53 @@ class _SendTestTile extends StatefulWidget {
 
 class _SendTestTileState extends State<_SendTestTile> {
   bool _sending = false;
+  PushTestOutcome? _outcome;
 
   Future<void> _send() async {
+    if (_sending) return;
     setState(() => _sending = true);
-    final messenger = ScaffoldMessenger.of(context)
-      ..showSnackBar(
-        const SnackBar(content: Text('Sending test notification…')),
-      );
-    final PushTestOutcome outcome;
+    PushTestOutcome outcome;
     try {
       outcome = await widget.controller.sendTest();
-    } finally {
-      if (mounted) setState(() => _sending = false);
+    } on Object {
+      // Sync can fail before a host is selected. Keep the action retryable.
+      outcome = PushTestOutcome.failed;
     }
-    if (!messenger.mounted) return;
-    messenger
-      ..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(content: Text(pushTestOutcomeMessage(outcome))));
+    if (!mounted) return;
+    setState(() {
+      _sending = false;
+      _outcome = outcome;
+    });
   }
 
   @override
   Widget build(BuildContext context) => ListTile(
     key: const ValueKey('push-settings-test'),
-    leading: const SettingsIconBadge(icon: Icons.send_outlined),
+    contentPadding: const EdgeInsets.symmetric(
+      horizontal: FluttyTheme.spacingMd,
+    ),
+    leading: widget.compact
+        ? null
+        : const SettingsIconBadge(icon: Icons.send_outlined),
     title: Text(
       'Send test notification',
       style: widget.blocked
           ? TextStyle(color: settingsSecondaryColor(context))
           : null,
     ),
-    subtitle: Text(
-      widget.blocked
-          ? 'Requires notification permission'
-          : _sending
-          ? 'Sending…'
-          : 'Uses a connected MonkeyMux host',
-      style: Theme.of(context).textTheme.bodySmall
-          ?.copyWith(fontSize: 13, color: settingsSecondaryColor(context)),
+    subtitle: Semantics(
+      liveRegion: true,
+      child: Text(
+        widget.blocked
+            ? 'Requires notification permission'
+            : _sending
+            ? 'Sending…'
+            : _outcome == null
+            ? 'Uses a connected MonkeyMux host'
+            : pushTestOutcomeMessage(_outcome!),
+        style: Theme.of(context).textTheme.bodySmall
+            ?.copyWith(fontSize: 13, color: settingsSecondaryColor(context)),
+      ),
     ),
     enabled: widget.enabled && !_sending,
     onTap: widget.enabled && !_sending ? () => unawaited(_send()) : null,

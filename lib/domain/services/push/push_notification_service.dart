@@ -81,6 +81,13 @@ final pushNotificationsAvailableProvider = Provider<bool>(
       TelemetryServiceStatus.ready,
 );
 
+/// Whether the user has already tried or turned off closed-app notifications.
+/// Even an unsuccessful opt-in (including denying permission) writes the
+/// opt-out marker before requesting permission. Its presence matters here.
+Future<bool> hasPushNotificationChoice(SettingsService settings) async =>
+    await settings.getString(_enabledSettingKey) != null ||
+    await settings.getString(_optOutPendingKey) != null;
+
 /// Firebase Messaging, App Check and the registration callable.
 final pushMessagingGatewayProvider = Provider<PushMessagingGateway>(
   (ref) => FirebasePushMessagingGateway(),

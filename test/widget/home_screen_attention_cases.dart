@@ -329,6 +329,37 @@ void registerWidgetHomeScreenAttentionTests() {
       await tester.pump(const Duration(milliseconds: 100));
     }
 
+    testWidgets(
+      'one suggestion follows the shared workspace owner and keeps both headers',
+      (tester) async {
+        sessions.removeAt(0);
+        sessions.last.remoteMuxSessionName = _workspace;
+        windows[9] = const [_shell];
+        await pumpHome(tester);
+        await tester.pumpAndSettle();
+        final hint = find.text('Set up agent chat');
+        Finder under(int id) => find.descendant(
+          of: find.byKey(ValueKey('tmux-badge-$id')),
+          matching: hint,
+        );
+        expect(find.text('Beta'), findsNWidgets(2));
+        expect(hint, findsOneWidget);
+        expect(under(9), findsOneWidget);
+        expect(under(8), findsNothing);
+        when(() => tmux.clearCache(9)).thenAnswer((_) async {});
+        when(() => monkeyMux.clearCache(9)).thenAnswer((_) async {});
+        await tester.tap(
+          find.descendant(
+            of: find.byKey(const ValueKey('connection-header-9')),
+            matching: findTooltip('Disconnect'),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(hint, findsOneWidget);
+        expect(under(8), findsOneWidget);
+      },
+    );
+
     testWidgets('separate workspaces on one host each keep their windows', (
       tester,
     ) async {
@@ -340,6 +371,13 @@ void registerWidgetHomeScreenAttentionTests() {
       expect(find.text('$_workspace · 1 window'), findsNWidgets(2));
       expect(find.byKey(const ValueKey('tmux-badge-9')), findsOneWidget);
       expect(find.text('side · 2 windows'), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('tmux-badge-8')),
+          matching: find.text('Set up agent chat'),
+        ),
+        findsNothing,
+      );
       await tester.tap(find.text('Beta').first);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 50));
@@ -355,6 +393,15 @@ void registerWidgetHomeScreenAttentionTests() {
         expect(find.byKey(const ValueKey('tmux-badge-9')), findsOneWidget);
         expect(find.text('$_workspace · 1 window'), findsNWidgets(2));
         expect(find.text('$_workspace · 2 windows'), findsOneWidget);
+        await tester.pumpAndSettle();
+        expect(find.text('Set up agent chat'), findsOneWidget);
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('tmux-badge-7')),
+            matching: find.text('Set up agent chat'),
+          ),
+          findsOneWidget,
+        );
       },
     );
 
@@ -439,6 +486,13 @@ void registerWidgetHomeScreenAttentionTests() {
 
         expect(find.text('waiting on you'), findsOneWidget);
         expect(find.text('request'), findsOneWidget);
+        // The optional hint waits for the host and device choices to load.
+        await tester.pumpAndSettle();
+        expect(find.text('Set up agent chat'), findsOneWidget);
+        expect(
+          tester.getTopLeft(find.text('waiting on you')).dy,
+          lessThan(tester.getTopLeft(find.text('Set up agent chat')).dy),
+        );
         expect(
           tester.getTopLeft(find.text('waiting on you')).dy,
           lessThan(tester.getTopLeft(find.text('Alpha')).dy),

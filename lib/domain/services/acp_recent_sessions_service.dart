@@ -6,6 +6,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../models/acp_json.dart';
 import '../models/acp_recent_session.dart';
 import '../models/acp_session_keys.dart';
+import 'diagnostics_log_service.dart';
+import 'host_setup_checklist_service.dart';
 import 'serial_task_queue.dart';
 import 'settings_json_list.dart';
 import 'settings_service.dart';
@@ -22,16 +24,22 @@ import 'settings_service.dart';
 /// serialized so overlapping writes cannot drop one another's changes.
 class AcpRecentSessionsService {
   /// Creates a recent-sessions service.
-  AcpRecentSessionsService(this._settings, {int maxEntries = defaultMaxEntries})
-    : _maxEntries = maxEntries;
+  AcpRecentSessionsService(
+    this._settings, {
+    int maxEntries = defaultMaxEntries,
+    Future<void> Function(int hostId)? onFirstSession,
+  }) : _maxEntries = maxEntries,
+       _onFirstSession = onFirstSession;
 
   /// Default maximum number of retained recent-session references.
   static const defaultMaxEntries = 50;
 
   final SettingsService _settings;
   final int _maxEntries;
+  final Future<void> Function(int hostId)? _onFirstSession;
 
   final _mutations = SerialTaskQueue();
+  Set<int> _rememberedHosts = <int>{};
   final _revision = ValueNotifier<int>(0);
   var _disposed = false;
 
@@ -78,6 +86,13 @@ class AcpRecentSessionsService {
     final bounded = updated.length > _maxEntries
         ? updated.sublist(0, _maxEntries)
         : updated;
+    // Older builds kept recents without recording checklist completion.
+    // Check the incoming host even if already present and preserve the last
+    // evidence of a chat about to fall off the end of the list.
+    await _rememberHost(ref.hostId);
+    for (final evicted in updated.skip(bounded.length)) {
+      await _rememberHost(evicted.hostId);
+    }
     await _write(bounded);
   });
 
@@ -88,8 +103,26 @@ class AcpRecentSessionsService {
         .where((entry) => entry.key != key)
         .toList(growable: false);
     if (updated.length == existing.length) return;
+    await _rememberHost(key.hostId);
     await _write(updated);
   });
+
+  Future<void> _rememberHost(int hostId) async {
+    final remember = _onFirstSession;
+    if (remember == null || _rememberedHosts.contains(hostId)) return;
+    final generation = _rememberedHosts;
+    try {
+      await remember(hostId);
+      generation.add(hostId);
+    } on Object catch (error) {
+      // An optional milestone must not prevent saving or removing a chat.
+      DiagnosticsLogService.instance.debug(
+        'onboarding.checklist',
+        'sign_in_save_failed',
+        fields: {'errorType': error.runtimeType},
+      );
+    }
+  }
 
   /// Loads the last selected session key, or `null` when none is stored.
   Future<AcpSessionKey?> getLastSelected() async {
@@ -179,7 +212,26 @@ class AcpRecentSessionsService {
 final acpRecentSessionsServiceProvider = Provider<AcpRecentSessionsService>((
   ref,
 ) {
-  final service = AcpRecentSessionsService(ref.watch(settingsServiceProvider));
-  ref.onDispose(service.dispose);
+  final service = AcpRecentSessionsService(
+    ref.watch(settingsServiceProvider),
+    onFirstSession: (hostId) async {
+      if (!ref.mounted) return;
+      final store = ref.read(hostSetupChecklistStoreProvider);
+      final saved = await store.load();
+      if (!ref.mounted ||
+          (saved[hostId]?.done.contains(HostSetupStep.agentSignIn) ?? false)) {
+        return;
+      }
+      await store.markDone(hostId, {HostSetupStep.agentSignIn});
+      if (ref.mounted) ref.invalidate(hostSetupChecklistStoreProvider);
+    },
+  );
+  // Import can replace the settings while the session manager stays alive.
+  ref
+    ..listen(
+      settingsGenerationProvider,
+      (_, _) => service._rememberedHosts = <int>{},
+    )
+    ..onDispose(service.dispose);
   return service;
 });
