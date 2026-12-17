@@ -533,6 +533,56 @@ func anyTestContains(t *testing.T, got string, wants ...string) {
 	}
 }
 
+func TestAnyAgentHidingDuringPromptFinishesOnlyTheCurrentTurn(t *testing.T) {
+	hold := make(chan struct{})
+	release := sync.OnceFunc(func() { close(hold) })
+	alpha := &anyTestAgent{id: "alpha", setup: anyTestAlphaSetup, holdPrompt: hold, promptStarted: make(chan struct{}, 1)}
+	rig := newAnyTestRig(t, t.TempDir(), alpha)
+	defer release()
+	session, _ := rig.newSession()
+	rig.send(`{"jsonrpc":"2.0","id":"p","method":"session/prompt","params":{"sessionId":%q,"prompt":[{"type":"text","text":"first"}]}}`, session)
+	select {
+	case <-alpha.promptStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("agent did not receive the prompt")
+	}
+	rig.router.mu.Lock()
+	backend := rig.router.sessions[session].backends["alpha"]
+	rig.router.mu.Unlock()
+
+	// The last selectable agent is hidden while its reply is still pending.
+	rig.send(`{"jsonrpc":"2.0","method":%q,"params":{"agents":[]}}`, anyAgentMethodConfigure)
+	updated := rig.read(func(frame anyFrame) bool {
+		return frame.Method == "session/update" && strings.Contains(string(frame.Params), `"config_option_update"`) &&
+			!strings.Contains(string(frame.Params), `"group":"alpha"`)
+	})
+	if strings.Contains(string(updated.Params), "alpha/") || strings.Contains(string(updated.Params), "effort") {
+		t.Fatalf("hidden agent still shown in options: %s", updated.Params)
+	}
+	rig.send(`{"jsonrpc":"2.0","id":"pick","method":"session/set_config_option","params":{"sessionId":%q,"configId":"any_agent_model","value":"alpha/a1"}}`, session)
+	if rig.answer("pick").Error == nil {
+		t.Fatal("hidden agent could still be selected")
+	}
+	release()
+	var replied bool
+	answer := rig.read(func(frame anyFrame) bool {
+		replied = replied || strings.Contains(string(frame.Params), "alpha answer 1")
+		return string(frame.ID) == `"p"`
+	})
+	if answer.Error != nil || !replied {
+		t.Fatalf("hiding interrupted the response: %v, replied=%v", answer.Error, replied)
+	}
+	select {
+	case <-backend.conn.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("hidden agent was not retired after its reply")
+	}
+	rig.send(`{"jsonrpc":"2.0","id":"next","method":"session/prompt","params":{"sessionId":%q,"prompt":[{"type":"text","text":"second"}]}}`, session)
+	if rig.answer("next").Error == nil || alpha.prompt(1) != "" {
+		t.Fatal("a new prompt reached the hidden agent")
+	}
+}
+
 // One model option lists every agent's models, grouped by agent, next to the
 // selected agent's own options.
 func TestAnyAgentListsEveryAgentsModelsInOneOption(t *testing.T) {
