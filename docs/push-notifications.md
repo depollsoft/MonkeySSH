@@ -220,12 +220,43 @@ App Check settings differ between the two Android apps:
   recognizes (the default for Play Integrity).
 - **β** (`xyz.depollsoft.monkeyssh.private`) also accepts installs Play does not
   recognize (`appIntegrity.allowUnrecognizedVersion`), so PR previews can opt
-  in. Its Firebase app lists one SHA-256 certificate per way a β build reaches a
-  phone: Play's app signing key (Play tracks), the Internal test certificate
-  from Play Console > Test and release > Internal app sharing, and the upload
-  key, which signs the APKs sent through Firebase App Distribution. App Check
+  in. Its Firebase app lists one SHA-256 certificate per supported
+  distribution channel, covering Play's app signing key (Play tracks), the
+  Internal test certificate from Play Console > Test and release > Internal
+  app sharing, and the upload key for Firebase App Distribution. App Check
   rejects a build whose signing certificate is not on that list with a 403 from
   `ExchangePlayIntegrityToken`, even though Play Integrity itself succeeded.
+
+The **Download APK artifact** link on a PR serves the same release build
+signed with the CI runner's debug key. It still uses Play Integrity, and
+that temporary certificate is outside the registered set. For push tests
+use Play Internal App Sharing or Firebase App Distribution.
+
+#### Diagnosing Android registration
+
+With analytics consent, `android_push_registration` records one outcome per
+attempt. Split by `flavor`, `preview_build`, `provider` and `phase` (`opt_in`,
+`renewal` or `retry`). Retries count separately within a running app. After
+a restart the first renewal counts as `renewal` again. The same preview can
+ship through multiple channels. Its preview flag cannot identify its signer.
+Beta diagnostics show `push android_registration` locally and retain known
+numeric error codes under `push app_check_failed`.
+
+- `app_check_attestation403` means Firebase explicitly reported a failed
+  attestation. Check the install channel, Play recognition policy and
+  registered signing certificates for that flavor. Other App Check 403s
+  are `app_check_forbidden`. Neither reveals the exact Play verdict.
+- For `play_project`, check the Play Console project link. For
+  `play_unavailable`, check the Play Store and Play services versions.
+  For `play_account`, check that an account is signed in to the Play Store.
+- `sdk_backoff` means the SDK deferred a request locally after a failure.
+  Count it separately from server responses. `throttled` covers App Check
+  or Play Integrity rate limiting, and `callable_throttled` means the
+  registration endpoint returned 429.
+- `cleanup_pending` means a previous installation could not be retired.
+  `fcm_unavailable` and `fcm_timeout` precede attestation. For `callable_auth`,
+  check the registration function's App Check verification and replay
+  rejection. The client already obtained a limited-use token.
 
 ### `pushNotify` (HTTPS)
 
@@ -395,7 +426,7 @@ The helper advertises the `push-v1` capability. Push fields travel in a nested
 {"id": "1", "type": "push_register",   "push": {"deviceId": "...", "ticket": "v1....", "publicKey": "<32 bytes>", "hostRef": "...", "events": ["attention", "finished", "bell", "notice"]}}
 {"id": "2", "type": "push_unregister", "push": {"deviceId": "...", "hostRef": "<optional>"}}
 {"id": "3", "type": "push_presence",   "clientId": "<attach client id>", "push": {"deviceId": "...", "foreground": false, "local": true, "alerts": true, "notices": true, "bridges": ["<bridge id>"]}}
-{"id": "4", "type": "push_test",       "push": {"deviceId": "..."}}
+{"id": "4", "type": "push_test_targeted", "push": {"deviceId": "...", "hostRef": "...", "ticketHash": "..."}}
 ```
 
 - `push_register` answers `push_registered` with `{"push": {"result":
@@ -430,13 +461,30 @@ The helper advertises the `push-v1` capability. Push fields travel in a nested
   registration; without one it removes every registration of the device. It
   answers `push_unregistered`.
 - `push_presence` answers `push_presence_ack`.
-- `push_test` answers `push_test_result` with `{"push": {"result":
-  "<result>"}}`: `sent`, `not_registered`, `bad_ticket`, `unregistered`,
-  `rate_limited`, `capped` or `failed`. A test is sent once, without retries,
-  because the app waits for the answer. It only finds a registration for this
-  server's workspace; `not_registered` means the device has none here (another
-  connection of the same saved host may have moved it to its workspace), so the
-  app registers through that connection again and retries once.
+- `push_test_targeted` answers `push_test_result` with
+  `{"push":{"result":"<result>","testTarget":"<digest>"}}` for a valid selector.
+  Results are `sent`, `not_registered`, `bad_ticket`, `unregistered`,
+  `rate_limited`, `capped` or `failed`. `sent` means the relay accepted the
+  submission. Receipt on the device remains unconfirmed.
+  Starting with 0.1.325, the helper acknowledges the exact test selector
+  in `push.testTarget` on both `push_registered` and `push_test_result`.
+  Write `H(s)` for the first 16 bytes of SHA-256 of the UTF-8 string `s`,
+  encoded as lowercase hex. The ticket selector is `ticketHash = H(ticket)`.
+  The acknowledgment is
+  `H("push-test-v1\n" + session + "\n" + deviceId + "\n" + hostRef + "\n" + ticketHash)`,
+  using the helper's workspace name and LF separators. The app compares it
+  locally. Neither the digest nor the saved label belongs in diagnostics.
+
+  The helper checks the selector and builds the test from one snapshot.
+  A valid selector with no matching registration yields `not_registered`
+  and acknowledges the lookup only. The app skips helpers that did not
+  acknowledge the registration. An absent or mismatched test acknowledgment cannot name a
+  host, trigger a retry or invalidate a ticket. The legacy `push_test`
+  remains available to older clients and is never a fallback for this app.
+  The app selects an acknowledged link after sync. On `not_registered`
+  it syncs once more and reselects a link for the same saved host. A
+  refusal of the current ticket requests renewal under the usual backoff.
+  A late response cannot retire a replacement. Renewal never resends a test.
 - A helper older than the registration file answers with an error that names
   a newer MonkeyMux (see Storage). The app treats it like a helper without
   `push-v1`, which answers `unsupported command`: it skips that connection

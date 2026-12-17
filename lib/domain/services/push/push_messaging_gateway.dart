@@ -9,6 +9,7 @@ import 'package:http/http.dart' as http;
 
 import '../app_permission_service.dart';
 import '../diagnostics_log_service.dart';
+import 'push_registration_outcome.dart';
 
 /// Region the push functions are deployed to.
 const pushFunctionsRegion = 'us-central1';
@@ -65,10 +66,13 @@ enum PushSetupFailure {
 /// Thrown by [PushMessagingGateway] with a coarse [failure].
 class PushSetupException implements Exception {
   /// Creates an exception.
-  const PushSetupException(this.failure);
+  const PushSetupException(this.failure, {this.outcome});
 
   /// What went wrong.
   final PushSetupFailure failure;
+
+  /// More specific evidence for diagnostics, when available.
+  final PushRegistrationOutcome? outcome;
 
   @override
   String toString() => 'PushSetupException(${failure.name})';
@@ -397,7 +401,10 @@ class FirebasePushMessagingGateway implements PushMessagingGateway {
             'stage': _appCheckActivated ? 'attestation' : 'activation',
         },
       );
-      throw const PushSetupException(PushSetupFailure.appCheckFailed);
+      throw PushSetupException(
+        PushSetupFailure.appCheckFailed,
+        outcome: appCheckRegistrationOutcome(fields),
+      );
     } on Object catch (error) {
       if (defaultTargetPlatform != TargetPlatform.iOS) rethrow;
       _log.warning(
@@ -453,7 +460,10 @@ class FirebasePushMessagingGateway implements PushMessagingGateway {
           fields: {'stage': 'transport', 'errorType': error.runtimeType},
         );
       }
-      throw const PushSetupException(PushSetupFailure.registrationFailed);
+      throw const PushSetupException(
+        PushSetupFailure.registrationFailed,
+        outcome: PushRegistrationOutcome.callableTransport,
+      );
     }
     try {
       return parsePushRegistrationResponse(response.statusCode, response.body);
@@ -566,11 +576,40 @@ Map<String, Object> appCheckFailureFields(FirebaseException error) {
   };
 }
 
+/// Distinguish Play Integrity errors from an App Check HTTP rejection and
+/// the SDK's local backoff. A 403 alone gives no specific integrity verdict.
+@visibleForTesting
+PushRegistrationOutcome appCheckRegistrationOutcome(
+  Map<String, Object> fields,
+) => switch (fields) {
+  {'attestationFailed': true} => PushRegistrationOutcome.appCheckAttestation403,
+  {'httpStatus': 403} => PushRegistrationOutcome.appCheckForbidden,
+  {'sdkBackoff': true} => PushRegistrationOutcome.sdkBackoff,
+  {'code': 'network-request-failed'} => PushRegistrationOutcome.appCheckNetwork,
+  {'httpStatus': 429} ||
+  {'integrityError': -8} => PushRegistrationOutcome.throttled,
+  {'integrityError': -16} => PushRegistrationOutcome.playProject,
+  {'integrityError': -4} => PushRegistrationOutcome.playAccount,
+  {'integrityError': -1 || -2 || -6 || -14 || -15} =>
+    PushRegistrationOutcome.playUnavailable,
+  {'integrityError': -3} => PushRegistrationOutcome.playNetwork,
+  {'integrityError': _} => PushRegistrationOutcome.playIntegrity,
+  _ => PushRegistrationOutcome.appCheckFailed,
+};
+
 /// Parses the callable protocol response from `registerPushDevice`.
 @visibleForTesting
 PushRegistration parsePushRegistrationResponse(int statusCode, String body) {
   if (statusCode != 200) {
-    throw const PushSetupException(PushSetupFailure.registrationFailed);
+    throw PushSetupException(
+      PushSetupFailure.registrationFailed,
+      outcome: switch (statusCode) {
+        401 || 403 => PushRegistrationOutcome.callableAuth,
+        429 => PushRegistrationOutcome.callableThrottled,
+        >= 500 && < 600 => PushRegistrationOutcome.callableServer,
+        _ => PushRegistrationOutcome.callableRejected,
+      },
+    );
   }
   try {
     final decoded = jsonDecode(body);
@@ -588,5 +627,8 @@ PushRegistration parsePushRegistrationResponse(int statusCode, String body) {
   } on FormatException {
     // Fall through.
   }
-  throw const PushSetupException(PushSetupFailure.registrationFailed);
+  throw const PushSetupException(
+    PushSetupFailure.registrationFailed,
+    outcome: PushRegistrationOutcome.callableInvalid,
+  );
 }

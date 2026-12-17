@@ -78,7 +78,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.324"
+	monkeyMuxVersion                  = "0.1.325"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -10270,7 +10270,7 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 		s.mu.Unlock()
 		client.send(controlResponse{ID: request.ID, Type: "shutdown", Status: "ok"})
 		go s.close()
-	case "push_register", "push_unregister", "push_presence", "push_test", "push_orchestrator_notify":
+	case "push_register", "push_unregister", "push_presence", "push_test", "push_test_targeted", "push_orchestrator_notify":
 		s.handlePushControl(client, request)
 	default:
 		client.sendError(request, fmt.Errorf("unsupported command %q", request.Type))

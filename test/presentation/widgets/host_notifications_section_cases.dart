@@ -171,9 +171,8 @@ void registerPresentationWidgetsHostNotificationsSectionTests() {
 
       expect(
         find.text(
-          'Google Play could not verify this copy of MonkeySSH. Check your '
-          'connection and try again. Copies from outside Google Play may not '
-          'be able to use push.',
+          'Google Play could not verify MonkeySSH. Check your connection. '
+          'Push may be unavailable outside Google Play.',
         ),
         findsOneWidget,
       );

@@ -25,10 +25,10 @@ class _PanePush extends PushNotificationController {
   );
 
   @override
-  Future<PushTestOutcome> sendTest() async {
+  Future<PushTestResult> sendTestWithResult() async {
     testsSent++;
     if (failNext) throw StateError('sync failed');
-    return PushTestOutcome.sent;
+    return const PushTestResult(PushTestOutcome.sent);
   }
 }
 

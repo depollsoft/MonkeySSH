@@ -95,7 +95,8 @@ class _SlowSettings extends SettingsService {
 
 class _Push extends PushNotificationController {
   @override
-  Future<PushTestOutcome> sendTest() async => PushTestOutcome.hostNeedsUpdate;
+  Future<PushTestResult> sendTestWithResult() async =>
+      const PushTestResult(PushTestOutcome.hostNeedsUpdate);
 
   int calls = 0;
 
@@ -618,7 +619,9 @@ void main() {
         find
             .descendant(
               of: test,
-              matching: find.textContaining('too old for push'),
+              matching: find.textContaining(
+                'Update MonkeyMux on the connected host',
+              ),
             )
             .hitTestable(),
         findsOneWidget,

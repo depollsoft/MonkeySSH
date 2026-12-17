@@ -42,12 +42,7 @@ class NotificationsSettingsBody extends ConsumerWidget {
             ).forSetting(SettingsControl.desktopNotifications),
           ],
         ),
-        if (pushAvailable) ...[
-          const SettingsSectionHeader(title: 'background push'),
-          const SettingsGroupCard(
-            children: [PushNotificationSettingsSection(embedded: true)],
-          ),
-        ],
+        if (pushAvailable) const PushNotificationSettingsSection(),
       ],
     );
   }

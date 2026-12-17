@@ -322,6 +322,8 @@ class _WhenClosedRow extends ConsumerWidget {
       );
     }
     final controller = ref.read(pushNotificationControllerProvider.notifier);
+    final canEnable = push.loaded && !push.busy;
+    void enable() => unawaited(controller.enable());
     final failure = push.failure;
     if (failure == PushSetupFailure.permissionDenied &&
         defaultTargetPlatform == TargetPlatform.iOS) {
@@ -338,6 +340,16 @@ class _WhenClosedRow extends ConsumerWidget {
         ],
       );
     }
+    if (failure != null &&
+        !push.busy &&
+        defaultTargetPlatform != TargetPlatform.iOS) {
+      return PushSetupFailureNotice(
+        key: const ValueKey('host-notify-push-setup'),
+        title: title,
+        failure: failure,
+        onRetry: canEnable ? enable : null,
+      );
+    }
     return ListTile(
       key: const ValueKey('host-notify-push-setup'),
       contentPadding: EdgeInsets.zero,
@@ -349,10 +361,8 @@ class _WhenClosedRow extends ConsumerWidget {
           ? PushSetupFailureText(failure)
           : const Text('Push is off on this device'),
       trailing: TextButton(
-        onPressed: !push.loaded || push.busy
-            ? null
-            : () => unawaited(controller.enable()),
-        child: Text(failure == null ? 'Turn on' : 'Try again'),
+        onPressed: canEnable ? enable : null,
+        child: const Text('Turn on'),
       ),
     );
   }
