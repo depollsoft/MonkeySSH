@@ -66,7 +66,7 @@ extension _TerminalScreenShortcuts on _TerminalScreenState {
             }
           : null,
       AppShortcutAction.focusComposer: (_) {
-        _collapseTmuxBarIfExpanded();
+        _collapseTmuxOverlayIfExpanded();
         _focusKeyboardInput();
       },
       AppShortcutAction.openFiles: connected
@@ -78,8 +78,8 @@ extension _TerminalScreenShortcuts on _TerminalScreenState {
           _activeNativeAcpSessionKey == null && _nativeAcpLaunchState != null
           ? null
           : (_) {
-              // The expanded switcher covers both find bars.
-              _collapseTmuxBarIfExpanded();
+              // The expanded bottom overlay covers both find bars.
+              _collapseTmuxOverlayIfExpanded();
               if (_activeNativeAcpSessionKey != null) {
                 _nativeChatActions.openSearch();
               } else {

@@ -1100,6 +1100,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   bool _isTmuxBarArranging = false;
   // Whether a fold layout keeps the mux navigator open on its own page.
   bool _tmuxNavigatorPinned = false;
+  // Whether the mux navigator currently sits in a docked sidebar (or fold
+  // page) beside the viewport rather than a bottom overlay covering it.
+  bool _isTmuxBarSidebar = false;
   // Whether the keyboard leaves a propped fold's navigator page too short
   // for a window row.
   bool _proppedNavigatorCovered = false;
@@ -8115,7 +8118,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   bool _tryOpenForegroundPush(PushNavigationTarget target) {
     final session = _foregroundPushSession(target);
     if (session == null) return false;
-    _collapseTmuxBarIfExpanded();
+    _collapseTmuxOverlayIfExpanded();
     unawaited(_openForegroundPushWindow(session, target));
     return true;
   }
@@ -9372,6 +9375,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         final tmuxBarPlacement = showTmux
             ? expectedTmuxBarPlacement
             : TmuxBarPlacement.bottomOverlay;
+        _isTmuxBarSidebar =
+            showTmux && tmuxBarPlacement == TmuxBarPlacement.sidebar;
         final availableHeight = max(
           0,
           constraints.maxHeight - tmuxBarSafeInsets.bottom,
@@ -9785,6 +9790,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       pinnedOpen: pinnedOpen,
       pinnedHeader: pinnedHeader,
       onPinnedEscape: _focusKeyboardInput,
+      onSidebarSelectionComplete: _handleTmuxBarCollapsedForKeyboard,
       recoveryGeneration: _tmuxBarRecoveryGeneration,
       isProUser: isProUser,
       startClisInYoloMode: _startClisInYoloMode,
@@ -10079,6 +10085,22 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     return true;
   }
 
+  /// Whether the mux navigator is docked beside or below the viewport (a wide
+  /// sidebar or a fold-pinned page) instead of an overlay covering it.
+  bool get _isTmuxBarDocked =>
+      _tmuxNavigatorPinned ||
+      (_tmuxBarKey.currentState?.isSidebar ?? _isTmuxBarSidebar);
+
+  /// Collapses the tmux bar only when it overlays the viewport on a narrow
+  /// layout. Docked sidebars and fold-pinned navigators stay open across
+  /// window actions so the user can keep working side by side.
+  bool _collapseTmuxOverlayIfExpanded() {
+    if (_isTmuxBarDocked) {
+      return false;
+    }
+    return _collapseTmuxBarIfExpanded();
+  }
+
   bool _collapseTmuxBarIfExpanded() {
     if (!_isTmuxBarExpanded || _tmuxNavigatorPinned) {
       return false;
@@ -10109,7 +10131,30 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         'action': diagnosticTmuxNavigatorActionKind(action),
       },
     );
-    await _performTmuxNavigatorAction(session, action);
+    final returnsFocusInSidebar = switch (action) {
+      TmuxSwitchWindowAction() ||
+      TmuxNewWindowAction() ||
+      TmuxNewAcpSessionAction() ||
+      TmuxOpenAcpSessionAction() ||
+      TmuxOpenAcpWindowAction() ||
+      TmuxResumeAcpSessionAction() ||
+      TmuxResumeSessionAction() ||
+      TmuxPromoteWindowToAcpAction() ||
+      TmuxDemoteAcpWindowToTerminalAction() => true,
+      TmuxCloseWindowAction() ||
+      TmuxCloseAcpSessionAction() ||
+      TmuxUpgradeAction() => false,
+    };
+    try {
+      await _performTmuxNavigatorAction(session, action);
+    } finally {
+      if (returnsFocusInSidebar &&
+          mounted &&
+          _isTmuxBarDocked &&
+          _isFocusWithinTmuxBar()) {
+        _restoreKeyboardInputFocusIfLost();
+      }
+    }
   }
 
   Future<void> _recoverTmuxWindowPanel(
@@ -10613,7 +10658,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   void _beginNativeAcpLaunch(SshSession session, _NativeAcpLaunchState launch) {
     session.setTerminalParsingPaused(paused: true);
     setState(() => _nativeAcpLaunchState = launch);
-    _collapseTmuxBarIfExpanded();
+    _collapseTmuxOverlayIfExpanded();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || _nativeAcpLaunchState?.generation != launch.generation) {
         return;
@@ -11850,7 +11895,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (isMonkeyMuxActive && !preserveNavigationGeneration) {
       _acknowledgeVisibleNativeAlerts(activeSession, _terminalMuxWindows);
     }
-    _collapseTmuxBarIfExpanded();
+    _collapseTmuxOverlayIfExpanded();
   }
 
   bool _isNativeAcpWindow(AcpSessionKey? a, AcpSessionKey? b) =>
@@ -14832,10 +14877,21 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       displayFold,
       showsMuxNavigator: showsMuxNavigatorPage,
     );
-    // A navigator pinned to its own page is not an expanded overlay, so Back
-    // leaves the screen instead of trying to collapse it.
+    // A navigator pinned to its own page or docked as a wide sidebar is not an
+    // expanded overlay, so Back leaves the screen instead of collapsing it.
     _tmuxNavigatorPinned =
         showsMuxNavigatorPage && terminalFoldLayout != TerminalFoldLayout.none;
+    final tmuxBarAvailableWidth = max(
+      0,
+      MediaQuery.sizeOf(context).width -
+          resolveTmuxBarSafeInsets(MediaQuery.of(context)).horizontal,
+    ).toDouble();
+    _isTmuxBarSidebar =
+        showsMuxNavigatorPage &&
+        (terminalFoldLayout != TerminalFoldLayout.none ||
+            resolveTmuxBarPlacement(tmuxBarAvailableWidth) ==
+                TmuxBarPlacement.sidebar);
+    final isTmuxBarOverlay = showsMuxNavigatorPage && !_isTmuxBarSidebar;
     if (!showsMuxNavigatorPage ||
         terminalFoldLayout != TerminalFoldLayout.propped) {
       _proppedNavigatorCovered = false;
@@ -15273,7 +15329,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     );
     return PopScope(
       canPop: resolveTerminalScreenCanPop(
-        isTmuxBarExpanded: _isTmuxBarExpanded && !_tmuxNavigatorPinned,
+        isTmuxBarExpanded: _isTmuxBarExpanded && isTmuxBarOverlay,
         isTmuxBarArranging: _isTmuxBarArranging,
         isFindBarOpen: showsFindBar,
       ),
@@ -15289,7 +15345,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           return;
         }
         if (showsNativeAgent && _nativeChatActions.dismissOverlay()) return;
-        // One layer per Back: the find bar, Arrange mode, then the mux bar.
+        // One layer per Back: the find bar, Arrange mode, then the mux overlay.
         if (showsFindBar) {
           _closeScrollbackSearch();
           return;
@@ -15297,7 +15353,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         if (_exitTmuxBarArrangeIfArranging()) {
           return;
         }
-        _collapseTmuxBarIfExpanded();
+        _collapseTmuxOverlayIfExpanded();
       },
       child: verticalBar == null
           ? scaffold
@@ -17747,7 +17803,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (_activeNativeAcpSessionKey != null ||
         _nativeAcpLaunchState != null ||
         !_isTmuxActive ||
-        _isTmuxBarExpanded ||
+        (_isTmuxBarExpanded && !_isTmuxBarDocked) ||
         _scrollbackSearch != null) {
       return null;
     }
