@@ -13953,9 +13953,9 @@ void registerTerminalScreenTests({required int partIndex}) {
                 .thenAnswer((_) async {});
           }
 
+          // A normal host connection has no notification or saved chat key.
           await pumpScreen(
             tester,
-            initialNativeAcpSessionKey: key,
             activeSessions: activeSessions,
             tmuxService: tmuxService,
             monkeyMuxService: monkeyMuxService,
@@ -13980,6 +13980,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           firstList.complete(windows);
           for (var frame = 0; frame < 8; frame++) {
             await tester.pump(const Duration(milliseconds: 16));
+            expect(find.text('Open native chat'), findsNothing);
             expect(
               find.byType(MonkeyTerminalView),
               findsNothing,
@@ -16702,8 +16703,278 @@ void registerTerminalScreenTests({required int partIndex}) {
         variant: TargetPlatformVariant.only(TargetPlatform.android),
       );
 
+      group('default native window', () {
+        late _MockTmuxService tmux;
+        late _MockMonkeyMuxService mux;
+        late _GatedRemoteBridgesAcpSessionManager manager;
+        late StreamController<TmuxWindowChangeEvent> events;
+        late AcpSessionKey key;
+        late List<TmuxWindow> windows;
+        const bridgeId = '3123456789abcdef0123456789abcdef';
+        const shell = TmuxWindow(
+          index: 0,
+          id: '@0',
+          name: 'sh',
+          isActive: true,
+        );
+
+        TmuxWindow chat({String? sessionId = 'conversation'}) => TmuxWindow(
+          index: 1,
+          id: '@1',
+          name: 'Codex',
+          isActive: true,
+          nativeAcpProviderId: AcpBuiltinProviderIds.codex,
+          nativeAcpBridgeId: bridgeId,
+          nativeAcpSessionId: sessionId,
+        );
+
+        void setUpWindow() {
+          host = _buildHost(
+            id: host.id,
+            tmuxSessionName: 'work',
+            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+          );
+          session
+            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+            ..remoteMuxSessionName = 'work';
+          tmux = _MockTmuxService();
+          mux = _MockMonkeyMuxService();
+          events = StreamController<TmuxWindowChangeEvent>.broadcast();
+          addTearDown(events.close);
+          windows = [chat()];
+          key = fakeAcpKey(
+            hostId: host.id,
+            providerId: AcpBuiltinProviderIds.codex,
+            bridgeId: bridgeId,
+            acpSessionId: 'conversation',
+          );
+          manager = _GatedRemoteBridgesAcpSessionManager()
+            ..remoteBridges = [
+              MonkeyMuxAcpBridgeMetadata(
+                id: bridgeId,
+                providerId: key.providerId,
+                provider: 'Codex',
+                commandHash: 'hash',
+                state: MonkeyMuxAcpProviderState.running,
+                clientCount: 0,
+                pendingRequestCount: 0,
+                inFlightTurnCount: 0,
+                lastActivity: DateTime(2026),
+                startedAt: DateTime(2026),
+                nextSequence: 1,
+              ),
+            ]
+            ..reconnectSessionResult = AcpSessionLaunchStarted(key)
+            ..reconnectSessionState = fakeAcpSession(key: key);
+          addTearDown(manager.dispose);
+          when(() => mux.hasForegroundClientOrThrow(session, 'work'))
+              .thenAnswer((_) async => true);
+          when(() => mux.listWindows(session, 'work'))
+              .thenAnswer((_) async => windows);
+          when(() => mux.watchWindowChanges(session, 'work'))
+              .thenAnswer((_) => events.stream);
+          when(() => tmux.prefetchInstalledAgentTools(session))
+              .thenAnswer((_) async {});
+        }
+
+        Future<void> open(WidgetTester tester, {bool link = false}) =>
+            pumpScreen(
+              tester,
+              openedFromLink: link,
+              tmuxService: tmux,
+              monkeyMuxService: mux,
+              acpSessionManager: manager,
+              monetizationState: _freeMonetizationState,
+            );
+
+        void publish(TmuxWindow window) {
+          windows = [window];
+          events.add(TmuxWindowListEvent(windows));
+        }
+
+        testWidgets('a host link cannot restart a missing bridge', (
+          tester,
+        ) async {
+          setUpWindow();
+          manager.remoteBridges = [];
+          manager.remoteBridgesGate.complete();
+          await open(tester, link: true);
+          await _settle(tester);
+          expect(manager.remoteBridgeLookups, 0);
+          expect(manager.reconnects, isEmpty);
+          verifyNever(() => mux.viewAcpWindow(session, 'work', bridgeId));
+        });
+
+        testWidgets('a stale default never starts a replacement provider', (
+          tester,
+        ) async {
+          setUpWindow();
+          manager.remoteBridges = [];
+          manager.remoteBridgesGate.complete();
+          await open(tester);
+          await _settle(tester);
+          expect(manager.remoteBridgeLookups, 1);
+          expect(manager.reconnects, isEmpty);
+          verifyNever(() => mux.viewAcpWindow(session, 'work', bridgeId));
+        });
+
+        testWidgets('a covered terminal waits until it is visible', (
+          tester,
+        ) async {
+          setUpWindow();
+          windows = [shell];
+          manager.remoteBridgesGate.complete();
+          await open(tester);
+          await _settle(tester);
+          final navigator = tester.state<NavigatorState>(
+            find.byType(Navigator).first,
+          );
+          unawaited(
+            navigator.push<void>(
+              MaterialPageRoute<void>(builder: (_) => const SizedBox.shrink()),
+            ),
+          );
+          await _settle(tester);
+          publish(chat());
+          await _settle(tester);
+          expect(manager.reconnects, isEmpty);
+          verifyNever(() => mux.viewAcpWindow(session, 'work', bridgeId));
+          navigator.pop();
+          await _settle(tester);
+          expect(session.activeNativeAcpSessionKey, key);
+          expect(manager.reconnects, hasLength(1));
+        });
+
+        testWidgets('an explicit exit survives reopening the connection', (
+          tester,
+        ) async {
+          setUpWindow();
+          manager.remoteBridgesGate.complete();
+          await open(tester);
+          await _settle(tester);
+          tester
+              .widget<AgentChatScreen>(find.byType(AgentChatScreen))
+              .onExitEmbedded!();
+          await _settle(tester);
+          expect(session.activeNativeAcpSessionKey, isNull);
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+          clearInteractions(mux);
+          await open(tester);
+          await _settle(tester);
+          expect(find.byType(AgentChatScreen), findsNothing);
+          expect(session.activeNativeAcpSessionKey, isNull);
+          verifyNever(() => mux.viewAcpWindow(session, 'work', bridgeId));
+        });
+
+        testWidgets(
+          'waits for a session ID and never retries a failed resume',
+          (tester) async {
+            setUpWindow();
+            windows = [chat(sessionId: null)];
+            manager.remoteBridgesGate.complete();
+            await open(tester);
+            await _settle(tester);
+            expect(
+              find.text('The native agent window is no longer running.'),
+              findsNothing,
+            );
+            expect(manager.reconnects, isEmpty);
+            manager.reconnectSessionResult = AcpSessionLaunchFailed(
+              key,
+              const AcpSessionError(
+                kind: AcpSessionErrorKind.protocol,
+                message: 'Resume failed',
+              ),
+            );
+            publish(chat());
+            await _settle(tester);
+            expect(manager.reconnects.single.acpSessionId, key.acpSessionId);
+            publish(chat());
+            await _settle(tester);
+            expect(manager.reconnects, hasLength(1));
+          },
+        );
+
+        testWidgets('uses a session ID that arrived during lookup', (
+          tester,
+        ) async {
+          setUpWindow();
+          windows = [chat(sessionId: null)];
+          await open(tester);
+          await tester.pump(const Duration(milliseconds: 100));
+          expect(manager.remoteBridgeLookups, 1);
+          publish(chat());
+          await tester.pump();
+          manager.remoteBridgesGate.complete();
+          await _settle(tester);
+          expect(session.activeNativeAcpSessionKey, key);
+          expect(manager.reconnects, hasLength(1));
+        });
+
+        for (final replaceWithShell in [false, true]) {
+          testWidgets(
+            'last terminal closes while paused, new shell $replaceWithShell',
+            (tester) async {
+              setUpWindow();
+              windows = [shell];
+              manager.remoteBridgesGate.complete();
+              await open(tester);
+              await _settle(tester);
+              tester.binding.handleAppLifecycleStateChanged(
+                AppLifecycleState.paused,
+              );
+              try {
+                publish(chat());
+                await tester.pump();
+                if (replaceWithShell) {
+                  publish(shell);
+                  await tester.pump();
+                }
+                expect(manager.reconnects, isEmpty);
+                verifyNever(() => mux.viewAcpWindow(session, 'work', bridgeId));
+              } finally {
+                tester.binding.handleAppLifecycleStateChanged(
+                  AppLifecycleState.resumed,
+                );
+              }
+              await _settle(tester);
+              expect(
+                session.activeNativeAcpSessionKey,
+                replaceWithShell ? null : key,
+              );
+              expect(manager.reconnects, hasLength(replaceWithShell ? 0 : 1));
+            },
+          );
+        }
+
+        testWidgets('defers a lookup that completes while paused', (
+          tester,
+        ) async {
+          setUpWindow();
+          await open(tester);
+          await tester.pump(const Duration(milliseconds: 100));
+          expect(manager.remoteBridgeLookups, 1);
+          tester.binding.handleAppLifecycleStateChanged(
+            AppLifecycleState.paused,
+          );
+          try {
+            manager.remoteBridgesGate.complete();
+            await tester.pump();
+            expect(manager.reconnects, isEmpty);
+            verifyNever(() => mux.viewAcpWindow(session, 'work', bridgeId));
+          } finally {
+            tester.binding.handleAppLifecycleStateChanged(
+              AppLifecycleState.resumed,
+            );
+          }
+          await _settle(tester);
+          expect(session.activeNativeAcpSessionKey, key);
+        });
+      });
+
       testWidgets(
-        'remote native selection never replaces the terminal or a local chat',
+        'closing the last terminal opens the remaining chat without following remote selections',
         (tester) async {
           await tester.binding.setSurfaceSize(const Size(1100, 800));
           addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -16719,10 +16990,18 @@ void registerTerminalScreenTests({required int partIndex}) {
           final key = fakeAcpKey(
             hostId: host.id,
             bridgeId: bridgeId,
-            acpSessionId: 'retry-after-failed-open-session',
+            acpSessionId: 'active-session',
+          );
+          final sibling = fakeAcpKey(
+            hostId: host.id,
+            bridgeId: bridgeId,
+            acpSessionId: 'sibling',
           );
           final acpManager = FakeAcpSessionManager(
-            sessions: [fakeAcpSession(key: key, title: 'Retryable chat')],
+            sessions: [
+              fakeAcpSession(key: sibling),
+              fakeAcpSession(key: key, title: 'Active chat'),
+            ],
           );
           addTearDown(acpManager.dispose);
 
@@ -16747,6 +17026,7 @@ void registerTerminalScreenTests({required int partIndex}) {
             isActive: false,
             nativeAcpBridgeId: bridgeId,
             nativeAcpProviderId: AcpBuiltinProviderIds.copilotCli,
+            nativeAcpSessionId: 'active-session',
             currentPath: '/work/MonkeySSH',
           );
           var selectAttempts = 0;
@@ -16796,9 +17076,11 @@ void registerTerminalScreenTests({required int partIndex}) {
           expect(selectAttempts, 0);
           expect(find.byType(AgentChatScreen), findsNothing);
 
-          expect(find.text('Open native chat'), findsOneWidget);
-          await tester.tap(find.text('Open native chat'));
+          // As long as a real terminal remains, an older client's selection
+          // cannot take over. Losing the last terminal needs a local view.
+          windowEvents.add(TmuxWindowListEvent([activeNativeWindows.last]));
           await _settle(tester);
+          expect(find.text('Open native chat'), findsNothing);
           expect(session.activeNativeAcpSessionKey, key);
           expect(selectAttempts, 0);
 
@@ -19413,6 +19695,104 @@ void registerTerminalScreenTests({required int partIndex}) {
           );
         },
         variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+      );
+
+      testWidgets(
+        'a failed switch in a chat-only workspace keeps the previous chat',
+        (tester) async {
+          await tester.binding.setSurfaceSize(const Size(1100, 800));
+          addTearDown(() => tester.binding.setSurfaceSize(null));
+          final tmuxService = _MockTmuxService();
+          final mux = _MockMonkeyMuxService();
+          final events = StreamController<TmuxWindowChangeEvent>.broadcast();
+          addTearDown(events.close);
+          final previous = fakeAcpKey(
+            hostId: host.id,
+            bridgeId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+          );
+          final target = fakeAcpKey(
+            hostId: host.id,
+            bridgeId: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+            providerId: AcpBuiltinProviderIds.codex,
+            acpSessionId: 'other',
+          );
+          final manager =
+              FakeAcpSessionManager(
+                  sessions: [
+                    fakeAcpSession(key: previous),
+                    fakeAcpSession(
+                      key: target,
+                      status: AcpConnectionStatus.detached,
+                    ),
+                  ],
+                )
+                ..reconnectSessionResult = AcpSessionLaunchFailed(
+                  target,
+                  const AcpSessionError(
+                    kind: AcpSessionErrorKind.protocol,
+                    message: 'Could not resume this chat.',
+                  ),
+                );
+          addTearDown(manager.dispose);
+          host = _buildHost(
+            id: host.id,
+            tmuxSessionName: 'work',
+            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+          );
+          session
+            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+            ..remoteMuxSessionName = 'work'
+            ..activeNativeAcpSessionKey = previous;
+          final windows = [
+            TmuxWindow(
+              index: 0,
+              id: '@0',
+              name: 'Copilot',
+              isActive: false,
+              nativeAcpBridgeId: previous.bridgeId,
+              nativeAcpProviderId: previous.providerId,
+            ),
+            TmuxWindow(
+              index: 1,
+              id: '@1',
+              name: 'Codex',
+              isActive: true,
+              nativeAcpBridgeId: target.bridgeId,
+              nativeAcpProviderId: target.providerId,
+            ),
+          ];
+          when(() => mux.hasForegroundClientOrThrow(session, 'work'))
+              .thenAnswer((_) async => true);
+          when(() => mux.listWindows(session, 'work'))
+              .thenAnswer((_) async => windows);
+          when(() => mux.watchWindowChanges(session, 'work'))
+              .thenAnswer((_) => events.stream);
+          when(() => tmuxService.prefetchInstalledAgentTools(session))
+              .thenAnswer((_) async {});
+
+          await pumpScreen(
+            tester,
+            tmuxService: tmuxService,
+            monkeyMuxService: mux,
+            acpSessionManager: manager,
+          );
+          await _settle(tester);
+          expect(session.activeNativeAcpSessionKey, previous);
+          await tester.tap(find.byKey(const ValueKey('tmux-sidebar-window-1')));
+          await _settle(tester);
+          expect(find.text('Could not resume this chat.'), findsOneWidget);
+          events.add(TmuxWindowListEvent(windows));
+          await _settle(tester);
+          expect(manager.reconnects, hasLength(1));
+          expect(session.activeNativeAcpSessionKey, previous);
+          expect(find.text('Open native chat'), findsNothing);
+          expect(
+            tester
+                .widget<AgentChatScreen>(find.byType(AgentChatScreen))
+                .bridgeId,
+            previous.bridgeId,
+          );
+        },
       );
 
       testWidgets(

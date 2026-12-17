@@ -765,6 +765,15 @@ class _NativeAcpLaunchState {
       );
 }
 
+// One opportunity to pick the initial viewport on an ordinary connection.
+// Local navigation supersedes it even if a bridge lookup is still pending.
+class _DefaultMuxWindow {
+  _DefaultMuxWindow(this.navigationGeneration);
+
+  final int navigationGeneration;
+  bool pending = true;
+}
+
 class _NativeAcpCloseRecovery {
   _NativeAcpCloseRecovery(
     this.session,
@@ -1073,6 +1082,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   bool _monkeyMuxInstallPreApproved = false;
   bool _monkeyMuxAttachEstablished = false;
   Timer? _initialMonkeyMuxWindowWait;
+  _DefaultMuxWindow? _defaultMuxWindow;
   _PendingMonkeyMuxServerReplacement? _pendingMonkeyMuxServerReplacement;
   MonkeyMuxForcedReloadRequest? _forcedMonkeyMuxReloadRequest;
   Future<void>? _monkeyMuxServerReplacementRecovery;
@@ -4325,6 +4335,16 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _activeNativeAcpSessionKey = hasExplicitInitialTarget || showShell
         ? null
         : session.activeNativeAcpSessionKey;
+    final needsDefaultWindow =
+        !hasExplicitInitialTarget &&
+        !widget.openedFromNotification &&
+        !widget.openedFromLink &&
+        !showShell &&
+        !session.hasExplicitTerminalSelection &&
+        _activeNativeAcpSessionKey == null;
+    _defaultMuxWindow = needsDefaultWindow
+        ? _DefaultMuxWindow(_nativeAcpNavigationGeneration)
+        : null;
     final isMonkeyMuxSession =
         session.remoteMuxBackend == RemoteMuxBackend.monkeyMux ||
         _configuredRemoteMuxBackend(_host) == RemoteMuxBackend.monkeyMux;
@@ -9303,6 +9323,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         deferPostSwitchExec: false,
       );
       if (!mounted) return;
+      session.hasExplicitTerminalSelection = true;
       if (_activeNativeAcpSessionKey != null) {
         _showTerminalViewport();
       } else if (session.activeNativeAcpSessionKey != null) {
@@ -9814,6 +9835,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           }
           _syncTerminalProgressFromActiveMonkeyMuxWindow(session, windows);
           _openPendingNativeAcpTarget(session, windows);
+          _openDefaultNativeWindow(session, windows);
           _acknowledgeVisibleNativeAlerts(session, windows);
           if (_initialMonkeyMuxWindowWait != null &&
               activeTmuxWindow(windows) != null) {
@@ -9884,9 +9906,74 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _reportPushFocus();
   }
 
-  // A window list can resolve an explicit link or reconnect target. The
-  // helper's active window belongs to the shared terminal, even when an
-  // older client selects a native placeholder.
+  // A plain connection has no local choice yet. Resolve it once, before
+  // revealing the terminal or starting background preloads. Later snapshots
+  // must not steal focus or retry a failed open. Closing the last real
+  // terminal also leaves this device needing a view.
+  void _openDefaultNativeWindow(SshSession session, List<TmuxWindow> windows) {
+    final choice = _defaultMuxWindow;
+    if (choice == null ||
+        choice.navigationGeneration != _nativeAcpNavigationGeneration ||
+        session.hasExplicitTerminalSelection ||
+        _activeNativeAcpSessionKey != null ||
+        _hasPendingNativeAcpNavigation ||
+        _pendingNativeAcpCloseRecovery != null ||
+        _pendingPresetAgentWindow != null) {
+      return;
+    }
+    final active = activeTmuxWindow(windows);
+    if (active == null) return;
+    if (!active.isNativeAcp) {
+      choice.pending = false;
+      return;
+    }
+    final lastTerminalClosed =
+        _terminalMuxWindows.any((window) => !window.isNativeAcp) &&
+        windows.every((window) => window.isNativeAcp);
+    if (!choice.pending && !lastTerminalClosed) return;
+    if (!_canOpenDefaultWindow) {
+      choice.pending = true;
+      return;
+    }
+    choice.pending = false;
+    final sessionId = active.nativeAcpSessionId;
+    unawaited(
+      _openNativeWindowFromSnapshot(
+        session,
+        active,
+        requestedSessionId: sessionId?.isEmpty == true ? null : sessionId,
+        defaultWindow: choice,
+      ).whenComplete(() {
+        if (!mounted || !identical(choice, _defaultMuxWindow)) return;
+        if (!choice.pending) {
+          _defaultMuxWindow = null;
+        } else if (!identical(windows, _terminalMuxWindows)) {
+          // A newer snapshot may have supplied the ID during lookup.
+          _resumeDefaultNativeWindow();
+        }
+      }),
+    );
+  }
+
+  bool get _canOpenDefaultWindow =>
+      _terminalVisibility.lifecycleState == AppLifecycleState.resumed &&
+      _terminalVisibility.onstage &&
+      (ModalRoute.isCurrentOf(context) ?? false) &&
+      ref.read(authStateProvider) != AuthState.locked;
+
+  void _resumeDefaultNativeWindow() {
+    if (!mounted ||
+        _defaultMuxWindow?.pending != true ||
+        !_isTmuxActive ||
+        _activeMuxBackend != RemoteMuxBackend.monkeyMux ||
+        _connectionLostWhileBackgrounded) {
+      return;
+    }
+    final session = _activeSession();
+    if (session != null) _openDefaultNativeWindow(session, _terminalMuxWindows);
+  }
+
+  // A window list can resolve an explicit link or reconnect target.
   void _openPendingNativeAcpTarget(
     SshSession session,
     List<TmuxWindow> windows,
@@ -9946,6 +10033,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     String? requestedSessionId,
     String? requestedSessionRef,
     bool showLiveChatImmediately = false,
+    _DefaultMuxWindow? defaultWindow,
   }) async {
     try {
       await _openServerOwnedNativeAcpWindow(
@@ -9958,6 +10046,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         requestedSessionId: requestedSessionId,
         requestedSessionRef: requestedSessionRef,
         showLiveChatImmediately: showLiveChatImmediately,
+        defaultWindow: defaultWindow,
+        navigationGeneration: defaultWindow?.navigationGeneration,
       );
     } on Object catch (error) {
       if (error is! Exception && !isExpectedSshOperationError(error)) rethrow;
@@ -10277,7 +10367,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
               navigationGeneration != _nativeAcpNavigationGeneration) {
             return;
           }
-          _showTerminalViewport();
+          _selectTerminalViewport();
           unawaited(
             ref
                 .read(telemetryServiceProvider)
@@ -10344,7 +10434,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
               navigationGeneration != _nativeAcpNavigationGeneration) {
             return;
           }
-          _showTerminalViewport();
+          _selectTerminalViewport();
           unawaited(
             ref
                 .read(telemetryServiceProvider)
@@ -10439,7 +10529,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
               navigationGeneration != _nativeAcpNavigationGeneration) {
             return;
           }
-          _showTerminalViewport();
+          _selectTerminalViewport();
           final tool =
               agentTool ?? agentLaunchToolForCommandText(resumeCommand);
           unawaited(
@@ -11263,6 +11353,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     int? requestGeneration,
     bool showLiveChatImmediately = false,
     bool restoringViewport = false,
+    _DefaultMuxWindow? defaultWindow,
     int? navigationGeneration,
   }) {
     // A queued open re-enters here once the previous one settles, possibly
@@ -11366,6 +11457,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             requestGeneration: requestedGeneration,
             showLiveChatImmediately: showLiveChatImmediately,
             restoringViewport: restoringViewport,
+            defaultWindow: defaultWindow,
             navigationGeneration: requestedNavigationGeneration,
           );
         } finally {
@@ -11423,6 +11515,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           tracked: tracked,
           matchesRequestedSession: matchesRequestedSession,
           alreadyShown: showNow,
+          defaultWindow: defaultWindow,
           cancellation: cancellation.future,
           navigationGeneration: requestedNavigationGeneration,
         );
@@ -11515,6 +11608,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     required AcpSessionState? tracked,
     required bool Function(String) matchesRequestedSession,
     required bool alreadyShown,
+    required _DefaultMuxWindow? defaultWindow,
     required Future<void> cancellation,
     required int navigationGeneration,
     String? windowId,
@@ -11529,6 +11623,23 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         _activeMuxBackend == RemoteMuxBackend.monkeyMux &&
         requestGeneration == _nativeAcpWindowRequestGeneration &&
         navigationGeneration == _nativeAcpNavigationGeneration;
+    // A bridge lookup can span an app pause or a change of active window.
+    // Check again before acknowledging alerts or taking the input lease.
+    bool canActivate() {
+      if (!requestIsCurrent()) return false;
+      if (defaultWindow == null) return true;
+      final latest = _activeTerminalMuxWindow;
+      if (!_canOpenDefaultWindow ||
+          latest?.nativeAcpBridgeId != bridgeId ||
+          latest?.nativeAcpProviderId != providerId ||
+          (latest?.nativeAcpSessionId?.isNotEmpty == true &&
+              latest?.nativeAcpSessionId != requestedSessionId)) {
+        defaultWindow.pending = true;
+        return false;
+      }
+      return true;
+    }
+
     if (!requestIsCurrent()) return;
     final sessionName = _tmuxSessionName;
     if (sessionName == null) return;
@@ -11538,7 +11649,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         manager.retryReconnect(tracked.key);
       }
       await _monkeyMuxService.viewAcpWindow(sshSession, sessionName, bridgeId);
-      if (!alreadyShown && requestIsCurrent()) {
+      if (!alreadyShown && canActivate()) {
         _openNativeAcpSession(tracked.key, preserveNavigationGeneration: true);
       }
       return;
@@ -11606,7 +11717,14 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             : (matchedRemoteSessionId ??
                   tracked?.key.acpSessionId ??
                   recent?.acpSessionId));
+    if (!canActivate()) return;
     if (acpSessionId == null || acpSessionId.isEmpty) {
+      if (defaultWindow != null) {
+        // The window can precede session/new. Only another snapshot may
+        // retry this lookup. An actual reconnect failure stays final.
+        defaultWindow.pending = true;
+        return;
+      }
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
@@ -11621,6 +11739,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         bridge.state == MonkeyMuxAcpProviderState.exited ||
         bridge.state == MonkeyMuxAcpProviderState.stopped ||
         bridge.state == MonkeyMuxAcpProviderState.protocolError;
+    // Starting a replacement provider (and removing the old window) needs
+    // an explicit open. An automatic choice only attaches to a live bridge.
+    if (bridgeNeedsReplacement && defaultWindow != null) return;
     if (bridgeNeedsReplacement) {
       DiagnosticsLogService.instance.info(
         'acp.window',
@@ -11635,7 +11756,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
 
     await _monkeyMuxService.viewAcpWindow(sshSession, sessionName, bridgeId);
-    if (!requestIsCurrent()) {
+    if (!canActivate()) {
       return;
     }
 
@@ -11713,6 +11834,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         ]);
         if (canceled ||
             !requestIsCurrent() ||
+            (defaultWindow != null && !_canOpenDefaultWindow) ||
             _activeNativeAcpSessionKey != provisionalKey) {
           return result;
         }
@@ -11723,6 +11845,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       return result;
     }
 
+    final previousKey = _activeNativeAcpSessionKey;
     _nativeAcpReconnectOwnedKeyValue = provisionalKey.value;
     _openNativeAcpSession(provisionalKey, preserveNavigationGeneration: true);
     DiagnosticsLogService.instance.info(
@@ -11731,13 +11854,25 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       fields: {'hostId': sshSession.hostId},
     );
 
-    bool restoreTerminalAfterFailedHandoff({bool allowSuperseded = false}) {
+    bool restoreAfterFailedHandoff({bool allowSuperseded = false}) {
       if (!mounted ||
           navigationGeneration != _nativeAcpNavigationGeneration ||
           (!allowSuperseded &&
               requestGeneration != _nativeAcpWindowRequestGeneration) ||
           _activeNativeAcpSessionKey != provisionalKey) {
         return false;
+      }
+      // A native placeholder has no terminal to fall back to. Keep the
+      // previous chat if it survived the switch and is still attached.
+      if (_activeTerminalMuxWindow?.isNativeAcp == true &&
+          previousKey != null &&
+          previousKey != provisionalKey &&
+          manager.state.byKeyValue(previousKey.value)?.isLive == true &&
+          _terminalMuxWindows.any(
+            (window) => window.nativeAcpBridgeId == previousKey.bridgeId,
+          )) {
+        _openNativeAcpSession(previousKey, preserveNavigationGeneration: true);
+        return true;
       }
       // The shared terminal kept running underneath the provisional chat.
       // Resuming parsing will request its current frame if output was lost.
@@ -11756,7 +11891,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       );
       if (result == null) {
         // A superseding request dismisses the sheet; restore for it too.
-        restoreTerminalAfterFailedHandoff(
+        restoreAfterFailedHandoff(
           allowSuperseded:
               requestGeneration != _nativeAcpWindowRequestGeneration,
         );
@@ -11764,7 +11899,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       }
       if (!mounted) return;
       if (!requestIsCurrent()) {
-        restoreTerminalAfterFailedHandoff(allowSuperseded: true);
+        restoreAfterFailedHandoff(allowSuperseded: true);
         return;
       }
       switch (result) {
@@ -11800,12 +11935,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             }
           }
         case AcpSessionLaunchFailed(:final error):
-          final restored = restoreTerminalAfterFailedHandoff();
+          final restored = restoreAfterFailedHandoff();
           if (!mounted || !restored) return;
           ScaffoldMessenger.of(context)
               .showSnackBar(SnackBar(content: Text(error.message)));
         case AcpSessionLaunchBlocked():
-          restoreTerminalAfterFailedHandoff();
+          restoreAfterFailedHandoff();
       }
     } finally {
       if (_nativeAcpReconnectOwnedKeyValue == provisionalKey.value) {
@@ -12133,6 +12268,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
   }
 
+  void _selectTerminalViewport() {
+    _activeSession()?.hasExplicitTerminalSelection = true;
+    _showTerminalViewport();
+  }
+
   void _showTerminalViewport() {
     if (!mounted || _activeNativeAcpSessionKey == null) {
       return;
@@ -12354,7 +12494,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       preferredFontFamily: fontFamily,
       preferredTerminalTheme: _currentTheme,
       onFontSizeCommitted: _commitNativeAgentFontSize,
-      onExitEmbedded: _showTerminalViewport,
+      onExitEmbedded: _selectTerminalViewport,
       onEmbeddedSetupRemoved: () => _handleNativeAcpSetupRemoved(key),
       onSessionChanged: (nextKey) =>
           _openNativeAcpSession(nextKey, allowWithoutMux: true),
@@ -14072,6 +14212,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     _terminalVisibility.lifecycleState = state;
+    if (state == AppLifecycleState.resumed) _resumeDefaultNativeWindow();
     if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.inactive) {
       _terminalFocusRestoreGeneration += 1;
@@ -14162,6 +14303,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _resumePendingLeave();
     // Covered by an opaque route, the terminal is off stage.
     _terminalVisibility.onstage = TickerMode.valuesOf(context).enabled;
+    if (_defaultMuxWindow?.pending == true && _canOpenDefaultWindow) {
+      WidgetsBinding.instance.addPostFrameCallback(
+        (_) => _resumeDefaultNativeWindow(),
+      );
+    }
     // Reload theme when system brightness changes
     final brightness = _resolveTerminalThemeBrightness();
     final didBrightnessChange = _lastThemeDependencyBrightness != brightness;
@@ -14736,6 +14882,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       activeSessionsProvider.select(_selectTrackedConnectionState),
       _handleTrackedConnectionStateChange,
     );
+    ref.listen(authStateProvider, (previous, next) {
+      if (previous == AuthState.locked && next != AuthState.locked) {
+        _resumeDefaultNativeWindow();
+      }
+    });
     // A native agent conversation takes the terminal's place, hiding it.
     _terminalVisibility.showsTerminal =
         _nativeAcpLaunchState == null && _activeNativeAcpSessionKey == null;
