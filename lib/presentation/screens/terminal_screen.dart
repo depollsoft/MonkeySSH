@@ -8181,9 +8181,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       await _openNativeWindowFromSnapshot(
         session,
         window,
-        requestedSessionRef: target.bridgeId == null
-            ? null
-            : target.acpSessionRef,
+        requestedSessionRef: window.nativeAcpBridgeId == target.bridgeId
+            ? target.acpSessionRef
+            : null,
         showLiveChatImmediately: true,
       );
     } else {
@@ -9157,6 +9157,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
   // A window id can be recycled. When a push identifies a bridge, never
   // fall back to a different chat that happens to have the same window id.
+  // Restarting a chat gives its window a new bridge, and often a new id, so
+  // a notification sent before the restart matches by the bridge it replaced.
   TmuxWindow? _matchMuxWindow(
     Iterable<TmuxWindow> windows, {
     String? bridgeId,
@@ -9165,11 +9167,17 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   }) {
     if (bridgeId != null) {
       return windows
-          .where(
-            (window) =>
-                window.nativeAcpBridgeId == bridgeId && window.isNativeAcp,
-          )
-          .firstOrNull;
+              .where(
+                (window) =>
+                    window.nativeAcpBridgeId == bridgeId && window.isNativeAcp,
+              )
+              .firstOrNull ??
+          windows
+              .where(
+                (window) =>
+                    window.nativeAcpPreviousBridgeIds.contains(bridgeId),
+              )
+              .firstOrNull;
     }
     if (windowId != null) {
       return windows.where((window) => window.id == windowId).firstOrNull;
@@ -9285,7 +9293,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       await _switchTmuxWindow(
         session,
         targetWindow.index,
-        windowId: target?.windowId,
+        // A window matched by its bridge may no longer have the pushed id.
+        windowId: pendingBridgeId != null ? targetWindow.id : target?.windowId,
         forceVisibleTmux: target?.requiresVisibleSession ?? false,
         deferPostSwitchExec: false,
       );
@@ -9879,17 +9888,33 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     // any window from a newly attached workspace.
     if (_continuationTarget != null) return;
     final target = _pendingInitialNativeAcpSessionKey;
+    bool sameProvider(TmuxWindow candidate) =>
+        candidate.nativeAcpProviderId == target?.providerId;
     final window = target == null
         ? _matchPendingInitialMuxWindow(windows, sessionName: _tmuxSessionName)
         : windows
-              .where(
-                (candidate) =>
-                    candidate.nativeAcpBridgeId == target.bridgeId &&
-                    candidate.nativeAcpProviderId == target.providerId,
-              )
-              .firstOrNull;
+                  .where(
+                    (candidate) =>
+                        candidate.nativeAcpBridgeId == target.bridgeId &&
+                        sameProvider(candidate),
+                  )
+                  .firstOrNull ??
+              // The chat was restarted after the notification was sent.
+              windows
+                  .where(
+                    (candidate) =>
+                        candidate.nativeAcpPreviousBridgeIds.contains(
+                          target.bridgeId,
+                        ) &&
+                        sameProvider(candidate),
+                  )
+                  .firstOrNull;
     if (window == null || !window.isNativeAcp) return;
-    final requestedSessionId = target?.acpSessionId;
+    // A restart can start a new session, so a window matched by a bridge it
+    // replaced opens whichever session its current bridge has.
+    final requestedSessionId = window.nativeAcpBridgeId == target?.bridgeId
+        ? target?.acpSessionId
+        : null;
     final requestedSessionRef =
         window.nativeAcpBridgeId == _pendingInitialNativeAcpBridgeId
         ? _pendingInitialNativeAcpSessionRef

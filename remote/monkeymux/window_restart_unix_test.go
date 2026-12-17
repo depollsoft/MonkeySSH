@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -923,5 +924,98 @@ func TestRestartWindowRejectsShellPaneRetainingAgentMetadata(t *testing.T) {
 	server.mu.Unlock()
 	if !stillOpen {
 		t.Fatal("rejected shell restart should leave the shell window intact")
+	}
+}
+
+func TestReplaceAcpBridgeWindowRemembersRetiredBridges(t *testing.T) {
+	home := t.TempDir()
+	setTestHomeDir(t, home)
+	t.Setenv("SHELL", "/bin/sh")
+
+	origStop := stopNativeAcpBridgeForWindow
+	origStart := startAcpBridgeForReplace
+	origArgs := nativeAcpWindowArguments
+	t.Cleanup(func() {
+		stopNativeAcpBridgeForWindow = origStop
+		startAcpBridgeForReplace = origStart
+		nativeAcpWindowArguments = origArgs
+	})
+	stopNativeAcpBridgeForWindow = func(string) error { return nil }
+	nativeAcpWindowArguments = func(string) ([]string, error) {
+		return []string{"/bin/sh", "-c", "sleep 60"}, nil
+	}
+	bridgeIDs := []string{
+		"0123456789abcdef0123456789abcdef",
+		"11111111111111111111111111111111",
+		"22222222222222222222222222222222",
+	}
+	next := 1
+	startAcpBridgeForReplace = func(
+		context.Context, string, string, string, string, func(*acpBridge),
+	) (*acpBridge, error) {
+		bridge := &acpBridge{id: bridgeIDs[next]}
+		next++
+		return bridge, nil
+	}
+
+	server := newMuxServer("replace-remembers-bridges")
+	t.Cleanup(server.close)
+	if _, err := server.createWindow(createWindowOptions{
+		name:                "Chat",
+		cwd:                 home,
+		command:             "sleep 60",
+		nativeAcpBridgeID:   bridgeIDs[0],
+		nativeAcpProviderID: "copilot-cli",
+	}); err != nil {
+		t.Fatalf("create window: %v", err)
+	}
+
+	client := &controlClient{}
+	for round := 0; round < 2; round++ {
+		handled, err := client.replaceAcpBridgeWindow(context.Background(), server, controlMessage{
+			ID:              fmt.Sprintf("req-%d", round),
+			Type:            "start_acp_bridge",
+			ReplaceBridgeID: bridgeIDs[round],
+			ProviderID:      "copilot-cli",
+			Provider:        "Copilot",
+			Command:         "copilot --acp",
+			Cwd:             home,
+		})
+		if !handled || err != nil {
+			t.Fatalf("replace %d: handled=%v err=%v", round, handled, err)
+		}
+		snaps := server.snapshots()
+		if len(snaps) != 1 || snaps[0].NativeAcpBridgeID != bridgeIDs[round+1] {
+			t.Fatalf("replace %d: unexpected snapshots %+v", round, snaps)
+		}
+		if got, want := snaps[0].NativeAcpPreviousBridgeIDs, bridgeIDs[:round+1]; !slices.Equal(got, want) {
+			t.Fatalf("replace %d: previous bridges = %v, want %v", round, got, want)
+		}
+	}
+
+	// A server upgrade restores the window from its snapshot.
+	restored := restoreFromWindowSnapshots(server.snapshots())
+	options := createWindowOptionsForRestore(restored.Windows[0], false)
+	if got, want := options.nativeAcpPreviousBridgeIDs, bridgeIDs[:2]; !slices.Equal(got, want) {
+		t.Fatalf("restored previous bridges = %v, want %v", got, want)
+	}
+}
+
+func TestPreviousNativeAcpBridgeIDsAreBoundedAndDistinct(t *testing.T) {
+	id := func(n int) string { return fmt.Sprintf("%032x", n) }
+	var previous []string
+	for n := 1; n <= maxPreviousNativeAcpBridgeIDs+3; n++ {
+		previous = previousNativeAcpBridgeIDs(previous, id(n), "")
+	}
+	if len(previous) != maxPreviousNativeAcpBridgeIDs || previous[len(previous)-1] != id(maxPreviousNativeAcpBridgeIDs+3) {
+		t.Fatalf("unexpected bounded list: %v", previous)
+	}
+	current := previous[len(previous)-1]
+	got := previousNativeAcpBridgeIDs(previous, previous[0], current)
+	if slices.Contains(got, current) || got[len(got)-1] != previous[0] || len(got) != len(previous)-1 {
+		t.Fatalf("expected current dropped and repeat moved last: %v", got)
+	}
+	if got := previousNativeAcpBridgeIDs(nil, "not-a-bridge", ""); len(got) != 0 {
+		t.Fatalf("invalid id kept: %v", got)
 	}
 }

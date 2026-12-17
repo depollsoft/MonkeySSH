@@ -56,7 +56,7 @@ Future<ResolvedAcpNotificationTarget?> resolveAcpNotificationTarget({
   hostId: target.hostId,
   matchesFocus: (session) => session.activeNativeAcpSessionKey == target,
   matchesWindow: (window) =>
-      window.nativeAcpBridgeId == target.bridgeId &&
+      window.hasNativeAcpBridge(target.bridgeId) &&
       window.nativeAcpProviderId == target.providerId,
   sessions: sessions,
   listWindows: listWindows,
@@ -98,7 +98,8 @@ Future<int?> resolveAcpBridgeConnection({
         acpSessionRef;
   },
   matchesWindow: (window) =>
-      window.nativeAcpBridgeId == bridgeId && window.isNativeAcp,
+      (window.nativeAcpBridgeId == bridgeId && window.isNativeAcp) ||
+      window.nativeAcpPreviousBridgeIds.contains(bridgeId),
   sessions: sessions,
   listWindows: listWindows,
 ))?.connectionId;
