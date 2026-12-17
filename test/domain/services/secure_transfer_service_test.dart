@@ -642,6 +642,23 @@ void main() {
         );
       });
 
+      test('push registration refusals stay on this device', () async {
+        final local = SettingsService(db);
+        await local.setString(SettingKeys.pushAwaitingHosts, '[1]');
+        final data = await transferService.createMigrationData();
+        final settings = data['settings']! as Map;
+        expect(settings.containsKey(SettingKeys.pushAwaitingHosts), isFalse);
+        settings[SettingKeys.pushAwaitingHosts] = '[2]';
+        await transferService.importMigrationData(
+          data: data,
+          mode: MigrationImportMode.merge,
+        );
+        expect(
+          await SettingsService(db).getString(SettingKeys.pushAwaitingHosts),
+          '[1]',
+        );
+      });
+
       test('agent runtime snapshots stay on this device', () async {
         final localSnapshot = <String, Object?>{
           '1': {
@@ -2090,6 +2107,9 @@ void main() {
           sourceHostId,
           const HostCliLaunchPreferences(startInYoloMode: true),
         );
+        await sourceSettingsService.setJson(SettingKeys.hiddenAgentTools, {
+          '$sourceHostId': ['pi'],
+        });
         final migrationData = await transferService.createMigrationData();
 
         final importedDb = AppDatabase.forTesting(NativeDatabase.memory());
@@ -2156,6 +2176,12 @@ void main() {
         expect(importedPreset?.additionalArguments, '--model gpt-5.4');
         expect(localPreferences.startInYoloMode, isTrue);
         expect(importedPreferences.startInYoloMode, isTrue);
+        expect(
+          await importedSettingsService.getJson(SettingKeys.hiddenAgentTools),
+          {
+            '${importedHost.id}': ['pi'],
+          },
+        );
       },
     );
 

@@ -424,7 +424,7 @@ final class MonkeyMuxAcpBridgeConnector
           enabled: (await reader(hostId)).agentOrchestrator,
         );
       } on Object {
-        return OrchestratorMcpHandshakeLease(enabled: false);
+        return OrchestratorMcpHandshakeLease.unverified();
       }
     };
   }
@@ -589,6 +589,7 @@ final class MonkeyMuxAcpBridgeConnector
       providerLabel: providerLabel,
       launchArgv: command,
       cwd: cwd,
+      orchestratorMcpHandshake: _orchestratorHandshakeAcquirer(hostId),
       confirmInstall: confirmInstall,
       replaceBridgeId: replaceBridgeId,
       resumeSessionId: resumeSessionId,

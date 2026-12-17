@@ -408,11 +408,11 @@ func (b *acpBridge) applyOrchestratorSessionOptions(
 }
 
 func (b *acpBridge) handleOrchestratorConfigureCommand(conn net.Conn, message acpWireMessage) {
-	if !b.isOrchestratorMcpEnabled() {
+	if err := b.orchestratorAccess(); err != nil {
 		_ = writeAcpWireFrame(conn, acpWireMessage{
 			Version: acpBridgeProtocolVersion,
 			Type:    "error",
-			Error:   orchestratorMcpDisabledErrMsg,
+			Error:   err.Error(),
 		})
 		return
 	}
@@ -534,11 +534,11 @@ type acpOrchestratorInitSessionResponse struct {
 }
 
 func (b *acpBridge) handleOrchestratorInitSessionCommand(conn net.Conn, message acpWireMessage) {
-	if !b.isOrchestratorMcpEnabled() {
+	if err := b.orchestratorAccess(); err != nil {
 		_ = writeAcpWireFrame(conn, acpWireMessage{
 			Version: acpBridgeProtocolVersion,
 			Type:    "error",
-			Error:   orchestratorMcpDisabledErrMsg,
+			Error:   err.Error(),
 		})
 		return
 	}
@@ -884,11 +884,11 @@ func (b *acpBridge) stopOrchestratorWatches() {
 }
 
 func (b *acpBridge) handleOrchestratorWatchCommand(conn net.Conn, message acpWireMessage) {
-	if !b.isOrchestratorMcpEnabled() {
+	if err := b.orchestratorAccess(); err != nil {
 		_ = writeAcpWireFrame(conn, acpWireMessage{
 			Version: acpBridgeProtocolVersion,
 			Type:    "error",
-			Error:   orchestratorMcpDisabledErrMsg,
+			Error:   err.Error(),
 		})
 		return
 	}

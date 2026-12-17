@@ -454,6 +454,22 @@ TerminalProgress? acpActivityTerminalProgress(AcpStatusDisplay activity) {
       : null;
 }
 
+/// Selects the conversation for each remote window. A locally selected fork
+/// keeps ownership of its row even when a sibling updates more recently.
+Map<(String, String), AcpSessionState> acpWindowSessionsByBridge(
+  List<AcpSessionState> sessions, {
+  AcpSessionKey? selectedChat,
+}) {
+  final byBridge = <(String, String), AcpSessionState>{};
+  for (final session in sessions) {
+    final bridge = (session.key.bridgeId, session.key.providerId);
+    if (selectedChat == null || byBridge[bridge]?.key != selectedChat) {
+      byBridge[bridge] = session;
+    }
+  }
+  return byBridge;
+}
+
 /// Gives duplicate window titles the shortest directory suffix that
 /// distinguishes their projects. Compute this once for the visible group.
 /// A Windows remote may use backslashes even on a Unix client.

@@ -11,7 +11,14 @@ import 'mux_window_status_badge.dart';
 /// Compact status badge for a tmux window.
 class TmuxWindowStatusBadge extends StatefulWidget {
   /// Creates a new [TmuxWindowStatusBadge].
-  const TmuxWindowStatusBadge({required this.window, super.key});
+  const TmuxWindowStatusBadge({
+    required this.window,
+    this.inferUnsampledShell = false,
+    super.key,
+  });
+
+  /// In a window list, use Connections' quiet label until output is observed.
+  final bool inferUnsampledShell;
 
   /// The tmux window whose status is being displayed.
   final TmuxWindow window;
@@ -143,7 +150,7 @@ class _TmuxWindowStatusBadgeState extends State<TmuxWindowStatusBadge> {
     return !window.hasAlert &&
         !terminalWindowReportsOwnStatus(window) &&
         window.displayAgentTool == null &&
-        window.idleSeconds != null &&
+        (window.idleSeconds != null || widget.inferUnsampledShell) &&
         !terminalProgressIsRunning(window.activityProgress);
   }
 

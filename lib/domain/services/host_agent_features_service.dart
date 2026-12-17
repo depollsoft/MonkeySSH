@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../data/repositories/host_repository.dart';
 import '../models/host_agent_features.dart';
+import 'diagnostics_log_service.dart';
 import 'monkeymux_acp_bridge_service.dart';
 import 'monkeymux_service.dart';
 import 'ssh_service.dart';
@@ -70,13 +71,14 @@ class HostOrchestratorPolicyCoordinator {
 
   Map<int, HostAgentFeatures>? _latestByHost;
   bool _hadStreamError;
-  final _desiredEnabledByHost = <int, bool>{};
+  final _desiredByHost = <int, ({bool enabled, bool unverified})>{};
   final _inFlightHosts = <int>{};
   final _syncEpochByHost = <int, int>{};
   final _hostSyncIdleCompleters = <int, Completer<void>>{};
   final _policyRevisionByHost = <int, int>{};
   final _pendingConnectSyncHosts = <int>{};
   final _activeHandshakeCountsByHost = <int, int>{};
+  final _verificationRetries = <int, Timer>{};
   var _nextRevision = 0;
   var _streamErrorRevision = 0;
   var _initialSnapshotRevision = 0;
@@ -100,9 +102,13 @@ class HostOrchestratorPolicyCoordinator {
 
   void _scheduleSync(int hostId, {required bool enabled}) {
     if (_disposed) return;
+    _verificationRetries.remove(hostId)?.cancel();
     final epoch = (_syncEpochByHost[hostId] ?? 0) + 1;
     _syncEpochByHost[hostId] = epoch;
-    _desiredEnabledByHost[hostId] = enabled;
+    // Refresh the reason as well as the value on the next verified snapshot,
+    // even when it confirms that the host is off.
+    if (_hadStreamError) _pendingConnectSyncHosts.add(hostId);
+    _desiredByHost[hostId] = (enabled: enabled, unverified: _hadStreamError);
     if (!_inFlightHosts.add(hostId)) {
       return;
     }
@@ -111,14 +117,24 @@ class HostOrchestratorPolicyCoordinator {
     unawaited(() async {
       try {
         while (!_disposed) {
-          final target = _desiredEnabledByHost.remove(hostId);
+          final target = _desiredByHost.remove(hostId);
           if (target == null) return;
           final runEpoch = _syncEpochByHost[hostId]!;
+          DiagnosticsLogService.instance.debug(
+            'mux.orchestrator',
+            'sync_requested',
+            fields: {
+              'hostId': hostId,
+              'enabled': target.enabled,
+              'streamError': target.unverified,
+            },
+          );
           try {
             await syncHostOrchestratorMcpToConnectedSessions(
               sessions: _sshService.getSessionsForHost(hostId),
               monkeyMux: _monkeyMux,
-              enabled: target,
+              enabled: target.enabled,
+              unverified: target.unverified,
               isStale: () => _disposed || _syncEpochByHost[hostId] != runEpoch,
             );
           } on Object {
@@ -170,6 +186,9 @@ class HostOrchestratorPolicyCoordinator {
     final pendingConnectHosts = Set<int>.of(_pendingConnectSyncHosts);
     _pendingConnectSyncHosts.clear();
 
+    // Every recovered snapshot supersedes outstanding unverified leases,
+    // including those for hosts that are now confirmed off.
+    if (recovering) _initialSnapshotRevision = ++_nextRevision;
     if (prevMap == null) {
       if (recovering) {
         for (final entry in nextMap.entries) {
@@ -255,47 +274,74 @@ class HostOrchestratorPolicyCoordinator {
     int hostId, {
     Future<bool?> Function()? readFlag,
   }) async {
+    _verificationRetries.remove(hostId)?.cancel();
+    var retried = false;
     while (true) {
       final inFlight = _hostSyncIdleCompleters[hostId];
       if (inFlight != null) {
         await inFlight.future;
       }
       if (_disposed) {
-        return OrchestratorMcpHandshakeLease(enabled: false);
+        return OrchestratorMcpHandshakeLease.unverified();
       }
 
       final revisionBefore = _effectiveRevision(hostId);
       bool? resolved;
+      var unverified = _hadStreamError;
       if (_hadStreamError) {
         resolved = false;
-      } else if (readFlag != null) {
-        try {
-          resolved = await readFlag();
-        } on Object {
-          resolved = false;
-        }
       } else {
         try {
-          resolved = (await _readHostFeatures(hostId)).agentOrchestrator;
-        } on Object {
+          resolved = readFlag != null
+              ? await readFlag()
+              : (await _readHostFeatures(hostId)).agentOrchestrator;
+        } on Object catch (error) {
+          // A handshake writes the policy for every open chat. If an
+          // enabled host has a transient read error, verify once more.
+          // Only a successful fresh read can grant access.
+          final retry = !retried && _currentEffectivePolicy(hostId) == true;
+          DiagnosticsLogService.instance.warning(
+            'mux.orchestrator',
+            'read_failed',
+            fields: {
+              'hostId': hostId,
+              'errorType': error.runtimeType.toString(),
+              'retry': retry,
+            },
+          );
+          if (retry) {
+            retried = true;
+            continue;
+          }
           resolved = false;
+          unverified = true;
         }
       }
 
       if (_disposed) {
-        return OrchestratorMcpHandshakeLease(enabled: false);
+        return OrchestratorMcpHandshakeLease.unverified();
       }
 
       // If a live policy update, stream error, or sync started while we were
       // reading the saved flag, loop so we never transmit a stale value.
       if (_effectiveRevision(hostId) != revisionBefore ||
           _inFlightHosts.contains(hostId) ||
-          _desiredEnabledByHost.containsKey(hostId)) {
+          _desiredByHost.containsKey(hostId)) {
         continue;
       }
 
       final effectiveEnabled = _hadStreamError ? false : resolved;
       final handshakeRevision = _effectiveRevision(hostId);
+      DiagnosticsLogService.instance.debug(
+        'mux.orchestrator',
+        'handshake_policy',
+        fields: {
+          'hostId': hostId,
+          'enabled': effectiveEnabled,
+          'streamError': _hadStreamError,
+          'snapshotEnabled': ?_latestByHost?[hostId]?.agentOrchestrator,
+        },
+      );
       _activeHandshakeCountsByHost[hostId] =
           (_activeHandshakeCountsByHost[hostId] ?? 0) + 1;
 
@@ -310,15 +356,22 @@ class HostOrchestratorPolicyCoordinator {
 
       return OrchestratorMcpHandshakeLease(
         enabled: effectiveEnabled,
+        unverified: unverified,
         onCancel: decrementActive,
         onComplete: () {
           decrementActive();
           if (_disposed) return;
-          if (_effectiveRevision(hostId) != handshakeRevision) {
+          if (_effectiveRevision(hostId) == handshakeRevision) {
+            if (unverified) {
+              _pendingConnectSyncHosts.add(hostId);
+              if (!_hadStreamError) _retryVerification(hostId, readFlag);
+            }
+          } else {
             final currentEnabled = _currentEffectivePolicy(hostId);
             if (effectiveEnabled != null &&
                 currentEnabled != null &&
-                effectiveEnabled != currentEnabled) {
+                (effectiveEnabled != currentEnabled ||
+                    unverified != _hadStreamError)) {
               syncCurrentPolicyForHost(hostId);
             }
           }
@@ -327,10 +380,44 @@ class HostOrchestratorPolicyCoordinator {
     }
   }
 
+  // A failed one-shot read need not cause another stream event. Try once
+  // after the denial settles, without ever authorizing from the snapshot.
+  void _retryVerification(int hostId, Future<bool?> Function()? readFlag) {
+    _verificationRetries.remove(hostId)?.cancel();
+    late final Timer retry;
+    retry = Timer(const Duration(milliseconds: 500), () async {
+      try {
+        final enabled = readFlag != null
+            ? await readFlag()
+            : (await _readHostFeatures(hostId)).agentOrchestrator;
+        if (!identical(_verificationRetries[hostId], retry) ||
+            _disposed ||
+            _hadStreamError ||
+            enabled == null ||
+            enabled != _currentEffectivePolicy(hostId)) {
+          return;
+        }
+        _pendingConnectSyncHosts.remove(hostId);
+        _scheduleSync(hostId, enabled: enabled);
+      } on Object {
+        // Stay denied until a verified snapshot or another handshake.
+      } finally {
+        if (identical(_verificationRetries[hostId], retry)) {
+          _verificationRetries.remove(hostId);
+        }
+      }
+    });
+    _verificationRetries[hostId] = retry;
+  }
+
   /// Disposes this coordinator and wakes any handshake waiters.
   void dispose() {
     if (_disposed) return;
     _disposed = true;
+    for (final retry in _verificationRetries.values) {
+      retry.cancel();
+    }
+    _verificationRetries.clear();
     for (final completer in _hostSyncIdleCompleters.values) {
       if (!completer.isCompleted) {
         completer.complete();
@@ -346,12 +433,15 @@ final hostOrchestratorPolicyCoordinatorProvider =
     Provider<HostOrchestratorPolicyCoordinator>((ref) {
       final sshService = ref.watch(sshServiceProvider);
       final monkeyMux = ref.watch(monkeyMuxServiceProvider);
-      final readHostFeatures = ref.watch(hostAgentFeaturesReaderProvider);
+      final repository = ref.watch(hostRepositoryProvider);
       final initialFeatures = ref.read(allHostAgentFeaturesProvider);
       final coordinator = HostOrchestratorPolicyCoordinator(
         sshService: sshService,
         monkeyMux: monkeyMux,
-        readHostFeatures: readHostFeatures,
+        // Keep read failures distinct from explicit disables and missing rows.
+        readHostFeatures: (hostId) async =>
+            await repository.getAgentFeatures(hostId) ??
+            const HostAgentFeatures(),
         initialFeatures: initialFeatures.asData?.value,
         initialHadStreamError: initialFeatures.hasError,
       );
@@ -396,6 +486,7 @@ Future<void> syncHostOrchestratorMcpToConnectedSessions({
   required Iterable<SshSession> sessions,
   required MonkeyMuxService monkeyMux,
   required bool enabled,
+  bool unverified = false,
   bool Function()? isStale,
 }) async {
   if (isStale?.call() ?? false) return;
@@ -426,12 +517,20 @@ Future<void> syncHostOrchestratorMcpToConnectedSessions({
             session,
             sessionName,
             enabled: enabled,
+            unverified: unverified,
           );
           if (applied) {
             syncedHostPolicy = true;
           }
-        } on Object {
-          // Best-effort: fall through to any remaining reachable sessions.
+        } on Object catch (error) {
+          DiagnosticsLogService.instance.warning(
+            'mux.orchestrator',
+            'control_sync_failed',
+            fields: {
+              'enabled': enabled,
+              'errorType': error.runtimeType.toString(),
+            },
+          );
         }
       }),
     );
@@ -450,10 +549,16 @@ Future<void> syncHostOrchestratorMcpToConnectedSessions({
       final applied = await monkeyMux.setHostOrchestratorMcp(
         session,
         enabled: enabled,
+        unverified: unverified,
       );
       if (applied) return;
-    } on Object {
-      // Best-effort: try the next reachable SSH session for this host.
+    } on Object catch (error) {
+      // A timeout can leave a remote helper still running during an attach.
+      DiagnosticsLogService.instance.warning(
+        'mux.orchestrator',
+        'host_sync_failed',
+        fields: {'enabled': enabled, 'errorType': error.runtimeType.toString()},
+      );
     }
   }
 }

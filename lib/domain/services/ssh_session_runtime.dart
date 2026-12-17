@@ -1433,16 +1433,35 @@ if(!$__flResolved){$__flResolved='cmd'}
       // The native viewport has no use for hidden terminal replay. Retaining
       // megabytes here would only risk a large catch-up drain; the caller asks
       // MonkeyMux to replay the active window when terminal mode returns.
+      // MonkeyMux can send the rest of a split query to another parser.
+      // Drop the prefix now so it cannot consume the first text on resume,
+      // even if no bytes arrive here during the pause.
       _terminalOutputDroppedWhilePaused =
           _terminalParseBacklog.isNotEmpty ||
-          _synchronizedOutputHold.isNotEmpty;
-      _terminalParseBacklog.clear();
+          _synchronizedOutputHold.isNotEmpty ||
+          _terminalOutputDecoder.pendingCodeUnits != 0;
+      // The helper can have already handed a query to this device. It
+      // cannot safely repeat a successful write on a different terminal.
+      // Service window reports in order without painting the backlog or
+      // dispatching hidden clipboard, title or notification commands.
+      if (_synchronizedOutputHold.isNotEmpty) {
+        _respondToTerminalWindowControlQueries(
+          _synchronizedOutputHold.takeAll(),
+        );
+      }
+      while (_terminalParseBacklog.isNotEmpty) {
+        _respondToTerminalWindowControlQueries(_takeTerminalParseSlice());
+      }
+      _terminalOutputDecoder.reset();
+      _terminalControlModeUpdatePendingInput = '';
       _terminalParsePendingChars = 0;
       _terminalParseOffset = 0;
       _discardSynchronizedOutputHold();
       _syncShellOutputBackpressure();
       return false;
     }
+    // A partial window query may have completed on another client.
+    _terminalWindowQueryPendingInput = '';
     final droppedOutput = _terminalOutputDroppedWhilePaused;
     _terminalOutputDroppedWhilePaused = false;
     _lastTerminalParseNotifyAtMs = null;
@@ -1466,6 +1485,8 @@ if(!$__flResolved){$__flResolved='cmd'}
     }
     if (_terminalParsingPaused) {
       _terminalOutputDroppedWhilePaused = true;
+      // SSH may deliver the last query after the UI moved to chat.
+      _respondToTerminalWindowControlQueries(data);
       return;
     }
     _terminalParseBacklog.add(data);
@@ -1718,7 +1739,7 @@ if(!$__flResolved){$__flResolved='cmd'}
     if (terminalOutput.isNotEmpty) {
       terminal.writeSilently(terminalOutput);
     }
-    _respondToTerminalWindowControlQueries(slice, terminal);
+    _respondToTerminalWindowControlQueries(slice);
   }
 
   void _scheduleTerminalParsePump(Terminal terminal) {
@@ -1868,7 +1889,7 @@ if(!$__flResolved){$__flResolved='cmd'}
     }
   }
 
-  void _respondToTerminalWindowControlQueries(String data, Terminal terminal) {
+  void _respondToTerminalWindowControlQueries(String data) {
     final result = buildTerminalWindowControlQueryResponses(
       input: data,
       pendingInput: _terminalWindowQueryPendingInput,
