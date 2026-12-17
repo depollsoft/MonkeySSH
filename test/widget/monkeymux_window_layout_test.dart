@@ -1342,6 +1342,55 @@ void main() {
         expect(fixture.exitArrangeIfArranging(), isFalse);
       },
     );
+
+    testWidgets(
+      'sidebar stays expanded on window selection while bottom overlay collapses',
+      (tester) async {
+        final sidebarMux = _FakeLayoutMuxService([
+          _win('@1', 0, 'shell', active: true),
+          _win('@2', 1, 'agent'),
+        ]);
+        addTearDown(sidebarMux.dispose);
+
+        final sidebar = await _pumpBarHost(
+          tester,
+          mux: sidebarMux,
+          placement: TmuxBarPlacement.sidebar,
+          initiallyExpanded: true,
+        );
+
+        await tester.tap(find.text('agent'));
+        await tester.pump();
+        expect(sidebar.actions.single, isA<TmuxSwitchWindowAction>());
+        expect(sidebar.isExpanded(), isTrue);
+
+        await tester.tap(find.text('shell'));
+        await tester.pump();
+        expect(sidebar.isExpanded(), isTrue);
+
+        await tester.tap(find.byIcon(Icons.chevron_left));
+        await tester.pump();
+        expect(sidebar.isExpanded(), isFalse);
+
+        final overlayMux = _FakeLayoutMuxService([
+          _win('@1', 0, 'shell', active: true),
+          _win('@2', 1, 'agent'),
+        ]);
+        addTearDown(overlayMux.dispose);
+
+        final overlay = await _pumpBarHost(
+          tester,
+          mux: overlayMux,
+          placement: TmuxBarPlacement.bottomOverlay,
+          initiallyExpanded: true,
+        );
+
+        await tester.tap(find.text('agent'));
+        await tester.pump();
+        expect(overlay.actions.single, isA<TmuxSwitchWindowAction>());
+        expect(overlay.isExpanded(), isFalse);
+      },
+    );
   });
 }
 
