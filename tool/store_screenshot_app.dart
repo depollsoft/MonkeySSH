@@ -1102,17 +1102,21 @@ class _StoreScreenshotFlowState extends ConsumerState<_StoreScreenshotFlow> {
 
     // Beat 1: a real Copilot ACP session in the embedded native agent window.
     final nativeKey = await _ensureNativeCopilotSession();
+    // Native focus is local to this device. Set up the shared terminal
+    // before recording so the handoff need not wait on a control request
+    // while the native route is being disposed.
+    await _selectClaudeWindow();
     _focusNativeCopilot(nativeKey);
     _go(base);
-    await Future<void>.delayed(const Duration(milliseconds: 2200));
+    // Let the first native chat restore its history before recording.
+    await Future<void>.delayed(const Duration(seconds: 12));
     _emitBeat(1); // Recording starts on the first beat marker.
     await Future<void>.delayed(const Duration(milliseconds: 2200));
 
     // Beat 2: Claude Code remains available as a full terminal agent.
-    _clearNativeFocus();
     _go('/');
     await Future<void>.delayed(const Duration(milliseconds: 350));
-    await _selectMonkeyMuxWindow('claude');
+    _clearNativeFocus();
     _emitBeat(2);
     _go('$base&showKeyboard=1');
     await Future<void>.delayed(const Duration(milliseconds: 650));
@@ -1125,7 +1129,7 @@ class _StoreScreenshotFlowState extends ConsumerState<_StoreScreenshotFlow> {
     _emitBeat(3);
     _go('$base&expandTmux=1');
     await _scrollMuxWindows(toEnd: false);
-    await Future<void>.delayed(const Duration(milliseconds: 1200));
+    await Future<void>.delayed(const Duration(milliseconds: 2600));
     await _scrollMuxWindows(toEnd: true);
     await Future<void>.delayed(const Duration(milliseconds: 1200));
     await _selectMonkeyMuxWindow('opencode');
@@ -1149,7 +1153,7 @@ class _StoreScreenshotFlowState extends ConsumerState<_StoreScreenshotFlow> {
     await Future<void>.delayed(const Duration(milliseconds: 650));
     await _typePrompt(_copilotPrompt);
     await _hideKeyboard();
-    await Future<void>.delayed(const Duration(milliseconds: 2400));
+    await Future<void>.delayed(const Duration(seconds: 7));
   }
 
   Future<AcpSessionKey> _ensureNativeCopilotSession() async {
@@ -1275,9 +1279,12 @@ class _StoreScreenshotFlowState extends ConsumerState<_StoreScreenshotFlow> {
   void _clearNativeFocus() {
     final connectionId = _connectionId;
     if (connectionId == null) return;
-    ref
-        .read(activeSessionsProvider.notifier)
-        .updateSessionNativeAcpFocus(connectionId, key: null);
+    final sessions = ref.read(activeSessionsProvider.notifier);
+    // Match the Connections tab when returning to a terminal window.
+    sessions.getSession(connectionId)
+      ?..hasExplicitTerminalSelection = true
+      ..setTerminalParsingPaused(paused: false);
+    sessions.updateSessionNativeAcpFocus(connectionId, key: null);
   }
 
   /// Emits an ordered promo beat marker. The compositor records the wall-clock
