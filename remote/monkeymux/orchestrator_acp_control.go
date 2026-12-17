@@ -1642,8 +1642,9 @@ var orchestratorPosixFastPathEntries = []string{
 	"/sbin",
 }
 
-var orchestratorPosixFastPathExport = `export PATH="${PATH:+$PATH:}` +
-	strings.Join(orchestratorPosixFastPathEntries, ":") + `"; `
+var orchestratorPosixPath = strings.Join(orchestratorPosixFastPathEntries, ":")
+var orchestratorPosixFastPathExport = `export PATH="` + orchestratorPosixPath + `${PATH:+:$PATH}"; `
+var orchestratorPosixFallbackPathExport = `export PATH="${PATH:+$PATH:}` + orchestratorPosixPath + `"; `
 
 // zsh reads the system profile (including macOS path_helper) only on login.
 // Keep the PATH output separate from startup banners and the bridge streams.
@@ -1651,9 +1652,9 @@ var orchestratorPosixFastPathExport = `export PATH="${PATH:+$PATH:}` +
 // the shell. A background job inheriting fd 3 cannot hold up a pipe read.
 const posixZshLoginPath = `case "${SHELL##*/}" in zsh) ` +
 	`if __fl_tmp=$(mktemp 2>/dev/null); then { rm -f -- "$__fl_tmp"; ` +
-	`"$SHELL" -lic 'printf "%s" "$PATH" >&3' </dev/null >/dev/null 2>&1 || true; ` +
+	`"$SHELL" -lic 'if [ -n "${ZSH_VERSION:-}" ]; then typeset -U path; fi; printf "%s" "$PATH" >&3' </dev/null >/dev/null 2>&1 || true; ` +
 	`__fl_login=$(cat <&4); [ -z "$__fl_login" ] || export PATH="$__fl_login"; ` +
-	`} 3>"$__fl_tmp" 4<"$__fl_tmp"; unset __fl_tmp __fl_login; fi;; esac; `
+	`} 3>|"$__fl_tmp" 4<"$__fl_tmp"; unset __fl_tmp __fl_login; fi;; esac; `
 
 // orchestratorPosixLaunchPrefix gives a native ACP provider started by the
 // orchestrator the environment the app gives the same provider: it is the
@@ -1680,7 +1681,7 @@ var orchestratorPosixLaunchPrefix = orchestratorPosixFastPathExport +
 	`bash) [ -n "${BASH_VERSION:-}" ] && [ -r ~/.bashrc ] && { . ~/.bashrc; :; } >/dev/null 2>&1;; ` +
 	`esac; ` +
 	posixZshLoginPath +
-	orchestratorPosixFastPathExport +
+	orchestratorPosixFallbackPathExport +
 	`[ -n "${` + acpBrowserDirEnv + `-}" ] && export PATH="$` + acpBrowserDirEnv + `:$PATH"; ` +
 	`[ -n "${` + acpBrowserBinEnv + `-}" ] && export BROWSER="$` + acpBrowserBinEnv + `"; ` +
 	`[ -n "${TERM_PROGRAM-}" ] || export TERM_PROGRAM=MonkeySSH; `

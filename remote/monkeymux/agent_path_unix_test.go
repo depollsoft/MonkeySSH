@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestAgentSearchPathFromLogin(t *testing.T) {
@@ -63,10 +64,29 @@ exec /bin/sh -c "$2"`,
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command("/bin/sh", "-c", command) // nosemgrep
+	cmd := exec.Command("/bin/sh", "-c", "set -eC; "+command) // nosemgrep
 	cmd.Env = []string{"HOME=" + home, "SHELL=" + filepath.Join(home, "zsh"), "PATH=/usr/bin:/bin"}
 	if out, err := cmd.CombinedOutput(); err != nil || string(out) != "success" {
 		t.Fatalf("native launch = %q, %v", out, err)
+	}
+}
+
+func TestAgentSearchPathReservesServerStartupTime(t *testing.T) {
+	home := t.TempDir()
+	shell := filepath.Join(home, "zsh")
+	if err := os.WriteFile(shell, []byte("#!/bin/sh\nexec sleep 10\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("SHELL", shell)
+	t.Setenv("PATH", "/usr/bin:/bin")
+	start := time.Now()
+	configureAgentSearchPath(true)
+	if elapsed := time.Since(start); elapsed >= socketTimeout {
+		t.Fatalf("login probe consumed the server startup deadline in %v", elapsed)
+	}
+	if !strings.Contains(os.Getenv("PATH"), ":/opt/homebrew/bin:") {
+		t.Fatal("missing fallback after login timeout")
 	}
 }
 

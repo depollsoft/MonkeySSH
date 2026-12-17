@@ -63,11 +63,21 @@ final String remoteSystemPathPrefix =
     r'export PATH="${PATH:+$PATH:}'
     '${_systemPosixPathEntries.join(':')}"; ';
 
-/// Add known install directories after the user's PATH, so a managed
-/// install never shadows the executable selected by their shell.
+final String _agentPath = [
+  ...agentPosixPathEntries,
+  ..._commonRemotePosixPathEntries,
+].join(':');
+
+/// Seed a minimal exec environment before reading profiles. User-local
+/// tools such as sqlite3 and curl must precede the system copies.
 final String remoteFastPathPrefix =
+    'export PATH="$_agentPath'
+    r'${PATH:+:$PATH}"; ';
+
+/// After profile or interactive startup, keep the shell's choices first.
+final String remoteFallbackPathPrefix =
     r'export PATH="${PATH:+$PATH:}'
-    '${[...agentPosixPathEntries, ..._commonRemotePosixPathEntries].join(':')}"; ';
+    '$_agentPath"; ';
 
 /// macOS runs path_helper from /etc/zprofile. Sourcing ~/.zprofile or
 /// starting zsh with -ic alone misses that and any login-only directories.
@@ -90,14 +100,16 @@ final String remoteInteractivePathPrefix =
 // A background job in an rc file can keep a pipe open indefinitely. Use a
 // private file, unlinked before startup, so we only wait for the shell itself.
 // fd 3 receives PATH and fd 4 reads the same file from the beginning.
+// zsh's unique path array removes duplicates when the outer SSH command
+// already sourced .zprofile. Only the child changes its shell options.
 String _captureShellPath(String invocation) =>
     r'if __fl_tmp=$(mktemp 2>/dev/null); then { '
     r'rm -f -- "$__fl_tmp"; '
     '$invocation '
-    r"""'printf "%s" "$PATH" >&3' </dev/null >/dev/null 2>&1 || true; """
+    r"""'if [ -n "${ZSH_VERSION:-}" ]; then typeset -U path; fi; printf "%s" "$PATH" >&3' </dev/null >/dev/null 2>&1 || true; """
     r'__fl_login=$(cat <&4); '
     r'[ -z "$__fl_login" ] || export PATH="$__fl_login"; '
-    r'} 3>"$__fl_tmp" 4<"$__fl_tmp"; unset __fl_tmp __fl_login; fi';
+    r'} 3>|"$__fl_tmp" 4<"$__fl_tmp"; unset __fl_tmp __fl_login; fi';
 
 /// POSIX command prefix that sources login and interactive shell startup files
 /// quietly and ensures [remoteFastPathPrefix] directories are on `PATH`.
@@ -108,7 +120,7 @@ String _captureShellPath(String invocation) =>
 final String remoteProfileSourcingPrefix =
     '$remoteProfileEnvironmentPrefix'
     '$remoteZshLoginPathPrefix'
-    '$remoteFastPathPrefix';
+    '$remoteFallbackPathPrefix';
 
 /// Profile exports for commands that enter the interactive shell themselves.
 final String remoteProfileEnvironmentPrefix =

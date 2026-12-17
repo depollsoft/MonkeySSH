@@ -2657,10 +2657,7 @@ EOF
         windows: false,
         update: false,
       );
-      expect(
-        posix,
-        contains(r'export PATH="${PATH:+$PATH:}$HOME/.opencode/bin'),
-      );
+      expect(posix, contains(r'export PATH="$HOME/.opencode/bin'));
       expect(posix, contains(r'"$SHELL" -lic'));
       expect(
         posix,

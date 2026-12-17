@@ -2518,7 +2518,7 @@ class TmuxService implements RemoteMultiplexerService {
         ? _profilePrefix(session.connectionId)
         : '';
     final tmuxPathSetup = needsProfile && utf8Command.startsWith('tmux ')
-        ? '${cachedPath == null ? remoteZshLoginPathPrefix : ''}$remoteFastPathPrefix'
+        ? '${cachedPath == null ? remoteZshLoginPathPrefix : ''}$remoteSystemPathPrefix'
         : '';
     return '$profilePrefix$tmuxPathSetup'
         'export LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8; '
@@ -2982,7 +2982,7 @@ class TmuxService implements RemoteMultiplexerService {
         '*) { . ~/.profile; } >/dev/null 2>&1;; '
         'esac; '
         '$remoteZshLoginPathPrefix'
-        '$remoteFastPathPrefix'
+        '$remoteSystemPathPrefix'
         r'echo "$SHELL_NAME"; '
         'command -v tmux',
         priority: SshExecPriority.low,
@@ -4901,7 +4901,7 @@ AgentLaunchTool? agentToolForBinaryName(String binaryName) {
 ///   installs are commonly added) are picked up. Login-only profile
 ///   sourcing — what SSH exec channels otherwise see — misses these.
 /// - Searches the standard agent and Homebrew locations from
-///   [remoteFastPathPrefix] even if shell startup skips them without a TTY.
+///   [remoteFallbackPathPrefix] even if shell startup skips them without a TTY.
 /// - Falls back to `/bin/sh` if `$SHELL` is unset, and tolerates missing tools.
 @visibleForTesting
 String buildAgentToolDetectionCommand({AgentLaunchTool? tool}) {
@@ -4939,7 +4939,7 @@ String buildAgentToolDetectionCommand({AgentLaunchTool? tool}) {
   // The PATH probe runs separately so even an rc file that exits without
   // a TTY cannot prevent lookup in the standard install directories.
   return '$remoteInteractivePathPrefix'
-      '$remoteFastPathPrefix'
+      '$remoteFallbackPathPrefix'
       '/bin/sh -c ${shellEscapePosixArg(inner)} 2>/dev/null || true';
 }
 

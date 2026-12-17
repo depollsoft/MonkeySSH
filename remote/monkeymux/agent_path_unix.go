@@ -54,7 +54,9 @@ func zshLoginPath(home string) string {
 	if !filepath.IsAbs(os.Getenv("SHELL")) {
 		return ""
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	// The parent is already waiting for our socket. Leave time for the
+	// workspace to initialize even when a login script hangs.
+	ctx, cancel := context.WithTimeout(context.Background(), socketTimeout/3)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", posixZshLoginPath+`printf "%s" "$PATH"`)
 	cmd.Dir = home

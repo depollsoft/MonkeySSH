@@ -211,7 +211,7 @@ final String _profilePrefix = [
   r'[ -n "$__fl_profile_path" ] && export PATH="$__fl_profile_path"; ',
   'unset __fl_rc __fl_p __fl_profile_path; ',
   remoteZshLoginPathPrefix,
-  _defaultPathExport,
+  remoteFallbackPathPrefix,
 ].join();
 
 /// The login PATH setup above, for other host scripts that must find tools

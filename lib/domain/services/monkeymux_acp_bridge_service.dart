@@ -660,7 +660,7 @@ String buildMonkeyMuxAcpExecutableProbeCommand(
   // zsh needs login startup too, as in remoteInteractivePathPrefix.
   final probe = shellEscapePosixArg(
     r'printf "\n"; '
-    '$remoteFastPathPrefix$inner',
+    '$remoteFallbackPathPrefix$inner',
   );
   return '$remoteProfileEnvironmentPrefix'
       r'SH="${SHELL:-/bin/sh}"; '

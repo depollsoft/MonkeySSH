@@ -67,7 +67,7 @@ void registerDomainServicesTmuxServiceAgentDetectionTests() {
             rc.writeAsStringSync(startup);
             final result = await Process.run(
               '/bin/sh',
-              ['-c', command],
+              ['-c', 'set -eC; $command'],
               environment: {
                 'HOME': home.path,
                 'SHELL': zsh ? '/bin/zsh' : '/bin/bash',
