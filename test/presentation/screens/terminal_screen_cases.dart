@@ -13908,9 +13908,9 @@ void registerTerminalScreenTests({required int partIndex}) {
                 .thenAnswer((_) async {});
           }
 
+          // A normal host connection has no notification or saved chat key.
           await pumpScreen(
             tester,
-            initialNativeAcpSessionKey: key,
             activeSessions: activeSessions,
             tmuxService: tmuxService,
             monkeyMuxService: monkeyMuxService,
@@ -13935,6 +13935,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           firstList.complete(windows);
           for (var frame = 0; frame < 8; frame++) {
             await tester.pump(const Duration(milliseconds: 16));
+            expect(find.text('Open native chat'), findsNothing);
             expect(
               find.byType(MonkeyTerminalView),
               findsNothing,
@@ -16658,7 +16659,7 @@ void registerTerminalScreenTests({required int partIndex}) {
       );
 
       testWidgets(
-        'remote native selection never replaces the terminal or a local chat',
+        'closing the last terminal opens the remaining chat without following remote selections',
         (tester) async {
           await tester.binding.setSurfaceSize(const Size(1100, 800));
           addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -16674,10 +16675,18 @@ void registerTerminalScreenTests({required int partIndex}) {
           final key = fakeAcpKey(
             hostId: host.id,
             bridgeId: bridgeId,
-            acpSessionId: 'retry-after-failed-open-session',
+            acpSessionId: 'active-session',
+          );
+          final sibling = fakeAcpKey(
+            hostId: host.id,
+            bridgeId: bridgeId,
+            acpSessionId: 'sibling',
           );
           final acpManager = FakeAcpSessionManager(
-            sessions: [fakeAcpSession(key: key, title: 'Retryable chat')],
+            sessions: [
+              fakeAcpSession(key: sibling),
+              fakeAcpSession(key: key, title: 'Active chat'),
+            ],
           );
           addTearDown(acpManager.dispose);
 
@@ -16702,6 +16711,7 @@ void registerTerminalScreenTests({required int partIndex}) {
             isActive: false,
             nativeAcpBridgeId: bridgeId,
             nativeAcpProviderId: AcpBuiltinProviderIds.copilotCli,
+            nativeAcpSessionId: 'active-session',
             currentPath: '/work/MonkeySSH',
           );
           var selectAttempts = 0;
@@ -16751,9 +16761,11 @@ void registerTerminalScreenTests({required int partIndex}) {
           expect(selectAttempts, 0);
           expect(find.byType(AgentChatScreen), findsNothing);
 
-          expect(find.text('Open native chat'), findsOneWidget);
-          await tester.tap(find.text('Open native chat'));
+          // As long as a real terminal remains, an older client's selection
+          // cannot take over. Losing the last terminal needs a local view.
+          windowEvents.add(TmuxWindowListEvent([activeNativeWindows.last]));
           await _settle(tester);
+          expect(find.text('Open native chat'), findsNothing);
           expect(session.activeNativeAcpSessionKey, key);
           expect(selectAttempts, 0);
 
@@ -19368,6 +19380,104 @@ void registerTerminalScreenTests({required int partIndex}) {
           );
         },
         variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+      );
+
+      testWidgets(
+        'a failed switch in a chat-only workspace keeps the previous chat',
+        (tester) async {
+          await tester.binding.setSurfaceSize(const Size(1100, 800));
+          addTearDown(() => tester.binding.setSurfaceSize(null));
+          final tmuxService = _MockTmuxService();
+          final mux = _MockMonkeyMuxService();
+          final events = StreamController<TmuxWindowChangeEvent>.broadcast();
+          addTearDown(events.close);
+          final previous = fakeAcpKey(
+            hostId: host.id,
+            bridgeId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+          );
+          final target = fakeAcpKey(
+            hostId: host.id,
+            bridgeId: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+            providerId: AcpBuiltinProviderIds.codex,
+            acpSessionId: 'other',
+          );
+          final manager =
+              FakeAcpSessionManager(
+                  sessions: [
+                    fakeAcpSession(key: previous),
+                    fakeAcpSession(
+                      key: target,
+                      status: AcpConnectionStatus.detached,
+                    ),
+                  ],
+                )
+                ..reconnectSessionResult = AcpSessionLaunchFailed(
+                  target,
+                  const AcpSessionError(
+                    kind: AcpSessionErrorKind.protocol,
+                    message: 'Could not resume this chat.',
+                  ),
+                );
+          addTearDown(manager.dispose);
+          host = _buildHost(
+            id: host.id,
+            tmuxSessionName: 'work',
+            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+          );
+          session
+            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+            ..remoteMuxSessionName = 'work'
+            ..activeNativeAcpSessionKey = previous;
+          final windows = [
+            TmuxWindow(
+              index: 0,
+              id: '@0',
+              name: 'Copilot',
+              isActive: false,
+              nativeAcpBridgeId: previous.bridgeId,
+              nativeAcpProviderId: previous.providerId,
+            ),
+            TmuxWindow(
+              index: 1,
+              id: '@1',
+              name: 'Codex',
+              isActive: true,
+              nativeAcpBridgeId: target.bridgeId,
+              nativeAcpProviderId: target.providerId,
+            ),
+          ];
+          when(() => mux.hasForegroundClientOrThrow(session, 'work'))
+              .thenAnswer((_) async => true);
+          when(() => mux.listWindows(session, 'work'))
+              .thenAnswer((_) async => windows);
+          when(() => mux.watchWindowChanges(session, 'work'))
+              .thenAnswer((_) => events.stream);
+          when(() => tmuxService.prefetchInstalledAgentTools(session))
+              .thenAnswer((_) async {});
+
+          await pumpScreen(
+            tester,
+            tmuxService: tmuxService,
+            monkeyMuxService: mux,
+            acpSessionManager: manager,
+          );
+          await _settle(tester);
+          expect(session.activeNativeAcpSessionKey, previous);
+          await tester.tap(find.byKey(const ValueKey('tmux-sidebar-window-1')));
+          await _settle(tester);
+          expect(find.text('Could not resume this chat.'), findsOneWidget);
+          events.add(TmuxWindowListEvent(windows));
+          await _settle(tester);
+          expect(manager.reconnects, hasLength(1));
+          expect(session.activeNativeAcpSessionKey, previous);
+          expect(find.text('Open native chat'), findsNothing);
+          expect(
+            tester
+                .widget<AgentChatScreen>(find.byType(AgentChatScreen))
+                .bridgeId,
+            previous.bridgeId,
+          );
+        },
       );
 
       testWidgets(

@@ -8934,6 +8934,7 @@ class _SessionController {
                 existingSessionId,
                 init,
                 chooseAuthentication,
+                liveBridge: liveBridge,
               );
         if (holdHistoryReplay) {
           await _drainHistoryReplayNotifications();
@@ -9034,8 +9035,9 @@ class _SessionController {
   Future<String> _establishSessionWithSignIn(
     String? existingSessionId,
     AcpInitializeResult init,
-    AcpAuthenticationChooser? chooseAuthentication,
-  ) async {
+    AcpAuthenticationChooser? chooseAuthentication, {
+    required MonkeyMuxAcpBridgeMetadata? liveBridge,
+  }) async {
     // A new attachment's liveness was reset when it was acquired (see
     // _acquireLease), so the bridge's attach
     // snapshot of still-running children survives this setup. Suggestions
@@ -9046,7 +9048,11 @@ class _SessionController {
       );
     }
     try {
-      return await _establishSession(existingSessionId, init);
+      return await _establishSession(
+        existingSessionId,
+        init,
+        liveBridge: liveBridge,
+      );
     } on _LaunchException catch (error) {
       final methods = displayableAcpAuthMethods(init.authMethods);
       if (chooseAuthentication == null ||
@@ -9082,6 +9088,7 @@ class _SessionController {
           return _establishSession(
             _freshBridge && _fellBackToFreshSession ? null : existingSessionId,
             init,
+            liveBridge: liveBridge,
           );
         case AcpAuthenticationInTerminal(:final method):
           final launch = terminalAuthLaunch(method);
@@ -9628,10 +9635,35 @@ class _SessionController {
     }
   }
 
+  // Codex reloads MCP servers even when their arguments are unchanged.
+  // Until the first turn is persisted this specific refusal leaves the live
+  // thread and its existing tools intact. Never infer that from a missing
+  // session, a busy thread, or another fork on the same bridge.
+  bool _canReuseUnpersistedCodexSession(
+    AcpRemoteException error,
+    String sessionId,
+    MonkeyMuxAcpBridgeMetadata? bridge,
+  ) {
+    const refusal =
+        'Invalid params: Changing mcpServers requires a '
+        'persisted session. Create a new session instead';
+    if (error.code != -32602 || error.message != refusal) return false;
+    return !_freshBridge &&
+        _key.providerId == AcpBuiltinProviderIds.codex &&
+        bridge != null &&
+        bridge.id == _key.bridgeId &&
+        bridge.providerId == _key.providerId &&
+        bridge.state == MonkeyMuxAcpProviderState.running &&
+        bridge.reportsSession(sessionId) &&
+        !_hadPromptSubmission &&
+        canFallbackToFreshSessionOnMissing;
+  }
+
   Future<String> _establishSession(
     String? existingSessionId,
-    AcpInitializeResult init,
-  ) async {
+    AcpInitializeResult init, {
+    MonkeyMuxAcpBridgeMetadata? liveBridge,
+  }) async {
     final caps = init.agentCapabilities;
     final workspace = await _workspaceSetup(init);
     try {
@@ -9772,6 +9804,24 @@ class _SessionController {
     } on _LaunchException {
       rethrow;
     } on AcpRemoteException catch (error) {
+      if (existingSessionId != null &&
+          _canReuseUnpersistedCodexSession(
+            error,
+            existingSessionId,
+            liveBridge,
+          )) {
+        _needsInitialHistory = false;
+        _diagnostics.info('acp.session', 'codex_unpersisted_session_reused');
+        if (_workspace.mcpServers.isNotEmpty) {
+          _applyWorkspaceNotice(
+            [
+              ?_workspaceNotice,
+              'Codex kept the MCP servers this chat started with.',
+            ].join(' '),
+          );
+        }
+        return existingSessionId;
+      }
       if (existingSessionId != null &&
           _isAcpSessionAlreadyLoadedError(error, existingSessionId)) {
         _diagnostics.info(
@@ -14771,6 +14821,7 @@ class _SessionController {
             sessionId,
             init,
             chooseAuthentication,
+            liveBridge: remoteBridge,
           );
           await _drainHistoryReplayNotifications();
           _applyHistoryUnavailableWarningIfNeeded();

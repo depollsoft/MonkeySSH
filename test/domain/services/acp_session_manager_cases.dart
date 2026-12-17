@@ -58,6 +58,7 @@ class _FakeAcpServer implements AcpTransport {
     this.failNewSession = false,
     this.rejectInitialize = false,
     this.rejectResume = false,
+    this.resumeInvalidParams,
     this.rejectLoadAlreadyLoaded = false,
     this.alreadyLoadedSessionId,
     this.newSessionErrorCode = -32000,
@@ -146,6 +147,9 @@ class _FakeAcpServer implements AcpTransport {
 
   /// When true, `session/resume` rejects reconnect setup.
   final bool rejectResume;
+
+  /// An invalid-params response to session/resume, including v2 history loads.
+  final String? resumeInvalidParams;
 
   /// When true, `session/load` reports that the live session is already loaded.
   final bool rejectLoadAlreadyLoaded;
@@ -341,6 +345,10 @@ class _FakeAcpServer implements AcpTransport {
         final params = (message['params']! as Map).cast<String, Object?>();
         final sessionId = params['sessionId'] as String? ?? '';
         resumedIds.add(sessionId);
+        if (resumeInvalidParams case final message?) {
+          _replyError(id, -32602, message);
+          break;
+        }
         if (replayTextOnResume != null) {
           pushUpdate(sessionId, {
             'sessionUpdate': 'agent_message_chunk',
@@ -9750,6 +9758,91 @@ void registerDomainServicesAcpSessionManagerTests() {
           AcpConnectionStatus.ready,
         );
       });
+
+      for (final scenario in [
+        'preload',
+        'cold open',
+        'different session',
+        'different provider',
+        'different error',
+        'completed turn',
+      ]) {
+        test('unpersisted MCP resume refusal ($scenario)', () async {
+          const refusal =
+              'Invalid params: Changing mcpServers requires a '
+              'persisted session. Create a new session instead';
+          final custom = _FakeConnector(
+            serverFactory: (_, _) => _FakeAcpServer(
+              protocolV2: true,
+              resumeInvalidParams: scenario == 'different error'
+                  ? 'Invalid params: Cannot change mcpServers while session work is in progress. Retry when idle'
+                  : refusal,
+            ),
+          );
+          final original = buildManagerWith(custom);
+          final started = await original.startNewSession(
+            hostId: 1,
+            providerId: scenario == 'different provider'
+                ? AcpBuiltinProviderIds.copilotCli
+                : AcpBuiltinProviderIds.codex,
+            cwd: '/repo',
+          );
+          final key = (started as AcpSessionLaunchStarted).key;
+          if (scenario == 'completed turn') {
+            await original.prompt(key, const [AcpTextContent('first')]);
+          }
+          await original.detachSession(
+            key,
+            reason: AcpDetachReason.connectionLost,
+          );
+          final target = scenario == 'cold open'
+              ? buildManagerWith(custom)
+              : original;
+          final result = await target.reconnectSession(
+            hostId: key.hostId,
+            providerId: key.providerId,
+            bridgeId: key.bridgeId,
+            acpSessionId: key.acpSessionId,
+            cwd: '/repo',
+            selectOnSuccess: scenario != 'preload',
+            knownRemoteBridge: MonkeyMuxAcpBridgeMetadata(
+              id: key.bridgeId,
+              providerId: key.providerId,
+              provider: 'Agent',
+              sessionId: scenario == 'different session'
+                  ? 'fork'
+                  : key.acpSessionId,
+              commandHash: 'hash',
+              state: MonkeyMuxAcpProviderState.running,
+              clientCount: 0,
+              pendingRequestCount: 0,
+              inFlightTurnCount: 0,
+              lastActivity: DateTime(2026),
+              startedAt: DateTime(2026),
+              nextSequence: 7,
+            ),
+          );
+          final server = custom.servers[key.bridgeId]!;
+          expect(server.resumedIds, [key.acpSessionId]);
+          expect(server.newSessionCwds, isEmpty);
+          expect(custom.startedBridges, [key.bridgeId]);
+          expect(custom.stoppedBridges, isEmpty);
+          if (scenario == 'preload' || scenario == 'cold open') {
+            expect(result, isA<AcpSessionLaunchStarted>());
+            expect(
+              target.state.byKeyValue(key.value)!.status,
+              AcpConnectionStatus.ready,
+            );
+            await target.prompt(key, const [AcpTextContent('hello')]);
+            expect(server.promptSessionIds, [key.acpSessionId]);
+          } else {
+            expect(
+              (result as AcpSessionLaunchFailed).error.kind,
+              AcpSessionErrorKind.protocol,
+            );
+          }
+        });
+      }
 
       test('already-loaded history reconnect stays live and warns after app restart', () async {
         var rejectLoad = false;
