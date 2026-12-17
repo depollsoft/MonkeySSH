@@ -961,17 +961,17 @@ jobs:
       - name: Restore workflow tooling
         run: tar -xf "$RUNNER_TEMP/workflow-tooling.tar"
 
-      # Overlap MonkeyMux download, SwiftPM cache, and Apple build cache restores
-      # with flutter-setup on disjoint paths. Each composite action gates its own
-      # work via inputs so no background/wait step carries an `if:`.
+      # download-artifact reads the event file, which every step start rewrites,
+      # so it runs in the foreground before the background restores start.
       - name: Fetch MonkeyMux assets
-        id: monkeymux-download
-        background: true
         uses: $/.github/actions/fetch-monkeymux-assets
         with:
           source: ${{ inputs.ios-reuse-ipa-artifact-name == '' && 'artifact' || 'none' }}
           artifact-name: ${{ inputs.monkeymux-assets-artifact-name }}
 
+      # Overlap the SwiftPM and Apple build cache restores with flutter-setup on
+      # disjoint paths. Each composite action gates its own work via inputs so
+      # no background/wait step carries an `if:`.
       - name: Restore SwiftPM cache
         id: spm-cache
         background: true
@@ -998,8 +998,8 @@ jobs:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           sqlite-targets: ios-arm64
 
-      - name: Wait for caches and MonkeyMux assets
-        wait: [monkeymux-download, spm-cache, apple-cache]
+      - name: Wait for caches
+        wait: [spm-cache, apple-cache]
 
       - uses: ruby/setup-ruby@v1.345.0
         if: inputs.deploy-ios-to != 'none'
