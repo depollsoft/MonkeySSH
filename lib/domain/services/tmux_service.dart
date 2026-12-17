@@ -688,10 +688,24 @@ class TmuxService implements RemoteMultiplexerService {
     return parseTmuxPanePids(output);
   }
 
+  /// Queries the server after this call, without joining an older lookup or
+  /// returning cached windows on backoff. For verifying an exact selection.
+  Future<List<TmuxWindow>> freshWindows(
+    SshSession session,
+    String sessionName, {
+    String? extraFlags,
+  }) => _listWindows(
+    session,
+    sessionName,
+    extraFlags: extraFlags,
+    allowCachedFallback: false,
+  );
+
   Future<List<TmuxWindow>> _listWindows(
     SshSession session,
     String sessionName, {
     String? extraFlags,
+    bool allowCachedFallback = true,
   }) async {
     final state = _stateFor(session.connectionId);
     DiagnosticsLogService.instance.debug(
@@ -771,7 +785,8 @@ class TmuxService implements RemoteMultiplexerService {
       return windows;
     } on Object catch (error) {
       final cachedWindows = state.windowSnapshotCache[key];
-      if (cachedWindows != null &&
+      if (allowCachedFallback &&
+          cachedWindows != null &&
           cachedWindows.isNotEmpty &&
           shouldUseCachedTmuxWindowsAfterListFailure(error)) {
         DiagnosticsLogService.instance.warning(

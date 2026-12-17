@@ -4831,6 +4831,7 @@ MonkeyMuxAcpBridgeMetadata _parseBridgeMetadata(Object? value) {
     pendingRequestCount: pendingCount,
     inFlightTurnCount: inFlightCount,
     inFlightSessionRefs: _readSessionRefs(map['inFlightSessionRefs']),
+    openSessionIds: _readOpenSessionIds(map['openSessionIds']),
     activeSubagentCount: _readNonNegativeInt(map['activeSubagentCount']) ?? 0,
     lastActivity: DateTime.fromMillisecondsSinceEpoch(
       lastActivity * 1000,
@@ -4842,6 +4843,17 @@ MonkeyMuxAcpBridgeMetadata _parseBridgeMetadata(Object? value) {
     ),
     nextSequence: nextSequence,
     writer: writer is Map ? _parseLeaseHolder(writer) : null,
+  );
+}
+
+// Match the helper's bounds in acp_session_claim.go. Never truncate an id.
+Set<String> _readOpenSessionIds(Object? value) {
+  if (value is! List || value.length > 16) return const {};
+  return Set.unmodifiable(
+    value.whereType<String>().where(
+      (id) =>
+          id.isNotEmpty && id.length <= 256 && utf8.encode(id).length <= 256,
+    ),
   );
 }
 

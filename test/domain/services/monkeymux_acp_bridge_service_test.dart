@@ -2437,6 +2437,7 @@ touch "$HOME/installed"
                 'bridges': [
                   {
                     ..._metadata(),
+                    'openSessionIds': ['parent', '', 'x' * 257, 12],
                     'providerId': 'any-agent',
                     'provider': 'Any agent',
                     'sessionTitle': 'Fix UI Alignment And Reconnect State',
@@ -2459,6 +2460,10 @@ touch "$HOME/installed"
     final bridges = await _bridgeService().list(_sshSession(client));
     expect(bridges, hasLength(3));
     expect(bridges[0].sessionTitle, 'Fix UI Alignment And Reconnect State');
+    expect(bridges[0].openSessionIds, {'parent'});
+    expect(bridges[0].reportsSession('parent'), isTrue);
+    expect(bridges[0].reportsSession('session-1'), isTrue);
+    expect(bridges[0].reportsSession('unrelated'), isFalse);
     expect(bridges[1].sessionTitle, isNull);
     expect(bridges[2].sessionTitle, emojiTitle);
   });

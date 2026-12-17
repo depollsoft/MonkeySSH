@@ -3552,10 +3552,12 @@ if(-not \$watcher.HasExited){& taskkill.exe /PID \$watcher.Id /T /F *> \$null}
           command: 'monkeymux attach work',
         );
         final emittedShellDone = session.shellDoneStream.first;
+        expect(session.resumableShell?.channel, same(shell));
 
         shellDone.complete();
 
         await emittedShellDone;
+        expect(session.resumableShell, isNull);
         verify(
           () => client.execute(
             _expectedMarkedCommand(session, 'monkeymux attach work'),
@@ -4537,6 +4539,48 @@ if(-not \$watcher.HasExited){& taskkill.exe /PID \$watcher.Id /T /F *> \$null}
         utf8.decode(opened.shellWrites[1]),
         '\x1b]1337;ReportCellSize=17.00;8.00\x1b\\',
       );
+    });
+
+    test('clipboard suspension drops reads across a window handoff', () async {
+      final opened = await openShell();
+      final platform = _FakeKittyClipboardPlatform()
+        ..stored['text/plain'] = utf8.encode('before');
+      final kittyRead = Completer<Uint8List?>();
+      platform.pendingRead = kittyRead.future;
+      final oscRead = Completer<Map<String, String>>();
+      final calls = <String>[];
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            ..setMockMethodCallHandler(SystemChannels.platform, (call) async {
+              calls.add(call.method);
+              return call.method == 'Clipboard.getData' ? oscRead.future : null;
+            });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+      );
+      final read = ['type=read:id=r', base64Encode(utf8.encode('text/plain'))];
+      opened.session
+        ..kittyClipboard.platform = platform
+        ..clipboardSharingEnabled = true
+        ..localClipboardReadEnabled = true
+        ..debugHandlePrivateOsc('52', const ['c', '?'])
+        ..debugHandlePrivateOsc('5522', read);
+      await pumpEventQueue();
+      expect(platform.pendingRead, isNull);
+      expect(calls, ['Clipboard.getData']);
+
+      opened.session
+        ..clipboardAccessSuspended = true
+        ..debugHandlePrivateOsc('52', const ['c', '?'])
+        ..debugHandlePrivateOsc('52', const ['c', ''])
+        ..debugHandlePrivateOsc('5522', read)
+        ..clipboardAccessSuspended = false;
+      oscRead.complete({'text': 'before'});
+      kittyRead.complete(utf8.encode('before'));
+      await opened.session.kittyClipboard.idle;
+      await pumpEventQueue();
+      expect(calls, ['Clipboard.getData']);
+      expect(opened.shellWrites, isEmpty);
     });
 
     test(

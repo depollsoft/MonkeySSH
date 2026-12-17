@@ -251,6 +251,7 @@ class SecureTransferService {
     SettingKeys.hostAgentForwarding,
     SettingKeys.socksBrowserStores,
     SettingKeys.agentRuntimeSnapshots,
+    SettingKeys.lastSession,
     SettingKeys.pushAwaitingHosts,
   };
 

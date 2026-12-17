@@ -163,6 +163,8 @@ class MonkeyMuxSessionWindowState {
   const MonkeyMuxSessionWindowState({
     required this.hostId,
     required this.sessionName,
+    this.connectionId,
+    this.serverId,
     this.liveWindowIds,
     this.closedWindowIds = const <String>{},
     this.closedBridgeIds = const <String>{},
@@ -174,6 +176,12 @@ class MonkeyMuxSessionWindowState {
 
   /// The MonkeyMux session name.
   final String sessionName;
+
+  /// Local source connection, absent for notification-only updates.
+  final int? connectionId;
+
+  /// Daemon that reported the change, if known to the source connection.
+  final String? serverId;
 
   /// When non-null, the complete authoritative set of open window ids in this
   /// session. Any notification for another window of this session is stale.
@@ -771,6 +779,13 @@ class MonkeyMuxService
     return _startWindowListRequest(session, sessionName, key);
   }
 
+  /// The daemon that supplied the current window list. Window ids can be
+  /// reused when a workspace is recreated under the same name.
+  String? windowServerId(SshSession session, String sessionName) =>
+      _states[_MonkeyMuxWatchKey(session.connectionId, sessionName)]
+          ?.layoutController
+          .activeServerId;
+
   /// Returns the latest server-confirmed window list and its monotonic update
   /// version for [sessionName], or `null` before any confirmed list arrives.
   ({int version, List<TmuxWindow> windows})? confirmedWindowSnapshot(
@@ -1014,7 +1029,7 @@ class MonkeyMuxService
           _scheduleAgentMetadataRefresh(session, sessionName, key, windows);
         }
       },
-      onWindowRemoved: (windowId) {
+      onWindowRemoved: (windowId, serverId) {
         String? bridgeId;
         final cached = state.windows;
         if (cached != null) {
@@ -1026,8 +1041,9 @@ class MonkeyMuxService
           }
         }
         _emitWindowClosed(
-          session.hostId,
+          session,
           sessionName,
+          serverId: serverId,
           windowId: windowId,
           bridgeId: bridgeId,
         );
@@ -1495,7 +1511,7 @@ class MonkeyMuxService
       _replaceCachedWindows(key, state.windows);
       if (closed != null) {
         _emitWindowClosed(
-          session.hostId,
+          session,
           sessionName,
           windowId: closed.id,
           bridgeId: closed.nativeAcpBridgeId,
@@ -1525,7 +1541,7 @@ class MonkeyMuxService
         ? trimmedWindowId
         : targetWindow?.id;
     final resolvedBridgeId = targetWindow?.nativeAcpBridgeId;
-    await _runControlCommand(session, sessionName, {
+    final response = await _runControlCommand(session, sessionName, {
       'type': 'close_window',
       'clientId': session.monkeyMuxClientId,
       if (trimmedWindowId != null && trimmedWindowId.isNotEmpty)
@@ -1534,8 +1550,9 @@ class MonkeyMuxService
         'windowIndex': windowIndex,
     });
     _emitWindowClosed(
-      session.hostId,
+      session,
       sessionName,
+      serverId: response.serverId,
       windowId: resolvedWindowId,
       bridgeId: resolvedBridgeId,
     );
@@ -3559,6 +3576,8 @@ class MonkeyMuxService
         MonkeyMuxSessionWindowState(
           hostId: hostId,
           sessionName: key.sessionName,
+          connectionId: key.connectionId,
+          serverId: state.layoutController.activeServerId,
           liveWindowIds: liveIds,
           closedWindowIds: closedIds,
           closedBridgeIds: closedBridges,
@@ -3569,8 +3588,9 @@ class MonkeyMuxService
   }
 
   static void _emitWindowClosed(
-    int hostId,
+    SshSession session,
     String sessionName, {
+    String? serverId,
     String? windowId,
     String? bridgeId,
   }) {
@@ -3581,8 +3601,10 @@ class MonkeyMuxService
     if ((!hasWindow && !hasBridge) || _sessionWindowStates.isClosed) return;
     _sessionWindowStates.add(
       MonkeyMuxSessionWindowState(
-        hostId: hostId,
+        hostId: session.hostId,
         sessionName: sessionName,
+        connectionId: session.connectionId,
+        serverId: serverId,
         closedWindowIds: hasWindow ? {trimmedWindow} : const <String>{},
         closedBridgeIds: hasBridge ? {trimmedBridge} : const <String>{},
       ),
@@ -3782,6 +3804,30 @@ class _MonkeyMuxSessionState {
   return (windows: changed ? enriched : windows, changed: changed);
 }
 
+/// The installed helper could not dial the named workspace.
+class MonkeyMuxSessionMissingException extends MonkeyMuxInstallException {
+  /// No remote text is included in this error.
+  const MonkeyMuxSessionMissingException()
+    : super('MonkeyMux session is not running.');
+}
+
+// The helper exits before its JSON handshake when no workspace is listening.
+// Drain all stderr, keeping only a bounded prefix for this one diagnostic.
+// A bare EOF or an SSH failure is inconclusive and must remain retryable.
+Future<bool> _reportsMissingWorkspace(SSHSession exec) async {
+  try {
+    final prefix = <int>[];
+    await for (final chunk in exec.stderr) {
+      prefix.addAll(chunk.take(1024 - prefix.length));
+    }
+    final message = utf8.decode(prefix, allowMalformed: true).trim();
+    return message.startsWith('monkeymux: monkeymux session "') &&
+        message.endsWith('" is not running; attach before opening control');
+  } on Object {
+    return false;
+  }
+}
+
 Future<_MonkeyMuxControlResponse> _runOneShotControlCommand(
   SshSession session,
   String command,
@@ -3801,7 +3847,10 @@ Future<_MonkeyMuxControlResponse> _runOneShotControlCommand(
         .transform(const LineSplitter()),
   );
   try {
-    execSession.stderr.drain<void>().ignore();
+    final missingWorkspace = request['type'] == 'list_windows'
+        ? _reportsMissingWorkspace(execSession)
+        : null;
+    if (missingWorkspace == null) execSession.stderr.drain<void>().ignore();
     final requestId = request['id'] as String?;
     String? helloServerId;
     String? helloVersion;
@@ -3842,6 +3891,11 @@ Future<_MonkeyMuxControlResponse> _runOneShotControlCommand(
           version: response.version ?? helloVersion,
           connectionEpoch: connectionEpoch,
         );
+      }
+      if (helloServerId == null &&
+          missingWorkspace != null &&
+          await missingWorkspace) {
+        throw const MonkeyMuxSessionMissingException();
       }
       throw const MonkeyMuxInstallException(
         'MonkeyMux control command closed without a response.',
@@ -4197,7 +4251,7 @@ class _MonkeyMuxWindowChangeObserver {
     String? appliedRequestId,
   })
   onSolicitedWindowList;
-  final ValueChanged<String> onWindowRemoved;
+  final void Function(String windowId, String? serverId) onWindowRemoved;
   final VoidCallback onMetadataWatchChanged;
   final void Function(MonkeyMuxServerStatus status, {int? connectionEpoch})
   onServerStatus;
@@ -4743,7 +4797,10 @@ class _MonkeyMuxWindowChangeObserver {
       case 'window_removed':
         final removedId = response.window?.id?.trim();
         if (removedId != null && removedId.isNotEmpty) {
-          onWindowRemoved(removedId);
+          onWindowRemoved(
+            removedId,
+            response.serverId ?? _connectionStatus?.serverId,
+          );
           // A delayed removal's companion list can be rejected as older
           // than the confirmed layout. Never discard unrelated windows.
           final windows = _statusWindows;

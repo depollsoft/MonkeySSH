@@ -47,6 +47,7 @@ import '../../domain/services/transfer_intent_service.dart';
 import '../models/acp_resumable_sessions.dart';
 import '../providers/connection_actions.dart';
 import '../providers/connection_attention_provider.dart';
+import '../providers/continue_session.dart';
 import '../providers/entity_list_providers.dart';
 import '../providers/hidden_agent_tools_provider.dart';
 import '../providers/host_row_providers.dart';
@@ -64,6 +65,7 @@ import '../widgets/connection_preview_snippet.dart';
 import '../widgets/connection_status_dot.dart';
 import '../widgets/connection_window_status.dart';
 import '../widgets/connections_waiting_section.dart';
+import '../widgets/continue_session_tile.dart';
 import '../widgets/delete_confirmation_dialog.dart';
 import '../widgets/display_fold.dart';
 import '../widgets/file_picker_helpers.dart';
@@ -147,7 +149,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
     if (_selectedIndex != 0) setState(() => _selectedIndex = 0);
   }
 
-  Future<void> _openTerminalRoute(String route) async {
+  Future<void> _openTerminalRoute(
+    String route, {
+    ContinueTarget? resume,
+  }) async {
     if (_isOpeningTerminalRoute) {
       return;
     }
@@ -166,7 +171,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
       (_) => _releaseTerminalRouteGuard(),
     );
     try {
-      await router.push(route);
+      await router.push(route, extra: resume);
     } finally {
       // Belt-and-suspenders: also release here, before the theme clear (which
       // can throw if the provider is gone) so a throw can never strand the guard.
@@ -1015,15 +1020,19 @@ DisplayFold? _resolveSpreadFold(MediaQueryData mediaQuery) {
   return fold != null && fold.isVertical ? fold : null;
 }
 
-void _openTerminalRoute(BuildContext context, String route) {
+void _openTerminalRoute(
+  BuildContext context,
+  String route, {
+  ContinueTarget? resume,
+}) {
   final homeState = context.findAncestorStateOfType<_HomeScreenState>();
   if (homeState != null) {
-    unawaited(homeState._openTerminalRoute(route));
+    unawaited(homeState._openTerminalRoute(route, resume: resume));
     return;
   }
   final router = GoRouter.maybeOf(context);
   if (router != null) {
-    unawaited(router.push(route));
+    unawaited(router.push(route, extra: resume));
   }
 }
 
@@ -1389,13 +1398,23 @@ class HostsPanel extends ConsumerWidget {
   ) => ReorderableListView.builder(
     // Keeps its place when home changes layout or tab and builds it anew.
     key: PageStorageKey(filtering ? 'filtered-hosts' : 'home-hosts'),
-    header:
-        onShowConnections != null &&
-            !arranging &&
-            !filtering &&
-            !_redactStoreScreenshotIdentities
-        ? ConnectionsWaitingSection(onShowAll: onShowConnections)
-        : null,
+    header: arranging || filtering || _redactStoreScreenshotIdentities
+        ? null
+        : Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (onShowConnections != null)
+                ConnectionsWaitingSection(onShowAll: onShowConnections),
+              ContinueSessionTile(
+                onChoose: onShowConnections,
+                onOpen: (target) => _openTerminalRoute(
+                  ref.context,
+                  '/terminal/${target.hostId}?continue=1',
+                  resume: target,
+                ),
+              ),
+            ],
+          ),
     padding: const EdgeInsets.symmetric(vertical: 4),
     buildDefaultDragHandles: false,
     itemCount: visible.length,
@@ -1606,6 +1625,38 @@ class _RouteVisibleValueState<T> extends ConsumerState<_RouteVisibleValue<T>> {
   }
 }
 
+/// Keep the port with the hostname and read the endpoint as a single value.
+class _HomeEndpoint extends StatelessWidget {
+  const _HomeEndpoint({
+    required this.user,
+    required this.address,
+    this.compact = false,
+  });
+
+  final String user;
+  final String address;
+  final bool compact;
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+    label: '$user@$address',
+    excludeSemantics: true,
+    child: DefaultTextStyle(
+      style: FluttyTheme.monoStyle.copyWith(
+        fontSize: compact ? 12 : 13,
+        height: 1.35,
+        color: Theme.of(context).colorScheme.onSurfaceVariant,
+      ),
+      maxLines: compact ? 1 : null,
+      overflow: compact ? TextOverflow.ellipsis : TextOverflow.clip,
+      child: Wrap(
+        textDirection: TextDirection.ltr,
+        children: [Text('$user@'), Text(address)],
+      ),
+    ),
+  );
+}
+
 class _HostRow extends ConsumerWidget {
   const _HostRow({required this.host, required this.reorderHandle, super.key});
 
@@ -1728,15 +1779,13 @@ class _HostRow extends ConsumerWidget {
                       ],
                     ),
                     const SizedBox(height: 4),
-                    Text(
-                      _redactStoreScreenshotIdentities
-                          ? 'store@local-demo:${host.port}'
-                          : '${host.username}@${host.hostname}:${host.port}',
-                      style: FluttyTheme.monoStyle.copyWith(
-                        fontSize: 13,
-                        height: 1.35,
-                        color: colorScheme.onSurfaceVariant,
-                      ),
+                    _HomeEndpoint(
+                      user: _redactStoreScreenshotIdentities
+                          ? 'store'
+                          : host.username,
+                      address: _redactStoreScreenshotIdentities
+                          ? 'local-demo:${host.port}'
+                          : '${host.hostname}:${host.port}',
                     ),
                     if (connectionAttemptMessage != null) ...[
                       const SizedBox(height: 4),
@@ -2300,24 +2349,7 @@ class _ConnectionRow extends ConsumerWidget {
             ],
           ],
         ),
-        subtitle: Semantics(
-          label: '$user@$address',
-          excludeSemantics: true,
-          child: DefaultTextStyle(
-            style: FluttyTheme.monoStyle.copyWith(
-              fontSize: 12,
-              height: 1.35,
-              color: colorScheme.onSurfaceVariant,
-            ),
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            child: Wrap(
-              // Break before the hostname rather than orphaning the port.
-              textDirection: TextDirection.ltr,
-              children: [Text('$user@'), Text(address)],
-            ),
-          ),
-        ),
+        subtitle: _HomeEndpoint(user: user, address: address, compact: true),
         trailing: IconButton(
           key: ValueKey('connection-disconnect-$connectionId'),
           tooltip: 'Disconnect',
