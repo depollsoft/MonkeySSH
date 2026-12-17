@@ -7629,8 +7629,15 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.text('Hidden tool output 24'), findsNothing);
 
-        // The exposed transcript next to the arrow is still interactive.
+        // Both scroll controls share the gutter beside the reading column.
         final jump = tester.getRect(findTooltip('Jump to latest'));
+        final navigation = tester.getRect(
+          find.byKey(const ValueKey('acp-user-prompt-navigation')),
+        );
+        expect(jump.left, greaterThan(composerSurface.right));
+        expect(jump.center.dx, closeTo(navigation.center.dx, .01));
+
+        // The exposed transcript next to the arrow is still interactive.
         position.jumpTo(
           position.pixels + tester.getCenter(hiddenTool).dy - jump.center.dy,
         );

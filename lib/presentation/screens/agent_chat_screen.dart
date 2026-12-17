@@ -2688,8 +2688,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                 LayoutBuilder(
                   builder: (context, constraints) {
                     // A wide chat reads in a centred column about 100
-                    // characters wide. The composer, the banners' text and
-                    // the floating buttons line up with it.
+                    // characters wide. The composer and banner text line up
+                    // with it, leaving the gutter for the scroll controls.
                     final measure = acpReadingMeasure(context);
                     final gutter = acpColumnGutter(
                       constraints.maxWidth,
@@ -3542,7 +3542,10 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       // would sit over the newest match.
       if (_showJumpToLatest && !_search.isOpen)
         Positioned(
-          right: gutter + kAcpMessageThreadPadding.right,
+          right: acpScrollControlRightInset(
+            gutter,
+            minInset: kAcpMessageThreadPadding.right,
+          ),
           bottom: bottomInset + FluttyTheme.spacingMd,
           child: FloatingActionButton.small(
             heroTag: 'acp-jump-latest',
