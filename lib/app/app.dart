@@ -15,6 +15,7 @@ import '../domain/services/home_screen_shortcut_service.dart';
 import '../domain/services/host_agent_features_service.dart';
 import '../domain/services/local_notification_service.dart';
 import '../domain/services/monetization_service.dart';
+import '../domain/services/nearby_sync_controller.dart';
 import '../domain/services/settings_service.dart';
 import '../domain/services/ssh_service.dart';
 import '../domain/services/telemetry_service.dart';
@@ -155,6 +156,7 @@ class _BackgroundLifecycleBridgeState
   StreamSubscription<AcpNotificationPayload>? _acpNotificationTapSubscription;
   ProviderSubscription<AuthState>? _authStateSubscription;
   ProviderSubscription<void>? _hostOrchestratorSyncSubscription;
+  ProviderSubscription<void>? _nearbySyncSubscription;
   List<Host> _latestHomeScreenShortcutHosts = const <Host>[];
   Set<int> _latestPinnedHomeScreenShortcutHostIds = const <int>{};
   bool _hasLoadedHomeScreenShortcutHosts = false;
@@ -198,6 +200,12 @@ class _BackgroundLifecycleBridgeState
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    if (supportsNearbySync) {
+      _nearbySyncSubscription = ref.listenManual(
+        nearbySyncStartupProvider,
+        (_, _) {},
+      );
+    }
     _startTmuxAlertNotificationRouting();
     _runLifecycleSync(
       _initializeTmuxAlertNotificationRouting,
@@ -262,6 +270,7 @@ class _BackgroundLifecycleBridgeState
     unawaited(_acpNotificationTapSubscription?.cancel());
     _authStateSubscription?.close();
     _hostOrchestratorSyncSubscription?.close();
+    _nearbySyncSubscription?.close();
     super.dispose();
   }
 

@@ -2086,14 +2086,37 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
       return false;
     }
     if (decision == _AutoConnectReviewDecision.trustAndRun) {
-      await ref
-          .read(hostRepositoryProvider)
-          .updateFields(
-            host.id,
-            const HostsCompanion(
-              autoConnectRequiresConfirmation: drift.Value(false),
-            ),
-          );
+      // A peer may have changed the command while the dialog was open.
+      // Check and persist in one transaction so the approval only applies
+      // to the configuration the user actually reviewed.
+      final hosts = ref.read(hostRepositoryProvider);
+      final snippets = ref.read(snippetRepositoryProvider);
+      final trusted = await ref.read(databaseProvider).transaction(() async {
+        final current = await hosts.getById(host.id);
+        if (current == null ||
+            current.hostname != host.hostname ||
+            current.port != host.port ||
+            current.username != host.username ||
+            current.jumpHostId != host.jumpHostId ||
+            current.autoConnectCommand != host.autoConnectCommand ||
+            current.autoConnectSnippetId != host.autoConnectSnippetId) {
+          return false;
+        }
+        if (current.autoConnectSnippetId case final id?) {
+          final snippet = await snippets.getById(id);
+          if (snippet == null ||
+              snippetLiteralText(snippet.command) != review.command) {
+            return false;
+          }
+        }
+        return hosts.updateFields(
+          host.id,
+          const HostsCompanion(
+            autoConnectRequiresConfirmation: drift.Value(false),
+          ),
+        );
+      });
+      if (!trusted || !mounted) return false;
       _host = host.copyWith(autoConnectRequiresConfirmation: false);
     }
     return mounted;
