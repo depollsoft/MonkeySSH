@@ -4173,7 +4173,7 @@ void main() {
       await visibility.setHidden(AgentLaunchTool.pi, hidden: true);
       await tester.pumpAndSettle();
       expect(piProviderRow, findsNothing);
-      expect(find.text('work · 1 windows'), findsOneWidget);
+      expect(find.text('work · 1 window'), findsOneWidget);
       await visibility.setHidden(AgentLaunchTool.pi, hidden: false);
       await tester.pumpAndSettle();
 

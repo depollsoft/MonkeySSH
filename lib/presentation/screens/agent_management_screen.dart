@@ -1266,6 +1266,19 @@ class _RuntimeRowState extends State<_RuntimeRow> {
                     ),
                   ),
                 if (_expanded) ...[
+                  if (widget.onToggleHidden case final toggleHidden?)
+                    TextButton.icon(
+                      onPressed: toggleHidden,
+                      icon: Icon(
+                        widget.hidden
+                            ? Icons.visibility_outlined
+                            : Icons.visibility_off_outlined,
+                        size: 18,
+                      ),
+                      label: Text(
+                        widget.hidden ? 'Unhide agent' : 'Hide agent',
+                      ),
+                    ),
                   const SizedBox(height: 12),
                   if (runtime.installedVersion case final value?)
                     _DetailLine(label: 'Installed version', value: value),

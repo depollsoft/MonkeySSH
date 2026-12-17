@@ -3,6 +3,7 @@
 import 'dart:async';
 
 import 'package:drift/native.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -821,6 +822,37 @@ void main() {
       );
     },
   );
+
+  testWidgets('keyboard users can hide and restore an agent from its details', (
+    tester,
+  ) async {
+    runtimes = [installedFrom(runtimes.first)];
+    await pumpScreen(tester);
+
+    Future<void> activate(String label, LogicalKeyboardKey key) async {
+      final target = find.text(label);
+      expect(target, findsOneWidget);
+      bool focused() => Focus.of(tester.element(target)).hasPrimaryFocus;
+      for (var i = 0; i < 10 && !focused(); i++) {
+        await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+        await tester.pumpAndSettle();
+      }
+      expect(focused(), isTrue, reason: 'Tab should reach $label');
+      await tester.sendKeyEvent(key);
+      await tester.pumpAndSettle();
+    }
+
+    final row = find.byKey(const ValueKey('agent-runtime-cli:claude'));
+    await activate('Claude Code', LogicalKeyboardKey.enter);
+    await activate('Hide agent', LogicalKeyboardKey.space);
+    expect(row, findsNothing);
+    await activate('1 hidden', LogicalKeyboardKey.enter);
+    await activate('Claude Code', LogicalKeyboardKey.space);
+    await activate('Unhide agent', LogicalKeyboardKey.enter);
+    expect(row, findsOneWidget);
+    expect(find.text('1 hidden'), findsNothing);
+    expect(find.text('Hidden · Hold to unhide'), findsNothing);
+  });
 
   testWidgets(
     'hiding the only installed agent creates a fold and can be undone',
