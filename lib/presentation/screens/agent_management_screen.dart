@@ -12,9 +12,9 @@ import '../../domain/models/monetization.dart';
 import '../../domain/models/terminal_themes.dart';
 import '../../domain/models/terminal_transcript.dart';
 import '../../domain/services/agent_management_service.dart';
+import '../../domain/services/hidden_agent_tools.dart';
 import '../../domain/services/monetization_service.dart';
 import '../../domain/services/ssh_service.dart';
-import '../providers/hidden_agent_tools_provider.dart';
 import '../view_models/agent_management_view_model.dart';
 import '../widgets/agent_tool_icon.dart';
 import '../widgets/agent_usage_summary.dart';
@@ -72,6 +72,10 @@ class _AgentManagementScreenState extends ConsumerState<AgentManagementScreen> {
     _model = AgentManagementViewModel(
       session: () => widget.session,
       service: () => widget.service ?? ref.read(agentManagementServiceProvider),
+      hiddenTools: () => ref
+          .read(hiddenAgentToolsProvider(widget.session.hostId))
+          .asData
+          ?.value,
       canManageAgents: () =>
           monetization.canUseFeature(MonetizationFeature.agentManagement),
       onRuntimesRefreshed: (runtimes) =>
@@ -286,9 +290,11 @@ class _AgentManagementScreenState extends ConsumerState<AgentManagementScreen> {
         ),
       );
     }
-    final updates = _model.runtimes
-        .where((runtime) => runtime.hasUpdate)
-        .toList();
+    final hiddenTools = ref
+        .watch(hiddenAgentToolsProvider(widget.session.hostId))
+        .asData
+        ?.value;
+    final updates = visibleAgentUpdates(_model.runtimes, hiddenTools).toList();
     final managedUpdates = updates
         .where((runtime) => runtime.managedByPackageManager)
         .length;
@@ -298,10 +304,6 @@ class _AgentManagementScreenState extends ConsumerState<AgentManagementScreen> {
           (runtime) => runtime.status == AgentRuntimeStatus.checking,
         );
     final nothingInstalled = _nothingInstalled;
-    final hiddenTools = ref
-        .watch(hiddenAgentToolsProvider(widget.session.hostId))
-        .asData
-        ?.value;
     Widget section(
       AgentRuntimeKind kind,
       String title,
@@ -344,7 +346,7 @@ class _AgentManagementScreenState extends ConsumerState<AgentManagementScreen> {
       'agent CLIs',
       'agent CLI',
       _model.runtimes.any(isAgentRuntimeInstalled)
-          ? 'Hold an agent to hide it from MonkeyMux.'
+          ? 'Hold an agent to hide it on this host.'
           : 'Launch and resume tools available on this host',
     );
     final acpSection = section(

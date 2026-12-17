@@ -11,10 +11,10 @@ import 'package:monkeyssh/data/repositories/host_repository.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_handoff.dart';
 import 'package:monkeyssh/domain/models/acp_permission_policy.dart';
-import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
+import 'package:monkeyssh/domain/models/agent_catalog.dart';
 import 'package:monkeyssh/domain/models/host_agent_features.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/services/acp_handoff_agent_discovery.dart';
@@ -22,6 +22,7 @@ import 'package:monkeyssh/domain/services/acp_handoff_service.dart';
 import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
+import 'package:monkeyssh/domain/services/hidden_agent_tools.dart';
 import 'package:monkeyssh/domain/services/host_agent_features_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
@@ -81,6 +82,7 @@ void registerDomainServicesAcpHandoffServiceTests() {
     late AcpHandoffService service;
     late _Agents agents;
     late DateTime now;
+    final hidden = <int, Set<AgentLaunchTool>>{};
     var enabled = true;
     var turnsInFlight = 0;
     var bridgeOffersHandoff = true;
@@ -102,6 +104,7 @@ void registerDomainServicesAcpHandoffServiceTests() {
         manager: manager,
         agents: agents,
         isEnabledForHost: (_) => enabled,
+        hiddenToolsForHost: (hostId) async => hidden[hostId] ?? const {},
         diagnostics: const NoopDiagnosticsLogger(),
         clock: () => now,
       );
@@ -113,6 +116,7 @@ void registerDomainServicesAcpHandoffServiceTests() {
       turnsInFlight = 0;
       bridgeOffersHandoff = true;
       now = DateTime(2026, 12);
+      hidden.clear();
       agents = _Agents();
       build();
       addTearDown(() async {
@@ -194,6 +198,28 @@ void registerDomainServicesAcpHandoffServiceTests() {
       expect(capabilities['terminal'], isNot(true));
       expect(agents.calls, [(hostId: 1, yolo: false)]);
     });
+
+    test(
+      'handoff applies host visibility to warm caches in both permission modes',
+      () async {
+        Future<List<String>> offered(int hostId, {bool auto = false}) async {
+          final config = await service.configFor(hostId, autoApprove: auto);
+          return config.agents.map((agent) => agent.id).toList();
+        }
+
+        const all = ['codex', 'antigravity'];
+        expect(await offered(1), all);
+        expect(await offered(1, auto: true), all);
+        hidden[1] = {AgentLaunchTool.codex};
+        expect(await offered(1), ['antigravity']);
+        expect(await offered(2), all);
+        hidden[1]!.add(AgentLaunchTool.antigravity);
+        expect(await offered(1, auto: true), isEmpty);
+        hidden.clear();
+        expect(await offered(1), all);
+        expect(agents.calls, hasLength(3));
+      },
+    );
 
     test('a handed-off chat is started as permissive as the chat that hands '
         'off, and no more', () async {
@@ -1221,6 +1247,7 @@ void registerDomainServicesAcpHandoffServiceTests() {
 
       final container = ProviderContainer(
         overrides: [
+          databaseProvider.overrideWithValue(database),
           hostRepositoryProvider.overrideWithValue(mockRepo),
           sshServiceProvider.overrideWithValue(mockSsh),
           monkeyMuxServiceProvider.overrideWithValue(mockMux),
@@ -1247,6 +1274,13 @@ void registerDomainServicesAcpHandoffServiceTests() {
       final firstWire = testConnector.transports[firstKey.bridgeId]!;
       expect(handoffServer(firstWire), isNotNull);
       expect(configs(firstWire).last['enabled'], isTrue);
+
+      final before = configs(firstWire).length;
+      await container
+          .read(hiddenAgentToolsProvider(1).notifier)
+          .setHidden(AgentLaunchTool.codex, hidden: true);
+      await _pump();
+      expect(configs(firstWire), hasLength(before + 1));
 
       // Database stream errors while DB is unreadable: cached grant must drop,
       // open chat refreshes to disabled, and new chats fail closed.

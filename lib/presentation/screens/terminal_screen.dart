@@ -72,6 +72,7 @@ import '../../domain/services/clipboard_content_service.dart';
 import '../../domain/services/device_debug_service.dart';
 import '../../domain/services/diagnostics_log_service.dart';
 import '../../domain/services/git_working_tree_service.dart';
+import '../../domain/services/hidden_agent_tools.dart';
 import '../../domain/services/host_agent_features_service.dart';
 import '../../domain/services/host_cli_launch_preferences_service.dart';
 import '../../domain/services/host_notification_prefs_reader.dart';
@@ -14784,10 +14785,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         agentUpdateIndicators &&
         connectionState == SshConnectionState.connected &&
         activeSession != null &&
-        (_agentUpdateRuntimes[activeSession]?.any(
-              (runtime) => runtime.hasUpdate,
-            ) ??
-            false);
+        visibleAgentUpdates(
+          _agentUpdateRuntimes[activeSession] ?? const [],
+          ref
+              .watch(hiddenAgentToolsProvider(activeSession.hostId))
+              .asData
+              ?.value,
+        ).isNotEmpty;
     final showsNativeAgent =
         _activeNativeAcpSessionKey != null || _nativeAcpLaunchState != null;
     final showsTerminalViewportMenuActions =

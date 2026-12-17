@@ -5,6 +5,7 @@ import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 
+import '../../domain/models/agent_catalog.dart';
 import '../../domain/models/agent_runtime_info.dart';
 import '../../domain/models/agent_usage.dart';
 import '../../domain/models/terminal_transcript.dart';
@@ -37,11 +38,14 @@ class AgentManagementViewModel extends ChangeNotifier {
     required this.onProvidersRefreshed,
     required this.showActionResult,
     required this.showBulkFailures,
+    this.hiddenTools = _noneHidden,
   });
 
   final SshSession Function() session;
   final AgentManagementService Function() service;
   final Future<bool> Function() canManageAgents;
+  final Set<AgentLaunchTool>? Function() hiddenTools;
+  static Set<AgentLaunchTool> _noneHidden() => const {};
   final void Function(List<AgentRuntimeInfo>) onRuntimesRefreshed;
   final VoidCallback onProvidersRefreshed;
   final Future<void> Function(AgentRuntimeInfo, AgentRuntimeActionResult)
@@ -543,10 +547,8 @@ class AgentManagementViewModel extends ChangeNotifier {
 
   Future<void> updateAll() async {
     if (!await canManageAgents() || !mounted) return;
-    final updates = runtimes
-        .where(
-          (runtime) => runtime.hasUpdate && runtime.managedByPackageManager,
-        )
+    final updates = visibleAgentUpdates(runtimes, hiddenTools())
+        .where((runtime) => runtime.managedByPackageManager)
         .toList(growable: false);
     if (updates.isEmpty || busy || refreshing) return;
 

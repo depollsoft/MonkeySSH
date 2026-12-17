@@ -62,6 +62,7 @@ import 'package:monkeyssh/domain/services/app_review_prompt_service.dart';
 import 'package:monkeyssh/domain/services/auth_service.dart';
 import 'package:monkeyssh/domain/services/device_debug_service.dart';
 import 'package:monkeyssh/domain/services/git_working_tree_service.dart';
+import 'package:monkeyssh/domain/services/hidden_agent_tools.dart';
 import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
 import 'package:monkeyssh/domain/services/kitty_clipboard_protocol.dart';
 import 'package:monkeyssh/domain/services/kitty_clipboard_service.dart';
@@ -4559,6 +4560,50 @@ void registerTerminalScreenTests({required int partIndex}) {
           verifyNever(() => management.checkForUpdates(session));
         },
       );
+
+      testWidgets('agent update dot follows visibility without another probe', (
+        tester,
+      ) async {
+        session = SshSession(
+          connectionId: session.connectionId,
+          hostId: session.hostId,
+          client: sshClient,
+          config: session.config,
+        );
+        final management = _MockAgentManagementService();
+        final cli = agentCliRuntimeDefinitions.first;
+        final adapter = agentStandaloneAcpRuntimeDefinitions.firstWhere(
+          (definition) => definition.tool == cli.tool,
+        );
+        when(() => management.checkForUpdates(session)).thenAnswer(
+          (_) async => [
+            for (final definition in [cli, adapter])
+              AgentRuntimeInfo(
+                definition: definition,
+                status: AgentRuntimeStatus.updateAvailable,
+              ),
+          ],
+        );
+        bool dotVisible() => tester
+            .widget<Badge>(
+              find.byKey(const ValueKey('terminal-agent-updates-dot')),
+            )
+            .isLabelVisible;
+        await pumpScreen(tester, agentManagementService: management);
+        await tester.pump(const Duration(seconds: 10));
+        await _settle(tester);
+        expect(dotVisible(), isTrue);
+        final visibility = ProviderScope.containerOf(
+          tester.element(find.byType(TerminalScreen)),
+        ).read(hiddenAgentToolsProvider(session.hostId).notifier);
+        await visibility.setHidden(cli.tool!, hidden: true);
+        await _settle(tester);
+        expect(dotVisible(), isFalse);
+        await visibility.setHidden(cli.tool!, hidden: false);
+        await _settle(tester);
+        expect(dotVisible(), isTrue);
+        verify(() => management.checkForUpdates(session)).called(1);
+      });
 
       testWidgets(
         'agent update dot polls without overlap and pauses when hidden',

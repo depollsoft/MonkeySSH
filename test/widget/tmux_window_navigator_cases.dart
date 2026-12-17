@@ -35,6 +35,7 @@ import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/agent_launch_preset_service.dart';
 import 'package:monkeyssh/domain/services/agent_session_discovery_service.dart';
 import 'package:monkeyssh/domain/services/app_permission_service.dart';
+import 'package:monkeyssh/domain/services/hidden_agent_tools.dart';
 import 'package:monkeyssh/domain/services/host_agent_features_service.dart';
 import 'package:monkeyssh/domain/services/host_notification_prefs_reader.dart';
 import 'package:monkeyssh/domain/services/local_notification_service.dart';
@@ -45,7 +46,6 @@ import 'package:monkeyssh/domain/services/tmux_service.dart';
 import 'package:monkeyssh/presentation/controllers/acp_chat_actions_controller.dart';
 import 'package:monkeyssh/presentation/controllers/acp_composer_controller.dart';
 import 'package:monkeyssh/presentation/providers/agent_usage_rings_provider.dart';
-import 'package:monkeyssh/presentation/providers/hidden_agent_tools_provider.dart';
 import 'package:monkeyssh/presentation/screens/terminal_screen.dart';
 import 'package:monkeyssh/presentation/shortcuts/app_shortcuts.dart';
 import 'package:monkeyssh/presentation/widgets/acp_composer.dart';
@@ -4386,6 +4386,8 @@ void registerTmuxWindowNavigatorTests() {
         'loads AI session providers only after expanding the section',
         (tester) async {
           const tmuxSessionName = 'main';
+          final db = AppDatabase.forTesting(NativeDatabase.memory());
+          addTearDown(db.close);
 
           when(() => tmuxService.detectInstalledAgentTools(session)).thenAnswer(
             (_) async => const <AgentLaunchTool>{AgentLaunchTool.claudeCode},
@@ -4410,6 +4412,7 @@ void registerTmuxWindowNavigatorTests() {
           await tester.pumpWidget(
             ProviderScope(
               overrides: [
+                databaseProvider.overrideWithValue(db),
                 tmuxServiceProvider.overrideWithValue(tmuxService),
                 agentLaunchPresetServiceProvider.overrideWithValue(
                   presetService,

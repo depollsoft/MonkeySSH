@@ -25,6 +25,7 @@ import 'package:monkeyssh/domain/services/agent_launch_preset_service.dart';
 import 'package:monkeyssh/domain/services/agent_worktree_launcher.dart';
 import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
+import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
 import 'package:monkeyssh/presentation/widgets/acp_auth_method_sheet.dart';
@@ -35,6 +36,7 @@ import '../helpers/mocks.dart';
 import '../helpers/test_fixtures.dart';
 import '../support/fake_acp_session_manager.dart';
 import '../support/fake_agent_worktree.dart';
+import '../support/memory_settings_service.dart';
 
 class _FakeHostService extends AcpCustomProviderHostService {
   _FakeHostService({this.unset = const <String>[], this.listing});
@@ -180,6 +182,7 @@ Future<void> _pumpSheet(
     ProviderScope(
       overrides: [
         acpSessionManagerProvider.overrideWithValue(manager),
+        settingsServiceProvider.overrideWithValue(MemorySettingsService()),
         activeSessionsProvider.overrideWith(TestActiveSessionsNotifier.new),
         sshServiceProvider.overrideWithValue(ssh),
         agentLaunchPresetServiceProvider.overrideWithValue(presets),

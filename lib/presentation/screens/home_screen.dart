@@ -30,6 +30,7 @@ import '../../domain/services/acp_session_manager.dart';
 import '../../domain/services/agent_session_discovery_service.dart';
 import '../../domain/services/app_review_demo_service.dart';
 import '../../domain/services/auth_service.dart';
+import '../../domain/services/hidden_agent_tools.dart';
 import '../../domain/services/home_screen_shortcut_service.dart';
 import '../../domain/services/host_cli_launch_preferences_service.dart';
 import '../../domain/services/local_notification_service.dart';
@@ -49,7 +50,6 @@ import '../providers/connection_actions.dart';
 import '../providers/connection_attention_provider.dart';
 import '../providers/continue_session.dart';
 import '../providers/entity_list_providers.dart';
-import '../providers/hidden_agent_tools_provider.dart';
 import '../providers/host_row_providers.dart';
 import '../view_models/mux_badge_controller.dart';
 import '../widgets/acp_session_presentation.dart' show acpWindowFolderLabels;
@@ -3732,9 +3732,10 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
         .read(activeSessionsProvider.notifier)
         .getSession(widget.connectionId);
     if (session == null) return;
-    final hiddenTools = _badge.muxBackend == RemoteMuxBackend.monkeyMux
-        ? ref.read(hiddenAgentToolsProvider(session.hostId)).asData?.value
-        : const <AgentLaunchTool>{};
+    final hiddenTools = ref
+        .read(hiddenAgentToolsProvider(session.hostId))
+        .asData
+        ?.value;
     if (hiddenTools == null) return;
     final eligibleNames = {
       for (final tool in _resolvedSessionTools())
@@ -4022,13 +4023,10 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
                           }
                         });
                       }
-                      final hiddenTools =
-                          _badge.muxBackend == RemoteMuxBackend.monkeyMux
-                          ? ref
-                                .watch(hiddenAgentToolsProvider(session.hostId))
-                                .asData
-                                ?.value
-                          : const <AgentLaunchTool>{};
+                      final hiddenTools = ref
+                          .watch(hiddenAgentToolsProvider(session.hostId))
+                          .asData
+                          ?.value;
                       if (hiddenTools == null ||
                           (_detectingInstalledTools &&
                               _installedTools == null)) {
