@@ -405,6 +405,23 @@ exit 17
           ),
           isNot(contains('--orchestrator-mcp')),
         );
+        for (final (version, mode) in [
+          ('0.1.316', 'off'),
+          ('0.1.317', 'off'),
+          ('0.1.321', 'off'),
+          ('0.1.322', 'unverified'),
+        ]) {
+          expect(
+            buildMonkeyMuxAttachCommand(
+              executablePath: '/helper',
+              sessionName: 'work',
+              orchestratorMcp: false,
+              orchestratorUnverified: true,
+              helperVersion: version,
+            ),
+            contains('--orchestrator-mcp $mode'),
+          );
+        }
         expect(monkeyMuxVersionSupportsOrchestratorMcp(null), isFalse);
         expect(monkeyMuxVersionSupportsOrchestratorMcp('0.1.299'), isFalse);
         expect(monkeyMuxVersionSupportsOrchestratorMcp('0.1.300'), isTrue);
@@ -3501,6 +3518,49 @@ exit 17
         registerFallbackValue(Uint8List(0));
         registerFallbackValue(SshExecPriority.normal);
       });
+
+      for (final (version, expected) in [
+        ('0.1.316', 'off'),
+        ('0.1.317', 'off'),
+        ('0.1.321', 'off'),
+        ('0.1.322', 'unverified'),
+      ]) {
+        test(
+          'a failed preference check safely uses $expected on $version',
+          () async {
+            final client = MockSshClient();
+            final installer = _MockMonkeyMuxInstaller();
+            final session = _buildSession(client, connectionId: 942);
+            when(
+              () => installer.ensureInstalled(
+                session,
+                priority: any(named: 'priority'),
+              ),
+            ).thenAnswer(
+              (_) async => MonkeyMuxInstallation(
+                executablePath: '/helper',
+                platform: 'linux-amd64',
+                version: version,
+              ),
+            );
+            when(() => client.execute(any(), pty: any(named: 'pty')))
+                .thenAnswer((call) async {
+                  final command = call.positionalArguments.single as String;
+                  expect(command, endsWith('set-orchestrator-mcp $expected'));
+                  return _buildOutputSession('', exitCode: 0);
+                });
+            expect(
+              await MonkeyMuxService(installer: installer)
+                  .setHostOrchestratorMcp(
+                    session,
+                    enabled: false,
+                    unverified: true,
+                  ),
+              isTrue,
+            );
+          },
+        );
+      }
 
       test('discovers newest compatible installed helper when bundled install '
           'requires confirmation', () async {

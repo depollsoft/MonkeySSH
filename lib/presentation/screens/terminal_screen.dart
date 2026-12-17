@@ -6850,6 +6850,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           serverUpdatePolicy: prepared.updatePolicy,
           startInYoloMode: _startClisInYoloMode,
           orchestratorMcp: orchestratorLease?.enabled,
+          orchestratorUnverified: orchestratorLease?.unverified ?? false,
+          helperVersion: prepared.installation.version,
           windows: prepared.installation.isWindows,
         ),
         backend: RemoteMuxBackend.monkeyMux,
@@ -7757,6 +7759,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         serverUpdatePolicy: updatePolicy,
         startInYoloMode: _startClisInYoloMode,
         orchestratorMcp: orchestratorLease?.enabled,
+        orchestratorUnverified: orchestratorLease?.unverified ?? false,
+        helperVersion: installation.version,
         windows: installation.isWindows,
       );
     } on Object catch (error) {

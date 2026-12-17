@@ -15513,7 +15513,6 @@ final acpBridgeConnectorProvider = Provider<AcpBridgeConnector>((ref) {
   return MonkeyMuxAcpBridgeConnector(
     bridgeService: bridgeService,
     monkeyMux: ref.watch(monkeyMuxServiceProvider),
-    agentFeaturesReader: ref.watch(hostAgentFeaturesReaderProvider),
     orchestratorPolicyCoordinator: ref.watch(
       hostOrchestratorPolicyCoordinatorProvider,
     ),
