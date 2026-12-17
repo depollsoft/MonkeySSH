@@ -4433,10 +4433,11 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
       windows: session.remoteIsWindows,
       executable: executable,
     );
-    final hadNativeFocus = session.activeNativeAcpSessionKey != null;
-    if (hadNativeFocus) {
+    final wasParsingPaused = session.terminalParsingPaused;
+    if (wasParsingPaused) {
       session.setTerminalParsingPaused(paused: false);
     }
+    var handedOffToTerminal = false;
     try {
       await _serviceForBackend(_badge.muxBackend).createWindow(
         session,
@@ -4448,15 +4449,17 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
             ? widget.tmuxExtraFlags
             : null,
       );
-    } on Object {
-      if (hadNativeFocus && session.activeNativeAcpSessionKey != null) {
+      if (!mounted) return;
+      handedOffToTerminal = true;
+      _prepareSessionForTerminalOpen(session);
+      widget.onTap();
+    } finally {
+      if (!handedOffToTerminal &&
+          wasParsingPaused &&
+          session.activeNativeAcpSessionKey != null) {
         session.setTerminalParsingPaused(paused: true);
       }
-      rethrow;
     }
-    if (!mounted) return;
-    _prepareSessionForTerminalOpen(session);
-    widget.onTap();
   }
 
   Future<void> _showSessionPickerForTool(
