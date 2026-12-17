@@ -27,7 +27,7 @@ var (
 	agentVersionAnsiPattern = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]`)
 	agentVersionSemverRegex = regexp.MustCompile(`(?:^|[^A-Za-z0-9.])[vV]?(\d+(?:\.\d+){1,3}(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)`)
 
-	claudeVersionPathRegex      = regexp.MustCompile(`(?i)/(?:\.local/share/)?(?:claude|claude-code)/versions/([^/]+)(?:/|$)`)
+	claudeVersionPathRegex      = regexp.MustCompile(`(?i)/(?:\.local/share/)?(?:claude|claude-code)/versions/(?:bundles/)?([^/@]+)(?:@[^/]*)?(?:/|$)`)
 	piVersionPathRegex          = regexp.MustCompile(`(?i)/\.pi/agent/install/releases/([^/]+)(?:/|$)`)
 	cursorVersionPathRegex      = regexp.MustCompile(`(?i)/cursor-agent/versions/([^/]+)(?:/|$)`)
 	museVersionPathRegex        = regexp.MustCompile(`(?i)(?:muse-bin-|/muse-code/versions/)([^/]+?)(?:\.exe)?(?:/|$)`)

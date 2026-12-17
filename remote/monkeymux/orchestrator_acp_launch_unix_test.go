@@ -54,7 +54,7 @@ func TestOrchestratorCodexAcpUsesHostCLI(t *testing.T) {
 	if err := os.WriteFile(cli, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(adapter, []byte("#!/bin/sh\nprintf %s \"${CODEX_PATH-unset}\"\n"), 0o755); err != nil {
+	if err := os.WriteFile(adapter, []byte("#!/bin/sh\nprintf %s \"${CODEX_PATH-unset}|${NO_BROWSER-unset}\"\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin)
@@ -67,16 +67,16 @@ func TestOrchestratorCodexAcpUsesHostCLI(t *testing.T) {
 		cmd := exec.Command("/bin/sh", "-c", command) // nosemgrep
 		cmd.Env = []string{"HOME=" + home, "PATH=/usr/bin:/bin", "SHELL=/bin/sh"}
 		if out, err := cmd.CombinedOutput(); err != nil || string(out) != want {
-			t.Fatalf("CODEX_PATH = %q, err %v, want %q", out, err, want)
+			t.Fatalf("CODEX_PATH|NO_BROWSER = %q, err %v, want %q", out, err, want)
 		}
 	}
-	run(nil, cli)
-	run(map[string]string{"PATH": home}, "unset")
-	if err := os.WriteFile(filepath.Join(home, ".profile"), []byte("CODEX_PATH='profile override'\n"), 0o644); err != nil {
+	run(nil, cli+"|1")
+	run(map[string]string{"PATH": home}, "unset|1")
+	if err := os.WriteFile(filepath.Join(home, ".profile"), []byte("CODEX_PATH='profile override'\nNO_BROWSER=\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	run(nil, "profile override")
-	run(map[string]string{"CODEX_PATH": "explicit override"}, "explicit override")
+	run(nil, "profile override|")
+	run(map[string]string{"CODEX_PATH": "explicit override", "NO_BROWSER": "custom"}, "explicit override|custom")
 }
 
 // orchestratorTestInterpreter stands in for node: a name no real host has, so
@@ -370,5 +370,27 @@ func TestOrchestratorAcpPosixLaunchKeepsBrowserShimAndTerminalProgram(t *testing
 
 	if lines := run("TERM_PROGRAM=iTerm.app"); len(lines) != 3 || lines[2] != "iTerm.app" {
 		t.Fatalf("TERM_PROGRAM from the environment was replaced: %q", lines)
+	}
+}
+
+func TestOrchestratorNativeLaunchFlags(t *testing.T) {
+	original := orchestratorLookPath
+	orchestratorLookPath = func(name string) (string, error) { return "/bin/" + name, nil }
+	t.Cleanup(func() { orchestratorLookPath = original })
+	for _, tc := range []struct{ tool, normal, yolo string }{
+		{"opencode", "exec '/bin/opencode' 'acp'", `OPENCODE_PERMISSION='{"*":"allow"}' exec '/bin/opencode' 'acp'`},
+		{"grok", "exec '/bin/grok' 'agent' 'stdio'", "exec '/bin/grok' '--yolo' 'agent' 'stdio'"},
+		{"hermes", "exec '/bin/hermes' 'acp'", "exec '/bin/hermes' '--yolo' 'acp'"},
+	} {
+		for _, enabled := range []bool{false, true} {
+			_, _, _, command, warnings, err := resolveOrchestratorBuiltinAcpLaunch(tc.tool, enabled, nil, nil)
+			want := tc.normal
+			if enabled {
+				want = tc.yolo
+			}
+			if err != nil || len(warnings) > 0 || !strings.HasSuffix(command, want) {
+				t.Errorf("%s yolo=%t: got %q, warnings %v, err %v, want %q", tc.tool, enabled, command, warnings, err, want)
+			}
+		}
 	}
 }

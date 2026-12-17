@@ -358,6 +358,7 @@ type orchestratorAgentInfo struct {
 	SupportsYolo           bool     `json:"supportsYolo"`
 	AutoInjectsMCP         bool     `json:"autoInjectsMcp"`
 	SupportsNativeAcp      bool     `json:"supportsNativeAcp"`
+	SupportsNativeAcpYolo  bool     `json:"supportsNativeAcpYolo"`
 	AcpProviderID          string   `json:"acpProviderId,omitempty"`
 	AcpInstalled           bool     `json:"acpInstalled"`
 	SupportsResume         bool     `json:"supportsResume"`
@@ -899,6 +900,7 @@ func listAvailableOrchestratorAgents() []orchestratorAgentInfo {
 			}
 		}
 		acpProviderID, acpInstalled := isOrchestratorBuiltinAcpInstalled(tool)
+		native := orchestratorBuiltinAcpSpecs[tool]
 		supportsRecent := desc.sessions != nil && desc.sessions.recentSessionsProvider != nil
 		supportsResume := desc.launch.resumeArgument != "" || desc.launch.customResumeCommand != nil
 		supportsContinue := desc.launch.continueArgs != "" || desc.launch.relaunchContinueArg != ""
@@ -911,6 +913,7 @@ func listAvailableOrchestratorAgents() []orchestratorAgentInfo {
 			SupportsYolo:           desc.launch.permissionFlags != "" || desc.launch.yoloEnvKey != "",
 			AutoInjectsMCP:         desc.launch.wrappedLaunch,
 			SupportsNativeAcp:      acpProviderID != "",
+			SupportsNativeAcpYolo:  native.yoloFlag != "" || len(native.yoloEnv) != 0,
 			AcpProviderID:          acpProviderID,
 			AcpInstalled:           acpInstalled,
 			SupportsResume:         supportsResume,

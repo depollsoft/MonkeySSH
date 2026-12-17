@@ -125,6 +125,18 @@ void registerDomainModelsAgentCatalogTests() {
         expect(provider, isNotNull, reason: 'missing provider $acpProviderId');
         expect(provider!.tool, identity.tool);
         expect(provider.label, identity.effectiveAcpLabel);
+        final arguments = (entry['acpArguments']! as List<Object?>)
+            .cast<String>();
+        expect(provider.launchCommand.arguments, arguments, reason: wireId);
+        expect(
+          applyAcpAgentLaunchSettings(
+            provider: provider,
+            command: provider.launchCommand,
+            startInYoloMode: true,
+          ).arguments,
+          [if (entry['acpYoloFlag'] case final String flag) flag, ...arguments],
+          reason: wireId,
+        );
         expect(provider.telemetryCategory, identity.acpTelemetryCategory);
         expect(
           provider.executableProbe.candidateExecutableNames,

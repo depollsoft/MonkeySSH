@@ -311,8 +311,9 @@ type acpBridge struct {
 	cwd         string
 	sessionID   string
 
-	cmd   *exec.Cmd
-	stdin io.WriteCloser
+	cmd          *exec.Cmd
+	stdin        io.WriteCloser
+	claudeLaunch claudeAcpLaunch
 
 	mu sync.Mutex
 	// providerInput holds the frames queued for stdin, which one writer
@@ -532,6 +533,8 @@ func acpCommand(args []string) {
 		acpGCCommand()
 	case "serve":
 		acpServeCommand(args[1:])
+	case "claude-probe":
+		claudeAcpProbe()
 	case "open-url":
 		acpOpenURLCommand(args[1:])
 	default:
@@ -1486,7 +1489,9 @@ func newAcpBridge(
 	// Provider stderr can contain prompts, paths, or tool data and must never
 	// enter diagnostics or the ACP protocol stream.
 	cmd.Stderr = stderrSink
+	claudeLaunch := prepareClaudeAcpLaunch(cmd, providerID)
 	if err := cmd.Start(); err != nil {
+		claudeLaunch.close()
 		_ = stdin.Close()
 		_ = stdout.Close()
 		_ = stdoutWriter.Close()
@@ -1508,6 +1513,7 @@ func newAcpBridge(
 		commandHash:            hex.EncodeToString(hash[:]),
 		cwd:                    expandedCwd,
 		cmd:                    cmd,
+		claudeLaunch:           claudeLaunch,
 		stdin:                  stdin,
 		state:                  "running",
 		startedAt:              now,
@@ -1649,6 +1655,7 @@ func readBoundedProtocolLine(reader *bufio.Reader, limit int) ([]byte, error) {
 func (b *acpBridge) waitForProvider() {
 	b.awaitProviderReapReady()
 	err := b.cmd.Wait()
+	b.claudeLaunch.close()
 	b.providerDoneOnce.Do(func() { close(b.providerDone) })
 	b.waitForProviderOutput()
 	exitCode := 0
@@ -4112,6 +4119,9 @@ func (b *acpBridge) forwardInputFromClient(
 			requestID,
 		)
 		providerData = b.injectCustomInstructionsForSessionSetup(providerData, envelope.method, requestID)
+		if b.claudeLaunch.chromeEnabled() {
+			providerData = withClaudeChrome(providerData)
+		}
 	} else if envelope.method == acpPromptMethod {
 		providerData = b.injectCustomInstructionsForPrompt(data, envelope, requestID)
 	}
