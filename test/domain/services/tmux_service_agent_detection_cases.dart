@@ -39,6 +39,57 @@ void registerDomainServicesTmuxServiceAgentDetectionTests() {
         expect(command, contains(r'"$SH" -ic '));
       });
 
+      test('includes Homebrew even when the exec PATH omits it', () {
+        expect(buildAgentToolDetectionCommand(), contains('/opt/homebrew/bin'));
+      });
+
+      test(
+        'finds Copilot outside the interactive PATH and ignores startup output',
+        () async {
+          final home = await Directory.systemTemp.createTemp('picker-');
+          addTearDown(() => home.delete(recursive: true));
+          final brew = Directory('${home.path}/opt/homebrew/bin')
+            ..createSync(recursive: true);
+          final custom = Directory('${home.path}/custom bin')..createSync();
+          Link('${brew.path}/copilot').createSync('/bin/sh');
+          Link('${custom.path}/claude').createSync('/bin/sh');
+          Link('${brew.path}/claude').createSync('/bin/sh');
+          final zsh = File('/bin/zsh').existsSync();
+          final rc = File('${home.path}/${zsh ? '.zshrc' : '.bashrc'}');
+          final command = buildAgentToolDetectionCommand().replaceAll(
+            '/opt/homebrew/bin',
+            brew.path,
+          );
+          Future<List<String>> probe(String startup) async {
+            rc.writeAsStringSync(startup);
+            final result = await Process.run(
+              '/bin/sh',
+              ['-c', command],
+              environment: {
+                'HOME': home.path,
+                'SHELL': zsh ? '/bin/zsh' : '/bin/bash',
+                'PATH': '/usr/bin:/bin',
+              },
+              includeParentEnvironment: false,
+            );
+            expect(result.exitCode, 0, reason: '${result.stderr}');
+            return const LineSplitter().convert(result.stdout as String);
+          }
+
+          final paths = await probe(
+            r'export PATH="$HOME/custom bin:/usr/bin:/bin"'
+            '\n'
+            r'printf "/fake/codex\nwelcome"',
+          );
+          expect(paths, contains('${brew.path}/copilot'));
+          expect(paths, contains('${custom.path}/claude'));
+          expect(paths, isNot(contains('${brew.path}/claude')));
+          expect(paths, isNot(contains('/fake/codex')));
+          expect(await probe('exit 0'), contains('${brew.path}/copilot'));
+        },
+        skip: Platform.isWindows,
+      );
+
       test('loops per-binary so it works on POSIX-strict shells (dash)', () {
         // dash and other strict POSIX shells reject `command -v a b c`
         // and print nothing; a per-binary loop avoids that pitfall.

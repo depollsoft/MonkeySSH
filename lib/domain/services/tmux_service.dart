@@ -340,8 +340,8 @@ class TmuxService implements RemoteMultiplexerService {
   /// Detects which supported coding-agent CLIs are available on the
   /// remote host's `PATH`.
   ///
-  /// POSIX remotes resolve binaries via `command -v` inside an interactive
-  /// instance of the user's `$SHELL` (`zsh -ic` / `bash -ic` / …). This is
+  /// POSIX remotes use `command -v` with the interactive shell's PATH first,
+  /// then the usual install directories and the SSH command's PATH. This is
   /// necessary because many users add agent CLIs (Claude, npm-global bins, etc.)
   /// to `PATH` from their interactive rc file (`~/.zshrc`, `~/.bashrc`) rather
   /// than from a login profile, and SSH exec channels otherwise only see the
@@ -3225,7 +3225,7 @@ const _profileFreeTmuxSubcommands = <String>{
 /// simple tmux read/control invocation that needs nothing beyond the cached
 /// binary and the explicit locale. Anything else keeps the profile because it
 /// may rely on the login PATH:
-///  - agent-tool detection runs `"$SHELL" -ic '... command -v <cli> ...'`; the
+///  - agent-tool detection reads PATH from `"$SHELL" -ic`. The
 ///    interactive shell sources `~/.zshrc` but not `~/.zprofile`, where Homebrew
 ///    typically puts the PATH the CLIs live on, so the outer profile is required;
 ///  - the foreground-client check and theme client-report use `$(...)` shell
@@ -4896,8 +4896,9 @@ AgentLaunchTool? agentToolForBinaryName(String binaryName) {
 ///   tools like `claude` and other npm-global / asdf / mise / pyenv
 ///   installs are commonly added) are picked up. Login-only profile
 ///   sourcing — what SSH exec channels otherwise see — misses these.
-/// - Falls back to `/bin/sh` if `$SHELL` is unset, and tolerates the
-///   inner `command -v` exiting non-zero when a binary is missing.
+/// - Searches the standard agent and Homebrew locations from
+///   [remoteFastPathPrefix] even if shell startup skips them without a TTY.
+/// - Falls back to `/bin/sh` if `$SHELL` is unset, and tolerates missing tools.
 @visibleForTesting
 String buildAgentToolDetectionCommand({AgentLaunchTool? tool}) {
   final binaries =
@@ -4931,13 +4932,16 @@ String buildAgentToolDetectionCommand({AgentLaunchTool? tool}) {
       '$lookup'
       r'[ -n "$p" ] && printf "%s\n" "$p"; '
       'done';
-  // Single-quote the inner snippet for the outer shell, then escape any
-  // single quotes inside it. There are none today, but this keeps the
-  // builder safe if someone adds a binary name containing a quote.
-  final quotedInner = shellEscapePosixArg(inner);
-  return r'SH="${SHELL:-/bin/sh}"; "$SH" -ic '
-      '$quotedInner '
-      '2>/dev/null || true';
+  // Ask the interactive shell only for its PATH. A separate descriptor
+  // keeps startup chatter out of the results, even without a final newline.
+  // If the rc file exits early without a TTY, we can still check the same
+  // install directories as Agent Management. Keep the user's PATH first.
+  return r'SH="${SHELL:-/bin/sh}"; '
+      r'''__fl_path=$("$SH" -ic 'printf "%s" "$PATH" >&3' '''
+      '3>&1 </dev/null >/dev/null 2>&1 || true); '
+      '$remoteFastPathPrefix'
+      r'[ -z "$__fl_path" ] || export PATH="$__fl_path:$PATH"; '
+      '/bin/sh -c ${shellEscapePosixArg(inner)} 2>/dev/null || true';
 }
 
 /// Builds the PowerShell script used by [TmuxService.detectInstalledAgentTools]
