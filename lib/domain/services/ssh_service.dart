@@ -4351,6 +4351,10 @@ class SshSession {
   /// Session-specific terminal font size override.
   double? terminalFontSize;
 
+  /// The user chose the terminal or left a chat on this live connection.
+  /// A null chat key alone also describes an initial, undecided viewport.
+  bool hasExplicitTerminalSelection = false;
+
   /// Native ACP session currently focused instead of the terminal viewport.
   AcpSessionKey? activeNativeAcpSessionKey;
 
@@ -9716,6 +9720,7 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
       return;
     }
     final focusChanged = session.activeNativeAcpSessionKey != key;
+    if (key != null) session.hasExplicitTerminalSelection = false;
     session
       ..activeNativeAcpSessionKey = key
       ..activeNativeAcpDisplayTitle = displayTitle;
