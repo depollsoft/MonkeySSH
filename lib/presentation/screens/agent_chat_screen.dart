@@ -77,6 +77,7 @@ import '../models/acp_attachment_picker_adapters.dart';
 import '../models/acp_fork_points.dart';
 import '../models/acp_ongoing_activity.dart';
 import '../models/acp_provider_chat_adapter.dart';
+import '../models/acp_request_focus.dart';
 import '../models/acp_resumable_sessions.dart';
 import '../models/acp_subagent_presentation.dart';
 import '../models/acp_task_board.dart';
@@ -301,6 +302,7 @@ class AgentChatScreen extends ConsumerStatefulWidget {
     this.onPreviewChanged,
     this.onNativePreviewChanged,
     this.initialScrollState,
+    this.initialRequest,
     this.onScrollChanged,
     this.chatActions,
     this.hostsActivityInBottomBar = false,
@@ -319,6 +321,9 @@ class AgentChatScreen extends ConsumerStatefulWidget {
 
   /// Remote ACP session identifier.
   final String acpSessionId;
+
+  /// Pending card selected in Connections, if it still exists.
+  final AcpRequestFocus? initialRequest;
 
   /// Optional attachment picker override for tests.
   final AcpChatAttachmentActionsBuilder? attachmentActionsBuilder;
@@ -452,6 +457,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   List<ui.AcpTimelineEntry>? _mergedEntries;
   final _requestAnchor = GlobalKey();
   String? _selectedRequest;
+  late AcpRequestFocus? _initialRequest = widget.initialRequest;
   AcpThreadSearchFocus? _activityFocus;
   AcpSessionKey? _activitySession;
   int _activitySerial = 0;
@@ -1288,7 +1294,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   }
 
   AcpAttachmentUploader? _buildUploader() {
-    final connectionId = _currentConnectionId();
+    final session = ref
+        .read(sshServiceProvider)
+        .getSessionsForHost(widget.hostId)
+        .firstOrNull;
+    final connectionId = session?.connectionId;
     final client = _sftpCache.clientForConnection(connectionId);
     // Never upload through a client owned by a stale SSH connection: if the
     // host reconnected under a new connectionId, the cache returns null here
@@ -1298,7 +1308,10 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       unawaited(_ensureSftpClient());
       return null;
     }
-    return SftpAcpAttachmentUploader(sftp: client);
+    return SftpAcpAttachmentUploader(
+      sftp: client,
+      remoteIsWindows: session?.remoteIsWindows ?? false,
+    );
   }
 
   int? _currentConnectionId() => ref
@@ -2598,6 +2611,17 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       connectionId: _currentConnectionId(),
       ensureSftpClient: _ensureSftpClient,
     );
+    // Wait for both the route and its panel. A dialog or preloaded view
+    // can cover the first frame of a chat that already has session data.
+    final request = _initialRequest;
+    if (request != null) {
+      if (session.key != _key ||
+          !AcpRequestFocus.pending(session).contains(request)) {
+        _initialRequest = null;
+      } else if (_isOnScreen() && TickerMode.valuesOf(context).enabled) {
+        _revealRequest(request.anchor);
+      }
+    }
     _lastSession = session;
     final baseEntries = _lastBaseEntries = _timelineMapperCache.map(session);
     final inlineTerminals = _inlineTerminals.sessionsFor(_key);
@@ -2657,13 +2681,26 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                         session.status == AcpConnectionStatus.failed ||
                         session.status == AcpConnectionStatus.bridgeExpired ||
                         session.status == AcpConnectionStatus.providerExited;
+                    final isStartingStatus =
+                        session.status == AcpConnectionStatus.connecting ||
+                        session.status == AcpConnectionStatus.initializing ||
+                        session.status == AcpConnectionStatus.idle ||
+                        session.status == AcpConnectionStatus.reconnecting;
+                    // Providers such as Antigravity emit an initial
+                    // usage_update before any turn begins, and `reconnecting`
+                    // adds a synthetic `status-connection` entry; neither is
+                    // conversation history. Keep the starting view steady
+                    // instead of flickering to the top banner and an empty
+                    // thread while reattaching.
                     final showsStartingEmptyView =
-                        entries.every((entry) => entry is ui.AcpUsageEntry) &&
-                        (session.status == AcpConnectionStatus.connecting ||
-                            session.status ==
-                                AcpConnectionStatus.initializing ||
-                            session.status == AcpConnectionStatus.idle ||
-                            session.status == AcpConnectionStatus.reconnecting);
+                        isStartingStatus &&
+                        session.remoteWriter == null &&
+                        entries.every(
+                          (entry) =>
+                              entry is ui.AcpUsageEntry ||
+                              (entry is ui.AcpStatusEntry &&
+                                  entry.id == 'status-connection'),
+                        );
                     final composerVisible =
                         !(_search.isOpen &&
                             (_search.fieldFocused ||
@@ -3033,6 +3070,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                                     session,
                                     entries,
                                     unread,
+                                    showsStartingEmptyView:
+                                        showsStartingEmptyView,
                                     measure: measure,
                                     gutter: gutter,
                                     bottomInset: bottomInset,
@@ -3320,43 +3359,50 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     return null;
   }
 
+  Widget _buildStartingView(AcpSessionState session) {
+    final resumingExistingSession =
+        session.status == AcpConnectionStatus.reconnecting ||
+        session.key.acpSessionId.isNotEmpty;
+    return AcpNativeStartingView(
+      providerLabel: session.providerLabel,
+      resuming: resumingExistingSession,
+      detail: session.queuesPromptsDuringSetup
+          ? 'Connecting. Your first message will queue.'
+          : resumingExistingSession
+          ? 'Reattaching to remote session…'
+          : switch (session.status) {
+              AcpConnectionStatus.initializing =>
+                'Starting ${session.providerLabel}…',
+              _ => 'Connecting to ${session.providerLabel}…',
+            },
+    );
+  }
+
   Widget _buildTranscript(
     AcpSessionState session,
     List<ui.AcpTimelineEntry> entries,
     AcpUnreadState? unread, {
+    required bool showsStartingEmptyView,
     required double measure,
     required double gutter,
     required double bottomInset,
   }) => Stack(
     children: [
-      // Providers such as Antigravity emit an initial usage_update before any
-      // turn begins; usage alone is not conversation history.
-      if (entries.every((entry) => entry is ui.AcpUsageEntry))
+      if (showsStartingEmptyView)
         Padding(
           padding: EdgeInsets.only(bottom: bottomInset),
-          child:
-              session.status == AcpConnectionStatus.connecting ||
-                  session.status == AcpConnectionStatus.initializing ||
-                  session.status == AcpConnectionStatus.idle ||
-                  session.status == AcpConnectionStatus.reconnecting
-              ? AcpNativeStartingView(
-                  providerLabel: session.providerLabel,
-                  resuming: session.status == AcpConnectionStatus.reconnecting,
-                  detail: session.queuesPromptsDuringSetup
-                      ? 'Connecting. Your first message will queue.'
-                      : switch (session.status) {
-                          AcpConnectionStatus.reconnecting =>
-                            'Reattaching to remote session…',
-                          AcpConnectionStatus.initializing =>
-                            'Starting ${session.providerLabel}…',
-                          _ => 'Connecting to ${session.providerLabel}…',
-                        },
-                )
-              : _AcpEmptyConversation(
-                  providerLabel: session.providerLabel,
-                  cwd: acpCwdSummary(session.cwd),
-                  embedded: widget.embedded,
-                ),
+          child: _buildStartingView(session),
+        )
+      // Providers such as Antigravity emit an initial usage_update before any
+      // turn begins; usage alone is not conversation history.
+      else if (entries.every((entry) => entry is ui.AcpUsageEntry))
+        Padding(
+          padding: EdgeInsets.only(bottom: bottomInset),
+          child: _AcpEmptyConversation(
+            providerLabel: session.providerLabel,
+            cwd: acpCwdSummary(session.cwd),
+            embedded: widget.embedded,
+          ),
         )
       else
         NotificationListener<ScrollMetricsNotification>(
@@ -3930,6 +3976,17 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     return fallbackIndex;
   }
 
+  void _revealRequest(String key) {
+    _selectedRequest = key;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final anchor = _requestAnchor.currentContext;
+      if (_isOnScreen() && anchor != null && _selectedRequest == key) {
+        _initialRequest = null;
+        unawaited(Scrollable.ensureVisible(anchor));
+      }
+    });
+  }
+
   void _selectActivity(AcpActivityTarget target) {
     if (!mounted) return;
     switch (target) {
@@ -3976,13 +4033,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
           ),
         );
       case AcpActivityRequestTarget(:final key):
-        setState(() => _selectedRequest = key);
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          final anchor = _requestAnchor.currentContext;
-          if (mounted && anchor != null) {
-            unawaited(Scrollable.ensureVisible(anchor));
-          }
-        });
+        setState(() => _revealRequest(key));
       case AcpActivityTerminalTarget(:final terminal):
         final display = ref
             .read(acpSessionManagerProvider)
@@ -4058,6 +4109,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         (!transitioning &&
             (session.error?.kind.requiresAuthentication ?? false));
     final (message, icon, tone) = switch (status) {
+      _ when session.restoringSession => (
+        '${acpResumingDisplay.label} ${session.providerLabel}',
+        acpResumingDisplay.icon,
+        acpResumingDisplay.tone,
+      ),
       AcpConnectionStatus.idle => (
         'agent is getting ready',
         Icons.schedule,

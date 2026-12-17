@@ -770,15 +770,47 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
             setState(() => _selectedIndex = indexes[tab]),
         labelBehavior: NavigationDestinationLabelBehavior.alwaysShow,
         height: 65,
-        destinations: [
-          for (final index in indexes)
-            NavigationDestination(
-              icon: _destinationIcon(index, selected: false),
-              selectedIcon: _destinationIcon(index, selected: true),
-              label: _homeTabs[index].label,
-            ),
-        ],
+        destinations: [for (final index in indexes) _mobileDestination(index)],
       ),
+    );
+  }
+
+  Widget _mobileDestination(int index) {
+    final label = _homeTabs[index].label;
+    final destination = DefaultTextStyle.merge(
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      child: NavigationDestination(
+        icon: _destinationIcon(index, selected: false),
+        selectedIcon: _destinationIcon(index, selected: true),
+        label: label,
+      ),
+    );
+    // At large text sizes the last letter of Connections can wrap below
+    // the fixed bar. Scale the label up only as far as its own tab permits.
+    final style = NavigationBarTheme.of(context).labelTextStyle
+        ?.resolve(const {WidgetState.selected});
+    final size = style?.fontSize;
+    if (size == null || MediaQuery.textScalerOf(context).scale(size) <= size) {
+      return destination;
+    }
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final painter = TextPainter(
+          text: TextSpan(
+            text: label,
+            style: DefaultTextStyle.of(context).style.merge(style),
+          ),
+          textDirection: Directionality.of(context),
+          maxLines: 1,
+        )..layout();
+        final width = painter.width.ceilToDouble();
+        painter.dispose();
+        return MediaQuery.withClampedTextScaling(
+          maxScaleFactor: max(1, constraints.maxWidth / width),
+          child: destination,
+        );
+      },
     );
   }
 
@@ -2095,47 +2127,12 @@ class _HostRow extends ConsumerWidget {
 class _ConnectionsPanel extends ConsumerWidget {
   const _ConnectionsPanel();
 
-  // Only confirmed attachments to the same workspace share a window list.
-  // A configured default cannot tell us which workspace is actually open.
-  Set<int> _secondaryAttachments(WidgetRef ref, List<int> ids) {
-    if (ids.length < 2) return const {};
-    // A saved host can be edited while its old SSH connection is still live.
-    final owners = <(int, String, String), ({int id, DateTime opened})>{};
-    final secondary = <int>{};
-    for (final id in ids) {
-      final candidate = ref.watch(
-        activeConnectionProvider(id).select((c) {
-          if (c == null ||
-              c.state != SshConnectionState.connected ||
-              c.remoteMuxBackend != RemoteMuxBackend.monkeyMux) {
-            return null;
-          }
-          final name = c.remoteMuxSessionName?.trim();
-          if (name == null || name.isEmpty) return null;
-          return (
-            workspace: (c.hostId, c.endpointKey, name),
-            opened: c.createdAt,
-          );
-        }),
-      );
-      if (candidate == null) continue;
-      final existing = owners[candidate.workspace];
-      if (existing == null || candidate.opened.isAfter(existing.opened)) {
-        if (existing != null) secondary.add(existing.id);
-        owners[candidate.workspace] = (id: id, opened: candidate.opened);
-      } else {
-        secondary.add(id);
-      }
-    }
-    return secondary;
-  }
-
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final connectionIds = ref.watch(connectionIdsProvider);
     final hosts = ref.watch(allHostsProvider).asData?.value ?? <Host>[];
     final hostLookup = {for (final host in hosts) host.id: host};
-    final secondary = _secondaryAttachments(ref, connectionIds);
+    final secondary = ref.watch(secondaryMuxAttachmentsProvider);
     final sessionsNotifier = ref.read(activeSessionsProvider.notifier);
 
     return Column(
@@ -2150,6 +2147,7 @@ class _ConnectionsPanel extends ConsumerWidget {
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
+                        ConnectionsWaitingSection(),
                         BrandEmptyState(
                           title: 'no active sessions',
                           message:

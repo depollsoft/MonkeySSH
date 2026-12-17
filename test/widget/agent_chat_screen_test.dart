@@ -58,6 +58,7 @@ import 'package:monkeyssh/presentation/controllers/acp_open_chats.dart';
 import 'package:monkeyssh/presentation/controllers/acp_unread_tracker.dart';
 import 'package:monkeyssh/presentation/controllers/system_keyboard_visibility_controller.dart';
 import 'package:monkeyssh/presentation/models/acp_ongoing_activity.dart';
+import 'package:monkeyssh/presentation/models/acp_request_focus.dart';
 import 'package:monkeyssh/presentation/models/acp_timeline_mapper.dart';
 import 'package:monkeyssh/presentation/screens/agent_chat_screen.dart';
 import 'package:monkeyssh/presentation/widgets/acp_agent_work_sheet.dart';
@@ -225,6 +226,7 @@ Widget _wrap(
   AcpChatPreviewChanged? onPreviewChanged,
   AcpChatNativePreviewChanged? onNativePreviewChanged,
   AcpChatScrollState? initialScrollState,
+  AcpRequestFocus? initialRequest,
   AcpChatScrollChanged? onScrollChanged,
   ValueChanged<AcpSessionKey>? onSessionChanged,
   void Function(AcpSessionKey from, AcpSessionKey to)? onSessionRekeyed,
@@ -273,6 +275,7 @@ Widget _wrap(
     onPreviewChanged: onPreviewChanged,
     onNativePreviewChanged: onNativePreviewChanged,
     initialScrollState: initialScrollState,
+    initialRequest: initialRequest,
     onScrollChanged: onScrollChanged,
     onSessionChanged: onSessionChanged,
     onSessionRekeyed: onSessionRekeyed,
@@ -1568,6 +1571,60 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('$owner · Allow Bash?'), findsOneWidget);
     }
+  });
+
+  testWidgets('keeps the preview and retained history steady across retries', (
+    tester,
+  ) async {
+    final session = fakeAcpSession(status: AcpConnectionStatus.initializing)
+        .copyWith(restoringSession: true);
+    final manager = FakeAcpSessionManager(sessions: [session]);
+    addTearDown(manager.dispose);
+    final previews = <String>[];
+    await tester.pumpWidget(
+      _wrap(
+        manager,
+        embedded: true,
+        connectOnMount: false,
+        onNativePreviewChanged: (_, preview) {
+          if (preview != null) previews.add(preview.lines.first.text);
+        },
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    Future<void> show(AcpSessionState next) async {
+      manager.emit(AcpSessionManagerState(sessions: [next]));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+    }
+
+    final starting = find.byKey(const ValueKey('native-agent-starting'));
+    final loader = tester.element(starting);
+    await show(session.copyWith(status: AcpConnectionStatus.reconnecting));
+    await show(session);
+    expect(tester.element(starting), same(loader));
+    expect(previews, ['resuming']);
+
+    // An in-place restore can already have a transcript. A transport retry
+    // shouldn't add and remove a row under the last reply.
+    final retained = session.copyWith(
+      status: AcpConnectionStatus.connecting,
+      timeline: fakeAcpTimeline('Last reply'),
+    );
+    await show(retained);
+    final reply = find.text('Last reply', findRichText: true);
+    final bounds = tester.getRect(reply);
+    final retry = retained.copyWith(status: AcpConnectionStatus.reconnecting);
+    await show(retry);
+    expect(find.text('resuming Copilot CLI'), findsOneWidget);
+    expect(find.text('Reconnecting to the agent…'), findsNothing);
+    expect(tester.getRect(reply), bounds);
+
+    // If setup completes offline, the ongoing outage is now actionable.
+    await show(retry.copyWith(restoringSession: false));
+    expect(find.text('reattaching session'), findsOneWidget);
+    expect(find.text('Reconnecting to the agent…'), findsOneWidget);
   });
 
   group('a new session still being set up', () {
@@ -4542,6 +4599,46 @@ void main() {
     await tester.pump(const Duration(seconds: 1));
   });
 
+  for (final replaced in [false, true]) {
+    testWidgets('inbox reveals the exact pending card unless replaced '
+        '(replaced: $replaced)', (tester) async {
+      AcpPendingWrite write(int i, DateTime at) => AcpPendingWrite(
+        requestKey: 'w-$i',
+        sessionId: 'session-1',
+        path: '/repo/file-$i',
+        contentByteLength: 42,
+        requestedAt: at,
+      );
+      final writes = [for (var i = 0; i < 6; i++) write(i, DateTime(2026))];
+      final manager = FakeAcpSessionManager(
+        sessions: [fakeAcpSession(pendingWrites: writes)],
+      );
+      addTearDown(manager.dispose);
+      final chat = _wrap(
+        manager,
+        embedded: true,
+        initialRequest: AcpRequestFocus.write(
+          replaced ? write(5, DateTime(2025)) : writes.last,
+        ),
+      );
+      await tester.pumpWidget(TickerMode(enabled: false, child: chat));
+      await tester.pump();
+      await tester.pumpWidget(TickerMode(enabled: true, child: chat));
+      await tester.pumpAndSettle();
+      final target = find.text('Write to file-5');
+      final panel = find
+          .ancestor(
+            of: find.byType(AcpPermissionSurface),
+            matching: find.byType(SingleChildScrollView),
+          )
+          .first;
+      expect(
+        tester.getRect(panel).contains(tester.getCenter(target)),
+        !replaced,
+      );
+    });
+  }
+
   for (final embedded in [false, true]) {
     testWidgets(
       'Back dismisses permission More before chat search (embedded=$embedded)',
@@ -6531,6 +6628,123 @@ void main() {
           find.text('Earlier messages load when you take over.'),
           findsOneWidget,
         );
+      },
+    );
+
+    testWidgets(
+      'keeps the starting view steady without flashing the reattach banner '
+      'when an empty existing session reconnects before history loads',
+      (tester) async {
+        final key = fakeAcpKey(providerId: 'builtin:codex');
+        final initializing = fakeAcpSession(
+          key: key,
+          providerLabel: 'Codex',
+          status: AcpConnectionStatus.initializing,
+        );
+        final manager = FakeAcpSessionManager(sessions: [initializing]);
+        addTearDown(manager.dispose);
+
+        await tester.pumpWidget(
+          _wrap(manager, routeKey: key, embedded: true, connectOnMount: false),
+        );
+        await tester.pump();
+        await tester.pump();
+
+        expect(
+          find.byKey(const ValueKey<String>('native-agent-starting')),
+          findsOneWidget,
+        );
+        expect(find.text('resuming Codex'), findsOneWidget);
+        expect(find.text('Reattaching to remote session…'), findsOneWidget);
+        expect(find.text('reattaching session'), findsNothing);
+        expect(find.text('Reconnecting to the agent…'), findsNothing);
+        expect(find.byType(AcpMessageThread), findsNothing);
+
+        // A transient transport reconnect before history loads must not tear
+        // down the centered starting view to flash the banner and an empty
+        // thread containing only the synthetic reconnecting status entry.
+        manager.emit(
+          AcpSessionManagerState(
+            sessions: [
+              initializing.copyWith(status: AcpConnectionStatus.reconnecting),
+            ],
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+
+        expect(
+          find.byKey(const ValueKey<String>('native-agent-starting')),
+          findsOneWidget,
+        );
+        expect(find.text('resuming Codex'), findsOneWidget);
+        expect(find.text('Reattaching to remote session…'), findsOneWidget);
+        expect(find.text('reattaching session'), findsNothing);
+        expect(find.text('Reconnecting to the agent…'), findsNothing);
+        expect(find.byType(AcpMessageThread), findsNothing);
+
+        // Returning to initializing while history is still loading keeps the
+        // exact same starting view without flickering.
+        manager.emit(AcpSessionManagerState(sessions: [initializing]));
+        await tester.pump();
+        await tester.pump();
+
+        expect(
+          find.byKey(const ValueKey<String>('native-agent-starting')),
+          findsOneWidget,
+        );
+        expect(find.text('resuming Codex'), findsOneWidget);
+        expect(find.text('reattaching session'), findsNothing);
+        expect(find.byType(AcpMessageThread), findsNothing);
+
+        // Once replayed history arrives, transition straight into the thread.
+        final loaded = initializing.copyWith(
+          status: AcpConnectionStatus.ready,
+          timeline: AcpTimeline(
+            entries: [
+              AcpMessageEntry(
+                order: 0,
+                role: AcpMessageRole.user,
+                content: const [AcpTextContent('Ship the fix')],
+              ),
+              AcpMessageEntry(
+                order: 1,
+                role: AcpMessageRole.agent,
+                content: const [AcpTextContent('Merged and verified.')],
+              ),
+            ],
+          ),
+        );
+        manager.emit(AcpSessionManagerState(sessions: [loaded]));
+        await tester.pump();
+        await tester.pump();
+
+        expect(
+          find.byKey(const ValueKey<String>('native-agent-starting')),
+          findsNothing,
+        );
+        expect(find.byType(AcpMessageThread), findsOneWidget);
+        expect(find.text('Merged and verified.'), findsOneWidget);
+
+        // A mid-session reconnect after history is loaded still keeps the
+        // transcript visible and surfaces the reattaching banner.
+        manager.emit(
+          AcpSessionManagerState(
+            sessions: [
+              loaded.copyWith(status: AcpConnectionStatus.reconnecting),
+            ],
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+
+        expect(
+          find.byKey(const ValueKey<String>('native-agent-starting')),
+          findsNothing,
+        );
+        expect(find.byType(AcpMessageThread), findsOneWidget);
+        expect(find.text('reattaching session'), findsOneWidget);
+        expect(find.text('Reconnecting to the agent…'), findsOneWidget);
       },
     );
   });

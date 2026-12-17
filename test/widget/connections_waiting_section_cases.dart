@@ -34,28 +34,33 @@ final _workspaceSession =
       ..remoteMuxSessionName = 'mmux';
 
 class _Sessions extends ActiveSessionsNotifier {
+  _Sessions(this.session);
+  final SshSession session;
+
   @override
   Map<int, SshConnectionState> build() => {20: SshConnectionState.connected};
 
   @override
   SshSession? getSession(int connectionId) =>
-      connectionId == 20 ? _workspaceSession : null;
+      connectionId == 20 ? session : null;
 }
 
 WaitingOnYouItem _item({
   AttentionReason reason = AttentionReason.permission,
   String bridgeId = 'bridge-1',
+  int hostId = 2,
+  String? sessionId,
   String title = 'Fix the flaky test',
   bool tracked = true,
 }) => WaitingOnYouItem(
   reason: reason,
   key: AcpSessionKey.of(
-    hostId: 2,
+    hostId: hostId,
     providerId: 'builtin:claude-code',
     bridgeId: bridgeId,
-    acpSessionId: 'session-$bridgeId',
+    acpSessionId: sessionId ?? 'session-$bridgeId',
   ),
-  hostLabel: 'Beta',
+  hostLabel: hostId == 2 ? 'Beta' : 'Alpha',
   title: title,
   providerLabel: 'Claude Code',
   cwdSummary: '…/api',
@@ -71,10 +76,20 @@ Widget _harness({
 }) => ProviderScope(
   overrides: [
     waitingOnYouProvider.overrideWithValue(WaitingOnYouSnapshot(items)),
-    if (monkeyMux != null) ...[
+    activeSessionsProvider.overrideWith(
+      () => _Sessions(
+        monkeyMux != null
+            ? _workspaceSession
+            : SshSession(
+                connectionId: 20,
+                hostId: 2,
+                client: MockSshClient(),
+                config: _workspaceSession.config,
+              ),
+      ),
+    ),
+    if (monkeyMux != null)
       monkeyMuxServiceProvider.overrideWithValue(monkeyMux),
-      activeSessionsProvider.overrideWith(_Sessions.new),
-    ],
   ],
   child: MaterialApp(
     theme: theme ?? FluttyTheme.dark,
@@ -127,9 +142,10 @@ void registerWidgetConnectionsWaitingSectionTests() {
       expect(find.byIcon(Icons.pending_actions), findsOneWidget);
       expect(find.text('sign-in'), findsOneWidget);
       expect(find.byIcon(Icons.key), findsOneWidget);
-      expect(find.text('Beta · 5m ago · Claude Code · …/api'), findsOneWidget);
+      expect(find.text('Beta · 5m ago'), findsNWidgets(2));
+      expect(find.text('…/api'), findsNWidgets(2));
       // The provider is not repeated when it is already the title.
-      expect(find.text('Beta · 5m ago · …/api'), findsOneWidget);
+      expect(find.text('Claude Code'), findsNWidgets(2));
       expect(_chevron, findsNWidgets(2));
 
       await tester.tap(find.text('Fix the flaky test'));
@@ -138,14 +154,44 @@ void registerWidgetConnectionsWaitingSectionTests() {
       expect(opened, [permission.chatLocation, signIn.chatLocation]);
     });
 
-    testWidgets('each row is one accessible Open button at least 44pt tall', (
+    testWidgets(
+      'full queue puts a second host ahead of separate sibling forks',
+      (tester) async {
+        final siblings = [
+          for (var i = 0; i < 3; i++)
+            _item(sessionId: 'fork-$i', title: 'Same title'),
+        ];
+        final question = _item(
+          hostId: 1,
+          title: 'Release',
+          reason: AttentionReason.input,
+        );
+        await tester.pumpWidget(
+          _harness(items: [...siblings, question], opened: []),
+        );
+        expect(find.text('Release'), findsOneWidget);
+        expect(
+          tester.getTopLeft(find.text('Release')).dy,
+          lessThan(tester.getTopLeft(find.text('Same title · 2')).dy),
+        );
+        expect(find.textContaining('Same title'), findsNWidgets(3));
+        for (var n = 1; n <= 3; n++) {
+          expect(
+            find.bySemanticsLabel(RegExp('Open Same title · $n')),
+            findsOneWidget,
+          );
+        }
+      },
+    );
+
+    testWidgets('each row is one accessible Open button at least 56pt tall', (
       tester,
     ) async {
       final semantics = tester.ensureSemantics();
       await tester.pumpWidget(_harness(items: [_item()], opened: []));
 
-      final row = find.byKey(ValueKey('waiting-on-you-${_item().key.value}'));
-      expect(tester.getSize(row).height, greaterThanOrEqualTo(44));
+      final row = find.byType(WaitingOnYouRow);
+      expect(tester.getSize(row).height, greaterThanOrEqualTo(56));
       expect(
         tester.getSemantics(row),
         matchesSemantics(
@@ -177,27 +223,33 @@ void registerWidgetConnectionsWaitingSectionTests() {
       }
     });
 
-    testWidgets('large text wraps the details instead of eliding them', (
+    testWidgets('large text moves a short folder intact to the next line', (
       tester,
     ) async {
       tester.view
         ..physicalSize = const Size(320 * 3, 900 * 3)
         ..devicePixelRatio = 3;
       addTearDown(tester.view.reset);
+      tester.platformDispatcher.textScaleFactorTestValue = 2;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
       await tester.pumpWidget(
-        MediaQuery(
-          data: const MediaQueryData(
-            size: Size(320, 900),
-            textScaler: TextScaler.linear(2),
-          ),
-          child: _harness(
-            items: [_item(title: 'A long session title that will not fit')],
-            opened: [],
-          ),
+        _harness(
+          items: [_item(title: 'A long session title that will not fit')],
+          opened: [],
         ),
       );
       expect(tester.takeException(), isNull);
       expect(_chevron, findsOneWidget);
+      final folder = find.text('…/api');
+      expect(
+        tester.getTopLeft(folder).dy,
+        greaterThanOrEqualTo(tester.getBottomLeft(find.text('Claude Code')).dy),
+      );
+      final paragraph = tester.renderObject<RenderParagraph>(folder);
+      final boxes = paragraph.getBoxesForSelection(
+        const TextSelection(baseOffset: 0, extentOffset: '…/api'.length),
+      );
+      expect(boxes.map((box) => box.top).toSet(), hasLength(1));
     });
 
     testWidgets('a host-reported row keeps its working directory in view', (
@@ -206,7 +258,9 @@ void registerWidgetConnectionsWaitingSectionTests() {
       // A host-reported session is titled by its agent, so the working
       // directory is what tells two of them apart; it must not be elided on
       // a phone, even with larger text.
-      for (final scale in [1.0, 1.3]) {
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      for (final scale in [1.0, 1.3, 2.0]) {
+        tester.platformDispatcher.textScaleFactorTestValue = scale;
         tester.view
           ..physicalSize = const Size(390 * 3, 900 * 3)
           ..devicePixelRatio = 3;
@@ -226,18 +280,19 @@ void registerWidgetConnectionsWaitingSectionTests() {
           since: DateTime(2026, 1, 1, 11, 56),
           tracked: false,
         );
-        await tester.pumpWidget(
-          MediaQuery(
-            data: MediaQueryData(
-              size: const Size(390, 900),
-              textScaler: TextScaler.linear(scale),
-            ),
-            child: _harness(items: [item], opened: []),
-          ),
-        );
+        await tester.pumpWidget(_harness(items: [item], opened: []));
         final details = tester.renderObject<RenderParagraph>(
-          find.text('Beta · 4m ago · …/billing-service'),
+          find.text('…/billing-service'),
         );
+        if (scale == 2) {
+          final boxes = details.getBoxesForSelection(
+            const TextSelection(
+              baseOffset: 0,
+              extentOffset: '…/billing-service'.length,
+            ),
+          );
+          expect(boxes.map((box) => box.top).toSet().length, greaterThan(1));
+        }
         expect(
           details.didExceedMaxLines,
           isFalse,

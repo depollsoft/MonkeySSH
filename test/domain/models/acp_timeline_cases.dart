@@ -742,7 +742,8 @@ void registerDomainModelsAcpTimelineTests() {
       });
 
       test('matches an oversized steer and interleaved attachment echoes', () {
-        final large = 'x' * (600 * 1024);
+        final large =
+            'x' * (const AcpTimelineLimits().maxEntryBytes + 100 * 1024);
         const image = AcpImageContent(data: 'AQ==', mimeType: 'image/png');
         final blocks = [
           AcpTextContent(large),
@@ -1229,6 +1230,201 @@ void registerDomainModelsAcpTimelineTests() {
         expect(content.single, isA<AcpTextContent>());
         expect((content.single as AcpTextContent).text, contains('omitted'));
         expect(timeline.overflowed, isTrue);
+      });
+
+      test('compacts oversized embedded blobs in place without dropping prompt text', () {
+        for (final videoFirst in [false, true]) {
+          final builder = AcpTimelineBuilder(
+            limits: const AcpTimelineLimits(
+              maxEntryBytes: 2048,
+              maxTotalBytes: 64 * 1024,
+            ),
+          );
+          const prompt = AcpTextContent(
+            '/doit something is wrong that causes this flickering',
+          );
+          final diagnostics = AcpTextContent('diag line\n' * 40);
+          final videoBlob = AcpResourceContent(
+            resource: AcpBlobResource(
+              uri: 'attachment://local/flicker.mp4',
+              mimeType: 'video/mp4',
+              blob: 'A' * 16384,
+            ),
+          );
+
+          builder.appendLocalUserPrompt(
+            videoFirst
+                ? [prompt, videoBlob, diagnostics]
+                : [prompt, diagnostics, videoBlob],
+          );
+          final timeline = builder.snapshot();
+          final content = (timeline.entries.single as AcpMessageEntry).content;
+
+          expect(timeline.overflowed, isTrue);
+          expect(content, hasLength(3));
+          expect((content[0] as AcpTextContent).text, prompt.text);
+          final compacted =
+              (content[videoFirst ? 1 : 2] as AcpResourceContent).resource
+                  as AcpBlobResource;
+          expect(compacted.uri, 'attachment://local/flicker.mp4');
+          expect(compacted.mimeType, 'video/mp4');
+          expect(compacted.blob, isEmpty);
+          expect(
+            (content[videoFirst ? 2 : 1] as AcpTextContent).text,
+            diagnostics.text,
+          );
+        }
+      });
+
+      test('compacts multiple oversized blobs and text resources while keeping user text', () {
+        final builder = AcpTimelineBuilder(
+          limits: const AcpTimelineLimits(
+            maxEntryBytes: 2048,
+            maxTotalBytes: 64 * 1024,
+          ),
+        );
+        const prompt = AcpTextContent('inspect both attachments');
+        final blobA = AcpResourceContent(
+          resource: AcpBlobResource(
+            uri: 'attachment://local/a.mp4',
+            mimeType: 'video/mp4',
+            blob: 'A' * 16384,
+          ),
+        );
+        final blobB = AcpResourceContent(
+          resource: AcpBlobResource(
+            uri: 'attachment://local/b.mp4',
+            mimeType: 'video/mp4',
+            blob: 'B' * 16384,
+          ),
+        );
+        final largeTextResource = AcpResourceContent(
+          resource: AcpTextResource(
+            uri: 'attachment://local/huge.log',
+            mimeType: 'text/plain',
+            text: 'x' * 16384,
+          ),
+        );
+
+        builder.appendLocalUserPrompt([
+          prompt,
+          blobA,
+          blobB,
+          largeTextResource,
+        ]);
+        final timeline = builder.snapshot();
+        final entry = timeline.entries.single as AcpMessageEntry;
+
+        expect(timeline.overflowed, isTrue);
+        expect(approximateTimelineEntryBytes(entry), lessThanOrEqualTo(2048));
+        expect((entry.content[0] as AcpTextContent).text, prompt.text);
+        final resA =
+            (entry.content[1] as AcpResourceContent).resource
+                as AcpBlobResource;
+        final resB =
+            (entry.content[2] as AcpResourceContent).resource
+                as AcpBlobResource;
+        final resLog =
+            (entry.content[3] as AcpResourceContent).resource
+                as AcpTextResource;
+        expect(resA.uri, 'attachment://local/a.mp4');
+        expect(resA.blob, isEmpty);
+        expect(resB.uri, 'attachment://local/b.mp4');
+        expect(resB.blob, isEmpty);
+        expect(resLog.uri, 'attachment://local/huge.log');
+        expect(resLog.text.length, lessThan(2048));
+      });
+
+      test('measures JSON-encoded bytes when truncating an oversized text resource', () {
+        final builder = AcpTimelineBuilder(
+          limits: const AcpTimelineLimits(
+            maxEntryBytes: 256,
+            maxTotalBytes: 8192,
+          ),
+        );
+        final textResource = AcpResourceContent(
+          resource: AcpTextResource(
+            uri: 'attachment://local/escaped.txt',
+            mimeType: 'text/plain',
+            text: '"line\\1"\n' * 100,
+          ),
+        );
+
+        final timeline = (builder..appendLocalUserPrompt([textResource]))
+            .snapshot();
+        final entry = timeline.entries.single as AcpMessageEntry;
+        final compacted =
+            (entry.content.single as AcpResourceContent).resource
+                as AcpTextResource;
+
+        expect(timeline.overflowed, isTrue);
+        expect(approximateTimelineEntryBytes(entry), lessThanOrEqualTo(256));
+        expect(compacted.uri, 'attachment://local/escaped.txt');
+        expect(compacted.text, contains('truncated'));
+      });
+
+      test('preserves assistant-only audience restriction when compacting resources', () {
+        final builder = AcpTimelineBuilder(
+          limits: const AcpTimelineLimits(
+            maxEntryBytes: 512,
+            maxTotalBytes: 8192,
+          ),
+        );
+        const assistantOnly = AcpAnnotations(audience: ['assistant']);
+        final hiddenText = AcpResourceContent(
+          resource: AcpTextResource(
+            uri: 'internal://context/secret.txt',
+            mimeType: 'text/plain',
+            text: 'internal context ' * 200,
+          ),
+          annotations: assistantOnly,
+        );
+        final hiddenBlob = AcpResourceContent(
+          resource: AcpBlobResource(
+            uri: 'internal://context/blob.bin',
+            mimeType: 'application/octet-stream',
+            blob: 'A' * 4096,
+          ),
+          annotations: assistantOnly,
+        );
+
+        final timeline =
+            (builder..appendLocalUserPrompt([
+                  const AcpTextContent('visible prompt'),
+                  hiddenText,
+                  hiddenBlob,
+                ]))
+                .snapshot();
+        final entry = timeline.entries.single as AcpMessageEntry;
+
+        expect(timeline.overflowed, isTrue);
+        expect(approximateTimelineEntryBytes(entry), lessThanOrEqualTo(512));
+        expect((entry.content[0] as AcpTextContent).text, 'visible prompt');
+        expect(entry.content[1].annotations?.audience, ['assistant']);
+        expect(entry.content[2].annotations?.audience, ['assistant']);
+      });
+
+      test('omits over-budget audio in place without dropping prompt text', () {
+        final builder = AcpTimelineBuilder(
+          limits: const AcpTimelineLimits(
+            maxEntryBytes: 512,
+            maxRetainedAudioBytes: 64,
+            maxTotalBytes: 8192,
+          ),
+        );
+
+        final timeline =
+            (builder..appendLocalUserPrompt([
+                  const AcpTextContent('transcribe this clip'),
+                  AcpAudioContent(data: 'A' * 4096, mimeType: 'audio/mpeg'),
+                ]))
+                .snapshot();
+        final content = (timeline.entries.single as AcpMessageEntry).content;
+
+        expect(timeline.overflowed, isTrue);
+        expect(content, hasLength(2));
+        expect((content[0] as AcpTextContent).text, 'transcribe this clip');
+        expect((content[1] as AcpTextContent).text, contains('omitted'));
       });
 
       test('keeps an image while bounding accompanying pasted text', () {

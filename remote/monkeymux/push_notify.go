@@ -648,8 +648,8 @@ func (s *muxServer) sendOrchestratorPushNotifyContext(ctx context.Context, reque
 	fail := func(err error) controlResponse {
 		return controlResponse{ID: request.ID, Type: "error", Status: "error", Error: err.Error()}
 	}
-	if !s.isOrchestratorMcpEnabled() {
-		return fail(errors.New(orchestratorMcpDisabledErrMsg))
+	if err := s.orchestratorAccess(); err != nil {
+		return fail(err)
 	}
 	push := request.Push
 	if push == nil {

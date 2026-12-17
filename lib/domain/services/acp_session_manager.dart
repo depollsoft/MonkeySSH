@@ -7463,7 +7463,24 @@ class _SessionController {
   /// Last state atomically committed to aggregate manager listeners.
   AcpSessionState get publishedState => _publishedState ?? _state;
 
-  void _commitPublishedState() => _publishedState = _state;
+  // The transport can reconnect several times during one session setup.
+  // Publish that setup phase alongside the real status so a retry remains
+  // actionable without interrupting the conversation's loading view.
+  bool get _restoringSession =>
+      _setupStatus != null &&
+      _state.key.acpSessionId.isNotEmpty &&
+      switch (_state.status) {
+        AcpConnectionStatus.connecting ||
+        AcpConnectionStatus.initializing ||
+        AcpConnectionStatus.reconnecting => true,
+        _ => false,
+      };
+
+  void _commitPublishedState() {
+    _publishedState = _restoringSession
+        ? _state.copyWith(restoringSession: true)
+        : _state;
+  }
 
   /// Bridge key of the attachment currently backing this session.
   AcpBridgeKey get bridgeKey => _key.bridge;
@@ -11703,6 +11720,7 @@ class _SessionController {
     if (_disposed || !_manager._controllers.containsValue(this)) return;
     _publishedState = publishedState.copyWith(
       status: _state.status,
+      restoringSession: _restoringSession,
       attached: _state.attached,
       transportState: _state.transportState,
       error: _state.error,
@@ -14502,6 +14520,7 @@ class _SessionController {
           background.pace(() => setBackgroundIngest(background: false)),
     );
 
+    _setupStatus = AcpConnectionStatus.connecting;
     _update(
       (s) => s.copyWith(
         status: AcpConnectionStatus.connecting,
@@ -14509,7 +14528,6 @@ class _SessionController {
         clearError: true,
       ),
     );
-    _setupStatus = AcpConnectionStatus.connecting;
     _reseedActiveModelFromRemote = true;
     try {
       _subscribeTransport();
@@ -15495,7 +15513,6 @@ final acpBridgeConnectorProvider = Provider<AcpBridgeConnector>((ref) {
   return MonkeyMuxAcpBridgeConnector(
     bridgeService: bridgeService,
     monkeyMux: ref.watch(monkeyMuxServiceProvider),
-    agentFeaturesReader: ref.watch(hostAgentFeaturesReaderProvider),
     orchestratorPolicyCoordinator: ref.watch(
       hostOrchestratorPolicyCoordinatorProvider,
     ),
