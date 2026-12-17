@@ -477,6 +477,9 @@ class WindowNotificationSlots {
   final _owners = <int, Object>{};
   final _kept = <int>{};
 
+  /// Whether a local notification already occupies this window slot.
+  bool isClaimed(int id) => _owners.containsKey(id);
+
   /// Records [owner] as the poster of the notification in slot [id].
   void claim(int id, Object owner) => _owners[id] = owner;
 

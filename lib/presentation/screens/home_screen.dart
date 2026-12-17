@@ -47,7 +47,9 @@ import '../../domain/services/transfer_intent_service.dart';
 import '../models/acp_resumable_sessions.dart';
 import '../providers/connection_actions.dart';
 import '../providers/connection_attention_provider.dart';
+import '../providers/continue_session.dart';
 import '../providers/entity_list_providers.dart';
+import '../providers/hidden_agent_tools_provider.dart';
 import '../providers/host_row_providers.dart';
 import '../view_models/mux_badge_controller.dart';
 import '../widgets/acp_session_presentation.dart' show acpWindowFolderLabels;
@@ -58,11 +60,13 @@ import '../widgets/attention_presentation.dart';
 import '../widgets/brand_empty_state.dart';
 import '../widgets/brand_error_state.dart';
 import '../widgets/brand_list_skeleton.dart';
+import '../widgets/connection_agent_onboarding.dart';
 import '../widgets/connection_attempt_dialog.dart';
 import '../widgets/connection_preview_snippet.dart';
 import '../widgets/connection_status_dot.dart';
 import '../widgets/connection_window_status.dart';
 import '../widgets/connections_waiting_section.dart';
+import '../widgets/continue_session_tile.dart';
 import '../widgets/delete_confirmation_dialog.dart';
 import '../widgets/display_fold.dart';
 import '../widgets/file_picker_helpers.dart';
@@ -83,10 +87,10 @@ import '../widgets/tmux_window_navigator.dart'
         MuxWindowRow,
         MuxWindowPresentation,
         builtinNativeAcpProvidersByTool,
-        confirmMuxWindowClose;
+        confirmMuxWindowClose,
+        isMuxWindowSelectedHere;
 import '../widgets/tmux_window_policy.dart'
     show
-        WindowListLabels,
         liveMonkeyMuxResumableAgentTools,
         mergeLiveMonkeyMuxAgentSessions,
         resolveResumableInstalledAgentTools;
@@ -146,7 +150,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
     if (_selectedIndex != 0) setState(() => _selectedIndex = 0);
   }
 
-  Future<void> _openTerminalRoute(String route) async {
+  Future<void> _openTerminalRoute(
+    String route, {
+    ContinueTarget? resume,
+  }) async {
     if (_isOpeningTerminalRoute) {
       return;
     }
@@ -165,7 +172,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
       (_) => _releaseTerminalRouteGuard(),
     );
     try {
-      await router.push(route);
+      await router.push(route, extra: resume);
     } finally {
       // Belt-and-suspenders: also release here, before the theme clear (which
       // can throw if the provider is gone) so a throw can never strand the guard.
@@ -769,15 +776,47 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
             setState(() => _selectedIndex = indexes[tab]),
         labelBehavior: NavigationDestinationLabelBehavior.alwaysShow,
         height: 65,
-        destinations: [
-          for (final index in indexes)
-            NavigationDestination(
-              icon: _destinationIcon(index, selected: false),
-              selectedIcon: _destinationIcon(index, selected: true),
-              label: _homeTabs[index].label,
-            ),
-        ],
+        destinations: [for (final index in indexes) _mobileDestination(index)],
       ),
+    );
+  }
+
+  Widget _mobileDestination(int index) {
+    final label = _homeTabs[index].label;
+    final destination = DefaultTextStyle.merge(
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      child: NavigationDestination(
+        icon: _destinationIcon(index, selected: false),
+        selectedIcon: _destinationIcon(index, selected: true),
+        label: label,
+      ),
+    );
+    // At large text sizes the last letter of Connections can wrap below
+    // the fixed bar. Scale the label up only as far as its own tab permits.
+    final style = NavigationBarTheme.of(context).labelTextStyle
+        ?.resolve(const {WidgetState.selected});
+    final size = style?.fontSize;
+    if (size == null || MediaQuery.textScalerOf(context).scale(size) <= size) {
+      return destination;
+    }
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final painter = TextPainter(
+          text: TextSpan(
+            text: label,
+            style: DefaultTextStyle.of(context).style.merge(style),
+          ),
+          textDirection: Directionality.of(context),
+          maxLines: 1,
+        )..layout();
+        final width = painter.width.ceilToDouble();
+        painter.dispose();
+        return MediaQuery.withClampedTextScaling(
+          maxScaleFactor: max(1, constraints.maxWidth / width),
+          child: destination,
+        );
+      },
     );
   }
 
@@ -982,15 +1021,19 @@ DisplayFold? _resolveSpreadFold(MediaQueryData mediaQuery) {
   return fold != null && fold.isVertical ? fold : null;
 }
 
-void _openTerminalRoute(BuildContext context, String route) {
+void _openTerminalRoute(
+  BuildContext context,
+  String route, {
+  ContinueTarget? resume,
+}) {
   final homeState = context.findAncestorStateOfType<_HomeScreenState>();
   if (homeState != null) {
-    unawaited(homeState._openTerminalRoute(route));
+    unawaited(homeState._openTerminalRoute(route, resume: resume));
     return;
   }
   final router = GoRouter.maybeOf(context);
   if (router != null) {
-    unawaited(router.push(route));
+    unawaited(router.push(route, extra: resume));
   }
 }
 
@@ -1356,13 +1399,23 @@ class HostsPanel extends ConsumerWidget {
   ) => ReorderableListView.builder(
     // Keeps its place when home changes layout or tab and builds it anew.
     key: PageStorageKey(filtering ? 'filtered-hosts' : 'home-hosts'),
-    header:
-        onShowConnections != null &&
-            !arranging &&
-            !filtering &&
-            !_redactStoreScreenshotIdentities
-        ? ConnectionsWaitingSection(onShowAll: onShowConnections)
-        : null,
+    header: arranging || filtering || _redactStoreScreenshotIdentities
+        ? null
+        : Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (onShowConnections != null)
+                ConnectionsWaitingSection(onShowAll: onShowConnections),
+              ContinueSessionTile(
+                onChoose: onShowConnections,
+                onOpen: (target) => _openTerminalRoute(
+                  ref.context,
+                  '/terminal/${target.hostId}?continue=1',
+                  resume: target,
+                ),
+              ),
+            ],
+          ),
     padding: const EdgeInsets.symmetric(vertical: 4),
     buildDefaultDragHandles: false,
     itemCount: visible.length,
@@ -1573,6 +1626,38 @@ class _RouteVisibleValueState<T> extends ConsumerState<_RouteVisibleValue<T>> {
   }
 }
 
+/// Keep the port with the hostname and read the endpoint as a single value.
+class _HomeEndpoint extends StatelessWidget {
+  const _HomeEndpoint({
+    required this.user,
+    required this.address,
+    this.compact = false,
+  });
+
+  final String user;
+  final String address;
+  final bool compact;
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+    label: '$user@$address',
+    excludeSemantics: true,
+    child: DefaultTextStyle(
+      style: FluttyTheme.monoStyle.copyWith(
+        fontSize: compact ? 12 : 13,
+        height: 1.35,
+        color: Theme.of(context).colorScheme.onSurfaceVariant,
+      ),
+      maxLines: compact ? 1 : null,
+      overflow: compact ? TextOverflow.ellipsis : TextOverflow.clip,
+      child: Wrap(
+        textDirection: TextDirection.ltr,
+        children: [Text('$user@'), Text(address)],
+      ),
+    ),
+  );
+}
+
 class _HostRow extends ConsumerWidget {
   const _HostRow({required this.host, required this.reorderHandle, super.key});
 
@@ -1695,15 +1780,13 @@ class _HostRow extends ConsumerWidget {
                       ],
                     ),
                     const SizedBox(height: 4),
-                    Text(
-                      _redactStoreScreenshotIdentities
-                          ? 'store@local-demo:${host.port}'
-                          : '${host.username}@${host.hostname}:${host.port}',
-                      style: FluttyTheme.monoStyle.copyWith(
-                        fontSize: 13,
-                        height: 1.35,
-                        color: colorScheme.onSurfaceVariant,
-                      ),
+                    _HomeEndpoint(
+                      user: _redactStoreScreenshotIdentities
+                          ? 'store'
+                          : host.username,
+                      address: _redactStoreScreenshotIdentities
+                          ? 'local-demo:${host.port}'
+                          : '${host.hostname}:${host.port}',
                     ),
                     if (connectionAttemptMessage != null) ...[
                       const SizedBox(height: 4),
@@ -2094,47 +2177,12 @@ class _HostRow extends ConsumerWidget {
 class _ConnectionsPanel extends ConsumerWidget {
   const _ConnectionsPanel();
 
-  // Only confirmed attachments to the same workspace share a window list.
-  // A configured default cannot tell us which workspace is actually open.
-  Set<int> _secondaryAttachments(WidgetRef ref, List<int> ids) {
-    if (ids.length < 2) return const {};
-    // A saved host can be edited while its old SSH connection is still live.
-    final owners = <(int, String, String), ({int id, DateTime opened})>{};
-    final secondary = <int>{};
-    for (final id in ids) {
-      final candidate = ref.watch(
-        activeConnectionProvider(id).select((c) {
-          if (c == null ||
-              c.state != SshConnectionState.connected ||
-              c.remoteMuxBackend != RemoteMuxBackend.monkeyMux) {
-            return null;
-          }
-          final name = c.remoteMuxSessionName?.trim();
-          if (name == null || name.isEmpty) return null;
-          return (
-            workspace: (c.hostId, c.endpointKey, name),
-            opened: c.createdAt,
-          );
-        }),
-      );
-      if (candidate == null) continue;
-      final existing = owners[candidate.workspace];
-      if (existing == null || candidate.opened.isAfter(existing.opened)) {
-        if (existing != null) secondary.add(existing.id);
-        owners[candidate.workspace] = (id: id, opened: candidate.opened);
-      } else {
-        secondary.add(id);
-      }
-    }
-    return secondary;
-  }
-
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final connectionIds = ref.watch(connectionIdsProvider);
     final hosts = ref.watch(allHostsProvider).asData?.value ?? <Host>[];
     final hostLookup = {for (final host in hosts) host.id: host};
-    final secondary = _secondaryAttachments(ref, connectionIds);
+    final secondary = ref.watch(secondaryMuxAttachmentsProvider);
     final sessionsNotifier = ref.read(activeSessionsProvider.notifier);
 
     return Column(
@@ -2149,6 +2197,7 @@ class _ConnectionsPanel extends ConsumerWidget {
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
+                        ConnectionsWaitingSection(),
                         BrandEmptyState(
                           title: 'no active sessions',
                           message:
@@ -2170,7 +2219,7 @@ class _ConnectionsPanel extends ConsumerWidget {
                         key: ValueKey(connectionId),
                         connectionId: connectionId,
                         singleConnection: connectionIds.length == 1,
-                        showWindowList: !secondary.contains(connectionId),
+                        secondaryAttachments: secondary,
                         showWindows:
                             connectionIds.length - secondary.length == 1 ||
                             (connectionIds.length - secondary.length == 2 &&
@@ -2192,13 +2241,13 @@ class _ConnectionRow extends ConsumerWidget {
   const _ConnectionRow({
     required this.connectionId,
     required this.showWindows,
-    required this.showWindowList,
+    required this.secondaryAttachments,
     required this.singleConnection,
     this.host,
     super.key,
   });
   final bool showWindows;
-  final bool showWindowList;
+  final Set<int> secondaryAttachments;
   final bool singleConnection;
 
   final int connectionId;
@@ -2301,24 +2350,7 @@ class _ConnectionRow extends ConsumerWidget {
             ],
           ],
         ),
-        subtitle: Semantics(
-          label: '$user@$address',
-          excludeSemantics: true,
-          child: DefaultTextStyle(
-            style: FluttyTheme.monoStyle.copyWith(
-              fontSize: 12,
-              height: 1.35,
-              color: colorScheme.onSurfaceVariant,
-            ),
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            child: Wrap(
-              // Break before the hostname rather than orphaning the port.
-              textDirection: TextDirection.ltr,
-              children: [Text('$user@'), Text(address)],
-            ),
-          ),
-        ),
+        subtitle: _HomeEndpoint(user: user, address: address, compact: true),
         trailing: IconButton(
           key: ValueKey('connection-disconnect-$connectionId'),
           tooltip: 'Disconnect',
@@ -2404,10 +2436,12 @@ class _ConnectionRow extends ConsumerWidget {
                     ),
                   ),
                 ),
-                if (showWindowList && state == SshConnectionState.connected)
+                if (!secondaryAttachments.contains(connectionId) &&
+                    state == SshConnectionState.connected)
                   _TmuxConnectionBadge(
                     key: ValueKey('tmux-badge-$connectionId'),
                     initiallyExpanded: showWindows,
+                    secondaryAttachments: secondaryAttachments,
                     connectionId: connectionId,
                     preferredSessionName:
                         connection.remoteMuxSessionName ??
@@ -3334,6 +3368,7 @@ class _SnippetRow extends ConsumerWidget {
 /// Lists the windows of the active tmux session or MonkeyMux workspace.
 class _TmuxConnectionBadge extends ConsumerStatefulWidget {
   const _TmuxConnectionBadge({
+    required this.secondaryAttachments,
     required this.initiallyExpanded,
     required this.connectionId,
     required this.configuredMuxBackend,
@@ -3343,6 +3378,7 @@ class _TmuxConnectionBadge extends ConsumerStatefulWidget {
     super.key,
   });
 
+  final Set<int> secondaryAttachments;
   final bool initiallyExpanded;
   final int connectionId;
   final RemoteMuxBackend configuredMuxBackend;
@@ -3692,15 +3728,19 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
     final toolName = _preferredSessionToolName;
     if (toolName == null || toolName.isEmpty) return;
     if (_installedTools == null) return;
-    final eligibleNames = {
-      for (final tool in _resolvedSessionTools())
-        ?tool.discoveredSessionToolName,
-    };
-    if (!eligibleNames.contains(toolName)) return;
     final session = ref
         .read(activeSessionsProvider.notifier)
         .getSession(widget.connectionId);
     if (session == null) return;
+    final hiddenTools = _badge.muxBackend == RemoteMuxBackend.monkeyMux
+        ? ref.read(hiddenAgentToolsProvider(session.hostId)).asData?.value
+        : const <AgentLaunchTool>{};
+    if (hiddenTools == null) return;
+    final eligibleNames = {
+      for (final tool in _resolvedSessionTools())
+        if (!hiddenTools.contains(tool)) ?tool.discoveredSessionToolName,
+    };
+    if (!eligibleNames.contains(toolName)) return;
 
     await ref
         .read(agentSessionDiscoveryServiceProvider)
@@ -3759,9 +3799,17 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
     }
 
     final windows = _badge.windows!;
-    final activeSession = ref
-        .read(activeSessionsProvider.notifier)
-        .getSession(widget.connectionId);
+    final connections = ref.read(activeSessionsProvider.notifier);
+    final activeSession = connections.getSession(widget.connectionId);
+    final selectedChat = _badge.muxBackend == RemoteMuxBackend.monkeyMux
+        ? ref.watch(
+            activeSessionsProvider.select(
+              (_) => connections
+                  .getSession(widget.connectionId)
+                  ?.activeNativeAcpSessionKey,
+            ),
+          )
+        : null;
     final nativeAcpSessions = _badge.muxBackend == RemoteMuxBackend.monkeyMux
         ? () {
             final manager = ref.watch(acpSessionManagerProvider);
@@ -3884,7 +3932,16 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
                           entry.window != null &&
                           !entry.window!.isPinned)
                         buildMuxPartitionDivider(theme),
-                      _buildWindowRow(entry, folders[entry.session?.key]),
+                      _buildWindowRow(
+                        entry,
+                        folders[entry.session?.key],
+                        selected: entry.session != null
+                            ? entry.session!.key == selectedChat
+                            : isMuxWindowSelectedHere(
+                                entry.window!,
+                                selectedChat,
+                              ),
+                      ),
                     ],
                   ],
                 ),
@@ -3943,8 +4000,8 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
               if (_hasInitializedSessionProviders)
                 Offstage(
                   offstage: !_showSessions,
-                  child: Builder(
-                    builder: (context) {
+                  child: Consumer(
+                    builder: (context, ref, _) {
                       final session = ref
                           .read(activeSessionsProvider.notifier)
                           .getSession(widget.connectionId);
@@ -3965,7 +4022,16 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
                           }
                         });
                       }
-                      if (_detectingInstalledTools && _installedTools == null) {
+                      final hiddenTools =
+                          _badge.muxBackend == RemoteMuxBackend.monkeyMux
+                          ? ref
+                                .watch(hiddenAgentToolsProvider(session.hostId))
+                                .asData
+                                ?.value
+                          : const <AgentLaunchTool>{};
+                      if (hiddenTools == null ||
+                          (_detectingInstalledTools &&
+                              _installedTools == null)) {
                         return Padding(
                           padding: const EdgeInsets.symmetric(
                             vertical: 6,
@@ -3995,7 +4061,16 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
                         );
                       }
 
-                      final orderedTools = _resolvedSessionTools();
+                      final available = _resolvedSessionTools();
+                      final orderedTools = available
+                          .where((tool) => !hiddenTools.contains(tool))
+                          .toList();
+                      if (available.isNotEmpty && orderedTools.isEmpty) {
+                        return Text(
+                          'All resumable agents are hidden. Unhide them in Agent Management.',
+                          style: theme.textTheme.labelSmall,
+                        );
+                      }
                       if (orderedTools.isEmpty) {
                         if (_installedToolsFailed) {
                           return _buildSessionActionNotice(
@@ -4116,6 +4191,16 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
                 ),
               ),
           ],
+          // Changing agent activity must not move the window tap targets.
+          if (_badge.muxBackend == RemoteMuxBackend.monkeyMux &&
+              activeSession != null &&
+              _badge.sessionName != null)
+            ConnectionAgentOnboarding(
+              secondaryAttachments: widget.secondaryAttachments,
+              session: activeSession,
+              workspace: _badge.sessionName!,
+              entries: entries,
+            ),
         ],
       ),
     );
@@ -4134,11 +4219,11 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
     return Icon(Icons.window_outlined, size: 14, color: color);
   }
 
-  Future<void> _closeWindow(TmuxWindow window) async {
+  Future<void> _closeWindow(TmuxWindow window, String title) async {
     final confirmed = await confirmMuxWindowClose(
       context: context,
       ref: ref,
-      title: window.listTitle,
+      title: title,
       isPinned: window.isPinned,
     );
     if (!confirmed || !mounted) return;
@@ -4230,6 +4315,31 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
         .read(activeSessionsProvider.notifier)
         .getSession(widget.connectionId);
     if (session != null && _badge.sessionName != null) {
+      if (window.isNativeAcp) {
+        // The window can be listed before this device has attached its chat.
+        _openTerminalRoute(
+          context,
+          buildAgentChatLocation(
+            hostId: session.hostId,
+            connectionId: session.connectionId,
+            tmuxSessionName: _badge.sessionName,
+            tmuxWindowIndex: window.index,
+            tmuxWindowId: window.id,
+            providerId: window.nativeAcpProviderId!,
+            bridgeId: window.nativeAcpBridgeId!,
+            acpSessionId: window.nativeAcpSessionId ?? '',
+          ),
+        );
+        return;
+      }
+      if (session.activeNativeAcpSessionKey != null) {
+        // The shared terminal replays during selectWindow, before its route
+        // can finish opening. Start accepting that frame now.
+        session.setTerminalParsingPaused(paused: false);
+        ref
+            .read(activeSessionsProvider.notifier)
+            .updateSessionNativeAcpFocus(session.connectionId, key: null);
+      }
       final mux = _serviceForBackend(_badge.muxBackend);
       _runTmuxPreviewAction(
         mux.selectWindow(
@@ -4587,7 +4697,11 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
     }
   }
 
-  Widget _buildWindowRow(ConnectionWindowEntry entry, String? folder) {
+  Widget _buildWindowRow(
+    ConnectionWindowEntry entry,
+    String? folder, {
+    required bool selected,
+  }) {
     final window = entry.window;
     final session = entry.session;
     final key = session?.key;
@@ -4596,14 +4710,14 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
         ? MuxWindowPresentation.session(
             session!,
             index: entry.index,
-            isActive: false,
+            isActive: selected,
             folder: folder,
           )
         : MuxWindowPresentation.window(
             window,
             session: session,
             folder: folder,
-            isActive: window.isActive,
+            isActive: selected,
             fallbackTitle: entry.bridge?.sessionTitle,
             showProgress: _badge.muxBackend == RemoteMuxBackend.monkeyMux,
           );
@@ -4634,8 +4748,10 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
       // Closing a bound session goes through the remote window's normal
       // confirmation and cleanup. Only an unbound session stops directly.
       onClose: window != null
-          ? () => unawaited(_closeWindow(window))
-          : () => unawaited(_closeUnboundSession(session!, presentation.title)),
+          ? () => unawaited(_closeWindow(window, presentation.actionTitle))
+          : () => unawaited(
+              _closeUnboundSession(session!, presentation.actionTitle),
+            ),
     );
   }
 

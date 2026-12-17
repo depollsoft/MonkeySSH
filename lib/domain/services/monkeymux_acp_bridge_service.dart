@@ -42,11 +42,20 @@ export '../models/monkeymux_acp_bridge.dart' show isValidMonkeyMuxAcpBridgeId;
 final class OrchestratorMcpHandshakeLease {
   /// Creates a policy handshake lease.
   OrchestratorMcpHandshakeLease({
-    required this.enabled,
+    required bool? enabled,
+    this.unverified = false,
     void Function()? onComplete,
     void Function()? onCancel,
-  }) : _onComplete = onComplete,
+  }) : enabled = unverified ? false : enabled,
+       _onComplete = onComplete,
        _onCancel = onCancel;
+
+  /// A failed check denies access even on peers that only read the boolean.
+  OrchestratorMcpHandshakeLease.unverified()
+    : this(enabled: false, unverified: true);
+
+  /// Whether the saved preference could not be verified.
+  final bool unverified;
 
   /// Resolved per-host workspace orchestrator policy to include in the frame,
   /// or `null` when the frame should omit `orchestratorMcp`.
@@ -1120,14 +1129,20 @@ final class MonkeyMuxAcpBridgeService {
     );
     final startedAt = DateTime.now();
     OrchestratorMcpHandshakeLease? orchestratorLease;
-    if (orchestratorMcpHandshake != null) {
+    Future<MonkeyMuxOrchestratorPolicy> acquirePolicy() async {
       try {
-        orchestratorLease = await orchestratorMcpHandshake();
+        orchestratorLease = await orchestratorMcpHandshake!();
       } on Object {
-        orchestratorLease = OrchestratorMcpHandshakeLease(enabled: false);
+        orchestratorLease = OrchestratorMcpHandshakeLease.unverified();
       }
+      final lease = orchestratorLease!;
+      return (enabled: lease.enabled, unverified: lease.unverified);
     }
+
     try {
+      final policy = orchestratorMcpHandshake != null && replaceBridgeId == null
+          ? await acquirePolicy()
+          : (enabled: orchestratorMcp, unverified: false);
       final message = await _runStartHelper(
         session,
         installation,
@@ -1135,9 +1150,11 @@ final class MonkeyMuxAcpBridgeService {
         providerLabel: providerLabel,
         providerCommand: providerCommand,
         cwd: cwd,
-        orchestratorMcp: orchestratorLease != null
-            ? orchestratorLease.enabled
-            : orchestratorMcp,
+        policy: policy,
+        replacementPolicy:
+            replaceBridgeId != null && orchestratorMcpHandshake != null
+            ? acquirePolicy
+            : null,
         replaceBridgeId: replaceBridgeId,
         resumeSessionId: resumeSession,
       );
@@ -1234,7 +1251,7 @@ final class MonkeyMuxAcpBridgeService {
       try {
         orchestratorLease = await orchestratorMcpHandshake();
       } on Object {
-        orchestratorLease = OrchestratorMcpHandshakeLease(enabled: false);
+        orchestratorLease = OrchestratorMcpHandshakeLease.unverified();
       }
     }
     try {
@@ -1249,6 +1266,7 @@ final class MonkeyMuxAcpBridgeService {
         orchestratorMcp: orchestratorLease != null
             ? orchestratorLease.enabled
             : orchestratorMcp,
+        unverified: orchestratorLease?.unverified ?? false,
       );
       _diagnostics.info(
         'terminal_chat_bridge',
@@ -1287,7 +1305,8 @@ final class MonkeyMuxAcpBridgeService {
     required String providerLabel,
     required String providerCommand,
     required String cwd,
-    bool? orchestratorMcp,
+    required MonkeyMuxOrchestratorPolicy policy,
+    Future<MonkeyMuxOrchestratorPolicy> Function()? replacementPolicy,
     String? replaceBridgeId,
     String? resumeSessionId,
   }) async {
@@ -1335,7 +1354,9 @@ final class MonkeyMuxAcpBridgeService {
         provider: providerLabel,
         command: providerCommand,
         cwd: cwd,
-        orchestratorMcp: orchestratorMcp,
+        orchestratorMcp: policy.enabled,
+        unverified: policy.unverified,
+        replacementPolicy: replacementPolicy,
         replaceBridgeId: replaceBridgeId,
         resumeSessionId: resumeSessionId,
       );
@@ -2584,7 +2605,7 @@ final class MonkeyMuxAcpTransport
       } on Object {
         // Fail closed when acquiring the per-host workspace orchestrator
         // policy fails so a reconnect never leaves orchestration enabled.
-        return OrchestratorMcpHandshakeLease(enabled: false);
+        return OrchestratorMcpHandshakeLease.unverified();
       }
     }
     final provider = _orchestratorMcpProvider;
@@ -2594,7 +2615,7 @@ final class MonkeyMuxAcpTransport
     } on Object {
       // Fail closed when reading the per-host workspace orchestrator flag
       // fails so a reconnect never leaves orchestration enabled unexpectedly.
-      return OrchestratorMcpHandshakeLease(enabled: false);
+      return OrchestratorMcpHandshakeLease.unverified();
     }
   }
 
@@ -2711,6 +2732,8 @@ final class MonkeyMuxAcpTransport
         if (_takeOverRequested) 'takeover': true,
         'previousClientId': ?_lastWriterClientId,
         'orchestratorMcp': ?orchestratorMcp,
+        if (orchestratorLease?.unverified ?? false)
+          'orchestratorMcpUnverified': true,
       });
       _helloSessions = _openSessions;
       _declaredSessions = null;
@@ -4799,6 +4822,8 @@ MonkeyMuxAcpBridgeMetadata _parseBridgeMetadata(Object? value) {
     cwd: cwd,
     pendingPermissionCount: reportsKinds ? pendingPermissions : null,
     pendingInputCount: reportsKinds ? pendingInputs : null,
+    permissionSessionRef: _readSessionRef(map['permissionSessionRef']),
+    inputSessionRef: _readSessionRef(map['inputSessionRef']),
     provider: provider,
     commandHash: commandHash,
     state: _parseProviderState(stateValue),
@@ -4806,6 +4831,7 @@ MonkeyMuxAcpBridgeMetadata _parseBridgeMetadata(Object? value) {
     pendingRequestCount: pendingCount,
     inFlightTurnCount: inFlightCount,
     inFlightSessionRefs: _readSessionRefs(map['inFlightSessionRefs']),
+    openSessionIds: _readOpenSessionIds(map['openSessionIds']),
     activeSubagentCount: _readNonNegativeInt(map['activeSubagentCount']) ?? 0,
     lastActivity: DateTime.fromMillisecondsSinceEpoch(
       lastActivity * 1000,
@@ -4820,7 +4846,21 @@ MonkeyMuxAcpBridgeMetadata _parseBridgeMetadata(Object? value) {
   );
 }
 
+// Match the helper's bounds in acp_session_claim.go. Never truncate an id.
+Set<String> _readOpenSessionIds(Object? value) {
+  if (value is! List || value.length > 16) return const {};
+  return Set.unmodifiable(
+    value.whereType<String>().where(
+      (id) =>
+          id.isNotEmpty && id.length <= 256 && utf8.encode(id).length <= 256,
+    ),
+  );
+}
+
 final _sessionRefPattern = RegExp(r'^[a-f0-9]{64}$');
+
+String? _readSessionRef(Object? value) =>
+    value is String && _sessionRefPattern.hasMatch(value) ? value : null;
 
 /// Reads the busy sessions a status lists, or `null` when it lists none it
 /// can be trusted on.

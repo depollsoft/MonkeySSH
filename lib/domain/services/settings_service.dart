@@ -110,8 +110,14 @@ abstract final class SettingKeys {
   /// Saved host IDs pinned into the app's home-screen shortcut set.
   static const homeScreenShortcutHostIds = 'home_screen_shortcut_host_ids';
 
+  /// Agent tool names hidden from the manager's main list and MonkeyMux, by host.
+  static const hiddenAgentTools = 'hidden_agent_tools';
+
   /// Saved host-scoped coding CLI launch preferences.
   static const hostCliLaunchPreferences = 'host_cli_launch_preferences';
+
+  /// Whether the user visited or dismissed the alert suggestion on this device.
+  static const agentAlertOfferDismissed = 'agent_alert_offer_dismissed';
 
   /// Host-scoped post-connect setup checklist state: completed steps and
   /// whether the checklist is hidden, keyed by host ID.
@@ -131,6 +137,9 @@ abstract final class SettingKeys {
   /// background. Device-local only; never exported or imported.
   static const agentRuntimeSnapshots = 'agent_runtime_snapshots';
 
+  /// Hosts that rejected this device's push ticket and await a replacement.
+  static const pushAwaitingHosts = 'push_notifications_awaiting_hosts';
+
   /// Each host's SFTP browser sort and hidden-file choices, by host id.
   static const sftpBrowserViews = 'sftp_browser_views';
 
@@ -147,6 +156,9 @@ abstract final class SettingKeys {
   /// working directory, and activity timestamps are persisted; transcript
   /// content is never stored.
   static const acpRecentSessions = 'acp_recent_sessions';
+
+  /// Device-local reference to the last foreground terminal or native chat.
+  static const lastSession = 'last_session';
 
   /// Canonical key of the last selected ACP session (JSON string).
   static const acpLastSelectedSession = 'acp_last_selected_session';

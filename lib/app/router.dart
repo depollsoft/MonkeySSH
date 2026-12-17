@@ -12,6 +12,8 @@ import '../domain/services/local_notification_service.dart';
 import '../domain/services/port_forward_browser_service.dart';
 import '../domain/services/push/push_event.dart';
 import '../domain/services/telemetry_service.dart';
+import '../presentation/models/acp_request_focus.dart';
+import '../presentation/providers/continue_session.dart';
 import '../presentation/screens/app_review_demo_screen.dart';
 import '../presentation/screens/auth_setup_screen.dart';
 import '../presentation/screens/home_screen.dart';
@@ -30,6 +32,7 @@ import '../presentation/screens/snippets_screen.dart';
 import '../presentation/screens/ssh_config_import_screen.dart';
 import '../presentation/screens/terminal_screen.dart';
 import '../presentation/screens/upgrade_screen.dart';
+import '../presentation/widgets/brand_error_state.dart';
 import 'app_link_handler.dart';
 import 'keyboard_dismiss_route_observer.dart';
 import 'routes.dart';
@@ -356,10 +359,56 @@ HomeScreenTab _homeScreenTabFromRoute(String? tab) => switch (tab) {
   _ => HomeScreenTab.hosts,
 };
 
+class _UnavailableContinuation extends StatelessWidget {
+  const _UnavailableContinuation();
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    body: SafeArea(
+      child: Center(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.symmetric(vertical: 24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const BrandErrorState(
+                title: 'Session Unavailable',
+                message: 'Choose a session on Home to reconnect.',
+              ),
+              const SizedBox(height: 16),
+              FilledButton(
+                onPressed: () => context.go('/'),
+                child: const Text('Return to Home'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
 _LiveMaterialPage<void> _buildTerminalRoutePage({
   required GoRouterState state,
   required int? hostId,
 }) {
+  // Continue is a local action. A URL alone (including after a route
+  // restoration) must never degrade into a normal auto-connect.
+  if (state.uri.queryParameters.containsKey('continue')) {
+    final target = state.extra;
+    return _buildTerminalPage(
+      state: state,
+      child: target is ContinueTarget && target.hostId == hostId
+          ? TerminalScreen(
+              hostId: target.hostId,
+              continueTarget: target,
+              connectionId: target.connection?.id,
+              initialNativeAcpSessionKey: target.chat,
+              initialTmuxSessionName: target.window?.workspace,
+            )
+          : const _UnavailableContinuation(),
+    );
+  }
   final connectionId = int.tryParse(
     state.uri.queryParameters['connectionId'] ?? '',
   );
@@ -412,6 +461,13 @@ _LiveMaterialPage<void> _buildTerminalRoutePage({
           isValidPushSessionRef(rawSessionRef)
       ? rawSessionRef
       : null;
+  final extra = state.extra;
+  final initiallyShowShell =
+      extra is TerminalNotificationPayload &&
+      extra.hostId == hostId &&
+      extra.connectionId == connectionId &&
+      extra.tmuxWindowIndex == null;
+  final initialRequest = extra is AcpRequestFocus ? extra : null;
   return _buildTerminalPage(
     state: state,
     child: TerminalScreen(
@@ -425,6 +481,8 @@ _LiveMaterialPage<void> _buildTerminalRoutePage({
           initialNativeAcpSessionKey,
           initialNativeAcpBridgeId,
           initialNativeAcpSessionRef,
+          initiallyShowShell,
+          initialRequest,
           state.uri.queryParameters['notificationTap'],
           linkTap,
           startPresetAgent,
@@ -436,6 +494,8 @@ _LiveMaterialPage<void> _buildTerminalRoutePage({
       hostId: hostId,
       connectionId: connectionId,
       initialNativeAcpSessionKey: initialNativeAcpSessionKey,
+      initiallyShowShell: initiallyShowShell,
+      initialRequest: initialRequest,
       initialNativeAcpBridgeId: initialNativeAcpBridgeId,
       initialNativeAcpSessionRef: initialNativeAcpSessionRef,
       initialTmuxSessionName: initialTmuxSessionName,

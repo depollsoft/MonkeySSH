@@ -46,6 +46,142 @@ func windowReplies(t *testing.T, server *muxServer, index int, pty *recordingPty
 	return got
 }
 
+func TestChatYieldsTerminalQueriesAndSize(t *testing.T) {
+	t.Parallel()
+	s, _, _, phone := newVisibilityTestServer(t)
+	tablet := &recordingConn{}
+	registerTestAttachClient(t, s, tablet, "tablet", 112, 36)
+	paused := func(id string, pause bool) {
+		s.handleControlRequest(newControlClient(nil), controlMessage{
+			Type: "client_visibility", ClientID: id, Hidden: pause, ParsingPaused: pause,
+		})
+	}
+	s.focusAttachClientByID("phone", 50, 18, false)
+	paused("phone", true)
+	s.mu.Lock()
+	primary, width, height := s.attachConn, s.width, s.height
+	s.mu.Unlock()
+	if primary != tablet || width != 112 || height != 36 {
+		t.Fatalf("opening a chat failed to restore tablet grid: %dx%d", width, height)
+	}
+	s.focusAttachClientByID("phone", 50, 18, false)
+	const query = "\x1b[14t"
+	s.handleWindowOutput("@1", []byte("a"+query+"b"))
+	waitForTestAttachWrites(t, s)
+	if strings.Contains(phone.String(), query) || strings.Count(tablet.String(), query) != 1 {
+		t.Fatal("terminal query was not routed solely to the visible tablet")
+	}
+	tablet.Reset()
+	paused("tablet", true)
+	s.handleWindowOutput("@1", []byte(query))
+	waitForTestAttachWrites(t, s)
+	if strings.Contains(phone.String(), query) || strings.Contains(tablet.String(), query) {
+		t.Fatal("a paused terminal received the query")
+	}
+	paused("phone", false)
+	waitForTestAttachWrites(t, s)
+	if strings.Count(phone.String(), query) != 1 || strings.Contains(tablet.String(), query) {
+		t.Fatal("the terminal that resumed did not receive the deferred query exactly once")
+	}
+}
+
+func TestSplitQueryWhileChatYieldsPrimary(t *testing.T) {
+	t.Parallel()
+	s, _, _, phone := newVisibilityTestServer(t)
+	tablet := &recordingConn{}
+	registerTestAttachClient(t, s, tablet, "tablet", s.width, s.height)
+	s.handleWindowOutput("@1", []byte("\x1b[1"))
+	waitForTestAttachWrites(t, s)
+	// Visibility has been recorded under mu, but the viewport handoff
+	// under resizeMu has not yet published the phone as primary.
+	s.mu.Lock()
+	s.hiddenClientIDs = map[string]hiddenClientState{"tablet": {paused: true}}
+	s.mu.Unlock()
+	s.handleWindowOutput("@1", []byte("4t"))
+	waitForTestAttachWrites(t, s)
+	if got := phone.String(); got != "\x1b[14t" {
+		t.Fatalf("visible phone received %q during handoff, want one complete query", got)
+	}
+	if got := tablet.String(); got != "\x1b[1" {
+		t.Fatalf("tablet received %q, want only the prefix it received before pausing", got)
+	}
+}
+
+func TestChatPausesOriginalQueryParser(t *testing.T) {
+	s, _, _, phone := newVisibilityTestServer(t)
+	s.handleWindowOutput("@1", []byte("\x1b[1"))
+	waitForTestAttachWrites(t, s)
+	phone.Reset()
+	s.setClientVisibility(controlMessage{ClientID: "phone", Hidden: true, ParsingPaused: true}, nil)
+	setClientVisibility(s, "phone", false)
+	s.handleWindowOutput("@1", []byte("4t"))
+	waitForTestAttachWrites(t, s)
+	if got := phone.String(); got != "\x1b[14t" {
+		t.Fatalf("reset parser received %q, want one complete query", got)
+	}
+}
+
+func TestCursorReportWhileChatPausesTerminal(t *testing.T) {
+	s, ptys, _, phone := newVisibilityTestServer(t)
+	s.setClientVisibility(controlMessage{ClientID: "phone", Hidden: true, ParsingPaused: true}, nil)
+	s.handleWindowOutput("@1", []byte("\x1b[5;10H"+cursorPositionQuery+"\x1b[1;1H"))
+	if got := windowReplies(t, s, 0, ptys[0]); got != "\x1b[5;10R" {
+		t.Fatalf("cursor reply = %q, want the position at the query", got)
+	}
+	setClientVisibility(s, "phone", false)
+	waitForTestAttachWrites(t, s)
+	if strings.Contains(phone.String(), cursorPositionQuery) {
+		t.Fatal("resuming the terminal forwarded a locally answered cursor query")
+	}
+}
+
+func TestDeferredCursorQueryFollowsFrameOnChatResume(t *testing.T) {
+	s, _, _, phone := newVisibilityTestServer(t)
+	s.setClientVisibility(controlMessage{ClientID: "phone", Hidden: true, ParsingPaused: true}, nil)
+	s.handleWindowOutput("@1", []byte("updated\x1b[6"))
+	s.handleWindowOutput("@1", []byte("n"))
+	waitForTestAttachWrites(t, s)
+	phone.Reset()
+	setClientVisibility(s, "phone", false)
+	waitForTestAttachWrites(t, s)
+	got := phone.String()
+	frame := strings.Index(got, "updated")
+	if frame < 0 || strings.Index(got, cursorPositionQuery) < frame || strings.Count(got, cursorPositionQuery) != 1 {
+		t.Fatalf("want a current frame before a single deferred query, got %q", got)
+	}
+}
+
+func TestSplitQueryAcrossChatResume(t *testing.T) {
+	t.Parallel()
+	for _, clients := range []string{"one", "two"} {
+		t.Run(clients, func(t *testing.T) {
+			s, _, _, phone := newVisibilityTestServer(t)
+			tablet := &recordingConn{}
+			ids := []string{"phone"}
+			if clients == "two" {
+				registerTestAttachClient(t, s, tablet, "tablet", s.width, s.height)
+				ids = append(ids, "tablet")
+			}
+			for _, id := range ids {
+				s.handleControlRequest(newControlClient(nil), controlMessage{
+					Type: "client_visibility", ClientID: id, Hidden: true, ParsingPaused: true,
+				})
+			}
+			s.handleWindowOutput("@1", []byte("before\x1b[1"))
+			setClientVisibility(s, "phone", false)
+			s.handleWindowOutput("@1", []byte("4"))
+			s.handleWindowOutput("@1", []byte("tafter"))
+			waitForTestAttachWrites(t, s)
+			if got := phone.String(); got != "before\x1b[14tafter" {
+				t.Fatalf("resumed terminal received %q, want one complete query", got)
+			}
+			if got := tablet.String(); clients == "two" && got != "beforeafter" {
+				t.Fatalf("paused client received %q, want ordinary output only", got)
+			}
+		})
+	}
+}
+
 func TestVisibilityReportsAreAnsweredByMonkeyMux(t *testing.T) {
 	t.Parallel()
 	server, ptys, _, attach := newVisibilityTestServer(t)

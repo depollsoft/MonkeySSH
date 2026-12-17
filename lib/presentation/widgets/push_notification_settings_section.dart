@@ -6,12 +6,14 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
 import '../../data/database/database.dart';
+import '../../domain/services/app_permission_service.dart';
 import '../../domain/services/auth_service.dart';
 import '../../domain/services/push/push_messaging_gateway.dart';
 import '../../domain/services/push/push_notification_service.dart';
 import '../providers/entity_list_providers.dart';
 import '../screens/settings/settings_components.dart';
 import '../screens/settings/settings_selection.dart';
+import 'adaptive_button_row.dart';
 
 /// Settings for closed-app agent notifications.
 ///
@@ -35,11 +37,38 @@ class PushNotificationSettingsSection extends ConsumerWidget {
     }
     final state = ref.watch(pushNotificationControllerProvider);
     final controller = ref.read(pushNotificationControllerProvider.notifier);
-    final theme = Theme.of(context);
-    final hosts = state.enabled
-        ? ref.watch(allHostsProvider).asData?.value ?? const <Host>[]
-        : const <Host>[];
+    final hostList = state.enabled ? ref.watch(allHostsProvider) : null;
+    return LayoutBuilder(
+      builder: (context, constraints) => _content(
+        context,
+        state,
+        controller,
+        hostList,
+        compact:
+            constraints.maxWidth < MediaQuery.textScalerOf(context).scale(348),
+      ),
+    );
+  }
 
+  Widget _content(
+    BuildContext context,
+    PushNotificationState state,
+    PushNotificationController controller,
+    AsyncValue<List<Host>>? hostList, {
+    required bool compact,
+  }) {
+    final theme = Theme.of(context);
+    final hosts = hostList?.asData?.value ?? const <Host>[];
+    final ios = defaultTargetPlatform == TargetPlatform.iOS;
+    final hostInset = compact
+        ? FluttyTheme.spacingMd
+        : ios
+        ? 32.0
+        : 56.0;
+    final savedOnly = ios && state.enabled && state.failure != null;
+    final blocked = ios && state.failure == PushSetupFailure.permissionDenied;
+
+    final colors = theme.colorScheme;
     final secondary = settingsSecondaryColor(context);
     final supporting = _supportingText(context);
     final editable = state.loaded && !state.busy;
@@ -51,18 +80,38 @@ class PushNotificationSettingsSection extends ConsumerWidget {
     final group = _buildGroup(
       context,
       children: [
+        if (ios) _DeliveryStatus(state: state, hosts: hostList),
         Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            SwitchListTile(
-              key: const ValueKey('push-settings-enabled'),
-              secondary: Icon(
-                Icons.notifications_active_outlined,
-                size: 22,
-                color: secondary,
+            if (savedOnly)
+              const Padding(
+                padding: EdgeInsetsDirectional.symmetric(horizontal: 12),
+                child: SettingsSectionHeader(
+                  title: 'saved choices',
+                  topPadding: 12,
+                ),
               ),
+            SwitchListTile(
+              contentPadding: const EdgeInsets.symmetric(
+                horizontal: FluttyTheme.spacingMd,
+              ),
+              key: const ValueKey('push-settings-enabled'),
+              secondary: compact || ios
+                  ? null
+                  : Icon(
+                      Icons.notifications_active_outlined,
+                      size: 22,
+                      color: secondary,
+                    ),
               title: const Text('Notify me when the app is closed'),
-              subtitle: Text(_subtitle(state), style: supporting),
+              subtitle: savedOnly && !state.busy
+                  ? null
+                  : Text(_subtitle(state), style: supporting),
+              activeTrackColor: savedOnly ? colors.onSurfaceVariant : null,
+              activeThumbColor: savedOnly
+                  ? colors.surfaceContainerHighest
+                  : null,
               value: state.enabled,
               onChanged: editable
                   ? (value) => unawaited(
@@ -71,11 +120,12 @@ class PushNotificationSettingsSection extends ConsumerWidget {
                   : null,
             ).forSetting(target),
             if (state.failure case final failure?
-                when !state.enabled && !state.busy)
+                when !ios && !state.enabled && !state.busy)
               Padding(
                 padding: const EdgeInsetsDirectional.fromSTEB(16, 0, 16, 16),
                 child: PushSetupFailureNotice(
                   failure: failure,
+                  compact: compact,
                   onRetry: editable
                       ? () => unawaited(controller.enable())
                       : null,
@@ -87,13 +137,16 @@ class PushNotificationSettingsSection extends ConsumerWidget {
           for (final host in hosts)
             SwitchListTile(
               key: ValueKey('push-settings-host-${host.id}'),
-              // Align with the text following the leading settings icons.
-              contentPadding: const EdgeInsetsDirectional.fromSTEB(
-                56,
+              contentPadding: EdgeInsetsDirectional.fromSTEB(
+                hostInset,
                 4,
                 16,
                 4,
               ),
+              activeTrackColor: savedOnly ? colors.onSurfaceVariant : null,
+              activeThumbColor: savedOnly
+                  ? colors.surfaceContainerHighest
+                  : null,
               title: Text(
                 host.label,
                 maxLines: 3,
@@ -104,7 +157,9 @@ class PushNotificationSettingsSection extends ConsumerWidget {
                   background: theme.colorScheme.surfaceContainerHighest,
                 ),
               ),
-              subtitle: Text(pushHostStatus(state, host.id), style: supporting),
+              subtitle: savedOnly
+                  ? null
+                  : Text(pushHostStatus(state, host.id), style: supporting),
               value: !state.disabledHostIds.contains(host.id),
               onChanged: editable
                   ? (value) => unawaited(
@@ -112,10 +167,14 @@ class PushNotificationSettingsSection extends ConsumerWidget {
                     )
                   : null,
             ),
-          _SendTestTile(
-            enabled: editable,
-            controller: controller,
-          ).forSetting(SettingsControl.sendTest),
+          // Wait for the host rows above the search target to have a height.
+          if (hostList?.asData != null || (hostList?.hasError ?? false))
+            _SendTestTile(
+              compact: compact,
+              blocked: blocked,
+              enabled: editable && !blocked,
+              controller: controller,
+            ).forSetting(SettingsControl.sendTest),
         ],
       ],
     );
@@ -124,7 +183,7 @@ class PushNotificationSettingsSection extends ConsumerWidget {
       children: [
         if (!embedded) const SettingsSectionHeader(title: 'background push'),
         group,
-        if (hosts.isNotEmpty)
+        if (hosts.isNotEmpty && !savedOnly)
           Padding(
             padding: embedded
                 ? const EdgeInsetsDirectional.fromSTEB(16, 4, 16, 16)
@@ -176,7 +235,14 @@ TextStyle? _supportingText(BuildContext context) =>
 
 /// "Send test notification", disabled while a test is on its way.
 class _SendTestTile extends ConsumerStatefulWidget {
-  const _SendTestTile({required this.enabled, required this.controller});
+  const _SendTestTile({
+    required this.enabled,
+    required this.controller,
+    required this.compact,
+    required this.blocked,
+  });
+  final bool compact;
+  final bool blocked;
 
   final bool enabled;
   final PushNotificationController controller;
@@ -253,13 +319,18 @@ class _SendTestTileState extends ConsumerState<_SendTestTile> {
     final canSend = widget.enabled && !_sending;
     return ListTile(
       key: const ValueKey('push-settings-test'),
-      leading: Icon(
-        icon,
-        size: 22,
-        color: result?.outcome == PushTestOutcome.failed
-            ? theme.colorScheme.error
-            : secondary,
+      contentPadding: const EdgeInsets.symmetric(
+        horizontal: FluttyTheme.spacingMd,
       ),
+      leading: widget.compact
+          ? null
+          : Icon(
+              icon,
+              size: 22,
+              color: result?.outcome == PushTestOutcome.failed
+                  ? theme.colorScheme.error
+                  : secondary,
+            ),
       title: Text(
         'Send test notification',
         style: canSend
@@ -281,7 +352,9 @@ class _SendTestTileState extends ConsumerState<_SendTestTile> {
                 ),
               ),
             Text(
-              _sending
+              widget.blocked
+                  ? 'Requires notification permission'
+                  : _sending
                   ? 'Sending…'
                   : result == null
                   ? 'Uses a connected MonkeyMux host'
@@ -334,6 +407,7 @@ String pushSetupFailureMessage(PushSetupFailure failure) => switch (failure) {
   PushSetupFailure.permissionDenied =>
     'Notifications are not allowed for MonkeySSH. Allow them in system '
         'settings, then try again.',
+  PushSetupFailure.apnsUnavailable => 'Apple push registration did not finish. Check your connection and try again.',
   PushSetupFailure.tokenUnavailable =>
     'This device could not register for push notifications. Check the '
         'network and try again.',
@@ -345,6 +419,9 @@ String pushSetupFailureMessage(PushSetupFailure failure) => switch (failure) {
     TargetPlatform.android =>
       'Google Play could not verify MonkeySSH. Check your connection. '
           'Push may be unavailable outside Google Play.',
+    TargetPlatform.iOS =>
+      'This copy of MonkeySSH could not be verified. Check your connection. '
+          'If this continues, update MonkeySSH.',
     _ =>
       'This copy of MonkeySSH could not be verified, so push is unavailable.',
   },
@@ -359,8 +436,12 @@ class PushSetupFailureNotice extends StatelessWidget {
     required this.failure,
     required this.onRetry,
     this.title,
+    this.compact = false,
     super.key,
   });
+
+  /// Keep error details aligned with the switch on narrow panes.
+  final bool compact;
 
   /// The setup stage that failed.
   final PushSetupFailure failure;
@@ -374,19 +455,19 @@ class PushSetupFailureNotice extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final icon = Icon(
+      Icons.error_outline,
+      size: 22,
+      color: theme.colorScheme.error,
+      semanticLabel: 'Error',
+    );
     return Row(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        SizedBox(
-          width: 24,
-          child: Icon(
-            Icons.error_outline,
-            size: 22,
-            color: theme.colorScheme.error,
-            semanticLabel: 'Error',
-          ),
-        ),
-        const SizedBox(width: FluttyTheme.spacingMd),
+        if (!compact) ...[
+          SizedBox(width: 24, child: icon),
+          const SizedBox(width: FluttyTheme.spacingMd),
+        ],
         Expanded(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -410,6 +491,214 @@ class PushSetupFailureNotice extends StatelessWidget {
               FilledButton(onPressed: onRetry, child: const Text('Try again')),
             ],
           ),
+        ),
+        if (compact) ...[const SizedBox(width: FluttyTheme.spacingSm), icon],
+      ],
+    );
+  }
+}
+
+/// Explains what can arrive before presenting the saved preferences.
+class _DeliveryStatus extends StatelessWidget {
+  const _DeliveryStatus({required this.state, required this.hosts});
+
+  final PushNotificationState state;
+  final AsyncValue<List<Host>>? hosts;
+
+  @override
+  Widget build(BuildContext context) {
+    final list = hosts?.asData?.value;
+    final selected = (list ?? const <Host>[]).where(
+      (host) => !state.disabledHostIds.contains(host.id),
+    );
+    final failure = state.failure;
+    final (icon, title) = switch (failure) {
+      PushSetupFailure.permissionDenied => (
+        defaultTargetPlatform == TargetPlatform.iOS
+            ? Icons.notifications_off_outlined
+            : Icons.error_outline,
+        defaultTargetPlatform == TargetPlatform.iOS
+            ? 'Blocked by iOS'
+            : 'Notifications blocked',
+      ),
+      _ when failure != null => (
+        Icons.error_outline,
+        state.enabled ? 'Delivery unconfirmed' : 'Setup failed',
+      ),
+      _ when !state.loaded => (
+        Icons.notifications_outlined,
+        'Checking settings…',
+      ),
+      _ when !state.enabled => (
+        Icons.notifications_off_outlined,
+        'Push is off',
+      ),
+      _ when hosts?.hasError ?? false => (
+        Icons.error_outline,
+        'Could not load hosts',
+      ),
+      _ when list == null => (Icons.notifications_outlined, 'Checking hosts…'),
+      _ when list.isEmpty => (Icons.notifications_none, 'No saved hosts'),
+      _ when selected.isEmpty => (
+        Icons.notifications_off_outlined,
+        'No hosts selected',
+      ),
+      _
+          when selected.any(
+            (host) => state.registeredHostIds.contains(host.id),
+          ) =>
+        (Icons.notifications_active_outlined, 'Device registered'),
+      _ => (Icons.notifications_none, 'Waiting for a workspace'),
+    };
+    final theme = Theme.of(context);
+    return Padding(
+      padding: const EdgeInsets.all(FluttyTheme.spacingMd),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Semantics(
+            header: true,
+            liveRegion: true,
+            child: Row(
+              children: [
+                Icon(
+                  icon,
+                  color: failure == null
+                      ? theme.colorScheme.onSurfaceVariant
+                      : theme.colorScheme.error,
+                  semanticLabel: failure != null ? 'Error' : null,
+                ),
+                const SizedBox(width: FluttyTheme.spacingSm),
+                Expanded(
+                  child: Text(
+                    title,
+                    style: theme.textTheme.titleMedium?.copyWith(
+                      fontWeight: FontWeight.w600,
+                      color: theme.colorScheme.onSurface,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          if (failure != null) ...[
+            const SizedBox(height: FluttyTheme.spacingSm),
+            PushSetupFailureText(
+              failure,
+              enabled: state.enabled,
+              style: theme.textTheme.bodyMedium?.copyWith(
+                color: theme.colorScheme.onSurface,
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+/// Shared recovery for push settings and the MonkeyMux host editor.
+class PushSetupFailureText extends ConsumerStatefulWidget {
+  /// Creates a failure message for an opt-in or an existing registration.
+  const PushSetupFailureText(
+    this.failure, {
+    this.enabled = false,
+    this.inHostForm = false,
+    this.style,
+    super.key,
+  });
+
+  /// The failed registration step.
+  final PushSetupFailure failure;
+
+  /// Whether the device is already opted in.
+  final bool enabled;
+
+  /// The host form already has a filled Save button.
+  final bool inHostForm;
+
+  /// Text style of the surrounding settings row.
+  final TextStyle? style;
+
+  @override
+  ConsumerState<PushSetupFailureText> createState() =>
+      _PushSetupFailureTextState();
+}
+
+class _PushSetupFailureTextState extends ConsumerState<PushSetupFailureText> {
+  bool _openFailed = false;
+  bool _checking = false;
+
+  Future<void> _openSettings() async {
+    var opened = false;
+    try {
+      opened = await ref.read(appPermissionServiceProvider).openAppSettings();
+    } on Object {
+      // The system can decline the URL or the platform channel can fail.
+    }
+    if (mounted) setState(() => _openFailed = !opened);
+  }
+
+  Future<void> _check() async {
+    setState(() => _checking = true);
+    try {
+      await ref
+          .read(pushNotificationControllerProvider.notifier)
+          .recheckPermission();
+    } finally {
+      if (mounted) setState(() => _checking = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final failure = widget.failure;
+    if (failure != PushSetupFailure.permissionDenied ||
+        defaultTargetPlatform != TargetPlatform.iOS) {
+      return Text(
+        widget.enabled
+            ? switch (failure) {
+                PushSetupFailure.appCheckFailed =>
+                  'MonkeySSH could not verify this app. Check your connection. '
+                      'Verification will retry automatically.',
+                PushSetupFailure.apnsUnavailable =>
+                  'Apple push registration is unavailable. Check your '
+                      'connection. MonkeySSH will retry automatically.',
+                _ => 'MonkeySSH could not confirm push registration. It will retry automatically.',
+              }
+            : pushSetupFailureMessage(failure),
+        style: widget.style,
+      );
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          _openFailed
+              ? 'Couldn’t open Settings. Go to Settings → Notifications → MonkeySSH and turn on Allow Notifications.'
+              : widget.enabled
+              ? 'Allow notifications for MonkeySSH in Settings to receive alerts.'
+              : 'Allow notifications for MonkeySSH in Settings, then turn on push here.',
+          style: widget.style,
+        ),
+        const SizedBox(height: 12),
+        AdaptiveButtonRow(
+          children: [
+            if (widget.inHostForm)
+              OutlinedButton(
+                onPressed: () => unawaited(_openSettings()),
+                child: const Text('Open Settings'),
+              )
+            else
+              FilledButton(
+                onPressed: () => unawaited(_openSettings()),
+                child: const Text('Open Settings'),
+              ),
+            TextButton(
+              onPressed: _checking ? null : () => unawaited(_check()),
+              child: Text(_checking ? 'Checking…' : 'Check again'),
+            ),
+          ],
         ),
       ],
     );

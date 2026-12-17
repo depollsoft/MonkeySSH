@@ -466,7 +466,7 @@ The helper advertises the `push-v1` capability. Push fields travel in a nested
   Results are `sent`, `not_registered`, `bad_ticket`, `unregistered`,
   `rate_limited`, `capped` or `failed`. `sent` means the relay accepted the
   submission. Receipt on the device remains unconfirmed.
-  Starting with 0.1.321, the helper acknowledges the exact test selector
+  Starting with 0.1.324, the helper acknowledges the exact test selector
   in `push.testTarget` on both `push_registered` and `push_test_result`.
   Write `H(s)` for the first 16 bytes of SHA-256 of the UTF-8 string `s`,
   encoded as lowercase hex. The ticket selector is `ticketHash = H(ticket)`.
@@ -560,9 +560,25 @@ connection's attach client id, and one of three states.
 - **Idle**: neither. Sent once.
 
 A report counts while it is under 45 seconds old and the attach client is still
-attached. A device **attends** window W when it is viewing and W is the active
-window, or when a report in the last 30 seconds saw it viewing W. A device is
-**covered locally** for an alert when its last local report covered every
+attached. A device **attends** the shared active terminal when it shows the
+terminal. From 0.1.323, a device showing a native chat attends only the
+reported bridge and session, independently of the shared terminal. A fresh
+foreground report supersedes previous chat views. A 30-second grace period
+covers the last view after leaving the foreground and recently viewed
+terminals after switching terminals.
+
+While a native chat pauses terminal parsing, the app includes
+`parsingPaused: true` in its `client_visibility` report. The helper retains
+bells and desktop notifications for the window bar when all terminals are
+hidden or an attached client has paused parsing, even if another client is
+watching the shell. Automatic fallback and replay acknowledge a terminal
+only when it is visible. With a helper that lacks `view-acp-window`, the app
+reports idle while showing a chat and declines local terminal alert coverage
+while its parser is paused. This keeps the older helper from treating the
+covered terminal as viewed. The app can still suppress a foreground banner
+for the conversation on screen.
+
+A device is **covered locally** for an alert when its last local report covered every
 category of that alert the device wants (`alerts` for a bell, `notices` for a
 desktop notification), and for a native agent event when that report listed
 the event's bridge. A terminal program's status (OSC 7501) is never covered
@@ -714,11 +730,11 @@ The endpoint is `https://us-central1-monkeyssh.cloudfunctions.net/pushNotify`.
   (`FirebaseMessagingInstallationIdEnabled` in `Info.plist`,
   `firebase_messaging_installation_id_enabled` in `AndroidManifest.xml`), so
   FCM registers the Firebase Installation ID and the token APIs are disabled.
-  `test/app/push_native_config_test.dart` pins these keys.
-- **Opt in:** request notification permission, activate App Check, register
-  with FCM (`register()` reports the FID through `onRegistered`), create the
-  X25519 key pair and the host reference key in secure
-  storage, call `registerPushDevice` with a limited-use App Check token, and
+  `test/app/push_native_config_cases.dart` pins these keys.
+- **Opt in:** request notification permission, enable FCM auto-init, wait
+  for APNs on iOS, register with FCM (`register()` reports the FID through
+  `onRegistered`), create the X25519 key pair and the host reference key in secure
+  storage, activate App Check, call `registerPushDevice` with a limited-use token, and
   store the device id, the ticket and when it was issued. If push is still on
   from a run whose keys the app could not read at start (a keychain error, say),
   hosts may hold tickets for that FID, so the opt-in first deletes the Firebase
@@ -766,9 +782,11 @@ The endpoint is `https://us-central1-monkeyssh.cloudfunctions.net/pushNotify`.
   sealing one expires within 90 days either way. Turning auto-init off and
   deleting the installation are retried separately from later syncs and across
   restarts until each succeeds, serialized with opt-in, and so is the check at
-  every start and resume. A deletion is only scheduled once FCM has registered
-  the app (iOS cannot unregister before its first check-in). A new opt-in
-  cancels a pending auto-init change but finishes a pending deletion before it
+  every start and resume. A failed opt-in only schedules cleanup for a
+  confirmed FCM registration. If native registration succeeds after the iOS
+  timeout, cleanup runs in the same queue and checks for a newer opt-in first.
+  A new opt-in cancels a pending auto-init change but finishes a pending
+  deletion before it
   registers, and fails (to be retried) if the deletion fails again, so the old
   FID never comes back with a new device key.
 - **Per host:** turning a saved host off takes effect for a sync already
@@ -931,6 +949,47 @@ The endpoint is `https://us-central1-monkeyssh.cloudfunctions.net/pushNotify`.
   never raises an existing channel's importance, so the app deletes it and
   creates the new id. A message naming a channel the app has not created shows
   on the manifest default, `agent-attention`.
+
+### Diagnosing iOS registration
+
+An installation can exist before anyone asks for push. The user turns it on
+in Settings → Notifications or in a MonkeyMux host's notification settings.
+Local alerts use the same system permission, so a previous denial can block
+push without another prompt. Opening iOS Settings does not opt the user in.
+After allowing notifications, retry the switch if it was off. For an existing
+opt-in, returning to MonkeySSH checks permission without prompting, even
+during registration backoff. An overdue ticket can renew on this first return.
+Use **Check again** if Settings is open beside MonkeySSH and the app never
+went into the background.
+
+**Blocked by iOS** takes precedence over the switches under **Saved choices**.
+Changing a saved choice does not grant system permission. **Device registered**
+reports device setup, not receipt of a notification. When a host rejects its
+ticket, the app waits for that host to accept a replacement before reporting
+it registered again. The host stays on the cleanup list during this wait.
+
+In a diagnostics-enabled build, look for these `push` events in Settings →
+Diagnostics. Use the stage and status fields only. Never collect tokens, IDs,
+tickets, notification contents or raw errors.
+
+| Event | What to check |
+| --- | --- |
+| `permission_result`, `opt_in_failed` | OS decision and the step that stopped setup. A build without Firebase initialization hides the switch. Check `firebase_initialization_failed` if it is missing. |
+| `installation_failed` | `permission_check` reads current authorization. `apns` means the Apple token was unavailable. FlutterFire requests APNs when auto-init turns on and once per launch while enabled. If the token is missing the app reissues the request once after five seconds of polling and stops after ten seconds of polling. |
+| `installation_failed` at `fcm_register` or `fcm_callback` | The native call and its FID event must both finish within 30 seconds. A cached FID alone cannot establish APNs readiness. |
+| `app_check_failed` | Distinguish provider activation from limited-use attestation. Debug uses the debug provider. Distribution uses App Attest with DeviceCheck fallback on unsupported devices. |
+| `callable_failed` | Check transport, HTTP rejection (including App Check rejection), or a malformed success response. |
+| `fcm_check_failed`, `ticket_refresh_failed`, `ticket_refreshed` | A failed check of a current ticket retries on foreground syncs. Checks and ticket renewals back off independently from one minute to one hour. Failed renewals keep the keys. After permission denial the app checks again when it returns to the foreground. |
+| `opt_in`, `host_register` | Device setup succeeded. Check that the intended MonkeyMux session attached, the event kind is enabled and presence allows a push. |
+
+For a release check, compare the signed app's bundle ID, team, Firebase plist,
+production `aps-environment` and production App Attest entitlement for each
+flavor. Private IPAs can be re-signed with profile entitlements. Verify on a
+physical device with a fresh opt-in, a return after revoking and restoring
+permission, a restart, and an alert while the app is closed. Simulator tests
+and accepted sends cannot verify APNs credentials, attestation on a particular
+device, notification display or user uptake. Installation, registration and
+send totals include repeats and measure different operations.
 
 ### iOS notification service extension
 

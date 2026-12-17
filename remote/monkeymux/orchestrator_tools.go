@@ -207,10 +207,7 @@ func (c *orchestratorClient) resolveTargetSession(requested string) (sessionName
 
 func (c *orchestratorClient) ensureHomeSessionOrchestratorEnabled(ctx context.Context) error {
 	if c.defaultSocket == "" && c.defaultSession == "" {
-		if !isOrchestratorMcpEnabledForSocket("", osEnvironSlice()) {
-			return errors.New(orchestratorMcpDisabledErrMsg)
-		}
-		return nil
+		return orchestratorAccessForSocket("", osEnvironSlice())
 	}
 	_, socket, err := c.resolveTargetSession("")
 	if err != nil {
@@ -219,8 +216,8 @@ func (c *orchestratorClient) ensureHomeSessionOrchestratorEnabled(ctx context.Co
 	if socket == "" {
 		return errors.New("MonkeyMux home workspace socket is unavailable")
 	}
-	if !isOrchestratorMcpEnabledForSocket(socket, osEnvironSlice()) {
-		return errors.New(orchestratorMcpDisabledErrMsg)
+	if err := orchestratorAccessForSocket(socket, osEnvironSlice()); err != nil {
+		return err
 	}
 	if _, err := c.controlRoundTripSocket(ctx, socket, c.defaultSession, controlMessage{
 		Type: "orchestrator_status",

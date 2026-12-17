@@ -5,6 +5,7 @@ import 'dart:ui' show DisplayFeature, DisplayFeatureState, DisplayFeatureType;
 
 import 'package:drift/native.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -43,6 +44,7 @@ import 'package:monkeyssh/domain/services/tmux_service.dart';
 import 'package:monkeyssh/domain/services/transfer_intent_service.dart';
 import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
 import 'package:monkeyssh/presentation/providers/host_row_providers.dart';
+import 'package:monkeyssh/presentation/providers/hidden_agent_tools_provider.dart';
 import 'package:monkeyssh/presentation/screens/home_screen.dart';
 import 'package:monkeyssh/presentation/screens/snippet_edit_screen.dart';
 import 'package:monkeyssh/presentation/widgets/acp_native_badge.dart';
@@ -65,6 +67,13 @@ import '../support/fake_agent_worktree.dart';
 import '../support/settings_import_test_helpers.dart'
     show FakeAuthService, MockAuthStateNotifier;
 import '../helpers/tooltip_finder.dart';
+
+MockMonkeyMuxService _homeMonkeyMuxService() {
+  final service = MockMonkeyMuxService();
+  when(() => service.watchWindowStatusChanges(any(), any()))
+      .thenAnswer((_) => _idleWindowChanges());
+  return service;
+}
 
 Stream<TmuxWindowChangeEvent> _idleWindowChanges() {
   // Keep cancellation futures in the widget test's fake-async zone. Empty
@@ -449,6 +458,7 @@ const _proMonetizationState = MonetizationState(
 void main() {
   setUpAll(() {
     registerFallbackValue(<int>[]);
+    registerFallbackValue(MockSshSession());
     registerFallbackValue(MonetizationFeature.agentLaunchPresets);
   });
 
@@ -690,6 +700,112 @@ void main() {
         ..physicalSize = size
         ..devicePixelRatio = 1;
       addTearDown(tester.view.reset);
+    }
+
+    for (final width in [300.0, 320.0, 360.0, 390.0, 420.0]) {
+      testWidgets(
+        'narrow Home at $width keeps Connections on one accessible line',
+        (tester) async {
+          final db = AppDatabase.forTesting(NativeDatabase.memory());
+          addTearDown(db.close);
+          final size = Size(width, 740);
+          useViewSize(tester, size);
+          // Ahem makes every glyph a full em wide, including the panel headings.
+          await tester.runAsync(() async {
+            for (final (name, file) in const [
+              ('JetBrains Mono', 'JetBrainsMono'),
+              ('Inter', 'Inter'),
+            ]) {
+              final loader = FontLoader(name)
+                ..addFont(rootBundle.load('assets/fonts/$file.ttf'));
+              await loader.load();
+            }
+          });
+          await tester.pumpWidget(
+            buildMobileHomeScreen(
+              db: db,
+              size: size,
+              child: MaterialApp(
+                theme: FluttyTheme.dark,
+                home: const HomeScreen(),
+              ),
+              mediaQueryData: const MediaQueryData(
+                textScaler: TextScaler.linear(1.45),
+              ),
+              overrides: [
+                activeSessionsProvider.overrideWith(
+                  _TestActiveSessionsNotifier.new,
+                ),
+                allHostsProvider.overrideWith(
+                  (ref) => Stream.value([
+                    _buildHost(id: 1, label: 'Alpha', sortOrder: 0),
+                  ]),
+                ),
+              ],
+            ),
+          );
+          await tester.pump();
+
+          final add = findTooltip('Add Host');
+          final button = find.ancestor(
+            of: add,
+            matching: find.byType(IconButton),
+          );
+          expect(tester.getSize(button).shortestSide, greaterThanOrEqualTo(44));
+          final plus = tester.widget<Icon>(
+            find.descendant(of: add, matching: find.byIcon(Icons.add)),
+          );
+          expect(
+            contrastRatio(plus.color!, FluttyTheme.dark.colorScheme.primary),
+            greaterThanOrEqualTo(3),
+          );
+          if (width == 320) {
+            expect(
+              tester.getTopLeft(find.text('Alpha.example.com:22')).dy,
+              greaterThan(tester.getTopLeft(find.text('root@')).dy),
+            );
+            expect(
+              tester.getSemantics(find.text('root@')).label,
+              contains('root@Alpha.example.com:22'),
+            );
+          }
+
+          final bar = find.byType(NavigationBar);
+          final label = find.descendant(
+            of: bar,
+            matching: find.text('Connections'),
+          );
+          final target = findTooltip('Connections');
+          void checkLabel() {
+            final paragraph = tester.renderObject<RenderParagraph>(label);
+            expect(paragraph.maxLines, 1);
+            final rect = tester.getRect(label);
+            final bounds = tester.getRect(bar);
+            expect(rect.top, greaterThanOrEqualTo(bounds.top));
+            expect(rect.bottom, lessThanOrEqualTo(bounds.bottom));
+            expect(rect.left, greaterThanOrEqualTo(bounds.left));
+            expect(rect.right, lessThanOrEqualTo(bounds.right));
+            expect(paragraph.didExceedMaxLines, width == 300);
+            expect(paragraph.overflow, TextOverflow.ellipsis);
+            expect(paragraph.textScaler.scale(12), greaterThanOrEqualTo(12));
+            if (width >= 360) {
+              expect(paragraph.textScaler.scale(12), greaterThan(12));
+            }
+            expect(tester.getSemantics(label).label, contains('Connections'));
+            expect(
+              tester.getSize(target).shortestSide,
+              greaterThanOrEqualTo(48),
+            );
+          }
+
+          checkLabel();
+          await tester.tap(target);
+          await tester.pumpAndSettle();
+          expect(tester.widget<NavigationBar>(bar).selectedIndex, 1);
+          checkLabel();
+          expect(tester.takeException(), isNull);
+        },
+      );
     }
 
     for (final (size, scale) in [
@@ -2462,7 +2578,7 @@ void main() {
       final db = AppDatabase.forTesting(NativeDatabase.memory());
       addTearDown(db.close);
       final tmux = MockTmuxService();
-      final monkeyMux = MockMonkeyMuxService();
+      final monkeyMux = _homeMonkeyMuxService();
       final session = _badgeSession()
         ..remoteMuxBackend = backend
         ..remoteMuxSessionName = 'work';
@@ -2536,7 +2652,7 @@ void main() {
         final settings = _CountingSettingsService(db);
         final presets = AgentLaunchPresetService(settings);
         final tmux = MockTmuxService();
-        final monkeyMux = MockMonkeyMuxService();
+        final monkeyMux = _homeMonkeyMuxService();
         final session = _badgeSession();
         final sessions = _MutableActiveSessionsNotifier(
           initialConnections: [
@@ -2762,6 +2878,84 @@ void main() {
     );
   }
 
+  testWidgets('attention count keeps a gap before the workspace chevron', (
+    tester,
+  ) async {
+    final db = AppDatabase.forTesting(NativeDatabase.memory());
+    addTearDown(db.close);
+    final session = _badgeSession()
+      ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+      ..remoteMuxSessionName = 'workspace';
+    final sessions = _MutableActiveSessionsNotifier(
+      initialConnections: [
+        _buildActiveConnection(
+          connectionId: 7,
+          hostId: 1,
+          remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+          remoteMuxSessionName: 'workspace',
+        ),
+      ],
+      initialSessions: [session],
+    );
+    final mux = _homeMonkeyMuxService();
+    when(() => mux.watchWindowChanges(session, 'workspace'))
+        .thenAnswer((_) => _idleWindowChanges());
+    when(() => mux.listWindows(session, 'workspace')).thenAnswer(
+      (_) async => const [
+        TmuxWindow(id: '@1', index: 0, name: 'shell', isActive: true),
+        TmuxWindow(
+          id: '@2',
+          index: 1,
+          name: 'build',
+          isActive: false,
+          flags: '!',
+        ),
+      ],
+    );
+    final manager = FakeAcpSessionManager();
+    addTearDown(manager.dispose);
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(480, 800);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(
+      buildMobileHomeScreen(
+        db: db,
+        initialTab: HomeScreenTab.connections,
+        overrides: [
+          activeSessionsProvider.overrideWith(() => sessions),
+          allHostsProvider.overrideWith(
+            (ref) =>
+                Stream.value([_buildHost(id: 1, label: 'Alpha', sortOrder: 0)]),
+          ),
+          monetizationServiceProvider.overrideWithValue(
+            createMockMonetizationService(),
+          ),
+          monetizationStateProvider.overrideWith(
+            (ref) => Stream.value(freeMonetizationState),
+          ),
+          monkeyMuxServiceProvider.overrideWithValue(mux),
+          acpSessionManagerProvider.overrideWithValue(manager),
+        ],
+      ),
+    );
+    await tester.pumpAndSettle();
+    final count = find.byKey(const ValueKey('connection-attention-count'));
+    final row = find.ancestor(of: count, matching: find.byType(Row)).first;
+    // A sole workspace starts expanded in Quiet Terminal.
+    final chevron = find.descendant(
+      of: row,
+      matching: find.byIcon(Icons.expand_less),
+    );
+    double gap() =>
+        tester.getTopLeft(chevron).dx - tester.getTopRight(count).dx;
+    expect(gap(), greaterThanOrEqualTo(4));
+    tester.view.physicalSize = const Size(320, 700);
+    await tester.pumpAndSettle();
+    expect(gap(), greaterThanOrEqualTo(4));
+    expect(tester.takeException(), isNull);
+  });
+
   for (final backend in [RemoteMuxBackend.tmux, RemoteMuxBackend.monkeyMux]) {
     testWidgets(
       '${backend.name} badge switches and closes using the stable window ID',
@@ -2769,7 +2963,7 @@ void main() {
         final db = AppDatabase.forTesting(NativeDatabase.memory());
         addTearDown(db.close);
         final tmuxService = MockTmuxService();
-        final monkeyMuxService = MockMonkeyMuxService();
+        final monkeyMuxService = _homeMonkeyMuxService();
         final acpManager = FakeAcpSessionManager();
         addTearDown(acpManager.dispose);
         const sessionName = 'work';
@@ -2855,6 +3049,10 @@ void main() {
         await tester.tap(find.text('Connections').first);
         await tester.pump();
         await tester.pumpAndSettle();
+        expect(
+          find.text('Set up agent chat'),
+          backend == RemoteMuxBackend.monkeyMux ? findsOneWidget : findsNothing,
+        );
         // A sole connection exposes the switcher on arrival. Users can
         // still collapse and reopen it without changing the active window.
         expect(find.text('target'), findsOneWidget);
@@ -2904,7 +3102,7 @@ void main() {
       final db = AppDatabase.forTesting(NativeDatabase.memory());
       addTearDown(db.close);
       final tmuxService = MockTmuxService();
-      final monkeyMuxService = MockMonkeyMuxService();
+      final monkeyMuxService = _homeMonkeyMuxService();
       final acpManager = FakeAcpSessionManager();
       addTearDown(acpManager.dispose);
       const sessionName = 'work';
@@ -3148,7 +3346,7 @@ void main() {
       final db = AppDatabase.forTesting(NativeDatabase.memory());
       addTearDown(db.close);
       final tmuxService = MockTmuxService();
-      final monkeyMuxService = MockMonkeyMuxService();
+      final monkeyMuxService = _homeMonkeyMuxService();
 
       final acpManager = FakeAcpSessionManager(
         sessions: [
@@ -3260,7 +3458,7 @@ void main() {
       final db = AppDatabase.forTesting(NativeDatabase.memory());
       addTearDown(db.close);
       final tmuxService = MockTmuxService();
-      final monkeyMuxService = MockMonkeyMuxService();
+      final monkeyMuxService = _homeMonkeyMuxService();
       final acpManager = FakeAcpSessionManager();
       addTearDown(acpManager.dispose);
 
@@ -4055,7 +4253,7 @@ void main() {
       addTearDown(db.close);
       final settingsService = SettingsService(db);
       final tmuxService = MockTmuxService();
-      final monkeyMuxService = MockMonkeyMuxService();
+      final monkeyMuxService = _homeMonkeyMuxService();
       final discoveryService = MockAgentSessionDiscoveryService();
       final monetizationService = MockMonetizationService();
 
@@ -4162,6 +4360,19 @@ void main() {
         find.descendant(of: piProviderRow, matching: find.text('ready')),
         findsOneWidget,
       );
+
+      final container = ProviderScope.containerOf(
+        tester.element(piProviderRow),
+      );
+      final visibility = container.read(
+        hiddenAgentToolsProvider(host.id).notifier,
+      );
+      await visibility.setHidden(AgentLaunchTool.pi, hidden: true);
+      await tester.pumpAndSettle();
+      expect(piProviderRow, findsNothing);
+      expect(find.text('work · 1 window'), findsOneWidget);
+      await visibility.setHidden(AgentLaunchTool.pi, hidden: false);
+      await tester.pumpAndSettle();
 
       await tester.tap(piProviderRow);
       await tester.pumpAndSettle();

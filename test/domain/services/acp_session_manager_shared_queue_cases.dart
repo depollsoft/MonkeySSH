@@ -613,6 +613,82 @@ void registerDomainServicesAcpSessionManagerSharedQueueTests() {
       waiting.second.ignore();
     });
 
+    for (final (confirmed, committed) in [
+      (false, false),
+      (true, false),
+      (true, true),
+    ]) {
+      test(
+        'Continue defers an unanswered add (verified=$confirmed, committed=$committed)',
+        () async {
+          final key = await start();
+          await anotherDevicesTurn(key);
+          manager.prompt(key, const [AcpTextContent('waiting')]).ignore();
+          await _pump();
+          final add = ops(key).single;
+          expect(add['op'], 'add');
+          await manager.detachSession(
+            key,
+            reason: AcpDetachReason.connectionLost,
+          );
+          final checking = Completer<void>();
+          final result = Completer<bool>();
+          addTearDown(() {
+            if (!result.isCompleted) result.complete(false);
+          });
+          AcpResumeDecision? finish;
+          final reconnecting = manager.reconnectSession(
+            onResumeReady: (decision) => finish = decision,
+            hostId: key.hostId,
+            providerId: key.providerId,
+            bridgeId: key.bridgeId,
+            acpSessionId: key.acpSessionId,
+            cwd: '/repo',
+            knownRemoteBridge: MonkeyMuxAcpBridgeMetadata(
+              id: key.bridgeId,
+              provider: 'Copilot CLI',
+              providerId: key.providerId,
+              sessionId: key.acpSessionId,
+              commandHash: 'hash',
+              state: MonkeyMuxAcpProviderState.running,
+              clientCount: 1,
+              pendingRequestCount: 0,
+              inFlightTurnCount: 0,
+              lastActivity: DateTime(2026),
+              startedAt: DateTime(2026),
+              nextSequence: 1,
+            ),
+            verifyResume: () {
+              checking.complete();
+              return result.future;
+            },
+          );
+          await checking.future.timeout(const Duration(seconds: 5));
+          transportIs(key, MonkeyMuxAcpTransportStatus.connected);
+          await _pump();
+          expect(ops(key), [add]);
+          result.complete(confirmed);
+          await reconnecting;
+          await _pump();
+          expect(ops(key), [add]);
+          if (confirmed) {
+            // Theme restoration can still be pending when the bridge is ready.
+            expect(stateOf(key).status, AcpConnectionStatus.ready);
+            transportIs(key, MonkeyMuxAcpTransportStatus.reconnecting);
+            await _pump();
+            transportIs(key, MonkeyMuxAcpTransportStatus.connected);
+            await _pump();
+            expect(ops(key), [add]);
+            await finish!(committed: committed);
+            await _pump();
+          }
+          expect(stateOf(key).attached, committed);
+          expect(ops(key), [add, if (committed) add]);
+          expect(promptTexts, isEmpty);
+        },
+      );
+    }
+
     test('a prompt still open in the composer when the connection comes '
         'back is held again, once', () async {
       final key = await start();

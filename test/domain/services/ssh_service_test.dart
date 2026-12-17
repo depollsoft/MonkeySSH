@@ -3552,10 +3552,12 @@ if(-not \$watcher.HasExited){& taskkill.exe /PID \$watcher.Id /T /F *> \$null}
           command: 'monkeymux attach work',
         );
         final emittedShellDone = session.shellDoneStream.first;
+        expect(session.resumableShell?.channel, same(shell));
 
         shellDone.complete();
 
         await emittedShellDone;
+        expect(session.resumableShell, isNull);
         verify(
           () => client.execute(
             _expectedMarkedCommand(session, 'monkeymux attach work'),
@@ -4539,6 +4541,48 @@ if(-not \$watcher.HasExited){& taskkill.exe /PID \$watcher.Id /T /F *> \$null}
       );
     });
 
+    test('clipboard suspension drops reads across a window handoff', () async {
+      final opened = await openShell();
+      final platform = _FakeKittyClipboardPlatform()
+        ..stored['text/plain'] = utf8.encode('before');
+      final kittyRead = Completer<Uint8List?>();
+      platform.pendingRead = kittyRead.future;
+      final oscRead = Completer<Map<String, String>>();
+      final calls = <String>[];
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            ..setMockMethodCallHandler(SystemChannels.platform, (call) async {
+              calls.add(call.method);
+              return call.method == 'Clipboard.getData' ? oscRead.future : null;
+            });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+      );
+      final read = ['type=read:id=r', base64Encode(utf8.encode('text/plain'))];
+      opened.session
+        ..kittyClipboard.platform = platform
+        ..clipboardSharingEnabled = true
+        ..localClipboardReadEnabled = true
+        ..debugHandlePrivateOsc('52', const ['c', '?'])
+        ..debugHandlePrivateOsc('5522', read);
+      await pumpEventQueue();
+      expect(platform.pendingRead, isNull);
+      expect(calls, ['Clipboard.getData']);
+
+      opened.session
+        ..clipboardAccessSuspended = true
+        ..debugHandlePrivateOsc('52', const ['c', '?'])
+        ..debugHandlePrivateOsc('52', const ['c', ''])
+        ..debugHandlePrivateOsc('5522', read)
+        ..clipboardAccessSuspended = false;
+      oscRead.complete({'text': 'before'});
+      kittyRead.complete(utf8.encode('before'));
+      await opened.session.kittyClipboard.idle;
+      await pumpEventQueue();
+      expect(calls, ['Clipboard.getData']);
+      expect(opened.shellWrites, isEmpty);
+    });
+
     test(
       'answers kitty clipboard requests under the OSC 52 settings',
       () async {
@@ -4721,6 +4765,71 @@ if(-not \$watcher.HasExited){& taskkill.exe /PID \$watcher.Id /T /F *> \$null}
         expect(firstLineText(terminal), 'visible after restore');
       },
     );
+
+    test(
+      'a chat can leave a split terminal query for another device',
+      () async {
+        final shell = await openShell();
+        final session = shell.session
+          ..debugTerminalOutputFlushInterval = const Duration(minutes: 5);
+        shell.stdout.add(Uint8List.fromList(utf8.encode('\x1b[1')));
+        await pumpEventQueue();
+        session
+          ..debugFlushPendingTerminalOutput()
+          ..setTerminalParsingPaused(paused: true);
+        // Only the other terminal sees the rest of the query. No bytes
+        // arrive here during the pause or before the replay is available.
+        final needsReplay = session.setTerminalParsingPaused(paused: false);
+        shell.stdout.add(Uint8List.fromList(utf8.encode('abc')));
+        await pumpEventQueue();
+        session.debugFlushPendingTerminalOutput();
+        expect(firstLineText(session.terminal!), 'abc');
+        expect(needsReplay, isTrue);
+      },
+    );
+
+    for (final phase in ['queued', 'synchronized', 'in flight']) {
+      test(
+        'opening chat answers one $phase window query without painting',
+        () async {
+          final shell = await openShell();
+          final session = shell.session
+            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+            ..updateTerminalWindowMetrics(
+              columns: 80,
+              rows: 24,
+              pixelWidth: 800,
+              pixelHeight: 480,
+            )
+            ..debugTerminalOutputFlushInterval = const Duration(minutes: 5);
+          Future<void> receive(String data) async {
+            shell.stdout.add(Uint8List.fromList(utf8.encode(data)));
+            await pumpEventQueue();
+          }
+
+          if (phase == 'queued') {
+            await receive('hidden\x1b[14t');
+          } else if (phase == 'synchronized') {
+            await receive('\x1b[?2026hhidden\x1b[14t');
+            session.debugFlushPendingTerminalOutput();
+          }
+          session.setTerminalParsingPaused(paused: true);
+          if (phase == 'in flight') {
+            await receive('hidden\x1b[1');
+            session.debugFlushPendingTerminalOutput();
+            await receive('4t');
+          }
+          session.debugFlushPendingTerminalOutput();
+          expect(firstLineText(session.terminal!), isEmpty);
+          expect(shell.shellWrites.map(utf8.decode), ['\x1b[4;480;800t']);
+          expect(session.setTerminalParsingPaused(paused: false), isTrue);
+          await receive('abc');
+          session.debugFlushPendingTerminalOutput();
+          expect(firstLineText(session.terminal!), 'abc');
+          expect(shell.shellWrites, hasLength(1));
+        },
+      );
+    }
 
     test('resuming reports output only when some was dropped', () async {
       final shell = await openShell();
