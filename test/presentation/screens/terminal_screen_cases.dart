@@ -2168,6 +2168,7 @@ void registerTerminalScreenTests({required int partIndex}) {
     Future<void> pumpScreen(
       WidgetTester tester, {
       AcpSessionKey? initialNativeAcpSessionKey,
+      bool initiallyShowShell = false,
       String? initialNativeAcpBridgeId,
       String? initialNativeAcpSessionRef,
       String? initialTmuxSessionName,
@@ -2249,6 +2250,7 @@ void registerTerminalScreenTests({required int partIndex}) {
                         ? null
                         : session.connectionId,
                     initialNativeAcpSessionKey: initialNativeAcpSessionKey,
+                    initiallyShowShell: initiallyShowShell,
                     initialNativeAcpBridgeId: initialNativeAcpBridgeId,
                     initialNativeAcpSessionRef: initialNativeAcpSessionRef,
                     initialTmuxSessionName: initialTmuxSessionName,
@@ -14830,6 +14832,47 @@ void registerTerminalScreenTests({required int partIndex}) {
           expect(chatAfterRefresh.bridgeId, failedKey.bridgeId);
         },
       );
+
+      testWidgets('inbox shell target overrides remembered windowless chat', (
+        tester,
+      ) async {
+        host = _buildHost(id: host.id);
+        final key = fakeAcpKey(hostId: host.id);
+        session
+          ..getOrCreateTerminal()
+          ..activeNativeAcpSessionKey = key
+          ..debugHandlePrivateOsc('7501', const [
+            'state=blocked:kind=question',
+          ]);
+        final manager = FakeAcpSessionManager(
+          sessions: [fakeAcpSession(key: key)],
+        );
+        addTearDown(manager.dispose);
+        final tmux = _MockTmuxService();
+        final mux = _MockMonkeyMuxService();
+        when(
+          () => tmux.foregroundSessionNameOrThrow(
+            session,
+            extraFlags: any(named: 'extraFlags'),
+          ),
+        ).thenAnswer((_) async => null);
+        when(
+          () => mux.foregroundSessionNameOrThrow(
+            session,
+            extraFlags: any(named: 'extraFlags'),
+          ),
+        ).thenAnswer((_) async => null);
+        await pumpScreen(
+          tester,
+          initiallyShowShell: true,
+          tmuxService: tmux,
+          monkeyMuxService: mux,
+          acpSessionManager: manager,
+        );
+        await _settle(tester);
+        expect(find.byType(AgentChatScreen), findsNothing);
+        expect(session.activeNativeAcpSessionKey, isNull);
+      });
 
       testWidgets(
         'windowless initial native ACP target opens embedded without pausing '

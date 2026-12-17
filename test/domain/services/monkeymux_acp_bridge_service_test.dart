@@ -2477,7 +2477,11 @@ touch "$HOME/installed"
                 'version': 1,
                 'type': 'list',
                 'bridges': [
-                  bridge('a' * 32, {'pendingPermissionCount': 1}),
+                  bridge('a' * 32, {
+                    'pendingPermissionCount': 1,
+                    'permissionSessionRef': 'f' * 64,
+                    'inputSessionRef': 'invalid',
+                  }),
                   bridge('b' * 32, {'permissionRequestCount': 3}),
                   bridge('c' * 32, const {}),
                   bridge('d' * 32, {
@@ -2493,6 +2497,8 @@ touch "$HOME/installed"
         });
     final bridges = await _bridgeService().list(_sshSession(client));
 
+    expect(bridges.first.permissionSessionRef, 'f' * 64);
+    expect(bridges.first.inputSessionRef, isNull);
     expect(
       [
         for (final bridge in bridges)

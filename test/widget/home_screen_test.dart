@@ -66,6 +66,13 @@ import '../support/settings_import_test_helpers.dart'
     show FakeAuthService, MockAuthStateNotifier;
 import '../helpers/tooltip_finder.dart';
 
+MockMonkeyMuxService _homeMonkeyMuxService() {
+  final service = MockMonkeyMuxService();
+  when(() => service.watchWindowStatusChanges(any(), any()))
+      .thenAnswer((_) => _idleWindowChanges());
+  return service;
+}
+
 Stream<TmuxWindowChangeEvent> _idleWindowChanges() {
   // Keep cancellation futures in the widget test's fake-async zone. Empty
   // streams and broadcast controllers can return a cached root-zone future.
@@ -449,6 +456,7 @@ const _proMonetizationState = MonetizationState(
 void main() {
   setUpAll(() {
     registerFallbackValue(<int>[]);
+    registerFallbackValue(MockSshSession());
     registerFallbackValue(MonetizationFeature.agentLaunchPresets);
   });
 
@@ -2462,7 +2470,7 @@ void main() {
       final db = AppDatabase.forTesting(NativeDatabase.memory());
       addTearDown(db.close);
       final tmux = MockTmuxService();
-      final monkeyMux = MockMonkeyMuxService();
+      final monkeyMux = _homeMonkeyMuxService();
       final session = _badgeSession()
         ..remoteMuxBackend = backend
         ..remoteMuxSessionName = 'work';
@@ -2536,7 +2544,7 @@ void main() {
         final settings = _CountingSettingsService(db);
         final presets = AgentLaunchPresetService(settings);
         final tmux = MockTmuxService();
-        final monkeyMux = MockMonkeyMuxService();
+        final monkeyMux = _homeMonkeyMuxService();
         final session = _badgeSession();
         final sessions = _MutableActiveSessionsNotifier(
           initialConnections: [
@@ -2769,7 +2777,7 @@ void main() {
         final db = AppDatabase.forTesting(NativeDatabase.memory());
         addTearDown(db.close);
         final tmuxService = MockTmuxService();
-        final monkeyMuxService = MockMonkeyMuxService();
+        final monkeyMuxService = _homeMonkeyMuxService();
         final acpManager = FakeAcpSessionManager();
         addTearDown(acpManager.dispose);
         const sessionName = 'work';
@@ -2904,7 +2912,7 @@ void main() {
       final db = AppDatabase.forTesting(NativeDatabase.memory());
       addTearDown(db.close);
       final tmuxService = MockTmuxService();
-      final monkeyMuxService = MockMonkeyMuxService();
+      final monkeyMuxService = _homeMonkeyMuxService();
       final acpManager = FakeAcpSessionManager();
       addTearDown(acpManager.dispose);
       const sessionName = 'work';
@@ -3148,7 +3156,7 @@ void main() {
       final db = AppDatabase.forTesting(NativeDatabase.memory());
       addTearDown(db.close);
       final tmuxService = MockTmuxService();
-      final monkeyMuxService = MockMonkeyMuxService();
+      final monkeyMuxService = _homeMonkeyMuxService();
 
       final acpManager = FakeAcpSessionManager(
         sessions: [
@@ -3260,7 +3268,7 @@ void main() {
       final db = AppDatabase.forTesting(NativeDatabase.memory());
       addTearDown(db.close);
       final tmuxService = MockTmuxService();
-      final monkeyMuxService = MockMonkeyMuxService();
+      final monkeyMuxService = _homeMonkeyMuxService();
       final acpManager = FakeAcpSessionManager();
       addTearDown(acpManager.dispose);
 
@@ -4055,7 +4063,7 @@ void main() {
       addTearDown(db.close);
       final settingsService = SettingsService(db);
       final tmuxService = MockTmuxService();
-      final monkeyMuxService = MockMonkeyMuxService();
+      final monkeyMuxService = _homeMonkeyMuxService();
       final discoveryService = MockAgentSessionDiscoveryService();
       final monetizationService = MockMonetizationService();
 
