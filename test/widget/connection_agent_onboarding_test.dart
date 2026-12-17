@@ -759,6 +759,40 @@ void main() {
     },
   );
 
+  Future<void> resumeApp(WidgetTester tester) async {
+    for (final state in [
+      AppLifecycleState.inactive,
+      AppLifecycleState.hidden,
+      AppLifecycleState.paused,
+      AppLifecycleState.hidden,
+      AppLifecycleState.inactive,
+      AppLifecycleState.resumed,
+    ]) {
+      tester.binding.handleAppLifecycleStateChanged(state);
+    }
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets('resume during a slow dismissal cannot offer alerts again', (
+    tester,
+  ) async {
+    final slow = _SlowSettings(db);
+    settings = slow;
+    show(_working);
+    await pump(tester, secondHost: true);
+    expect(alerts, findsNWidgets(2));
+    await tester.tap(findTooltip('Hide background alert suggestion').first);
+    await tester.pumpAndSettle();
+    expect(alerts, findsNothing);
+    await resumeApp(tester);
+    final visibleDuringSave = alerts.evaluate().length;
+    slow.save.complete();
+    await tester.pumpAndSettle();
+    expect(visibleDuringSave, 0);
+    expect(alerts, findsNothing);
+    expect(push.calls, 0);
+  });
+
   testWidgets(
     'previous local denial hides the offer and resume rechecks without prompting',
     (tester) async {
@@ -768,17 +802,7 @@ void main() {
       expect(alerts, findsNothing);
       expect(permissionCalls.single.method, 'canOfferNotifications');
       allowNotifications = true;
-      for (final state in [
-        AppLifecycleState.inactive,
-        AppLifecycleState.hidden,
-        AppLifecycleState.paused,
-        AppLifecycleState.hidden,
-        AppLifecycleState.inactive,
-        AppLifecycleState.resumed,
-      ]) {
-        tester.binding.handleAppLifecycleStateChanged(state);
-      }
-      await tester.pumpAndSettle();
+      await resumeApp(tester);
       expect(alerts, findsOneWidget);
       expect(
         permissionCalls.map((call) => call.method),

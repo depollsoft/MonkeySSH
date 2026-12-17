@@ -195,11 +195,16 @@ final _offerAlertsProvider =
     AsyncNotifierProvider.autoDispose<_AlertOffer, bool>(_AlertOffer.new);
 
 class _AlertOffer extends AsyncNotifier<bool> {
+  // A resume or a push-state change can rebuild this notifier before the
+  // device setting is saved. Keep the dismissal for this notifier's lifetime.
+  bool _dismissed = false;
+
   @override
   Future<bool> build() async {
     ref.watch(settingsGenerationProvider);
     final push = ref.watch(pushNotificationControllerProvider);
-    if (!push.available ||
+    if (_dismissed ||
+        !push.available ||
         !push.loaded ||
         push.busy ||
         push.enabled ||
@@ -218,10 +223,13 @@ class _AlertOffer extends AsyncNotifier<bool> {
     // while the user visits system settings.
     final lifecycle = AppLifecycleListener(onResume: ref.invalidateSelf);
     ref.onDispose(lifecycle.dispose);
-    return permissions.canOfferNotifications();
+    final eligible = await permissions.canOfferNotifications();
+    return eligible && !_dismissed && ref.mounted;
   }
 
   Future<void> dismiss() async {
+    if (_dismissed) return;
+    _dismissed = true;
     final settings = ref.read(settingsServiceProvider);
     // Keep the choice across a gap with no active turns until the next
     // subscriber can safely read it from disk.
