@@ -290,6 +290,18 @@ class AgentRuntimeInfo {
   bool get hasUpdate => status == AgentRuntimeStatus.updateAvailable;
 }
 
+/// Updates advertised on this host. Until visibility loads, do not offer a
+/// batch that could include a hidden CLI or its adapter.
+Iterable<AgentRuntimeInfo> visibleAgentUpdates(
+  Iterable<AgentRuntimeInfo> runtimes,
+  Set<AgentLaunchTool>? hiddenTools,
+) => hiddenTools == null
+    ? const []
+    : runtimes.where(
+        (runtime) =>
+            runtime.hasUpdate && !hiddenTools.contains(runtime.definition.tool),
+      );
+
 /// Result of an install or update command.
 class AgentRuntimeActionResult {
   /// Creates an action result.

@@ -21,6 +21,7 @@ import 'package:monkeyssh/domain/services/agent_launch_preset_service.dart';
 import 'package:monkeyssh/domain/services/agent_session_discovery_service.dart';
 import 'package:monkeyssh/domain/services/host_agent_features_service.dart';
 import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
+import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
 import 'package:monkeyssh/presentation/screens/agent_chat_screen.dart';
@@ -31,6 +32,7 @@ import 'package:monkeyssh/presentation/widgets/ai_session_picker.dart';
 import '../helpers/mocks.dart';
 import '../helpers/test_fixtures.dart';
 import '../support/fake_acp_session_manager.dart';
+import '../support/memory_settings_service.dart';
 
 const _openBadge = ValueKey('acp-session-open-badge');
 
@@ -104,6 +106,7 @@ Future<void> _openNewSessionSheet(
     ProviderScope(
       overrides: [
         acpSessionManagerProvider.overrideWithValue(manager),
+        settingsServiceProvider.overrideWithValue(MemorySettingsService()),
         activeSessionsProvider.overrideWith(_ConnectedSessions.new),
         sshServiceProvider.overrideWithValue(ssh),
         agentLaunchPresetServiceProvider.overrideWithValue(presets),
