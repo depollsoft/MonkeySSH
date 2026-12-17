@@ -70,7 +70,7 @@ class NearbySyncSettings extends ConsumerWidget {
                   leading: const Icon(Icons.difference_outlined),
                   title: const Text('Review conflicting edits'),
                   subtitle: const Text(
-                    'Both devices changed the same item. Choose a version to continue.',
+                    'Choose how to combine the changes on your devices.',
                   ),
                   onTap: sync.checking
                       ? null
@@ -80,7 +80,7 @@ class NearbySyncSettings extends ConsumerWidget {
                             builder: (context) => AlertDialog(
                               scrollable: true,
                               title: Text(
-                                'Which ${conflict.id.split(':').first} should be kept?',
+                                'Review ${conflict.recordId.split(':').first} changes',
                               ),
                               content: Column(
                                 mainAxisSize: MainAxisSize.min,

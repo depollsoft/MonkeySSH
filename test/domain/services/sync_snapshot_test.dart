@@ -68,6 +68,84 @@ void main() {
     expect(merged['one']!.version, {'a': 1, 'b': 1});
   });
 
+  test('a field choice survives unrelated edits but expires on a new disputed value', () {
+    const left = SyncRecord(
+      {'a': 2},
+      {'label': 'phone', 'notes': null},
+      fields: {
+        'notes': {'a': 1},
+      },
+    );
+    SyncRecord right(int n, String label) => SyncRecord(
+      {'a': 1, 'b': n},
+      {'label': label, 'notes': n == 1 ? null : 'tablet note'},
+      fields: {
+        'label': {'a': 1, 'b': label == 'tablet' ? 1 : n},
+      },
+    );
+    SyncLibrary attempt(SyncRecord r, Map<String, String> choices) => merge([
+      {'host:h': left},
+      {'host:h': r},
+    ], choices);
+    late final Map<String, String> choices;
+    try {
+      attempt(right(1, 'tablet'), {});
+      fail('Expected a label conflict');
+    } on SyncConflict catch (issue) {
+      choices = {issue.id: issue.choices.keys.first};
+    }
+    expect(attempt(right(2, 'tablet'), choices)['host:h']!.value, {
+      'label': 'phone',
+      'notes': 'tablet note',
+    });
+    expect(
+      () => attempt(right(3, 'newer'), choices),
+      throwsA(isA<SyncConflict>()),
+    );
+  });
+
+  test('legacy records and edits without a baseline use whole-row history', () {
+    final legacy = SyncRecord.fromJson({
+      'version': {'a': 1},
+      'value': {'label': 'old', 'notes': 'old'},
+    });
+    expect(legacy.fields, isEmpty);
+    final changed = SyncRecord.capture(
+      id: 'host:h',
+      value: {'label': 'new', 'notes': 'old'},
+      baseline: {'v': legacy.version, 'hash': 'previous'},
+      writer: 'b',
+      counter: 2,
+    );
+    expect(changed.version, {'a': 1, 'b': 2});
+    expect(changed.fields, isEmpty);
+    expect(
+      () => merge([
+        {'host:h': changed},
+        {
+          'host:h': const SyncRecord(
+            {'a': 2},
+            {'label': 'old', 'notes': 'new'},
+          ),
+        },
+      ]),
+      throwsA(isA<SyncConflict>()),
+    );
+  });
+
+  test('rejects a field claiming a change beyond its record history', () {
+    expect(
+      () => SyncRecord.fromJson({
+        'version': {'a': 1},
+        'value': {'label': 'edited'},
+        'fields': {
+          'label': {'a': 2},
+        },
+      }),
+      throwsFormatException,
+    );
+  });
+
   test(
     'a fresh nonce and authentication bind every byte to its revision',
     () async {

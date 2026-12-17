@@ -24476,6 +24476,61 @@ void registerTerminalScreenTests({required int partIndex}) {
         variant: TargetPlatformVariant.only(TargetPlatform.android),
       );
 
+      testWidgets('reconnect reviews a snippet changed by a paired device', (
+        tester,
+      ) async {
+        final snippets = SnippetRepository(db);
+        final snippetId = await snippets.insert(
+          SnippetsCompanion.insert(name: 'Startup', command: 'before'),
+        );
+        host = _buildHost(id: host.id, autoConnectSnippetId: snippetId);
+        session = SshSession(
+          connectionId: 7,
+          hostId: host.id,
+          client: sshClient,
+          config: session.config,
+        );
+        final activeSessions = _TestActiveSessionsNotifier(session);
+        await pumpScreen(
+          tester,
+          activeSessions: activeSessions,
+          resolveConnection: true,
+        );
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(shellWrites.map(utf8.decode).join(), contains('before'));
+        await activeSessions.disconnect(session.connectionId);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+        await snippets.update(
+          (await snippets.getById(snippetId))!.copyWith(command: 'after'),
+        );
+        host = host.copyWith(autoConnectRequiresConfirmation: true);
+        activeSessions.reconnectSession = SshSession(
+          connectionId: 8,
+          hostId: host.id,
+          client: sshClient,
+          config: session.config,
+        );
+        await tester.tap(find.text('Reconnect'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(
+          find.text('Review imported auto-connect command'),
+          findsOneWidget,
+        );
+        expect(find.text('after'), findsOneWidget);
+        expect(shellWrites.map(utf8.decode).join(), isNot(contains('after')));
+        await snippets.update(
+          (await snippets.getById(snippetId))!
+              .copyWith(command: 'changed during review'),
+        );
+        await tester.tap(find.text('Always run'));
+        await tester.pump(const Duration(milliseconds: 300));
+        verifyNever(() => hostRepository.updateFields(any(), any()));
+        expect(shellWrites.map(utf8.decode).join(), isNot(contains('after')));
+        await tester.pumpWidget(const SizedBox.shrink());
+      }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
       testWidgets('auto-connect sends an upgraded snippet as it reads', (
         tester,
       ) async {

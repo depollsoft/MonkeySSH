@@ -51,10 +51,17 @@ check local network permissions, and avoid guest Wi-Fi that isolates devices.
 The first version uses private IPv4 networks with Bonjour or Android network
 service discovery. Locking the app or putting it in the background stops sync.
 
-Independent edits to different records merge. Offline edits to the same record
-prompt for a choice in **Review conflicting edits**, including editing an item
-someone else deleted. If another edit arrives while the dialog is open, the
-app checks the decision again. Keep both devices open during resolution.
+Different fields on the same item can merge. Rename a host on your phone and
+update its password on a tablet, and both edits survive. If both devices change
+the label differently, **Review conflicting edits** asks which label to keep.
+Independent changes to other fields survive that choice.
+
+Connection details travel together so a password change cannot silently go to
+a concurrently edited address. SSH key material, startup settings and the
+endpoints of a forwarding rule also stay together within their respective
+records. Deleting an item that another device edited or still needs prompts
+for a decision. Keep both devices open during resolution. A new change to
+the disputed field invalidates an earlier choice.
 
 ## Recovery and leaving
 
@@ -87,10 +94,13 @@ security review before general release.
 
 The device stores enrollment and per-row metadata under the existing encrypted
 database secret mechanism. A stable portable identity maps to installation-local
-SQLite IDs. Per-record version vectors track causality without clock comparisons.
+SQLite IDs. A version vector tracks each independent field or related set of
+fields. A record-wide vector orders deletions against edits. Snapshots from
+older builds without field history use that record-wide vector for each field.
+Encrypted field hashes detect changes without storing a second set of credentials.
 Deletion markers propagate through other members. Merge runs against a fresh
-local read inside a Drift transaction. Missing dependencies, unreadable secrets,
-and concurrent edits abort the transaction.
+local read inside a Drift transaction. Unresolved conflicts, missing dependencies and
+unreadable secrets abort the transaction.
 
 Before release, test with physical iOS and Android devices using disposable
 credentials. Check pairing in each direction, denied permissions, background

@@ -6503,12 +6503,25 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       if (!mounted || !identical(_shell, shell)) return;
     }
 
+    var needsReview = host.autoConnectRequiresConfirmation;
     String? snippetCommand;
     int? resolvedSnippetId;
     final snippetId = host.autoConnectSnippetId;
     if (snippetId != null) {
       final snippetRepo = ref.read(snippetRepositoryProvider);
       final snippet = await snippetRepo.getById(snippetId);
+      if (!mounted) return;
+      // A terminal can retain its host across reconnects. Sync writes an
+      // imported snippet and its review flag in one transaction. Read the
+      // approval after the snippet so a new command cannot use a cached grant.
+      final saved = await ref.read(hostRepositoryProvider).getById(host.id);
+      if (!mounted ||
+          !identical(_shell, shell) ||
+          saved == null ||
+          saved.autoConnectSnippetId != snippetId) {
+        return;
+      }
+      needsReview = saved.autoConnectRequiresConfirmation;
       if (snippet == null) {
         if (kDebugMode) {
           debugPrint(
@@ -6539,8 +6552,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         host.autoConnectSnippetId == null;
     final review = assessAutoConnectCommandExecution(
       command,
-      importedNeedsReview:
-          host.autoConnectRequiresConfirmation && !confirmedLaunch,
+      importedNeedsReview: needsReview && !confirmedLaunch,
       openedFromLink: widget.openedFromLink || widget.continueTarget != null,
     );
     if (review.requiresReview &&

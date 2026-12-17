@@ -81,8 +81,8 @@ enum _Kind {
 
 const _equal = DeepCollectionEquality();
 
-/// Maps portable identities to this installation's SQLite IDs. Only a digest
-/// and a version per row are retained, encrypted with the device database key.
+/// Maps portable identities to this installation's SQLite IDs. Field digests
+/// and versions are retained under the device database key.
 class NearbySyncRepository {
   /// Creates the sync projection over the existing local repositories.
   NearbySyncRepository(this.db, this.hosts, this.keys, this.secrets);
@@ -198,6 +198,7 @@ class NearbySyncRepository {
     final counter = (previous['counter'] as int) + 1;
     final baseline = (previous['rows'] as Map).cast<String, _Row>();
     final rows = await _rows();
+    await _checkLocalLinks(rows, decisions);
     final ids = <String, int>{
       for (final entry in baseline.entries)
         if (entry.value['id'] case final int id) entry.key: id,
@@ -238,11 +239,12 @@ class NearbySyncRepository {
       }
       mapping[ref] = id;
       ids[id] = row['id'] as int;
-      local[id] = SyncRecord(
-        hash == baseline[id]?['hash']
-            ? version(id)
-            : {...version(id), writer: counter},
-        value,
+      local[id] = SyncRecord.capture(
+        id: id,
+        value: value,
+        baseline: baseline[id],
+        writer: writer,
+        counter: counter,
       );
       visiting.remove(ref);
       return id;
@@ -270,6 +272,9 @@ class NearbySyncRepository {
         entry.key: {
           'id': ids[entry.key],
           'v': entry.value.version,
+          if (entry.value.fields.isNotEmpty) 'fields': entry.value.fields,
+          if (entry.value.value case final row?)
+            'hashes': syncFieldHashes(entry.key, row),
           'hash': entry.value.value == null
               ? null
               : _digest(entry.value.value!),
@@ -289,6 +294,57 @@ class NearbySyncRepository {
 
   String _digest(_Row value) =>
       sha256.convert(utf8.encode(jsonEncode(value))).toString();
+
+  // Deleting a target in the app can leave SQLite IDs on a host. Detaching
+  // a key or jump host changes authentication or routing. Require a local
+  // decision before capturing that change, even on the first exchange.
+  Future<void> _checkLocalLinks(
+    Map<String, _Row> rows,
+    Map<String, String> decisions,
+  ) async {
+    for (final entry in rows.entries) {
+      if (_Kind.of(entry.key) != _Kind.host) continue;
+      final row = entry.value;
+      for (final ref in _Kind.host.refs.entries) {
+        final target = row[ref.key];
+        if (target == null || rows.containsKey('${ref.value}:$target')) {
+          continue;
+        }
+        final issue = '${entry.key}/missing/${ref.key}';
+        final token = _digest({'issue': issue, 'host': row});
+        if (decisions[issue] != token) {
+          final what = switch (ref.key) {
+            'jumpHostId' => 'jump host',
+            'keyId' => 'SSH key',
+            'autoConnectSnippetId' => 'auto-connect snippet',
+            _ => 'group',
+          };
+          throw SyncConflict(
+            issue,
+            {token: 'Remove missing $what'},
+            explanation:
+                '${row['label']} still uses a deleted $what. Remove the link here or edit the host to select a replacement.',
+          );
+        }
+        row[ref.key] = null;
+        final changes = switch (ref.key) {
+          'jumpHostId' => const HostsCompanion(
+            jumpHostId: Value(null),
+            skipJumpHostOnSsids: Value(null),
+          ),
+          'keyId' => const HostsCompanion(keyId: Value(null)),
+          'autoConnectSnippetId' => const HostsCompanion(
+            autoConnectSnippetId: Value(null),
+            autoConnectCommand: Value(null),
+          ),
+          'groupId' => const HostsCompanion(groupId: Value(null)),
+          _ => throw const FormatException('Unsupported reference'),
+        };
+        if (ref.key == 'autoConnectSnippetId') row['autoConnectCommand'] = null;
+        await hosts.updateFields(row['id'] as int, changes);
+      }
+    }
+  }
 
   // A concurrent new reference can outlive its target, e.g. a new host
   // points at a key another device deleted. Never silently resurrect that key
@@ -329,32 +385,32 @@ class NearbySyncRepository {
         });
         final label = live['label'] ?? live['name'];
         final owner = record.value?['label'] ?? record.value?['name'];
-        switch (decisions[target]) {
+        final issue = '$target/$id/$field';
+        switch (decisions[issue]) {
           case final decision when decision == '$digest-restore':
             merged[target] = SyncRecord({
               ...deleted.version,
               writer: counter,
             }, live);
-            pending.add(target);
           case final decision when decision == '$digest-remove':
-            merged[id] = SyncRecord({
-              ...record.version,
-              writer: counter,
-            }, fallback);
+            merged[id] = record.repair(id, field, fallback, writer, counter);
           default:
             throw SyncConflict(
-              target,
+              issue,
               {
                 '$digest-restore': 'Restore $label',
                 '$digest-remove': fallback == null
                     ? 'Delete $owner'
-                    : 'Undo changes to $owner',
+                    : 'Undo the link change on $owner',
               },
               explanation:
                   '$owner still needs $label, which was deleted on another device.',
             );
         }
-        pending.add(id);
+        // A repair may remove a host needed by an already-checked forward.
+        pending
+          ..clear()
+          ..addAll(merged.keys);
         break;
       }
     }
@@ -434,6 +490,21 @@ class NearbySyncRepository {
               'username',
               'jumpHostId',
             ].any((k) => row[k] != old[k]);
+        final commandChanged =
+            endpointChanged ||
+            old['autoConnectCommand'] != command ||
+            old['autoConnectSnippetId'] != row['autoConnectSnippetId'];
+        // A referenced snippet can have changed earlier in this same
+        // transaction. A label edit must not undo its fresh review flag.
+        final requiresReview = commandChanged
+            ? importedAutoConnectRequiresReview(
+                command: command,
+                snippetId: row['autoConnectSnippetId'] as int?,
+              )
+            : (await (db.select(
+                    db.hosts,
+                  )..where((h) => h.id.equals(id))).getSingle())
+                  .autoConnectRequiresConfirmation;
         final host = Host.fromJson({
           'notifyAgentAttention': true,
           'notifyAgentFinished': true,
@@ -442,10 +513,7 @@ class NearbySyncRepository {
           'pushWhenClosed': true,
           ...row,
           'updatedAt': DateTime.now().millisecondsSinceEpoch,
-          'autoConnectRequiresConfirmation': importedAutoConnectRequiresReview(
-            command: command,
-            snippetId: row['autoConnectSnippetId'] as int?,
-          ),
+          'autoConnectRequiresConfirmation': requiresReview,
           if (endpointChanged) ...{
             'agentHandoff': false,
             'agentOrchestrator': false,
@@ -494,7 +562,10 @@ class NearbySyncRepository {
         final snippet = Snippet.fromJson({
           'usageCount': 0,
           ...row,
-          'autoExecute': false,
+          'autoExecute':
+              old != null &&
+              row['command'] == old['command'] &&
+              old['autoExecute'] == true,
         });
         if (old == null) {
           return db
@@ -512,7 +583,26 @@ class NearbySyncRepository {
           );
         }
       case _Kind.forward:
-        final forward = PortForward.fromJson({...row, 'autoStart': false});
+        final sameRoute =
+            old != null &&
+            [
+              'hostId',
+              'forwardType',
+              'localHost',
+              'localPort',
+              'remoteHost',
+              'remotePort',
+            ].every((column) => row[column] == old[column]);
+        // An endpoint change can also disable auto-start before this save.
+        final keepAutoStart =
+            sameRoute &&
+            (await (db.select(
+              db.portForwards,
+            )..where((f) => f.id.equals(id))).getSingle()).autoStart;
+        final forward = PortForward.fromJson({
+          ...row,
+          'autoStart': keepAutoStart,
+        });
         if (old == null) {
           return db
               .into(db.portForwards)

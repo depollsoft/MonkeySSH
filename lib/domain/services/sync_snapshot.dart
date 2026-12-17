@@ -9,10 +9,85 @@ import 'package:cryptography/cryptography.dart';
 /// markers. Wall clocks never participate in ordering changes.
 typedef SyncLibrary = Map<String, SyncRecord>;
 
-/// A portable record with a counter for each writer whose changes it includes.
+/// Per-installation counters for a single record or field.
+typedef SyncVersion = Map<String, int>;
+
+/// Portable record fields keyed by column name.
+typedef SyncFields = Map<String, dynamic>;
+
+bool _covers(SyncVersion a, SyncVersion b) =>
+    b.entries.every((entry) => (a[entry.key] ?? 0) >= entry.value);
+
+SyncVersion _join(Iterable<SyncVersion> versions) {
+  final result = <String, int>{};
+  for (final version in versions) {
+    for (final entry in version.entries) {
+      if ((result[entry.key] ?? 0) < entry.value) {
+        result[entry.key] = entry.value;
+      }
+    }
+  }
+  return result;
+}
+
+// Never splice a password onto a different destination, a passphrase onto
+// different key material, or a cached command onto another snippet. All other
+// columns (including the label, notes and favorite flag) merge separately.
+String _unit(String kind, String column) => switch ((kind, column)) {
+  (
+    'host',
+    'hostname' || 'port' || 'username' || 'jumpHostId' || 'password' || 'keyId',
+  ) =>
+    'connection',
+  (
+    'host',
+    'autoConnectCommand' ||
+        'autoConnectSnippetId' ||
+        'tmuxSessionName' ||
+        'tmuxWorkingDirectory' ||
+        'remoteMuxBackend',
+  ) =>
+    'startup',
+  (
+    'key',
+    'keyType' || 'publicKey' || 'privateKey' || 'passphrase' || 'fingerprint',
+  ) =>
+    'identity',
+  (
+    'forward',
+    'forwardType' ||
+        'hostId' ||
+        'remoteHost' ||
+        'remotePort' ||
+        'localHost' ||
+        'localPort',
+  ) =>
+    'route',
+  _ => column,
+};
+
+Map<String, SyncFields> _parts(String id, SyncFields row) {
+  final kind = id.split(':').first;
+  final parts = <String, SyncFields>{};
+  for (final entry in row.entries) {
+    (parts[_unit(kind, entry.key)] ??= {})[entry.key] = entry.value;
+  }
+  return parts;
+}
+
+String _digest(Object value) =>
+    sha256.convert(utf8.encode(jsonEncode(value))).toString();
+
+/// Fingerprints for detecting local edits without persisting a second copy
+/// of passwords or private keys. Stored inside encrypted device metadata.
+Map<String, String> syncFieldHashes(String id, SyncFields row) =>
+    _parts(id, row).map((key, fields) => MapEntry(key, _digest(fields)));
+
+/// A portable record. The whole-record version orders deletions against
+/// edits. Each independently editable field also retains its own history.
 class SyncRecord {
   /// Creates a value with its causal history.
-  const SyncRecord(this.version, this.value);
+  const SyncRecord(this.version, this.value, {this.fields = const {}});
 
   /// Parses a record from authenticated storage.
   factory SyncRecord.fromJson(Map<String, dynamic> json) {
@@ -22,22 +97,96 @@ class SyncRecord {
         !json.containsKey('value')) {
       throw const FormatException('Invalid record version');
     }
-    return SyncRecord(version, json['value'] as Map<String, dynamic>?);
+    return SyncRecord(
+      version,
+      json['value'] as SyncFields?,
+      fields: _readFields(json['fields'], version),
+    );
   }
 
-  /// Per-writer counters.
-  final Map<String, int> version;
+  /// Compares the latest row with local metadata. A legacy baseline with
+  /// only a row hash has no evidence about which fields changed, so its
+  /// first unsynced edit conservatively advances the entire row.
+  factory SyncRecord.capture({
+    required String id,
+    required SyncFields value,
+    required SyncFields? baseline,
+    required String writer,
+    required int counter,
+  }) {
+    final prior = (baseline?['v'] as Map?)?.cast<String, int>() ?? {};
+    final clocks = _readFields(baseline?['fields'], prior);
+    if (baseline?['hash'] == _digest(value)) {
+      return SyncRecord(prior, value, fields: clocks);
+    }
+    final version = {...prior, writer: counter};
+    final stored = baseline?['hashes'] as Map?;
+    if (stored == null) return SyncRecord(version, value);
+    final fields = <String, SyncVersion>{};
+    for (final entry in syncFieldHashes(id, value).entries) {
+      final clock = clocks[entry.key] ?? prior;
+      final current = stored[entry.key] == entry.value
+          ? clock
+          : {...clock, writer: counter};
+      if (!_covers(current, version)) fields[entry.key] = current;
+    }
+    return SyncRecord(version, value, fields: fields);
+  }
+
+  static Map<String, SyncVersion> _readFields(
+    Object? raw,
+    SyncVersion version,
+  ) {
+    if (raw == null) return const {};
+    return (raw as SyncFields).map((key, v) {
+      final clock = (v as Map).cast<String, int>();
+      if (clock.isEmpty ||
+          clock.values.any((n) => n < 1) ||
+          !_covers(version, clock)) {
+        throw const FormatException('Invalid field version');
+      }
+      return MapEntry(key, clock);
+    });
+  }
+
+  /// Per-writer counters across the whole record.
+  final SyncVersion version;
+
+  /// Histories different from the whole-record version. Older snapshots
+  /// omit these, so their fields inherit the whole-record version.
+  final Map<String, SyncVersion> fields;
 
   /// Portable fields with stable IDs. Null denotes a deletion.
-  final Map<String, dynamic>? value;
+  final SyncFields? value;
 
   /// Serializes for encrypted storage.
-  Map<String, dynamic> toJson() => {'version': version, 'value': value};
+  Map<String, dynamic> toJson() => {
+    'version': version,
+    'value': value,
+    if (fields.isNotEmpty) 'fields': fields,
+  };
 
-  /// Whether this record includes every edit in [other].
-  bool covers(SyncRecord other) => other.version.entries.every(
-    (entry) => (version[entry.key] ?? 0) >= entry.value,
-  );
+  /// A dependency repair can change a single reference and its related
+  /// fields. Preserve edits to everything else, including their clocks.
+  SyncRecord repair(
+    String id,
+    String column,
+    SyncFields? fallback,
+    String writer,
+    int counter,
+  ) {
+    final next = {...version, writer: counter};
+    if (fallback == null) return SyncRecord(next, null);
+    final unit = _unit(id.split(':').first, column);
+    return SyncRecord(
+      next,
+      {...value!, ..._parts(id, fallback)[unit]!},
+      fields: {
+        for (final key in _parts(id, value!).keys)
+          if (key != unit) key: fields[key] ?? version,
+      },
+    );
+  }
 }
 
 /// A user decision is needed for concurrent edits to one record.
@@ -48,15 +197,76 @@ class SyncConflict implements Exception {
   /// Describes the conflict without revealing secrets.
   final String? explanation;
 
-  /// Stable record identifier.
+  /// Identifies one decision, including its field or dependency edge.
   final String id;
+
+  /// The library record that the decision concerns.
+  String get recordId => id.split('/').first;
 
   /// Display labels. Never send these to diagnostics.
   final Map<String, String> choices;
 }
 
-/// Merge all copies at once. A third device may already have reconciled two
-/// concurrent edits, so discard superseded versions before asking the user.
+typedef _Candidate = ({SyncRecord record, SyncVersion clock, SyncFields? data});
+
+List<_Candidate> _latest(List<_Candidate> copies) => copies
+    .where(
+      (item) => !copies.any(
+        (other) =>
+            _covers(other.clock, item.clock) &&
+            !_covers(item.clock, other.clock),
+      ),
+    )
+    .toList();
+
+_Candidate _choose(
+  String id,
+  List<_Candidate> candidates,
+  SyncRecord? local,
+  String? decision,
+) {
+  // Bind the choice to the exact values and versions in dispute. Unrelated
+  // edits don't invalidate it, but a new edit to this field always does.
+  final digest = _digest([
+    id,
+    for (final c in candidates) [c.clock, c.data],
+  ]);
+  final choices = <String, String>{};
+  for (final (index, candidate) in candidates.indexed) {
+    final token = '$digest-$index';
+    if (decision == token) return candidate;
+    final origin = identical(candidate.record, local)
+        ? 'This device'
+        : 'Paired device';
+    final row = candidate.record.value;
+    final label = row == null ? 'Deleted' : row['label'] ?? row['name'];
+    choices[token] = '$origin · $label';
+  }
+  final differing = candidates
+      .expand((c) => c.data?.keys ?? const <String>[])
+      .toSet()
+      .where(
+        (field) => candidates.any(
+          (c) => c.data?[field] != candidates.first.data?[field],
+        ),
+      )
+      .map(
+        (field) => field.replaceAllMapped(
+          RegExp('[A-Z]'),
+          (m) => ' ${m[0]!.toLowerCase()}',
+        ),
+      );
+  throw SyncConflict(
+    id,
+    choices,
+    explanation: candidates.any((c) => c.data == null)
+        ? 'One device deleted this item while another edited it.'
+        : 'Choose which version to use for ${differing.join(', ')}. Other independent edits will be kept.',
+  );
+}
+
+/// Discard superseded records before considering concurrent edits. A third
+/// device may already have reconciled two older copies.
 SyncLibrary mergeSyncLibraries(
   List<SyncLibrary> copies, {
   required String writer,
@@ -66,67 +276,51 @@ SyncLibrary mergeSyncLibraries(
   const equal = DeepCollectionEquality();
   final merged = <String, SyncRecord>{};
   for (final id in copies.expand((copy) => copy.keys).toSet()) {
-    final records = [for (final copy in copies) ?copy[id]];
-    final latest = records
-        .where(
-          (record) => !records.any(
-            (other) => other.covers(record) && !record.covers(other),
+    final latest = _latest([
+      for (final copy in copies)
+        if (copy[id] case final record?)
+          (record: record, clock: record.version, data: record.value),
+    ]);
+    if (latest.length == 1) {
+      merged[id] = latest.single.record;
+      continue;
+    }
+    final version = _join(latest.map((c) => c.clock));
+    if (latest.any((c) => c.data == null)) {
+      if (latest.every((c) => c.data == null)) {
+        merged[id] = SyncRecord(version, null);
+      } else {
+        final winner = _choose(id, latest, copies.first[id], decisions[id]);
+        merged[id] = SyncRecord({...version, writer: counter}, winner.data);
+      }
+      continue;
+    }
+
+    final row = {...latest.first.data!};
+    final parts = [for (final c in latest) _parts(id, c.data!)];
+    final clocks = <String, SyncVersion>{};
+    for (final unit in parts.first.keys) {
+      final candidates = _latest([
+        for (final (index, c) in latest.indexed)
+          (
+            record: c.record,
+            clock: c.record.fields[unit] ?? c.clock,
+            data: parts[index][unit]!,
           ),
-        )
-        .toList();
-    final version = <String, int>{};
-    for (final record in latest) {
-      for (final entry in record.version.entries) {
-        if ((version[entry.key] ?? 0) < entry.value) {
-          version[entry.key] = entry.value;
-        }
+      ]);
+      final clock = _join(candidates.map((c) => c.clock));
+      var chosen = candidates.first;
+      if (candidates.any((c) => !equal.equals(chosen.data, c.data))) {
+        final issue = '$id/$unit';
+        chosen = _choose(issue, candidates, copies.first[id], decisions[issue]);
+        clock[writer] = counter;
+        version[writer] = counter;
       }
+      row.addAll(chosen.data!);
+      clocks[unit] = clock;
     }
-    var selected = latest.first;
-    if (latest.any((record) => !equal.equals(record.value, selected.value))) {
-      // Bind the decision to all candidates, so a new edit arriving while
-      // the prompt is open cannot be silently discarded.
-      final choices = <String, String>{};
-      final digest = sha256.convert(utf8.encode(jsonEncode(latest)));
-      SyncRecord? choice;
-      for (final (index, record) in latest.indexed) {
-        final token = '$digest-$index';
-        final origin = identical(record, copies.first[id])
-            ? 'This device'
-            : 'Paired device';
-        final row = record.value;
-        final label = row == null ? 'Deleted' : row['label'] ?? row['name'];
-        choices[token] = '$origin · $label';
-        if (decisions[id] == token) choice = record;
-      }
-      if (choice == null) {
-        final fields = latest
-            .expand((record) => record.value?.keys ?? const <String>[])
-            .toSet();
-        final differing = fields
-            .where(
-              (field) => latest.any(
-                (record) => record.value?[field] != selected.value?[field],
-              ),
-            )
-            .map(
-              (field) => field.replaceAllMapped(
-                RegExp('[A-Z]'),
-                (m) => ' ${m[0]!.toLowerCase()}',
-              ),
-            );
-        throw SyncConflict(
-          id,
-          choices,
-          explanation: latest.any((r) => r.value == null)
-              ? 'One device deleted this item while another edited it.'
-              : 'These fields differ on your devices — ${differing.join(', ')}.',
-        );
-      }
-      selected = choice;
-      version[writer] = counter;
-    }
-    merged[id] = SyncRecord(version, selected.value);
+    clocks.removeWhere((_, clock) => _covers(clock, version));
+    merged[id] = SyncRecord(version, row, fields: clocks);
   }
   return merged;
 }

@@ -397,6 +397,126 @@ void main() {
     },
   );
 
+  test('a label, password and cleared notes travel independently across three devices', () async {
+    final id = await a.add('before');
+    await a.hosts.updateFields(id, const HostsCompanion(notes: Value('old')));
+    await _exchange(a, b);
+    await _exchange(b, c);
+    await a.hosts.updateFields(id, const HostsCompanion(label: Value('after')));
+    await b.hosts.update(
+      (await b.hosts.getAll()).single.copyWith(
+        password: const Value('new value'),
+      ),
+    );
+    await c.hosts.updateFields(
+      (await c.hosts.getAll()).single.id,
+      const HostsCompanion(notes: Value(null)),
+    );
+    final stale = await b.snapshot();
+    await _exchange(a, b);
+    await _exchange(b, c);
+    await _exchange(c, a);
+    await a.accept(stale);
+    for (final device in [a, b, c]) {
+      final host = (await device.hosts.getAll()).single;
+      expect(host.label, 'after');
+      expect(host.password, 'new value');
+      expect(host.notes, isNull);
+    }
+    final before = await a.snapshot();
+    await _exchange(c, a);
+    expect(jsonEncode(await a.snapshot()), jsonEncode(before));
+  });
+
+  test('same-field choices preserve unrelated changes on both sides', () async {
+    final id = await a.add('before');
+    await _exchange(a, b);
+    await a.hosts.updateFields(
+      id,
+      const HostsCompanion(
+        label: Value('left'),
+        notes: Value('from A'),
+        color: Value('red'),
+      ),
+    );
+    await b.hosts.updateFields(
+      (await b.hosts.getAll()).single.id,
+      const HostsCompanion(
+        label: Value('right'),
+        isFavorite: Value(true),
+        color: Value('blue'),
+      ),
+    );
+    final remote = await b.snapshot();
+    final decisions = <String, String>{};
+    for (var i = 0; i < 2; i++) {
+      try {
+        await a.sync.reconcile(
+          enrollment: a.link,
+          active: () => true,
+          remote: remote,
+          decisions: decisions,
+        );
+        fail('Expected another conflict');
+      } on SyncConflict catch (e) {
+        expect(decisions, isNot(contains(e.id)));
+        decisions[e.id] = e.explanation!.contains('label')
+            ? e.choices.keys.last
+            : e.choices.keys.first;
+      }
+    }
+    await a.sync.reconcile(
+      enrollment: a.link,
+      active: () => true,
+      remote: remote,
+      decisions: decisions,
+    );
+    await _exchange(a, b);
+    for (final device in [a, b]) {
+      final host = (await device.hosts.getAll()).single;
+      expect(host.label, 'right');
+      expect(host.color, 'red');
+      expect(host.notes, 'from A');
+      expect(host.isFavorite, isTrue);
+    }
+  });
+
+  test(
+    'a changed destination never acquires a concurrently changed password',
+    () async {
+      final id = await a.add('same');
+      await _exchange(a, b);
+      await a.hosts.updateFields(
+        id,
+        const HostsCompanion(hostname: Value('other.test')),
+      );
+      await b.hosts.update(
+        (await b.hosts.getAll()).single.copyWith(
+          password: const Value('confidential'),
+        ),
+      );
+      final remote = await b.snapshot();
+      try {
+        await a.accept(remote);
+        fail('Expected a connection conflict');
+      } on SyncConflict catch (e) {
+        expect(e.explanation, contains('password'));
+        expect(
+          [e.explanation, ...e.choices.values].join(),
+          isNot(contains('confidential')),
+        );
+        await a.sync.reconcile(
+          enrollment: a.link,
+          active: () => true,
+          remote: remote,
+          decisions: {e.id: e.choices.keys.first},
+        );
+      }
+      await _exchange(a, b);
+      expect((await b.hosts.getAll()).single.password, isNull);
+    },
+  );
+
   test('a new host referencing a deleted key requires a decision', () async {
     final id = await a.keys.insert(
       SshKeysCompanion.insert(
@@ -459,6 +579,160 @@ void main() {
       expect((await b.hosts.getAll()).single.hostname, local.hostname);
     },
   );
+
+  test(
+    'missing local references need an explicit decision before detaching',
+    () async {
+      final id = await a.keys.insert(
+        SshKeysCompanion.insert(
+          name: 'Old',
+          keyType: 'rsa',
+          publicKey: 'public',
+          privateKey: 'private',
+        ),
+      );
+      final host = await a.hosts.insert(
+        HostsCompanion.insert(
+          label: 'Linked',
+          hostname: 'host.test',
+          username: 'user',
+          keyId: Value(id),
+        ),
+      );
+      await _exchange(a, b);
+      await a.keys.delete(id);
+      late final SyncConflict issue;
+      try {
+        await a.snapshot();
+        fail('Missing local decision');
+      } on SyncConflict catch (error) {
+        issue = error;
+      }
+      expect((await a.hosts.getById(host))!.keyId, id);
+      await a.sync.reconcile(
+        enrollment: a.link,
+        active: () => true,
+        decisions: {issue.id: issue.choices.keys.single},
+      );
+      await _exchange(a, b);
+      expect((await b.hosts.getAll()).single.keyId, isNull);
+      expect(await b.keys.getAll(), isEmpty);
+    },
+  );
+
+  test(
+    'separate decisions handle two dependents and a cascading deletion',
+    () async {
+      final id = await a.keys.insert(
+        SshKeysCompanion.insert(
+          name: 'Shared',
+          keyType: 'rsa',
+          publicKey: 'public',
+          privateKey: 'private',
+        ),
+      );
+      await _exchange(a, b);
+      await a.keys.delete(id);
+      final key = (await b.keys.getAll()).single.id;
+      for (final name in ['one', 'two']) {
+        final host = await b.hosts.insert(
+          HostsCompanion.insert(
+            label: name,
+            hostname: 'host.test',
+            username: 'user',
+            keyId: Value(key),
+          ),
+        );
+        if (name == 'one') {
+          await b.db
+              .into(b.db.portForwards)
+              .insert(
+                PortForwardsCompanion.insert(
+                  name: 'web',
+                  hostId: host,
+                  forwardType: 'local',
+                  localPort: 5000,
+                  remoteHost: 'localhost',
+                  remotePort: 80,
+                ),
+              );
+        }
+      }
+      final remote = await b.snapshot();
+      final choices = <String, String>{};
+      for (var i = 0; i < 3; i++) {
+        try {
+          await a.sync.reconcile(
+            enrollment: a.link,
+            active: () => true,
+            remote: remote,
+            decisions: choices,
+          );
+          fail('Expected a choice for each dependent');
+        } on SyncConflict catch (issue) {
+          expect(choices.containsKey(issue.id), isFalse);
+          choices[issue.id] = issue.choices.keys.last;
+        }
+      }
+      await a.sync.reconcile(
+        enrollment: a.link,
+        active: () => true,
+        remote: remote,
+        decisions: choices,
+      );
+      await _exchange(a, b);
+      expect(await b.hosts.getAll(), isEmpty);
+      expect(await b.keys.getAll(), isEmpty);
+      expect(await b.db.select(b.db.portForwards).get(), isEmpty);
+    },
+  );
+
+  test('merging snippet descriptions keeps local approvals until the command changes', () async {
+    final snippetId = await a.db
+        .into(a.db.snippets)
+        .insert(
+          SnippetsCompanion.insert(
+            name: 'startup',
+            command: 'original',
+            autoExecute: const Value(true),
+          ),
+        );
+    final host = await a.hosts.insert(
+      HostsCompanion.insert(
+        label: 'host',
+        hostname: 'host.test',
+        username: 'user',
+        autoConnectSnippetId: Value(snippetId),
+      ),
+    );
+    await _exchange(a, b);
+    await b.db
+        .update(b.db.snippets)
+        .write(const SnippetsCompanion(description: Value('updated')));
+    await b.hosts.updateFields(
+      (await b.hosts.getAll()).single.id,
+      const HostsCompanion(label: Value('renamed')),
+    );
+    await _exchange(a, b);
+    expect((await a.db.select(a.db.snippets).getSingle()).autoExecute, isTrue);
+    expect(
+      (await a.hosts.getById(host))!.autoConnectRequiresConfirmation,
+      isFalse,
+    );
+    await b.db
+        .update(b.db.snippets)
+        .write(const SnippetsCompanion(command: Value('changed')));
+    await b.hosts.updateFields(
+      (await b.hosts.getAll()).single.id,
+      const HostsCompanion(label: Value('another name')),
+    );
+    await _exchange(a, b);
+    expect((await a.db.select(a.db.snippets).getSingle()).autoExecute, isFalse);
+    expect(
+      (await a.hosts.getById(host))!.autoConnectRequiresConfirmation,
+      isTrue,
+    );
+  });
 
   test('the migration path never carries pairing authority', () async {
     final transfer = SecureTransferService(a.db, a.keys, a.hosts);

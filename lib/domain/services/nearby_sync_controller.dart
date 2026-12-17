@@ -157,8 +157,11 @@ class NearbySyncController extends ChangeNotifier {
       if (!active()) return;
       final network = _network = _networkFactory(
         group: NearbyGroup(code),
-        snapshot: () =>
-            _repository.reconcile(enrollment: value, active: active),
+        snapshot: () => _repository.reconcile(
+          enrollment: value,
+          active: active,
+          decisions: _decisions,
+        ),
         accept: (remote) async {
           await _repository.reconcile(
             enrollment: value,
@@ -167,7 +170,8 @@ class NearbySyncController extends ChangeNotifier {
             decisions: _decisions,
           );
           if (!active()) return;
-          if (conflict case final issue? when remote.containsKey(issue.id)) {
+          if (conflict case final issue?
+              when remote.containsKey(issue.recordId)) {
             conflict = null;
           }
         },
