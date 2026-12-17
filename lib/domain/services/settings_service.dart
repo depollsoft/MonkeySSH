@@ -134,6 +134,9 @@ abstract final class SettingKeys {
   /// background. Device-local only; never exported or imported.
   static const agentRuntimeSnapshots = 'agent_runtime_snapshots';
 
+  /// Hosts that rejected this device's push ticket and await a replacement.
+  static const pushAwaitingHosts = 'push_notifications_awaiting_hosts';
+
   /// Each host's SFTP browser sort and hidden-file choices, by host id.
   static const sftpBrowserViews = 'sftp_browser_views';
 

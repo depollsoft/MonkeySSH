@@ -625,6 +625,23 @@ void main() {
         );
       });
 
+      test('push registration refusals stay on this device', () async {
+        final local = SettingsService(db);
+        await local.setString(SettingKeys.pushAwaitingHosts, '[1]');
+        final data = await transferService.createMigrationData();
+        final settings = data['settings']! as Map;
+        expect(settings.containsKey(SettingKeys.pushAwaitingHosts), isFalse);
+        settings[SettingKeys.pushAwaitingHosts] = '[2]';
+        await transferService.importMigrationData(
+          data: data,
+          mode: MigrationImportMode.merge,
+        );
+        expect(
+          await SettingsService(db).getString(SettingKeys.pushAwaitingHosts),
+          '[1]',
+        );
+      });
+
       test('agent runtime snapshots stay on this device', () async {
         final localSnapshot = <String, Object?>{
           '1': {
