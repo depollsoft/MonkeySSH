@@ -390,11 +390,12 @@ class _KeyboardToolbarState extends State<KeyboardToolbar> {
   static const _keyMenuListWidth = 200.0;
 
   /// Minimum inset on the edge opposite a system vertical bar so the outer
-  /// keys (Esc and Left) clear the hinge bezel and a case lip on iPhone Duo's
+  /// keycaps (Esc and Left, each with a 2 pt margin) align with the iOS 27.1
+  /// system keyboard's leading keys (~6.7 pt from the edge) on iPhone Duo's
   /// closed display, where the 8 pt hinge corner only provides ~2.3 pt of
   /// corner padding. Wider corners (open display, landscape) already exceed
   /// this.
-  static const _verticalBarOppositeEdgeMinInset = 8.0;
+  static const _verticalBarOppositeEdgeMinInset = 4.67;
 
   late final KeyboardToolbarController _fallbackController;
   final _pasteButtonKey = GlobalKey();

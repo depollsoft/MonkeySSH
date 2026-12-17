@@ -300,8 +300,14 @@ void registerKeyboardToolbarTests() {
           );
           expect(closedSurface.left, 0);
           expect(closedSurface.right, 382);
-          expect(tester.getTopLeft(findTooltip('Escape')).dx, 8);
-          expect(tester.getTopLeft(findTooltip('Left')).dx, 8);
+          expect(
+            tester.getTopLeft(findTooltip('Escape')).dx,
+            moreOrLessEquals(4.67),
+          );
+          expect(
+            tester.getTopLeft(findTooltip('Left')).dx,
+            moreOrLessEquals(4.67),
+          );
           expect(
             tester.getTopRight(findTooltip('Paste')).dx,
             moreOrLessEquals(382),
@@ -338,11 +344,11 @@ void registerKeyboardToolbarTests() {
           expect(tester.getTopLeft(findTooltip('Escape')).dx, 84);
           expect(
             tester.getTopRight(findTooltip('Paste')).dx,
-            moreOrLessEquals(458),
+            moreOrLessEquals(461.33),
           );
           expect(
             tester.getTopRight(findTooltip('Enter')).dx,
-            moreOrLessEquals(458),
+            moreOrLessEquals(461.33),
           );
 
           // Without a vertical bar, regular phones keep edge-to-edge keys.
