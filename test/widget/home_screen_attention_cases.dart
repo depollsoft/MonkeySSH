@@ -34,6 +34,7 @@ import 'package:monkeyssh/presentation/providers/host_row_providers.dart';
 import 'package:monkeyssh/presentation/screens/home_screen.dart';
 import 'package:monkeyssh/presentation/widgets/connections_waiting_section.dart';
 import 'package:monkeyssh/presentation/widgets/mux_window_label.dart';
+import 'package:monkeyssh/presentation/widgets/system_vertical_bar.dart';
 import 'package:monkeyssh/presentation/widgets/tmux_window_navigator.dart';
 
 import '../helpers/mocks.dart';
@@ -249,6 +250,7 @@ void registerWidgetHomeScreenAttentionTests() {
       List<SshSession>? connections,
       ConnectionBridgeLister? listBridges,
       ThemeData? theme,
+      SystemVerticalBar? verticalBar,
       // By default every connection row is built.
       Size size = const Size(1200, 6000),
     }) async {
@@ -322,7 +324,14 @@ void registerWidgetHomeScreenAttentionTests() {
                   : [];
             }),
           ],
-          child: MaterialApp.router(routerConfig: router, theme: theme),
+          child: MaterialApp.router(
+            routerConfig: router,
+            theme: theme,
+            builder: verticalBar == null
+                ? null
+                : (context, child) =>
+                      SystemVerticalBarScope(bar: verticalBar, child: child!),
+          ),
         ),
       );
       await tester.pump();
@@ -1971,8 +1980,141 @@ void registerWidgetHomeScreenAttentionTests() {
       );
       await tester.pump();
       expect(session.activeNativeAcpSessionKey, isNull);
+      expect(session.hasExplicitTerminalSelection, isTrue);
       verify(() => monkeyMux.selectWindow(session, _workspace, 0)).called(1);
     });
+
+    testWidgets(
+      'choosing a terminal on Home records explicit selection even when no chat was focused',
+      (tester) async {
+        final session = sessions.first;
+        const inactiveShell = TmuxWindow(
+          index: 0,
+          id: '@0',
+          name: 'zsh',
+          isActive: false,
+        );
+        const activeChat = TmuxWindow(
+          index: 1,
+          id: '@1',
+          name: 'Claude Agent',
+          isActive: true,
+          nativeAcpBridgeId: 'bridge-a',
+          nativeAcpProviderId: 'builtin:claude-code',
+        );
+        expect(session.activeNativeAcpSessionKey, isNull);
+        expect(session.hasExplicitTerminalSelection, isFalse);
+        windows[7] = const [inactiveShell, activeChat];
+        when(
+          () => monkeyMux.selectWindow(session, _workspace, 0, windowId: '@0'),
+        ).thenAnswer((_) async {});
+
+        await pumpHome(tester);
+        await tester.tap(find.text('$_workspace · 2 windows').first);
+        await tester.pump();
+        await tester.tap(
+          find.byKey(
+            ValueKey('connection-window-row-${inactiveShell.stableKey}'),
+          ),
+        );
+        await tester.pump();
+
+        expect(session.hasExplicitTerminalSelection, isTrue);
+        verify(
+          () => monkeyMux.selectWindow(session, _workspace, 0, windowId: '@0'),
+        ).called(1);
+      },
+    );
+
+    testWidgets(
+      'tapping top terminal and bottom native windows on Duo Connections opens each target',
+      (tester) async {
+        final session = sessions.first;
+        const shell = TmuxWindow(
+          index: 0,
+          id: '@0',
+          name: 'zsh',
+          isActive: false,
+        );
+        const chatWindow = TmuxWindow(
+          index: 1,
+          id: '@1',
+          name: 'Claude Agent',
+          isActive: true,
+          nativeAcpBridgeId: 'bridge-a',
+          nativeAcpProviderId: 'builtin:claude-code',
+        );
+        final bound = fakeAcpSession(
+          key: fakeAcpKey(
+            hostId: session.hostId,
+            providerId: 'builtin:claude-code',
+            bridgeId: 'bridge-a',
+          ),
+        );
+        manager.emit(AcpSessionManagerState(sessions: [bound]));
+        session
+          ..activeNativeAcpSessionKey = bound.key
+          ..hasExplicitTerminalSelection = false
+          ..setTerminalParsingPaused(paused: true);
+        addTearDown(() => session.activeNativeAcpSessionKey = null);
+        windows[7] = const [shell, chatWindow];
+        when(
+          () => monkeyMux.selectWindow(session, _workspace, 0, windowId: '@0'),
+        ).thenAnswer((_) async {});
+
+        const duoBar = SystemVerticalBar(
+          edge: SystemVerticalBarEdge.right,
+          itemColumn: Rect.fromLTRB(396, 174, 440, 644),
+        );
+        await pumpHome(
+          tester,
+          connections: [session],
+          verticalBar: duoBar,
+          size: const Size(1398, 2034),
+        );
+        await tester.pump();
+
+        await tester.tap(
+          find.byKey(ValueKey('connection-window-row-${shell.stableKey}')),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+
+        expect(session.activeNativeAcpSessionKey, isNull);
+        expect(session.hasExplicitTerminalSelection, isTrue);
+        expect(session.terminalParsingPaused, isFalse);
+        verify(
+          () => monkeyMux.selectWindow(session, _workspace, 0, windowId: '@0'),
+        ).called(1);
+        final terminalUri = Uri.parse(opened.last);
+        expect(terminalUri.path, '/terminal/1');
+        expect(terminalUri.queryParameters, {'connectionId': '7'});
+
+        router.pop();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+
+        await tester.tap(
+          find.byKey(
+            ValueKey('connection-native-acp-window-${bound.key.value}'),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+
+        final chatUri = Uri.parse(opened.last);
+        expect(chatUri.path, '/terminal/1');
+        expect(chatUri.queryParameters, {
+          'connectionId': '7',
+          'tmuxSession': _workspace,
+          'tmuxWindow': '1',
+          'tmuxWindowId': '@1',
+          'p': bound.key.providerId,
+          'b': 'bridge-a',
+          's': bound.key.acpSessionId,
+        });
+      },
+    );
 
     testWidgets('a native window without a local session opens by bridge', (
       tester,

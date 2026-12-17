@@ -12810,7 +12810,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           }
         }
       }
-      if (stillViewing()) _showTerminalViewport();
+      if (stillViewing()) _selectTerminalViewport();
     }
     DiagnosticsLogService.instance.info(
       'terminal_chat_bridge',

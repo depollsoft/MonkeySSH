@@ -16868,6 +16868,25 @@ void registerTerminalScreenTests({required int partIndex}) {
         });
 
         testWidgets(
+          'explicit terminal selection stays on terminal while active native window switch is in flight',
+          (tester) async {
+            setUpWindow();
+            windows = [
+              const TmuxWindow(index: 0, id: '@0', name: 'sh', isActive: false),
+              chat(),
+            ];
+            session.hasExplicitTerminalSelection = true;
+            manager.remoteBridgesGate.complete();
+            await open(tester);
+            await _settle(tester);
+            expect(find.byType(AgentChatScreen), findsNothing);
+            expect(session.activeNativeAcpSessionKey, isNull);
+            expect(manager.reconnects, isEmpty);
+            verifyNever(() => mux.viewAcpWindow(session, 'work', bridgeId));
+          },
+        );
+
+        testWidgets(
           'waits for a session ID and never retries a failed resume',
           (tester) async {
             setUpWindow();
