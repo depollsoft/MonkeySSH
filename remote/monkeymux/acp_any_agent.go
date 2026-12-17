@@ -74,9 +74,10 @@ var anyAgentProviderCommand = func() (*exec.Cmd, error) {
 
 // anyBackendProcess is a started agent.
 type anyBackendProcess struct {
-	stdin  io.WriteCloser
-	stdout io.Reader
-	stop   func()
+	claudeLaunch claudeAcpLaunch
+	stdin        io.WriteCloser
+	stdout       io.Reader
+	stop         func()
 }
 
 type anyBackendLauncher func(agent handoffAgent, cwd string) (*anyBackendProcess, error)
@@ -269,16 +270,19 @@ func launchAnyBackend(agent handoffAgent, cwd string) (*anyBackendProcess, error
 	if err != nil {
 		return nil, err
 	}
+	claudeLaunch := prepareClaudeAcpLaunch(cmd, agent.ProviderID)
 	if err := cmd.Start(); err != nil {
+		claudeLaunch.close()
 		return nil, err
 	}
 	var once sync.Once
-	return &anyBackendProcess{stdin: stdin, stdout: stdout, stop: func() {
+	return &anyBackendProcess{stdin: stdin, stdout: stdout, claudeLaunch: claudeLaunch, stop: func() {
 		once.Do(func() {
 			_ = stdin.Close()
 			terminateAnyBackendCommand(cmd)
 			kill := time.AfterFunc(2*time.Second, func() { killCommandProcessGroup(cmd) })
 			_ = cmd.Wait()
+			claudeLaunch.close()
 			kill.Stop()
 		})
 	}}, nil
@@ -955,7 +959,7 @@ func (a *anyAgentRouter) startBackend(session *anySession, backend *anyBackend) 
 		setup[key] = value
 	}
 	setup["mcpServers"] = anyUsableMcpServers(setup["mcpServers"], backend.mcpHTTP, backend.mcpSSE)
-	if nativeAgentToolForProvider(backend.agent.ProviderID) == "claude" && claudeChromeDefaultEnabled() {
+	if process.claudeLaunch.chromeEnabled() {
 		addClaudeChromeOption(setup)
 	}
 	pendingCustomInstructions := ""

@@ -16,6 +16,18 @@ func writeClaudeConfig(t *testing.T, dir, content string) {
 	}
 }
 
+func testClaudeLaunch(t *testing.T, provider string) claudeAcpLaunch {
+	t.Helper()
+	if nativeAgentToolForProvider(provider) != "claude" {
+		return ""
+	}
+	dir := t.TempDir()
+	t.Setenv("MONKEYMUX_CLAUDE_DIR", dir)
+	t.Setenv("CLAUDE_CODE_EXECUTABLE", "override")
+	claudeAcpProbe()
+	return claudeAcpLaunch(dir)
+}
+
 func TestClaudeChromeNativeSetup(t *testing.T) {
 	home := t.TempDir()
 	setTestHomeDir(t, home)
@@ -32,6 +44,7 @@ func TestClaudeChromeNativeSetup(t *testing.T) {
 		t.Run(tc.method, func(t *testing.T) {
 			b, lines := newCancelTestBridge(t)
 			b.providerID = "builtin:claude-agent-acp"
+			b.claudeLaunch = testClaudeLaunch(t, b.providerID)
 			frame := func(fields string) string {
 				return fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":%q,"params":{"cwd":%s,%s}}`, tc.method, jsonQuote(home), fields)
 			}
@@ -67,6 +80,7 @@ func TestClaudeChromeLeavesOtherRequestsAlone(t *testing.T) {
 			writeClaudeConfig(t, home, tc.config)
 			b, lines := newCancelTestBridge(t)
 			b.providerID = tc.provider
+			b.claudeLaunch = testClaudeLaunch(t, b.providerID)
 			b.cwd = home
 			raw := json.RawMessage(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":%q,"params":%s}`, tc.method, tc.params))
 			if err := b.forwardInput(raw, parseAcpEnvelope(raw)); err != nil {
@@ -87,6 +101,12 @@ func TestClaudeChromeAnyAgent(t *testing.T) {
 	claude := &anyTestAgent{id: "claude", setup: anyTestAlphaSetup}
 	rig := newAnyTestRig(t, t.TempDir(), claude)
 	rig.send(`{"jsonrpc":"2.0","method":%q,"params":{"agents":[{"id":"claude","label":"Claude Code","providerId":"builtin:claude-agent-acp","command":"run"}]}}`, anyAgentMethodConfigure)
+	launch := testClaudeLaunch(t, "builtin:claude-agent-acp")
+	rig.router.launch = func(agent handoffAgent, _ string) (*anyBackendProcess, error) {
+		p := claude.launch()
+		p.claudeLaunch = launch
+		return p, nil
+	}
 	rig.newSession()
 	claude.mu.Lock()
 	defer claude.mu.Unlock()

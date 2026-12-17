@@ -200,6 +200,13 @@ marks the bridge of a handed-off task with `handoffChild`, which never counts
 as running a chat's session. A start that names no session
 starts a new agent, as before.
 
+Native chat uses the host's Claude Code when it supports the adapter's
+startup protocol (2.1.327 or later). An explicit `CLAUDE_CODE_EXECUTABLE`
+takes priority. If MonkeyMux cannot find a compatible CLI, it leaves the
+adapter to choose its bundled version. Copilot starts with `--acp` and uses
+its usual update policy. For SSH sign-in, Codex defaults to `NO_BROWSER=1`
+unless the user set it, so device-code and API-key login stay available.
+
 To use Claude in Chrome in native chat, turn on **Enabled by default** in
 `/chrome` in Claude Code on the host, then start or restart the native agent.
 The SDK runs in print mode, so MonkeyMux passes `--chrome` through

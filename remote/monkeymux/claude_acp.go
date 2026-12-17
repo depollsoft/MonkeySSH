@@ -2,11 +2,99 @@ package main
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strings"
 )
+
+// The provider shell can change PATH, HOME and CLAUDE_CONFIG_DIR after the
+// bridge starts. Run our probe there, just before the adapter. The presence
+// of an empty directory carries the opt-in back to this launch alone. No
+// profile data goes into the ACP stream or on disk.
+type claudeAcpLaunch string
+
+func prepareClaudeAcpLaunch(cmd *exec.Cmd, providerID string) claudeAcpLaunch {
+	if nativeAgentToolForProvider(providerID) != "claude" {
+		return ""
+	}
+	exe, err := helperExecutable()
+	if err != nil {
+		return ""
+	}
+	dir, err := os.MkdirTemp("", "monkeymux-claude-*")
+	if err != nil {
+		return ""
+	}
+	cmd.Env = withAgentLaunchEnvironment(cmd.Env, "MONKEYMUX_CLAUDE_DIR", dir)
+	cmd.Env = withAgentLaunchEnvironment(cmd.Env, "MONKEYMUX_CLAUDE_PROBE", exe)
+	return claudeAcpLaunch(dir)
+}
+
+func (l claudeAcpLaunch) chromeEnabled() bool {
+	if l == "" {
+		return false
+	}
+	info, err := os.Stat(filepath.Join(string(l), "chrome"))
+	return err == nil && info.IsDir()
+}
+
+func (l claudeAcpLaunch) close() {
+	if l != "" {
+		_ = os.Remove(filepath.Join(string(l), "chrome"))
+		_ = os.Remove(string(l))
+	}
+}
+
+func claudeAcpProbe() {
+	dir := os.Getenv("MONKEYMUX_CLAUDE_DIR")
+	if !filepath.IsAbs(dir) {
+		return
+	}
+	if claudeChromeDefaultEnabled() {
+		_ = os.Mkdir(filepath.Join(dir, "chrome"), 0o700)
+	}
+	if _, set := os.LookupEnv("CLAUDE_CODE_EXECUTABLE"); set {
+		return
+	}
+	path := compatibleClaudeCLI()
+	// Windows PowerShell decodes native output using the console code page.
+	if runtime.GOOS == "windows" {
+		path = base64.StdEncoding.EncodeToString([]byte(path))
+	}
+	fmt.Print(path)
+}
+
+// claude-agent-acp needs at least 2.1.327 to send settings and MCP servers
+// over stdin. Leave it to use the bundled CLI on older or adapter-only hosts.
+func compatibleClaudeCLI() string {
+	path, err := exec.LookPath("claude")
+	if err != nil || !filepath.IsAbs(path) || strings.ContainsAny(path, "\r\n") {
+		return ""
+	}
+	if runtime.GOOS == "windows" && !strings.EqualFold(filepath.Ext(path), ".exe") {
+		return ""
+	}
+	// A failed npm postinstall can leave an executable placeholder next
+	// to a current package.json. Verify unversioned launchers directly.
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return ""
+	}
+	version := extractAgentVersionFromPath("claude", resolved)
+	if version == "" {
+		version, _ = runAgentVersionProbeCommand("claude", path, "")
+	}
+	if !anyVersionAtLeast(version, "2.1.327") {
+		return ""
+	}
+	return path
+}
 
 // The Claude SDK runs in print mode, where the interactive /chrome default
 // alone doesn't start the browser tools. Only carry over a saved opt-in.

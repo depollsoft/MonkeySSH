@@ -41,7 +41,7 @@
       "usageId": "copilot",
       "handoffId": "copilot",
       "acpProviderId": "builtin:copilot-cli",
-      "acpArguments": ["--acp", "--no-color", "--no-auto-update", "--log-level", "error"],
+      "acpArguments": ["--acp"],
       "acpYoloFlag": "--yolo",
       "label": "Copilot CLI",
       "pushLabel": "Copilot",

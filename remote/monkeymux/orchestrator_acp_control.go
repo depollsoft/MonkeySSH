@@ -1365,18 +1365,24 @@ const orchestratorCodexWindowsPreamble = `if($null -eq $env:NO_BROWSER){ $env:NO
 	`$__flCodex=Get-Command codex -CommandType Application -ErrorAction SilentlyContinue|Select-Object -First 1; ` +
 	`if($null -ne $__flCodex){ $env:CODEX_PATH=$__flCodex.Path } };`
 
+// Run only inside a Claude bridge. Keep in sync with acp_provider.dart.
+const claudePosixPreamble = `if [ -n "${MONKEYMUX_CLAUDE_PROBE:-}" ]; then __flClaude=$("$MONKEYMUX_CLAUDE_PROBE" acp claude-probe </dev/null 2>/dev/null) || __flClaude=; [ -z "$__flClaude" ] || export CLAUDE_CODE_EXECUTABLE="$__flClaude"; unset __flClaude MONKEYMUX_CLAUDE_PROBE MONKEYMUX_CLAUDE_DIR; fi; `
+const claudeWindowsPreamble = `if($env:MONKEYMUX_CLAUDE_PROBE){ $__flClaude=& $env:MONKEYMUX_CLAUDE_PROBE acp claude-probe; if($__flClaude){ $env:CLAUDE_CODE_EXECUTABLE=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($__flClaude)) }; $env:MONKEYMUX_CLAUDE_PROBE=$null; $env:MONKEYMUX_CLAUDE_DIR=$null };`
+
 var orchestratorBuiltinAcpSpecs = map[string]orchestratorBuiltinAcpSpec{
 	"copilot": {
 		providerID: "builtin:copilot-cli",
 		label:      "Copilot CLI",
 		executable: "copilot",
-		args:       []string{"--acp", "--no-color", "--no-auto-update", "--log-level", "error"},
+		args:       []string{"--acp"},
 		yoloFlag:   "--yolo",
 	},
 	"claude": {
-		providerID: "builtin:claude-agent-acp",
-		label:      "Claude Code",
-		executable: "claude-agent-acp",
+		providerID:      "builtin:claude-agent-acp",
+		label:           "Claude Code",
+		executable:      "claude-agent-acp",
+		posixPreamble:   claudePosixPreamble,
+		windowsPreamble: claudeWindowsPreamble,
 	},
 	"codex": {
 		providerID:      "builtin:codex-acp",

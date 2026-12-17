@@ -1169,6 +1169,39 @@ void main() {
     );
   });
 
+  test('Claude adapter probes after profile selection on both platforms', () {
+    for (final argv in [
+      acpClaudeAgentProvider.launchCommand.argv,
+      acpClaudeAgentProvider.adapterFallbackCommand!.argv,
+    ]) {
+      for (final windows in [false, true]) {
+        final command = decodeEncodedPowerShell(
+          buildMonkeyMuxAcpProviderCommand(
+            argv,
+            isWindows: windows,
+            providerId: acpClaudeAgentProvider.id,
+            environment: const {'CLAUDE_CONFIG_DIR': 'selected-profile'},
+          ),
+        );
+        final probe = command.indexOf('acp claude-probe');
+        expect(command, contains('MONKEYMUX_CLAUDE_PROBE'));
+        expect(command, contains('selected-profile'));
+        expect(probe, greaterThan(command.indexOf('selected-profile')));
+        expect(
+          probe,
+          lessThan(
+            command.indexOf(
+              windows
+                  ? r'& $__flAcpExe'
+                  : 'exec ${shellEscapePosix(argv.first)}',
+            ),
+          ),
+        );
+        expect(command, isNot(contains('--chrome')));
+      }
+    }
+  });
+
   group('Codex adapter launch environment', () {
     const posixDefault =
         r'''[ -n "${NO_BROWSER+x}" ] || NO_BROWSER='1'; export NO_BROWSER; ''';
