@@ -5032,6 +5032,13 @@ TmuxWindow? _windowFromJson(Object? value) {
         ? value['agentResumable']! as bool
         : null,
     nativeAcpBridgeId: trimmedOrNull(value['nativeAcpBridgeId'] as String?),
+    nativeAcpPreviousBridgeIds: switch (value['nativeAcpPreviousBridgeIds']) {
+      final List<Object?> ids => [
+        for (final id in ids)
+          if (id is String && isValidMonkeyMuxAcpBridgeId(id)) id,
+      ],
+      _ => const [],
+    },
     nativeAcpProviderId: trimmedOrNull(value['nativeAcpProviderId'] as String?),
     nativeAcpSessionId: trimmedOrNull(value['nativeAcpSessionId'] as String?),
     terminalReportsMouseWheel: terminalReportsMouseWheel,

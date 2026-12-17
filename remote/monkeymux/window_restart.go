@@ -78,35 +78,36 @@ func (s *muxServer) windowOrderLocked(target *muxWindow) uint64 {
 
 func (s *muxServer) restoreWindowStateLocked(window *muxWindow) restoreWindowState {
 	state := restoreWindowState{
-		ID:                        window.id,
-		Index:                     window.index,
-		Name:                      window.name,
-		Pinned:                    window.pinned,
-		Cwd:                       window.cwd,
-		CurrentCommand:            window.currentCommandLocked(),
-		LaunchCommand:             window.launchCommand,
-		RestoreCommand:            window.restoreCommand,
-		PanePid:                   window.metadataProcessIDLocked(),
-		PaneTitle:                 window.paneTitle,
-		AgentTool:                 window.agentToolLocked(),
-		AgentToolConfirmed:        window.agentToolConfirmedLocked(),
-		AgentSessionID:            window.agentSessionID,
-		AgentSessionDir:           window.agentSessionDir,
-		AgentSessionPath:          window.agentSessionPath,
-		AgentSessionIdentityExact: window.agentSessionIdentityExact,
-		NativeAcpBridgeID:         window.nativeAcpBridgeID,
-		NativeAcpProviderID:       window.nativeAcpProviderID,
-		OrchestratorMcpDisabled:   window.orchestratorMcpDisabled,
-		LastActivityEpochSeconds:  window.lastActivity.Unix(),
-		CursorVisible:             window.cursorVisible,
-		CursorVisibilityKnown:     window.cursorVisibilityKnown,
-		PrivateModes:              copyPrivateModes(window.privateModes),
-		TerminalProgress:          copyTerminalProgressSnapshot(window.terminalProgress),
-		InsertModeEnabled:         window.insertModeEnabled,
-		InsertModeKnown:           window.insertModeKnown,
-		ApplicationKeypadEnabled:  window.applicationKeypadEnabled,
-		ApplicationKeypadKnown:    window.applicationKeypadKnown,
-		Active:                    s.activeID == window.id,
+		ID:                         window.id,
+		Index:                      window.index,
+		Name:                       window.name,
+		Pinned:                     window.pinned,
+		Cwd:                        window.cwd,
+		CurrentCommand:             window.currentCommandLocked(),
+		LaunchCommand:              window.launchCommand,
+		RestoreCommand:             window.restoreCommand,
+		PanePid:                    window.metadataProcessIDLocked(),
+		PaneTitle:                  window.paneTitle,
+		AgentTool:                  window.agentToolLocked(),
+		AgentToolConfirmed:         window.agentToolConfirmedLocked(),
+		AgentSessionID:             window.agentSessionID,
+		AgentSessionDir:            window.agentSessionDir,
+		AgentSessionPath:           window.agentSessionPath,
+		AgentSessionIdentityExact:  window.agentSessionIdentityExact,
+		NativeAcpBridgeID:          window.nativeAcpBridgeID,
+		NativeAcpPreviousBridgeIDs: window.nativeAcpPreviousBridgeIDs,
+		NativeAcpProviderID:        window.nativeAcpProviderID,
+		OrchestratorMcpDisabled:    window.orchestratorMcpDisabled,
+		LastActivityEpochSeconds:   window.lastActivity.Unix(),
+		CursorVisible:              window.cursorVisible,
+		CursorVisibilityKnown:      window.cursorVisibilityKnown,
+		PrivateModes:               copyPrivateModes(window.privateModes),
+		TerminalProgress:           copyTerminalProgressSnapshot(window.terminalProgress),
+		InsertModeEnabled:          window.insertModeEnabled,
+		InsertModeKnown:            window.insertModeKnown,
+		ApplicationKeypadEnabled:   window.applicationKeypadEnabled,
+		ApplicationKeypadKnown:     window.applicationKeypadKnown,
+		Active:                     s.activeID == window.id,
 	}
 	s.snapshotAgentIdentityLocked(window, &state)
 	if isShellRestoreWindow(state) && len(window.history) > 0 {
@@ -460,8 +461,12 @@ func (c *controlClient) replaceAcpBridgeWindow(
 	s.replacingBridges[replaceBridgeID] = struct{}{}
 	var oldWindowID string
 	var oldWindowName string
+	// A notification sent for the bridge being replaced has to keep opening
+	// this chat, which gets a new bridge and a new window id.
+	retiredBridgeIDs := []string{replaceBridgeID}
 	reservedPendingStart := false
 	if oldWindow != nil {
+		retiredBridgeIDs = previousNativeAcpBridgeIDs(oldWindow.nativeAcpPreviousBridgeIDs, replaceBridgeID, "")
 		oldWindow.closing = true
 		oldWindow.restarting = true
 		oldWindowID = oldWindow.id
@@ -599,6 +604,7 @@ func (c *controlClient) replaceAcpBridgeWindow(
 		options.orchestratorMcp = &disabled
 	}
 	if hasOldWindow {
+		options.nativeAcpPreviousBridgeIDs = retiredBridgeIDs
 		options.replaceOrder = oldOrder
 		options.activateOnlyIfNoActive = true
 	}

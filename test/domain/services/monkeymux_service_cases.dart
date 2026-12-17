@@ -640,12 +640,28 @@ exit 17
           'active': true,
           'currentPath': '/home/demo/project',
           'nativeAcpBridgeId': '0123456789abcdef0123456789abcdef',
+          'nativeAcpPreviousBridgeIds': [
+            'fedcba9876543210fedcba9876543210',
+            'not-a-bridge',
+            7,
+          ],
           'nativeAcpProviderId': 'builtin:pi-acp',
           'nativeAcpSessionId': 'sess-pi-7',
         });
 
         expect(window, isNotNull);
         expect(window!.isNativeAcp, isTrue);
+        expect(window.nativeAcpPreviousBridgeIds, [
+          'fedcba9876543210fedcba9876543210',
+        ]);
+        expect(
+          window.copyWith(isActive: false).nativeAcpPreviousBridgeIds,
+          window.nativeAcpPreviousBridgeIds,
+        );
+        expect(
+          window.hasNativeAcpBridge('fedcba9876543210fedcba9876543210'),
+          isTrue,
+        );
         expect(window.nativeAcpBridgeId, '0123456789abcdef0123456789abcdef');
         expect(window.nativeAcpProviderId, 'builtin:pi-acp');
         expect(window.nativeAcpSessionId, 'sess-pi-7');

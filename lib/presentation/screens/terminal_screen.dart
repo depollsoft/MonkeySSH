@@ -8051,9 +8051,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       await _openNativeWindowFromSnapshot(
         session,
         window,
-        requestedSessionRef: target.bridgeId == null
-            ? null
-            : target.acpSessionRef,
+        requestedSessionRef: window.nativeAcpBridgeId == target.bridgeId
+            ? target.acpSessionRef
+            : null,
         showLiveChatImmediately: true,
       );
     } else {
@@ -9025,6 +9025,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
   // A window id can be recycled. When a push identifies a bridge, never
   // fall back to a different chat that happens to have the same window id.
+  // Restarting a chat gives its window a new bridge, and often a new id, so
+  // a notification sent before the restart matches by the bridge it replaced.
   TmuxWindow? _matchMuxWindow(
     Iterable<TmuxWindow> windows, {
     String? bridgeId,
@@ -9033,11 +9035,17 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   }) {
     if (bridgeId != null) {
       return windows
-          .where(
-            (window) =>
-                window.nativeAcpBridgeId == bridgeId && window.isNativeAcp,
-          )
-          .firstOrNull;
+              .where(
+                (window) =>
+                    window.nativeAcpBridgeId == bridgeId && window.isNativeAcp,
+              )
+              .firstOrNull ??
+          windows
+              .where(
+                (window) =>
+                    window.nativeAcpPreviousBridgeIds.contains(bridgeId),
+              )
+              .firstOrNull;
     }
     if (windowId != null) {
       return windows.where((window) => window.id == windowId).firstOrNull;
@@ -9172,7 +9180,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       await _switchTmuxWindow(
         session,
         targetWindow.index,
-        windowId: target?.windowId,
+        // A window matched by its bridge may no longer have the pushed id.
+        windowId: pendingBridgeId != null ? targetWindow.id : target?.windowId,
         forceVisibleTmux: target?.requiresVisibleSession ?? false,
         deferPostSwitchExec: false,
       );
@@ -9784,19 +9793,36 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     String? requestedSessionId;
     String? requestedSessionRef;
     if (target != null) {
-      requestedWindow = windows
-          .where(
-            (window) =>
-                window.nativeAcpBridgeId == target.bridgeId &&
-                window.nativeAcpProviderId == target.providerId,
-          )
-          .firstOrNull;
+      bool sameProvider(TmuxWindow window) =>
+          window.nativeAcpProviderId == target.providerId;
+      requestedWindow =
+          windows
+              .where(
+                (window) =>
+                    window.nativeAcpBridgeId == target.bridgeId &&
+                    sameProvider(window),
+              )
+              .firstOrNull ??
+          // The chat was restarted after the notification was sent.
+          windows
+              .where(
+                (window) =>
+                    window.isNativeAcp &&
+                    window.nativeAcpPreviousBridgeIds.contains(
+                      target.bridgeId,
+                    ) &&
+                    sameProvider(window),
+              )
+              .firstOrNull;
       if (requestedWindow == null) {
         return;
       }
       _pendingInitialNativeAcpSessionKey = null;
       _clearPendingInitialMuxWindowTargets();
-      if (target.acpSessionId.isNotEmpty) {
+      // A restart can start a new session, so open whichever one the
+      // replacement bridge has.
+      if (target.acpSessionId.isNotEmpty &&
+          requestedWindow.nativeAcpBridgeId == target.bridgeId) {
         requestedSessionId = target.acpSessionId;
       }
     } else if (_pendingInitialNativeAcpBridgeId != null ||
