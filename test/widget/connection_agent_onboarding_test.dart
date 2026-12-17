@@ -813,7 +813,7 @@ void main() {
   );
 
   testWidgets(
-    'dismissal survives the only workspace going idle during a slow save',
+    'dismissal survives idle, resume and a new turn during a slow save',
     (tester) async {
       final slow = _SlowSettings(db);
       settings = slow;
@@ -823,11 +823,14 @@ void main() {
       show(_native, fakeAcpSession());
       await tester.pumpAndSettle();
       await tester.pump();
+      await resumeApp(tester);
       show(_working);
       await tester.pumpAndSettle();
-      expect(alerts, findsNothing);
+      final duringSave = alerts.evaluate().length;
       slow.save.complete();
       await tester.pumpAndSettle();
+      expect(duringSave, 0);
+      expect(alerts, findsNothing);
       expect(push.calls, 0);
     },
   );

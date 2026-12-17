@@ -189,59 +189,53 @@ class _SetupSuggestion extends ConsumerWidget {
   }
 }
 
-// Unlike checklist progress, this choice is for the whole device. A prior
-// attempt or opt-out still counts when the switch currently reads off.
-final _offerAlertsProvider =
-    AsyncNotifierProvider.autoDispose<_AlertOffer, bool>(_AlertOffer.new);
+// A dismissal belongs to the whole device. The eligibility check can be
+// disposed when no turn is visible or restarted on resume during the save.
+final _alertDismissalProvider = NotifierProvider<_AlertDismissal, bool>(
+  _AlertDismissal.new,
+);
 
-class _AlertOffer extends AsyncNotifier<bool> {
-  // A resume or a push-state change can rebuild this notifier before the
-  // device setting is saved. Keep the dismissal for this notifier's lifetime.
-  bool _dismissed = false;
-
+class _AlertDismissal extends Notifier<bool> {
   @override
-  Future<bool> build() async {
-    ref.watch(settingsGenerationProvider);
-    final push = ref.watch(pushNotificationControllerProvider);
-    if (_dismissed ||
-        !push.available ||
-        !push.loaded ||
-        push.busy ||
-        push.enabled ||
-        push.registeredHostIds.isNotEmpty ||
-        push.failure != null) {
-      return false;
-    }
-    final settings = ref.watch(settingsServiceProvider);
-    final permissions = ref.watch(appPermissionServiceProvider);
-    if (await settings.getBool(SettingKeys.agentAlertOfferDismissed) ||
-        await hasPushNotificationChoice(settings) ||
-        !ref.mounted) {
-      return false;
-    }
-    // A local notification uses the same OS permission. It can also change
-    // while the user visits system settings.
-    final lifecycle = AppLifecycleListener(onResume: ref.invalidateSelf);
-    ref.onDispose(lifecycle.dispose);
-    final eligible = await permissions.canOfferNotifications();
-    return eligible && !_dismissed && ref.mounted;
-  }
+  bool build() => false;
 
   Future<void> dismiss() async {
-    if (_dismissed) return;
-    _dismissed = true;
+    if (state) return;
     final settings = ref.read(settingsServiceProvider);
-    // Keep the choice across a gap with no active turns until the next
-    // subscriber can safely read it from disk.
-    final keepAlive = ref.keepAlive();
-    state = const AsyncData(false);
+    state = true;
     try {
       await settings.setBool(SettingKeys.agentAlertOfferDismissed, value: true);
-    } finally {
-      keepAlive.close();
+    } on Exception {
+      // Still honor the choice in this app session if persistence failed.
     }
   }
 }
+
+// A prior attempt or opt-out counts even when the switch currently reads off.
+final _offerAlertsProvider = FutureProvider.autoDispose<bool>((ref) async {
+  ref.watch(settingsGenerationProvider);
+  final push = ref.watch(pushNotificationControllerProvider);
+  if (!push.available ||
+      !push.loaded ||
+      push.busy ||
+      push.enabled ||
+      push.registeredHostIds.isNotEmpty ||
+      push.failure != null) {
+    return false;
+  }
+  final settings = ref.watch(settingsServiceProvider);
+  final permissions = ref.watch(appPermissionServiceProvider);
+  if (await settings.getBool(SettingKeys.agentAlertOfferDismissed) ||
+      await hasPushNotificationChoice(settings) ||
+      !ref.mounted) {
+    return false;
+  }
+  // A local notification uses the same OS permission. It can also change
+  // while the user visits system settings.
+  final lifecycle = AppLifecycleListener(onResume: ref.invalidateSelf);
+  ref.onDispose(lifecycle.dispose);
+  return permissions.canOfferNotifications();
+});
 
 /// Uses the effective delivery choices, including temporary mutes, for
 /// both eligibility and the events the suggestion promises.
@@ -273,6 +267,7 @@ class _AlertSuggestion extends ConsumerWidget {
     );
     if (detail == null ||
         !ref.watch(pushNotificationsAvailableProvider) ||
+        ref.watch(_alertDismissalProvider) ||
         ref.watch(_offerAlertsProvider).asData?.value != true ||
         ref
             .watch(pushNotificationControllerProvider)
@@ -280,12 +275,12 @@ class _AlertSuggestion extends ConsumerWidget {
             .contains(host.id)) {
       return const SizedBox.shrink();
     }
-    final offer = ref.read(_offerAlertsProvider.notifier);
+    final dismissal = ref.read(_alertDismissalProvider.notifier);
     return _Suggestion(
       title: 'Background alert settings',
       detail: detail,
       dismissLabel: 'Hide background alert suggestion',
-      onDismiss: offer.dismiss,
+      onDismiss: dismissal.dismiss,
       onOpen: () {
         unawaited(
           Navigator.of(context).push<void>(
@@ -294,7 +289,7 @@ class _AlertSuggestion extends ConsumerWidget {
         );
         // Visiting settings retires only the suggestion. The device switch
         // remains the sole way to opt in, here or in Settings.
-        unawaited(offer.dismiss());
+        unawaited(dismissal.dismiss());
       },
     );
   }
