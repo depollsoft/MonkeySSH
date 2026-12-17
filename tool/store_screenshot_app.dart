@@ -332,6 +332,7 @@ MonetizationService _createMonetizationService() {
   when(() => service.states).thenAnswer((_) => Stream.value(state));
   // ignore: unnecessary_lambdas
   when(() => service.initialize()).thenAnswer((_) => Future<void>.value());
+  when(service.refreshStoreEntitlement).thenAnswer((_) async {});
   when(() => service.canUseFeature(any())).thenAnswer((_) async => true);
   when(() => service.purchaseOffer(any())).thenAnswer(
     (_) async => const MonetizationActionResult.cancelled(
@@ -783,7 +784,8 @@ class _StoreScreenshotFlowState extends ConsumerState<_StoreScreenshotFlow> {
     _clearNativeFocus();
     await _selectMonkeyMuxWindow('copilot');
     _go('/terminal/$terminalHostId?connectionId=$_connectionId');
-    await Future<void>.delayed(const Duration(seconds: 3));
+    // Let the terminal paint the inline image after the first window resize.
+    await Future<void>.delayed(const Duration(seconds: 7));
     await _announceScene(0);
 
     _go('/');
@@ -864,6 +866,25 @@ class _StoreScreenshotFlowState extends ConsumerState<_StoreScreenshotFlow> {
     );
     await refreshed.future.timeout(const Duration(seconds: 120));
     await Future<void>.delayed(const Duration(seconds: 2));
+    // Updates move to the top of the list. On short screens they can push
+    // one of the two featured CLIs below the fold.
+    if (_targetName == 'ios_duo' || _targetName == 'android_phone') {
+      final featured = <Element>[];
+      void collectRows(Element element) {
+        if (element.widget.key == const ValueKey('agent-runtime-cli:claude') ||
+            element.widget.key == const ValueKey('agent-runtime-cli:copilot')) {
+          featured.add(element);
+          return;
+        }
+        element.visitChildren(collectRows);
+      }
+
+      WidgetsBinding.instance.rootElement?.visitChildren(collectRows);
+      if (featured.length == 2) {
+        await Scrollable.ensureVisible(featured.first);
+        await Future<void>.delayed(const Duration(seconds: 1));
+      }
+    }
   }
 
   /// Captures the iPhone Duo set, grouped by pose so the hinge moves as
@@ -1381,13 +1402,13 @@ class _StoreScreenshotFlowState extends ConsumerState<_StoreScreenshotFlow> {
     final mux = ref.read(monkeyMuxServiceProvider);
     final windows = await mux
         .listWindows(session, _muxSessionName)
-        .timeout(const Duration(seconds: 8));
+        .timeout(const Duration(seconds: 30));
     // Agent additions/removals change indices. Resolve the live named window
     // so screenshots and video beats cannot silently land on another agent.
     final window = windows.singleWhere((window) => window.name == windowName);
     await mux
         .selectWindow(session, _muxSessionName, window.index)
-        .timeout(const Duration(seconds: 8));
+        .timeout(const Duration(seconds: 30));
   }
 
   Future<void> _waitForApp() async {
