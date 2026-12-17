@@ -466,7 +466,7 @@ The helper advertises the `push-v1` capability. Push fields travel in a nested
   Results are `sent`, `not_registered`, `bad_ticket`, `unregistered`,
   `rate_limited`, `capped` or `failed`. `sent` means the relay accepted the
   submission. Receipt on the device remains unconfirmed.
-  Starting with 0.1.324, the helper acknowledges the exact test selector
+  Starting with 0.1.325, the helper acknowledges the exact test selector
   in `push.testTarget` on both `push_registered` and `push_test_result`.
   Write `H(s)` for the first 16 bytes of SHA-256 of the UTF-8 string `s`,
   encoded as lowercase hex. The ticket selector is `ticketHash = H(ticket)`.

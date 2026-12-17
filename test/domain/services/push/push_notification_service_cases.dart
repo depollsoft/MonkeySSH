@@ -279,14 +279,32 @@ class _MemoryContextStore implements PushNotificationContextStore {
   Future<void> delete() async => stored = null;
 }
 
+class _PushSettings extends SettingsService {
+  _PushSettings(super.database);
+
+  final awaitingHostsWrite = Completer<void>();
+  Completer<void>? awaitingHostsGate;
+
+  @override
+  Future<void> setString(String key, String value) async {
+    if (key == SettingKeys.pushAwaitingHosts && awaitingHostsGate != null) {
+      final gate = awaitingHostsGate!;
+      awaitingHostsGate = null;
+      awaitingHostsWrite.complete();
+      await gate.future;
+    }
+    await super.setString(key, value);
+  }
+}
+
 class _Harness {
   _Harness() {
     database = AppDatabase.forTesting(NativeDatabase.memory());
-    settings = SettingsService(database);
+    settings = _PushSettings(database);
   }
 
   late final AppDatabase database;
-  late final SettingsService settings;
+  late final _PushSettings settings;
   final gateway = _FakeGateway();
   final secrets = _MemorySecretStore();
   final logger = RecordingDiagnosticsLogger();
@@ -2304,6 +2322,45 @@ void registerDomainServicesPushPushNotificationServiceTests() {
                 (c) => c['type'] == 'push_register',
               );
               expect((last['push']! as Map)['ticket'], '$_ticket-2');
+            },
+          );
+        }
+
+        for (final refusal in ['stale_ticket', 'token_unregistered']) {
+          test(
+            'renewal during a $refusal settings write keeps the new ticket',
+            () async {
+              h.links.add(_FakeLink(connectionId: 10, hostId: 1));
+              await h.start();
+              await h.controller.enable();
+              await h.controller.syncNow();
+              expect(h.state.registeredHostIds, {1});
+              h.gateway.calls.clear();
+
+              // A new attachment rejects the old ticket. Rotate it while
+              // saving the change from registered to awaiting registration.
+              h.links[0] = _FakeLink(connectionId: 11, hostId: 1)
+                ..registerResult = refusal;
+              final gate = Completer<void>();
+              h.settings.awaitingHostsGate = gate;
+              final syncing = h.controller.syncNow();
+              try {
+                await h.settings.awaitingHostsWrite.future;
+                expect(h.state.registeredHostIds, isEmpty);
+                await rotate();
+              } finally {
+                gate.complete();
+              }
+              await syncing;
+              await pumpEventQueue();
+              await h.controller.syncNow();
+
+              expect(
+                h.gateway.calls,
+                isNot(contains('unregisterInstallation')),
+              );
+              expect(h.gateway.ticketGeneration, 2);
+              expect(h.state.registeredHostIds, {1});
             },
           );
         }

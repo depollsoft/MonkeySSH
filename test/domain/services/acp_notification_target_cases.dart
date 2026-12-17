@@ -41,6 +41,40 @@ void registerAcpNotificationTargetTests() {
       nativeAcpProviderId: target.providerId,
     );
 
+    test('finds the connection of a chat restarted on a new bridge', () async {
+      final restarted = TmuxWindow(
+        index: 2,
+        id: '@9',
+        name: 'Pi',
+        isActive: false,
+        nativeAcpBridgeId: 'bridge-2',
+        nativeAcpPreviousBridgeIds: [target.bridgeId],
+        nativeAcpProviderId: target.providerId,
+      );
+      Future<List<TmuxWindow>> listWindows(
+        SshSession session,
+        String workspace,
+      ) async => session.connectionId == 3 ? [restarted] : [];
+
+      expect(
+        await resolveAcpNotificationConnection(
+          target: target,
+          sessions: [connection(2), connection(3)],
+          listWindows: listWindows,
+        ),
+        3,
+      );
+      expect(
+        await resolveAcpBridgeConnection(
+          hostId: 7,
+          bridgeId: target.bridgeId,
+          sessions: [connection(2), connection(3)],
+          listWindows: listWindows,
+        ),
+        3,
+      );
+    });
+
     test(
       'finds owning connection after focus moved to another window',
       () async {

@@ -78,7 +78,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.324"
+	monkeyMuxVersion                  = "0.1.325"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -814,35 +814,39 @@ type controlResponse struct {
 }
 
 type windowSnapshot struct {
-	ID                        string                    `json:"id"`
-	Index                     int                       `json:"index"`
-	Name                      string                    `json:"name"`
-	Active                    bool                      `json:"active"`
-	Pinned                    bool                      `json:"pinned,omitempty"`
-	CurrentCommand            string                    `json:"currentCommand,omitempty"`
-	CurrentPath               string                    `json:"currentPath,omitempty"`
-	PanePid                   int                       `json:"panePid,omitempty"`
-	Flags                     string                    `json:"flags,omitempty"`
-	PaneTitle                 string                    `json:"paneTitle,omitempty"`
-	AgentTool                 string                    `json:"agentTool,omitempty"`
-	AgentToolConfirmed        bool                      `json:"agentToolConfirmed,omitempty"`
-	AgentModelProvider        string                    `json:"agentModelProvider,omitempty"`
-	AgentSessionID            string                    `json:"agentSessionId,omitempty"`
-	AgentSessionDir           string                    `json:"agentSessionDir,omitempty"`
-	AgentSessionPath          string                    `json:"agentSessionPath,omitempty"`
-	AgentSessionIdentityExact bool                      `json:"agentSessionIdentityExact,omitempty"`
-	AgentSessionTitle         string                    `json:"agentSessionTitle,omitempty"`
-	AgentVersion              string                    `json:"agentVersion,omitempty"`
-	AgentResumable            *bool                     `json:"agentResumable,omitempty"`
-	NativeAcpBridgeID         string                    `json:"nativeAcpBridgeId,omitempty"`
-	NativeAcpProviderID       string                    `json:"nativeAcpProviderId,omitempty"`
-	NativeAcpSessionID        string                    `json:"nativeAcpSessionId,omitempty"`
-	LastActivityEpochSeconds  int64                     `json:"lastActivityEpochSeconds,omitempty"`
-	TerminalReportsMouseWheel bool                      `json:"terminalReportsMouseWheel,omitempty"`
-	TerminalMouseReportSgr    bool                      `json:"terminalMouseReportSgr,omitempty"`
-	TerminalBracketedPaste    bool                      `json:"terminalBracketedPasteMode,omitempty"`
-	PrivateModes              map[string]bool           `json:"privateModes,omitempty"`
-	TerminalProgress          *terminalProgressSnapshot `json:"terminalProgress,omitempty"`
+	ID                        string `json:"id"`
+	Index                     int    `json:"index"`
+	Name                      string `json:"name"`
+	Active                    bool   `json:"active"`
+	Pinned                    bool   `json:"pinned,omitempty"`
+	CurrentCommand            string `json:"currentCommand,omitempty"`
+	CurrentPath               string `json:"currentPath,omitempty"`
+	PanePid                   int    `json:"panePid,omitempty"`
+	Flags                     string `json:"flags,omitempty"`
+	PaneTitle                 string `json:"paneTitle,omitempty"`
+	AgentTool                 string `json:"agentTool,omitempty"`
+	AgentToolConfirmed        bool   `json:"agentToolConfirmed,omitempty"`
+	AgentModelProvider        string `json:"agentModelProvider,omitempty"`
+	AgentSessionID            string `json:"agentSessionId,omitempty"`
+	AgentSessionDir           string `json:"agentSessionDir,omitempty"`
+	AgentSessionPath          string `json:"agentSessionPath,omitempty"`
+	AgentSessionIdentityExact bool   `json:"agentSessionIdentityExact,omitempty"`
+	AgentSessionTitle         string `json:"agentSessionTitle,omitempty"`
+	AgentVersion              string `json:"agentVersion,omitempty"`
+	AgentResumable            *bool  `json:"agentResumable,omitempty"`
+	NativeAcpBridgeID         string `json:"nativeAcpBridgeId,omitempty"`
+	// NativeAcpPreviousBridgeIDs lists the bridges this window's chat ran on
+	// before it was restarted or moved, newest last, so a notification that
+	// names one of them still opens this window.
+	NativeAcpPreviousBridgeIDs []string                  `json:"nativeAcpPreviousBridgeIds,omitempty"`
+	NativeAcpProviderID        string                    `json:"nativeAcpProviderId,omitempty"`
+	NativeAcpSessionID         string                    `json:"nativeAcpSessionId,omitempty"`
+	LastActivityEpochSeconds   int64                     `json:"lastActivityEpochSeconds,omitempty"`
+	TerminalReportsMouseWheel  bool                      `json:"terminalReportsMouseWheel,omitempty"`
+	TerminalMouseReportSgr     bool                      `json:"terminalMouseReportSgr,omitempty"`
+	TerminalBracketedPaste     bool                      `json:"terminalBracketedPasteMode,omitempty"`
+	PrivateModes               map[string]bool           `json:"privateModes,omitempty"`
+	TerminalProgress           *terminalProgressSnapshot `json:"terminalProgress,omitempty"`
 	// ProgramStatus is the window's most urgent OSC 7501 record, absent when
 	// no program has reported one.
 	ProgramStatus *programStatusSnapshot `json:"programStatus,omitempty"`
@@ -917,22 +921,23 @@ type restoreWindowState struct {
 	CommandLine []string `json:"commandLine,omitempty"`
 	// LaunchCommand and RestoreCommand are the commands the app created the
 	// window with; see launchedCommandForRestore.
-	LaunchCommand            string                    `json:"launchCommand,omitempty"`
-	RestoreCommand           string                    `json:"restoreCommand,omitempty"`
-	NativeAcpBridgeID        string                    `json:"nativeAcpBridgeId,omitempty"`
-	NativeAcpProviderID      string                    `json:"nativeAcpProviderId,omitempty"`
-	OrchestratorMcpDisabled  bool                      `json:"orchestratorMcpDisabled,omitempty"`
-	LastActivityEpochSeconds int64                     `json:"lastActivityEpochSeconds,omitempty"`
-	HistoryBase64            string                    `json:"historyBase64,omitempty"`
-	HistoryStartsAtGround    bool                      `json:"historyStartsAtGround,omitempty"`
-	CursorVisible            bool                      `json:"cursorVisible,omitempty"`
-	CursorVisibilityKnown    bool                      `json:"cursorVisibilityKnown,omitempty"`
-	PrivateModes             map[string]bool           `json:"privateModes,omitempty"`
-	InsertModeEnabled        bool                      `json:"insertModeEnabled,omitempty"`
-	InsertModeKnown          bool                      `json:"insertModeKnown,omitempty"`
-	ApplicationKeypadEnabled bool                      `json:"applicationKeypadEnabled,omitempty"`
-	ApplicationKeypadKnown   bool                      `json:"applicationKeypadKnown,omitempty"`
-	TerminalProgress         *terminalProgressSnapshot `json:"terminalProgress,omitempty"`
+	LaunchCommand              string                    `json:"launchCommand,omitempty"`
+	RestoreCommand             string                    `json:"restoreCommand,omitempty"`
+	NativeAcpBridgeID          string                    `json:"nativeAcpBridgeId,omitempty"`
+	NativeAcpPreviousBridgeIDs []string                  `json:"nativeAcpPreviousBridgeIds,omitempty"`
+	NativeAcpProviderID        string                    `json:"nativeAcpProviderId,omitempty"`
+	OrchestratorMcpDisabled    bool                      `json:"orchestratorMcpDisabled,omitempty"`
+	LastActivityEpochSeconds   int64                     `json:"lastActivityEpochSeconds,omitempty"`
+	HistoryBase64              string                    `json:"historyBase64,omitempty"`
+	HistoryStartsAtGround      bool                      `json:"historyStartsAtGround,omitempty"`
+	CursorVisible              bool                      `json:"cursorVisible,omitempty"`
+	CursorVisibilityKnown      bool                      `json:"cursorVisibilityKnown,omitempty"`
+	PrivateModes               map[string]bool           `json:"privateModes,omitempty"`
+	InsertModeEnabled          bool                      `json:"insertModeEnabled,omitempty"`
+	InsertModeKnown            bool                      `json:"insertModeKnown,omitempty"`
+	ApplicationKeypadEnabled   bool                      `json:"applicationKeypadEnabled,omitempty"`
+	ApplicationKeypadKnown     bool                      `json:"applicationKeypadKnown,omitempty"`
+	TerminalProgress           *terminalProgressSnapshot `json:"terminalProgress,omitempty"`
 	// ProgramResume is the command the window's program reported through
 	// OSC 7577; see programResumeForRestore.
 	ProgramResume *programResumeState `json:"programResume,omitempty"`
@@ -1128,10 +1133,12 @@ type muxWindow struct {
 	agentSessionPersistedKey  string
 	nativeAgentTitle          nativeAgentSessionTitle
 	nativeAcpBridgeID         string
-	nativeAcpProviderID       string
-	nativeAcpSessionID        string
-	orchestratorMcpDisabled   bool
-	foregroundPid             int
+	// nativeAcpPreviousBridgeIDs is immutable once the window is created.
+	nativeAcpPreviousBridgeIDs []string
+	nativeAcpProviderID        string
+	nativeAcpSessionID         string
+	orchestratorMcpDisabled    bool
+	foregroundPid              int
 	// interactiveShell marks a window started as the user's shell rather than
 	// with a command.
 	interactiveShell bool
@@ -4039,26 +4046,27 @@ func restoreFromWindowSnapshots(windows []windowSnapshot) *serverRestore {
 	}
 	for _, window := range windows {
 		restore.Windows = append(restore.Windows, restoreWindowState{
-			ID:                        window.ID,
-			Index:                     window.Index,
-			Name:                      window.Name,
-			Pinned:                    window.Pinned,
-			Cwd:                       window.CurrentPath,
-			CurrentCommand:            window.CurrentCommand,
-			PanePid:                   window.PanePid,
-			PaneTitle:                 window.PaneTitle,
-			AgentTool:                 window.AgentTool,
-			AgentToolConfirmed:        window.AgentToolConfirmed,
-			AgentSessionID:            window.AgentSessionID,
-			AgentSessionDir:           window.AgentSessionDir,
-			AgentSessionPath:          window.AgentSessionPath,
-			AgentSessionIdentityExact: window.AgentSessionIdentityExact,
-			NativeAcpBridgeID:         window.NativeAcpBridgeID,
-			NativeAcpProviderID:       window.NativeAcpProviderID,
-			LastActivityEpochSeconds:  window.LastActivityEpochSeconds,
-			PrivateModes:              privateModesFromWindowSnapshot(window),
-			TerminalProgress:          copyTerminalProgressSnapshot(window.TerminalProgress),
-			Active:                    window.Active,
+			ID:                         window.ID,
+			Index:                      window.Index,
+			Name:                       window.Name,
+			Pinned:                     window.Pinned,
+			Cwd:                        window.CurrentPath,
+			CurrentCommand:             window.CurrentCommand,
+			PanePid:                    window.PanePid,
+			PaneTitle:                  window.PaneTitle,
+			AgentTool:                  window.AgentTool,
+			AgentToolConfirmed:         window.AgentToolConfirmed,
+			AgentSessionID:             window.AgentSessionID,
+			AgentSessionDir:            window.AgentSessionDir,
+			AgentSessionPath:           window.AgentSessionPath,
+			AgentSessionIdentityExact:  window.AgentSessionIdentityExact,
+			NativeAcpBridgeID:          window.NativeAcpBridgeID,
+			NativeAcpPreviousBridgeIDs: window.NativeAcpPreviousBridgeIDs,
+			NativeAcpProviderID:        window.NativeAcpProviderID,
+			LastActivityEpochSeconds:   window.LastActivityEpochSeconds,
+			PrivateModes:               privateModesFromWindowSnapshot(window),
+			TerminalProgress:           copyTerminalProgressSnapshot(window.TerminalProgress),
+			Active:                     window.Active,
 		})
 	}
 	return restore
@@ -5618,20 +5626,21 @@ func createWindowOptionsForRestore(
 		args, _ := nativeAcpWindowArguments(state.NativeAcpBridgeID)
 		agentTool := nativeAgentToolForProvider(state.NativeAcpProviderID)
 		return createWindowOptions{
-			name:                  firstNonEmptyString(state.Name, state.PaneTitle, "Native agent"),
-			pinned:                state.Pinned,
-			cwd:                   state.Cwd,
-			args:                  args,
-			paneTitle:             firstNonEmptyString(state.PaneTitle, state.Name),
-			agentTool:             agentTool,
-			agentToolConfirmed:    agentTool != "",
-			nativeAcpBridgeID:     state.NativeAcpBridgeID,
-			nativeAcpProviderID:   state.NativeAcpProviderID,
-			orchestratorMcp:       restoreOrchestratorMcp,
-			cursorVisible:         state.CursorVisible,
-			cursorVisibilityKnown: state.CursorVisibilityKnown,
-			privateModes:          privateModesForRestore(state.PrivateModes),
-			terminalProgress:      copyTerminalProgressSnapshot(state.TerminalProgress),
+			name:                       firstNonEmptyString(state.Name, state.PaneTitle, "Native agent"),
+			pinned:                     state.Pinned,
+			cwd:                        state.Cwd,
+			args:                       args,
+			paneTitle:                  firstNonEmptyString(state.PaneTitle, state.Name),
+			agentTool:                  agentTool,
+			agentToolConfirmed:         agentTool != "",
+			nativeAcpBridgeID:          state.NativeAcpBridgeID,
+			nativeAcpPreviousBridgeIDs: state.NativeAcpPreviousBridgeIDs,
+			nativeAcpProviderID:        state.NativeAcpProviderID,
+			orchestratorMcp:            restoreOrchestratorMcp,
+			cursorVisible:              state.CursorVisible,
+			cursorVisibilityKnown:      state.CursorVisibilityKnown,
+			privateModes:               privateModesForRestore(state.PrivateModes),
+			terminalProgress:           copyTerminalProgressSnapshot(state.TerminalProgress),
 		}
 	}
 	agentTool := agentToolForRestore(state)
@@ -5741,27 +5750,28 @@ func createWindowOptionsForRestore(
 		state.PrivateModes = nil
 	}
 	return createWindowOptions{
-		name:                      firstNonEmptyString(state.Name, state.PaneTitle, state.CurrentCommand, "shell"),
-		pinned:                    state.Pinned,
-		cwd:                       state.Cwd,
-		command:                   command,
-		env:                       env,
-		programResume:             resume,
-		launchCommand:             state.LaunchCommand,
-		restoreCommand:            state.RestoreCommand,
-		history:                   history,
-		historyGraphemeClusterOff: len(history) > 0 && state.HistoryGraphemeClusterOff,
-		paneTitle:                 firstNonEmptyString(state.PaneTitle, state.Name),
-		agentTool:                 agentTool,
-		agentToolConfirmed:        agentToolConfirmed,
-		agentSessionID:            state.AgentSessionID,
-		agentSessionDir:           state.AgentSessionDir,
-		agentSessionPath:          state.AgentSessionPath,
-		agentSessionIdentityExact: state.AgentSessionIdentityExact,
-		orchestratorMcp:           restoreOrchestratorMcp,
-		cursorVisible:             state.CursorVisible,
-		cursorVisibilityKnown:     state.CursorVisibilityKnown,
-		privateModes:              privateModesForRestore(state.PrivateModes),
+		nativeAcpPreviousBridgeIDs: state.NativeAcpPreviousBridgeIDs,
+		name:                       firstNonEmptyString(state.Name, state.PaneTitle, state.CurrentCommand, "shell"),
+		pinned:                     state.Pinned,
+		cwd:                        state.Cwd,
+		command:                    command,
+		env:                        env,
+		programResume:              resume,
+		launchCommand:              state.LaunchCommand,
+		restoreCommand:             state.RestoreCommand,
+		history:                    history,
+		historyGraphemeClusterOff:  len(history) > 0 && state.HistoryGraphemeClusterOff,
+		paneTitle:                  firstNonEmptyString(state.PaneTitle, state.Name),
+		agentTool:                  agentTool,
+		agentToolConfirmed:         agentToolConfirmed,
+		agentSessionID:             state.AgentSessionID,
+		agentSessionDir:            state.AgentSessionDir,
+		agentSessionPath:           state.AgentSessionPath,
+		agentSessionIdentityExact:  state.AgentSessionIdentityExact,
+		orchestratorMcp:            restoreOrchestratorMcp,
+		cursorVisible:              state.CursorVisible,
+		cursorVisibilityKnown:      state.CursorVisibilityKnown,
+		privateModes:               privateModesForRestore(state.PrivateModes),
 	}
 }
 
@@ -5789,36 +5799,37 @@ func isShellRestoreWindow(state restoreWindowState) bool {
 }
 
 type createWindowOptions struct {
-	windowID                  string
-	name                      string
-	pinned                    bool
-	cwd                       string
-	command                   string
-	args                      []string
-	env                       []string
-	launchCommand             string
-	restoreCommand            string
-	history                   []byte
-	historyGraphemeClusterOff bool
-	paneTitle                 string
-	agentTool                 string
-	agentToolConfirmed        bool
-	agentSessionID            string
-	agentSessionDir           string
-	agentSessionPath          string
-	agentSessionIdentityExact bool
-	cellWidth                 int
-	cellHeight                int
-	nativeAcpBridgeID         string
-	nativeAcpProviderID       string
-	orchestratorMcp           *bool
-	mcpUnverified             bool
-	cursorVisible             bool
-	cursorVisibilityKnown     bool
-	privateModes              map[string]bool
-	terminalProgress          *terminalProgressSnapshot
-	themeHint                 []byte
-	capabilityHint            []byte
+	windowID                   string
+	name                       string
+	pinned                     bool
+	cwd                        string
+	command                    string
+	args                       []string
+	env                        []string
+	launchCommand              string
+	restoreCommand             string
+	history                    []byte
+	historyGraphemeClusterOff  bool
+	paneTitle                  string
+	agentTool                  string
+	agentToolConfirmed         bool
+	agentSessionID             string
+	agentSessionDir            string
+	agentSessionPath           string
+	agentSessionIdentityExact  bool
+	cellWidth                  int
+	cellHeight                 int
+	nativeAcpBridgeID          string
+	nativeAcpPreviousBridgeIDs []string
+	nativeAcpProviderID        string
+	orchestratorMcp            *bool
+	mcpUnverified              bool
+	cursorVisible              bool
+	cursorVisibilityKnown      bool
+	privateModes               map[string]bool
+	terminalProgress           *terminalProgressSnapshot
+	themeHint                  []byte
+	capabilityHint             []byte
 	// programResume starts the window with a command reported through
 	// OSC 7577 instead of command.
 	programResume *programResumeState
@@ -5831,6 +5842,29 @@ type createWindowOptions struct {
 	// restart was in flight.
 	replaceOrder           uint64
 	activateOnlyIfNoActive bool
+}
+
+// maxPreviousNativeAcpBridgeIDs bounds how many earlier bridges a window
+// remembers. A notification older than that many restarts is not followed.
+const maxPreviousNativeAcpBridgeIDs = 8
+
+// previousNativeAcpBridgeIDs returns previous with retired appended, newest
+// last, without current, duplicates or invalid ids.
+func previousNativeAcpBridgeIDs(previous []string, retired string, current string) []string {
+	var ids []string
+	for _, id := range append(slices.Clone(previous), retired) {
+		if id == current || !validAcpBridgeID(id) {
+			continue
+		}
+		if index := slices.Index(ids, id); index >= 0 {
+			ids = slices.Delete(ids, index, index+1)
+		}
+		ids = append(ids, id)
+	}
+	if len(ids) > maxPreviousNativeAcpBridgeIDs {
+		ids = ids[len(ids)-maxPreviousNativeAcpBridgeIDs:]
+	}
+	return ids
 }
 
 func newWindowAgentTool(
@@ -6060,29 +6094,30 @@ func (s *muxServer) createWindowWithStarter(
 		s.nextWindowOrder = windowOrder
 	}
 	window := &muxWindow{
-		agentSessionWatch:         sessionWatch,
-		id:                        windowID,
-		envToken:                  windowEnvToken,
-		index:                     len(s.windows),
-		order:                     windowOrder,
-		pinned:                    options.pinned,
-		name:                      name,
-		cwd:                       cwd,
-		command:                   filepath.Base(cmd.Path),
-		launchCommand:             options.launchCommand,
-		restoreCommand:            options.restoreCommand,
-		agentTool:                 agentTool,
-		agentToolConfirmed:        agentToolConfirmed,
-		agentSessionID:            options.agentSessionID,
-		agentSessionDir:           options.agentSessionDir,
-		agentSessionPath:          options.agentSessionPath,
-		agentSessionIdentityExact: options.agentSessionIdentityExact,
-		nativeAcpBridgeID:         options.nativeAcpBridgeID,
-		nativeAcpProviderID:       options.nativeAcpProviderID,
-		orchestratorMcpDisabled:   orchestratorMcpDisabled,
-		foregroundPid:             proc.Pid(),
-		foregroundCommand:         filepath.Base(cmd.Path),
-		foregroundCommandPid:      proc.Pid(),
+		agentSessionWatch:          sessionWatch,
+		id:                         windowID,
+		envToken:                   windowEnvToken,
+		index:                      len(s.windows),
+		order:                      windowOrder,
+		pinned:                     options.pinned,
+		name:                       name,
+		cwd:                        cwd,
+		command:                    filepath.Base(cmd.Path),
+		launchCommand:              options.launchCommand,
+		restoreCommand:             options.restoreCommand,
+		agentTool:                  agentTool,
+		agentToolConfirmed:         agentToolConfirmed,
+		agentSessionID:             options.agentSessionID,
+		agentSessionDir:            options.agentSessionDir,
+		agentSessionPath:           options.agentSessionPath,
+		agentSessionIdentityExact:  options.agentSessionIdentityExact,
+		nativeAcpBridgeID:          options.nativeAcpBridgeID,
+		nativeAcpPreviousBridgeIDs: previousNativeAcpBridgeIDs(options.nativeAcpPreviousBridgeIDs, "", options.nativeAcpBridgeID),
+		nativeAcpProviderID:        options.nativeAcpProviderID,
+		orchestratorMcpDisabled:    orchestratorMcpDisabled,
+		foregroundPid:              proc.Pid(),
+		foregroundCommand:          filepath.Base(cmd.Path),
+		foregroundCommandPid:       proc.Pid(),
 		// A shell window's resume starts the shell itself, with the program
 		// as its first job (resumeInput).
 		interactiveShell: len(options.args) == 0 && strings.TrimSpace(options.command) == "" &&
@@ -11032,38 +11067,39 @@ func (s *muxServer) snapshotLocked(window *muxWindow) windowSnapshot {
 		flags = "#"
 	}
 	return windowSnapshot{
-		ID:                        window.id,
-		Index:                     window.index,
-		Name:                      window.name,
-		Active:                    s.activeID == window.id,
-		Pinned:                    window.pinned,
-		Notifications:             copyPendingWindowOscNotifications(window.notificationOscs),
-		CurrentCommand:            window.currentCommandLocked(),
-		CurrentPath:               window.cwd,
-		PanePid:                   window.metadataProcessIDLocked(),
-		Flags:                     flags,
-		PaneTitle:                 window.paneTitle,
-		AgentTool:                 window.agentToolLocked(),
-		AgentToolConfirmed:        window.agentToolConfirmedLocked(),
-		AgentModelProvider:        window.agentModelProvider,
-		AgentSessionID:            window.agentSessionID,
-		AgentSessionDir:           window.agentSessionDir,
-		AgentSessionPath:          window.agentSessionPath,
-		AgentSessionIdentityExact: window.agentSessionIdentityExact,
-		AgentSessionTitle:         window.agentSessionTitle,
-		AgentVersion:              window.agentVersion,
-		AgentResumable:            window.agentResumableSnapshotLocked(),
-		NativeAcpBridgeID:         window.nativeAcpBridgeID,
-		NativeAcpProviderID:       window.nativeAcpProviderID,
-		NativeAcpSessionID:        window.nativeAcpSessionID,
-		LastActivityEpochSeconds:  window.lastActivity.Unix(),
-		TerminalReportsMouseWheel: window.reportsMouseWheelLocked(),
-		TerminalMouseReportSgr:    window.mouseTrackingActiveLocked() && window.privateModes["1006"],
-		TerminalBracketedPaste:    window.privateModes["2004"],
-		PrivateModes:              copyPrivateModes(window.privateModes),
-		TerminalProgress:          copyTerminalProgressSnapshot(window.terminalProgress),
-		ProgramStatus:             window.programStatusSummaryLocked().snapshot(),
-		ProgramStatusReporter:     window.programStatusReporter != nil,
+		ID:                         window.id,
+		Index:                      window.index,
+		Name:                       window.name,
+		Active:                     s.activeID == window.id,
+		Pinned:                     window.pinned,
+		Notifications:              copyPendingWindowOscNotifications(window.notificationOscs),
+		CurrentCommand:             window.currentCommandLocked(),
+		CurrentPath:                window.cwd,
+		PanePid:                    window.metadataProcessIDLocked(),
+		Flags:                      flags,
+		PaneTitle:                  window.paneTitle,
+		AgentTool:                  window.agentToolLocked(),
+		AgentToolConfirmed:         window.agentToolConfirmedLocked(),
+		AgentModelProvider:         window.agentModelProvider,
+		AgentSessionID:             window.agentSessionID,
+		AgentSessionDir:            window.agentSessionDir,
+		AgentSessionPath:           window.agentSessionPath,
+		AgentSessionIdentityExact:  window.agentSessionIdentityExact,
+		AgentSessionTitle:          window.agentSessionTitle,
+		AgentVersion:               window.agentVersion,
+		AgentResumable:             window.agentResumableSnapshotLocked(),
+		NativeAcpBridgeID:          window.nativeAcpBridgeID,
+		NativeAcpPreviousBridgeIDs: slices.Clone(window.nativeAcpPreviousBridgeIDs),
+		NativeAcpProviderID:        window.nativeAcpProviderID,
+		NativeAcpSessionID:         window.nativeAcpSessionID,
+		LastActivityEpochSeconds:   window.lastActivity.Unix(),
+		TerminalReportsMouseWheel:  window.reportsMouseWheelLocked(),
+		TerminalMouseReportSgr:     window.mouseTrackingActiveLocked() && window.privateModes["1006"],
+		TerminalBracketedPaste:     window.privateModes["2004"],
+		PrivateModes:               copyPrivateModes(window.privateModes),
+		TerminalProgress:           copyTerminalProgressSnapshot(window.terminalProgress),
+		ProgramStatus:              window.programStatusSummaryLocked().snapshot(),
+		ProgramStatusReporter:      window.programStatusReporter != nil,
 	}
 }
 

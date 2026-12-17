@@ -2036,9 +2036,18 @@ class PushNotificationController extends Notifier<PushNotificationState> {
         },
       );
       if (stale) {
-        if (secrets.ticket != _secrets?.ticket || _optingOut) return null;
-        // The host remembers that the function refused this ticket.
+        bool stillCurrent() =>
+            !_disposed &&
+            !_optingOut &&
+            state.enabled &&
+            secrets.ticket == _secrets?.ticket &&
+            secrets.deviceId == _secrets?.deviceId;
+
+        if (!stillCurrent()) return null;
         await _hostNeedsRegistration(link.hostId);
+        // A renewal can complete while the host status is being saved.
+        // Never repair a replacement registration for an old refusal.
+        if (!stillCurrent()) return null;
         _refusedTicket = secrets.ticket;
         _requestRefresh(reregister: result.result == 'token_unregistered');
         return null;
