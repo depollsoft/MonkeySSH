@@ -255,10 +255,12 @@ class _GatedNativeAcpLaunchSessionManager extends FakeAcpSessionManager {
     List<AcpSessionKey> replace = const <AcpSessionKey>[],
     AcpSessionWorkspaceOptions? workspace,
     ValueChanged<AcpSessionKey>? onSessionPublished,
+    bool Function()? stillWanted,
   }) async {
     if (!startRequested.isCompleted) startRequested.complete();
     await startGate.future;
     return super.startNewSession(
+      stillWanted: stillWanted,
       hostId: hostId,
       providerId: providerId,
       cwd: cwd,

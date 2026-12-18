@@ -187,7 +187,10 @@ class _TerminalPortForwardsSheetState
           // starts it, even though the host setting is on.
           isHeld:
               (autoForwardPorts ?? false) &&
-              sessions.isAutomaticForwardingHeld(widget.hostId),
+              sessions.isForwardingHeldForConnection(
+                widget.hostId,
+                widget.connectionId,
+              ),
         ),
         const Divider(height: 1),
         Expanded(
@@ -308,7 +311,10 @@ class _TerminalPortForwardsSheetState
     final onLinkHoldEnded = widget.onLinkHoldEnded;
     setState(() => _isUpdatingAutoForwardPorts = true);
     try {
-      await sessions.releaseAutomaticForwardingHold(widget.hostId);
+      await sessions.startForwardingForConnection(
+        widget.hostId,
+        widget.connectionId,
+      );
       onLinkHoldEnded?.call();
       if (mounted) {
         _showMessage('Detecting open ports on this host.');
@@ -357,7 +363,10 @@ class _TerminalPortForwardsSheetState
       }
       // Toggling here is an explicit choice, so it also ends any hold a
       // link-opened connection placed on automatic forwarding.
-      await sessions.releaseAutomaticForwardingHold(widget.hostId);
+      await sessions.startForwardingForConnection(
+        widget.hostId,
+        widget.connectionId,
+      );
       onLinkHoldEnded?.call();
       if (mounted) {
         _showMessage(

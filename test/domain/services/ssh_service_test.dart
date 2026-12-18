@@ -6419,14 +6419,42 @@ if(-not \$watcher.HasExited){& taskkill.exe /PID \$watcher.Id /T /F *> \$null}
                     as _RecordingAutomaticForwardSession;
             expect(owned.automaticConfigurations.last.enabled, isFalse);
             await notifier.disconnect(other.connectionId!);
-            expect(notifier.isAutomaticForwardingHeld(42), isTrue);
-            await notifier.releaseAutomaticForwardingHold(42);
+            expect(
+              notifier.isForwardingHeldForConnection(42, owned.connectionId),
+              isTrue,
+            );
+            await notifier.startForwardingForConnection(42, owned.connectionId);
             expect(owned.automaticConfigurations.last.enabled, isTrue);
           }
           await notifier.disconnectAll();
         },
       );
     }
+
+    test('Start on a share releases only the displayed connection', () async {
+      final notifier = container.read(activeSessionsProvider.notifier);
+      Future<int> shared() async => (await notifier.connect(
+        42,
+        forceNew: true,
+        cancellationToken: SshConnectionCancellationToken(
+          deferAutomaticForwarding: true,
+        ),
+      )).connectionId!;
+      final first = await shared();
+      final other = await shared();
+      expect(notifier.isForwardingHeldForConnection(42, first), isTrue);
+      expect(notifier.isForwardingHeldForConnection(42, other), isTrue);
+      await notifier.releaseAutomaticForwardingHold(42);
+      expect(notifier.isForwardingHeldForConnection(42, other), isTrue);
+      await notifier.startForwardingForConnection(42, first);
+      expect(notifier.isForwardingHeldForConnection(42, first), isFalse);
+      expect(notifier.isForwardingHeldForConnection(42, other), isTrue);
+      await notifier.disconnect(first);
+      await notifier.startForwardingForConnection(42, first);
+      expect(notifier.isForwardingHeldForConnection(42, other), isTrue);
+      await notifier.startForwardingForConnection(42, other);
+      expect(notifier.isForwardingHeldForConnection(42, other), isFalse);
+    });
 
     test('a link hold keeps automatic forwarding off until released', () async {
       final session = _RecordingAutomaticForwardSession(

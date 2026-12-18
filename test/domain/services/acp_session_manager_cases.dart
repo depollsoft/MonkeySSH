@@ -8884,6 +8884,117 @@ void registerDomainServicesAcpSessionManagerTests() {
           },
         );
 
+        for (final existing in [true, false]) {
+          test(
+            'a revoked share cannot select a chat after history loads (existing=$existing)',
+            () async {
+              isPro = true;
+              final gate = heldGate();
+              final (target, remote, first) = existing
+                  ? await detachedWithHeldReload(gate)
+                  : await restoredWithHeldLoad(gate);
+              final selected = await start(target);
+              var wanted = true;
+              final opening = reconnect(
+                target,
+                first,
+                stillWanted: () => wanted,
+              );
+              await _pump();
+              final server = remote.servers[first.bridgeId]!;
+              expect(server.loadRequests, hasLength(1));
+              expect(target.state.selectedKey, selected.value);
+              wanted = false;
+              gate.complete();
+              expect(await opening, isCancelled());
+              // Detached sessions keep their mux window but no live lease.
+              expect(target.liveSessionLease(first), isNull);
+              expect(
+                target.state.byKeyValue(first.value)?.status,
+                existing ? AcpConnectionStatus.detached : null,
+              );
+              expect(target.state.byKeyValue(selected.value)?.isLive, isTrue);
+              expect(target.state.selectedKey, selected.value);
+              expect(remote.stoppedBridges, isEmpty);
+              expect(server.closed, isTrue);
+              expect(
+                await reconnect(target, first),
+                isA<AcpSessionLaunchStarted>(),
+              );
+            },
+          );
+        }
+
+        test('share cancellation follows a session joined on a different running bridge', () async {
+          final gate = heldGate();
+          connector.availableBridges.add('already-running');
+          connector.bridgeRunningSession = (_) {
+            connector.listGate = gate.future;
+            return 'already-running';
+          };
+          var wanted = true;
+          final pending = manager.reconnectSession(
+            hostId: 1,
+            providerId: AcpBuiltinProviderIds.copilotCli,
+            bridgeId: 'gone',
+            acpSessionId: 'other-session',
+            cwd: '/repo',
+            stillWanted: () => wanted,
+          );
+          await _pump();
+          expect(connector.listGate, isNotNull);
+          wanted = false;
+          gate.complete();
+          expect(await pending, isDeferred());
+          expect(manager.state.selectedKey, isNull);
+          expect(connector.stoppedBridges, isEmpty);
+          expect(connector.connectTakeOvers, isEmpty);
+        });
+
+        for (final resume in [false, true]) {
+          test(
+            'revoked share setup leaves a blocked chat running (resume=$resume)',
+            () async {
+              isPro = true;
+              final gate = heldGate();
+              final (target, remote, first) = await restoredWithHeldLoad(gate);
+              isPro = false;
+              final loading = reconnect(target, first, background: true);
+              await _pump();
+              expect(
+                remote.servers[first.bridgeId]!.loadRequests,
+                hasLength(1),
+              );
+              final before = remote.startedBridges.length;
+              var wanted = true;
+              final launch = resume
+                  ? target.resumeProviderSession(
+                      hostId: 1,
+                      providerId: first.providerId,
+                      acpSessionId: 'second',
+                      cwd: '/repo',
+                      replace: [first],
+                      stillWanted: () => wanted,
+                    )
+                  : target.startNewSession(
+                      hostId: 1,
+                      providerId: first.providerId,
+                      cwd: '/repo',
+                      replace: [first],
+                      stillWanted: () => wanted,
+                    );
+              await _pump();
+              wanted = false;
+              gate.complete();
+              await loading;
+              expect(await launch, isDeferred());
+              expect(target.liveSessionKeyValues, {first.value});
+              expect(remote.stoppedBridges, isEmpty);
+              expect(remote.startedBridges, hasLength(before));
+            },
+          );
+        }
+
         test('Continue holds queued prompts until verification and parks a cancelled parent', () async {
           final key = await startCopilot();
           manager.setAppLocked(locked: true);

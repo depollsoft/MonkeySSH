@@ -273,6 +273,7 @@ class _IncomingShareBridgeState extends ConsumerState<IncomingShareBridge> {
         item: item,
         expiresAt: expiresAt,
         onAddHost: _addHost,
+        isCurrent: () => _allowed && !_expired && _picker == picker,
         onSessionSheet: (route, {onRevoke}) {
           if (!_allowed || _expired || _picker != picker) return false;
           _trackPrompt(route, onRevoke);

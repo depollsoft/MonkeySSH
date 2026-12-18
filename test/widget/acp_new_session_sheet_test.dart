@@ -133,9 +133,11 @@ class _PromptRecordingManager extends FakeAcpSessionManager {
     List<AcpSessionKey> replace = const <AcpSessionKey>[],
     AcpSessionWorkspaceOptions? workspace,
     ValueChanged<AcpSessionKey>? onSessionPublished,
+    bool Function()? stillWanted,
   }) async {
     await startGate?.future;
     return super.startNewSession(
+      stillWanted: stillWanted,
       hostId: hostId,
       providerId: providerId,
       cwd: cwd,
@@ -192,6 +194,7 @@ Future<AcpSessionKey? Function()> _pumpAndLaunch(
   AgentWorktreeLauncher? worktreeLauncher,
   bool useRouter = false,
   bool fromShare = false,
+  bool Function()? isShareCurrent,
 }) async {
   AcpSessionKey? returned;
   var completed = false;
@@ -288,6 +291,7 @@ Future<AcpSessionKey? Function()> _pumpAndLaunch(
                             ? (_, {onRevoke}) => true
                             : null,
                         allowPresetPrompt: !fromShare,
+                        isShareCurrent: isShareCurrent,
                         lockProvider: lockProvider,
                       ))?.key;
                       completed = true;
@@ -956,6 +960,48 @@ void main() {
           methods: methods,
           authenticate: (_, {cancellation, onBrowserLaunch}) async => null,
         );
+
+    testWidgets(
+      'share setup revokes the pending launch before the form is removed',
+      (tester) async {
+        var current = true;
+        final gate = Completer<void>();
+        addTearDown(() => gate.isCompleted ? null : gate.complete());
+        final manager = FakeAcpSessionManager()
+          ..startSetupState = fakeAcpSession(
+            key: fakeAcpKey(acpSessionId: ''),
+            status: AcpConnectionStatus.initializing,
+          )
+          ..startSetupGate = gate
+          ..startNewSessionResult = AcpSessionLaunchStarted(key);
+        final result = await _pumpAndLaunch(
+          tester,
+          manager,
+          startSession: false,
+          fromShare: true,
+          isShareCurrent: () => current,
+          activeSession: _cursorSession(),
+          initialProviderId: AcpBuiltinProviderIds.cursorAgent,
+        );
+        final button = find.widgetWithText(FilledButton, 'Start session');
+        await tester.ensureVisible(button);
+        await tester.pumpAndSettle();
+        await tester.tap(button);
+        for (var i = 0; i < 12; i++) {
+          await tester.pump(const Duration(milliseconds: 50));
+        }
+        final wanted = manager.startStillWanted.single!;
+        expect(wanted(), isTrue);
+        current = false;
+        expect(wanted(), isFalse);
+        gate.complete();
+        await tester.pumpAndSettle();
+        expect(tester.widget<FilledButton>(button).onPressed, isNotNull);
+        expect(result(), isNull);
+        expect(manager.sentPrompts, isEmpty);
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
 
     testWidgets(
       'share setup keeps sign-in available after provisional publication',

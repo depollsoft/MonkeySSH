@@ -6273,7 +6273,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     // switched on, and auto-start forwards not already running.
     final heldDetection =
         (_host?.autoForwardPorts ?? false) &&
-        sessions.isAutomaticForwardingHeld(widget.hostId);
+        sessions.isForwardingHeldForConnection(
+          widget.hostId,
+          session.connectionId,
+        );
     final idleAutoStart = forwards.any(
       (forward) =>
           forward.autoStart &&
@@ -6295,12 +6298,15 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         action: SnackBarAction(
           label: 'Start',
           onPressed: () {
-            if (!mounted) return;
+            if (!mounted || !identical(session, _activeSession())) return;
             _linkPortForwardsReleased = true;
             unawaited(
               ref
                   .read(activeSessionsProvider.notifier)
-                  .releaseAutomaticForwardingHold(widget.hostId),
+                  .startForwardingForConnection(
+                    widget.hostId,
+                    session.connectionId,
+                  ),
             );
             unawaited(_startPortForwards(session, confirmed: true));
           },

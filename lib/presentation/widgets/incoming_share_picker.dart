@@ -37,6 +37,7 @@ class IncomingSharePicker extends ConsumerStatefulWidget {
     required this.expiresAt,
     required this.onAddHost,
     required this.onSessionSheet,
+    this.isCurrent,
     super.key,
   });
 
@@ -48,6 +49,9 @@ class IncomingSharePicker extends ConsumerStatefulWidget {
 
   /// Keeps the share-owned session form subject to lock and expiry.
   final ShareRouteRegistration onSessionSheet;
+
+  /// Remains valid while the setup form covers this picker.
+  final bool Function()? isCurrent;
 
   /// Absolute deadline, including time in the native inbox.
   final DateTime expiresAt;
@@ -88,6 +92,7 @@ class _IncomingSharePickerState extends ConsumerState<IncomingSharePicker> {
         lockHost: true,
         allowPresetPrompt: false,
         registerShareRoute: widget.onSessionSheet,
+        isShareCurrent: widget.isCurrent,
       );
       if (launch == null || !_current) return;
       var key = launch.key;

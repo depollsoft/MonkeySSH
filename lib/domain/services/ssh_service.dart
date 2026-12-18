@@ -8844,22 +8844,32 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
     }
   }
 
-  /// Whether forwarding is held for the whole host or all of its sockets.
-  bool isAutomaticForwardingHeld(int hostId) {
-    if (_automaticForwardHeldHostIds.contains(hostId)) return true;
-    if (_forwardHeldConnectionIds.isEmpty) return false;
-    final ids = getConnectionsForHost(hostId);
-    return ids.isNotEmpty && ids.every(_forwardHeldConnectionIds.contains);
-  }
+  /// Whether an app link is holding the host's forwarding off.
+  bool isAutomaticForwardingHeld(int hostId) =>
+      _automaticForwardHeldHostIds.contains(hostId);
 
-  /// Ends a hold from [holdAutomaticForwardingUntilStarted] and applies the
-  /// host's automatic forwarding setting.
+  /// Includes the hold belonging to this particular share connection.
+  bool isForwardingHeldForConnection(int hostId, int connectionId) =>
+      isAutomaticForwardingHeld(hostId) ||
+      (_connectionHostIds[connectionId] == hostId &&
+          _forwardHeldConnectionIds.contains(connectionId));
+
+  /// Ends a host-wide link hold. Share holds require the exact connection.
   Future<void> releaseAutomaticForwardingHold(int hostId) {
     _automaticForwardHeldHostIds.remove(hostId);
-    _forwardHeldConnectionIds.removeWhere(
-      (id) => _connectionHostIds[id] == hostId,
-    );
     return reconfigureAutomaticPortForwardingForHost(hostId);
+  }
+
+  /// A Start action can authorize only the displayed connection. A stale
+  /// action cannot release a later connection's hold.
+  Future<void> startForwardingForConnection(int hostId, int connectionId) {
+    if (!getConnectionsForHost(hostId).contains(connectionId)) {
+      return Future<void>.value();
+    }
+    if (_forwardHeldConnectionIds.remove(connectionId)) {
+      return reconfigureAutomaticPortForwardingForHost(hostId);
+    }
+    return releaseAutomaticForwardingHold(hostId);
   }
 
   bool _allowsAutomaticForwarding(Host host) =>
