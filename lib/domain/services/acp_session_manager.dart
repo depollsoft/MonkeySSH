@@ -7738,6 +7738,7 @@ class _SessionController {
   var _handoffConfigGeneration = 0;
   var _handoffConfigDeferredUntilConnect = false;
   var _handoffConfiguredWithAgents = false;
+  var _sentDiscoveryFailureOnAttachment = false;
   var _lastConfiguredAutoApprove = false;
   var _sentAskRevocationOnAttachment = false;
   List<AcpHandoffAgent>? _lastKnownAnyAgentSafeAgents;
@@ -8006,6 +8007,7 @@ class _SessionController {
     _handoffRetryAttempts = 0;
     _handoffConfigDeferredUntilConnect = false;
     _handoffConfiguredWithAgents = false;
+    _sentDiscoveryFailureOnAttachment = false;
     _lastConfiguredAutoApprove = false;
     _sentAskRevocationOnAttachment = false;
     _hadTransportConnect = false;
@@ -8138,7 +8140,9 @@ class _SessionController {
           );
           return;
         }
-      } else if (_handoffConfiguredWithAgents && !downgradingAutoApprove) {
+      } else if ((_handoffConfiguredWithAgents ||
+              (isRetry && _sentDiscoveryFailureOnAttachment)) &&
+          !downgradingAutoApprove) {
         _diagnostics.warning(
           'acp.handoff',
           'configure_deferred',
@@ -8166,8 +8170,10 @@ class _SessionController {
       _sentAskRevocationOnAttachment = !_lastConfiguredAutoApprove;
       if (!wireConfig.enabled) {
         _handoffConfiguredWithAgents = false;
+        _sentDiscoveryFailureOnAttachment = false;
       } else if (!config.discoveryFailed) {
         _handoffConfiguredWithAgents = true;
+        _sentDiscoveryFailureOnAttachment = false;
         _handoffRetryAttempts = 0;
         if (isAnyAgent) {
           final safeAgents = _safeHandoffAgents(
@@ -8185,6 +8191,8 @@ class _SessionController {
       } else if (appliedSafeFallback && _anyAgentNeedsSafeCommandSync) {
         _anyAgentNeedsSafeCommandSync = false;
         _shareWaitingPrompts();
+      } else if (config.discoveryFailed) {
+        _sentDiscoveryFailureOnAttachment = true;
       }
       _diagnostics.info(
         'acp.handoff',
