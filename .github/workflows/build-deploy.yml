@@ -1584,6 +1584,7 @@ jobs:
         run: |
           cd macos
           SCHEME="${{ inputs.flavor == 'private' && 'Private' || 'Production' }}"
+          SKIP_META=${{ inputs.sync-metadata && 'false' || 'true' }}
           if [ "${{ inputs.run-macos-deploy }}" = "true" ]; then
             if [ "${{ inputs.deploy-macos-to }}" = "testflight" ]; then
               bundle exec fastlane beta scheme:"$SCHEME"
@@ -1601,7 +1602,7 @@ jobs:
                 echo "::error title=Mac App Store version mismatch::Prepared $PREPARED_VERSION but built $FLUTTY_BUILD_NAME."
                 exit 1
               fi
-              bundle exec fastlane release scheme:"$SCHEME"
+              bundle exec fastlane release scheme:"$SCHEME" skip_metadata:"$SKIP_META"
             fi
           else
             bundle exec fastlane build_pkg scheme:"$SCHEME"

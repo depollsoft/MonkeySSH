@@ -54,11 +54,17 @@ class HardenedKeychainStore {
         mOptions: _macosFileKeychainOptions,
       );
       if (fallback != null) {
-        await _storage.write(
-          key: key,
-          value: fallback,
-          mOptions: _macosDataProtectionOptions,
-        );
+        try {
+          await _storage.write(
+            key: key,
+            value: fallback,
+            mOptions: _macosDataProtectionOptions,
+          );
+        } on PlatformException catch (error) {
+          if (!_isMissingEntitlementError(error)) {
+            rethrow;
+          }
+        }
       }
       return fallback;
     }
