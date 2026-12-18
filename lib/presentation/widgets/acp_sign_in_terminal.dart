@@ -84,11 +84,12 @@ Future<AcpSignInProcess> startAcpSignInOverSsh(
   String command, {
   required int columns,
   required int rows,
+  bool Function()? cancelled,
 }) async {
-  final channel = await session.execute(
-    command,
-    pty: SSHPtyConfig(width: columns, height: rows),
-  );
+  final pty = SSHPtyConfig(width: columns, height: rows);
+  final channel = cancelled == null
+      ? await session.execute(command, pty: pty)
+      : await session.executeWhileAuthorized(command, cancelled, pty: pty);
   return _SshSignInProcess(channel);
 }
 
@@ -168,7 +169,12 @@ final class _SshSignInProcess implements AcpSignInProcess {
 Future<bool> showAcpSignInTerminal(
   BuildContext context, {
   required AcpTerminalAuthLaunch launch,
-  required AcpSignInProcessStarter start,
+  required Future<AcpSignInProcess> Function({
+    required int columns,
+    required int rows,
+    required bool Function()? cancelled,
+  })
+  start,
   ShareRouteRegistration? registerShareRoute,
   String? browserNonce,
   AcpSignInBrowserSessionFactory? createBrowserSession,
@@ -182,11 +188,18 @@ Future<bool> showAcpSignInTerminal(
   bool snippetKeyTokensReady = false,
   AcpSignInSnippetLoader? onLoadSnippets,
 }) async {
-  final route = MaterialPageRoute<bool>(
+  final register = registerShareRoute ?? AcpLaunchScope.maybeOf(context);
+  var revoked = false;
+  late final MaterialPageRoute<bool> route;
+  route = MaterialPageRoute<bool>(
     fullscreenDialog: true,
     builder: (context) => AcpSignInTerminalScreen(
       launch: launch,
-      start: start,
+      start: ({required columns, required rows}) => start(
+        columns: columns,
+        rows: rows,
+        cancelled: register == null ? null : () => revoked || !route.isActive,
+      ),
       browserNonce: browserNonce,
       createBrowserSession: createBrowserSession,
       terminalTheme: terminalTheme,
@@ -199,9 +212,11 @@ Future<bool> showAcpSignInTerminal(
       onLoadSnippets: onLoadSnippets,
     ),
   );
-  final register = registerShareRoute ?? AcpLaunchScope.maybeOf(context);
-  if (register?.call(route) == false) return false;
-  return await Navigator.of(context).push(route) ?? false;
+  if (register?.call(route, onRevoke: () => revoked = true) == false) {
+    return false;
+  }
+  final signedIn = await Navigator.of(context).push(route);
+  return !revoked && signedIn == true;
 }
 
 /// Parses [link] as an http(s) address with a host, the only kind the

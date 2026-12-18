@@ -14225,6 +14225,14 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     // Capture the owner before releasing the old streams. If the share
     // expires during that await, never fall through to an ordinary connect.
     final handoff = showProgressDialog ? null : _shareHandoff;
+    if (!showProgressDialog &&
+        widget.shareId != null &&
+        (handoff?.connect == null || handoff?.isCurrent?.call() != true)) {
+      // The original destination no longer authorizes a fresh connection.
+      // Leave the disconnected terminal open for an explicit Reconnect.
+      if (mounted) setState(() => _error = 'Connection closed');
+      return;
+    }
     _pendingShareReconnect = handoff?.reconnect;
     final generation = ++_connectGeneration;
     bool current() =>
@@ -14431,7 +14439,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       }
       if (_connectionLostWhileBackgrounded && mounted) {
         _connectionLostWhileBackgrounded = false;
-        _terminal.write('\r\n[reconnecting...]\r\n');
+        if (widget.shareId == null ||
+            _shareHandoff?.isCurrent?.call() == true) {
+          _terminal.write('\r\n[reconnecting...]\r\n');
+        }
         unawaited(_reconnect(showProgressDialog: false));
       } else if (session != null &&
           _activeNativeAcpSessionKey == null &&

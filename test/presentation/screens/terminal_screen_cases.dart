@@ -25786,6 +25786,71 @@ void registerTerminalScreenTests({required int partIndex}) {
       }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
       testWidgets(
+        'expired share does not reconnect after a background disconnect until Reconnect',
+        (tester) async {
+          final active = _TestActiveSessionsNotifier(session);
+          var current = true;
+          await tester.pumpWidget(
+            buildScreen(
+              activeSessions: active,
+              child: MaterialApp(
+                home: IncomingShareScope(
+                  item: IncomingShare.decode({'text': 'review me'}),
+                  destination: ShareDestination.host(host.id, upload: false),
+                  shareId: 'handoff',
+                  isCurrent: () => current,
+                  connect: ({
+                    required cancellationToken,
+                    required forceNew,
+                    required useHostThemeOverrides,
+                  }) async => fail('No automatic connection'),
+                  chooseAgain: () {},
+                  finish: () => false,
+                  child: TerminalScreen(
+                    hostId: host.id,
+                    connectionId: session.connectionId,
+                    openedFromShare: true,
+                    shareId: 'handoff',
+                  ),
+                ),
+              ),
+            ),
+          );
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 300));
+          expect(active.connectForceNewValues, isEmpty);
+          current = false;
+          for (final state in [
+            AppLifecycleState.inactive,
+            AppLifecycleState.hidden,
+            AppLifecycleState.paused,
+          ]) {
+            tester.binding.handleAppLifecycleStateChanged(state);
+          }
+          await tester.pump();
+          await active.disconnect(session.connectionId);
+          await tester.pump();
+          for (final state in [
+            AppLifecycleState.hidden,
+            AppLifecycleState.inactive,
+            AppLifecycleState.resumed,
+          ]) {
+            tester.binding.handleAppLifecycleStateChanged(state);
+          }
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 300));
+          expect(active.connectForceNewValues, isEmpty);
+          await tester.tap(find.text('Reconnect'));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 300));
+          expect(active.connectForceNewValues, [true]);
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.android),
+      );
+
+      testWidgets(
         'incoming share rejects a revoked launch before terminal startup',
         (tester) async {
           final active = _TestActiveSessionsNotifier(session);

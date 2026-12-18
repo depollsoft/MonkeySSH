@@ -72,8 +72,10 @@ class _FakeRemoteFileService extends RemoteFileService {
     required String remotePath,
     required Uint8List bytes,
     bool applyPrivateMode = true,
+    void Function()? beforeWrite,
     FutureOr<void> Function(int uploadedBytes)? onProgress,
   }) async {
+    beforeWrite?.call();
     uploadCount++;
     uploadedPath = remotePath;
     await onProgress?.call(bytes.length ~/ 2);
@@ -152,6 +154,60 @@ void main() {
         },
       );
     }
+  }
+
+  for (final windows in [false, true]) {
+    test(
+      'revocation during helper upload removes only the staging file (windows=$windows)',
+      () async {
+        final harness = _InstallHarness(
+          windows: windows,
+          remote: windows
+              ? _FakeRemoteFileService(homeDirectory: '/C:/Users/proof')
+              : null,
+        );
+        if (windows) {
+          when(() => harness.client.execute(any(), pty: any(named: 'pty')))
+              .thenAnswer((invocation) async {
+                final command = invocation.positionalArguments.single as String;
+                harness.commands.add(command);
+                return _execSession(
+                  _windowsOutputForCommand(
+                    command,
+                    expectedSha: harness.digest,
+                    remoteFileService: harness.remote,
+                  ),
+                );
+              });
+        }
+        final gate = Completer<void>();
+        harness.remote.midUploadPause = gate.future;
+        var current = true;
+        final install = harness.installer.ensureInstalled(
+          harness.session,
+          confirmInstall: (request) async {
+            request.bindApproval!(() => current);
+            return true;
+          },
+        );
+        await _waitUntil(() => harness.remote.uploadCount == 1);
+        current = false;
+        gate.complete();
+        await expectLater(
+          install,
+          throwsA(isA<MonkeyMuxInstallDeclinedException>()),
+        );
+        final removed = verify(() => harness.sftp.remove(captureAny()))
+            .captured;
+        expect(removed, [harness.remote.uploadedPath]);
+        expect(harness.remote.uploadedPath, endsWith('.tmp'));
+        verifyNever(() => harness.sftp.rename(any(), any()));
+        expect(
+          harness.commands.any((command) => command.contains('mv -f')),
+          isFalse,
+        );
+      },
+    );
   }
 
   for (final shareOwns in [true, false]) {

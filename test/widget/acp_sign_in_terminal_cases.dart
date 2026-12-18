@@ -84,11 +84,16 @@ Future<({List<_FakeSignInProcess> processes, bool? Function() result})> _open(
             result = await showAcpSignInTerminal(
               context,
               launch: _launch,
-              start: ({required columns, required rows}) async {
-                final process = _FakeSignInProcess();
-                processes.add(process);
-                return process;
-              },
+              start:
+                  ({
+                    required columns,
+                    required rows,
+                    required cancelled,
+                  }) async {
+                    final process = _FakeSignInProcess();
+                    processes.add(process);
+                    return process;
+                  },
             );
             completed = true;
           },
@@ -137,6 +142,52 @@ void registerWidgetAcpSignInTerminalTests() {
       process.close();
       await stdout.close();
     });
+
+    testWidgets(
+      'share revocation reaches a pending terminal sign-in before route removal',
+      (tester) async {
+        VoidCallback? revoke;
+        bool Function()? guard;
+        final pending = Completer<AcpSignInProcess>();
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Builder(
+              builder: (context) => ElevatedButton(
+                onPressed: () async {
+                  await showAcpSignInTerminal(
+                    context,
+                    launch: _launch,
+                    registerShareRoute: (route, {onRevoke}) {
+                      revoke = onRevoke;
+                      return true;
+                    },
+                    start:
+                        ({
+                          required columns,
+                          required rows,
+                          required cancelled,
+                        }) {
+                          guard = cancelled;
+                          return pending.future;
+                        },
+                  );
+                },
+                child: const Text('open'),
+              ),
+            ),
+          ),
+        );
+        await tester.tap(find.text('open'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+        expect(guard!(), isFalse);
+        revoke!();
+        expect(guard!(), isTrue);
+        await tester.pumpWidget(const SizedBox.shrink());
+        pending.completeError(StateError('revoked'));
+        await tester.pump();
+      },
+    );
 
     testWidgets('a zero exit status closes the terminal as signed in', (
       tester,
@@ -223,8 +274,11 @@ void registerWidgetAcpSignInTerminalTests() {
                 result = await showAcpSignInTerminal(
                   context,
                   launch: _launch,
-                  start: ({required columns, required rows}) =>
-                      Future<AcpSignInProcess>.error(StateError('no channel')),
+                  start:
+                      ({required columns, required rows, required cancelled}) =>
+                          Future<AcpSignInProcess>.error(
+                            StateError('no channel'),
+                          ),
                 );
               },
               child: const Text('open'),

@@ -761,6 +761,7 @@ class RemoteFileService {
     required String remotePath,
     required Stream<List<int>> stream,
     bool applyPrivateMode = true,
+    void Function()? beforeWrite,
     FutureOr<void> Function(int uploadedBytes)? onProgress,
   }) async {
     final remoteFile = await sftp.open(
@@ -770,7 +771,12 @@ class RemoteFileService {
           SftpFileOpenMode.create |
           SftpFileOpenMode.truncate,
     );
-    await _writeAndClose(remoteFile, stream, onProgress);
+    await _writeAndClose(
+      remoteFile,
+      stream,
+      onProgress,
+      beforeWrite: beforeWrite,
+    );
     if (applyPrivateMode) {
       await sftp.setStat(remotePath, SftpFileAttrs(mode: remoteUploadFileMode));
     }
@@ -779,10 +785,16 @@ class RemoteFileService {
   Future<void> _writeAndClose(
     SftpFile remoteFile,
     Stream<List<int>> stream,
-    FutureOr<void> Function(int uploadedBytes)? onProgress,
-  ) async {
+    FutureOr<void> Function(int uploadedBytes)? onProgress, {
+    void Function()? beforeWrite,
+  }) async {
     try {
-      await _writePipelined(remoteFile, stream, onProgress);
+      await _writePipelined(
+        remoteFile,
+        stream,
+        onProgress,
+        beforeWrite: beforeWrite,
+      );
     } on Object catch (error, stackTrace) {
       try {
         final closeFuture = remoteFile.close();
@@ -806,8 +818,9 @@ class RemoteFileService {
   Future<void> _writePipelined(
     SftpFile remoteFile,
     Stream<List<int>> stream,
-    FutureOr<void> Function(int uploadedBytes)? onProgress,
-  ) async {
+    FutureOr<void> Function(int uploadedBytes)? onProgress, {
+    void Function()? beforeWrite,
+  }) async {
     final normalized = _normalizeByteStream(stream);
     final pendingSlices = <({int offset, Uint8List bytes})>[];
     final completedBySeq = <int, ({int endOffset, int byteCount})>{};
@@ -940,9 +953,11 @@ class RemoteFileService {
         outstandingBytes += byteCount;
         syncSubscription();
 
-        Future<void>.sync(
-          () => remoteFile.writeBytes(slice.bytes, offset: slice.offset),
-        ).then<void>(
+        Future<void>.sync(() {
+          // The remote file may have opened after the caller lost approval.
+          beforeWrite?.call();
+          return remoteFile.writeBytes(slice.bytes, offset: slice.offset);
+        }).then<void>(
           (_) {
             inFlightWrites -= 1;
             if (!stopped) {
@@ -1425,8 +1440,10 @@ class RemoteFileService {
     required String remotePath,
     required Uint8List bytes,
     bool applyPrivateMode = true,
+    void Function()? beforeWrite,
     FutureOr<void> Function(int uploadedBytes)? onProgress,
   }) => uploadStream(
+    beforeWrite: beforeWrite,
     sftp: sftp,
     remotePath: remotePath,
     stream: Stream<List<int>>.value(bytes),

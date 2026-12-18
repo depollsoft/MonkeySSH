@@ -272,12 +272,14 @@ Future<bool> runAcpTerminalSignIn(
     onLoadSnippets: snippetRepo != null
         ? () => _loadSignInTerminalSnippets(snippetRepo)
         : null,
-    start: ({required columns, required rows}) => startAcpSignInOverSsh(
-      activeSession,
-      command,
-      columns: columns,
-      rows: rows,
-    ),
+    start: ({required columns, required rows, required cancelled}) =>
+        startAcpSignInOverSsh(
+          activeSession,
+          command,
+          cancelled: cancelled,
+          columns: columns,
+          rows: rows,
+        ),
   );
 }
 

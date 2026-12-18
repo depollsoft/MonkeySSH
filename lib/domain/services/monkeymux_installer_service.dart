@@ -492,8 +492,9 @@ class MonkeyMuxInstallerService {
         );
       } else {
         bool Function()? approved;
+        bool revoked() => approved?.call() == false;
         void checkApproval() {
-          if (approved?.call() == false) {
+          if (revoked()) {
             throw const MonkeyMuxInstallDeclinedException();
           }
         }
@@ -592,6 +593,7 @@ class MonkeyMuxInstallerService {
             sftp: activeSftp,
             remotePath: temporaryExecutablePath,
             bytes: assetBytes,
+            beforeWrite: approved == null ? null : checkApproval,
             onProgress: (uploadedBytes) => _setUploadProgress(
               session.connectionId,
               MonkeyMuxInstallProgress(
@@ -600,6 +602,7 @@ class MonkeyMuxInstallerService {
               ),
             ),
           );
+          checkApproval();
           if (isWindows) {
             installStage = 'verify_upload';
             if (!await _remoteShaMatches(
@@ -615,6 +618,7 @@ class MonkeyMuxInstallerService {
             }
             // Only a corrupt copy of this exact build can occupy the target.
             // Keep real permission errors visible; only absence is harmless.
+            checkApproval();
             installStage = 'remove_target';
             try {
               await activeSftp.remove(executableSftpPath);
@@ -623,6 +627,7 @@ class MonkeyMuxInstallerService {
                 rethrow;
               }
             }
+            checkApproval();
             installStage = 'rename_upload';
             await activeSftp.rename(
               temporaryExecutablePath,
@@ -639,6 +644,7 @@ class MonkeyMuxInstallerService {
                 manifest.version,
                 priority,
                 install: true,
+                cancelled: approved == null ? null : revoked,
               );
             } else {
               final temp = shellEscapePosixArg(temporaryExecutablePath);
@@ -649,6 +655,7 @@ class MonkeyMuxInstallerService {
                 '[ "\${__monkeymux_sha__%% *}" = ${shellEscapePosixArg(entry.sha256)} ] && '
                 'chmod 700 $temp && mv -f $temp ${shellEscapePosixArg(executableSftpPath)}',
                 priority: priority,
+                cancelled: approved == null ? null : revoked,
               );
             }
           }
@@ -725,6 +732,7 @@ class MonkeyMuxInstallerService {
     String version,
     SshExecPriority priority, {
     bool install = false,
+    bool Function()? cancelled,
   }) async {
     final path = shellEscapePosixArg(executable);
     final digest = shellEscapePosixArg(entry.sha256);
@@ -741,6 +749,7 @@ class MonkeyMuxInstallerService {
                 '$_verifyMacHelper $path 2>/dev/null; then '
                 '$path mac-select $request; else echo missing; fi',
       priority: priority,
+      cancelled: cancelled,
     );
     if (!install && output.trim() == 'missing') return null;
     final match = RegExp(r'^(\d+\.\d+\.\d+) ([a-f0-9]{64})$')
@@ -1271,9 +1280,10 @@ Future<String> _runRemoteCommand(
   SshSession session,
   String command, {
   SshExecPriority priority = SshExecPriority.normal,
+  bool Function()? cancelled,
 }) => session.runQueuedExec(() async {
   final execSession = await openSshExec(
-    session.execute(_markRemoteCommandDone(command)),
+    session.executeWhileAuthorized(_markRemoteCommandDone(command), cancelled),
     _monkeyMuxInstallTimeout,
   );
   var finished = false;

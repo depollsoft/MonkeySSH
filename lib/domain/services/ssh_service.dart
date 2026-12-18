@@ -5796,11 +5796,12 @@ class SshSession {
   /// Checks a revocable handoff before opening a channel and again at exec.
   Future<SSHSession> executeWhileAuthorized(
     String command,
-    bool Function()? cancelled,
-  ) async {
-    if (cancelled == null) return execute(command);
+    bool Function()? cancelled, {
+    SSHPtyConfig? pty,
+  }) async {
+    if (cancelled == null) return execute(command, pty: pty);
     if (cancelled()) throw const SshConnectionCancelledException();
-    return client.execute(command, cancelled: cancelled);
+    return client.execute(command, pty: pty, cancelled: cancelled);
   }
 
   /// Execute a command.
