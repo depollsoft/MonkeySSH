@@ -911,3 +911,72 @@ func TestPushDeferredKeepsAliasEligibility(t *testing.T) {
 		})
 	}
 }
+
+func TestPushHoldKeepsMuteAtArrival(t *testing.T) {
+	for _, queued := range []bool{false, true} {
+		t.Run(fmt.Sprintf("queued=%t", queued), func(t *testing.T) {
+			h := newPushTestHarness(t)
+			phone := newPushTestDevice(t, 1)
+			request := pushTestRegisterRequest(phone)
+			request.Push.Events = pushTestEvents()
+			request.Push.ResumeEvents = &pushEventCategories
+			request.Push.MuteForMs = time.Second.Milliseconds()
+			h.control(t, request)
+			if queued {
+				h.server.notePushAlert("@2", pushAlertBell|pushAlertNotice)
+				h.server.notePushProgramStatus("@3", pushKindFinished)
+				h.clock.Advance(time.Second)
+				h.deliverQueued()
+			} else {
+				h.holdAlert("@2", pushAlertBell|pushAlertNotice)
+			}
+			h.clock.Advance(pushAlertHold + time.Millisecond)
+			h.releaseHeld()
+			if got := h.kinds(); got != "" {
+				t.Fatalf("mute expiry replayed %q", got)
+			}
+			h.holdAlert("@2", pushAlertBell)
+			h.clock.Advance(pushAlertHold)
+			h.releaseHeld()
+			if got := h.kinds(); got != pushKindAlert {
+				t.Fatalf("fresh bell after expiry: %q", got)
+			}
+		})
+	}
+}
+
+func TestPushHeldCategoriesStayWithEligibleAlias(t *testing.T) {
+	h := newPushTestHarness(t)
+	first := newPushTestDevice(t, 1)
+	second := first
+	second.record.HostRef = "other"
+	h.register(t, first)
+	mute := func(device pushTestDevice, duration time.Duration) {
+		request := pushTestRegisterRequest(device)
+		request.Push.Events = pushTestEvents()
+		request.Push.ResumeEvents = &pushEventCategories
+		request.Push.MuteForMs = duration.Milliseconds()
+		h.control(t, request)
+	}
+	mute(second, time.Second)
+	h.holdAlert("@2", pushAlertBell)
+	h.clock.Advance(time.Second)
+	mute(first, time.Minute)
+	h.holdAlert("@2", pushAlertNotice)
+	h.clock.Advance(pushAlertHold)
+	h.releaseHeld()
+	sent := h.endpoint.received()
+	if len(sent) != 1 {
+		t.Fatalf("got %d sends, want the notice", len(sent))
+	}
+	var event struct {
+		HostRef string
+		Alert   []string
+	}
+	if err := json.Unmarshal(openPushPayloadForTest(t, second.private, sent[0].Payload), &event); err != nil {
+		t.Fatal(err)
+	}
+	if event.HostRef != second.record.HostRef || !slices.Equal(event.Alert, []string{pushEventNotice}) {
+		t.Fatalf("wrong alias or replayed muted category: %+v", event)
+	}
+}

@@ -634,6 +634,14 @@ second notification beside the status one. From 0.1.243:
 - An alert from a window's output is held for 1.5 seconds before it is raised,
   since the program's status report often comes in the next chunk, and up to
   5 seconds more while a status push for that window is still on its way.
+  The PTY queue captures the local registration rules and event time without
+  reading the file. Each saved alias must qualify when the event arrives and
+  when the hold ends. Coalescing keeps the eligible categories separate, so
+  an eligible notice cannot bring back a muted bell.
+- Within an app run, the phone remembers muted bell sequences and pending
+  notice fingerprints across bar rebuilds for up to 128 host and workspace
+  pairs. It keeps no notification text in this history. Viewing or closing
+  a window retires its markers when the next snapshot clears the entries.
 - A device is not sent a window's alert when a status that reached it (the
   function accepted it) still holds: the window's program waits on a request
   of the kind the device was last sent for that window, or it finished a turn

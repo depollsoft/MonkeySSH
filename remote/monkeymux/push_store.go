@@ -311,10 +311,11 @@ type pushStore struct {
 	// into place, so a changed identity means a new version even when the
 	// size and modification time match: moving a registration to another
 	// session keeps the size, and coarse timestamps can repeat.
-	file       os.FileInfo
-	lastCheck  time.Time
-	state      pushStateFile
-	hasRecords atomic.Bool
+	file      os.FileInfo
+	lastCheck time.Time
+	state     pushStateFile
+	// Immutable delivery rules for the PTY queue. No tickets or keys.
+	windowRules atomic.Pointer[[]pushDeviceRecord]
 }
 
 // lockPushState takes the cross-process lock for the registration file.
@@ -401,7 +402,18 @@ func statPushStateFile(path string) (os.FileInfo, error) {
 
 func (st *pushStore) setStateLocked(state pushStateFile) {
 	st.state = state
-	st.hasRecords.Store(len(state.Devices) > 0)
+	if len(state.Devices) == 0 {
+		st.windowRules.Store(nil)
+		return
+	}
+	rules := make([]pushDeviceRecord, 0, len(state.Devices))
+	for _, d := range state.Devices {
+		rules = append(rules, pushDeviceRecord{
+			DeviceID: d.DeviceID, HostRef: d.HostRef, SessionKey: d.SessionKey,
+			Events: d.Events, MutedUntilMs: d.MutedUntilMs,
+		})
+	}
+	st.windowRules.Store(&rules)
 }
 
 func (st *pushStore) refreshLocked() {
@@ -543,7 +555,7 @@ func ensurePushSalt(state *pushStateFile) ([]byte, error) {
 // mayHaveDevices is a lock-free hint for hot paths; it lags the file by at
 // most one refresh.
 func (st *pushStore) mayHaveDevices() bool {
-	return st.hasRecords.Load()
+	return st.windowRules.Load() != nil
 }
 
 // mutate reads the file under the cross-process lock, applies change, and

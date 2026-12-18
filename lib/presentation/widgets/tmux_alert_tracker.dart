@@ -4,10 +4,7 @@ import '../../domain/services/local_notification_service.dart';
 
 /// Tracks which tmux alerts were emitted and clears only their notification IDs.
 class TmuxAlertTracker {
-  // A pending flag stays set until the window is viewed. For a muted
-  // window remember which bell was suppressed, so a later one can ring
-  // without replaying that flag or changing normal bell coalescing.
-  final _seenAlerts = <String, int?>{};
+  final _seenAlertWindowKeys = <String>{};
   final Map<String, int> _alertNotificationIdsByWindowKey = {};
   final Set<int> _requestNotificationIds = {};
 
@@ -24,7 +21,14 @@ class TmuxAlertTracker {
       for (final window in windows)
         if (window.hasAlert) _tmuxAlertWindowKey(window): window,
     };
-    _seenAlerts.removeWhere((key, _) => !currentAlerts.containsKey(key));
+    windowNotificationSlots.trackMutedWindows(
+      hostId,
+      tmuxSessionName,
+      windows,
+      muted: muted,
+      keyFor: _tmuxAlertWindowKey,
+    );
+    _seenAlertWindowKeys.retainAll(currentAlerts.keys);
     for (final key in _alertNotificationIdsByWindowKey.keys.toList()) {
       final window = currentAlerts[key];
       if (window == null || window.isActive) {
@@ -35,16 +39,16 @@ class TmuxAlertTracker {
     for (final entry in currentAlerts.entries) {
       final window = entry.value;
       if (window.isActive) continue;
-      if (muted) {
-        _seenAlerts[entry.key] = window.bellSequence;
+      if (windowNotificationSlots.mutedBell(
+        hostId,
+        tmuxSessionName,
+        entry.key,
+      )) {
+        // A later sequence can ring even if the original flag stays set.
+        _seenAlertWindowKeys.remove(entry.key);
         continue;
       }
-      final suppressed = _seenAlerts[entry.key];
-      if (_seenAlerts.containsKey(entry.key) &&
-          (suppressed == null || (window.bellSequence ?? 0) <= suppressed)) {
-        continue;
-      }
-      _seenAlerts[entry.key] = null;
+      if (!_seenAlertWindowKeys.add(entry.key)) continue;
       hasNewAlert = true;
       final windowId = window.id;
       final stableWindowId = windowId != null && isValidTmuxWindowId(windowId)
@@ -88,7 +92,7 @@ class TmuxAlertTracker {
   /// it instead: unless the window was viewed, it may be standing in for the
   /// pending request's push it replaced there.
   void clear(void Function(int) onClear, {void Function(int)? onKeep}) {
-    _seenAlerts.clear();
+    _seenAlertWindowKeys.clear();
     for (final key in _alertNotificationIdsByWindowKey.keys.toList()) {
       final id = _alertNotificationIdsByWindowKey[key]!;
       _clearAlertNotification(

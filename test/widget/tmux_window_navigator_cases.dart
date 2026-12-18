@@ -4006,6 +4006,44 @@ void registerTmuxWindowNavigatorTests() {
           },
         );
 
+        testWidgets('remounting the bar cannot replay a muted bell or notice', (
+          tester,
+        ) async {
+          const duration = Duration(minutes: 15);
+          await pumpBar(
+            tester,
+            prefs: const HostNotificationPrefs().withMuteUntil(
+              clock.now().add(duration),
+            ),
+          );
+          final muted = [
+            ringing('@2', [], bellSequence: 7),
+            agent('@3', ['9;Muted']),
+          ];
+          await show(tester, muted);
+          expect(notifications.shown, isEmpty);
+          await tester.pumpWidget(const SizedBox());
+          await tester.pump(duration);
+          await pumpBar(tester, initialWindows: [shell, ...muted]);
+          expect(notifications.shown, isEmpty);
+          await show(tester, muted);
+          expect(notifications.shown, isEmpty);
+          final fresh = [
+            ringing('@2', [], bellSequence: 8),
+            agent('@3', ['9;Muted', '9;New']),
+          ];
+          await show(tester, fresh);
+          await show(tester, fresh);
+          expect(
+            notifications.shown.map((n) => n.windowId),
+            unorderedEquals(['@2', '@3']),
+          );
+          expect(
+            notifications.shown.where((n) => n.body == 'New'),
+            hasLength(1),
+          );
+        });
+
         testWidgets('a host with shell notifications off forwards none', (
           tester,
         ) async {

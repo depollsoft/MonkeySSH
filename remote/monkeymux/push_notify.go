@@ -191,6 +191,10 @@ type pushAlertEvent struct {
 	windowID   string
 	categories pushAlertCategories
 	kind       string
+	// Capture the rules and clock before waiting for the push loop. The
+	// reader does no file I/O and leaves all filtering to the consumer.
+	rules *[]pushDeviceRecord
+	at    time.Time
 }
 
 // Results reported by push_test and push_register.
@@ -383,20 +387,49 @@ type pushDeferred struct {
 	at       time.Time
 	// An entry admits the host reference for this one-off event. Its mask
 	// limits which bells and notices this alias may receive when coalesced.
-	eligible map[string]pushAlertCategories
+	eligible pushEligibility
 }
 
-// recipients intersects the original choices with the current workspace
-// registrations. Restrict copies so alternate ciphertexts get the same check.
-func (event pushDeferred) recipients(devices []pushDeviceRecord, now time.Time) []pushDeviceRecord {
+// A device can have separate choices for multiple saved aliases. A host
+// moving to a new workspace cannot take an older event with it.
+type pushAlias struct {
+	deviceID, hostRef, sessionKey string
+}
+
+func (device pushDeviceRecord) alias() pushAlias {
+	return pushAlias{device.DeviceID, device.HostRef, device.SessionKey}
+}
+
+// A present key admits a non-alert event even though its category mask is 0.
+type pushEligibility map[pushAlias]pushAlertCategories
+
+func pushEligibleAt(devices []pushDeviceRecord, deviceID, kind string, alerts pushAlertCategories, at time.Time) pushEligibility {
+	eligible := make(pushEligibility)
+	for _, device := range devices {
+		if (deviceID == "" || deviceID == device.DeviceID) && device.MutedUntilMs <= at.UnixMilli() &&
+			device.wantsEvent(kind, alerts) {
+			eligible[device.alias()] = device.wantedAlerts(alerts)
+		}
+	}
+	return eligible
+}
+
+func (eligible pushEligibility) include(other pushEligibility) {
+	for alias, categories := range other {
+		eligible[alias] |= categories
+	}
+}
+
+// Intersect the original choices with the current workspace registrations.
+// Restrict copies so alternate ciphertexts get the same check.
+func (eligible pushEligibility) recipients(devices []pushDeviceRecord, kind string, now time.Time) []pushDeviceRecord {
 	var records []pushDeviceRecord
 	for _, device := range devices {
-		alerts, ok := event.eligible[device.HostRef]
-		if !ok || device.DeviceID != event.deviceID || device.MutedUntilMs > now.UnixMilli() ||
-			!device.wantsEvent(event.kind, alerts) {
+		alerts, ok := eligible[device.alias()]
+		if !ok || device.MutedUntilMs > now.UnixMilli() || !device.wantsEvent(kind, alerts) {
 			continue
 		}
-		if event.kind == pushKindAlert {
+		if kind == pushKindAlert {
 			events := device.wantedAlerts(alerts).names()
 			device.Events = &events
 		}
@@ -467,6 +500,7 @@ type pushClosedWindowInfo struct {
 
 // pushHeldAlert is a window alert waiting out pushAlertHold.
 type pushHeldAlert struct {
+	eligible   pushEligibility
 	windowID   string
 	categories pushAlertCategories
 	at         time.Time
@@ -1243,6 +1277,11 @@ func (s *muxServer) notePushAlert(windowID string, categories pushAlertCategorie
 // raised or held (see consumePushAlertEvent), so a closing server's drain
 // waits for one the loop already took.
 func (n *pushNotifier) enqueue(event pushAlertEvent) {
+	event.at = n.now()
+	event.rules = n.store.windowRules.Load()
+	if event.rules == nil {
+		return
+	}
 	n.mu.Lock()
 	if n.stopQueue {
 		// The server closed; its drain is already waiting.
@@ -1283,11 +1322,21 @@ func (s *muxServer) deliverPushAlertEvent(event pushAlertEvent) {
 	if notifier.isWindowClosed(event.windowID) {
 		return
 	}
-	if event.kind != "" {
-		s.raisePush(event.windowID, event.kind, pushNativeChat{}, 0)
+	// A directly delivered event starts its hold here.
+	if event.rules == nil {
+		event.at = notifier.now()
+		event.rules = notifier.store.windowRules.Load()
+	}
+	if event.rules == nil {
 		return
 	}
-	if event.categories == 0 {
+	kind := cmp.Or(event.kind, pushKindAlert)
+	eligible := pushEligibleAt(*event.rules, "", kind, event.categories, event.at)
+	if len(eligible) == 0 {
+		return
+	}
+	if event.kind != "" {
+		s.raiseEligiblePush(event.windowID, event.kind, pushNativeChat{}, 0, eligible)
 		return
 	}
 	notifier.mu.Lock()
@@ -1297,6 +1346,7 @@ func (s *muxServer) deliverPushAlertEvent(event pushAlertEvent) {
 	}
 	for index, held := range notifier.held {
 		if held.windowID == event.windowID {
+			held.eligible.include(eligible)
 			notifier.held[index].categories |= event.categories
 			return
 		}
@@ -1305,6 +1355,7 @@ func (s *muxServer) deliverPushAlertEvent(event pushAlertEvent) {
 		notifier.held = notifier.held[1:]
 	}
 	notifier.held = append(notifier.held, pushHeldAlert{
+		eligible:   eligible,
 		windowID:   event.windowID,
 		categories: event.categories,
 		at:         notifier.now(),
@@ -1350,7 +1401,7 @@ func (s *muxServer) releaseHeldPushAlertsAt(all bool) time.Duration {
 	}
 	notifier.mu.Unlock()
 	for _, held := range due {
-		s.raisePushAlert(held.windowID, held.categories)
+		s.raiseEligiblePush(held.windowID, pushKindAlert, pushNativeChat{}, held.categories, held.eligible)
 		if counted {
 			notifier.inflight.Done()
 		}
@@ -1812,6 +1863,10 @@ func (s *muxServer) raisePushAlert(windowID string, categories pushAlertCategori
 }
 
 func (s *muxServer) raisePush(windowID string, kind string, chat pushNativeChat, alerts pushAlertCategories) {
+	s.raiseEligiblePush(windowID, kind, chat, alerts, nil)
+}
+
+func (s *muxServer) raiseEligiblePush(windowID string, kind string, chat pushNativeChat, alerts pushAlertCategories, eligible pushEligibility) {
 	notifier := s.pushNotifier()
 	devices, allDevices, salt := notifier.store.deliverySnapshot(s.session)
 	if len(devices) == 0 || windowID == "" {
@@ -1820,6 +1875,9 @@ func (s *muxServer) raisePush(windowID string, kind string, chat pushNativeChat,
 	view := s.pushView(notifier.presenceClientIDs())
 	now := notifier.now()
 
+	if eligible != nil {
+		devices = eligible.recipients(devices, kind, now)
+	}
 	notifier.mu.Lock()
 	if _, closed := notifier.closedWindows[windowID]; closed {
 		notifier.mu.Unlock()
@@ -2636,19 +2694,11 @@ func pushPendingRequests(info acpBridgeInfo) (permission uint64, input uint64) {
 }
 
 func (n *pushNotifier) deferLocked(event pushDeferred, devices []pushDeviceRecord) {
-	event.eligible = make(map[string]pushAlertCategories)
-	for _, device := range devices {
-		if device.DeviceID == event.deviceID && device.MutedUntilMs <= event.at.UnixMilli() &&
-			device.wantsEvent(event.kind, event.alerts) {
-			event.eligible[device.HostRef] = device.wantedAlerts(event.alerts)
-		}
-	}
+	event.eligible = pushEligibleAt(devices, event.deviceID, event.kind, event.alerts, event.at)
 	for index, existing := range n.deferred {
 		if existing.deviceID == event.deviceID && existing.windowID == event.windowID &&
 			existing.kind == event.kind {
-			for ref, alerts := range event.eligible {
-				existing.eligible[ref] |= alerts
-			}
+			existing.eligible.include(event.eligible)
 			n.deferred[index].alerts |= event.alerts
 			if existing.chat != event.chat {
 				n.deferred[index].chat = pushNativeChat{BridgeID: cmp.Or(existing.chat.BridgeID, event.chat.BridgeID)}
@@ -2690,7 +2740,7 @@ func (s *muxServer) flushPushDeferred() {
 		if _, closed := notifier.closedWindows[event.windowID]; closed {
 			continue
 		}
-		eligible := event.recipients(devices, now)
+		eligible := event.eligible.recipients(devices, event.kind, now)
 		if len(eligible) == 0 {
 			continue
 		}

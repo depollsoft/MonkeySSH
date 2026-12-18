@@ -1535,6 +1535,14 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
     }
     final session = widget.session;
     final tmuxSessionName = widget.tmuxSessionName;
+    if (windowNotificationSlots.mutedNotice(
+      session.hostId,
+      tmuxSessionName,
+      windowKey,
+      notification,
+    )) {
+      return false;
+    }
     final windowId = window.id;
     final stableWindowId = windowId != null && isValidTmuxWindowId(windowId)
         ? windowId

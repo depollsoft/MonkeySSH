@@ -108,6 +108,45 @@ void registerTmuxAlertTrackerTests() {
       expect(ids.toSet(), {buildWindowNotificationId(3, 'work', '@2')});
     });
 
+    test('a muted bell survives a workspace switch only in its original scope', () {
+      addTearDown(windowNotificationSlots.clear);
+      final tracker = TmuxAlertTracker();
+      void ignore(int _) {}
+      bool ring(int host, String workspace, {bool muted = false}) =>
+          tracker.applyWindows(
+            [
+              const TmuxWindow(
+                index: 1,
+                id: '@2',
+                name: 'work',
+                flags: '!',
+                isActive: false,
+              ),
+            ],
+            hostId: host,
+            tmuxSessionName: workspace,
+            muted: muted,
+            onAlert: (_, _, _, _) {},
+            onClear: ignore,
+          );
+      expect(ring(1, 'work', muted: true), isFalse);
+      tracker.clear(ignore);
+      expect(ring(1, 'other'), isTrue);
+      tracker.clear(ignore);
+      expect(ring(2, 'work'), isTrue);
+      tracker.clear(ignore);
+      expect(ring(1, 'work'), isFalse);
+      // A legacy helper has no sequence. Closing the window clears the marker.
+      tracker.applyWindows(
+        const [],
+        hostId: 1,
+        tmuxSessionName: 'work',
+        onAlert: (_, _, _, _) {},
+        onClear: ignore,
+      );
+      expect(ring(1, 'work'), isTrue);
+    });
+
     // Two connections' bars share a window's slot; one whose notification was
     // replaced by the other's must not clear it.
     test('only the poster still showing in a slot clears it', () {
