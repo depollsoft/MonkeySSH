@@ -3260,10 +3260,10 @@ exit 17
           expect(latest().last.index, 1);
           lost.complete();
           await pumpEventQueue();
-          expect(latest(), isEmpty);
+          expect(updates.last, isA<TmuxWindowReloadEvent>());
           await reconnected.future.timeout(const Duration(seconds: 5));
           expect(opens, 2);
-          expect(latest(), isEmpty);
+          expect(updates.last, isA<TmuxWindowReloadEvent>());
           blocked(next, 0);
           await pumpEventQueue();
           expect(latest().single.id, '@42');
@@ -3374,7 +3374,7 @@ exit 17
         // SSH stays connected but the workspace channel drops.
         done.complete();
         await tester.pump();
-        expect((status.last as TmuxWindowListEvent).windows, isEmpty);
+        expect(status.last, isA<TmuxWindowReloadEvent>());
         await tester.runAsync(() async {
           await inbox.cancel();
           await output.close();
