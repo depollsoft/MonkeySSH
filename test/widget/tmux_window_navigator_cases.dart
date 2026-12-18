@@ -2,6 +2,7 @@
 
 import 'dart:async';
 
+import 'package:clock/clock.dart';
 import 'package:drift/native.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -3049,6 +3050,7 @@ void registerTmuxWindowNavigatorTests() {
         Future<void> pumpBar(
           WidgetTester tester, {
           HostNotificationPrefs prefs = const HostNotificationPrefs(),
+          Stream<HostNotificationPrefs>? preferenceUpdates,
           AcpSessionKey? activeNativeAcpSessionKey,
           AcpChatActionsController? nativeChatActions,
           FakeAcpSessionManager? acpManager,
@@ -3085,7 +3087,7 @@ void registerTmuxWindowNavigatorTests() {
                   notifications,
                 ),
                 hostNotificationPrefsProvider.overrideWith(
-                  (ref, hostId) => Stream.value(prefs),
+                  (ref, hostId) => preferenceUpdates ?? Stream.value(prefs),
                 ),
               ],
               child: MaterialApp(
@@ -3118,7 +3120,12 @@ void registerTmuxWindowNavigatorTests() {
         // A window that rang and posted a notification in one snapshot is one
         // event: it gets one notification, in its slot, with the program's
         // text rather than the generic bell.
-        TmuxWindow ringing(String id, List<String> payloads) => TmuxWindow(
+        TmuxWindow ringing(
+          String id,
+          List<String> payloads, {
+          int? bellSequence,
+        }) => TmuxWindow(
+          bellSequence: bellSequence,
           index: int.parse(id.substring(1)),
           id: id,
           name: 'agent',
@@ -3914,6 +3921,126 @@ void registerTmuxWindowNavigatorTests() {
           expect(
             shown.id,
             buildWindowNotificationId(session.hostId, 'main', '@2'),
+          );
+        });
+
+        testWidgets(
+          'a live host mute suppresses bells and notices without replay',
+          (tester) async {
+            final updates = StreamController<HostNotificationPrefs>();
+            addTearDown(updates.close);
+            await pumpBar(tester, preferenceUpdates: updates.stream);
+            const enabled = HostNotificationPrefs();
+            const duration = Duration(minutes: 15);
+            updates.add(enabled.withMuteUntil(clock.now().add(duration)));
+            await tester.pumpAndSettle();
+            final muted = [
+              ringing('@2', [], bellSequence: 1),
+              agent('@3', ['9;Muted']),
+            ];
+            await show(tester, muted);
+            expect(notifications.shown, isEmpty);
+
+            // Expiry needs no preferences update or new connection.
+            await tester.pump(duration);
+            await show(tester, muted);
+            expect(notifications.shown, isEmpty);
+            final fresh = [
+              ringing('@2', [], bellSequence: 2),
+              agent('@3', ['9;Muted', '9;New']),
+            ];
+            await show(tester, fresh);
+            await show(tester, fresh);
+            expect(
+              notifications.shown.map((n) => n.windowId),
+              unorderedEquals(['@2', '@3']),
+            );
+          },
+        );
+
+        testWidgets(
+          'a shared terminal behind chat honors mute and the next bell sequence',
+          (tester) async {
+            final key = fakeAcpKey(hostId: session.hostId);
+            final manager = FakeAcpSessionManager(
+              sessions: [fakeAcpSession(key: key)],
+            );
+            addTearDown(manager.dispose);
+            final updates = StreamController<HostNotificationPrefs>();
+            addTearDown(updates.close);
+            await pumpBar(
+              tester,
+              activeMuxBackend: RemoteMuxBackend.monkeyMux,
+              activeNativeAcpSessionKey: key,
+              acpManager: manager,
+              preferenceUpdates: updates.stream,
+            );
+            const duration = Duration(minutes: 15);
+            updates.add(
+              const HostNotificationPrefs().withMuteUntil(
+                clock.now().add(duration),
+              ),
+            );
+            await tester.pumpAndSettle();
+            Future<void> shared(int sequence) async {
+              events.add(
+                TmuxWindowListEvent([
+                  ringing(
+                    '@1',
+                    [],
+                    bellSequence: sequence,
+                  ).copyWith(isActive: true),
+                ]),
+              );
+              await tester.pumpAndSettle();
+            }
+
+            await shared(1);
+            expect(notifications.shown, isEmpty);
+            await tester.pump(duration);
+            await shared(1);
+            expect(notifications.shown, isEmpty);
+            await shared(2);
+            await shared(2);
+            expect(notifications.shown.single.windowId, '@1');
+          },
+        );
+
+        testWidgets('remounting the bar cannot replay a muted bell or notice', (
+          tester,
+        ) async {
+          const duration = Duration(minutes: 15);
+          await pumpBar(
+            tester,
+            prefs: const HostNotificationPrefs().withMuteUntil(
+              clock.now().add(duration),
+            ),
+          );
+          final muted = [
+            ringing('@2', [], bellSequence: 7),
+            agent('@3', ['9;Muted']),
+          ];
+          await show(tester, muted);
+          expect(notifications.shown, isEmpty);
+          await tester.pumpWidget(const SizedBox());
+          await tester.pump(duration);
+          await pumpBar(tester, initialWindows: [shell, ...muted]);
+          expect(notifications.shown, isEmpty);
+          await show(tester, muted);
+          expect(notifications.shown, isEmpty);
+          final fresh = [
+            ringing('@2', [], bellSequence: 8),
+            agent('@3', ['9;Muted', '9;New']),
+          ];
+          await show(tester, fresh);
+          await show(tester, fresh);
+          expect(
+            notifications.shown.map((n) => n.windowId),
+            unorderedEquals(['@2', '@3']),
+          );
+          expect(
+            notifications.shown.where((n) => n.body == 'New'),
+            hasLength(1),
           );
         });
 

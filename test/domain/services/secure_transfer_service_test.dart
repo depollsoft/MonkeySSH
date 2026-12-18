@@ -119,6 +119,8 @@ void main() {
         final id = await hostRepository.insert(
           HostsCompanion.insert(
             sortOrder: const Value(8),
+            notifyAgentFinished: const Value(false),
+            notificationsMutedUntilMs: const Value(1800000000123),
             label: 'Mux host',
             hostname: 'example.com',
             username: 'demo',
@@ -142,6 +144,14 @@ void main() {
           encodedPayload: encoded,
           transferPassphrase: 'test',
         );
+        final transferred =
+            (migration
+                    ? (payload.data['hosts'] as List).single
+                    : payload.data['host'])
+                as Map<String, dynamic>;
+        expect(transferred.containsKey('notificationsMutedUntilMs'), isFalse);
+        // A payload from another producer cannot install a mute here.
+        transferred['notificationsMutedUntilMs'] = 9999999999999;
         final Host imported;
         if (migration) {
           await transferService.importFullMigrationPayload(
@@ -152,6 +162,8 @@ void main() {
         } else {
           imported = await transferService.importHostPayload(payload);
         }
+        expect(imported.notifyAgentFinished, isFalse);
+        expect(imported.notificationsMutedUntilMs, isNull);
         expect(imported.sortOrder, migration ? 8 : 9);
         expect(imported.tmuxSessionName, 'workspace');
         expect(imported.tmuxWorkingDirectory, '/repo');
@@ -740,8 +752,10 @@ void main() {
         );
         final host = (await hostRepository.getById(hostId))!;
         final key = (await keyRepository.getById(keyId))!;
+        // Both export formats omit the device-local mute deadline.
+        final expectedHost = host.toJson()..remove('notificationsMutedUntilMs');
         final data = await transferService.createMigrationData();
-        expect((data['hosts'] as List).single, host.toJson());
+        expect((data['hosts'] as List).single, expectedHost);
         expect((data['keys'] as List).single, key.toJson());
 
         for (final export in ['full migration', 'host', 'key']) {
@@ -767,7 +781,7 @@ void main() {
             case 'full migration':
               expect(payload.data, data);
             case 'host':
-              expect(payload.data['host'], host.toJson());
+              expect(payload.data['host'], expectedHost);
               expect(payload.data['referencedKey'], key.toJson());
             default:
               expect(payload.data['key'], key.toJson());

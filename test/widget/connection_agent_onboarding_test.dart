@@ -605,6 +605,10 @@ void main() {
       await tester.pumpAndSettle();
       expect(push.calls, 1);
       expect(push.snapshot.enabled, isTrue);
+      // The embedded route has no second editor for the host choices.
+      final choice = find.byKey(ValueKey('push-settings-host-${host.id}'));
+      expect(choice, findsOneWidget);
+      expect(tester.widget<SwitchListTile>(choice).value, isTrue);
       expect(find.textContaining('Choose which hosts'), findsOneWidget);
       expect(
         find.textContaining('You may need to allow notifications'),

@@ -3,6 +3,7 @@ import 'dart:ui' show DisplayFeature, DisplayFeatureState, DisplayFeatureType;
 
 // ignore_for_file: public_member_api_docs
 
+import 'package:drift/drift.dart' show Value;
 import 'package:drift/native.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -16,7 +17,11 @@ import 'package:monkeyssh/app/routes.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/models/agent_catalog.dart';
+import 'package:monkeyssh/domain/models/agent_launch_preset.dart'
+    show AgentLaunchPreset;
 import 'package:monkeyssh/domain/models/monetization.dart';
+import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
+import 'package:monkeyssh/domain/services/agent_launch_preset_service.dart';
 import 'package:monkeyssh/domain/services/auth_service.dart';
 import 'package:monkeyssh/domain/services/background_ssh_service.dart';
 import 'package:monkeyssh/domain/services/monetization_service.dart';
@@ -25,6 +30,7 @@ import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
 import 'package:monkeyssh/presentation/screens/settings/settings_components.dart';
 import 'package:monkeyssh/presentation/screens/settings/settings_search.dart';
+import 'package:monkeyssh/presentation/screens/settings/settings_selection.dart';
 import 'package:monkeyssh/presentation/screens/settings_screen.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
@@ -269,6 +275,48 @@ void main() {
     });
 
     for (final width in [390.0, 900.0]) {
+      testWidgets(
+        'preset search focuses the host group without changing a choice at $width',
+        (tester) async {
+          final db = AppDatabase.forTesting(NativeDatabase.memory());
+          addTearDown(db.close);
+          await db
+              .into(db.hosts)
+              .insert(
+                HostsCompanion.insert(
+                  label: 'Build box',
+                  hostname: 'build.example',
+                  username: 'dev',
+                  pushWhenClosed: const Value(false),
+                ),
+              );
+          await _pumpSettingsScreen(tester, db: db, viewport: Size(width, 510));
+          await tester.enterText(
+            find.byKey(const ValueKey('settings-search-field')),
+            'unmute',
+          );
+          await tester.pumpAndSettle();
+          await tester.tap(
+            find.text('Notification presets and temporary mute'),
+          );
+          await tester.pumpAndSettle();
+          final target = find.byKey(const ValueKey(SettingsControl.hostAlerts));
+          expect(target, findsOneWidget);
+          expect(
+            Focus.of(tester.element(find.text('alerts by host'))).hasFocus,
+            isTrue,
+          );
+          expect(find.text('Build box').hitTestable(), findsOneWidget);
+          expect(find.text('Mute this host'), findsNothing);
+          await tester.tap(find.text('Build box'));
+          await tester.pumpAndSettle();
+          expect(find.text('Mute this host'), findsOneWidget);
+          final host = await db.select(db.hosts).getSingle();
+          expect(host.notificationsMutedUntilMs, isNull);
+          expect(host.pushWhenClosed, isFalse);
+        },
+      );
+
       testWidgets(
         'a search reveals the matching row and preserves results at $width',
         (tester) async {
@@ -1090,6 +1138,205 @@ void main() {
             .getBool(SettingKeys.portForwardBrowserLinks, defaultValue: true),
         isFalse,
       );
+    });
+
+    testWidgets(
+      'shell alerts explain the desktop exception without changing the host',
+      (tester) async {
+        final db = AppDatabase.forTesting(NativeDatabase.memory());
+        addTearDown(db.close);
+        await db
+            .into(db.hosts)
+            .insert(
+              HostsCompanion.insert(
+                label: 'Shell box',
+                hostname: 'dev.example',
+                username: 'dev',
+              ),
+            );
+        await _pumpSettingsScreen(tester, db: db);
+        await _openCategory(tester, SettingsCategory.notifications);
+        expect(find.text('Shell notifications'), findsOneWidget);
+        await tester.tap(find.text('Desktop notifications'));
+        await tester.pumpAndSettle();
+        expect(find.text('Desktop notifications off'), findsOneWidget);
+        expect(
+          (await db.select(db.hosts).getSingle()).notifyShellNotifications,
+          isTrue,
+        );
+        await tester.tap(find.text('Desktop notifications'));
+        await tester.pumpAndSettle();
+        expect(find.text('Shell notifications'), findsOneWidget);
+      },
+    );
+
+    testWidgets('plain shell and tmux hosts show only applicable alerts', (
+      tester,
+    ) async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      for (final tmux in [false, true]) {
+        await db
+            .into(db.hosts)
+            .insert(
+              HostsCompanion.insert(
+                label: tmux ? 'Tmux box' : 'Shell box',
+                hostname: 'dev.example',
+                username: 'dev',
+                remoteMuxBackend: Value(tmux ? 'tmux' : null),
+                tmuxSessionName: Value(tmux ? 'main' : null),
+                notifyWindowAlerts: const Value(false),
+                notifyShellNotifications: const Value(false),
+              ),
+            );
+      }
+      await _pumpSettingsScreen(tester, db: db);
+      await _openCategory(tester, SettingsCategory.notifications);
+      expect(find.text('Off'), findsNWidgets(2));
+      expect(find.text('All completions'), findsNothing);
+      for (final label in ['Shell box', 'Tmux box']) {
+        final host = find.text(label);
+        await tester.ensureVisible(host);
+        await tester.tap(host);
+        await tester.pumpAndSettle();
+        expect(find.text('Only when you need me'), findsNothing);
+        expect(find.text('Mute this host'), findsOneWidget);
+        expect(find.text('Shell notifications'), findsNothing);
+        await tester.tap(find.text('Customize'));
+        await tester.pumpAndSettle();
+        expect(
+          find.text('Window alerts'),
+          label == 'Tmux box' ? findsOneWidget : findsNothing,
+        );
+        expect(find.text('Shell notifications'), findsOneWidget);
+        await tester.ensureVisible(host);
+        await tester.tap(host);
+        await tester.pumpAndSettle();
+      }
+    });
+
+    testWidgets(
+      'OpenClaw uses its configured workspace without session discovery',
+      (tester) async {
+        final db = AppDatabase.forTesting(NativeDatabase.memory());
+        addTearDown(db.close);
+        final id = await db
+            .into(db.hosts)
+            .insert(
+              HostsCompanion.insert(
+                label: 'Dev box',
+                hostname: 'dev.example',
+                username: 'demo',
+              ),
+            );
+        await AgentLaunchPresetService(SettingsService(db)).setPresetForHost(
+          id,
+          const AgentLaunchPreset(
+            tool: AgentLaunchTool.openclaw,
+            tmuxSessionName: 'work',
+            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+          ),
+        );
+        await _pumpSettingsScreen(tester, db: db);
+        await _openCategory(tester, SettingsCategory.notifications);
+        await tester.tap(find.text('Dev box'));
+        await tester.pumpAndSettle();
+        expect(find.text('Only when you need me'), findsOneWidget);
+        await tester.ensureVisible(find.text('Customize'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Customize').hitTestable());
+        await tester.pumpAndSettle();
+        expect(find.text('Window alerts'), findsOneWidget);
+      },
+    );
+
+    testWidgets('host presets and mute work without enabling push', (
+      tester,
+    ) async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      await db
+          .into(db.hosts)
+          .insert(
+            HostsCompanion.insert(
+              label: 'Dev box',
+              hostname: 'dev.example',
+              username: 'dev',
+              remoteMuxBackend: const Value('monkeyMux'),
+              tmuxSessionName: const Value('main'),
+              notifyWindowAlerts: const Value(false),
+              pushWhenClosed: const Value(false),
+            ),
+          );
+      await _pumpSettingsScreen(tester, db: db);
+      await _openCategory(tester, SettingsCategory.notifications);
+      expect(find.text('Custom'), findsOneWidget);
+      Future<void> choose(String label) async {
+        final item = find.text(label).last;
+        await tester.ensureVisible(item);
+        await tester.pumpAndSettle();
+        await tester.tap(item);
+        await tester.pumpAndSettle();
+      }
+
+      await choose('Dev box');
+      expect(find.text('Agent finished'), findsNothing);
+      expect(find.text('All completions'), findsOneWidget);
+      // A preset replaces all the switches even after a concurrent edit.
+      await db
+          .update(db.hosts)
+          .write(const HostsCompanion(notifyAgentAttention: Value(false)));
+      await tester.pumpAndSettle();
+      await choose('Only when you need me');
+      Future<Host> saved() => db.select(db.hosts).getSingle();
+      final attention = await saved();
+      expect(attention.notifyAgentAttention, isTrue);
+      expect(attention.notifyAgentFinished, isFalse);
+      expect(attention.notifyWindowAlerts, isFalse);
+      expect(attention.notifyShellNotifications, isFalse);
+      expect(attention.pushWhenClosed, isFalse);
+
+      await choose('Mute this host');
+      expect(find.text('Mute Dev box?'), findsOneWidget);
+      expect(
+        find.text(
+          'Includes approvals. Pending requests can alert you when mute ends.',
+        ),
+        findsOneWidget,
+      );
+      await choose('1 hour');
+      final deadline = (await saved()).notificationsMutedUntilMs;
+      expect(deadline, greaterThan(DateTime.now().millisecondsSinceEpoch));
+      expect(find.textContaining('Muted until'), findsOneWidget);
+      expect(find.text('Unmute'), findsOneWidget);
+      expect(find.textContaining('Reconnect'), findsNothing);
+      // Undo only the preset, leaving the later mute and push opt-out intact.
+      await choose('Undo');
+      expect((await saved()).notifyAgentAttention, isFalse);
+      expect((await saved()).notificationsMutedUntilMs, deadline);
+      await choose('All completions');
+      expect((await saved()).notificationsMutedUntilMs, deadline);
+      await choose('Customize');
+      await choose('Window alerts');
+      // A stale Undo cannot overwrite a newer customization.
+      expect(find.text('Undo'), findsNothing);
+      expect((await saved()).notifyWindowAlerts, isTrue);
+      await choose('Unmute');
+      final restored = await saved();
+      expect(restored.notificationsMutedUntilMs, isNull);
+      expect(restored.notifyAgentAttention, isTrue);
+      expect(restored.notifyAgentFinished, isTrue);
+      expect(restored.notifyWindowAlerts, isTrue);
+      expect(restored.notifyShellNotifications, isFalse);
+      expect(restored.pushWhenClosed, isFalse);
+      expect(find.text('Custom'), findsOneWidget);
+      await choose('Off');
+      await choose('All activity');
+      await choose('Off');
+      expect(find.text('Undo'), findsOneWidget);
+      await choose('Undo');
+      expect((await saved()).notifyShellNotifications, isTrue);
+      expect((await saved()).pushWhenClosed, isFalse);
     });
 
     testWidgets('toggles desktop notifications from notifications settings', (

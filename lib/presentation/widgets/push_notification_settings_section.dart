@@ -25,10 +25,18 @@ class PushNotificationSettingsSection extends ConsumerWidget {
   ///
   /// When [embedded] is true, the caller supplies the [SettingsGroupCard]
   /// and any section header.
-  const PushNotificationSettingsSection({this.embedded = false, super.key});
+  const PushNotificationSettingsSection({
+    this.embedded = false,
+    this.groupedHosts,
+    super.key,
+  });
 
   /// Whether this section is inside a grouped settings container.
   final bool embedded;
+
+  /// Host metadata from the separate alert groups in full Settings.
+  /// Standalone and onboarding screens provide their own per-host switches.
+  final AsyncValue<List<Host>>? groupedHosts;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -37,7 +45,9 @@ class PushNotificationSettingsSection extends ConsumerWidget {
     }
     final state = ref.watch(pushNotificationControllerProvider);
     final controller = ref.read(pushNotificationControllerProvider.notifier);
-    final hostList = state.enabled ? ref.watch(allHostsProvider) : null;
+    final hostList = state.enabled
+        ? groupedHosts ?? ref.watch(allHostsProvider)
+        : null;
     return LayoutBuilder(
       builder: (context, constraints) => _content(
         context,
@@ -59,6 +69,7 @@ class PushNotificationSettingsSection extends ConsumerWidget {
   }) {
     final theme = Theme.of(context);
     final hosts = hostList?.asData?.value ?? const <Host>[];
+    final showHostChoices = groupedHosts == null;
     final ios = defaultTargetPlatform == TargetPlatform.iOS;
     final hostInset = compact
         ? FluttyTheme.spacingMd
@@ -134,42 +145,54 @@ class PushNotificationSettingsSection extends ConsumerWidget {
           ],
         ),
         if (state.enabled) ...[
-          for (final host in hosts)
-            SwitchListTile(
-              key: ValueKey('push-settings-host-${host.id}'),
-              contentPadding: EdgeInsetsDirectional.fromSTEB(
-                hostInset,
-                4,
-                16,
-                4,
-              ),
-              activeTrackColor: savedOnly ? colors.onSurfaceVariant : null,
-              activeThumbColor: savedOnly
-                  ? colors.surfaceContainerHighest
-                  : null,
-              title: Text(
-                host.label,
-                maxLines: 3,
-                overflow: TextOverflow.ellipsis,
-                style: FluttyTheme.itemTitle(
-                  theme,
-                  fontSize: 15,
-                  background: theme.colorScheme.surfaceContainerHighest,
+          if (showHostChoices)
+            for (final host in hosts)
+              SwitchListTile(
+                key: ValueKey('push-settings-host-${host.id}'),
+                contentPadding: EdgeInsetsDirectional.fromSTEB(
+                  hostInset,
+                  4,
+                  16,
+                  4,
                 ),
+                activeTrackColor: savedOnly ? colors.onSurfaceVariant : null,
+                activeThumbColor: savedOnly
+                    ? colors.surfaceContainerHighest
+                    : null,
+                title: Text(
+                  host.label,
+                  maxLines: 3,
+                  overflow: TextOverflow.ellipsis,
+                  style: FluttyTheme.itemTitle(
+                    theme,
+                    fontSize: 15,
+                    background: theme.colorScheme.surfaceContainerHighest,
+                  ),
+                ),
+                subtitle: savedOnly
+                    ? null
+                    : Text(
+                        pushHostStatus(
+                          state,
+                          host.id,
+                          pushWhenClosed: host.pushWhenClosed,
+                        ),
+                        style: supporting,
+                      ),
+                value: state.isHostSelected(
+                  host.id,
+                  pushWhenClosed: host.pushWhenClosed,
+                ),
+                onChanged: editable
+                    ? (value) => unawaited(
+                        controller.setHostEnabled(host.id, enabled: value),
+                      )
+                    : null,
               ),
-              subtitle: savedOnly
-                  ? null
-                  : Text(pushHostStatus(state, host.id), style: supporting),
-              value: !state.disabledHostIds.contains(host.id),
-              onChanged: editable
-                  ? (value) => unawaited(
-                      controller.setHostEnabled(host.id, enabled: value),
-                    )
-                  : null,
-            ),
           // Wait for the host rows above the search target to have a height.
           if (hostList?.asData != null || (hostList?.hasError ?? false))
             _SendTestTile(
+              hosts: hosts,
               compact: compact,
               blocked: blocked,
               enabled: editable && !blocked,
@@ -183,7 +206,7 @@ class PushNotificationSettingsSection extends ConsumerWidget {
       children: [
         if (!embedded) const SettingsSectionHeader(title: 'background push'),
         group,
-        if (hosts.isNotEmpty && !savedOnly)
+        if (showHostChoices && hosts.isNotEmpty && !savedOnly)
           Padding(
             padding: embedded
                 ? const EdgeInsetsDirectional.fromSTEB(16, 4, 16, 16)
@@ -236,6 +259,7 @@ TextStyle? _supportingText(BuildContext context) =>
 /// "Send test notification", disabled while a test is on its way.
 class _SendTestTile extends ConsumerStatefulWidget {
   const _SendTestTile({
+    required this.hosts,
     required this.enabled,
     required this.controller,
     required this.compact,
@@ -243,6 +267,7 @@ class _SendTestTile extends ConsumerStatefulWidget {
   });
   final bool compact;
   final bool blocked;
+  final List<Host> hosts;
 
   final bool enabled;
   final PushNotificationController controller;
@@ -295,9 +320,8 @@ class _SendTestTileState extends ConsumerState<_SendTestTile> {
           AuthState.unlocked || AuthState.notConfigured => true,
           _ => false,
         }) {
-      final hosts = ref.watch(allHostsProvider).asData?.value;
-      label = hosts
-          ?.where((host) => host.id == hostId)
+      label = widget.hosts
+          .where((host) => host.id == hostId)
           .firstOrNull
           ?.label
           .trim();
@@ -370,10 +394,26 @@ class _SendTestTileState extends ConsumerState<_SendTestTile> {
   }
 }
 
+/// A delivery problem does not change the saved push choice.
+String? pushChoiceWarning(BuildContext context, PushNotificationState push) {
+  if (push.failure == PushSetupFailure.permissionDenied) {
+    return Theme.of(context).platform == TargetPlatform.iOS
+        ? 'Saved choice · Blocked by iOS'
+        : 'Saved choice · Notifications blocked';
+  }
+  return push.failure != null ? 'Saved choice · Delivery unconfirmed' : null;
+}
+
 /// Status line for one host: whether it will alert this device yet. A host
 /// alerts only from the MonkeyMux workspaces this device opened on it.
-String pushHostStatus(PushNotificationState state, int hostId) {
-  if (state.disabledHostIds.contains(hostId)) return 'Off';
+String pushHostStatus(
+  PushNotificationState state,
+  int hostId, {
+  bool pushWhenClosed = true,
+}) {
+  if (!state.isHostSelected(hostId, pushWhenClosed: pushWhenClosed)) {
+    return 'Off';
+  }
   if (state.registeredHostIds.contains(hostId)) {
     return 'On for this workspace';
   }
@@ -488,7 +528,17 @@ class PushSetupFailureNotice extends StatelessWidget {
                 ),
               ),
               const SizedBox(height: FluttyTheme.spacingSm),
-              FilledButton(onPressed: onRetry, child: const Text('Try again')),
+              // Save remains the primary action in the host editor.
+              if (title != null)
+                OutlinedButton(
+                  onPressed: onRetry,
+                  child: const Text('Try again'),
+                )
+              else
+                FilledButton(
+                  onPressed: onRetry,
+                  child: const Text('Try again'),
+                ),
             ],
           ),
         ),
@@ -509,7 +559,8 @@ class _DeliveryStatus extends StatelessWidget {
   Widget build(BuildContext context) {
     final list = hosts?.asData?.value;
     final selected = (list ?? const <Host>[]).where(
-      (host) => !state.disabledHostIds.contains(host.id),
+      (host) =>
+          state.isHostSelected(host.id, pushWhenClosed: host.pushWhenClosed),
     );
     final failure = state.failure;
     final (icon, title) = switch (failure) {
