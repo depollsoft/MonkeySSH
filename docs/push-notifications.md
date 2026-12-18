@@ -23,7 +23,7 @@ file, and intermediate secrets are checked by their SHA-256 digests.
 
 | Party | Sees |
 | --- | --- |
-| MonkeyMux host | Device id, sealed ticket, device public key, host reference, and whether the app is watching, alive in the background, or neither |
+| MonkeyMux host | Device id, sealed ticket, device public key, host reference, allowed categories, mute expiry, and whether the app is watching, alive in the background, or neither |
 | Function, Google, Apple | Sealed ticket and the Firebase Installation ID (or, from older app builds, FCM token) inside it, host IP address, timing, coarse event kind, collapse key, encrypted payload |
 | App (device key holder) | Everything in the payload |
 
@@ -450,6 +450,21 @@ The helper advertises the `push-v1` capability. Push fields travel in a nested
   preference. When a device has two registrations for the workspace (two saved
   hosts, see Storage), an event goes once, through the newest registration
   that wants it.
+- For a temporary mute the app sends an empty `events` list along with
+  `muteForMs` (remaining milliseconds) and `resumeEvents` (the saved categories
+  after applying the global shell switch). MonkeyMux 0.1.329 uses its own
+  clock to set the deadline, capped at 24 hours. The app also sends the device
+  deadline `mutedUntilMs` in Unix milliseconds for the initial 0.1.311 preview.
+  MonkeyMux stores and echoes the resume list and filters the registration
+  before picking one per device. It resumes at the deadline even if the app
+  stays closed. An ordinary registration clears the deadline. Older helpers
+  that support category filtering see only the empty list and resume on the
+  first sync after expiry or unmute. Before every send and retry, the helper
+  checks the current registration under the shared file lock. Explicit tests
+  and silent clears bypass that check. For an alert or completion it can
+  use a separately encrypted copy for another saved alias on the same device
+  and workspace, only if the alias was eligible both at admission and at send
+  time.
 - `push_registered` echoes the categories the registration will receive in
   `push.events`. Helpers before 0.1.233 ignore `events` and echo nothing, so
   they would push everything. When a saved host has any kind turned off and
@@ -516,15 +531,19 @@ two servers could both read, change and rename, and one change would be lost.
   machine user and workspace (LAN and Tailscale, say) register separately and
   can be turned off separately; an event still goes to each device once,
   through its most recently updated registration for that workspace.
-- The file is schema version 3 since 0.1.233, which added `events`; version
-  2 (0.1.230) added `sessionKey`. A helper treats a file with a higher version
+- Schema version 4 (0.1.329) adds `mutedUntilMs` to each registration.
+  Version 3 (0.1.233) added `events` and version 2 (0.1.230) added
+  `sessionKey`. A helper treats a file with a higher version
   than its own as written by a newer MonkeyMux: it neither sends from it nor
   writes it, and its `push_register` fails, so a workspace still running an
-  older helper cannot strip the workspace keys or the event lists. It sends
-  nothing until the app updates it on the next attach.
+  older helper cannot strip workspace keys, event lists or mutes. A write uses
+  version 4 only if at least one registration is still muted. The next write
+  after all deadlines expire or are cleared returns the file to version 3.
+  Until then, older servers need an update to send pushes.
 - A version 2 file is read as it is: its registrations are already scoped to a
   workspace and, having no `events`, want everything until the app registers
-  them again. The next write stamps version 3. A version 1 file reads as
+  them again. Version 3 keeps its event lists. Both start unmuted.
+  A version 1 file reads as
   having no registrations: its records named no workspace and are replaced by
   the next `push_register`. Its salt and refused tickets are kept.
 - Each server rereads the file when its size, modification time or identity
@@ -554,7 +573,15 @@ connection's attach client id, and one of three states.
   raises its bell alerts; `notices` says it raises desktop notifications
   itself. Without `notices` (an app from before the field), `alerts`
   covers desktop notifications too. `bridges` lists the native agent bridges
-  whose events it is receiving.
+  whose events it is receiving. A local report includes `hostRef`. While that
+  registration is muted, its listener cannot cover another saved host for
+  the same workspace, even if the listener registered on another workspace.
+  The claim applies again at expiry, even before the next heartbeat.
+  The background bell sequence (`bellSeq`) distinguishes a new bell from a
+  muted bell whose window still has an alert flag. The sequence advances
+  when the helper forwards a bell to a background window or to a device
+  viewing a chat over the active terminal. A desktop notice alone leaves
+  the sequence unchanged.
   Repeated every 20 seconds. iOS suspends a backgrounded app, so iOS reports
   idle instead.
 - **Idle**: neither. Sent once.
@@ -607,6 +634,14 @@ second notification beside the status one. From 0.1.243:
 - An alert from a window's output is held for 1.5 seconds before it is raised,
   since the program's status report often comes in the next chunk, and up to
   5 seconds more while a status push for that window is still on its way.
+  The PTY queue captures the local registration rules and event time without
+  reading the file. Each saved alias must qualify when the event arrives and
+  when the hold ends. Coalescing keeps the eligible categories separate, so
+  an eligible notice cannot bring back a muted bell.
+- Within an app run, the phone remembers muted bell sequences and pending
+  notice fingerprints across bar rebuilds for up to 128 host and workspace
+  pairs. It keeps no notification text in this history. Viewing or closing
+  a window retires its markers when the next snapshot clears the entries.
 - A device is not sent a window's alert when a status that reached it (the
   function accepted it) still holds: the window's program waits on a request
   of the kind the device was last sent for that window, or it finished a turn
@@ -650,6 +685,27 @@ second notification beside the status one. From 0.1.243:
 - The PTY reader never waits on any of this: a bell or desktop notification is
   queued with what raised it (64 deep, dropped when full, and only while a
   device is registered) for the notifier goroutine.
+
+### Integrating encrypted question previews (#1209)
+
+In `deliverWithRetriesContext`, finish every blocking question lookup,
+including `pushBridgeStatus`, **before** the final `attemptTarget` check.
+Run that check immediately before **each** HTTP POST, including every retry.
+A mute, event change or registration replacement can land during the lookup.
+An earlier check cannot authorize the send.
+
+Re-read the current per-host registration for the device, host reference and
+workspace. If the target is muted, the event is disabled or the registration
+is no longer eligible, skip the entire POST, including the generic alert.
+Preserve the separate preview grant check for the exact recipient, ticket and
+public key. Without a valid grant, only an otherwise eligible generic alert
+may be sent. If any further blocking lookup is needed, repeat the final checks
+after it. Release the registration lock before network I/O.
+
+For the combined regression, apply a mute inside `pushBridgeStatus` on the
+first attempt and again in a separate case on retry after a 503. Assert that
+no POST follows the mute in either case. Also revoke only the preview grant
+during the lookup and verify that no question content is sent.
 
 ### Native agent signals
 
@@ -805,6 +861,29 @@ The endpoint is `https://us-central1-monkeyssh.cloudfunctions.net/pushNotify`.
   registration. Presence is per device and workspace: two saved hosts on one
   workspace with different kinds share the claim the last report made, which
   can let an alert through twice.
+- **Presets and temporary mute** are available in Settings → Notifications.
+  Expand a saved host to change its alerts immediately. The host editor also
+  offers these settings for the selected startup mode and applies them on
+  save. Common presets are available directly. Expand **Customize** for the
+  individual switches. Undo restores only the most recent preset change on
+  that host, preserving the current mute and push settings. Shell and tmux
+  hosts show only their applicable alert switches.
+  MonkeyMux presets replace the four switches without changing push opt-in or the
+  app-wide Desktop notifications switch. **Only when you need me** allows
+  approvals and questions. **All completions** adds finished turns.
+  **All activity** includes window and shell alerts too. **Off** disables all
+  four. Other combinations show **Custom**.
+
+  A mute applies to this saved host on this device for 15 minutes, 1 hour,
+  8 hours or 24 hours. It silences all four kinds, including urgent approvals.
+  Explicit test pushes and silent clears still work. The deadline survives app
+  restarts and stays out of transfers and duplicate hosts. The switches remain
+  editable. Unmute or expiry restores the latest choices. A native chat still
+  waiting on an enabled approval or question can alert again at expiry.
+  Foregrounding pauses the reminder. A live background connection rechecks
+  it against current preferences and the outstanding requests. App lock,
+  closure and withdrawal cancel it. Resolved requests, completions and old window alerts are not replayed.
+  Changes reach a disconnected host on its next connection.
 - **Tap:** decrypt `p`, map `hostRef` back to a host by recomputing the HMAC for
   each saved host, and open `/terminal/<hostId>` at that MonkeyMux workspace and
   window. A live connection is reused only when it is attached to that
@@ -831,8 +910,10 @@ The endpoint is `https://us-central1-monkeyssh.cloudfunctions.net/pushNotify`.
   id by host reference, and the categories each host may push now
   (`{"v":1,"seed":"<base64url>","hosts":{"<hostRef>":"<label>"},"ids":{"<hostRef>":3},"allow":{"<hostRef>":["attention","finished","bell","notice"]}}`:
   the host's kinds, without `notice` when Desktop notifications are off in
-  Settings, and none when the host's push is off). It is written after opt-in
-  and whenever a sync follows a change to the saved hosts or that switch, and
+  Settings, and none when the host's push is off). The optional
+  `mutedUntilMs` map stores absolute deadlines by host reference alongside
+  those categories. The app refreshes the context after opt-in and on changes
+  to saved hosts or the shell switch, independently of SSH sync. It is
   deleted on opt-out and at any start without a registration (an opt-out the
   app was killed in, or a delete that failed). Android keeps it in secure storage
   (`monkeyssh_push_notify_v1`); iOS keeps it in the keychain group
@@ -849,9 +930,9 @@ The endpoint is `https://us-central1-monkeyssh.cloudfunctions.net/pushNotify`.
   id in the context (one written by an older build) the id comes from the
   collapse key. It drops a push the context's `allow` says the host no longer
   raises: a host's registration changes only when the host is reached, so a
-  kind turned off meanwhile still arrives (iOS cannot drop a push this way and
-  shows it). When the payload does not open (no context yet, or a key from an
-  earlier opt-in) it posts the generic text for `k`. A tap comes back through
+  kind turned off meanwhile can still arrive. When the payload does not open
+  (no context yet, or a key from an earlier opt-in) it posts the generic text
+  for `k`. A tap comes back through
   the local notification plugin carrying the encrypted payload and opens like
   an FCM tap, also when it starts a new activity on the running engine (the
   bridge reads the activity's launch intent again when the app resumes).
@@ -924,7 +1005,10 @@ The endpoint is `https://us-central1-monkeyssh.cloudfunctions.net/pushNotify`.
 - **iOS:** the notification service extension
   (`ios/NotificationServiceExtension`) opens the payload with the shared
   context, rewrites the title and body, and groups a host's notifications by
-  thread. Anything it cannot open is shown unchanged.
+  thread. iOS cannot discard an alert already sent by a host with stale
+  settings. When the shared context disallows it, the extension keeps the
+  generic text, removes sound and badge, and requests passive delivery.
+  Anything it cannot open is shown unchanged.
 - **Foreground:** iOS presents nothing while the app is open (the AppDelegate
   answers `willPresent` with no options, as before the app had a notification
   delegate, and runs each completion handler once). `onMessage` drops the push

@@ -2,7 +2,9 @@
 
 import 'dart:async';
 
+import 'package:clock/clock.dart';
 import 'package:drift/native.dart';
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/models/acp_elicitation.dart';
@@ -481,6 +483,24 @@ void registerDomainServicesAcpLifecycleServiceTests() {
         await _pump();
         expect(notifications.calls, isEmpty);
 
+        // A temporary mute silences even urgent write approvals.
+        prefs = const HostNotificationPrefs().withMuteUntil(
+          DateTime.now().add(const Duration(hours: 1)),
+        );
+        fakeManager.emit(
+          AcpSessionManagerState(
+            sessions: [
+              initial.copyWith(
+                pendingWrites: [write('write-1'), write('muted')],
+              ),
+            ],
+          ),
+        );
+        await _pump();
+        expect(notifications.calls, isEmpty);
+
+        fakeManager.emit(AcpSessionManagerState(sessions: [initial]));
+        await _pump();
         // "Agent finished" being off does not silence approvals.
         prefs = const HostNotificationPrefs(agentFinished: false);
         fakeManager.emit(
@@ -496,6 +516,245 @@ void registerDomainServicesAcpLifecycleServiceTests() {
         expect(notifications.calls, hasLength(1));
       },
     );
+
+    test(
+      'background agent alerts resume once per event at mute expiry',
+      () async {
+        var now = DateTime.utc(2026, 12, 12);
+        final until = now.add(const Duration(minutes: 15));
+        final prefs = const HostNotificationPrefs().withMuteUntil(until);
+        await withClock(Clock(() => now), () async {
+          final initial = fakeAcpSession();
+          final fakeManager = FakeAcpSessionManager(sessions: [initial]);
+          final notifications = _RecordingAcpNotificationService();
+          final observer = AcpLifecycleService(
+            sessionManager: fakeManager,
+            hasActiveSshSession: (_) => true,
+            notificationService: notifications,
+            resolveNotificationPrefs: (_) async => prefs,
+            diagnostics: const NoopDiagnosticsLogger(),
+          )..start();
+          addTearDown(observer.dispose);
+          addTearDown(fakeManager.dispose);
+          addTearDown(notifications.dispose);
+          await _pump();
+          await observer.handleBackground();
+
+          Future<void> emit(AcpSessionState session) async {
+            fakeManager.emit(AcpSessionManagerState(sessions: [session]));
+            await _pump();
+          }
+
+          final finished = initial.copyWith(
+            lastStopReason: AcpStopReason.endTurn,
+          );
+          Future<void> turn(String id) async {
+            final waiting = initial.copyWith(
+              promptStatus: AcpPromptStatus.streaming,
+              pendingPermissions: [
+                AcpPendingPermission(
+                  requestKey: id,
+                  sessionId: initial.key.acpSessionId,
+                  toolCallId: id,
+                  options: const [],
+                  requestedAt: now,
+                ),
+              ],
+            );
+            await emit(waiting);
+            await emit(waiting);
+            await emit(finished);
+            await emit(finished);
+          }
+
+          await turn('muted');
+          expect(notifications.calls, isEmpty);
+          now = until;
+          await emit(finished);
+          expect(notifications.calls, isEmpty);
+          await turn('fresh');
+          expect(notifications.calls.map((call) => call.payload.kind), [
+            AcpNotificationKind.permission,
+            AcpNotificationKind.completion,
+          ]);
+        });
+      },
+    );
+
+    test('mute expiry only reminds for still-pending background approvals', () {
+      fakeAsync((async) {
+        final initial = fakeAcpSession();
+        final fakeManager = FakeAcpSessionManager(sessions: [initial]);
+        final notifications = _RecordingAcpNotificationService();
+        const duration = Duration(minutes: 15);
+        var prefs = const HostNotificationPrefs().withMuteUntil(
+          clock.now().add(duration),
+        );
+        final observer = AcpLifecycleService(
+          sessionManager: fakeManager,
+          hasActiveSshSession: (_) => true,
+          notificationService: notifications,
+          resolveNotificationPrefs: (_) async => prefs,
+          diagnostics: const NoopDiagnosticsLogger(),
+        )..start();
+        unawaited(observer.handleBackground());
+        async.flushMicrotasks();
+        void request(String id) {
+          fakeManager.emit(
+            AcpSessionManagerState(
+              sessions: [
+                initial.copyWith(
+                  pendingPermissions: [
+                    AcpPendingPermission(
+                      requestKey: id,
+                      sessionId: initial.key.acpSessionId,
+                      toolCallId: id,
+                      options: const [],
+                      requestedAt: clock.now(),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          );
+          async.flushMicrotasks();
+        }
+
+        request('pending');
+        expect(notifications.calls, isEmpty);
+        // Viewing another page must not consume the muted approval.
+        unawaited(observer.handleForeground());
+        prefs = prefs.withMuteUntil(clock.now().add(duration * 2));
+        async.elapse(const Duration(minutes: 1));
+        final waiting = fakeManager.state.sessions.single;
+        fakeManager.emit(
+          AcpSessionManagerState(
+            sessions: [
+              waiting.copyWith(status: AcpConnectionStatus.reconnecting),
+            ],
+          ),
+        );
+        async.flushMicrotasks();
+        unawaited(observer.handleBackground());
+        async.elapse(const Duration(minutes: 1));
+        fakeManager.emit(AcpSessionManagerState(sessions: [waiting]));
+        async.elapse(const Duration(minutes: 13));
+        expect(notifications.calls, isEmpty);
+        async.elapse(duration);
+        expect(
+          notifications.calls.single.payload.kind,
+          AcpNotificationKind.permission,
+        );
+        fakeManager.emit(AcpSessionManagerState(sessions: [initial]));
+        async.flushMicrotasks();
+        prefs = prefs.withMuteUntil(clock.now().add(duration));
+        request('withdrawn');
+        fakeManager.emit(AcpSessionManagerState(sessions: [initial]));
+        async.elapse(duration);
+        expect(notifications.calls, hasLength(1));
+        prefs = prefs.withMuteUntil(clock.now().add(duration));
+        unawaited(observer.handleForeground());
+        request('foreground arrival');
+        async.elapse(duration);
+        expect(notifications.calls, hasLength(1));
+        unawaited(observer.handleBackground());
+        async.elapse(Duration.zero);
+        expect(notifications.calls, hasLength(2));
+        fakeManager.emit(AcpSessionManagerState(sessions: [initial]));
+        async.flushMicrotasks();
+        // Muting and the category switch are independent. The current
+        // choice at expiry determines whether a pending request is eligible.
+        for (final enabled in [false, true]) {
+          prefs = const HostNotificationPrefs(agentAttention: false)
+              .withMuteUntil(clock.now().add(duration));
+          request('choice-$enabled');
+          prefs = prefs.withKind(
+            HostNotificationKind.agentAttention,
+            enabled: enabled,
+          );
+          async.elapse(duration);
+          expect(notifications.calls, hasLength(enabled ? 3 : 2));
+          fakeManager.emit(AcpSessionManagerState(sessions: [initial]));
+          async.flushMicrotasks();
+        }
+        prefs = prefs.withMuteUntil(clock.now().add(duration));
+        request('locked');
+        unawaited(observer.handleAuthLocked());
+        async.elapse(duration);
+        expect(notifications.calls, hasLength(3));
+        unawaited(observer.dispose());
+        unawaited(fakeManager.dispose());
+        notifications.dispose();
+        async.flushMicrotasks();
+      });
+    });
+
+    for (final reason in AcpDetachReason.values) {
+      test('muted approval across a real detach for $reason', () {
+        fakeAsync((async) {
+          final initial = fakeAcpSession();
+          final manager = FakeAcpSessionManager(sessions: [initial]);
+          final notifications = _RecordingAcpNotificationService();
+          const duration = Duration(minutes: 15);
+          final prefs = const HostNotificationPrefs().withMuteUntil(
+            clock.now().add(duration),
+          );
+          var connected = true;
+          final observer = AcpLifecycleService(
+            sessionManager: manager,
+            hasActiveSshSession: (_) => connected,
+            notificationService: notifications,
+            resolveNotificationPrefs: (_) async => prefs,
+            diagnostics: const NoopDiagnosticsLogger(),
+          )..start();
+          unawaited(observer.handleBackground());
+          async.flushMicrotasks();
+          final waiting = initial.copyWith(
+            pendingPermissions: [
+              AcpPendingPermission(
+                requestKey: 'request',
+                sessionId: initial.key.acpSessionId,
+                toolCallId: 'request',
+                options: const [],
+                requestedAt: clock.now(),
+              ),
+            ],
+          );
+          void emit(AcpSessionState state) {
+            manager.emit(AcpSessionManagerState(sessions: [state]));
+            async.elapse(Duration.zero);
+          }
+
+          emit(waiting);
+          connected = false;
+          emit(
+            waiting.copyWith(
+              attached: false,
+              status: AcpConnectionStatus.detached,
+              detachReason: reason,
+            ),
+          );
+          async.elapse(duration);
+          expect(notifications.calls, isEmpty);
+          connected = true;
+          unawaited(observer.handleSshConnectivityChanged());
+          async.elapse(Duration.zero);
+          expect(notifications.calls, isEmpty);
+          // Restoring the same request does not increment the pending count.
+          emit(waiting);
+          unawaited(observer.handleSshConnectivityChanged());
+          async.elapse(duration);
+          expect(
+            notifications.calls,
+            hasLength(reason == AcpDetachReason.connectionLost ? 1 : 0),
+          );
+          unawaited(observer.dispose());
+          unawaited(manager.dispose());
+          notifications.dispose();
+          async.flushMicrotasks();
+        });
+      });
+    }
 
     test('a new elicitation raises a content-free input alert', () async {
       final key = fakeAcpKey();

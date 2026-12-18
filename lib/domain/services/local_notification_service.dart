@@ -477,6 +477,61 @@ class WindowNotificationSlots {
   final _owners = <int, Object>{};
   final _kept = <int>{};
 
+  // A closed bar can return to the same sticky bell or OSC backlog. Retain
+  // only sequence markers and in-memory fingerprints, never the OSC text.
+  // Bound the number of workspaces that may never be opened again.
+  final _muted =
+      <(int, String), Map<String, ({int? bell, Set<int> notices})>>{};
+
+  /// Keeps suppressed events only while the workspace still reports them.
+  /// A missing sequence on a legacy helper means a sticky bell until clear.
+  void trackMutedWindows(
+    int hostId,
+    String sessionName,
+    List<TmuxWindow> windows, {
+    required bool muted,
+    required String Function(TmuxWindow) keyFor,
+  }) {
+    final scope = (hostId, sessionName);
+    final previous = _muted.remove(scope);
+    if (!muted && previous == null) return;
+    final current = <String, ({int? bell, Set<int> notices})>{};
+    for (final window in windows) {
+      final key = keyFor(window);
+      final prior = previous?[key];
+      if (!muted && prior == null) continue;
+      final seq = window.bellSequence ?? 0;
+      final bell = window.hasAlert && (muted || prior?.bell == seq)
+          ? seq
+          : null;
+      final notices = <int>{
+        for (final entry in window.pendingNotifications)
+          if (muted || (prior?.notices.contains(entry.hashCode) ?? false))
+            entry.hashCode,
+      };
+      if (bell != null || notices.isNotEmpty) {
+        current[key] = (bell: bell, notices: notices);
+      }
+    }
+    if (current.isEmpty) return;
+    if (_muted.length >= 128) _muted.remove(_muted.keys.first);
+    _muted[scope] = current;
+  }
+
+  /// Whether the current bell was already suppressed during this host's mute.
+  bool mutedBell(int hostId, String sessionName, String key) =>
+      _muted[(hostId, sessionName)]?[key]?.bell != null;
+
+  /// Whether this exact pending entry was already suppressed during a mute.
+  bool mutedNotice(
+    int hostId,
+    String sessionName,
+    String key,
+    MuxWindowNotification entry,
+  ) =>
+      _muted[(hostId, sessionName)]?[key]?.notices.contains(entry.hashCode) ??
+      false;
+
   /// Whether a local notification already occupies this window slot.
   bool isClaimed(int id) => _owners.containsKey(id);
 
@@ -506,6 +561,7 @@ class WindowNotificationSlots {
   void clear() {
     _owners.clear();
     _kept.clear();
+    _muted.clear();
   }
 }
 

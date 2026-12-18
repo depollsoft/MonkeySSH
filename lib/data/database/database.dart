@@ -141,6 +141,9 @@ class Hosts extends Table {
   BoolColumn get pushWhenClosed =>
       boolean().withDefault(const Constant(true))();
 
+  /// Device-local deadline for silencing this host, in Unix milliseconds.
+  IntColumn get notificationsMutedUntilMs => integer().nullable()();
+
   /// Whether native agent chats on this host may delegate tasks to other host
   /// agents and start "Any agent" chats.
   BoolColumn get agentHandoff => boolean().withDefault(const Constant(false))();
@@ -382,7 +385,7 @@ class AppDatabase extends _$AppDatabase {
   final AppleDatabaseFilePolicyApplier _appleDatabaseFilePolicyApplier;
 
   @override
-  int get schemaVersion => 12;
+  int get schemaVersion => 13;
 
   @override
   MigrationStrategy get migration => MigrationStrategy(
@@ -487,6 +490,12 @@ class AppDatabase extends _$AppDatabase {
           }
         }
         await _moveGlobalAgentHandoffToHosts();
+      }
+      if (from < 13) {
+        final hostColumnNames = await _readColumnNames('hosts');
+        if (!hostColumnNames.contains(hosts.notificationsMutedUntilMs.$name)) {
+          await m.addColumn(hosts, hosts.notificationsMutedUntilMs);
+        }
       }
     },
     beforeOpen: (details) async {

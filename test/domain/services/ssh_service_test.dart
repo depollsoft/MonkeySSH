@@ -5807,6 +5807,33 @@ if(-not \$watcher.HasExited){& taskkill.exe /PID \$watcher.Id /T /F *> \$null}
       expect(notificationService.calls, contains('clear:$oldestId'));
     });
 
+    test('a mute during the shell notification label lookup prevents delivery', () async {
+      final notifier = container.read(activeSessionsProvider.notifier);
+      final result = await notifier.connect(42, forceNew: true);
+      final session = notifier.getSession(result.connectionId!)!;
+      // Finish connection bookkeeping before delaying the notification lookup.
+      await pumpEventQueue();
+      final lookup = Completer<Host?>();
+      final repository = container.read(hostRepositoryProvider);
+      clearInteractions(repository);
+      when(() => repository.getById(42)).thenAnswer((_) => lookup.future);
+      notificationService.releaseShow.complete();
+
+      session.debugHandlePrivateOsc('99', const ['i=late', 'Late']);
+      await pumpEventQueue();
+      verify(() => repository.getById(42)).called(1);
+      hostPrefs = const HostNotificationPrefs().withMuteUntil(
+        DateTime.now().add(const Duration(hours: 1)),
+      );
+      lookup.complete(null);
+      await pumpEventQueue();
+      expect(
+        notificationService.calls.where((c) => c.startsWith('show')),
+        isEmpty,
+      );
+      expect(notifier.debugTerminalNotificationGenerationCount, 0);
+    });
+
     test('a host whose shell notifications are off shows none', () async {
       hostPrefs = const HostNotificationPrefs(shellNotifications: false);
       final notifier = container.read(activeSessionsProvider.notifier);
@@ -5823,7 +5850,17 @@ if(-not \$watcher.HasExited){& taskkill.exe /PID \$watcher.Id /T /F *> \$null}
         isEmpty,
       );
 
-      hostPrefs = const HostNotificationPrefs();
+      hostPrefs = const HostNotificationPrefs().withMuteUntil(
+        DateTime.now().add(const Duration(hours: 1)),
+      );
+      session.debugHandlePrivateOsc('99', const ['i=paused', 'Paused']);
+      await pumpEventQueue();
+      expect(
+        notificationService.calls.where((call) => call.startsWith('show')),
+        isEmpty,
+      );
+
+      hostPrefs = hostPrefs.withMuteUntil(null);
       session.debugHandlePrivateOsc('99', const ['i=shown', 'Shown']);
       for (
         var attempt = 0;

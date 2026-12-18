@@ -1110,6 +1110,7 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
         <({TmuxWindow window, int notificationId, String? windowId})>[];
     final hasNewAlert = _alertTracker.applyWindows(
       notificationWindows,
+      muted: _hostPrefs.isMuted(),
       hostId: widget.session.hostId,
       tmuxSessionName: widget.tmuxSessionName,
       onAlert: (window, _, notificationId, windowId) => newAlerts.add((
@@ -1534,6 +1535,14 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
     }
     final session = widget.session;
     final tmuxSessionName = widget.tmuxSessionName;
+    if (windowNotificationSlots.mutedNotice(
+      session.hostId,
+      tmuxSessionName,
+      windowKey,
+      notification,
+    )) {
+      return false;
+    }
     final windowId = window.id;
     final stableWindowId = windowId != null && isValidTmuxWindowId(windowId)
         ? windowId

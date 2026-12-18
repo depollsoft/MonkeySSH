@@ -23,6 +23,7 @@ import '../../data/repositories/known_hosts_repository.dart';
 import '../../data/repositories/port_forward_repository.dart';
 import '../models/acp_native_preview.dart';
 import '../models/acp_session_keys.dart';
+import '../models/host_notifications.dart';
 import '../models/port_forward_type.dart';
 import '../models/port_proxy_name.dart';
 import '../models/remote_multiplexer.dart';
@@ -9187,21 +9188,28 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
     String? tmuxWindowSubtitle,
   }) async {
     if (!ref.mounted) return;
+    String? hostLabel;
     if (request.action == TerminalNotificationAction.show) {
       if (!ref.read(terminalNotificationsNotifierProvider)) return;
-      final prefs = await ref.read(hostNotificationPrefsReaderProvider)(
-        session.hostId,
-      );
-      // A disconnect while the read was pending removed the queue, and with
-      // it the generations that would otherwise catch this.
-      if (!ref.mounted ||
-          !identical(
-            _terminalNotificationQueues[session.connectionId],
-            queue,
-          ) ||
-          !prefs.shellNotifications) {
-        return;
+      // Skip the label lookup entirely for muted events. The lookup can
+      // outlast a preference change or disconnect, so recheck before
+      // replacing the current notification or its expiry timer.
+      Future<bool> allowed() async {
+        final prefs = await ref.read(hostNotificationPrefsReaderProvider)(
+          session.hostId,
+        );
+        return ref.mounted &&
+            identical(
+              _terminalNotificationQueues[session.connectionId],
+              queue,
+            ) &&
+            ref.read(terminalNotificationsNotifierProvider) &&
+            prefs.allows(HostNotificationKind.shellNotifications);
       }
+
+      if (!await allowed()) return;
+      hostLabel = await _resolveHostLabel(session);
+      if (!ref.mounted || !await allowed()) return;
     }
     final notificationService = ref.read(localNotificationServiceProvider);
     final notificationId = buildTerminalNotificationId(
@@ -9221,11 +9229,6 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
       } finally {
         _removeTerminalNotificationGeneration(expiryKey, generation);
       }
-      return;
-    }
-    final hostLabel = await _resolveHostLabel(session);
-    if (!ref.mounted ||
-        _terminalNotificationGenerations[expiryKey] != generation) {
       return;
     }
     // Title names where the tap lands: the remote program's own title, else

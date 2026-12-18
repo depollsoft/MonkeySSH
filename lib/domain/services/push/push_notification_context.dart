@@ -23,6 +23,7 @@ class PushNotificationContext {
     required this.hosts,
     this.hostIds = const {},
     this.allowed = const {},
+    this.mutedUntilMs = const {},
   });
 
   /// The device's 32-byte X25519 private key.
@@ -41,24 +42,30 @@ class PushNotificationContext {
   /// host no longer allows. A host missing here is not filtered.
   final Map<String, Set<String>> allowed;
 
+  /// Absolute deadlines by host reference. Keep the categories intact so
+  /// delivery resumes even while the app stays closed.
+  final Map<String, int> mutedUntilMs;
+
   /// Whether the host behind [event] may raise it now (see [allowed]).
-  bool allows(PushEvent event) {
+  bool allows(PushEvent event, {DateTime? now}) {
     final categories = allowed[event.hostRef];
-    if (categories == null) return true;
+    final until = mutedUntilMs[event.hostRef];
+    if (categories == null && until == null) return true;
     return pushKindAllowedByHost(
       event.kind,
       HostNotificationPrefs(
-        agentAttention: categories.contains('attention'),
-        agentFinished: categories.contains('finished'),
-        windowAlerts: categories.contains('bell'),
-        shellNotifications: categories.contains('notice'),
+        mutedUntilMs: until,
+        agentAttention: categories?.contains('attention') ?? true,
+        agentFinished: categories?.contains('finished') ?? true,
+        windowAlerts: categories?.contains('bell') ?? true,
+        shellNotifications: categories?.contains('notice') ?? true,
       ),
       alertCategories: event.alertCategories,
+      now: now,
     );
   }
 
-  /// The stored form, shared with the iOS notification service extension,
-  /// which reads only the seed and labels:
+  /// The stored form, shared with the iOS notification service extension.
   ///
   /// ```json
   /// {"v":1,"seed":"<base64url>","hosts":{"<hostRef>":"<label>"},"ids":{"<hostRef>":3},"allow":{"<hostRef>":["attention"]}}
@@ -67,6 +74,7 @@ class PushNotificationContext {
     'v': 1,
     'seed': encodePushBase64(seed),
     'hosts': hosts,
+    if (mutedUntilMs.isNotEmpty) 'mutedUntilMs': mutedUntilMs,
     if (hostIds.isNotEmpty) 'ids': hostIds,
     if (allowed.isNotEmpty)
       'allow': {
@@ -85,6 +93,7 @@ class PushNotificationContext {
       final hosts = decoded['hosts'];
       final ids = decoded['ids'];
       final allow = decoded['allow'];
+      final mutes = decoded['mutedUntilMs'];
       if (seed == null || seed.length != 32 || hosts is! Map) return null;
       return PushNotificationContext(
         seed: seed,
@@ -95,6 +104,11 @@ class PushNotificationContext {
         hostIds: {
           if (ids is Map)
             for (final MapEntry(:key, :value) in ids.entries)
+              if (key is String && value is int) key: value,
+        },
+        mutedUntilMs: {
+          if (mutes is Map)
+            for (final MapEntry(:key, :value) in mutes.entries)
               if (key is String && value is int) key: value,
         },
         allowed: {
