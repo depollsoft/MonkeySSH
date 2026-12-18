@@ -1,4 +1,4 @@
-/// The host setup checklist a user opens from a host's actions menu: key
+/// The host setup checklist for a saved host: key
 /// login, MonkeyMux, a detected coding agent, and a first signed-in agent
 /// session.
 ///
@@ -63,17 +63,25 @@ enum HostSetupStepStatus {
 @immutable
 class HostSetupPersistedState {
   /// Creates persisted state.
-  const HostSetupPersistedState({this.done = const <HostSetupStep>{}});
+  const HostSetupPersistedState({
+    this.done = const <HostSetupStep>{},
+    this.dismissed = false,
+  });
+
+  /// Hide the contextual invitation, never the checklist in host actions.
+  final bool dismissed;
 
   /// Steps known to be complete.
   final Set<HostSetupStep> done;
 
   @override
   bool operator ==(Object other) =>
-      other is HostSetupPersistedState && setEquals(other.done, done);
+      other is HostSetupPersistedState &&
+      other.dismissed == dismissed &&
+      setEquals(other.done, done);
 
   @override
-  int get hashCode => Object.hashAllUnordered(done);
+  int get hashCode => Object.hash(dismissed, Object.hashAllUnordered(done));
 }
 
 /// Result of probing one connection.
@@ -126,8 +134,21 @@ class HostSetupChecklist {
   /// The first step that is not done, when the app knows it is missing.
   ///
   /// Steps run in order, so an unchecked earlier step hides later ones.
-  HostSetupStep? get nextStep {
-    for (final step in HostSetupStep.values) {
+  HostSetupStep? get nextStep => _next(HostSetupStep.values);
+
+  /// A working SSH login is enough for chat. Changing authentication is
+  /// optional even when the user signed in with a password.
+  static const agentSteps = [
+    HostSetupStep.monkeyMux,
+    HostSetupStep.agents,
+    HostSetupStep.agentSignIn,
+  ];
+
+  /// Next required step for a native chat.
+  HostSetupStep? get nextAgentStep => _next(agentSteps);
+
+  HostSetupStep? _next(Iterable<HostSetupStep> steps) {
+    for (final step in steps) {
       switch (statusOf(step)) {
         case HostSetupStepStatus.done:
           continue;
@@ -140,10 +161,12 @@ class HostSetupChecklist {
     return null;
   }
 
-  /// Number of completed steps.
-  int get doneCount => HostSetupStep.values
-      .where((step) => statusOf(step) == HostSetupStepStatus.done)
-      .length;
+  /// Number of completed steps in the full checklist.
+  int get doneCount => doneCountFor(HostSetupStep.values);
+
+  /// Counts completed steps among those required by the current flow.
+  int doneCountFor(Iterable<HostSetupStep> steps) =>
+      steps.where((step) => statusOf(step) == HostSetupStepStatus.done).length;
 
   /// Whether every step is done.
   bool get isComplete => doneCount == HostSetupStep.values.length;
@@ -210,8 +233,7 @@ HostSetupChecklist computeHostSetupChecklist({
   );
 }
 
-/// Decodes the persisted settings value. A `dismissed` flag left by older
-/// versions, which showed the checklist on host rows until hidden, is ignored.
+/// Decodes completed steps and dismissals, including older host-row dismissals.
 Map<int, HostSetupPersistedState> decodeHostSetupPersistedState(String? raw) {
   if (raw == null || raw.isEmpty) return const {};
   Object? decoded;
@@ -228,6 +250,7 @@ Map<int, HostSetupPersistedState> decodeHostSetupPersistedState(String? raw) {
     if (hostId == null || value is! Map) continue;
     final doneValues = value['done'];
     states[hostId] = HostSetupPersistedState(
+      dismissed: value['dismissed'] == true,
       done: {
         if (doneValues is List)
           for (final step in HostSetupStep.values)
@@ -254,6 +277,10 @@ class HostSetupChecklistStore {
       decodeHostSetupPersistedState(
         await _settings.getString(hostSetupChecklistSettingKey),
       );
+
+  /// Hides the setup invitation without changing completed steps.
+  Future<void> dismiss(int hostId) =>
+      _update(hostId, (current) => {...current, 'dismissed': true});
 
   /// Records [steps] as done for [hostId].
   Future<void> markDone(int hostId, Set<HostSetupStep> steps) {

@@ -74,9 +74,10 @@ var anyAgentProviderCommand = func() (*exec.Cmd, error) {
 
 // anyBackendProcess is a started agent.
 type anyBackendProcess struct {
-	stdin  io.WriteCloser
-	stdout io.Reader
-	stop   func()
+	claudeLaunch claudeAcpLaunch
+	stdin        io.WriteCloser
+	stdout       io.Reader
+	stop         func()
 }
 
 type anyBackendLauncher func(agent handoffAgent, cwd string) (*anyBackendProcess, error)
@@ -269,16 +270,19 @@ func launchAnyBackend(agent handoffAgent, cwd string) (*anyBackendProcess, error
 	if err != nil {
 		return nil, err
 	}
+	claudeLaunch := prepareClaudeAcpLaunch(cmd, agent.ProviderID)
 	if err := cmd.Start(); err != nil {
+		claudeLaunch.close()
 		return nil, err
 	}
 	var once sync.Once
-	return &anyBackendProcess{stdin: stdin, stdout: stdout, stop: func() {
+	return &anyBackendProcess{stdin: stdin, stdout: stdout, claudeLaunch: claudeLaunch, stop: func() {
 		once.Do(func() {
 			_ = stdin.Close()
 			terminateAnyBackendCommand(cmd)
 			kill := time.AfterFunc(2*time.Second, func() { killCommandProcessGroup(cmd) })
 			_ = cmd.Wait()
+			claudeLaunch.close()
 			kill.Stop()
 		})
 	}}, nil
@@ -416,16 +420,26 @@ func (a *anyAgentRouter) clientNotify(frame anyFrame, raw []byte) {
 		// removed permissive flags), retire existing processes so the next
 		// turn restarts with the updated command while keeping resume state.
 		var retired []*anyBackend
+		var switched []*anySession
 		for _, session := range a.sessions {
+			// Show the same fallback the next prompt will use. The current
+			// turn stays attached to session.turn even if the picker changes.
+			if session.announced && byID[session.current].Command == "" {
+				session.current = a.promptAgentLocked(session)
+				switched = append(switched, session)
+			}
 			for id, backend := range session.backends {
 				updated, ok := byID[id]
 				if ok && updated.Command == backend.agent.Command && updated.Problem == "" {
 					continue
 				}
-				if backend.joined && backend.sessionID != "" && !backend.discard {
-					session.resume[id] = anyBackendMeta{SessionID: backend.sessionID, Seen: backend.seen}
+				// A hidden agent disappears from the picker at once. Keep its
+				// active turn connected until leaveTurn receives the reply.
+				// A changed command still takes effect immediately.
+				if !ok && backend.turns > 0 {
+					continue
 				}
-				delete(session.backends, id)
+				session.retireBackendLocked(backend)
 				retired = append(retired, backend)
 			}
 		}
@@ -441,6 +455,11 @@ func (a *anyAgentRouter) clientNotify(frame anyFrame, raw []byte) {
 		}
 		for _, session := range sessions {
 			a.emitConfig(session)
+		}
+		for _, session := range switched {
+			session.emit.Lock()
+			a.emitCommandsEmitting(session)
+			session.emit.Unlock()
 		}
 	case "session/cancel":
 		id := acpSessionID(frame.Params)
@@ -782,22 +801,32 @@ func (a *anyAgentRouter) probe(session *anySession) {
 
 // ------------------------------------------------------------ the agents
 
+// retireBackendLocked preserves the conversation if the agent returns.
+func (s *anySession) retireBackendLocked(backend *anyBackend) {
+	id := backend.agent.ID
+	if backend.joined && backend.sessionID != "" && !backend.discard {
+		s.resume[id] = anyBackendMeta{SessionID: backend.sessionID, Seen: backend.seen}
+	}
+	delete(s.backends, id)
+}
+
 // backend returns the session's running agent, starting it first if needed.
 func (a *anyAgentRouter) backend(session *anySession, agentID string) (*anyBackend, *anyRPCError) {
 	a.mu.Lock()
+	// A backend finishing its last turn may no longer accept new work.
+	agent, ok := a.agentLocked(agentID)
+	if !ok {
+		problem := "That agent is not set up for native chat on this machine. Pick another model."
+		for _, known := range a.agents {
+			if known.ID == agentID && known.Problem != "" {
+				problem = known.Problem
+			}
+		}
+		a.mu.Unlock()
+		return nil, anyError(-32000, "%s", problem)
+	}
 	backend := session.backends[agentID]
 	if backend == nil {
-		agent, ok := a.agentLocked(agentID)
-		if !ok {
-			problem := "That agent is not set up for native chat on this machine. Pick another model."
-			for _, known := range a.agents {
-				if known.ID == agentID && known.Problem != "" {
-					problem = known.Problem
-				}
-			}
-			a.mu.Unlock()
-			return nil, anyError(-32000, "%s", problem)
-		}
 		backend = &anyBackend{agent: agent, ready: make(chan struct{}), lastUsed: time.Now()}
 		session.backends[agentID] = backend
 		go a.startBackend(session, backend)
@@ -827,10 +856,7 @@ func (a *anyAgentRouter) startBackend(session *anySession, backend *anyBackend) 
 		a.mu.Lock()
 		active := a.backendActiveLocked(session, backend)
 		if active {
-			if backend.joined && backend.sessionID != "" && !backend.discard {
-				session.resume[backend.agent.ID] = anyBackendMeta{SessionID: backend.sessionID, Seen: backend.seen}
-			}
-			delete(session.backends, backend.agent.ID)
+			session.retireBackendLocked(backend)
 		}
 		store := func() {}
 		if active && !taking {
@@ -933,6 +959,9 @@ func (a *anyAgentRouter) startBackend(session *anySession, backend *anyBackend) 
 		setup[key] = value
 	}
 	setup["mcpServers"] = anyUsableMcpServers(setup["mcpServers"], backend.mcpHTTP, backend.mcpSSE)
+	if process.claudeLaunch.chromeEnabled() {
+		addClaudeChromeOption(setup)
+	}
 	pendingCustomInstructions := ""
 	if customText := acpSystemPromptText(setup["systemPrompt"]); customText != "" {
 		if !acpInitializeSupportsSystemPrompt(result) {
@@ -1564,10 +1593,7 @@ func (a *anyAgentRouter) backendStopped(session *anySession, backend *anyBackend
 	backend.stopped = true
 	active := backend.started && a.backendActiveLocked(session, backend)
 	if active {
-		delete(session.backends, backend.agent.ID)
-		if backend.joined && backend.sessionID != "" && !backend.discard {
-			session.resume[backend.agent.ID] = anyBackendMeta{SessionID: backend.sessionID, Seen: backend.seen}
-		}
+		session.retireBackendLocked(backend)
 	}
 	var withdrawn []string
 	for id, route := range a.routes {
@@ -1843,9 +1869,13 @@ func (a *anyAgentRouter) configOptionsLocked(session *anySession) []json.RawMess
 		}
 		groups = append(groups, entry)
 	}
+	currentValue := ""
+	if session.current != "" {
+		currentValue = session.current + "/" + a.modelLocked(session, session.current)
+	}
 	model, _ := json.Marshal(map[string]any{
 		"id": anyAgentModelOption, "name": "Model", "category": "model", "type": "select",
-		"currentValue": session.current + "/" + a.modelLocked(session, session.current),
+		"currentValue": currentValue,
 		"options":      groups,
 	})
 	options := []json.RawMessage{model}
@@ -2229,6 +2259,10 @@ func (a *anyAgentRouter) enterTurn(session *anySession, backend *anyBackend) err
 			return errAnyTurnCancelled
 		}
 	}
+	// Visibility or the launch command may have changed while we waited.
+	if _, ok := a.agentLocked(backend.agent.ID); !ok || !a.backendActiveLocked(session, backend) {
+		return errAnyTurnCancelled
+	}
 	session.turn = backend
 	backend.turns++
 	backend.used = true
@@ -2241,6 +2275,10 @@ func (a *anyAgentRouter) leaveTurn(session *anySession, backend *anyBackend) {
 	backend.turns--
 	backend.lastUsed = time.Now()
 	if backend.turns == 0 {
+		if _, ok := a.agentLocked(backend.agent.ID); !ok && a.backendActiveLocked(session, backend) {
+			session.retireBackendLocked(backend)
+			go a.stopBackend(backend)
+		}
 		if session.turn == backend {
 			session.turn = nil
 		}
@@ -2583,6 +2621,19 @@ func anySteeringMeta(raw json.RawMessage) json.RawMessage {
 	return data
 }
 
+// A chat whose selected agent is gone goes on with the first available one.
+func (a *anyAgentRouter) promptAgentLocked(session *anySession) string {
+	if _, ok := a.agentLocked(session.current); ok {
+		return session.current
+	}
+	for _, candidate := range a.agents {
+		if candidate.Command != "" {
+			return candidate.ID
+		}
+	}
+	return ""
+}
+
 func (a *anyAgentRouter) prompt(frame anyFrame) {
 	session := a.session(frame.Params)
 	if session == nil {
@@ -2594,17 +2645,8 @@ func (a *anyAgentRouter) prompt(frame anyFrame) {
 		return
 	}
 	a.mu.Lock()
-	agent := session.current
-	if _, ok := a.agentLocked(agent); !ok {
-		// A restored chat whose agent is gone goes on with another one.
-		for _, candidate := range a.agents {
-			if candidate.Command != "" {
-				agent = candidate.ID
-				session.current = agent
-				break
-			}
-		}
-	}
+	agent := a.promptAgentLocked(session)
+	session.current = agent
 	a.mu.Unlock()
 	backend, failure := a.backend(session, agent)
 	if failure != nil {

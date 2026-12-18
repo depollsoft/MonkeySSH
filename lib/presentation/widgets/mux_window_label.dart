@@ -79,6 +79,7 @@ class MuxWindowLabel extends StatelessWidget {
     required this.pinned,
     required this.background,
     this.subtitle,
+    this.folder,
     this.status,
     this.progress,
     this.showPinIndicator = true,
@@ -92,6 +93,9 @@ class MuxWindowLabel extends StatelessWidget {
 
   /// Context that distinguishes this window or calls for attention.
   final String? subtitle;
+
+  /// A literal path at the start of the detail, when names collide.
+  final String? folder;
 
   /// Whether this is the selected window.
   final bool active;
@@ -131,12 +135,16 @@ class MuxWindowLabel extends StatelessWidget {
             key: subtitleKey,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
-            style: theme.textTheme.bodySmall?.copyWith(
-              fontSize: 12,
-              color: secondary,
-              height: 1.3,
-              letterSpacing: 0,
-            ),
+            style:
+                (folder == null
+                        ? theme.textTheme.bodySmall
+                        : FluttyTheme.monoStyle)
+                    ?.copyWith(
+                      fontSize: 12,
+                      color: secondary,
+                      height: 1.3,
+                      letterSpacing: 0,
+                    ),
           );
     // In Arrange the interactive pin takes the agent icon's place. Keep
     // this slot so the name has exactly the same wrapping width.

@@ -275,6 +275,8 @@ type pushControlRequest struct {
 	Ticket    string `json:"ticket,omitempty"`
 	PublicKey string `json:"publicKey,omitempty"`
 	HostRef   string `json:"hostRef,omitempty"`
+	// A targeted push_test identifies the registration without repeating its ticket.
+	TicketHash string `json:"ticketHash,omitempty"`
 	// Events lists the categories push_register asks for
 	// (pushEventCategories); absent means all of them.
 	Events *[]string `json:"events,omitempty"`
@@ -301,6 +303,9 @@ type pushControlRequest struct {
 // pushControlResult carries push fields on a control response.
 type pushControlResult struct {
 	Result string `json:"result,omitempty"`
+	// TestTarget acknowledges the exact workspace, device, alias and ticket
+	// checked by push_register or push_test_targeted. Absent on legacy tests.
+	TestTarget string `json:"testTarget,omitempty"`
 	// Events echoes, on push_registered, the categories the registration
 	// will receive. Helpers before 0.1.233 ignore the request's events and
 	// echo nothing, which tells the app they cannot filter.
@@ -562,7 +567,7 @@ func (s *muxServer) pushNotifier() *pushNotifier {
 // handlePushControl answers the push_* control operations.
 func (s *muxServer) handlePushControl(client *controlClient, request controlMessage) {
 	switch request.Type {
-	case "push_test":
+	case "push_test", "push_test_targeted":
 		go func() { client.send(s.pushControlResponse(request)) }()
 		return
 	case "push_orchestrator_notify":
@@ -637,7 +642,11 @@ func (s *muxServer) pushControlResponse(request controlMessage) controlResponse 
 			ID:     request.ID,
 			Type:   "push_registered",
 			Status: "ok",
-			Push:   &pushControlResult{Result: result, Events: &events},
+			Push: &pushControlResult{
+				Result:     result,
+				Events:     &events,
+				TestTarget: pushTestTarget(s.session, deviceID, record.HostRef, pushTicketHash(record.Ticket)),
+			},
 		}
 	case "push_unregister":
 		if !pushDeviceIDPattern.MatchString(deviceID) {
@@ -659,17 +668,22 @@ func (s *muxServer) pushControlResponse(request controlMessage) controlResponse 
 		view := s.pushView([]string{clientID})
 		notifier.recordPresence(deviceID, clientID, push, view)
 		return controlResponse{ID: request.ID, Type: "push_presence_ack", Status: "ok"}
-	case "push_test":
+	case "push_test", "push_test_targeted":
 		if !pushDeviceIDPattern.MatchString(deviceID) {
 			return fail(errPushInvalidDeviceID)
 		}
-		result := notifier.sendTest(deviceID, s.session)
-		return controlResponse{
-			ID:     request.ID,
-			Type:   "push_test_result",
-			Status: "ok",
-			Push:   &pushControlResult{Result: result},
+		// Old helpers reject the distinct command instead of silently
+		// sending through a different registration for the same device.
+		reply := &pushControlResult{Result: pushResultNotRegistered}
+		if request.Type == "push_test" {
+			reply.Result = notifier.sendTest(deviceID, s.session, "", "")
+		} else if pushHostRefPattern.MatchString(push.HostRef) && pushTicketHashPattern.MatchString(push.TicketHash) {
+			reply.Result = notifier.sendTest(deviceID, s.session, push.HostRef, push.TicketHash)
+			// sendTest uses this exact selector for its snapshot lookup.
+			// A miss acknowledges the lookup only and never posts a test.
+			reply.TestTarget = pushTestTarget(s.session, deviceID, push.HostRef, push.TicketHash)
 		}
+		return controlResponse{ID: request.ID, Type: "push_test_result", Status: "ok", Push: reply}
 	case "push_orchestrator_notify":
 		return s.sendOrchestratorPushNotify(request)
 	default:
@@ -703,8 +717,8 @@ func (s *muxServer) sendOrchestratorPushNotifyContext(ctx context.Context, reque
 	fail := func(err error) controlResponse {
 		return controlResponse{ID: request.ID, Type: "error", Status: "error", Error: err.Error()}
 	}
-	if !s.isOrchestratorMcpEnabled() {
-		return fail(errors.New(orchestratorMcpDisabledErrMsg))
+	if err := s.orchestratorAccess(); err != nil {
+		return fail(err)
 	}
 	push := request.Push
 	if push == nil {
@@ -1036,22 +1050,26 @@ func (n *pushNotifier) recordPresence(
 		presence = &pushPresence{viewed: map[pushViewedTarget]time.Time{}}
 		n.presence[deviceID] = presence
 	}
-	// A device in the foreground with its attach client attached is viewing
-	// the active window; one that just left was viewing it until now.
-	wasViewing := presence.foreground && n.presentLocked(presence, view, now)
-	isViewing := foreground && clientID != "" && view.attached[clientID]
-	if view.activeID != "" && (wasViewing || isViewing) {
-		presence.viewed[pushViewedTarget{windowID: view.activeID}] = now
-		if wasViewing && presence.chat.SessionRef != "" {
-			presence.viewed[pushViewedTarget{view.activeID, presence.chat}] = now
-		}
-		if isViewing && chat.SessionRef != "" {
-			presence.viewed[pushViewedTarget{view.activeID, chat}] = now
+	// A native chat covers the shared terminal. Record just the conversation
+	// the device saw, including when it leaves for the background.
+	record := func(chat pushNativeChat) {
+		if chat.BridgeID != "" {
+			presence.viewed[pushViewedTarget{chat: chat}] = now
+		} else if view.activeID != "" {
+			presence.viewed[pushViewedTarget{windowID: view.activeID}] = now
 		}
 	}
-	for windowID, at := range presence.viewed {
-		if now.Sub(at) > pushViewGrace {
-			delete(presence.viewed, windowID)
+	viewing := foreground && clientID != "" && view.attached[clientID]
+	if viewing {
+		record(chat)
+	} else if presence.foreground && n.presentLocked(presence, view, now) {
+		record(presence.chat)
+	}
+	// A new chat supersedes the previous conversation or terminal. Do not
+	// resurrect that target's grace period when the app backgrounds.
+	for target, at := range presence.viewed {
+		if now.Sub(at) > pushViewGrace || (viewing && target.chat != chat) {
+			delete(presence.viewed, target)
 		}
 	}
 	presence.chat = chat
@@ -1093,8 +1111,18 @@ func (n *pushNotifier) attendingLocked(
 	if presence == nil || (chat.BridgeID != "" && chat.SessionRef == "") {
 		return false
 	}
-	if presence.foreground && n.presentLocked(presence, view, now) && view.activeID == windowID {
-		return chat.BridgeID == "" || presence.chat == chat
+	if presence.foreground && n.presentLocked(presence, view, now) {
+		if chat.BridgeID != "" || presence.chat.BridgeID != "" {
+			// A foreground report identifies the exact chat, even when two
+			// conversations share one bridge. Never mask a different chat.
+			return presence.chat == chat
+		}
+		if view.activeID == windowID {
+			return true
+		}
+	}
+	if chat.BridgeID != "" {
+		windowID = ""
 	}
 	at, ok := presence.viewed[pushViewedTarget{windowID, chat}]
 	return ok && now.Sub(at) <= pushViewGrace
@@ -1996,15 +2024,34 @@ func (n *pushNotifier) post(job pushJob, done func(string)) {
 	}()
 }
 
+var pushTicketHashPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
+
+// pushTestTarget binds the acknowledgment to this server's workspace.
+// Only the digest travels back to the app, never the ticket or session name.
+func pushTestTarget(session, deviceID, hostRef, ticketHash string) string {
+	return pushTicketHash("push-test-v1\n" + session + "\n" + deviceID + "\n" + hostRef + "\n" + ticketHash)
+}
+
 // sendTest posts a test event to one device and waits for the outcome.
-func (n *pushNotifier) sendTest(deviceID string, session string) string {
+func (n *pushNotifier) sendTest(deviceID, session, hostRef, ticketHash string) string {
 	devices, salt := n.store.snapshotFor(session)
+	// Older clients name just the device. Newer clients test one saved
+	// host, even when aliases share this workspace. Match in the same
+	// snapshot that supplies the delivery job, before spending any budget.
+	targeted := hostRef != "" || ticketHash != ""
+	if !targeted {
+		devices = pushDevicesByID(devices)
+	}
 	var device *pushDeviceRecord
-	for _, candidate := range pushDevicesByID(devices) {
-		if candidate.DeviceID == deviceID {
-			device = &candidate
-			break
+	for _, candidate := range devices {
+		if candidate.DeviceID != deviceID {
+			continue
 		}
+		if targeted && (candidate.HostRef != hostRef || pushTicketHash(candidate.Ticket) != ticketHash) {
+			continue
+		}
+		device = &candidate
+		break
 	}
 	if device == nil {
 		return pushResultNotRegistered

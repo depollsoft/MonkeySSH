@@ -120,6 +120,49 @@ func TestKittyClipboardRequestFromOnScreenWindowIsTaggedForPrimaryOnly(t *testin
 	}
 }
 
+func TestKittyClipboardWhileChatPausesTerminal(t *testing.T) {
+	for _, phase := range []string{"before output", "during redraw"} {
+		t.Run(phase, func(t *testing.T) {
+			server, first, _, attach := newKittyClipboardTestServer(t)
+			pause := func(hidden bool) {
+				server.setClientVisibility(controlMessage{
+					ClientID: "primary", Hidden: hidden, ParsingPaused: hidden,
+				}, nil)
+			}
+			if phase == "during redraw" {
+				first.redrawForwardingPaused = true
+				first.redrawForwardingGeneration = 1
+				first.redrawForwardingPrimaryConn = attach
+			} else {
+				pause(true)
+			}
+			server.handleWindowOutput("@1", []byte("a\x1b]5522;type=read:id=q;Lg==\x07b"))
+			if phase == "during redraw" {
+				pause(true)
+				server.resumePausedAttachForwarding("@1", 1)
+			}
+			waitForTestAttachWrites(t, server)
+			const busy = "\x1b]5522;type=read:status=EBUSY:id=q\x1b\\"
+			if got := windowPtyOutput(t, first); got != busy {
+				t.Fatalf("reply = %q, want one busy reply", got)
+			}
+			pause(false)
+			waitForTestAttachWrites(t, server)
+			if got := attach.String(); !strings.Contains(got, "ab") || strings.Contains(got, "5522") {
+				t.Fatalf("got %q, want ordinary text without a clipboard request", got)
+			}
+			server.mu.Lock()
+			pending := len(first.kittyClipboard.requests)
+			server.mu.Unlock()
+			if pending != 0 {
+				t.Fatal("paused parser still owes a clipboard reply")
+			}
+			server.handleWindowOutput("@1", []byte("\x1b]5522;type=read:id=new;Lg==\x07"))
+			waitForAttachOutput(t, attach, "5522;type=read:id="+kittyClipboardTagWindow1)
+		})
+	}
+}
+
 func TestKittyClipboardRequestFromBackgroundWindowIsAnsweredBusy(t *testing.T) {
 	t.Parallel()
 	server, _, second, attach := newKittyClipboardTestServer(t)

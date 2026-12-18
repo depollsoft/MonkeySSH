@@ -1,10 +1,12 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
 import '../../domain/models/host_notifications.dart';
+import '../../domain/services/push/push_messaging_gateway.dart';
 import '../../domain/services/push/push_notification_service.dart';
 import '../../domain/services/settings_service.dart';
 import 'push_notification_settings_section.dart';
@@ -78,6 +80,15 @@ class HostNotificationsSection extends ConsumerWidget {
           alignment: Alignment.topCenter,
           child: WorkspaceFieldGroup(
             children: [
+              if (offersPush && push.enabled && push.failure != null)
+                Padding(
+                  padding: const EdgeInsets.all(FluttyTheme.spacingMd),
+                  child: PushSetupFailureText(
+                    push.failure!,
+                    enabled: true,
+                    inHostForm: true,
+                  ),
+                ),
               Padding(
                 padding: const EdgeInsets.symmetric(
                   horizontal: FluttyTheme.spacingMd,
@@ -367,11 +378,16 @@ class HostAlertControls extends ConsumerWidget {
             child: Column(
               children: [
                 for (final option in HostNotificationPreset.values) ...[
-                  RadioListTile<HostNotificationPreset>(
-                    value: option,
-                    contentPadding: EdgeInsets.zero,
-                    title: Text(option.label),
-                    subtitle: Text(option.description),
+                  // The radio has a wider touch area than the adjacent
+                  // icons. Keep the labels on the same leading edge.
+                  ListTileTheme.merge(
+                    horizontalTitleGap: 0,
+                    child: RadioListTile<HostNotificationPreset>(
+                      value: option,
+                      contentPadding: EdgeInsets.zero,
+                      title: Text(option.label),
+                      subtitle: Text(option.description),
+                    ),
                   ),
                   if (option == prefs.preset && onUndo != null)
                     Align(
@@ -621,9 +637,8 @@ class _ShellNotificationsSubtitle extends StatelessWidget {
             style: style,
             children: [
               const TextSpan(text: 'Posted by remote programs '),
-              // One unit, so the codes never leave a fragment on a line of
-              // their own.
-              TextSpan(text: '(OSC\u00A09,\u00A0777,\u00A099)', style: code),
+              // Match the Desktop notifications row, including on narrow panes.
+              TextSpan(text: '(OSC\u00A09/777/99)', style: code),
             ],
           ),
         ),
@@ -673,6 +688,12 @@ class _WhenClosedRow extends ConsumerWidget {
       final nothingToSend = prefs.pushEvents.isEmpty;
       return SwitchListTile(
         key: const ValueKey('host-notify-push'),
+        activeTrackColor: push.failure == null
+            ? null
+            : Theme.of(context).colorScheme.onSurfaceVariant,
+        activeThumbColor: push.failure == null
+            ? null
+            : Theme.of(context).colorScheme.surfaceContainerHighest,
         contentPadding: EdgeInsets.zero,
         secondary: MediaQuery.sizeOf(context).width >= 480 ? icon : null,
         title: title,
@@ -687,12 +708,51 @@ class _WhenClosedRow extends ConsumerWidget {
       );
     }
     final controller = ref.read(pushNotificationControllerProvider.notifier);
+    final canEnable = push.loaded && !push.busy;
+    void enable() => unawaited(controller.enable());
     final failure = push.failure;
+    if (failure == PushSetupFailure.permissionDenied &&
+        defaultTargetPlatform == TargetPlatform.iOS) {
+      return Padding(
+        key: const ValueKey('host-notify-push-setup'),
+        padding: const EdgeInsets.all(FluttyTheme.spacingMd),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            DefaultTextStyle(
+              style: Theme.of(context).textTheme.bodyLarge!,
+              child: title,
+            ),
+            const SizedBox(height: FluttyTheme.spacingSm),
+            const PushSetupFailureText(
+              PushSetupFailure.permissionDenied,
+              inHostForm: true,
+            ),
+          ],
+        ),
+      );
+    }
+    if (failure != null &&
+        !push.busy &&
+        defaultTargetPlatform != TargetPlatform.iOS) {
+      return Padding(
+        key: const ValueKey('host-notify-push-setup'),
+        padding: const EdgeInsets.all(FluttyTheme.spacingMd),
+        child: LayoutBuilder(
+          builder: (context, constraints) => PushSetupFailureNotice(
+            title: title,
+            failure: failure,
+            compact:
+                constraints.maxWidth <
+                MediaQuery.textScalerOf(context).scale(348),
+            onRetry: canEnable ? enable : null,
+          ),
+        ),
+      );
+    }
     final action = TextButton(
-      onPressed: !push.loaded || push.busy
-          ? null
-          : () => unawaited(controller.enable()),
-      child: Text(failure == null ? 'Turn on' : 'Try again'),
+      onPressed: canEnable ? enable : null,
+      child: const Text('Turn on'),
     );
     return LayoutBuilder(
       key: const ValueKey('host-notify-push-setup'),
@@ -707,13 +767,11 @@ class _WhenClosedRow extends ConsumerWidget {
             ListTile(
               leading: icon,
               title: title,
-              subtitle: Text(
-                push.busy
-                    ? 'Turning on…'
-                    : failure != null
-                    ? pushSetupFailureMessage(failure)
-                    : 'Push is off on this device',
-              ),
+              subtitle: push.busy
+                  ? const Text('Turning on…')
+                  : failure != null
+                  ? PushSetupFailureText(failure, inHostForm: true)
+                  : const Text('Push is off on this device'),
               trailing: stack ? null : action,
             ),
             if (stack)

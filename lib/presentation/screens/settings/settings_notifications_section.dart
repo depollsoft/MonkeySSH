@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../../app/theme.dart';
 import '../../../data/database/database.dart';
 import '../../../data/repositories/host_repository.dart';
 import '../../../domain/models/host_notifications.dart';
@@ -29,6 +30,16 @@ class NotificationsSettingsBody extends ConsumerWidget {
     final hosts = ref.watch(_notificationHostsProvider);
     final pushAvailable = ref.watch(pushNotificationsAvailableProvider);
 
+    // The test action above the search target appears once hosts load.
+    // Position the result only after that section has its final height.
+    const alertHeader = SettingsSectionHeader(title: 'alerts by host');
+    final ready =
+        !pushAvailable ||
+        (!hosts.isLoading &&
+            ref.watch(
+              pushNotificationControllerProvider.select((push) => push.loaded),
+            ));
+
     return SettingsDetailList(
       padding: const EdgeInsets.fromLTRB(16, 4, 16, 32),
       children: [
@@ -54,21 +65,18 @@ class NotificationsSettingsBody extends ConsumerWidget {
             ).forSetting(SettingsControl.desktopNotifications),
           ],
         ),
-        if (pushAvailable) ...[
-          const SettingsSectionHeader(title: 'background push'),
-          SettingsGroupCard(
-            children: [
-              PushNotificationSettingsSection(
-                embedded: true,
-                // Keep a fallback if the separate host editor is unavailable.
-                showHostChoices:
-                    hosts.hasError || hosts.value?.isNotEmpty != true,
-              ),
-            ],
+        if (pushAvailable)
+          PushNotificationSettingsSection(
+            // While metadata loads, reserve the group for the host editor.
+            // If it has no rows, the shared section can still supply choices.
+            groupedHosts: hosts.hasError || hosts.value?.isEmpty == true
+                ? null
+                : hosts,
           ),
-        ],
-        const SettingsSectionHeader(title: 'alerts by host')
-            .forSetting(SettingsControl.hostAlerts),
+        if (ready)
+          alertHeader.forSetting(SettingsControl.hostAlerts)
+        else
+          alertHeader,
         hosts.when(
           data: (hosts) => hosts.isEmpty
               ? Padding(
@@ -182,7 +190,11 @@ class _HostAlertTileState extends ConsumerState<_HostAlertTile> {
       iconColor: scheme.onSurfaceVariant,
       title: Text(
         host.label,
-        style: theme.textTheme.bodyLarge?.copyWith(fontSize: 15),
+        style: FluttyTheme.itemTitle(
+          theme,
+          fontSize: 15,
+          background: scheme.surfaceContainerHighest,
+        ),
       ),
       subtitle: Text(
         muted ?? summary,
@@ -235,6 +247,12 @@ class _HostAlertTileState extends ConsumerState<_HostAlertTile> {
                   subtitle: Text(
                     _pushStatus(push, sessionKind, selected: selected),
                   ),
+                  activeTrackColor: push.failure == null
+                      ? null
+                      : scheme.onSurfaceVariant,
+                  activeThumbColor: push.failure == null
+                      ? null
+                      : scheme.surfaceContainerHighest,
                   value: selected,
                   onChanged: push.busy
                       ? null

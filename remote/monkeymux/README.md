@@ -200,6 +200,20 @@ marks the bridge of a handed-off task with `handoffChild`, which never counts
 as running a chat's session. A start that names no session
 starts a new agent, as before.
 
+Native chat uses the host's Claude Code when it supports the adapter's
+startup protocol (2.1.327 or later). An explicit `CLAUDE_CODE_EXECUTABLE`
+takes priority. If MonkeyMux cannot find a compatible CLI, it leaves the
+adapter to choose its bundled version. Copilot starts with `--acp` and uses
+its usual update policy. For SSH sign-in, Codex defaults to `NO_BROWSER=1`
+unless the user set it, so device-code and API-key login stay available.
+
+To use Claude in Chrome in native chat, turn on **Enabled by default** in
+`/chrome` in Claude Code on the host, then start or restart the native agent.
+The SDK runs in print mode, so MonkeyMux passes `--chrome` through
+`_meta.claudeCode.options.extraArgs` when the host has opted in. This also
+applies when Any agent starts Claude. An explicit `no-chrome` option wins.
+Claude Code and the extension still enforce their usual permissions.
+
 `attach` speaks newline-delimited JSON over its stdin/stdout. Its first frame is
 `{"version":1,"type":"hello","bridgeId":"...","lastAck":N}`. Provider output is
 relayed as `output` frames with a monotonically increasing `sequence`; clients
@@ -641,7 +655,8 @@ Tools exposed by `monkeymux mcp`:
 - `list_workspaces`, `create_workspace`, `kill_workspace` to manage workspaces
   (including optional `cols`/`rows` detached viewport sizing).
 - `list_available_agents` to check installed coding agents, their terminal and
-  native ACP capabilities, auto-MCP injection, and YOLO support, plus
+  native ACP capabilities, auto-MCP injection, and YOLO support (`supportsYolo` for terminals and
+  `supportsNativeAcpYolo` for native launches), plus
   `list_recent_sessions` to discover recent resumable sessions on the host.
 - `list_windows` for unified per-window progress across terminal windows (OSC
   7501 program status, OSC 9;4 progress, background notifications, idle time)

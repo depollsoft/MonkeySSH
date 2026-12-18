@@ -3,14 +3,16 @@ import UIKit
 
 // The window scene's root view controller (Main.storyboard).
 //
-// On iPhone Duo it reports two things UIKit describes outside the engine's
-// display features, over xyz.depollsoft.monkeyssh/display_features
+// It reports three things UIKit describes outside the engine's display
+// features, over xyz.depollsoft.monkeyssh/display_features
 // (PlatformDisplayFeaturesController in Dart):
-// - The fold, a division reserved region of the view.
-// - The vertical bar: the strip down one edge that holds the status bar and,
-//   in native apps, the navigation and tab bar items.
-// Both APIs exist only from the iOS 27.1 SDK on, so builds with an older SDK
-// compile the reader out and report neither.
+// - On iPhone Duo, the fold, a division reserved region of the view.
+// - On iPhone Duo, the vertical bar: the strip down one edge that holds the
+//   status bar and, in native apps, the navigation and tab bar items.
+// - The radius of each rounded corner of the window. With the status bar in
+//   the vertical bar, iPhone Duo's safe area leaves some corners bare.
+// The fold and bar APIs exist only from the iOS 27.1 SDK on, so builds with an
+// older SDK compile the reader out and report none of them.
 class MainFlutterViewController: FlutterViewController {
   private let displayFeaturesChannelName = "xyz.depollsoft.monkeyssh/display_features"
   private var displayFeaturesChannel: FlutterMethodChannel?
@@ -19,9 +21,24 @@ class MainFlutterViewController: FlutterViewController {
   // hinge reports one. Stored raw because a stored property cannot be gated
   // on the iOS 27.1 availability of the type.
   private var hingeStatus: Int?
+  // A hidden view covering the Flutter view with corners concentric to its
+  // window's, so its corner radii are the window's. UIKit resolves them only
+  // while the view is in a window.
+  private let cornerReader: UIView = {
+    let reader = UIView()
+    reader.isHidden = true
+    reader.isUserInteractionEnabled = false
+    return reader
+  }()
 
   override func viewDidLoad() {
     super.viewDidLoad()
+    #if canImport(UIKit, _version: 9127.0.85)
+      if #available(iOS 27.1, *) {
+        cornerReader.cornerConfiguration = .corners(radius: .containerConcentric())
+        view.addSubview(cornerReader)
+      }
+    #endif
     let channel = FlutterMethodChannel(
       name: displayFeaturesChannelName,
       binaryMessenger: binaryMessenger
@@ -44,7 +61,12 @@ class MainFlutterViewController: FlutterViewController {
   // each one.
   override func viewDidLayoutSubviews() {
     super.viewDidLayoutSubviews()
+    cornerReader.frame = view.bounds
     reportDisplayStateIfChanged()
+    // Moving to the other display, the corner radii settle a pass late.
+    DispatchQueue.main.async { [weak self] in
+      self?.reportDisplayStateIfChanged()
+    }
   }
 
   private func reportDisplayStateIfChanged() {
@@ -83,7 +105,7 @@ class MainFlutterViewController: FlutterViewController {
   private func displayState() -> [String: Any] {
     #if canImport(UIKit, _version: 9127.0.85)
       if #available(iOS 27.1, *), isViewLoaded {
-        var state: [String: Any] = ["features": folds()]
+        var state: [String: Any] = ["features": folds(), "corners": corners()]
         if let verticalBar = verticalBar() {
           state["verticalBar"] = verticalBar
         }
@@ -136,6 +158,19 @@ class MainFlutterViewController: FlutterViewController {
       return rectPayload(column).merging(
         ["edge": edge == .right ? "right" : "left"]
       ) { current, _ in current }
+    }
+
+    // The radius of each of the window's corners, which the display rounds:
+    // 55 pt all round on iPhone Duo's inner display; on the outer one 59 pt
+    // on the side away from the hinge and 8 pt beside it.
+    @available(iOS 27.1, *)
+    private func corners() -> [String: Double] {
+      [
+        "topLeft": Double(cornerReader.effectiveRadius(corner: .topLeft)),
+        "topRight": Double(cornerReader.effectiveRadius(corner: .topRight)),
+        "bottomLeft": Double(cornerReader.effectiveRadius(corner: .bottomLeft)),
+        "bottomRight": Double(cornerReader.effectiveRadius(corner: .bottomRight)),
+      ]
     }
   #endif
 

@@ -105,6 +105,17 @@ bool monkeyMuxVersionSupportsOrchestratorMcp(String? version) {
       0;
 }
 
+/// The boolean remains false for older peers when a preference read fails.
+typedef MonkeyMuxOrchestratorPolicy = ({bool? enabled, bool unverified});
+
+String _orchestratorMode(bool enabled, bool unverified, String? version) {
+  if (!unverified) return enabled ? 'on' : 'off';
+  final parsed = _parseMonkeyMuxSemver(version);
+  return parsed != null && _compareMonkeyMuxSemver(parsed, (0, 1, 322)) >= 0
+      ? 'unverified'
+      : 'off';
+}
+
 /// Capability advertised by MonkeyMux servers that support atomic in-place
 /// terminal window restarts (`restart_window`) and in-place ACP bridge
 /// replacement (`replaceBridgeId` on `start_acp_bridge`).
@@ -152,6 +163,8 @@ class MonkeyMuxSessionWindowState {
   const MonkeyMuxSessionWindowState({
     required this.hostId,
     required this.sessionName,
+    this.connectionId,
+    this.serverId,
     this.liveWindowIds,
     this.closedWindowIds = const <String>{},
     this.closedBridgeIds = const <String>{},
@@ -163,6 +176,12 @@ class MonkeyMuxSessionWindowState {
 
   /// The MonkeyMux session name.
   final String sessionName;
+
+  /// Local source connection, absent for notification-only updates.
+  final int? connectionId;
+
+  /// Daemon that reported the change, if known to the source connection.
+  final String? serverId;
 
   /// When non-null, the complete authoritative set of open window ids in this
   /// session. Any notification for another window of this session is stale.
@@ -212,6 +231,7 @@ class MonkeyMuxPushControlResult {
     this.unsupported = false,
     this.result,
     this.events,
+    this.testTarget,
   });
 
   /// Whether the helper accepted the operation.
@@ -226,6 +246,9 @@ class MonkeyMuxPushControlResult {
   /// On `push_registered`, the event categories the helper will send. Null
   /// from a helper that ignores them (before 0.1.233) and sends everything.
   final List<String>? events;
+
+  /// Digest of the exact registration checked, absent on legacy helpers.
+  final String? testTarget;
 }
 
 /// Version metadata for an already-running MonkeyMux server.
@@ -279,6 +302,9 @@ class MonkeyMuxServerStatus {
   /// visibility reports (DEC private mode 2033).
   bool get supportsClientVisibility =>
       capabilities.contains('client-visibility');
+
+  /// Whether chat views and push attendance are independent of the terminal.
+  bool get supportsChatViews => capabilities.contains('view-acp-window');
 
   /// Whether native chats can attach over the workspace control connection.
   bool get supportsAcpStreams =>
@@ -432,6 +458,8 @@ String buildMonkeyMuxAttachCommand({
   MonkeyMuxServerUpdatePolicy? serverUpdatePolicy,
   bool startInYoloMode = false,
   bool? orchestratorMcp,
+  bool orchestratorUnverified = false,
+  String? helperVersion,
   bool clipViewport = false,
   bool existingOnly = false,
   MonkeyMuxRecoveryChoice? recovery,
@@ -467,7 +495,7 @@ String buildMonkeyMuxAttachCommand({
     if (startInYoloMode) '--restore-yolo',
     if (orchestratorMcp != null) ...[
       '--orchestrator-mcp',
-      if (orchestratorMcp) 'on' else 'off',
+      _orchestratorMode(orchestratorMcp, orchestratorUnverified, helperVersion),
     ],
     if (themeHint != null && themeHint.isNotEmpty) ...[
       '--theme-hint-base64',
@@ -755,6 +783,13 @@ class MonkeyMuxService
     return _startWindowListRequest(session, sessionName, key);
   }
 
+  /// The daemon that supplied the current window list. Window ids can be
+  /// reused when a workspace is recreated under the same name.
+  String? windowServerId(SshSession session, String sessionName) =>
+      _states[_MonkeyMuxWatchKey(session.connectionId, sessionName)]
+          ?.layoutController
+          .activeServerId;
+
   /// Returns the latest server-confirmed window list and its monotonic update
   /// version for [sessionName], or `null` before any confirmed list arrives.
   ({int version, List<TmuxWindow> windows})? confirmedWindowSnapshot(
@@ -895,6 +930,19 @@ class MonkeyMuxService
     return observer.stream;
   }
 
+  /// Observes confirmed program status on the shared control channel without
+  /// requesting process discovery. The channel sends a list when it connects.
+  Stream<TmuxWindowChangeEvent> watchWindowStatusChanges(
+    SshSession session,
+    String sessionName,
+  ) {
+    if (isAppReviewDemoSession(session)) {
+      return watchWindowChanges(session, sessionName);
+    }
+    final key = _MonkeyMuxWatchKey(session.connectionId, sessionName);
+    return _resolveObserver(session, sessionName, key).statusChanges;
+  }
+
   /// Returns the live observer for [key], replacing a disposed one.
   ///
   /// Disposal finishes asynchronously, so a disposed observer keeps its map
@@ -936,6 +984,9 @@ class MonkeyMuxService
               appliedRequestId: appliedRequestId,
             );
             if (!result.accepted) return null;
+            observer.confirmStatusWindows(
+              state.layoutController.confirmedWindows ?? windows,
+            );
             _scheduleAgentMetadataRefresh(
               session,
               sessionName,
@@ -964,6 +1015,9 @@ class MonkeyMuxService
               appliedRequestId: appliedRequestId,
             );
             if (!result.accepted) return null;
+            observer.confirmStatusWindows(
+              state.layoutController.confirmedWindows ?? windows,
+            );
             _scheduleAgentMetadataRefresh(
               session,
               sessionName,
@@ -972,7 +1026,14 @@ class MonkeyMuxService
             );
             return result.changed ? result.displayed : null;
           },
-      onWindowRemoved: (windowId) {
+      onMetadataWatchChanged: () {
+        if (observer.statusOnly) {
+          state.cancelAgentMetadataPeriodicRefresh();
+        } else if (state.windows case final windows?) {
+          _scheduleAgentMetadataRefresh(session, sessionName, key, windows);
+        }
+      },
+      onWindowRemoved: (windowId, serverId) {
         String? bridgeId;
         final cached = state.windows;
         if (cached != null) {
@@ -984,8 +1045,9 @@ class MonkeyMuxService
           }
         }
         _emitWindowClosed(
-          session.hostId,
+          session,
           sessionName,
+          serverId: serverId,
           windowId: windowId,
           bridgeId: bridgeId,
         );
@@ -1056,6 +1118,7 @@ class MonkeyMuxService
             }
             final windows = state.layoutController.confirmedWindows;
             if (windows != null) {
+              observer.updateStatusWindows(windows);
               final panePids = _monkeyMuxAgentPanePids(windows);
               final alreadyProbedSamePanes =
                   !forceAgentMetadataRefresh &&
@@ -1277,6 +1340,41 @@ class MonkeyMuxService
     });
   }
 
+  /// Clears a native window's alert without changing terminal focus. Older
+  /// servers have no independent acknowledgement, so leave their alert alone.
+  Future<void> viewAcpWindow(
+    SshSession session,
+    String sessionName,
+    String bridgeId,
+  ) async {
+    final state =
+        _states[_MonkeyMuxWatchKey(session.connectionId, sessionName)];
+    if (state == null || !(state.serverStatus?.supportsChatViews ?? false)) {
+      return;
+    }
+    final window = state.windows
+        ?.where((w) => w.nativeAcpBridgeId == bridgeId)
+        .firstOrNull;
+    if (window != null &&
+        !window.hasAlert &&
+        window.pendingNotifications.isEmpty) {
+      return;
+    }
+    // Alert acknowledgement is advisory. A slow control connection must
+    // never hold up a chat that already has a live bridge.
+    unawaited(
+      _runControlCommand(session, sessionName, {
+        'type': 'view_acp_window',
+        'bridgeId': bridgeId,
+      }).then<void>(
+        (_) {},
+        onError: (Object _) {
+          // A subsequent alert snapshot or foreground transition can retry.
+        },
+      ),
+    );
+  }
+
   /// Asks the server to replay whichever window is active, as selecting it
   /// would, without naming it.
   ///
@@ -1417,7 +1515,7 @@ class MonkeyMuxService
       _replaceCachedWindows(key, state.windows);
       if (closed != null) {
         _emitWindowClosed(
-          session.hostId,
+          session,
           sessionName,
           windowId: closed.id,
           bridgeId: closed.nativeAcpBridgeId,
@@ -1447,7 +1545,7 @@ class MonkeyMuxService
         ? trimmedWindowId
         : targetWindow?.id;
     final resolvedBridgeId = targetWindow?.nativeAcpBridgeId;
-    await _runControlCommand(session, sessionName, {
+    final response = await _runControlCommand(session, sessionName, {
       'type': 'close_window',
       'clientId': session.monkeyMuxClientId,
       if (trimmedWindowId != null && trimmedWindowId.isNotEmpty)
@@ -1456,8 +1554,9 @@ class MonkeyMuxService
         'windowIndex': windowIndex,
     });
     _emitWindowClosed(
-      session.hostId,
+      session,
       sessionName,
+      serverId: response.serverId,
       windowId: resolvedWindowId,
       bridgeId: resolvedBridgeId,
     );
@@ -1781,16 +1880,19 @@ class MonkeyMuxService
       return;
     }
     final hidden = session.terminalViewHidden;
+    final paused = hidden && session.terminalParsingPaused;
     final latest = state.clientVisibilityLatest;
     if (latest != null &&
         identical(latest.connection, connection) &&
         latest.hidden == hidden &&
+        latest.paused == paused &&
         !state.clientVisibilityLatestFailed) {
       return;
     }
     final send = (
       connection: connection,
       hidden: hidden,
+      paused: paused,
       serial: ++state.clientVisibilitySerial,
     );
     state
@@ -1805,6 +1907,7 @@ class MonkeyMuxService
             'type': 'client_visibility',
             'clientId': session.monkeyMuxClientId,
             if (hidden) 'hidden': true,
+            if (paused) 'parsingPaused': true,
           }, priority: SshExecPriority.low)
           .then<void>(
             (_) {
@@ -2217,6 +2320,7 @@ class MonkeyMuxService
     required String command,
     String? cwd,
     bool? orchestratorMcp,
+    bool unverified = false,
     SshExecPriority priority = SshExecPriority.normal,
   }) async {
     if (isAppReviewDemoSession(session)) {
@@ -2264,7 +2368,8 @@ class MonkeyMuxService
       'provider': provider,
       'command': command,
       if (trimmedCwd != null && trimmedCwd.isNotEmpty) 'cwd': trimmedCwd,
-      'orchestratorMcp': ?orchestratorMcp,
+      'orchestratorMcp': ?(unverified ? false : orchestratorMcp),
+      if (unverified) 'orchestratorMcpUnverified': true,
     }, priority: priority);
     final rawData = response.data?.trim();
     String? bridgeId;
@@ -2404,7 +2509,8 @@ class MonkeyMuxService
   ///
   /// When [replaceBridgeId] is provided, verifies that the active workspace
   /// control channel is attached and advertises `window-restart-v1` before
-  /// requesting in-place replacement.
+  /// requesting in-place replacement. [replacementPolicy] resolves the
+  /// current host setting once the control channel is ready.
   ///
   /// [resumeSessionId] names the session the agent is started to load, so
   /// the server can answer with the bridge that already runs it.
@@ -2416,6 +2522,8 @@ class MonkeyMuxService
     required String command,
     required String cwd,
     bool? orchestratorMcp,
+    bool unverified = false,
+    Future<MonkeyMuxOrchestratorPolicy> Function()? replacementPolicy,
     String? replaceBridgeId,
     String? resumeSessionId,
     SshExecPriority priority = SshExecPriority.normal,
@@ -2450,8 +2558,14 @@ class MonkeyMuxService
       final key = _MonkeyMuxWatchKey(session.connectionId, sessionName);
       final observer = _resolveObserver(session, sessionName, key);
       final status = await observer.ensureConnectionStatus();
+      // A live revoke can be queued during the initial ping. Read the
+      // replacement policy after it and check the same channel is still live.
+      final policy = replacementPolicy == null
+          ? (enabled: orchestratorMcp, unverified: unverified)
+          : await replacementPolicy();
       if (observer.isDisposed ||
           !observer.isControlChannelReady ||
+          !identical(observer._connectionStatus, status) ||
           !identical(_states[key]?.observer, observer) ||
           workspaceName(session) != sessionName) {
         throw const MonkeyMuxAcpBridgeException(
@@ -2471,11 +2585,15 @@ class MonkeyMuxService
       try {
         response = await observer.runCommand({
           'type': 'start_acp_bridge',
+          // This device shows the bridge directly. Leave the shared terminal
+          // selected for the other attached clients.
+          'background': true,
           'providerId': providerId,
           'provider': provider,
           'command': command,
           'cwd': cwd,
-          'orchestratorMcp': ?orchestratorMcp,
+          'orchestratorMcp': ?(policy.unverified ? false : policy.enabled),
+          if (policy.unverified) 'orchestratorMcpUnverified': true,
           'replaceBridgeId': normalizedReplaceBridgeId,
           'resumeSessionId': ?resumeSessionId,
         }, priority: priority);
@@ -2496,11 +2614,15 @@ class MonkeyMuxService
         sessionName,
         {
           'type': 'start_acp_bridge',
+          // This device shows the bridge directly. Leave the shared terminal
+          // selected for the other attached clients.
+          'background': true,
           'providerId': providerId,
           'provider': provider,
           'command': command,
           'cwd': cwd,
-          'orchestratorMcp': ?orchestratorMcp,
+          'orchestratorMcp': ?(unverified ? false : orchestratorMcp),
+          if (unverified) 'orchestratorMcpUnverified': true,
           'resumeSessionId': ?resumeSessionId,
         },
         priority: priority,
@@ -2529,6 +2651,7 @@ class MonkeyMuxService
     SshSession session,
     String sessionName, {
     required bool enabled,
+    bool unverified = false,
     SshExecPriority priority = SshExecPriority.normal,
   }) async {
     if (isAppReviewDemoSession(session)) return false;
@@ -2538,7 +2661,8 @@ class MonkeyMuxService
     try {
       await _runControlCommand(session, sessionName, {
         'type': 'set_orchestrator_mcp',
-        'orchestratorMcp': enabled,
+        'orchestratorMcp': enabled && !unverified,
+        if (unverified) 'orchestratorMcpUnverified': true,
       }, priority: priority);
       return true;
     } on _MonkeyMuxControlCommandException catch (error) {
@@ -2559,6 +2683,7 @@ class MonkeyMuxService
   Future<bool> setHostOrchestratorMcp(
     SshSession session, {
     required bool enabled,
+    bool unverified = false,
     SshExecPriority priority = SshExecPriority.normal,
   }) async {
     if (isAppReviewDemoSession(session)) return false;
@@ -2583,7 +2708,7 @@ class MonkeyMuxService
     }
     final command =
         '${_monkeyMuxQuoteArg(installation.executablePath, windows: installation.isWindows)} '
-        'set-orchestrator-mcp ${enabled ? 'on' : 'off'}';
+        'set-orchestrator-mcp ${_orchestratorMode(enabled, unverified, installation.version)}';
     final exitCode = await session.runQueuedExec(() async {
       final channel = await openSshExec(
         session.execute(command),
@@ -2775,7 +2900,7 @@ class MonkeyMuxService
   }
 
   /// Sends a push notification control operation (`push_register`,
-  /// `push_unregister`, `push_presence` or `push_test`; see
+  /// `push_unregister`, `push_presence` or `push_test_targeted`; see
   /// docs/push-notifications.md).
   Future<MonkeyMuxPushControlResult> runPushControl(
     SshSession session,
@@ -2786,12 +2911,39 @@ class MonkeyMuxService
     if (isAppReviewDemoSession(session)) {
       return const MonkeyMuxPushControlResult(ok: false, unsupported: true);
     }
+    // Older servers assign every foreground report to their active terminal.
+    // An idle report lets that terminal's pushes through. The app still
+    // suppresses a foreground push for the exact chat it shows.
+    var payload = command;
+    if (command case {
+      'type': 'push_presence',
+      'push': final Map<String, Object?> report,
+    }) {
+      final status =
+          _states[_MonkeyMuxWatchKey(session.connectionId, sessionName)]
+              ?.serverStatus;
+      if (!(status?.supportsChatViews ?? false)) {
+        if (report['foreground'] == true && report['bridgeId'] != null) {
+          payload = {
+            ...command,
+            'push': {'deviceId': report['deviceId'], 'foreground': false},
+          };
+        } else if (report['local'] == true && session.terminalParsingPaused) {
+          // A legacy server does not forward the covered terminal's alerts
+          // to the bar. Keep coverage for any live bridges only.
+          payload = {
+            ...command,
+            'push': {...report, 'alerts': false, 'notices': false},
+          };
+        }
+      }
+    }
     final _MonkeyMuxControlResponse response;
     try {
       response = await _runControlCommand(
         session,
         sessionName,
-        command,
+        payload,
         priority: priority,
       );
     } on _MonkeyMuxControlCommandException catch (error) {
@@ -2814,6 +2966,15 @@ class MonkeyMuxService
       ok: true,
       result: response.pushResult,
       events: response.pushEvents,
+      testTarget: switch ((command['type'], response.type, response.status)) {
+        ('push_register', 'push_registered', 'ok') ||
+        (
+          'push_test_targeted',
+          'push_test_result',
+          'ok',
+        ) => response.pushTestTarget,
+        _ => null,
+      },
     );
   }
 
@@ -3190,6 +3351,7 @@ class MonkeyMuxService
     bool bypassFreshTtl = false,
   }) {
     final observer = _states[key]?.observer;
+    if (observer?.statusOnly ?? false) return;
     final panePids = _monkeyMuxAgentPanePids(windows);
     // The probe is a POSIX shell script; a Windows helper runs `run_command`
     // through cmd or PowerShell, where it can only fail.
@@ -3326,6 +3488,7 @@ class MonkeyMuxService
       }
       final windows = state.windows;
       if (state.observer == null ||
+          state.observer!.statusOnly ||
           windows == null ||
           _monkeyMuxAgentPanePids(windows).isEmpty) {
         state.agentMetadataPeriodicContext = null;
@@ -3426,6 +3589,8 @@ class MonkeyMuxService
         MonkeyMuxSessionWindowState(
           hostId: hostId,
           sessionName: key.sessionName,
+          connectionId: key.connectionId,
+          serverId: state.layoutController.activeServerId,
           liveWindowIds: liveIds,
           closedWindowIds: closedIds,
           closedBridgeIds: closedBridges,
@@ -3436,8 +3601,9 @@ class MonkeyMuxService
   }
 
   static void _emitWindowClosed(
-    int hostId,
+    SshSession session,
     String sessionName, {
+    String? serverId,
     String? windowId,
     String? bridgeId,
   }) {
@@ -3448,8 +3614,10 @@ class MonkeyMuxService
     if ((!hasWindow && !hasBridge) || _sessionWindowStates.isClosed) return;
     _sessionWindowStates.add(
       MonkeyMuxSessionWindowState(
-        hostId: hostId,
+        hostId: session.hostId,
         sessionName: sessionName,
+        connectionId: session.connectionId,
+        serverId: serverId,
         closedWindowIds: hasWindow ? {trimmedWindow} : const <String>{},
         closedBridgeIds: hasBridge ? {trimmedBridge} : const <String>{},
       ),
@@ -3485,7 +3653,8 @@ class _MonkeyMuxSessionState {
 
   /// The latest client_visibility send, whether it is still in flight or
   /// acknowledged, and whether it failed (leaving the server's state unknown).
-  ({Object connection, bool hidden, int serial})? clientVisibilityLatest;
+  ({Object connection, bool hidden, bool paused, int serial})?
+  clientVisibilityLatest;
   bool clientVisibilityLatestFailed = false;
   int clientVisibilitySerial = 0;
 
@@ -3648,6 +3817,30 @@ class _MonkeyMuxSessionState {
   return (windows: changed ? enriched : windows, changed: changed);
 }
 
+/// The installed helper could not dial the named workspace.
+class MonkeyMuxSessionMissingException extends MonkeyMuxInstallException {
+  /// No remote text is included in this error.
+  const MonkeyMuxSessionMissingException()
+    : super('MonkeyMux session is not running.');
+}
+
+// The helper exits before its JSON handshake when no workspace is listening.
+// Drain all stderr, keeping only a bounded prefix for this one diagnostic.
+// A bare EOF or an SSH failure is inconclusive and must remain retryable.
+Future<bool> _reportsMissingWorkspace(SSHSession exec) async {
+  try {
+    final prefix = <int>[];
+    await for (final chunk in exec.stderr) {
+      prefix.addAll(chunk.take(1024 - prefix.length));
+    }
+    final message = utf8.decode(prefix, allowMalformed: true).trim();
+    return message.startsWith('monkeymux: monkeymux session "') &&
+        message.endsWith('" is not running; attach before opening control');
+  } on Object {
+    return false;
+  }
+}
+
 Future<_MonkeyMuxControlResponse> _runOneShotControlCommand(
   SshSession session,
   String command,
@@ -3667,7 +3860,10 @@ Future<_MonkeyMuxControlResponse> _runOneShotControlCommand(
         .transform(const LineSplitter()),
   );
   try {
-    execSession.stderr.drain<void>().ignore();
+    final missingWorkspace = request['type'] == 'list_windows'
+        ? _reportsMissingWorkspace(execSession)
+        : null;
+    if (missingWorkspace == null) execSession.stderr.drain<void>().ignore();
     final requestId = request['id'] as String?;
     String? helloServerId;
     String? helloVersion;
@@ -3708,6 +3904,11 @@ Future<_MonkeyMuxControlResponse> _runOneShotControlCommand(
           version: response.version ?? helloVersion,
           connectionEpoch: connectionEpoch,
         );
+      }
+      if (helloServerId == null &&
+          missingWorkspace != null &&
+          await missingWorkspace) {
+        throw const MonkeyMuxSessionMissingException();
       }
       throw const MonkeyMuxInstallException(
         'MonkeyMux control command closed without a response.',
@@ -3766,7 +3967,8 @@ Duration _oneShotResponseTimeout(Map<String, Object?> request) {
     return _oneShotRunCommandResponseTimeout;
   }
   return _asyncControlCommands.contains(request['type']) ||
-          request['type'] == 'push_test'
+          request['type'] == 'push_test' ||
+          request['type'] == 'push_test_targeted'
       ? _oneShotRunCommandResponseTimeout
       : _oneShotControlResponseTimeout;
 }
@@ -3971,6 +4173,7 @@ class _MonkeyMuxWindowChangeObserver {
     required this.onWindowList,
     required this.onSolicitedWindowList,
     required this.onWindowRemoved,
+    required this.onMetadataWatchChanged,
     required this.onServerStatus,
     required this.onWindowSnapshot,
     required this.onDispose,
@@ -3979,18 +4182,65 @@ class _MonkeyMuxWindowChangeObserver {
   }) : _controller = StreamController<TmuxWindowChangeEvent>.broadcast() {
     _controller
       ..onListen = () {
-        _disposeWhenAcpStreamsEnd = false;
-        unawaited(_ensureStarted());
+        _startWatching();
+        if (_statusListeners.isNotEmpty) onMetadataWatchChanged();
       }
       ..onCancel = () {
-        // Native chats keep using the channel after the window list's last
-        // listener leaves; the last of them to close disposes it.
-        if (_acpStreams.isEmpty) {
-          unawaited(dispose());
-        } else {
-          _disposeWhenAcpStreamsEnd = true;
-        }
+        if (statusOnly) onMetadataWatchChanged();
+        _stopWatchingIfIdle();
       };
+  }
+
+  // Status-only clients share the control channel but never trigger SSH
+  // metadata probes. An old observer's cache is not evidence of a live block.
+  final _statusListeners = <MultiStreamController<TmuxWindowChangeEvent>>{};
+  List<TmuxWindow>? _statusWindows;
+  bool get statusOnly =>
+      _statusListeners.isNotEmpty && !_controller.hasListener;
+  bool get _hasListeners =>
+      _controller.hasListener || _statusListeners.isNotEmpty;
+
+  Stream<TmuxWindowChangeEvent> get statusChanges => Stream.multi((listener) {
+    if (_disposed) {
+      listener.close();
+      return;
+    }
+    _statusListeners.add(listener);
+    listener.onCancel = () {
+      _statusListeners.remove(listener);
+      _stopWatchingIfIdle();
+    };
+    if (_statusWindows case final windows?) {
+      listener.add(TmuxWindowListEvent(windows));
+    }
+    _startWatching();
+  });
+
+  void _startWatching() {
+    _disposeWhenAcpStreamsEnd = false;
+    unawaited(_ensureStarted());
+  }
+
+  void _stopWatchingIfIdle() {
+    if (_hasListeners || _disposed) return;
+    // Native chats still using the channel release it when the last closes.
+    if (_acpStreams.isEmpty) {
+      unawaited(dispose());
+    } else {
+      _disposeWhenAcpStreamsEnd = true;
+    }
+  }
+
+  void confirmStatusWindows(List<TmuxWindow>? windows) {
+    _statusWindows = windows;
+    for (final listener in _statusListeners) {
+      listener.add(TmuxWindowListEvent(windows ?? const []));
+    }
+  }
+
+  void updateStatusWindows(List<TmuxWindow> windows) {
+    // A single snapshot cannot vouch for windows left from an earlier channel.
+    if (_statusWindows != null) confirmStatusWindows(windows);
   }
 
   final SshSession session;
@@ -4015,7 +4265,8 @@ class _MonkeyMuxWindowChangeObserver {
     String? appliedRequestId,
   })
   onSolicitedWindowList;
-  final ValueChanged<String> onWindowRemoved;
+  final void Function(String windowId, String? serverId) onWindowRemoved;
+  final VoidCallback onMetadataWatchChanged;
   final void Function(MonkeyMuxServerStatus status, {int? connectionEpoch})
   onServerStatus;
   final ({
@@ -4114,7 +4365,7 @@ class _MonkeyMuxWindowChangeObserver {
     afterCleanup();
     if (_disposed) return;
     _reconnectAttempts = 0;
-    if (_controller.hasListener) {
+    if (_hasListeners) {
       await _ensureStarted();
     }
   }
@@ -4325,7 +4576,7 @@ class _MonkeyMuxWindowChangeObserver {
         // observer created just to run commands.
         if (_acpStreams.isEmpty &&
             _disposeWhenAcpStreamsEnd &&
-            !_controller.hasListener &&
+            !_hasListeners &&
             _pendingCommands.isEmpty &&
             _normalCommandQueue.isEmpty &&
             _lowCommandQueue.isEmpty) {
@@ -4560,7 +4811,19 @@ class _MonkeyMuxWindowChangeObserver {
       case 'window_removed':
         final removedId = response.window?.id?.trim();
         if (removedId != null && removedId.isNotEmpty) {
-          onWindowRemoved(removedId);
+          onWindowRemoved(
+            removedId,
+            response.serverId ?? _connectionStatus?.serverId,
+          );
+          // A delayed removal's companion list can be rejected as older
+          // than the confirmed layout. Never discard unrelated windows.
+          final windows = _statusWindows;
+          if (windows != null && windows.any((w) => w.id == removedId)) {
+            confirmStatusWindows([
+              for (final w in windows)
+                if (w.id != removedId) w,
+            ]);
+          }
         }
         if (!_controller.isClosed) {
           _controller.add(const TmuxWindowReloadEvent());
@@ -4617,6 +4880,7 @@ class _MonkeyMuxWindowChangeObserver {
 
   Future<void> _cleanup() async {
     _unansweredWindowOps.clear();
+    confirmStatusWindows(null);
     _endAcpStreams();
     _connectionStatus = null;
     _connectionEpoch = null;
@@ -4657,7 +4921,7 @@ class _MonkeyMuxWindowChangeObserver {
     if (_disposed ||
         _isSessionClientClosed ||
         _controller.isClosed ||
-        !_controller.hasListener ||
+        !_hasListeners ||
         _controlSession != null ||
         _startFuture != null ||
         _reconnectTimer != null) {
@@ -4670,7 +4934,7 @@ class _MonkeyMuxWindowChangeObserver {
       if (_disposed ||
           _isSessionClientClosed ||
           _controller.isClosed ||
-          !_controller.hasListener) {
+          !_hasListeners) {
         return;
       }
       unawaited(_ensureStarted());
@@ -4697,6 +4961,10 @@ class _MonkeyMuxWindowChangeObserver {
       StackTrace.current,
     );
     await _cleanup();
+    for (final listener in _statusListeners.toList()) {
+      unawaited(listener.close());
+    }
+    _statusListeners.clear();
     if (!_controller.isClosed) {
       await _controller.close();
     }
@@ -4799,6 +5067,7 @@ class _MonkeyMuxControlResponse {
     this.imagesAcknowledged = false,
     this.focusChanged = false,
     this.pushResult,
+    this.pushTestTarget,
     this.pushEvents,
     this.stream,
     this.bytes,
@@ -4855,6 +5124,11 @@ class _MonkeyMuxControlResponse {
           {'result': final String result} => result,
           _ => null,
         },
+        pushTestTarget: switch (json['push']) {
+          {'testTarget': final String digest} when digest.length == 32 =>
+            digest,
+          _ => null,
+        },
         pushEvents: switch (json['push']) {
           {'events': final List<Object?> events} =>
             events.whereType<String>().toList(growable: false),
@@ -4902,6 +5176,7 @@ class _MonkeyMuxControlResponse {
   final bool imagesAcknowledged;
   final bool focusChanged;
   final String? pushResult;
+  final String? pushTestTarget;
   final List<String>? pushEvents;
   final String? stream;
   final int? bytes;
@@ -4940,6 +5215,7 @@ class _MonkeyMuxControlResponse {
     imagesAcknowledged: imagesAcknowledged,
     focusChanged: focusChanged,
     pushResult: pushResult,
+    pushTestTarget: pushTestTarget,
     pushEvents: pushEvents,
     stream: stream,
     bytes: bytes,
@@ -5033,6 +5309,13 @@ TmuxWindow? _windowFromJson(Object? value) {
         ? value['agentResumable']! as bool
         : null,
     nativeAcpBridgeId: trimmedOrNull(value['nativeAcpBridgeId'] as String?),
+    nativeAcpPreviousBridgeIds: switch (value['nativeAcpPreviousBridgeIds']) {
+      final List<Object?> ids => [
+        for (final id in ids)
+          if (id is String && isValidMonkeyMuxAcpBridgeId(id)) id,
+      ],
+      _ => const [],
+    },
     nativeAcpProviderId: trimmedOrNull(value['nativeAcpProviderId'] as String?),
     nativeAcpSessionId: trimmedOrNull(value['nativeAcpSessionId'] as String?),
     terminalReportsMouseWheel: terminalReportsMouseWheel,

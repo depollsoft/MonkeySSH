@@ -391,6 +391,83 @@ func TestPushAttendanceSkipsTheWatchingDeviceOnly(t *testing.T) {
 	}
 }
 
+func TestPushAttendanceFollowsEachDevicesChat(t *testing.T) {
+	h := newPushTestHarness(t)
+	phone, tablet := newPushTestDevice(t, 1), newPushTestDevice(t, 2)
+	a := pushNativeChat{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", acpPushSessionIDRef("one")}
+	b := pushNativeChat{"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", acpPushSessionIDRef("two")}
+	view := func(d pushTestDevice, chat pushNativeChat) {
+		h.control(t, controlMessage{Type: "push_presence", ClientID: d.id, Push: &pushControlRequest{
+			DeviceID: d.id, Foreground: true, pushNativeChat: chat,
+		}})
+	}
+	for _, d := range []pushTestDevice{phone, tablet} {
+		h.register(t, d)
+		registerTestAttachClient(t, h.server, &recordingConn{}, d.id, 80, 24)
+	}
+	view(phone, a)
+	view(tablet, b)
+	check := func(windowID string, chat pushNativeChat, want ...pushTestDevice) {
+		t.Helper()
+		before := len(h.endpoint.received())
+		h.server.raisePush(windowID, pushKindFinished, chat, 0)
+		h.notifier.inflight.Wait()
+		got := h.endpoint.received()[before:]
+		if len(got) != len(want) {
+			t.Fatalf("window %s reached %d devices, want %d", windowID, len(got), len(want))
+		}
+		if len(want) == 1 && got[0].Ticket != want[0].record.Ticket {
+			t.Fatalf("window %s reached the wrong device", windowID)
+		}
+	}
+	check("@2", a, tablet)
+	check("@3", b, phone)
+	check("@1", pushNativeChat{}, phone, tablet)
+	h.clock.Advance(pushCoalesceWindow)
+	view(tablet, a)
+	check("@2", a)
+	view(tablet, pushNativeChat{})
+	h.server.mu.Lock()
+	h.server.activeID = "@4"
+	h.server.mu.Unlock()
+	check("@4", pushNativeChat{}, phone)
+	h.presence(t, phone, phone.id, false)
+	check("@2", a, tablet)
+	h.clock.Advance(pushViewGrace + time.Second)
+	check("@2", a, phone, tablet)
+}
+
+func TestPushGraceOnlyFollowsTheChatLastShown(t *testing.T) {
+	h := newPushTestHarness(t)
+	client := "phone"
+	view := pushServerView{activeID: "@1", attached: map[string]bool{client: true}}
+	a := pushNativeChat{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", acpPushSessionIDRef("one")}
+	b := pushNativeChat{a.BridgeID, acpPushSessionIDRef("two")}
+	report := func(chat pushNativeChat, foreground bool) {
+		h.notifier.recordPresence(client, client, &pushControlRequest{Foreground: foreground, pushNativeChat: chat}, view)
+		h.clock.Advance(time.Second)
+	}
+	report(pushNativeChat{}, true)
+	report(a, true)
+	report(b, true)
+	report(pushNativeChat{}, false)
+	h.notifier.mu.Lock()
+	defer h.notifier.mu.Unlock()
+	for _, tc := range []struct {
+		window string
+		chat   pushNativeChat
+		want   bool
+	}{
+		{"@1", pushNativeChat{}, false},
+		{"@2", a, false},
+		{"@2", b, true},
+	} {
+		if got := h.notifier.attendingLocked(client, tc.window, tc.chat, view, h.clock.Now()); got != tc.want {
+			t.Errorf("attendance for %s = %v, want %v", tc.window, got, tc.want)
+		}
+	}
+}
+
 func TestPushAttendanceGraceAndPresenceExpiry(t *testing.T) {
 	h := newPushTestHarness(t)
 	phone := newPushTestDevice(t, 1)
@@ -563,6 +640,72 @@ func TestPushRetriesServerErrorsTwice(t *testing.T) {
 	}
 	if ids := h.registeredIDs(t); len(ids) != 1 {
 		t.Fatal("a server error dropped the registration")
+	}
+}
+
+func TestPushTestUsesOnlyTheRequestedHostAndTicket(t *testing.T) {
+	h := newPushTestHarness(t)
+	phone := newPushTestDevice(t, 1)
+	registered := h.control(t, pushTestRegisterRequest(phone))
+	target := pushTestTarget("work", phone.id, phone.record.HostRef, pushTicketHash(phone.record.Ticket))
+	if target != "16eb81459f6652d118873a16034f23fb" || registered.Push == nil || registered.Push.TestTarget != target {
+		t.Fatal("registration did not acknowledge its test target")
+	}
+	alias := phone
+	alias.record.HostRef = "another"
+	h.clock.Advance(time.Second)
+	h.register(t, alias)
+
+	send := func(ref, hash string) string {
+		result := h.control(t, controlMessage{Type: "push_test_targeted", Push: &pushControlRequest{
+			DeviceID: phone.id, HostRef: ref, TicketHash: hash,
+		}})
+		if result.Push == nil {
+			t.Fatal("missing test response")
+		}
+		if ref == phone.record.HostRef && hash != "" && result.Push.TestTarget != target {
+			t.Fatal("test did not acknowledge the checked target")
+		}
+		if (ref == "" || hash == "") && result.Push.TestTarget != "" {
+			t.Fatal("acknowledged a partial selector")
+		}
+		return result.Push.Result
+	}
+	hash := pushTicketHash(phone.record.Ticket)
+	if send("missing", hash) != pushResultNotRegistered || send(phone.record.HostRef, "") != pushResultNotRegistered ||
+		send("", hash) != pushResultNotRegistered || send("", "") != pushResultNotRegistered {
+		t.Fatal("partial or unmatched selector sent a test")
+	}
+	if send(phone.record.HostRef, hash) != pushResultSent {
+		t.Fatal("the selected host could not send a test")
+	}
+	var event struct {
+		HostRef string `json:"hostRef"`
+	}
+	body := openPushPayloadForTest(t, phone.private, h.endpoint.received()[0].Payload)
+	if json.Unmarshal(body, &event) != nil || event.HostRef != phone.record.HostRef {
+		t.Fatal("a newer alias captured the selected host's test")
+	}
+	legacy := h.control(t, controlMessage{Type: "push_test", Push: &pushControlRequest{DeviceID: phone.id}})
+	if legacy.Push.Result != pushResultSent || legacy.Push.TestTarget != "" {
+		t.Fatal("legacy device-only test failed")
+	}
+	body = openPushPayloadForTest(t, phone.private, h.endpoint.received()[1].Payload)
+	if json.Unmarshal(body, &event) != nil || event.HostRef != alias.record.HostRef {
+		t.Fatal("legacy test did not select the newest registration")
+	}
+	// A disabled alias is removed. A stale test for that alias must not
+	// fall through to the remaining registration for the same device.
+	if err := h.notifier.unregister(phone.id, alias.record.HostRef); err != nil {
+		t.Fatal(err)
+	}
+	if send(alias.record.HostRef, hash) != pushResultNotRegistered || len(h.endpoint.received()) != 2 {
+		t.Fatal("disabled alias posted through the remaining host")
+	}
+	phone.record.Ticket = "v1.k1.replacement"
+	h.register(t, phone)
+	if send(phone.record.HostRef, hash) != pushResultNotRegistered || len(h.endpoint.received()) != 2 {
+		t.Fatal("a stale request posted with a replacement ticket")
 	}
 }
 

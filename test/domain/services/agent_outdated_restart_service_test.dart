@@ -1881,6 +1881,7 @@ void main() {
 
       final restartFuture = manager.restartSession(key);
       await probeStarted.future;
+      expect(manager.isReplacingBridge(key), isTrue);
 
       // Another device takes over the bridge while preflight is awaited.
       bridge.transportStates.add(

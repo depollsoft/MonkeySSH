@@ -48,6 +48,7 @@ import 'package:monkeyssh/domain/services/acp_handoff_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/agent_management_service.dart';
 import 'package:monkeyssh/domain/services/git_working_tree_service.dart';
+import 'package:monkeyssh/domain/services/hidden_agent_tools.dart';
 import 'package:monkeyssh/domain/services/host_agent_features_service.dart';
 import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
@@ -58,6 +59,7 @@ import 'package:monkeyssh/presentation/controllers/acp_open_chats.dart';
 import 'package:monkeyssh/presentation/controllers/acp_unread_tracker.dart';
 import 'package:monkeyssh/presentation/controllers/system_keyboard_visibility_controller.dart';
 import 'package:monkeyssh/presentation/models/acp_ongoing_activity.dart';
+import 'package:monkeyssh/presentation/models/acp_request_focus.dart';
 import 'package:monkeyssh/presentation/models/acp_timeline_mapper.dart';
 import 'package:monkeyssh/presentation/screens/agent_chat_screen.dart';
 import 'package:monkeyssh/presentation/widgets/acp_agent_work_sheet.dart';
@@ -225,6 +227,7 @@ Widget _wrap(
   AcpChatPreviewChanged? onPreviewChanged,
   AcpChatNativePreviewChanged? onNativePreviewChanged,
   AcpChatScrollState? initialScrollState,
+  AcpRequestFocus? initialRequest,
   AcpChatScrollChanged? onScrollChanged,
   ValueChanged<AcpSessionKey>? onSessionChanged,
   void Function(AcpSessionKey from, AcpSessionKey to)? onSessionRekeyed,
@@ -273,6 +276,7 @@ Widget _wrap(
     onPreviewChanged: onPreviewChanged,
     onNativePreviewChanged: onNativePreviewChanged,
     initialScrollState: initialScrollState,
+    initialRequest: initialRequest,
     onScrollChanged: onScrollChanged,
     onSessionChanged: onSessionChanged,
     onSessionRekeyed: onSessionRekeyed,
@@ -445,15 +449,21 @@ class _HandoffManager extends FakeAcpSessionManager {
 /// Overrides that turn agent handoff on for a host with [agents].
 List<Override> _handoffOverrides(
   FakeAcpSessionManager manager,
-  List<AcpHandoffAgent> agents,
-) => [
+  List<AcpHandoffAgent> agents, {
+  SettingsService? settings,
+}) => [
+  settingsServiceProvider.overrideWithValue(
+    settings ?? MemorySettingsService(),
+  ),
   hostAgentFeaturesProvider.overrideWith(
     (_, _) => Stream.value(const HostAgentFeatures(agentHandoff: true)),
   ),
-  acpHandoffServiceProvider.overrideWithValue(
-    AcpHandoffService(
+  acpHandoffServiceProvider.overrideWith(
+    (ref) => AcpHandoffService(
       manager: manager,
       agents: _FixedHandoffAgents(agents),
+      hiddenToolsForHost: (hostId) =>
+          ref.read(hiddenAgentToolsProvider(hostId).future),
       isEnabledForHost: (_) => true,
     ),
   ),
@@ -468,13 +478,13 @@ const _handoffAgents = [
   ),
   AcpHandoffAgent(
     id: 'codex',
-    providerId: 'builtin:codex',
+    providerId: AcpBuiltinProviderIds.codex,
     label: 'Codex',
     command: 'codex-acp',
   ),
   AcpHandoffAgent.unavailable(
     id: 'pi',
-    providerId: 'builtin:pi',
+    providerId: AcpBuiltinProviderIds.pi,
     label: 'Pi',
     problem: 'Not set up.',
   ),
@@ -2625,6 +2635,8 @@ void main() {
 
   testWidgets('a chat hands its conversation to another agent from the model '
       'menu while agent handoff is on', (tester) async {
+    final database = AppDatabase.forTesting(NativeDatabase.memory());
+    addTearDown(database.close);
     final key = fakeAcpKey();
     final manager = _HandoffManager(
       sessions: [
@@ -2670,12 +2682,30 @@ void main() {
         routeKey: key,
         embedded: true,
         onSessionChanged: opened.add,
-        overrides: _handoffOverrides(manager, _handoffAgents),
+        overrides: _handoffOverrides(
+          manager,
+          _handoffAgents,
+          settings: SettingsService(database),
+        ),
       ),
     );
     await tester.pumpAndSettle();
     await _openComposer(tester);
 
+    final visibility = ProviderScope.containerOf(
+      tester.element(find.byType(AgentChatScreen)),
+    ).read(hiddenAgentToolsProvider(key.hostId).notifier);
+    await visibility.setHidden(AgentLaunchTool.codex, hidden: true);
+    await tester.pumpAndSettle();
+    await tester.tap(findTooltip('Change model'));
+    await tester.pumpAndSettle();
+    expect(find.text('Hand off to'), findsNothing);
+    expect(find.text('Codex'), findsNothing);
+    await tester.tapAt(const Offset(5, 5));
+    await tester.pumpAndSettle();
+
+    await visibility.setHidden(AgentLaunchTool.codex, hidden: false);
+    await tester.pumpAndSettle();
     await tester.tap(findTooltip('Change model'));
     await tester.pumpAndSettle();
     // The agents that can take over, below this agent's own models. The
@@ -3751,6 +3781,52 @@ void main() {
     verify(() => sftp.open(path)).called(1);
   });
 
+  testWidgets('session rail filters hidden history and keeps open chats', (
+    tester,
+  ) async {
+    final now = DateTime(2026);
+    final manager = FakeAcpSessionManager(
+      sessions: [fakeAcpSession(title: 'Active conversation')],
+      recents: [
+        for (final provider in [
+          AcpBuiltinProviderIds.copilotCli,
+          AcpBuiltinProviderIds.codex,
+        ])
+          AcpRecentSessionRef(
+            hostId: 1,
+            providerId: provider,
+            bridgeId: 'old-bridge',
+            acpSessionId: 'old-session',
+            title: 'Recent $provider',
+            createdAt: now,
+            lastActivityAt: now,
+          ),
+      ],
+    );
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.binding.setSurfaceSize(const Size(1100, 800));
+    await tester.pumpWidget(
+      _wrap(
+        manager,
+        size: const Size(1100, 800),
+        overrides: [
+          settingsServiceProvider.overrideWithValue(
+            MemorySettingsService({
+              SettingKeys.hiddenAgentTools: '{"1":["copilotCli"]}',
+            }),
+          ),
+        ],
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Active conversation'), findsWidgets);
+    expect(
+      find.text('Recent ${AcpBuiltinProviderIds.copilotCli}'),
+      findsNothing,
+    );
+    expect(find.text('Recent ${AcpBuiltinProviderIds.codex}'), findsOneWidget);
+  });
+
   testWidgets('renders a persistent session rail on wide layouts', (
     tester,
   ) async {
@@ -4595,6 +4671,46 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(seconds: 1));
   });
+
+  for (final replaced in [false, true]) {
+    testWidgets('inbox reveals the exact pending card unless replaced '
+        '(replaced: $replaced)', (tester) async {
+      AcpPendingWrite write(int i, DateTime at) => AcpPendingWrite(
+        requestKey: 'w-$i',
+        sessionId: 'session-1',
+        path: '/repo/file-$i',
+        contentByteLength: 42,
+        requestedAt: at,
+      );
+      final writes = [for (var i = 0; i < 6; i++) write(i, DateTime(2026))];
+      final manager = FakeAcpSessionManager(
+        sessions: [fakeAcpSession(pendingWrites: writes)],
+      );
+      addTearDown(manager.dispose);
+      final chat = _wrap(
+        manager,
+        embedded: true,
+        initialRequest: AcpRequestFocus.write(
+          replaced ? write(5, DateTime(2025)) : writes.last,
+        ),
+      );
+      await tester.pumpWidget(TickerMode(enabled: false, child: chat));
+      await tester.pump();
+      await tester.pumpWidget(TickerMode(enabled: true, child: chat));
+      await tester.pumpAndSettle();
+      final target = find.text('Write to file-5');
+      final panel = find
+          .ancestor(
+            of: find.byType(AcpPermissionSurface),
+            matching: find.byType(SingleChildScrollView),
+          )
+          .first;
+      expect(
+        tester.getRect(panel).contains(tester.getCenter(target)),
+        !replaced,
+      );
+    });
+  }
 
   for (final embedded in [false, true]) {
     testWidgets(
@@ -7513,8 +7629,15 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.text('Hidden tool output 24'), findsNothing);
 
-        // The exposed transcript next to the arrow is still interactive.
+        // Both scroll controls share the gutter beside the reading column.
         final jump = tester.getRect(findTooltip('Jump to latest'));
+        final navigation = tester.getRect(
+          find.byKey(const ValueKey('acp-user-prompt-navigation')),
+        );
+        expect(jump.left, greaterThan(composerSurface.right));
+        expect(jump.center.dx, closeTo(navigation.center.dx, .01));
+
+        // The exposed transcript next to the arrow is still interactive.
         position.jumpTo(
           position.pixels + tester.getCenter(hiddenTool).dy - jump.center.dy,
         );

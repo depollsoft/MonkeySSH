@@ -30,8 +30,7 @@ enum AttentionReason {
   /// helper that predates request kinds).
   hostRequest,
 
-  /// A terminal program reported it cannot continue until the user acts,
-  /// without saying what it needs.
+  /// A subagent or terminal program needs the user without a specific request.
   blocked,
 
   /// A terminal window rang the bell or raised a multiplexer alert flag.
@@ -102,6 +101,21 @@ bool bridgeRequestUnanswered(
       permissions + questions > 0;
 }
 
+/// A subagent may announce a block even without a separate decision card.
+bool acpChildNeedsAction(AcpSessionState session) => session.childStates.values
+    .any((child) => child.status == 'requires_action');
+
+/// Session-level work without a decision card, including on a fork that
+/// shares another session's request-scoped question.
+AttentionReason? acpSessionAction(AcpSessionState session) {
+  if (session.status == AcpConnectionStatus.authenticationRequired ||
+      session.pendingAuthentication ||
+      (session.error?.kind.requiresAuthentication ?? false)) {
+    return AttentionReason.signIn;
+  }
+  return acpChildNeedsAction(session) ? AttentionReason.blocked : null;
+}
+
 /// Returns why a tracked native [session] is blocked on the user, if it is.
 ///
 /// Local session state is authoritative while a client is attached. Once
@@ -126,9 +140,11 @@ AttentionReason? acpSessionWaitingReason(
   MonkeyMuxAcpBridgeMetadata? bridge,
   bool attachedHere = false,
 }) {
+  if (session.remoteWriter != null) return null;
   final authFailed = session.error?.kind.requiresAuthentication ?? false;
   switch (session.status) {
-    case AcpConnectionStatus.closed ||
+    case AcpConnectionStatus.reconnecting ||
+        AcpConnectionStatus.closed ||
         AcpConnectionStatus.bridgeExpired ||
         AcpConnectionStatus.providerExited:
       return null;
@@ -141,21 +157,20 @@ AttentionReason? acpSessionWaitingReason(
         AcpConnectionStatus.initializing ||
         AcpConnectionStatus.authenticationRequired ||
         AcpConnectionStatus.ready ||
-        AcpConnectionStatus.reconnecting ||
         AcpConnectionStatus.detached:
       break;
   }
-  final needsSignIn =
-      session.status == AcpConnectionStatus.authenticationRequired ||
-      session.pendingAuthentication ||
-      authFailed;
   if (session.isLive) {
-    if (session.pendingPermissions.isNotEmpty ||
+    if (session.pendingPermissions.any((request) => !request.isInteraction) ||
         session.pendingWrites.isNotEmpty) {
       return AttentionReason.permission;
     }
-    if (session.pendingElicitations.isNotEmpty) return AttentionReason.input;
-    return needsSignIn ? AttentionReason.signIn : null;
+    if (session.pendingPermissions.isNotEmpty ||
+        session.pendingElicitations.isNotEmpty ||
+        session.awaitingElicitations.isNotEmpty) {
+      return AttentionReason.input;
+    }
+    return acpSessionAction(session);
   }
   if (bridge == null || bridge.state != MonkeyMuxAcpProviderState.running) {
     return null;
@@ -168,12 +183,18 @@ AttentionReason? acpSessionWaitingReason(
     final permissions = bridge.pendingPermissionCount;
     if (session.pendingPermissions.isNotEmpty &&
         (permissions == null || permissions > 0)) {
-      return AttentionReason.permission;
+      return session.pendingPermissions.every((p) => p.isInteraction)
+          ? AttentionReason.input
+          : AttentionReason.permission;
     }
     // A file write the client asks the user to approve is a file request to
-    // the host, which counts it but does not type it.
-    if (session.pendingWrites.isNotEmpty) return AttentionReason.permission;
+    // the host, which counts it but does not type it. If every request is
+    // already accounted for, the retained file write has been answered.
     final questions = bridge.pendingInputCount;
+    if (session.pendingWrites.isNotEmpty &&
+        (permissions ?? 0) + (questions ?? 0) < bridge.pendingRequestCount) {
+      return AttentionReason.permission;
+    }
     if (session.pendingElicitations.isNotEmpty &&
         (questions == null || questions > 0)) {
       return AttentionReason.input;
@@ -183,7 +204,9 @@ AttentionReason? acpSessionWaitingReason(
   // that every fork on the bridge shares. An attached client or a request in
   // flight means something else is talking to the agent and may have signed
   // it in, so only an untouched bridge keeps the retained sign-in.
-  if (needsSignIn && bridge.clientCount == 0 && bridge.inFlightTurnCount == 0) {
+  if (acpSessionAction(session) == AttentionReason.signIn &&
+      bridge.clientCount == 0 &&
+      bridge.inFlightTurnCount == 0) {
     return AttentionReason.signIn;
   }
   final bridgeSession = bridge.sessionId;
@@ -224,10 +247,24 @@ DateTime acpSessionWaitingSince(AcpSessionState session) {
     for (final pending in session.pendingPermissions) pending.requestedAt,
     for (final pending in session.pendingWrites) pending.requestedAt,
     for (final pending in session.pendingElicitations) pending.requestedAt,
+    for (final pending in session.awaitingElicitations) pending.acceptedAt,
   ]) {
     if (since == null || requestedAt.isBefore(since)) since = requestedAt;
   }
   return since ?? session.lastActivityAt;
+}
+
+/// Only an explicit block counts as outstanding work in a terminal.
+AttentionReason? terminalProgramWaitingReason(TerminalProgramStatus? status) {
+  if (status == null || status.state != TerminalProgramState.blocked) {
+    return null;
+  }
+  return switch (status.kind) {
+    TerminalProgramBlockedKind.permission => AttentionReason.permission,
+    TerminalProgramBlockedKind.question => AttentionReason.input,
+    TerminalProgramBlockedKind.auth => AttentionReason.signIn,
+    null => AttentionReason.blocked,
+  };
 }
 
 /// Returns the most urgent generic signal a terminal [window] reports.
@@ -243,21 +280,11 @@ AttentionReason? terminalWindowAttentionReason(
   TmuxWindow window, {
   bool lowQuota = false,
 }) {
-  switch (window.reportedStatus) {
-    case TerminalProgramStatus(
-      state: TerminalProgramState.blocked,
-      :final kind,
-    ):
-      return switch (kind) {
-        TerminalProgramBlockedKind.permission => AttentionReason.permission,
-        TerminalProgramBlockedKind.question => AttentionReason.input,
-        TerminalProgramBlockedKind.auth => AttentionReason.signIn,
-        null => AttentionReason.blocked,
-      };
-    case TerminalProgramStatus(state: TerminalProgramState.error):
-      return AttentionReason.progressError;
-    case _:
-      break;
+  final status = window.reportedStatus;
+  final waiting = terminalProgramWaitingReason(status);
+  if (waiting != null) return waiting;
+  if (status?.state == TerminalProgramState.error) {
+    return AttentionReason.progressError;
   }
   if (window.hasAlert) return AttentionReason.alert;
   if (window.pendingNotifications.isNotEmpty) {

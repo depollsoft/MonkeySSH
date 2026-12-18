@@ -58,6 +58,7 @@ class _FakeAcpServer implements AcpTransport {
     this.failNewSession = false,
     this.rejectInitialize = false,
     this.rejectResume = false,
+    this.resumeInvalidParams,
     this.rejectLoadAlreadyLoaded = false,
     this.alreadyLoadedSessionId,
     this.newSessionErrorCode = -32000,
@@ -89,6 +90,7 @@ class _FakeAcpServer implements AcpTransport {
 
   /// `(sessionId, cwd)` of each `session/load` request, in order.
   final List<(String, String)> loadRequests = <(String, String)>[];
+  final resumedIds = <String>[];
 
   /// Session ids closed with `session/close`, in order.
   final List<String> closedSessions = <String>[];
@@ -145,6 +147,9 @@ class _FakeAcpServer implements AcpTransport {
 
   /// When true, `session/resume` rejects reconnect setup.
   final bool rejectResume;
+
+  /// An invalid-params response to session/resume, including v2 history loads.
+  final String? resumeInvalidParams;
 
   /// When true, `session/load` reports that the live session is already loaded.
   final bool rejectLoadAlreadyLoaded;
@@ -339,6 +344,11 @@ class _FakeAcpServer implements AcpTransport {
         }
         final params = (message['params']! as Map).cast<String, Object?>();
         final sessionId = params['sessionId'] as String? ?? '';
+        resumedIds.add(sessionId);
+        if (resumeInvalidParams case final message?) {
+          _replyError(id, -32602, message);
+          break;
+        }
         if (replayTextOnResume != null) {
           pushUpdate(sessionId, {
             'sessionUpdate': 'agent_message_chunk',
@@ -1077,7 +1087,10 @@ void registerDomainServicesAcpSessionManagerTests() {
 
     test('starts a fresh session on restart after sign-in when no messages were sent', () async {
       final key = await startCopilot();
+      final stops = <AcpSessionKey>[];
+      addTearDown(manager.sessionStops.listen(stops.add).cancel);
       final restarted = await manager.restartAfterSignIn(key);
+      expect(stops, isEmpty);
 
       expect(restarted, isA<AcpSessionLaunchStarted>());
       final next = (restarted as AcpSessionLaunchStarted).key;
@@ -3553,6 +3566,9 @@ void registerDomainServicesAcpSessionManagerTests() {
         );
         await _pump();
 
+        // Loading another conversation keeps this bridge, so a close
+        // from another device still applies to the open chat.
+        expect(target.isReplacingBridge(key), isFalse);
         // A turn started now would be cut off by the handoff.
         await expectLater(
           target.prompt(key, const [AcpTextContent('too early')]),
@@ -8250,6 +8266,10 @@ void registerDomainServicesAcpSessionManagerTests() {
           AcpConnectionStatus.connecting,
         );
 
+        gatedConnector.isTransportConnectedByBridge[key.bridgeId] = true;
+        expect(gatedManager.state.byKeyValue(key.value)!.isLive, isTrue);
+        expect(gatedManager.liveSessionLease(key), isNull);
+
         // Transport flaps while session/load is still awaiting its response:
         // reconnecting is published even while history replay is held, and
         // recovery restores connecting rather than prematurely marking ready.
@@ -8291,9 +8311,11 @@ void registerDomainServicesAcpSessionManagerTests() {
           AcpConnectionStatus.connecting,
         );
 
+        expect(gatedManager.liveSessionLease(key), isNull);
         loadGate.complete();
         final outcome = await reconnecting;
         expect(outcome, isA<AcpSessionLaunchStarted>());
+        expect(gatedManager.liveSessionLease(key), isNotNull);
         expect(
           gatedManager.state.byKeyValue(key.value)!.status,
           AcpConnectionStatus.ready,
@@ -8757,6 +8779,184 @@ void registerDomainServicesAcpSessionManagerTests() {
             );
           },
         );
+
+        MonkeyMuxAcpBridgeMetadata busyFork(AcpSessionKey parent) =>
+            MonkeyMuxAcpBridgeMetadata(
+              id: parent.bridgeId,
+              providerId: parent.providerId,
+              provider: 'Copilot CLI',
+              sessionId: 'fork',
+              commandHash: 'hash',
+              state: MonkeyMuxAcpProviderState.running,
+              clientCount: 1,
+              pendingRequestCount: 0,
+              inFlightTurnCount: 1,
+              lastActivity: DateTime(2026),
+              startedAt: DateTime(2026),
+              nextSequence: 1,
+            );
+
+        test('Continue holds queued prompts until verification and parks a cancelled parent', () async {
+          final key = await startCopilot();
+          manager.setAppLocked(locked: true);
+          await manager.detachSession(key, reason: AcpDetachReason.authLock);
+          manager.setAppLocked(locked: false);
+          final checking = Completer<void>();
+          final decision = Completer<bool>();
+          var wanted = true;
+          final pending = manager.reconnectSession(
+            hostId: key.hostId,
+            providerId: key.providerId,
+            bridgeId: key.bridgeId,
+            acpSessionId: key.acpSessionId,
+            cwd: '/repo',
+            knownRemoteBridge: busyFork(key),
+            stillWanted: () => wanted,
+            verifyResume: () {
+              checking.complete();
+              return decision.future;
+            },
+          );
+          await checking.future.timeout(const Duration(seconds: 5));
+          final server = connector.servers[key.bridgeId]!;
+          manager.prompt(key, const [AcpTextContent('queued')]).ignore();
+          await _pump();
+          expect(server.promptSessionIds, isEmpty);
+          wanted = false;
+          decision.complete(true);
+          expect(await pending, isCancelled());
+          expect(
+            manager.state.byKeyValue(key.value)?.detachReason,
+            AcpDetachReason.authLock,
+          );
+          expect(server.promptSessionIds, isEmpty);
+          expect(server.closed, isTrue);
+        });
+
+        test(
+          'Continue parks a queued prompt when cancelled after verification',
+          () async {
+            final key = await startCopilot();
+            manager.setAppLocked(locked: true);
+            await manager.detachSession(key, reason: AcpDetachReason.authLock);
+            manager.setAppLocked(locked: false);
+            late AcpResumeDecision finish;
+            final result = await manager.reconnectSession(
+              hostId: key.hostId,
+              providerId: key.providerId,
+              bridgeId: key.bridgeId,
+              acpSessionId: key.acpSessionId,
+              cwd: '/repo',
+              knownRemoteBridge: busyFork(key),
+              verifyResume: () async => true,
+              onResumeReady: (decision) => finish = decision,
+            );
+            expect(result, isA<AcpSessionLaunchStarted>());
+            final server = connector.servers[key.bridgeId]!;
+            manager.prompt(key, const [AcpTextContent('queued')]).ignore();
+            await _pump();
+            expect(server.promptSessionIds, isEmpty);
+            await finish(committed: false);
+            expect(
+              manager.state.byKeyValue(key.value)?.detachReason,
+              AcpDetachReason.authLock,
+            );
+            expect(server.closed, isTrue);
+            expect(server.promptSessionIds, isEmpty);
+          },
+        );
+
+        test('Continue fails closed when a fork-only provider cannot load the parent', () async {
+          final custom = _FakeConnector(
+            serverFactory: (_, _) =>
+                _FakeAcpServer(supportsLoad: false, supportsResume: false),
+          );
+          final target = buildManagerWith(custom);
+          final key = await start(target);
+          await target.detachSession(
+            key,
+            reason: AcpDetachReason.connectionLost,
+          );
+          final result = await target.reconnectSession(
+            hostId: key.hostId,
+            providerId: key.providerId,
+            bridgeId: key.bridgeId,
+            acpSessionId: key.acpSessionId,
+            cwd: '/repo',
+            knownRemoteBridge: busyFork(key),
+            verifyResume: () async => true,
+          );
+          expect(result, isA<AcpSessionLaunchFailed>());
+          expect(target.state.byKeyValue(key.value)?.isLive, isFalse);
+          final server = custom.servers[key.bridgeId]!;
+          expect(server.closed, isTrue);
+          expect(server.methods, isNot(contains('session/new')));
+          expect(custom.startedBridges, hasLength(1));
+        });
+
+        test('Continue can resume an authLock parent after unlock without selecting its fork', () async {
+          isPro = true;
+          final parent = await startCopilot();
+          final other = await startCopilot();
+          connector.isTransportConnectedByBridge[parent.bridgeId] = true;
+          final originalLease = manager.liveSessionLease(parent);
+          expect(originalLease, isNotNull);
+          manager.setAppLocked(locked: true);
+          expect(manager.liveSessionLease(parent), isNull);
+          await manager.detachSession(parent, reason: AcpDetachReason.authLock);
+          connector.remoteMetadata = [busyFork(parent)];
+          Future<AcpSessionLaunchResult> resume() => manager.reconnectSession(
+            hostId: parent.hostId,
+            providerId: parent.providerId,
+            bridgeId: parent.bridgeId,
+            acpSessionId: parent.acpSessionId,
+            cwd: '/repo',
+            verifyResume: () async => true,
+          );
+          expect(await resume(), isDeferred());
+          manager.setAppLocked(locked: false);
+          expect(
+            await reconnect(manager, parent, background: true),
+            isCancelled(),
+          );
+          expect(
+            await resume(),
+            isA<AcpSessionLaunchStarted>().having((r) => r.key, 'key', parent),
+          );
+          expect(manager.state.selectedKey, other.value);
+          expect(manager.state.byKeyValue(parent.value)?.isLive, isTrue);
+          final attached = manager.liveSessionLease(parent);
+          expect(attached, isNotNull);
+          expect(attached, isNot(same(originalLease)));
+          final server = connector.servers[parent.bridgeId]!;
+          expect(server.methods, isNot(contains('session/new')));
+          expect(
+            [...server.resumedIds, ...server.loadRequests.map((r) => r.$1)],
+            [parent.acpSessionId],
+          );
+          await manager.detachSession(parent);
+          expect(await resume(), isCancelled());
+          expect(connector.startedBridges, hasLength(2));
+        });
+
+        test('Continue cannot recreate an expired bridge or redirect to another agent', () async {
+          final key = await startCopilot();
+          await manager.detachSession(
+            key,
+            reason: AcpDetachReason.connectionLost,
+          );
+          connector.availableBridges.clear();
+          final result = await manager.reconnectSession(
+            hostId: key.hostId,
+            providerId: key.providerId,
+            bridgeId: key.bridgeId,
+            acpSessionId: key.acpSessionId,
+            cwd: '/repo',
+            verifyResume: () async => true,
+          );
+          expect(result, isA<AcpSessionLaunchFailed>());
+          expect(connector.startedBridges, hasLength(1));
+        });
 
         test('a background reconnect leaves a session the user detached '
             'alone', () async {
@@ -9439,6 +9639,8 @@ void registerDomainServicesAcpSessionManagerTests() {
         'remote stop failure keeps the live session and recent retry handle',
         () async {
           final key = await startCopilot();
+          final stops = <AcpSessionKey>[];
+          addTearDown(manager.sessionStops.listen(stops.add).cancel);
           connector.stopError = Exception('SSH unavailable');
 
           await expectLater(
@@ -9446,6 +9648,7 @@ void registerDomainServicesAcpSessionManagerTests() {
             throwsA(isA<Exception>()),
           );
 
+          expect(stops, isEmpty);
           expect(manager.state.byKeyValue(key.value)?.isLive, isTrue);
           expect(
             (await recentSessions.list()).map((recent) => recent.key),
@@ -9555,6 +9758,91 @@ void registerDomainServicesAcpSessionManagerTests() {
           AcpConnectionStatus.ready,
         );
       });
+
+      for (final scenario in [
+        'preload',
+        'cold open',
+        'different session',
+        'different provider',
+        'different error',
+        'completed turn',
+      ]) {
+        test('unpersisted MCP resume refusal ($scenario)', () async {
+          const refusal =
+              'Invalid params: Changing mcpServers requires a '
+              'persisted session. Create a new session instead';
+          final custom = _FakeConnector(
+            serverFactory: (_, _) => _FakeAcpServer(
+              protocolV2: true,
+              resumeInvalidParams: scenario == 'different error'
+                  ? 'Invalid params: Cannot change mcpServers while session work is in progress. Retry when idle'
+                  : refusal,
+            ),
+          );
+          final original = buildManagerWith(custom);
+          final started = await original.startNewSession(
+            hostId: 1,
+            providerId: scenario == 'different provider'
+                ? AcpBuiltinProviderIds.copilotCli
+                : AcpBuiltinProviderIds.codex,
+            cwd: '/repo',
+          );
+          final key = (started as AcpSessionLaunchStarted).key;
+          if (scenario == 'completed turn') {
+            await original.prompt(key, const [AcpTextContent('first')]);
+          }
+          await original.detachSession(
+            key,
+            reason: AcpDetachReason.connectionLost,
+          );
+          final target = scenario == 'cold open'
+              ? buildManagerWith(custom)
+              : original;
+          final result = await target.reconnectSession(
+            hostId: key.hostId,
+            providerId: key.providerId,
+            bridgeId: key.bridgeId,
+            acpSessionId: key.acpSessionId,
+            cwd: '/repo',
+            selectOnSuccess: scenario != 'preload',
+            knownRemoteBridge: MonkeyMuxAcpBridgeMetadata(
+              id: key.bridgeId,
+              providerId: key.providerId,
+              provider: 'Agent',
+              sessionId: scenario == 'different session'
+                  ? 'fork'
+                  : key.acpSessionId,
+              commandHash: 'hash',
+              state: MonkeyMuxAcpProviderState.running,
+              clientCount: 0,
+              pendingRequestCount: 0,
+              inFlightTurnCount: 0,
+              lastActivity: DateTime(2026),
+              startedAt: DateTime(2026),
+              nextSequence: 7,
+            ),
+          );
+          final server = custom.servers[key.bridgeId]!;
+          expect(server.resumedIds, [key.acpSessionId]);
+          expect(server.newSessionCwds, isEmpty);
+          expect(custom.startedBridges, [key.bridgeId]);
+          expect(custom.stoppedBridges, isEmpty);
+          if (scenario == 'preload' || scenario == 'cold open') {
+            expect(result, isA<AcpSessionLaunchStarted>());
+            expect(
+              target.state.byKeyValue(key.value)!.status,
+              AcpConnectionStatus.ready,
+            );
+            await target.prompt(key, const [AcpTextContent('hello')]);
+            expect(server.promptSessionIds, [key.acpSessionId]);
+          } else {
+            expect(
+              (result as AcpSessionLaunchFailed).error.kind,
+              AcpSessionErrorKind.protocol,
+            );
+          }
+        });
+      }
 
       test('already-loaded history reconnect stays live and warns after app restart', () async {
         var rejectLoad = false;
@@ -10734,6 +11022,28 @@ void registerDomainServicesAcpSessionManagerTests() {
         expect(declared, hasLength(told));
       });
 
+      test('Continue lease tracks one live chat on a shared transport', () async {
+        isPro = true;
+        final parent = await startCopilot();
+        final fork =
+            (await manager.forkSession(parent) as AcpSessionLaunchStarted).key;
+        connector.isTransportConnectedByBridge[parent.bridgeId] = true;
+        final lease = manager.liveSessionLease(parent);
+        expect(lease, isNotNull);
+        expect(manager.liveSessionLease(fork), isNot(same(lease)));
+        await manager.selectSession(fork);
+        expect(manager.liveSessionLease(parent), same(lease));
+
+        // A transport can go away before the manager publishes a failed state.
+        connector.isTransportConnectedByBridge[parent.bridgeId] = false;
+        expect(manager.state.byKeyValue(parent.value)?.isLive, isTrue);
+        expect(manager.liveSessionLease(parent), isNull);
+        connector.isTransportConnectedByBridge[parent.bridgeId] = true;
+        await manager.detachSession(parent);
+        expect(manager.liveSessionLease(parent), isNull);
+        expect(manager.liveSessionLease(fork), isNotNull);
+      });
+
       test(
         'detaching the original never stops a bridge still used by a fork',
         () async {
@@ -10744,9 +11054,13 @@ void registerDomainServicesAcpSessionManagerTests() {
           expect(forkKey.bridgeId, key.bridgeId);
 
           // Detach the original twice, then explicitly stop it.
+          final stops = <AcpSessionKey>[];
+          addTearDown(manager.sessionStops.listen(stops.add).cancel);
           await manager.detachSession(key);
           await manager.detachSession(key);
+          expect(stops, isEmpty);
           await manager.stopSession(key);
+          expect(stops, [key]);
 
           // The shared bridge must not be stopped while the fork still uses it.
           expect(connector.stoppedBridges, isEmpty);

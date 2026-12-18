@@ -19,6 +19,10 @@ import 'package:monkeyssh/presentation/widgets/push_notification_settings_sectio
 
 import '../support/settings_import_test_helpers.dart';
 
+class _ChoicesAuth extends MockAuthStateNotifier {
+  void lockForTest() => state = AuthState.locked;
+}
+
 class _SavedChoices extends PushNotificationController {
   _SavedChoices(this.db, {required this.blocked});
 
@@ -35,6 +39,10 @@ class _SavedChoices extends PushNotificationController {
     // watched row for the second host is already off.
     failure: blocked ? PushSetupFailure.permissionDenied : null,
   );
+
+  @override
+  Future<PushTestResult> sendTestWithResult() async =>
+      const PushTestResult(PushTestOutcome.sent, hostId: 1);
 
   void reconcile({required Set<int> disabled, bool busy = false}) {
     state = state.copyWith(disabledHostIds: disabled, busy: busy);
@@ -88,7 +96,7 @@ Future<AppDatabase> _pump(
       overrides: [
         databaseProvider.overrideWithValue(db),
         authServiceProvider.overrideWithValue(FakeAuthService()),
-        authStateProvider.overrideWith(MockAuthStateNotifier.new),
+        authStateProvider.overrideWith(_ChoicesAuth.new),
         pushNotificationsAvailableProvider.overrideWithValue(true),
         pushNotificationControllerProvider.overrideWith(
           () => _SavedChoices(db, blocked: blocked),
@@ -249,6 +257,56 @@ void main() {
       expect(find.byType(PushNotificationSettingsSection), findsOneWidget);
     });
   }
+
+  testWidgets(
+    'grouped iOS status tracks saved rows before the controller catches up',
+    (tester) async {
+      final db = await _pump(
+        tester,
+        const SettingsSelection(
+          target: SettingsControl.hostAlerts,
+          child: NotificationsSettingsBody(),
+        ),
+      );
+      expect(find.text('Device registered'), findsOneWidget);
+      await (db.update(db.hosts)..where((h) => h.id.equals(1))).write(
+        const HostsCompanion(pushWhenClosed: Value(false)),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('No hosts selected'), findsOneWidget);
+      expect(find.text('Device registered'), findsNothing);
+      await (db.update(db.hosts)..where((h) => h.id.equals(2))).write(
+        const HostsCompanion(pushWhenClosed: Value(true)),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Waiting for a workspace'), findsOneWidget);
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+  );
+
+  testWidgets(
+    'grouped Android test identifies the verified host until app lock',
+    (tester) async {
+      await _pump(
+        tester,
+        const SettingsSelection(
+          target: SettingsControl.sendTest,
+          child: NotificationsSettingsBody(),
+        ),
+      );
+      final send = find.byKey(const ValueKey('push-settings-test'));
+      await tester.tap(send.hitTestable());
+      await tester.pumpAndSettle();
+      expect(find.text('Via OpenClaw'), findsOneWidget);
+      expect(find.text('Via Plain shell'), findsNothing);
+      final scope = ProviderScope.containerOf(tester.element(send));
+      (scope.read(authStateProvider.notifier) as _ChoicesAuth).lockForTest();
+      await tester.pumpAndSettle();
+      expect(find.text('Via OpenClaw'), findsNothing);
+      expect(find.textContaining('Test accepted'), findsOneWidget);
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.android),
+  );
 
   for (final blocked in [false, true]) {
     testWidgets(

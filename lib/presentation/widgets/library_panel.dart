@@ -185,7 +185,10 @@ class _LibraryPanelState extends State<LibraryPanel> {
           if (width < (widget.title == 'snippets' ? 390 : 350))
             IconButton.filled(
               tooltip: add.label,
-              icon: Icon(add.icon),
+              icon: Icon(
+                add.icon,
+                color: Theme.of(context).colorScheme.onPrimary,
+              ),
               onPressed: add.run,
             )
           else ...[

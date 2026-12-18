@@ -96,6 +96,12 @@ final class AppPermissionsPlugin: NSObject, FlutterPlugin, CLLocationManagerDele
           )
         )
       }
+    case "canOfferNotifications":
+      UNUserNotificationCenter.current().getNotificationSettings { settings in
+        let status = settings.authorizationStatus
+        let eligible = status == .notDetermined || Self.status(for: status) == .granted
+        DispatchQueue.main.async { result(eligible) }
+      }
     case "openAppSettings":
       openAppSettings(result: result)
     default:

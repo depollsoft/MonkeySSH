@@ -308,6 +308,7 @@ class FakeAcpSessionManager extends AcpSessionManager {
 
   /// MCP servers returned by [loadMcpServers].
   List<AcpMcpServerConfig> mcpServers = const <AcpMcpServerConfig>[];
+  final List<bool> reconnectUserInitiated = [];
   final List<bool> reconnectSelectOnSuccess = <bool>[];
   final List<List<AcpSessionKey>> reconnectReplaceKeys =
       <List<AcpSessionKey>>[];
@@ -421,6 +422,7 @@ class FakeAcpSessionManager extends AcpSessionManager {
       <(AcpSessionKey, String)>[];
 
   void emit(AcpSessionManagerState state) {
+    _leases.removeWhere((key, _) => state.byKeyValue(key)?.isLive != true);
     _current = state;
     _emitter.add(state);
   }
@@ -431,6 +433,19 @@ class FakeAcpSessionManager extends AcpSessionManager {
 
   @override
   AcpSessionManagerState get state => _current;
+
+  final _leases = <String, Object>{};
+
+  @override
+  Object? liveSessionLease(AcpSessionKey key) {
+    final session = _current.byKeyValue(key.value);
+    if (session == null ||
+        !session.attached ||
+        session.status != AcpConnectionStatus.ready) {
+      return null;
+    }
+    return _leases.putIfAbsent(key.value, Object.new);
+  }
 
   @override
   AcpSessionKey resolveCurrentKey(AcpSessionKey key) =>
@@ -535,9 +550,15 @@ class FakeAcpSessionManager extends AcpSessionManager {
     return AcpSessionLaunchStarted(next.key);
   }
 
+  final _stops = StreamController<AcpSessionKey>.broadcast();
+
+  @override
+  Stream<AcpSessionKey> get sessionStops => _stops.stream;
+
   @override
   Future<void> stopSession(AcpSessionKey key) async {
     stopped.add(key.value);
+    _stops.add(key);
   }
 
   /// Reasons passed to [detachSession], in call order.
@@ -780,6 +801,9 @@ class FakeAcpSessionManager extends AcpSessionManager {
     authenticationChoices.add(await chooser(request));
   }
 
+  /// Outcomes of deferred Continue handoffs in the test.
+  final resumeDecisions = <bool>[];
+
   @override
   Future<AcpSessionLaunchResult> reconnectSession({
     required int hostId,
@@ -794,6 +818,8 @@ class FakeAcpSessionManager extends AcpSessionManager {
     bool autoApprovePermissions = false,
     AcpPermissionPolicy? permissionPolicy,
     bool selectOnSuccess = true,
+    Future<bool> Function()? verifyResume,
+    ValueChanged<AcpResumeDecision>? onResumeReady,
     MonkeyMuxAcpBridgeMetadata? knownRemoteBridge,
     List<AcpSessionKey> replace = const <AcpSessionKey>[],
     AcpSessionWorkspaceOptions? workspace,
@@ -813,6 +839,7 @@ class FakeAcpSessionManager extends AcpSessionManager {
     reconnectChoosers.add(chooseAuthentication);
     await _askChooser(chooseAuthentication);
     reconnectSelectOnSuccess.add(selectOnSuccess);
+    reconnectUserInitiated.add(verifyResume != null);
     reconnectReplaceKeys.add(List<AcpSessionKey>.unmodifiable(replace));
     reconnectKnownBridges.add(knownRemoteBridge);
     reconnects.add((
@@ -828,6 +855,9 @@ class FakeAcpSessionManager extends AcpSessionManager {
     final resumedState = reconnectSessionState;
     if (resumedState != null && result is AcpSessionLaunchStarted) {
       emit(AcpSessionManagerState(sessions: [resumedState]));
+      onResumeReady?.call(({required committed}) async {
+        resumeDecisions.add(committed);
+      });
     }
     return result;
   }
@@ -1172,6 +1202,7 @@ class FakeAcpSessionManager extends AcpSessionManager {
   @override
   Future<void> dispose() async {
     await _emitter.close();
+    await _stops.close();
   }
 }
 

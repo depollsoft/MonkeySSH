@@ -121,6 +121,49 @@ func TestPushMuteOnlyRequiresNewSchemaWhileActive(t *testing.T) {
 	check(3, 0)
 }
 
+func TestPushMutedHostAllowsOnlyItsExplicitTargetedTest(t *testing.T) {
+	h := newPushTestHarness(t)
+	phone := newPushTestDevice(t, 1)
+	register := pushTestRegisterRequest(phone)
+	register.Push.Events = pushTestEvents()
+	register.Push.ResumeEvents = &pushEventCategories
+	register.Push.MuteForMs = time.Minute.Milliseconds()
+	registered := h.control(t, register)
+	hash := pushTicketHash(phone.record.Ticket)
+	target := pushTestTarget(h.server.session, phone.id, phone.record.HostRef, hash)
+	if registered.Push == nil || registered.Push.TestTarget != target ||
+		registered.Push.Events == nil || !slices.Equal(*registered.Push.Events, pushEventCategories) {
+		t.Fatal("muted registration did not acknowledge target and resume choices")
+	}
+
+	h.raiseEveryCategory()
+	if len(h.endpoint.received()) != 0 {
+		t.Fatal("muted host sent a normal event")
+	}
+	result := h.control(t, controlMessage{Type: "push_test_targeted", Push: &pushControlRequest{
+		DeviceID: phone.id, HostRef: phone.record.HostRef, TicketHash: hash,
+	}})
+	if result.Type != "push_test_result" || result.Push == nil ||
+		result.Push.Result != pushResultSent || result.Push.TestTarget != target {
+		t.Fatal("muted host did not acknowledge the targeted test")
+	}
+	h.raiseEveryCategory()
+	sent := h.endpoint.received()
+	if len(sent) != 1 || h.kinds() != pushKindTest {
+		t.Fatalf("only the manual test should arrive during the mute, got %q", h.kinds())
+	}
+	var event struct{ HostRef string }
+	if err := json.Unmarshal(openPushPayloadForTest(t, phone.private, sent[0].Payload), &event); err != nil || event.HostRef != phone.record.HostRef {
+		t.Fatal("test went through the wrong saved host")
+	}
+	h.clock.Advance(time.Minute)
+	h.server.raisePushAlert("@2", pushAlertBell)
+	h.notifier.inflight.Wait()
+	if got := h.kinds(); got != "test,alert" {
+		t.Fatalf("a new bell should resume at expiry, got %q", got)
+	}
+}
+
 func TestPushMuteKeepsLocalCoverageAcrossExpiry(t *testing.T) {
 	h := newPushTestHarness(t)
 	phone := newPushTestDevice(t, 1)
@@ -371,7 +414,7 @@ func TestPushEmptyEventsListWantsNothingButTheTest(t *testing.T) {
 		t.Fatalf("an empty list was not stored as one: %s", data)
 	}
 	// Send test still reaches the device: it checks the path, not a preference.
-	if result := h.notifier.sendTest(device.id, "work"); result != pushResultSent {
+	if result := h.notifier.sendTest(device.id, "work", "", ""); result != pushResultSent {
 		t.Fatalf("test = %q, want %q", result, pushResultSent)
 	}
 }
@@ -584,20 +627,24 @@ func TestPushRegisteredEchoesTheEventsItWillSend(t *testing.T) {
 		if response.Type != "push_registered" {
 			t.Fatalf("register response = %+v", response)
 		}
-		data, err := json.Marshal(response.Push)
+		if response.Push == nil || response.Push.Result != pushResultRegistered ||
+			response.Push.TestTarget != pushTestTarget(h.server.session, device.id, device.record.HostRef, pushTicketHash(device.record.Ticket)) {
+			t.Fatal("missing registration or test target")
+		}
+		data, err := json.Marshal(response.Push.Events)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return string(data)
 	}
 	// The app reads the echo to know this helper can filter.
-	if got := echo(nil); got != `{"result":"registered","events":["attention","finished","bell","notice"]}` {
+	if got := echo(nil); got != `["attention","finished","bell","notice"]` {
 		t.Fatalf("echo without events = %s", got)
 	}
-	if got := echo(pushTestEvents(pushEventNotice, "bogus")); got != `{"result":"registered","events":["notice"]}` {
+	if got := echo(pushTestEvents(pushEventNotice, "bogus")); got != `["notice"]` {
 		t.Fatalf("echo with events = %s", got)
 	}
-	if got := echo(pushTestEvents()); got != `{"result":"registered","events":[]}` {
+	if got := echo(pushTestEvents()); got != `[]` {
 		t.Fatalf("echo with no events = %s", got)
 	}
 }

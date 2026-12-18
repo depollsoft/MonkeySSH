@@ -12,6 +12,7 @@ import '../../domain/models/monetization.dart';
 import '../../domain/models/terminal_themes.dart';
 import '../../domain/models/terminal_transcript.dart';
 import '../../domain/services/agent_management_service.dart';
+import '../../domain/services/hidden_agent_tools.dart';
 import '../../domain/services/monetization_service.dart';
 import '../../domain/services/ssh_service.dart';
 import '../view_models/agent_management_view_model.dart';
@@ -57,7 +58,7 @@ class AgentManagementScreen extends ConsumerStatefulWidget {
 
 class _AgentManagementScreenState extends ConsumerState<AgentManagementScreen> {
   late final AgentManagementViewModel _model;
-  final Set<AgentRuntimeKind> _absentExpanded = <AgentRuntimeKind>{};
+  final Set<AgentRuntimeKind> _foldExpanded = <AgentRuntimeKind>{};
 
   // Prioritize actionable runtimes after discovery. Keep these slots for
   // the rest of the visit, including while an update or recheck completes.
@@ -71,6 +72,10 @@ class _AgentManagementScreenState extends ConsumerState<AgentManagementScreen> {
     _model = AgentManagementViewModel(
       session: () => widget.session,
       service: () => widget.service ?? ref.read(agentManagementServiceProvider),
+      hiddenTools: () => ref
+          .read(hiddenAgentToolsProvider(widget.session.hostId))
+          .asData
+          ?.value,
       canManageAgents: () =>
           monetization.canUseFeature(MonetizationFeature.agentManagement),
       onRuntimesRefreshed: (runtimes) =>
@@ -88,7 +93,7 @@ class _AgentManagementScreenState extends ConsumerState<AgentManagementScreen> {
   // An empty host lists every agent. Keep that catalog open after the first
   // install instead of folding it away under the user's thumb.
   void _modelChanged() => setState(() {
-    if (_nothingInstalled) _absentExpanded.addAll(AgentRuntimeKind.values);
+    if (_nothingInstalled) _foldExpanded.addAll(AgentRuntimeKind.values);
     if (!_model.isRefreshing &&
         _model.runtimes.isNotEmpty &&
         !_model.runtimes.any(
@@ -109,6 +114,57 @@ class _AgentManagementScreenState extends ConsumerState<AgentManagementScreen> {
     _model.removeListener(_modelChanged);
     _model.dispose();
     super.dispose();
+  }
+
+  Future<void> _setHidden(AgentLaunchTool tool, {required bool hidden}) async {
+    final messenger = ScaffoldMessenger.of(context);
+    final visibility = ref.read(
+      hiddenAgentToolsProvider(widget.session.hostId).notifier,
+    );
+
+    // The snackbar can follow the user back to the terminal. Undo must still
+    // target the same host without reading a disposed screen's ref.
+    Future<bool> save(bool value) async {
+      try {
+        await visibility.setHidden(tool, hidden: value);
+        return true;
+      } on Object {
+        if (messenger.mounted) {
+          messenger.showSnackBar(
+            SnackBar(
+              content: Text('Could not save visibility for ${tool.label}.'),
+            ),
+          );
+        }
+        return false;
+      }
+    }
+
+    if (!await save(hidden) || !mounted) return;
+    if (hidden) {
+      // A fold may still be open from a previous unhide or first install.
+      setState(() {
+        for (final runtime in _model.runtimes) {
+          if (runtime.definition.tool == tool &&
+              isAgentRuntimeInstalled(runtime)) {
+            _foldExpanded.remove(runtime.definition.kind);
+          }
+        }
+      });
+    }
+    messenger
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(
+            hidden
+                ? '${tool.label} hidden on this host'
+                : '${tool.label} restored on this host',
+          ),
+          persist: false,
+          action: SnackBarAction(label: 'Undo', onPressed: () => save(!hidden)),
+        ),
+      );
   }
 
   Future<void> _showBulkFailures(List<String> failures) async {
@@ -234,9 +290,11 @@ class _AgentManagementScreenState extends ConsumerState<AgentManagementScreen> {
         ),
       );
     }
-    final updates = _model.runtimes
-        .where((runtime) => runtime.hasUpdate)
-        .toList();
+    final hiddenTools = ref
+        .watch(hiddenAgentToolsProvider(widget.session.hostId))
+        .asData
+        ?.value;
+    final updates = visibleAgentUpdates(_model.runtimes, hiddenTools).toList();
     final managedUpdates = updates
         .where((runtime) => runtime.managedByPackageManager)
         .length;
@@ -264,10 +322,12 @@ class _AgentManagementScreenState extends ConsumerState<AgentManagementScreen> {
                     priority)
               runtime,
       ],
+      hiddenTools: hiddenTools ?? const {},
+      onSetHidden: hiddenTools == null ? null : _setHidden,
       showAbsentInline: nothingInstalled,
-      absentExpanded: _absentExpanded.contains(kind),
-      onToggleAbsent: () => setState(() {
-        if (!_absentExpanded.remove(kind)) _absentExpanded.add(kind);
+      foldExpanded: _foldExpanded.contains(kind),
+      onToggleFold: () => setState(() {
+        if (!_foldExpanded.remove(kind)) _foldExpanded.add(kind);
       }),
       runningActions: _model.runningActions,
       queuedActions: _model.queuedActions,
@@ -285,7 +345,9 @@ class _AgentManagementScreenState extends ConsumerState<AgentManagementScreen> {
       AgentRuntimeKind.cli,
       'agent CLIs',
       'agent CLI',
-      'Launch and resume tools available on this host',
+      _model.runtimes.any(isAgentRuntimeInstalled)
+          ? 'Hold an agent to hide it on this host.'
+          : 'Launch and resume tools available on this host',
     );
     final acpSection = section(
       AgentRuntimeKind.acpAdapter,
@@ -572,9 +634,11 @@ class _RuntimeSection extends StatelessWidget {
     required this.singular,
     required this.subtitle,
     required this.runtimes,
+    required this.hiddenTools,
+    required this.onSetHidden,
     required this.showAbsentInline,
-    required this.absentExpanded,
-    required this.onToggleAbsent,
+    required this.foldExpanded,
+    required this.onToggleFold,
     required this.runningActions,
     required this.queuedActions,
     required this.recheckingActions,
@@ -592,9 +656,11 @@ class _RuntimeSection extends StatelessWidget {
   final String singular;
   final String subtitle;
   final List<AgentRuntimeInfo> runtimes;
+  final Set<AgentLaunchTool> hiddenTools;
+  final void Function(AgentLaunchTool, {required bool hidden})? onSetHidden;
   final bool showAbsentInline;
-  final bool absentExpanded;
-  final VoidCallback onToggleAbsent;
+  final bool foldExpanded;
+  final VoidCallback onToggleFold;
   final Set<String> runningActions;
   final Set<String> queuedActions;
   final Set<String> recheckingActions;
@@ -623,14 +689,24 @@ class _RuntimeSection extends StatelessWidget {
             !(runtime.definition.deprecated && isAgentRuntimeAbsent(runtime)))
           runtime,
     ];
-    final shown = [
-      for (final runtime in visible)
-        if (showAbsentInline || !isAgentRuntimeAbsent(runtime)) runtime,
-    ];
-    final absent = [
-      for (final runtime in visible)
-        if (!showAbsentInline && isAgentRuntimeAbsent(runtime)) runtime,
-    ];
+    // A missing adapter stays in the install list. Users can still unhide a
+    // CLI after a failed probe or removal outside the app.
+    bool isHidden(AgentRuntimeInfo runtime) =>
+        hiddenTools.contains(runtime.definition.tool) &&
+        (kind == AgentRuntimeKind.cli || !isAgentRuntimeAbsent(runtime));
+    final shown = <AgentRuntimeInfo>[];
+    final hiddenRows = <AgentRuntimeInfo>[];
+    final absent = <AgentRuntimeInfo>[];
+    for (final runtime in visible) {
+      if (isHidden(runtime)) {
+        hiddenRows.add(runtime);
+      } else if (!showAbsentInline && isAgentRuntimeAbsent(runtime)) {
+        absent.add(runtime);
+      } else {
+        shown.add(runtime);
+      }
+    }
+    final folded = [...hiddenRows, ...absent];
     String count(int value) => '$value ${value == 1 ? singular : title}';
     Widget divider() => Divider(
       height: 1,
@@ -640,9 +716,21 @@ class _RuntimeSection extends StatelessWidget {
     );
     Widget row(AgentRuntimeInfo runtime) {
       final id = runtime.definition.id;
+      final tool = runtime.definition.tool;
+      final hidden = isHidden(runtime);
+      final setHidden = onSetHidden;
       return _RuntimeRow(
         key: ValueKey(id),
         runtime: runtime,
+        hidden: hidden,
+        onToggleHidden:
+            tool != null &&
+                setHidden != null &&
+                (hidden || isAgentRuntimeInstalled(runtime)) &&
+                !runningActions.contains(id) &&
+                !queuedActions.contains(id)
+            ? () => setHidden(tool, hidden: !hidden)
+            : null,
         usage: usage[id],
         checkingUsage: isCheckingUsage(id),
         busy: runningActions.contains(id),
@@ -669,7 +757,11 @@ class _RuntimeSection extends StatelessWidget {
         ),
       ];
     } else {
-      final names = absent
+      String foldLabel(String Function(int) format) => [
+        if (hiddenRows.isNotEmpty) '${format(hiddenRows.length)} hidden',
+        if (absent.isNotEmpty) '${format(absent.length)} not installed',
+      ].join(' · ');
+      final names = folded
           .map((runtime) {
             if (kind == AgentRuntimeKind.acpAdapter) {
               final tool = runtime.definition.tool;
@@ -693,25 +785,27 @@ class _RuntimeSection extends StatelessWidget {
             label: 'Checking ${count(pending.length)}…',
           ),
         ],
-        if (absent.isNotEmpty) ...[
+        if (folded.isNotEmpty) ...[
           if (shown.isNotEmpty || pending.isNotEmpty) divider(),
           _GroupRow(
             key: ValueKey('agent-absent-toggle-${kind.name}'),
-            icon: Icons.download_rounded,
-            label: '${absent.length} not installed',
-            detail: absentExpanded ? null : names,
-            expanded: absentExpanded,
-            onTap: onToggleAbsent,
-            semanticsLabel: absentExpanded
-                ? '${count(absent.length)} not installed'
-                : '${count(absent.length)} not installed: $names',
+            icon: hiddenRows.isEmpty
+                ? Icons.download_rounded
+                : Icons.visibility_off_outlined,
+            label: foldLabel((n) => '$n'),
+            detail: foldExpanded ? null : names,
+            expanded: foldExpanded,
+            onTap: onToggleFold,
+            semanticsLabel: foldExpanded
+                ? foldLabel(count)
+                : '${foldLabel(count)}: $names',
           ),
           _Reveal(
-            child: absentExpanded
+            child: foldExpanded
                 ? Column(
                     key: ValueKey('agent-absent-list-${kind.name}'),
                     children: [
-                      for (final runtime in absent) ...[
+                      for (final runtime in folded) ...[
                         divider(),
                         row(runtime),
                       ],
@@ -831,7 +925,7 @@ class _Reveal extends StatelessWidget {
 }
 
 /// A non-agent line inside a section card: the discovery placeholder, or the
-/// disclosure that folds away agents missing from the host.
+/// disclosure for hidden and missing agents.
 class _GroupRow extends StatelessWidget {
   const _GroupRow({
     required this.icon,
@@ -923,6 +1017,8 @@ class _GroupRow extends StatelessWidget {
 class _RuntimeRow extends StatefulWidget {
   const _RuntimeRow({
     required this.runtime,
+    required this.hidden,
+    required this.onToggleHidden,
     required this.busy,
     required this.queued,
     required this.rechecking,
@@ -937,6 +1033,8 @@ class _RuntimeRow extends StatefulWidget {
     super.key,
   });
   final AgentRuntimeInfo runtime;
+  final bool hidden;
+  final VoidCallback? onToggleHidden;
   final bool busy;
   final bool queued;
   final bool rechecking;
@@ -1043,7 +1141,7 @@ class _RuntimeRowState extends State<_RuntimeRow> {
         icon: const Icon(Icons.refresh_rounded, size: 20),
       );
     }
-    return Padding(
+    final content = Padding(
       key: ValueKey('agent-runtime-${runtime.definition.id}'),
       padding: const EdgeInsets.fromLTRB(14, 8, 12, 12),
       // Usage, status, and details arrive after the row; ease each height
@@ -1058,6 +1156,12 @@ class _RuntimeRowState extends State<_RuntimeRow> {
               button: true,
               expanded: _expanded,
               label: '${runtime.definition.label} details',
+              onLongPress: widget.onToggleHidden,
+              onLongPressHint: widget.onToggleHidden == null
+                  ? null
+                  : widget.hidden
+                  ? 'Unhide agent on this host'
+                  : 'Hide agent on this host',
               child: InkWell(
                 key: ValueKey('agent-details-${runtime.definition.id}'),
                 onTap: () => setState(() => _expanded = !_expanded),
@@ -1101,6 +1205,18 @@ class _RuntimeRowState extends State<_RuntimeRow> {
                   ],
                 ),
                 const SizedBox(height: 4),
+                if (widget.hidden) ...[
+                  _StatusLabel(
+                    presentation: AgentStatusPresentation(
+                      widget.onToggleHidden == null
+                          ? 'Hidden'
+                          : 'Hidden · Hold to unhide',
+                      Icons.visibility_off_outlined,
+                      scheme.onSurfaceVariant,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                ],
                 Semantics(
                   liveRegion: widget.busy || widget.queued,
                   child: _StatusLabel(presentation: status),
@@ -1152,6 +1268,19 @@ class _RuntimeRowState extends State<_RuntimeRow> {
                     ),
                   ),
                 if (_expanded) ...[
+                  if (widget.onToggleHidden case final toggleHidden?)
+                    TextButton.icon(
+                      onPressed: toggleHidden,
+                      icon: Icon(
+                        widget.hidden
+                            ? Icons.visibility_outlined
+                            : Icons.visibility_off_outlined,
+                        size: 18,
+                      ),
+                      label: Text(
+                        widget.hidden ? 'Unhide agent' : 'Hide agent',
+                      ),
+                    ),
                   const SizedBox(height: 12),
                   if (runtime.installedVersion case final value?)
                     _DetailLine(label: 'Installed version', value: value),
@@ -1195,6 +1324,12 @@ class _RuntimeRowState extends State<_RuntimeRow> {
           },
         ),
       ),
+    );
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      excludeFromSemantics: true, // The details button exposes the action.
+      onLongPress: widget.onToggleHidden,
+      child: content,
     );
   }
 }

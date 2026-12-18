@@ -6,6 +6,7 @@ import 'package:monkeyssh/app/app_metadata.dart';
 import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
 import 'package:monkeyssh/domain/models/monetization.dart';
 import 'package:monkeyssh/domain/services/auth_service.dart';
+import 'package:monkeyssh/domain/services/push/push_messaging_gateway.dart';
 import 'package:monkeyssh/domain/services/telemetry_service.dart';
 import 'package:monkeyssh/presentation/screens/settings_labels.dart';
 
@@ -223,6 +224,26 @@ void registerPresentationScreensSettingsLabelsTests() {
           pushEnabled: false,
         ),
         'Bell & desktop · Push off',
+      );
+      expect(
+        settingsNotificationsSummary(
+          bellSound: true,
+          desktopNotifications: true,
+          pushAvailable: true,
+          pushEnabled: true,
+          pushFailure: PushSetupFailure.permissionDenied,
+        ),
+        'Bell & desktop · Push blocked',
+      );
+      expect(
+        settingsNotificationsSummary(
+          bellSound: true,
+          desktopNotifications: true,
+          pushAvailable: true,
+          pushEnabled: true,
+          pushFailure: PushSetupFailure.appCheckFailed,
+        ),
+        'Bell & desktop · Push unconfirmed',
       );
       expect(
         settingsNotificationsSummary(
