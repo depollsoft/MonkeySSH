@@ -311,7 +311,7 @@ platform :mac do
     scheme = options[:scheme]
     flavor = scheme == 'Private' ? 'private' : 'production'
     macos_dir = File.expand_path("metadata-#{flavor}", __dir__)
-    return macos_dir if File.directory?(macos_dir)
+    next macos_dir if File.directory?(macos_dir)
 
     ios_dir = File.expand_path("../../ios/fastlane/metadata-#{flavor}", __dir__)
     File.directory?(ios_dir) ? ios_dir : nil
