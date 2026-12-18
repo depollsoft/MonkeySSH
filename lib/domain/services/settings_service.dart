@@ -76,6 +76,10 @@ abstract final class SettingKeys {
   /// Ask before closing a tmux or MonkeyMux terminal window.
   static const confirmMuxWindowClose = 'confirm_mux_window_close';
 
+  /// Whether the large-screen mux sidebar stays expanded across connections
+  /// and app runs.
+  static const muxSidebarExpanded = 'mux_sidebar_expanded';
+
   /// Show Pro account-usage rings on the active MonkeyMux agent icon.
   static const showUsageRings = 'show_usage_rings';
 
@@ -919,6 +923,48 @@ class ConfirmMuxWindowCloseNotifier extends BooleanSettingsNotifier {
 final confirmMuxWindowCloseNotifierProvider =
     NotifierProvider<ConfirmMuxWindowCloseNotifier, bool>(
       ConfirmMuxWindowCloseNotifier.new,
+    );
+
+/// Notifier for large-screen mux sidebar expansion with optimistic updates
+/// and serialized persistence.
+class MuxSidebarExpandedNotifier extends _AsyncSettingsNotifier<bool> {
+  Future<void> _writeChain = Future<void>.value();
+  int _latestWriteToken = 0;
+
+  @override
+  bool get _defaultValue => false;
+
+  @override
+  bool? _tryLoadSync(SettingsService settings) => settings.isPreloaded
+      ? settings.peekBool(SettingKeys.muxSidebarExpanded)
+      : null;
+
+  @override
+  Future<bool> _loadValue(SettingsService settings) =>
+      settings.getBool(SettingKeys.muxSidebarExpanded);
+
+  /// Persists whether the large-screen mux sidebar should stay expanded.
+  Future<void> setExpanded({required bool expanded}) async {
+    _setPersistedState(expanded);
+    final writeToken = ++_latestWriteToken;
+    final nextWrite = _writeChain.catchError((Object _) {}).then((_) async {
+      if (_isDisposed || writeToken != _latestWriteToken) {
+        return;
+      }
+      await _settingsService.setBool(
+        SettingKeys.muxSidebarExpanded,
+        value: expanded,
+      );
+    });
+    _writeChain = nextWrite;
+    await nextWrite;
+  }
+}
+
+/// Provider for large-screen mux sidebar expansion with write capability.
+final muxSidebarExpandedNotifierProvider =
+    NotifierProvider<MuxSidebarExpandedNotifier, bool>(
+      MuxSidebarExpandedNotifier.new,
     );
 
 /// Notifier for cursor style with write capability.
