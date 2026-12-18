@@ -463,5 +463,50 @@ void main() {
         expect(afterClear.note, isNot(contains('Conversation cleared.')));
       },
     );
+
+    test(
+      'distinguishes failed and cancelled file edits from confirmed changes',
+      () {
+        final builder = AcpTimelineBuilder()
+          ..apply(
+            AcpToolCallUpdate.fromJson({
+              'sessionUpdate': 'tool_call',
+              'toolCallId': 'edit-failed',
+              'kind': 'edit',
+              'status': 'failed',
+              'locations': [
+                {'path': 'lib/unmodified.dart'},
+              ],
+            }),
+          )
+          ..apply(
+            AcpToolCallUpdate.fromJson({
+              'sessionUpdate': 'tool_call',
+              'toolCallId': 'edit-ok',
+              'kind': 'edit',
+              'status': 'completed',
+              'locations': [
+                {'path': 'lib/saved.dart'},
+              ],
+            }),
+          );
+
+        final handoff = buildAcpHandoffContext(
+          timeline: builder.snapshot(),
+          sourceAgentLabel: 'Claude Code',
+        )!;
+
+        expect(
+          handoff.note,
+          contains(
+            'Claude Code attempted file changes:\nStatus: failed\nlib/unmodified.dart',
+          ),
+        );
+        expect(
+          handoff.note,
+          contains('Claude Code changed files:\nlib/saved.dart'),
+        );
+      },
+    );
   });
 }

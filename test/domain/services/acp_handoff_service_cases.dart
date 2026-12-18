@@ -1588,6 +1588,105 @@ void registerDomainServicesAcpHandoffServiceTests() {
           ],
         ]);
       });
+
+      test('blocks steering while handoff context is pending and keeps '
+          'follow-ups local until unresolved handoff delivery settles', () async {
+        Completer<void>? releaseFirst;
+        var promptCount = 0;
+        final env = await startWithHandoff(
+          sampleHandoff,
+          sharesQueue: true,
+          onRequest: (transport, id, method, params) {
+            if (method == 'session/prompt') {
+              promptCount++;
+              if (promptCount == 1) {
+                releaseFirst = Completer<void>();
+                unawaited(
+                  releaseFirst!.future.then((_) {
+                    transport.replyError(id, -32000, 'Pre-output failure');
+                  }),
+                );
+                return true;
+              }
+            }
+            return false;
+          },
+        );
+        final wire = env.conn.transports[env.key.bridgeId]!;
+
+        // Send first ordinary prompt (clears pending banner, but delivery is
+        // still unresolved until output or response arrives).
+        final first = env.mgr.prompt(env.key, const [
+          AcpTextContent('First attempt'),
+        ]);
+        await _pump();
+
+        // Queue a follow-up while the first prompt is unresolved.
+        late String queuedId;
+        final second = env.mgr.prompt(env.key, const [
+          AcpTextContent('Follow-up prompt'),
+        ], onQueued: (id) => queuedId = id);
+        await _pump();
+
+        // Follow-up stays local (not pushed to bridge queue) and cannot steer.
+        expect(
+          (env.conn.queueOps[env.key.bridgeId] ?? const []).where(
+            (op) => op['op'] == 'add',
+          ),
+          isEmpty,
+        );
+        expect(await env.mgr.steerQueuedPrompt(env.key, queuedId), isNull);
+
+        // First prompt fails pre-output -> pending context is restored and
+        // immediately prepended to the locally retained follow-up prompt!
+        releaseFirst!.complete();
+        await expectLater(first, throwsA(anything));
+        await second;
+
+        expect(
+          env.mgr.state.byKeyValue(env.key.value)!.pendingHandoffContext,
+          isNull,
+        );
+        expect(sentPromptBlocks(wire).last, [
+          AcpTextContent(sampleHandoff.note).toJson(),
+          const AcpTextContent('Follow-up prompt').toJson(),
+        ]);
+      });
+
+      test('clears stored plan when /clear succeeds so later turns do not '
+          'carry pre-clear plan entries', () async {
+        final env = await startWithHandoff(sampleHandoff);
+        env.conn.transports[env.key.bridgeId]!.notify('session/update', {
+          'sessionId': env.key.acpSessionId,
+          'update': {
+            'sessionUpdate': 'plan',
+            'entries': [
+              {
+                'content': 'Stale pre-clear step',
+                'priority': 'medium',
+                'status': 'pending',
+              },
+            ],
+          },
+        });
+        await _pump();
+        expect(env.mgr.state.byKeyValue(env.key.value)!.plan, hasLength(1));
+
+        await env.mgr.prompt(env.key, const [AcpTextContent('/clear')]);
+        final afterClear = env.mgr.state.byKeyValue(env.key.value)!;
+        expect(afterClear.plan, isEmpty);
+
+        await env.mgr.prompt(env.key, const [AcpTextContent('New task')]);
+        final afterNewTurn = env.mgr.state.byKeyValue(env.key.value)!;
+        final handoff = buildAcpHandoffContext(
+          timeline: afterNewTurn.timeline,
+          sourceAgentLabel: 'Codex',
+          plan: afterNewTurn.plan,
+          resetAfterOrder: afterNewTurn.handoffContextResetAfterOrder,
+        )!;
+        expect(handoff.note, contains('New task'));
+        expect(handoff.note, isNot(contains('Stale pre-clear step')));
+      });
     });
 
     test('reconnect configures handoff once the replacement transport completes '

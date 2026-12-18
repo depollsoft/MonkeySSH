@@ -1399,6 +1399,9 @@ class AcpSessionManager {
             workspace: reconnectWorkspace,
             onSessionPublished: onSessionPublished,
             reservation: reservation,
+            pendingHandoffContext:
+                prior?.state.pendingHandoffContext ??
+                existing?.state.pendingHandoffContext,
           );
           if (restarted is AcpSessionLaunchStarted) {
             if (prior != null &&
@@ -2455,6 +2458,7 @@ class AcpSessionManager {
             fallbackToFreshSessionOnMissing: fallbackToFreshSessionOnMissing,
             hadConfirmedHistory: hasConfirmedHistory,
             publishProvisional: true,
+            pendingHandoffContext: controller.state.pendingHandoffContext,
           );
         } else {
           try {
@@ -2482,6 +2486,7 @@ class AcpSessionManager {
           previousTitle = startFreshSession
               ? null
               : controller.state.title?.trim();
+          final carriedHandoff = controller.state.pendingHandoffContext;
           try {
             await _stopAll([key], waitForRemoteBridgeExit: true);
           } on Object catch (error) {
@@ -2503,6 +2508,7 @@ class AcpSessionManager {
             fallbackToFreshSessionOnMissing: fallbackToFreshSessionOnMissing,
             hadConfirmedHistory: hasConfirmedHistory,
             publishProvisional: true,
+            pendingHandoffContext: carriedHandoff,
           );
         }
         if (restarted case AcpSessionLaunchStarted(key: final nextKey)) {
@@ -2709,6 +2715,7 @@ class AcpSessionManager {
             fallbackToFreshSessionOnMissing: fallbackToFreshSessionOnMissing,
             hadConfirmedHistory: hasConfirmedHistory,
             publishProvisional: true,
+            pendingHandoffContext: controller.state.pendingHandoffContext,
           );
         } else {
           try {
@@ -2736,6 +2743,7 @@ class AcpSessionManager {
               !controller.canFallbackToFreshSessionOnMissing;
           fallbackToFreshSessionOnMissing =
               !startFreshSession && !hasConfirmedHistory;
+          final carriedHandoff = controller.state.pendingHandoffContext;
           try {
             await _stopAll([key], waitForRemoteBridgeExit: true);
           } on Object catch (error) {
@@ -2755,6 +2763,7 @@ class AcpSessionManager {
             fallbackToFreshSessionOnMissing: fallbackToFreshSessionOnMissing,
             hadConfirmedHistory: hasConfirmedHistory,
             publishProvisional: true,
+            pendingHandoffContext: carriedHandoff,
           );
         }
         if (restarted is AcpSessionLaunchStarted) {
@@ -3943,6 +3952,7 @@ class AcpSessionManager {
     bool fallbackToFreshSessionOnMissing = false,
     bool hadConfirmedHistory = false,
     bool publishProvisional = false,
+    AcpPendingHandoffContext? pendingHandoffContext,
   }) async {
     final Object connector = _connector;
     if (connector is! AcpInPlaceBridgeReplacementConnector) {
@@ -4125,6 +4135,7 @@ class AcpSessionManager {
               sessionId != null && fallbackToFreshSessionOnMissing,
           hadConfirmedHistory: sessionId != null && hadConfirmedHistory,
           publishProvisional: publishProvisional,
+          pendingHandoffContext: pendingHandoffContext,
         );
       } finally {
         reservation.release();
@@ -7738,6 +7749,7 @@ class _SessionController {
   var _handoffConfiguredWithAgents = false;
   var _sentDiscoveryFailureOnAttachment = false;
   var _lastConfiguredAutoApprove = false;
+  var _handoffDeliveryInFlight = false;
   Future<void>? _handoffConfigFuture;
   Timer? _handoffRetryTimer;
   var _handoffRetryAttempts = 0;
@@ -8006,6 +8018,7 @@ class _SessionController {
     _handoffConfiguredWithAgents = false;
     _sentDiscoveryFailureOnAttachment = false;
     _lastConfiguredAutoApprove = false;
+    _handoffDeliveryInFlight = false;
     _hadTransportConnect = false;
     _queueTransportConnected = false;
   }
@@ -8219,10 +8232,13 @@ class _SessionController {
         _addToSharedQueue(queued);
       }
     }
-    // Keep new prompts local while pending handoff context is armed so this
-    // device prepends and consumes the carried context on the first non-slash
-    // prompt instead of sending raw blocks through the bridge queue.
-    if (_state.pendingHandoffContext != null) return;
+    // Keep new prompts local while pending handoff context is armed or its
+    // delivery is still unresolved, so this device prepends the carried
+    // context locally (and retains follow-ups locally if the first turn rolls
+    // back before any agent output arrives).
+    if (_state.pendingHandoffContext != null || _handoffDeliveryInFlight) {
+      return;
+    }
     final busy =
         _promptActive ||
         _detachedTurnInFlight ||
@@ -10452,6 +10468,12 @@ class _SessionController {
         if (hydratedStates != null) {
           _state = _state.copyWith(childStates: hydratedStates);
         }
+        // Replayed history replaces the timeline builder and resets entry
+        // orders, so any previous in-memory reset boundary is no longer
+        // comparable.
+        if (_state.handoffContextResetAfterOrder != null) {
+          _state = _state.copyWith(clearHandoffContextResetAfterOrder: true);
+        }
         _remoteToLocalUserMessageIds.clear();
         _timelineBuilder = replayed
           ..retainPendingToolCalls({
@@ -11606,6 +11628,10 @@ class _SessionController {
     }
     if (_isRootOutputNotification(notification)) {
       _rootOutputRevision++;
+      if (_handoffDeliveryInFlight) {
+        _handoffDeliveryInFlight = false;
+        _shareWaitingPrompts();
+      }
     }
     _pendingSessionUpdates.addLast(notification);
     _sessionUpdatesEnqueued += 1;
@@ -12684,6 +12710,8 @@ class _SessionController {
   }) async {
     if (_disposed ||
         !_state.canSteerQueuedPrompt ||
+        _state.pendingHandoffContext != null ||
+        _handoffDeliveryInFlight ||
         (expectedTurnToken != null &&
             _state.activeTurnToken != expectedTurnToken) ||
         _state.editingQueuedMessageId == messageId ||
@@ -12726,6 +12754,8 @@ class _SessionController {
       }
       if (_disposed ||
           !_state.canSteerQueuedPrompt ||
+          _state.pendingHandoffContext != null ||
+          _handoffDeliveryInFlight ||
           (expectedTurnToken != null &&
               _state.activeTurnToken != expectedTurnToken) ||
           _state.editingQueuedMessageId == messageId ||
@@ -13271,6 +13301,8 @@ class _SessionController {
       }
       if (fallbackToInterrupt &&
           !_disposed &&
+          _state.pendingHandoffContext == null &&
+          !_handoffDeliveryInFlight &&
           (_promptActive || _detachedTurnInFlight) &&
           _promptQueue.contains(queued) &&
           identical(attachment, steerAttachment) &&
@@ -14017,6 +14049,10 @@ class _SessionController {
           ),
         );
         final promptAttachment = attachment;
+        final trackingHandoffDelivery = appliedHandoff != null || clearsHandoff;
+        if (trackingHandoffDelivery) {
+          _handoffDeliveryInFlight = true;
+        }
         var sent = false;
         Object? requestId;
         int? outputAtError;
@@ -14062,6 +14098,10 @@ class _SessionController {
               _shareWaitingPrompts();
             },
             onResponseReceived: (result) {
+              if (trackingHandoffDelivery && _handoffDeliveryInFlight) {
+                _handoffDeliveryInFlight = false;
+                _shareWaitingPrompts();
+              }
               if (v2Turn != null) {
                 if (result.isAsyncAck) {
                   v2Turn.inserted = true;
@@ -14136,6 +14176,10 @@ class _SessionController {
             }
             result = ackOrResult;
           }
+          if (trackingHandoffDelivery && _handoffDeliveryInFlight) {
+            _handoffDeliveryInFlight = false;
+            _shareWaitingPrompts();
+          }
           if (v1Turn != null) {
             v1Turn.recordResult(v1Seq, result);
             if (isFreshResetCommand &&
@@ -14146,13 +14190,12 @@ class _SessionController {
                   .entries
                   .lastOrNull
                   ?.order;
-              if (resetAfterOrder != null) {
-                _update(
-                  (s) => s.copyWith(
-                    handoffContextResetAfterOrder: resetAfterOrder,
-                  ),
-                );
-              }
+              _update(
+                (s) => s.copyWith(
+                  handoffContextResetAfterOrder: resetAfterOrder,
+                  plan: const <AcpPlanEntry>[],
+                ),
+              );
             }
             if (v1Turn.finish(v1Seq)) {
               _finalizeConcurrentV1Turn(v1Turn, promptAttachment);
@@ -14162,9 +14205,10 @@ class _SessionController {
             }
           } else {
             final endedTimeline = _endPromptTurn();
-            final resetAfterOrder =
+            final resetSucceeded =
                 isFreshResetCommand &&
-                    result.stopReason != AcpStopReason.cancelled
+                result.stopReason != AcpStopReason.cancelled;
+            final resetAfterOrder = resetSucceeded
                 ? endedTimeline.entries.lastOrNull?.order
                 : null;
             _update(
@@ -14176,6 +14220,7 @@ class _SessionController {
                 lastTurnUsage: result.usage,
                 clearLastTurnUsage: result.usage == null,
                 handoffContextResetAfterOrder: resetAfterOrder,
+                plan: resetSucceeded ? const <AcpPlanEntry>[] : null,
                 lastActivityAt: _clock(),
               ),
             );
@@ -14191,10 +14236,15 @@ class _SessionController {
           final restoreHandoff =
               appliedHandoff ?? (clearsHandoff ? pendingHandoff : null);
           if (restoreHandoff != null &&
-              (!sent || _rootOutputRevision == outputAtDispatch) &&
+              (!sent ||
+                  (outputAtError ?? _rootOutputRevision) == outputAtDispatch) &&
               !_disposed &&
               _state.pendingHandoffContext == null) {
             _update((s) => s.copyWith(pendingHandoffContext: restoreHandoff));
+          }
+          if (trackingHandoffDelivery && _handoffDeliveryInFlight) {
+            _handoffDeliveryInFlight = false;
+            _shareWaitingPrompts();
           }
           _handlePromptError(
             queued,

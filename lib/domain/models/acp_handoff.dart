@@ -531,7 +531,10 @@ final _handoffItemHeaderPattern = RegExp(r'(?:^|\n\n)#\d+ · ([^\n:]+):\n');
 _HandoffItemKind _handoffItemKindForWho(String who) {
   if (who == 'User') return _HandoffItemKind.user;
   if (who.endsWith(' ran a command')) return _HandoffItemKind.command;
-  if (who.endsWith(' changed files')) return _HandoffItemKind.files;
+  if (who.endsWith(' changed files') ||
+      who.endsWith(' attempted file changes')) {
+    return _HandoffItemKind.files;
+  }
   if (who.endsWith("'s plan")) return _HandoffItemKind.plan;
   return _HandoffItemKind.agent;
 }
@@ -737,14 +740,20 @@ AcpPendingHandoffContext? buildAcpHandoffContext({
               if (item is AcpToolDiff && item.path.trim().isNotEmpty)
                 item.path.trim(),
           };
-          final body = paths.isNotEmpty
+          final target = paths.isNotEmpty
               ? paths.join(', ')
               : (entry.title?.trim() ?? '');
-          if (body.isNotEmpty) {
+          if (target.isNotEmpty) {
+            final confirmed = entry.status == AcpToolStatus.completed;
+            final body = confirmed
+                ? target
+                : 'Status: ${entry.status?.value ?? 'unknown'}\n$target';
             items.add(
               _HandoffItem(
                 kind: _HandoffItemKind.files,
-                who: '$sourceDisplay changed files',
+                who: confirmed
+                    ? '$sourceDisplay changed files'
+                    : '$sourceDisplay attempted file changes',
                 body: _sanitizeHandoffBody(body),
               ),
             );

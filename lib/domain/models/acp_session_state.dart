@@ -636,6 +636,7 @@ final class AcpSessionState {
       status == AcpConnectionStatus.ready &&
       promptStatus == AcpPromptStatus.streaming &&
       steeringMessageId == null &&
+      pendingHandoffContext == null &&
       initialization != null;
 
   /// Permission requests awaiting a user decision.
