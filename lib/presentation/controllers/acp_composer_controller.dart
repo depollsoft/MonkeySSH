@@ -771,14 +771,15 @@ class AcpComposerController extends ChangeNotifier {
     const tooLarge =
         'This draft would be too large to send. Shorten it or remove an attachment.';
     if (remaining < 0) return tooLarge;
-    for (final candidate in [
-      for (final item in _attachments) item.candidate,
-      ?file,
+    for (final (candidate, fallback) in [
+      for (final item in _attachments) (item.candidate, item.fallback),
+      if (file != null) (file, AcpAttachmentFallback.reject),
     ]) {
       try {
         final size = _preparationService.inlinePayloadBytes(
           candidate,
           promptCapabilities,
+          fallback: fallback,
           remainingEmbeddedWireBytes: remaining,
         );
         remaining -= size.embeddedWireBytes;

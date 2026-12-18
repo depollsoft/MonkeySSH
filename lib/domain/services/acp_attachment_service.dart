@@ -321,10 +321,17 @@ final class AcpAttachmentPreparationService {
     AcpAttachmentCandidate file,
     AcpPromptCapabilities capabilities, {
     required int remainingEmbeddedWireBytes,
+    AcpAttachmentFallback fallback = AcpAttachmentFallback.reject,
   }) {
+    // Only a previously approved item may become a link on Send. Its
+    // destination depends on the remote home directory. Reserve room for
+    // the escaped URI here and check the actual frame again on Send.
+    const uploadLink = (frameBytes: 64 * 1024, embeddedWireBytes: 0);
     if (file is AcpRemoteFileAttachmentCandidate) {
       return (
-        frameBytes: utf8.encode(jsonEncode(file.remotePath)).length,
+        frameBytes: utf8
+            .encode(jsonEncode(_remoteFileUri(file.remotePath)))
+            .length,
         embeddedWireBytes: 0,
       );
     }
@@ -357,6 +364,10 @@ final class AcpAttachmentPreparationService {
     if (file is AcpMemoryAttachmentCandidate && file.isPastedText) {
       if (size >
           math.min(limits.maxEmbeddedBytes, remainingEmbeddedWireBytes)) {
+        if (fallback == AcpAttachmentFallback.remoteUpload) {
+          _validatePastedTextUtf8(file.bytes);
+          return uploadLink;
+        }
         throw tooLarge;
       }
       return (frameBytes: textBytes(), embeddedWireBytes: size);
@@ -379,6 +390,7 @@ final class AcpAttachmentPreparationService {
       remainingEmbeddedWireBytes: remainingEmbeddedWireBytes,
     );
     if (kind == null) {
+      if (fallback == AcpAttachmentFallback.remoteUpload) return uploadLink;
       if (_canEmbedContext(mimeType, capabilities) ||
           _mediaInlineLimit(mimeType, capabilities) != null) {
         throw tooLarge;

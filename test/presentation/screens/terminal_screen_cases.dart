@@ -1059,8 +1059,8 @@ class _TestActiveSessionsNotifier extends ActiveSessionsNotifier {
 
   @override
   bool isAutomaticForwardingHeld(int hostId) =>
-      automaticForwardHolds.contains(hostId) &&
-      !automaticForwardReleases.contains(hostId);
+      automaticForwardHolds.where((id) => id == hostId).length >
+      automaticForwardReleases.where((id) => id == hostId).length;
 
   @override
   Future<void> releaseAutomaticForwardingHold(int hostId) async =>
@@ -25909,6 +25909,69 @@ void registerTerminalScreenTests({required int partIndex}) {
           await tester.pumpWidget(const SizedBox.shrink());
           await tester.pump();
         }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+      }
+
+      for (final viaSheet in [true, false]) {
+        testWidgets(
+          'incoming share reconnect requires another Start (sheet=$viaSheet)',
+          (tester) async {
+            host = _buildHost(id: host.id, autoForwardPorts: true);
+            session = SshSession(
+              connectionId: 7,
+              hostId: host.id,
+              client: sshClient,
+              config: session.config,
+            );
+            when(() => hostRepository.watchById(host.id))
+                .thenAnswer((_) => Stream.value(host));
+            final sessions = _TestActiveSessionsNotifier(session);
+            await pumpScreen(
+              tester,
+              activeSessions: sessions,
+              resolveConnection: true,
+              openedFromShare: true,
+            );
+            await tester.pump(const Duration(milliseconds: 300));
+            expect(sessions.automaticForwardHolds, [host.id]);
+            if (viaSheet) {
+              await openTerminalOverflowMenu(tester);
+              await tester.tap(terminalMenuItemButton('Port forwards'));
+              await _settle(tester);
+              await tester.tap(
+                find.byKey(const Key('terminal-auto-forward-ports-resume')),
+              );
+              await _settle(tester);
+              Navigator.of(tester.element(find.text('Detect open ports')))
+                  .pop();
+              await _settle(tester);
+            } else {
+              await tester.tap(find.widgetWithText(SnackBarAction, 'Start'));
+              await tester.pump();
+            }
+            expect(sessions.automaticForwardReleases, [host.id]);
+            sessions.reconnectSession = SshSession(
+              connectionId: 8,
+              hostId: host.id,
+              client: sshClient,
+              config: session.config,
+            );
+            await sessions.disconnect(session.connectionId);
+            await tester.pump();
+            await tester.pump(const Duration(milliseconds: 100));
+            await tester.tap(find.text('Reconnect'));
+            await tester.pump();
+            await tester.pump(const Duration(milliseconds: 300));
+            expect(sessions.automaticForwardHolds, [host.id, host.id]);
+            expect(sessions.automaticForwardReleases, [host.id]);
+            expect(
+              find.widgetWithText(SnackBarAction, 'Start'),
+              findsOneWidget,
+            );
+            await tester.pumpWidget(const SizedBox.shrink());
+            await tester.pump();
+          },
+          variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+        );
       }
 
       testWidgets(

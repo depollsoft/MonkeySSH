@@ -206,6 +206,68 @@ AcpComposerController _makeController(
 /// Registers tests from acp_composer_test.dart.
 void registerWidgetAcpComposerTests() {
   group('acp_composer', () {
+    test('share admission honors only an existing upload approval and waits for Send', () async {
+      final manager = _RecordingManager();
+      addTearDown(manager.dispose);
+      final uploaded = Completer<void>();
+      var reads = 0;
+      final composer = AcpComposerController(
+        manager: manager,
+        sessionKey: _key(),
+        initialSession: _session(
+          promptCapabilities: const AcpPromptCapabilities(image: true),
+        ),
+        uploaderBuilder: () => _UploadStub(started: uploaded),
+      )..setText('Before');
+      addTearDown(composer.dispose);
+      final video = AcpAttachmentCandidate.localFile(
+        name: 'prior.webm',
+        mimeType: 'video/webm',
+        sizeBytes: 3,
+        openRead: () {
+          reads++;
+          return Stream.value([1, 2, 3]);
+        },
+      );
+      expect(composer.addAttachment(video), isTrue);
+      expect(composer.appendShare('after', null), isFalse);
+      composer.enableRemoteUploadFallback();
+      final incoming = AcpMemoryAttachmentCandidate(
+        name: 'incoming.webm',
+        mimeType: 'video/webm',
+        bytes: Uint8List(4),
+      );
+      expect(composer.appendShare('', incoming), isFalse);
+      expect(composer.appendShare('after', null), isTrue);
+      expect(
+        composer.appendShare(
+          '',
+          AcpMemoryAttachmentCandidate(
+            name: 'image.png',
+            mimeType: 'image/png',
+            bytes: Uint8List(8),
+          ),
+        ),
+        isTrue,
+      );
+      expect(
+        composer.attachments.first.fallback,
+        AcpAttachmentFallback.remoteUpload,
+      );
+      expect(composer.attachments.last.fallback, AcpAttachmentFallback.reject);
+      expect(reads, 0);
+      expect(uploaded.isCompleted, isFalse);
+      expect(manager.promptCount, 0);
+      expect(await composer.send(), isTrue);
+      expect(uploaded.isCompleted, isTrue);
+      expect(manager.promptCount, 1);
+      expect(
+        manager.lastPrompt!.whereType<AcpResourceLinkContent>(),
+        hasLength(1),
+      );
+      expect(manager.lastPrompt!.last, isA<AcpImageContent>());
+    });
+
     testWidgets('send is disabled empty and enabled after typing', (
       tester,
     ) async {

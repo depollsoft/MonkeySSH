@@ -346,13 +346,15 @@ class _TerminalPortForwardsSheetState
     }
     // Captured before the first await so dismissing the sheet mid-save still
     // applies the change to live sessions.
+    final hostId = widget.hostId;
+    final connectionId = widget.connectionId;
     final hostRepository = ref.read(hostRepositoryProvider);
     final sessions = ref.read(activeSessionsProvider.notifier);
     final onLinkHoldEnded = widget.onLinkHoldEnded;
     setState(() => _isUpdatingAutoForwardPorts = true);
     try {
       final updated = await hostRepository.setAutoForwardPorts(
-        widget.hostId,
+        hostId,
         enabled: enabled,
       );
       if (!updated) {
@@ -363,11 +365,14 @@ class _TerminalPortForwardsSheetState
       }
       // Toggling here is an explicit choice, so it also ends any hold a
       // link-opened connection placed on automatic forwarding.
-      await sessions.startForwardingForConnection(
-        widget.hostId,
-        widget.connectionId,
-      );
-      onLinkHoldEnded?.call();
+      if (sessions.getConnectionsForHost(hostId).contains(connectionId)) {
+        await sessions.startForwardingForConnection(hostId, connectionId);
+        onLinkHoldEnded?.call();
+      } else {
+        // The preference was saved for the host. Apply it to the remaining
+        // connections without authorizing any of their held forwards.
+        await sessions.reconfigureAutomaticPortForwardingForHost(hostId);
+      }
       if (mounted) {
         _showMessage(
           enabled

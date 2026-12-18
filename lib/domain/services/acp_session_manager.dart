@@ -4810,20 +4810,9 @@ class AcpSessionManager {
           if (identical(_controllers[replacedKeyValue], replacing)) {
             _controllers.remove(replacedKeyValue);
           }
-          await replacing.disposeLocal(permanent: false);
-          // Teardown may have run meanwhile without seeing this controller:
-          // release it here rather than publish it.
-          if (_disposed) {
-            await controller.disposeLocal(permanent: false);
-            return AcpSessionLaunchFailed(
-              null,
-              _mapBridgeError(const AcpConnectionClosedException()),
-            );
-          }
         }
-        if (cancelled?.call() == true) {
-          throw _LaunchException(key, acpBackgroundReconnectCancelled);
-        }
+        // Publish the new lease before retiring the frozen one. No await
+        // may separate the ownership check above from this handoff.
         _controllers[key.value] = controller;
         provisionalKeyValue = key.value;
         if (cancelled != null) controller.openedByUser = selectOnSuccess;
@@ -4831,6 +4820,10 @@ class AcpSessionManager {
           _select(key.value);
         } else {
           _emit();
+        }
+        if (replacing != null) {
+          await replacing.disposeLocal(permanent: false);
+          if (_disposed) throw const AcpConnectionClosedException();
         }
         if (controller._backgroundIngest) {
           controller.setBackgroundIngest(background: false);

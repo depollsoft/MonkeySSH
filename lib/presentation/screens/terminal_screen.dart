@@ -1498,8 +1498,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   /// is still owed. The first auto-connect that runs the preset spends it,
   /// so a reconnect or a retry never starts the agent a second time.
   late bool _confirmedPresetLaunchPending = widget.startPresetAgent;
-  bool _linkPortForwardsReleased = false;
-  bool _linkPortForwardOfferShown = false;
+  int? _forwardingApproval;
+  int? _forwardingOffer;
   bool _restoreKeyboardAfterAppResume = false;
   final GlobalKey _terminalOverflowMenuButtonKey = GlobalKey();
   double? _terminalOverflowMenuAnchorTopCache;
@@ -4277,15 +4277,14 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           ref.read(monetizationServiceProvider).currentState;
 
       if (!mounted || !isCurrentConnect()) return;
-      if (_holdsLinkPortForwards && !widget.openedFromShare) {
+      if (!widget.openedFromShare && _holdsLinkPortForwards()) {
         _sessionsNotifier!.holdAutomaticForwardingUntilStarted(widget.hostId);
       }
       final useHostThemeOverrides = monetizationState.allowsFeature(
         MonetizationFeature.hostSpecificThemes,
       );
       final token = _connectionAttempt = SshConnectionCancellationToken(
-        deferAutomaticForwarding:
-            widget.openedFromShare && _holdsLinkPortForwards,
+        deferAutomaticForwarding: widget.openedFromShare,
       );
       final SshConnectionResult result;
       try {
@@ -6200,15 +6199,17 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     final autoStartForwards = forwards.where((f) => f.autoStart).toList();
     if (autoStartForwards.isEmpty) return;
     // A link never opens tunnels on its own; _offerLinkPortForwards asks.
-    if (_holdsLinkPortForwards && !confirmed) return;
+    if (_holdsLinkPortForwards(session.connectionId) && !confirmed) return;
 
     var startedCount = 0;
     final failedNames = <String>[];
     for (final forward in autoStartForwards) {
+      if (!mounted || !identical(session, _activeSession())) return;
       final result = await activatePortForwardOnConnectedSession(
         sessions: ref.read(activeSessionsProvider.notifier),
         portForward: forward,
         preferredConnectionId: session.connectionId,
+        requiredSession: widget.openedFromShare ? session : null,
       );
       switch (result.status) {
         case PortForwardActivationStatus.started:
@@ -6244,12 +6245,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
   }
 
-  /// External handoffs need a separate decision to start forwarding.
-  bool get _holdsLinkPortForwards =>
-      (widget.openedFromLink ||
-          widget.startPresetAgent ||
-          widget.openedFromShare) &&
-      !_linkPortForwardsReleased;
+  // Link approvals last for this screen. A share approval belongs only
+  // to the reviewed connection, even if a reconnect uses the same host.
+  bool _holdsLinkPortForwards([int? connectionId]) => widget.openedFromShare
+      ? _forwardingApproval != connectionId
+      : (widget.openedFromLink || widget.startPresetAgent) &&
+            _forwardingApproval == null;
 
   /// Spends the launch the user confirmed in a link's preset review and
   /// reports whether it was still owed.
@@ -6259,15 +6260,21 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     return pending;
   }
 
-  /// Offers, once per screen and after any command review, the port
-  /// forwarding a link held back: auto-start forwards and open-port
-  /// detection.
+  /// Offers forwarding after command review, once per link screen or
+  /// newly opened share connection.
   Future<void> _offerLinkPortForwards(SshSession session) async {
-    if (!_holdsLinkPortForwards || _linkPortForwardOfferShown) return;
+    bool needsOffer() =>
+        _holdsLinkPortForwards(session.connectionId) &&
+        (widget.openedFromShare
+            ? _forwardingOffer != session.connectionId
+            : _forwardingOffer == null);
+    if (!needsOffer()) return;
     final forwards = await ref
         .read(portForwardRepositoryProvider)
         .getByHostId(widget.hostId);
-    if (!mounted) return;
+    if (!mounted || !identical(session, _activeSession()) || !needsOffer()) {
+      return;
+    }
     final sessions = ref.read(activeSessionsProvider.notifier);
     // Offer only what the link actually held back: detection the host has
     // switched on, and auto-start forwards not already running.
@@ -6286,7 +6293,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           ),
     );
     if (!heldDetection && !idleAutoStart) return;
-    _linkPortForwardOfferShown = true;
+    _forwardingOffer = session.connectionId;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(
@@ -6299,7 +6306,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           label: 'Start',
           onPressed: () {
             if (!mounted || !identical(session, _activeSession())) return;
-            _linkPortForwardsReleased = true;
+            _forwardingApproval = session.connectionId;
             unawaited(
               ref
                   .read(activeSessionsProvider.notifier)
