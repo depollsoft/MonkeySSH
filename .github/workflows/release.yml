@@ -118,10 +118,14 @@ jobs:
           BASE_VERSION="$(printf '%s' "$VERSION_LINE" | sed 's/^version:[[:space:]]*//' | cut -d'+' -f1 | xargs)"
 
           if [ "$PREPARE_APP_STORE" = "true" ]; then
-            APP_STORE_PLATFORM=IOS
-            if [ "$RELEASE_IOS" != "true" ] && [ "$RELEASE_MACOS" = "true" ]; then
-              APP_STORE_PLATFORM=MAC_OS
+            APP_STORE_PLATFORMS=()
+            if [ "$RELEASE_IOS" = "true" ]; then
+              APP_STORE_PLATFORMS+=("IOS")
             fi
+            if [ "$RELEASE_MACOS" = "true" ]; then
+              APP_STORE_PLATFORMS+=("MAC_OS")
+            fi
+            APP_STORE_PLATFORM_ARG="$(IFS=,; echo "${APP_STORE_PLATFORMS[*]}")"
             VERSION_OUTPUT="$RUNNER_TEMP/release-version"
             bundle exec ruby scripts/resolve_next_app_store_patch_version.rb \
               "$BASE_VERSION" \
@@ -129,7 +133,7 @@ jobs:
               "$VERSION_OUTPUT" \
               "$REQUESTED_VERSION" \
               resolve \
-              "$APP_STORE_PLATFORM"
+              "$APP_STORE_PLATFORM_ARG"
             BUILD_NAME="$(cat "$VERSION_OUTPUT")"
           else
             BUILD_NAME="${REQUESTED_VERSION:-$BASE_VERSION}"

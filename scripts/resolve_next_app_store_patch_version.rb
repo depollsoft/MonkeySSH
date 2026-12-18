@@ -80,6 +80,40 @@ module AppStorePatchVersion
     Version.new(base.major, base.minor, next_patch).to_s
   end
 
+  def resolve_shared(base_version:, app_store_versions_by_platform:, requested_version: nil)
+    platform_lists = app_store_versions_by_platform.values
+    raise ResolutionError, 'At least one App Store platform is required' if platform_lists.empty?
+
+    requested = requested_version.to_s.strip
+    unless requested.empty?
+      resolved = platform_lists.map do |versions|
+        resolve(
+          base_version: base_version,
+          app_store_versions: versions,
+          requested_version: requested
+        )
+      end
+      return resolved.first
+    end
+
+    candidate = parse!(base_version, label: 'base version')
+    loop do
+      proposals = platform_lists.map do |versions|
+        parse!(
+          resolve(
+            base_version: candidate.to_s,
+            app_store_versions: versions
+          ),
+          label: 'resolved version'
+        )
+      end
+      highest = proposals.max_by { |version| [version.major, version.minor, version.patch] }
+      return highest.to_s if proposals.all? { |version| version == highest }
+
+      candidate = highest
+    end
+  end
+
   def parse(value)
     match = /\A(\d+)\.(\d+)\.(\d+)\z/.match(value.to_s.strip)
     return if match.nil?
@@ -406,13 +440,13 @@ end
 if $PROGRAM_NAME == __FILE__
   require 'spaceship'
 
-  base_version, bundle_id, output_path, requested_version, mode, platform_name = ARGV
+  base_version, bundle_id, output_path, requested_version, mode, platform_arg = ARGV
   mode = 'prepare' if mode.to_s.empty?
-  platform_name = 'IOS' if platform_name.to_s.empty?
+  platform_arg = 'IOS' if platform_arg.to_s.empty?
   if [base_version, bundle_id, output_path].any? { |value| value.to_s.empty? }
     warn 'Usage: resolve_next_app_store_patch_version.rb ' \
          'BASE_VERSION BUNDLE_ID OUTPUT_PATH [VERSION_OVERRIDE] ' \
-         '[resolve|prepare] [IOS|MAC_OS]'
+         '[resolve|prepare] [IOS|MAC_OS|IOS,MAC_OS]'
     exit 2
   end
   unless %w[resolve prepare].include?(mode)
@@ -420,15 +454,26 @@ if $PROGRAM_NAME == __FILE__
           "Unsupported mode #{mode.inspect}; expected resolve or prepare"
   end
 
-  platform = case platform_name
-             when 'IOS'
-               Spaceship::ConnectAPI::Platform::IOS
-             when 'MAC_OS'
-               Spaceship::ConnectAPI::Platform::MAC_OS
-             else
-               raise AppStorePatchVersion::ResolutionError,
-                     "Unsupported platform #{platform_name.inspect}; expected IOS or MAC_OS"
-             end
+  platform_names = platform_arg.split(',').map(&:strip).reject(&:empty?).uniq
+  if platform_names.empty?
+    raise AppStorePatchVersion::ResolutionError, 'At least one platform is required'
+  end
+  if mode == 'prepare' && platform_names.length > 1
+    raise AppStorePatchVersion::ResolutionError,
+          "Prepare mode requires a single platform; received #{platform_arg.inspect}"
+  end
+
+  platforms = platform_names.map do |name|
+    case name
+    when 'IOS'
+      Spaceship::ConnectAPI::Platform::IOS
+    when 'MAC_OS'
+      Spaceship::ConnectAPI::Platform::MAC_OS
+    else
+      raise AppStorePatchVersion::ResolutionError,
+            "Unsupported platform #{name.inspect}; expected IOS or MAC_OS"
+    end
+  end
 
   token = Spaceship::ConnectAPI::Token.create(
     key_id: ENV.fetch('APP_STORE_CONNECT_API_KEY_ID'),
@@ -440,23 +485,29 @@ if $PROGRAM_NAME == __FILE__
   app = Spaceship::ConnectAPI::App.find(bundle_id)
   raise AppStorePatchVersion::ResolutionError, "App #{bundle_id} was not found" if app.nil?
 
-  app_store_versions = app.get_app_store_versions(
-    filter: { platform: platform },
-    includes: nil
-  )
-  versions = app_store_versions.map do |version|
-    {
-      version: version.version_string,
-      state: version.app_version_state
-    }
+  app_store_versions_by_platform = platforms.each_with_object({}) do |platform, acc|
+    acc[platform] = app.get_app_store_versions(
+      filter: { platform: platform },
+      includes: nil
+    )
+  end
+  versions_by_platform = app_store_versions_by_platform.transform_values do |list|
+    list.map do |version|
+      {
+        version: version.version_string,
+        state: version.app_version_state
+      }
+    end
   end
 
-  resolved_version = AppStorePatchVersion.resolve(
+  resolved_version = AppStorePatchVersion.resolve_shared(
     base_version: base_version,
-    app_store_versions: versions,
+    app_store_versions_by_platform: versions_by_platform,
     requested_version: requested_version
   )
   if mode == 'prepare'
+    platform = platforms.first
+    app_store_versions = app_store_versions_by_platform.fetch(platform)
     AppStorePatchVersion.prepare_version!(
       app: app,
       app_store_versions: app_store_versions,

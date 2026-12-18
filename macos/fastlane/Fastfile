@@ -300,6 +300,35 @@ platform :mac do
     )
   end
 
+  private_lane :sync_review_contact_information do |options|
+    contact = {
+      'contact_first_name' => ENV['APP_REVIEW_CONTACT_FIRST_NAME'].to_s.strip,
+      'contact_last_name' => ENV['APP_REVIEW_CONTACT_LAST_NAME'].to_s.strip,
+      'contact_phone' => ENV['APP_REVIEW_CONTACT_PHONE'].to_s.strip,
+      'contact_email' => ENV['APP_REVIEW_CONTACT_EMAIL'].to_s.strip,
+    }
+    next if contact.values.any?(&:empty?)
+
+    get_api_key
+    app = Spaceship::ConnectAPI::App.find(options[:app_identifier])
+    next unless app
+
+    version = app.get_edit_app_store_version(platform: Spaceship::ConnectAPI::Platform::MAC_OS)
+    next unless version
+
+    attributes = contact.merge('demo_account_required' => false)
+    review_detail = begin
+      version.fetch_app_store_review_detail
+    rescue StandardError
+      nil
+    end
+    if review_detail
+      review_detail.update(attributes: attributes)
+    else
+      version.create_app_store_review_detail(attributes: attributes)
+    end
+  end
+
   desc 'Build, sign, and upload macOS build to the Mac App Store'
   lane :release do |options|
     scheme = resolve_scheme(scheme: options[:scheme] || 'Production')
@@ -310,14 +339,9 @@ platform :mac do
     build_and_sign(scheme: scheme) if provided_pkg_path.empty?
     pkg_path = resolved_pkg_path(pkg_path: provided_pkg_path)
 
-    review_contact_information = {
-      first_name: ENV['APP_REVIEW_CONTACT_FIRST_NAME'],
-      last_name: ENV['APP_REVIEW_CONTACT_LAST_NAME'],
-      phone_number: ENV['APP_REVIEW_CONTACT_PHONE'],
-      email_address: ENV['APP_REVIEW_CONTACT_EMAIL'],
-    }.reject { |_key, value| value.to_s.strip.empty? }
+    sync_review_contact_information(app_identifier: app_id) if submit_for_review
 
-    deliver_options = {
+    deliver(
       api_key: get_api_key,
       app_identifier: app_id,
       platform: 'osx',
@@ -333,11 +357,6 @@ platform :mac do
       },
       version_check_wait_retry_limit: 4,
       force: true,
-    }
-    unless review_contact_information.empty?
-      deliver_options[:app_review_information] = review_contact_information
-    end
-
-    deliver(**deliver_options)
+    )
   end
 end

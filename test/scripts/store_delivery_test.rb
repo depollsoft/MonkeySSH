@@ -551,8 +551,42 @@ class MacosFastfileDeliveryTest < Minitest::Test
 
   def test_release_uploads_pkg_to_mac_app_store_with_review_contact
     ENV['FLUTTY_BUILD_NAME'] = '1.2.3'
+    ENV['APP_REVIEW_CONTACT_FIRST_NAME'] = 'Jane'
+    ENV['APP_REVIEW_CONTACT_LAST_NAME'] = 'Doe'
+    ENV['APP_REVIEW_CONTACT_PHONE'] = '+15551234567'
     ENV['APP_REVIEW_CONTACT_EMAIL'] = 'review@example.com'
-    @harness.release(scheme: 'Production', pkg_path: '/tmp/MonkeySSH.pkg')
+
+    created_review_detail = nil
+    version = Object.new
+    version.define_singleton_method(:fetch_app_store_review_detail) { nil }
+    version.define_singleton_method(:create_app_store_review_detail) do |attributes:|
+      created_review_detail = attributes
+    end
+    app = Object.new
+    app.define_singleton_method(:get_edit_app_store_version) do |platform:|
+      raise 'wrong platform' unless platform == 'MAC_OS'
+
+      version
+    end
+
+    original_app_find = Spaceship::ConnectAPI::App.method(:find)
+    Spaceship::ConnectAPI::App.define_singleton_method(:find) { |_| app }
+    begin
+      @harness.release(scheme: 'Production', pkg_path: '/tmp/MonkeySSH.pkg')
+    ensure
+      Spaceship::ConnectAPI::App.define_singleton_method(:find, original_app_find)
+    end
+
+    assert_equal(
+      {
+        'contact_first_name' => 'Jane',
+        'contact_last_name' => 'Doe',
+        'contact_phone' => '+15551234567',
+        'contact_email' => 'review@example.com',
+        'demo_account_required' => false,
+      },
+      created_review_detail,
+    )
 
     deliver_call = @harness.calls.find { |name, _| name == :deliver }.last
     assert_equal 'osx', deliver_call[:platform]
@@ -560,7 +594,7 @@ class MacosFastfileDeliveryTest < Minitest::Test
     assert_equal 'xyz.depollsoft.monkeyssh', deliver_call[:app_identifier]
     assert deliver_call[:submit_for_review]
     assert deliver_call[:force]
-    assert_equal({email_address: 'review@example.com'}, deliver_call[:app_review_information])
+    refute deliver_call.key?(:app_review_information)
   end
 
   def test_regenerate_profiles_enables_missing_macos_platform_and_regenerates_certs

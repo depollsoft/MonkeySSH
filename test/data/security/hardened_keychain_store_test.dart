@@ -107,5 +107,42 @@ void main() {
         ).called(1);
       },
     );
+
+    test('migrates secret from login keychain when data-protection lookup returns null', () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+
+      final storage = _MockSecureStorage();
+      when(
+        () => storage.read(
+          key: 'master_key',
+          mOptions: MacOsOptions.defaultOptions,
+        ),
+      ).thenAnswer((_) async => null);
+      when(
+        () => storage.read(
+          key: 'master_key',
+          mOptions: const MacOsOptions(usesDataProtectionKeychain: false),
+        ),
+      ).thenAnswer((_) async => 'legacy-login-secret');
+      when(
+        () => storage.write(
+          key: 'master_key',
+          value: 'legacy-login-secret',
+          mOptions: MacOsOptions.defaultOptions,
+        ),
+      ).thenAnswer((_) async {});
+
+      final store = HardenedKeychainStore(storage);
+      expect(await store.read('master_key'), 'legacy-login-secret');
+
+      verify(
+        () => storage.write(
+          key: 'master_key',
+          value: 'legacy-login-secret',
+          mOptions: MacOsOptions.defaultOptions,
+        ),
+      ).called(1);
+    });
   });
 }

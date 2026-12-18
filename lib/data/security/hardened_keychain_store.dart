@@ -34,8 +34,9 @@ class HardenedKeychainStore {
   /// keychain entitlements.
   Future<String?> read(String key) async {
     if (defaultTargetPlatform == TargetPlatform.macOS) {
+      String? current;
       try {
-        return await _storage.read(
+        current = await _storage.read(
           key: key,
           mOptions: _macosDataProtectionOptions,
         );
@@ -45,6 +46,21 @@ class HardenedKeychainStore {
         }
         return _storage.read(key: key, mOptions: _macosFileKeychainOptions);
       }
+      if (current != null) {
+        return current;
+      }
+      final fallback = await _storage.read(
+        key: key,
+        mOptions: _macosFileKeychainOptions,
+      );
+      if (fallback != null) {
+        await _storage.write(
+          key: key,
+          value: fallback,
+          mOptions: _macosDataProtectionOptions,
+        );
+      }
+      return fallback;
     }
     if (defaultTargetPlatform != TargetPlatform.iOS) {
       return _storage.read(key: key);
