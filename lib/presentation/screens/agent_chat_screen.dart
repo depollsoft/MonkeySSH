@@ -38,7 +38,7 @@ import '../../domain/models/acp_content.dart'
 import '../../domain/models/acp_handoff.dart';
 import '../../domain/models/acp_native_preview.dart';
 import '../../domain/models/acp_protocol.dart'
-    show AcpAuthState, AcpSteeringOutcome;
+    show AcpAuthState, AcpSelectConfigOption, AcpSteeringOutcome;
 import '../../domain/models/acp_provider.dart';
 import '../../domain/models/acp_session_activity.dart';
 import '../../domain/models/acp_session_keys.dart';
@@ -5213,8 +5213,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   }
 
   /// Goes on with this conversation in an any-agent chat answered by
-  /// [agent]: this chat's agent loads the conversation there, [agent] is
-  /// told it with the next message, and that chat takes this one's place.
+  /// [agent]: this chat's agent releases the session, `any-agent` loads the
+  /// conversation in its place, and [agent] is selected for the next message.
   Future<void> _handOffTo(AcpHandoffAgent agent) async {
     final own = _ownHandoffAgent;
     final manager = ref.read(acpSessionManagerProvider);
@@ -5223,98 +5223,155 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         !_switchAgents.contains(agent) ||
         session == null ||
         _handingOffTo != null ||
+        _restartingSession ||
+        _resumingSessionTitle != null ||
         !_hostOffersHandoff(_key.hostId)) {
       return;
     }
-    if (session.promptStatus != AcpPromptStatus.idle ||
-        session.timeline.queuedPrompts.isNotEmpty) {
+    if (!isNativeAcpSessionIdleForRestart(
+      session,
+      hasQueuedPrompts: session.timeline.queuedPrompts.isNotEmpty,
+    )) {
       _showSnack('Stop the current turn before handing off.');
       return;
     }
+    final router = GoRouter.maybeOf(context);
+    final openEmbedded = widget.embedded ? widget.onSessionChanged : null;
     final previous = _key;
     // A conversation nobody has written in yet is not stored anywhere: the
     // other agent simply starts one.
     final empty = session.timeline.entries.isEmpty;
+    AcpSessionKey? publishedKey;
+    var providerCommandRequested = false;
+    AcpTerminalAuthLaunch? terminalSignIn;
+    AcpSessionErrorKind? providerAuthErrorKind;
+
+    void follow(AcpSessionKey next) {
+      publishedKey = next;
+      if (!mounted || _key != previous) return;
+      final nextSession = manager.state.byKeyValue(next.value);
+      setState(() {
+        _dismissedOutdatedOfferKey = null;
+        _moveTo(next, nextSession);
+      });
+      if (widget.embedded) {
+        if (widget.onSessionRekeyed case final rekey?) {
+          rekey(previous, next);
+        } else {
+          widget.onSessionChanged?.call(next);
+        }
+      }
+    }
+
     setState(() => _handingOffTo = agent.label);
     // A prompt sent now would go to the chat being replaced.
     _composer.sendingPaused = true;
-    Future<AcpSessionLaunchResult> launch(List<AcpSessionKey> replace) => empty
-        ? manager.startNewSession(
-            hostId: previous.hostId,
-            providerId: kAcpAnyAgentProviderId,
-            cwd: session.cwd,
-            autoApprovePermissions: session.autoApprovePermissions,
-            permissionPolicy: session.permissionPolicy,
-            replace: replace,
-          )
-        : manager.resumeProviderSession(
-            hostId: previous.hostId,
-            providerId: kAcpAnyAgentProviderId,
-            acpSessionId: acpAnyAgentAdoptedSessionId(
-              agentId: own.id,
-              sessionId: previous.acpSessionId,
-            ),
-            cwd: session.cwd,
-            autoApprovePermissions: session.autoApprovePermissions,
-            permissionPolicy: session.permissionPolicy,
-            replace: replace,
-          );
-    AcpSessionLaunchResult? result;
-    AcpSessionKey? startedKey;
+    final AcpSessionLaunchResult result;
     try {
-      // This chat stays as it is until the other one has the conversation.
-      // When no further chat may run, it gives up its place first.
-      result = await launch(const <AcpSessionKey>[]);
-      if (result is AcpSessionLaunchBlocked) result = await launch([previous]);
-      if (result case AcpSessionLaunchStarted(:final key)) {
-        startedKey = key;
-        // An empty model id is the agent's own default model.
-        await manager.setConfigOption(
-          key,
-          configId: kAcpAnyAgentModelOptionId,
-          value: '${agent.id}/',
-        );
-      }
-    } on Object {
-      if (startedKey != null) {
-        unawaited(manager.stopSession(startedKey));
-      }
-      result = AcpSessionLaunchFailed(
+      result = await manager.handOffSession(
         previous,
-        AcpSessionError(
-          kind: AcpSessionErrorKind.unknown,
-          message: 'Couldn’t hand off to ${agent.label}. Try again.',
+        ownAgentId: own.id,
+        targetAgentId: agent.id,
+        startFresh: empty,
+        chooseAuthentication: acpAuthenticationChooser(
+          context,
+          offerProviderCommand: _hasProviderSignInCommand,
+          onProviderCommand: () => providerCommandRequested = true,
         ),
+        onSessionPublished: follow,
       );
     } finally {
       if (mounted) {
-        _composer.sendingPaused = false;
         setState(() => _handingOffTo = null);
       }
+      _composer.sendingPaused = false;
     }
-    switch (result) {
-      case AcpSessionLaunchStarted(:final key):
-        // The new chat is on screen before this one's window closes, so
-        // closing it does not move the user to some other window.
-        if (mounted) {
-          if (widget.embedded) {
-            widget.onSessionChanged?.call(key);
-          } else {
-            context.replace(
-              buildAgentChatLocation(
-                hostId: key.hostId,
-                providerId: key.providerId,
-                bridgeId: key.bridgeId,
-                acpSessionId: key.acpSessionId,
+
+    if (mounted && result is AcpSessionLaunchFailed) {
+      if (result.terminalAuthentication case final signIn?) {
+        terminalSignIn = signIn;
+      } else if (providerCommandRequested) {
+        providerAuthErrorKind = result.error.kind;
+      }
+    }
+
+    if (terminalSignIn == null && providerAuthErrorKind == null) {
+      if ((result, publishedKey) case (
+        AcpSessionLaunchFailed(),
+        final AcpSessionKey nextKey,
+      )) {
+        notifyNativeAcpSetupFailed(
+          openChats: _openChats,
+          manager: manager,
+          key: nextKey,
+          show: () {
+            if (openEmbedded != null && mounted) {
+              openEmbedded(nextKey);
+              return;
+            }
+            unawaited(
+              router?.push<void>(
+                buildAgentChatLocation(
+                  hostId: nextKey.hostId,
+                  providerId: nextKey.providerId,
+                  bridgeId: nextKey.bridgeId,
+                  acpSessionId: nextKey.acpSessionId,
+                ),
               ),
             );
+          },
+        );
+      }
+    }
+
+    if (!mounted) return;
+    if (terminalSignIn != null) {
+      await _signInAndRetry(terminalSignIn);
+      return;
+    }
+    if (providerAuthErrorKind != null) {
+      await _openTerminalForAuth(
+        errorKind: providerAuthErrorKind,
+        retrySetup: true,
+      );
+      return;
+    }
+    switch (result) {
+      case AcpSessionLaunchStarted(key: final next):
+        final nextSession = manager.state.byKeyValue(next.value);
+        if (next != _key) {
+          final from = _key;
+          setState(() {
+            _dismissedOutdatedOfferKey = null;
+            _moveTo(next, nextSession);
+          });
+          if (widget.embedded) {
+            if (widget.onSessionRekeyed case final rekey?) {
+              rekey(from, next);
+            } else {
+              widget.onSessionChanged?.call(next);
+            }
           }
         }
-        // The conversation lives in the new chat now; this one's agent
-        // would only hold a second copy of it.
-        unawaited(manager.stopSession(previous));
+        final selectedModel = nextSession?.configOptions
+            .whereType<AcpSelectConfigOption>()
+            .where((option) => option.id == kAcpAnyAgentModelOptionId)
+            .firstOrNull
+            ?.currentValue;
+        if (selectedModel != null &&
+            !selectedModel.startsWith('${agent.id}/')) {
+          _showSnack(
+            'Moved to Any agent, but couldn’t select ${agent.label}. Pick a model below.',
+          );
+        }
       case AcpSessionLaunchFailed(:final error):
-        if (mounted) _showSnack(error.message);
+        if (_key == previous) {
+          if (manager.state.byKeyValue(_key.value) == null &&
+              manager.setupFailure(_key) == null) {
+            setState(() => _connectError = error);
+          }
+          _showSnack(error.message);
+        }
       case AcpSessionLaunchBlocked():
         break;
     }

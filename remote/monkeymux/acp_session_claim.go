@@ -167,6 +167,42 @@ func acpBridgeMatchesSession(info acpBridgeInfo, providerID string, sessionID st
 		slices.Contains(info.OpenSessionIDs, acpOpenSessionRef(sessionID))
 }
 
+func acpHandoffAgentIDForProvider(providerID string) string {
+	tool := nativeAgentToolForProvider(providerID)
+	if tool == "cursor-agent" {
+		return "cursor"
+	}
+	return tool
+}
+
+// acpStoppingBridgeMatchesSession reports whether a stopping bridge owns the
+// underlying session being started, including cross-provider handoffs between
+// a single-agent provider and any-agent's adopted `<agent>~<session>` form.
+func acpStoppingBridgeMatchesSession(info acpBridgeInfo, providerID string, sessionID string) bool {
+	if acpBridgeMatchesSession(info, providerID, sessionID) {
+		return true
+	}
+	if info.HandoffChild {
+		return false
+	}
+	if providerID == anyAgentProviderID {
+		if agent, native, adopted := anyAdoptedSession(sessionID); adopted &&
+			acpHandoffAgentIDForProvider(info.ProviderID) == agent {
+			return info.SessionID == native ||
+				slices.Contains(info.OpenSessionIDs, acpOpenSessionRef(native))
+		}
+		return false
+	}
+	if info.ProviderID == anyAgentProviderID {
+		if agent := acpHandoffAgentIDForProvider(providerID); agent != "" {
+			adopted := agent + "~" + sessionID
+			return info.SessionID == adopted ||
+				slices.Contains(info.OpenSessionIDs, acpOpenSessionRef(adopted))
+		}
+	}
+	return false
+}
+
 func acpBridgeRunsSession(info acpBridgeInfo, providerID string, sessionID string) bool {
 	return info.State == "running" && acpBridgeMatchesSession(info, providerID, sessionID)
 }
@@ -197,7 +233,7 @@ func waitForStoppingAcpBridgesForSession(
 			}
 			continue
 		}
-		if info.State != "stopped" || !acpBridgeMatchesSession(info, providerID, sessionID) {
+		if info.State != "stopped" || !acpStoppingBridgeMatchesSession(info, providerID, sessionID) {
 			continue
 		}
 		socket, err := acpSocketPath(id)

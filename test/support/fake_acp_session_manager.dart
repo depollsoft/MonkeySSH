@@ -550,6 +550,35 @@ class FakeAcpSessionManager extends AcpSessionManager {
     return AcpSessionLaunchStarted(next.key);
   }
 
+  /// Recorded [handOffSession] calls.
+  final List<
+    ({
+      AcpSessionKey key,
+      String ownAgentId,
+      String targetAgentId,
+      bool startFresh,
+    })
+  >
+  handedOffSessions = [];
+
+  @override
+  Future<AcpSessionLaunchResult> handOffSession(
+    AcpSessionKey key, {
+    required String ownAgentId,
+    required String targetAgentId,
+    bool startFresh = false,
+    AcpAuthenticationChooser? chooseAuthentication,
+    ValueChanged<AcpSessionKey>? onSessionPublished,
+  }) async {
+    handedOffSessions.add((
+      key: key,
+      ownAgentId: ownAgentId,
+      targetAgentId: targetAgentId,
+      startFresh: startFresh,
+    ));
+    return AcpSessionLaunchStarted(key);
+  }
+
   final _stops = StreamController<AcpSessionKey>.broadcast();
 
   @override

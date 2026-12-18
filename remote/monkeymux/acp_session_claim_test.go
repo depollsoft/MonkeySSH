@@ -226,3 +226,121 @@ func TestAcpBridgeStatusListsTheSessionsItsAgentHasOpen(t *testing.T) {
 		t.Fatalf("status = session %q, open %v, want the other session and the fork", info.SessionID, info.OpenSessionIDs)
 	}
 }
+
+func TestAcpStoppingBridgeMatchesSessionAcrossHandoff(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name       string
+		info       acpBridgeInfo
+		providerID string
+		sessionID  string
+		want       bool
+	}{
+		{
+			name:       "same provider and session",
+			info:       acpBridgeInfo{ProviderID: "builtin:codex-acp", State: "stopped", SessionID: "thread-1"},
+			providerID: "builtin:codex-acp",
+			sessionID:  "thread-1",
+			want:       true,
+		},
+		{
+			name:       "any-agent adopts stopping codex bridge by SessionID",
+			info:       acpBridgeInfo{ProviderID: "builtin:codex-acp", State: "stopped", SessionID: "thread-1"},
+			providerID: anyAgentProviderID,
+			sessionID:  "codex~thread-1",
+			want:       true,
+		},
+		{
+			name:       "any-agent adopts stopping codex bridge by OpenSessionIDs",
+			info:       acpBridgeInfo{ProviderID: "builtin:codex-acp", State: "stopped", OpenSessionIDs: []string{"thread-1"}},
+			providerID: anyAgentProviderID,
+			sessionID:  "codex~thread-1",
+			want:       true,
+		},
+		{
+			name:       "any-agent maps cursor-agent tool to cursor handoff id",
+			info:       acpBridgeInfo{ProviderID: cursorAgentAcpProviderID, State: "stopped", SessionID: "cur-1"},
+			providerID: anyAgentProviderID,
+			sessionID:  "cursor~cur-1",
+			want:       true,
+		},
+		{
+			name:       "native provider waits for stopping any-agent adopted bridge",
+			info:       acpBridgeInfo{ProviderID: anyAgentProviderID, State: "stopped", SessionID: "codex~thread-1"},
+			providerID: "builtin:codex-acp",
+			sessionID:  "thread-1",
+			want:       true,
+		},
+		{
+			name:       "handoff child is ignored",
+			info:       acpBridgeInfo{ProviderID: "builtin:codex-acp", State: "stopped", SessionID: "thread-1", HandoffChild: true},
+			providerID: anyAgentProviderID,
+			sessionID:  "codex~thread-1",
+			want:       false,
+		},
+		{
+			name:       "mismatched source agent does not match",
+			info:       acpBridgeInfo{ProviderID: "builtin:claude-agent-acp", State: "stopped", SessionID: "thread-1"},
+			providerID: anyAgentProviderID,
+			sessionID:  "codex~thread-1",
+			want:       false,
+		},
+		{
+			name:       "non-adopted any-agent session does not match single-agent bridge",
+			info:       acpBridgeInfo{ProviderID: "builtin:codex-acp", State: "stopped", SessionID: "thread-1"},
+			providerID: anyAgentProviderID,
+			sessionID:  "thread-1",
+			want:       false,
+		},
+	}
+	for _, tc := range tests {
+		if got := acpStoppingBridgeMatchesSession(tc.info, tc.providerID, tc.sessionID); got != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestReplaceAcpWindowName(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name            string
+		oldWindow       *muxWindow
+		requestProvider string
+		requestID       string
+		want            string
+	}{
+		{
+			name:            "cross-provider replaces default old-provider name",
+			oldWindow:       &muxWindow{name: "Codex", nativeAcpProviderID: "builtin:codex-acp"},
+			requestID:       anyAgentProviderID,
+			requestProvider: "Any agent",
+			want:            "Any agent",
+		},
+		{
+			name:            "cross-provider preserves custom conversation title",
+			oldWindow:       &muxWindow{name: "Fix login race", nativeAcpProviderID: "builtin:codex-acp"},
+			requestID:       anyAgentProviderID,
+			requestProvider: "Any agent",
+			want:            "Fix login race",
+		},
+		{
+			name:            "same-provider preserves existing name",
+			oldWindow:       &muxWindow{name: "Codex", nativeAcpProviderID: "builtin:codex-acp"},
+			requestID:       "builtin:codex-acp",
+			requestProvider: "Codex",
+			want:            "Codex",
+		},
+		{
+			name:            "empty name falls back to request provider",
+			oldWindow:       &muxWindow{name: "  ", nativeAcpProviderID: "builtin:codex-acp"},
+			requestID:       anyAgentProviderID,
+			requestProvider: "Any agent",
+			want:            "Any agent",
+		},
+	}
+	for _, tc := range tests {
+		if got := replaceAcpWindowName(tc.oldWindow, tc.requestID, tc.requestProvider); got != tc.want {
+			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
