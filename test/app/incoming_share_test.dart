@@ -295,20 +295,28 @@ void main() {
           uploaderBuilder: () => fail('Uploading requires a separate choice'),
         )..setText('Keep me');
         addTearDown(composer.dispose);
-        for (final name in ['movie.webm', 'recording.mkv', 'attachment']) {
+        final header = Uint8List.fromList([
+          0x1A,
+          0x45,
+          0xDF,
+          0xA3,
+          0x9F,
+          0x42,
+          0x86,
+          0x81,
+        ]);
+        for (final (name, mime) in [
+          ('movie.webm', 'video/webm'),
+          ('recording.mkv', 'video/webm'),
+          ('attachment', 'video/webm'),
+          ('attachment', 'application/octet-stream'),
+          ('attachment', ''),
+          ('capture.bin', 'application/octet-stream'),
+        ]) {
           final file = IncomingShare.decode({
             'name': name,
-            'mime': 'video/webm',
-            'bytes': Uint8List.fromList([
-              0x1A,
-              0x45,
-              0xDF,
-              0xA3,
-              0x9F,
-              0x42,
-              0x86,
-              0x81,
-            ]),
+            'mime': mime,
+            'bytes': header,
           }).attachment!;
           expect(
             composer.sharedDraftProblem(file),
@@ -318,6 +326,65 @@ void main() {
           expect(composer.appendShare('caption', file), isFalse);
           expect(composer.attachments, isEmpty);
           expect(composer.text, 'Keep me');
+          expect(manager.sentPrompts, isEmpty);
+        }
+        for (final (name, mime) in [
+          ('recording.weba', 'application/octet-stream'),
+          ('recording', 'audio/webm'),
+        ]) {
+          final audio = IncomingShare.decode({
+            'name': name,
+            'mime': mime,
+            'bytes': header,
+          }).attachment!;
+          expect(composer.sharedDraftProblem(audio), isNull);
+        }
+      },
+    );
+
+    test(
+      'unopened local text reserves JSON escapes alongside native images',
+      () {
+        const size = 768 * 1024;
+        for (final memory in [false, true]) {
+          final manager = FakeAcpSessionManager();
+          addTearDown(manager.dispose);
+          final composer = AcpComposerController(
+            manager: manager,
+            sessionKey: fakeAcpKey(),
+            initialSession: fakeAcpSession(
+              capabilities: const AcpAgentCapabilities(
+                prompt: AcpPromptCapabilities(
+                  image: true,
+                  embeddedContext: true,
+                ),
+              ),
+            ),
+            uploaderBuilder: () => fail('No fallback upload'),
+          )..setText('Keep me');
+          addTearDown(composer.dispose);
+          final text = memory
+              ? AcpAttachmentCandidate.memory(
+                  name: 'existing.txt',
+                  bytes: Uint8List(size)..fillRange(0, size, 65),
+                )
+              : AcpAttachmentCandidate.localFile(
+                  name: 'existing.txt',
+                  sizeBytes: size,
+                  openRead: () => fail('Preflight opened a stream'),
+                );
+          expect(composer.addAttachment(text), isTrue);
+          final photo = AcpMemoryAttachmentCandidate(
+            name: 'photo.png',
+            bytes: Uint8List(6 * 1024 * 1024),
+          );
+          expect(composer.addAttachment(photo), isTrue);
+          // 16 MiB of base64 and up to 4.5 MiB of JSON escapes.
+          expect(composer.appendShare('caption', photo), memory);
+          if (!memory) {
+            expect(composer.text, 'Keep me');
+            expect(composer.attachments, hasLength(2));
+          }
           expect(manager.sentPrompts, isEmpty);
         }
       },

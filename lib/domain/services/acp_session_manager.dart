@@ -1276,7 +1276,7 @@ class AcpSessionManager {
       return AcpSessionLaunchFailed(key, acpBackgroundReconnectDeferred);
     }
     try {
-      await _stopSessions(replace);
+      await _stopSessions(replace, cancelled: cancelled);
     } on Object catch (error) {
       return AcpSessionLaunchFailed(key, _mapBridgeError(error));
     }
@@ -1374,6 +1374,7 @@ class AcpSessionManager {
           }
           final restarted = await _startBridgeAndSession(
             hostId: hostId,
+            cancelled: cancelled,
             launch: resolvedLaunch,
             cwd: resolvedCwd,
             confirmInstall: confirmInstall,
@@ -2177,27 +2178,30 @@ class AcpSessionManager {
   /// agent that refused the session may keep the credentials it started
   /// with, and reattaching would reach that same process. Best effort; a
   /// bridge that is already gone needs nothing.
-  Future<void> stopUnusedBridge(AcpSessionKey key) =>
-      _runOnBridges<void>([key.bridge], () async {
-        final inUse = _controllers.values.any(
-          (controller) =>
-              controller.bridgeKey == key.bridge && controller.state.isLive,
+  Future<void> stopUnusedBridge(
+    AcpSessionKey key, {
+    bool Function()? stillWanted,
+  }) => _runOnBridges<void>([key.bridge], () async {
+    if (stillWanted?.call() == false) return const _Done(null);
+    final inUse = _controllers.values.any(
+      (controller) =>
+          controller.bridgeKey == key.bridge && controller.state.isLive,
+    );
+    if (inUse) return const _Done(null);
+    final stopping = () async {
+      try {
+        await _connector.stopBridge(key.hostId, key.bridgeId);
+      } on Object catch (error) {
+        _diagnostics.warning(
+          'acp.manager',
+          'sign_in_bridge_stop_failed',
+          fields: {'hostId': key.hostId, 'errorType': error.runtimeType},
         );
-        if (inUse) return const _Done(null);
-        final stopping = () async {
-          try {
-            await _connector.stopBridge(key.hostId, key.bridgeId);
-          } on Object catch (error) {
-            _diagnostics.warning(
-              'acp.manager',
-              'sign_in_bridge_stop_failed',
-              fields: {'hostId': key.hostId, 'errorType': error.runtimeType},
-            );
-          }
-        }();
-        _trackBridgeWork(key.bridge, stopping);
-        return _Continue(stopping);
-      });
+      }
+    }();
+    _trackBridgeWork(key.bridge, stopping);
+    return _Continue(stopping);
+  });
 
   /// Whether another live session currently shares [key]'s remote bridge.
   bool isBridgeShared(AcpSessionKey key) {
@@ -4214,6 +4218,7 @@ class AcpSessionManager {
     required String? existingSessionId,
     required AcpPermissionPolicy permissionPolicy,
     required _ResolvedWorkspace workspace,
+    bool Function()? cancelled,
     bool unarchiveFirst = false,
     AcpAuthenticationChooser? chooseAuthentication,
     ValueChanged<AcpSessionKey>? onSessionPublished,
@@ -4224,6 +4229,7 @@ class AcpSessionManager {
   }) async {
     try {
       return await _startBridgeAndOpen(
+        cancelled: cancelled,
         hostId: hostId,
         launch: launch,
         cwd: cwd,
@@ -4256,6 +4262,7 @@ class AcpSessionManager {
     required AcpAuthenticationChooser? chooseAuthentication,
     required ValueChanged<AcpSessionKey>? onSessionPublished,
     required _SlotReservation? reservation,
+    bool Function()? cancelled,
     bool fallbackToFreshSessionOnMissing = false,
     bool hadConfirmedHistory = false,
     bool publishProvisional = false,
@@ -4276,6 +4283,13 @@ class AcpSessionManager {
     MonkeyMuxAcpBridgeStartResult startResult;
     try {
       if (_disposed) throw const AcpConnectionClosedException();
+      // Resolving a legacy Antigravity id can require a remote file read.
+      if (cancelled?.call() == true) {
+        return const AcpSessionLaunchFailed(
+          null,
+          acpBackgroundReconnectDeferred,
+        );
+      }
       startResult = await _connector.startBridge(
         hostId: hostId,
         providerId: launch.providerId,
@@ -4295,12 +4309,19 @@ class AcpSessionManager {
     }
     // A bridge that was already running the session is another device's.
     final joined = startResult.existing ? sessionId : null;
-    if (_disposed) {
+    final revoked = cancelled?.call() == true;
+    if (_disposed || revoked) {
       await _maybeStopOrphanBridge(
-        startedBridge: joined == null,
+        startedBridge: !startResult.existing,
         hostId: hostId,
         bridgeId: startResult.bridgeId,
       );
+      if (revoked) {
+        return const AcpSessionLaunchFailed(
+          null,
+          acpBackgroundReconnectDeferred,
+        );
+      }
       return AcpSessionLaunchFailed(
         null,
         _mapBridgeError(const AcpConnectionClosedException()),
@@ -4925,6 +4946,7 @@ class AcpSessionManager {
     List<AcpSessionKey> requested, {
     bool stopRemoteBridges = true,
     bool waitForRemoteBridgeExit = false,
+    bool Function()? cancelled,
   }) async {
     final keys = [for (final key in requested) _currentKey(key)];
     for (final key in keys) {
@@ -4932,6 +4954,7 @@ class AcpSessionManager {
     }
     try {
       for (final key in keys) {
+        if (cancelled?.call() == true) break;
         final controller = _controllers[key.value];
         if (controller == null) continue;
         // Confirm termination before dropping local ownership. Otherwise a
@@ -5534,6 +5557,7 @@ class AcpSessionManager {
   Future<void> _stopSessions(
     Iterable<AcpSessionKey> keys, {
     bool stopRemoteBridges = true,
+    bool Function()? cancelled,
   }) {
     final requested = keys.toList(growable: false);
     if (requested.isEmpty) return Future<void>.value();
@@ -5542,7 +5566,16 @@ class AcpSessionManager {
     final held = _holdDispatch(requested);
     return _runOnBridges<void>([for (final key in requested) key.bridge], () {
       final current = [for (final key in requested) _currentKey(key)];
-      final stopping = _stopAll(current, stopRemoteBridges: stopRemoteBridges);
+      // The blocking bridge may have spent the rest of the share's
+      // lifetime loading its history. Leave it alone if the user left.
+      if (cancelled?.call() == true) {
+        return Future.value(const _Done<void>(null));
+      }
+      final stopping = _stopAll(
+        current,
+        stopRemoteBridges: stopRemoteBridges,
+        cancelled: cancelled,
+      );
       for (final key in current) {
         _trackBridgeWork(key.bridge, stopping);
       }

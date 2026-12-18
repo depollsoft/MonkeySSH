@@ -51,12 +51,18 @@ final class IncomingShare {
         supplied != kAcpPastedTextMimeType &&
         supplied.length <= const AcpAttachmentLimits().maxMimeTypeBytes &&
         RegExp(r'^[a-z0-9!#$&^_.+-]+/[a-z0-9!#$&^_.+-]+$').hasMatch(supplied);
-    // An EBML header alone can look like audio. Keep a sender's video
-    // classification even if the provider supplied no file extension.
+    // The MIME sniffer calls the shared WebM/Matroska header audio/weba.
+    // Require an audio hint before treating an unknown EBML file as audio.
+    final detected = lookupMimeType(name, headerBytes: bytes);
+    final ambiguous =
+        detected == 'audio/weba' &&
+        !(validMime && supplied.startsWith('audio/')) &&
+        lookupMimeType(name)?.startsWith('audio/') != true;
     final mime = supplied.startsWith('video/')
         ? (validMime ? supplied : 'video/unknown')
-        : lookupMimeType(name, headerBytes: bytes) ??
-              (validMime ? supplied : 'application/octet-stream');
+        : ambiguous
+        ? 'video/unknown'
+        : detected ?? (validMime ? supplied : 'application/octet-stream');
     return IncomingShare._(
       text,
       AcpMemoryAttachmentCandidate(name: name, bytes: bytes, mimeType: mime),

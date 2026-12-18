@@ -6370,6 +6370,64 @@ if(-not \$watcher.HasExited){& taskkill.exe /PID \$watcher.Id /T /F *> \$null}
       );
     });
 
+    for (final revoke in [true, false]) {
+      test(
+        'a share only holds forwarding on its own new connection (revoked=$revoke)',
+        () async {
+          final gate = Completer<void>();
+          final service = _FakeActiveSessionsSshService(connectGate: gate);
+          final hosts = MockHostRepository();
+          when(() => hosts.getById(42))
+              .thenAnswer((_) async => _automaticForwardHost(enabled: true));
+          final local = ProviderContainer(
+            overrides: [
+              sshServiceProvider.overrideWithValue(service),
+              hostRepositoryProvider.overrideWithValue(hosts),
+              portForwardRepositoryProvider.overrideWithValue(
+                _emptyPortForwardRepository(),
+              ),
+            ],
+          );
+          addTearDown(local.dispose);
+          final notifier = local.read(activeSessionsProvider.notifier);
+          final normal = notifier.connect(42, forceNew: true);
+          await service.connectStarted.future;
+          final token = SshConnectionCancellationToken(
+            deferAutomaticForwarding: true,
+          );
+          final shared = notifier.connect(
+            42,
+            forceNew: true,
+            cancellationToken: token,
+          );
+          await pumpEventQueue();
+          expect(notifier.isAutomaticForwardingHeld(42), isFalse);
+          if (revoke) token.cancel();
+          gate.complete();
+          final other = await normal;
+          final result = await shared;
+          expect(result.cancelled, revoke);
+          await notifier.reconfigureAutomaticPortForwardingForHost(42);
+          final ordinary =
+              service.getSession(other.connectionId!)!
+                  as _RecordingAutomaticForwardSession;
+          expect(ordinary.automaticConfigurations.last.enabled, isTrue);
+          expect(notifier.isAutomaticForwardingHeld(42), isFalse);
+          if (!revoke) {
+            final owned =
+                service.getSession(result.connectionId!)!
+                    as _RecordingAutomaticForwardSession;
+            expect(owned.automaticConfigurations.last.enabled, isFalse);
+            await notifier.disconnect(other.connectionId!);
+            expect(notifier.isAutomaticForwardingHeld(42), isTrue);
+            await notifier.releaseAutomaticForwardingHold(42);
+            expect(owned.automaticConfigurations.last.enabled, isTrue);
+          }
+          await notifier.disconnectAll();
+        },
+      );
+    }
+
     test('a link hold keeps automatic forwarding off until released', () async {
       final session = _RecordingAutomaticForwardSession(
         connectionId: 1,

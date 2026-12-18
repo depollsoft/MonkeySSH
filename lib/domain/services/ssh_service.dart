@@ -1438,6 +1438,13 @@ class SshConnectionCancelledException implements Exception {
 /// waits inside [SshService.connect] race against [cancelled] so a stalled
 /// attempt can be abandoned immediately instead of waiting for its timeout.
 class SshConnectionCancellationToken {
+  /// Creates a single-use token for one connection attempt.
+  SshConnectionCancellationToken({this.deferAutomaticForwarding = false});
+
+  /// A share permits a new connection but requires a separate decision to
+  /// start forwarding. Reusing a connection never changes its configuration.
+  final bool deferAutomaticForwarding;
+
   // The notifier can retain progress ownership without retaining the token
   // and its cancellation listeners.
   final Object _progressKey = Object();
@@ -8097,6 +8104,7 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
   final Map<String, SerialTaskQueue> _automaticForwardReconfigurationQueues =
       {};
   final Set<int> _automaticForwardHeldHostIds = {};
+  final Set<int> _forwardHeldConnectionIds = {};
   Timer? _previewStateRefreshTimer;
   Future<void>? _resumeLivenessProbeFuture;
   final Map<int, ({int hostId, Future<void> future})>
@@ -8140,6 +8148,7 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
       _automaticForwardHeldHostIds.clear();
     });
     _connectionHostIds.clear();
+    _forwardHeldConnectionIds.clear();
     _connectionSessionTitles.clear();
     _connectionAttempts.clear();
     _progressOwners.clear();
@@ -8348,6 +8357,13 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
     if (result.success && result.connectionId != null) {
       final connectionId = result.connectionId!;
       _connectionHostIds[connectionId] = hostId;
+      // Publish the hold with this new connection, never while the host
+      // lookup or SSH handshake is pending. A late cancellation disconnects
+      // this socket and drops its hold without touching a sibling.
+      if (cancellationToken.deferAutomaticForwarding &&
+          !result.reusedConnection) {
+        _forwardHeldConnectionIds.add(connectionId);
+      }
       final session = _sshService.getSession(connectionId);
       if (session != null) {
         _attachSessionListeners(session);
@@ -8491,6 +8507,7 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
       );
     }
     _connectionHostIds.remove(connectionId);
+    _forwardHeldConnectionIds.remove(connectionId);
     _connectionSessionTitles.remove(connectionId);
   }
 
@@ -8629,14 +8646,17 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
         .map(getSession)
         .whereType<SshSession>()
         .toList(growable: false);
-    final connectedSessions = sessions
+    final eligible = sessions.where(
+      (session) => !_forwardHeldConnectionIds.contains(session.connectionId),
+    );
+    final connectedSessions = eligible
         .where(
           (session) =>
               getState(session.connectionId) == SshConnectionState.connected,
         )
         .toList(growable: false);
     final owner = connectedSessions.isEmpty ? null : connectedSessions.last;
-    final processRoots = sessions
+    final processRoots = eligible
         .expand((session) => session.automaticPortForwardProcessRoots)
         .toSet();
     final activeManualRemoteListeners = _manualListenerExclusions(
@@ -8732,7 +8752,7 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
         _allowsAutomaticForwarding(host) && resolvedProxyName != null
         ? '$resolvedProxyName.localhost'
         : null;
-    final shellLineageTokens = sessions
+    final shellLineageTokens = eligible
         .map((session) => session.shellLineageToken)
         .toSet();
     Future<void> configureSession(
@@ -8824,15 +8844,21 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
     }
   }
 
-  /// Whether a link-opened connection is holding [hostId]'s automatic
-  /// forwarding off.
-  bool isAutomaticForwardingHeld(int hostId) =>
-      _automaticForwardHeldHostIds.contains(hostId);
+  /// Whether forwarding is held for the whole host or all of its sockets.
+  bool isAutomaticForwardingHeld(int hostId) {
+    if (_automaticForwardHeldHostIds.contains(hostId)) return true;
+    if (_forwardHeldConnectionIds.isEmpty) return false;
+    final ids = getConnectionsForHost(hostId);
+    return ids.isNotEmpty && ids.every(_forwardHeldConnectionIds.contains);
+  }
 
   /// Ends a hold from [holdAutomaticForwardingUntilStarted] and applies the
   /// host's automatic forwarding setting.
   Future<void> releaseAutomaticForwardingHold(int hostId) {
     _automaticForwardHeldHostIds.remove(hostId);
+    _forwardHeldConnectionIds.removeWhere(
+      (id) => _connectionHostIds[id] == hostId,
+    );
     return reconfigureAutomaticPortForwardingForHost(hostId);
   }
 
@@ -8899,6 +8925,7 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
           .where(
             (session) =>
                 _sshEndpointKey(session.config) == endpointKey &&
+                !_forwardHeldConnectionIds.contains(session.connectionId) &&
                 getState(session.connectionId) == SshConnectionState.connected,
           )
           .map((session) => session.hostId)

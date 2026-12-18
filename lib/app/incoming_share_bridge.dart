@@ -418,7 +418,6 @@ class _IncomingShareBridgeState extends ConsumerState<IncomingShareBridge> {
             final sessions = ref.read(activeSessionsProvider.notifier);
             final token = _connecting = cancellationToken;
             try {
-              sessions.holdAutomaticForwardingUntilStarted(target.hostId);
               final result = await sessions.connect(
                 target.hostId,
                 cancellationToken: token,

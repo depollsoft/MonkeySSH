@@ -4277,13 +4277,16 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           ref.read(monetizationServiceProvider).currentState;
 
       if (!mounted || !isCurrentConnect()) return;
-      if (_holdsLinkPortForwards && shareConnect == null) {
+      if (_holdsLinkPortForwards && !widget.openedFromShare) {
         _sessionsNotifier!.holdAutomaticForwardingUntilStarted(widget.hostId);
       }
       final useHostThemeOverrides = monetizationState.allowsFeature(
         MonetizationFeature.hostSpecificThemes,
       );
-      final token = _connectionAttempt = SshConnectionCancellationToken();
+      final token = _connectionAttempt = SshConnectionCancellationToken(
+        deferAutomaticForwarding:
+            widget.openedFromShare && _holdsLinkPortForwards,
+      );
       final SshConnectionResult result;
       try {
         result = shareConnect != null
@@ -11855,6 +11858,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         : (_workingDirectoryPath ?? _host?.tmuxWorkingDirectory ?? '~');
     Future<AcpSessionLaunchResult> reconnect({
       List<AcpSessionKey> replace = const <AcpSessionKey>[],
+      bool afterSignIn = false,
     }) => manager.reconnectSession(
       hostId: sshSession.hostId,
       providerId: providerId,
@@ -11866,9 +11870,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         request,
         registerShareRoute: share?.register,
       ),
-      stillWanted: share?.isCurrent,
+      chooseAuthentication: share == null
+          ? null
+          : acpAuthenticationChooser(context, share: share),
+      stillWanted: share == null ? null : requestIsCurrent,
       autoApprovePermissions: _startClisInYoloMode,
-      knownRemoteBridge: bridge,
+      knownRemoteBridge: afterSignIn ? null : bridge,
       replace: replace,
     );
 
@@ -11968,7 +11975,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
     try {
       if (!mounted) return;
-      final result = await runAcpLaunchWithConcurrencyResolution(
+      var result = await runAcpLaunchWithConcurrencyResolution(
         context,
         ref,
         launch: (replace) => reconnectWithTransportRetry(replace: replace),
@@ -11976,6 +11983,32 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         registerShareRoute: share?.register,
         cancellation: cancellation,
       );
+      // A terminal method runs outside the refusing agent. Retry only
+      // after explicit sign-in, without replaying a prior replacement.
+      if (mounted &&
+          share != null &&
+          requestIsCurrent() &&
+          result is AcpSessionLaunchFailed &&
+          result.terminalAuthentication != null) {
+        final signIn = result.terminalAuthentication!;
+        final signedIn = await runAcpTerminalSignIn(
+          context,
+          ref,
+          signIn,
+          session: sshSession,
+          registerShareRoute: share.register,
+          terminalTheme: _currentTheme,
+        );
+        if (signedIn && requestIsCurrent()) {
+          await manager.stopUnusedBridge(
+            provisionalKey,
+            stillWanted: requestIsCurrent,
+          );
+          if (requestIsCurrent()) result = await reconnect(afterSignIn: true);
+        } else {
+          result = null;
+        }
+      }
       if (result == null) {
         // A superseding request dismisses the sheet; restore for it too.
         restoreAfterFailedHandoff(

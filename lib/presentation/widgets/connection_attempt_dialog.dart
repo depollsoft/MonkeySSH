@@ -29,7 +29,11 @@ Future<SshConnectionResult> connectToHostWithProgressDialog(
     MonetizationFeature.hostSpecificThemes,
   );
   final register = registerShareRoute ?? AcpLaunchScope.maybeOf(context);
-  final token = cancellationToken ?? SshConnectionCancellationToken();
+  final token =
+      cancellationToken ??
+      SshConnectionCancellationToken(
+        deferAutomaticForwarding: register != null,
+      );
   Object? owner;
   bool ownsProgress() =>
       identical(owner, sessionsNotifier.connectionProgressOwner(host.id));
@@ -72,11 +76,6 @@ Future<SshConnectionResult> connectToHostWithProgressDialog(
 
   late final SshConnectionResult result;
   try {
-    // Do not create a host-wide hold for a rejected share prompt or a
-    // reused connection. The connection attempt owns its normal cleanup.
-    if (register != null) {
-      sessionsNotifier.holdAutomaticForwardingUntilStarted(host.id);
-    }
     final pending = sessionsNotifier.connect(
       host.id,
       cancellationToken: token,

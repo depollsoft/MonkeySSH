@@ -692,6 +692,7 @@ class _RecordingTelemetrySink implements AcpTelemetrySink {
 
 /// Minimal in-memory filesystem used to test capability-service wiring.
 class _FakeCapabilityFileSystem implements AcpRemoteFileSystem {
+  Future<void> Function()? beforeRead;
   final files = <String, Uint8List>{};
   final writes = <String, String>{};
 
@@ -703,6 +704,7 @@ class _FakeCapabilityFileSystem implements AcpRemoteFileSystem {
 
   @override
   Future<Uint8List> read(String path, {required int maxBytes}) async {
+    await beforeRead?.call();
     final bytes = files[path];
     if (bytes == null) {
       throw const AcpClientCapabilityException('Missing file');
@@ -8817,6 +8819,70 @@ void registerDomainServicesAcpSessionManagerTests() {
           expect(manager.state.byKeyValue(key.value)?.isLive, isTrue);
           expect(connector.servers[key.bridgeId]!.closed, isFalse);
         });
+
+        test(
+          'a share revoked while another chat loads does not queue a late stop',
+          () async {
+            isPro = true;
+            final gate = heldGate();
+            final (restored, remote, first) = await restoredWithHeldLoad(gate);
+            final loading = reconnect(restored, first, background: true);
+            await _pump();
+            expect(remote.servers[first.bridgeId]!.loadRequests, hasLength(1));
+            var wanted = true;
+            final pending = restored.reconnectSession(
+              hostId: first.hostId,
+              providerId: first.providerId,
+              bridgeId: 'other',
+              acpSessionId: 'other-session',
+              cwd: '/repo',
+              replace: [first],
+              stillWanted: () => wanted,
+            );
+            await _pump();
+            wanted = false;
+            gate.complete();
+            await loading;
+            expect(await pending, isDeferred());
+            expect(restored.state.byKeyValue(first.value)?.isLive, isTrue);
+            expect(remote.servers[first.bridgeId]!.closed, isFalse);
+          },
+        );
+
+        test(
+          'a share revoked during an Antigravity id lookup starts no bridge',
+          () async {
+            final gate = heldGate();
+            final reading = Completer<void>();
+            final fs = _FakeCapabilityFileSystem()
+              ..beforeRead = () {
+                reading.complete();
+                return gate.future;
+              };
+            final remote = _FakeConnector(
+              capabilityBinding: AcpHostCapabilityBinding(
+                fileSystem: fs,
+                terminalExecutor: _FakeCapabilityTerminalExecutor(),
+              ),
+            );
+            final restored = buildManagerWith(remote);
+            var wanted = true;
+            final pending = restored.reconnectSession(
+              hostId: 1,
+              providerId: AcpBuiltinProviderIds.antigravity,
+              bridgeId: 'expired-bridge',
+              acpSessionId: 'adapter-id',
+              cwd: '/repo',
+              stillWanted: () => wanted,
+            );
+            await reading.future.timeout(const Duration(seconds: 5));
+            wanted = false;
+            gate.complete();
+            expect(await pending, isDeferred());
+            expect(remote.startedBridges, isEmpty);
+            expect(await start(restored), isA<AcpSessionKey>());
+          },
+        );
 
         test('Continue holds queued prompts until verification and parks a cancelled parent', () async {
           final key = await startCopilot();

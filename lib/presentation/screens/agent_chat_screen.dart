@@ -1483,7 +1483,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
           // refused the session may keep its old credentials: stop its
           // bridge so the reconnect starts and initializes a fresh one.
           if (signedIn && current()) {
-            await manager.stopUnusedBridge(_key);
+            await manager.stopUnusedBridge(_key, stillWanted: share?.isCurrent);
             if (current()) await _ensureConnected(share: share);
           }
         case AcpSessionLaunchFailed(:final error):
@@ -4760,7 +4760,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       await _restartLiveSessionAfterSignIn(providerLabel);
       return;
     }
-    await ref.read(acpSessionManagerProvider).stopUnusedBridge(_key);
+    await ref
+        .read(acpSessionManagerProvider)
+        .stopUnusedBridge(_key, stillWanted: share?.isCurrent);
     if (!mounted) return;
     if (retrySetup) {
       await _retrySetup();

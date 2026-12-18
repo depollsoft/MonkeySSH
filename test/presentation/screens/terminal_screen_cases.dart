@@ -1135,6 +1135,9 @@ class _TestActiveSessionsNotifier extends ActiveSessionsNotifier {
     bool useHostThemeOverrides = true,
   }) async {
     connectForceNewValues.add(forceNew);
+    if (cancellationToken?.deferAutomaticForwarding == true) {
+      automaticForwardHolds.add(hostId);
+    }
     if (reuseExistingOnConnect &&
         !forceNew &&
         !disconnectedConnectionIds.contains(session.connectionId)) {
@@ -14941,6 +14944,131 @@ void registerTerminalScreenTests({required int partIndex}) {
                 .acpSessionId,
             targetKey.acpSessionId,
           );
+        },
+      );
+
+      testWidgets(
+        'incoming share reopening an existing MonkeyMux window owns its sign-in sheet',
+        (tester) async {
+          final tmuxService = _MockTmuxService();
+          final mux = _MockMonkeyMuxService();
+          final key = fakeAcpKey(
+            hostId: host.id,
+            bridgeId: '11112222333344445555666677778888',
+          );
+          final manager = FakeAcpSessionManager()
+            ..remoteBridges = [
+              MonkeyMuxAcpBridgeMetadata(
+                id: key.bridgeId,
+                providerId: key.providerId,
+                sessionId: key.acpSessionId,
+                provider: 'Copilot CLI',
+                commandHash: 'hash',
+                state: MonkeyMuxAcpProviderState.running,
+                clientCount: 0,
+                pendingRequestCount: 0,
+                inFlightTurnCount: 0,
+                lastActivity: DateTime(2026),
+                startedAt: DateTime(2026),
+                nextSequence: 1,
+              ),
+            ]
+            ..authenticationRequest = AcpAuthenticationRequest(
+              hostId: host.id,
+              providerId: key.providerId,
+              providerLabel: 'Copilot CLI',
+              methods: const [
+                AcpAuthMethod(id: 'oauth', name: 'Browser login'),
+              ],
+              authenticate: (method, {cancellation, onBrowserLaunch}) async =>
+                  fail('Sign-in needs confirmation'),
+            );
+          addTearDown(manager.dispose);
+          host = _buildHost(
+            id: host.id,
+            tmuxSessionName: 'work',
+            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+          );
+          session
+            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+            ..remoteMuxSessionName = 'work';
+          final windows = [
+            const TmuxWindow(index: 0, id: '@0', name: 'shell', isActive: true),
+            TmuxWindow(
+              index: 1,
+              id: '@1',
+              name: 'Copilot CLI',
+              isActive: false,
+              nativeAcpBridgeId: key.bridgeId,
+              nativeAcpProviderId: key.providerId,
+              nativeAcpSessionId: key.acpSessionId,
+            ),
+          ];
+          when(() => mux.hasForegroundClientOrThrow(session, 'work'))
+              .thenAnswer((_) async => true);
+          when(() => mux.listWindows(session, 'work'))
+              .thenAnswer((_) async => windows);
+          when(() => mux.watchWindowChanges(session, 'work'))
+              .thenAnswer((_) => const Stream.empty());
+          when(() => tmuxService.prefetchInstalledAgentTools(session))
+              .thenAnswer((_) async {});
+          ModalRoute<Object?>? owned;
+          var current = true;
+          await tester.pumpWidget(
+            buildScreen(
+              overrides: [
+                sshServiceProvider.overrideWithValue(
+                  _SingleSessionSshService(session),
+                ),
+                tmuxServiceProvider.overrideWithValue(tmuxService),
+                monkeyMuxServiceProvider.overrideWithValue(mux),
+                acpSessionManagerProvider.overrideWithValue(manager),
+              ],
+              child: MaterialApp(
+                home: IncomingShareScope(
+                  item: IncomingShare.decode({'text': 'pending share'}),
+                  destination: ShareDestination.agent(key),
+                  shareId: 'initial',
+                  connect: ({
+                    required cancellationToken,
+                    required forceNew,
+                    required useHostThemeOverrides,
+                  }) async => fail('Reuse the SSH connection'),
+                  isCurrent: () => current,
+                  reconnect: (
+                    isCurrent: () => current,
+                    register: (route, {onRevoke}) {
+                      owned = route;
+                      return current;
+                    },
+                  ),
+                  chooseAgain: () {},
+                  finish: () => false,
+                  child: TerminalScreen(
+                    hostId: host.id,
+                    connectionId: session.connectionId,
+                    initialTmuxSessionName: 'work',
+                    initialNativeAcpSessionKey: key,
+                    shareId: 'initial',
+                    openedFromShare: true,
+                  ),
+                ),
+              ),
+            ),
+          );
+          for (var i = 0; i < 15 && owned == null; i++) {
+            await tester.pump(const Duration(milliseconds: 100));
+          }
+          await tester.pump(const Duration(milliseconds: 400));
+          expect(find.text('Browser login'), findsOneWidget);
+          expect(owned?.isCurrent, isTrue);
+          current = false;
+          owned!.navigator!.removeRoute(owned!);
+          await _settle(tester);
+          expect(manager.authenticationChoices, [null]);
+          expect(manager.sentPrompts, isEmpty);
+          expect(find.text('Browser login'), findsNothing);
+          expect(session.isClosing, isFalse);
         },
       );
 

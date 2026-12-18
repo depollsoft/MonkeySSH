@@ -558,7 +558,8 @@ void main() {
       await _transition(tester);
       await tester.tap(find.text('Orchard'));
       await _transition(tester);
-      expect(connection.holds, [2]);
+      expect(connection.holds, isEmpty);
+      expect(connection.token!.deferAutomaticForwarding, isTrue);
       final token = connection.token!;
       expect(token.isCancelled, isFalse);
       final decision = createHostKeyPromptHandler()(
@@ -690,7 +691,8 @@ void main() {
         await tester.tap(find.text('Start connection'));
         await _transition(tester);
         expect(result, isNull);
-        expect(connection.holds, [flow.hosts.hosts.single.id]);
+        expect(connection.holds, isEmpty);
+        expect(connection.token!.deferAutomaticForwarding, isTrue);
         expect(find.text('Connecting to Orchard'), findsOneWidget);
         expect(connection.token?.isCancelled, isFalse);
         final decision = createHostKeyPromptHandler()(

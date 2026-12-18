@@ -525,7 +525,9 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       // Connect if not already connected
       if (session == null) {
         setState(() => _isConnectingSession = true);
-        final token = _connectionAttempt = SshConnectionCancellationToken();
+        final token = _connectionAttempt = SshConnectionCancellationToken(
+          deferAutomaticForwarding: shareConnect != null,
+        );
         final SshConnectionResult result;
         try {
           result = shareConnect != null

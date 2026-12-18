@@ -1075,7 +1075,11 @@ class FakeAcpSessionManager extends AcpSessionManager {
   final List<String> stoppedUnusedBridges = <String>[];
 
   @override
-  Future<void> stopUnusedBridge(AcpSessionKey key) async {
+  Future<void> stopUnusedBridge(
+    AcpSessionKey key, {
+    bool Function()? stillWanted,
+  }) async {
+    if (stillWanted?.call() == false) return;
     stoppedUnusedBridges.add(key.value);
   }
 

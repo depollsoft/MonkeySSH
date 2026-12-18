@@ -340,9 +340,11 @@ final class AcpAttachmentPreparationService {
       'The attachment is too large to embed.',
     );
     int textBytes() {
+      // Unopened UTF-8 can consist entirely of control characters. Each
+      // byte can become a six-byte JSON escape, plus the two quotes.
       final bytes = file is AcpMemoryAttachmentCandidate
           ? _jsonTextBytes(file)
-          : size;
+          : 6 * size + 2;
       if (bytes < 0) {
         throw const AcpAttachmentException(
           AcpAttachmentFailure.invalidUtf8,
