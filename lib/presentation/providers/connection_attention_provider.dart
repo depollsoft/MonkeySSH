@@ -1252,8 +1252,7 @@ final _terminalSource = Provider.autoDispose
 
 final class _ConnectedWorkspaceState {
   final terminals = <WaitingTerminal>[];
-  final namedMonkeyMuxHosts = <int>{};
-  final unnamedMonkeyMuxHosts = <int>{};
+  final monkeyMuxHosts = <int>{};
   final nonMonkeyMuxHosts = <int>{};
   final unconfirmedHosts = <int>{};
   final nativeBridges = <int, Set<(String, String)>>{};
@@ -1293,11 +1292,11 @@ _ConnectedWorkspaceState _collectWorkspaceState(
       state.nonMonkeyMuxHosts.add(hostId);
       continue;
     }
+    state.monkeyMuxHosts.add(hostId);
     if (name == null || name.isEmpty) {
-      state.unnamedMonkeyMuxHosts.add(hostId);
+      state.unconfirmedHosts.add(hostId);
       continue;
     }
-    state.namedMonkeyMuxHosts.add(hostId);
     if (secondary.contains(id)) continue;
     final attention =
         ref.watch(_workspaceAttention((session, name))).asData?.value ??
@@ -1350,12 +1349,9 @@ HostBridges _scopeHostBridges(
   required _ConnectedWorkspaceState workspaceState,
   required Set<String> trackedBridgeIds,
 }) {
-  if (workspaceState.unnamedMonkeyMuxHosts.contains(hostId)) {
-    return host;
-  }
-  final hasNamedMonkeyMux = workspaceState.namedMonkeyMuxHosts.contains(hostId);
+  final hasMonkeyMux = workspaceState.monkeyMuxHosts.contains(hostId);
   final hasNonMonkeyMux = workspaceState.nonMonkeyMuxHosts.contains(hostId);
-  if (hasNamedMonkeyMux) {
+  if (hasMonkeyMux) {
     final nativeBridges =
         workspaceState.nativeBridges[hostId] ?? const <(String, String)>{};
     return host.where(

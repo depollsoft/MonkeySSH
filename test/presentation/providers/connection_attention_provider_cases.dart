@@ -29,11 +29,26 @@ class _MockSshClient extends Mock implements SSHClient {}
 
 class _MockMonkeyMuxService extends Mock implements MonkeyMuxService {}
 
+class _StubMonkeyMuxService extends Fake implements MonkeyMuxService {
+  _StubMonkeyMuxService(this.windows);
+
+  final List<TmuxWindow> windows;
+
+  @override
+  Stream<TmuxWindowChangeEvent> watchWindowStatusChanges(
+    SshSession session,
+    String sessionName,
+  ) => Stream<TmuxWindowChangeEvent>.multi((controller) {
+    controller.add(TmuxWindowListEvent(windows));
+  });
+}
+
 SshSession _session({
   required int connectionId,
   required int hostId,
   RemoteMuxBackend? backend = RemoteMuxBackend.monkeyMux,
   String? workspace,
+  bool unnamedWorkspace = false,
 }) =>
     SshSession(
         connectionId: connectionId,
@@ -46,7 +61,10 @@ SshSession _session({
         ),
       )
       ..remoteMuxBackend = backend
-      ..remoteMuxSessionName = workspace;
+      ..remoteMuxSessionName = unnamedWorkspace
+          ? null
+          : workspace ??
+                (backend == RemoteMuxBackend.monkeyMux ? 'main' : null);
 
 class _Sessions extends ActiveSessionsNotifier {
   _Sessions(List<SshSession> sessions) : sessions = [...sessions];
@@ -109,8 +127,9 @@ ProviderContainer _container({
     acpSessionManagerProvider.overrideWithValue(manager),
     allHostsProvider.overrideWith((ref) => Stream.value(const [])),
     connectionBridgeListerProvider.overrideWithValue(lister),
-    if (monkeyMux != null)
-      monkeyMuxServiceProvider.overrideWithValue(monkeyMux),
+    monkeyMuxServiceProvider.overrideWithValue(
+      monkeyMux ?? _StubMonkeyMuxService([_nativeWindow('bridge-1')]),
+    ),
   ],
 );
 
@@ -1727,7 +1746,9 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
               (_, _) {},
             );
             var inbox = container.listen(waitingOnYouProvider, (_, _) {});
-            async.flushMicrotasks();
+            async
+              ..flushMicrotasks()
+              ..elapse(Duration.zero);
             expect(calls, 1);
             expect(inbox.read().items, hasLength(1));
             final cached = shared.read();
@@ -1737,7 +1758,9 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
             inbox = container.listen(waitingOnYouProvider, (_, _) {});
             expect(inbox.read().items, isEmpty);
             expect(shared.read(), same(cached));
-            async.flushMicrotasks();
+            async
+              ..flushMicrotasks()
+              ..elapse(Duration.zero);
             expect(inbox.read().items, hasLength(1));
             expect(calls, 2);
             async.elapse(connectionAttentionPollInterval * 2);
@@ -1767,7 +1790,9 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
               },
             );
             var inbox = container.listen(waitingOnYouProvider, (_, _) {});
-            async.flushMicrotasks();
+            async
+              ..flushMicrotasks()
+              ..elapse(Duration.zero);
             final cached = _read(container).hosts[1]!;
             expect(calls, 1);
             inbox.close();
@@ -1782,7 +1807,9 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
             inbox = container.listen(waitingOnYouProvider, (_, _) {});
             expect(visible.read().hosts[1], same(cached));
             expect(inbox.read().items, isEmpty);
-            async.flushMicrotasks();
+            async
+              ..flushMicrotasks()
+              ..elapse(Duration.zero);
             expect(calls, 2);
             expect(visible.read().hosts[1]!.generation, cached.generation + 1);
             expect(inbox.read().items, hasLength(1));
@@ -1861,6 +1888,10 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
             final container = _container(
               sessions: sessions,
               manager: manager,
+              monkeyMux: _StubMonkeyMuxService([
+                _nativeWindow('original'),
+                _nativeWindow('new'),
+              ]),
               lister: (_) async {
                 calls++;
                 if (calls == 2) return old.future;
@@ -1870,7 +1901,9 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
               },
             );
             var watcher = container.listen(waitingOnYouProvider, (_, _) {});
-            async.flushMicrotasks();
+            async
+              ..flushMicrotasks()
+              ..elapse(Duration.zero);
             expect(watcher.read().items, hasLength(1));
             async.elapse(connectionAttentionPollInterval);
             watcher.close();
@@ -1878,10 +1911,14 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
             watcher = container.listen(waitingOnYouProvider, (_, _) {});
             expect(watcher.read().items, isEmpty);
             expect(_read(container).bridge(1, 'original'), isNotNull);
-            async.flushMicrotasks();
+            async
+              ..flushMicrotasks()
+              ..elapse(Duration.zero);
             expect(calls, 2);
             old.complete([_bridge(id: 'original', pending: 1)]);
-            async.flushMicrotasks();
+            async
+              ..flushMicrotasks()
+              ..elapse(Duration.zero);
             expect(calls, 3);
             final row = watcher.read().items.single as WaitingOnYouItem;
             expect(row.key.bridgeId, 'new');
@@ -2060,6 +2097,10 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
         final container = _container(
           sessions: _Sessions([_session(connectionId: 10, hostId: 1)]),
           manager: manager,
+          monkeyMux: _StubMonkeyMuxService([
+            _nativeWindow('old'),
+            _nativeWindow('new'),
+          ]),
           lister: (_) async {
             calls++;
             if (calls == 1) return old.future;
@@ -2081,7 +2122,7 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
         await tester.pump();
         expect(calls, 1);
         old.complete([_bridge(id: 'old', pending: 1)]);
-        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 1));
         expect(calls, 2);
         expect(
           (subscription.read().items.single as WaitingOnYouItem).key.bridgeId,
@@ -2190,13 +2231,17 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
           },
         );
         final subscription = container.listen(waitingOnYouProvider, (_, _) {});
-        async.flushMicrotasks();
+        async
+          ..flushMicrotasks()
+          ..elapse(Duration.zero);
         final original = subscription.read().items;
         expect(original, hasLength(2));
         manager.emit(
           AcpSessionManagerState(sessions: [waiting(DateTime(2027))]),
         );
-        async.flushMicrotasks();
+        async
+          ..flushMicrotasks()
+          ..elapse(Duration.zero);
         expect(subscription.read().items.first.since, DateTime(2027));
         expect(
           subscription.read().items.first.identity,
@@ -2236,7 +2281,9 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
             waitingOnYouProvider,
             (_, _) {},
           );
-          async.flushMicrotasks();
+          async
+            ..flushMicrotasks()
+            ..elapse(Duration.zero);
           expect(subscription.read().items, hasLength(1));
           sessions.dropAll();
           expect(subscription.read().items, isEmpty);
@@ -2370,7 +2417,9 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
           ],
         );
         final inbox = container.listen(waitingOnYouProvider, (_, _) {});
-        async.flushMicrotasks();
+        async
+          ..flushMicrotasks()
+          ..elapse(Duration.zero);
         expect(inbox.read().items, isEmpty);
         expect(inbox.read().unavailable.single, contains('unverified'));
         owner = 'saved-fork';
@@ -2738,6 +2787,60 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
 
           final item = subscription.read().items.single as WaitingOnYouItem;
           expect(item.key.bridgeId, 'bridge-mine');
+
+          subscription.close();
+          container.dispose();
+          unawaited(manager.dispose());
+        });
+      });
+
+      test('unnamed MonkeyMux attachment stays unconfirmed without bypassing workspace scoping', () {
+        fakeAsync((async) {
+          final named = _session(
+            connectionId: 10,
+            hostId: 1,
+            workspace: 'main',
+          );
+          final unnamed = _session(
+            connectionId: 11,
+            hostId: 1,
+            unnamedWorkspace: true,
+          );
+          final monkeyMux = _MockMonkeyMuxService();
+          when(() => monkeyMux.watchWindowStatusChanges(named, 'main'))
+              .thenAnswer((_) => openWindowList([_nativeWindow('bridge-own')]));
+          final retainedUnverified = fakeAcpSession(
+            key: fakeAcpKey(bridgeId: 'bridge-pending'),
+            status: AcpConnectionStatus.detached,
+            pendingPermissions: [_permission(DateTime(2026))],
+          );
+          final manager = FakeAcpSessionManager(sessions: [retainedUnverified]);
+          final container = _container(
+            sessions: _Sessions([named, unnamed]),
+            manager: manager,
+            monkeyMux: monkeyMux,
+            lister: (_) async => [
+              _bridge(id: 'bridge-own', pending: 1),
+              _bridge(id: 'bridge-other-host', pending: 1),
+            ],
+          );
+
+          final subscription = container.listen(
+            waitingOnYouProvider,
+            (_, _) {},
+          );
+          async
+            ..flushMicrotasks()
+            ..elapse(Duration.zero);
+
+          final snapshot = subscription.read();
+          expect(
+            snapshot.items.cast<WaitingOnYouItem>().map(
+              (item) => item.key.bridgeId,
+            ),
+            ['bridge-own'],
+          );
+          expect(snapshot.unavailable, ['Host 1 · requests unverified']);
 
           subscription.close();
           container.dispose();
