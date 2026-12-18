@@ -502,12 +502,15 @@ class WorkflowContractsTest(unittest.TestCase):
         self.assertIn('FLUTTER_XCODE_ONLY_ACTIVE_ARCH=YES', macos_build['run'])
 
     def test_mobile_triggers_share_all_compile_and_packaging_inputs(self):
-        for file, event in [('preview.yml', 'pull_request'), ('deploy-private.yml', 'push'),
-                            ('preview-ios.yml', 'pull_request')]:
+        for file, event, expected in [
+            ('preview.yml', 'pull_request', changes.MOBILE_PATHS),
+            ('deploy-private.yml', 'push', changes.PRIVATE_DEPLOY_PATHS),
+            ('preview-ios.yml', 'pull_request', changes.MOBILE_PATHS),
+        ]:
             with self.subTest(file=file):
                 workflow = self.workflows[file]
                 triggers = workflow.get('on', workflow.get('true'))
-                self.assertEqual(triggers[event]['paths'], changes.MOBILE_PATHS)
+                self.assertEqual(triggers[event]['paths'], expected)
                 self.assertNotIn('**.dart', triggers[event]['paths'])
                 self.assertIn('remote/monkeymux/**', triggers[event]['paths'])
                 self.assertIn('third_party/**', triggers[event]['paths'])
@@ -981,7 +984,7 @@ class WorkflowContractsTest(unittest.TestCase):
         for workflow, expected in [
                 ('ci.yml', {'warm-linux-flutter', 'check', 'test', 'build-android', 'build-ios',
                             'build-macos', 'warm-windows-pub', 'build-windows', 'build-linux'}),
-                ('build-deploy.yml', {'build-android', 'build-ios'})]:
+                ('build-deploy.yml', {'build-android', 'build-ios', 'build-macos'})]:
             jobs = self.workflows[workflow]['jobs']
             users = {name for name, job in jobs.items() for step in job.get('steps', [])
                      if step.get('uses') == '$/.github/actions/flutter-setup'}

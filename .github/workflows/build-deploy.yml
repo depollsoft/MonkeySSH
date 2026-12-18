@@ -60,6 +60,11 @@ on:
         type: string
         default: 'none'
         description: 'iOS deploy target: testflight, appstore, firebase, or none'
+      deploy-macos-to:
+        required: false
+        type: string
+        default: 'none'
+        description: 'macOS deploy target: testflight, appstore, or none'
       deploy-android-to:
         required: false
         type: string
@@ -85,6 +90,11 @@ on:
         type: boolean
         default: true
         description: 'Whether to run the iOS build job'
+      build-macos:
+        required: false
+        type: boolean
+        default: false
+        description: 'Whether to run the macOS build job'
       build-android-unsigned-aab:
         required: false
         type: boolean
@@ -115,6 +125,11 @@ on:
         type: boolean
         default: true
         description: 'Whether to upload iOS artifacts to App Store Connect when deploy-ios-to != none'
+      run-macos-deploy:
+        required: false
+        type: boolean
+        default: true
+        description: 'Whether to upload macOS artifacts to App Store Connect when deploy-macos-to != none'
       android-reuse-run-id:
         required: false
         type: string
@@ -233,12 +248,18 @@ on:
       ios-source-sha:
         description: 'Git SHA used for iOS build checkout'
         value: ${{ jobs.build-ios.outputs.source-sha }}
+      macos-source-sha:
+        description: 'Git SHA used for macOS build checkout'
+        value: ${{ jobs.build-macos.outputs.source-sha }}
       android-deploy-status:
         description: 'Final Android deploy status summary for preview deploy comments'
         value: ${{ jobs.deploy-status-summary.outputs.android-deploy-status }}
       ios-deploy-status:
         description: 'Final iOS deploy status summary for preview deploy comments'
         value: ${{ jobs.deploy-status-summary.outputs.ios-deploy-status }}
+      macos-deploy-status:
+        description: 'Final macOS deploy status summary for preview deploy comments'
+        value: ${{ jobs.deploy-status-summary.outputs.macos-deploy-status }}
 
 concurrency:
   group: ${{ inputs.deployment-concurrency-group != '' && inputs.deployment-concurrency-group || format('build-deploy-{0}', github.run_id) }}
@@ -252,6 +273,7 @@ env:
   WORKFLOW_TOOLING: >-
     .github/actions Gemfile Gemfile.lock
     ios/fastlane/Fastfile ios/fastlane/Appfile ios/fastlane/Matchfile
+    macos/fastlane/Fastfile macos/fastlane/Appfile macos/fastlane/Matchfile
     android/fastlane/Fastfile android/fastlane/Appfile
     scripts/preview_release_notes.rb scripts/store_metadata.rb scripts/testflight_delivery.rb
     scripts/match_git_persistence.rb scripts/resolve_next_app_store_patch_version.rb
@@ -351,7 +373,8 @@ jobs:
     if: >-
       !inputs.monkeymux-assets-reuse-existing &&
       ((inputs.build-android && inputs.android-reuse-aab-artifact-name == '') ||
-       (inputs.build-ios && inputs.ios-reuse-ipa-artifact-name == ''))
+       (inputs.build-ios && inputs.ios-reuse-ipa-artifact-name == '') ||
+       inputs.build-macos)
     # Use Apple's verifier on a Mac only for a matching signed cache entry.
     runs-on: ${{ needs.validate-build-inputs.outputs.signed-preview-key != '' && 'macos-26' || 'ubicloud-standard-4' }}
     timeout-minutes: 10
@@ -1384,27 +1407,325 @@ jobs:
           state: ${{ steps.finish.outcome == 'success' && 'success' || 'failure' }}
           description: ${{ steps.finish.outcome == 'success' && 'TestFlight processing and release notes completed.' || 'TestFlight processing or release notes failed.' }}
 
+  build-macos:
+    name: Build & Deploy macOS (${{ inputs.flavor }})
+    needs: [validate-build-inputs, monkeymux-assets]
+    if: >-
+      !cancelled() &&
+      needs.validate-build-inputs.result == 'success' &&
+      (needs.monkeymux-assets.result == 'success' || needs.monkeymux-assets.result == 'skipped') &&
+      inputs.build-macos
+    runs-on: macos-26
+    timeout-minutes: 30
+    concurrency:
+      group: ${{ (inputs.deploy-macos-to == 'testflight' || inputs.deploy-macos-to == 'appstore') && format('mac-app-store-{0}', inputs.flavor) || format('macos-{0}-{1}-{2}', github.run_id, inputs.deploy-macos-to, inputs.monkeymux-assets-artifact-name) }}
+      cancel-in-progress: false
+    env:
+      BUILD_FLAVOR: ${{ inputs.flavor }}
+      BUILD_NAME: ${{ inputs.build-name }}
+      BUILD_NUMBER: ${{ inputs.build-number }}
+      FLUTTY_PR_NUMBER: ${{ inputs.pr-number }}
+      FLUTTY_PR_TITLE: ${{ inputs.pr-title }}
+      FLUTTY_DIAGNOSTICS_ENABLED: ${{ inputs.enable-diagnostics || inputs.pr-number != '' }}
+      FLUTTY_FIREBASE_ENABLED: 'false'
+      FLUTTY_SOURCE_BRANCH: ${{ inputs.source-branch }}
+      SOURCE_SHA: ${{ needs.monkeymux-assets.outputs.ios-source-sha || inputs.source-ref || github.sha }}
+    outputs:
+      deployment-id: ${{ steps.start-macos-deployment.outputs.deployment-id }}
+      store-uploaded: ${{ inputs.run-macos-deploy && (inputs.deploy-macos-to == 'testflight' || inputs.deploy-macos-to == 'appstore') && steps.macos-deploy.outcome == 'success' }}
+      source-sha: ${{ needs.monkeymux-assets.outputs.ios-source-sha || inputs.source-ref || github.sha }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+
+      - name: Preserve workflow tooling
+        run: git archive HEAD $WORKFLOW_TOOLING > "$RUNNER_TEMP/workflow-tooling.tar"
+
+      - name: Checkout resolved source SHA for macOS build
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ env.SOURCE_SHA }}
+          fetch-depth: 1
+
+      - name: Restore workflow tooling
+        run: tar -xf "$RUNNER_TEMP/workflow-tooling.tar"
+
+      - name: Fetch MonkeyMux assets
+        uses: $/.github/actions/fetch-monkeymux-assets
+        with:
+          source: artifact
+          artifact-name: ${{ inputs.monkeymux-assets-artifact-name }}
+
+      - name: Restore SwiftPM cache
+        id: spm-cache
+        background: true
+        uses: $/.github/actions/apple-cache-restore
+        with:
+          phase: swiftpm
+          restore-swiftpm: true
+
+      - name: Restore Apple build caches
+        id: apple-cache
+        background: true
+        uses: $/.github/actions/apple-cache-restore
+        with:
+          phase: build
+          platform: macos
+          configuration: release-arm64
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          dependency-fingerprint: ${{ hashFiles('pubspec.lock', 'macos/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
+          restore-build: ${{ inputs.deploy-macos-to == 'none' }}
+
+      - uses: $/.github/actions/flutter-setup
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          sqlite-targets: macos-arm64 macos-x64
+
+      - name: Wait for caches
+        wait: [spm-cache, apple-cache]
+
+      - uses: ruby/setup-ruby@v1.345.0
+        if: inputs.deploy-macos-to != 'none'
+        with:
+          ruby-version: '3.3'
+          bundler-cache: true
+
+      - name: Build or configure macOS
+        id: macos-build
+        shell: bash
+        env:
+          DEPLOY_MACOS_TO: ${{ inputs.deploy-macos-to }}
+        run: |
+          EXTRA_FLAGS=()
+          if [ "$DEPLOY_MACOS_TO" = "none" ]; then
+            EXTRA_FLAGS+=(--no-tree-shake-icons --verbose)
+          else
+            # Fastlane archives deploy builds below. Generate Xcode config
+            # without compiling the application twice.
+            EXTRA_FLAGS+=(--config-only)
+          fi
+          flutter build macos \
+            --release \
+            "${EXTRA_FLAGS[@]}" \
+            --build-name="$BUILD_NAME" \
+            --build-number="$BUILD_NUMBER" \
+            --dart-define=FLUTTY_PR_NUMBER="$FLUTTY_PR_NUMBER" \
+            --dart-define=FLUTTY_PR_TITLE="$FLUTTY_PR_TITLE" \
+            --dart-define=FLUTTY_DIAGNOSTICS_ENABLED="$FLUTTY_DIAGNOSTICS_ENABLED" \
+            --dart-define=FLUTTY_FIREBASE_ENABLED="$FLUTTY_FIREBASE_ENABLED" \
+            2>&1 | tee "$RUNNER_TEMP/macos-build.log"
+
+      - name: Save Apple build caches
+        if: inputs.deploy-macos-to == 'none' && steps.apple-cache.outcome == 'success'
+        uses: $/.github/actions/apple-cache-save
+        with:
+          phase: build
+          platform: macos
+          compilation-limit-kib: 5242880
+          workspace-limit-kib: 2097152
+          compilation-key: ${{ steps.apple-cache.outputs.compilation-key }}
+          compilation-hit: ${{ steps.apple-cache.outputs.compilation-hit }}
+          workspace-key: ${{ steps.apple-cache.outputs.workspace-key }}
+          workspace-hit: ${{ steps.apple-cache.outputs.workspace-hit }}
+
+      - name: Upload macOS build diagnostics
+        if: failure() && steps.macos-build.outcome != 'skipped'
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: macos-build-log-${{ inputs.flavor }}-${{ inputs.monkeymux-assets-artifact-name }}
+          path: ${{ runner.temp }}/macos-build.log
+          if-no-files-found: ignore
+          retention-days: 3
+
+      - name: Fetch PR commits
+        if: inputs.pr-number != ''
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr-number }}
+        run: python3 scripts/fetch_pr_commits.py
+
+      - name: Start macOS GitHub deployment
+        id: start-macos-deployment
+        if: inputs.deploy-macos-to != 'none' && inputs.run-macos-deploy
+        continue-on-error: true
+        uses: $/.github/actions/deployment-status
+        with:
+          action: start
+          ref: ${{ env.SOURCE_SHA }}
+          environment: macOS ${{ inputs.flavor == 'private' && 'Private' || 'Production' }} / ${{ inputs.deploy-macos-to == 'appstore' && 'App Store' || 'TestFlight' }}
+          description: macOS App Store Connect upload started.
+          production-environment: ${{ inputs.deploy-macos-to == 'appstore' }}
+
+      - name: Archive, sign & deploy macOS via Fastlane
+        id: macos-deploy
+        if: inputs.deploy-macos-to != 'none'
+        env:
+          FASTLANE_XCODEBUILD_SETTINGS_TIMEOUT: '120'
+          MATCH_GIT_URL: ${{ secrets.MATCH_GIT_URL }}
+          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+          MATCH_GIT_BASIC_AUTHORIZATION: ${{ secrets.MATCH_GIT_BASIC_AUTHORIZATION }}
+          APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          APP_STORE_CONNECT_API_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
+          APP_STORE_CONNECT_API_KEY_CONTENT: ${{ secrets.APP_STORE_CONNECT_API_KEY_CONTENT }}
+          APP_REVIEW_CONTACT_FIRST_NAME: ${{ secrets.APP_REVIEW_CONTACT_FIRST_NAME }}
+          APP_REVIEW_CONTACT_LAST_NAME: ${{ secrets.APP_REVIEW_CONTACT_LAST_NAME }}
+          APP_REVIEW_CONTACT_EMAIL: ${{ secrets.APP_REVIEW_CONTACT_EMAIL }}
+          APP_REVIEW_CONTACT_PHONE: ${{ secrets.APP_REVIEW_CONTACT_PHONE }}
+          FLUTTY_BUILD_NAME: ${{ inputs.build-name }}
+          FLUTTY_TESTFLIGHT_METADATA_PATH: ${{ inputs.deploy-macos-to == 'testflight' && format('{0}/testflight-followup-macos.json', runner.temp) || '' }}
+          FLUTTY_VERSION_CODENAME: ${{ inputs.build-codename }}
+          FLUTTY_SOURCE_SHA: ${{ env.SOURCE_SHA }}
+          BUNDLE_GEMFILE: ${{ github.workspace }}/Gemfile
+        run: |
+          cd macos
+          SCHEME="${{ inputs.flavor == 'private' && 'Private' || 'Production' }}"
+          if [ "${{ inputs.run-macos-deploy }}" = "true" ]; then
+            if [ "${{ inputs.deploy-macos-to }}" = "testflight" ]; then
+              bundle exec fastlane beta scheme:"$SCHEME"
+            elif [ "${{ inputs.deploy-macos-to }}" = "appstore" ]; then
+              APP_STORE_VERSION_OUTPUT="$RUNNER_TEMP/macos-app-store-release-version"
+              bundle exec ruby ../scripts/resolve_next_app_store_patch_version.rb \
+                "$FLUTTY_BUILD_NAME" \
+                xyz.depollsoft.monkeyssh \
+                "$APP_STORE_VERSION_OUTPUT" \
+                "$FLUTTY_BUILD_NAME" \
+                prepare \
+                MAC_OS
+              PREPARED_VERSION="$(cat "$APP_STORE_VERSION_OUTPUT")"
+              if [ "$PREPARED_VERSION" != "$FLUTTY_BUILD_NAME" ]; then
+                echo "::error title=Mac App Store version mismatch::Prepared $PREPARED_VERSION but built $FLUTTY_BUILD_NAME."
+                exit 1
+              fi
+              bundle exec fastlane release scheme:"$SCHEME"
+            fi
+          else
+            bundle exec fastlane build_pkg scheme:"$SCHEME"
+          fi
+
+      - name: Upload macOS TestFlight follow-up metadata
+        if: inputs.deploy-macos-to == 'testflight' && inputs.run-macos-deploy
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          compression-level: 0
+          name: testflight-followup-macos-${{ inputs.flavor }}-${{ inputs.build-number }}
+          path: ${{ runner.temp }}/testflight-followup-macos.json
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Finish macOS GitHub deployment
+        if: always() && inputs.deploy-macos-to != 'none' && inputs.run-macos-deploy && steps.start-macos-deployment.outputs['deployment-id'] != ''
+        continue-on-error: true
+        uses: $/.github/actions/deployment-status
+        with:
+          action: finish
+          deployment-id: ${{ steps.start-macos-deployment.outputs.deployment-id }}
+          environment: macOS ${{ inputs.flavor == 'private' && 'Private' || 'Production' }} / ${{ inputs.deploy-macos-to == 'appstore' && 'App Store' || 'TestFlight' }}
+          state: ${{ steps.macos-deploy.outcome == 'success' && (inputs.deploy-macos-to == 'testflight' && 'in_progress' || 'success') || 'failure' }}
+          description: ${{ steps.macos-deploy.outcome == 'success' && 'macOS App Store Connect upload completed.' || 'macOS App Store Connect upload failed.' }}
+
+      - name: Prepare signed PKG artifact
+        id: signed-pkg-artifact
+        if: inputs.deploy-macos-to != 'none'
+        run: |
+          set -euo pipefail
+
+          PKG_PATH=$(find build/macos/pkg -maxdepth 1 -name '*.pkg' -print -quit)
+          if [ -z "$PKG_PATH" ]; then
+            echo 'Expected a signed PKG under build/macos/pkg, but none was found.'
+            find build/macos/pkg -maxdepth 2 -print || true
+            exit 1
+          fi
+
+          ARTIFACT_PATH="build/macos/pkg/macos-${BUILD_FLAVOR}-${BUILD_NAME}-${BUILD_NUMBER}.pkg"
+          if [ "$PKG_PATH" != "$ARTIFACT_PATH" ]; then
+            cp "$PKG_PATH" "$ARTIFACT_PATH"
+          fi
+
+          echo "path=$ARTIFACT_PATH" >> "$GITHUB_OUTPUT"
+
+      - name: Upload signed PKG artifact
+        if: inputs.deploy-macos-to != 'none'
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          path: ${{ steps.signed-pkg-artifact.outputs.path }}
+          archive: false
+          retention-days: 7
+
+  finish-macos-testflight:
+    name: Finish macOS TestFlight Distribution
+    needs: build-macos
+    if: ${{ !cancelled() && inputs.build-macos && inputs.deploy-macos-to == 'testflight' && inputs.run-macos-deploy && needs.build-macos.outputs.store-uploaded == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: testflight-followup-macos-${{ inputs.flavor }}-${{ inputs.build-number }}
+          path: build/testflight-followup-macos
+      - uses: ruby/setup-ruby@v1.345.0
+        with:
+          ruby-version: '3.3'
+          bundler-cache: true
+      - name: Wait for macOS processing and publish release notes
+        id: finish
+        env:
+          APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          APP_STORE_CONNECT_API_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
+          APP_STORE_CONNECT_API_KEY_CONTENT: ${{ secrets.APP_STORE_CONNECT_API_KEY_CONTENT }}
+          FLUTTY_BUILD_NAME: ${{ inputs.build-name }}
+          BUILD_NUMBER: ${{ inputs.build-number }}
+          SCHEME: ${{ inputs.flavor == 'private' && 'Private' || 'Production' }}
+          BUNDLE_GEMFILE: ${{ github.workspace }}/Gemfile
+        run: |
+          cd macos
+          bundle exec fastlane finish_testflight scheme:"$SCHEME" metadata_path:"$GITHUB_WORKSPACE/build/testflight-followup-macos/testflight-followup-macos.json"
+
+      - name: Finish macOS TestFlight GitHub deployment
+        if: always() && needs.build-macos.outputs.deployment-id != ''
+        continue-on-error: true
+        uses: $/.github/actions/deployment-status
+        with:
+          action: finish
+          deployment-id: ${{ needs.build-macos.outputs.deployment-id }}
+          environment: macOS ${{ inputs.flavor == 'private' && 'Private' || 'Production' }} / TestFlight
+          state: ${{ steps.finish.outcome == 'success' && 'success' || 'failure' }}
+          description: ${{ steps.finish.outcome == 'success' && 'macOS TestFlight processing and release notes completed.' || 'macOS TestFlight processing or release notes failed.' }}
+
   deploy-status-summary:
     name: Summarize Deploy Status
-    needs: [build-android, build-ios, finish-testflight]
+    needs: [build-android, build-ios, finish-testflight, build-macos, finish-macos-testflight]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       android-deploy-status: ${{ steps.summary.outputs.android-deploy-status }}
       ios-deploy-status: ${{ steps.summary.outputs.ios-deploy-status }}
+      macos-deploy-status: ${{ steps.summary.outputs.macos-deploy-status }}
     steps:
       - name: Summarize platform deploy results
         id: summary
         env:
           BUILD_ANDROID_ENABLED: ${{ inputs.build-android }}
           BUILD_IOS_ENABLED: ${{ inputs.build-ios }}
+          BUILD_MACOS_ENABLED: ${{ inputs.build-macos }}
           RUN_ANDROID_DEPLOY: ${{ inputs.run-android-deploy }}
           RUN_IOS_DEPLOY: ${{ inputs.run-ios-deploy }}
+          RUN_MACOS_DEPLOY: ${{ inputs.run-macos-deploy }}
           ANDROID_TARGET: ${{ inputs.deploy-android-to }}
           IOS_TARGET: ${{ inputs.deploy-ios-to }}
+          MACOS_TARGET: ${{ inputs.deploy-macos-to }}
           ANDROID_RESULT: ${{ needs.build-android.result }}
           IOS_RESULT: ${{ inputs.deploy-ios-to == 'testflight' && inputs.run-ios-deploy && needs.build-ios.result == 'success' && needs.finish-testflight.result || needs.build-ios.result }}
+          MACOS_RESULT: ${{ inputs.deploy-macos-to == 'testflight' && inputs.run-macos-deploy && needs.build-macos.result == 'success' && needs.finish-macos-testflight.result || needs.build-macos.result }}
         run: |
           android_status=''
           if [ "$BUILD_ANDROID_ENABLED" = 'true' ] && [ "$ANDROID_TARGET" != 'none' ]; then
@@ -1462,15 +1783,42 @@ jobs:
             fi
           fi
 
+          macos_status=''
+          if [ "$BUILD_MACOS_ENABLED" = 'true' ] && [ "$MACOS_TARGET" != 'none' ]; then
+            if [ "$RUN_MACOS_DEPLOY" != 'true' ]; then
+              macos_status='⏭️ macOS deploy skipped (run-macos-deploy=false)'
+            else
+              case "$MACOS_RESULT" in
+                success)
+                  if [ "$MACOS_TARGET" = 'appstore' ]; then
+                    macos_status='✅ Uploaded to Mac App Store Connect'
+                  else
+                    macos_status='✅ Uploaded to macOS TestFlight'
+                  fi
+                  ;;
+                cancelled)
+                  macos_status='⛔ macOS deploy cancelled'
+                  ;;
+                skipped)
+                  macos_status='⏭️ macOS deploy skipped'
+                  ;;
+                *)
+                  macos_status='❌ macOS deploy failed'
+                  ;;
+              esac
+            fi
+          fi
+
           echo "android-deploy-status=$android_status" >> "$GITHUB_OUTPUT"
           echo "ios-deploy-status=$ios_status" >> "$GITHUB_OUTPUT"
+          echo "macos-deploy-status=$macos_status" >> "$GITHUB_OUTPUT"
 
   # Reserve uploaded store build numbers even if another platform or Apple's
   # later processing fails. Firebase uploads do not consume store versions.
   record-private-deploy-build-number:
     name: Record Private Deploy Build Number
-    needs: [build-android, build-ios]
-    if: always() && inputs.flavor == 'private' && (needs.build-android.outputs.store-uploaded == 'true' || needs.build-ios.outputs.store-uploaded == 'true')
+    needs: [build-android, build-ios, build-macos]
+    if: always() && inputs.flavor == 'private' && (needs.build-android.outputs.store-uploaded == 'true' || needs.build-ios.outputs.store-uploaded == 'true' || needs.build-macos.outputs.store-uploaded == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -1485,6 +1833,6 @@ jobs:
         uses: actions/upload-artifact@v7.0.2
         with:
           compression-level: 0
-          name: private-deploy-build-number-${{ inputs.build-number }}-${{ needs.build-android.outputs.store-uploaded == 'true' && 'android' || 'ios' }}
+          name: private-deploy-build-number-${{ inputs.build-number }}-${{ needs.build-android.outputs.store-uploaded == 'true' && 'android' || (needs.build-ios.outputs.store-uploaded == 'true' && 'ios' || 'macos') }}
           path: build/private-deploy-marker/build-number.txt
           retention-days: 30

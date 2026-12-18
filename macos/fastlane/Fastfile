@@ -1,0 +1,309 @@
+# encoding: utf-8
+# frozen_string_literal: true
+
+default_platform(:mac)
+
+require 'fileutils'
+require 'json'
+require 'shellwords'
+require_relative '../../scripts/preview_release_notes'
+require_relative '../../scripts/testflight_delivery'
+require_relative '../../scripts/match_git_persistence'
+
+platform :mac do
+  before_all do
+    setup_ci if ENV['CI'] && RUBY_PLATFORM.include?('darwin')
+  end
+
+  APP_IDS = {
+    'Private' => 'xyz.depollsoft.monkeyssh.private',
+    'Production' => 'xyz.depollsoft.monkeyssh',
+  }.freeze
+
+  DISPLAY_NAMES = {
+    'Private' => "MonkeySSH \u03B2",
+    'Production' => 'MonkeySSH',
+  }.freeze
+
+  TEAM_ID = '43AWMS3YJX'.freeze
+
+  private_lane :get_api_key do
+    app_store_connect_api_key(
+      key_id: ENV['APP_STORE_CONNECT_API_KEY_ID'],
+      issuer_id: ENV['APP_STORE_CONNECT_API_ISSUER_ID'],
+      key_content: ENV['APP_STORE_CONNECT_API_KEY_CONTENT'],
+      is_key_content_base64: false,
+    )
+  end
+
+  private_lane :check_match_persistence do
+    require 'match'
+    storage = Match::Storage::GitStorage
+    storage.prepend(MatchGitPersistence) unless storage.ancestors.include?(MatchGitPersistence)
+  end
+
+  private_lane :resolve_scheme do |options|
+    scheme = options[:scheme] || 'Production'
+    unless APP_IDS.key?(scheme)
+      UI.user_error!("Unknown scheme '#{scheme}'. Supported schemes: #{APP_IDS.keys.join(', ')}")
+    end
+    scheme
+  end
+
+  private_lane :testflight_release_notes do
+    preview_notes = PreviewReleaseNotes.current(max_length: 4000)
+    next [nil, nil] if preview_notes.nil?
+
+    [
+      preview_notes,
+      {
+        'en-US' => {
+          whats_new: preview_notes,
+        },
+      },
+    ]
+  end
+
+  private_lane :sync_certs do |options|
+    app_id = options[:app_identifier]
+    readonly = options.key?(:readonly) ? options[:readonly] : true
+    force = options[:force] == true
+
+    api_key = get_api_key
+    check_match_persistence unless readonly
+
+    write_credentials = {}
+    unless readonly || ENV['MATCH_GIT_WRITE_BASIC_AUTHORIZATION'].to_s.empty?
+      write_credentials[:git_basic_authorization] = ENV.fetch('MATCH_GIT_WRITE_BASIC_AUTHORIZATION')
+    end
+
+    match(
+      **write_credentials,
+      platform: 'macos',
+      type: 'appstore',
+      additional_cert_types: ['mac_installer_distribution'],
+      app_identifier: app_id,
+      api_key: api_key,
+      readonly: readonly,
+      force: force,
+    )
+  end
+
+  private_lane :ensure_bundle_ids do |options|
+    get_api_key
+    options[:identifiers].each do |identifier|
+      next if Spaceship::ConnectAPI::BundleId.find(identifier)
+
+      name = "MonkeySSH #{identifier.delete_prefix(APP_IDS['Production']).tr('.', ' ')}"
+             .gsub(/[^A-Za-z0-9 ]/, ' ').squeeze(' ').strip
+      UI.important("Registering macOS bundle id #{identifier} as '#{name}'")
+      Spaceship::ConnectAPI::BundleId.create(
+        name: name,
+        platform: Spaceship::ConnectAPI::Platform::MAC_OS,
+        identifier: identifier,
+      )
+    end
+  end
+
+  private_lane :build_and_sign do |options|
+    scheme = resolve_scheme(scheme: options[:scheme])
+    app_id = APP_IDS[scheme]
+    display_name = DISPLAY_NAMES[scheme]
+
+    sync_certs(
+      app_identifier: [app_id],
+      readonly: true,
+    )
+
+    profile_name = ENV["sigh_#{app_id}_appstore_macos_profile-name"] ||
+                   ENV["sigh_#{app_id}_appstore_macos_profile_name"] ||
+                   "match AppStore #{app_id} macos"
+
+    update_code_signing_settings(
+      use_automatic_signing: false,
+      team_id: TEAM_ID,
+      code_sign_identity: 'Apple Distribution',
+      profile_name: profile_name,
+      bundle_identifier: app_id,
+      path: 'Runner.xcodeproj',
+      targets: ['Runner'],
+      build_configurations: ['Release'],
+    )
+
+    build_mac_app(
+      workspace: 'Runner.xcworkspace',
+      scheme: 'Runner',
+      configuration: 'Release',
+      export_method: 'app-store',
+      export_options: {
+        signingStyle: 'manual',
+        provisioningProfiles: {
+          app_id => profile_name,
+        },
+      },
+      output_directory: '../build/macos/pkg',
+      archive_path: '../build/macos/archive/Runner.xcarchive',
+      xcargs: [
+        "DEVELOPMENT_TEAM=#{TEAM_ID}",
+        "PRODUCT_BUNDLE_IDENTIFIER=#{app_id}",
+        "APP_DISPLAY_NAME=#{Shellwords.escape(display_name)}",
+      ].join(' '),
+    )
+  end
+
+  private_lane :resolved_pkg_path do |options|
+    provided_pkg_path = options[:pkg_path].to_s
+    provided_pkg_path.empty? ? lane_context[SharedValues::PKG_OUTPUT_PATH] : provided_pkg_path
+  end
+
+  desc 'Setup Mac App Store signing certificates and provisioning profiles'
+  lane :setup_signing do |options|
+    scheme = resolve_scheme(scheme: options[:scheme])
+    sync_certs(app_identifier: [APP_IDS[scheme]], readonly: true)
+  end
+
+  desc 'Force-regenerate Mac App Store provisioning profiles in the match repo'
+  lane :regenerate_profiles do |options|
+    schemes = options[:scheme] ? [resolve_scheme(scheme: options[:scheme])] : APP_IDS.keys
+    schemes.each do |scheme|
+      app_ids = [APP_IDS[scheme]]
+      ensure_bundle_ids(identifiers: app_ids)
+      sync_certs(
+        app_identifier: app_ids,
+        readonly: false,
+        force: true,
+      )
+    end
+  end
+
+  desc 'Build and sign a Mac App Store installer package (.pkg) without uploading'
+  lane :build_pkg do |options|
+    scheme = resolve_scheme(scheme: options[:scheme])
+    build_and_sign(scheme: scheme)
+  end
+
+  desc 'Build, sign, and upload macOS build to TestFlight'
+  lane :beta do |options|
+    scheme = resolve_scheme(scheme: options[:scheme] || 'Private')
+    app_id = APP_IDS[scheme]
+    provided_pkg_path = options[:pkg_path].to_s
+    changelog, localized_build_info = testflight_release_notes
+
+    build_and_sign(scheme: scheme) if provided_pkg_path.empty?
+    pkg_path = resolved_pkg_path(pkg_path: provided_pkg_path)
+
+    followup_path = ENV['FLUTTY_TESTFLIGHT_METADATA_PATH'].to_s
+    unless followup_path.empty?
+      FileUtils.mkdir_p(File.dirname(followup_path))
+      File.write(followup_path, JSON.generate(TestflightDelivery.metadata(
+        app_identifier: app_id,
+        version: ENV.fetch('FLUTTY_BUILD_NAME'),
+        build_number: ENV.fetch('BUILD_NUMBER'),
+        changelog: changelog,
+        localized_build_info: localized_build_info,
+      )))
+      pilot(
+        api_key: get_api_key,
+        app_identifier: app_id,
+        app_platform: 'osx',
+        pkg: pkg_path,
+        uses_non_exempt_encryption: false,
+        **TestflightDelivery.upload_options,
+      )
+      next
+    end
+
+    pilot(
+      api_key: get_api_key,
+      app_identifier: app_id,
+      app_platform: 'osx',
+      pkg: pkg_path,
+      skip_waiting_for_build_processing: false,
+      skip_submission: false,
+      distribute_external: false,
+      uses_non_exempt_encryption: false,
+      changelog: changelog,
+      localized_build_info: localized_build_info,
+    )
+  end
+
+  desc 'Wait for an uploaded macOS build and finish TestFlight distribution without Xcode'
+  lane :finish_testflight do |options|
+    scheme = resolve_scheme(scheme: options[:scheme] || 'Private')
+    data = TestflightDelivery.read(
+      options.fetch(:metadata_path),
+      app_identifier: APP_IDS.fetch(scheme),
+      version: ENV.fetch('FLUTTY_BUILD_NAME'),
+      build_number: ENV.fetch('BUILD_NUMBER'),
+    )
+    api_key = get_api_key
+    app = Spaceship::ConnectAPI::App.find(data.fetch(:app_identifier))
+    UI.user_error!('TestFlight application was not found') unless app
+    require 'fastlane_core/build_watcher'
+    processed = FastlaneCore::BuildWatcher.wait_for_build_processing_to_be_complete(
+      app_id: app.id,
+      platform: 'MAC_OS',
+      app_version: data.fetch(:app_version),
+      build_version: data.fetch(:build_number),
+      poll_interval: 30,
+      timeout_duration: 1200,
+      select_latest: false,
+      return_spaceship_testflight_build: false,
+      wait_for_build_beta_detail_processing: true,
+    )
+    unless Gem::Version.new(processed.app_version) == Gem::Version.new(data[:app_version]) &&
+           processed.version == data[:build_number]
+      UI.user_error!('App Store Connect returned a different TestFlight build')
+    end
+    pilot(
+      api_key: api_key,
+      distribute_only: true,
+      app_platform: 'osx',
+      distribute_external: false,
+      skip_submission: false,
+      uses_non_exempt_encryption: false,
+      **data.merge(app_version: processed.app_version),
+    )
+  end
+
+  desc 'Build, sign, and upload macOS build to the Mac App Store'
+  lane :release do |options|
+    scheme = resolve_scheme(scheme: options[:scheme] || 'Production')
+    app_id = APP_IDS[scheme]
+    submit_for_review = options.key?(:submit_for_review) ? options[:submit_for_review].to_s == 'true' : true
+    provided_pkg_path = options[:pkg_path].to_s
+
+    build_and_sign(scheme: scheme) if provided_pkg_path.empty?
+    pkg_path = resolved_pkg_path(pkg_path: provided_pkg_path)
+
+    review_contact_information = {
+      first_name: ENV['APP_REVIEW_CONTACT_FIRST_NAME'],
+      last_name: ENV['APP_REVIEW_CONTACT_LAST_NAME'],
+      phone_number: ENV['APP_REVIEW_CONTACT_PHONE'],
+      email_address: ENV['APP_REVIEW_CONTACT_EMAIL'],
+    }.reject { |_key, value| value.to_s.strip.empty? }
+
+    deliver_options = {
+      api_key: get_api_key,
+      app_identifier: app_id,
+      platform: 'osx',
+      app_version: ENV['FLUTTY_BUILD_NAME'],
+      pkg: pkg_path,
+      skip_metadata: true,
+      skip_screenshots: true,
+      submit_for_review: submit_for_review,
+      run_precheck_before_submit: false,
+      automatic_release: true,
+      submission_information: {
+        export_compliance_uses_encryption: false,
+      },
+      version_check_wait_retry_limit: 4,
+      force: true,
+    }
+    unless review_contact_information.empty?
+      deliver_options[:app_review_information] = review_contact_information
+    end
+
+    deliver(**deliver_options)
+  end
+end

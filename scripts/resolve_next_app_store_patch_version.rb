@@ -406,18 +406,29 @@ end
 if $PROGRAM_NAME == __FILE__
   require 'spaceship'
 
-  base_version, bundle_id, output_path, requested_version, mode = ARGV
+  base_version, bundle_id, output_path, requested_version, mode, platform_name = ARGV
   mode = 'prepare' if mode.to_s.empty?
+  platform_name = 'IOS' if platform_name.to_s.empty?
   if [base_version, bundle_id, output_path].any? { |value| value.to_s.empty? }
     warn 'Usage: resolve_next_app_store_patch_version.rb ' \
          'BASE_VERSION BUNDLE_ID OUTPUT_PATH [VERSION_OVERRIDE] ' \
-         '[resolve|prepare]'
+         '[resolve|prepare] [IOS|MAC_OS]'
     exit 2
   end
   unless %w[resolve prepare].include?(mode)
     raise AppStorePatchVersion::ResolutionError,
           "Unsupported mode #{mode.inspect}; expected resolve or prepare"
   end
+
+  platform = case platform_name
+             when 'IOS'
+               Spaceship::ConnectAPI::Platform::IOS
+             when 'MAC_OS'
+               Spaceship::ConnectAPI::Platform::MAC_OS
+             else
+               raise AppStorePatchVersion::ResolutionError,
+                     "Unsupported platform #{platform_name.inspect}; expected IOS or MAC_OS"
+             end
 
   token = Spaceship::ConnectAPI::Token.create(
     key_id: ENV.fetch('APP_STORE_CONNECT_API_KEY_ID'),
@@ -429,7 +440,6 @@ if $PROGRAM_NAME == __FILE__
   app = Spaceship::ConnectAPI::App.find(bundle_id)
   raise AppStorePatchVersion::ResolutionError, "App #{bundle_id} was not found" if app.nil?
 
-  platform = Spaceship::ConnectAPI::Platform::IOS
   app_store_versions = app.get_app_store_versions(
     filter: { platform: platform },
     includes: nil
