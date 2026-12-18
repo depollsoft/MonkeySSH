@@ -1671,5 +1671,120 @@ void registerDomainServicesAcpHandoffServiceTests() {
         expect(noLaunchable.agents, isEmpty);
       },
     );
+
+    test(
+      'fresh Ask any-agent attach with failed discovery blocks prompts until '
+      'Ask configuration succeeds',
+      () async {
+        agents.error = Exception('offline');
+        final key = await start(providerId: kAcpAnyAgentProviderId);
+        final wire = wireOf(key);
+        expect(configs(wire).single['enabled'], isFalse);
+
+        await expectLater(
+          manager.prompt(key, const [AcpTextContent('blocked')]),
+          throwsA(isA<AcpPromptNotSentException>()),
+        );
+        expect(wire.paramsFor('session/prompt'), isEmpty);
+
+        agents.error = null;
+        final allowed = manager.prompt(key, const [AcpTextContent('go')]);
+        await _pump();
+        expect(configs(wire).last['enabled'], isTrue);
+        expect(configs(wire).last['autoApprove'], isFalse);
+        expect(wire.paramsFor('session/prompt'), hasLength(1));
+        allowed.ignore();
+      },
+    );
+
+    test('steerQueuedPrompt is blocked during an active turn when YOLO-to-Ask '
+        'safe command sync is still pending', () async {
+      final key = await start(
+        providerId: kAcpAnyAgentProviderId,
+        autoApprove: true,
+      );
+      final wire = wireOf(key)
+        ..agentCapabilities = const <String, Object?>{
+          'loadSession': true,
+          '_meta': <String, Object?>{
+            'steering': <String, Object?>{'supported': true},
+          },
+        };
+      final first = manager.prompt(key, const [AcpTextContent('running')]);
+      await _pump();
+
+      late String queuedId;
+      final second = manager.prompt(key, const [
+        AcpTextContent('queued steer'),
+      ], onQueued: (id) => queuedId = id);
+      await _pump();
+
+      now = now.add(service.cacheFor + const Duration(seconds: 1));
+      agents.error = Exception('offline');
+      await manager.setAutoApprovePermissions(key, enabled: false);
+      await _pump();
+
+      final outcome = await manager.steerQueuedPrompt(key, queuedId);
+      expect(outcome, isNull);
+      expect(wire.paramsFor('_session/steering'), isEmpty);
+
+      first.ignore();
+      second.ignore();
+    });
+
+    test('prompt-time recovery waits for a superseding configuration before '
+        'dispatching session/prompt', () async {
+      final key = await start(providerId: kAcpAnyAgentProviderId);
+      final wire = wireOf(key)
+        ..notify('session/update', {
+          'sessionId': key.acpSessionId,
+          'update': {
+            'sessionUpdate': 'config_option_update',
+            'configOptions': [
+              {
+                'id': kAcpAnyAgentModelOptionId,
+                'name': 'Model',
+                'category': 'model',
+                'type': 'select',
+                'currentValue': '',
+                'options': <Object?>[],
+              },
+            ],
+          },
+        });
+      await _pump();
+
+      now = now.add(service.cacheFor + const Duration(seconds: 1));
+      final firstGate = Completer<void>();
+      agents.gate = firstGate;
+      final methodsBefore = wire.methods.length;
+      final promptFuture = manager.prompt(key, const [
+        AcpTextContent('wait for winner'),
+      ]);
+      await _pump();
+
+      // Trigger a superseding configure (as on reconnect / setting change)
+      // with its own gate so the first call becomes stale and returns early.
+      now = now.add(service.cacheFor + const Duration(seconds: 1));
+      final secondGate = Completer<void>();
+      agents.gate = secondGate;
+      service.settingChanged(hostId: 1);
+      firstGate.complete();
+      await _pump();
+
+      // First call returned stale, but second call is still in flight, so
+      // session/prompt must NOT have been sent yet.
+      expect(wire.methods.sublist(methodsBefore), isEmpty);
+
+      secondGate.complete();
+      await _pump();
+
+      final added = wire.methods.sublist(methodsBefore);
+      final configureIndex = added.indexOf(kAcpHandoffConfigureMethod);
+      final promptIndex = added.indexOf('session/prompt');
+      expect(configureIndex, isNonNegative);
+      expect(promptIndex, greaterThan(configureIndex));
+      promptFuture.ignore();
+    });
   });
 }

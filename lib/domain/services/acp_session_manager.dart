@@ -7743,6 +7743,7 @@ class _SessionController {
   var _sentAskRevocationOnAttachment = false;
   List<AcpHandoffAgent>? _lastKnownAnyAgentSafeAgents;
   var _anyAgentNeedsSafeCommandSync = false;
+  Future<void>? _handoffConfigFuture;
   Timer? _handoffRetryTimer;
   var _handoffRetryAttempts = 0;
   static const _maxHandoffRetryAttempts = 5;
@@ -8002,6 +8003,7 @@ class _SessionController {
 
   void _resetHandoffAttachmentState() {
     _handoffConfigGeneration++;
+    _handoffConfigFuture = null;
     _handoffRetryTimer?.cancel();
     _handoffRetryTimer = null;
     _handoffRetryAttempts = 0;
@@ -8064,10 +8066,31 @@ class _SessionController {
     return false;
   }
 
+  Future<void> _awaitLatestHandoffConfig() async {
+    while (!_disposed && _holdsAttachment) {
+      final pending = _handoffConfigFuture;
+      if (pending == null) break;
+      await pending;
+    }
+  }
+
   /// Tells the bridge how to start other agents, so it can carry out this
   /// session's handoffs while the app is away. Working that out asks the host
   /// what is installed, so it runs beside session setup, never ahead of it.
-  Future<void> _configureHandoff({bool isRetry = false}) async {
+  Future<void> _configureHandoff({bool isRetry = false}) {
+    final future = _runConfigureHandoff(isRetry: isRetry);
+    _handoffConfigFuture = future;
+    unawaited(
+      future.whenComplete(() {
+        if (identical(_handoffConfigFuture, future)) {
+          _handoffConfigFuture = null;
+        }
+      }),
+    );
+    return future;
+  }
+
+  Future<void> _runConfigureHandoff({bool isRetry = false}) async {
     final host = _manager.handoffHost;
     if (host == null || _disposed || !_holdsAttachment) return;
     if (!attachment.supportsAgentHandoff) {
@@ -8106,10 +8129,17 @@ class _SessionController {
       if (isAnyAgent) {
         if (!autoApprove) {
           final safeFallback = _lastKnownAnyAgentSafeAgents;
+          if (safeFallback == null) {
+            // Without verified safe commands, the remote router may still hold
+            // permissive launch commands from a prior YOLO session (even across
+            // an app restart). Keep prompts and steering blocked until an Ask
+            // configuration succeeds.
+            _anyAgentNeedsSafeCommandSync = true;
+          }
           final needsBridgeAskUpdate =
               !_sentAskRevocationOnAttachment ||
               _lastConfiguredAutoApprove ||
-              _anyAgentNeedsSafeCommandSync;
+              (safeFallback != null && _anyAgentNeedsSafeCommandSync);
           if (!needsBridgeAskUpdate) {
             _diagnostics.warning(
               'acp.handoff',
@@ -12756,6 +12786,7 @@ class _SessionController {
   }) async {
     if (_disposed ||
         !_state.canSteerQueuedPrompt ||
+        _anyAgentNeedsSafeCommandSync ||
         (expectedTurnToken != null &&
             _state.activeTurnToken != expectedTurnToken) ||
         _state.editingQueuedMessageId == messageId ||
@@ -12798,6 +12829,7 @@ class _SessionController {
       }
       if (_disposed ||
           !_state.canSteerQueuedPrompt ||
+          _anyAgentNeedsSafeCommandSync ||
           (expectedTurnToken != null &&
               _state.activeTurnToken != expectedTurnToken) ||
           _state.editingQueuedMessageId == messageId ||
@@ -13343,6 +13375,7 @@ class _SessionController {
       }
       if (fallbackToInterrupt &&
           !_disposed &&
+          !_anyAgentNeedsSafeCommandSync &&
           (_promptActive || _detachedTurnInFlight) &&
           _promptQueue.contains(queued) &&
           identical(attachment, steerAttachment) &&
@@ -14044,6 +14077,7 @@ class _SessionController {
           // second prompt submitted concurrently cannot bypass recovery.
           _writingOwnPrompt = true;
           await _configureHandoff();
+          await _awaitLatestHandoffConfig();
           if (_disposed ||
               !_holdsAttachment ||
               !_state.attached ||
@@ -15522,11 +15556,23 @@ class _SessionController {
       // connection this one replaces.
       scheduleMicrotask(() {
         if (_disposed || !_queueTransportConnected) return;
+        if (shouldConfigureHandoff) {
+          unawaited(
+            _configureHandoff().whenComplete(() {
+              if (_disposed || !_queueTransportConnected) return;
+              unawaited(
+                _awaitLatestHandoffConfig().whenComplete(() {
+                  if (_disposed || !_queueTransportConnected) return;
+                  _resendQueueOps();
+                  unawaited(_drainPromptQueue());
+                }),
+              );
+            }),
+          );
+          return;
+        }
         _resendQueueOps();
         unawaited(_drainPromptQueue());
-        if (shouldConfigureHandoff) {
-          unawaited(_configureHandoff());
-        }
       });
     }
     _update((s) {
