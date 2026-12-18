@@ -9283,9 +9283,12 @@ class _SessionController {
     var authFinished = false;
     var receivedBrowserUrl = false;
 
+    bool ended() =>
+        authFinished || _disposed || cancellation?.isCancelled == true;
+
     Future<void> handleAuthUrl(Uri uri, {String? userCode}) async {
       final safeUri = parseSafeAcpAuthUri(uri.toString());
-      if (safeUri == null || authFinished || _disposed) return;
+      if (safeUri == null || ended()) return;
       final urlKey = safeUri.toString();
       if (!openedUrls.add(urlKey)) return;
       receivedBrowserUrl = true;
@@ -9293,9 +9296,12 @@ class _SessionController {
         safeUri,
         explicitCode: userCode,
       );
-      final openResult = await browserSession.openUrl(safeUri);
+      final openResult = await browserSession.openUrl(
+        safeUri,
+        cancelled: ended,
+      );
       void emitLaunch(AcpAuthBrowserOpenResult result) {
-        if (authFinished || _disposed) return;
+        if (ended()) return;
         onBrowserLaunch?.call(
           AcpAuthBrowserLaunch(
             uri: safeUri,
@@ -9306,7 +9312,10 @@ class _SessionController {
             usedInAppBrowser: result.usedInAppBrowser,
             userCode: resolvedCode,
             reopen: () async {
-              final retry = await browserSession.openUrl(safeUri);
+              final retry = await browserSession.openUrl(
+                safeUri,
+                cancelled: ended,
+              );
               emitLaunch(retry);
               return retry.launched;
             },
@@ -9344,7 +9353,7 @@ class _SessionController {
       unawaited(
         _pollGrokAuthUrl(
           stop: pollStop.future,
-          shouldStop: () => authFinished || _disposed || receivedBrowserUrl,
+          shouldStop: () => ended() || receivedBrowserUrl,
           onActivePollCancel: (cancel) => activePollCancel = cancel,
           onUrl: handleAuthUrl,
         ).catchError((Object _) {
@@ -9871,7 +9880,11 @@ class _SessionController {
               attachment.skippedHistoricalReplay) &&
           caps.loadSession) {
         final historyLoad = Stopwatch()..start();
-        final result = await _loadExistingSession(existingSessionId, workspace);
+        final result = await _loadExistingSession(
+          existingSessionId,
+          workspace,
+          checkCurrent,
+        );
         checkCurrent();
         _needsInitialHistory = false;
         if (result != null) {
@@ -9928,7 +9941,11 @@ class _SessionController {
         return existingSessionId;
       }
       if (caps.loadSession) {
-        final result = await _loadExistingSession(existingSessionId, workspace);
+        final result = await _loadExistingSession(
+          existingSessionId,
+          workspace,
+          checkCurrent,
+        );
         checkCurrent();
         if (result != null) {
           if (result.meta['sessionLoadReady'] != 'replay_idle') {
@@ -10026,6 +10043,7 @@ class _SessionController {
   Future<AcpSessionSetupResult?> _loadExistingSession(
     String sessionId,
     AcpSessionWorkspaceSetup workspace,
+    void Function() checkCurrent,
   ) async {
     // session/load replays the whole conversation, including messages already
     // retained locally or delivered by the bridge. Pi's chunks have no message
@@ -10056,6 +10074,7 @@ class _SessionController {
       // Cached initialization can finish before the SSH handshake. Its replay
       // must reach the existing timeline before session/load starts a new one.
       await attachment.waitForReplay();
+      checkCurrent();
       // The attach replayed the transcript's tail, hundreds of updates the
       // pump has not applied yet. A load that brings the conversation
       // replaces the timeline they would go into, so building it first is
@@ -10114,6 +10133,7 @@ class _SessionController {
       _loadingChildLabels = <String, AcpChildLabel>{};
       _deferredLoadLabelFields =
           <String, ({bool needsTitle, bool needsDescription})>{};
+      checkCurrent();
       final loading = attachment.client.loadSession(
         sessionId: sessionId,
         cwd: _cwd,

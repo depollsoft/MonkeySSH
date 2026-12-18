@@ -91,15 +91,20 @@ Future<AcpAuthMethodSelection?> showAcpAuthMethodSheet(
   ShareRouteRegistration? registerShareRoute,
   bool offerProviderCommand = false,
   bool offerRefreshAction = false,
-}) => showAcpLaunchSheet<AcpAuthMethodSelection>(
-  context,
-  register: registerShareRoute,
-  builder: (context) => AcpAuthMethodSheet(
-    request: request,
-    offerProviderCommand: offerProviderCommand,
-    offerRefreshAction: offerRefreshAction,
-  ),
-);
+}) {
+  final key = GlobalKey<_AcpAuthMethodSheetState>();
+  return showAcpLaunchSheet<AcpAuthMethodSelection>(
+    context,
+    register: registerShareRoute,
+    onRevoke: () => key.currentState?._revoke(),
+    builder: (context) => AcpAuthMethodSheet(
+      key: key,
+      request: request,
+      offerProviderCommand: offerProviderCommand,
+      offerRefreshAction: offerRefreshAction,
+    ),
+  );
+}
 
 /// Builds a launch-time chooser that asks with [showAcpAuthMethodSheet].
 ///
@@ -543,6 +548,14 @@ class _AcpAuthMethodSheetState extends State<AcpAuthMethodSheet> {
   var _refreshing = false;
   var _generation = 0;
   AcpRequestCancellation? _pendingSignIn;
+  bool _revoked = false;
+
+  void _revoke() {
+    _revoked = true;
+    _generation++;
+    _pendingSignIn?.cancel();
+    _pendingSignIn = null;
+  }
 
   @override
   void dispose() {
@@ -552,7 +565,7 @@ class _AcpAuthMethodSheetState extends State<AcpAuthMethodSheet> {
   }
 
   Future<void> _choose(AcpAuthMethod method) async {
-    if (method.isEnvVar || _refreshing) return;
+    if (_revoked || method.isEnvVar || _refreshing) return;
     if (method.isTerminal) {
       Navigator.of(context)
           .pop(AcpAuthMethodChosen(AcpAuthenticationInTerminal(method)));
@@ -591,7 +604,9 @@ class _AcpAuthMethodSheetState extends State<AcpAuthMethodSheet> {
 
   Future<void> _refreshAuthentication() async {
     final refresh = widget.request.refreshAuthentication;
-    if (refresh == null || _refreshing || _authenticating != null) return;
+    if (_revoked || refresh == null || _refreshing || _authenticating != null) {
+      return;
+    }
     final generation = ++_generation;
     setState(() {
       _refreshing = true;
@@ -615,9 +630,7 @@ class _AcpAuthMethodSheetState extends State<AcpAuthMethodSheet> {
   void _cancel() {
     // Stop waiting and tell the agent to stop its login flow; the launch then
     // gives up and releases the agent connection.
-    _pendingSignIn?.cancel();
-    _pendingSignIn = null;
-    _generation++;
+    _revoke();
     Navigator.of(context).pop();
   }
 

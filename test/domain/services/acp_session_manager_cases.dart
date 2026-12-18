@@ -2561,6 +2561,38 @@ void registerDomainServicesAcpSessionManagerTests() {
       );
 
       group('output the attach replays ahead of a history load', () {
+        test(
+          'a share revoked during bridge replay sends no session load',
+          () async {
+            final gate = Completer<void>();
+            final replay = Completer<_FakeAcpServer>();
+            final remote = _FakeConnector()
+              ..availableBridges.add('replay-bridge')
+              ..waitForReplay = (server) {
+                replay.complete(server);
+                return gate.future;
+              };
+            final target = buildManagerWith(remote);
+            var current = true;
+            final opening = target.reconnectSession(
+              hostId: 1,
+              providerId: AcpBuiltinProviderIds.copilotCli,
+              bridgeId: 'replay-bridge',
+              acpSessionId: 'hist-session',
+              cwd: '/repo',
+              stillWanted: () => current,
+            );
+            final server = await replay.future.timeout(
+              const Duration(seconds: 5),
+            );
+            current = false;
+            gate.complete();
+            expect(await opening, isA<AcpSessionLaunchFailed>());
+            expect(server.loadRequests, isEmpty);
+            expect(remote.stoppedBridges, isEmpty);
+          },
+        );
+
         Future<AcpSessionState> reconnect({
           required List<Map<String, Object?>> loaded,
         }) async {

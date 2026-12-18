@@ -473,6 +473,28 @@ void main() {
       expect(channel.destroyed, isTrue);
     });
 
+    test('revoked share opens no browser after loopback setup', () async {
+      final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final port = probe.port;
+      await probe.close();
+      final session = AcpAuthBrowserSession(
+        remoteConnector: (_, _) async => _FakeForwardChannel(),
+        urlLauncher: (_, {required mode}) =>
+            fail('Revocation preceded browser launch'),
+        platform: TargetPlatform.iOS,
+      );
+      addTearDown(session.close);
+      var revoked = false;
+      final pending = session.openUrl(
+        Uri.parse(
+          'https://auth.example.com/?redirect_uri=http://127.0.0.1:$port/cb',
+        ),
+        cancelled: () => revoked,
+      );
+      revoked = true;
+      expect((await pending).launched, isFalse);
+    });
+
     test('dismisses late-opened in-app browser and suppresses external fallback after close', () async {
       final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
       final callbackPort = probe.port;

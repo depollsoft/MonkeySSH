@@ -210,6 +210,70 @@ void main() {
     );
   }
 
+  for (final revoke in [true, false]) {
+    test(
+      'Windows share publishes with one guarded operation (revoke=$revoke)',
+      () async {
+        final h = _InstallHarness(
+          windows: true,
+          remote: _FakeRemoteFileService(homeDirectory: '/C:/Users/proof’s'),
+        );
+        var valid = true;
+        final published = <String>[];
+        when(() => h.client.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((call) async {
+              final cmd = call.positionalArguments.single as String;
+              if (revoke && cmd.contains('certutil') && h.remote.uploaded) {
+                valid = false;
+              }
+              return _execSession(
+                _windowsOutputForCommand(
+                  cmd,
+                  expectedSha: h.digest,
+                  remoteFileService: h.remote,
+                ),
+              );
+            });
+        when(
+          () => h.client.execute(
+            any(),
+            pty: any(named: 'pty'),
+            cancelled: any(named: 'cancelled', that: isNotNull),
+          ),
+        ).thenAnswer((call) async {
+          final cancelled = call.namedArguments[#cancelled] as bool Function();
+          expect(cancelled(), isFalse);
+          published.add(
+            decodeEncodedPowerShell(call.positionalArguments.single as String),
+          );
+          return _execSession('MONKEYMUX_PUBLISHED\r\n');
+        });
+        final install = h.installer.ensureInstalled(
+          h.session,
+          confirmInstall: (request) async {
+            request.bindApproval!(() => valid);
+            return true;
+          },
+        );
+        if (revoke) {
+          await expectLater(
+            install,
+            throwsA(isA<MonkeyMuxInstallDeclinedException>()),
+          );
+          expect(published, isEmpty);
+          verify(() => h.sftp.remove(h.remote.uploadedPath!)).called(1);
+        } else {
+          await install;
+          expect(published.single, contains('[System.IO.File]::Replace'));
+          expect(published.single, contains('[System.IO.File]::Move'));
+          expect(published.single, isNot(contains('Remove-Item')));
+        }
+        verifyNever(() => h.sftp.remove(any(that: endsWith('monkeymux.exe'))));
+        verifyNever(() => h.sftp.rename(any(), any()));
+      },
+    );
+  }
+
   for (final shareOwns in [true, false]) {
     test(
       'revocation during helper loading applies only to the caller that approved (share=$shareOwns)',

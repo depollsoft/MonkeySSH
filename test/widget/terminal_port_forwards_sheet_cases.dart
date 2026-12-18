@@ -667,74 +667,76 @@ void registerTerminalPortForwardsSheetTests() {
       },
     );
 
-    testWidgets(
-      'a saved detection setting survives closing the displayed connection',
-      (tester) async {
-        final hostRepository = MockHostRepository();
-        final portForwardRepository = _MockPortForwardRepository();
-        final session = _LiveTestSession(
-          connectionId: 7,
-          hostId: 10,
-          client: MockSshClient(),
-        );
-        final sibling = _LiveTestSession(
-          connectionId: 8,
-          hostId: 10,
-          client: MockSshClient(),
-        );
-        addTearDown(session.changes.close);
-        addTearDown(sibling.changes.close);
-        final notifier = _TestActiveSessionsNotifier([session, sibling]);
-        final save = Completer<bool>();
-        when(() => portForwardRepository.watchByHostId(10))
-            .thenAnswer((_) => Stream.value([]));
-        when(() => hostRepository.setAutoForwardPorts(10, enabled: false))
-            .thenAnswer((_) => save.future);
-        await tester.pumpWidget(
-          ProviderScope(
-            overrides: [
-              portForwardRepositoryProvider.overrideWithValue(
-                portForwardRepository,
-              ),
-              hostRepositoryProvider.overrideWithValue(hostRepository),
-              hostByIdProvider(10).overrideWith(
-                (_) => Stream.value(_host(autoForwardPorts: true)),
-              ),
-              activeSessionsProvider.overrideWith(() => notifier),
-            ],
-            child: MaterialApp(
-              home: Builder(
-                builder: (context) => Scaffold(
-                  body: TextButton(
-                    onPressed: () => unawaited(
-                      showTerminalPortForwardsSheet(
-                        context: context,
-                        hostId: 10,
-                        connectionId: 7,
-                        session: session,
-                        onOpenInBrowser: (_) async {},
+    for (final disconnect in [false, true]) {
+      testWidgets(
+        'turning off detection keeps share holds (disconnect=$disconnect)',
+        (tester) async {
+          final hostRepository = MockHostRepository();
+          final portForwardRepository = _MockPortForwardRepository();
+          final session = _LiveTestSession(
+            connectionId: 7,
+            hostId: 10,
+            client: MockSshClient(),
+          );
+          final sibling = _LiveTestSession(
+            connectionId: 8,
+            hostId: 10,
+            client: MockSshClient(),
+          );
+          addTearDown(session.changes.close);
+          addTearDown(sibling.changes.close);
+          final notifier = _TestActiveSessionsNotifier([session, sibling]);
+          final save = Completer<bool>();
+          when(() => portForwardRepository.watchByHostId(10))
+              .thenAnswer((_) => Stream.value([]));
+          when(() => hostRepository.setAutoForwardPorts(10, enabled: false))
+              .thenAnswer((_) => save.future);
+          await tester.pumpWidget(
+            ProviderScope(
+              overrides: [
+                portForwardRepositoryProvider.overrideWithValue(
+                  portForwardRepository,
+                ),
+                hostRepositoryProvider.overrideWithValue(hostRepository),
+                hostByIdProvider(10).overrideWith(
+                  (_) => Stream.value(_host(autoForwardPorts: true)),
+                ),
+                activeSessionsProvider.overrideWith(() => notifier),
+              ],
+              child: MaterialApp(
+                home: Builder(
+                  builder: (context) => Scaffold(
+                    body: TextButton(
+                      onPressed: () => unawaited(
+                        showTerminalPortForwardsSheet(
+                          context: context,
+                          hostId: 10,
+                          connectionId: 7,
+                          session: session,
+                          onOpenInBrowser: (_) async {},
+                        ),
                       ),
+                      child: const Text('Open'),
                     ),
-                    child: const Text('Open'),
                   ),
                 ),
               ),
             ),
-          ),
-        );
-        await tester.tap(find.text('Open'));
-        await tester.pumpAndSettle();
-        await tester.tap(
-          find.byKey(const Key('terminal-auto-forward-ports-switch')),
-        );
-        await tester.pump();
-        notifier.sessions.remove(session);
-        save.complete(true);
-        await tester.pumpAndSettle();
-        expect(notifier.reconfiguredHostIds, [10]);
-        expect(notifier.releasedHoldHostIds, isEmpty);
-      },
-    );
+          );
+          await tester.tap(find.text('Open'));
+          await tester.pumpAndSettle();
+          await tester.tap(
+            find.byKey(const Key('terminal-auto-forward-ports-switch')),
+          );
+          await tester.pump();
+          if (disconnect) notifier.sessions.remove(session);
+          save.complete(true);
+          await tester.pumpAndSettle();
+          expect(notifier.reconfiguredHostIds, [10]);
+          expect(notifier.releasedHoldHostIds, isEmpty);
+        },
+      );
+    }
 
     testWidgets('auto-forward switch stays usable while saved forwards load', (
       tester,

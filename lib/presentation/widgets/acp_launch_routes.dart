@@ -76,6 +76,7 @@ Future<T?> showAcpLaunchSheet<T>(
   BuildContext context, {
   required WidgetBuilder builder,
   ShareRouteRegistration? register,
+  VoidCallback? onRevoke,
   Future<void>? cancellation,
 }) {
   final owner = register ?? AcpLaunchScope.maybeOf(context);
@@ -108,7 +109,9 @@ Future<T?> showAcpLaunchSheet<T>(
             child: Builder(builder: builder),
           ),
   );
-  if (owner?.call(route) == false) return Future<T?>.value();
+  if (owner?.call(route, onRevoke: onRevoke) == false) {
+    return Future<T?>.value();
+  }
   if (cancellation != null) {
     unawaited(
       cancellation.then((_) {

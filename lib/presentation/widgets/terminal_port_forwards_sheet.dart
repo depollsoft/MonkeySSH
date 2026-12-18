@@ -363,14 +363,14 @@ class _TerminalPortForwardsSheetState
         }
         return;
       }
-      // Toggling here is an explicit choice, so it also ends any hold a
-      // link-opened connection placed on automatic forwarding.
-      if (sessions.getConnectionsForHost(hostId).contains(connectionId)) {
+      // Turning detection off changes the saved preference. It grants
+      // no permission to start the connection's saved forwards.
+      if (enabled &&
+          sessions.getConnectionsForHost(hostId).contains(connectionId)) {
         await sessions.startForwardingForConnection(hostId, connectionId);
         onLinkHoldEnded?.call();
       } else {
-        // The preference was saved for the host. Apply it to the remaining
-        // connections without authorizing any of their held forwards.
+        // Also applies if the displayed connection closed during the save.
         await sessions.reconfigureAutomaticPortForwardingForHost(hostId);
       }
       if (mounted) {

@@ -464,6 +464,59 @@ void registerWidgetAcpAuthProvidersTests() {
     );
 
     testWidgets(
+      'share revocation cancels authentication before route removal',
+      (tester) async {
+        VoidCallback? revoke;
+        final gate = Completer<void>();
+        var cancelled = () => false;
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Builder(
+              builder: (context) => Scaffold(
+                body: ElevatedButton(
+                  onPressed: () async {
+                    await showAcpAuthMethodSheet(
+                      context,
+                      registerShareRoute: (route, {onRevoke}) {
+                        revoke = onRevoke;
+                        return true;
+                      },
+                      request: AcpAuthenticationRequest(
+                        hostId: 1,
+                        providerId: 'builtin:copilot-cli',
+                        providerLabel: 'Copilot CLI',
+                        methods: const [
+                          AcpAuthMethod(id: 'agent-login', name: 'Agent login'),
+                        ],
+                        authenticate:
+                            (_, {cancellation, onBrowserLaunch}) async {
+                              cancelled = () => cancellation!.isCancelled;
+                              await gate.future;
+                              return null;
+                            },
+                      ),
+                    );
+                  },
+                  child: const Text('open'),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.tap(find.text('open'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Agent login'));
+        await tester.pump();
+        expect(cancelled(), isFalse);
+        revoke!();
+        expect(cancelled(), isTrue);
+        gate.complete();
+        await tester.pump();
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+
+    testWidgets(
       'auth method sheet refreshes sign-in status and closes when authenticated',
       (tester) async {
         AcpAuthMethodSelection? selection;

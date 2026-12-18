@@ -1532,7 +1532,10 @@ void main() {
         final files = MockRemoteFileService();
         final listing = Completer<List<SftpName>>();
         final written = Completer<void>();
-        when(ssh.sftp).thenAnswer((_) async => sftp);
+        final transfer = _MockSftpClient();
+        var channels = 0;
+        when(ssh.sftp)
+            .thenAnswer((_) async => channels++ == 0 ? sftp : transfer);
         when(() => files.resolveInitialDirectory(sftp))
             .thenAnswer((_) async => '/home/demo');
         when(() => sftp.listdir('/home/demo'))
@@ -1545,7 +1548,7 @@ void main() {
         });
         when(
           () => files.createFileBytes(
-            sftp: sftp,
+            sftp: transfer,
             remotePath: '/home/demo/shot.png',
             bytes: item.attachment!.bytes,
             requireStaging: true,
@@ -1606,7 +1609,10 @@ void main() {
         final active = _ReconnectingSessions(session);
         final sftp = _MockSftpClient();
         final files = MockRemoteFileService();
-        when(client.sftp).thenAnswer((_) async => sftp);
+        final transfer = _MockSftpClient();
+        var channels = 0;
+        when(client.sftp)
+            .thenAnswer((_) async => channels++ == 1 ? transfer : sftp);
         when(() => sftp.absolute('.')).thenAnswer((_) async => '/home/demo');
         when(() => sftp.listdir('/home/demo'))
             .thenAnswer((_) async => [_directoryEntry('work')]);
@@ -1620,7 +1626,7 @@ void main() {
         final write = Completer<void>();
         var opens = 0;
         Future<void> create() => files.createFileBytes(
-          sftp: sftp,
+          sftp: transfer,
           remotePath: '/home/demo/work/shot.png',
           bytes: item.attachment!.bytes,
           requireStaging: true,
@@ -1701,7 +1707,9 @@ void main() {
       addTearDown(session.close);
       final sftp = _MockSftpClient();
       final files = MockRemoteFileService();
-      when(ssh.sftp).thenAnswer((_) async => sftp);
+      final transfer = _MockSftpClient();
+      var channels = 0;
+      when(ssh.sftp).thenAnswer((_) async => channels++ == 0 ? sftp : transfer);
       when(() => sftp.absolute('.')).thenAnswer((_) async => '/home/demo');
       when(() => sftp.listdir('/home/demo'))
           .thenAnswer((_) async => [_directoryEntry(name)]);
@@ -1713,7 +1721,7 @@ void main() {
         'bytes': Uint8List(3),
       });
       Future<void> create() => files.createFileBytes(
-        sftp: sftp,
+        sftp: transfer,
         remotePath: '$folder/shot.png',
         bytes: item.attachment!.bytes,
         requireStaging: true,
@@ -1805,6 +1813,7 @@ void main() {
         expect(finished, 0);
         verifyNever(create);
       }
+      verify(transfer.close).called(4);
       for (final inactive in [false, true]) {
         final stalled = Completer<void>();
         when(create).thenAnswer((_) => stalled.future);
@@ -1819,7 +1828,8 @@ void main() {
         }
         await tester.pump(const Duration(minutes: 2, seconds: 1));
         await tester.pumpAndSettle();
-        verify(sftp.close).called(1);
+        verifyNever(sftp.close);
+        verify(transfer.close).called(1);
         verify(create).called(1);
         expect(finished, 0);
         if (inactive) {
@@ -1827,16 +1837,14 @@ void main() {
             AppLifecycleState.resumed,
           );
           await tester.pumpAndSettle();
-          final reconnect = find.widgetWithText(FilledButton, 'Reconnect');
           expect(find.textContaining('Upload timed out'), findsOneWidget);
-          expect(reconnect, findsOneWidget);
+          // A healthy browser still works. Only the transfer channel closed.
+          expect(find.text('Reconnect'), findsNothing);
           authorized = false;
-          await tester.tap(reconnect);
+          await tester.tap(find.text('Upload here'));
           await tester.pumpAndSettle();
-          expect(reconnect, findsOneWidget);
+          expect(find.byType(AlertDialog), findsNothing);
           authorized = true;
-          await tester.tap(reconnect);
-          await tester.pumpAndSettle();
           verifyNever(create);
         } else {
           expect(find.textContaining('Upload timed out'), findsOneWidget);
@@ -1863,6 +1871,8 @@ void main() {
       written.complete();
       await tester.pump();
       expect(finished, 1);
+      verify(transfer.close).called(1);
+      verifyNever(sftp.close);
       expect(find.text('File uploaded'), findsNothing);
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await tester.pumpAndSettle();

@@ -3068,27 +3068,41 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     _setUploadingShare(true);
     try {
       Future<void> write() async {
+        // This transfer owns its channel. A timeout must never retire a
+        // browser client shared with an editor or another active upload.
+        final opening = session.openStandaloneSftp();
+        final SftpClient transfer;
         try {
+          transfer = await withSftpOperationTimeout(opening);
+        } on TimeoutException {
+          session.discardSftpOpen(opening);
+          rethrow;
+        }
+        try {
+          if (!mounted ||
+              !source.mounted ||
+              reviewRoute?.isCurrent != true ||
+              request != _directoryRequest ||
+              directory != _currentPath ||
+              connectionId != _connectionId ||
+              !_uploadSocketConnected ||
+              session.isClosing ||
+              share.isCurrent?.call() == false) {
+            throw StateError('The shared upload was cancelled.');
+          }
           await withSftpOperationTimeout(
             ref
                 .read(remoteFileServiceProvider)
                 .createFileBytes(
-                  sftp: sftp,
+                  sftp: transfer,
                   remotePath: path,
                   bytes: file.bytes,
                   requireStaging: true,
                 ),
-            // Allow a full 10 MiB transfer on a slow connection.
             timeout: const Duration(minutes: 2),
           );
-        } on TimeoutException {
-          // Retire the exact channel before releasing the handoff for retry.
-          // Closing it also stops queued writes from publishing a staged file.
-          session.discardSftpClient(sftp);
-          if (mounted && identical(_sftp, sftp)) {
-            setState(() => _sftp = null);
-          }
-          rethrow;
+        } finally {
+          session.discardSftpClient(transfer);
         }
       }
 
@@ -3121,12 +3135,6 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
           _ => 'Upload failed. Check the connection and try again.',
         },
       );
-      if (error is TimeoutException &&
-          _sftp == null &&
-          share.isCurrent?.call() != false &&
-          WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
-        await _reconnectSftpAndLoadDirectory(directory, request: request);
-      }
     } finally {
       if (mounted) _setUploadingShare(false);
     }

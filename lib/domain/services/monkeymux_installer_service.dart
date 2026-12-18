@@ -616,23 +616,50 @@ class MonkeyMuxInstallerService {
                 'Uploaded MonkeyMux checksum verification failed.',
               );
             }
-            // Only a corrupt copy of this exact build can occupy the target.
-            // Keep real permission errors visible; only absence is harmless.
             checkApproval();
-            installStage = 'remove_target';
-            try {
-              await activeSftp.remove(executableSftpPath);
-            } on SftpStatusError catch (error) {
-              if (error.code != SftpStatusCode.noSuchFile) {
-                rethrow;
+            if (approved != null) {
+              // The destination may have changed during verification. A
+              // revocable launch must not leave a delete/rename gap.
+              installStage = 'publish_upload';
+              final script = [
+                r"$ErrorActionPreference = 'Stop'",
+                '\$source = ${powerShellSingleQuote(temporaryCommandPath)}',
+                '\$target = ${powerShellSingleQuote(executablePath)}',
+                r'if ([System.IO.File]::Exists($target)) {',
+                r'  [System.IO.File]::Replace($source, $target, $null)',
+                '} else {',
+                r'  [System.IO.File]::Move($source, $target)',
+                '}',
+                "Write-Output 'MONKEYMUX_PUBLISHED'",
+              ].join('\n');
+              final output = await _runRawRemoteCommand(
+                session,
+                buildCompactWindowsPowerShellCommand(script),
+                priority: priority,
+                cancelled: revoked,
+              );
+              if (output.trim() != 'MONKEYMUX_PUBLISHED') {
+                throw const MonkeyMuxInstallException(
+                  'Could not publish the Windows helper.',
+                );
               }
+            } else {
+              // Only a corrupt copy of this exact build can occupy the target.
+              // Keep real permission errors visible; only absence is harmless.
+              installStage = 'remove_target';
+              try {
+                await activeSftp.remove(executableSftpPath);
+              } on SftpStatusError catch (error) {
+                if (error.code != SftpStatusCode.noSuchFile) {
+                  rethrow;
+                }
+              }
+              installStage = 'rename_upload';
+              await activeSftp.rename(
+                temporaryExecutablePath,
+                executableSftpPath,
+              );
             }
-            checkApproval();
-            installStage = 'rename_upload';
-            await activeSftp.rename(
-              temporaryExecutablePath,
-              executableSftpPath,
-            );
           } else {
             installStage = 'finalize_upload';
             if (signedMac) {
@@ -1319,9 +1346,10 @@ Future<String> _runRawRemoteCommand(
   SshSession session,
   String command, {
   SshExecPriority priority = SshExecPriority.normal,
+  bool Function()? cancelled,
 }) => session.runQueuedExec(() async {
   final execSession = await openSshExec(
-    session.execute(command),
+    session.executeWhileAuthorized(command, cancelled),
     _monkeyMuxInstallTimeout,
   );
   final chunks = StreamIterator(
