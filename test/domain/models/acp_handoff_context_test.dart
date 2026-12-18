@@ -256,5 +256,212 @@ void main() {
       expect(handoff.note, contains('Agent reply 6'));
       expect(handoff.note, isNot(contains('User message 3')));
     });
+
+    test('flattens large prior handoffs into separately budgeted items on multi-hop switch', () {
+      final firstTimeline = AcpTimelineBuilder();
+      for (var i = 1; i <= 5; i++) {
+        firstTimeline
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message_chunk',
+              'messageId': 'u$i',
+              'content': {
+                'type': 'text',
+                'text': 'Earlier user turn $i ${'a' * 140}',
+              },
+            }),
+          )
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'agent_message_chunk',
+              'messageId': 'a$i',
+              'content': {
+                'type': 'text',
+                'text': 'Earlier agent reply $i ${'b' * 140}',
+              },
+            }),
+          );
+      }
+      final hop1 = buildAcpHandoffContext(
+        timeline: firstTimeline.snapshot(),
+        sourceAgentLabel: 'Claude Code',
+      )!;
+
+      final secondTimeline = AcpTimelineBuilder()
+        ..apply(
+          AcpSessionUpdate.fromJson({
+            'sessionUpdate': 'user_message_chunk',
+            'messageId': 'u6',
+            'content': {
+              'type': 'text',
+              'text': '${hop1.note}\n\nLatest follow-up in Codex',
+            },
+          }),
+        )
+        ..apply(
+          AcpSessionUpdate.fromJson({
+            'sessionUpdate': 'agent_message_chunk',
+            'messageId': 'a6',
+            'content': {'type': 'text', 'text': 'Codex latest answer'},
+          }),
+        );
+
+      // Tighter than the full prior summary + new turn, but large enough to
+      // keep earlier turns once flattened into individually budgeted items.
+      final hop2 = buildAcpHandoffContext(
+        timeline: secondTimeline.snapshot(),
+        sourceAgentLabel: 'Codex',
+        budgetBytes: 1500,
+      )!;
+
+      expect(hop2.note, contains('Earlier user turn 1'));
+      expect(hop2.note, contains('Latest follow-up in Codex'));
+      expect(hop2.note, contains('Codex latest answer'));
+      expect(hop2.note, isNot(contains('Earlier user turn 2')));
+    });
+
+    test('preserves previousHandoff ahead of non-empty timeline entries such as /help', () {
+      final firstTimeline = AcpTimelineBuilder()
+        ..apply(
+          AcpSessionUpdate.fromJson({
+            'sessionUpdate': 'user_message_chunk',
+            'messageId': 'u1',
+            'content': {'type': 'text', 'text': 'Original task from chat A'},
+          }),
+        )
+        ..apply(
+          AcpSessionUpdate.fromJson({
+            'sessionUpdate': 'agent_message_chunk',
+            'messageId': 'a1',
+            'content': {'type': 'text', 'text': 'Agent A findings'},
+          }),
+        );
+      final hop1 = buildAcpHandoffContext(
+        timeline: firstTimeline.snapshot(),
+        sourceAgentLabel: 'Claude Code',
+      )!;
+
+      final secondTimeline = AcpTimelineBuilder()
+        ..apply(
+          AcpSessionUpdate.fromJson({
+            'sessionUpdate': 'user_message_chunk',
+            'messageId': 'u2',
+            'content': {'type': 'text', 'text': '/help'},
+          }),
+        )
+        ..apply(
+          AcpSessionUpdate.fromJson({
+            'sessionUpdate': 'agent_message_chunk',
+            'messageId': 'a2',
+            'content': {'type': 'text', 'text': 'Available commands: /help'},
+          }),
+        );
+
+      final hop2 = buildAcpHandoffContext(
+        timeline: secondTimeline.snapshot(),
+        sourceAgentLabel: 'Codex',
+        previousHandoff: hop1,
+      )!;
+
+      expect(hop2.note, contains('Original task from chat A'));
+      expect(hop2.note, contains('Agent A findings'));
+      expect(hop2.note, contains('/help'));
+      expect(kAcpHandoffContextHeaderPrefix.allMatches(hop2.note).length, 1);
+    });
+
+    test(
+      'respects /clear, /new, /reset and explicit resetAfterOrder boundaries',
+      () {
+        final builder = AcpTimelineBuilder()
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message_chunk',
+              'messageId': 'u1',
+              'content': {'type': 'text', 'text': 'Secret old topic'},
+            }),
+          )
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'agent_message_chunk',
+              'messageId': 'a1',
+              'content': {'type': 'text', 'text': 'Old answer'},
+            }),
+          )
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message_chunk',
+              'messageId': 'u2',
+              'content': {'type': 'text', 'text': '/clear'},
+            }),
+          )
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'agent_message_chunk',
+              'messageId': 'a2',
+              'content': {'type': 'text', 'text': 'Conversation cleared.'},
+            }),
+          );
+
+        final clearedTimeline = builder.snapshot();
+        final clearAckOrder = clearedTimeline.entries.last.order;
+
+        // Switching right after /clear produces no carried context, even if an
+        // old plan or previousHandoff is passed.
+        expect(
+          buildAcpHandoffContext(
+            timeline: clearedTimeline,
+            sourceAgentLabel: 'Claude Code',
+            plan: const [
+              AcpPlanEntry(
+                content: 'Stale pre-clear step',
+                priority: AcpPlanPriority.medium,
+                status: AcpPlanStatus.pending,
+              ),
+            ],
+            previousHandoff: const AcpPendingHandoffContext(
+              sourceAgentLabel: 'Codex',
+              note: 'Stale pending note',
+            ),
+          ),
+          isNull,
+        );
+        expect(
+          buildAcpHandoffContext(
+            timeline: clearedTimeline,
+            sourceAgentLabel: 'Claude Code',
+            resetAfterOrder: clearAckOrder,
+          ),
+          isNull,
+        );
+
+        // New turns after /clear are summarized without resurrecting pre-clear
+        // messages or the /clear acknowledgement.
+        builder
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message_chunk',
+              'messageId': 'u3',
+              'content': {'type': 'text', 'text': 'Fresh topic after clear'},
+            }),
+          )
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'agent_message_chunk',
+              'messageId': 'a3',
+              'content': {'type': 'text', 'text': 'Working on fresh topic.'},
+            }),
+          );
+
+        final afterClear = buildAcpHandoffContext(
+          timeline: builder.snapshot(),
+          sourceAgentLabel: 'Claude Code',
+          resetAfterOrder: clearAckOrder,
+        )!;
+        expect(afterClear.note, contains('Fresh topic after clear'));
+        expect(afterClear.note, contains('Working on fresh topic.'));
+        expect(afterClear.note, isNot(contains('Secret old topic')));
+        expect(afterClear.note, isNot(contains('Conversation cleared.')));
+      },
+    );
   });
 }

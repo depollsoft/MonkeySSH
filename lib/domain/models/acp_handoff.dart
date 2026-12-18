@@ -486,17 +486,86 @@ int? _toolCommandExitCode(AcpToolCallEntry entry) {
   return null;
 }
 
+final _handoffOmittedLinePattern = RegExp(
+  r'^\[Left out \d+ of \d+ items to fit\.\]\s*',
+);
+final _handoffItemHeaderPattern = RegExp(r'(?:^|\n\n)#\d+ · ([^\n:]+):\n');
+
+_HandoffItemKind _handoffItemKindForWho(String who) {
+  if (who == 'User') return _HandoffItemKind.user;
+  if (who.endsWith(' ran a command')) return _HandoffItemKind.command;
+  if (who.endsWith(' changed files')) return _HandoffItemKind.files;
+  if (who.endsWith("'s plan")) return _HandoffItemKind.plan;
+  return _HandoffItemKind.agent;
+}
+
+/// Flattens a prior MonkeySSH handoff context body into individual budgeted
+/// items so multi-hop switches drop only the oldest middle entries instead of
+/// an entire earlier conversation at once.
+List<_HandoffItem> _flattenPriorHandoffItems(
+  String contextBody, {
+  required String fallbackSourceLabel,
+}) {
+  var body = contextBody.trim();
+  if (body.isEmpty) return const <_HandoffItem>[];
+  body = body.replaceFirst(_handoffOmittedLinePattern, '').trim();
+  if (body.isEmpty) return const <_HandoffItem>[];
+
+  final matches = _handoffItemHeaderPattern.allMatches(body).toList();
+  if (matches.isEmpty || matches.first.start != 0) {
+    return <_HandoffItem>[
+      _HandoffItem(
+        kind: _HandoffItemKind.priorContext,
+        who: 'Earlier context (from $fallbackSourceLabel)',
+        body: _sanitizeHandoffBody(body),
+      ),
+    ];
+  }
+
+  final parsed = <_HandoffItem>[];
+  for (var i = 0; i < matches.length; i++) {
+    final match = matches[i];
+    final who = match.group(1)!.trim();
+    final contentEnd = i + 1 < matches.length
+        ? matches[i + 1].start
+        : body.length;
+    final itemBody = body.substring(match.end, contentEnd).trim();
+    if (who.isEmpty || itemBody.isEmpty) continue;
+    parsed.add(
+      _HandoffItem(
+        kind: _handoffItemKindForWho(who),
+        who: who,
+        body: _sanitizeHandoffBody(itemBody),
+      ),
+    );
+  }
+  if (parsed.isEmpty) {
+    return <_HandoffItem>[
+      _HandoffItem(
+        kind: _HandoffItemKind.priorContext,
+        who: 'Earlier context (from $fallbackSourceLabel)',
+        body: _sanitizeHandoffBody(body),
+      ),
+    ];
+  }
+  return parsed;
+}
+
 /// Builds a budgeted [AcpPendingHandoffContext] summarizing [timeline] so a
 /// newly started agent can continue the conversation on the user's next turn.
 ///
-/// Returns [previousHandoff] unchanged when [timeline] has no recorded turns
-/// yet, or `null` when there is no conversation context to carry over.
+/// Entries at or before [resetAfterOrder] (and any entries up through a fresh
+/// conversation slash command such as `/clear`, `/new`, or `/reset`) are
+/// skipped so cleared context is never resurrected. Returns [previousHandoff]
+/// unchanged when [timeline] has no recorded turns yet (and was not reset), or
+/// `null` when there is no conversation context to carry over.
 AcpPendingHandoffContext? buildAcpHandoffContext({
   required AcpTimeline timeline,
   required String sourceAgentLabel,
   String? sourceModelLabel,
   List<AcpPlanEntry> plan = const <AcpPlanEntry>[],
   AcpPendingHandoffContext? previousHandoff,
+  int? resetAfterOrder,
   int budgetBytes = kAcpHandoffContextBudgetBytes,
 }) {
   final cleanAgent = sourceAgentLabel.trim().isEmpty
@@ -511,19 +580,36 @@ AcpPendingHandoffContext? buildAcpHandoffContext({
       : cleanAgent;
 
   final items = <_HandoffItem>[];
+  var sawDeliveredHandoff = false;
+  var sawReset = resetAfterOrder != null;
+  var awaitingPostResetTurn = false;
+
   for (final entry in timeline.entries) {
+    if (resetAfterOrder != null && entry.order <= resetAfterOrder) continue;
     if (entry is AcpMessageEntry) {
       if (entry.queued || entry.parentToolCallId != null) continue;
       switch (entry.role) {
         case AcpMessageRole.user:
           final parsedHandoff = parseAcpHandoffContextBlocks(entry.content);
+          final effectiveUserBlocks =
+              parsedHandoff?.userBlocks ?? entry.content;
+          final slashCommand = acpLeadingSlashCommand(effectiveUserBlocks);
+          if (slashCommand != null &&
+              kAcpHandoffFreshSlashCommands.contains(slashCommand)) {
+            items.clear();
+            sawDeliveredHandoff = false;
+            sawReset = true;
+            awaitingPostResetTurn = true;
+            continue;
+          }
+          awaitingPostResetTurn = false;
           if (parsedHandoff != null) {
+            sawDeliveredHandoff = true;
             if (parsedHandoff.contextBody.isNotEmpty) {
-              items.add(
-                _HandoffItem(
-                  kind: _HandoffItemKind.priorContext,
-                  who: 'Earlier context (from ${parsedHandoff.sourceLabel})',
-                  body: _sanitizeHandoffBody(parsedHandoff.contextBody),
+              items.addAll(
+                _flattenPriorHandoffItems(
+                  parsedHandoff.contextBody,
+                  fallbackSourceLabel: parsedHandoff.sourceLabel,
                 ),
               );
             }
@@ -564,6 +650,7 @@ AcpPendingHandoffContext? buildAcpHandoffContext({
             ),
           );
         case AcpMessageRole.agent:
+          if (awaitingPostResetTurn) continue;
           final visible = [
             for (final block in entry.content)
               if (block.annotations?.audience == null ||
@@ -584,7 +671,7 @@ AcpPendingHandoffContext? buildAcpHandoffContext({
           continue;
       }
     } else if (entry is AcpToolCallEntry) {
-      if (entry.parentToolCallId != null) continue;
+      if (entry.parentToolCallId != null || awaitingPostResetTurn) continue;
       switch (entry.toolKind) {
         case AcpToolKind.execute:
           final lines = <String>[
@@ -631,7 +718,7 @@ AcpPendingHandoffContext? buildAcpHandoffContext({
     }
   }
 
-  if (plan.isNotEmpty) {
+  if (plan.isNotEmpty && (!sawReset || items.isNotEmpty)) {
     final planLines = [
       for (final entry in plan)
         '- [${entry.status.value}] ${entry.content.trim()}',
@@ -647,7 +734,28 @@ AcpPendingHandoffContext? buildAcpHandoffContext({
     }
   }
 
-  if (items.isEmpty) return previousHandoff;
+  if (previousHandoff != null && !sawReset && !sawDeliveredHandoff) {
+    if (items.isEmpty) return previousHandoff;
+    final parsedPending = parseAcpHandoffContextBlocks([
+      AcpTextContent(previousHandoff.note),
+    ]);
+    final priorItems = parsedPending != null
+        ? _flattenPriorHandoffItems(
+            parsedPending.contextBody,
+            fallbackSourceLabel: parsedPending.sourceLabel,
+          )
+        : <_HandoffItem>[
+            _HandoffItem(
+              kind: _HandoffItemKind.priorContext,
+              who:
+                  'Earlier context (from ${previousHandoff.sourceDisplayLabel})',
+              body: _sanitizeHandoffBody(previousHandoff.note),
+            ),
+          ];
+    items.insertAll(0, priorItems);
+  }
+
+  if (items.isEmpty) return null;
 
   final opening =
       '$kAcpHandoffContextHeaderPrefix$sourceDisplay$_kAcpHandoffContextHeaderMid';

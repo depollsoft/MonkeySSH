@@ -397,6 +397,22 @@ class _FixedHandoffAgents implements AcpHandoffAgents {
   }) async => agents;
 }
 
+class _PolicyAwareHandoffAgents implements AcpHandoffAgents {
+  const _PolicyAwareHandoffAgents({
+    required this.yoloAgents,
+    required this.askAgents,
+  });
+
+  final List<AcpHandoffAgent> yoloAgents;
+  final List<AcpHandoffAgent> askAgents;
+
+  @override
+  Future<List<AcpHandoffAgent>> list(
+    int hostId, {
+    required bool startInYoloMode,
+  }) async => startInYoloMode ? yoloAgents : askAgents;
+}
+
 /// A manager that gates and records session launches started during handoff.
 class _HandoffManager extends FakeAcpSessionManager {
   _HandoffManager({super.sessions, this.startStarted, this.startGate});
@@ -2802,6 +2818,110 @@ void main() {
       expect(
         find.byKey(const ValueKey('acp-chat-handoff-context-banner')),
         findsNothing,
+      );
+    },
+  );
+
+  testWidgets(
+    'switching agents re-resolves the target launch command after permission policy changes',
+    (tester) async {
+      final key = fakeAcpKey(providerId: AcpBuiltinProviderIds.codex);
+      final switched = fakeAcpKey(
+        hostId: key.hostId,
+        bridgeId: 'b-copilot-ask',
+        acpSessionId: 's-copilot-ask',
+      );
+      final copilotYolo = AcpLaunchCommand(
+        executable: '/opt/bin/copilot',
+        arguments: const ['--acp', '--yolo'],
+      );
+      final copilotAsk = AcpLaunchCommand(
+        executable: '/opt/bin/copilot',
+        arguments: const ['--acp'],
+      );
+      final manager = FakeAcpSessionManager(
+        sessions: [
+          fakeAcpSession(
+            key: key,
+            providerLabel: 'Codex',
+            timeline: fakeAcpTimeline('Work done so far'),
+            configOptions: const [
+              AcpSelectConfigOption(
+                id: 'model',
+                name: 'Model',
+                currentValue: 'gpt-5',
+                category: 'model',
+                options: [AcpConfigValue(value: 'gpt-5', name: 'GPT-5')],
+              ),
+            ],
+          ).copyWith(permissionPolicy: AcpPermissionPolicy.yolo),
+        ],
+      )..startNewSessionResults.add(AcpSessionLaunchStarted(switched));
+      final dynamicAgents = _PolicyAwareHandoffAgents(
+        yoloAgents: [
+          AcpHandoffAgent(
+            id: 'copilot',
+            providerId: AcpBuiltinProviderIds.copilotCli,
+            label: 'Copilot CLI',
+            command: '/opt/bin/copilot --acp --yolo',
+            safeCommand: '/opt/bin/copilot --acp',
+            launchCommand: copilotYolo,
+          ),
+        ],
+        askAgents: [
+          AcpHandoffAgent(
+            id: 'copilot',
+            providerId: AcpBuiltinProviderIds.copilotCli,
+            label: 'Copilot CLI',
+            command: '/opt/bin/copilot --acp',
+            launchCommand: copilotAsk,
+          ),
+        ],
+      );
+      final service = AcpHandoffService(
+        manager: manager,
+        agents: dynamicAgents,
+        isEnabledForHost: (_) => false,
+      );
+      addTearDown(service.dispose);
+
+      await tester.pumpWidget(
+        _wrap(
+          manager,
+          routeKey: key,
+          embedded: true,
+          onSessionChanged: (_) {},
+          overrides: [acpHandoffServiceProvider.overrideWithValue(service)],
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Switch policy from YOLO down to Ask after initial discovery ran in YOLO.
+      manager.emit(
+        AcpSessionManagerState(
+          sessions: [
+            manager.state
+                .byKeyValue(key.value)!
+                .copyWith(permissionPolicy: AcpPermissionPolicy.ask),
+          ],
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await _openComposer(tester);
+      await tester.tap(findTooltip('Change model'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Copilot CLI'));
+      await tester.pumpAndSettle();
+
+      expect(
+        manager.starts.single.providerId,
+        AcpBuiltinProviderIds.copilotCli,
+      );
+      expect(manager.startLaunchOverrides.single, copilotAsk);
+      expect(
+        manager.startLaunchOverrides.single!.arguments,
+        isNot(contains('--yolo')),
       );
     },
   );

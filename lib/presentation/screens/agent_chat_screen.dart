@@ -5336,6 +5336,42 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     }());
   }
 
+  /// Re-resolves the launch command for [agent] using the chat's current
+  /// [autoApprovePermissions] policy so a permission toggle after initial
+  /// switch-agent discovery never launches the target with stale YOLO flags.
+  Future<AcpLaunchCommand?> _resolveSwitchLaunchCommand({
+    required int hostId,
+    required AcpHandoffAgent agent,
+    required bool autoApprovePermissions,
+  }) async {
+    var resolved = agent.launchCommand;
+    try {
+      final config = await ref
+          .read(acpHandoffServiceProvider)
+          .configFor(hostId, autoApprove: autoApprovePermissions);
+      final fresh = config.agents
+          .where((candidate) => candidate.providerId == agent.providerId)
+          .firstOrNull;
+      if (fresh != null) {
+        resolved = fresh.launchCommand;
+      }
+    } on Object {
+      // Fall back to normalizing any cached launch command below.
+    }
+    final builtin = acpBuiltinProviderForId(agent.providerId);
+    if (builtin != null && resolved != null) {
+      return applyAcpAgentLaunchSettings(
+        provider: builtin,
+        command: AcpLaunchCommand(
+          executable: resolved.executable,
+          arguments: builtin.launchCommand.arguments,
+        ),
+        startInYoloMode: autoApprovePermissions,
+      );
+    }
+    return resolved;
+  }
+
   /// Switches this conversation directly to a native chat with [agent],
   /// carrying the conversation context so [agent] receives it with the user's
   /// next prompt.
@@ -5360,23 +5396,30 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
           session.activeModel?.routedModel?.label ?? session.activeModel?.label,
       plan: session.plan,
       previousHandoff: session.pendingHandoffContext,
+      resetAfterOrder: session.handoffContextResetAfterOrder,
     );
     setState(() => _handingOffTo = agent.label);
     // A prompt sent now would go to the chat being replaced.
     _composer.sendingPaused = true;
-    Future<AcpSessionLaunchResult> launch(List<AcpSessionKey> replace) =>
-        manager.startNewSession(
-          hostId: previous.hostId,
-          providerId: agent.providerId,
-          cwd: session.cwd,
-          launchCommandOverride: agent.launchCommand,
-          autoApprovePermissions: session.autoApprovePermissions,
-          permissionPolicy: session.permissionPolicy,
-          pendingHandoffContext: pendingHandoff,
-          replace: replace,
-        );
     AcpSessionLaunchResult? result;
     try {
+      final launchCommandOverride = await _resolveSwitchLaunchCommand(
+        hostId: previous.hostId,
+        agent: agent,
+        autoApprovePermissions: session.autoApprovePermissions,
+      );
+      if (!mounted) return;
+      Future<AcpSessionLaunchResult> launch(List<AcpSessionKey> replace) =>
+          manager.startNewSession(
+            hostId: previous.hostId,
+            providerId: agent.providerId,
+            cwd: session.cwd,
+            launchCommandOverride: launchCommandOverride,
+            autoApprovePermissions: session.autoApprovePermissions,
+            permissionPolicy: session.permissionPolicy,
+            pendingHandoffContext: pendingHandoff,
+            replace: replace,
+          );
       // This chat stays as it is until the other one opens.
       // When no further chat may run, it gives up its place first.
       result = await launch(const <AcpSessionKey>[]);

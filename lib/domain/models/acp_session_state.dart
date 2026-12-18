@@ -446,6 +446,7 @@ final class AcpSessionState {
     List<McpUiModelContext> mcpUiModelContexts = const <McpUiModelContext>[],
     this.transportState,
     this.pendingHandoffContext,
+    this.handoffContextResetAfterOrder,
     this.error,
     this.warning,
     this.timeline = const AcpTimeline.empty(),
@@ -662,6 +663,13 @@ final class AcpSessionState {
   /// first non-slash prompt sent to this session.
   final AcpPendingHandoffContext? pendingHandoffContext;
 
+  /// Highest timeline entry `order` included in the most recent successful
+  /// fresh-conversation reset command (`/clear`, `/new`, `/reset`).
+  ///
+  /// Handing off to another agent skips timeline entries at or before this
+  /// boundary so cleared conversation history is not carried forward.
+  final int? handoffContextResetAfterOrder;
+
   /// Latest fatal, safe error surfaced for this session, if any.
   final AcpSessionError? error;
 
@@ -805,6 +813,8 @@ final class AcpSessionState {
     MonkeyMuxAcpTransportState? transportState,
     AcpPendingHandoffContext? pendingHandoffContext,
     bool clearPendingHandoffContext = false,
+    int? handoffContextResetAfterOrder,
+    bool clearHandoffContextResetAfterOrder = false,
     AcpSessionError? error,
     bool clearError = false,
     AcpSessionError? warning,
@@ -882,6 +892,9 @@ final class AcpSessionState {
     pendingHandoffContext: clearPendingHandoffContext
         ? null
         : (pendingHandoffContext ?? this.pendingHandoffContext),
+    handoffContextResetAfterOrder: clearHandoffContextResetAfterOrder
+        ? null
+        : (handoffContextResetAfterOrder ?? this.handoffContextResetAfterOrder),
     error: clearError ? null : (error ?? this.error),
     warning: clearWarning ? null : (warning ?? this.warning),
     timeline: timeline ?? this.timeline,
@@ -939,6 +952,8 @@ final class AcpSessionState {
           editingQueuedMessageId == other.editingQueuedMessageId &&
           transportState == other.transportState &&
           pendingHandoffContext == other.pendingHandoffContext &&
+          handoffContextResetAfterOrder ==
+              other.handoffContextResetAfterOrder &&
           error == other.error &&
           warning == other.warning &&
           timeline == other.timeline &&
@@ -1004,6 +1019,7 @@ final class AcpSessionState {
       sessionUpdatedAt,
       activeModel,
       pendingHandoffContext,
+      handoffContextResetAfterOrder,
     ),
     usage,
     lastTurnUsage,

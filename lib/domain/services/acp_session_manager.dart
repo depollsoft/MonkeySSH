@@ -8117,6 +8117,10 @@ class _SessionController {
         _addToSharedQueue(queued);
       }
     }
+    // Keep new prompts local while pending handoff context is armed so this
+    // device prepends and consumes the carried context on the first non-slash
+    // prompt instead of sending raw blocks through the bridge queue.
+    if (_state.pendingHandoffContext != null) return;
     final busy =
         _promptActive ||
         _detachedTurnInFlight ||
@@ -12382,6 +12386,7 @@ class _SessionController {
   void clearPendingHandoffContext() {
     if (_disposed || _state.pendingHandoffContext == null) return;
     _update((s) => s.copyWith(clearPendingHandoffContext: true));
+    _shareWaitingPrompts();
   }
 
   Future<AcpPromptResult> prompt(
@@ -13863,13 +13868,11 @@ class _SessionController {
         _applyReceivedSessionUpdates();
         final turnModelChange = _beginTurnModel(recordChange: true);
         final pendingHandoff = _state.pendingHandoffContext;
-        final slashCommand = pendingHandoff == null
-            ? null
-            : acpLeadingSlashCommand(queued.content);
-        final clearsHandoff =
-            pendingHandoff != null &&
+        final slashCommand = acpLeadingSlashCommand(queued.content);
+        final isFreshResetCommand =
             slashCommand != null &&
             kAcpHandoffFreshSlashCommands.contains(slashCommand);
+        final clearsHandoff = pendingHandoff != null && isFreshResetCommand;
         final appliedHandoff = pendingHandoff != null && slashCommand == null
             ? pendingHandoff
             : null;
@@ -14028,6 +14031,22 @@ class _SessionController {
           }
           if (v1Turn != null) {
             v1Turn.recordResult(v1Seq, result);
+            if (isFreshResetCommand &&
+                result.stopReason != AcpStopReason.cancelled &&
+                !_disposed) {
+              final resetAfterOrder = _timelineBuilder
+                  .snapshot()
+                  .entries
+                  .lastOrNull
+                  ?.order;
+              if (resetAfterOrder != null) {
+                _update(
+                  (s) => s.copyWith(
+                    handoffContextResetAfterOrder: resetAfterOrder,
+                  ),
+                );
+              }
+            }
             if (v1Turn.finish(v1Seq)) {
               _finalizeConcurrentV1Turn(v1Turn, promptAttachment);
             }
@@ -14036,6 +14055,11 @@ class _SessionController {
             }
           } else {
             final endedTimeline = _endPromptTurn();
+            final resetAfterOrder =
+                isFreshResetCommand &&
+                    result.stopReason != AcpStopReason.cancelled
+                ? endedTimeline.entries.lastOrNull?.order
+                : null;
             _update(
               (s) => s.copyWith(
                 backgroundWork: _effectiveBackgroundWork(),
@@ -14044,6 +14068,7 @@ class _SessionController {
                 lastStopReason: result.stopReason,
                 lastTurnUsage: result.usage,
                 clearLastTurnUsage: result.usage == null,
+                handoffContextResetAfterOrder: resetAfterOrder,
                 lastActivityAt: _clock(),
               ),
             );
@@ -14057,8 +14082,7 @@ class _SessionController {
             _pendingV2Turn = null;
           }
           final restoreHandoff =
-              appliedHandoff ??
-              (clearsHandoff && !sent ? pendingHandoff : null);
+              appliedHandoff ?? (clearsHandoff ? pendingHandoff : null);
           if (restoreHandoff != null &&
               (!sent || _rootOutputRevision == outputAtDispatch) &&
               !_disposed &&

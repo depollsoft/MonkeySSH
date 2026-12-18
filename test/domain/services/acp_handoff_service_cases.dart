@@ -1326,6 +1326,7 @@ void registerDomainServicesAcpHandoffServiceTests() {
       >
       startWithHandoff(
         AcpPendingHandoffContext handoff, {
+        bool sharesQueue = false,
         FutureOr<bool> Function(
           FakeAcpTransport transport,
           Object id,
@@ -1338,7 +1339,7 @@ void registerDomainServicesAcpHandoffServiceTests() {
           supportsAgentHandoff: true,
           transportFactory: (_, _, _, {required takeOver}) =>
               FakeAcpTransport(autoReplyPrompt: true, onRequest: onRequest),
-        );
+        )..sharesQueue = sharesQueue;
         final mgr = AcpSessionManager(
           connector: conn,
           recentSessions: AcpRecentSessionsService(SettingsService(database)),
@@ -1474,6 +1475,105 @@ void registerDomainServicesAcpHandoffServiceTests() {
         expect(sentPromptBlocks(wire).last, [
           AcpTextContent(sampleHandoff.note).toJson(),
           const AcpTextContent('Try again').toJson(),
+        ]);
+      });
+
+      test('records delivered handoff context in the live timeline immediately '
+          'and tracks /clear reset boundaries', () async {
+        final env = await startWithHandoff(sampleHandoff);
+        await env.mgr.prompt(env.key, const [
+          AcpTextContent('Continue fixing it'),
+        ]);
+
+        final afterFirst = env.mgr.state.byKeyValue(env.key.value)!;
+        final userEntry = afterFirst.timeline.entries
+            .whereType<AcpMessageEntry>()
+            .singleWhere((entry) => entry.role == AcpMessageRole.user);
+        final parsed = parseAcpHandoffContextBlocks(userEntry.content);
+        expect(parsed, isNotNull);
+        expect(parsed!.sourceLabel, 'Claude Code · Sonnet');
+        expect(parsed.contextBody, contains('Check parser'));
+
+        // Switching again before any history replay preserves earlier context.
+        final hopAgain = buildAcpHandoffContext(
+          timeline: afterFirst.timeline,
+          sourceAgentLabel: 'Codex',
+          resetAfterOrder: afterFirst.handoffContextResetAfterOrder,
+        )!;
+        expect(hopAgain.note, contains('Check parser'));
+        expect(hopAgain.note, contains('Continue fixing it'));
+
+        // Running /clear records a reset boundary so a later switch drops
+        // everything up through /clear.
+        await env.mgr.prompt(env.key, const [AcpTextContent('/clear')]);
+        final afterClear = env.mgr.state.byKeyValue(env.key.value)!;
+        expect(afterClear.handoffContextResetAfterOrder, isNotNull);
+        expect(
+          buildAcpHandoffContext(
+            timeline: afterClear.timeline,
+            sourceAgentLabel: 'Codex',
+            resetAfterOrder: afterClear.handoffContextResetAfterOrder,
+          ),
+          isNull,
+        );
+      });
+
+      test('keeps queued prompts local on shared-queue bridges until pending '
+          'handoff context is delivered', () async {
+        Completer<void>? releaseHelp;
+        final env = await startWithHandoff(
+          sampleHandoff,
+          sharesQueue: true,
+          onRequest: (transport, id, method, params) {
+            if (method == 'session/prompt') {
+              final blocks = (params['prompt']! as List)
+                  .cast<Map<String, Object?>>();
+              if (blocks.length == 1 && blocks.single['text'] == '/help') {
+                releaseHelp = Completer<void>();
+                unawaited(
+                  releaseHelp!.future.then((_) {
+                    transport.reply(id, const {'stopReason': 'end_turn'});
+                  }),
+                );
+                return true;
+              }
+            }
+            return false;
+          },
+        );
+        final wire = env.conn.transports[env.key.bridgeId]!;
+
+        // Send /help, then queue the first real prompt while /help is active.
+        final helpFuture = env.mgr.prompt(env.key, const [
+          AcpTextContent('/help'),
+        ]);
+        await _pump();
+        final followUpFuture = env.mgr.prompt(env.key, const [
+          AcpTextContent('Continue fixing it'),
+        ]);
+        await _pump();
+
+        // The bridge queue must not receive the un-prefixed follow-up prompt.
+        expect(
+          (env.conn.queueOps[env.key.bridgeId] ?? const []).where(
+            (op) => op['op'] == 'add',
+          ),
+          isEmpty,
+        );
+
+        releaseHelp!.complete();
+        await Future.wait([helpFuture, followUpFuture]);
+
+        expect(
+          env.mgr.state.byKeyValue(env.key.value)!.pendingHandoffContext,
+          isNull,
+        );
+        expect(sentPromptBlocks(wire), [
+          [const AcpTextContent('/help').toJson()],
+          [
+            AcpTextContent(sampleHandoff.note).toJson(),
+            const AcpTextContent('Continue fixing it').toJson(),
+          ],
         ]);
       });
     });
