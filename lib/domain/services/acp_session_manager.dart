@@ -2460,6 +2460,407 @@ class AcpSessionManager {
     return _Continue(pending);
   }
 
+  /// Moves an idle single-agent native chat [key] into an `any-agent` chat so
+  /// [targetAgentId] can continue the conversation.
+  ///
+  /// When [key] is the sole session on its bridge, replaces the bridge in
+  /// place (or stops it and waits for the remote process to exit on legacy
+  /// hosts) before `any-agent` loads the conversation. That lets agents with
+  /// exclusive session/writer locks (such as Codex) release the session before
+  /// `any-agent` adopts it, while preserving the window slot, pinning,
+  /// workspace setup, and title.
+  ///
+  /// When another session shares [key]'s bridge (for example a fork), closes
+  /// only [key]'s session with `session/close` when advertised so sibling
+  /// sessions keep running.
+  Future<AcpSessionLaunchResult> handOffSession(
+    AcpSessionKey key, {
+    required String ownAgentId,
+    required String targetAgentId,
+    bool startFresh = false,
+    AcpAuthenticationChooser? chooseAuthentication,
+    ValueChanged<AcpSessionKey>? onSessionPublished,
+  }) => _runOnBridges(
+    [key.bridge],
+    () => _handOffSession(
+      _currentKey(key),
+      ownAgentId: ownAgentId,
+      targetAgentId: targetAgentId,
+      startFresh: startFresh,
+      chooseAuthentication: chooseAuthentication,
+      onSessionPublished: onSessionPublished,
+    ),
+  );
+
+  Future<_LaneStep<AcpSessionLaunchResult>> _handOffSession(
+    AcpSessionKey key, {
+    required String ownAgentId,
+    required String targetAgentId,
+    required bool startFresh,
+    required AcpAuthenticationChooser? chooseAuthentication,
+    required ValueChanged<AcpSessionKey>? onSessionPublished,
+  }) async {
+    final controller = _controllers[key.value];
+    if (controller == null) {
+      return _Done(AcpSessionLaunchFailed(key, _untrackedSessionError));
+    }
+    _Done<AcpSessionLaunchResult> refuse(
+      AcpSessionErrorKind kind,
+      String message,
+    ) => _Done(
+      AcpSessionLaunchFailed(
+        key,
+        AcpSessionError(kind: kind, message: message),
+      ),
+    );
+    _Done<AcpSessionLaunchResult>? checkPreconditions() {
+      if (!identical(_controllers[key.value], controller)) {
+        return _Done(AcpSessionLaunchFailed(key, _untrackedSessionError));
+      }
+      if (key.providerId == kAcpAnyAgentProviderId) {
+        return refuse(
+          AcpSessionErrorKind.unknown,
+          'This chat already supports switching agents.',
+        );
+      }
+      final currentState = controller.state;
+      if (!currentState.isLive ||
+          currentState.status != AcpConnectionStatus.ready ||
+          controller.isHeldElsewhere ||
+          controller.attachment.isTerminated) {
+        return refuse(
+          AcpSessionErrorKind.bridgeUnavailable,
+          'Reconnect this session before handing off.',
+        );
+      }
+      if (!isNativeAcpSessionIdleForRestart(
+        currentState,
+        hasQueuedPrompts:
+            controller.hasQueuedPrompts ||
+            currentState.timeline.queuedPrompts.isNotEmpty,
+      )) {
+        return refuse(
+          AcpSessionErrorKind.unknown,
+          'Stop the current turn before handing off.',
+        );
+      }
+      if (!startFresh &&
+          !controller.isConfirmedEmptyForRestart &&
+          !currentState.capabilities.loadSession) {
+        return refuse(
+          AcpSessionErrorKind.unsupportedCapability,
+          'This agent cannot load a stored conversation to hand off.',
+        );
+      }
+      return null;
+    }
+
+    if (checkPreconditions() case final failure?) {
+      return failure;
+    }
+    if (controller._replacementSessionId != null) {
+      return refuse(
+        AcpSessionErrorKind.unknown,
+        'This session is already being replaced.',
+      );
+    }
+
+    final resolved = await _resolveLaunch(kAcpAnyAgentProviderId);
+    if (resolved is _LaunchError) {
+      return _Done(AcpSessionLaunchFailed(key, resolved.error));
+    }
+    final anyAgentLaunch = resolved as _ResolvedLaunch;
+    if (checkPreconditions() case final failure?) {
+      return failure;
+    }
+    if (controller._replacementSessionId != null) {
+      return refuse(
+        AcpSessionErrorKind.unknown,
+        'This session is already being replaced.',
+      );
+    }
+
+    // Prevent prompts from racing into the retiring controller while handoff
+    // is in progress.
+    controller._replacementSessionId = key.acpSessionId;
+    final cwd = controller._cwd;
+    final workspace = controller._workspace;
+    final permissionPolicy = controller._permissionPolicy;
+    final reservation = _reserveSlot();
+
+    Future<String?> resolveTargetSessionId(bool fresh) async {
+      if (fresh || key.acpSessionId.isEmpty) return null;
+      final resumeResolver = acpBuiltinProviderForId(key.providerId)
+          ?.resolveLegacyResumeSessionId;
+      final sourceSessionId = resumeResolver != null
+          ? await _resolveLegacyResumeSessionId(
+                  key.hostId,
+                  key.acpSessionId,
+                  resumeResolver,
+                ).timeout(
+                  const AcpClientCapabilityLimits().fileTimeout,
+                  onTimeout: () => key.acpSessionId,
+                ) ??
+                key.acpSessionId
+          : key.acpSessionId;
+      return acpAnyAgentAdoptedSessionId(
+        agentId: ownAgentId,
+        sessionId: sourceSessionId,
+      );
+    }
+
+    final pending = () async {
+      AcpLegacyRestartWorkspaceRelease? releaseLegacyWorkspaceGuard;
+      var replacementStarted = false;
+      try {
+        bool isBridgeShared() => _controllers.values.any(
+          (other) =>
+              !identical(other, controller) && other.bridgeKey == key.bridge,
+        );
+        final initialShared = isBridgeShared();
+        final supportsInPlace =
+            !initialShared &&
+            await _supportsInPlaceBridgeReplacement(key.hostId);
+        if (checkPreconditions() case final failure?) {
+          controller._endReplacement();
+          return failure.value;
+        }
+        final shared = isBridgeShared();
+        final replaceInPlace = !shared && supportsInPlace;
+        var startFreshSession =
+            startFresh ||
+            key.acpSessionId.isEmpty ||
+            controller.isConfirmedEmptyForRestart;
+        var hasConfirmedHistory =
+            !startFreshSession &&
+            !controller.canFallbackToFreshSessionOnMissing;
+        var fallbackToFreshSessionOnMissing =
+            !startFreshSession && !hasConfirmedHistory;
+        var previousTitle = startFreshSession
+            ? null
+            : controller.state.title?.trim();
+
+        final AcpSessionLaunchResult handedOff;
+        if (shared) {
+          final targetSessionId = await resolveTargetSessionId(
+            startFreshSession,
+          );
+          if (checkPreconditions() case final failure?) {
+            controller._endReplacement();
+            return failure.value;
+          }
+          final closesIndividualSession =
+              !startFreshSession && controller.state.capabilities.session.close;
+          if (closesIndividualSession) {
+            try {
+              await controller.attachment.client.closeSession(key.acpSessionId);
+            } on Object catch (error) {
+              controller._endReplacement();
+              return AcpSessionLaunchFailed(
+                key,
+                controller._mapClientError(error),
+              );
+            }
+            if (_disposed || !identical(_controllers[key.value], controller)) {
+              return AcpSessionLaunchFailed(
+                key,
+                _disposed
+                    ? _mapBridgeError(const AcpConnectionClosedException())
+                    : _untrackedSessionError,
+              );
+            }
+            await _retireReplacedController(
+              key,
+              controller,
+              priorCapabilityService: null,
+              emit: false,
+            );
+          }
+          handedOff = await _startBridgeAndSession(
+            hostId: key.hostId,
+            launch: anyAgentLaunch,
+            cwd: cwd,
+            confirmInstall: null,
+            existingSessionId: targetSessionId,
+            permissionPolicy: permissionPolicy,
+            workspace: workspace,
+            chooseAuthentication: chooseAuthentication,
+            onSessionPublished: onSessionPublished,
+            reservation: reservation,
+            fallbackToFreshSessionOnMissing: fallbackToFreshSessionOnMissing,
+            hadConfirmedHistory: hasConfirmedHistory,
+            publishProvisional: closesIndividualSession,
+          );
+          if (!closesIndividualSession) {
+            if (handedOff is AcpSessionLaunchStarted) {
+              if (identical(_controllers[key.value], controller)) {
+                await _retireReplacedController(
+                  key,
+                  controller,
+                  priorCapabilityService: null,
+                  emit: true,
+                );
+              }
+            } else {
+              controller._endReplacement();
+            }
+          }
+        } else if (replaceInPlace) {
+          final targetSessionId = await resolveTargetSessionId(
+            startFreshSession,
+          );
+          if (checkPreconditions() case final failure?) {
+            controller._endReplacement();
+            return failure.value;
+          }
+          handedOff = await _replaceBridgeAndSession(
+            key: key,
+            controller: controller,
+            launch: anyAgentLaunch,
+            cwd: cwd,
+            permissionPolicy: permissionPolicy,
+            workspace: workspace,
+            chooseAuthentication: chooseAuthentication,
+            onSessionPublished: onSessionPublished,
+            reservation: reservation,
+            refreshBridgeExecutable: false,
+            recheckBeforeSuspend: () {
+              if (checkPreconditions() case final failure?) {
+                return failure.value;
+              }
+              if (isBridgeShared()) {
+                return refuse(
+                  AcpSessionErrorKind.unknown,
+                  'Close other chats sharing this agent before handing off.',
+                ).value;
+              }
+              return null;
+            },
+            startFreshSession: startFreshSession,
+            targetSessionIdOverride: targetSessionId,
+            fallbackToFreshSessionOnMissing: fallbackToFreshSessionOnMissing,
+            hadConfirmedHistory: hasConfirmedHistory,
+            publishProvisional: true,
+          );
+        } else {
+          try {
+            releaseLegacyWorkspaceGuard =
+                await _acquireLegacyRestartWorkspaceGuard(key.hostId, cwd: cwd);
+          } on Object catch (error) {
+            controller._endReplacement();
+            return AcpSessionLaunchFailed(key, _mapBridgeError(error));
+          }
+          if (checkPreconditions() case final failure?) {
+            controller._endReplacement();
+            return failure.value;
+          }
+          if (isBridgeShared()) {
+            controller._endReplacement();
+            return refuse(
+              AcpSessionErrorKind.unknown,
+              'Close other chats sharing this agent before handing off.',
+            ).value;
+          }
+          startFreshSession =
+              startFresh ||
+              key.acpSessionId.isEmpty ||
+              controller.isConfirmedEmptyForRestart;
+          hasConfirmedHistory =
+              !startFreshSession &&
+              !controller.canFallbackToFreshSessionOnMissing;
+          fallbackToFreshSessionOnMissing =
+              !startFreshSession && !hasConfirmedHistory;
+          previousTitle = startFreshSession
+              ? null
+              : controller.state.title?.trim();
+          final targetSessionId = await resolveTargetSessionId(
+            startFreshSession,
+          );
+          if (checkPreconditions() case final failure?) {
+            controller._endReplacement();
+            return failure.value;
+          }
+          if (isBridgeShared()) {
+            controller._endReplacement();
+            return refuse(
+              AcpSessionErrorKind.unknown,
+              'Close other chats sharing this agent before handing off.',
+            ).value;
+          }
+          try {
+            await _stopAll([key], waitForRemoteBridgeExit: true);
+          } on Object catch (error) {
+            controller._endReplacement();
+            return AcpSessionLaunchFailed(key, _mapBridgeError(error));
+          }
+          handedOff = await _startBridgeAndSession(
+            hostId: key.hostId,
+            launch: anyAgentLaunch,
+            cwd: cwd,
+            confirmInstall: null,
+            existingSessionId: startFreshSession ? null : targetSessionId,
+            permissionPolicy: permissionPolicy,
+            workspace: workspace,
+            chooseAuthentication: chooseAuthentication,
+            onSessionPublished: onSessionPublished,
+            reservation: reservation,
+            fallbackToFreshSessionOnMissing: fallbackToFreshSessionOnMissing,
+            hadConfirmedHistory: hasConfirmedHistory,
+            publishProvisional: true,
+          );
+        }
+
+        if (handedOff case AcpSessionLaunchStarted(key: final nextKey)) {
+          replacementStarted = true;
+          final resumed = _controllers[nextKey.value];
+          final startedFresh =
+              startFreshSession || (resumed?._fellBackToFreshSession ?? false);
+          if (!startedFresh &&
+              resumed != null &&
+              previousTitle != null &&
+              previousTitle.isNotEmpty &&
+              (resumed.state.title?.trim().isEmpty ?? true)) {
+            resumed._update((s) => s.copyWith(title: previousTitle));
+            await _recordRecent(resumed.state);
+          }
+          await _recentSessions.remove(key);
+          // An empty model id picks the target agent's own default model.
+          try {
+            await setConfigOption(
+              nextKey,
+              configId: kAcpAnyAgentModelOptionId,
+              value: '$targetAgentId/',
+            );
+          } on Object catch (error) {
+            _diagnostics.warning(
+              'acp.handoff',
+              'target_model_select_failed',
+              fields: {'hostId': key.hostId, 'errorType': error.runtimeType},
+            );
+          }
+          _diagnostics.info(
+            'acp.manager',
+            'session_handed_off',
+            fields: {
+              'hostId': key.hostId,
+              'inPlace': replaceInPlace,
+              'sharedBridge': shared,
+              'freshSession': startedFresh,
+            },
+          );
+        }
+        return handedOff;
+      } finally {
+        reservation.release();
+        await releaseLegacyWorkspaceGuard?.call(
+          replacementStarted: replacementStarted,
+        );
+      }
+    }();
+    _trackBridgeWork(key.bridge, pending);
+    return _Continue(pending);
+  }
+
   Future<AcpLegacyRestartWorkspaceRelease?> _acquireLegacyRestartWorkspaceGuard(
     int hostId, {
     String? cwd,
@@ -3860,6 +4261,7 @@ class AcpSessionManager {
     bool refreshBridgeExecutable = true,
     AcpSessionLaunchResult? Function()? recheckBeforeSuspend,
     bool startFreshSession = false,
+    String? targetSessionIdOverride,
     bool fallbackToFreshSessionOnMissing = false,
     bool hadConfirmedHistory = false,
     bool publishProvisional = false,
@@ -3884,16 +4286,17 @@ class AcpSessionManager {
           ?.resolveLegacyResumeSessionId;
       final sessionId = startFreshSession || key.acpSessionId.isEmpty
           ? null
-          : resumeResolver != null
-          ? await _resolveLegacyResumeSessionId(
-              key.hostId,
-              key.acpSessionId,
-              resumeResolver,
-            ).timeout(
-              const AcpClientCapabilityLimits().fileTimeout,
-              onTimeout: () => key.acpSessionId,
-            )
-          : key.acpSessionId;
+          : targetSessionIdOverride ??
+                (resumeResolver != null
+                    ? await _resolveLegacyResumeSessionId(
+                        key.hostId,
+                        key.acpSessionId,
+                        resumeResolver,
+                      ).timeout(
+                        const AcpClientCapabilityLimits().fileTimeout,
+                        onTimeout: () => key.acpSessionId,
+                      )
+                    : key.acpSessionId);
 
       if (_disposed || !identical(_controllers[key.value], controller)) {
         controller._endReplacement();

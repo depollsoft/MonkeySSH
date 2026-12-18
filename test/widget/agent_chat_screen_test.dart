@@ -25,13 +25,11 @@ import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_elicitation.dart';
 import 'package:monkeyssh/domain/models/acp_handoff.dart';
 import 'package:monkeyssh/domain/models/acp_native_preview.dart';
-import 'package:monkeyssh/domain/models/acp_permission_policy.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_recent_session.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
-import 'package:monkeyssh/domain/models/acp_session_workspace.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/domain/models/acp_usage_limit.dart';
@@ -51,7 +49,6 @@ import 'package:monkeyssh/domain/services/git_working_tree_service.dart';
 import 'package:monkeyssh/domain/services/hidden_agent_tools.dart';
 import 'package:monkeyssh/domain/services/host_agent_features_service.dart';
 import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
-import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/controllers/acp_chat_actions_controller.dart';
@@ -397,52 +394,79 @@ class _FixedHandoffAgents implements AcpHandoffAgents {
   }) async => agents;
 }
 
-/// A manager that records the stored sessions it is asked to open.
+/// A manager that records handoff requests it is asked to run.
 class _HandoffManager extends FakeAcpSessionManager {
-  _HandoffManager({super.sessions, this.resumeStarted, this.resumeGate});
+  _HandoffManager({super.sessions, this.handoffStarted, this.handoffGate});
 
-  final Completer<void>? resumeStarted;
-  final Completer<void>? resumeGate;
-  final resumes =
-      <({String providerId, String acpSessionId, List<String> replace})>[];
-  final resumePermissionPolicies = <AcpPermissionPolicy>[];
-  final resumeResults = <AcpSessionLaunchResult>[];
+  final Completer<void>? handoffStarted;
+  final Completer<void>? handoffGate;
+  final handoffs =
+      <
+        ({
+          AcpSessionKey key,
+          String ownAgentId,
+          String targetAgentId,
+          bool startFresh,
+        })
+      >[];
+  final handoffResults = <AcpSessionLaunchResult>[];
 
   @override
-  Future<AcpSessionLaunchResult> resumeProviderSession({
-    required int hostId,
-    required String providerId,
-    required String acpSessionId,
-    required String cwd,
-    MonkeyMuxInstallConfirmation? confirmInstall,
+  Future<AcpSessionLaunchResult> handOffSession(
+    AcpSessionKey key, {
+    required String ownAgentId,
+    required String targetAgentId,
+    bool startFresh = false,
     AcpAuthenticationChooser? chooseAuthentication,
-    AcpLaunchCommand? launchCommandOverride,
-    String? providerLabelOverride,
-    bool autoApprovePermissions = false,
-    AcpPermissionPolicy? permissionPolicy,
-    List<AcpSessionKey> replace = const <AcpSessionKey>[],
-    AcpSessionWorkspaceOptions? workspace,
-    bool unarchiveFirst = false,
     ValueChanged<AcpSessionKey>? onSessionPublished,
   }) async {
-    resumePermissionPolicies.add(
-      permissionPolicy ??
-          (autoApprovePermissions
-              ? AcpPermissionPolicy.yolo
-              : AcpPermissionPolicy.ask),
-    );
-    resumes.add((
-      providerId: providerId,
-      acpSessionId: acpSessionId,
-      replace: [for (final key in replace) key.value],
+    handoffs.add((
+      key: key,
+      ownAgentId: ownAgentId,
+      targetAgentId: targetAgentId,
+      startFresh: startFresh,
     ));
-    if (resumeStarted case final started? when !started.isCompleted) {
+    if (handoffStarted case final started? when !started.isCompleted) {
       started.complete();
     }
-    if (resumeGate case final gate?) {
+    if (handoffGate case final gate?) {
       await gate.future;
     }
-    return resumeResults.removeAt(0);
+    final result = handoffResults.removeAt(0);
+    if (result case AcpSessionLaunchStarted(key: final next)) {
+      if (state.byKeyValue(next.value) == null) {
+        final previous = state.byKeyValue(key.value);
+        emit(
+          AcpSessionManagerState(
+            sessions: [
+              for (final existing in state.sessions)
+                if (existing.key != key) existing,
+              fakeAcpSession(
+                key: next,
+                providerLabel: 'Any agent',
+                timeline: previous?.timeline ?? fakeAcpTimeline(''),
+                configOptions: [
+                  AcpSelectConfigOption(
+                    id: kAcpAnyAgentModelOptionId,
+                    name: 'Model',
+                    currentValue: '$targetAgentId/default',
+                    category: 'model',
+                    options: [
+                      AcpConfigValue(
+                        value: '$targetAgentId/default',
+                        name: targetAgentId,
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ],
+          ),
+        );
+      }
+      onSessionPublished?.call(next);
+    }
+    return result;
   }
 }
 
@@ -2665,7 +2689,7 @@ void main() {
       acpSessionId: 'copilot~session-1',
     );
     // The first try fails and leaves this chat as it is.
-    manager.resumeResults.addAll([
+    manager.handoffResults.addAll([
       AcpSessionLaunchFailed(
         key,
         const AcpSessionError(
@@ -2737,19 +2761,17 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('Codex'));
     await tester.pumpAndSettle();
-    // The any-agent chat loaded this agent's conversation under an id that
-    // names both, the picked agent answers next, and it took this chat's
-    // place.
-    expect(manager.resumes.last.providerId, kAcpAnyAgentProviderId);
-    expect(manager.resumes.last.acpSessionId, 'copilot~session-1');
-    expect(manager.resumes.last.replace, isEmpty);
-    expect(manager.configOptionSets, [(kAcpAnyAgentModelOptionId, 'codex/')]);
-    expect(manager.stopped, [key.value]);
+    // The manager hands the chat off in place into an any-agent chat with
+    // the picked agent selected.
+    expect(manager.handoffs.last.key, key);
+    expect(manager.handoffs.last.ownAgentId, 'copilot');
+    expect(manager.handoffs.last.targetAgentId, 'codex');
+    expect(manager.handoffs.last.startFresh, isFalse);
     expect(opened, [taken]);
   });
 
   testWidgets(
-    'a handoff whose agent selection fails disposes the replacement and keeps the original chat',
+    'a handoff whose target model did not switch keeps the handed-off chat and informs the user',
     (tester) async {
       final key = fakeAcpKey();
       final taken = fakeAcpKey(
@@ -2757,29 +2779,41 @@ void main() {
         bridgeId: 'bridge-any',
         acpSessionId: 'copilot~session-1',
       );
-      final manager =
-          _HandoffManager(
-              sessions: [
-                fakeAcpSession(
-                  key: key,
-                  capabilities: const AcpAgentCapabilities(loadSession: true),
-                  timeline: fakeAcpTimeline('hello'),
-                  configOptions: const [
-                    AcpSelectConfigOption(
-                      id: 'model',
-                      name: 'Model',
-                      currentValue: 'sonnet',
-                      category: 'model',
-                      options: [
-                        AcpConfigValue(value: 'sonnet', name: 'Sonnet'),
-                      ],
-                    ),
-                  ],
-                ),
-              ],
-            )
-            ..resumeResults.add(AcpSessionLaunchStarted(taken))
-            ..setConfigOptionError = Exception('model switch failed');
+      final manager = _HandoffManager(
+        sessions: [
+          fakeAcpSession(
+            key: key,
+            capabilities: const AcpAgentCapabilities(loadSession: true),
+            timeline: fakeAcpTimeline('hello'),
+            configOptions: const [
+              AcpSelectConfigOption(
+                id: 'model',
+                name: 'Model',
+                currentValue: 'sonnet',
+                category: 'model',
+                options: [AcpConfigValue(value: 'sonnet', name: 'Sonnet')],
+              ),
+            ],
+          ),
+          fakeAcpSession(
+            key: taken,
+            providerLabel: 'Any agent',
+            capabilities: const AcpAgentCapabilities(loadSession: true),
+            timeline: fakeAcpTimeline('hello'),
+            configOptions: const [
+              AcpSelectConfigOption(
+                id: kAcpAnyAgentModelOptionId,
+                name: 'Model',
+                currentValue: 'copilot/sonnet',
+                category: 'model',
+                options: [
+                  AcpConfigValue(value: 'copilot/sonnet', name: 'Sonnet'),
+                ],
+              ),
+            ],
+          ),
+        ],
+      )..handoffResults.add(AcpSessionLaunchStarted(taken));
       final opened = <AcpSessionKey>[];
       await tester.pumpWidget(
         _wrap(
@@ -2798,11 +2832,13 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(
-        find.text('Couldn’t hand off to Codex. Try again.'),
+        find.text(
+          'Moved to Any agent, but couldn’t select Codex. Pick a model below.',
+        ),
         findsOneWidget,
       );
-      expect(manager.stopped, [taken.value]);
-      expect(opened, isEmpty);
+      expect(manager.stopped, isEmpty);
+      expect(opened, [taken]);
     },
   );
 
@@ -7111,15 +7147,15 @@ void main() {
           );
       final manager = _HandoffManager(
         sessions: [session],
-        resumeStarted: handoffStarted,
-        resumeGate: handoffGate,
+        handoffStarted: handoffStarted,
+        handoffGate: handoffGate,
       );
       final taken = fakeAcpKey(
         providerId: kAcpAnyAgentProviderId,
         bridgeId: 'bridge-2',
         acpSessionId: 'copilot~session-1',
       );
-      manager.resumeResults.add(AcpSessionLaunchStarted(taken));
+      manager.handoffResults.add(AcpSessionLaunchStarted(taken));
       addTearDown(manager.dispose);
 
       final opened = <AcpSessionKey>[];
@@ -7203,7 +7239,6 @@ void main() {
 
       expect(manager.sentPrompts, isEmpty);
       expect(opened, [taken]);
-      expect(manager.stopped, [key.value]);
     },
   );
 

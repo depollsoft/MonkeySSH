@@ -1019,3 +1019,94 @@ func TestPreviousNativeAcpBridgeIDsAreBoundedAndDistinct(t *testing.T) {
 		t.Fatalf("invalid id kept: %v", got)
 	}
 }
+
+func TestReplaceAcpBridgeWindowCrossProviderHandoff(t *testing.T) {
+	home := t.TempDir()
+	setTestHomeDir(t, home)
+	t.Setenv("SHELL", "/bin/sh")
+
+	origStop := stopNativeAcpBridgeForWindow
+	origStart := startAcpBridgeForReplace
+	origArgs := nativeAcpWindowArguments
+	t.Cleanup(func() {
+		stopNativeAcpBridgeForWindow = origStop
+		startAcpBridgeForReplace = origStart
+		nativeAcpWindowArguments = origArgs
+	})
+	nativeAcpWindowArguments = func(string) ([]string, error) {
+		return []string{"/bin/sh", "-c", "sleep 60"}, nil
+	}
+
+	const (
+		codexBridgeID    = "0123456789abcdef0123456789abcdef"
+		anyAgentBridgeID = "11111111111111111111111111111111"
+	)
+	var events []string
+	var configuredResume string
+	stopNativeAcpBridgeForWindow = func(id string) error {
+		events = append(events, "stop:"+id)
+		return nil
+	}
+	startAcpBridgeForReplace = func(
+		_ context.Context,
+		providerID string,
+		_ string,
+		_ string,
+		_ string,
+		configure func(*acpBridge),
+	) (*acpBridge, error) {
+		events = append(events, "start:"+providerID)
+		bridge := &acpBridge{id: anyAgentBridgeID}
+		if configure != nil {
+			configure(bridge)
+		}
+		configuredResume = bridge.resumeSessionID
+		return bridge, nil
+	}
+
+	server := newMuxServer("replace-cross-provider")
+	t.Cleanup(server.close)
+	if _, err := server.createWindow(createWindowOptions{
+		name:                "Codex",
+		cwd:                 home,
+		command:             "sleep 60",
+		pinned:              true,
+		nativeAcpBridgeID:   codexBridgeID,
+		nativeAcpProviderID: "builtin:codex-acp",
+	}); err != nil {
+		t.Fatalf("create window: %v", err)
+	}
+
+	client := &controlClient{}
+	handled, err := client.replaceAcpBridgeWindow(context.Background(), server, controlMessage{
+		ID:              "req-handoff",
+		Type:            "start_acp_bridge",
+		ReplaceBridgeID: codexBridgeID,
+		ProviderID:      anyAgentProviderID,
+		Provider:        "Any agent",
+		Command:         "monkeymux acp any-agent",
+		Cwd:             home,
+		ResumeSessionID: "codex~thread-1",
+	})
+	if !handled || err != nil {
+		t.Fatalf("replaceAcpBridgeWindow: handled=%v err=%v", handled, err)
+	}
+	wantEvents := []string{"stop:" + codexBridgeID, "start:" + anyAgentProviderID}
+	if !slices.Equal(events, wantEvents) {
+		t.Fatalf("events = %v, want %v", events, wantEvents)
+	}
+	if configuredResume != "codex~thread-1" {
+		t.Fatalf("resumeSessionID = %q, want %q", configuredResume, "codex~thread-1")
+	}
+	snaps := server.snapshots()
+	if len(snaps) != 1 {
+		t.Fatalf("window count = %d, want 1", len(snaps))
+	}
+	if snaps[0].NativeAcpBridgeID != anyAgentBridgeID ||
+		snaps[0].NativeAcpProviderID != anyAgentProviderID ||
+		snaps[0].Name != "Any agent" ||
+		!snaps[0].Pinned ||
+		!slices.Equal(snaps[0].NativeAcpPreviousBridgeIDs, []string{codexBridgeID}) {
+		t.Fatalf("unexpected replaced window snapshot: %+v", snaps[0])
+	}
+}

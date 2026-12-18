@@ -413,8 +413,9 @@ func (c *controlClient) replaceAcpBridgeWindow(
 	sessionID := strings.TrimSpace(request.ResumeSessionID)
 	if sessionID == "" {
 		// A client that predates naming the session restarts the one the
-		// old bridge has.
-		if info, err := acpBridgeStatus(replaceBridgeID); err == nil {
+		// old bridge has. Never carry a session id across different providers
+		// (for example handing off an empty single-agent chat to any-agent).
+		if info, err := acpBridgeStatus(replaceBridgeID); err == nil && info.ProviderID == request.ProviderID {
 			sessionID = info.SessionID
 		}
 	}
@@ -465,7 +466,7 @@ func (c *controlClient) replaceAcpBridgeWindow(
 		oldWindow.closing = true
 		oldWindow.restarting = true
 		oldWindowID = oldWindow.id
-		oldWindowName = firstNonEmptyString(oldWindow.name, request.Provider)
+		oldWindowName = replaceAcpWindowName(oldWindow, request.ProviderID, request.Provider)
 		s.pendingWindowStarts.Add(1)
 		s.pendingWindowStartCount++
 		reservedPendingStart = true
@@ -525,7 +526,7 @@ func (c *controlClient) replaceAcpBridgeWindow(
 			oldPinned = current.pinned
 			oldOrchestratorMcpDisable = current.orchestratorMcpDisabled
 			wasActive = s.activeID == current.id
-			oldWindowName = firstNonEmptyString(current.name, request.Provider)
+			oldWindowName = replaceAcpWindowName(current, request.ProviderID, request.Provider)
 			oldProc = current.proc
 			oldPty = current.pty
 			s.retireWindowLocked(current)
@@ -619,4 +620,21 @@ func (c *controlClient) replaceAcpBridgeWindow(
 		s.seedNativeAcpSessionID(window.id, bridgeID, initialSessionID)
 	}
 	return true, c.sendAcpBridgeStarted(s, request, bridgeID, window.id, false)
+}
+
+func replaceAcpWindowName(oldWindow *muxWindow, requestProviderID string, requestProvider string) string {
+	if oldWindow == nil {
+		return requestProvider
+	}
+	name := strings.TrimSpace(oldWindow.name)
+	if name == "" {
+		return requestProvider
+	}
+	if oldWindow.nativeAcpProviderID != "" && oldWindow.nativeAcpProviderID != requestProviderID {
+		if tool := nativeAgentToolForProvider(oldWindow.nativeAcpProviderID); tool != "" &&
+			agentPushTitleSuppressed(tool, strings.ToLower(name)) {
+			return requestProvider
+		}
+	}
+	return name
 }
