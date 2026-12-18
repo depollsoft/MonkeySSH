@@ -11,11 +11,13 @@ import 'package:monkeyssh/data/repositories/host_repository.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_handoff.dart';
 import 'package:monkeyssh/domain/models/acp_permission_policy.dart';
+import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/models/agent_catalog.dart';
 import 'package:monkeyssh/domain/models/host_agent_features.dart';
+import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/services/acp_handoff_agent_discovery.dart';
 import 'package:monkeyssh/domain/services/acp_handoff_service.dart';
@@ -45,6 +47,7 @@ class _MutableActiveSessionsNotifier extends ActiveSessionsNotifier {
 class _Agents implements AcpHandoffAgents {
   final calls = <({int hostId, bool yolo})>[];
   Exception? error;
+  List<AcpHandoffAgent>? customAgents;
 
   @override
   Future<List<AcpHandoffAgent>> list(
@@ -53,6 +56,7 @@ class _Agents implements AcpHandoffAgents {
   }) async {
     calls.add((hostId: hostId, yolo: startInYoloMode));
     if (error case final error?) throw error;
+    if (customAgents case final custom?) return custom;
     return [
       AcpHandoffAgent(
         id: 'codex',
@@ -99,6 +103,7 @@ void registerDomainServicesAcpHandoffServiceTests() {
         isProUnlocked: () => true,
         diagnostics: const NoopDiagnosticsLogger(),
         detachedTurnPollInterval: const Duration(milliseconds: 10),
+        handoffRetryBaseDelay: const Duration(milliseconds: 25),
       );
       service = AcpHandoffService(
         manager: manager,
@@ -126,10 +131,13 @@ void registerDomainServicesAcpHandoffServiceTests() {
       });
     });
 
-    Future<AcpSessionKey> start({bool autoApprove = false}) async {
+    Future<AcpSessionKey> start({
+      bool autoApprove = false,
+      String providerId = AcpBuiltinProviderIds.copilotCli,
+    }) async {
       final result = await manager.startNewSession(
         hostId: 1,
-        providerId: AcpBuiltinProviderIds.copilotCli,
+        providerId: providerId,
         cwd: '/repo',
         autoApprovePermissions: autoApprove,
       );
@@ -1300,5 +1308,239 @@ void registerDomainServicesAcpHandoffServiceTests() {
       expect(handoffServer(secondWire), isNull);
       expect(configs(secondWire).last['enabled'], isFalse);
     });
+
+    test(
+      'any-agent does not send empty agents on discovery failure and recovers '
+      'via automatic retry',
+      () async {
+        agents.error = Exception('upgrade reset');
+        final key = await start(providerId: kAcpAnyAgentProviderId);
+        final wire = wireOf(key);
+        expect(configs(wire), isEmpty);
+
+        agents.error = null;
+        await Future<void>.delayed(const Duration(milliseconds: 60));
+        expect(configs(wire), hasLength(1));
+        expect(configs(wire).single['enabled'], isTrue);
+        expect(configs(wire).single['agents'], hasLength(2));
+      },
+    );
+
+    test('any-agent keeps configured agents across transient refresh errors and '
+        'still downgrades YOLO to Ask immediately', () async {
+      final key = await start(
+        providerId: kAcpAnyAgentProviderId,
+        autoApprove: true,
+      );
+      final wire = wireOf(key);
+      expect(configs(wire), hasLength(1));
+      expect(configs(wire).single['agents'], hasLength(2));
+
+      // A transient discovery failure during refresh after cache expiry must
+      // not overwrite the router with an empty agent list.
+      now = now.add(service.cacheFor + const Duration(seconds: 1));
+      agents.error = Exception('transient');
+      service.settingChanged(hostId: 1);
+      await _pump();
+      expect(configs(wire), hasLength(1));
+
+      // Downgrading YOLO -> Ask while discovery is failing sends enabled=false
+      // (dropping host auto-approval without forwarding empty agents to
+      // any-agent), then retry restores the full agent list with Ask.
+      await manager.setAutoApprovePermissions(key, enabled: false);
+      await _pump();
+      expect(configs(wire), hasLength(2));
+      expect(configs(wire).last['enabled'], isFalse);
+      expect(configs(wire).last['autoApprove'], isFalse);
+
+      agents.error = null;
+      await Future<void>.delayed(const Duration(milliseconds: 80));
+      expect(configs(wire).last['enabled'], isTrue);
+      expect(configs(wire).last['autoApprove'], isFalse);
+      expect(configs(wire).last['agents'], hasLength(2));
+    });
+
+    test('reconnect configures handoff once the replacement transport completes '
+        'its hello handshake', () async {
+      final key = await start(providerId: kAcpAnyAgentProviderId);
+      connector.stateControllers.last.add(
+        MonkeyMuxAcpTransportState(
+          bridgeId: key.bridgeId,
+          status: MonkeyMuxAcpTransportStatus.connected,
+          lastDeliveredSequence: 0,
+        ),
+      );
+      await _pump();
+      await manager.detachSession(key, reason: AcpDetachReason.connectionLost);
+
+      // Simulate a new MonkeyMuxAcpTransport before its hello arrives:
+      // supportsAgentHandoff is false while retained initialization resolves.
+      connector.supportsAgentHandoff = false;
+      final reconnectResult = await manager.reconnectSession(
+        hostId: key.hostId,
+        providerId: key.providerId,
+        bridgeId: key.bridgeId,
+        acpSessionId: key.acpSessionId,
+        cwd: '/repo',
+      );
+      expect(reconnectResult, isA<AcpSessionLaunchStarted>());
+      await _pump();
+
+      final secondWire = wireOf(key);
+      expect(configs(secondWire), isEmpty);
+
+      // Bridge hello arrives advertising agent_handoff and transport connects.
+      connector.supportsAgentHandoff = true;
+      connector.stateControllers.last.add(
+        MonkeyMuxAcpTransportState(
+          bridgeId: key.bridgeId,
+          status: MonkeyMuxAcpTransportStatus.connected,
+          lastDeliveredSequence: 0,
+        ),
+      );
+      await _pump();
+
+      expect(configs(secondWire), hasLength(1));
+      expect(configs(secondWire).single['enabled'], isTrue);
+      expect(configs(secondWire).single['agents'], hasLength(2));
+    });
+
+    test(
+      'transport reconnect after a drop immediately re-runs handoff discovery '
+      'and recovers any-agent',
+      () async {
+        agents.error = Exception('MonkeyMuxInstallException');
+        final key = await start(providerId: kAcpAnyAgentProviderId);
+        final wire = wireOf(key);
+        connector.stateControllers.last.add(
+          MonkeyMuxAcpTransportState(
+            bridgeId: key.bridgeId,
+            status: MonkeyMuxAcpTransportStatus.connected,
+            lastDeliveredSequence: 0,
+          ),
+        );
+        await _pump();
+        expect(configs(wire), isEmpty);
+
+        // Simulate server_runtime_reset dropping and reconnecting the channel.
+        connector.stateControllers.last.add(
+          MonkeyMuxAcpTransportState(
+            bridgeId: key.bridgeId,
+            status: MonkeyMuxAcpTransportStatus.reconnecting,
+            lastDeliveredSequence: 0,
+          ),
+        );
+        agents.error = null;
+        connector.stateControllers.last.add(
+          MonkeyMuxAcpTransportState(
+            bridgeId: key.bridgeId,
+            status: MonkeyMuxAcpTransportStatus.connected,
+            lastDeliveredSequence: 0,
+          ),
+        );
+        await _pump();
+
+        expect(configs(wire), hasLength(1));
+        expect(configs(wire).single['enabled'], isTrue);
+        expect(configs(wire).single['agents'], hasLength(2));
+      },
+    );
+
+    test('prompting an any-agent chat with no selectable models re-configures '
+        'handoff before sending session/prompt', () async {
+      final key = await start(providerId: kAcpAnyAgentProviderId);
+      // Simulate a bridge already stuck with empty any_agent_model options.
+      final wire = wireOf(key)
+        ..notify('session/update', {
+          'sessionId': key.acpSessionId,
+          'update': {
+            'sessionUpdate': 'config_option_update',
+            'configOptions': [
+              {
+                'id': kAcpAnyAgentModelOptionId,
+                'name': 'Model',
+                'category': 'model',
+                'type': 'select',
+                'currentValue': '',
+                'options': <Object?>[],
+              },
+            ],
+          },
+        });
+      await _pump();
+
+      final methodsBefore = wire.methods.length;
+      final promptFuture = manager.prompt(key, const [
+        AcpTextContent('Retry message'),
+      ]);
+      await _pump();
+
+      final addedMethods = wire.methods.sublist(methodsBefore);
+      final configureIndex = addedMethods.indexOf(kAcpHandoffConfigureMethod);
+      final promptIndex = addedMethods.indexOf('session/prompt');
+      expect(configureIndex, isNonNegative);
+      expect(promptIndex, greaterThan(configureIndex));
+      expect(configs(wire).last['agents'], hasLength(2));
+      promptFuture.ignore();
+    });
+
+    test(
+      'RemoteAcpHandoffAgents and AcpHandoffService do not cache missing SSH '
+      'sessions or transient per-agent probe failures',
+      () async {
+        final noSessionService = AcpHandoffService(
+          manager: manager,
+          agents: RemoteAcpHandoffAgents(sessionFor: (_) => null),
+          isEnabledForHost: (_) => true,
+          diagnostics: const NoopDiagnosticsLogger(),
+          clock: () => now,
+        );
+        addTearDown(noSessionService.dispose);
+        final missing = await noSessionService.configFor(1, autoApprove: false);
+        expect(missing.discoveryFailed, isTrue);
+        expect(missing.agents, isEmpty);
+
+        // Partial transient probe failure is returned without caching for 2m.
+        agents.customAgents = const [
+          AcpHandoffAgent(
+            id: 'codex',
+            providerId: AcpBuiltinProviderIds.codex,
+            label: 'Codex',
+            command: 'exec codex-acp',
+          ),
+          AcpHandoffAgent.unavailable(
+            id: 'antigravity',
+            providerId: AcpBuiltinProviderIds.antigravity,
+            label: 'Antigravity',
+            problem: 'Could not check host.',
+            transientFailure: true,
+          ),
+        ];
+        final partial = await service.configFor(1, autoApprove: false);
+        expect(partial.discoveryFailed, isFalse);
+        expect(partial.agents, hasLength(2));
+
+        // Next lookup re-probes instead of reusing the partial failure cache.
+        agents.customAgents = null;
+        final recovered = await service.configFor(1, autoApprove: false);
+        expect(recovered.discoveryFailed, isFalse);
+        expect(agents.calls, hasLength(2));
+
+        // When every discovered agent failed transiently, mark discoveryFailed.
+        now = now.add(service.cacheFor + const Duration(seconds: 1));
+        agents.customAgents = const [
+          AcpHandoffAgent.unavailable(
+            id: 'antigravity',
+            providerId: AcpBuiltinProviderIds.antigravity,
+            label: 'Antigravity',
+            problem: 'Could not check host.',
+            transientFailure: true,
+          ),
+        ];
+        final allFailed = await service.configFor(1, autoApprove: false);
+        expect(allFailed.discoveryFailed, isTrue);
+        expect(allFailed.agents, isEmpty);
+      },
+    );
   });
 }

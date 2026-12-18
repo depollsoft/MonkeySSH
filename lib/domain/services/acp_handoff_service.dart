@@ -94,8 +94,16 @@ class AcpHandoffService implements AcpHandoffHost {
       _cache[key] = _CachedAgents(listing, _clock().add(cacheFor));
     }
     List<AcpHandoffAgent> agents;
+    var discoveryFailed = false;
     try {
-      agents = await listing;
+      final rawAgents = await listing;
+      final hasTransientFailure = rawAgents.any(
+        (agent) => agent.transientFailure,
+      );
+      if (rawAgents.isEmpty || hasTransientFailure) {
+        if (identical(_cache[key]?.agents, listing)) _cache.remove(key);
+      }
+      agents = rawAgents;
       final hidden = await hiddenToolsForHost?.call(hostId);
       if (hidden != null && hidden.isNotEmpty) {
         agents = [
@@ -106,7 +114,19 @@ class AcpHandoffService implements AcpHandoffHost {
               agent,
         ];
       }
+      if (agents.isNotEmpty &&
+          agents.every((agent) => agent.transientFailure)) {
+        discoveryFailed = true;
+        agents = const <AcpHandoffAgent>[];
+        _diagnostics.warning(
+          'acp.handoff',
+          'agents_unavailable',
+          fields: {'hostId': hostId, 'errorType': 'TransientProbeFailure'},
+        );
+      }
     } on Object catch (error) {
+      // Ensure host visibility listeners still register when discovery fails.
+      hiddenToolsForHost?.call(hostId).ignore();
       // The agent is told nothing is installed; the next chat asks again.
       if (identical(_cache[key]?.agents, listing)) _cache.remove(key);
       _diagnostics.warning(
@@ -115,11 +135,13 @@ class AcpHandoffService implements AcpHandoffHost {
         fields: {'hostId': hostId, 'errorType': error.runtimeType},
       );
       agents = const <AcpHandoffAgent>[];
+      discoveryFailed = true;
     }
     return AcpHandoffConfig(
       enabled: true,
       autoApprove: autoApprove,
       agents: agents,
+      discoveryFailed: discoveryFailed,
     );
   }
 }
