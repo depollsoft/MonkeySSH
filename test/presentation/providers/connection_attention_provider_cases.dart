@@ -2680,6 +2680,29 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
           final item = subscription.read().items.single as WaitingOnYouItem;
           expect(item.key.bridgeId, 'bridge-1');
 
+          // Dropping the workspace control channel invalidates confirmation
+          // without treating the workspace as confirmed empty.
+          changes.add(const TmuxWindowReloadEvent());
+          async
+            ..flushMicrotasks()
+            ..elapse(Duration.zero);
+
+          expect(subscription.read().items, isEmpty);
+          expect(subscription.read().unavailable, [
+            'Host 1 · requests unverified',
+          ]);
+
+          changes.add(TmuxWindowListEvent([_nativeWindow('bridge-1')]));
+          async
+            ..flushMicrotasks()
+            ..elapse(Duration.zero);
+
+          expect(subscription.read().unavailable, isEmpty);
+          expect(
+            (subscription.read().items.single as WaitingOnYouItem).key.bridgeId,
+            'bridge-1',
+          );
+
           subscription.close();
           unawaited(changes.close());
           container.dispose();

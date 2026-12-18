@@ -4233,8 +4233,11 @@ class _MonkeyMuxWindowChangeObserver {
 
   void confirmStatusWindows(List<TmuxWindow>? windows) {
     _statusWindows = windows;
+    final event = windows == null
+        ? const TmuxWindowReloadEvent()
+        : TmuxWindowListEvent(windows);
     for (final listener in _statusListeners) {
-      listener.add(TmuxWindowListEvent(windows ?? const []));
+      listener.add(event);
     }
   }
 
