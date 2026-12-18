@@ -4,10 +4,13 @@ import FlutterMacOS
 @main
 class AppDelegate: FlutterAppDelegate {
   private var pendingTransferPayload: String?
+  private var pendingAppLink: String?
   private let transferChannelName = "xyz.depollsoft.monkeyssh/transfer"
+  private let appLinksChannelName = "xyz.depollsoft.monkeyssh/app_links"
   private let appleDatabaseChannelName = "xyz.depollsoft.monkeyssh/apple_file_protection"
   private let maxTransferPayloadBytes = 10 * 1024 * 1024
   private var transferChannel: FlutterMethodChannel?
+  private var appLinksChannel: FlutterMethodChannel?
   private var appleDatabaseChannel: FlutterMethodChannel?
   private var didSetupFlutterMethodChannels = false
 
@@ -24,7 +27,29 @@ class AppDelegate: FlutterAppDelegate {
     }
     didSetupFlutterMethodChannels = true
     setupTransferChannel(with: controller)
+    setupAppLinksChannel(with: controller)
     setupAppleDatabaseChannel(with: controller)
+  }
+
+  override func application(_ application: NSApplication, open urls: [URL]) {
+    var handledAny = false
+    for url in urls {
+      if url.isFileURL {
+        if self.application(application, openFile: url.path) {
+          handledAny = true
+        }
+        continue
+      }
+      let scheme = url.scheme?.lowercased()
+      if scheme == "monkeyssh" || scheme == "ssh" {
+        pendingAppLink = url.absoluteString
+        appLinksChannel?.invokeMethod("linkAvailable", arguments: nil)
+        handledAny = true
+      }
+    }
+    if !handledAny {
+      super.application(application, open: urls)
+    }
   }
 
   override func application(_ sender: NSApplication, openFile filename: String) -> Bool {
@@ -69,6 +94,30 @@ class AppDelegate: FlutterAppDelegate {
       }
     }
     notifyIncomingTransferPayload()
+  }
+
+  private func setupAppLinksChannel(with controller: FlutterViewController) {
+    let channel = FlutterMethodChannel(
+      name: appLinksChannelName,
+      binaryMessenger: controller.engine.binaryMessenger
+    )
+    appLinksChannel = channel
+    channel.setMethodCallHandler { [weak self] call, result in
+      guard let self = self else {
+        result(nil)
+        return
+      }
+      switch call.method {
+      case "consumePendingLink":
+        result(self.pendingAppLink)
+        self.pendingAppLink = nil
+      default:
+        result(FlutterMethodNotImplemented)
+      }
+    }
+    if pendingAppLink != nil {
+      channel.invokeMethod("linkAvailable", arguments: nil)
+    }
   }
 
   private func setupAppleDatabaseChannel(with controller: FlutterViewController) {

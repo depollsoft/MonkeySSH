@@ -173,12 +173,12 @@ class DeploymentContractsTest(unittest.TestCase):
         # workflow commit even when the build checks out an older PR head.
         for path in ['.github/actions', 'scripts/android_signing.sh', 'scripts/fetch_pr_commits.py']:
             self.assertIn(path, tooling)
-        for platform in ['android', 'ios']:
+        for platform, label in [('android', 'Android'), ('ios', 'iOS'), ('macos', 'macOS')]:
             with self.subTest(platform=platform):
                 steps = workflow['jobs'][f'build-{platform}']['steps']
                 index = {s.get('name'): i for i, s in enumerate(steps)}
                 preserve, restore = index['Preserve workflow tooling'], index['Restore workflow tooling']
-                source = index[f'Checkout resolved source SHA for {"iOS" if platform == "ios" else "Android"} build']
+                source = index[f'Checkout resolved source SHA for {label} build']
                 self.assertLess(preserve, source)
                 self.assertLess(source, restore)
                 for step in [steps[preserve], steps[restore]]:

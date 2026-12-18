@@ -19,6 +19,8 @@ on:
       - '!android/fastlane/metadata-*/**'
       - 'ios/**'
       - '!ios/fastlane/metadata-*/**'
+      - 'macos/**'
+      - '!macos/fastlane/metadata-*/**'
       - 'scripts/build_monkeymux_assets.sh'
       - 'scripts/deterministic_gzip.go'
       - 'scripts/verify_monkeymux_assets.py'
@@ -276,4 +278,33 @@ jobs:
       ios-reuse-ipa-artifact-name: ios-unsigned-private-${{ needs.compute-version.outputs.build-name }}-${{ needs.compute-version.outputs.build-number }}-${{ github.sha }}.ipa
       ios-reuse-ipa-is-unsigned: true
       ios-reuse-source-sha: ${{ github.sha }}
+    secrets: inherit
+
+  distribute-macos-store:
+    name: Build & Distribute macOS to TestFlight
+    needs: [compute-version, monkeymux-assets]
+    permissions:
+      actions: read
+      contents: read
+      deployments: write
+    uses: ./.github/workflows/build-deploy.yml
+    with:
+      build-name: ${{ needs.compute-version.outputs.build-name }}
+      build-number: ${{ needs.compute-version.outputs.build-number }}
+      build-codename: ${{ needs.compute-version.outputs.build-codename }}
+      pr-number: ${{ needs.compute-version.outputs.pr-number }}
+      pr-title: ${{ needs.compute-version.outputs.pr-title }}
+      enable-diagnostics: true
+      flavor: private
+      source-ref: ${{ github.sha }}
+      source-branch: ${{ github.ref_name }}
+      build-android: false
+      build-ios: false
+      build-macos: true
+      deploy-android-to: none
+      deploy-ios-to: none
+      deploy-macos-to: testflight
+      monkeymux-assets-artifact-name: monkeymux-assets-main
+      monkeymux-assets-reuse-existing: true
+      deployment-concurrency-group: private-macos-store-${{ github.run_id }}
     secrets: inherit

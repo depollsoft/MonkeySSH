@@ -9,6 +9,15 @@ name: Regenerate iOS Provisioning Profiles
 on:
   workflow_dispatch:
     inputs:
+      platform:
+        description: 'Apple platform to regenerate profiles for'
+        required: true
+        type: choice
+        default: ios
+        options:
+          - ios
+          - macos
+          - both
       scheme:
         description: 'Which scheme to regenerate (default: both)'
         required: false
@@ -19,7 +28,7 @@ on:
           - Private
           - Production
       profile-type:
-        description: 'Profile type to regenerate (ad hoc is used by Firebase)'
+        description: 'Profile type to regenerate (ad hoc is iOS-only for Firebase)'
         required: true
         type: choice
         default: appstore
@@ -59,12 +68,27 @@ jobs:
           APP_STORE_CONNECT_API_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
           APP_STORE_CONNECT_API_KEY_CONTENT: ${{ secrets.APP_STORE_CONNECT_API_KEY_CONTENT }}
           BUNDLE_GEMFILE: ${{ github.workspace }}/Gemfile
+          PROFILE_PLATFORM: ${{ inputs.platform }}
           PROFILE_TYPE: ${{ inputs.profile-type }}
           PROFILE_SCHEME: ${{ inputs.scheme }}
         run: |
-          cd ios
-          if [ "$PROFILE_SCHEME" = "both" ]; then
-            bundle exec fastlane regenerate_profiles type:"$PROFILE_TYPE"
-          else
-            bundle exec fastlane regenerate_profiles type:"$PROFILE_TYPE" scheme:"$PROFILE_SCHEME"
+          if [ "$PROFILE_PLATFORM" = "ios" ] || [ "$PROFILE_PLATFORM" = "both" ]; then
+            (
+              cd ios
+              if [ "$PROFILE_SCHEME" = "both" ]; then
+                bundle exec fastlane regenerate_profiles type:"$PROFILE_TYPE"
+              else
+                bundle exec fastlane regenerate_profiles type:"$PROFILE_TYPE" scheme:"$PROFILE_SCHEME"
+              fi
+            )
+          fi
+          if [ "$PROFILE_PLATFORM" = "macos" ] || [ "$PROFILE_PLATFORM" = "both" ]; then
+            (
+              cd macos
+              if [ "$PROFILE_SCHEME" = "both" ]; then
+                bundle exec fastlane regenerate_profiles
+              else
+                bundle exec fastlane regenerate_profiles scheme:"$PROFILE_SCHEME"
+              fi
+            )
           fi
