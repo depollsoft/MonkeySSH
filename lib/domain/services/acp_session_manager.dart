@@ -7739,6 +7739,9 @@ class _SessionController {
   var _handoffConfigDeferredUntilConnect = false;
   var _handoffConfiguredWithAgents = false;
   var _lastConfiguredAutoApprove = false;
+  var _sentAskRevocationOnAttachment = false;
+  List<AcpHandoffAgent>? _lastKnownAnyAgentSafeAgents;
+  var _anyAgentNeedsSafeCommandSync = false;
   Timer? _handoffRetryTimer;
   var _handoffRetryAttempts = 0;
   static const _maxHandoffRetryAttempts = 5;
@@ -8004,6 +8007,7 @@ class _SessionController {
     _handoffConfigDeferredUntilConnect = false;
     _handoffConfiguredWithAgents = false;
     _lastConfiguredAutoApprove = false;
+    _sentAskRevocationOnAttachment = false;
     _hadTransportConnect = false;
     _queueTransportConnected = false;
   }
@@ -8025,6 +8029,20 @@ class _SessionController {
     });
   }
 
+  static List<AcpHandoffAgent>? _safeHandoffAgents(
+    List<AcpHandoffAgent> agents, {
+    required bool fromAutoApprove,
+  }) {
+    if (!fromAutoApprove) return List<AcpHandoffAgent>.unmodifiable(agents);
+    final safe = <AcpHandoffAgent>[];
+    for (final agent in agents) {
+      final converted = agent.toSafeAgent();
+      if (converted == null) return null;
+      safe.add(converted);
+    }
+    return List<AcpHandoffAgent>.unmodifiable(safe);
+  }
+
   bool get _needsAnyAgentRecoveryConfig {
     if (_key.providerId != kAcpAnyAgentProviderId ||
         !_holdsAttachment ||
@@ -8032,7 +8050,9 @@ class _SessionController {
         _manager.handoffHost == null) {
       return false;
     }
-    if (_handoffRetryTimer != null) return true;
+    if (_handoffRetryTimer != null || _anyAgentNeedsSafeCommandSync) {
+      return true;
+    }
     for (final option in _state.configOptions) {
       if (option is AcpSelectConfigOption &&
           option.id == kAcpAnyAgentModelOptionId) {
@@ -8073,15 +8093,40 @@ class _SessionController {
     final isAnyAgent = _key.providerId == kAcpAnyAgentProviderId;
     final downgradingAutoApprove = _lastConfiguredAutoApprove && !autoApprove;
     var wireConfig = config;
+    var appliedSafeFallback = false;
     if (config.enabled && config.discoveryFailed) {
       _scheduleHandoffRetry();
       // Never send an empty agent list to an any-agent router when discovery
       // failed: it would wipe out configured agents (or unblock setup with 0
-      // agents) and break all prompts. When downgrading YOLO -> Ask on an
-      // any-agent bridge, send disabled so host auto-approval drops at once
-      // without forwarding empty agents to any-agent; retry restores agents.
+      // agents) and break all prompts. In Ask mode, always revoke bridge
+      // auto-approval (and retire permissive any-agent backends using the last
+      // known safe commands when available).
       if (isAnyAgent) {
-        if (!downgradingAutoApprove) {
+        if (!autoApprove) {
+          final safeFallback = _lastKnownAnyAgentSafeAgents;
+          final needsBridgeAskUpdate =
+              !_sentAskRevocationOnAttachment ||
+              _lastConfiguredAutoApprove ||
+              _anyAgentNeedsSafeCommandSync;
+          if (!needsBridgeAskUpdate) {
+            _diagnostics.warning(
+              'acp.handoff',
+              'configure_deferred',
+              fields: {
+                'hostId': _key.hostId,
+                'anyAgent': true,
+                'attempt': _handoffRetryAttempts,
+              },
+            );
+            return;
+          }
+          if (safeFallback != null) {
+            wireConfig = AcpHandoffConfig(enabled: true, agents: safeFallback);
+            appliedSafeFallback = true;
+          } else {
+            wireConfig = AcpHandoffConfig.disabled;
+          }
+        } else {
           _diagnostics.warning(
             'acp.handoff',
             'configure_deferred',
@@ -8093,7 +8138,6 @@ class _SessionController {
           );
           return;
         }
-        wireConfig = AcpHandoffConfig.disabled;
       } else if (_handoffConfiguredWithAgents && !downgradingAutoApprove) {
         _diagnostics.warning(
           'acp.handoff',
@@ -8119,11 +8163,28 @@ class _SessionController {
         ),
       );
       _lastConfiguredAutoApprove = wireConfig.enabled && wireConfig.autoApprove;
+      _sentAskRevocationOnAttachment = !_lastConfiguredAutoApprove;
       if (!wireConfig.enabled) {
         _handoffConfiguredWithAgents = false;
       } else if (!config.discoveryFailed) {
         _handoffConfiguredWithAgents = true;
         _handoffRetryAttempts = 0;
+        if (isAnyAgent) {
+          final safeAgents = _safeHandoffAgents(
+            wireConfig.agents,
+            fromAutoApprove: wireConfig.autoApprove,
+          );
+          if (safeAgents != null) {
+            _lastKnownAnyAgentSafeAgents = safeAgents;
+          }
+          if (!wireConfig.autoApprove && _anyAgentNeedsSafeCommandSync) {
+            _anyAgentNeedsSafeCommandSync = false;
+            _shareWaitingPrompts();
+          }
+        }
+      } else if (appliedSafeFallback && _anyAgentNeedsSafeCommandSync) {
+        _anyAgentNeedsSafeCommandSync = false;
+        _shareWaitingPrompts();
       }
       _diagnostics.info(
         'acp.handoff',
@@ -8215,6 +8276,7 @@ class _SessionController {
     if (!_usesSharedQueue ||
         _disposed ||
         _writingOwnPrompt ||
+        _anyAgentNeedsSafeCommandSync ||
         _key.acpSessionId.isEmpty ||
         _dispatchHolds > 0 ||
         _historyReplayPublicationHeld ||
@@ -13970,6 +14032,9 @@ class _SessionController {
           _holdsAttachment &&
           _state.attached) {
         if (_needsAnyAgentRecoveryConfig) {
+          // Hold shared-queue handoff while recovery config is in flight so a
+          // second prompt submitted concurrently cannot bypass recovery.
+          _writingOwnPrompt = true;
           await _configureHandoff();
           if (_disposed ||
               !_holdsAttachment ||
@@ -13986,6 +14051,30 @@ class _SessionController {
               _historyReplayPublicationHeld ||
               _isActivelyLoadingSession) {
             break;
+          }
+          if (_anyAgentNeedsSafeCommandSync) {
+            final blocked = _promptQueue.removeFirst();
+            _queuedPromptBytes -= blocked.encodedBytes;
+            final timeline = _timelineBuilder.removeLocalUserPrompt(
+              blocked.localMessageId,
+            );
+            _update(
+              (s) => s.copyWith(
+                timeline: timeline,
+                error: const AcpSessionError(
+                  kind: AcpSessionErrorKind.unknown,
+                  message:
+                      'Could not switch to Ask permission mode because host '
+                      'agent discovery failed. Try again once connected.',
+                ),
+              ),
+            );
+            if (!blocked.completer.isCompleted) {
+              blocked.completer.completeError(
+                const AcpPromptNotSentException(),
+              );
+            }
+            continue;
           }
         }
         final queued = _promptQueue.removeFirst();
@@ -14330,7 +14419,15 @@ class _SessionController {
 
   Future<void> setPermissionPolicy(AcpPermissionPolicy policy) async {
     if (_permissionPolicy == policy) return;
+    final previous = _permissionPolicy;
     _permissionPolicy = policy;
+    if (_key.providerId == kAcpAnyAgentProviderId) {
+      if (policy == AcpPermissionPolicy.yolo) {
+        _anyAgentNeedsSafeCommandSync = false;
+      } else if (previous == AcpPermissionPolicy.yolo) {
+        _anyAgentNeedsSafeCommandSync = true;
+      }
+    }
     // A handed-off chat approves on its own only when this one does.
     unawaited(_configureHandoff());
     // A new session still being set up gets the choice once it is named.

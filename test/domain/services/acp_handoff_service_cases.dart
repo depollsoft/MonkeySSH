@@ -48,6 +48,7 @@ class _Agents implements AcpHandoffAgents {
   final calls = <({int hostId, bool yolo})>[];
   Exception? error;
   List<AcpHandoffAgent>? customAgents;
+  Completer<void>? gate;
 
   @override
   Future<List<AcpHandoffAgent>> list(
@@ -55,6 +56,10 @@ class _Agents implements AcpHandoffAgents {
     required bool startInYoloMode,
   }) async {
     calls.add((hostId: hostId, yolo: startInYoloMode));
+    if (gate case final pending?) {
+      gate = null;
+      await pending.future;
+    }
     if (error case final error?) throw error;
     if (customAgents case final custom?) return custom;
     return [
@@ -1316,18 +1321,41 @@ void registerDomainServicesAcpHandoffServiceTests() {
         agents.error = Exception('upgrade reset');
         final key = await start(providerId: kAcpAnyAgentProviderId);
         final wire = wireOf(key);
-        expect(configs(wire), isEmpty);
+        // Ask mode disables bridge auto-approval without forwarding an empty
+        // enabled agent list to any-agent.
+        expect(configs(wire), hasLength(1));
+        expect(configs(wire).single['enabled'], isFalse);
+        expect(configs(wire).single['autoApprove'], isFalse);
 
         agents.error = null;
         await Future<void>.delayed(const Duration(milliseconds: 60));
-        expect(configs(wire), hasLength(1));
-        expect(configs(wire).single['enabled'], isTrue);
-        expect(configs(wire).single['agents'], hasLength(2));
+        expect(configs(wire).last['enabled'], isTrue);
+        expect(configs(wire).last['agents'], hasLength(2));
       },
     );
 
-    test('any-agent keeps configured agents across transient refresh errors and '
-        'still downgrades YOLO to Ask immediately', () async {
+    test('any-agent keeps configured agents across transient refresh errors, '
+        'retires YOLO backends with safe commands on downgrade, and blocks '
+        'prompts if no safe commands are known', () async {
+      // Case 1: YOLO config provides safeCommand, so downgrading during a
+      // discovery failure immediately sends safe Ask-mode commands to retire
+      // permissive backends while keeping the model picker intact.
+      agents.customAgents = const [
+        AcpHandoffAgent(
+          id: 'codex',
+          providerId: AcpBuiltinProviderIds.codex,
+          label: 'Codex',
+          aliases: ['codex-cli'],
+          command: 'exec codex-acp --yolo',
+          safeCommand: 'exec codex-acp',
+        ),
+        AcpHandoffAgent.unavailable(
+          id: 'antigravity',
+          providerId: AcpBuiltinProviderIds.antigravity,
+          label: 'Antigravity',
+          problem: 'Antigravity is not set up for native chat.',
+        ),
+      ];
       final key = await start(
         providerId: kAcpAnyAgentProviderId,
         autoApprove: true,
@@ -1344,21 +1372,97 @@ void registerDomainServicesAcpHandoffServiceTests() {
       await _pump();
       expect(configs(wire), hasLength(1));
 
-      // Downgrading YOLO -> Ask while discovery is failing sends enabled=false
-      // (dropping host auto-approval without forwarding empty agents to
-      // any-agent), then retry restores the full agent list with Ask.
+      // Downgrading YOLO -> Ask applies the known safe commands immediately.
       await manager.setAutoApprovePermissions(key, enabled: false);
       await _pump();
       expect(configs(wire), hasLength(2));
-      expect(configs(wire).last['enabled'], isFalse);
+      expect(configs(wire).last['enabled'], isTrue);
       expect(configs(wire).last['autoApprove'], isFalse);
+      expect(
+        ((configs(wire).last['agents']! as List).first as Map)['command'],
+        'exec codex-acp',
+      );
 
-      agents.error = null;
+      agents
+        ..customAgents = null
+        ..error = null;
       await Future<void>.delayed(const Duration(milliseconds: 80));
       expect(configs(wire).last['enabled'], isTrue);
       expect(configs(wire).last['autoApprove'], isFalse);
       expect(configs(wire).last['agents'], hasLength(2));
+
+      // Case 2: YOLO config without known safeCommand downgrades bridge
+      // auto-approval via enabled=false and blocks prompts until Ask discovery
+      // succeeds.
+      now = now.add(service.cacheFor + const Duration(seconds: 1));
+      final unverifiedKey = await start(
+        providerId: kAcpAnyAgentProviderId,
+        autoApprove: true,
+      );
+      final unverifiedWire = wireOf(unverifiedKey);
+      now = now.add(service.cacheFor + const Duration(seconds: 1));
+      agents.error = Exception('offline');
+      await manager.setAutoApprovePermissions(unverifiedKey, enabled: false);
+      await _pump();
+      expect(configs(unverifiedWire).last['enabled'], isFalse);
+      expect(configs(unverifiedWire).last['autoApprove'], isFalse);
+
+      await expectLater(
+        manager.prompt(unverifiedKey, const [AcpTextContent('blocked')]),
+        throwsA(isA<AcpPromptNotSentException>()),
+      );
+      expect(unverifiedWire.paramsFor('session/prompt'), isEmpty);
+
+      agents.error = null;
+      final recoveredPrompt = manager.prompt(unverifiedKey, const [
+        AcpTextContent('allowed after Ask sync'),
+      ]);
+      await _pump();
+      expect(configs(unverifiedWire).last['enabled'], isTrue);
+      expect(configs(unverifiedWire).last['autoApprove'], isFalse);
+      expect(unverifiedWire.paramsFor('session/prompt'), hasLength(1));
+      recoveredPrompt.ignore();
     });
+
+    test(
+      'detaching a YOLO any-agent chat, switching to Ask, and reconnecting '
+      'while discovery fails disables bridge auto-approval on reconnect',
+      () async {
+        final key = await start(
+          providerId: kAcpAnyAgentProviderId,
+          autoApprove: true,
+        );
+        connector.stateControllers.last.add(
+          MonkeyMuxAcpTransportState(
+            bridgeId: key.bridgeId,
+            status: MonkeyMuxAcpTransportStatus.connected,
+            lastDeliveredSequence: 0,
+          ),
+        );
+        await _pump();
+        await manager.detachSession(
+          key,
+          reason: AcpDetachReason.connectionLost,
+        );
+        await manager.setAutoApprovePermissions(key, enabled: false);
+
+        now = now.add(service.cacheFor + const Duration(seconds: 1));
+        agents.error = Exception('offline');
+        final reconnectResult = await manager.reconnectSession(
+          hostId: key.hostId,
+          providerId: key.providerId,
+          bridgeId: key.bridgeId,
+          acpSessionId: key.acpSessionId,
+          cwd: '/repo',
+        );
+        expect(reconnectResult, isA<AcpSessionLaunchStarted>());
+        await _pump();
+
+        final secondWire = wireOf(key);
+        expect(configs(secondWire).last['enabled'], isFalse);
+        expect(configs(secondWire).last['autoApprove'], isFalse);
+      },
+    );
 
     test('reconnect configures handoff once the replacement transport completes '
         'its hello handshake', () async {
@@ -1420,7 +1524,7 @@ void registerDomainServicesAcpHandoffServiceTests() {
           ),
         );
         await _pump();
-        expect(configs(wire), isEmpty);
+        expect(configs(wire).every((c) => c['enabled'] == false), isTrue);
 
         // Simulate server_runtime_reset dropping and reconnecting the channel.
         connector.stateControllers.last.add(
@@ -1440,49 +1544,66 @@ void registerDomainServicesAcpHandoffServiceTests() {
         );
         await _pump();
 
-        expect(configs(wire), hasLength(1));
-        expect(configs(wire).single['enabled'], isTrue);
-        expect(configs(wire).single['agents'], hasLength(2));
+        expect(configs(wire).last['enabled'], isTrue);
+        expect(configs(wire).last['agents'], hasLength(2));
       },
     );
 
-    test('prompting an any-agent chat with no selectable models re-configures '
-        'handoff before sending session/prompt', () async {
-      final key = await start(providerId: kAcpAnyAgentProviderId);
-      // Simulate a bridge already stuck with empty any_agent_model options.
-      final wire = wireOf(key)
-        ..notify('session/update', {
-          'sessionId': key.acpSessionId,
-          'update': {
-            'sessionUpdate': 'config_option_update',
-            'configOptions': [
-              {
-                'id': kAcpAnyAgentModelOptionId,
-                'name': 'Model',
-                'category': 'model',
-                'type': 'select',
-                'currentValue': '',
-                'options': <Object?>[],
-              },
-            ],
-          },
-        });
-      await _pump();
+    test(
+      'prompting an any-agent chat with no selectable models re-configures '
+      'handoff before sending session/prompt and holds shared queue ops',
+      () async {
+        connector.sharesQueue = true;
+        final key = await start(providerId: kAcpAnyAgentProviderId);
+        // Simulate a bridge already stuck with empty any_agent_model options.
+        final wire = wireOf(key)
+          ..notify('session/update', {
+            'sessionId': key.acpSessionId,
+            'update': {
+              'sessionUpdate': 'config_option_update',
+              'configOptions': [
+                {
+                  'id': kAcpAnyAgentModelOptionId,
+                  'name': 'Model',
+                  'category': 'model',
+                  'type': 'select',
+                  'currentValue': '',
+                  'options': <Object?>[],
+                },
+              ],
+            },
+          });
+        await _pump();
 
-      final methodsBefore = wire.methods.length;
-      final promptFuture = manager.prompt(key, const [
-        AcpTextContent('Retry message'),
-      ]);
-      await _pump();
+        now = now.add(service.cacheFor + const Duration(seconds: 1));
+        final discoveryGate = Completer<void>();
+        agents.gate = discoveryGate;
+        final methodsBefore = wire.methods.length;
+        final firstPrompt = manager.prompt(key, const [
+          AcpTextContent('Retry message'),
+        ]);
+        // Submitting a second prompt while recovery discovery is awaited must
+        // not hand either prompt to the bridge's shared queue prematurely.
+        final secondPrompt = manager.prompt(key, const [
+          AcpTextContent('Follow-up message'),
+        ]);
+        await _pump();
+        expect(connector.queueOps[key.bridgeId], isNull);
+        expect(wire.methods.sublist(methodsBefore), isEmpty);
 
-      final addedMethods = wire.methods.sublist(methodsBefore);
-      final configureIndex = addedMethods.indexOf(kAcpHandoffConfigureMethod);
-      final promptIndex = addedMethods.indexOf('session/prompt');
-      expect(configureIndex, isNonNegative);
-      expect(promptIndex, greaterThan(configureIndex));
-      expect(configs(wire).last['agents'], hasLength(2));
-      promptFuture.ignore();
-    });
+        discoveryGate.complete();
+        await _pump();
+
+        final addedMethods = wire.methods.sublist(methodsBefore);
+        final configureIndex = addedMethods.indexOf(kAcpHandoffConfigureMethod);
+        final promptIndex = addedMethods.indexOf('session/prompt');
+        expect(configureIndex, isNonNegative);
+        expect(promptIndex, greaterThan(configureIndex));
+        expect(configs(wire).last['agents'], hasLength(2));
+        firstPrompt.ignore();
+        secondPrompt.ignore();
+      },
+    );
 
     test(
       'RemoteAcpHandoffAgents and AcpHandoffService do not cache missing SSH '
@@ -1526,7 +1647,9 @@ void registerDomainServicesAcpHandoffServiceTests() {
         expect(recovered.discoveryFailed, isFalse);
         expect(agents.calls, hasLength(2));
 
-        // When every discovered agent failed transiently, mark discoveryFailed.
+        // When no agent is launchable and at least one failed transiently
+        // (even alongside a permanently unavailable agent), treat as failed
+        // discovery so any-agent does not receive an authoritative empty set.
         now = now.add(service.cacheFor + const Duration(seconds: 1));
         agents.customAgents = const [
           AcpHandoffAgent.unavailable(
@@ -1536,10 +1659,16 @@ void registerDomainServicesAcpHandoffServiceTests() {
             problem: 'Could not check host.',
             transientFailure: true,
           ),
+          AcpHandoffAgent.unavailable(
+            id: 'codex',
+            providerId: AcpBuiltinProviderIds.codex,
+            label: 'Codex',
+            problem: 'Codex is not set up for native chat.',
+          ),
         ];
-        final allFailed = await service.configFor(1, autoApprove: false);
-        expect(allFailed.discoveryFailed, isTrue);
-        expect(allFailed.agents, isEmpty);
+        final noLaunchable = await service.configFor(1, autoApprove: false);
+        expect(noLaunchable.discoveryFailed, isTrue);
+        expect(noLaunchable.agents, isEmpty);
       },
     );
   });

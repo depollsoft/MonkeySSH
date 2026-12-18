@@ -114,8 +114,11 @@ class AcpHandoffService implements AcpHandoffHost {
               agent,
         ];
       }
-      if (agents.isNotEmpty &&
-          agents.every((agent) => agent.transientFailure)) {
+      final hasLaunchableAgent = agents.any((agent) => agent.command != null);
+      final hasVisibleTransientFailure = agents.any(
+        (agent) => agent.transientFailure,
+      );
+      if (!hasLaunchableAgent && hasVisibleTransientFailure) {
         discoveryFailed = true;
         agents = const <AcpHandoffAgent>[];
         _diagnostics.warning(

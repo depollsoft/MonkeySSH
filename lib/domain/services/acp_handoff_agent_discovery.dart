@@ -50,7 +50,7 @@ final class RemoteAcpHandoffAgents implements AcpHandoffAgents {
       session,
       monkeyMux: _monkeyMux,
     );
-    if (found.isEmpty && !acpRemoteExecutableProbeCompleted(session)) {
+    if (!acpRemoteExecutableProbeCompleted(session)) {
       invalidateAcpRemoteExecutables(session);
       throw StateError('Remote agent executable probe did not complete.');
     }
@@ -155,6 +155,7 @@ final class RemoteAcpHandoffAgents implements AcpHandoffAgents {
           aliases: aliases,
           command: command,
           safeCommand: safeCommand,
+          commandIsSafe: !startInYoloMode || safeCommand == null,
         );
       }
     } on Object {
