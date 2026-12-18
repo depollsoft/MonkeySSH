@@ -245,7 +245,13 @@ class AgentWorktreeLauncher {
     AgentWorktreeRecord record,
   ) async {
     try {
-      final removal = await _service.remove(shell, record);
+      // Revocation prevents creation, never the existing guarded rollback
+      // of a script that had already been sent.
+      final cleanup =
+          shell is SshAgentWorktreeShell && shell.stillWanted != null
+          ? SshAgentWorktreeShell(shell.session)
+          : shell;
+      final removal = await _service.remove(cleanup, record);
       await _registry.remove(record);
       DiagnosticsLogService.instance.info(
         'agent.worktree',

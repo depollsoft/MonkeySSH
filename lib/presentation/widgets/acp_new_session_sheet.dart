@@ -557,7 +557,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
       final launch = await ref
           .read(agentWorktreeLauncherProvider)
           .begin(
-            SshAgentWorktreeShell(session),
+            SshAgentWorktreeShell(session, stillWanted: _stillWanted),
             hostId: hostId,
             preset: preset,
             windowsHost: session.remoteIsWindows,
@@ -1088,6 +1088,10 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
   ) async {
     final hostId = _hostId;
     if (hostId == null) return null;
+    if (_fromShare) {
+      _launchRoute ??= ModalRoute.of(context);
+      if (!_shareActive()) return null;
+    }
     // Listing starts the agent, so act on the stored definition, not the
     // copy this sheet was built with.
     final definition = await ref
@@ -1122,7 +1126,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
     if (session == null) return null;
     return ref
         .read(acpCustomProviderHostServiceProvider)
-        .listSessions(session, definition);
+        .listSessions(session, definition, stillWanted: _stillWanted);
   }
 
   Future<void> _start({bool afterSignIn = false}) async {

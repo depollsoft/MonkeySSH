@@ -186,6 +186,7 @@ class AcpCustomProviderHostService {
     SshSession session,
     AcpCustomProviderDefinition definition, {
     int max = 20,
+    bool Function()? stillWanted,
   }) async {
     if (!definition.isCommandApproved) {
       return const AcpCustomAgentSessionListing(
@@ -200,7 +201,7 @@ class AcpCustomProviderHostService {
     final startedAt = DateTime.now();
     try {
       final listing = await session.runQueuedExec(
-        () => _listSessions(session, definition, max),
+        () => _listSessions(session, definition, max, stillWanted),
         priority: SshExecPriority.low,
       );
       _diagnostics.info(
@@ -233,6 +234,7 @@ class AcpCustomProviderHostService {
     SshSession session,
     AcpCustomProviderDefinition definition,
     int max,
+    bool Function()? stillWanted,
   ) async {
     final command = buildMonkeyMuxAcpPosixShellCommand(
       buildMonkeyMuxAcpProviderCommand(
@@ -243,7 +245,10 @@ class AcpCustomProviderHostService {
       scriptName: 'monkeyssh-session-list',
     );
     final exec = await openSshExec(
-      session.execute(command),
+      session.executeWhileAuthorized(
+        command,
+        stillWanted == null ? null : () => !stillWanted(),
+      ),
       _sessionListTimeout,
     );
     final outcome = await listRemoteAcpSessionsOverExec(

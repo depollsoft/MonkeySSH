@@ -65,7 +65,10 @@ String buildAgentWorktreeStdinPayload(String script) =>
 /// Runs worktree scripts on an SSH connection's short-command exec queue.
 final class SshAgentWorktreeShell implements AgentWorktreeShell {
   /// Creates a shell for [session].
-  const SshAgentWorktreeShell(this.session);
+  const SshAgentWorktreeShell(this.session, {this.stillWanted});
+
+  /// Revocable share authorization for planning and creation only.
+  final bool Function()? stillWanted;
 
   /// Connection the scripts run on.
   final SshSession session;
@@ -75,12 +78,22 @@ final class SshAgentWorktreeShell implements AgentWorktreeShell {
     String script, {
     required Duration timeout,
   }) => session.runQueuedExec(() async {
+    void checkAuthorization() {
+      // No script went out. This is a definite refusal, not an uncertain
+      // timeout requiring the pending worktree record to survive.
+      if (stillWanted?.call() == false) {
+        throw const AgentWorktreeException(AgentWorktreeErrorKind.addFailed);
+      }
+    }
+
+    checkAuthorization();
     final exec = await openSshExec(
       session.execute(agentWorktreeExecCommand),
       const Duration(seconds: 10),
     );
     var finished = false;
     try {
+      checkAuthorization();
       final stdout = StringBuffer();
       final stdoutDone = exec.stdout
           .cast<List<int>>()
@@ -871,6 +884,8 @@ class AgentWorktreeService {
     final AgentWorktreeExecResult result;
     try {
       result = await shell.run(script, timeout: timeout);
+    } on AgentWorktreeException {
+      rethrow;
     } on Object catch (error) {
       if (error is! Exception && !isExpectedSshOperationError(error)) {
         rethrow;

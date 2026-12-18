@@ -265,6 +265,7 @@ void main() {
         } else {
           await install;
           expect(published.single, contains('[System.IO.File]::Replace'));
+          expect(published.single, contains('[NullString]::Value'));
           expect(published.single, contains('[System.IO.File]::Move'));
           expect(published.single, isNot(contains('Remove-Item')));
         }
@@ -273,6 +274,28 @@ void main() {
       },
     );
   }
+
+  test(
+    'Windows share replaces an existing helper without a backup under Windows PowerShell',
+    () async {
+      final dir = await Directory.systemTemp.createTemp('share-publish');
+      addTearDown(() => dir.delete(recursive: true));
+      final source = File('${dir.path}/verified.tmp')..writeAsStringSync('new');
+      final target = File('${dir.path}/current.exe')..writeAsStringSync('old');
+      final result = await Process.run('powershell.exe', [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        windowsHelperPublishScript(source.path, target.path),
+      ]);
+      expect(result.exitCode, 0, reason: result.stderr.toString());
+      expect(target.readAsStringSync(), 'new');
+      expect(source.existsSync(), isFalse);
+      expect(dir.listSync(), hasLength(1));
+    },
+    skip: !Platform.isWindows,
+    tags: ['windows-ci'],
+  );
 
   for (final shareOwns in [true, false]) {
     test(

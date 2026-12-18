@@ -1552,6 +1552,7 @@ void main() {
             remotePath: '/home/demo/shot.png',
             bytes: item.attachment!.bytes,
             requireStaging: true,
+            onPublishedCleanup: any(named: 'onPublishedCleanup'),
           ),
         ).thenAnswer((_) => written.future);
         var finished = 0;
@@ -1630,6 +1631,7 @@ void main() {
           remotePath: '/home/demo/work/shot.png',
           bytes: item.attachment!.bytes,
           requireStaging: true,
+          onPublishedCleanup: any(named: 'onPublishedCleanup'),
         );
         when(create).thenAnswer((_) => write.future);
         await tester.pumpWidget(
@@ -1725,6 +1727,7 @@ void main() {
         remotePath: '$folder/shot.png',
         bytes: item.attachment!.bytes,
         requireStaging: true,
+        onPublishedCleanup: any(named: 'onPublishedCleanup'),
       );
       var finished = 0;
       var authorized = true;
@@ -1858,7 +1861,14 @@ void main() {
         expect(finished, 0);
       }
       final written = Completer<void>();
-      when(create).thenAnswer((_) => written.future);
+      final cleanup = Completer<void>();
+      when(create).thenAnswer((invocation) async {
+        await written.future;
+        final onCleanup =
+            invocation.namedArguments[#onPublishedCleanup]
+                as void Function(Future<void>);
+        onCleanup(cleanup.future);
+      });
       await tester.tap(find.text('Upload here'));
       await tester.pumpAndSettle();
       await tester.tap(find.widgetWithText(FilledButton, 'Upload'));
@@ -1871,6 +1881,9 @@ void main() {
       written.complete();
       await tester.pump();
       expect(finished, 1);
+      verifyNever(transfer.close);
+      cleanup.complete();
+      await tester.pump();
       verify(transfer.close).called(1);
       verifyNever(sftp.close);
       expect(find.text('File uploaded'), findsNothing);

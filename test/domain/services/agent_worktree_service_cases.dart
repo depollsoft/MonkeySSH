@@ -204,6 +204,43 @@ void registerAgentWorktreeCoreTests() {
     expect(quoteAgentWorktreeRemotePath('/srv/a b'), "'/srv/a b'");
   });
 
+  test('share revoked during channel open sends no worktree script', () async {
+    final client = MockSshClient();
+    final opening = Completer<SSHSession>();
+    final input = StreamController<Uint8List>();
+    final sent = input.stream.toList();
+    final exec = _exec('', input);
+    when(() => client.execute(any(), pty: any(named: 'pty')))
+        .thenAnswer((_) => opening.future);
+    final session = SshSession(
+      connectionId: 44,
+      hostId: 7,
+      client: client,
+      config: const SshConnectionConfig(
+        hostname: 'example.com',
+        port: 22,
+        username: 'dev',
+      ),
+    );
+    var current = true;
+    final shell = SshAgentWorktreeShell(session, stillWanted: () => current);
+    final pending = shell.run(
+      'git worktree add work',
+      timeout: const Duration(seconds: 2),
+    );
+    await pumpEventQueue();
+    verify(
+      () => client.execute(agentWorktreeExecCommand, pty: any(named: 'pty')),
+    ).called(1);
+    current = false;
+    opening.complete(exec);
+    await expectLater(pending, throwsA(isA<AgentWorktreeException>()));
+    await input.close();
+    expect(await sent, isEmpty);
+    final channel = exec.channel;
+    verify(channel.destroy).called(1);
+  });
+
   test(
     'sends user content on stdin, never on the login shell command line',
     () async {

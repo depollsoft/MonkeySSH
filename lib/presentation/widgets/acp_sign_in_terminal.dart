@@ -191,6 +191,7 @@ Future<bool> showAcpSignInTerminal(
   final register = registerShareRoute ?? AcpLaunchScope.maybeOf(context);
   var revoked = false;
   late final MaterialPageRoute<bool> route;
+  bool cancelled() => revoked || !route.isActive;
   route = MaterialPageRoute<bool>(
     fullscreenDialog: true,
     builder: (context) => AcpSignInTerminalScreen(
@@ -198,8 +199,9 @@ Future<bool> showAcpSignInTerminal(
       start: ({required columns, required rows}) => start(
         columns: columns,
         rows: rows,
-        cancelled: register == null ? null : () => revoked || !route.isActive,
+        cancelled: register == null ? null : cancelled,
       ),
+      cancelled: register == null ? null : cancelled,
       browserNonce: browserNonce,
       createBrowserSession: createBrowserSession,
       terminalTheme: terminalTheme,
@@ -344,6 +346,7 @@ class AcpSignInTerminalScreen extends StatefulWidget {
   const AcpSignInTerminalScreen({
     required this.launch,
     required this.start,
+    this.cancelled,
     this.browserNonce,
     this.createBrowserSession,
     this.terminalTheme,
@@ -362,6 +365,9 @@ class AcpSignInTerminalScreen extends StatefulWidget {
 
   /// Starts the interactive process.
   final AcpSignInProcessStarter start;
+
+  /// Revokes both pending and subsequent browser launches before disposal.
+  final bool Function()? cancelled;
 
   /// Optional per-session nonce authenticating browser-open OSC sequences from
   /// the remote `$BROWSER`/`open`/`xdg-open` shim.
@@ -692,7 +698,7 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
       setState(() => _phase = _SignInPhase.unavailable);
       return;
     }
-    if (_closed || attempt != _attempt) {
+    if (_closed || attempt != _attempt || widget.cancelled?.call() == true) {
       process.close();
       return;
     }
@@ -748,7 +754,7 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
   }
 
   void _onInterceptedBrowserUrl(Uri uri) {
-    if (_closed) return;
+    if (_closed || widget.cancelled?.call() == true) return;
     final urlText = uri.toString();
     if (urlText != _link && mounted) {
       setState(() => _link = urlText);
@@ -758,14 +764,14 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
   }
 
   void _openBrowserUri(Uri uri) {
-    if (_closed) return;
+    if (_closed || widget.cancelled?.call() == true) return;
     var browserSession = _browserSession;
     if (browserSession == null || browserSession.isClosed) {
       browserSession = widget.createBrowserSession?.call();
       _browserSession = browserSession;
     }
     if (browserSession != null) {
-      unawaited(browserSession.openUrl(uri));
+      unawaited(browserSession.openUrl(uri, cancelled: widget.cancelled));
       return;
     }
     unawaited(launchUrl(uri, mode: LaunchMode.externalApplication));

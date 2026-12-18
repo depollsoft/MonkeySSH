@@ -2836,6 +2836,8 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
               unawaited(_uploadedShare(sftp, directory, route, request));
             }
           });
+          // Cleanup may have finished several frames before resume.
+          WidgetsBinding.instance.ensureVisualUpdate();
         },
       );
       return;
@@ -3078,6 +3080,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
           session.discardSftpOpen(opening);
           rethrow;
         }
+        Future<void>? cleanup;
         try {
           if (!mounted ||
               !source.mounted ||
@@ -3098,11 +3101,17 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
                   remotePath: path,
                   bytes: file.bytes,
                   requireStaging: true,
+                  onPublishedCleanup: (pending) => cleanup = pending,
                 ),
             timeout: const Duration(minutes: 2),
           );
         } finally {
-          session.discardSftpClient(transfer);
+          void release() => session.discardSftpClient(transfer);
+          if (cleanup case final pending?) {
+            pending.whenComplete(release).ignore();
+          } else {
+            release();
+          }
         }
       }
 

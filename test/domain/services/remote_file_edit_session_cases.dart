@@ -1072,9 +1072,15 @@ void registerDomainServicesRemoteFileEditSessionTests() {
       ) async {
         final stalled = _StalledCleanupServer();
         var acknowledgments = 0;
+        var cleaned = false;
         final upload = const RemoteFileService()
             .createFileBytes(
               sftp: stalled,
+              onPublishedCleanup: (future) => unawaited(
+                future.then((_) {
+                  cleaned = true;
+                }),
+              ),
               remotePath: newPath,
               bytes: _bytes('report'),
               requireStaging: true,
@@ -1090,7 +1096,9 @@ void registerDomainServicesRemoteFileEditSessionTests() {
         expect(stalled.files[newPath], _bytes('report'));
         expect(acknowledgments, 1);
         await upload;
+        expect(cleaned, isFalse);
         await tester.pump(const Duration(minutes: 3));
+        expect(cleaned, isTrue);
         stalled.cleanup.completeError(StateError('late cleanup failure'));
         await tester.pump();
         expect(acknowledgments, 1);

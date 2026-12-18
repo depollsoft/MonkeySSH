@@ -378,6 +378,43 @@ void registerWidgetAcpSignInTerminalTests() {
     );
 
     testWidgets(
+      'revoked share ignores sign-in browser frames before the next frame',
+      (tester) async {
+        const nonce = '0123456789abcdef0123456789abcdef';
+        var revoked = false;
+        final launched = <Uri>[];
+        final browser = AcpAuthBrowserSession(
+          urlLauncher: (uri, {required mode}) async {
+            launched.add(uri);
+            return true;
+          },
+        );
+        final process = _FakeSignInProcess();
+        await tester.pumpWidget(
+          MaterialApp(
+            home: AcpSignInTerminalScreen(
+              launch: _launch,
+              browserNonce: nonce,
+              createBrowserSession: () => browser,
+              cancelled: () => revoked,
+              start: ({required columns, required rows}) async => process,
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+        revoked = true;
+        process.emit(
+          '\x1b]$acpSignInBrowserOscPrefix$nonce;https://example.org/login\x07',
+        );
+        await tester.pump();
+        expect(launched, isEmpty);
+        expect(find.text('https://example.org/login'), findsNothing);
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+
+    testWidgets(
       'Run again closes the previous browser session and uses a fresh one',
       (tester) async {
         const nonce = '0123456789abcdef0123456789abcdef';

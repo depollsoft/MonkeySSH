@@ -252,6 +252,23 @@ class MonkeyMuxInstallDeclinedException extends MonkeyMuxInstallException {
     : super('MonkeyMux install was canceled.');
 }
 
+/// Publishes a verified helper without deleting a concurrently installed one.
+@visibleForTesting
+String windowsHelperPublishScript(
+  String temporaryCommandPath,
+  String executablePath,
+) => [
+  r"$ErrorActionPreference = 'Stop'",
+  '\$source = ${powerShellSingleQuote(temporaryCommandPath)}',
+  '\$target = ${powerShellSingleQuote(executablePath)}',
+  r'if ([System.IO.File]::Exists($target)) {',
+  r'  [System.IO.File]::Replace($source, $target, [NullString]::Value)',
+  '} else {',
+  r'  [System.IO.File]::Move($source, $target)',
+  '}',
+  "Write-Output 'MONKEYMUX_PUBLISHED'",
+].join('\n');
+
 /// Installs and verifies the bundled MonkeyMux helper on a remote host.
 class MonkeyMuxInstallerService {
   /// Creates a MonkeyMux installer.
@@ -621,17 +638,10 @@ class MonkeyMuxInstallerService {
               // The destination may have changed during verification. A
               // revocable launch must not leave a delete/rename gap.
               installStage = 'publish_upload';
-              final script = [
-                r"$ErrorActionPreference = 'Stop'",
-                '\$source = ${powerShellSingleQuote(temporaryCommandPath)}',
-                '\$target = ${powerShellSingleQuote(executablePath)}',
-                r'if ([System.IO.File]::Exists($target)) {',
-                r'  [System.IO.File]::Replace($source, $target, $null)',
-                '} else {',
-                r'  [System.IO.File]::Move($source, $target)',
-                '}',
-                "Write-Output 'MONKEYMUX_PUBLISHED'",
-              ].join('\n');
+              final script = windowsHelperPublishScript(
+                temporaryCommandPath,
+                executablePath,
+              );
               final output = await _runRawRemoteCommand(
                 session,
                 buildCompactWindowsPowerShellCommand(script),

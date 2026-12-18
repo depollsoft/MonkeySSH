@@ -1209,6 +1209,8 @@ class RemoteFileService {
   /// did not open the file with wider permissions than [newFileMode]. Throws
   /// [RemoteFileAlreadyExistsException] when an entry already exists.
   /// With [requireStaging], never leave an in-place partial file on failure.
+  /// [onPublishedCleanup] lets a dedicated channel outlive the receipt until
+  /// the bounded cleanup of the empty staging directory finishes.
   Future<void> createFileBytes({
     required SftpClient sftp,
     required String remotePath,
@@ -1216,6 +1218,7 @@ class RemoteFileService {
     SftpFileMode? newFileMode,
     int? newFileGroupID,
     bool requireStaging = false,
+    void Function(Future<void> cleanup)? onPublishedCleanup,
   }) async {
     final parentOwner = requireStaging
         ? await _shareParentOwner(sftp, remotePath)
@@ -1390,13 +1393,12 @@ class RemoteFileService {
       if (requireStaging && published) {
         // The no-replace rename has committed the share. A stalled or
         // failed removal of the empty directory cannot undo that receipt.
-        unawaited(
-          _cleanUpQuietly(
-            Future<void>.sync(() => sftp.rmdir(scratch))
-                .timeout(_cancelDrainTimeout),
-            published: true,
-          ),
+        final cleanup = _cleanUpQuietly(
+          Future<void>.sync(() => sftp.rmdir(scratch))
+              .timeout(_cancelDrainTimeout),
+          published: true,
         );
+        onPublishedCleanup?.call(cleanup);
       } else {
         await _cleanUpQuietly(sftp.rmdir(scratch));
       }
