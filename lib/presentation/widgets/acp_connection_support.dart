@@ -773,7 +773,11 @@ Future<bool> _runAcpInstall(
       ),
     ),
   );
-  if (AcpLaunchScope.maybeOf(context)?.call(progress) == false) return false;
+  final register = AcpLaunchScope.maybeOf(context);
+  var revoked = false;
+  if (register?.call(progress, onRevoke: () => revoked = true) == false) {
+    return false;
+  }
   unawaited(navigator.push(progress));
   final startedAt = DateTime.now();
   String? failure;
@@ -784,7 +788,11 @@ Future<bool> _runAcpInstall(
       session,
       command,
       _acpSupportInstallTimeout,
+      cancelled: register == null
+          ? null
+          : () => revoked || !context.mounted || !progress.isActive,
     );
+    if (revoked) return false;
     DiagnosticsLogService.instance.info(
       'acp.launch',
       '${event}_complete',
@@ -824,6 +832,7 @@ Future<bool> _runAcpInstall(
     // Popping blindly could remove whatever replaced the dialog.
     if (progress.isActive) navigator.removeRoute(progress);
   }
+  if (revoked) return false;
   if (failure == null) return true;
   if (!context.mounted) return false;
   await showAcpLaunchDialog<void>(
@@ -1013,8 +1022,10 @@ Future<bool> confirmAcpMonkeyMuxInstall(
   BuildContext context,
   MonkeyMuxInstallRequest request, {
   ShareRouteRegistration? registerShareRoute,
+  bool Function()? stillWanted,
 }) async {
-  if (!context.mounted) {
+  if (stillWanted != null) request.bindApproval?.call(stillWanted);
+  if (!context.mounted || stillWanted?.call() == false) {
     return false;
   }
   final confirmed = await showAcpLaunchDialog<bool>(

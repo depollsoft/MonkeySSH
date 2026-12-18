@@ -205,6 +205,7 @@ class _Connector implements AcpBridgeConnector {
     int hostId,
     String bridgeId, {
     bool waitForExit = false,
+    bool Function()? cancelled,
   }) async {
     bridges.remove(bridgeId);
   }

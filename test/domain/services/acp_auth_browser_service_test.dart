@@ -148,6 +148,7 @@ final class _AuthTestConnector implements AcpBridgeConnector {
     int hostId,
     String bridgeId, {
     bool waitForExit = false,
+    bool Function()? cancelled,
   }) async {}
 
   @override

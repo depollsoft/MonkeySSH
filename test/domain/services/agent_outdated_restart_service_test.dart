@@ -487,6 +487,7 @@ class _RestartTestConnector
     int hostId,
     String bridgeId, {
     bool waitForExit = false,
+    bool Function()? cancelled,
   }) async {
     events.add(waitForExit ? 'stopBridge:wait' : 'stopBridge');
     stoppedBridges.add(bridgeId);

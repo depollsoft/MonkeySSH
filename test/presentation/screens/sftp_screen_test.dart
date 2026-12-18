@@ -237,6 +237,11 @@ class _ReconnectingSessions extends TestActiveSessionsNotifier {
     return lost ? null : super.getSession(connectionId);
   }
 
+  void drop() {
+    lost = true;
+    state = {};
+  }
+
   void reconnected(SshSession next) {
     replacement = next;
     state = {next.connectionId: SshConnectionState.connected};
@@ -1673,6 +1678,10 @@ void main() {
         await tester.pumpAndSettle();
         expect(opens, 1);
         expect(find.text('Upload here'), findsOneWidget);
+        active.drop();
+        await tester.pumpAndSettle();
+        expect(find.text('Reconnect'), findsOneWidget);
+        expect(find.text('Upload here'), findsNothing);
         verify(() => sftp.listdir('/home/demo/work')).called(2);
         verify(create).called(1);
         write.complete();

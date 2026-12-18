@@ -774,7 +774,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
   }
 
   Future<bool> _confirmInstall(MonkeyMuxInstallRequest request) => mounted
-      ? confirmAcpMonkeyMuxInstall(context, request)
+      ? confirmAcpMonkeyMuxInstall(context, request, stillWanted: _stillWanted)
       : Future.value(false);
 
   Future<void> _openHostTerminal() async {

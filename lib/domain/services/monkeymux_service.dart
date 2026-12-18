@@ -2200,6 +2200,7 @@ class MonkeyMuxService
     String command, {
     SshExecPriority priority = SshExecPriority.normal,
     String? stdin,
+    bool Function()? cancelled,
     Duration? timeout,
     bool keepPartialOutputOnTimeout = false,
   }) async {
@@ -2222,6 +2223,7 @@ class MonkeyMuxService
       },
       priority: priority,
       useWorkspaceChannel: true,
+      cancelled: cancelled,
     );
     return TerminalClientCommandResult(
       output: response.data ?? '',

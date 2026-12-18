@@ -2240,7 +2240,11 @@ class AcpSessionManager {
     if (inUse) return const _Done(null);
     final stopping = () async {
       try {
-        await _connector.stopBridge(key.hostId, key.bridgeId);
+        await _connector.stopBridge(
+          key.hostId,
+          key.bridgeId,
+          cancelled: stillWanted == null ? null : () => !stillWanted(),
+        );
       } on Object catch (error) {
         _diagnostics.warning(
           'acp.manager',
@@ -5034,6 +5038,7 @@ class AcpSessionManager {
               key.hostId,
               key.bridgeId,
               waitForExit: waitForRemoteBridgeExit,
+              cancelled: cancelled,
             );
           } on Object catch (error) {
             _diagnostics.warning(

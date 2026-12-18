@@ -6209,7 +6209,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         sessions: ref.read(activeSessionsProvider.notifier),
         portForward: forward,
         preferredConnectionId: session.connectionId,
-        requiredSession: widget.openedFromShare || confirmed ? session : null,
+        requiredSession: session,
       );
       switch (result.status) {
         case PortForwardActivationStatus.started:
@@ -11888,6 +11888,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       confirmInstall: (request) => confirmAcpMonkeyMuxInstall(
         context,
         request,
+        stillWanted: share == null ? null : requestIsCurrent,
         registerShareRoute: share?.register,
       ),
       chooseAuthentication: share == null

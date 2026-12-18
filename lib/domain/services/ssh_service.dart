@@ -5793,6 +5793,16 @@ class SshSession {
     _notifyPreviewChanged();
   }
 
+  /// Checks a revocable handoff before opening a channel and again at exec.
+  Future<SSHSession> executeWhileAuthorized(
+    String command,
+    bool Function()? cancelled,
+  ) async {
+    if (cancelled == null) return execute(command);
+    if (cancelled()) throw const SshConnectionCancelledException();
+    return client.execute(command, cancelled: cancelled);
+  }
+
   /// Execute a command.
   Future<SSHSession> execute(String command, {SSHPtyConfig? pty}) async {
     DiagnosticsLogService.instance.debug(

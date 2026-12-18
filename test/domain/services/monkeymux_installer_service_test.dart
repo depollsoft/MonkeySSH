@@ -23,10 +23,12 @@ class _FakeAssetBundle extends CachingAssetBundle {
 
   final Map<String, Uint8List> assets;
   final loads = <String>[];
+  Future<void>? loadGate;
 
   @override
   Future<ByteData> load(String key) async {
     loads.add(key);
+    await loadGate;
     final bytes = assets[key];
     if (bytes == null) {
       throw StateError('Missing test asset: $key');
@@ -150,6 +152,48 @@ void main() {
         },
       );
     }
+  }
+
+  for (final shareOwns in [true, false]) {
+    test(
+      'revocation during helper loading applies only to the caller that approved (share=$shareOwns)',
+      () async {
+        final harness = _InstallHarness();
+        final gate = Completer<void>();
+        final confirmed = Completer<void>();
+        var current = true;
+        harness.bundle.loadGate = gate.future;
+        final install = harness.installer.ensureInstalled(
+          harness.session,
+          confirmInstall: (request) async {
+            if (shareOwns) request.bindApproval!(() => current);
+            confirmed.complete();
+            return true;
+          },
+        );
+        await confirmed.future.timeout(const Duration(seconds: 4));
+        final joined = harness.installer.ensureInstalled(
+          harness.session,
+          confirmInstall: (_) async => fail('Do not prompt twice'),
+        );
+        await pumpEventQueue();
+        current = false;
+        gate.complete();
+        if (shareOwns) {
+          await Future.wait([
+            for (final pending in [install, joined])
+              expectLater(
+                pending,
+                throwsA(isA<MonkeyMuxInstallDeclinedException>()),
+              ),
+          ]);
+          expect(harness.remote.uploadCount, 0);
+        } else {
+          await Future.wait([install, joined]);
+          expect(harness.remote.uploadCount, 1);
+        }
+      },
+    );
   }
 
   test(

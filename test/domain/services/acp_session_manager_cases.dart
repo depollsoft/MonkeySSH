@@ -909,6 +909,7 @@ class _FakeConnector
     int hostId,
     String bridgeId, {
     bool waitForExit = false,
+    bool Function()? cancelled,
   }) async {
     stoppedBridges.add(bridgeId);
     if (stopError case final error?) throw error;

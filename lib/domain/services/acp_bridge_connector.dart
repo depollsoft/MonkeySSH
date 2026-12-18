@@ -256,6 +256,7 @@ abstract interface class AcpBridgeConnector {
     int hostId,
     String bridgeId, {
     bool waitForExit = false,
+    bool Function()? cancelled,
   });
 
   /// Attaches to an existing bridge, returning a live ACP client bound to a
@@ -700,9 +701,15 @@ final class MonkeyMuxAcpBridgeConnector
     int hostId,
     String bridgeId, {
     bool waitForExit = false,
+    bool Function()? cancelled,
   }) async {
     final session = await _sessionResolver(hostId);
-    await _bridgeService.stop(session, bridgeId, waitForExit: waitForExit);
+    await _bridgeService.stop(
+      session,
+      bridgeId,
+      waitForExit: waitForExit,
+      cancelled: cancelled,
+    );
   }
 
   @override

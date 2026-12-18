@@ -1585,6 +1585,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
           confirmInstall: (request) => confirmAcpMonkeyMuxInstall(
             context,
             request,
+            stillWanted: share?.isCurrent,
             registerShareRoute: share?.register,
           ),
           chooseAuthentication: acpAuthenticationChooser(

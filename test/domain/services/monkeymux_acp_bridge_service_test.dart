@@ -1699,6 +1699,31 @@ void main() {
     );
   }
 
+  test('a revoked share cannot send a stop after helper setup', () async {
+    final gate = Completer<void>();
+    final entered = Completer<void>();
+    final installer = _FakeInstaller(
+      const MonkeyMuxInstallation(
+        executablePath: '/bin/monkeymux',
+        platform: 'darwin-arm64',
+        version: 'test',
+      ),
+      onEnsureInstalled: (_) {
+        entered.complete();
+        return gate.future;
+      },
+    );
+    final client = MockSshClient();
+    var revoked = false;
+    final stopping = MonkeyMuxAcpBridgeService(installer: installer)
+        .stop(_sshSession(client), _bridgeId, cancelled: () => revoked);
+    await entered.future;
+    revoked = true;
+    gate.complete();
+    await expectLater(stopping, throwsA(isA<MonkeyMuxAcpBridgeException>()));
+    verifyNever(() => client.execute(any(), pty: any(named: 'pty')));
+  });
+
   test('a start names the session it is for, and says when a bridge was '
       'already running it', () async {
     final installer = _FakeInstaller(

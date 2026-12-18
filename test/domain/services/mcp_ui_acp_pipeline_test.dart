@@ -190,6 +190,7 @@ final class _FakeBridgeConnector implements AcpBridgeConnector {
     int hostId,
     String bridgeId, {
     bool waitForExit = false,
+    bool Function()? cancelled,
   }) async {}
 
   @override

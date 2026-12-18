@@ -215,6 +215,7 @@ class _FakePromoteConnector
     int hostId,
     String bridgeId, {
     bool waitForExit = false,
+    bool Function()? cancelled,
   }) async {
     await _transports[bridgeId]?.close();
   }

@@ -177,6 +177,7 @@ class MonkeyMuxInstallRequest {
     required this.platform,
     required this.version,
     required this.size,
+    this.bindApproval,
   });
 
   /// Remote platform key for the helper, for example `linux-amd64`.
@@ -187,6 +188,10 @@ class MonkeyMuxInstallRequest {
 
   /// Helper binary size in bytes.
   final int size;
+
+  /// Only the caller actually prompted can make its approval revocable.
+  /// Other callers may be waiting for the same in-flight installation.
+  final void Function(bool Function() isCurrent)? bindApproval;
 }
 
 /// Progress of an approved MonkeyMux helper upload on one SSH connection.
@@ -486,7 +491,15 @@ class MonkeyMuxInstallerService {
           fields: {'connectionId': session.connectionId, 'platform': platform},
         );
       } else {
+        bool Function()? approved;
+        void checkApproval() {
+          if (approved?.call() == false) {
+            throw const MonkeyMuxInstallDeclinedException();
+          }
+        }
+
         final installRequest = MonkeyMuxInstallRequest(
+          bindApproval: (isCurrent) => approved = isCurrent,
           platform: platform,
           version: manifest.version,
           size: entry.size,
@@ -546,7 +559,9 @@ class MonkeyMuxInstallerService {
           MonkeyMuxInstallProgress(uploadedBytes: 0, totalBytes: entry.size),
         );
 
+        checkApproval();
         final assetBytes = await _loadAssetBytes(entry);
+        checkApproval();
         DiagnosticsLogService.instance.info(
           'monkeymux.install',
           'upload_start',
@@ -557,6 +572,7 @@ class MonkeyMuxInstallerService {
           },
         );
         final activeSftp = await ensureSftp();
+        checkApproval();
         await _remoteFileService.ensureDirectoryExists(
           activeSftp,
           installDirectory,
@@ -569,6 +585,7 @@ class MonkeyMuxInstallerService {
         final temporaryCommandPath = isWindows
             ? sftpPathToWindowsShellPath(temporaryExecutablePath)
             : temporaryExecutablePath;
+        checkApproval();
         var installStage = 'upload';
         try {
           await _remoteFileService.uploadBytes(

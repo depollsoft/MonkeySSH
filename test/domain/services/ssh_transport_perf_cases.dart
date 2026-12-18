@@ -741,6 +741,59 @@ void registerDomainServicesSshTransportPerfTests() {
         },
       );
 
+      for (final pipeline in [false, true]) {
+        test(
+          'a revoked share sends no exec on a late SSH channel (pipeline=$pipeline)',
+          () async {
+            final socket = _SilentSshSocket();
+            final client = SSHClient(
+              socket,
+              username: 'tester',
+              keepAliveInterval: null,
+              disableHostkeyVerification: true,
+              pipelineChannelRequests: pipeline,
+            );
+            client.authenticated.ignore();
+            client.done.ignore();
+            addTearDown(() => SSHClient.destroySocket(client));
+            final hooks = clientTestHooks(client);
+            transportTestHooks(hooks.transport)
+              ..remoteVersion = 'SSH-2.0-OpenSSH_9.9'
+              ..kexInProgress = false;
+            hooks.handleTransportReady();
+            hooks.transport.onMessage!(Uint8List.fromList([52]));
+            await client.authenticated;
+            var cancelled = false;
+            final rejected = expectLater(
+              client.execute('demo', cancelled: () => cancelled),
+              throwsA(isA<SSHChannelRequestError>()),
+            );
+            await Future<void>.delayed(Duration.zero);
+            expect(hooks.pendingChannelOpens, hasLength(1));
+            cancelled = true;
+            hooks.transport.onMessage!(
+              SSH_Message_Channel_Confirmation(
+                recipientChannel: 0,
+                senderChannel: 7,
+                initialWindowSize: 65536,
+                maximumPacketSize: 32768,
+                data: Uint8List(0),
+              ).encode(),
+            );
+            await rejected.timeout(const Duration(seconds: 2));
+            await Future<void>.delayed(Duration.zero);
+            expect(
+              socket.sentMessageTypes,
+              isNot(contains(SSH_Message_Channel_Request.messageId)),
+            );
+            expect(
+              socket.sentMessageTypes,
+              contains(SSH_Message_Channel_Close.messageId),
+            );
+          },
+        );
+      }
+
       test(
         'SSHClient.withoutChannelRequestPipelining nests and returns value',
         () async {

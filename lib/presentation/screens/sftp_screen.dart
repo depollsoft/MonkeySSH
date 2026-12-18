@@ -2886,6 +2886,25 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         semanticsLabel: 'Uploading shared file',
       );
     }
+    // The directory and the split document pane have separate builders.
+    // Keep the action in either pane current while the browser is idle.
+    return Consumer(
+      builder: (context, ref, _) {
+        final id = _connectionId;
+        if (id != null) {
+          ref.watch(activeSessionsProvider.select((states) => states[id]));
+        }
+        return _uploadAction(source, share, owner: owner, blocked: blocked);
+      },
+    );
+  }
+
+  Widget _uploadAction(
+    BuildContext source,
+    IncomingShareScope share, {
+    required ModalRoute<Object?>? owner,
+    required bool blocked,
+  }) {
     final error = _shareError;
     final request = _directoryRequest;
     final feedback =

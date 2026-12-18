@@ -451,6 +451,7 @@ class FakeAcpBridgeConnector implements AcpBridgeConnector {
     int hostId,
     String bridgeId, {
     bool waitForExit = false,
+    bool Function()? cancelled,
   }) async {
     stoppedBridges.add(bridgeId);
     availableBridges.remove(bridgeId);
