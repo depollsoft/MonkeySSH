@@ -468,23 +468,33 @@ List<Override> _handoffOverrides(
   List<AcpHandoffAgent> agents, {
   SettingsService? settings,
   bool handoffEnabled = false,
-}) => [
-  settingsServiceProvider.overrideWithValue(
-    settings ?? MemorySettingsService(),
-  ),
-  hostAgentFeaturesProvider.overrideWith(
-    (_, _) => Stream.value(HostAgentFeatures(agentHandoff: handoffEnabled)),
-  ),
-  acpHandoffServiceProvider.overrideWith(
-    (ref) => AcpHandoffService(
-      manager: manager,
-      agents: _FixedHandoffAgents(agents),
-      hiddenToolsForHost: (hostId) =>
-          ref.read(hiddenAgentToolsProvider(hostId).future),
-      isEnabledForHost: (_) => handoffEnabled,
+}) {
+  final resolvedSettings = settings ?? MemorySettingsService();
+  final service = AcpHandoffService(
+    manager: manager,
+    agents: _FixedHandoffAgents(agents),
+    hiddenToolsForHost: (hostId) async {
+      final saved = await resolvedSettings.getJson(
+        SettingKeys.hiddenAgentTools,
+      );
+      final names = saved?[hostId.toString()];
+      if (names is! List) return const <AgentLaunchTool>{};
+      return names
+          .whereType<String>()
+          .map(agentLaunchToolFromStorageName)
+          .nonNulls
+          .toSet();
+    },
+    isEnabledForHost: (_) => handoffEnabled,
+  );
+  return [
+    settingsServiceProvider.overrideWithValue(resolvedSettings),
+    hostAgentFeaturesProvider.overrideWith(
+      (_, _) => Stream.value(HostAgentFeatures(agentHandoff: handoffEnabled)),
     ),
-  ),
-];
+    acpHandoffServiceProvider.overrideWithValue(service),
+  ];
+}
 
 const _handoffAgents = [
   AcpHandoffAgent(
