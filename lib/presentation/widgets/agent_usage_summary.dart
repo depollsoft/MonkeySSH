@@ -119,6 +119,8 @@ class AgentUsageSummary extends StatelessWidget {
                       ),
                     ),
                   ),
+                  // Holds the reset line's height; an empty Text lays out at 0.
+                  Text(' ', style: style),
                 ],
               ),
             ),
@@ -239,8 +241,7 @@ class AgentUsageSummary extends StatelessWidget {
                         '${_number(window.usedPercent!)}% used including overage',
                         style: style,
                       ),
-                    if ((expanded || resetPassed || exhausted) &&
-                        !window.unlimited &&
+                    if (!window.unlimited &&
                         (window.remaining == null ||
                             window.usedPercent != null ||
                             window.used != null ||

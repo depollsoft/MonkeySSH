@@ -334,6 +334,52 @@ void registerWidgetAgentUsageSummaryTests() {
       expect(tester.takeException(), isNull);
     });
 
+    testWidgets(
+      'collapsed quotas show scheduled reset dates without expanding',
+      (tester) async {
+        final resetsAt = now.add(const Duration(days: 3));
+        await pump(
+          tester,
+          AgentUsage(
+            status: AgentUsageStatus.available,
+            windows: [
+              AgentUsageWindow(
+                label: 'Weekly',
+                usedPercent: 25,
+                resetsAt: resetsAt,
+              ),
+            ],
+          ),
+          expanded: false,
+        );
+        final context = tester.element(find.byType(AgentUsageSummary));
+        final local = resetsAt.toLocal();
+        final localizations = MaterialLocalizations.of(context);
+        final expected =
+            'Resets ${localizations.formatShortDate(local)}, '
+            '${localizations.formatTimeOfDay(TimeOfDay.fromDateTime(local))}';
+        expect(find.text('Weekly · 75% remaining'), findsOneWidget);
+        expect(find.text(expected), findsOneWidget);
+
+        await pump(
+          tester,
+          const AgentUsage(
+            status: AgentUsageStatus.available,
+            windows: [
+              AgentUsageWindow(
+                label: 'Nous balance',
+                remaining: 12.34,
+                unit: 'USD',
+              ),
+            ],
+          ),
+          expanded: false,
+        );
+        expect(find.text(r'Nous balance · $12.34 remaining'), findsOneWidget);
+        expect(find.text('Reset time not reported'), findsNothing);
+      },
+    );
+
     testWidgets('balance reset hints appear only when a reset is supplied', (
       tester,
     ) async {

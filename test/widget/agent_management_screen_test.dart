@@ -1181,6 +1181,7 @@ void main() {
       findsOneWidget,
     );
     expect(find.text('Weekly · 75% remaining'), findsOneWidget);
+    expect(inRow('cli:claude', find.textContaining('Resets ')), findsOneWidget);
     // A cached probe can arrive before this host's visibility preferences.
     expect(find.byKey(const ValueKey('agent-update-all')), findsNothing);
     Rect at(String key) => tester.getRect(find.byKey(ValueKey(key)));
