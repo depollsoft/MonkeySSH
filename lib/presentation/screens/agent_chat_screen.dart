@@ -53,6 +53,7 @@ import '../../domain/models/terminal_theme.dart';
 import '../../domain/models/tmux_state.dart';
 import '../../domain/services/acp_attachment_service.dart';
 import '../../domain/services/acp_composer_draft_store.dart';
+import '../../domain/services/acp_handoff_service.dart';
 import '../../domain/services/acp_pending_draft_service.dart';
 import '../../domain/services/acp_session_manager.dart';
 import '../../domain/services/agent_management_service.dart';
@@ -446,6 +447,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   Object? _loadingSwitchAgents;
   var _watchHiddenSwitchAgents = false;
   StreamSubscription<int?>? _handoffChangesSub;
+  AcpHandoffService? _subscribedHandoffService;
   var _takeOverFailed = false;
   AcpSessionError? _connectError;
   var _providerSignInRequested = false;
@@ -547,19 +549,6 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       onShellCommand: _runInlineTerminalCommand,
     );
     _syncClientCommands();
-    _handoffChangesSub = ref.read(acpHandoffServiceProvider).changes.listen((
-      hostId,
-    ) {
-      if (!mounted) return;
-      if (hostId != null && hostId != _key.hostId) return;
-      setState(() {
-        _loadingSwitchAgents = null;
-        _switchAgents = const [];
-      });
-      _syncSwitchAgents(
-        ref.read(acpSessionManagerProvider).state.byKeyValue(_key.value),
-      );
-    });
     _syncSwitchAgents(manager.state.byKeyValue(_key.value));
     _syncInstalledAgentVersion(
       manager.state.byKeyValue(_key.value),
@@ -1180,6 +1169,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     _outdatedVersionRefreshTimer?.cancel();
     unawaited(_installedVersionsSub?.cancel());
     unawaited(_handoffChangesSub?.cancel());
+    _subscribedHandoffService = null;
     _publishScrollState();
     _scroll
       ..removeListener(_onScroll)
@@ -5289,6 +5279,29 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     }
   }
 
+  AcpHandoffService? _handoffServiceIfAvailable() =>
+      switch (ref.read(acpSessionManagerProvider).handoffHost) {
+        final AcpHandoffService service => service,
+        _ => null,
+      };
+
+  void _ensureHandoffChangesSubscription(AcpHandoffService service) {
+    if (identical(_subscribedHandoffService, service)) return;
+    unawaited(_handoffChangesSub?.cancel());
+    _subscribedHandoffService = service;
+    _handoffChangesSub = service.changes.listen((hostId) {
+      if (!mounted) return;
+      if (hostId != null && hostId != _key.hostId) return;
+      setState(() {
+        _loadingSwitchAgents = null;
+        _switchAgents = const [];
+      });
+      _syncSwitchAgents(
+        ref.read(acpSessionManagerProvider).state.byKeyValue(_key.value),
+      );
+    });
+  }
+
   /// Finds out which other agents on this host this chat can switch to from
   /// the model picker.
   void _syncSwitchAgents(AcpSessionState? session) {
@@ -5303,14 +5316,18 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       return;
     }
     if (_switchAgents.isNotEmpty || _loadingSwitchAgents != null) return;
+    final service = _handoffServiceIfAvailable();
+    if (service == null) return;
+    _ensureHandoffChangesSubscription(service);
     final hostId = _key.hostId;
     final providerId = _key.providerId;
     final request = _loadingSwitchAgents = Object();
     unawaited(() async {
       try {
-        final config = await ref
-            .read(acpHandoffServiceProvider)
-            .configFor(hostId, autoApprove: session.autoApprovePermissions);
+        final config = await service.configFor(
+          hostId,
+          autoApprove: session.autoApprovePermissions,
+        );
         if (!mounted ||
             _loadingSwitchAgents != request ||
             _key.hostId != hostId ||
@@ -5346,14 +5363,18 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   }) async {
     var resolved = agent.launchCommand;
     try {
-      final config = await ref
-          .read(acpHandoffServiceProvider)
-          .configFor(hostId, autoApprove: autoApprovePermissions);
-      final fresh = config.agents
-          .where((candidate) => candidate.providerId == agent.providerId)
-          .firstOrNull;
-      if (fresh != null) {
-        resolved = fresh.launchCommand;
+      final service = _handoffServiceIfAvailable();
+      if (service != null) {
+        final config = await service.configFor(
+          hostId,
+          autoApprove: autoApprovePermissions,
+        );
+        final fresh = config.agents
+            .where((candidate) => candidate.providerId == agent.providerId)
+            .firstOrNull;
+        if (fresh != null) {
+          resolved = fresh.launchCommand;
+        }
       }
     } on Object {
       // Fall back to normalizing any cached launch command below.
