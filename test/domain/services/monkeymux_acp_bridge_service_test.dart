@@ -1699,6 +1699,26 @@ void main() {
     );
   }
 
+  test('rejects a revocable waiting stop before opening SSH', () async {
+    final installer = _FakeInstaller(
+      const MonkeyMuxInstallation(
+        executablePath: '/bin/monkeymux',
+        platform: 'darwin-arm64',
+        version: 'test',
+      ),
+    );
+    await expectLater(
+      MonkeyMuxAcpBridgeService(installer: installer).stop(
+        _sshSession(MockSshClient()),
+        _bridgeId,
+        waitForExit: true,
+        cancelled: () => false,
+      ),
+      throwsArgumentError,
+    );
+    expect(installer.ensureCount, 0);
+  });
+
   test('a revoked share cannot send a stop after helper setup', () async {
     final gate = Completer<void>();
     final entered = Completer<void>();

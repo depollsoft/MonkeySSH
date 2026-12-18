@@ -251,6 +251,15 @@ void main() {
         AcpAttachmentFailure.inlineSizeLimit,
       );
       expect(composer.attachments.last.fallback, AcpAttachmentFallback.reject);
+      expect(composer.error?.isUploadRecoverable, isFalse);
+      composer.enableRemoteUploadFallback();
+      expect(composer.attachments.last.fallback, AcpAttachmentFallback.reject);
+      expect(
+        composer.draftSnapshot.attachments.last.candidate.inlineOnly,
+        isTrue,
+      );
+      expect(await composer.send(), isFalse);
+      expect(composer.error?.isUploadRecoverable, isFalse);
       expect(manager.sentPrompts, isEmpty);
       composer.setText('a\n\né');
       expect(await composer.send(), isTrue);

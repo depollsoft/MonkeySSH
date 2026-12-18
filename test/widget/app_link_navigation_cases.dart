@@ -68,6 +68,7 @@ class _InstantSessions extends ActiveSessionsNotifier {
     bool forceNew = false,
     bool useHostThemeOverrides = true,
   }) async {
+    if (cancellationToken?.deferAutomaticForwarding == true) holds.add(hostId);
     connects.add((hostId: hostId, forceNew: forceNew));
     return const SshConnectionResult(success: true, connectionId: 42);
   }

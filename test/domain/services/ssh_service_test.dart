@@ -6468,6 +6468,39 @@ if(-not \$watcher.HasExited){& taskkill.exe /PID \$watcher.Id /T /F *> \$null}
       );
     }
 
+    test(
+      'a link and share keep independent forwarding decisions on one host',
+      () async {
+        final notifier = container.read(activeSessionsProvider.notifier);
+        final both = await Future.wait([
+          notifier.connect(
+            42,
+            forceNew: true,
+            cancellationToken: SshConnectionCancellationToken.forLink(),
+          ),
+          notifier.connect(
+            42,
+            forceNew: true,
+            cancellationToken: SshConnectionCancellationToken(
+              deferAutomaticForwarding: true,
+            ),
+          ),
+        ]);
+        final link = both.first.connectionId!;
+        final share = both.last.connectionId!;
+        expect(notifier.isForwardingHeldForConnection(42, link), isTrue);
+        expect(notifier.isShareForwardingHeld(link), isFalse);
+        expect(notifier.isShareForwardingHeld(share), isTrue);
+        for (var tap = 0; tap < 2; tap++) {
+          await notifier.startForwardingForConnection(42, share);
+          expect(notifier.isForwardingHeldForConnection(42, share), isFalse);
+          expect(notifier.isForwardingHeldForConnection(42, link), isTrue);
+        }
+        await notifier.startForwardingForConnection(42, link);
+        expect(notifier.isForwardingHeldForConnection(42, link), isFalse);
+      },
+    );
+
     test('Start on a share releases only the displayed connection', () async {
       final notifier = container.read(activeSessionsProvider.notifier);
       Future<int> shared() async => (await notifier.connect(

@@ -65,7 +65,12 @@ final class IncomingShare {
         : detected ?? (validMime ? supplied : 'application/octet-stream');
     return IncomingShare._(
       text,
-      AcpMemoryAttachmentCandidate(name: name, bytes: bytes, mimeType: mime),
+      AcpMemoryAttachmentCandidate(
+        name: name,
+        bytes: bytes,
+        mimeType: mime,
+        inlineOnly: true,
+      ),
     );
   }
 

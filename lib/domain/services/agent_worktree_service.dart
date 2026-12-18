@@ -79,18 +79,30 @@ final class SshAgentWorktreeShell implements AgentWorktreeShell {
     required Duration timeout,
   }) => session.runQueuedExec(() async {
     void checkAuthorization() {
-      // No script went out. This is a definite refusal, not an uncertain
-      // timeout requiring the pending worktree record to survive.
+      // No script went out. The pending worktree record can be forgotten.
       if (stillWanted?.call() == false) {
         throw const AgentWorktreeException(AgentWorktreeErrorKind.addFailed);
       }
     }
 
     checkAuthorization();
-    final exec = await openSshExec(
-      session.execute(agentWorktreeExecCommand),
-      const Duration(seconds: 10),
+    var refused = false;
+    final wanted = stillWanted;
+    // Distinguish an explicit local refusal from an uncertain transport
+    // failure: only the latter needs recovery of the pending record.
+    final opening = session.executeWhileAuthorized(
+      agentWorktreeExecCommand,
+      wanted == null ? null : () => refused = !wanted(),
     );
+    final exec = await openSshExec(opening, const Duration(seconds: 10))
+        .catchError((Object error, StackTrace stack) {
+          if (refused) {
+            throw const AgentWorktreeException(
+              AgentWorktreeErrorKind.addFailed,
+            );
+          }
+          Error.throwWithStackTrace(error, stack);
+        });
     var finished = false;
     try {
       checkAuthorization();

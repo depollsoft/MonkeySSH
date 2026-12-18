@@ -204,14 +204,68 @@ void registerAgentWorktreeCoreTests() {
     expect(quoteAgentWorktreeRemotePath('/srv/a b'), "'/srv/a b'");
   });
 
+  test(
+    'a revoked share does not sweep another launch’s pending worktree',
+    () async {
+      final registry = MemoryAgentWorktreeRegistry();
+      final pending = AgentWorktreeRecord(
+        hostId: 7,
+        repository: '/repo',
+        path: '/repo-old',
+        branch: 'previous',
+        baseCommit: 'abc',
+        createdAt: DateTime.utc(2020),
+        pending: true,
+        launchId: 'prior',
+      );
+      await registry.add(pending);
+      final client = MockSshClient();
+      final session = SshSession(
+        connectionId: 45,
+        hostId: 7,
+        client: client,
+        config: const SshConnectionConfig(
+          hostname: 'example.com',
+          port: 22,
+          username: 'dev',
+        ),
+      );
+      final launcher = AgentWorktreeLauncher(
+        service: const AgentWorktreeService(),
+        registry: registry,
+      );
+      var current = true;
+      final operation = launcher.begin(
+        SshAgentWorktreeShell(session, stillWanted: () => current),
+        hostId: 7,
+        windowsHost: false,
+        preset: const AgentLaunchPreset(
+          tool: AgentLaunchTool.claudeCode,
+          workingDirectory: '/repo',
+          tmuxSessionName: 'agents',
+          worktree: AgentWorktreeLaunchOptions(),
+        ),
+      );
+      current = false;
+      await expectLater(operation, throwsA(isA<AgentWorktreeException>()));
+      expect(registry.records, [pending]);
+      verifyNever(() => client.execute(any(), pty: any(named: 'pty')));
+    },
+  );
+
   test('share revoked during channel open sends no worktree script', () async {
     final client = MockSshClient();
     final opening = Completer<SSHSession>();
     final input = StreamController<Uint8List>();
     final sent = input.stream.toList();
     final exec = _exec('', input);
-    when(() => client.execute(any(), pty: any(named: 'pty')))
-        .thenAnswer((_) => opening.future);
+    when(
+      () => client.execute(
+        any(),
+        pty: any(named: 'pty'),
+        cancelled: any(named: 'cancelled'),
+      ),
+    ).thenAnswer((_) => opening.future);
     final session = SshSession(
       connectionId: 44,
       hostId: 7,
@@ -229,10 +283,18 @@ void registerAgentWorktreeCoreTests() {
       timeout: const Duration(seconds: 2),
     );
     await pumpEventQueue();
-    verify(
-      () => client.execute(agentWorktreeExecCommand, pty: any(named: 'pty')),
-    ).called(1);
+    final guard =
+        verify(
+              () => client.execute(
+                agentWorktreeExecCommand,
+                pty: any(named: 'pty'),
+                cancelled: captureAny(named: 'cancelled'),
+              ),
+            ).captured.single
+            as bool Function();
+    expect(guard(), isFalse);
     current = false;
+    expect(guard(), isTrue);
     opening.complete(exec);
     await expectLater(pending, throwsA(isA<AgentWorktreeException>()));
     await input.close();

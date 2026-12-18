@@ -390,7 +390,9 @@ final class AcpAttachmentPreparationService {
       remainingEmbeddedWireBytes: remainingEmbeddedWireBytes,
     );
     if (kind == null) {
-      if (fallback == AcpAttachmentFallback.remoteUpload) return uploadLink;
+      if (!file.inlineOnly && fallback == AcpAttachmentFallback.remoteUpload) {
+        return uploadLink;
+      }
       if (_canEmbedContext(mimeType, capabilities) ||
           _mediaInlineLimit(mimeType, capabilities) != null) {
         throw tooLarge;
@@ -605,7 +607,8 @@ final class AcpAttachmentPreparationService {
         );
       }
     }
-    if (draft.fallback != AcpAttachmentFallback.remoteUpload) {
+    if (candidate.inlineOnly ||
+        draft.fallback != AcpAttachmentFallback.remoteUpload) {
       throw const AcpAttachmentException(
         AcpAttachmentFailure.inlineSizeLimit,
         'Pasted text exceeds the inline byte limit.',
@@ -968,6 +971,16 @@ final class AcpAttachmentPreparationService {
     required void Function(AcpAttachmentUploadProgress progress)?
     onUploadProgress,
   }) async {
+    if (draft.candidate.inlineOnly) {
+      throw AcpAttachmentException(
+        _mediaInlineLimit(mimeType, capabilities) != null ||
+                _canEmbedContext(mimeType, capabilities)
+            ? AcpAttachmentFailure.inlineSizeLimit
+            : AcpAttachmentFailure.unsupportedCapability,
+        'This shared file no longer fits inline. Shorten the draft or share the file again to choose SFTP.',
+        inlineOnly: true,
+      );
+    }
     if (draft.fallback != AcpAttachmentFallback.remoteUpload) {
       if (_isAudioMimeType(mimeType) && capabilities.audio) {
         throw AcpAttachmentException(

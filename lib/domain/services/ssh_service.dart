@@ -1433,6 +1433,8 @@ class SshConnectionCancelledException implements Exception {
   String toString() => message;
 }
 
+enum _ForwardingHold { link, share }
+
 /// Cooperative cancellation signal for a single SSH connection attempt.
 ///
 /// A token is single-use: once [cancel] is called it stays cancelled. Long
@@ -1440,11 +1442,17 @@ class SshConnectionCancelledException implements Exception {
 /// attempt can be abandoned immediately instead of waiting for its timeout.
 class SshConnectionCancellationToken {
   /// Creates a single-use token for one connection attempt.
-  SshConnectionCancellationToken({this.deferAutomaticForwarding = false});
+  SshConnectionCancellationToken({bool deferAutomaticForwarding = false})
+    : _hold = deferAutomaticForwarding ? _ForwardingHold.share : null;
 
-  /// A share permits a new connection but requires a separate decision to
-  /// start forwarding. Reusing a connection never changes its configuration.
-  final bool deferAutomaticForwarding;
+  /// A link grants permission to connect without starting saved forwards.
+  SshConnectionCancellationToken.forLink() : _hold = _ForwardingHold.link;
+
+  final _ForwardingHold? _hold;
+
+  /// A new connection needs a separate decision to start forwarding.
+  /// Reusing a connection never changes its configuration.
+  bool get deferAutomaticForwarding => _hold != null;
 
   // The notifier can retain progress ownership without retaining the token
   // and its cancellation listeners.
@@ -8125,7 +8133,7 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
   final Map<String, SerialTaskQueue> _automaticForwardReconfigurationQueues =
       {};
   final Set<int> _automaticForwardHeldHostIds = {};
-  final Set<int> _forwardHeldConnectionIds = {};
+  final Map<int, _ForwardingHold> _forwardingHolds = {};
   Timer? _previewStateRefreshTimer;
   Future<void>? _resumeLivenessProbeFuture;
   final Map<int, ({int hostId, Future<void> future})>
@@ -8169,7 +8177,7 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
       _automaticForwardHeldHostIds.clear();
     });
     _connectionHostIds.clear();
-    _forwardHeldConnectionIds.clear();
+    _forwardingHolds.clear();
     _connectionSessionTitles.clear();
     _connectionAttempts.clear();
     _progressOwners.clear();
@@ -8381,9 +8389,9 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
       // Publish the hold with this new connection, never while the host
       // lookup or SSH handshake is pending. A late cancellation disconnects
       // this socket and drops its hold without touching a sibling.
-      if (cancellationToken.deferAutomaticForwarding &&
-          !result.reusedConnection) {
-        _forwardHeldConnectionIds.add(connectionId);
+      if (cancellationToken._hold case final hold?
+          when !result.reusedConnection) {
+        _forwardingHolds[connectionId] = hold;
       }
       final session = _sshService.getSession(connectionId);
       if (session != null) {
@@ -8528,7 +8536,7 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
       );
     }
     _connectionHostIds.remove(connectionId);
-    _forwardHeldConnectionIds.remove(connectionId);
+    _forwardingHolds.remove(connectionId);
     _connectionSessionTitles.remove(connectionId);
   }
 
@@ -8668,7 +8676,7 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
         .whereType<SshSession>()
         .toList(growable: false);
     final eligible = sessions.where(
-      (session) => !_forwardHeldConnectionIds.contains(session.connectionId),
+      (session) => !_forwardingHolds.containsKey(session.connectionId),
     );
     final connectedSessions = eligible
         .where(
@@ -8871,13 +8879,13 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
 
   /// A Files or chat handoff can create a socket before Terminal opens.
   bool isShareForwardingHeld(int connectionId) =>
-      _forwardHeldConnectionIds.contains(connectionId);
+      _forwardingHolds[connectionId] == _ForwardingHold.share;
 
   /// Includes the hold belonging to this particular share connection.
   bool isForwardingHeldForConnection(int hostId, int connectionId) =>
       isAutomaticForwardingHeld(hostId) ||
       (_connectionHostIds[connectionId] == hostId &&
-          isShareForwardingHeld(connectionId));
+          _forwardingHolds.containsKey(connectionId));
 
   /// Ends a host-wide link hold. Share holds require the exact connection.
   Future<void> releaseAutomaticForwardingHold(int hostId) {
@@ -8891,7 +8899,7 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
     if (!getConnectionsForHost(hostId).contains(connectionId)) {
       return Future<void>.value();
     }
-    if (_forwardHeldConnectionIds.remove(connectionId)) {
+    if (_forwardingHolds.remove(connectionId) != null) {
       return reconfigureAutomaticPortForwardingForHost(hostId);
     }
     return releaseAutomaticForwardingHold(hostId);
@@ -8960,7 +8968,7 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
           .where(
             (session) =>
                 _sshEndpointKey(session.config) == endpointKey &&
-                !_forwardHeldConnectionIds.contains(session.connectionId) &&
+                !_forwardingHolds.containsKey(session.connectionId) &&
                 getState(session.connectionId) == SshConnectionState.connected,
           )
           .map((session) => session.hostId)

@@ -131,6 +131,10 @@ sealed class AcpAttachmentCandidate {
   /// Whether this candidate represents collapsed composer text.
   bool get isPastedText => mimeType == kAcpPastedTextMimeType;
 
+  /// A share approved only for an unsent inline draft cannot be uploaded
+  /// through the generic composer retry.
+  bool get inlineOnly => false;
+
   /// Attachment source category.
   AcpAttachmentSourceKind get sourceKind;
 }
@@ -143,8 +147,26 @@ final class AcpMemoryAttachmentCandidate extends AcpAttachmentCandidate {
     required super.name,
     required Uint8List bytes,
     super.mimeType,
+    this.inlineOnly = false,
   }) : _bytes = Uint8List.fromList(bytes).asUnmodifiableView(),
        super(sizeBytes: bytes.length);
+
+  /// Marks the immutable bytes as approved only for inline delivery.
+  AcpMemoryAttachmentCandidate._inlineShare(AcpMemoryAttachmentCandidate source)
+    : inlineOnly = true,
+      _bytes = source._bytes,
+      super(
+        name: source.name,
+        mimeType: source.mimeType,
+        sizeBytes: source.sizeBytes,
+      );
+
+  /// Returns the same bytes with any generic upload permission removed.
+  AcpMemoryAttachmentCandidate asInlineOnly() =>
+      inlineOnly ? this : AcpMemoryAttachmentCandidate._inlineShare(this);
+
+  @override
+  final bool inlineOnly;
 
   final Uint8List _bytes;
 
@@ -369,7 +391,14 @@ enum AcpAttachmentFailure {
 /// Safe attachment preparation exception.
 final class AcpAttachmentException implements Exception {
   /// Creates an attachment exception with no file names, paths, or content.
-  const AcpAttachmentException(this.failure, this.message);
+  const AcpAttachmentException(
+    this.failure,
+    this.message, {
+    this.inlineOnly = false,
+  });
+
+  /// Whether generic upload recovery is forbidden for the failed item.
+  final bool inlineOnly;
 
   /// Failure category.
   final AcpAttachmentFailure failure;

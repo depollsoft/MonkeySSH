@@ -239,10 +239,12 @@ class _AppLinkNavigationBridgeState
     if (!_effectAllowed() || context == null) return false;
     // The review sheet showed only the agent command, so open-port detection
     // waits for the terminal's Start action like any link-opened connection.
-    ref
-        .read(activeSessionsProvider.notifier)
-        .holdAutomaticForwardingUntilStarted(host.id);
-    final result = await connectToHostWithProgressDialog(context, ref, host);
+    final result = await connectToHostWithProgressDialog(
+      context,
+      ref,
+      host,
+      cancellationToken: SshConnectionCancellationToken.forLink(),
+    );
     final connectionId = result.connectionId;
     if (!result.success || connectionId == null || !_canNavigate()) {
       return false;

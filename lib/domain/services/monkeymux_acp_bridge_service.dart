@@ -1466,6 +1466,9 @@ final class MonkeyMuxAcpBridgeService {
     bool waitForExit = false,
     bool Function()? cancelled,
   }) async {
+    if (cancelled != null && waitForExit) {
+      throw ArgumentError('A revocable stop cannot wait for provider exit.');
+    }
     _validateBridgeId(bridgeId);
     final installation = await _installer.ensureInstalled(
       session,

@@ -71,7 +71,15 @@ enum AcpComposerErrorKind {
 @immutable
 class AcpComposerError {
   /// Creates a composer error.
-  const AcpComposerError(this.kind, this.message, {this.attachmentFailure});
+  const AcpComposerError(
+    this.kind,
+    this.message, {
+    this.attachmentFailure,
+    this.inlineOnly = false,
+  });
+
+  /// Whether the attachment must remain inline through retries.
+  final bool inlineOnly;
 
   /// Error category.
   final AcpComposerErrorKind kind;
@@ -86,20 +94,22 @@ class AcpComposerError {
   /// Whether this error can be resolved by uploading attachments to the
   /// private remote directory instead of embedding them inline.
   bool get isUploadRecoverable =>
-      attachmentFailure == AcpAttachmentFailure.inlineSizeLimit ||
-      attachmentFailure == AcpAttachmentFailure.imageSizeLimit ||
-      attachmentFailure == AcpAttachmentFailure.audioSizeLimit ||
-      attachmentFailure == AcpAttachmentFailure.unsupportedCapability;
+      !inlineOnly &&
+      (attachmentFailure == AcpAttachmentFailure.inlineSizeLimit ||
+          attachmentFailure == AcpAttachmentFailure.imageSizeLimit ||
+          attachmentFailure == AcpAttachmentFailure.audioSizeLimit ||
+          attachmentFailure == AcpAttachmentFailure.unsupportedCapability);
 
   @override
   bool operator ==(Object other) =>
       other is AcpComposerError &&
       other.kind == kind &&
       other.message == message &&
-      other.attachmentFailure == attachmentFailure;
+      other.attachmentFailure == attachmentFailure &&
+      other.inlineOnly == inlineOnly;
 
   @override
-  int get hashCode => Object.hash(kind, message, attachmentFailure);
+  int get hashCode => Object.hash(kind, message, attachmentFailure, inlineOnly);
 }
 
 /// Preparation status of a single composer attachment.
@@ -817,7 +827,9 @@ class AcpComposerController extends ChangeNotifier {
   /// command mode. There is deliberately no send or queue operation here.
   bool appendShare(String text, AcpMemoryAttachmentCandidate? file) {
     if (sharedDraftProblem(file, text: text) != null) return false;
-    if (file != null && !addAttachment(file)) return false;
+    if (file != null && !addAttachment(file.asInlineOnly())) {
+      return false;
+    }
     if (text.isNotEmpty) setText(_textWithShare(text));
     return true;
   }
@@ -926,7 +938,7 @@ class AcpComposerController extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Marks every attachment to fall back to a private remote upload.
+  /// Marks eligible attachments to fall back to a private remote upload.
   ///
   /// The UI calls this only after an explicit user confirmation, so a large or
   /// unsupported attachment is never uploaded off-device without consent.
@@ -935,6 +947,7 @@ class AcpComposerController extends ChangeNotifier {
       return;
     }
     for (var i = 0; i < _attachments.length; i++) {
+      if (_attachments[i].candidate.inlineOnly) continue;
       _attachments[i] = _attachments[i].copyWith(
         fallback: AcpAttachmentFallback.remoteUpload,
         status: AcpComposerAttachmentStatus.ready,
@@ -2045,6 +2058,7 @@ class AcpComposerController extends ChangeNotifier {
         AcpComposerErrorKind.attachment,
         exception.message,
         attachmentFailure: exception.failure,
+        inlineOnly: exception.inlineOnly,
       ),
     );
   }

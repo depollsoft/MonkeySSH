@@ -4277,15 +4277,15 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           ref.read(monetizationServiceProvider).currentState;
 
       if (!mounted || !isCurrentConnect()) return;
-      if (!widget.openedFromShare && _holdsLinkPortForwards()) {
-        _sessionsNotifier!.holdAutomaticForwardingUntilStarted(widget.hostId);
-      }
       final useHostThemeOverrides = monetizationState.allowsFeature(
         MonetizationFeature.hostSpecificThemes,
       );
-      final token = _connectionAttempt = SshConnectionCancellationToken(
-        deferAutomaticForwarding: widget.openedFromShare,
-      );
+      final token = _connectionAttempt =
+          !widget.openedFromShare && _holdsLinkPortForwards()
+          ? SshConnectionCancellationToken.forLink()
+          : SshConnectionCancellationToken(
+              deferAutomaticForwarding: widget.openedFromShare,
+            );
       final SshConnectionResult result;
       try {
         result = shareConnect != null
@@ -6253,11 +6253,20 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           .read(activeSessionsProvider.notifier)
           .isShareForwardingHeld(connectionId);
 
-  bool _holdsLinkPortForwards([int? connectionId]) =>
-      connectionId != null && _shareHoldsForwarding(connectionId)
-      ? _forwardingApproval != connectionId
-      : (widget.openedFromLink || widget.startPresetAgent) &&
-            _forwardingApproval == null;
+  bool _holdsLinkPortForwards([int? connectionId]) {
+    if (connectionId != null) {
+      if (_shareHoldsForwarding(connectionId)) {
+        return _forwardingApproval != connectionId;
+      }
+      if (ref
+          .read(activeSessionsProvider.notifier)
+          .isForwardingHeldForConnection(widget.hostId, connectionId)) {
+        return true;
+      }
+    }
+    return (widget.openedFromLink || widget.startPresetAgent) &&
+        _forwardingApproval == null;
+  }
 
   /// Spends the launch the user confirmed in a link's preset review and
   /// reports whether it was still owed.
