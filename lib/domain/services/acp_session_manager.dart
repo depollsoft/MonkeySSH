@@ -9800,22 +9800,22 @@ class _SessionController {
         canFallbackToFreshSessionOnMissing;
   }
 
+  void _checkSetupAuthorization(bool Function()? cancelled) {
+    if (cancelled?.call() == true) {
+      throw _LaunchException(_key, acpBackgroundReconnectCancelled);
+    }
+  }
+
   Future<String> _establishSession(
     String? existingSessionId,
     AcpInitializeResult init, {
     MonkeyMuxAcpBridgeMetadata? liveBridge,
     bool Function()? cancelled,
   }) async {
-    void checkCurrent() {
-      if (cancelled?.call() == true) {
-        throw _LaunchException(_key, acpBackgroundReconnectCancelled);
-      }
-    }
-
-    checkCurrent();
+    _checkSetupAuthorization(cancelled);
     final caps = init.agentCapabilities;
     final workspace = await _workspaceSetup(init);
-    checkCurrent();
+    _checkSetupAuthorization(cancelled);
     try {
       if (existingSessionId == null) {
         final sessionNew = Stopwatch()..start();
@@ -9867,7 +9867,7 @@ class _SessionController {
       }
       if (_unarchiveBeforeEstablish && caps.session.archive) {
         await attachment.client.unarchiveSession(existingSessionId);
-        checkCurrent();
+        _checkSetupAuthorization(cancelled);
         _unarchiveBeforeEstablish = false;
         attachment.sessionPageCache.forgetSession(existingSessionId);
         _diagnostics.info('acp.session', 'unarchive_before_resume');
@@ -9883,9 +9883,9 @@ class _SessionController {
         final result = await _loadExistingSession(
           existingSessionId,
           workspace,
-          checkCurrent,
+          cancelled,
         );
-        checkCurrent();
+        _checkSetupAuthorization(cancelled);
         _needsInitialHistory = false;
         if (result != null) {
           if (result.meta['sessionLoadReady'] != 'replay_idle') {
@@ -9944,9 +9944,9 @@ class _SessionController {
         final result = await _loadExistingSession(
           existingSessionId,
           workspace,
-          checkCurrent,
+          cancelled,
         );
-        checkCurrent();
+        _checkSetupAuthorization(cancelled);
         if (result != null) {
           if (result.meta['sessionLoadReady'] != 'replay_idle') {
             _loadedHistoryCleanly = true;
@@ -10043,7 +10043,7 @@ class _SessionController {
   Future<AcpSessionSetupResult?> _loadExistingSession(
     String sessionId,
     AcpSessionWorkspaceSetup workspace,
-    void Function() checkCurrent,
+    bool Function()? cancelled,
   ) async {
     // session/load replays the whole conversation, including messages already
     // retained locally or delivered by the bridge. Pi's chunks have no message
@@ -10074,7 +10074,7 @@ class _SessionController {
       // Cached initialization can finish before the SSH handshake. Its replay
       // must reach the existing timeline before session/load starts a new one.
       await attachment.waitForReplay();
-      checkCurrent();
+      _checkSetupAuthorization(cancelled);
       // The attach replayed the transcript's tail, hundreds of updates the
       // pump has not applied yet. A load that brings the conversation
       // replaces the timeline they would go into, so building it first is
@@ -10133,7 +10133,7 @@ class _SessionController {
       _loadingChildLabels = <String, AcpChildLabel>{};
       _deferredLoadLabelFields =
           <String, ({bool needsTitle, bool needsDescription})>{};
-      checkCurrent();
+      _checkSetupAuthorization(cancelled);
       final loading = attachment.client.loadSession(
         sessionId: sessionId,
         cwd: _cwd,
@@ -10295,14 +10295,19 @@ class _SessionController {
       // conversation. Restore the bridge tail before choosing a timeline.
       final replayed = loadingTimeline;
       final hasHistory = replayed?.hasReplayedHistory ?? false;
-      if (!loaded || historyLost || !hasHistory) {
+      // The loader and its notification pump can outlive the originating
+      // handoff. Always release their buffers, but leave the prior transcript
+      // intact when the handoff no longer owns this load.
+      final revoked = cancelled?.call() == true;
+      if (!revoked && (!loaded || historyLost || !hasHistory)) {
         // The load did not bring the conversation: keep what the bridge
         // replayed.
         for (final notification in replayedTail) {
           _applyUpdateToTimeline(notification, _timelineBuilder);
         }
       }
-      if (loaded &&
+      if (!revoked &&
+          loaded &&
           !historyLost &&
           replayed != null &&
           (hasHistory || _timelineBuilder.isEmpty)) {
@@ -10358,7 +10363,7 @@ class _SessionController {
               for (final prompt in _promptQueue) prompt.localMessageId,
             },
           );
-      } else if (replayed != null) {
+      } else if (!revoked && replayed != null) {
         // Only the local answers survive a discarded replay. An adopted
         // replay already has them in order among the provider's messages.
         _timelineBuilder.retainQuestionResponsesFrom(replayed);

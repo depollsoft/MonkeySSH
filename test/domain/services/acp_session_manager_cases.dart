@@ -8918,6 +8918,54 @@ void registerDomainServicesAcpSessionManagerTests() {
           },
         );
 
+        test('a revoked share cannot replace the retained transcript during a reload', () async {
+          final gate = heldGate();
+          final remote = _FakeConnector(
+            serverFactory: (_, _) => _FakeAcpServer(
+              loadResponseGate: gate.future,
+              replayUpdatesOnLoad: const [
+                {
+                  'sessionUpdate': 'agent_message_chunk',
+                  'content': {'type': 'text', 'text': 'Replacement'},
+                },
+              ],
+            ),
+          );
+          final target = buildManagerWith(remote);
+          final key = await start(target);
+          List<String> messages() => [
+            for (final message
+                in target.state
+                    .byKeyValue(key.value)!
+                    .timeline
+                    .entries
+                    .whereType<AcpMessageEntry>())
+              for (final block in message.content.whereType<AcpTextContent>())
+                block.text,
+          ];
+          remote.servers[key.bridgeId]!.pushUpdate(key.acpSessionId, {
+            'sessionUpdate': 'agent_message_chunk',
+            'content': {'type': 'text', 'text': 'Original'},
+          });
+          await _pump();
+          expect(messages(), ['Original']);
+          await target.detachSession(
+            key,
+            reason: AcpDetachReason.connectionLost,
+          );
+          remote.skippedHistoricalReplay = true;
+          var current = true;
+          final opening = reconnect(target, key, stillWanted: () => current);
+          await _pump();
+          expect(remote.servers[key.bridgeId]!.loadRequests, hasLength(1));
+          current = false;
+          gate.complete();
+          expect(await opening, isCancelled());
+          expect(messages(), ['Original']);
+          expect(await reconnect(target, key), isA<AcpSessionLaunchStarted>());
+          expect(messages(), ['Replacement']);
+        });
+
         for (final existing in [true, false]) {
           test(
             'a revoked share cannot select a chat after history loads (existing=$existing)',

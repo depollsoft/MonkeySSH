@@ -7339,6 +7339,32 @@ if(-not \$watcher.HasExited){& taskkill.exe /PID \$watcher.Id /T /F *> \$null}
       );
     });
 
+    test('a share-authorized exec reports a closed transport', () async {
+      final notifier = container.read(activeSessionsProvider.notifier);
+      final result = await notifier.connect(42, forceNew: true);
+      final id = result.connectionId!;
+      final session = notifier.getSession(id)!;
+      when(
+        () => fakeSshService
+            .clientFor(id)
+            .execute(
+              any(),
+              pty: any(named: 'pty'),
+              cancelled: any(named: 'cancelled'),
+            ),
+      ).thenThrow(SSHStateError('Transport is closed'));
+      await expectLater(
+        session.executeWhileAuthorized('true', () => false),
+        throwsA(isA<SSHStateError>()),
+      );
+      await pumpEventQueue();
+      expect(notifier.getSession(id), isNull);
+      expect(
+        notifier.getConnectionAttempt(42)?.latestMessage,
+        'Connection became unresponsive. Reconnect to continue.',
+      );
+    });
+
     test(
       'removes stale sessions when channel opens report a closed transport',
       () async {

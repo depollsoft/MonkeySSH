@@ -5802,11 +5802,18 @@ class SshSession {
   }) async {
     if (cancelled == null) return execute(command, pty: pty);
     if (cancelled()) throw const SshConnectionCancelledException();
-    return client.execute(command, pty: pty, cancelled: cancelled);
+    return _execute(command, pty: pty, cancelled: cancelled);
   }
 
   /// Execute a command.
-  Future<SSHSession> execute(String command, {SSHPtyConfig? pty}) async {
+  Future<SSHSession> execute(String command, {SSHPtyConfig? pty}) =>
+      _execute(command, pty: pty);
+
+  Future<SSHSession> _execute(
+    String command, {
+    SSHPtyConfig? pty,
+    bool Function()? cancelled,
+  }) async {
     DiagnosticsLogService.instance.debug(
       'ssh.exec',
       'open_start',
@@ -5817,7 +5824,9 @@ class SshSession {
       },
     );
     try {
-      final execSession = await client.execute(command, pty: pty);
+      final execSession = cancelled == null
+          ? await client.execute(command, pty: pty)
+          : await client.execute(command, pty: pty, cancelled: cancelled);
       DiagnosticsLogService.instance.debug(
         'ssh.exec',
         'open_success',
