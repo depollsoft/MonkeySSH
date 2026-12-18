@@ -410,6 +410,33 @@ void main() {
       },
     );
 
+    test(
+      'a file too large for an empty draft offers explicit SFTP selection',
+      () {
+        final manager = FakeAcpSessionManager();
+        addTearDown(manager.dispose);
+        final composer = AcpComposerController(
+          manager: manager,
+          sessionKey: fakeAcpKey(),
+          initialSession: fakeAcpSession(
+            capabilities: const AcpAgentCapabilities(
+              prompt: AcpPromptCapabilities(embeddedContext: true),
+            ),
+          ),
+          uploaderBuilder: () => fail('No upload without a destination'),
+        );
+        addTearDown(composer.dispose);
+        final file = IncomingShare.decode({
+          'name': 'large.txt',
+          'bytes': Uint8List(kAcpAttachmentMaxEmbeddedBytes + 1),
+        }).attachment!;
+        expect(composer.sharedDraftProblem(file), contains('SFTP'));
+        expect(composer.appendShare('', file), isFalse);
+        expect(composer.attachments, isEmpty);
+        expect(manager.sentPrompts, isEmpty);
+      },
+    );
+
     test('encoded prompt budget keeps the second shared image pending', () {
       final manager = FakeAcpSessionManager();
       addTearDown(manager.dispose);

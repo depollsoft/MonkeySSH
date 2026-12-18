@@ -610,6 +610,48 @@ void registerWidgetAcpSignInTerminalTests() {
     );
 
     testWidgets(
+      'revoked share stops delayed sign-in snippet input while still mounted',
+      (tester) async {
+        var revoked = false;
+        final process = _FakeSignInProcess();
+        const snippet = KeyboardToolbarSnippet(
+          id: 1,
+          name: 'Login',
+          command: 'first{delay:500}second{key:enter}',
+        );
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: ThemeData(platform: TargetPlatform.iOS),
+            home: AcpSignInTerminalScreen(
+              launch: _launch,
+              snippets: const [snippet],
+              snippetKeyTokensReady: true,
+              cancelled: () => revoked,
+              start: ({required columns, required rows}) async => process,
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+        final toolbar = tester.widget<KeyboardToolbar>(
+          find.byType(KeyboardToolbar),
+        );
+        unawaited(
+          Future<void>.sync(() => toolbar.onSnippetPasteRequested!(snippet)),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+        String writes() =>
+            utf8.decode(process.written.expand((chunk) => chunk).toList());
+        expect(writes(), 'first');
+        revoked = true;
+        await tester.pump(const Duration(seconds: 1));
+        expect(writes(), 'first');
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+
+    testWidgets(
       'expands snippet variables and executes key-sequence tokens from keyboard toolbar',
       (tester) async {
         final process = _FakeSignInProcess();

@@ -797,7 +797,9 @@ class AcpComposerController extends ChangeNotifier {
         if (frameBytes > acpPromptQueueMaxBytes) return tooLarge;
       } on AcpAttachmentException catch (error) {
         if (error.failure == AcpAttachmentFailure.inlineSizeLimit) {
-          return tooLarge;
+          return candidate == file
+              ? 'This file is too large for this draft. Choose SFTP to upload it.'
+              : tooLarge;
         }
         if (candidate != file) {
           return 'Check the existing attachments before adding this share.';

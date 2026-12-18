@@ -501,6 +501,8 @@ class MonkeyMuxInstallerService {
               isWindows: isWindows,
               priority: priority,
             );
+      bool Function()? approved;
+      bool revoked() => approved?.call() == false;
       if (reused) {
         DiagnosticsLogService.instance.info(
           'monkeymux.install',
@@ -508,8 +510,6 @@ class MonkeyMuxInstallerService {
           fields: {'connectionId': session.connectionId, 'platform': platform},
         );
       } else {
-        bool Function()? approved;
-        bool revoked() => approved?.call() == false;
         void checkApproval() {
           if (revoked()) {
             throw const MonkeyMuxInstallDeclinedException();
@@ -745,6 +745,7 @@ class MonkeyMuxInstallerService {
           );
       await _ensureDirectCommandLauncherBestEffort(
         session,
+        cancelled: approved == null ? null : revoked,
         homeDirectory: homeDirectory,
         executablePath: executablePath,
         installation: installation,
@@ -814,6 +815,7 @@ class MonkeyMuxInstallerService {
     required String executablePath,
     required MonkeyMuxInstallation installation,
     required SshExecPriority priority,
+    required bool Function()? cancelled,
   }) async {
     try {
       final cleanup = await _ensureDirectCommandLauncher(
@@ -822,11 +824,12 @@ class MonkeyMuxInstallerService {
         executablePath: executablePath,
         installation: installation,
         priority: priority,
+        cancelled: cancelled,
       );
       if (cleanup != null) {
         // Run once per verified install/reuse, outside the critical attach path.
         // The queue reserves a slot for user actions even during a slow scan.
-        unawaited(_cleanupBuilds(session, cleanup));
+        unawaited(_cleanupBuilds(session, cleanup, cancelled));
       }
     } on Object catch (error) {
       DiagnosticsLogService.instance.warning(
@@ -841,12 +844,17 @@ class MonkeyMuxInstallerService {
     }
   }
 
-  Future<void> _cleanupBuilds(SshSession session, String command) async {
+  Future<void> _cleanupBuilds(
+    SshSession session,
+    String command,
+    bool Function()? cancelled,
+  ) async {
     try {
       final output = await _runRawRemoteCommand(
         session,
         command,
         priority: SshExecPriority.low,
+        cancelled: cancelled,
       );
       final cleanup = RegExp(r'MONKEYMUX_CLEANUP:(\d+):(\d+)')
           .firstMatch(output);
@@ -880,6 +888,7 @@ class MonkeyMuxInstallerService {
     required String executablePath,
     required MonkeyMuxInstallation installation,
     required SshExecPriority priority,
+    required bool Function()? cancelled,
   }) async {
     final platform = installation.platform;
     final version = installation.version;
@@ -914,7 +923,7 @@ class MonkeyMuxInstallerService {
         '    try {',
         r'      $Lines | Set-Content -LiteralPath $temp -Encoding Ascii',
         r'      if (Test-Path -LiteralPath $Destination) {',
-        r'        [System.IO.File]::Replace($temp, $Destination, $null)',
+        r'        [System.IO.File]::Replace($temp, $Destination, [NullString]::Value)',
         '      } else {',
         r'        [System.IO.File]::Move($temp, $Destination)',
         '      }',
@@ -949,6 +958,7 @@ class MonkeyMuxInstallerService {
         session,
         buildCompactWindowsPowerShellCommand(script),
         priority: priority,
+        cancelled: cancelled,
       );
       if (!output.contains('MONKEYMUX_LAUNCHER_MANAGED') &&
           !output.contains('MONKEYMUX_LAUNCHER_PRESERVED')) {
@@ -975,6 +985,7 @@ class MonkeyMuxInstallerService {
         session,
         '${shellEscapePosixArg(installation.executablePath)} mac-launcher',
         priority: priority,
+        cancelled: cancelled,
       );
     } else {
       final managedPrefix = joinRemotePath(
@@ -997,6 +1008,7 @@ class MonkeyMuxInstallerService {
         '${shellEscapePosixArg(launcherSftpPath)} ;; '
         'esac; fi',
         priority: priority,
+        cancelled: cancelled,
       );
     }
     DiagnosticsLogService.instance.info(

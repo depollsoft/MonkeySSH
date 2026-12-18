@@ -220,6 +220,7 @@ void main() {
         );
         var valid = true;
         final published = <String>[];
+        final maintenance = <String>[];
         when(() => h.client.execute(any(), pty: any(named: 'pty')))
             .thenAnswer((call) async {
               final cmd = call.positionalArguments.single as String;
@@ -243,9 +244,14 @@ void main() {
         ).thenAnswer((call) async {
           final cancelled = call.namedArguments[#cancelled] as bool Function();
           expect(cancelled(), isFalse);
-          published.add(
-            decodeEncodedPowerShell(call.positionalArguments.single as String),
+          final script = decodeEncodedPowerShell(
+            call.positionalArguments.single as String,
           );
+          if (!script.contains('MONKEYMUX_PUBLISHED')) {
+            maintenance.add(script);
+            return _execSession('MONKEYMUX_LAUNCHER_MANAGED');
+          }
+          published.add(script);
           return _execSession('MONKEYMUX_PUBLISHED\r\n');
         });
         final install = h.installer.ensureInstalled(
@@ -268,6 +274,10 @@ void main() {
           expect(published.single, contains('[NullString]::Value'));
           expect(published.single, contains('[System.IO.File]::Move'));
           expect(published.single, isNot(contains('Remove-Item')));
+          await pumpEventQueue();
+          expect(maintenance, hasLength(2));
+          expect(maintenance.first, contains('MONKEYMUX_LAUNCHER_MANAGED'));
+          expect(maintenance.last, contains('MONKEYMUX_CLEANUP'));
         }
         verifyNever(() => h.sftp.remove(any(that: endsWith('monkeymux.exe'))));
         verifyNever(() => h.sftp.rename(any(), any()));
@@ -296,6 +306,52 @@ void main() {
     skip: !Platform.isWindows,
     tags: ['windows-ci'],
   );
+
+  test('revoking after Windows helper publish skips launcher changes and preserves the binary', () async {
+    final h = _InstallHarness(
+      windows: true,
+      remote: _FakeRemoteFileService(homeDirectory: '/C:/Users/proof'),
+    );
+    var valid = true;
+    final commands = <String>[];
+    when(() => h.client.execute(any(), pty: any(named: 'pty')))
+        .thenAnswer((call) async {
+          final command = call.positionalArguments.single as String;
+          commands.add(command);
+          return _execSession(
+            _windowsOutputForCommand(
+              command,
+              expectedSha: h.digest,
+              remoteFileService: h.remote,
+            ),
+          );
+        });
+    when(
+      () => h.client.execute(
+        any(),
+        pty: any(named: 'pty'),
+        cancelled: any(named: 'cancelled', that: isNotNull),
+      ),
+    ).thenAnswer((call) async {
+      commands.add(call.positionalArguments.single as String);
+      valid = false;
+      return _execSession('MONKEYMUX_PUBLISHED');
+    });
+    final installed = await h.installer.ensureInstalled(
+      h.session,
+      confirmInstall: (request) async {
+        request.bindApproval!(() => valid);
+        return true;
+      },
+    );
+    await pumpEventQueue();
+    expect(installed.installedDuringCall, isTrue);
+    expect(
+      commands.where((cmd) => cmd.startsWith('powershell ')),
+      hasLength(1),
+    );
+    verifyNever(() => h.sftp.remove(any()));
+  });
 
   for (final shareOwns in [true, false]) {
     test(

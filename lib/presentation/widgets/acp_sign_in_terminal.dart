@@ -442,6 +442,8 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
   String? _link;
   var _linkScanCarry = '';
   var _closed = false;
+
+  bool get _inactive => _closed || widget.cancelled?.call() == true;
   int _lastObservedTerminalBufferRevision = -1;
   bool _isUsingAltBuffer = false;
   bool _terminalReportsMouseWheel = false;
@@ -660,7 +662,7 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
   }
 
   Future<void> _run() async {
-    if (_closed) return;
+    if (_inactive) return;
     final attempt = ++_attempt;
     _stopProcess();
     final previousBrowserSession = _browserSession;
@@ -681,7 +683,7 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
     if (previousBrowserSession != null) {
       await previousBrowserSession.close(drain: Duration.zero);
     }
-    if (_closed || attempt != _attempt) return;
+    if (_inactive || attempt != _attempt) return;
     final AcpSignInProcess process;
     try {
       process = await widget.start(
@@ -698,7 +700,7 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
       setState(() => _phase = _SignInPhase.unavailable);
       return;
     }
-    if (_closed || attempt != _attempt || widget.cancelled?.call() == true) {
+    if (_inactive || attempt != _attempt) {
       process.close();
       return;
     }
@@ -713,7 +715,7 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
     setState(() => _phase = _SignInPhase.running);
     DiagnosticsLogService.instance.info('acp.auth', 'terminal_started');
     final status = await process.exitStatus;
-    if (_closed || attempt != _attempt || !mounted) return;
+    if (_inactive || attempt != _attempt || !mounted) return;
     _flushOutputBuffers();
     DiagnosticsLogService.instance.info(
       'acp.auth',
@@ -735,7 +737,7 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
   }
 
   void _flushOutputBuffers() {
-    if (_closed) return;
+    if (_inactive) return;
     final trailing = _browserOscFilter.flush();
     if (trailing.isEmpty) return;
     _terminal.write(trailing);
@@ -743,7 +745,7 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
   }
 
   void _onDecodedOutput(String text) {
-    if (_closed) return;
+    if (_inactive) return;
     final visible = _browserOscFilter.process(
       text,
       onUrl: _onInterceptedBrowserUrl,
@@ -754,7 +756,7 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
   }
 
   void _onInterceptedBrowserUrl(Uri uri) {
-    if (_closed || widget.cancelled?.call() == true) return;
+    if (_inactive) return;
     final urlText = uri.toString();
     if (urlText != _link && mounted) {
       setState(() => _link = urlText);
@@ -764,7 +766,7 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
   }
 
   void _openBrowserUri(Uri uri) {
-    if (_closed || widget.cancelled?.call() == true) return;
+    if (_inactive) return;
     var browserSession = _browserSession;
     if (browserSession == null || browserSession.isClosed) {
       browserSession = widget.createBrowserSession?.call();
@@ -801,6 +803,7 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
   }
 
   void _sendText(String text) {
+    if (_inactive) return;
     _clearDetectedSensitiveKeyboardPromptAfterInput(text);
     _process?.write(utf8.encode(text));
   }
@@ -820,16 +823,26 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
   }
 
   Future<void> _paste() async {
+    if (_inactive) return;
+    final process = _process;
     final data = await Clipboard.getData(Clipboard.kTextPlain);
     final text = data?.text;
-    if (text == null || text.isEmpty || !mounted) return;
+    if (text == null ||
+        text.isEmpty ||
+        !mounted ||
+        _inactive ||
+        !identical(_process, process)) {
+      return;
+    }
     _terminal.paste(text);
     _handleTerminalUserInput();
     _terminalTextInputController.clearImeBuffer();
   }
 
   Future<void> _pasteSnippet(KeyboardToolbarSnippet selectedSnippet) async {
-    if (_phase != _SignInPhase.running || selectedSnippet.command.isEmpty) {
+    if (_inactive ||
+        _phase != _SignInPhase.running ||
+        selectedSnippet.command.isEmpty) {
       return;
     }
     final parsedSequence = _snippetKeyTokensReady
@@ -850,7 +863,7 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
       snippetName: selectedSnippet.name,
       command: selectedSnippet.command,
     );
-    if (!mounted || _closed) {
+    if (!mounted || _inactive) {
       return;
     }
     if (substitution == null || substitution.hadVariableSubstitution) {
@@ -876,7 +889,7 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
         sequence,
         canContinue: () =>
             mounted &&
-            !_closed &&
+            !_inactive &&
             _phase == _SignInPhase.running &&
             identical(_process, process) &&
             run == _snippetSequenceRun &&
@@ -884,7 +897,7 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
       );
       if (outcome == SnippetSendOutcome.stopped &&
           mounted &&
-          !_closed &&
+          !_inactive &&
           run == _snippetSequenceRun) {
         ScaffoldMessenger.maybeOf(context)?.showSnackBar(
           SnackBar(
