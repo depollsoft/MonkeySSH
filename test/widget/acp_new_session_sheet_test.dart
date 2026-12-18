@@ -32,6 +32,7 @@ import 'package:monkeyssh/domain/services/agent_worktree_launcher.dart';
 import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_acp_bridge_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
+import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
 import 'package:monkeyssh/presentation/widgets/acp_new_session_sheet.dart';
@@ -40,6 +41,7 @@ import '../helpers/mocks.dart';
 import '../helpers/test_fixtures.dart';
 import '../support/fake_acp_session_manager.dart';
 import '../support/fake_agent_worktree.dart';
+import '../support/memory_settings_service.dart';
 
 class _FakeActiveSessions extends ActiveSessionsNotifier {
   _FakeActiveSessions({
@@ -179,6 +181,7 @@ Future<AcpSessionKey? Function()> _pumpAndLaunch(
   bool lockHost = false,
   bool lockProvider = false,
   bool startSession = true,
+  List<String> hiddenTools = const [],
   bool startInYoloMode = false,
   SshConnectionResult connectionResult = const SshConnectionResult(
     success: true,
@@ -212,6 +215,11 @@ Future<AcpSessionKey? Function()> _pumpAndLaunch(
     ProviderScope(
       overrides: [
         acpSessionManagerProvider.overrideWithValue(manager),
+        settingsServiceProvider.overrideWithValue(
+          MemorySettingsService({
+            SettingKeys.hiddenAgentTools: jsonEncode({'1': hiddenTools}),
+          }),
+        ),
         activeSessionsProvider.overrideWith(
           () => _FakeActiveSessions(result: connectionResult),
         ),
@@ -755,6 +763,7 @@ void main() {
         ProviderScope(
           overrides: [
             acpSessionManagerProvider.overrideWithValue(manager),
+            settingsServiceProvider.overrideWithValue(MemorySettingsService()),
             activeSessionsProvider.overrideWith(_FakeActiveSessions.new),
             sshServiceProvider.overrideWithValue(ssh),
             agentLaunchPresetServiceProvider.overrideWithValue(presetService),
@@ -1566,6 +1575,48 @@ void main() {
       expect(find.text('/home/docs'), findsNothing);
     });
   });
+
+  testWidgets(
+    'hidden providers cannot be selected by a preset or recent chat',
+    (tester) async {
+      final now = DateTime(2026);
+      final manager = FakeAcpSessionManager(
+        recents: [
+          AcpRecentSessionRef(
+            hostId: 1,
+            providerId: AcpBuiltinProviderIds.copilotCli,
+            bridgeId: 'bridge-1',
+            acpSessionId: 'session-1',
+            cwd: '/repo',
+            createdAt: now,
+            lastActivityAt: now,
+          ),
+        ],
+      );
+      await _pumpAndLaunch(
+        tester,
+        manager,
+        startSession: false,
+        preset: const AgentLaunchPreset(tool: AgentLaunchTool.codex),
+        hiddenTools: ['codex', 'copilotCli'],
+      );
+      expect(
+        find.byKey(
+          const ValueKey('provider-${AcpBuiltinProviderIds.copilotCli}'),
+        ),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('provider-${AcpBuiltinProviderIds.codex}')),
+        findsNothing,
+      );
+      expect(find.text('Resume a recent session'), findsNothing);
+      expect(
+        find.widgetWithText(FilledButton, 'Start session'),
+        findsOneWidget,
+      );
+    },
+  );
 
   group('deprecated Cursor Agent provider', () {
     testWidgets(

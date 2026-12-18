@@ -604,6 +604,23 @@ void main() {
         );
       });
 
+      test(
+        'Continue never migrates a session to or from another device',
+        () async {
+          final local = SettingsService(db);
+          await local.setString(SettingKeys.lastSession, 'local');
+          final data = await transferService.createMigrationData();
+          final settings = data['settings']! as Map;
+          expect(settings.containsKey(SettingKeys.lastSession), isFalse);
+          settings[SettingKeys.lastSession] = 'foreign';
+          await transferService.importMigrationData(
+            data: data,
+            mode: MigrationImportMode.merge,
+          );
+          expect(await local.getString(SettingKeys.lastSession), 'local');
+        },
+      );
+
       test('SOCKS browser store ids stay on this device', () async {
         const storeId = '00000000-0000-4000-8000-000000000001';
         await SettingsService(db)
@@ -622,6 +639,23 @@ void main() {
         expect(
           await SettingsService(db).getJson(SettingKeys.socksBrowserStores),
           {'1': storeId},
+        );
+      });
+
+      test('push registration refusals stay on this device', () async {
+        final local = SettingsService(db);
+        await local.setString(SettingKeys.pushAwaitingHosts, '[1]');
+        final data = await transferService.createMigrationData();
+        final settings = data['settings']! as Map;
+        expect(settings.containsKey(SettingKeys.pushAwaitingHosts), isFalse);
+        settings[SettingKeys.pushAwaitingHosts] = '[2]';
+        await transferService.importMigrationData(
+          data: data,
+          mode: MigrationImportMode.merge,
+        );
+        expect(
+          await SettingsService(db).getString(SettingKeys.pushAwaitingHosts),
+          '[1]',
         );
       });
 
@@ -2073,6 +2107,9 @@ void main() {
           sourceHostId,
           const HostCliLaunchPreferences(startInYoloMode: true),
         );
+        await sourceSettingsService.setJson(SettingKeys.hiddenAgentTools, {
+          '$sourceHostId': ['pi'],
+        });
         final migrationData = await transferService.createMigrationData();
 
         final importedDb = AppDatabase.forTesting(NativeDatabase.memory());
@@ -2139,6 +2176,12 @@ void main() {
         expect(importedPreset?.additionalArguments, '--model gpt-5.4');
         expect(localPreferences.startInYoloMode, isTrue);
         expect(importedPreferences.startInYoloMode, isTrue);
+        expect(
+          await importedSettingsService.getJson(SettingKeys.hiddenAgentTools),
+          {
+            '${importedHost.id}': ['pi'],
+          },
+        );
       },
     );
 
@@ -2154,7 +2197,14 @@ void main() {
           ),
         );
         await sourceStore.markDone(sourceHostId, {HostSetupStep.monkeyMux});
+        await sourceStore.dismiss(sourceHostId);
+        await SettingsService(db)
+            .setBool(SettingKeys.agentAlertOfferDismissed, value: true);
         final migrationData = await transferService.createMigrationData();
+        expect(
+          migrationData['settings'] as Map,
+          isNot(contains(SettingKeys.agentAlertOfferDismissed)),
+        );
 
         final importedDb = AppDatabase.forTesting(NativeDatabase.memory());
         addTearDown(importedDb.close);
@@ -2193,6 +2243,8 @@ void main() {
         expect(importedHost.id, isNot(localHostId));
         expect(states[localHostId]?.done, {HostSetupStep.agents});
         expect(states[importedHost.id]?.done, {HostSetupStep.monkeyMux});
+        expect(states[importedHost.id]?.dismissed, isTrue);
+        expect(states[localHostId]?.dismissed, isFalse);
         expect(states.keys, {localHostId, importedHost.id});
       },
     );

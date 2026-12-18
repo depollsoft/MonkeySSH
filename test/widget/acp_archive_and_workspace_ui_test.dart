@@ -17,6 +17,7 @@ import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/agent_launch_preset_service.dart';
 import 'package:monkeyssh/domain/services/agent_session_discovery_service.dart';
 import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
+import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/models/acp_resumable_sessions.dart';
 import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
@@ -28,6 +29,7 @@ import '../helpers/mocks.dart';
 import '../helpers/test_fixtures.dart';
 import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
+import '../support/memory_settings_service.dart';
 
 void main() {
   group('loadResumableAcpSessions archive filter', () {
@@ -864,6 +866,9 @@ void main() {
                 ]),
               ),
               acpSessionManagerProvider.overrideWithValue(manager),
+              settingsServiceProvider.overrideWithValue(
+                MemorySettingsService(),
+              ),
               sshServiceProvider.overrideWithValue(ssh),
               activeSessionsProvider.overrideWith(_FakeActiveSessions.new),
               hostCliLaunchPreferencesServiceProvider.overrideWithValue(
@@ -1025,6 +1030,9 @@ void main() {
                 ]),
               ),
               acpSessionManagerProvider.overrideWithValue(manager),
+              settingsServiceProvider.overrideWithValue(
+                MemorySettingsService(),
+              ),
               sshServiceProvider.overrideWithValue(ssh),
               activeSessionsProvider.overrideWith(_FakeActiveSessions.new),
               hostCliLaunchPreferencesServiceProvider.overrideWithValue(
@@ -1124,6 +1132,9 @@ void main() {
                   ]),
                 ),
                 acpSessionManagerProvider.overrideWithValue(manager),
+                settingsServiceProvider.overrideWithValue(
+                  MemorySettingsService(),
+                ),
                 sshServiceProvider.overrideWithValue(ssh),
                 activeSessionsProvider.overrideWith(_FakeActiveSessions.new),
                 hostCliLaunchPreferencesServiceProvider.overrideWithValue(

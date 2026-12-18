@@ -4286,10 +4286,12 @@ class SshSession {
     this.terminalThemeLightId,
     this.terminalThemeDarkId,
     this.terminalFontSize,
-    this.clipboardSharingEnabled = false,
-    this.localClipboardReadEnabled = false,
+    bool clipboardSharingEnabled = false,
+    bool localClipboardReadEnabled = false,
     String? monkeyMuxClientId,
-  }) : monkeyMuxClientId =
+  }) : _clipboardSharingEnabled = clipboardSharingEnabled,
+       _localClipboardReadEnabled = localClipboardReadEnabled,
+       monkeyMuxClientId =
            monkeyMuxClientId ?? _createMonkeyMuxClientId(connectionId),
        createdAt = DateTime.now();
 
@@ -4371,6 +4373,10 @@ class SshSession {
   /// Session-specific terminal font size override.
   double? terminalFontSize;
 
+  /// The user chose the terminal or left a chat on this live connection.
+  /// A null chat key alone also describes an initial, undecided viewport.
+  bool hasExplicitTerminalSelection = false;
+
   /// Native ACP session currently focused instead of the terminal viewport.
   AcpSessionKey? activeNativeAcpSessionKey;
 
@@ -4390,14 +4396,13 @@ class SshSession {
   RemoteMuxBackend? get remoteMuxBackend => _remoteMuxBackend;
   set remoteMuxBackend(RemoteMuxBackend? value) {
     if (_remoteMuxBackend == value) return;
-    final hadProgramStatus = programStatus != null || programStatusReporter;
     _remoteMuxBackend = value;
     _programStatusRecords.clear();
     _plainProgramStatus = null;
     _muxProgramStatus = null;
     _muxProgramStatusReporter = false;
     _runtime._syncKittyGraphicsAvailability();
-    if (hadProgramStatus) _notifyMetadataChanged();
+    _notifyMetadataChanged();
   }
 
   RemoteMuxBackend? _remoteMuxBackend;
@@ -4413,7 +4418,14 @@ class SshSession {
       remoteMuxBackend == RemoteMuxBackend.monkeyMux;
 
   /// The terminal multiplexer session name currently attached in this session.
-  String? remoteMuxSessionName;
+  String? get remoteMuxSessionName => _remoteMuxSessionName;
+  set remoteMuxSessionName(String? value) {
+    if (value == _remoteMuxSessionName) return;
+    _remoteMuxSessionName = value;
+    _notifyMetadataChanged();
+  }
+
+  String? _remoteMuxSessionName;
 
   /// Multiplexer session that owned the foreground window the last time the
   /// terminal UI published its window list.
@@ -4452,11 +4464,35 @@ class SshSession {
   /// learns it.
   bool terminalViewHidden = false;
 
+  /// Blocks OSC 52, kitty clipboard and polling while a terminal target is
+  /// unverified, even if a settings update reaches this session meanwhile.
+  bool get clipboardAccessSuspended => _clipboardAccessSuspended;
+  bool _clipboardAccessSuspended = false;
+  int _clipboardGeneration = 0;
+
+  set clipboardAccessSuspended(bool suspended) {
+    _clipboardAccessSuspended = suspended;
+    if (suspended) {
+      // A read or paste grant from the previous window cannot follow a switch.
+      _clipboardGeneration++;
+      kittyClipboard.abandonChannel();
+    }
+  }
+
+  bool _clipboardSharingEnabled;
+  bool _localClipboardReadEnabled;
+
   /// Whether OSC 52 clipboard sharing is enabled for this session.
-  bool clipboardSharingEnabled;
+  bool get clipboardSharingEnabled =>
+      !clipboardAccessSuspended && _clipboardSharingEnabled;
+  set clipboardSharingEnabled(bool enabled) =>
+      _clipboardSharingEnabled = enabled;
 
   /// Whether the remote side may read the local clipboard.
-  bool localClipboardReadEnabled;
+  bool get localClipboardReadEnabled =>
+      !clipboardAccessSuspended && _localClipboardReadEnabled;
+  set localClipboardReadEnabled(bool enabled) =>
+      _localClipboardReadEnabled = enabled;
 
   /// When the session was created.
   final DateTime createdAt;
@@ -4619,6 +4655,9 @@ class SshSession {
   @visibleForTesting
   void debugFlushPendingTerminalOutput() =>
       _runtime.debugFlushPendingTerminalOutput();
+
+  /// Whether a native view has paused the parser that answers terminal queries.
+  bool get terminalParsingPaused => _runtime._terminalParsingPaused;
 
   /// Pauses hidden terminal parsing while a native ACP viewport is active, or
   /// resumes it. Output that arrives while paused is dropped; resuming returns
@@ -5002,6 +5041,16 @@ class SshSession {
     returnToLoginShell: returnToLoginShell,
   );
 
+  /// The current live channel and an opaque identity unique to that channel.
+  /// Reading it never waits for or creates a replacement shell.
+  ({Object id, SSHSession channel})? get resumableShell =>
+      isClosing ? null : _runtime.resumableShell;
+
+  /// True when a transport failure, rather than a user action, removed this
+  /// connection. Persistent remote work may still be running.
+  bool get transportLost => _transportLost;
+  bool _transportLost = false;
+
   /// Shell stdout as a broadcast stream for screen re-attachment.
   Stream<String> get shellStdoutStream => _runtime.shellStdoutStream;
 
@@ -5351,7 +5400,7 @@ class SshSession {
     }
 
     if (code == kittyClipboardOscCode) {
-      kittyClipboard.handleOsc(args);
+      if (!clipboardAccessSuspended) kittyClipboard.handleOsc(args);
       return;
     }
 
@@ -5571,12 +5620,16 @@ class SshSession {
 
   void _handleOsc52(List<String> args) {
     if (!clipboardSharingEnabled) return;
+    final generation = _clipboardGeneration;
 
     unawaited(
       _clipboardSharingService
           .handleOsc52(args, allowLocalClipboardRead: localClipboardReadEnabled)
           .then((response) {
-            if (response != null) {
+            if (response != null &&
+                generation == _clipboardGeneration &&
+                clipboardSharingEnabled &&
+                localClipboardReadEnabled) {
               _runtime.writeToShell(response);
             }
           })
@@ -6608,6 +6661,7 @@ class SshSession {
   }
 
   String _posixAutomaticPortListenerCommand() =>
+      '$remoteSystemPathPrefix'
       'LC_ALL=C; export LC_ALL; '
       'if command -v ss >/dev/null 2>&1 && '
       'ss -H -ltnp 2>/dev/null; then :; '
@@ -8122,6 +8176,31 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
     }
   }
 
+  /// Reserves the host before the first async lookup and scopes cancellation
+  /// to the resume attempt. Do not start automatic forwarding until the
+  /// caller has verified and selected the destination.
+  Future<SshConnectionResult> connectForContinuation(
+    int hostId, {
+    required SshConnectionCancellationToken cancellationToken,
+    required bool useHostThemeOverrides,
+  }) async {
+    if (_connectionCancellationTokens.containsKey(hostId) ||
+        getConnectionsForHost(hostId).isNotEmpty) {
+      return const SshConnectionResult(success: false);
+    }
+    holdAutomaticForwardingUntilStarted(hostId);
+    try {
+      return await _connectHost(
+        hostId,
+        forceNew: false,
+        useHostThemeOverrides: useHostThemeOverrides,
+        cancellationToken: cancellationToken,
+      );
+    } finally {
+      _dropUnclaimedAutomaticForwardingHold(hostId);
+    }
+  }
+
   Future<SshConnectionResult> _connectHost(
     int hostId, {
     required SshConnectionCancellationToken cancellationToken,
@@ -8371,6 +8450,7 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
         fields: {'connectionId': connectionId, 'hostId': hostId},
       );
     }
+    if (message != null) session?._transportLost = true;
     _detachConnection(
       connectionId,
       session,
@@ -9690,6 +9770,7 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
       return;
     }
     final focusChanged = session.activeNativeAcpSessionKey != key;
+    if (key != null) session.hasExplicitTerminalSelection = false;
     session
       ..activeNativeAcpSessionKey = key
       ..activeNativeAcpDisplayTitle = displayTitle;

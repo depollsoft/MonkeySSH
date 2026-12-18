@@ -10,6 +10,7 @@ import '../models/host_agent_features.dart';
 import 'acp_executable_probe.dart';
 import 'acp_handoff_service.dart';
 import 'acp_session_manager.dart';
+import 'hidden_agent_tools.dart';
 import 'host_agent_features_service.dart';
 import 'monkeymux_acp_bridge_service.dart';
 import 'monkeymux_service.dart';
@@ -165,12 +166,26 @@ final acpHandoffServiceProvider = Provider<AcpHandoffService>((ref) {
   final monkeyMux = ref.watch(monkeyMuxServiceProvider);
   final readHostFeatures = ref.watch(hostAgentFeaturesReaderProvider);
   var latestByHost = ref.read(allHostAgentFeaturesProvider).asData?.value;
-  final service = AcpHandoffService(
+  final observedHosts = <int>{};
+  late final AcpHandoffService service;
+  service = AcpHandoffService(
     manager: ref.watch(acpSessionManagerProvider),
     agents: RemoteAcpHandoffAgents(
       sessionFor: (hostId) => sshService.getSessionsForHost(hostId).firstOrNull,
       monkeyMux: monkeyMux,
     ),
+    hiddenToolsForHost: (hostId) {
+      final visibility = hiddenAgentToolsProvider(hostId);
+      // The bridge keeps its own copy even when no chat screen is mounted.
+      if (observedHosts.add(hostId)) {
+        ref.listen(visibility, (previous, next) {
+          if (previous?.hasValue == true && next.asData != null) {
+            service.settingChanged(hostId: hostId);
+          }
+        });
+      }
+      return ref.read(visibility.future);
+    },
     isEnabledForHost: (hostId) {
       final cached = latestByHost;
       if (cached != null) {

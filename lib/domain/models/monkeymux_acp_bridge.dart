@@ -73,10 +73,13 @@ final class MonkeyMuxAcpBridgeMetadata {
     required this.nextSequence,
     this.providerId,
     this.sessionId,
+    this.openSessionIds = const {},
     this.sessionTitle,
     this.cwd,
     this.pendingPermissionCount,
     this.pendingInputCount,
+    this.permissionSessionRef,
+    this.inputSessionRef,
     this.activeSubagentCount = 0,
     this.inFlightSessionRefs,
     this.writer,
@@ -88,8 +91,23 @@ final class MonkeyMuxAcpBridgeMetadata {
   /// Stable ACP provider identifier, when supplied by a current helper.
   final String? providerId;
 
-  /// Remote ACP session identifier captured from setup traffic.
+  /// Most recent setup on the bridge. It can belong to a sibling fork.
   final String? sessionId;
+
+  /// Bounded additional session references reported by MonkeyMux. This list
+  /// is not exhaustive, especially when every client has disconnected.
+  final Set<String> openSessionIds;
+
+  /// Evidence for joining a running turn without asking the agent to load it.
+  bool reportsSession(String id) {
+    if (sessionId == id) return true;
+    final bytes = utf8.encode(id);
+    final digest = sha256.convert(bytes).toString();
+    return openSessionIds.contains(
+          bytes.length > 256 ? 'sha256:$digest' : id,
+        ) ||
+        (inFlightSessionRefs?.contains(digest) ?? false);
+  }
 
   /// Latest bounded ACP session title captured from session info or rename
   /// traffic, when reported by a current helper.
@@ -124,6 +142,17 @@ final class MonkeyMuxAcpBridgeMetadata {
   /// when the helper reports request kinds.
   final int? pendingInputCount;
 
+  /// Session references for the oldest permission and question. Each is the
+  /// SHA-256 of the owning session ID, when known to the helper.
+  final String? permissionSessionRef;
+
+  /// Owner of the oldest pending question.
+  final String? inputSessionRef;
+
+  /// Opaque reference used for decisions and in-flight turns on a bridge.
+  static String sessionRef(String id) =>
+      sha256.convert(utf8.encode(id)).toString();
+
   /// Number of in-flight client-to-provider requests.
   final int inFlightTurnCount;
 
@@ -138,7 +167,7 @@ final class MonkeyMuxAcpBridgeMetadata {
   bool hasTurnInFlightFor(String sessionId) {
     final refs = inFlightSessionRefs;
     if (refs == null) return inFlightTurnCount > 0;
-    return refs.contains(sha256.convert(utf8.encode(sessionId)).toString());
+    return refs.contains(sessionRef(sessionId));
   }
 
   /// Number of child sessions the agent last reported `running` or

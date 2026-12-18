@@ -222,6 +222,7 @@ class AppPermissionsPlugin :
                 }
                 enqueue(PermissionRequest(permission) { result.success(it) })
             }
+            "canOfferNotifications" -> result.success(canOfferNotifications())
             "openAppSettings" -> result.success(openAppSettings())
             else -> result.notImplemented()
         }
@@ -383,6 +384,19 @@ class AppPermissionsPlugin :
         if (preferences.contains(DENIED_BEFORE_KEY)) {
             preferences.edit().remove(DENIED_BEFORE_KEY).apply()
         }
+    }
+
+    /** Read only. A disabled switch before Android 13 is an explicit choice.
+     * On newer versions use the denial history shared with local alerts and
+     * the SSH service so a fresh install can still see the opt-in. */
+    private fun canOfferNotifications(): Boolean {
+        val activity = activityBinding?.activity ?: return false
+        if (NotificationManagerCompat.from(activity).areNotificationsEnabled()) return true
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false
+        val name = Manifest.permission.POST_NOTIFICATIONS
+        return !isGranted(activity, name) &&
+            !wasDeniedBefore(activity, name) &&
+            !ActivityCompat.shouldShowRequestPermissionRationale(activity, name)
     }
 
     private fun openAppSettings(): Boolean {

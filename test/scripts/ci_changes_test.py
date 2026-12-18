@@ -1055,6 +1055,64 @@ class WorkflowContractsTest(unittest.TestCase):
         node = next(s for s in windows if 'node --test' in s.get('run', ''))
         self.assertTrue(node['background'])
 
+    # Actions whose bundles at the locked commit never read GITHUB_EVENT_PATH.
+    # Before adding one, grep its bundle (the `main` file of its action.yml)
+    # for GITHUB_EVENT_PATH; anything bundling @actions/github reads it.
+    # subosito/flutter-action is a composite of shell steps and actions/cache@v5.
+    EVENT_FILE_SAFE_ACTIONS = {
+        'actions/cache/restore', 'actions/cache/save', 'actions/checkout',
+        'actions/setup-go', 'actions/setup-java', 'ruby/setup-ruby',
+        'subosito/flutter-action',
+    }
+
+    def test_event_file_readers_never_overlap_background_steps(self):
+        # The runner truncates and rewrites $GITHUB_EVENT_PATH at the start of
+        # every step, inner steps of composite actions included
+        # (actions/runner#4641). Anything bundling @actions/github parses that
+        # file as its module loads, about 250 ms into its step, and fails with
+        # "Unexpected end of JSON input" when another step starts at that
+        # moment. A background step overlaps the steps started after it, and a
+        # background composite starts its inner steps while the foreground
+        # runs. So background steps, and every foreground step while a
+        # background composite runs, may use only actions that never read the
+        # file. Run download-artifact, setup-gradle and the like in the
+        # foreground before such composites start, or after their wait.
+        composites = json.loads(subprocess.check_output(['ruby', '-ryaml', '-rjson', '-e',
+            'puts JSON.generate(ARGV.to_h { |f| [File.basename(File.dirname(f)), YAML.load_file(f)] })',
+            *map(str, (ROOT / '.github/actions').glob('*/action.yml'))], text=True))
+
+        def actions_run_by(step):
+            uses = step.get('uses')
+            if uses is None:
+                return set(), False
+            local = '$/.github/actions/'
+            if uses.startswith(local):
+                runs = composites[uses[len(local):]]['runs']
+                self.assertEqual(runs['using'], 'composite', uses)
+                inner = set()
+                for inner_step in runs['steps']:
+                    inner |= actions_run_by(inner_step)[0]
+                return inner, True
+            name = uses.split('@')[0]
+            return {name}, name == 'subosito/flutter-action'
+
+        checked = 0
+        for filename, workflow in self.workflows.items():
+            for job_name, job in workflow['jobs'].items():
+                running_composites = set()
+                for index, step in enumerate(job.get('steps', [])):
+                    waited = step.get('wait')
+                    if waited is not None:
+                        running_composites -= {waited} if isinstance(waited, str) else set(waited)
+                    actions, composite = actions_run_by(step)
+                    if step.get('background') or running_composites:
+                        checked += 1
+                        where = (filename, job_name, index, step.get('name') or step.get('uses'))
+                        self.assertEqual(actions - self.EVENT_FILE_SAFE_ACTIONS, set(), where)
+                    if step.get('background') and composite:
+                        running_composites.add(step['id'])
+        self.assertGreaterEqual(checked, 20)
+
     def test_payload_cache_can_only_be_saved_by_push_to_main_ci(self):
         for filename, workflow in self.workflows.items():
             for job in workflow['jobs'].values():

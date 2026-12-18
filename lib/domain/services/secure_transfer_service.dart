@@ -234,6 +234,7 @@ class SecureTransferService {
     SettingKeys.agentLaunchPresets,
     SettingKeys.agentWorktrees,
     SettingKeys.hostCliLaunchPreferences,
+    SettingKeys.hiddenAgentTools,
     SettingKeys.hostSetupChecklist,
     SettingKeys.sftpBrowserViews,
     SettingKeys.sftpBrowserFilters,
@@ -247,9 +248,12 @@ class SecureTransferService {
   /// exist on this device.
   static const _deviceLocalSettingsKeys = {
     monkeyMuxOfferPendingSettingKey,
+    SettingKeys.agentAlertOfferDismissed,
     SettingKeys.hostAgentForwarding,
     SettingKeys.socksBrowserStores,
     SettingKeys.agentRuntimeSnapshots,
+    SettingKeys.lastSession,
+    SettingKeys.pushAwaitingHosts,
   };
 
   /// Whether [key] is a setting that stays on this device: onboarding state

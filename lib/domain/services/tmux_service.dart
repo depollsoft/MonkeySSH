@@ -340,8 +340,8 @@ class TmuxService implements RemoteMultiplexerService {
   /// Detects which supported coding-agent CLIs are available on the
   /// remote host's `PATH`.
   ///
-  /// POSIX remotes resolve binaries via `command -v` inside an interactive
-  /// instance of the user's `$SHELL` (`zsh -ic` / `bash -ic` / …). This is
+  /// POSIX remotes use `command -v` with the interactive shell's PATH first,
+  /// then the usual install directories and the SSH command's PATH. This is
   /// necessary because many users add agent CLIs (Claude, npm-global bins, etc.)
   /// to `PATH` from their interactive rc file (`~/.zshrc`, `~/.bashrc`) rather
   /// than from a login profile, and SSH exec channels otherwise only see the
@@ -688,10 +688,24 @@ class TmuxService implements RemoteMultiplexerService {
     return parseTmuxPanePids(output);
   }
 
+  /// Queries the server after this call, without joining an older lookup or
+  /// returning cached windows on backoff. For verifying an exact selection.
+  Future<List<TmuxWindow>> freshWindows(
+    SshSession session,
+    String sessionName, {
+    String? extraFlags,
+  }) => _listWindows(
+    session,
+    sessionName,
+    extraFlags: extraFlags,
+    allowCachedFallback: false,
+  );
+
   Future<List<TmuxWindow>> _listWindows(
     SshSession session,
     String sessionName, {
     String? extraFlags,
+    bool allowCachedFallback = true,
   }) async {
     final state = _stateFor(session.connectionId);
     DiagnosticsLogService.instance.debug(
@@ -771,7 +785,8 @@ class TmuxService implements RemoteMultiplexerService {
       return windows;
     } on Object catch (error) {
       final cachedWindows = state.windowSnapshotCache[key];
-      if (cachedWindows != null &&
+      if (allowCachedFallback &&
+          cachedWindows != null &&
           cachedWindows.isNotEmpty &&
           shouldUseCachedTmuxWindowsAfterListFailure(error)) {
         DiagnosticsLogService.instance.warning(
@@ -2502,7 +2517,10 @@ class TmuxService implements RemoteMultiplexerService {
     final profilePrefix = needsProfile
         ? _profilePrefix(session.connectionId)
         : '';
-    return '$profilePrefix'
+    final tmuxPathSetup = needsProfile && utf8Command.startsWith('tmux ')
+        ? '${cachedPath == null ? remoteZshLoginPathPrefix : ''}$remoteSystemPathPrefix'
+        : '';
+    return '$profilePrefix$tmuxPathSetup'
         'export LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8; '
         '$prefixedCommand';
   }
@@ -2963,6 +2981,8 @@ class TmuxService implements RemoteMultiplexerService {
         'bash) { . ~/.bash_profile; . ~/.profile; } >/dev/null 2>&1;; '
         '*) { . ~/.profile; } >/dev/null 2>&1;; '
         'esac; '
+        '$remoteZshLoginPathPrefix'
+        '$remoteSystemPathPrefix'
         r'echo "$SHELL_NAME"; '
         'command -v tmux',
         priority: SshExecPriority.low,
@@ -3210,9 +3230,8 @@ const _profileFreeTmuxSubcommands = <String>{
 /// simple tmux read/control invocation that needs nothing beyond the cached
 /// binary and the explicit locale. Anything else keeps the profile because it
 /// may rely on the login PATH:
-///  - agent-tool detection runs `"$SHELL" -ic '... command -v <cli> ...'`; the
-///    interactive shell sources `~/.zshrc` but not `~/.zprofile`, where Homebrew
-///    typically puts the PATH the CLIs live on, so the outer profile is required;
+///  - agent detection needs login exports as well as the interactive shell
+///    (for example bash -ic reads .bashrc but skips .bash_profile);
 ///  - the foreground-client check and theme client-report use `$(...)` shell
 ///    substitution and external tools;
 ///  - window-spawning subcommands (new-window, run-shell, ...) want the login
@@ -4876,13 +4895,14 @@ AgentLaunchTool? agentToolForBinaryName(String binaryName) {
 /// - Loops one binary at a time so it works on POSIX-strict shells like
 ///   `dash`, where `command -v a b c` rejects the extra operands and
 ///   prints nothing.
-/// - Re-invokes the user's interactive `$SHELL` (`zsh -ic`, `bash -ic`,
+/// - Re-invokes the user's interactive `$SHELL` (`zsh -lic`, `bash -ic`,
 ///   …) so PATH additions made from `~/.zshrc` / `~/.bashrc` (where
 ///   tools like `claude` and other npm-global / asdf / mise / pyenv
 ///   installs are commonly added) are picked up. Login-only profile
 ///   sourcing — what SSH exec channels otherwise see — misses these.
-/// - Falls back to `/bin/sh` if `$SHELL` is unset, and tolerates the
-///   inner `command -v` exiting non-zero when a binary is missing.
+/// - Searches the standard agent and Homebrew locations from
+///   [remoteFallbackPathPrefix] even if shell startup skips them without a TTY.
+/// - Falls back to `/bin/sh` if `$SHELL` is unset, and tolerates missing tools.
 @visibleForTesting
 String buildAgentToolDetectionCommand({AgentLaunchTool? tool}) {
   final binaries =
@@ -4916,13 +4936,11 @@ String buildAgentToolDetectionCommand({AgentLaunchTool? tool}) {
       '$lookup'
       r'[ -n "$p" ] && printf "%s\n" "$p"; '
       'done';
-  // Single-quote the inner snippet for the outer shell, then escape any
-  // single quotes inside it. There are none today, but this keeps the
-  // builder safe if someone adds a binary name containing a quote.
-  final quotedInner = shellEscapePosixArg(inner);
-  return r'SH="${SHELL:-/bin/sh}"; "$SH" -ic '
-      '$quotedInner '
-      '2>/dev/null || true';
+  // The PATH probe runs separately so even an rc file that exits without
+  // a TTY cannot prevent lookup in the standard install directories.
+  return '$remoteInteractivePathPrefix'
+      '$remoteFallbackPathPrefix'
+      '/bin/sh -c ${shellEscapePosixArg(inner)} 2>/dev/null || true';
 }
 
 /// Builds the PowerShell script used by [TmuxService.detectInstalledAgentTools]

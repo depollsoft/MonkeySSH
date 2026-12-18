@@ -3,14 +3,18 @@
 import 'dart:async';
 
 import 'package:drift/drift.dart' show InvalidDataException, Value;
-import 'package:flutter/services.dart' show MissingPluginException;
+import 'package:flutter/services.dart'
+    show LogicalKeyboardKey, MissingPluginException;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
+import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/data/repositories/key_repository.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/models/agent_worktree.dart';
+import 'package:monkeyssh/domain/models/host_agent_features.dart';
+import 'package:monkeyssh/domain/models/host_notifications.dart';
 import 'package:monkeyssh/domain/models/monetization.dart';
 import 'package:monkeyssh/domain/models/port_proxy_name.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
@@ -26,6 +30,7 @@ import 'package:monkeyssh/domain/services/wifi_network_service.dart';
 import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
 import 'package:monkeyssh/presentation/screens/host_edit_screen.dart';
 import 'package:monkeyssh/presentation/widgets/agent_tool_icon.dart';
+import 'package:monkeyssh/presentation/widgets/host_agent_features_section.dart';
 
 import '../helpers/host_edit_fixture.dart';
 import '../helpers/tooltip_finder.dart';
@@ -951,16 +956,100 @@ void main() {
         await tester.pump();
         expect(tester.widget<SwitchListTile>(orchestrator).value, isFalse);
         expect(
+          find.descendant(
+            of: orchestrator,
+            matching: find.textContaining(
+              'create, read, prompt, and close windows',
+            ),
+          ),
+          findsOneWidget,
+        );
+        const scope =
+            'All workspaces on this remote account use the setting from the '
+            'last device or app installation to connect.';
+        expect(find.text(scope), findsOneWidget);
+        expect(
+          tester.getSemantics(orchestrator).getSemanticsData().label,
+          allOf(
+            startsWith('Workspace orchestrator'),
+            contains('create, read, prompt, and close windows'),
+            endsWith(scope),
+          ),
+        );
+        expect(
           find.byKey(const ValueKey('host-agents-monkeymux-note')),
           findsNothing,
         );
         await tester.tap(orchestrator);
         await tester.pump();
+        expect(tester.widget<SwitchListTile>(orchestrator).value, isTrue);
+        expect(find.text(scope), findsOneWidget);
 
         await _tapBottomSave(tester);
         final inserted = harness.hostRepository.insertedHost!;
         expect(inserted.agentHandoff.value, isTrue);
         expect(inserted.agentOrchestrator.value, isTrue);
+      },
+    );
+
+    testWidgets(
+      'narrow agents group keeps the scope and keyboard order at large text',
+      (tester) async {
+        tester.view
+          ..physicalSize = const Size(320, 740)
+          ..devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+        tester.platformDispatcher.textScaleFactorTestValue = 1.6;
+        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+        var features = const HostAgentFeatures();
+        var useMonkeyMux = false;
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: FluttyTheme.dark,
+            home: Scaffold(
+              body: SingleChildScrollView(
+                padding: const EdgeInsets.all(16),
+                child: StatefulBuilder(
+                  builder: (context, setState) => HostAgentFeaturesSection(
+                    sessionKind: HostSessionKind.shell,
+                    features: features,
+                    onChanged: (next) => setState(() => features = next),
+                    onUseMonkeyMux: () => useMonkeyMux = true,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        final orchestrator = find.byKey(
+          const ValueKey('host-agent-orchestrator'),
+        );
+        final scope = find.textContaining(
+          'All workspaces on this remote account',
+        );
+        for (final (tile, label) in [
+          (find.byKey(const ValueKey('host-agent-handoff')), 'Agent handoff'),
+          (orchestrator, 'Workspace orchestrator'),
+        ]) {
+          expect(tester.getSize(tile).height, greaterThanOrEqualTo(48));
+          await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+          await tester.pumpAndSettle();
+          expect(Focus.of(tester.element(find.text(label))).hasFocus, isTrue);
+        }
+        await tester.sendKeyEvent(LogicalKeyboardKey.space);
+        await tester.pumpAndSettle();
+        expect(features.agentOrchestrator, isTrue);
+        expect(features.agentHandoff, isFalse);
+        expect(scope, findsOneWidget);
+        expect(
+          tester.getSemantics(orchestrator).getSemanticsData().label,
+          endsWith(tester.widget<Text>(scope).data!),
+        );
+        await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        await tester.pumpAndSettle();
+        expect(useMonkeyMux, isTrue);
+        expect(tester.takeException(), isNull);
       },
     );
 

@@ -45,6 +45,7 @@ import '../../domain/services/agent_launch_preset_service.dart';
 import '../../domain/services/agent_worktree_launcher.dart';
 import '../../domain/services/agent_worktree_service.dart';
 import '../../domain/services/diagnostics_log_service.dart';
+import '../../domain/services/hidden_agent_tools.dart';
 import '../../domain/services/host_cli_launch_preferences_service.dart';
 import '../../domain/services/monkeymux_acp_bridge_service.dart';
 import '../../domain/services/monkeymux_installer_service.dart';
@@ -603,6 +604,15 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
     );
   }
 
+  List<AcpProvider> _visibleProviders(
+    List<AcpProvider> providers,
+    Set<AgentLaunchTool> hidden,
+  ) => [
+    for (final provider in providers)
+      if (!hidden.contains(agentLaunchToolForBuiltinAcpProviderId(provider.id)))
+        provider,
+  ];
+
   void _scheduleDefaults(List<Host> hosts, List<AcpProvider> providers) {
     if (_defaultsScheduled) {
       return;
@@ -645,17 +655,28 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
       presets = const {};
       activeHostIds = const {};
     }
-    final defaults = resolveAcpSessionLaunchDefaults(
-      hosts: hosts,
-      providers: providers,
-      recents: recents,
-      activeHostIds: activeHostIds,
-      presets: presets,
-      lastSelected: lastSelected,
-      initialHostId: widget.initialHostId,
-      initialProviderId: widget.initialProviderId,
-      initialWorkingDirectory: widget.initialWorkingDirectory,
-    );
+    AcpSessionLaunchDefaults resolve(List<AcpProvider> available) =>
+        resolveAcpSessionLaunchDefaults(
+          hosts: hosts,
+          providers: available,
+          recents: recents,
+          activeHostIds: activeHostIds,
+          presets: presets,
+          lastSelected: lastSelected,
+          initialHostId: widget.initialHostId,
+          initialProviderId: widget.initialProviderId,
+          initialWorkingDirectory: widget.initialWorkingDirectory,
+        );
+    // Host selection can itself depend on the last chat or a saved preset.
+    // Once known, resolve provider preferences only among its visible tools.
+    var defaults = resolve(providers);
+    if (!mounted) return;
+    if (defaults.hostId case final hostId?) {
+      final hidden = await ref.read(hiddenAgentToolsProvider(hostId).future);
+      if (hidden.isNotEmpty) {
+        defaults = resolve(_visibleProviders(providers, hidden));
+      }
+    }
     if (!mounted) {
       return;
     }
@@ -695,9 +716,10 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
       return;
     }
     try {
+      final hidden = await ref.read(hiddenAgentToolsProvider(host.id).future);
       final defaults = resolveAcpSessionLaunchDefaults(
         hosts: [host],
-        providers: providers,
+        providers: _visibleProviders(providers, hidden),
         recents: await _recents,
         activeHostIds: const {},
         presets: _presets,
@@ -1301,6 +1323,21 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
         providers ?? const <AcpProvider>[],
       );
     }
+    final hostId = _hostId;
+    final hidden = hostId == null
+        ? null
+        : ref.watch(hiddenAgentToolsProvider(hostId)).asData?.value;
+    final visibleProviders = providersAsync.whenData(
+      (all) => hidden == null
+          ? const <AcpProvider>[]
+          : _visibleProviders(all, hidden),
+    );
+    final selectedHidden =
+        hidden == null ||
+        (_providerId != null &&
+            hidden.contains(
+              agentLaunchToolForBuiltinAcpProviderId(_providerId!),
+            ));
     final controlsDisabled = _busy || _loadingDefaults;
     final lockedHostUnavailable =
         widget.lockHost &&
@@ -1317,7 +1354,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
     final selectedCustom = providers
         ?.whereType<AcpCustomProviderDefinition>()
         .firstWhereOrNull((provider) => provider.id == _providerId);
-    final sessionOptions = _selectedSessionOptions();
+    final sessionOptions = selectedHidden ? null : _selectedSessionOptions();
     final supportsSystemPromptOverride =
         _hostId != null &&
         _providerId != null &&
@@ -1451,7 +1488,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
                     ),
                     const SizedBox(height: FluttyTheme.spacingMd),
                     _sectionLabel(context, 'Provider'),
-                    providersAsync.when(
+                    visibleProviders.when(
                       data: (providers) => widget.lockProvider
                           ? _buildLockedProvider(providers)
                           : _buildProviderPicker(providers),
@@ -1501,7 +1538,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
                         controller: sessionOptions,
                         enabled: !controlsDisabled,
                       ),
-                    _buildRecentSessions(),
+                    if (!selectedHidden) _buildRecentSessions(),
                     if (selectedCustom != null && _hostId != null)
                       AcpCustomAgentSessions(
                         key: ValueKey(
@@ -1570,6 +1607,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
                         onPressed:
                             (controlsDisabled ||
                                 lockedContextUnavailable ||
+                                selectedHidden ||
                                 _hostId == null ||
                                 _providerId == null)
                             ? null
@@ -1752,6 +1790,11 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
       for (final provider in providers)
         if (!provider.isDeprecated || provider.id == _providerId) provider,
     ];
+    if (selectable.isEmpty && _hostId != null && !_loadingDefaults) {
+      return const Text(
+        'No agents available. Check Agent Management on this host.',
+      );
+    }
     final selectedProvider = selectable.firstWhereOrNull(
       (provider) => provider.id == _providerId,
     );

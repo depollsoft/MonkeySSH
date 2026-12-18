@@ -54,7 +54,7 @@ func TestPushRegistrationsAreScopedToTheirSession(t *testing.T) {
 	if got := h.kinds(); got != "" {
 		t.Fatalf("play pushed %q to a device registered through work", got)
 	}
-	if result := playNotifier.sendTest(work.id, "play"); result != pushResultNotRegistered {
+	if result := playNotifier.sendTest(work.id, "play", "", ""); result != pushResultNotRegistered {
 		t.Fatalf("test through play = %q, want %q", result, pushResultNotRegistered)
 	}
 

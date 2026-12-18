@@ -221,15 +221,16 @@ func (s *muxServer) promoteWindowToAcp(
 		return nil, "", "", "", errors.New("unable to create native agent window")
 	}
 	options := createWindowOptions{
-		windowID:               oldWindowID,
-		name:                   firstNonEmptyString(oldName, request.Provider),
-		pinned:                 oldPinned,
-		cwd:                    oldCwd,
-		args:                   windowArgs,
-		nativeAcpBridgeID:      bridgeID,
-		nativeAcpProviderID:    request.ProviderID,
-		replaceOrder:           oldOrder,
-		activateOnlyIfNoActive: true,
+		windowID:                   oldWindowID,
+		name:                       firstNonEmptyString(oldName, request.Provider),
+		pinned:                     oldPinned,
+		cwd:                        oldCwd,
+		args:                       windowArgs,
+		nativeAcpBridgeID:          bridgeID,
+		nativeAcpPreviousBridgeIDs: window.nativeAcpPreviousBridgeIDs,
+		nativeAcpProviderID:        request.ProviderID,
+		replaceOrder:               oldOrder,
+		activateOnlyIfNoActive:     true,
 	}
 	if disableChildOrchestrator {
 		disabled := false
@@ -257,7 +258,7 @@ func (s *muxServer) promoteWindowToAcp(
 
 func (c *controlClient) promoteWindowToAcpAsync(s *muxServer, request controlMessage) {
 	if !request.Orchestrator && request.OrchestratorMcp != nil {
-		if err := s.setOrchestratorMcpEnabled(*request.OrchestratorMcp); err != nil {
+		if err := s.setOrchestratorPolicy(*request.OrchestratorMcp, request.McpUnverified); err != nil {
 			c.sendError(request, fmt.Errorf("failed to persist orchestrator policy: %w", err))
 			return
 		}
@@ -514,15 +515,16 @@ func (s *muxServer) demoteAcpWindowToTerminal(request controlMessage) (*muxWindo
 	}
 
 	state := restoreWindowState{
-		ID:                        oldWindowID,
-		Name:                      firstNonEmptyString(oldName, tool),
-		Pinned:                    oldPinned,
-		Cwd:                       oldCwd,
-		AgentTool:                 tool,
-		AgentToolConfirmed:        true,
-		AgentSessionID:            sessionID,
-		AgentSessionIdentityExact: true,
-		OrchestratorMcpDisabled:   oldOrchestratorMcpDisable,
+		ID:                         oldWindowID,
+		Name:                       firstNonEmptyString(oldName, tool),
+		Pinned:                     oldPinned,
+		NativeAcpPreviousBridgeIDs: previousNativeAcpBridgeIDs(window.nativeAcpPreviousBridgeIDs, bridgeID, ""),
+		Cwd:                        oldCwd,
+		AgentTool:                  tool,
+		AgentToolConfirmed:         true,
+		AgentSessionID:             sessionID,
+		AgentSessionIdentityExact:  true,
+		OrchestratorMcpDisabled:    oldOrchestratorMcpDisable,
 	}
 	options := createWindowOptionsForRestore(state, request.StartInYoloMode)
 	options.windowID = oldWindowID

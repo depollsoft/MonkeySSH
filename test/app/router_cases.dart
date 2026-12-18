@@ -305,6 +305,29 @@ void registerRouterTests() {
         }
       });
 
+      test(
+        'only the matching inbox target overrides remembered chat focus',
+        () {
+          final router = container.read(routerProvider);
+          final route = router.configuration.routes
+              .whereType<GoRoute>()
+              .singleWhere((r) => r.name == Routes.terminal);
+          const target = TerminalNotificationPayload(
+            hostId: 1,
+            connectionId: 7,
+          );
+          TerminalScreen open(int id, {Object? extra}) => _terminalScreenFor(
+            router: router,
+            route: route,
+            uri: Uri.parse('/terminal/1?connectionId=$id'),
+            extra: extra,
+          );
+          expect(open(7).initiallyShowShell, isFalse);
+          expect(open(8, extra: target).initiallyShowShell, isFalse);
+          expect(open(7, extra: target).initiallyShowShell, isTrue);
+        },
+      );
+
       test('terminal route keys distinguish expand tmux requests', () {
         final router = container.read(routerProvider);
         final terminalRoute = router.configuration.routes

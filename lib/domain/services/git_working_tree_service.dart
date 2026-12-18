@@ -365,8 +365,8 @@ Future<GitCommandOutput> collectCappedSshExecOutput(
 String gitShellPathArgument(String path) =>
     shellEscapePosixPath(path, guardLeadingDash: true);
 
-const _gitPrelude = <String>[
-  r'PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"',
+final _gitPrelude = <String>[
+  remoteSystemPathPrefix,
   'GIT_OPTIONAL_LOCKS=0',
   'GIT_LITERAL_PATHSPECS=1',
   'export PATH GIT_OPTIONAL_LOCKS GIT_LITERAL_PATHSPECS',

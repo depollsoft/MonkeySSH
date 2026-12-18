@@ -25,6 +25,7 @@ import '../../domain/models/acp_session_keys.dart';
 import '../../domain/models/acp_session_state.dart';
 import '../../domain/models/connection_attention.dart';
 import '../../domain/services/acp_session_manager.dart';
+import '../../domain/services/hidden_agent_tools.dart';
 import '../../domain/services/local_notification_service.dart';
 import '../controllers/acp_open_chats.dart';
 import '../providers/connection_attention_provider.dart';
@@ -291,50 +292,61 @@ class _SessionEntriesListState extends ConsumerState<_SessionEntriesList> {
     _trackedCount = sessions.length;
     final list = FutureBuilder<List<AcpRecentSessionRef>>(
       future: _recents,
-      builder: (context, snapshot) {
-        final entries = buildAcpSwitcherEntries(
-          sessions: sessions,
-          recents: snapshot.data ?? const <AcpRecentSessionRef>[],
-          bridges: bridges,
-        );
-        final distinctHosts = {
-          for (final entry in entries)
-            entry.session?.key.hostId ?? entry.recent!.hostId,
-        };
-        final showHost = distinctHosts.length > 1;
-        Widget buildList(Map<int, String> hostLabels) => ListView(
-          shrinkWrap: widget.shrinkWrap,
-          children: [
+      builder: (context, snapshot) => Consumer(
+        builder: (context, ref, _) {
+          // Keep tracked sessions reachable. Only filter suggestions to resume.
+          final recents = snapshot.data ?? const <AcpRecentSessionRef>[];
+          final hidden = {
+            for (final hostId in recents.map((recent) => recent.hostId).toSet())
+              hostId: ref.watch(hiddenAgentToolsProvider(hostId)).asData?.value,
+          };
+          final entries = buildAcpSwitcherEntries(
+            sessions: sessions,
+            recents: [
+              for (final recent in recents)
+                if (hidden[recent.hostId]?.contains(
+                      agentLaunchToolForBuiltinAcpProviderId(recent.providerId),
+                    ) ==
+                    false)
+                  recent,
+            ],
+            bridges: bridges,
+          );
+          final distinctHosts = {
             for (final entry in entries)
-              AcpSessionTile(
-                entry: entry,
-                hostLabel: showHost
-                    ? hostLabels[entry.session?.key.hostId ??
-                          entry.recent!.hostId]
-                    : null,
-                selected: entry.keyValue == widget.currentKey?.value,
-                waitingReason: acpSwitcherEntryWaitingReason(
-                  entry,
-                  bridges: bridges,
-                  attachedHere: attachedHere,
+              entry.session?.key.hostId ?? entry.recent!.hostId,
+          };
+          final showHost = distinctHosts.length > 1;
+          Widget buildList(Map<int, String> hostLabels) => ListView(
+            shrinkWrap: widget.shrinkWrap,
+            children: [
+              for (final entry in entries)
+                AcpSessionTile(
+                  entry: entry,
+                  hostLabel: showHost
+                      ? hostLabels[entry.session?.key.hostId ??
+                            entry.recent!.hostId]
+                      : null,
+                  selected: entry.keyValue == widget.currentKey?.value,
+                  waitingReason: acpSwitcherEntryWaitingReason(
+                    entry,
+                    bridges: bridges,
+                    attachedHere: attachedHere,
+                  ),
+                  onTap: () =>
+                      widget.onOpen(entry.session?.key ?? entry.recent!.key),
                 ),
-                onTap: () =>
-                    widget.onOpen(entry.session?.key ?? entry.recent!.key),
-              ),
-          ],
-        );
-        if (!showHost) return buildList(const <int, String>{});
-        // Watch allHostsProvider directly when multiple hosts are present so
-        // direct deep-links into a standalone agent chat still initialize the
-        // host stream and resolve host labels.
-        return Consumer(
-          builder: (context, ref, _) {
-            final hosts =
-                ref.watch(allHostsProvider).asData?.value ?? const <Host>[];
-            return buildList({for (final host in hosts) host.id: host.label});
-          },
-        );
-      },
+            ],
+          );
+          if (!showHost) return buildList(const <int, String>{});
+          // Watch allHostsProvider directly when multiple hosts are present so
+          // direct deep-links into a standalone agent chat still initialize the
+          // host stream and resolve host labels.
+          final hosts =
+              ref.watch(allHostsProvider).asData?.value ?? const <Host>[];
+          return buildList({for (final host in hosts) host.id: host.label});
+        },
+      ),
     );
     return Column(
       mainAxisSize: MainAxisSize.min,

@@ -128,6 +128,7 @@ int _byCreation(AcpSessionState a, AcpSessionState b) {
 List<ConnectionWindowEntry> buildConnectionWindowEntries({
   required List<TmuxWindow> windows,
   required List<AcpSessionState> sessions,
+  AcpSessionKey? selectedChat,
   Map<String, MonkeyMuxAcpBridgeMetadata> bridges =
       const <String, MonkeyMuxAcpBridgeMetadata>{},
   Set<(AgentLaunchTool, String?)> lowQuota =
@@ -138,10 +139,10 @@ List<ConnectionWindowEntry> buildConnectionWindowEntries({
   final attachedHere = {
     for (final (_, bridgeId) in locallyAttachedBridges(sessions)) bridgeId,
   };
-  final boundByBridge = <(String, String), AcpSessionState>{
-    for (final session in sessions)
-      (session.key.bridgeId, session.key.providerId): session,
-  };
+  final boundByBridge = acpWindowSessionsByBridge(
+    sessions,
+    selectedChat: selectedChat,
+  );
   final serverBridges = <String>{};
   final bound = <AcpSessionKey>{};
   var nextIndex = 0;
@@ -313,6 +314,7 @@ class ConnectionAttentionInputs {
     final sorted = buildConnectionWindowEntries(
       windows: windows,
       sessions: sessions,
+      selectedChat: usesMonkeyMux ? session?.activeNativeAcpSessionKey : null,
       bridges: _bridges,
       lowQuota: _lowQuota,
       now: reference,

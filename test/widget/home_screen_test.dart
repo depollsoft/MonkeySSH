@@ -5,6 +5,7 @@ import 'dart:ui' show DisplayFeature, DisplayFeatureState, DisplayFeatureType;
 
 import 'package:drift/native.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -14,6 +15,7 @@ import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/data/repositories/snippet_repository.dart';
 import 'package:monkeyssh/domain/models/acp_native_preview.dart';
+import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/models/agent_worktree.dart';
 import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
@@ -29,6 +31,7 @@ import 'package:monkeyssh/domain/services/agent_session_discovery_service.dart';
 import 'package:monkeyssh/domain/services/agent_worktree_registry.dart';
 import 'package:monkeyssh/domain/services/agent_worktree_service.dart';
 import 'package:monkeyssh/domain/services/auth_service.dart';
+import 'package:monkeyssh/domain/services/hidden_agent_tools.dart';
 import 'package:monkeyssh/domain/services/home_screen_shortcut_service.dart';
 import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
 import 'package:monkeyssh/domain/services/monetization_service.dart';
@@ -65,6 +68,13 @@ import '../support/fake_agent_worktree.dart';
 import '../support/settings_import_test_helpers.dart'
     show FakeAuthService, MockAuthStateNotifier;
 import '../helpers/tooltip_finder.dart';
+
+MockMonkeyMuxService _homeMonkeyMuxService() {
+  final service = MockMonkeyMuxService();
+  when(() => service.watchWindowStatusChanges(any(), any()))
+      .thenAnswer((_) => _idleWindowChanges());
+  return service;
+}
 
 Stream<TmuxWindowChangeEvent> _idleWindowChanges() {
   // Keep cancellation futures in the widget test's fake-async zone. Empty
@@ -449,6 +459,7 @@ const _proMonetizationState = MonetizationState(
 void main() {
   setUpAll(() {
     registerFallbackValue(<int>[]);
+    registerFallbackValue(MockSshSession());
     registerFallbackValue(MonetizationFeature.agentLaunchPresets);
   });
 
@@ -690,6 +701,112 @@ void main() {
         ..physicalSize = size
         ..devicePixelRatio = 1;
       addTearDown(tester.view.reset);
+    }
+
+    for (final width in [300.0, 320.0, 360.0, 390.0, 420.0]) {
+      testWidgets(
+        'narrow Home at $width keeps Connections on one accessible line',
+        (tester) async {
+          final db = AppDatabase.forTesting(NativeDatabase.memory());
+          addTearDown(db.close);
+          final size = Size(width, 740);
+          useViewSize(tester, size);
+          // Ahem makes every glyph a full em wide, including the panel headings.
+          await tester.runAsync(() async {
+            for (final (name, file) in const [
+              ('JetBrains Mono', 'JetBrainsMono'),
+              ('Inter', 'Inter'),
+            ]) {
+              final loader = FontLoader(name)
+                ..addFont(rootBundle.load('assets/fonts/$file.ttf'));
+              await loader.load();
+            }
+          });
+          await tester.pumpWidget(
+            buildMobileHomeScreen(
+              db: db,
+              size: size,
+              child: MaterialApp(
+                theme: FluttyTheme.dark,
+                home: const HomeScreen(),
+              ),
+              mediaQueryData: const MediaQueryData(
+                textScaler: TextScaler.linear(1.45),
+              ),
+              overrides: [
+                activeSessionsProvider.overrideWith(
+                  _TestActiveSessionsNotifier.new,
+                ),
+                allHostsProvider.overrideWith(
+                  (ref) => Stream.value([
+                    _buildHost(id: 1, label: 'Alpha', sortOrder: 0),
+                  ]),
+                ),
+              ],
+            ),
+          );
+          await tester.pump();
+
+          final add = findTooltip('Add Host');
+          final button = find.ancestor(
+            of: add,
+            matching: find.byType(IconButton),
+          );
+          expect(tester.getSize(button).shortestSide, greaterThanOrEqualTo(44));
+          final plus = tester.widget<Icon>(
+            find.descendant(of: add, matching: find.byIcon(Icons.add)),
+          );
+          expect(
+            contrastRatio(plus.color!, FluttyTheme.dark.colorScheme.primary),
+            greaterThanOrEqualTo(3),
+          );
+          if (width == 320) {
+            expect(
+              tester.getTopLeft(find.text('Alpha.example.com:22')).dy,
+              greaterThan(tester.getTopLeft(find.text('root@')).dy),
+            );
+            expect(
+              tester.getSemantics(find.text('root@')).label,
+              contains('root@Alpha.example.com:22'),
+            );
+          }
+
+          final bar = find.byType(NavigationBar);
+          final label = find.descendant(
+            of: bar,
+            matching: find.text('Connections'),
+          );
+          final target = findTooltip('Connections');
+          void checkLabel() {
+            final paragraph = tester.renderObject<RenderParagraph>(label);
+            expect(paragraph.maxLines, 1);
+            final rect = tester.getRect(label);
+            final bounds = tester.getRect(bar);
+            expect(rect.top, greaterThanOrEqualTo(bounds.top));
+            expect(rect.bottom, lessThanOrEqualTo(bounds.bottom));
+            expect(rect.left, greaterThanOrEqualTo(bounds.left));
+            expect(rect.right, lessThanOrEqualTo(bounds.right));
+            expect(paragraph.didExceedMaxLines, width == 300);
+            expect(paragraph.overflow, TextOverflow.ellipsis);
+            expect(paragraph.textScaler.scale(12), greaterThanOrEqualTo(12));
+            if (width >= 360) {
+              expect(paragraph.textScaler.scale(12), greaterThan(12));
+            }
+            expect(tester.getSemantics(label).label, contains('Connections'));
+            expect(
+              tester.getSize(target).shortestSide,
+              greaterThanOrEqualTo(48),
+            );
+          }
+
+          checkLabel();
+          await tester.tap(target);
+          await tester.pumpAndSettle();
+          expect(tester.widget<NavigationBar>(bar).selectedIndex, 1);
+          checkLabel();
+          expect(tester.takeException(), isNull);
+        },
+      );
     }
 
     for (final (size, scale) in [
@@ -2462,7 +2579,7 @@ void main() {
       final db = AppDatabase.forTesting(NativeDatabase.memory());
       addTearDown(db.close);
       final tmux = MockTmuxService();
-      final monkeyMux = MockMonkeyMuxService();
+      final monkeyMux = _homeMonkeyMuxService();
       final session = _badgeSession()
         ..remoteMuxBackend = backend
         ..remoteMuxSessionName = 'work';
@@ -2536,7 +2653,7 @@ void main() {
         final settings = _CountingSettingsService(db);
         final presets = AgentLaunchPresetService(settings);
         final tmux = MockTmuxService();
-        final monkeyMux = MockMonkeyMuxService();
+        final monkeyMux = _homeMonkeyMuxService();
         final session = _badgeSession();
         final sessions = _MutableActiveSessionsNotifier(
           initialConnections: [
@@ -2762,6 +2879,84 @@ void main() {
     );
   }
 
+  testWidgets('attention count keeps a gap before the workspace chevron', (
+    tester,
+  ) async {
+    final db = AppDatabase.forTesting(NativeDatabase.memory());
+    addTearDown(db.close);
+    final session = _badgeSession()
+      ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+      ..remoteMuxSessionName = 'workspace';
+    final sessions = _MutableActiveSessionsNotifier(
+      initialConnections: [
+        _buildActiveConnection(
+          connectionId: 7,
+          hostId: 1,
+          remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+          remoteMuxSessionName: 'workspace',
+        ),
+      ],
+      initialSessions: [session],
+    );
+    final mux = _homeMonkeyMuxService();
+    when(() => mux.watchWindowChanges(session, 'workspace'))
+        .thenAnswer((_) => _idleWindowChanges());
+    when(() => mux.listWindows(session, 'workspace')).thenAnswer(
+      (_) async => const [
+        TmuxWindow(id: '@1', index: 0, name: 'shell', isActive: true),
+        TmuxWindow(
+          id: '@2',
+          index: 1,
+          name: 'build',
+          isActive: false,
+          flags: '!',
+        ),
+      ],
+    );
+    final manager = FakeAcpSessionManager();
+    addTearDown(manager.dispose);
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(480, 800);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(
+      buildMobileHomeScreen(
+        db: db,
+        initialTab: HomeScreenTab.connections,
+        overrides: [
+          activeSessionsProvider.overrideWith(() => sessions),
+          allHostsProvider.overrideWith(
+            (ref) =>
+                Stream.value([_buildHost(id: 1, label: 'Alpha', sortOrder: 0)]),
+          ),
+          monetizationServiceProvider.overrideWithValue(
+            createMockMonetizationService(),
+          ),
+          monetizationStateProvider.overrideWith(
+            (ref) => Stream.value(freeMonetizationState),
+          ),
+          monkeyMuxServiceProvider.overrideWithValue(mux),
+          acpSessionManagerProvider.overrideWithValue(manager),
+        ],
+      ),
+    );
+    await tester.pumpAndSettle();
+    final count = find.byKey(const ValueKey('connection-attention-count'));
+    final row = find.ancestor(of: count, matching: find.byType(Row)).first;
+    // A sole workspace starts expanded in Quiet Terminal.
+    final chevron = find.descendant(
+      of: row,
+      matching: find.byIcon(Icons.expand_less),
+    );
+    double gap() =>
+        tester.getTopLeft(chevron).dx - tester.getTopRight(count).dx;
+    expect(gap(), greaterThanOrEqualTo(4));
+    tester.view.physicalSize = const Size(320, 700);
+    await tester.pumpAndSettle();
+    expect(gap(), greaterThanOrEqualTo(4));
+    expect(tester.takeException(), isNull);
+  });
+
   for (final backend in [RemoteMuxBackend.tmux, RemoteMuxBackend.monkeyMux]) {
     testWidgets(
       '${backend.name} badge switches and closes using the stable window ID',
@@ -2769,7 +2964,7 @@ void main() {
         final db = AppDatabase.forTesting(NativeDatabase.memory());
         addTearDown(db.close);
         final tmuxService = MockTmuxService();
-        final monkeyMuxService = MockMonkeyMuxService();
+        final monkeyMuxService = _homeMonkeyMuxService();
         final acpManager = FakeAcpSessionManager();
         addTearDown(acpManager.dispose);
         const sessionName = 'work';
@@ -2855,6 +3050,10 @@ void main() {
         await tester.tap(find.text('Connections').first);
         await tester.pump();
         await tester.pumpAndSettle();
+        expect(
+          find.text('Set up agent chat'),
+          backend == RemoteMuxBackend.monkeyMux ? findsOneWidget : findsNothing,
+        );
         // A sole connection exposes the switcher on arrival. Users can
         // still collapse and reopen it without changing the active window.
         expect(find.text('target'), findsOneWidget);
@@ -2904,7 +3103,7 @@ void main() {
       final db = AppDatabase.forTesting(NativeDatabase.memory());
       addTearDown(db.close);
       final tmuxService = MockTmuxService();
-      final monkeyMuxService = MockMonkeyMuxService();
+      final monkeyMuxService = _homeMonkeyMuxService();
       final acpManager = FakeAcpSessionManager();
       addTearDown(acpManager.dispose);
       const sessionName = 'work';
@@ -3148,7 +3347,7 @@ void main() {
       final db = AppDatabase.forTesting(NativeDatabase.memory());
       addTearDown(db.close);
       final tmuxService = MockTmuxService();
-      final monkeyMuxService = MockMonkeyMuxService();
+      final monkeyMuxService = _homeMonkeyMuxService();
 
       final acpManager = FakeAcpSessionManager(
         sessions: [
@@ -3260,7 +3459,7 @@ void main() {
       final db = AppDatabase.forTesting(NativeDatabase.memory());
       addTearDown(db.close);
       final tmuxService = MockTmuxService();
-      final monkeyMuxService = MockMonkeyMuxService();
+      final monkeyMuxService = _homeMonkeyMuxService();
       final acpManager = FakeAcpSessionManager();
       addTearDown(acpManager.dispose);
 
@@ -4055,7 +4254,7 @@ void main() {
       addTearDown(db.close);
       final settingsService = SettingsService(db);
       final tmuxService = MockTmuxService();
-      final monkeyMuxService = MockMonkeyMuxService();
+      final monkeyMuxService = _homeMonkeyMuxService();
       final discoveryService = MockAgentSessionDiscoveryService();
       final monetizationService = MockMonetizationService();
 
@@ -4163,6 +4362,19 @@ void main() {
         findsOneWidget,
       );
 
+      final container = ProviderScope.containerOf(
+        tester.element(piProviderRow),
+      );
+      final visibility = container.read(
+        hiddenAgentToolsProvider(host.id).notifier,
+      );
+      await visibility.setHidden(AgentLaunchTool.pi, hidden: true);
+      await tester.pumpAndSettle();
+      expect(piProviderRow, findsNothing);
+      expect(find.text('work · 1 window'), findsOneWidget);
+      await visibility.setHidden(AgentLaunchTool.pi, hidden: false);
+      await tester.pumpAndSettle();
+
       await tester.tap(piProviderRow);
       await tester.pumpAndSettle();
 
@@ -4176,6 +4388,272 @@ void main() {
       expect(find.text('No recent sessions found.'), findsNothing);
     },
   );
+
+  group('Connections tab AI Sessions resume parser and focus handling', () {
+    setUpAll(() {
+      registerFallbackValue(AgentLaunchTool.pi);
+      registerFallbackValue(
+        const ToolSessionInfo(toolName: 'Pi', sessionId: 'fallback'),
+      );
+    });
+
+    Future<
+      ({
+        SshSession session,
+        Completer<void> createGate,
+        List<String> opened,
+        List<({AcpSessionKey? nativeKey, bool explicitTerminal, bool paused})>
+        navigationSnapshots,
+      })
+    >
+    startResume(WidgetTester tester, {required bool initiallyPaused}) async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      final settingsService = SettingsService(db);
+      final tmuxService = MockTmuxService();
+      final monkeyMuxService = _homeMonkeyMuxService();
+      final discoveryService = MockAgentSessionDiscoveryService();
+      final monetizationService = MockMonetizationService();
+      final createGate = Completer<void>();
+      final opened = <String>[];
+      final navigationSnapshots =
+          <({AcpSessionKey? nativeKey, bool explicitTerminal, bool paused})>[];
+
+      final host = _buildHost(
+        id: 1,
+        label: 'MuxBox',
+        sortOrder: 0,
+        tmuxSessionName: 'work',
+        remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+      );
+      final nativeKey = fakeAcpKey(hostId: host.id);
+      final session =
+          SshSession(
+              connectionId: 10,
+              hostId: host.id,
+              client: MockSshClient(),
+              config: _buildActiveConnection(
+                connectionId: 10,
+                hostId: host.id,
+              ).config,
+            )
+            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+            ..remoteMuxSessionName = 'work'
+            ..activeNativeAcpSessionKey = nativeKey
+            ..hasExplicitTerminalSelection = false
+            ..setTerminalParsingPaused(paused: initiallyPaused);
+      final sessionsNotifier = _MutableActiveSessionsNotifier(
+        initialConnections: [
+          _buildActiveConnection(connectionId: 10, hostId: host.id),
+        ],
+        initialSessions: [session],
+      );
+
+      when(() => monetizationService.currentState)
+          .thenReturn(_proMonetizationState);
+      when(() => monetizationService.states)
+          .thenAnswer((_) => Stream.value(_proMonetizationState));
+      when(monetizationService.initialize)
+          .thenAnswer((_) => Future<void>.value());
+      when(() => monetizationService.canUseFeature(any()))
+          .thenAnswer((_) async => true);
+      when(() => monkeyMuxService.watchWindowChanges(session, 'work'))
+          .thenAnswer((_) => _idleWindowChanges());
+      when(() => monkeyMuxService.listWindows(session, 'work')).thenAnswer(
+        (_) async => const <TmuxWindow>[
+          TmuxWindow(
+            index: 0,
+            name: 'pi',
+            isActive: true,
+            currentCommand: 'pi',
+            currentPath: '/home/dev/project',
+            agentTool: AgentLaunchTool.pi,
+            activeAgentSessionId: 'pi-live-99',
+            activeAgentSessionConfidence: AgentSessionConfidence.high,
+            agentSessionTitle: 'Live Pi work',
+          ),
+        ],
+      );
+      when(
+        () => monkeyMuxService.createWindow(
+          session,
+          'work',
+          command: any(named: 'command'),
+          name: any(named: 'name'),
+          workingDirectory: any(named: 'workingDirectory'),
+          extraFlags: any(named: 'extraFlags'),
+        ),
+      ).thenAnswer((_) => createGate.future);
+      when(() => tmuxService.detectInstalledAgentTools(session))
+          .thenAnswer((_) async => const <AgentLaunchTool>{});
+      when(() => tmuxService.resolveAgentToolExecutable(session, any()))
+          .thenAnswer((_) async => 'pi');
+      when(
+        () => discoveryService.discoverSessionsStream(
+          session,
+          workingDirectory: any(named: 'workingDirectory'),
+          maxPerTool: any(named: 'maxPerTool'),
+          toolName: any(named: 'toolName'),
+          tools: any(named: 'tools'),
+        ),
+      ).thenAnswer(
+        (_) => Stream<DiscoveredSessionsResult>.value(
+          DiscoveredSessionsResult(sessions: const <ToolSessionInfo>[]),
+        ),
+      );
+      when(
+        () => discoveryService.buildResumeCommand(
+          any(),
+          startInYoloMode: any(named: 'startInYoloMode'),
+          launchProfile: any(named: 'launchProfile'),
+          windows: any(named: 'windows'),
+          executable: any(named: 'executable'),
+        ),
+      ).thenReturn('pi --resume pi-live-99');
+
+      final router = GoRouter(
+        routes: [
+          GoRoute(
+            path: '/',
+            builder: (context, state) =>
+                const HomeScreen(initialTab: HomeScreenTab.connections),
+          ),
+          GoRoute(
+            path: '/terminal/:hostId',
+            builder: (context, state) {
+              opened.add(state.uri.toString());
+              navigationSnapshots.add((
+                nativeKey: session.activeNativeAcpSessionKey,
+                explicitTerminal: session.hasExplicitTerminalSelection,
+                paused: session.terminalParsingPaused,
+              ));
+              return const Scaffold(body: Text('terminal'));
+            },
+          ),
+        ],
+      );
+      addTearDown(router.dispose);
+
+      await tester.pumpWidget(
+        buildMobileHomeScreen(
+          db: db,
+          overrides: [
+            settingsServiceProvider.overrideWithValue(settingsService),
+            monetizationServiceProvider.overrideWithValue(monetizationService),
+            monetizationStateProvider.overrideWith(
+              (ref) => Stream.value(_proMonetizationState),
+            ),
+            activeSessionsProvider.overrideWith(() => sessionsNotifier),
+            allHostsProvider.overrideWith((ref) => Stream.value([host])),
+            tmuxServiceProvider.overrideWithValue(tmuxService),
+            monkeyMuxServiceProvider.overrideWithValue(monkeyMuxService),
+            agentSessionDiscoveryServiceProvider.overrideWithValue(
+              discoveryService,
+            ),
+          ],
+          child: MaterialApp.router(routerConfig: router),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('AI Sessions'));
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey<String>('ai-session-provider-Pi')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.descendant(
+          of: find.byType(AiSessionPickerSheet),
+          matching: find.text('Live Pi work'),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      return (
+        session: session,
+        createGate: createGate,
+        opened: opened,
+        navigationSnapshots: navigationSnapshots,
+      );
+    }
+
+    testWidgets(
+      'unpauses during createWindow and records explicit terminal selection before navigating',
+      (tester) async {
+        final harness = await startResume(tester, initiallyPaused: true);
+
+        expect(harness.session.terminalParsingPaused, isFalse);
+        expect(harness.opened, isEmpty);
+
+        harness.createGate.complete();
+        await tester.pumpAndSettle();
+
+        expect(harness.opened, ['/terminal/1?connectionId=10']);
+        expect(harness.navigationSnapshots.single, (
+          nativeKey: null,
+          explicitTerminal: true,
+          paused: false,
+        ));
+      },
+    );
+
+    testWidgets('restores an existing pause when createWindow fails', (
+      tester,
+    ) async {
+      final harness = await startResume(tester, initiallyPaused: true);
+
+      expect(harness.session.terminalParsingPaused, isFalse);
+
+      harness.createGate.completeError(Exception('create failed'));
+      await tester.pumpAndSettle();
+
+      expect(harness.opened, isEmpty);
+      expect(harness.session.activeNativeAcpSessionKey, isNotNull);
+      expect(harness.session.hasExplicitTerminalSelection, isFalse);
+      expect(harness.session.terminalParsingPaused, isTrue);
+    });
+
+    testWidgets(
+      'preserves a running parser when createWindow fails for an unpaused chat',
+      (tester) async {
+        final harness = await startResume(tester, initiallyPaused: false);
+
+        expect(harness.session.terminalParsingPaused, isFalse);
+
+        harness.createGate.completeError(Exception('create failed'));
+        await tester.pumpAndSettle();
+
+        expect(harness.opened, isEmpty);
+        expect(harness.session.activeNativeAcpSessionKey, isNotNull);
+        expect(harness.session.hasExplicitTerminalSelection, isFalse);
+        expect(harness.session.terminalParsingPaused, isFalse);
+      },
+    );
+
+    testWidgets(
+      'restores an existing pause when the badge disposes during createWindow',
+      (tester) async {
+        final harness = await startResume(tester, initiallyPaused: true);
+
+        expect(harness.session.terminalParsingPaused, isFalse);
+
+        // Switch away from Connections so _TmuxConnectionBadge disposes before
+        // createWindow finishes.
+        await tester.tap(find.text('Hosts').first);
+        await tester.pumpAndSettle();
+
+        harness.createGate.complete();
+        await tester.pumpAndSettle();
+
+        expect(harness.opened, isEmpty);
+        expect(harness.session.activeNativeAcpSessionKey, isNotNull);
+        expect(harness.session.hasExplicitTerminalSelection, isFalse);
+        expect(harness.session.terminalParsingPaused, isTrue);
+      },
+    );
+  });
 
   testWidgets('returns to Hosts when the last active connection disappears', (
     tester,

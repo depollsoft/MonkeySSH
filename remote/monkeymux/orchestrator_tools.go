@@ -207,10 +207,7 @@ func (c *orchestratorClient) resolveTargetSession(requested string) (sessionName
 
 func (c *orchestratorClient) ensureHomeSessionOrchestratorEnabled(ctx context.Context) error {
 	if c.defaultSocket == "" && c.defaultSession == "" {
-		if !isOrchestratorMcpEnabledForSocket("", osEnvironSlice()) {
-			return errors.New(orchestratorMcpDisabledErrMsg)
-		}
-		return nil
+		return orchestratorAccessForSocket("", osEnvironSlice())
 	}
 	_, socket, err := c.resolveTargetSession("")
 	if err != nil {
@@ -219,8 +216,8 @@ func (c *orchestratorClient) ensureHomeSessionOrchestratorEnabled(ctx context.Co
 	if socket == "" {
 		return errors.New("MonkeyMux home workspace socket is unavailable")
 	}
-	if !isOrchestratorMcpEnabledForSocket(socket, osEnvironSlice()) {
-		return errors.New(orchestratorMcpDisabledErrMsg)
+	if err := orchestratorAccessForSocket(socket, osEnvironSlice()); err != nil {
+		return err
 	}
 	if _, err := c.controlRoundTripSocket(ctx, socket, c.defaultSession, controlMessage{
 		Type: "orchestrator_status",
@@ -361,6 +358,7 @@ type orchestratorAgentInfo struct {
 	SupportsYolo           bool     `json:"supportsYolo"`
 	AutoInjectsMCP         bool     `json:"autoInjectsMcp"`
 	SupportsNativeAcp      bool     `json:"supportsNativeAcp"`
+	SupportsNativeAcpYolo  bool     `json:"supportsNativeAcpYolo"`
 	AcpProviderID          string   `json:"acpProviderId,omitempty"`
 	AcpInstalled           bool     `json:"acpInstalled"`
 	SupportsResume         bool     `json:"supportsResume"`
@@ -902,6 +900,7 @@ func listAvailableOrchestratorAgents() []orchestratorAgentInfo {
 			}
 		}
 		acpProviderID, acpInstalled := isOrchestratorBuiltinAcpInstalled(tool)
+		native := orchestratorBuiltinAcpSpecs[tool]
 		supportsRecent := desc.sessions != nil && desc.sessions.recentSessionsProvider != nil
 		supportsResume := desc.launch.resumeArgument != "" || desc.launch.customResumeCommand != nil
 		supportsContinue := desc.launch.continueArgs != "" || desc.launch.relaunchContinueArg != ""
@@ -914,6 +913,7 @@ func listAvailableOrchestratorAgents() []orchestratorAgentInfo {
 			SupportsYolo:           desc.launch.permissionFlags != "" || desc.launch.yoloEnvKey != "",
 			AutoInjectsMCP:         desc.launch.wrappedLaunch,
 			SupportsNativeAcp:      acpProviderID != "",
+			SupportsNativeAcpYolo:  native.yoloFlag != "" || len(native.yoloEnv) != 0,
 			AcpProviderID:          acpProviderID,
 			AcpInstalled:           acpInstalled,
 			SupportsResume:         supportsResume,

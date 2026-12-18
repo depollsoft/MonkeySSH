@@ -51,7 +51,8 @@ class SystemVerticalBar {
 /// Android foldables arrive through `MediaQueryData.displayFeatures` already.
 /// On iPhone Duo, UIKit reports the fold as a reserved region and the vertical
 /// bar through its trait collection, so the iOS runner forwards both over this
-/// channel in the Flutter view's coordinate space (logical pixels).
+/// channel in the Flutter view's coordinate space (logical pixels), with the
+/// radii of the window's rounded corners.
 class PlatformDisplayFeaturesController extends ChangeNotifier {
   PlatformDisplayFeaturesController._();
 
@@ -66,12 +67,17 @@ class PlatformDisplayFeaturesController extends ChangeNotifier {
   bool _bridgeMissing = false;
   List<DisplayFeature> _features = const <DisplayFeature>[];
   SystemVerticalBar? _verticalBar;
+  BorderRadius _cornerRadius = BorderRadius.zero;
 
   /// The features the platform reported most recently.
   List<DisplayFeature> get features => _features;
 
   /// The vertical bar the platform reported most recently, if it shows one.
   SystemVerticalBar? get verticalBar => _verticalBar;
+
+  /// The radii of the window's rounded corners the platform reported most
+  /// recently; zero where it reported none.
+  BorderRadius get cornerRadius => _cornerRadius;
 
   /// Starts native delivery and reads the current state.
   Future<void> initialize() async {
@@ -108,11 +114,13 @@ class PlatformDisplayFeaturesController extends ChangeNotifier {
 
   void _setState(PlatformDisplayState state) {
     if (listEquals(state.features, _features) &&
-        state.verticalBar == _verticalBar) {
+        state.verticalBar == _verticalBar &&
+        state.cornerRadius == _cornerRadius) {
       return;
     }
     _features = List.unmodifiable(state.features);
     _verticalBar = state.verticalBar;
+    _cornerRadius = state.cornerRadius;
     DiagnosticsLogService.instance.debug(
       'display.features',
       'changed',
@@ -125,6 +133,12 @@ class PlatformDisplayFeaturesController extends ChangeNotifier {
             )
             .length,
         'verticalBar': _verticalBar?.edge.name ?? 'none',
+        'roundedCorners': [
+          _cornerRadius.topLeft,
+          _cornerRadius.topRight,
+          _cornerRadius.bottomLeft,
+          _cornerRadius.bottomRight,
+        ].where((radius) => radius.x > 0).length,
       },
     );
     notifyListeners();
@@ -135,8 +149,13 @@ class PlatformDisplayFeaturesController extends ChangeNotifier {
   void debugSetState({
     List<DisplayFeature> features = const <DisplayFeature>[],
     SystemVerticalBar? verticalBar,
+    BorderRadius cornerRadius = BorderRadius.zero,
   }) => _setState(
-    PlatformDisplayState(features: features, verticalBar: verticalBar),
+    PlatformDisplayState(
+      features: features,
+      verticalBar: verticalBar,
+      cornerRadius: cornerRadius,
+    ),
   );
 }
 
@@ -144,13 +163,21 @@ class PlatformDisplayFeaturesController extends ChangeNotifier {
 @immutable
 class PlatformDisplayState {
   /// Creates a display state report.
-  const PlatformDisplayState({required this.features, this.verticalBar});
+  const PlatformDisplayState({
+    required this.features,
+    this.verticalBar,
+    this.cornerRadius = BorderRadius.zero,
+  });
 
   /// Folds and other display features.
   final List<DisplayFeature> features;
 
   /// The system vertical bar, when the display shows one.
   final SystemVerticalBar? verticalBar;
+
+  /// The radius of each of the window's corners, where the display's rounded
+  /// corners cut it off.
+  final BorderRadius cornerRadius;
 }
 
 /// Parses the native display state payload.
@@ -159,7 +186,9 @@ class PlatformDisplayState {
 /// pixels, a `type` of `fold`, `hinge`, or `cutout`, and a `state` of `flat`
 /// or `halfOpened`. `verticalBar`, when present, is a map with the item
 /// column's `left`, `top`, `width`, and `height` and an `edge` of `left` or
-/// `right`. Malformed entries are skipped.
+/// `right`. `corners`, when present, maps `topLeft`, `topRight`,
+/// `bottomLeft`, and `bottomRight` to the radius of that corner of the window
+/// in logical pixels. Malformed entries are skipped.
 @visibleForTesting
 PlatformDisplayState parsePlatformDisplayState(Object? payload) {
   if (payload is! Map) {
@@ -203,7 +232,27 @@ PlatformDisplayState parsePlatformDisplayState(Object? payload) {
       verticalBar = SystemVerticalBar(edge: edge, itemColumn: column);
     }
   }
-  return PlatformDisplayState(features: features, verticalBar: verticalBar);
+  var cornerRadius = BorderRadius.zero;
+  final cornerEntry = payload['corners'];
+  if (cornerEntry is Map) {
+    Radius corner(String name) => switch (cornerEntry[name]) {
+      final num radius when radius.isFinite && radius > 0 => Radius.circular(
+        radius.toDouble(),
+      ),
+      _ => Radius.zero,
+    };
+    cornerRadius = BorderRadius.only(
+      topLeft: corner('topLeft'),
+      topRight: corner('topRight'),
+      bottomLeft: corner('bottomLeft'),
+      bottomRight: corner('bottomRight'),
+    );
+  }
+  return PlatformDisplayState(
+    features: features,
+    verticalBar: verticalBar,
+    cornerRadius: cornerRadius,
+  );
 }
 
 Rect? _parseRect(Map<Object?, Object?> entry) {

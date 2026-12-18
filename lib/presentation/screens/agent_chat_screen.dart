@@ -59,6 +59,7 @@ import '../../domain/services/acp_session_manager.dart';
 import '../../domain/services/agent_management_service.dart';
 import '../../domain/services/agent_session_discovery_service.dart';
 import '../../domain/services/git_working_tree_service.dart';
+import '../../domain/services/hidden_agent_tools.dart';
 import '../../domain/services/host_agent_features_service.dart';
 import '../../domain/services/host_cli_launch_preferences_service.dart';
 import '../../domain/services/local_notification_service.dart';
@@ -77,6 +78,7 @@ import '../models/acp_attachment_picker_adapters.dart';
 import '../models/acp_fork_points.dart';
 import '../models/acp_ongoing_activity.dart';
 import '../models/acp_provider_chat_adapter.dart';
+import '../models/acp_request_focus.dart';
 import '../models/acp_resumable_sessions.dart';
 import '../models/acp_subagent_presentation.dart';
 import '../models/acp_task_board.dart';
@@ -302,6 +304,7 @@ class AgentChatScreen extends ConsumerStatefulWidget {
     this.onPreviewChanged,
     this.onNativePreviewChanged,
     this.initialScrollState,
+    this.initialRequest,
     this.onScrollChanged,
     this.chatActions,
     this.hostsActivityInBottomBar = false,
@@ -320,6 +323,9 @@ class AgentChatScreen extends ConsumerStatefulWidget {
 
   /// Remote ACP session identifier.
   final String acpSessionId;
+
+  /// Pending card selected in Connections, if it still exists.
+  final AcpRequestFocus? initialRequest;
 
   /// Optional attachment picker override for tests.
   final AcpChatAttachmentActionsBuilder? attachmentActionsBuilder;
@@ -437,7 +443,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   /// into the chat that takes over.
   List<AcpHandoffAgent> _switchAgents = const <AcpHandoffAgent>[];
   AcpHandoffAgent? _ownHandoffAgent;
-  Future<void>? _loadingSwitchAgents;
+  Object? _loadingSwitchAgents;
   var _takeOverFailed = false;
   AcpSessionError? _connectError;
   var _providerSignInRequested = false;
@@ -453,6 +459,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   List<ui.AcpTimelineEntry>? _mergedEntries;
   final _requestAnchor = GlobalKey();
   String? _selectedRequest;
+  late AcpRequestFocus? _initialRequest = widget.initialRequest;
   AcpThreadSearchFocus? _activityFocus;
   AcpSessionKey? _activitySession;
   int _activitySerial = 0;
@@ -813,6 +820,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       ..add(next, _isOnScreen);
     if (next.hostId != _key.hostId || next.providerId != _key.providerId) {
       _installedAgentVersion = null;
+      _loadingSwitchAgents = null;
+      _ownHandoffAgent = null;
+      _switchAgents = const [];
     }
     _key = next;
     _syncProviderChatAdapter();
@@ -2320,6 +2330,23 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         _syncSwitchAgents(ref.read(sessionProvider));
       },
     );
+    if (ref
+            .watch(hostAgentFeaturesProvider(_key.hostId))
+            .asData
+            ?.value
+            .agentHandoff ??
+        false) {
+      ref.listen(hiddenAgentToolsProvider(_key.hostId), (previous, next) {
+        if (previous?.hasValue != true) return;
+        // Discard both the menu and any lookup started with the old visibility.
+        setState(() {
+          _loadingSwitchAgents = null;
+          _ownHandoffAgent = null;
+          _switchAgents = const [];
+        });
+        _syncSwitchAgents(ref.read(sessionProvider));
+      });
+    }
     ref.listen<AcpSessionState?>(sessionProvider, (previousSession, session) {
       if (session != null && session.key != _key) {
         _followSetupKey(session);
@@ -2682,6 +2709,17 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       connectionId: _currentConnectionId(),
       ensureSftpClient: _ensureSftpClient,
     );
+    // Wait for both the route and its panel. A dialog or preloaded view
+    // can cover the first frame of a chat that already has session data.
+    final request = _initialRequest;
+    if (request != null) {
+      if (session.key != _key ||
+          !AcpRequestFocus.pending(session).contains(request)) {
+        _initialRequest = null;
+      } else if (_isOnScreen() && TickerMode.valuesOf(context).enabled) {
+        _revealRequest(request.anchor);
+      }
+    }
     _lastSession = session;
     final baseEntries = _lastBaseEntries = _timelineMapperCache.map(session);
     final inlineTerminals = _inlineTerminals.sessionsFor(_key);
@@ -2727,8 +2765,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                 LayoutBuilder(
                   builder: (context, constraints) {
                     // A wide chat reads in a centred column about 100
-                    // characters wide. The composer, the banners' text and
-                    // the floating buttons line up with it.
+                    // characters wide. The composer and banner text line up
+                    // with it, leaving the gutter for the scroll controls.
                     final measure = acpReadingMeasure(context);
                     final gutter = acpColumnGutter(
                       constraints.maxWidth,
@@ -3582,7 +3620,10 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       // would sit over the newest match.
       if (_showJumpToLatest && !_search.isOpen)
         Positioned(
-          right: gutter + kAcpMessageThreadPadding.right,
+          right: acpScrollControlRightInset(
+            gutter,
+            minInset: kAcpMessageThreadPadding.right,
+          ),
           bottom: bottomInset + FluttyTheme.spacingMd,
           child: FloatingActionButton.small(
             heroTag: 'acp-jump-latest',
@@ -4037,6 +4078,17 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     return fallbackIndex;
   }
 
+  void _revealRequest(String key) {
+    _selectedRequest = key;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final anchor = _requestAnchor.currentContext;
+      if (_isOnScreen() && anchor != null && _selectedRequest == key) {
+        _initialRequest = null;
+        unawaited(Scrollable.ensureVisible(anchor));
+      }
+    });
+  }
+
   void _selectActivity(AcpActivityTarget target) {
     if (!mounted) return;
     switch (target) {
@@ -4083,13 +4135,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
           ),
         );
       case AcpActivityRequestTarget(:final key):
-        setState(() => _selectedRequest = key);
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          final anchor = _requestAnchor.currentContext;
-          if (mounted && anchor != null) {
-            unawaited(Scrollable.ensureVisible(anchor));
-          }
-        });
+        setState(() => _revealRequest(key));
       case AcpActivityTerminalTarget(:final terminal):
         final display = ref
             .read(acpSessionManagerProvider)
@@ -5209,12 +5255,15 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     if (_switchAgents.isNotEmpty || _loadingSwitchAgents != null) return;
     final hostId = _key.hostId;
     final providerId = _key.providerId;
-    _loadingSwitchAgents = () async {
+    final request = _loadingSwitchAgents = Object();
+    unawaited(() async {
       try {
         final config = await ref
             .read(acpHandoffServiceProvider)
             .configFor(hostId, autoApprove: session.autoApprovePermissions);
         if (!mounted ||
+            _loadingSwitchAgents != request ||
+            _key.hostId != hostId ||
             _key.providerId != providerId ||
             !_hostOffersHandoff(hostId)) {
           return;
@@ -5236,9 +5285,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
           ];
         });
       } finally {
-        _loadingSwitchAgents = null;
+        if (_loadingSwitchAgents == request) _loadingSwitchAgents = null;
       }
-    }();
+    }());
   }
 
   /// Goes on with this conversation in an any-agent chat answered by
@@ -5249,6 +5298,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     final manager = ref.read(acpSessionManagerProvider);
     final session = manager.state.byKeyValue(_key.value);
     if (own == null ||
+        !_switchAgents.contains(agent) ||
         session == null ||
         _handingOffTo != null ||
         !_hostOffersHandoff(_key.hostId)) {

@@ -321,7 +321,7 @@ void registerWidgetHostsScreenTests() {
       await tester.tap(find.text('Setup Checklist'));
       await tester.pumpAndSettle();
 
-      expect(find.text('Host Setup'), findsOneWidget);
+      expect(find.text('host setup'), findsOneWidget);
       expect(find.text('Set Up Key Login'), findsOneWidget);
       expect(find.text('Hide Checklist for This Host'), findsNothing);
     });

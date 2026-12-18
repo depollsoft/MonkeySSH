@@ -42,11 +42,10 @@ class MonkeyMuxOfferSheet extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
-    final muted = theme.textTheme.bodySmall?.copyWith(
+    final muted = theme.textTheme.bodyMedium?.copyWith(
       color: colorScheme.onSurfaceVariant,
     );
     final literal = FluttyTheme.monoStyle.copyWith(
-      fontSize: (muted?.fontSize ?? 12) - 0.5,
       color: colorScheme.onSurface,
     );
     return SingleChildScrollView(
@@ -61,44 +60,46 @@ class MonkeyMuxOfferSheet extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
+          Semantics(
+            header: true,
+            child: Text(
+              'use MonkeyMux?',
+              style: FluttyTheme.displayMono(color: colorScheme.onSurface),
+            ),
+          ),
+          const SizedBox(height: FluttyTheme.spacingXs),
           Text(
-            'Use MonkeyMux on $hostLabel?',
-            style: FluttyTheme.displayMono(
-              fontSize: 18,
-              color: colorScheme.onSurface,
+            hostLabel,
+            style: FluttyTheme.itemTitle(
+              theme,
+              background: colorScheme.surface,
             ),
           ),
           const SizedBox(height: 16),
           const _Benefit(
             icon: Icons.sync_outlined,
-            text: 'Windows survive reconnects and dropped networks',
+            text: 'Windows stay open and agents keep working when you disconnect.',
           ),
           const _Benefit(
-            icon: Icons.view_carousel_outlined,
-            text: 'A window switcher and native agent chats',
+            icon: Icons.chat_bubble_outline,
+            text: 'Use one native agent chat for free.',
           ),
-          const _Benefit(
-            icon: Icons.notifications_active_outlined,
-            text: 'Alerts when an agent needs you, even with MonkeySSH closed',
-          ),
-          const SizedBox(height: 8),
+          Divider(height: 24, thickness: 1, color: colorScheme.outlineVariant),
           Text.rich(
             TextSpan(
               style: muted,
               children: [
-                const TextSpan(text: 'Uploads the MonkeyMux helper to '),
+                const TextSpan(text: 'This uploads the MonkeyMux helper to '),
                 TextSpan(text: '~/.monkeyssh', style: literal),
                 const TextSpan(text: ' on the host and opens workspace '),
                 TextSpan(text: sessionName, style: literal),
                 const TextSpan(
-                  text:
-                      '. You can change this later in the host\'s Startup '
-                      'behavior.',
+                  text: '. Change this later under Startup behavior.',
                 ),
               ],
             ),
           ),
-          const SizedBox(height: 24),
+          const SizedBox(height: FluttyTheme.spacingMd),
           FilledButton(
             key: const ValueKey('monkeymux-offer-accept'),
             onPressed: () => Navigator.of(context).pop(true),

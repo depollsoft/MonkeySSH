@@ -12,6 +12,7 @@ import '../../domain/models/acp_timeline.dart'
 import '../../domain/models/acp_updates.dart' show AcpToolTerminal;
 import '../widgets/acp_tool_call_summary.dart' show acpToolCallCompactTarget;
 import 'acp_background_activity.dart';
+import 'acp_request_focus.dart';
 import 'acp_subagent_presentation.dart';
 import 'acp_timeline.dart';
 import 'acp_timeline_mapper.dart' show acpSessionSubagents;
@@ -585,7 +586,7 @@ List<AcpOngoingItem> acpOngoingActivity(
 
   for (final p in session.pendingPermissions) {
     decision(
-      'session:${p.sessionId}:${p.requestKey}',
+      AcpRequestFocus.permission(p).anchor,
       reasonOf(p.toolCallId) ?? p.title ?? 'Review tool request',
       'Permission',
       p.sessionId,
@@ -595,7 +596,7 @@ List<AcpOngoingItem> acpOngoingActivity(
   }
   for (final w in session.pendingWrites) {
     decision(
-      'write:${w.sessionId}:${w.requestKey}',
+      AcpRequestFocus.write(w).anchor,
       w.path.split('/').last,
       'File write',
       w.sessionId,
@@ -614,7 +615,7 @@ List<AcpOngoingItem> acpOngoingActivity(
       }
     }
     decision(
-      'elicitation:${e.requestKey}',
+      AcpRequestFocus.question(e).anchor,
       e.request.message,
       'Question',
       e.request.scope.sessionId,
@@ -623,7 +624,7 @@ List<AcpOngoingItem> acpOngoingActivity(
   }
   for (final e in session.awaitingElicitations) {
     decision(
-      'elicitation-awaiting:${e.elicitationId}',
+      AcpRequestFocus.browser(e).anchor,
       e.host,
       'Continue in browser',
       e.sessionId,

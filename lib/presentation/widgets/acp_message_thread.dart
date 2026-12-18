@@ -163,6 +163,14 @@ double acpColumnGutter(
   return math.max(0, (width - padding.horizontal - maxContentWidth) / 2);
 }
 
+/// Fits a scroll control's tap target in the right [gutter], leaving the
+/// thread padding between it and the text. As the gutter narrows, the
+/// control stops [minInset] from the viewport edge.
+double acpScrollControlRightInset(
+  double gutter, {
+  double minInset = FluttyTheme.spacingSm,
+}) => math.max(minInset, gutter - kMinInteractiveDimension);
+
 /// The transcript child a search wants revealed and highlighted.
 @immutable
 final class AcpThreadSearchFocus {
@@ -289,7 +297,8 @@ class AcpMessageThread extends StatefulWidget {
   /// Widest the content grows inside [padding]. A wider viewport splits the
   /// rest evenly to either side, so the content sits in a centred column
   /// while the scroll view, and its scrollbar, still span the viewport. The
-  /// pinned prompt summary and the prompt navigation keep to that column.
+  /// pinned prompt text lines up with the column and the prompt navigation
+  /// sits beside it when there is room.
   /// Null fills the width.
   final double? maxContentWidth;
 
@@ -3290,7 +3299,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
                           alignment: Alignment.centerRight,
                           child: Padding(
                             padding: EdgeInsets.only(
-                              right: FluttyTheme.spacingSm + gutter,
+                              right: acpScrollControlRightInset(gutter),
                             ),
                             child: _UserPromptNavigation(
                               visible: _promptNavigationVisible,
@@ -3498,15 +3507,17 @@ class _UserPromptNavigationButtonSlot extends StatelessWidget {
   final Widget icon;
 
   @override
-  Widget build(BuildContext context) => SizedBox(
-    width: 48,
-    height: 48,
+  Widget build(BuildContext context) => SizedBox.square(
+    dimension: kMinInteractiveDimension,
     child: visible
         ? IconButton(
             key: buttonKey,
             tooltip: tooltip,
             onPressed: onPressed,
-            constraints: const BoxConstraints.tightFor(width: 48, height: 48),
+            constraints: const BoxConstraints.tightFor(
+              width: kMinInteractiveDimension,
+              height: kMinInteractiveDimension,
+            ),
             padding: EdgeInsets.zero,
             icon: icon,
           )

@@ -171,6 +171,7 @@ class TmuxWindow {
     this.agentVersion,
     this.agentResumable,
     this.nativeAcpBridgeId,
+    this.nativeAcpPreviousBridgeIds = const [],
     this.nativeAcpProviderId,
     this.nativeAcpSessionId,
     this.terminalReportsMouseWheel,
@@ -313,6 +314,15 @@ class TmuxWindow {
 
   /// Server-owned ACP bridge represented by this real MonkeyMux window.
   final String? nativeAcpBridgeId;
+
+  /// Bridges this window's chat ran on before it was restarted or moved,
+  /// newest last. A notification sent before the restart names one of these.
+  final List<String> nativeAcpPreviousBridgeIds;
+
+  /// Whether [bridgeId] is this window's bridge or one it replaced.
+  bool hasNativeAcpBridge(String bridgeId) =>
+      nativeAcpBridgeId == bridgeId ||
+      nativeAcpPreviousBridgeIds.contains(bridgeId);
 
   /// Stable ACP provider id for [nativeAcpBridgeId].
   final String? nativeAcpProviderId;
@@ -470,6 +480,7 @@ class TmuxWindow {
     agentResumable: agentResumable ?? this.agentResumable,
     agentModelProvider: agentModelProvider,
     nativeAcpBridgeId: nativeAcpBridgeId,
+    nativeAcpPreviousBridgeIds: nativeAcpPreviousBridgeIds,
     nativeAcpProviderId: nativeAcpProviderId,
     nativeAcpSessionId: nativeAcpSessionId,
     terminalReportsMouseWheel: terminalReportsMouseWheel,
@@ -823,6 +834,10 @@ class TmuxWindow {
           agentVersion == other.agentVersion &&
           agentResumable == other.agentResumable &&
           nativeAcpBridgeId == other.nativeAcpBridgeId &&
+          listEquals(
+            nativeAcpPreviousBridgeIds,
+            other.nativeAcpPreviousBridgeIds,
+          ) &&
           nativeAcpProviderId == other.nativeAcpProviderId &&
           nativeAcpSessionId == other.nativeAcpSessionId &&
           terminalReportsMouseWheel == other.terminalReportsMouseWheel &&
@@ -860,6 +875,7 @@ class TmuxWindow {
     agentVersion,
     agentResumable,
     nativeAcpBridgeId,
+    Object.hashAll(nativeAcpPreviousBridgeIds),
     nativeAcpProviderId,
     nativeAcpSessionId,
     terminalReportsMouseWheel,

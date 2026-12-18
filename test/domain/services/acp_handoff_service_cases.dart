@@ -11,10 +11,10 @@ import 'package:monkeyssh/data/repositories/host_repository.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_handoff.dart';
 import 'package:monkeyssh/domain/models/acp_permission_policy.dart';
-import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
+import 'package:monkeyssh/domain/models/agent_catalog.dart';
 import 'package:monkeyssh/domain/models/host_agent_features.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/services/acp_handoff_agent_discovery.dart';
@@ -22,6 +22,7 @@ import 'package:monkeyssh/domain/services/acp_handoff_service.dart';
 import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
+import 'package:monkeyssh/domain/services/hidden_agent_tools.dart';
 import 'package:monkeyssh/domain/services/host_agent_features_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
@@ -81,6 +82,7 @@ void registerDomainServicesAcpHandoffServiceTests() {
     late AcpHandoffService service;
     late _Agents agents;
     late DateTime now;
+    final hidden = <int, Set<AgentLaunchTool>>{};
     var enabled = true;
     var turnsInFlight = 0;
     var bridgeOffersHandoff = true;
@@ -102,6 +104,7 @@ void registerDomainServicesAcpHandoffServiceTests() {
         manager: manager,
         agents: agents,
         isEnabledForHost: (_) => enabled,
+        hiddenToolsForHost: (hostId) async => hidden[hostId] ?? const {},
         diagnostics: const NoopDiagnosticsLogger(),
         clock: () => now,
       );
@@ -113,6 +116,7 @@ void registerDomainServicesAcpHandoffServiceTests() {
       turnsInFlight = 0;
       bridgeOffersHandoff = true;
       now = DateTime(2026, 12);
+      hidden.clear();
       agents = _Agents();
       build();
       addTearDown(() async {
@@ -194,6 +198,28 @@ void registerDomainServicesAcpHandoffServiceTests() {
       expect(capabilities['terminal'], isNot(true));
       expect(agents.calls, [(hostId: 1, yolo: false)]);
     });
+
+    test(
+      'handoff applies host visibility to warm caches in both permission modes',
+      () async {
+        Future<List<String>> offered(int hostId, {bool auto = false}) async {
+          final config = await service.configFor(hostId, autoApprove: auto);
+          return config.agents.map((agent) => agent.id).toList();
+        }
+
+        const all = ['codex', 'antigravity'];
+        expect(await offered(1), all);
+        expect(await offered(1, auto: true), all);
+        hidden[1] = {AgentLaunchTool.codex};
+        expect(await offered(1), ['antigravity']);
+        expect(await offered(2), all);
+        hidden[1]!.add(AgentLaunchTool.antigravity);
+        expect(await offered(1, auto: true), isEmpty);
+        hidden.clear();
+        expect(await offered(1), all);
+        expect(agents.calls, hasLength(3));
+      },
+    );
 
     test('a handed-off chat is started as permissive as the chat that hands '
         'off, and no more', () async {
@@ -543,6 +569,7 @@ void registerDomainServicesAcpHandoffServiceTests() {
           mockSession,
           'work',
           enabled: any(named: 'enabled'),
+          unverified: any(named: 'unverified'),
         ),
       ).thenAnswer((_) async => true);
 
@@ -609,6 +636,7 @@ void registerDomainServicesAcpHandoffServiceTests() {
         () => mockMux.setHostOrchestratorMcp(
           detachedSession,
           enabled: any(named: 'enabled'),
+          unverified: any(named: 'unverified'),
         ),
       ).thenAnswer((_) async => true);
 
@@ -650,7 +678,11 @@ void registerDomainServicesAcpHandoffServiceTests() {
       controller.addError(StateError('db read failed'));
       await _pump();
       verify(
-        () => mockMux.setHostOrchestratorMcp(detachedSession, enabled: false),
+        () => mockMux.setHostOrchestratorMcp(
+          detachedSession,
+          enabled: false,
+          unverified: true,
+        ),
       ).called(1);
 
       controller.add(const {1: HostAgentFeatures(agentOrchestrator: true)});
@@ -693,6 +725,7 @@ void registerDomainServicesAcpHandoffServiceTests() {
           attachedSession,
           'work',
           enabled: any(named: 'enabled'),
+          unverified: any(named: 'unverified'),
         ),
       ).thenAnswer((invocation) async {
         final enabled = invocation.namedArguments[#enabled] as bool;
@@ -711,6 +744,7 @@ void registerDomainServicesAcpHandoffServiceTests() {
           () => mockMux.setHostOrchestratorMcp(
             session,
             enabled: any(named: 'enabled'),
+            unverified: any(named: 'unverified'),
           ),
         ).thenAnswer((invocation) async {
           final enabled = invocation.namedArguments[#enabled] as bool;
@@ -811,6 +845,7 @@ void registerDomainServicesAcpHandoffServiceTests() {
           () => mockMux.setHostOrchestratorMcp(
             plainSession,
             enabled: any(named: 'enabled'),
+            unverified: any(named: 'unverified'),
           ),
         ).thenAnswer((_) async => true);
 
@@ -865,7 +900,11 @@ void registerDomainServicesAcpHandoffServiceTests() {
         activeSessions.states = const {42: SshConnectionState.connected};
         await _pump();
         verify(
-          () => mockMux.setHostOrchestratorMcp(plainSession, enabled: false),
+          () => mockMux.setHostOrchestratorMcp(
+            plainSession,
+            enabled: false,
+            unverified: true,
+          ),
         ).called(1);
       },
     );
@@ -892,6 +931,7 @@ void registerDomainServicesAcpHandoffServiceTests() {
         () => mockMux.setHostOrchestratorMcp(
           plainSession,
           enabled: any(named: 'enabled'),
+          unverified: any(named: 'unverified'),
         ),
       ).thenAnswer((_) async => true);
 
@@ -922,6 +962,94 @@ void registerDomainServicesAcpHandoffServiceTests() {
           .called(1);
     });
 
+    test('orchestrator handshake verifies a transient read failure without '
+        'reusing a cached grant', () async {
+      const enabled = HostAgentFeatures(agentOrchestrator: true);
+      final repository = MockHostRepository();
+      when(repository.watchAllAgentFeatures)
+          .thenAnswer((_) => Stream.value(const {1: enabled}));
+      var attempts = 0;
+      var failures = 1;
+      HostAgentFeatures? saved = enabled;
+      when(() => repository.getAgentFeatures(1)).thenAnswer((_) async {
+        if (++attempts <= failures) throw StateError('temporary read failure');
+        return saved;
+      });
+      final container = ProviderContainer(
+        overrides: [
+          hostRepositoryProvider.overrideWithValue(repository),
+          sshServiceProvider.overrideWithValue(MockSshService()),
+          monkeyMuxServiceProvider.overrideWithValue(MockMonkeyMuxService()),
+        ],
+      );
+      addTearDown(container.dispose);
+      final subscription = container.listen(
+        hostOrchestratorPolicyCoordinatorProvider,
+        (_, _) {},
+      );
+      addTearDown(subscription.close);
+      await container.read(allHostAgentFeaturesProvider.future);
+      final coordinator = subscription.read();
+
+      Future<bool?> handshake({bool unverified = false}) async {
+        final lease = await coordinator.acquirePolicyHandshake(1);
+        expect(lease.unverified, unverified);
+        lease.complete();
+        return lease.enabled;
+      }
+
+      expect(await handshake(), isTrue);
+      expect(attempts, 2);
+      attempts = 0;
+      failures = 2;
+      expect(await handshake(unverified: true), isFalse);
+      expect(attempts, 2);
+      saved = const HostAgentFeatures();
+      expect(await handshake(), isFalse);
+      saved = null;
+      expect(await handshake(), isFalse);
+      expect(attempts, 4);
+    });
+
+    testWidgets(
+      'unverified denial rechecks once without reconnect or a stream event',
+      (tester) async {
+        final ssh = MockSshService();
+        final session = MockSshSession();
+        when(() => ssh.getSessionsForHost(1)).thenReturn([session]);
+        when(() => session.isClosing).thenReturn(false);
+        when(() => session.remoteMuxBackend)
+            .thenReturn(RemoteMuxBackend.monkeyMux);
+        when(() => session.remoteMuxSessionName).thenReturn('work');
+        final mux = MockMonkeyMuxService();
+        when(() => mux.setOrchestratorMcp(session, 'work', enabled: true))
+            .thenAnswer((_) async => true);
+        const enabled = HostAgentFeatures(agentOrchestrator: true);
+        var reads = 0;
+        final coordinator = HostOrchestratorPolicyCoordinator(
+          sshService: ssh,
+          monkeyMux: mux,
+          initialFeatures: const {1: enabled},
+          readHostFeatures: (_) async {
+            if (++reads <= 2) throw StateError('temporary read failure');
+            return enabled;
+          },
+        );
+        addTearDown(coordinator.dispose);
+        final lease = await coordinator.acquirePolicyHandshake(1);
+        expect(lease.enabled, isFalse);
+        expect(lease.unverified, isTrue);
+        lease.complete();
+        verifyZeroInteractions(mux);
+        await tester.pump(const Duration(seconds: 1));
+        verify(() => mux.setOrchestratorMcp(session, 'work', enabled: true))
+            .called(1);
+        await tester.pump(const Duration(seconds: 5));
+        expect(reads, 3);
+        verifyNoMoreInteractions(mux);
+      },
+    );
+
     test('hostOrchestratorPolicyCoordinatorProvider coordinates policy-bearing '
         'handshakes with live revocations and stream errors', () async {
       final controller = StreamController<Map<int, HostAgentFeatures>>();
@@ -951,6 +1079,7 @@ void registerDomainServicesAcpHandoffServiceTests() {
           session,
           'work',
           enabled: any(named: 'enabled'),
+          unverified: any(named: 'unverified'),
         ),
       ).thenAnswer((invocation) async {
         final enabled = invocation.namedArguments[#enabled] as bool;
@@ -1071,6 +1200,18 @@ void registerDomainServicesAcpHandoffServiceTests() {
       grantBeforeError.complete();
       await _pump();
       expect(synced, [true, false, false]);
+
+      // A pending unverified denial must not outlive recovery to a known off.
+      final late = await coordinator.acquirePolicyHandshake(1);
+      expect(late.unverified, isTrue);
+      savedEnabled = false;
+      controller.add(const {1: HostAgentFeatures()});
+      await _pump();
+      clearInteractions(mockMux);
+      late.complete();
+      await _pump();
+      verify(() => mockMux.setOrchestratorMcp(session, 'work', enabled: false))
+          .called(1);
     });
 
     test('acpHandoffServiceProvider invalidates cached grants and refreshes '
@@ -1106,6 +1247,7 @@ void registerDomainServicesAcpHandoffServiceTests() {
 
       final container = ProviderContainer(
         overrides: [
+          databaseProvider.overrideWithValue(database),
           hostRepositoryProvider.overrideWithValue(mockRepo),
           sshServiceProvider.overrideWithValue(mockSsh),
           monkeyMuxServiceProvider.overrideWithValue(mockMux),
@@ -1132,6 +1274,13 @@ void registerDomainServicesAcpHandoffServiceTests() {
       final firstWire = testConnector.transports[firstKey.bridgeId]!;
       expect(handoffServer(firstWire), isNotNull);
       expect(configs(firstWire).last['enabled'], isTrue);
+
+      final before = configs(firstWire).length;
+      await container
+          .read(hiddenAgentToolsProvider(1).notifier)
+          .setHidden(AgentLaunchTool.codex, hidden: true);
+      await _pump();
+      expect(configs(firstWire), hasLength(before + 1));
 
       // Database stream errors while DB is unreadable: cached grant must drop,
       // open chat refreshes to disabled, and new chats fail closed.
