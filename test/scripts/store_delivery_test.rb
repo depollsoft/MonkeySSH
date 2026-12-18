@@ -393,6 +393,12 @@ module Spaceship
       end
     end
 
+    class BundleId
+      def self.find(*) = raise('BundleId API must be stubbed')
+    end
+
+    def self.post_app_store_version(**) = raise('post_app_store_version must be stubbed')
+
     class App
       attr_reader :id
 
@@ -404,6 +410,8 @@ module Spaceship
       def self.find(*) = raise('App Store API must be stubbed')
 
       def get_edit_app_store_version(client: nil, platform: nil, includes: nil) = nil
+
+      def get_app_store_versions(filter: nil, includes: nil) = []
 
       def fetch_edit_app_info(client: nil, includes: nil) = @original_app_info
     end
@@ -420,6 +428,7 @@ $LOADED_FEATURES << 'fastlane_core/build_watcher.rb'
 
 module UI
   def self.user_error!(message) = raise(message)
+  def self.important(*) = nil
 end
 
 class MacosFastfileHarness
@@ -552,5 +561,41 @@ class MacosFastfileDeliveryTest < Minitest::Test
     assert deliver_call[:submit_for_review]
     assert deliver_call[:force]
     assert_equal({email_address: 'review@example.com'}, deliver_call[:app_review_information])
+  end
+
+  def test_regenerate_profiles_enables_missing_macos_platform_and_regenerates_certs
+    created = []
+    app = Struct.new(:id, :versions) do
+      def get_app_store_versions(filter:, includes:)
+        raise 'wrong platform' unless filter == {platform: 'MAC_OS'} && includes.nil?
+
+        versions
+      end
+    end.new('asc-app-id', [])
+
+    original_bundle_find = Spaceship::ConnectAPI::BundleId.method(:find)
+    original_app_find = Spaceship::ConnectAPI::App.method(:find)
+    original_post_version = Spaceship::ConnectAPI.method(:post_app_store_version)
+    Spaceship::ConnectAPI::BundleId.define_singleton_method(:find) { |_| Object.new }
+    Spaceship::ConnectAPI::App.define_singleton_method(:find) { |_| app }
+    Spaceship::ConnectAPI.define_singleton_method(:post_app_store_version) { |**kwargs| created << kwargs }
+    begin
+      @harness.regenerate_profiles(scheme: 'Private')
+    ensure
+      Spaceship::ConnectAPI::BundleId.define_singleton_method(:find, original_bundle_find)
+      Spaceship::ConnectAPI::App.define_singleton_method(:find, original_app_find)
+      Spaceship::ConnectAPI.define_singleton_method(:post_app_store_version, original_post_version)
+    end
+
+    assert_equal 1, created.length
+    assert_equal 'asc-app-id', created.first[:app_id]
+    assert_equal 'MAC_OS', created.first[:attributes][:platform]
+    assert_match(/\A\d+\.\d+\.\d+\z/, created.first[:attributes][:versionString])
+
+    match_call = @harness.calls.find { |name, _| name == :match }.last
+    assert_equal 'macos', match_call[:platform]
+    assert_equal ['mac_installer_distribution'], match_call[:additional_cert_types]
+    refute match_call[:readonly]
+    assert match_call[:force]
   end
 end

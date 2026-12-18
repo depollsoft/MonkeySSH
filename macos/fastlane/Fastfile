@@ -105,6 +105,39 @@ platform :mac do
     end
   end
 
+  private_lane :ensure_macos_platform do |options|
+    get_api_key
+    version_string = options[:version_string].to_s.strip
+    if version_string.empty?
+      pubspec = File.read(File.expand_path('../../pubspec.yaml', __dir__))
+      version_match = pubspec.match(/^version:\s*([0-9]+\.[0-9]+\.[0-9]+)/)
+      version_string = version_match ? version_match[1] : '1.0.0'
+    end
+
+    options[:identifiers].each do |identifier|
+      app = Spaceship::ConnectAPI::App.find(identifier)
+      unless app
+        UI.important("App Store Connect app record for #{identifier} was not found; skipping macOS platform check")
+        next
+      end
+
+      existing = app.get_app_store_versions(
+        filter: { platform: Spaceship::ConnectAPI::Platform::MAC_OS },
+        includes: nil,
+      )
+      next unless existing.empty?
+
+      UI.important("Adding macOS platform (version #{version_string}) to App Store Connect app #{identifier}")
+      Spaceship::ConnectAPI.post_app_store_version(
+        app_id: app.id,
+        attributes: {
+          versionString: version_string,
+          platform: Spaceship::ConnectAPI::Platform::MAC_OS,
+        },
+      )
+    end
+  end
+
   private_lane :build_and_sign do |options|
     scheme = resolve_scheme(scheme: options[:scheme])
     app_id = APP_IDS[scheme]
@@ -168,6 +201,7 @@ platform :mac do
     schemes.each do |scheme|
       app_ids = [APP_IDS[scheme]]
       ensure_bundle_ids(identifiers: app_ids)
+      ensure_macos_platform(identifiers: app_ids)
       sync_certs(
         app_identifier: app_ids,
         readonly: false,
