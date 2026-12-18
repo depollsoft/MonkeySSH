@@ -828,6 +828,7 @@ class _FakeConnector
     required String cwd,
     MonkeyMuxInstallConfirmation? confirmInstall,
     String? resumeSessionId,
+    bool Function()? cancelled,
   }) async {
     if (startError case final error?) throw error;
     startResumeSessionIds.add(resumeSessionId);
@@ -8994,6 +8995,28 @@ void registerDomainServicesAcpSessionManagerTests() {
             },
           );
         }
+
+        test('an expired share keeps a detached transcript if the original bridge exited', () async {
+          final gate = heldGate();
+          final (target, remote, first) = await detachedWithHeldReload(gate);
+          remote.availableBridges.remove(first.bridgeId);
+          var wanted = true;
+          final pending = reconnect(target, first, stillWanted: () => wanted);
+          await _pump();
+          expect(remote.startedBridges, hasLength(2));
+          expect(
+            target.state.byKeyValue(first.value)?.status,
+            AcpConnectionStatus.detached,
+          );
+          wanted = false;
+          gate.complete();
+          expect(await pending, isCancelled());
+          expect(
+            target.state.byKeyValue(first.value)?.status,
+            AcpConnectionStatus.detached,
+          );
+          expect(remote.stoppedBridges, [remote.startedBridges.last]);
+        });
 
         test('Continue holds queued prompts until verification and parks a cancelled parent', () async {
           final key = await startCopilot();

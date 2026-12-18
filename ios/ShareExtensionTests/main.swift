@@ -14,6 +14,8 @@ func check(_ condition: @autoclosure () throws -> Bool) rethrows {
 }
 
 check(ShareSource.choose([.fileURL], name: nil) == .fileURL)
+check(ShareSource.choose([.movie], name: nil) == .file(.movie))
+check(ShareSource.choose([.url, .mpeg4Movie], name: nil) == .file(.mpeg4Movie))
 check(ShareSource.choose([.url, .png], name: nil) == .file(.png))
 check(ShareSource.choose([.plainText], name: "notes.txt") == .file(.plainText))
 check(ShareSource.choose([.url, .plainText], name: nil) == .link)

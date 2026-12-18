@@ -401,6 +401,7 @@ class _RestartTestConnector
     required String cwd,
     MonkeyMuxInstallConfirmation? confirmInstall,
     String? resumeSessionId,
+    bool Function()? cancelled,
   }) async {
     events.add('startBridge');
     if (failNextStartBridge) {

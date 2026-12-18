@@ -174,6 +174,7 @@ class _Connector implements AcpBridgeConnector {
     required String cwd,
     MonkeyMuxInstallConfirmation? confirmInstall,
     String? resumeSessionId,
+    bool Function()? cancelled,
   }) async {
     final bridgeId = 'bridge-${++_bridgeCount}';
     bridges.add(bridgeId);

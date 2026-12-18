@@ -449,6 +449,7 @@ void main() {
       await tester.tap(find.text('Orchard'));
       await _transition(tester);
       expect(find.textContaining('Share no longer available'), findsOneWidget);
+      expect(find.byType(IncomingShareBar), findsNothing);
       expect(connection.holds, isEmpty);
       expect(connection.token, isNull);
       await tester.pumpWidget(const SizedBox.shrink());
@@ -519,6 +520,28 @@ void main() {
       },
     );
   }
+
+  testWidgets('Android Back from host selection preserves the staged share', (
+    tester,
+  ) async {
+    final flow = _Flow(withHost: true)..items.add(_photo());
+    await flow.pump(tester);
+    final action = find.text('Upload file with SFTP…');
+    await tester.tap(action);
+    await _transition(tester);
+    expect(find.text('Back to agents'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await _transition(tester);
+    expect(action, findsOneWidget);
+    expect(find.text('Orchard.png'), findsOneWidget);
+    await tester.tap(action);
+    await _transition(tester);
+    await tester.tap(find.text('Discard'));
+    await _transition(tester);
+    expect(find.byType(IncomingSharePicker), findsNothing);
+    expect(flow.manager.sentPrompts, isEmpty);
+    await tester.pumpWidget(const SizedBox.shrink());
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 
   testWidgets('Files cancel targets only the pending share connection', (
     tester,

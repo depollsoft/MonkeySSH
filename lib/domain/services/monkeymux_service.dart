@@ -2526,6 +2526,7 @@ class MonkeyMuxService
     Future<MonkeyMuxOrchestratorPolicy> Function()? replacementPolicy,
     String? replaceBridgeId,
     String? resumeSessionId,
+    bool Function()? cancelled,
     SshExecPriority priority = SshExecPriority.normal,
   }) async {
     if (isAppReviewDemoSession(session)) {
@@ -2583,20 +2584,24 @@ class MonkeyMuxService
       }
       final _MonkeyMuxControlResponse response;
       try {
-        response = await observer.runCommand({
-          'type': 'start_acp_bridge',
-          // This device shows the bridge directly. Leave the shared terminal
-          // selected for the other attached clients.
-          'background': true,
-          'providerId': providerId,
-          'provider': provider,
-          'command': command,
-          'cwd': cwd,
-          'orchestratorMcp': ?(policy.unverified ? false : policy.enabled),
-          if (policy.unverified) 'orchestratorMcpUnverified': true,
-          'replaceBridgeId': normalizedReplaceBridgeId,
-          'resumeSessionId': ?resumeSessionId,
-        }, priority: priority);
+        response = await observer.runCommand(
+          {
+            'type': 'start_acp_bridge',
+            // This device shows the bridge directly. Leave the shared terminal
+            // selected for the other attached clients.
+            'background': true,
+            'providerId': providerId,
+            'provider': provider,
+            'command': command,
+            'cwd': cwd,
+            'orchestratorMcp': ?(policy.unverified ? false : policy.enabled),
+            if (policy.unverified) 'orchestratorMcpUnverified': true,
+            'replaceBridgeId': normalizedReplaceBridgeId,
+            'resumeSessionId': ?resumeSessionId,
+          },
+          priority: priority,
+          cancelled: cancelled,
+        );
       } on _MonkeyMuxControlCommandException catch (error) {
         throw monkeyMuxAcpStartRefused(error.message);
       }
@@ -2627,6 +2632,7 @@ class MonkeyMuxService
         },
         priority: priority,
         useWorkspaceChannel: true,
+        cancelled: cancelled,
       );
     } on _MonkeyMuxControlCommandException catch (error) {
       // The server answered, and said why not. Anything else here is the
@@ -3203,6 +3209,7 @@ class MonkeyMuxService
     String? requestId,
     SshExecPriority priority = SshExecPriority.normal,
     bool forceOneShot = false,
+    bool Function()? cancelled,
     bool useWorkspaceChannel = false,
     void Function(String stream, String data)? onChunk,
   }) async {
@@ -3217,6 +3224,7 @@ class MonkeyMuxService
         requestId: requestId,
         priority: priority,
         onChunk: onChunk,
+        cancelled: cancelled,
       );
     }
     final installation = await _installer.ensureInstalled(
@@ -3230,6 +3238,7 @@ class MonkeyMuxService
         requestId: requestId,
         priority: priority,
         onChunk: onChunk,
+        cancelled: cancelled,
       );
     }
     final controlCommand = _buildMonkeyMuxControlCommand(
@@ -3266,6 +3275,7 @@ class MonkeyMuxService
             currentState.serverStatus = status;
           },
           onChunk: onChunk,
+          cancelled: cancelled,
         );
       },
       priority: priority,
@@ -3277,6 +3287,7 @@ class MonkeyMuxService
         requestId: requestId,
         priority: priority,
         onChunk: onChunk,
+        cancelled: cancelled,
       );
     }
     return response!;
@@ -3846,6 +3857,7 @@ Future<_MonkeyMuxControlResponse> _runOneShotControlCommand(
   String command,
   Map<String, Object?> request, {
   int? connectionEpoch,
+  bool Function()? cancelled,
   ValueChanged<MonkeyMuxServerStatus>? onServerStatus,
   void Function(String stream, String data)? onChunk,
 }) async {
@@ -3867,6 +3879,9 @@ Future<_MonkeyMuxControlResponse> _runOneShotControlCommand(
     final requestId = request['id'] as String?;
     String? helloServerId;
     String? helloVersion;
+    if (cancelled?.call() == true) {
+      throw const MonkeyMuxInstallException('Agent launch cancelled.');
+    }
     execSession.write(utf8.encode('${jsonEncode(request)}\n'));
     return await (() async {
       while (await lines.moveNext()) {
@@ -4404,6 +4419,7 @@ class _MonkeyMuxWindowChangeObserver {
 
   Future<_MonkeyMuxControlResponse> runCommand(
     Map<String, Object?> command, {
+    bool Function()? cancelled,
     String? requestId,
     SshExecPriority priority = SshExecPriority.normal,
     void Function(String stream, String data)? onChunk,
@@ -4415,6 +4431,7 @@ class _MonkeyMuxWindowChangeObserver {
     }
     final request = _MonkeyMuxControlRequest(
       command,
+      cancelled: cancelled,
       requestId: requestId,
       priority: priority,
       onChunk: onChunk,
@@ -4608,6 +4625,15 @@ class _MonkeyMuxWindowChangeObserver {
       final request = _normalCommandQueue.isNotEmpty
           ? _normalCommandQueue.removeFirst()
           : _lowCommandQueue.removeFirst();
+      // A picker may have expired while this shared channel was opening.
+      // Fail only its request and leave the remaining queue intact.
+      if (request.cancelled?.call() == true) {
+        request.completeError(
+          const MonkeyMuxInstallException('Agent launch cancelled.'),
+          StackTrace.current,
+        );
+        continue;
+      }
       final type = request.payload['type'];
       request.queuedBehindLaunch =
           _windowEdits.contains(type) && _unansweredWindowOps.isNotEmpty;
@@ -4981,18 +5007,27 @@ class _MonkeyMuxControlRequest {
     required SshExecPriority priority,
     String? requestId,
     void Function(String stream, String data)? onChunk,
-  }) : this._(requestId ?? _nextControlRequestId(), command, priority, onChunk);
+    bool Function()? cancelled,
+  }) : this._(
+         requestId ?? _nextControlRequestId(),
+         command,
+         priority,
+         onChunk,
+         cancelled,
+       );
 
   _MonkeyMuxControlRequest._(
     this.id,
     Map<String, Object?> command,
     this.priority,
     this.onChunk,
+    this.cancelled,
   ) : payload = {'id': id, ...command};
 
   final String id;
   final SshExecPriority priority;
   final Map<String, Object?> payload;
+  final bool Function()? cancelled;
   final void Function(String stream, String data)? onChunk;
   final _completer = Completer<_MonkeyMuxControlResponse>();
   Timer? _timeoutTimer;

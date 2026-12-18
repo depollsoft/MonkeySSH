@@ -1040,6 +1040,14 @@ class _TestActiveSessionsNotifier extends ActiveSessionsNotifier {
   final connectForceNewValues = <bool>[];
   final automaticForwardHolds = <int>[];
   final automaticForwardReleases = <int>[];
+  int? shareHeldId;
+
+  @override
+  bool isShareForwardingHeld(int connectionId) => shareHeldId == connectionId;
+
+  @override
+  bool isForwardingHeldForConnection(int hostId, int connectionId) =>
+      isShareForwardingHeld(connectionId) || isAutomaticForwardingHeld(hostId);
   ConnectionAttemptStatus? _connectionAttempt;
 
   @override
@@ -25832,6 +25840,31 @@ void registerTerminalScreenTests({required int partIndex}) {
           await tester.pump();
         },
         variant: TargetPlatformVariant.only(TargetPlatform.android),
+      );
+
+      testWidgets(
+        'incoming share Files connection still offers Start on a normal terminal route',
+        (tester) async {
+          host = _buildHost(id: host.id, autoForwardPorts: true);
+          session = SshSession(
+            connectionId: 7,
+            hostId: host.id,
+            client: sshClient,
+            config: session.config,
+          );
+          final sessions = _TestActiveSessionsNotifier(session)
+            ..shareHeldId = 7;
+          await pumpScreen(tester, activeSessions: sessions);
+          await tester.pump(const Duration(milliseconds: 300));
+          expect(
+            find.textContaining('A share opened this connection'),
+            findsOneWidget,
+          );
+          expect(sessions.automaticForwardReleases, isEmpty);
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.iOS),
       );
 
       testWidgets(

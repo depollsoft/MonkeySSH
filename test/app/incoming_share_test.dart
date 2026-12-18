@@ -13,6 +13,17 @@ import '../support/fake_acp_session_manager.dart';
 
 void main() {
   group('incoming shares', () {
+    test(
+      'share preview bounds even one large grapheme and keeps its payload',
+      () {
+        final cluster = 'x${'\u0301' * 10000}';
+        final item = IncomingShare.decode({'text': 'ok $cluster'});
+        expect(item.summary, 'ok…');
+        expect(item.text, 'ok $cluster');
+        expect(IncomingShare.decode({'text': cluster}).summary, 'Shared text');
+      },
+    );
+
     test('limits bytes and rejects paths and composer control types', () {
       for (final name in [
         '..',

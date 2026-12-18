@@ -9,6 +9,7 @@ enum ShareSource: Equatable {
     let isFile = types.contains { $0.conforms(to: .fileURL) }
     let hasExtension = !(name.map { ($0 as NSString).pathExtension } ?? "").isEmpty
     if let image = types.first(where: { $0.conforms(to: .image) }) { return .file(image) }
+    if let movie = types.first(where: { $0.conforms(to: .movie) }) { return .file(movie) }
     let data = types.first { $0.conforms(to: .data) && !$0.conforms(to: .url) }
     if isFile { return data.map(Self.file) ?? .fileURL }
     // A link title such as example.com is not evidence of a text file.

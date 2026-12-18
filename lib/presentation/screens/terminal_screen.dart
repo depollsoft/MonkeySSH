@@ -6209,7 +6209,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         sessions: ref.read(activeSessionsProvider.notifier),
         portForward: forward,
         preferredConnectionId: session.connectionId,
-        requiredSession: widget.openedFromShare ? session : null,
+        requiredSession: widget.openedFromShare || confirmed ? session : null,
       );
       switch (result.status) {
         case PortForwardActivationStatus.started:
@@ -6247,7 +6247,14 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
   // Link approvals last for this screen. A share approval belongs only
   // to the reviewed connection, even if a reconnect uses the same host.
-  bool _holdsLinkPortForwards([int? connectionId]) => widget.openedFromShare
+  bool _shareHoldsForwarding(int connectionId) =>
+      widget.openedFromShare ||
+      ref
+          .read(activeSessionsProvider.notifier)
+          .isShareForwardingHeld(connectionId);
+
+  bool _holdsLinkPortForwards([int? connectionId]) =>
+      connectionId != null && _shareHoldsForwarding(connectionId)
       ? _forwardingApproval != connectionId
       : (widget.openedFromLink || widget.startPresetAgent) &&
             _forwardingApproval == null;
@@ -6265,7 +6272,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   Future<void> _offerLinkPortForwards(SshSession session) async {
     bool needsOffer() =>
         _holdsLinkPortForwards(session.connectionId) &&
-        (widget.openedFromShare
+        (_shareHoldsForwarding(session.connectionId)
             ? _forwardingOffer != session.connectionId
             : _forwardingOffer == null);
     if (!needsOffer()) return;
@@ -6297,7 +6304,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(
-          widget.openedFromShare
+          _shareHoldsForwarding(session.connectionId)
               ? 'A share opened this connection. Port forwarding is off until you start it.'
               : 'A link opened this connection, so port forwarding is off until '
                     'you start it.',
@@ -14218,7 +14225,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     // expires during that await, never fall through to an ordinary connect.
     final handoff = showProgressDialog ? null : _shareHandoff;
     _pendingShareReconnect = handoff?.reconnect;
-    _connectGeneration++;
+    final generation = ++_connectGeneration;
+    bool current() =>
+        mounted && !_connectionCancelled && generation == _connectGeneration;
     _unconfirmedNotificationReuseConnectionId = null;
     _preserveNativeTargetForReconnect(fallbackToActive: true);
     _rememberMonkeyMuxReconnectTarget(_observedSession ?? _activeSession());
@@ -14251,13 +14260,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _connectionLostWhileBackgrounded = false;
     try {
       await _releaseShellStreams(awaitCancel: true);
+      if (!current()) return;
       _shell = null;
       if (previousConnectionId != null) {
         await _disconnectConnection(previousConnectionId);
       }
-      if (!mounted) {
-        return;
-      }
+      if (!current()) return;
       await _connect(
         forceNew: true,
         showProgressDialog: showProgressDialog,

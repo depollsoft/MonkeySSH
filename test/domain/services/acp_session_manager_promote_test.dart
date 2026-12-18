@@ -101,6 +101,7 @@ class _FakePromoteConnector
     required List<String> launchArgv,
     required String cwd,
     String? resumeSessionId,
+    bool Function()? cancelled,
     MonkeyMuxInstallConfirmation? confirmInstall,
   }) async => MonkeyMuxAcpBridgeStartResult(bridgeId: _allocBridgeId());
 

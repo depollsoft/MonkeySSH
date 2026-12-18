@@ -227,6 +227,7 @@ abstract interface class AcpBridgeConnector {
     required String cwd,
     MonkeyMuxInstallConfirmation? confirmInstall,
     String? resumeSessionId,
+    bool Function()? cancelled,
   });
 
   /// Lists running bridges on [hostId], installing or updating MonkeyMux after
@@ -438,6 +439,7 @@ final class MonkeyMuxAcpBridgeConnector
     required String cwd,
     MonkeyMuxInstallConfirmation? confirmInstall,
     String? resumeSessionId,
+    bool Function()? cancelled,
   }) async {
     final session = await _sessionResolver(hostId);
     // Restoring an expired bridge can supply the default command without
@@ -464,6 +466,7 @@ final class MonkeyMuxAcpBridgeConnector
       cwd: cwd,
       orchestratorMcpHandshake: _orchestratorHandshakeAcquirer(hostId),
       confirmInstall: confirmInstall,
+      cancelled: cancelled,
       resumeSessionId: resumeSessionId,
     );
   }

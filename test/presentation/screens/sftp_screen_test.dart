@@ -226,6 +226,23 @@ SshSession _sftpSession(SSHClient client) => SshSession(
   ),
 );
 
+class _ReconnectingSessions extends TestActiveSessionsNotifier {
+  _ReconnectingSessions(SshSession first) : super(sessions: [first]);
+  SshSession? replacement;
+  bool lost = false;
+
+  @override
+  SshSession? getSession(int connectionId) {
+    if (connectionId == replacement?.connectionId) return replacement;
+    return lost ? null : super.getSession(connectionId);
+  }
+
+  void reconnected(SshSession next) {
+    replacement = next;
+    state = {next.connectionId: SshConnectionState.connected};
+  }
+}
+
 Widget _buildSftpTestApp({
   required SshSession session,
   required Widget child,
@@ -233,6 +250,7 @@ Widget _buildSftpTestApp({
   MonetizationService? monetizationService,
   NavigatorObserver? observer,
   bool receiveShares = false,
+  TestActiveSessionsNotifier? active,
   List<Override> overrides = const [],
 }) => ProviderScope(
   overrides: [
@@ -243,7 +261,7 @@ Widget _buildSftpTestApp({
     if (remoteFileService != null)
       remoteFileServiceProvider.overrideWithValue(remoteFileService),
     activeSessionsProvider.overrideWith(
-      () => TestActiveSessionsNotifier(sessions: [session]),
+      () => active ?? TestActiveSessionsNotifier(sessions: [session]),
     ),
     monetizationServiceProvider.overrideWithValue(
       monetizationService ??
@@ -1561,6 +1579,105 @@ void main() {
         expect(finished, 1);
         verify(() => sftp.listdir('/home/demo')).called(1);
         expect(find.text('guide.md'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'incoming share reconnects a lost SSH socket only on request and never retries the upload',
+      (tester) async {
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+        final client = ClosableMockSshClient();
+        final session = _sftpSession(client);
+        final next = SshSession(
+          connectionId: 8,
+          hostId: 1,
+          client: client,
+          config: session.config,
+        );
+        addTearDown(session.close);
+        addTearDown(next.close);
+        final active = _ReconnectingSessions(session);
+        final sftp = _MockSftpClient();
+        final files = MockRemoteFileService();
+        when(client.sftp).thenAnswer((_) async => sftp);
+        when(() => sftp.absolute('.')).thenAnswer((_) async => '/home/demo');
+        when(() => sftp.listdir('/home/demo'))
+            .thenAnswer((_) async => [_directoryEntry('work')]);
+        when(() => sftp.listdir('/home/demo/work')).thenAnswer((_) async => []);
+        when(() => files.resolveInitialDirectory(sftp))
+            .thenAnswer((_) async => '/home/demo');
+        final item = IncomingShare.decode({
+          'name': 'shot.png',
+          'bytes': Uint8List(3),
+        });
+        final write = Completer<void>();
+        var opens = 0;
+        Future<void> create() => files.createFileBytes(
+          sftp: sftp,
+          remotePath: '/home/demo/work/shot.png',
+          bytes: item.attachment!.bytes,
+          requireStaging: true,
+        );
+        when(create).thenAnswer((_) => write.future);
+        await tester.pumpWidget(
+          _buildSftpTestApp(
+            session: session,
+            active: active,
+            remoteFileService: files,
+            overrides: [authStateProvider.overrideWith(_UnlockedForShare.new)],
+            child: IncomingShareScope(
+              item: item,
+              destination: const ShareDestination.host(1, upload: true),
+              shareId: 'warm',
+              isCurrent: () => true,
+              finish: () => fail('not uploaded'),
+              chooseAgain: () {},
+              connect:
+                  ({
+                    required cancellationToken,
+                    required forceNew,
+                    required useHostThemeOverrides,
+                  }) async {
+                    opens++;
+                    expect(cancellationToken.deferAutomaticForwarding, isTrue);
+                    active.reconnected(next);
+                    return const SshConnectionResult(
+                      success: true,
+                      connectionId: 8,
+                    );
+                  },
+              child: const SftpScreen(hostId: 1, connectionId: 7),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('work'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Upload here'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.widgetWithText(FilledButton, 'Upload'));
+        await tester.pump();
+        active.lost = true;
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.inactive,
+        );
+        await tester.pump(const Duration(minutes: 2, seconds: 1));
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+        await tester.pumpAndSettle();
+        expect(opens, 0);
+        await tester.tap(find.widgetWithText(FilledButton, 'Reconnect'));
+        await tester.pumpAndSettle();
+        expect(opens, 1);
+        expect(find.text('Upload here'), findsOneWidget);
+        verify(() => sftp.listdir('/home/demo/work')).called(2);
+        verify(create).called(1);
+        write.complete();
+        await tester.pump();
+        await tester.pumpWidget(const SizedBox.shrink());
       },
     );
 

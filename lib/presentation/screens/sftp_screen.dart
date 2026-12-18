@@ -487,7 +487,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       context,
       widget.hostId,
       upload: true,
-      shareId: widget.shareId,
+      shareId: initial ? widget.shareId : _claimedUploadId ?? widget.shareId,
     );
     final shareConnect = handoff?.connect;
     if (initial &&
@@ -907,6 +907,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
   Future<bool> _reconnectSftpAndLoadDirectory(
     String path, {
     required int request,
+    bool Function()? stillWanted,
     List<String>? nextHistory,
     bool showError = true,
     bool showRefreshProgress = true,
@@ -938,7 +939,9 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
 
     try {
       final sftp = await _openSftpClient(session);
-      if (!mounted || request != _directoryRequest) {
+      if (!mounted ||
+          request != _directoryRequest ||
+          stillWanted?.call() == false) {
         return false;
       }
       _sftp = sftp;
@@ -2737,6 +2740,73 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
 
   bool _uploadingShare = false;
   bool _reconnectingShare = false;
+  String? _claimedUploadId;
+
+  bool get _uploadSocketConnected {
+    final id = _connectionId;
+    if (id == null) return false;
+    final sessions = ref.read(activeSessionsProvider.notifier);
+    final session = sessions.getSession(id);
+    return session != null &&
+        session.hostId == widget.hostId &&
+        !session.isClosing &&
+        sessions.getState(id) == SshConnectionState.connected;
+  }
+
+  /// Only the explicit Reconnect action can replace a lost SSH socket.
+  /// Re-open the reviewed directory and leave Upload for another tap.
+  Future<bool> _reconnectUpload(IncomingShareScope share, int request) async {
+    final path = _currentPath;
+    bool current() =>
+        mounted &&
+        request == _directoryRequest &&
+        share.isCurrent?.call() != false;
+    if (!_uploadSocketConnected) {
+      final connect = share.connect;
+      if (connect == null || _connectionAttempt != null || !current()) {
+        return false;
+      }
+      final token = _connectionAttempt = SshConnectionCancellationToken(
+        deferAutomaticForwarding: true,
+      );
+      try {
+        final plan =
+            ref.read(monetizationStateProvider).asData?.value ??
+            ref.read(monetizationServiceProvider).currentState;
+        final result = await connect(
+          cancellationToken: token,
+          forceNew: true,
+          useHostThemeOverrides: plan.allowsFeature(
+            MonetizationFeature.hostSpecificThemes,
+          ),
+        );
+        if (!current() ||
+            token.isCancelled ||
+            !result.success ||
+            result.connectionId == null) {
+          return false;
+        }
+        _connectionId = result.connectionId;
+        _sftp = null;
+        if (!_uploadSocketConnected) return false;
+      } on Object catch (error) {
+        if (error is! Exception && !isExpectedSshOperationError(error)) rethrow;
+        return false;
+      } finally {
+        if (identical(_connectionAttempt, token)) _connectionAttempt = null;
+      }
+    }
+    final loaded = await _reconnectSftpAndLoadDirectory(
+      path,
+      request: request,
+      showError: false,
+      stillWanted: current,
+    );
+    // Do not offer Upload against a directory the new socket failed to list.
+    if (!loaded && mounted && request == _directoryRequest) _sftp = null;
+    return loaded;
+  }
+
   // Keep retry feedback beside the action, scoped to one folder and choice.
   ({ShareDestination? target, int request, String message})? _shareError;
   AppLifecycleListener? _shareReceipt;
@@ -2798,6 +2868,19 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         _batchRunning) {
       return null;
     }
+    // Only an already usable folder can adopt a new warm share. A failed
+    // or expired page must leave navigation to the new handoff.
+    final id = share.shareId;
+    if (id != null && id != widget.shareId && id != _claimedUploadId) {
+      if (_sftp == null ||
+          !_uploadSocketConnected ||
+          _error != null ||
+          _isLoading ||
+          ModalRoute.isCurrentOf(source) != true) {
+        return null;
+      }
+      _claimedUploadId = id;
+    }
     if (_uploadingShare) {
       return const LinearProgressIndicator(
         semanticsLabel: 'Uploading shared file',
@@ -2813,7 +2896,10 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         : null;
     // An inactive timeout closes the channel. Reconnect only at the user's
     // request, without repeating the write or losing the timeout warning.
-    final reconnect = _sftp == null && _connectionId != null && !_isLoading;
+    final reconnect =
+        !_isLoading &&
+        _connectionId != null &&
+        (_sftp == null || !_uploadSocketConnected);
     VoidCallback? action;
     if (!blocked && !_isLoading && !_reconnectingShare) {
       if (reconnect) {
@@ -2827,10 +2913,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
           setState(() => _reconnectingShare = true);
           _folderRevision.value++;
           try {
-            final connected = await _reconnectSftpAndLoadDirectory(
-              _currentPath,
-              request: request,
-            );
+            final connected = await _reconnectUpload(share, request);
             if (!connected && mounted && request == _directoryRequest) {
               _shareError = (
                 target: share.destination,
@@ -2948,6 +3031,11 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         request != _directoryRequest ||
         connectionId != _connectionId ||
         session.isClosing ||
+        !_uploadSocketConnected ||
+        !identical(
+          session,
+          ref.read(activeSessionsProvider.notifier).getSession(connectionId!),
+        ) ||
         sftp != _sftp ||
         _selectionActive ||
         _movingFiles != null ||

@@ -1095,6 +1095,7 @@ final class MonkeyMuxAcpBridgeService {
     MonkeyMuxInstallConfirmation? confirmInstall,
     String? replaceBridgeId,
     String? resumeSessionId,
+    bool Function()? cancelled,
   }) async {
     final resumeSession = _resumeSessionArgument(resumeSessionId);
     _validateLaunch(providerId, providerLabel, cwd);
@@ -1153,6 +1154,7 @@ final class MonkeyMuxAcpBridgeService {
       final message = await _runStartHelper(
         session,
         installation,
+        cancelled: cancelled,
         providerId: providerId,
         providerLabel: providerLabel,
         providerCommand: providerCommand,
@@ -1316,6 +1318,7 @@ final class MonkeyMuxAcpBridgeService {
     Future<MonkeyMuxOrchestratorPolicy> Function()? replacementPolicy,
     String? replaceBridgeId,
     String? resumeSessionId,
+    bool Function()? cancelled,
   }) async {
     final arguments = [
       'acp',
@@ -1346,6 +1349,7 @@ final class MonkeyMuxAcpBridgeService {
         session,
         installation,
         arguments,
+        cancelled: cancelled,
         responseTimeout: const Duration(seconds: 25),
       );
     }
@@ -1357,6 +1361,7 @@ final class MonkeyMuxAcpBridgeService {
       final result = await monkeyMuxService.startAcpBridge(
         session,
         sessionName,
+        cancelled: cancelled,
         providerId: providerId,
         provider: providerLabel,
         command: providerCommand,
@@ -1715,6 +1720,7 @@ final class MonkeyMuxAcpBridgeService {
     List<String> arguments, {
     SshExecPriority priority = SshExecPriority.normal,
     Duration responseTimeout = _helperTimeout,
+    bool Function()? cancelled,
   }) async {
     final command = _buildHelperCommand(installation, arguments);
     final workspace = MonkeyMuxService.workspaceName(session);
@@ -1736,10 +1742,12 @@ final class MonkeyMuxAcpBridgeService {
         }
         bytes = utf8.encode(result.output);
       } else {
-        bytes = await session.runQueuedExec(
-          () => _readHelperOutput(session, command, responseTimeout),
-          priority: priority,
-        );
+        bytes = await session.runQueuedExec(() {
+          if (cancelled?.call() == true) {
+            throw const MonkeyMuxInstallException('Agent launch cancelled.');
+          }
+          return _readHelperOutput(session, command, responseTimeout);
+        }, priority: priority);
       }
       if (bytes.isEmpty) {
         throw const MonkeyMuxAcpBridgeException(

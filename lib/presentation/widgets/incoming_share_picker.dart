@@ -117,6 +117,11 @@ class _IncomingSharePickerState extends ConsumerState<IncomingSharePicker> {
     }
   }
 
+  void _backToAgents() => setState(() {
+    _choice = null;
+    _error = null;
+  });
+
   void _chooseHost(Host host, _HostChoice choice) {
     if (choice == _HostChoice.agent) {
       unawaited(_start(host));
@@ -163,7 +168,7 @@ class _IncomingSharePickerState extends ConsumerState<IncomingSharePicker> {
       onPressed: () => Navigator.pop(context),
       child: const Text('Discard'),
     );
-    return SafeArea(
+    final content = SafeArea(
       top: false,
       child: Padding(
         padding: EdgeInsets.only(
@@ -275,6 +280,13 @@ class _IncomingSharePickerState extends ConsumerState<IncomingSharePicker> {
         ),
       ),
     );
+    return PopScope<ShareDestination>(
+      canPop: _choice == null,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && _choice != null) _backToAgents();
+      },
+      child: content,
+    );
   }
 
   Widget _heading(String title) => Semantics(
@@ -352,10 +364,7 @@ class _IncomingSharePickerState extends ConsumerState<IncomingSharePicker> {
           ),
           const SizedBox(height: FluttyTheme.spacingSm),
           TextButton(
-            onPressed: () => setState(() {
-              _choice = null;
-              _error = null;
-            }),
+            onPressed: _backToAgents,
             child: const Text('Back to agents'),
           ),
         ],

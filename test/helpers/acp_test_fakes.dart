@@ -400,6 +400,7 @@ class FakeAcpBridgeConnector implements AcpBridgeConnector {
     required String cwd,
     MonkeyMuxInstallConfirmation? confirmInstall,
     String? resumeSessionId,
+    bool Function()? cancelled,
   }) async {
     started.add((
       providerId: providerId,

@@ -121,6 +121,7 @@ final class _AuthTestConnector implements AcpBridgeConnector {
     required String cwd,
     MonkeyMuxInstallConfirmation? confirmInstall,
     String? resumeSessionId,
+    bool Function()? cancelled,
   }) async => const MonkeyMuxAcpBridgeStartResult(bridgeId: _bridgeId);
 
   @override

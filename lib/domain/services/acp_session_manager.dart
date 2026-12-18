@@ -1373,7 +1373,10 @@ class AcpSessionManager {
         if (deferredLaunchError != null) {
           return _Done(AcpSessionLaunchFailed(key, deferredLaunchError));
         }
-        if (existing != null) {
+        // A revoked share must leave a detached transcript available even
+        // if the replacement gets a different bridge ID.
+        final prior = foregroundCancelled == null ? null : existing;
+        if (existing != null && prior == null) {
           _controllers.remove(key.value);
           _emit();
         }
@@ -1386,7 +1389,7 @@ class AcpSessionManager {
         // holding this session's slot until the new one is tracked.
         final reservation = _reserveSlot();
         final pending = () async {
-          await existing?.disposeLocal();
+          if (prior == null) await existing?.disposeLocal();
           if (cancelled()) {
             reservation.release();
             return AcpSessionLaunchFailed(key, acpBackgroundReconnectDeferred);
@@ -1405,6 +1408,13 @@ class AcpSessionManager {
             reservation: reservation,
           );
           if (restarted is AcpSessionLaunchStarted) {
+            if (prior != null &&
+                restarted.key != key &&
+                identical(_controllers[key.value], prior)) {
+              _controllers.remove(key.value);
+              _emit();
+              await prior.disposeLocal(permanent: false);
+            }
             await _recentSessions.remove(key);
           }
           return restarted;
@@ -4332,6 +4342,7 @@ class AcpSessionManager {
         );
       }
       startResult = await _connector.startBridge(
+        cancelled: cancelled,
         hostId: hostId,
         providerId: launch.providerId,
         providerLabel: launch.label,

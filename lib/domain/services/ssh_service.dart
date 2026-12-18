@@ -8848,11 +8848,15 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
   bool isAutomaticForwardingHeld(int hostId) =>
       _automaticForwardHeldHostIds.contains(hostId);
 
+  /// A Files or chat handoff can create a socket before Terminal opens.
+  bool isShareForwardingHeld(int connectionId) =>
+      _forwardHeldConnectionIds.contains(connectionId);
+
   /// Includes the hold belonging to this particular share connection.
   bool isForwardingHeldForConnection(int hostId, int connectionId) =>
       isAutomaticForwardingHeld(hostId) ||
       (_connectionHostIds[connectionId] == hostId &&
-          _forwardHeldConnectionIds.contains(connectionId));
+          isShareForwardingHeld(connectionId));
 
   /// Ends a host-wide link hold. Share holds require the exact connection.
   Future<void> releaseAutomaticForwardingHold(int hostId) {

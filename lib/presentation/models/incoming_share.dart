@@ -107,8 +107,17 @@ final class IncomingShare {
         .replaceAll(RegExp(r'[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]+'), ' ')
         .trim();
     if (visible.isEmpty) return 'Shared text';
-    final clipped = visible.characters.take(80).toString();
-    return clipped.length == visible.length ? clipped : '$clipped…';
+    // One grapheme may contain thousands of combining marks. Bound the
+    // shaped and spoken preview without splitting a cluster or the payload.
+    var end = 0;
+    for (final cluster in visible.characters.take(80)) {
+      if (end + cluster.length > 256) break;
+      end += cluster.length;
+    }
+    if (end == 0) return 'Shared text';
+    return end == visible.length
+        ? visible
+        : '${visible.substring(0, end).trimRight()}…';
   }
 
   /// Shared text, link, or optional caption.
