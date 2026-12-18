@@ -290,7 +290,7 @@ class FakeAcpBridgeConnector implements AcpBridgeConnector {
   });
 
   /// Whether attached bridges advertise the agent handoff tools.
-  final bool supportsAgentHandoff;
+  bool supportsAgentHandoff;
 
   /// Whether attached bridges use shared-attach multi-client semantics.
   bool sharesAttach;

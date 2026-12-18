@@ -262,6 +262,7 @@ class AcpSessionManager {
     Duration detachedTurnPollInterval = const Duration(seconds: 3),
     Duration? sessionLoadReplayIdleGap = const Duration(seconds: 2),
     Duration authStatusRefreshWait = acpAuthStatusRefreshWait,
+    Duration handoffRetryBaseDelay = const Duration(seconds: 1),
     String Function()? idempotencyKeyFactory,
   }) : _connector = connector,
        _recentSessions = recentSessions,
@@ -279,6 +280,7 @@ class AcpSessionManager {
        _detachedTurnPollInterval = detachedTurnPollInterval,
        _sessionLoadReplayIdleGap = sessionLoadReplayIdleGap,
        _authStatusRefreshWait = authStatusRefreshWait,
+       _handoffRetryBaseDelay = handoffRetryBaseDelay,
        _idempotencyKeyFactory = idempotencyKeyFactory ?? const Uuid().v4;
 
   final AcpBridgeConnector _connector;
@@ -299,6 +301,7 @@ class AcpSessionManager {
   final Duration _detachedTurnPollInterval;
   final Duration? _sessionLoadReplayIdleGap;
   final Duration _authStatusRefreshWait;
+  final Duration _handoffRetryBaseDelay;
   final String Function() _idempotencyKeyFactory;
 
   final Map<String, _SessionController> _controllers =
@@ -7703,6 +7706,9 @@ class _SessionController {
   var _writingOwnPrompt = false;
   // Whether the transport was connected when its state was last reported.
   var _queueTransportConnected = false;
+  // Whether this attachment has already completed at least one connected
+  // handshake, so subsequent connected transitions trigger handoff refresh.
+  var _hadTransportConnect = false;
   // A prompt from outside this client arrived while its own turn ran. Queued
   // prompts wait until its turn is known to have ended.
   var _remotePromptCrossedOwnTurn = false;
@@ -7730,6 +7736,17 @@ class _SessionController {
   StreamSubscription<void>? _backgroundWorkChangesSub;
   StreamSubscription<AcpSessionSetupResult>? _sessionSetupsSub;
   var _handoffConfigGeneration = 0;
+  var _handoffConfigDeferredUntilConnect = false;
+  var _handoffConfiguredWithAgents = false;
+  var _sentDiscoveryFailureOnAttachment = false;
+  var _lastConfiguredAutoApprove = false;
+  var _sentAskRevocationOnAttachment = false;
+  List<AcpHandoffAgent>? _lastKnownAnyAgentSafeAgents;
+  var _anyAgentNeedsSafeCommandSync = false;
+  Future<void>? _handoffConfigFuture;
+  Timer? _handoffRetryTimer;
+  var _handoffRetryAttempts = 0;
+  static const _maxHandoffRetryAttempts = 5;
   StreamSubscription<List<cap.AcpPendingClientRequest>>? _capabilityRequestsSub;
   StreamSubscription<MonkeyMuxAcpTransportState>? _transportSub;
   StreamSubscription<MonkeyMuxAcpBridgeException>? _transportErrorSub;
@@ -7984,12 +8001,109 @@ class _SessionController {
     return await host.offersHandoffForHost(_key.hostId);
   }
 
+  void _resetHandoffAttachmentState() {
+    _handoffConfigGeneration++;
+    _handoffConfigFuture = null;
+    _handoffRetryTimer?.cancel();
+    _handoffRetryTimer = null;
+    _handoffRetryAttempts = 0;
+    _handoffConfigDeferredUntilConnect = false;
+    _handoffConfiguredWithAgents = false;
+    _sentDiscoveryFailureOnAttachment = false;
+    _lastConfiguredAutoApprove = false;
+    _sentAskRevocationOnAttachment = false;
+    _hadTransportConnect = false;
+    _queueTransportConnected = false;
+  }
+
+  void _scheduleHandoffRetry() {
+    if (_disposed ||
+        !_holdsAttachment ||
+        _handoffRetryAttempts >= _maxHandoffRetryAttempts) {
+      return;
+    }
+    final delay =
+        _manager._handoffRetryBaseDelay * (1 << _handoffRetryAttempts);
+    _handoffRetryAttempts++;
+    _handoffRetryTimer?.cancel();
+    _handoffRetryTimer = Timer(delay, () {
+      _handoffRetryTimer = null;
+      if (_disposed || !_holdsAttachment) return;
+      unawaited(_configureHandoff(isRetry: true));
+    });
+  }
+
+  static List<AcpHandoffAgent>? _safeHandoffAgents(
+    List<AcpHandoffAgent> agents, {
+    required bool fromAutoApprove,
+  }) {
+    if (!fromAutoApprove) return List<AcpHandoffAgent>.unmodifiable(agents);
+    final safe = <AcpHandoffAgent>[];
+    for (final agent in agents) {
+      final converted = agent.toSafeAgent();
+      if (converted == null) return null;
+      safe.add(converted);
+    }
+    return List<AcpHandoffAgent>.unmodifiable(safe);
+  }
+
+  bool get _needsAnyAgentRecoveryConfig {
+    if (_key.providerId != kAcpAnyAgentProviderId ||
+        !_holdsAttachment ||
+        !attachment.supportsAgentHandoff ||
+        _manager.handoffHost == null) {
+      return false;
+    }
+    if (_handoffRetryTimer != null || _anyAgentNeedsSafeCommandSync) {
+      return true;
+    }
+    for (final option in _state.configOptions) {
+      if (option is AcpSelectConfigOption &&
+          option.id == kAcpAnyAgentModelOptionId) {
+        return option.groups.isEmpty && option.options.isEmpty;
+      }
+    }
+    return false;
+  }
+
+  Future<void> _awaitLatestHandoffConfig() async {
+    while (!_disposed && _holdsAttachment) {
+      final pending = _handoffConfigFuture;
+      if (pending == null) break;
+      await pending;
+    }
+  }
+
   /// Tells the bridge how to start other agents, so it can carry out this
   /// session's handoffs while the app is away. Working that out asks the host
   /// what is installed, so it runs beside session setup, never ahead of it.
-  Future<void> _configureHandoff() async {
+  Future<void> _configureHandoff({bool isRetry = false}) {
+    final future = _runConfigureHandoff(isRetry: isRetry);
+    _handoffConfigFuture = future;
+    unawaited(
+      future.whenComplete(() {
+        if (identical(_handoffConfigFuture, future)) {
+          _handoffConfigFuture = null;
+        }
+      }),
+    );
+    return future;
+  }
+
+  Future<void> _runConfigureHandoff({bool isRetry = false}) async {
     final host = _manager.handoffHost;
-    if (host == null || _disposed || !attachment.supportsAgentHandoff) return;
+    if (host == null || _disposed || !_holdsAttachment) return;
+    if (!attachment.supportsAgentHandoff) {
+      // On reconnect with retained initialization, ensureInitialized() returns
+      // before the new transport receives the bridge hello that advertises
+      // agent_handoff. Defer until the transport connects.
+      _handoffConfigDeferredUntilConnect = true;
+      return;
+    }
+    _handoffConfigDeferredUntilConnect = false;
+    _handoffRetryTimer?.cancel();
+    _handoffRetryTimer = null;
+    if (!isRetry) _handoffRetryAttempts = 0;
     final generation = ++_handoffConfigGeneration;
     final autoApprove = _autoApprovePermissions;
     final enabled = await host.offersHandoffForHost(_key.hostId);
@@ -8001,9 +8115,79 @@ class _SessionController {
         !_holdsAttachment) {
       return;
     }
+    final isAnyAgent = _key.providerId == kAcpAnyAgentProviderId;
+    final downgradingAutoApprove = _lastConfiguredAutoApprove && !autoApprove;
+    var wireConfig = config;
+    var appliedSafeFallback = false;
+    if (config.enabled && config.discoveryFailed) {
+      _scheduleHandoffRetry();
+      // Never send an empty agent list to an any-agent router when discovery
+      // failed: it would wipe out configured agents (or unblock setup with 0
+      // agents) and break all prompts. In Ask mode, always revoke bridge
+      // auto-approval (and retire permissive any-agent backends using the last
+      // known safe commands when available).
+      if (isAnyAgent) {
+        if (!autoApprove) {
+          final safeFallback = _lastKnownAnyAgentSafeAgents;
+          if (safeFallback == null) {
+            // Without verified safe commands, the remote router may still hold
+            // permissive launch commands from a prior YOLO session (even across
+            // an app restart). Keep prompts and steering blocked until an Ask
+            // configuration succeeds.
+            _anyAgentNeedsSafeCommandSync = true;
+          }
+          final needsBridgeAskUpdate =
+              !_sentAskRevocationOnAttachment ||
+              _lastConfiguredAutoApprove ||
+              (safeFallback != null && _anyAgentNeedsSafeCommandSync);
+          if (!needsBridgeAskUpdate) {
+            _diagnostics.warning(
+              'acp.handoff',
+              'configure_deferred',
+              fields: {
+                'hostId': _key.hostId,
+                'anyAgent': true,
+                'attempt': _handoffRetryAttempts,
+              },
+            );
+            return;
+          }
+          if (safeFallback != null) {
+            wireConfig = AcpHandoffConfig(enabled: true, agents: safeFallback);
+            appliedSafeFallback = true;
+          } else {
+            wireConfig = AcpHandoffConfig.disabled;
+          }
+        } else {
+          _diagnostics.warning(
+            'acp.handoff',
+            'configure_deferred',
+            fields: {
+              'hostId': _key.hostId,
+              'anyAgent': true,
+              'attempt': _handoffRetryAttempts,
+            },
+          );
+          return;
+        }
+      } else if ((_handoffConfiguredWithAgents ||
+              (isRetry && _sentDiscoveryFailureOnAttachment)) &&
+          !downgradingAutoApprove) {
+        _diagnostics.warning(
+          'acp.handoff',
+          'configure_deferred',
+          fields: {
+            'hostId': _key.hostId,
+            'anyAgent': false,
+            'attempt': _handoffRetryAttempts,
+          },
+        );
+        return;
+      }
+    }
     try {
       await attachment.client.configureHandoff(
-        config.toJson(
+        wireConfig.toJson(
           sessionId: _key.acpSessionId.isEmpty ? null : _key.acpSessionId,
           initialize: AcpClient.initializeParams(
             capabilities:
@@ -8012,13 +8196,41 @@ class _SessionController {
           ),
         ),
       );
+      _lastConfiguredAutoApprove = wireConfig.enabled && wireConfig.autoApprove;
+      _sentAskRevocationOnAttachment = !_lastConfiguredAutoApprove;
+      if (!wireConfig.enabled) {
+        _handoffConfiguredWithAgents = false;
+        _sentDiscoveryFailureOnAttachment = false;
+      } else if (!config.discoveryFailed) {
+        _handoffConfiguredWithAgents = true;
+        _sentDiscoveryFailureOnAttachment = false;
+        _handoffRetryAttempts = 0;
+        if (isAnyAgent) {
+          final safeAgents = _safeHandoffAgents(
+            wireConfig.agents,
+            fromAutoApprove: wireConfig.autoApprove,
+          );
+          if (safeAgents != null) {
+            _lastKnownAnyAgentSafeAgents = safeAgents;
+          }
+          if (!wireConfig.autoApprove && _anyAgentNeedsSafeCommandSync) {
+            _anyAgentNeedsSafeCommandSync = false;
+            _shareWaitingPrompts();
+          }
+        }
+      } else if (appliedSafeFallback && _anyAgentNeedsSafeCommandSync) {
+        _anyAgentNeedsSafeCommandSync = false;
+        _shareWaitingPrompts();
+      } else if (config.discoveryFailed) {
+        _sentDiscoveryFailureOnAttachment = true;
+      }
       _diagnostics.info(
         'acp.handoff',
         'configured',
         fields: {
-          'enabled': config.enabled,
-          'agentCount': config.agents.length,
-          'autoApprove': config.autoApprove,
+          'enabled': wireConfig.enabled,
+          'agentCount': wireConfig.agents.length,
+          'autoApprove': wireConfig.autoApprove,
         },
       );
     } on Object catch (error) {
@@ -8102,6 +8314,7 @@ class _SessionController {
     if (!_usesSharedQueue ||
         _disposed ||
         _writingOwnPrompt ||
+        _anyAgentNeedsSafeCommandSync ||
         _key.acpSessionId.isEmpty ||
         _dispatchHolds > 0 ||
         _historyReplayPublicationHeld ||
@@ -8893,6 +9106,7 @@ class _SessionController {
   /// [_BridgeAttachment.release] for the meaning of [permanent].
   Future<bool> _releaseLease({bool permanent = false}) async {
     if (!_holdsAttachment) return false;
+    _resetHandoffAttachmentState();
     final deliveredSequence = attachment.lastDeliveredSequence;
     if (deliveredSequence > _lastAcknowledgedBridgeSequence) {
       _lastAcknowledgedBridgeSequence = deliveredSequence;
@@ -10464,6 +10678,10 @@ class _SessionController {
     _transportSub = attachment.transportStates.listen(_onTransportState);
     _transportErrorSub = attachment.transportErrors.listen(_onTransportError);
     _subscribeAuthStatus();
+    if (attachment.isTransportConnected) {
+      _queueTransportConnected = true;
+      _hadTransportConnect = true;
+    }
     // Seed from a shared attachment that already entered reconnect backoff
     // before this controller subscribed, so setup completion does not promote
     // a disconnected session to ready.
@@ -12568,6 +12786,7 @@ class _SessionController {
   }) async {
     if (_disposed ||
         !_state.canSteerQueuedPrompt ||
+        _anyAgentNeedsSafeCommandSync ||
         (expectedTurnToken != null &&
             _state.activeTurnToken != expectedTurnToken) ||
         _state.editingQueuedMessageId == messageId ||
@@ -12610,6 +12829,7 @@ class _SessionController {
       }
       if (_disposed ||
           !_state.canSteerQueuedPrompt ||
+          _anyAgentNeedsSafeCommandSync ||
           (expectedTurnToken != null &&
               _state.activeTurnToken != expectedTurnToken) ||
           _state.editingQueuedMessageId == messageId ||
@@ -13155,6 +13375,7 @@ class _SessionController {
       }
       if (fallbackToInterrupt &&
           !_disposed &&
+          !_anyAgentNeedsSafeCommandSync &&
           (_promptActive || _detachedTurnInFlight) &&
           _promptQueue.contains(queued) &&
           identical(attachment, steerAttachment) &&
@@ -13851,6 +14072,53 @@ class _SessionController {
           _state.status == AcpConnectionStatus.ready &&
           _holdsAttachment &&
           _state.attached) {
+        if (_needsAnyAgentRecoveryConfig) {
+          // Hold shared-queue handoff while recovery config is in flight so a
+          // second prompt submitted concurrently cannot bypass recovery.
+          _writingOwnPrompt = true;
+          await _configureHandoff();
+          await _awaitLatestHandoffConfig();
+          if (_disposed ||
+              !_holdsAttachment ||
+              !_state.attached ||
+              _state.status != AcpConnectionStatus.ready ||
+              _promptQueue.isEmpty ||
+              !_firstQueuedPromptIsOwn ||
+              _dispatchHolds != 0 ||
+              _state.steeringMessageId != null ||
+              _promptQueue.first.localMessageId ==
+                  _state.editingQueuedMessageId ||
+              _detachedTurnInFlight ||
+              _remotePromptCrossedOwnTurn ||
+              _historyReplayPublicationHeld ||
+              _isActivelyLoadingSession) {
+            break;
+          }
+          if (_anyAgentNeedsSafeCommandSync) {
+            final blocked = _promptQueue.removeFirst();
+            _queuedPromptBytes -= blocked.encodedBytes;
+            final timeline = _timelineBuilder.removeLocalUserPrompt(
+              blocked.localMessageId,
+            );
+            _update(
+              (s) => s.copyWith(
+                timeline: timeline,
+                error: const AcpSessionError(
+                  kind: AcpSessionErrorKind.unknown,
+                  message:
+                      'Could not switch to Ask permission mode because host '
+                      'agent discovery failed. Try again once connected.',
+                ),
+              ),
+            );
+            if (!blocked.completer.isCompleted) {
+              blocked.completer.completeError(
+                const AcpPromptNotSentException(),
+              );
+            }
+            continue;
+          }
+        }
         final queued = _promptQueue.removeFirst();
         _activePrompt = queued;
         _writingOwnPrompt = true;
@@ -14193,7 +14461,15 @@ class _SessionController {
 
   Future<void> setPermissionPolicy(AcpPermissionPolicy policy) async {
     if (_permissionPolicy == policy) return;
+    final previous = _permissionPolicy;
     _permissionPolicy = policy;
+    if (_key.providerId == kAcpAnyAgentProviderId) {
+      if (policy == AcpPermissionPolicy.yolo) {
+        _anyAgentNeedsSafeCommandSync = false;
+      } else if (previous == AcpPermissionPolicy.yolo) {
+        _anyAgentNeedsSafeCommandSync = true;
+      }
+    }
     // A handed-off chat approves on its own only when this one does.
     unawaited(_configureHandoff());
     // A new session still being set up gets the choice once it is named.
@@ -15270,11 +15546,31 @@ class _SessionController {
     final reconnected = connected && !_queueTransportConnected;
     _queueTransportConnected = connected;
     if (reconnected) {
+      final shouldConfigureHandoff =
+          _hadTransportConnect ||
+          _handoffConfigDeferredUntilConnect ||
+          _handoffRetryTimer != null;
+      _hadTransportConnect = true;
       _reseedActiveModelFromRemote = true;
       // The bridge may not have read what was last written to the
       // connection this one replaces.
       scheduleMicrotask(() {
         if (_disposed || !_queueTransportConnected) return;
+        if (shouldConfigureHandoff) {
+          unawaited(
+            _configureHandoff().whenComplete(() {
+              if (_disposed || !_queueTransportConnected) return;
+              unawaited(
+                _awaitLatestHandoffConfig().whenComplete(() {
+                  if (_disposed || !_queueTransportConnected) return;
+                  _resendQueueOps();
+                  unawaited(_drainPromptQueue());
+                }),
+              );
+            }),
+          );
+          return;
+        }
         _resendQueueOps();
         unawaited(_drainPromptQueue());
       });
@@ -15512,6 +15808,8 @@ class _SessionController {
   Future<void> disposeLocal({bool permanent = true}) async {
     if (_disposed) return;
     _disposed = true;
+    _handoffRetryTimer?.cancel();
+    _handoffRetryTimer = null;
     _recentPersistTimer?.cancel();
     _recentPersistTimer = null;
     _backgroundWork.dispose();
@@ -15567,6 +15865,7 @@ class _SessionController {
   }
 
   Future<void> _cancelSubscriptions() async {
+    _resetHandoffAttachmentState();
     _failPendingV2Turn(const AcpConnectionClosedException());
     _liveRootExecutionState = null;
     _appliedRootExecutionState = null;

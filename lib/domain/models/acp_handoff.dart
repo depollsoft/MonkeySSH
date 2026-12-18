@@ -41,7 +41,9 @@ final class AcpHandoffAgent {
     required String this.command,
     this.safeCommand,
     this.aliases = const <String>[],
-  }) : problem = null;
+    this.commandIsSafe = false,
+  }) : problem = null,
+       transientFailure = false;
 
   /// An agent that is installed but cannot be started; [problem] says why,
   /// for the agent that asks for it.
@@ -51,8 +53,10 @@ final class AcpHandoffAgent {
     required this.label,
     required String this.problem,
     this.aliases = const <String>[],
+    this.transientFailure = false,
   }) : command = null,
-       safeCommand = null;
+       safeCommand = null,
+       commandIsSafe = true;
 
   /// Short id an agent names it by, for example `codex`.
   final String id;
@@ -76,6 +80,31 @@ final class AcpHandoffAgent {
   /// Why it cannot be started, or `null` when it can.
   final String? problem;
 
+  /// Whether [problem] came from a transient probe error rather than a
+  /// confirmed missing installation, so callers avoid caching it.
+  final bool transientFailure;
+
+  /// Whether [command] itself was built without permissive YOLO flags.
+  final bool commandIsSafe;
+
+  /// Returns an Ask-mode copy of this agent using [safeCommand] when present
+  /// or [command] when [commandIsSafe] is true, or `null` when no safe command
+  /// is known.
+  AcpHandoffAgent? toSafeAgent() {
+    if (command == null) return this;
+    if (safeCommand case final safe?) {
+      return AcpHandoffAgent(
+        id: id,
+        providerId: providerId,
+        label: label,
+        aliases: aliases,
+        command: safe,
+        commandIsSafe: true,
+      );
+    }
+    return commandIsSafe ? this : null;
+  }
+
   /// The wire form.
   AcpJsonMap toJson() => <String, Object?>{
     'id': id,
@@ -96,6 +125,7 @@ final class AcpHandoffConfig {
     required this.enabled,
     this.autoApprove = false,
     this.agents = const <AcpHandoffAgent>[],
+    this.discoveryFailed = false,
   });
 
   /// Handoff turned off: the agent's tools answer that it is.
@@ -110,6 +140,13 @@ final class AcpHandoffConfig {
 
   /// The agents a task can go to.
   final List<AcpHandoffAgent> agents;
+
+  /// Whether discovering the host's installed agents failed transiently.
+  ///
+  /// When `true`, [agents] is empty because the host could not be probed, not
+  /// because zero agents are installed. Callers must not use this result to
+  /// wipe out an any-agent router's configured agents, and should retry.
+  final bool discoveryFailed;
 
   /// The wire form. [initialize] holds the params of the ACP `initialize`
   /// request the bridge sends an agent it starts. When [sessionId] is set,

@@ -43,11 +43,17 @@ final class RemoteAcpHandoffAgents implements AcpHandoffAgents {
     required bool startInYoloMode,
   }) async {
     final session = _sessionFor(hostId);
-    if (session == null) return const <AcpHandoffAgent>[];
+    if (session == null) {
+      throw StateError('No active SSH session for host $hostId.');
+    }
     final found = await loadAcpRemoteExecutables(
       session,
       monkeyMux: _monkeyMux,
     );
+    if (!acpRemoteExecutableProbeCompleted(session)) {
+      invalidateAcpRemoteExecutables(session);
+      throw StateError('Remote agent executable probe did not complete.');
+    }
     return Future.wait([
       for (final provider in acpBuiltinProviders)
         if (!provider.isDeprecated &&
@@ -70,12 +76,16 @@ final class RemoteAcpHandoffAgents implements AcpHandoffAgents {
     final id = agentId(provider);
     final identity = agentDescriptorFor(provider.tool).identity;
     final aliases = [identity.commandName, identity.label];
-    AcpHandoffAgent unavailable(String problem) => AcpHandoffAgent.unavailable(
+    AcpHandoffAgent unavailable(
+      String problem, {
+      bool transientFailure = false,
+    }) => AcpHandoffAgent.unavailable(
       id: id,
       providerId: provider.id,
       label: provider.label,
       aliases: aliases,
       problem: problem,
+      transientFailure: transientFailure,
     );
     try {
       final Iterable<String> candidates;
@@ -90,7 +100,10 @@ final class RemoteAcpHandoffAgents implements AcpHandoffAgents {
             ),
           ];
         } on AcpProviderSupportUnavailable catch (error) {
-          return unavailable(error.message);
+          return unavailable(
+            error.message,
+            transientFailure: error.probeFailed,
+          );
         }
       } else {
         candidates = provider.executableProbe.candidateExecutableNames
@@ -142,11 +155,13 @@ final class RemoteAcpHandoffAgents implements AcpHandoffAgents {
           aliases: aliases,
           command: command,
           safeCommand: safeCommand,
+          commandIsSafe: !startInYoloMode || safeCommand == null,
         );
       }
     } on Object {
       return unavailable(
         'MonkeySSH could not check ${provider.label} on this machine.',
+        transientFailure: true,
       );
     }
     return unavailable(
