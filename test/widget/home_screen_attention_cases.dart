@@ -193,7 +193,14 @@ void registerWidgetHomeScreenAttentionTests() {
       db = AppDatabase.forTesting(NativeDatabase.memory());
       monkeyMux = MockMonkeyMuxService();
       when(() => monkeyMux.watchWindowStatusChanges(any(), any()))
-          .thenAnswer((_) => const Stream.empty());
+          .thenAnswer((invocation) {
+            final session = invocation.positionalArguments[0] as SshSession;
+            final list = windows[session.connectionId];
+            if (list == null) return const Stream.empty();
+            return Stream<TmuxWindowChangeEvent>.multi((controller) {
+              controller.add(TmuxWindowListEvent(list));
+            });
+          });
       tmux = MockTmuxService();
       manager = FakeAcpSessionManager();
       opened = [];
@@ -2221,6 +2228,63 @@ void registerWidgetHomeScreenAttentionTests() {
           'b': 'bridge-b',
           's': unboundChat.key.acpSessionId,
         });
+      },
+    );
+
+    testWidgets(
+      'shared remote host only lists waiting bridges for the workspace that owns them',
+      (tester) async {
+        // Host 1 (Alpha) and Host 2 (Beta) point at the same remote machine, so
+        // monkeymux acp list returns both workspaces' bridges on every session.
+        final sharedBridges = [_bridge(pending: 1)];
+        manager.emit(
+          AcpSessionManagerState(
+            sessions: [
+              decisions(
+                ['r-a'],
+              ).copyWith(status: AcpConnectionStatus.detached, attached: false),
+            ],
+          ),
+        );
+
+        await pumpHome(
+          tester,
+          connections: sessions,
+          listBridges: (_) async => sharedBridges,
+        );
+        // Only Beta hosts bridge-b; Alpha must not duplicate it.
+        expect(find.byType(WaitingOnYouRow), findsOneWidget);
+        await tester.tap(find.byType(WaitingOnYouRow));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+
+        final location = Uri.parse(opened.single);
+        expect(location.path, '/terminal/2');
+        expect(location.queryParameters, {
+          'connectionId': '9',
+          'tmuxSession': 'side',
+          'tmuxWindow': '1',
+          'p': 'builtin:claude-code',
+          'b': 'bridge-b',
+          's': 'session-1',
+        });
+
+        // Return to Connections and disconnect Beta while Alpha stays open.
+        router.pop();
+        await tester.pump();
+        await tester.pump();
+        final container = ProviderScope.containerOf(
+          tester.element(find.byType(ConnectionsWaitingSection)),
+          listen: false,
+        );
+        await container.read(activeSessionsProvider.notifier).disconnect(8);
+        await container.read(activeSessionsProvider.notifier).disconnect(9);
+        await tester.pump(connectionAttentionPollInterval);
+        await tester.pump();
+
+        // Alpha still polls the shared machine, but must not claim Beta's bridge.
+        expect(find.byType(WaitingOnYouRow), findsNothing);
+        expect(find.text('Beta · disconnected'), findsOneWidget);
       },
     );
   });

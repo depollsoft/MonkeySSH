@@ -114,6 +114,15 @@ final class HostBridges {
   /// Bridges by opaque bridge id.
   final Map<String, MonkeyMuxAcpBridgeMetadata> byId;
 
+  /// Returns a copy containing only bridges that match [test].
+  HostBridges where(bool Function(MonkeyMuxAcpBridgeMetadata bridge) test) =>
+      HostBridges(
+        connectionId: connectionId,
+        bridges: byId.values.where(test),
+        generation: generation,
+        childDecisions: _childDecisions,
+      );
+
   static Object _signature(MonkeyMuxAcpBridgeMetadata bridge) => (
     bridge.id,
     bridge.providerId,
@@ -1136,38 +1145,87 @@ final class AcpSessionsDigest {
   int get hashCode => Object.hashAll(entries);
 }
 
+/// Confirmed workspace window state needed by the inbox.
+@immutable
+final class _WorkspaceAttention {
+  const _WorkspaceAttention({
+    this.confirmed = false,
+    this.blocked = const <TmuxWindow>[],
+    this.nativeBridges = const <(String, String)>{},
+  });
+
+  static const unconfirmed = _WorkspaceAttention();
+
+  final bool confirmed;
+  final List<TmuxWindow> blocked;
+  final Set<(String, String)> nativeBridges;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is _WorkspaceAttention &&
+          confirmed == other.confirmed &&
+          listEquals(blocked, other.blocked) &&
+          setEquals(nativeBridges, other.nativeBridges);
+
+  @override
+  int get hashCode => Object.hash(
+    confirmed,
+    Object.hashAll(blocked),
+    Object.hashAllUnordered(nativeBridges),
+  );
+}
+
 /// Subscribe only to status on the live MonkeyMux channel. No list command
 /// or periodic agent discovery is needed for the inbox.
-final _blockedWindows = StreamProvider.autoDispose
-    .family<List<TmuxWindow>, (SshSession, String)>((ref, workspace) {
+final _workspaceAttention = StreamProvider.autoDispose
+    .family<_WorkspaceAttention, (SshSession, String)>((ref, workspace) {
       final (session, name) = workspace;
       final mux = ref.watch(monkeyMuxServiceProvider);
-      return Stream<List<TmuxWindow>>.multi((controller) {
+      return Stream<_WorkspaceAttention>.multi((controller) {
         var windows = const <TmuxWindow>[];
-        void publish() => controller.add([
-          for (final window in windows)
-            if (!window.isNativeAcp &&
-                window.programStatus?.state == TerminalProgramState.blocked)
-              window,
-        ]);
+        var confirmed = false;
+        void publish() => controller.add(
+          _WorkspaceAttention(
+            confirmed: confirmed,
+            blocked: [
+              for (final window in windows)
+                if (!window.isNativeAcp &&
+                    window.programStatus?.state == TerminalProgramState.blocked)
+                  window,
+            ],
+            nativeBridges: {
+              for (final window in windows)
+                if (window.isNativeAcp) ...[
+                  (window.nativeAcpBridgeId!, window.nativeAcpProviderId!),
+                  for (final previous in window.nativeAcpPreviousBridgeIds)
+                    (previous, window.nativeAcpProviderId!),
+                ],
+            },
+          ),
+        );
         final subscription = mux
             .watchWindowStatusChanges(session, name)
             .listen(
               (event) {
                 // A removal invalidates indices until the shared observer refreshes.
-                windows = event is TmuxWindowReloadEvent
-                    ? const []
-                    : applyTmuxWindowChangeEvent(windows, event);
+                if (event is TmuxWindowReloadEvent) {
+                  windows = const [];
+                  confirmed = false;
+                } else {
+                  windows = applyTmuxWindowChangeEvent(windows, event);
+                  confirmed = true;
+                }
                 publish();
               },
               onError: controller.addError,
               onDone: () => controller
-                ..add(const [])
+                ..add(_WorkspaceAttention.unconfirmed)
                 ..close(),
             );
         controller.onCancel = subscription.cancel;
         publish();
-      }).distinct(listEquals);
+      }).distinct();
     });
 
 /// Mux attachment and OSC status can change without an SSH connection-state
@@ -1192,11 +1250,21 @@ final _terminalSource = Provider.autoDispose
       return current;
     });
 
-Iterable<WaitingTerminal> _terminalItems(
+final class _ConnectedWorkspaceState {
+  final terminals = <WaitingTerminal>[];
+  final namedMonkeyMuxHosts = <int>{};
+  final unnamedMonkeyMuxHosts = <int>{};
+  final nonMonkeyMuxHosts = <int>{};
+  final unconfirmedHosts = <int>{};
+  final nativeBridges = <int, Set<(String, String)>>{};
+}
+
+_ConnectedWorkspaceState _collectWorkspaceState(
   Ref ref,
   Iterable<SshSession> connections,
   Map<int, String> hostLabels,
-) sync* {
+) {
+  final state = _ConnectedWorkspaceState();
   final secondary = ref.watch(secondaryMuxAttachmentsProvider);
   for (final session in connections) {
     final id = session.connectionId;
@@ -1204,44 +1272,101 @@ Iterable<WaitingTerminal> _terminalItems(
     final hostLabel = hostLabels[hostId] ?? 'Host $hostId';
     final (backend, name, reason) = ref.watch(_terminalSource(session));
     if (backend == null) {
+      state.nonMonkeyMuxHosts.add(hostId);
       if (reason != null) {
-        yield WaitingTerminal(
-          hostLabel: hostLabel,
-          title: 'Terminal #$id',
-          providerLabel: 'SSH',
-          reason: reason,
-          target: TerminalNotificationPayload(hostId: hostId, connectionId: id),
+        state.terminals.add(
+          WaitingTerminal(
+            hostLabel: hostLabel,
+            title: 'Terminal #$id',
+            providerLabel: 'SSH',
+            reason: reason,
+            target: TerminalNotificationPayload(
+              hostId: hostId,
+              connectionId: id,
+            ),
+          ),
         );
       }
       continue;
     }
-    if (backend != RemoteMuxBackend.monkeyMux ||
-        name == null ||
-        name.isEmpty ||
-        secondary.contains(id)) {
+    if (backend != RemoteMuxBackend.monkeyMux) {
+      state.nonMonkeyMuxHosts.add(hostId);
       continue;
     }
-    final windows = ref.watch(_blockedWindows((session, name))).asData?.value;
-    for (final window in windows ?? const <TmuxWindow>[]) {
+    if (name == null || name.isEmpty) {
+      state.unnamedMonkeyMuxHosts.add(hostId);
+      continue;
+    }
+    state.namedMonkeyMuxHosts.add(hostId);
+    if (secondary.contains(id)) continue;
+    final attention =
+        ref.watch(_workspaceAttention((session, name))).asData?.value ??
+        _WorkspaceAttention.unconfirmed;
+    if (!attention.confirmed) {
+      state.unconfirmedHosts.add(hostId);
+    }
+    if (attention.nativeBridges.isNotEmpty) {
+      (state.nativeBridges[hostId] ??= {}).addAll(attention.nativeBridges);
+    }
+    for (final window in attention.blocked) {
       final reason = terminalProgramWaitingReason(window.programStatus);
       if (reason == null) continue;
       final tool = window.displayAgentTool;
-      yield WaitingTerminal(
-        hostLabel: hostLabel,
-        title: '${tool?.label ?? 'Terminal'} · window ${window.index}',
-        providerLabel: 'Connection #$id',
-        reason: reason,
-        tool: tool,
-        target: TerminalNotificationPayload(
-          hostId: hostId,
-          connectionId: id,
-          tmuxSessionName: name,
-          tmuxWindowIndex: window.index,
-          tmuxWindowId: window.id,
+      state.terminals.add(
+        WaitingTerminal(
+          hostLabel: hostLabel,
+          title: '${tool?.label ?? 'Terminal'} · window ${window.index}',
+          providerLabel: 'Connection #$id',
+          reason: reason,
+          tool: tool,
+          target: TerminalNotificationPayload(
+            hostId: hostId,
+            connectionId: id,
+            tmuxSessionName: name,
+            tmuxWindowIndex: window.index,
+            tmuxWindowId: window.id,
+          ),
         ),
       );
     }
   }
+  return state;
+}
+
+bool _matchesWorkspaceBridge(
+  MonkeyMuxAcpBridgeMetadata bridge,
+  Set<(String, String)> nativeBridges,
+) {
+  final provider = bridge.providerId?.trim();
+  if (provider != null && provider.isNotEmpty) {
+    return nativeBridges.contains((bridge.id, provider));
+  }
+  return nativeBridges.any((entry) => entry.$1 == bridge.id);
+}
+
+HostBridges _scopeHostBridges(
+  int hostId,
+  HostBridges host, {
+  required _ConnectedWorkspaceState workspaceState,
+  required Set<String> trackedBridgeIds,
+}) {
+  if (workspaceState.unnamedMonkeyMuxHosts.contains(hostId)) {
+    return host;
+  }
+  final hasNamedMonkeyMux = workspaceState.namedMonkeyMuxHosts.contains(hostId);
+  final hasNonMonkeyMux = workspaceState.nonMonkeyMuxHosts.contains(hostId);
+  if (hasNamedMonkeyMux) {
+    final nativeBridges =
+        workspaceState.nativeBridges[hostId] ?? const <(String, String)>{};
+    return host.where(
+      (bridge) =>
+          _matchesWorkspaceBridge(bridge, nativeBridges) ||
+          (hasNonMonkeyMux && trackedBridgeIds.contains(bridge.id)),
+    );
+  }
+  // Plain SSH hosts share the remote user's bridge list with every other saved
+  // host pointing at that machine; keep only bridges tracked on this host.
+  return host.where((bridge) => trackedBridgeIds.contains(bridge.id));
 }
 
 // Connections watches this only while the inbox is visible. Its lifetime
@@ -1303,9 +1428,27 @@ final waitingOnYouProvider = Provider.autoDispose<WaitingOnYouSnapshot>((ref) {
   final connectedHosts = {
     for (final session in connections.values) session.hostId,
   };
-  final bridges = _inboxBridges(ref, connections);
+  final rawBridges = _inboxBridges(ref, connections);
   final hosts = ref.watch(allHostsProvider).asData?.value ?? const <Host>[];
   final hostLabels = {for (final host in hosts) host.id: host.label};
+  final workspaceState = _collectWorkspaceState(
+    ref,
+    connections.values,
+    hostLabels,
+  );
+  final trackedBridgesByHost = <int, Set<String>>{};
+  for (final session in sessions) {
+    (trackedBridgesByHost[session.key.hostId] ??= {}).add(session.key.bridgeId);
+  }
+  final bridges = HostBridgeMetadata({
+    for (final MapEntry(key: hostId, value: host) in rawBridges.hosts.entries)
+      hostId: _scopeHostBridges(
+        hostId,
+        host,
+        workspaceState: workspaceState,
+        trackedBridgeIds: trackedBridgesByHost[hostId] ?? const {},
+      ),
+  });
   final unavailable = <int, String>{};
   late final recentKeys = ref.watch(_recentInboxKeys).asData?.value;
   final native = buildWaitingOnYouItems(
@@ -1319,19 +1462,20 @@ final waitingOnYouProvider = Provider.autoDispose<WaitingOnYouSnapshot>((ref) {
       unavailable[id] = '$label · requests unverified';
     },
   );
-  final terminals = _terminalItems(
-    ref,
-    connections.values,
-    hostLabels,
-  ).toList();
+  final terminals = workspaceState.terminals;
   for (final session in sessions) {
     final hostId = session.key.hostId;
     final reconnecting = session.status == AcpConnectionStatus.reconnecting;
+    final unconfirmedWorkspace = workspaceState.unconfirmedHosts.contains(
+      hostId,
+    );
+    final reportedBridge =
+        bridges.bridge(hostId, session.key.bridgeId) ??
+        (unconfirmedWorkspace
+            ? rawBridges.bridge(hostId, session.key.bridgeId)
+            : null);
     final reportedWhileReconnecting =
-        reconnecting &&
-        (bridges.bridge(hostId, session.key.bridgeId)?.pendingRequestCount ??
-                0) >
-            0;
+        reconnecting && (reportedBridge?.pendingRequestCount ?? 0) > 0;
     if ((!_hasRetainedDecision(session) && !reportedWhileReconnecting) ||
         !(session.isOpenMuxWindow ||
             session.status == AcpConnectionStatus.failed)) {
@@ -1342,7 +1486,7 @@ final waitingOnYouProvider = Provider.autoDispose<WaitingOnYouSnapshot>((ref) {
       unavailable[hostId] = '$host · disconnected';
     } else if (reconnecting ||
         (!session.isLive &&
-            !bridges.hosts.containsKey(hostId) &&
+            (!bridges.hosts.containsKey(hostId) || unconfirmedWorkspace) &&
             !native.any((item) => item.key == session.key))) {
       unavailable[hostId] = '$host · requests unverified';
     }

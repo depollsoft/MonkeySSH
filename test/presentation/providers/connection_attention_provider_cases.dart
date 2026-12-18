@@ -17,6 +17,7 @@ import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
+import 'package:monkeyssh/domain/services/monkeymux_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/models/acp_request_focus.dart';
 import 'package:monkeyssh/presentation/providers/connection_attention_provider.dart';
@@ -26,20 +27,26 @@ import '../../support/fake_acp_session_manager.dart';
 
 class _MockSshClient extends Mock implements SSHClient {}
 
+class _MockMonkeyMuxService extends Mock implements MonkeyMuxService {}
+
 SshSession _session({
   required int connectionId,
   required int hostId,
   RemoteMuxBackend? backend = RemoteMuxBackend.monkeyMux,
-}) => SshSession(
-  connectionId: connectionId,
-  hostId: hostId,
-  client: _MockSshClient(),
-  config: const SshConnectionConfig(
-    hostname: 'example.test',
-    port: 22,
-    username: 'dev',
-  ),
-)..remoteMuxBackend = backend;
+  String? workspace,
+}) =>
+    SshSession(
+        connectionId: connectionId,
+        hostId: hostId,
+        client: _MockSshClient(),
+        config: const SshConnectionConfig(
+          hostname: 'example.test',
+          port: 22,
+          username: 'dev',
+        ),
+      )
+      ..remoteMuxBackend = backend
+      ..remoteMuxSessionName = workspace;
 
 class _Sessions extends ActiveSessionsNotifier {
   _Sessions(List<SshSession> sessions) : sessions = [...sessions];
@@ -95,12 +102,15 @@ ProviderContainer _container({
   required _Sessions sessions,
   required FakeAcpSessionManager manager,
   required ConnectionBridgeLister lister,
+  MonkeyMuxService? monkeyMux,
 }) => ProviderContainer(
   overrides: [
     activeSessionsProvider.overrideWith(() => sessions),
     acpSessionManagerProvider.overrideWithValue(manager),
     allHostsProvider.overrideWith((ref) => Stream.value(const [])),
     connectionBridgeListerProvider.overrideWithValue(lister),
+    if (monkeyMux != null)
+      monkeyMuxServiceProvider.overrideWithValue(monkeyMux),
   ],
 );
 
@@ -2407,6 +2417,309 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
         subscription.close();
         container.dispose();
         unawaited(manager.dispose());
+      });
+    });
+
+    group('workspace bridge scoping', () {
+      Stream<TmuxWindowChangeEvent> openWindowList(List<TmuxWindow> list) =>
+          Stream<TmuxWindowChangeEvent>.multi((controller) {
+            controller.add(TmuxWindowListEvent(list));
+          });
+
+      test('connected host does not claim waiting bridges from a disconnected sibling host on the same machine', () {
+        fakeAsync((async) {
+          final keyboardSession = _session(
+            connectionId: 9,
+            hostId: 17,
+            workspace: 'keyboard',
+          );
+          final monkeyMux = _MockMonkeyMuxService();
+          when(
+            () =>
+                monkeyMux.watchWindowStatusChanges(keyboardSession, 'keyboard'),
+          ).thenAnswer(
+            (_) => openWindowList([
+              const TmuxWindow(index: 0, id: '@0', name: 'zsh', isActive: true),
+              _nativeWindow('bridge-keyboard'),
+            ]),
+          );
+          final disconnectedSession = fakeAcpSession(
+            key: fakeAcpKey(
+              hostId: 16,
+              providerId: 'builtin:codex',
+              bridgeId: 'bridge-monkeyssh',
+              acpSessionId: 'codex-1',
+            ),
+            status: AcpConnectionStatus.detached,
+            pendingPermissions: [_permission(DateTime(2026))],
+          );
+          final manager = FakeAcpSessionManager(
+            sessions: [disconnectedSession],
+          );
+          final container = _container(
+            sessions: _Sessions([keyboardSession]),
+            manager: manager,
+            monkeyMux: monkeyMux,
+            lister: (_) async => [
+              _bridge(id: 'bridge-keyboard'),
+              _bridge(
+                id: 'bridge-monkeyssh',
+                providerId: 'builtin:codex',
+                provider: 'Codex',
+                sessionId: 'codex-1',
+                sessionTitle: 'Share sheet integration',
+                pending: 1,
+                permissions: 0,
+                inputs: 1,
+              ),
+            ],
+          );
+
+          final subscription = container.listen(
+            waitingOnYouProvider,
+            (_, _) {},
+          );
+          async
+            ..flushMicrotasks()
+            ..elapse(Duration.zero);
+
+          final snapshot = subscription.read();
+          expect(snapshot.items, isEmpty);
+          expect(snapshot.unavailable, ['Host 16 · disconnected']);
+
+          subscription.close();
+          container.dispose();
+          unawaited(manager.dispose());
+        });
+      });
+
+      test('two connected hosts on the same machine only list each bridge under its owning host', () {
+        fakeAsync((async) {
+          final monkeysshSession = _session(
+            connectionId: 10,
+            hostId: 16,
+            workspace: 'monkeyssh',
+          );
+          final keyboardSession = _session(
+            connectionId: 9,
+            hostId: 17,
+            workspace: 'keyboard',
+          );
+          final monkeyMux = _MockMonkeyMuxService();
+          when(
+            () => monkeyMux.watchWindowStatusChanges(
+              monkeysshSession,
+              'monkeyssh',
+            ),
+          ).thenAnswer(
+            (_) => openWindowList([
+              const TmuxWindow(
+                index: 1,
+                id: '@1',
+                name: 'codex',
+                isActive: false,
+                nativeAcpBridgeId: 'bridge-monkeyssh',
+                nativeAcpProviderId: 'builtin:codex',
+              ),
+            ]),
+          );
+          when(
+            () =>
+                monkeyMux.watchWindowStatusChanges(keyboardSession, 'keyboard'),
+          ).thenAnswer(
+            (_) => openWindowList([_nativeWindow('bridge-keyboard')]),
+          );
+          final manager = FakeAcpSessionManager();
+          final sharedBridges = [
+            _bridge(id: 'bridge-keyboard'),
+            _bridge(
+              id: 'bridge-monkeyssh',
+              providerId: 'builtin:codex',
+              provider: 'Codex',
+              sessionId: 'codex-1',
+              pending: 1,
+              permissions: 0,
+              inputs: 1,
+            ),
+          ];
+          final container = _container(
+            sessions: _Sessions([monkeysshSession, keyboardSession]),
+            manager: manager,
+            monkeyMux: monkeyMux,
+            lister: (_) async => sharedBridges,
+          );
+
+          final subscription = container.listen(
+            waitingOnYouProvider,
+            (_, _) {},
+          );
+          async
+            ..flushMicrotasks()
+            ..elapse(Duration.zero);
+
+          final item = subscription.read().items.single as WaitingOnYouItem;
+          expect(item.key.hostId, 16);
+          expect(item.key.bridgeId, 'bridge-monkeyssh');
+
+          subscription.close();
+          container.dispose();
+          unawaited(manager.dispose());
+        });
+      });
+
+      test('bridges hosted in a second workspace on the same host stay visible until that workspace disconnects', () {
+        fakeAsync((async) {
+          final primary = _session(
+            connectionId: 10,
+            hostId: 1,
+            workspace: 'main',
+          );
+          final secondary = _session(
+            connectionId: 11,
+            hostId: 1,
+            workspace: 'side',
+          );
+          final monkeyMux = _MockMonkeyMuxService();
+          when(() => monkeyMux.watchWindowStatusChanges(primary, 'main'))
+              .thenAnswer((_) => openWindowList(const []));
+          when(() => monkeyMux.watchWindowStatusChanges(secondary, 'side'))
+              .thenAnswer(
+                (_) => openWindowList([
+                  const TmuxWindow(
+                    index: 1,
+                    id: '@2',
+                    name: 'agent',
+                    isActive: false,
+                    nativeAcpBridgeId: 'bridge-current',
+                    nativeAcpPreviousBridgeIds: ['bridge-replaced'],
+                    nativeAcpProviderId: 'builtin:copilot-cli',
+                  ),
+                ]),
+              );
+          final sessions = _Sessions([primary, secondary]);
+          final manager = FakeAcpSessionManager();
+          final container = _container(
+            sessions: sessions,
+            manager: manager,
+            monkeyMux: monkeyMux,
+            lister: (_) async => [_bridge(id: 'bridge-replaced', pending: 1)],
+          );
+
+          final subscription = container.listen(
+            waitingOnYouProvider,
+            (_, _) {},
+          );
+          async
+            ..flushMicrotasks()
+            ..elapse(Duration.zero);
+
+          expect(subscription.read().items, hasLength(1));
+          expect(
+            (subscription.read().items.single as WaitingOnYouItem).key.bridgeId,
+            'bridge-replaced',
+          );
+
+          sessions.replace([primary]);
+          async
+            ..flushMicrotasks()
+            ..elapse(Duration.zero);
+          expect(subscription.read().items, isEmpty);
+
+          subscription.close();
+          container.dispose();
+          unawaited(manager.dispose());
+        });
+      });
+
+      test('unconfirmed workspace withholds host-reported bridges and marks retained decisions unverified until confirmed', () {
+        fakeAsync((async) {
+          final session = _session(
+            connectionId: 10,
+            hostId: 1,
+            workspace: 'main',
+          );
+          final changes = StreamController<TmuxWindowChangeEvent>.broadcast();
+          final monkeyMux = _MockMonkeyMuxService();
+          when(() => monkeyMux.watchWindowStatusChanges(session, 'main'))
+              .thenAnswer((_) => changes.stream);
+          final detached = fakeAcpSession(
+            key: fakeAcpKey(),
+            status: AcpConnectionStatus.detached,
+            pendingPermissions: [_permission(DateTime(2026))],
+          );
+          final manager = FakeAcpSessionManager(sessions: [detached]);
+          final container = _container(
+            sessions: _Sessions([session]),
+            manager: manager,
+            monkeyMux: monkeyMux,
+            lister: (_) async => [
+              _bridge(pending: 1),
+              _bridge(id: 'bridge-other-workspace', pending: 1),
+            ],
+          );
+
+          final subscription = container.listen(
+            waitingOnYouProvider,
+            (_, _) {},
+          );
+          async
+            ..flushMicrotasks()
+            ..elapse(Duration.zero);
+
+          expect(subscription.read().items, isEmpty);
+          expect(subscription.read().unavailable, [
+            'Host 1 · requests unverified',
+          ]);
+
+          changes.add(TmuxWindowListEvent([_nativeWindow('bridge-1')]));
+          async
+            ..flushMicrotasks()
+            ..elapse(Duration.zero);
+
+          expect(subscription.read().unavailable, isEmpty);
+          final item = subscription.read().items.single as WaitingOnYouItem;
+          expect(item.key.bridgeId, 'bridge-1');
+
+          subscription.close();
+          unawaited(changes.close());
+          container.dispose();
+          unawaited(manager.dispose());
+        });
+      });
+
+      test('plain SSH host only claims bridges tracked on that host', () {
+        fakeAsync((async) {
+          final plain = _session(connectionId: 10, hostId: 1, backend: null);
+          final tracked = fakeAcpSession(
+            key: fakeAcpKey(bridgeId: 'bridge-mine'),
+            status: AcpConnectionStatus.detached,
+            pendingPermissions: [_permission(DateTime(2026))],
+          );
+          final manager = FakeAcpSessionManager(sessions: [tracked]);
+          final container = _container(
+            sessions: _Sessions([plain]),
+            manager: manager,
+            lister: (_) async => [
+              _bridge(id: 'bridge-mine', pending: 1),
+              _bridge(id: 'bridge-other-host', pending: 1),
+            ],
+          );
+
+          final subscription = container.listen(
+            waitingOnYouProvider,
+            (_, _) {},
+          );
+          async
+            ..flushMicrotasks()
+            ..elapse(Duration.zero);
+
+          final item = subscription.read().items.single as WaitingOnYouItem;
+          expect(item.key.bridgeId, 'bridge-mine');
+
+          subscription.close();
+          container.dispose();
+          unawaited(manager.dispose());
+        });
       });
     });
   });
