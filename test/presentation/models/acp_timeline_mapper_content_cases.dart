@@ -401,42 +401,67 @@ void registerPresentationModelsAcpTimelineMapperContentTests() {
       expect(resource.mimeType, 'text/markdown');
     });
 
-    test('an any-agent chat names who answers in a line of its own', () {
-      final entries = _map([
-        _message(AcpMessageRole.user, [
-          {'type': 'text', 'text': 'Which is faster?'},
-        ]),
-        _message(AcpMessageRole.agent, [
-          {
-            'type': 'text',
-            'text':
-                '$kAcpHandoffMessageHeader\n\n'
-                'Now answering: Codex · GPT-6',
-          },
-        ]),
-      ]);
-      expect(entries.first, isA<p.AcpUserPromptEntry>());
-      final byline = entries.last as p.AcpStatusEntry;
-      expect(byline.message, 'Codex · GPT-6');
-      expect(byline.body, isNull);
+    test(
+      'a handed-off user prompt renders a status row and clean user bubble',
+      () {
+        final previousTimeline = AcpTimelineBuilder()
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message_chunk',
+              'messageId': 'u1',
+              'content': {'type': 'text', 'text': 'Check the parser bug'},
+            }),
+          )
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'agent_message_chunk',
+              'messageId': 'a1',
+              'content': {'type': 'text', 'text': 'Found an off-by-one.'},
+            }),
+          );
+        final handoff = buildAcpHandoffContext(
+          timeline: previousTimeline.snapshot(),
+          sourceAgentLabel: 'Claude Code',
+          sourceModelLabel: 'Sonnet',
+        )!;
 
-      // An agent that merely quotes the header says something of its own.
-      expect(acpAnyAgentNotice('$kAcpHandoffMessageHeader\n\nHello'), isNull);
-      expect(
-        acpAnyAgentNotice(
-          '$kAcpHandoffMessageHeader\n\nNow answering: Codex\n\nand more',
-        ),
-        isNull,
-      );
-      // A handoff, a change of model and a fresh start read as written.
-      for (final line in [
-        'Handed off: Claude · Opus 4.5 → Codex · GPT-6',
-        'Model changed: Claude · Opus 4.5 → Claude · Sonnet 4.5',
-        'New context',
-      ]) {
-        expect(acpAnyAgentNotice('$kAcpHandoffMessageHeader\n\n$line'), line);
-      }
-    });
+        // Separate content blocks (dispatched locally or echoed separately).
+        final separate = _map([
+          _message(AcpMessageRole.user, [
+            {'type': 'text', 'text': handoff.note},
+            {'type': 'text', 'text': 'Write a fix now'},
+          ]),
+        ]);
+        expect(separate, hasLength(2));
+        final status = separate[0] as p.AcpStatusEntry;
+        expect(status.message, 'Handed off from Claude Code · Sonnet');
+        expect(status.body?.markdown, contains('Check the parser bug'));
+        expect(status.body?.markdown, contains('Found an off-by-one.'));
+        final prompt = separate[1] as p.AcpUserPromptEntry;
+        expect(
+          prompt.parts.whereType<p.AcpTextPart>().map((part) => part.text),
+          ['Write a fix now'],
+        );
+
+        // Merged single text block (agents that concatenate prompt blocks on replay).
+        final merged = _map([
+          _message(AcpMessageRole.user, [
+            {'type': 'text', 'text': '${handoff.note}\n\nWrite a fix now'},
+          ]),
+        ]);
+        expect(merged, hasLength(2));
+        expect(
+          (merged[0] as p.AcpStatusEntry).message,
+          'Handed off from Claude Code · Sonnet',
+        );
+        expect(
+          (merged[1] as p.AcpUserPromptEntry).parts
+              .whereType<p.AcpTextPart>()
+              .map((part) => part.text),
+          ['Write a fix now'],
+        );
+      },
+    );
 
     group('a message MonkeyMux wrote about handed-off tasks', () {
       p.AcpTimelineEntry mapped(String text) => _map([

@@ -38,7 +38,6 @@ void registerDomainServicesAcpTelemetryAdapterTests() {
           AcpBuiltinProviderIds.openClaw: 'openclaw',
           AcpBuiltinProviderIds.grokBuild: 'grok_build',
           AcpBuiltinProviderIds.museCode: 'muse_code',
-          kAcpAnyAgentProviderId: 'any_agent',
         };
         for (final provider in expected.keys) {
           adapter.sessionOpened(providerCategory: provider, isReconnect: false);

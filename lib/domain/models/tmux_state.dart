@@ -798,8 +798,8 @@ class TmuxWindow {
   /// windows and interactive terminal panes.
   ///
   /// Native ACP windows resolve strictly from [nativeAcpProviderId] so custom
-  /// providers and any-agent chats are never misclassified from their chat
-  /// title. Terminal windows fall back to [foregroundAgentTool].
+  /// providers are never misclassified from their chat title. Terminal windows
+  /// fall back to [foregroundAgentTool].
   AgentLaunchTool? get displayAgentTool {
     final providerId = nativeAcpProviderId;
     if (providerId != null) {

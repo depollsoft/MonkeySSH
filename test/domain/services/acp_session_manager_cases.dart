@@ -7884,7 +7884,7 @@ void registerDomainServicesAcpSessionManagerTests() {
       });
 
       for (final (label, reason, errorCode) in [
-        ('reason unsupported (Any agent)', 'unsupported', null),
+        ('reason unsupported', 'unsupported', null),
         ('method not found (-32601)', null, -32601),
       ]) {
         test(
@@ -7893,8 +7893,8 @@ void registerDomainServicesAcpSessionManagerTests() {
             final server = _FakeAcpServer(
               supportsSteering: true,
               steeringAgentInfo: const {
-                'name': 'monkeymux-any-agent',
-                'version': '0.1.0',
+                'name': '@agentclientprotocol/codex-acp',
+                'version': '2.4.0',
               },
               steeringReason: reason,
               steeringErrorCode: errorCode,
@@ -7904,7 +7904,7 @@ void registerDomainServicesAcpSessionManagerTests() {
             );
             final started = await local.startNewSession(
               hostId: 1,
-              providerId: kAgentAnyProviderId,
+              providerId: AcpBuiltinProviderIds.codex,
               cwd: '/workspace/app',
             );
             final key = (started as AcpSessionLaunchStarted).key;

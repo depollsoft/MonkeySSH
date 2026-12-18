@@ -1,0 +1,260 @@
+import 'package:flutter_test/flutter_test.dart';
+import 'package:monkeyssh/domain/models/acp_content.dart';
+import 'package:monkeyssh/domain/models/acp_handoff.dart';
+import 'package:monkeyssh/domain/models/acp_timeline.dart';
+import 'package:monkeyssh/domain/models/acp_updates.dart';
+
+void main() {
+  group('acpLeadingSlashCommand', () {
+    test('detects leading slash commands and ignores plain text', () {
+      expect(acpLeadingSlashCommand(const [AcpTextContent('/clear')]), 'clear');
+      expect(
+        acpLeadingSlashCommand(const [AcpTextContent('  /RESET now')]),
+        'reset',
+      );
+      expect(
+        acpLeadingSlashCommand(const [AcpTextContent('/help topic')]),
+        'help',
+      );
+      expect(
+        acpLeadingSlashCommand(const [AcpTextContent('/usr/local/bin/tool')]),
+        isNull,
+      );
+      expect(
+        acpLeadingSlashCommand(const [AcpTextContent('Please run /clear')]),
+        isNull,
+      );
+      expect(acpLeadingSlashCommand(const []), isNull);
+    });
+  });
+
+  group('buildAcpHandoffContext and parseAcpHandoffContextBlocks', () {
+    test('returns null for an empty timeline with no previous handoff', () {
+      final result = buildAcpHandoffContext(
+        timeline: const AcpTimeline.empty(),
+        sourceAgentLabel: 'Claude Code',
+      );
+      expect(result, isNull);
+    });
+
+    test(
+      'carries previousHandoff forward unchanged when timeline is empty',
+      () {
+        const prior = AcpPendingHandoffContext(
+          sourceAgentLabel: 'Claude Code',
+          sourceModelLabel: 'Sonnet',
+          note: 'existing note',
+        );
+        final result = buildAcpHandoffContext(
+          timeline: const AcpTimeline.empty(),
+          sourceAgentLabel: 'Codex',
+          previousHandoff: prior,
+        );
+        expect(result, same(prior));
+      },
+    );
+
+    test('captures messages, commands, changed files, and plan in order', () {
+      final builder = AcpTimelineBuilder()
+        ..apply(
+          AcpSessionUpdate.fromJson({
+            'sessionUpdate': 'user_message_chunk',
+            'messageId': 'u1',
+            'content': {'type': 'text', 'text': 'Fix the failing test'},
+          }),
+        )
+        ..apply(
+          AcpSessionUpdate.fromJson({
+            'sessionUpdate': 'agent_thought_chunk',
+            'messageId': 't1',
+            'content': {'type': 'text', 'text': 'Internal reasoning'},
+          }),
+        )
+        ..apply(
+          AcpToolCallUpdate.fromJson({
+            'sessionUpdate': 'tool_call',
+            'toolCallId': 'exec-1',
+            'kind': 'execute',
+            'status': 'completed',
+            'rawInput': {'command': 'dart test'},
+            'rawOutput': {'stdout': '1 test failed', 'exit_code': 1},
+          }),
+        )
+        ..apply(
+          AcpToolCallUpdate.fromJson({
+            'sessionUpdate': 'tool_call',
+            'toolCallId': 'edit-1',
+            'kind': 'edit',
+            'status': 'completed',
+            'locations': [
+              {'path': 'lib/parser.dart'},
+            ],
+          }),
+        )
+        ..apply(
+          AcpSessionUpdate.fromJson({
+            'sessionUpdate': 'agent_message_chunk',
+            'messageId': 'a1',
+            'content': {'type': 'text', 'text': 'Patched lib/parser.dart.'},
+          }),
+        );
+
+      final handoff = buildAcpHandoffContext(
+        timeline: builder.snapshot(),
+        sourceAgentLabel: 'Claude Code',
+        sourceModelLabel: 'Opus 4.6',
+        plan: const [
+          AcpPlanEntry(
+            content: 'Re-run full test suite',
+            priority: AcpPlanPriority.medium,
+            status: AcpPlanStatus.pending,
+          ),
+        ],
+      )!;
+
+      expect(handoff.sourceDisplayLabel, 'Claude Code · Opus 4.6');
+      expect(handoff.note, startsWith(kAcpHandoffContextHeaderPrefix));
+      expect(handoff.note, endsWith(kAcpHandoffContextFooter));
+      expect(handoff.note, contains('Fix the failing test'));
+      expect(handoff.note, isNot(contains('Internal reasoning')));
+      expect(handoff.note, contains('Command: dart test'));
+      expect(handoff.note, contains('Exit code: 1'));
+      expect(handoff.note, contains('1 test failed'));
+      expect(handoff.note, contains('lib/parser.dart'));
+      expect(handoff.note, contains('Patched lib/parser.dart.'));
+      expect(handoff.note, contains('- [pending] Re-run full test suite'));
+
+      // Round-trips cleanly through parseAcpHandoffContextBlocks for both
+      // separate blocks and merged single text blocks.
+      final parsedSeparate = parseAcpHandoffContextBlocks([
+        AcpTextContent(handoff.note),
+        const AcpTextContent('Now verify edge cases'),
+      ])!;
+      expect(parsedSeparate.sourceLabel, 'Claude Code · Opus 4.6');
+      expect(parsedSeparate.contextBody, contains('Fix the failing test'));
+      expect(parsedSeparate.userBlocks.map((b) => b.toJson()).toList(), [
+        const AcpTextContent('Now verify edge cases').toJson(),
+      ]);
+
+      final parsedMerged = parseAcpHandoffContextBlocks([
+        AcpTextContent('${handoff.note}\n\nNow verify edge cases'),
+      ])!;
+      expect(parsedMerged.sourceLabel, 'Claude Code · Opus 4.6');
+      expect(parsedMerged.userBlocks.map((b) => b.toJson()).toList(), [
+        const AcpTextContent('Now verify edge cases').toJson(),
+      ]);
+
+      // Preserves non-text blocks such as images after the handoff prefix.
+      final parsedImage = parseAcpHandoffContextBlocks([
+        AcpTextContent(handoff.note),
+        const AcpImageContent(data: 'AAAA', mimeType: 'image/png'),
+      ])!;
+      expect(parsedImage.userBlocks, hasLength(1));
+      expect(parsedImage.userBlocks.single, isA<AcpImageContent>());
+    });
+
+    test(
+      'multi-hop handoff unwraps earlier context without nesting markers',
+      () {
+        final firstTimeline = AcpTimelineBuilder()
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message_chunk',
+              'messageId': 'u1',
+              'content': {'type': 'text', 'text': 'Step one from user'},
+            }),
+          )
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'agent_message_chunk',
+              'messageId': 'a1',
+              'content': {'type': 'text', 'text': 'Claude finished step one.'},
+            }),
+          );
+        final hop1 = buildAcpHandoffContext(
+          timeline: firstTimeline.snapshot(),
+          sourceAgentLabel: 'Claude Code',
+        )!;
+
+        final secondTimeline = AcpTimelineBuilder()
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message_chunk',
+              'messageId': 'u2',
+              'content': {
+                'type': 'text',
+                'text': '${hop1.note}\n\nStep two with Codex',
+              },
+            }),
+          )
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'agent_message_chunk',
+              'messageId': 'a2',
+              'content': {'type': 'text', 'text': 'Codex finished step two.'},
+            }),
+          );
+        final hop2 = buildAcpHandoffContext(
+          timeline: secondTimeline.snapshot(),
+          sourceAgentLabel: 'Codex',
+        )!;
+
+        // Exactly one opening header and one closing footer.
+        expect(kAcpHandoffContextHeaderPrefix.allMatches(hop2.note).length, 1);
+        expect(kAcpHandoffContextFooter.allMatches(hop2.note).length, 1);
+        expect(hop2.note, contains('Step one from user'));
+        expect(hop2.note, contains('Step two with Codex'));
+        expect(hop2.note, contains('Codex finished step two.'));
+
+        final parsed = parseAcpHandoffContextBlocks([
+          AcpTextContent(hop2.note),
+          const AcpTextContent('Step three with Copilot'),
+        ])!;
+        expect(parsed.sourceLabel, 'Codex');
+        expect(parsed.userBlocks, [
+          const AcpTextContent('Step three with Copilot'),
+        ]);
+      },
+    );
+
+    test('omits older middle items first when over budget', () {
+      final builder = AcpTimelineBuilder();
+      for (var i = 1; i <= 6; i++) {
+        builder
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'user_message_chunk',
+              'messageId': 'u$i',
+              'content': {
+                'type': 'text',
+                'text': 'User message $i ${'x' * 120}',
+              },
+            }),
+          )
+          ..apply(
+            AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'agent_message_chunk',
+              'messageId': 'a$i',
+              'content': {
+                'type': 'text',
+                'text': 'Agent reply $i ${'y' * 120}',
+              },
+            }),
+          );
+      }
+
+      final handoff = buildAcpHandoffContext(
+        timeline: builder.snapshot(),
+        sourceAgentLabel: 'Claude Code',
+        budgetBytes: 1200,
+      )!;
+
+      expect(handoff.note, contains('[Left out '));
+      // Keeps first user message, last user message, and last agent reply.
+      expect(handoff.note, contains('User message 1'));
+      expect(handoff.note, contains('User message 6'));
+      expect(handoff.note, contains('Agent reply 6'));
+      expect(handoff.note, isNot(contains('User message 3')));
+    });
+  });
+}

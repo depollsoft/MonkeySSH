@@ -340,12 +340,6 @@ func (s *handoffBridgeState) listAgents(
 	agentName string,
 	probe bool,
 ) handoffCallOutcome {
-	cachedModelsFor := func(agentID string) []handoffModelOption {
-		if b != nil && b.handoffCachedModels != nil {
-			return b.handoffCachedModels(agentID)
-		}
-		return nil
-	}
 	snapshotKnown := func() map[string]handoffSessionOptions {
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -381,11 +375,7 @@ func (s *handoffBridgeState) listAgents(
 				hasLive = true
 			}
 		}
-		var cached []handoffModelOption
-		if !hasLive {
-			cached = cachedModelsFor(agent.ID)
-		}
-		lines := formatHandoffAgentDetails(*agent, live, hasLive, cached, probeErr)
+		lines := formatHandoffAgentDetails(*agent, live, hasLive, probeErr)
 		return handoffCallOutcome{Text: strings.Join(lines, "\n")}
 	}
 
@@ -438,23 +428,14 @@ func (s *handoffBridgeState) listAgents(
 		for _, agent := range config.Agents {
 			if probe {
 				live, hasLive := known[agent.ID]
-				var cached []handoffModelOption
-				if !hasLive {
-					cached = cachedModelsFor(agent.ID)
-				}
-				lines = append(lines, formatHandoffAgentDetails(agent, live, hasLive, cached, probeErrors[agent.ID])...)
+				lines = append(lines, formatHandoffAgentDetails(agent, live, hasLive, probeErrors[agent.ID])...)
 				continue
 			}
 			line := fmt.Sprintf("- %s: %s", agent.ID, agent.Label)
 			if agent.Problem != "" {
 				line += " (cannot start: " + agent.Problem + ")"
-			} else {
-				var models []handoffModelOption
-				if live, ok := known[agent.ID]; ok {
-					models = live.modelSpec().options
-				} else {
-					models = cachedModelsFor(agent.ID)
-				}
+			} else if live, ok := known[agent.ID]; ok {
+				models := live.modelSpec().options
 				if len(models) > 0 {
 					line += " (models: " + formatHandoffModelList(models, handoffMaxAgentListModels) + ")"
 				}

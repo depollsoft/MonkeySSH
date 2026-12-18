@@ -15,7 +15,6 @@ import '../../domain/models/acp_session_keys.dart';
 import '../../domain/models/acp_session_state.dart';
 import '../../domain/models/agent_catalog.dart';
 import '../../domain/models/agent_launch_preset.dart';
-import '../../domain/models/host_agent_features.dart';
 import '../../domain/models/host_cli_launch_preferences.dart';
 import '../../domain/models/monetization.dart';
 import '../../domain/models/remote_multiplexer.dart';
@@ -28,7 +27,6 @@ import '../../domain/services/agent_launch_preset_service.dart';
 import '../../domain/services/agent_session_discovery_service.dart';
 import '../../domain/services/diagnostics_log_service.dart';
 import '../../domain/services/hidden_agent_tools.dart';
-import '../../domain/services/host_agent_features_service.dart';
 import '../../domain/services/monkeymux_service.dart';
 import '../../domain/services/monkeymux_window_layout.dart';
 import '../../domain/services/remote_multiplexer_service.dart';
@@ -401,7 +399,6 @@ Future<TmuxNavigatorAction?> showTmuxNewWindowPicker({
   AgentLaunchTool? preferredTool,
   Map<AgentLaunchTool, String> nativeAcpProviderIds = const {},
   Set<AgentLaunchTool> hiddenTools = const {},
-  bool offerAnyAgent = false,
   bool windows = false,
 }) {
   // From a keyboard shortcut the list takes focus, so the first arrow
@@ -440,14 +437,6 @@ Future<TmuxNavigatorAction?> showTmuxNewWindowPicker({
         onEmptyWindow: () {
           Navigator.pop(context, const TmuxNewWindowAction());
         },
-        onAnyAgent: offerAnyAgent
-            ? () => Navigator.pop(
-                context,
-                const TmuxNewAcpSessionAction(
-                  providerId: kAcpAnyAgentProviderId,
-                ),
-              )
-            : null,
       ),
     ),
   );
@@ -829,9 +818,6 @@ Future<TmuxNavigatorAction?> pickTmuxNewWindowAction({
   final nativeAcpProviderIds = remoteMuxBackend == RemoteMuxBackend.monkeyMux
       ? builtinNativeAcpProvidersByTool()
       : const <AgentLaunchTool, String>{};
-  final hostAgentFeatures = remoteMuxBackend == RemoteMuxBackend.monkeyMux
-      ? await ref.read(hostAgentFeaturesReaderProvider)(session.hostId)
-      : const HostAgentFeatures();
   if (!context.mounted) return null;
   final action = await (useTerminalOnlyContextMenu && anchorContext != null
       ? showTmuxNewWindowContextMenu(
@@ -853,11 +839,6 @@ Future<TmuxNavigatorAction?> pickTmuxNewWindowAction({
           preferredTool: preferredTool,
           nativeAcpProviderIds: nativeAcpProviderIds,
           hiddenTools: hiddenTools,
-          // An any-agent chat is the agents of a handoff taking turns, so it is
-          // offered with it.
-          offerAnyAgent:
-              remoteMuxBackend == RemoteMuxBackend.monkeyMux &&
-              hostAgentFeatures.agentHandoff,
           windows: session.remoteIsWindows,
         ));
   if (action is TmuxNewWindowAction && action.agentTool != null) {
@@ -2216,7 +2197,6 @@ class TmuxToolPickerSheet extends StatelessWidget {
   const TmuxToolPickerSheet({
     required this.onToolSelected,
     required this.onEmptyWindow,
-    this.onAnyAgent,
     this.onToolLongPressed,
     this.installedToolsFuture,
     this.preferredTool,
@@ -2250,10 +2230,6 @@ class TmuxToolPickerSheet extends StatelessWidget {
 
   /// Called when the user selects an empty window.
   final VoidCallback onEmptyWindow;
-
-  /// Called when the user starts a chat that any installed agent can answer.
-  /// The row is left out while this is `null`.
-  final VoidCallback? onAnyAgent;
 
   /// All tools that can be shown in the picker, in display order.
   static const _allTools = AgentLaunchTool.uiDisplayOrder;
@@ -2412,25 +2388,6 @@ class TmuxToolPickerSheet extends StatelessWidget {
                   },
                 ),
                 const Divider(height: 1),
-                if (onAnyAgent != null)
-                  ListTile(
-                    key: const ValueKey('tmux-new-window-any-agent'),
-                    visualDensity: _tmuxNavigatorDenseVisualDensity,
-                    minTileHeight: 42,
-                    contentPadding: _tmuxNavigatorTilePadding,
-                    horizontalTitleGap: 12,
-                    minLeadingWidth: 20,
-                    leading: Icon(
-                      Icons.hub_outlined,
-                      color: theme.colorScheme.onSurfaceVariant,
-                      size: 18,
-                    ),
-                    title: const Text(kAcpAnyAgentLabel),
-                    subtitle: const Text(
-                      'One chat. Pick any agent’s model, and switch as you go.',
-                    ),
-                    onTap: onAnyAgent,
-                  ),
                 ListTile(
                   visualDensity: _tmuxNavigatorDenseVisualDensity,
                   minTileHeight: 42,

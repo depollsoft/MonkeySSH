@@ -88,17 +88,8 @@ AcpResetTarget? acpResetTarget({
   required AcpActiveModel? model,
   required AcpUsageLimit limit,
 }) {
-  var id = model?.id ?? '';
-  var agent = agentDescriptorForAcpProviderId(providerId);
-  if (providerId == kAgentAnyProviderId) {
-    final slash = id.indexOf('/');
-    if (slash <= 0) return null;
-    final prefix = id.substring(0, slash);
-    agent =
-        agentDescriptorForHandoffId(prefix) ??
-        agentDescriptorForAcpProviderId(prefix);
-    id = id.substring(slash + 1);
-  }
+  final id = model?.id ?? '';
+  final agent = agentDescriptorForAcpProviderId(providerId);
   if (agent == null) return null;
   final tool = agent.identity.tool;
   // Hermes prefixes model IDs with provider: and the model itself may

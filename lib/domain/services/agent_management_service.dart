@@ -565,8 +565,7 @@ AgentRuntimeDefinition? agentCliRuntimeDefinitionForTool(
 ) => _cliRuntimeByTool[tool];
 
 /// Returns the runtime definition whose installed version matches the process
-/// launched for built-in ACP [providerId], or `null` for `any-agent` and
-/// custom providers.
+/// launched for built-in ACP [providerId], or `null` for custom providers.
 AgentRuntimeDefinition? agentAcpRuntimeDefinitionForProviderId(
   String providerId,
 ) {

@@ -63,7 +63,6 @@ func TestAgentRegistryMatchesSharedContract(t *testing.T) {
 	}
 	var contract struct {
 		SchemaVersion       int               `json:"schemaVersion"`
-		AnyAgentProviderID  string            `json:"anyAgentProviderId"`
 		SteeringMinVersions map[string]string `json:"steeringMinVersions"`
 		PiUsageProviders    map[string]string `json:"piUsageProviders"`
 		Agents              []struct {
@@ -80,9 +79,6 @@ func TestAgentRegistryMatchesSharedContract(t *testing.T) {
 	}
 	if contract.SchemaVersion != 1 {
 		t.Fatalf("schemaVersion = %d, want 1", contract.SchemaVersion)
-	}
-	if contract.AnyAgentProviderID != anyAgentProviderID {
-		t.Fatalf("anyAgentProviderID = %q, contract has %q", anyAgentProviderID, contract.AnyAgentProviderID)
 	}
 	if !maps.Equal(acpSteeringMinVersions, contract.SteeringMinVersions) {
 		t.Fatalf("acpSteeringMinVersions = %v, contract has %v", acpSteeringMinVersions, contract.SteeringMinVersions)
@@ -298,9 +294,6 @@ func TestNativeAcpWindowResolvesCanonicalAgentTool(t *testing.T) {
 		{"builtin:muse-code", "Muse Code", "muse"},
 		{"builtin:hermes-acp", "Hermes", "hermes"},
 		{"builtin:openclaw-acp", "OpenClaw", "openclaw"},
-		{anyAgentProviderID, "Any Agent", ""},
-		{anyAgentProviderID, "Claude", ""},
-		{anyAgentProviderID, "Pi", ""},
 		{"custom:my-agent", "My Agent", ""},
 		{"custom:my-agent", "Codex", ""},
 	}

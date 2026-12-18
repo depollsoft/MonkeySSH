@@ -190,7 +190,6 @@ class TelemetryService {
   static final _allowedAcpProviderCategories = <String>{
     for (final descriptor in agentCatalog)
       descriptor.identity.acpTelemetryCategory,
-    kAgentAnyTelemetryCategory,
     'unknown',
   };
   static const _allowedAcpSessionEndReasons = <String>{

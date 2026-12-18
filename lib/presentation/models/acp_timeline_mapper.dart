@@ -273,6 +273,42 @@ List<AcpTimelineEntry> mapAcpSessionTimeline(d.AcpSessionState state) {
   };
   final timelineTerminals = state.timeline.terminals;
   for (final entry in domainEntries) {
+    if (entry is d.AcpMessageEntry &&
+        entry.role == d.AcpMessageRole.user &&
+        !entry.queued) {
+      final handoffPrompt = parseAcpHandoffContextBlocks(entry.content);
+      if (handoffPrompt != null) {
+        final id = acpPresentationEntryId(entry);
+        entries.add(
+          AcpStatusEntry(
+            id: '$id-handoff',
+            parentToolCallId: entry.parentToolCallId,
+            message: 'Handed off from ${handoffPrompt.sourceLabel}',
+            body: handoffPrompt.contextBody.isEmpty
+                ? null
+                : AcpAssistantMessageEntry(
+                    id: '$id-handoff-body',
+                    parentToolCallId: entry.parentToolCallId,
+                    markdown: handoffPrompt.contextBody,
+                  ),
+          ),
+        );
+        final parts = _mapPromptParts(handoffPrompt.userBlocks);
+        if (parts.isNotEmpty) {
+          entries.add(
+            AcpUserPromptEntry(
+              id: id,
+              parts: parts,
+              parentToolCallId: entry.parentToolCallId,
+              queued: entry.queued,
+              localMessageId: entry.isLocalPrompt ? entry.messageId : null,
+              startedAt: entry.startedAt,
+            ),
+          );
+        }
+        continue;
+      }
+    }
     final mapped = switch (entry) {
       d.AcpActivityRecord(kind: 'child') => _mapActivity(
         entry,
@@ -1157,12 +1193,6 @@ final class _SubagentRuntimeResolver {
     final active = _nonBlankText(model?.routedModel?.label ?? model?.label);
     if (active != null) return active;
     final root = _ensureRootInfo().root;
-    if (_state.key.providerId == kAgentAnyProviderId) {
-      return acpSubagentRuntimeText(
-        agentLabel: root.agentLabel,
-        modelLabel: root.modelLabel,
-      );
-    }
     return root.modelLabel;
   }
 
@@ -1189,65 +1219,6 @@ final class _SubagentRuntimeResolver {
       final display = name.trim().isEmpty ? trimmedId : name.trim();
       byId.putIfAbsent(trimmedId, () => display);
       byLowerId.putIfAbsent(trimmedId.toLowerCase(), () => display);
-    }
-
-    if (_state.key.providerId == kAgentAnyProviderId) {
-      String? activeAgentLabel;
-      String? activeProviderId;
-      String? activeModelLabel;
-      for (final option in _state.configOptions) {
-        if (option is! d.AcpSelectConfigOption ||
-            option.id != kAcpAnyAgentModelOptionId) {
-          continue;
-        }
-        final current = option.currentValue.trim();
-        final slash = current.indexOf('/');
-        final agentPrefix = slash > 0 ? current.substring(0, slash) : '';
-        final rawModelPart = slash >= 0 ? current.substring(slash + 1) : '';
-        for (final group in option.groups) {
-          for (final item in group.options) {
-            if (item.value.trim() == current) {
-              activeAgentLabel = _nonBlankText(group.name);
-              activeModelLabel = _nonBlankText(item.name);
-            }
-            if (agentPrefix.isNotEmpty &&
-                item.value.startsWith('$agentPrefix/')) {
-              recordModel(
-                item.value.substring(agentPrefix.length + 1),
-                item.name,
-              );
-            }
-          }
-        }
-        for (final item in option.options) {
-          if (item.value.trim() == current) {
-            activeModelLabel ??= _nonBlankText(item.name);
-          }
-        }
-        if (agentPrefix.isNotEmpty) {
-          final descriptor = acpSubagentAgentDescriptor(agentPrefix);
-          activeProviderId = descriptor?.identity.acpProviderId ?? agentPrefix;
-          activeAgentLabel ??= descriptor?.identity.label;
-        }
-        if (activeModelLabel == null && rawModelPart.isNotEmpty) {
-          activeModelLabel = rawModelPart;
-        }
-        activeModelLabel = _normalizeProviderModelLabel(
-          activeProviderId,
-          rawModelPart,
-          activeModelLabel,
-        );
-        break;
-      }
-      return _rootInfo = (
-        root: (
-          agentLabel: activeAgentLabel,
-          agentProviderId: activeProviderId,
-          modelLabel: activeModelLabel,
-        ),
-        modelNamesById: byId,
-        modelNamesByLowerId: byLowerId,
-      );
     }
 
     String? currentModelLabel;
@@ -1693,7 +1664,10 @@ AcpTimelineEntry? _mapMessage(
   switch (entry.role) {
     case d.AcpMessageRole.user:
       if (_mapHandoffMessage(entry) case final reported?) return reported;
-      final parts = _mapPromptParts(entry.content);
+      final handoffPrompt = entry.queued
+          ? null
+          : parseAcpHandoffContextBlocks(entry.content);
+      final parts = _mapPromptParts(handoffPrompt?.userBlocks ?? entry.content);
       if (parts.isEmpty) {
         return null;
       }
@@ -1707,18 +1681,6 @@ AcpTimelineEntry? _mapMessage(
       );
     case d.AcpMessageRole.agent:
       final entryId = acpPresentationEntryId(entry);
-      // An any-agent chat says who answers from here on, and who handed
-      // off to whom, in a message of its own, which reads as a status line
-      // rather than as something said.
-      if (entry.content case [d.AcpTextContent(:final text)]) {
-        if (acpAnyAgentNotice(text) case final notice?) {
-          return AcpStatusEntry(
-            id: entryId,
-            parentToolCallId: entry.parentToolCallId,
-            message: notice,
-          );
-        }
-      }
       final userVisibleBlocks = <d.AcpContentBlock>[
         for (final block in entry.content)
           if (_isForUser(block)) block,

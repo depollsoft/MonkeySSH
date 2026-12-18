@@ -600,9 +600,9 @@ func TestOrchestratorWindowClassification(t *testing.T) {
 	// Native ACP window waiting for user approval.
 	wAcp := windowSnapshot{
 		ID:                  "@3",
-		Name:                "Any Agent",
+		Name:                "Claude Code",
 		NativeAcpBridgeID:   "0123456789abcdef0123456789abcdef",
-		NativeAcpProviderID: anyAgentProviderID,
+		NativeAcpProviderID: "builtin:claude-agent-acp",
 	}
 	acpBlocked := &acpBridgeInfo{
 		ID:                wAcp.NativeAcpBridgeID,

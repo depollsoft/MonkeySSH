@@ -1,8 +1,14 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 
+import 'acp_content.dart';
 import 'acp_json.dart';
+import 'acp_provider.dart';
+import 'acp_timeline.dart';
+import 'acp_updates.dart';
 
 /// Capability a MonkeyMux ACP bridge advertises in its hello when it can
 /// carry out agent handoffs.
@@ -40,6 +46,7 @@ final class AcpHandoffAgent {
     required this.label,
     required String this.command,
     this.safeCommand,
+    this.launchCommand,
     this.aliases = const <String>[],
   }) : problem = null;
 
@@ -52,7 +59,8 @@ final class AcpHandoffAgent {
     required String this.problem,
     this.aliases = const <String>[],
   }) : command = null,
-       safeCommand = null;
+       safeCommand = null,
+       launchCommand = null;
 
   /// Short id an agent names it by, for example `codex`.
   final String id;
@@ -72,6 +80,10 @@ final class AcpHandoffAgent {
   /// Optional non-YOLO command used when a delegated task or live probe opts
   /// out of auto-approval while the parent chat runs in YOLO mode.
   final String? safeCommand;
+
+  /// Client-side launch override matching [command], used when switching a chat
+  /// directly to this agent's native session. Omitted from wire JSON.
+  final AcpLaunchCommand? launchCommand;
 
   /// Why it cannot be started, or `null` when it can.
   final String? problem;
@@ -176,43 +188,553 @@ const kAcpHandoffMessageHeader =
 /// reporting ([label]), the task's name ([detail]) and what they said.
 typedef AcpHandoffMessage = ({String label, String? detail, String body});
 
-/// Id of the model option of an any-agent chat. Its values are
-/// `<agent id>/<the agent's own model id>`; an empty model id picks the
-/// agent's own default.
-const kAcpAnyAgentModelOptionId = 'any_agent_model';
+/// Opening prefix of a handoff context note MonkeySSH prepends to the first
+/// prompt sent after switching a native chat to another agent.
+const kAcpHandoffContextHeaderPrefix = '[MonkeySSH: handoff context from ';
 
-/// The session id that asks MonkeyMux for an any-agent chat that takes over
-/// the conversation [sessionId], which agent [agentId] had on its own.
-/// Loading it has that agent load the conversation; the chat shows it and
-/// keeps this id, and any other agent can then be picked to go on with it.
-String acpAnyAgentAdoptedSessionId({
-  required String agentId,
-  required String sessionId,
-}) => '$agentId~$sessionId';
+const _kAcpHandoffContextHeaderMid =
+    '. This note is from MonkeySSH, not the user. '
+    'Below is what happened in the previous chat, oldest first: what was said, '
+    'commands run, and files changed. Those changes are already on disk in the '
+    'working directory. It is context, not a new request. Do not answer this '
+    "note: answer the user's message that follows it.]";
 
-const _anyAgentNotice = '$kAcpHandoffMessageHeader\n\n';
-const _anyAgentAnswering = 'Now answering: ';
-const _anyAgentNoticeStarts = ['Handed off: ', 'Model changed: '];
-const _anyAgentFreshContext = 'New context';
+/// Closing line terminating a MonkeySSH handoff context note.
+const kAcpHandoffContextFooter =
+    "[End of handoff context. The user's message follows.]";
 
-/// Reads [text] as a line MonkeyMux writes into an any-agent chat, and
-/// returns what to show for it: who answers first (`Codex · GPT-6`), who
-/// took over from whom (`Handed off: Claude · Opus → Codex · GPT-6`), a
-/// change of model, or the point the agents start afresh from. Returns
-/// `null` for any other text.
-///
-/// The line arrives as an agent message of its own, so that it stays in
-/// place in the stored conversation and reads sensibly in other clients.
-String? acpAnyAgentNotice(String text) {
-  if (!text.startsWith(_anyAgentNotice)) return null;
-  final line = text.substring(_anyAgentNotice.length).trim();
-  if (line.isEmpty || line.contains('\n')) return null;
-  if (line == _anyAgentFreshContext) return line;
-  if (line.startsWith(_anyAgentAnswering)) {
-    final who = line.substring(_anyAgentAnswering.length).trim();
-    return who.isEmpty ? null : who;
+/// Default byte budget for carried handoff context.
+const kAcpHandoffContextBudgetBytes = 64 * 1024;
+
+/// Maximum bytes kept from one command's output in a handoff context note.
+const kAcpHandoffToolOutputBytes = 4 * 1024;
+
+/// Slash commands that start a fresh conversation and therefore discard any
+/// pending handoff context.
+const kAcpHandoffFreshSlashCommands = <String>{'clear', 'new', 'reset'};
+
+final _leadingSlashCommandPattern = RegExp(r'^\s*/([^\s/]+)(?:\s|$)');
+
+/// Returns the lowercased leading slash command name in [content], or `null`
+/// when [content] does not open with a slash command.
+String? acpLeadingSlashCommand(List<AcpContentBlock> content) {
+  for (final block in content) {
+    if (block is AcpTextContent) {
+      final match = _leadingSlashCommandPattern.firstMatch(block.text);
+      return match?[1]?.toLowerCase();
+    }
   }
-  return _anyAgentNoticeStarts.any(line.startsWith) ? line : null;
+  return null;
+}
+
+/// Conversation context queued to accompany the first prompt sent after
+/// switching a native chat directly to another agent.
+@immutable
+final class AcpPendingHandoffContext {
+  /// Creates pending handoff context.
+  const AcpPendingHandoffContext({
+    required this.sourceAgentLabel,
+    required this.note,
+    this.sourceModelLabel,
+  });
+
+  /// Human-readable label of the agent handed off from.
+  final String sourceAgentLabel;
+
+  /// Optional model label active in the previous chat.
+  final String? sourceModelLabel;
+
+  /// Formatted handoff note prepended to the first prompt sent to the new
+  /// agent.
+  final String note;
+
+  /// Compact display label naming the source agent and optional model.
+  String get sourceDisplayLabel {
+    final agent = sourceAgentLabel.trim();
+    final model = sourceModelLabel?.trim();
+    if (model == null ||
+        model.isEmpty ||
+        model.toLowerCase() == agent.toLowerCase()) {
+      return agent.isEmpty ? 'another agent' : agent;
+    }
+    return agent.isEmpty ? model : '$agent · $model';
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is AcpPendingHandoffContext &&
+          sourceAgentLabel == other.sourceAgentLabel &&
+          sourceModelLabel == other.sourceModelLabel &&
+          note == other.note;
+
+  @override
+  int get hashCode => Object.hash(sourceAgentLabel, sourceModelLabel, note);
+
+  @override
+  String toString() => 'AcpPendingHandoffContext(source: $sourceAgentLabel)';
+}
+
+/// Result of stripping a MonkeySSH handoff context prefix from a user prompt.
+@immutable
+final class AcpParsedHandoffPrompt {
+  /// Creates a parsed handoff prompt.
+  const AcpParsedHandoffPrompt({
+    required this.sourceLabel,
+    required this.contextBody,
+    required this.userBlocks,
+  });
+
+  /// Source agent (and optional model) label recorded in the handoff header.
+  final String sourceLabel;
+
+  /// Carried conversation summary shown when the user expands the status row.
+  final String contextBody;
+
+  /// Remaining user-authored prompt blocks after the handoff context prefix.
+  final List<AcpContentBlock> userBlocks;
+}
+
+/// Extracts a MonkeySSH handoff context prefix from [content], or returns
+/// `null` when [content] is an ordinary user message.
+///
+/// Handles both a dedicated leading [AcpTextContent] block and a single merged
+/// text block produced by agents that concatenate prompt blocks on replay.
+AcpParsedHandoffPrompt? parseAcpHandoffContextBlocks(
+  List<AcpContentBlock> content,
+) {
+  if (content.isEmpty) return null;
+  final first = content.first;
+  if (first is! AcpTextContent) return null;
+  final text = first.text;
+  if (!text.startsWith(kAcpHandoffContextHeaderPrefix)) return null;
+  final midIndex = text.indexOf(_kAcpHandoffContextHeaderMid);
+  if (midIndex < kAcpHandoffContextHeaderPrefix.length) return null;
+  final sourceLabel = text
+      .substring(kAcpHandoffContextHeaderPrefix.length, midIndex)
+      .trim();
+  if (sourceLabel.isEmpty || sourceLabel.contains('\n')) return null;
+
+  final bodyStart = midIndex + _kAcpHandoffContextHeaderMid.length;
+  final footerIndex = text.indexOf(kAcpHandoffContextFooter, bodyStart);
+  if (footerIndex < 0) return null;
+
+  final contextBody = text.substring(bodyStart, footerIndex).trim();
+  final trailingText = text
+      .substring(footerIndex + kAcpHandoffContextFooter.length)
+      .replaceFirst(RegExp(r'^\s+'), '');
+
+  final userBlocks = <AcpContentBlock>[
+    if (trailingText.isNotEmpty)
+      AcpTextContent(
+        trailingText,
+        annotations: first.annotations,
+        meta: first.meta,
+        extensions: first.extensions,
+      ),
+    ...content.skip(1),
+  ];
+
+  return AcpParsedHandoffPrompt(
+    sourceLabel: sourceLabel,
+    contextBody: contextBody,
+    userBlocks: List<AcpContentBlock>.unmodifiable(userBlocks),
+  );
+}
+
+enum _HandoffItemKind { user, agent, command, files, plan, priorContext }
+
+final class _HandoffItem {
+  const _HandoffItem({
+    required this.kind,
+    required this.who,
+    required this.body,
+  });
+
+  final _HandoffItemKind kind;
+  final String who;
+  final String body;
+}
+
+String _sanitizeHandoffBody(String text) => text
+    .replaceAll(kAcpHandoffContextFooter, '[End of prior handoff context.]')
+    .replaceAll(kAcpHandoffContextHeaderPrefix, '[Prior handoff context from ');
+
+String _clipUtf8Bytes(String text, int maxBytes) {
+  final bytes = utf8.encode(text);
+  if (bytes.length <= maxBytes) return text;
+  final headBytes = (maxBytes * 2) ~/ 3;
+  final tailBytes = maxBytes ~/ 3;
+
+  var headEnd = 0;
+  var acc = 0;
+  for (final rune in text.runes) {
+    final len = utf8.encode(String.fromCharCode(rune)).length;
+    if (acc + len > headBytes) break;
+    acc += len;
+    headEnd += rune > 0xFFFF ? 2 : 1;
+  }
+
+  final runes = text.runes.toList(growable: false);
+  var tailRuneStart = runes.length;
+  var tailAcc = 0;
+  for (var i = runes.length - 1; i >= 0; i--) {
+    final len = utf8.encode(String.fromCharCode(runes[i])).length;
+    if (tailAcc + len > tailBytes) break;
+    tailAcc += len;
+    tailRuneStart = i;
+  }
+  var tailStart = text.length;
+  for (var i = runes.length - 1; i >= tailRuneStart; i--) {
+    tailStart -= runes[i] > 0xFFFF ? 2 : 1;
+  }
+  if (tailStart <= headEnd) return text;
+  final omittedChars = text.substring(headEnd, tailStart).runes.length;
+  return '${text.substring(0, headEnd)}\n'
+      '[... $omittedChars characters left out ...]\n'
+      '${text.substring(tailStart)}';
+}
+
+String _handoffBlocksToText(List<AcpContentBlock> blocks) {
+  final parts = <String>[];
+  for (final block in blocks) {
+    switch (block) {
+      case AcpTextContent(:final text):
+        final trimmed = text.trim();
+        if (trimmed.isNotEmpty) parts.add(trimmed);
+      case AcpImageContent():
+        parts.add('[an image]');
+      case AcpAudioContent():
+        parts.add('[an audio clip]');
+      case AcpResourceLinkContent(:final uri, :final name):
+        final target = uri.trim().isNotEmpty ? uri.trim() : name.trim();
+        if (target.isNotEmpty) parts.add('[file: $target]');
+      case AcpResourceContent(:final resource):
+        if (resource is AcpTextResource && resource.text.trim().isNotEmpty) {
+          parts.add('[file: ${resource.uri}]\n${resource.text.trim()}');
+        } else if (resource.uri.trim().isNotEmpty) {
+          parts.add('[file: ${resource.uri.trim()}]');
+        }
+      case AcpUnknownContent():
+        break;
+    }
+  }
+  return parts.join('\n\n').trim();
+}
+
+String _toolCommandTitle(AcpToolCallEntry entry) {
+  final rawInput = entry.rawInput;
+  if (rawInput is Map) {
+    final cmd = rawInput['command'];
+    if (cmd is String && cmd.trim().isNotEmpty) return cmd.trim();
+    if (cmd is List) {
+      final joined = cmd
+          .whereType<String>()
+          .where((part) => part.isNotEmpty)
+          .join(' ')
+          .trim();
+      if (joined.isNotEmpty) return joined;
+    }
+  }
+  final title = entry.title?.trim();
+  if (title != null && title.isNotEmpty) return title;
+  final name = entry.name?.trim();
+  if (name != null && name.isNotEmpty) return name;
+  return '(not reported)';
+}
+
+String _toolCommandOutput(AcpToolCallEntry entry) {
+  final parts = <String>[];
+  for (final item in entry.content) {
+    if (item case AcpToolContentBlock(:final content)) {
+      final text = _handoffBlocksToText(<AcpContentBlock>[content]);
+      if (text.isNotEmpty) parts.add(text);
+    }
+  }
+  if (parts.isNotEmpty) return parts.join('\n');
+  final streamed = entry.streamedTerminalOutput?.trim();
+  if (streamed != null && streamed.isNotEmpty) return streamed;
+  final rawOutput = entry.rawOutput;
+  if (rawOutput is Map) {
+    final stdout =
+        (rawOutput['stdout'] ??
+                rawOutput['output'] ??
+                rawOutput['formatted_output'])
+            ?.toString()
+            .trim();
+    final stderr = rawOutput['stderr']?.toString().trim();
+    final combined = <String>[
+      if (stdout != null && stdout.isNotEmpty) stdout,
+      if (stderr != null && stderr.isNotEmpty) stderr,
+    ].join('\n').trim();
+    if (combined.isNotEmpty) return combined;
+  } else if (rawOutput is String && rawOutput.trim().isNotEmpty) {
+    return rawOutput.trim();
+  }
+  return '';
+}
+
+int? _toolCommandExitCode(AcpToolCallEntry entry) {
+  if (entry.streamedTerminalExitCode != null) {
+    return entry.streamedTerminalExitCode;
+  }
+  final rawOutput = entry.rawOutput;
+  if (rawOutput is Map) {
+    final code = rawOutput['exit_code'] ?? rawOutput['exitCode'];
+    if (code is int) return code;
+  }
+  return null;
+}
+
+/// Builds a budgeted [AcpPendingHandoffContext] summarizing [timeline] so a
+/// newly started agent can continue the conversation on the user's next turn.
+///
+/// Returns [previousHandoff] unchanged when [timeline] has no recorded turns
+/// yet, or `null` when there is no conversation context to carry over.
+AcpPendingHandoffContext? buildAcpHandoffContext({
+  required AcpTimeline timeline,
+  required String sourceAgentLabel,
+  String? sourceModelLabel,
+  List<AcpPlanEntry> plan = const <AcpPlanEntry>[],
+  AcpPendingHandoffContext? previousHandoff,
+  int budgetBytes = kAcpHandoffContextBudgetBytes,
+}) {
+  final cleanAgent = sourceAgentLabel.trim().isEmpty
+      ? 'another agent'
+      : sourceAgentLabel.trim();
+  final cleanModel = sourceModelLabel?.trim();
+  final sourceDisplay =
+      cleanModel != null &&
+          cleanModel.isNotEmpty &&
+          cleanModel.toLowerCase() != cleanAgent.toLowerCase()
+      ? '$cleanAgent · $cleanModel'
+      : cleanAgent;
+
+  final items = <_HandoffItem>[];
+  for (final entry in timeline.entries) {
+    if (entry is AcpMessageEntry) {
+      if (entry.queued || entry.parentToolCallId != null) continue;
+      switch (entry.role) {
+        case AcpMessageRole.user:
+          final parsedHandoff = parseAcpHandoffContextBlocks(entry.content);
+          if (parsedHandoff != null) {
+            if (parsedHandoff.contextBody.isNotEmpty) {
+              items.add(
+                _HandoffItem(
+                  kind: _HandoffItemKind.priorContext,
+                  who: 'Earlier context (from ${parsedHandoff.sourceLabel})',
+                  body: _sanitizeHandoffBody(parsedHandoff.contextBody),
+                ),
+              );
+            }
+            final userText = _handoffBlocksToText(parsedHandoff.userBlocks);
+            if (userText.isNotEmpty) {
+              items.add(
+                _HandoffItem(
+                  kind: _HandoffItemKind.user,
+                  who: 'User',
+                  body: _sanitizeHandoffBody(userText),
+                ),
+              );
+            }
+            continue;
+          }
+          final rawText = _handoffBlocksToText(entry.content);
+          if (rawText.isEmpty) continue;
+          if (acpHandoffMessage(rawText) case final report?) {
+            final reportBody = report.detail == null
+                ? report.body
+                : '${report.detail}\n${report.body}';
+            if (reportBody.trim().isNotEmpty) {
+              items.add(
+                _HandoffItem(
+                  kind: _HandoffItemKind.agent,
+                  who: report.label,
+                  body: _sanitizeHandoffBody(reportBody.trim()),
+                ),
+              );
+            }
+            continue;
+          }
+          items.add(
+            _HandoffItem(
+              kind: _HandoffItemKind.user,
+              who: 'User',
+              body: _sanitizeHandoffBody(rawText),
+            ),
+          );
+        case AcpMessageRole.agent:
+          final visible = [
+            for (final block in entry.content)
+              if (block.annotations?.audience == null ||
+                  block.annotations!.audience.isEmpty ||
+                  block.annotations!.audience.contains('user'))
+                block,
+          ];
+          final text = _handoffBlocksToText(visible);
+          if (text.isEmpty) continue;
+          items.add(
+            _HandoffItem(
+              kind: _HandoffItemKind.agent,
+              who: sourceDisplay,
+              body: _sanitizeHandoffBody(text),
+            ),
+          );
+        case AcpMessageRole.thought:
+          continue;
+      }
+    } else if (entry is AcpToolCallEntry) {
+      if (entry.parentToolCallId != null) continue;
+      switch (entry.toolKind) {
+        case AcpToolKind.execute:
+          final lines = <String>[
+            'Command: ${_toolCommandTitle(entry)}',
+            'Status: ${entry.status?.value ?? 'unknown'}',
+          ];
+          if (_toolCommandExitCode(entry) case final code?) {
+            lines.add('Exit code: $code');
+          }
+          final output = _toolCommandOutput(entry);
+          if (output.isNotEmpty) {
+            lines.add(_clipUtf8Bytes(output, kAcpHandoffToolOutputBytes));
+          }
+          items.add(
+            _HandoffItem(
+              kind: _HandoffItemKind.command,
+              who: '$sourceDisplay ran a command',
+              body: _sanitizeHandoffBody(lines.join('\n')),
+            ),
+          );
+        case AcpToolKind.edit || AcpToolKind.delete || AcpToolKind.move:
+          final paths = <String>{
+            for (final location in entry.locations)
+              if (location.path.trim().isNotEmpty) location.path.trim(),
+            for (final item in entry.content)
+              if (item is AcpToolDiff && item.path.trim().isNotEmpty)
+                item.path.trim(),
+          };
+          final body = paths.isNotEmpty
+              ? paths.join(', ')
+              : (entry.title?.trim() ?? '');
+          if (body.isNotEmpty) {
+            items.add(
+              _HandoffItem(
+                kind: _HandoffItemKind.files,
+                who: '$sourceDisplay changed files',
+                body: _sanitizeHandoffBody(body),
+              ),
+            );
+          }
+        case _:
+          continue;
+      }
+    }
+  }
+
+  if (plan.isNotEmpty) {
+    final planLines = [
+      for (final entry in plan)
+        '- [${entry.status.value}] ${entry.content.trim()}',
+    ].join('\n').trim();
+    if (planLines.isNotEmpty) {
+      items.add(
+        _HandoffItem(
+          kind: _HandoffItemKind.plan,
+          who: "$sourceDisplay's plan",
+          body: _sanitizeHandoffBody(planLines),
+        ),
+      );
+    }
+  }
+
+  if (items.isEmpty) return previousHandoff;
+
+  final opening =
+      '$kAcpHandoffContextHeaderPrefix$sourceDisplay$_kAcpHandoffContextHeaderMid';
+  const closing = '\n\n$kAcpHandoffContextFooter';
+
+  final formatted = <String>[
+    for (var i = 0; i < items.length; i++)
+      '#${i + 1} · ${items[i].who}:\n${items[i].body}',
+  ];
+  final formattedBytes = <int>[
+    for (final entry in formatted) utf8.encode(entry).length,
+  ];
+
+  // Reserve room for the omitted-items line at its maximum length.
+  final omittedReserve = utf8
+      .encode('\n\n[Left out ${items.length} of ${items.length} items to fit.]')
+      .length;
+  final fixedBytes =
+      utf8.encode(opening).length +
+      utf8.encode(closing).length +
+      omittedReserve;
+  if (fixedBytes >= budgetBytes) return null;
+
+  var remaining = budgetBytes - fixedBytes;
+  final chosen = List<bool>.filled(items.length, false);
+  void take(int index) {
+    if (index < 0 || index >= items.length || chosen[index]) return;
+    final cost = formattedBytes[index] + 2;
+    if (cost > remaining) return;
+    chosen[index] = true;
+    remaining -= cost;
+  }
+
+  int lastOf(_HandoffItemKind kind) {
+    for (var i = items.length - 1; i >= 0; i--) {
+      if (items[i].kind == kind) return i;
+    }
+    return -1;
+  }
+
+  // Prioritize the latest user message, latest agent answer, first user
+  // message, then the newest of everything else.
+  take(lastOf(_HandoffItemKind.user));
+  take(lastOf(_HandoffItemKind.agent));
+  take(items.indexWhere((item) => item.kind == _HandoffItemKind.user));
+  for (var i = items.length - 1; i >= 0; i--) {
+    take(i);
+  }
+
+  // If even the newest single item exceeded the budget, clip it so we still
+  // carry meaningful context rather than dropping everything.
+  if (!chosen.any((picked) => picked)) {
+    final fallbackIndex = math.max(
+      0,
+      lastOf(_HandoffItemKind.agent) >= 0
+          ? lastOf(_HandoffItemKind.agent)
+          : items.length - 1,
+    );
+    final clipped = _clipUtf8Bytes(
+      formatted[fallbackIndex],
+      math.max(256, remaining - 2),
+    );
+    formatted[fallbackIndex] = clipped;
+    chosen[fallbackIndex] = true;
+  }
+
+  final omittedCount = chosen.where((picked) => !picked).length;
+  final buffer = StringBuffer(opening);
+  if (omittedCount > 0) {
+    buffer.write(
+      '\n\n[Left out $omittedCount of ${items.length} items to fit.]',
+    );
+  }
+  for (var i = 0; i < formatted.length; i++) {
+    if (chosen[i]) {
+      buffer
+        ..write('\n\n')
+        ..write(formatted[i]);
+    }
+  }
+  buffer.write(closing);
+
+  return AcpPendingHandoffContext(
+    sourceAgentLabel: cleanAgent,
+    sourceModelLabel: cleanModel,
+    note: buffer.toString(),
+  );
 }
 
 final _handoffFinished = RegExp(

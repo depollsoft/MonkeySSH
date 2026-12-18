@@ -351,7 +351,7 @@ void registerDomainServicesAgentUsageParserTests() {
         expect(match(AcpBuiltinProviderIds.pi, 'unknown/gpt', error), isNull);
         expect(match(AcpBuiltinProviderIds.copilotCli, 'gpt', error), isNull);
         expect(
-          match(kAgentAnyProviderId, 'codex/gpt', error)?.tool,
+          match(AcpBuiltinProviderIds.codex, 'gpt-5', error)?.tool,
           AgentLaunchTool.codex,
         );
         AgentUsage sample(

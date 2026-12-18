@@ -48,7 +48,6 @@ import '../../domain/models/acp_timeline.dart' as domain;
 import '../../domain/models/acp_updates.dart';
 import '../../domain/models/agent_launch_preset.dart';
 import '../../domain/models/agent_outdated_restart.dart';
-import '../../domain/models/host_agent_features.dart';
 import '../../domain/models/mcp_ui.dart' show McpUiResourcePayload;
 import '../../domain/models/terminal_theme.dart';
 import '../../domain/models/tmux_state.dart';
@@ -60,7 +59,6 @@ import '../../domain/services/agent_management_service.dart';
 import '../../domain/services/agent_session_discovery_service.dart';
 import '../../domain/services/git_working_tree_service.dart';
 import '../../domain/services/hidden_agent_tools.dart';
-import '../../domain/services/host_agent_features_service.dart';
 import '../../domain/services/host_cli_launch_preferences_service.dart';
 import '../../domain/services/local_notification_service.dart';
 import '../../domain/services/settings_service.dart';
@@ -440,15 +438,14 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   /// Id of that session, to tell its approvals from this chat's own.
   String? _resumingSessionId;
 
-  /// The agent this chat is being handed to, while its any-agent chat opens.
+  /// The agent this chat is being handed to, while its new native chat opens.
   String? _handingOffTo;
 
-  /// The other agents this chat can go on with: those of the host, while
-  /// agent handoff is on and this chat's agent can load its conversation
-  /// into the chat that takes over.
+  /// The other agents this chat can switch to from the model picker.
   List<AcpHandoffAgent> _switchAgents = const <AcpHandoffAgent>[];
-  AcpHandoffAgent? _ownHandoffAgent;
   Object? _loadingSwitchAgents;
+  var _watchHiddenSwitchAgents = false;
+  StreamSubscription<int?>? _handoffChangesSub;
   var _takeOverFailed = false;
   AcpSessionError? _connectError;
   var _providerSignInRequested = false;
@@ -550,6 +547,19 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       onShellCommand: _runInlineTerminalCommand,
     );
     _syncClientCommands();
+    _handoffChangesSub = ref.read(acpHandoffServiceProvider).changes.listen((
+      hostId,
+    ) {
+      if (!mounted) return;
+      if (hostId != null && hostId != _key.hostId) return;
+      setState(() {
+        _loadingSwitchAgents = null;
+        _switchAgents = const [];
+      });
+      _syncSwitchAgents(
+        ref.read(acpSessionManagerProvider).state.byKeyValue(_key.value),
+      );
+    });
     _syncSwitchAgents(manager.state.byKeyValue(_key.value));
     _syncInstalledAgentVersion(
       manager.state.byKeyValue(_key.value),
@@ -829,7 +839,6 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     if (next.hostId != _key.hostId || next.providerId != _key.providerId) {
       _installedAgentVersion = null;
       _loadingSwitchAgents = null;
-      _ownHandoffAgent = null;
       _switchAgents = const [];
     }
     _key = next;
@@ -1170,6 +1179,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     _initialScrollSettleTimer?.cancel();
     _outdatedVersionRefreshTimer?.cancel();
     unawaited(_installedVersionsSub?.cancel());
+    unawaited(_handoffChangesSub?.cancel());
     _publishScrollState();
     _scroll
       ..removeListener(_onScroll)
@@ -2362,24 +2372,12 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         null => null,
       },
     );
-    ref.listen<AsyncValue<HostAgentFeatures>>(
-      hostAgentFeaturesProvider(_key.hostId),
-      (_, _) {
-        _syncSwitchAgents(ref.read(sessionProvider));
-      },
-    );
-    if (ref
-            .watch(hostAgentFeaturesProvider(_key.hostId))
-            .asData
-            ?.value
-            .agentHandoff ??
-        false) {
+    if (_watchHiddenSwitchAgents) {
       ref.listen(hiddenAgentToolsProvider(_key.hostId), (previous, next) {
         if (previous?.hasValue != true) return;
         // Discard both the menu and any lookup started with the old visibility.
         setState(() {
           _loadingSwitchAgents = null;
-          _ownHandoffAgent = null;
           _switchAgents = const [];
         });
         _syncSwitchAgents(ref.read(sessionProvider));
@@ -2931,6 +2929,23 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                                 ),
                                 text: 'handing off to $agent',
                                 gutter: gutter,
+                              )
+                            else if (session.pendingHandoffContext
+                                case final handoff?
+                                when composerVisible &&
+                                    !_search.isOpen &&
+                                    !hasVisiblePendingCard &&
+                                    !hasTerminalDisconnect &&
+                                    session.remoteWriter == null)
+                              _PendingHandoffBar(
+                                key: const ValueKey(
+                                  'acp-chat-handoff-context-banner',
+                                ),
+                                handoff: handoff,
+                                gutter: gutter,
+                                onDismiss: () => ref
+                                    .read(acpSessionManagerProvider)
+                                    .clearPendingHandoffContext(_key),
                               ),
                             // Search can temporarily cover the offer. Keep its
                             // single recheck and expiry tied to the failed turn.
@@ -5274,20 +5289,13 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     }
   }
 
-  bool _hostOffersHandoff(int hostId) =>
-      ref.read(hostAgentFeaturesProvider(hostId)).asData?.value.agentHandoff ??
-      false;
-
-  /// Finds out which other agents this chat can go on with, once its agent
-  /// has said it can load a stored conversation.
+  /// Finds out which other agents on this host this chat can switch to from
+  /// the model picker.
   void _syncSwitchAgents(AcpSessionState? session) {
     final offered =
         session != null &&
-        _key.providerId != kAcpAnyAgentProviderId &&
         _key.acpSessionId.isNotEmpty &&
-        !session.queuesPromptsDuringSetup &&
-        session.capabilities.loadSession &&
-        _hostOffersHandoff(_key.hostId);
+        !session.queuesPromptsDuringSetup;
     if (!offered) {
       if (_switchAgents.isNotEmpty) {
         setState(() => _switchAgents = const <AcpHandoffAgent>[]);
@@ -5306,44 +5314,37 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         if (!mounted ||
             _loadingSwitchAgents != request ||
             _key.hostId != hostId ||
-            _key.providerId != providerId ||
-            !_hostOffersHandoff(hostId)) {
+            _key.providerId != providerId) {
           return;
         }
-        final own = config.agents
-            .where(
-              (agent) =>
-                  agent.providerId == providerId && agent.command != null,
-            )
-            .firstOrNull;
-        // A chat whose own agent the host cannot start that way has nobody
-        // to load its conversation for the others.
-        if (own == null) return;
-        setState(() {
-          _ownHandoffAgent = own;
-          _switchAgents = [
-            for (final agent in config.agents)
-              if (agent.id != own.id && agent.command != null) agent,
-          ];
-        });
+        final candidates = [
+          for (final agent in config.agents)
+            if (agent.providerId != providerId && agent.command != null) agent,
+        ];
+        final shouldWatchHidden =
+            _watchHiddenSwitchAgents || config.agents.isNotEmpty;
+        if (candidates.isNotEmpty ||
+            shouldWatchHidden != _watchHiddenSwitchAgents) {
+          setState(() {
+            _watchHiddenSwitchAgents = shouldWatchHidden;
+            _switchAgents = candidates;
+          });
+        }
       } finally {
         if (_loadingSwitchAgents == request) _loadingSwitchAgents = null;
       }
     }());
   }
 
-  /// Goes on with this conversation in an any-agent chat answered by
-  /// [agent]: this chat's agent loads the conversation there, [agent] is
-  /// told it with the next message, and that chat takes this one's place.
+  /// Switches this conversation directly to a native chat with [agent],
+  /// carrying the conversation context so [agent] receives it with the user's
+  /// next prompt.
   Future<void> _handOffTo(AcpHandoffAgent agent) async {
-    final own = _ownHandoffAgent;
     final manager = ref.read(acpSessionManagerProvider);
     final session = manager.state.byKeyValue(_key.value);
-    if (own == null ||
-        !_switchAgents.contains(agent) ||
+    if (!_switchAgents.contains(agent) ||
         session == null ||
-        _handingOffTo != null ||
-        !_hostOffersHandoff(_key.hostId)) {
+        _handingOffTo != null) {
       return;
     }
     if (session.promptStatus != AcpPromptStatus.idle ||
@@ -5352,53 +5353,35 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       return;
     }
     final previous = _key;
-    // A conversation nobody has written in yet is not stored anywhere: the
-    // other agent simply starts one.
-    final empty = session.timeline.entries.isEmpty;
+    final pendingHandoff = buildAcpHandoffContext(
+      timeline: session.timeline,
+      sourceAgentLabel: session.providerLabel,
+      sourceModelLabel:
+          session.activeModel?.routedModel?.label ?? session.activeModel?.label,
+      plan: session.plan,
+      previousHandoff: session.pendingHandoffContext,
+    );
     setState(() => _handingOffTo = agent.label);
     // A prompt sent now would go to the chat being replaced.
     _composer.sendingPaused = true;
-    Future<AcpSessionLaunchResult> launch(List<AcpSessionKey> replace) => empty
-        ? manager.startNewSession(
-            hostId: previous.hostId,
-            providerId: kAcpAnyAgentProviderId,
-            cwd: session.cwd,
-            autoApprovePermissions: session.autoApprovePermissions,
-            permissionPolicy: session.permissionPolicy,
-            replace: replace,
-          )
-        : manager.resumeProviderSession(
-            hostId: previous.hostId,
-            providerId: kAcpAnyAgentProviderId,
-            acpSessionId: acpAnyAgentAdoptedSessionId(
-              agentId: own.id,
-              sessionId: previous.acpSessionId,
-            ),
-            cwd: session.cwd,
-            autoApprovePermissions: session.autoApprovePermissions,
-            permissionPolicy: session.permissionPolicy,
-            replace: replace,
-          );
+    Future<AcpSessionLaunchResult> launch(List<AcpSessionKey> replace) =>
+        manager.startNewSession(
+          hostId: previous.hostId,
+          providerId: agent.providerId,
+          cwd: session.cwd,
+          launchCommandOverride: agent.launchCommand,
+          autoApprovePermissions: session.autoApprovePermissions,
+          permissionPolicy: session.permissionPolicy,
+          pendingHandoffContext: pendingHandoff,
+          replace: replace,
+        );
     AcpSessionLaunchResult? result;
-    AcpSessionKey? startedKey;
     try {
-      // This chat stays as it is until the other one has the conversation.
+      // This chat stays as it is until the other one opens.
       // When no further chat may run, it gives up its place first.
       result = await launch(const <AcpSessionKey>[]);
       if (result is AcpSessionLaunchBlocked) result = await launch([previous]);
-      if (result case AcpSessionLaunchStarted(:final key)) {
-        startedKey = key;
-        // An empty model id is the agent's own default model.
-        await manager.setConfigOption(
-          key,
-          configId: kAcpAnyAgentModelOptionId,
-          value: '${agent.id}/',
-        );
-      }
     } on Object {
-      if (startedKey != null) {
-        unawaited(manager.stopSession(startedKey));
-      }
       result = AcpSessionLaunchFailed(
         previous,
         AcpSessionError(
@@ -5430,8 +5413,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
             );
           }
         }
-        // The conversation lives in the new chat now; this one's agent
-        // would only hold a second copy of it.
+        // The conversation moved to the new agent; stop the outgoing bridge.
         unawaited(manager.stopSession(previous));
       case AcpSessionLaunchFailed(:final error):
         if (mounted) _showSnack(error.message);
@@ -6929,6 +6911,103 @@ class _ResumeProgressBar extends StatelessWidget {
                       fontSize: 12,
                     ),
                   ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Compact banner shown above the composer when this chat was handed off from
+/// another agent and its carried conversation context will accompany the next
+/// prompt.
+class _PendingHandoffBar extends StatelessWidget {
+  const _PendingHandoffBar({
+    required this.handoff,
+    required this.gutter,
+    required this.onDismiss,
+    super.key,
+  });
+
+  final AcpPendingHandoffContext handoff;
+  final double gutter;
+  final VoidCallback onDismiss;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mono = AcpChatTypography.monoStyleOf(context);
+    final title = 'Handed off from ${handoff.sourceDisplayLabel}';
+    return Semantics(
+      container: true,
+      label: '$title. Context will be sent with your next message.',
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(
+          gutter + kAcpMessageThreadPadding.left,
+          6,
+          gutter + kAcpMessageThreadPadding.right,
+          0,
+        ),
+        child: AcpFloatingSurface(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(
+              FluttyTheme.spacingMd,
+              FluttyTheme.spacingXs,
+              FluttyTheme.spacingXs,
+              FluttyTheme.spacingXs,
+            ),
+            child: Row(
+              children: [
+                Icon(
+                  Icons.swap_horiz,
+                  size: 16,
+                  color: scheme.onSurfaceVariant,
+                ),
+                const SizedBox(width: FluttyTheme.spacingSm),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: mono.copyWith(
+                          color: scheme.onSurface,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      Text(
+                        'Context will be sent with your next message',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                IconButton(
+                  key: const ValueKey('acp-chat-handoff-context-dismiss'),
+                  icon: Icon(
+                    Icons.close,
+                    size: 16,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                  tooltip: 'Clear handoff context',
+                  visualDensity: VisualDensity.compact,
+                  constraints: const BoxConstraints(
+                    minWidth: 32,
+                    minHeight: 32,
+                  ),
+                  onPressed: onDismiss,
                 ),
               ],
             ),

@@ -20,8 +20,8 @@ class HostAgentFeatures {
     agentOrchestrator: host.agentOrchestrator,
   );
 
-  /// Whether native chats on this host may delegate tasks to other host agents
-  /// and start "Any agent" chats.
+  /// Whether native chats on this host may delegate tasks to other host
+  /// agents through the handoff MCP tools.
   final bool agentHandoff;
 
   /// Whether MonkeyMux on this host exposes workspace orchestrator MCP tools

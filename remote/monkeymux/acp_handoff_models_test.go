@@ -931,41 +931,7 @@ func TestHandoffTaskSendSwitchesOptionsAndKeepsSessionOnError(t *testing.T) {
 	}
 }
 
-func TestHandoffListAgentsCachedModelsAndLiveProbe(t *testing.T) {
-	t.Run("cached models from any-agent store", func(t *testing.T) {
-		dir := t.TempDir()
-		store, err := newAnyStore(dir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		store.updateModels(func(cache *anyModelCache) {
-			cache.Agents["codex"] = anyAgentModels{
-				Models: []anyModel{{ID: "gpt-5.4", Name: "GPT-5.4"}, {ID: "gpt-5.4-mini", Name: "GPT-5.4 Mini"}},
-				At:     time.Now().UTC(),
-			}
-			cache.Agents["stale"] = anyAgentModels{
-				Models: []anyModel{{ID: "old-model", Name: "Old"}},
-				At:     time.Now().UTC().Add(-(anyAgentModelsLife + time.Hour)),
-			}
-		})
-		if got := loadAnyAgentCachedModelsFromDir(dir, "stale", time.Now()); len(got) != 0 {
-			t.Fatalf("expected expired cache entry to be ignored, got %#v", got)
-		}
-
-		rig := newHandoffTestRig(t, handoffTestConfig)
-		rig.parent.handoffCachedModels = func(agentID string) []handoffModelOption {
-			return loadAnyAgentCachedModelsFromDir(dir, agentID, time.Now())
-		}
-		listed, isErr := rig.call("list_agents", `{}`)
-		if isErr || !strings.Contains(listed, "- codex: Codex (models: gpt-5.4, gpt-5.4-mini (GPT-5.4 Mini))") {
-			t.Fatalf("list_agents with cache = %q (err %v)", listed, isErr)
-		}
-		detail, isErr := rig.call("list_agents", `{"agent":"codex"}`)
-		if isErr || !strings.Contains(detail, "models (cached): gpt-5.4, gpt-5.4-mini (GPT-5.4 Mini)") {
-			t.Fatalf("list_agents single cached = %q (err %v)", detail, isErr)
-		}
-	})
-
+func TestHandoffListAgentsLiveProbe(t *testing.T) {
 	t.Run("probe discovers live options with safeCommand and autoApprove=false", func(t *testing.T) {
 		child := newHandoffTestAgent(t, "Should never be prompted.")
 		child.newSessionResult = `{"sessionId":"child-1","configOptions":[` +

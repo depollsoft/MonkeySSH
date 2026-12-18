@@ -1,7 +1,6 @@
 {
   "schemaVersion": 1,
   "description": "Shared cross-boundary agent identity and protocol contract consumed by Dart (lib/domain/models/agent_catalog.dart), Go (remote/monkeymux/agent_registry.go), and cross-platform push notification tests.",
-  "anyAgentProviderId": "builtin:any-agent",
   "steeringMinVersions": {
     "@agentclientprotocol/codex-acp": "2.4.0",
     "@agentclientprotocol/claude-agent-acp": "0.64.0"

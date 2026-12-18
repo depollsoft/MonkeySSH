@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'acp_active_model.dart';
 import 'acp_background_work.dart';
 import 'acp_elicitation.dart';
+import 'acp_handoff.dart';
 import 'acp_permission_policy.dart';
 import 'acp_protocol.dart';
 import 'acp_session_keys.dart';
@@ -444,6 +445,7 @@ final class AcpSessionState {
         const <AcpAwaitingElicitation>[],
     List<McpUiModelContext> mcpUiModelContexts = const <McpUiModelContext>[],
     this.transportState,
+    this.pendingHandoffContext,
     this.error,
     this.warning,
     this.timeline = const AcpTimeline.empty(),
@@ -656,6 +658,10 @@ final class AcpSessionState {
   /// Latest transport state, when connected through a MonkeyMux bridge.
   final MonkeyMuxAcpTransportState? transportState;
 
+  /// Context carried over from a previous agent chat, waiting to accompany the
+  /// first non-slash prompt sent to this session.
+  final AcpPendingHandoffContext? pendingHandoffContext;
+
   /// Latest fatal, safe error surfaced for this session, if any.
   final AcpSessionError? error;
 
@@ -797,6 +803,8 @@ final class AcpSessionState {
     List<AcpAwaitingElicitation>? awaitingElicitations,
     List<McpUiModelContext>? mcpUiModelContexts,
     MonkeyMuxAcpTransportState? transportState,
+    AcpPendingHandoffContext? pendingHandoffContext,
+    bool clearPendingHandoffContext = false,
     AcpSessionError? error,
     bool clearError = false,
     AcpSessionError? warning,
@@ -871,6 +879,9 @@ final class AcpSessionState {
     awaitingElicitations: awaitingElicitations ?? this.awaitingElicitations,
     mcpUiModelContexts: mcpUiModelContexts ?? this.mcpUiModelContexts,
     transportState: transportState ?? this.transportState,
+    pendingHandoffContext: clearPendingHandoffContext
+        ? null
+        : (pendingHandoffContext ?? this.pendingHandoffContext),
     error: clearError ? null : (error ?? this.error),
     warning: clearWarning ? null : (warning ?? this.warning),
     timeline: timeline ?? this.timeline,
@@ -927,6 +938,7 @@ final class AcpSessionState {
           steeringMessageId == other.steeringMessageId &&
           editingQueuedMessageId == other.editingQueuedMessageId &&
           transportState == other.transportState &&
+          pendingHandoffContext == other.pendingHandoffContext &&
           error == other.error &&
           warning == other.warning &&
           timeline == other.timeline &&
@@ -991,6 +1003,7 @@ final class AcpSessionState {
       editingQueuedMessageId,
       sessionUpdatedAt,
       activeModel,
+      pendingHandoffContext,
     ),
     usage,
     lastTurnUsage,

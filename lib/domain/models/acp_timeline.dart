@@ -943,8 +943,8 @@ final class AcpChildRuntime {
   /// Explicitly reported model name or identifier (for example `GPT-5.4`).
   final String? model;
 
-  /// Stamped parent-backend default model (for example in an any-agent chat),
-  /// used only when neither the child nor its launching tool reports a model.
+  /// Stamped parent-backend default model, used only when neither the child nor
+  /// its launching tool reports a model.
   final String? defaultModel;
 
   /// Announcing parent child session ID when this child is nested inside

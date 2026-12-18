@@ -1300,5 +1300,182 @@ void registerDomainServicesAcpHandoffServiceTests() {
       expect(handoffServer(secondWire), isNull);
       expect(configs(secondWire).last['enabled'], isFalse);
     });
+
+    group('pending handoff context delivery', () {
+      const sampleHandoff = AcpPendingHandoffContext(
+        sourceAgentLabel: 'Claude Code',
+        sourceModelLabel: 'Sonnet',
+        note:
+            '$kAcpHandoffContextHeaderPrefix'
+            'Claude Code · Sonnet. This note is from MonkeySSH, not the user. '
+            'Below is what happened in the previous chat, oldest first: what '
+            'was said, commands run, and files changed. Those changes are '
+            'already on disk in the working directory. It is context, not a '
+            'new request. Do not answer this note: answer the user\'s message '
+            'that follows it.]\n\n'
+            '#1 · User:\nCheck parser\n\n'
+            '$kAcpHandoffContextFooter',
+      );
+
+      Future<
+        ({
+          AcpSessionManager mgr,
+          FakeAcpBridgeConnector conn,
+          AcpSessionKey key,
+        })
+      >
+      startWithHandoff(
+        AcpPendingHandoffContext handoff, {
+        FutureOr<bool> Function(
+          FakeAcpTransport transport,
+          Object id,
+          String method,
+          Map<String, Object?> params,
+        )?
+        onRequest,
+      }) async {
+        final conn = FakeAcpBridgeConnector(
+          supportsAgentHandoff: true,
+          transportFactory: (_, _, _, {required takeOver}) =>
+              FakeAcpTransport(autoReplyPrompt: true, onRequest: onRequest),
+        );
+        final mgr = AcpSessionManager(
+          connector: conn,
+          recentSessions: AcpRecentSessionsService(SettingsService(database)),
+          isProUnlocked: () => true,
+          diagnostics: const NoopDiagnosticsLogger(),
+          detachedTurnPollInterval: const Duration(milliseconds: 10),
+        );
+        addTearDown(mgr.dispose);
+        final result = await mgr.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.codex,
+          cwd: '/repo',
+          pendingHandoffContext: handoff,
+        );
+        await _pump();
+        return (
+          mgr: mgr,
+          conn: conn,
+          key: (result as AcpSessionLaunchStarted).key,
+        );
+      }
+
+      List<List<Map<String, Object?>>> sentPromptBlocks(
+        FakeAcpTransport wire,
+      ) => [
+        for (final params in wire.paramsFor('session/prompt'))
+          (params['prompt']! as List).cast<Map<String, Object?>>(),
+      ];
+
+      test('prepends context on the first non-slash prompt and keeps it across '
+          'non-reset slash commands', () async {
+        final env = await startWithHandoff(sampleHandoff);
+        final wire = env.conn.transports[env.key.bridgeId]!;
+        expect(
+          env.mgr.state.byKeyValue(env.key.value)!.pendingHandoffContext,
+          sampleHandoff,
+        );
+
+        // Non-reset slash command goes through as-is and keeps context armed.
+        await env.mgr.prompt(env.key, const [AcpTextContent('/help')]);
+        expect(
+          env.mgr.state.byKeyValue(env.key.value)!.pendingHandoffContext,
+          sampleHandoff,
+        );
+
+        // First real prompt receives the handoff note ahead of user blocks.
+        await env.mgr.prompt(env.key, const [
+          AcpTextContent('Continue fixing it'),
+        ]);
+        expect(
+          env.mgr.state.byKeyValue(env.key.value)!.pendingHandoffContext,
+          isNull,
+        );
+
+        // Subsequent prompts do not re-send the handoff note.
+        await env.mgr.prompt(env.key, const [AcpTextContent('Run tests')]);
+
+        final prompts = sentPromptBlocks(wire);
+        expect(prompts, hasLength(3));
+        expect(prompts[0], [const AcpTextContent('/help').toJson()]);
+        expect(prompts[1], [
+          AcpTextContent(sampleHandoff.note).toJson(),
+          const AcpTextContent('Continue fixing it').toJson(),
+        ]);
+        expect(prompts[2], [const AcpTextContent('Run tests').toJson()]);
+      });
+
+      test(
+        'clears pending context on /clear and via explicit dismiss',
+        () async {
+          final env1 = await startWithHandoff(sampleHandoff);
+          final wire1 = env1.conn.transports[env1.key.bridgeId]!;
+          await env1.mgr.prompt(env1.key, const [AcpTextContent('/clear')]);
+          expect(
+            env1.mgr.state.byKeyValue(env1.key.value)!.pendingHandoffContext,
+            isNull,
+          );
+          await env1.mgr.prompt(env1.key, const [
+            AcpTextContent('Fresh start'),
+          ]);
+          expect(sentPromptBlocks(wire1), [
+            [const AcpTextContent('/clear').toJson()],
+            [const AcpTextContent('Fresh start').toJson()],
+          ]);
+
+          final env2 = await startWithHandoff(sampleHandoff);
+          final wire2 = env2.conn.transports[env2.key.bridgeId]!;
+          env2.mgr.clearPendingHandoffContext(env2.key);
+          expect(
+            env2.mgr.state.byKeyValue(env2.key.value)!.pendingHandoffContext,
+            isNull,
+          );
+          await env2.mgr.prompt(env2.key, const [
+            AcpTextContent('Without context'),
+          ]);
+          expect(sentPromptBlocks(wire2), [
+            [const AcpTextContent('Without context').toJson()],
+          ]);
+        },
+      );
+
+      test('restores pending context when the first prompt fails before any '
+          'agent output arrives', () async {
+        var failFirstPrompt = true;
+        final env = await startWithHandoff(
+          sampleHandoff,
+          onRequest: (transport, id, method, params) {
+            if (method == 'session/prompt' && failFirstPrompt) {
+              failFirstPrompt = false;
+              transport.replyError(id, -32000, 'Temporary failure');
+              return true;
+            }
+            return false;
+          },
+        );
+        final wire = env.conn.transports[env.key.bridgeId]!;
+
+        await expectLater(
+          env.mgr.prompt(env.key, const [AcpTextContent('Try first')]),
+          throwsA(anything),
+        );
+        expect(
+          env.mgr.state.byKeyValue(env.key.value)!.pendingHandoffContext,
+          sampleHandoff,
+        );
+
+        // Retry still carries the handoff context.
+        await env.mgr.prompt(env.key, const [AcpTextContent('Try again')]);
+        expect(
+          env.mgr.state.byKeyValue(env.key.value)!.pendingHandoffContext,
+          isNull,
+        );
+        expect(sentPromptBlocks(wire).last, [
+          AcpTextContent(sampleHandoff.note).toJson(),
+          const AcpTextContent('Try again').toJson(),
+        ]);
+      });
+    });
   });
 }

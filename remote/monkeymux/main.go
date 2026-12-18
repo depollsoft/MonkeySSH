@@ -1657,8 +1657,6 @@ func main() {
 		setOrchestratorMcpCommand(os.Args[2:])
 	case handoffSubcommand:
 		handoffMcpCommand(os.Args[2:])
-	case anyAgentSubcommand:
-		anyAgentCommand(os.Args[2:])
 	case "pi-agent":
 		piAgentCommand(os.Args[2:])
 	case "agent-launch":
@@ -10564,7 +10562,6 @@ func offerAgentHandoff(bridge *acpBridge) {
 				child.hostAutoApprove = autoApprove
 			})
 	}
-	bridge.handoffCachedModels = loadAnyAgentCachedModels
 }
 
 func (c *controlClient) startAcpBridgeAsync(s *muxServer, request controlMessage) {

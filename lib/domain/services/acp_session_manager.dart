@@ -35,11 +35,9 @@ import '../models/acp_tool_subject.dart';
 import '../models/acp_updates.dart';
 import '../models/acp_usage_limit.dart';
 import '../models/acp_writer_lease.dart';
-import '../models/agent_catalog.dart';
 import '../models/agent_outdated_restart.dart';
 import '../models/mcp_ui.dart';
 import '../models/monkeymux_acp_bridge.dart';
-import '../models/terminal_chat_bridge.dart';
 import 'acp_auth_browser_service.dart';
 import 'acp_auth_status_tracker.dart';
 import 'acp_background_work_tracker.dart';
@@ -465,6 +463,7 @@ class AcpSessionManager {
     AcpPermissionPolicy? permissionPolicy,
     List<AcpSessionKey> replace = const <AcpSessionKey>[],
     AcpSessionWorkspaceOptions? workspace,
+    AcpPendingHandoffContext? pendingHandoffContext,
     ValueChanged<AcpSessionKey>? onSessionPublished,
     bool Function()? stillWanted,
   }) => _launchProviderSession(
@@ -483,6 +482,7 @@ class AcpSessionManager {
             : AcpPermissionPolicy.ask),
     replace: replace,
     workspace: workspace,
+    pendingHandoffContext: pendingHandoffContext,
     onSessionPublished: onSessionPublished,
   );
 
@@ -534,9 +534,6 @@ class AcpSessionManager {
   /// Promotes a live MonkeyMux terminal window [windowId] into an in-place
   /// native ACP chat session, enforcing [MonetizationFeature.concurrentAcpSessions]
   /// before stopping the terminal agent.
-  ///
-  /// When [providerId] is [kAcpAnyAgentProviderId], the verified CLI session is
-  /// adopted via `AGENT_ID~SESSION_ID`.
   Future<AcpSessionLaunchResult> promoteTerminalWindowToSession({
     required int hostId,
     required String windowId,
@@ -722,31 +719,19 @@ class AcpSessionManager {
       }
 
       var targetSessionId = promoted.agentSessionId;
-      if (launch.providerId == kAcpAnyAgentProviderId) {
-        final handoffTool = agentLaunchToolForWireOrHandoffId(
-          promoted.agentTool,
-        );
-        final handoffId =
-            handoffTool?.descriptor.identity.handoffId ?? promoted.agentTool;
-        targetSessionId = acpAnyAgentAdoptedSessionId(
-          agentId: handoffId,
-          sessionId: promoted.agentSessionId,
-        );
-      } else {
-        final resumeResolver = acpBuiltinProviderForId(launch.providerId)
-            ?.resolveLegacyResumeSessionId;
-        if (resumeResolver != null) {
-          targetSessionId =
-              await _resolveLegacyResumeSessionId(
-                hostId,
-                targetSessionId,
-                resumeResolver,
-              ).timeout(
-                const AcpClientCapabilityLimits().fileTimeout,
-                onTimeout: () => targetSessionId,
-              ) ??
-              targetSessionId;
-        }
+      final resumeResolver = acpBuiltinProviderForId(launch.providerId)
+          ?.resolveLegacyResumeSessionId;
+      if (resumeResolver != null) {
+        targetSessionId =
+            await _resolveLegacyResumeSessionId(
+              hostId,
+              targetSessionId,
+              resumeResolver,
+            ).timeout(
+              const AcpClientCapabilityLimits().fileTimeout,
+              onTimeout: () => targetSessionId,
+            ) ??
+            targetSessionId;
       }
 
       return await _attachAndOpen(
@@ -789,6 +774,7 @@ class AcpSessionManager {
     String? providerLabelOverride,
     String? existingSessionId,
     AcpSessionWorkspaceOptions? workspace,
+    AcpPendingHandoffContext? pendingHandoffContext,
     bool unarchiveFirst = false,
     bool fallbackToFreshSessionOnMissing = false,
     bool hadConfirmedHistory = false,
@@ -843,6 +829,7 @@ class AcpSessionManager {
       unarchiveFirst: unarchiveFirst,
       fallbackToFreshSessionOnMissing: fallbackToFreshSessionOnMissing,
       hadConfirmedHistory: hadConfirmedHistory,
+      pendingHandoffContext: pendingHandoffContext,
       onSessionPublished: onSessionPublished,
     );
   }
@@ -864,6 +851,7 @@ class AcpSessionManager {
     bool unarchiveFirst = false,
     bool fallbackToFreshSessionOnMissing = false,
     bool hadConfirmedHistory = false,
+    AcpPendingHandoffContext? pendingHandoffContext,
   }) async {
     try {
       await _stopSessions(replace, cancelled: cancelled);
@@ -900,6 +888,7 @@ class AcpSessionManager {
                 fallbackToFreshSessionOnMissing:
                     fallbackToFreshSessionOnMissing,
                 hadConfirmedHistory: hadConfirmedHistory,
+                pendingHandoffContext: pendingHandoffContext,
                 onSessionPublished: onSessionPublished,
               ),
             ),
@@ -925,6 +914,7 @@ class AcpSessionManager {
             unarchiveFirst: unarchiveFirst,
             fallbackToFreshSessionOnMissing: fallbackToFreshSessionOnMissing,
             hadConfirmedHistory: hadConfirmedHistory,
+            pendingHandoffContext: pendingHandoffContext,
             onSessionPublished: onSessionPublished,
             reservation: _reserveSlot(),
           ),
@@ -1794,6 +1784,12 @@ class AcpSessionManager {
     _reportAttachmentTelemetry(content);
     final controller = _requireController(key);
     return controller.prompt(content, onQueued: onQueued);
+  }
+
+  /// Discards any pending handoff context waiting to accompany the next prompt
+  /// on [key].
+  void clearPendingHandoffContext(AcpSessionKey key) {
+    _controllerFor(key)?.clearPendingHandoffContext();
   }
 
   /// Reports coarse, allowlisted attachment counts for one prompt turn.
@@ -4281,6 +4277,7 @@ class AcpSessionManager {
     bool fallbackToFreshSessionOnMissing = false,
     bool hadConfirmedHistory = false,
     bool publishProvisional = false,
+    AcpPendingHandoffContext? pendingHandoffContext,
   }) async {
     try {
       return await _startBridgeAndOpen(
@@ -4299,6 +4296,7 @@ class AcpSessionManager {
         fallbackToFreshSessionOnMissing: fallbackToFreshSessionOnMissing,
         hadConfirmedHistory: hadConfirmedHistory,
         publishProvisional: publishProvisional,
+        pendingHandoffContext: pendingHandoffContext,
       );
     } finally {
       reservation?.release();
@@ -4321,6 +4319,7 @@ class AcpSessionManager {
     bool fallbackToFreshSessionOnMissing = false,
     bool hadConfirmedHistory = false,
     bool publishProvisional = false,
+    AcpPendingHandoffContext? pendingHandoffContext,
   }) async {
     final startedAt = _clock();
     final resumeResolver = acpBuiltinProviderForId(launch.providerId)
@@ -4419,6 +4418,7 @@ class AcpSessionManager {
           sessionId != null && fallbackToFreshSessionOnMissing,
       hadConfirmedHistory: sessionId != null && hadConfirmedHistory,
       publishProvisional: publishProvisional,
+      pendingHandoffContext: pendingHandoffContext,
     );
   }
 
@@ -4493,6 +4493,7 @@ class AcpSessionManager {
     bool fallbackToFreshSessionOnMissing = false,
     bool hadConfirmedHistory = false,
     bool publishProvisional = false,
+    AcpPendingHandoffContext? pendingHandoffContext,
   }) async {
     final bridgeKey = AcpBridgeKey(
       host: AcpHostKey(hostId),
@@ -4548,6 +4549,7 @@ class AcpSessionManager {
       hadConfirmedHistory: inheritedConfirmedHistory,
       detachedTurnPollInterval: _detachedTurnPollInterval,
       openedByUser: selectOnSuccess && cancelled == null,
+      initialPendingHandoffContext: pendingHandoffContext,
     ).._acquireLease(attachment);
     // Only a transport this open made is its own to pace; a shared one
     // carries other sessions.
@@ -5421,13 +5423,6 @@ class AcpSessionManager {
     String providerId, {
     AcpLaunchCommand? launchCommandOverride,
   }) async {
-    if (providerId == kAcpAnyAgentProviderId) {
-      return _ResolvedLaunch(
-        providerId: providerId,
-        label: kAcpAnyAgentLabel,
-        argv: acpAnyAgentLaunchCommand.argv,
-      );
-    }
     final builtin = acpBuiltinProviderForId(providerId);
     if (builtin != null) {
       if (launchCommandOverride != null &&
@@ -7459,6 +7454,7 @@ class _SessionController {
     bool fallbackToFreshSessionOnMissing = false,
     bool hadConfirmedHistory = false,
     this.openedByUser = true,
+    AcpPendingHandoffContext? initialPendingHandoffContext,
   }) : _manager = manager,
        _providerLabel = providerLabel,
        _launchArgv = List<String>.unmodifiable(launchArgv),
@@ -7471,7 +7467,8 @@ class _SessionController {
        _unarchiveBeforeEstablish = unarchiveBeforeEstablish,
        _fallbackToFreshSessionOnMissing = fallbackToFreshSessionOnMissing,
        _hadConfirmedHistory = hadConfirmedHistory,
-       _detachedTurnPollInterval = detachedTurnPollInterval;
+       _detachedTurnPollInterval = detachedTurnPollInterval,
+       _initialPendingHandoffContext = initialPendingHandoffContext;
 
   final AcpSessionManager _manager;
 
@@ -7526,6 +7523,7 @@ class _SessionController {
   bool _unarchiveBeforeEstablish;
   bool _fallbackToFreshSessionOnMissing;
   final bool _hadConfirmedHistory;
+  final AcpPendingHandoffContext? _initialPendingHandoffContext;
   var _startedEmptyWithoutHistory = false;
   var _loadedHistoryCleanly = false;
   var _hadPromptSubmission = false;
@@ -8931,6 +8929,7 @@ class _SessionController {
       cwd: _cwd,
       status: AcpConnectionStatus.connecting,
       permissionPolicy: _permissionPolicy,
+      pendingHandoffContext: _initialPendingHandoffContext,
       createdAt: now,
       lastActivityAt: now,
     );
@@ -12380,6 +12379,11 @@ class _SessionController {
     _manager._telemetry.permissionOutcome(outcome: 'write_rejected');
   }
 
+  void clearPendingHandoffContext() {
+    if (_disposed || _state.pendingHandoffContext == null) return;
+    _update((s) => s.copyWith(clearPendingHandoffContext: true));
+  }
+
   Future<AcpPromptResult> prompt(
     List<AcpContentBlock> content, {
     void Function(String localMessageId)? onQueued,
@@ -13858,10 +13862,27 @@ class _SessionController {
         _queuedPromptBytes -= queued.encodedBytes;
         _applyReceivedSessionUpdates();
         final turnModelChange = _beginTurnModel(recordChange: true);
+        final pendingHandoff = _state.pendingHandoffContext;
+        final slashCommand = pendingHandoff == null
+            ? null
+            : acpLeadingSlashCommand(queued.content);
+        final clearsHandoff =
+            pendingHandoff != null &&
+            slashCommand != null &&
+            kAcpHandoffFreshSlashCommands.contains(slashCommand);
+        final appliedHandoff = pendingHandoff != null && slashCommand == null
+            ? pendingHandoff
+            : null;
+        final dispatchContent = appliedHandoff == null
+            ? queued.content
+            : List<AcpContentBlock>.unmodifiable(<AcpContentBlock>[
+                AcpTextContent(appliedHandoff.note),
+                ...queued.content,
+              ]);
         final dispatchedTimeline = _timelineBuilder
             .markLocalUserPromptDispatched(
               queued.localMessageId,
-              queued.content,
+              dispatchContent,
             );
         final outputAtDispatch = _rootOutputRevision;
         final wasForegroundActiveAtDispatch =
@@ -13879,6 +13900,7 @@ class _SessionController {
             promptStatus: AcpPromptStatus.streaming,
             activeTurnToken: turnToken,
             clearLastStopReason: true,
+            clearPendingHandoffContext: appliedHandoff != null || clearsHandoff,
             clearError: true,
             lastActivityAt: _clock(),
             timeline: dispatchedTimeline,
@@ -13915,7 +13937,7 @@ class _SessionController {
         try {
           final ackOrResult = await promptAttachment.client.prompt(
             sessionId: _key.acpSessionId,
-            content: queued.content,
+            content: dispatchContent,
             idempotencyKey: promptAttachment.client.isV2
                 ? queued.idempotencyKey
                 : null,
@@ -14033,6 +14055,15 @@ class _SessionController {
           _writingOwnPrompt = false;
           if (identical(_pendingV2Turn, v2Turn)) {
             _pendingV2Turn = null;
+          }
+          final restoreHandoff =
+              appliedHandoff ??
+              (clearsHandoff && !sent ? pendingHandoff : null);
+          if (restoreHandoff != null &&
+              (!sent || _rootOutputRevision == outputAtDispatch) &&
+              !_disposed &&
+              _state.pendingHandoffContext == null) {
+            _update((s) => s.copyWith(pendingHandoffContext: restoreHandoff));
           }
           _handlePromptError(
             queued,
