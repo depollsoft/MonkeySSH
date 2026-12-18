@@ -381,6 +381,7 @@ jobs:
     outputs:
       android-source-sha: ${{ inputs.android-reuse-source-sha || steps.source-sha.outputs.value }}
       ios-source-sha: ${{ inputs.ios-reuse-source-sha || steps.source-sha.outputs.value }}
+      macos-source-sha: ${{ steps.source-sha.outputs.value }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -1429,11 +1430,11 @@ jobs:
       FLUTTY_DIAGNOSTICS_ENABLED: ${{ inputs.enable-diagnostics || inputs.pr-number != '' }}
       FLUTTY_FIREBASE_ENABLED: 'false'
       FLUTTY_SOURCE_BRANCH: ${{ inputs.source-branch }}
-      SOURCE_SHA: ${{ needs.monkeymux-assets.outputs.ios-source-sha || inputs.source-ref || github.sha }}
+      SOURCE_SHA: ${{ needs.monkeymux-assets.outputs.macos-source-sha || inputs.source-ref || github.sha }}
     outputs:
       deployment-id: ${{ steps.start-macos-deployment.outputs.deployment-id }}
       store-uploaded: ${{ inputs.run-macos-deploy && (inputs.deploy-macos-to == 'testflight' || inputs.deploy-macos-to == 'appstore') && steps.macos-deploy.outcome == 'success' }}
-      source-sha: ${{ needs.monkeymux-assets.outputs.ios-source-sha || inputs.source-ref || github.sha }}
+      source-sha: ${{ needs.monkeymux-assets.outputs.macos-source-sha || inputs.source-ref || github.sha }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
