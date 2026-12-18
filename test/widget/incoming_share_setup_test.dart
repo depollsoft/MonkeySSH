@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
+import 'package:monkeyssh/app/auth_lifecycle_controller.dart';
 import 'package:monkeyssh/app/host_key_prompt.dart';
 import 'package:monkeyssh/app/incoming_share_bridge.dart';
 import 'package:monkeyssh/app/router.dart';
@@ -125,7 +126,7 @@ class _Flow {
   late final FakeAcpSessionManager manager;
   final bool withHost;
   final auth = _Auth();
-  final items = <Map<String, Object>>[];
+  final items = <FutureOr<Map<String, Object>>>[];
   int pulls = 0;
   late final _Hosts hosts;
   late final GoRouter router;
@@ -219,6 +220,7 @@ class _Flow {
       ProviderScope(
         overrides: [
           authStateProvider.overrideWith(() => auth),
+          dateTimeNowProvider.overrideWithValue(tester.binding.clock.now),
           if (reconnectOver != null)
             sshServiceProvider.overrideWithValue(reconnectOver),
           if (connection != null)
@@ -414,6 +416,32 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );
+
+  testWidgets('a delayed native reply cannot restart the share lifetime', (
+    tester,
+  ) async {
+    final delayed = Completer<Map<String, Object>>();
+    final next = Completer<Map<String, Object>>();
+    final flow = _Flow()..items.addAll([delayed.future, next.future]);
+    await flow.pump(tester);
+    expect(flow.pulls, 1);
+    await tester.pump(const Duration(seconds: 11));
+    delayed.complete({'text': 'expired share', 'remainingMs': 10000});
+    await _transition(tester);
+    expect(find.byType(IncomingSharePicker), findsNothing);
+    expect(flow.pulls, 2);
+
+    // The next reply still has time to be reviewed, but the time in transit
+    // must also count toward its expiry.
+    await tester.pump(const Duration(seconds: 6));
+    next.complete({'text': 'fresh share', 'remainingMs': 10000});
+    await _transition(tester);
+    expect(find.text('fresh share'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 4));
+    await _transition(tester);
+    expect(find.byType(IncomingSharePicker), findsNothing);
+    expect(flow.manager.sentPrompts, isEmpty);
+  });
 
   testWidgets(
     'no-host link hides private URL components and expires during setup',

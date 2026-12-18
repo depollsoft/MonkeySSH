@@ -209,6 +209,8 @@ class _IncomingShareBridgeState extends ConsumerState<IncomingShareBridge> {
     _requested = false;
     try {
       if (_item == null) {
+        final now = ref.read(dateTimeNowProvider);
+        final requestedAt = now();
         final payload = await _channel.invokeMapMethod<Object?, Object?>(
           'take',
         );
@@ -220,10 +222,20 @@ class _IncomingShareBridgeState extends ConsumerState<IncomingShareBridge> {
             remaining > limit.inMilliseconds) {
           throw const FormatException('Invalid share lifetime');
         }
+        // Native reports a duration. Anchor it conservatively at the request
+        // so suspension before Dart handles the reply cannot extend it.
+        final receivedAt = now();
+        final start = requestedAt.isBefore(receivedAt)
+            ? requestedAt
+            : receivedAt;
+        final deadline = start.add(Duration(milliseconds: remaining));
+        if (!receivedAt.isBefore(deadline)) {
+          _requested = true;
+          return;
+        }
         _item = IncomingShare.decode(payload);
-        final lifetime = Duration(milliseconds: remaining);
-        _deadline = ref.read(dateTimeNowProvider)().add(lifetime);
-        _expiry = Timer(lifetime, _clear);
+        _deadline = deadline;
+        _expiry = Timer(deadline.difference(receivedAt), _clear);
       }
       if (!_allowed) return;
       final navigator = appNavigatorKey.currentState;
