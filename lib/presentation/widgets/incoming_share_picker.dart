@@ -364,134 +364,137 @@ class _IncomingSharePickerState extends ConsumerState<IncomingSharePicker> {
     final upload = widget.item.attachment != null;
     return FutureBuilder<List<AcpRecentSessionRef>>(
       future: _recents ??= manager.loadRecentSessions(),
-      builder: (context, snapshot) {
-        final entries =
-            buildAcpSwitcherEntries(
-              sessions: state.sessions,
-              recents: snapshot.data ?? const [],
-            ).where((entry) {
-              final key = entry.session?.key ?? entry.recent!.key;
-              return key.acpSessionId.isNotEmpty &&
-                  byId.containsKey(key.hostId);
-            }).toList();
-        // Prefer the user's current conversation, then live and recent
-        // chats. Keep the switcher's order within each group.
-        final ordered = [
-          for (final entry in entries)
-            if (entry.keyValue == state.selectedKey) entry,
-          for (final live in [true, false])
+      builder: (context, snapshot) => Consumer(
+        builder: (context, ref, _) {
+          final entries =
+              buildAcpSwitcherEntries(
+                sessions: state.sessions,
+                recents: visibleAcpRecents(ref, snapshot.data ?? const []),
+              ).where((entry) {
+                final key = entry.session?.key ?? entry.recent!.key;
+                return key.acpSessionId.isNotEmpty &&
+                    byId.containsKey(key.hostId);
+              }).toList();
+          // Prefer the user's current conversation, then live and recent
+          // chats. Keep the switcher's order within each group.
+          final ordered = [
             for (final entry in entries)
-              if (entry.keyValue != state.selectedKey &&
-                  (entry.session?.isLive ?? false) == live)
-                entry,
-        ];
-        Host hostFor(AcpSwitcherEntry entry) =>
-            byId[entry.session?.key.hostId ?? entry.recent!.hostId]!;
-        final hostLabels = <String, int>{};
-        for (final host in hosts) {
-          hostLabels.update(
-            host.label,
-            (count) => count + 1,
-            ifAbsent: () => 1,
-          );
-        }
-        // Compare the identity the user can actually see. Two saved hosts
-        // may have the same name, and two provider IDs the same label.
-        Object minuteKey(AcpSwitcherEntry entry) {
-          final host = hostFor(entry);
-          final local =
-              (entry.session?.lastActivityAt ?? entry.recent!.lastActivityAt)
-                  .toLocal();
-          return (
-            entry.title,
-            host.label,
-            host.username,
-            host.hostname,
-            host.port,
-            _providerLabel(entry),
-            acpCwdSummary(entry.session?.cwd ?? entry.recent?.cwd),
-            local.year,
-            local.month,
-            local.day,
-            local.hour,
-            local.minute,
-          );
-        }
-
-        final minutes = <Object, int>{};
-        final names = <String, int>{};
-        for (final entry in ordered) {
-          minutes.update(
-            minuteKey(entry),
-            (count) => count + 1,
-            ifAbsent: () => 1,
-          );
-          names.update(entry.title, (count) => count + 1, ifAbsent: () => 1);
-        }
-        final newLabel = hosts.length == 1
-            ? 'New session on ${hosts.single.label}'
-            : 'New session';
-        void start() {
-          if (hosts.length == 1) {
-            unawaited(_start(hosts.single));
-          } else {
-            setState(() {
-              _error = null;
-              _choice = _HostChoice.agent;
-            });
+              if (entry.keyValue == state.selectedKey) entry,
+            for (final live in [true, false])
+              for (final entry in entries)
+                if (entry.keyValue != state.selectedKey &&
+                    (entry.session?.isLive ?? false) == live)
+                  entry,
+          ];
+          Host hostFor(AcpSwitcherEntry entry) =>
+              byId[entry.session?.key.hostId ?? entry.recent!.hostId]!;
+          final hostLabels = <String, int>{};
+          for (final host in hosts) {
+            hostLabels.update(
+              host.label,
+              (count) => count + 1,
+              ifAbsent: () => 1,
+            );
           }
-        }
+          // Compare the identity the user can actually see. Two saved hosts
+          // may have the same name, and two provider IDs the same label.
+          Object minuteKey(AcpSwitcherEntry entry) {
+            final host = hostFor(entry);
+            final local =
+                (entry.session?.lastActivityAt ?? entry.recent!.lastActivityAt)
+                    .toLocal();
+            return (
+              entry.title,
+              host.label,
+              host.username,
+              host.hostname,
+              host.port,
+              _providerLabel(entry),
+              acpCwdSummary(entry.session?.cwd ?? entry.recent?.cwd),
+              local.year,
+              local.month,
+              local.day,
+              local.hour,
+              local.minute,
+            );
+          }
 
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            const SettingsSectionHeader(title: 'agent drafts', topPadding: 0),
-            if (snapshot.hasError) const Text('Couldn’t load recent sessions.'),
-            if (_error case final message?) Text(message),
-            if (ordered.isEmpty) ...[
-              const Text('Review the draft before you tap Send.'),
-              const SizedBox(height: FluttyTheme.spacingMd),
-              FilledButton.icon(
-                onPressed: start,
-                icon: const Icon(Icons.add),
-                label: Text(newLabel),
-              ),
-            ] else ...[
-              SettingsGroupCard(
-                dividerIndent: 56,
-                children: [
-                  for (final entry in ordered)
-                    _chatRow(
-                      entry,
-                      hostFor(entry),
-                      current: entry.keyValue == state.selectedKey,
-                      duplicateTitle: names[entry.title]! > 1,
-                      sameMinute: minutes[minuteKey(entry)]! > 1,
-                      showEndpoint: hostLabels[hostFor(entry).label]! > 1,
-                    ),
-                ],
-              ),
-              const SizedBox(height: FluttyTheme.spacingMd),
-              OutlinedButton.icon(
-                onPressed: start,
-                icon: const Icon(Icons.add),
-                label: Text(newLabel),
+          final minutes = <Object, int>{};
+          final names = <String, int>{};
+          for (final entry in ordered) {
+            minutes.update(
+              minuteKey(entry),
+              (count) => count + 1,
+              ifAbsent: () => 1,
+            );
+            names.update(entry.title, (count) => count + 1, ifAbsent: () => 1);
+          }
+          final newLabel = hosts.length == 1
+              ? 'New session on ${hosts.single.label}'
+              : 'New session';
+          void start() {
+            if (hosts.length == 1) {
+              unawaited(_start(hosts.single));
+            } else {
+              setState(() {
+                _error = null;
+                _choice = _HostChoice.agent;
+              });
+            }
+          }
+
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const SettingsSectionHeader(title: 'agent drafts', topPadding: 0),
+              if (snapshot.hasError)
+                const Text('Couldn’t load recent sessions.'),
+              if (_error case final message?) Text(message),
+              if (ordered.isEmpty) ...[
+                const Text('Review the draft before you tap Send.'),
+                const SizedBox(height: FluttyTheme.spacingMd),
+                FilledButton.icon(
+                  onPressed: start,
+                  icon: const Icon(Icons.add),
+                  label: Text(newLabel),
+                ),
+              ] else ...[
+                SettingsGroupCard(
+                  dividerIndent: 56,
+                  children: [
+                    for (final entry in ordered)
+                      _chatRow(
+                        entry,
+                        hostFor(entry),
+                        current: entry.keyValue == state.selectedKey,
+                        duplicateTitle: names[entry.title]! > 1,
+                        sameMinute: minutes[minuteKey(entry)]! > 1,
+                        showEndpoint: hostLabels[hostFor(entry).label]! > 1,
+                      ),
+                  ],
+                ),
+                const SizedBox(height: FluttyTheme.spacingMd),
+                OutlinedButton.icon(
+                  onPressed: start,
+                  icon: const Icon(Icons.add),
+                  label: Text(newLabel),
+                ),
+              ],
+              const SizedBox(height: FluttyTheme.spacingXs),
+              TextButton.icon(
+                onPressed: () => setState(() {
+                  _error = null;
+                  _choice = upload ? _HostChoice.upload : _HostChoice.terminal;
+                }),
+                icon: Icon(upload ? Icons.folder_outlined : Icons.terminal),
+                label: Text(
+                  upload ? 'Upload file with SFTP…' : 'Review in terminal…',
+                ),
               ),
             ],
-            const SizedBox(height: FluttyTheme.spacingXs),
-            TextButton.icon(
-              onPressed: () => setState(() {
-                _error = null;
-                _choice = upload ? _HostChoice.upload : _HostChoice.terminal;
-              }),
-              icon: Icon(upload ? Icons.folder_outlined : Icons.terminal),
-              label: Text(
-                upload ? 'Upload file with SFTP…' : 'Review in terminal…',
-              ),
-            ),
-          ],
-        );
-      },
+          );
+        },
+      ),
     );
   }
 

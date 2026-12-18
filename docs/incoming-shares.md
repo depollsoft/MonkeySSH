@@ -9,8 +9,13 @@ After unlocking, review the item and its expiry time. If you have no saved
 SSH host, tap **Add Host**. Saving a host or cancelling the editor returns you
 to the same item. **Discard** removes it. Demo hosts are excluded.
 
-Choose an active or recent agent, or start a new session. Host preset
-prompts are skipped when starting a session from a share. A terminal opened
+Choose an active or recent agent, or start a new session. Hiding an agent on
+a host removes its recent suggestions there. Tracked chats remain accessible.
+Locking the app or reaching expiry dismisses prompts for an automatic chat
+reconnect. An existing SSH connection stays open and you can still reconnect
+manually.
+
+Host preset prompts are skipped when starting a session from a share. A terminal opened
 for sharing skips host startup commands and holds automatic port forwarding.
 The picker keeps videos and files that exceed the combined draft budget
 available for **Upload file with SFTP**. Choose the host and folder yourself.
@@ -65,11 +70,16 @@ Enable App Groups on each Runner and Share ID, assigning only its own group.
 | Private | `xyz.depollsoft.monkeyssh.private` | `xyz.depollsoft.monkeyssh.private.Share` | `group.xyz.depollsoft.monkeyssh.private.share` |
 | Production | `xyz.depollsoft.monkeyssh` | `xyz.depollsoft.monkeyssh.Share` | `group.xyz.depollsoft.monkeyssh.share` |
 
-After assigning the groups, run **Regenerate iOS Provisioning Profiles** for
-both schemes with `appstore` for TestFlight and releases, then `adhoc` for
-Firebase previews. The workflow can register a missing ID, but the group
-assignments must be in place before the final profile refresh. Preview builds
-use readonly match. Check that Runner and Share have the matching group in
+After assigning the groups, run **Regenerate iOS Provisioning Profiles** from a
+trusted revision whose iOS Fastfile includes `ShareExtension`. Select both
+schemes and run once with `appstore` for TestFlight and releases, then with
+`adhoc` for Firebase previews. The workflow can register a missing ID, but the
+group assignments must be in place before the final profile refresh.
+
+PR Preview iOS builds an unsigned IPA. Firebase Distribution then re-signs
+it using readonly match and the Fastfile from the default branch. That
+Fastfile must recognize the Share extension or it will reject the IPA even
+with valid profiles. Check that Runner and Share have the matching group in
 the signed app and that the Share extension has no push keychain entitlement.
 
 No credential migration is needed. Runner's bundle-specific keychain group

@@ -5,6 +5,7 @@ import '../../domain/models/acp_session_keys.dart';
 import '../../domain/services/ssh_service.dart';
 import '../models/incoming_share.dart';
 import 'acp_floating_surface.dart';
+import 'acp_launch_routes.dart';
 
 /// Starts only the connection needed to reach the selected destination.
 typedef ShareConnect = Future<SshConnectionResult> Function({
@@ -28,6 +29,7 @@ class IncomingShareScope extends InheritedWidget {
     this.shareId,
     this.onVisible,
     this.onReconnect,
+    this.reconnect,
     this.onAgentExit,
     this.upload,
     super.key,
@@ -60,6 +62,9 @@ class IncomingShareScope extends InheritedWidget {
 
   /// Binds the handoff to the page even when a window swap removes this bar.
   final ValueChanged<ModalRoute<Object?>>? onVisible;
+
+  /// Revocable prompts for an initial chat reconnect.
+  final ShareReconnect? reconnect;
 
   /// Follows the selected chat when its reconnect creates a new bridge.
   final void Function(AcpSessionKey from, AcpSessionKey to)? onReconnect;

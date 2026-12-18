@@ -169,6 +169,7 @@ Future<bool> showAcpSignInTerminal(
   BuildContext context, {
   required AcpTerminalAuthLaunch launch,
   required AcpSignInProcessStarter start,
+  ShareRouteRegistration? registerShareRoute,
   String? browserNonce,
   AcpSignInBrowserSessionFactory? createBrowserSession,
   TerminalThemeData? terminalTheme,
@@ -198,7 +199,8 @@ Future<bool> showAcpSignInTerminal(
       onLoadSnippets: onLoadSnippets,
     ),
   );
-  if (AcpLaunchScope.maybeOf(context)?.call(route) == false) return false;
+  final register = registerShareRoute ?? AcpLaunchScope.maybeOf(context);
+  if (register?.call(route) == false) return false;
   return await Navigator.of(context).push(route) ?? false;
 }
 

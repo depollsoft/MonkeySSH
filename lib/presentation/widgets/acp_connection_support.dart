@@ -40,6 +40,7 @@ Future<SshConnectionResult> ensureAcpHostConnection(
   WidgetRef ref,
   int hostId, {
   Host? knownHost,
+  ShareRouteRegistration? registerShareRoute,
 }) async {
   final active = ref.read(sshServiceProvider).getSessionsForHost(hostId);
   if (active.isNotEmpty) {
@@ -64,7 +65,13 @@ Future<SshConnectionResult> ensureAcpHostConnection(
       error: 'The connection was canceled.',
     );
   }
-  return connectToHostWithProgressDialog(context, ref, host, forceNew: false);
+  return connectToHostWithProgressDialog(
+    context,
+    ref,
+    host,
+    forceNew: false,
+    registerShareRoute: registerShareRoute,
+  );
 }
 
 /// Returns the terminal recovery command for [providerId], if the provider is
@@ -1004,13 +1011,15 @@ Future<AcpLaunchProfile?> showAcpLaunchProfilePicker({
 /// by persistent ACP sessions.
 Future<bool> confirmAcpMonkeyMuxInstall(
   BuildContext context,
-  MonkeyMuxInstallRequest request,
-) async {
+  MonkeyMuxInstallRequest request, {
+  ShareRouteRegistration? registerShareRoute,
+}) async {
   if (!context.mounted) {
     return false;
   }
   final confirmed = await showAcpLaunchDialog<bool>(
     context: context,
+    registerShareRoute: registerShareRoute,
     builder: (context) => AlertDialog(
       title: const Text('Install or update MonkeyMux?'),
       content: Text(
@@ -1057,6 +1066,7 @@ Future<AcpSessionLaunchResult?> runAcpLaunchWithConcurrencyResolution(
   launch,
   bool Function(AcpConcurrencyRequiresChoice decision)? allowStopAndContinue,
   bool Function()? isCurrent,
+  ShareRouteRegistration? registerShareRoute,
   Future<void>? cancellation,
 }) async {
   final result = await launch(const <AcpSessionKey>[]);
@@ -1068,7 +1078,9 @@ Future<AcpSessionLaunchResult?> runAcpLaunchWithConcurrencyResolution(
       context,
       ref,
       result.decision,
-      relaunch: launch,
+      relaunch: (replace) async =>
+          isCurrent?.call() == false ? null : launch(replace),
+      registerShareRoute: registerShareRoute,
       allowStopAndContinue: allowStopAndContinue?.call(result.decision) ?? true,
       cancellation: cancellation,
     );

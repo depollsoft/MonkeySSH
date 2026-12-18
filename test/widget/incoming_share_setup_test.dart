@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/app/host_key_prompt.dart';
 import 'package:monkeyssh/app/incoming_share_bridge.dart';
 import 'package:monkeyssh/app/router.dart';
@@ -18,9 +19,12 @@ import 'package:monkeyssh/data/repositories/snippet_repository.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_recent_session.dart';
+import 'package:monkeyssh/domain/models/acp_session_state.dart';
+import 'package:monkeyssh/domain/models/agent_catalog.dart';
 import 'package:monkeyssh/domain/services/acp_concurrency_policy.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/auth_service.dart';
+import 'package:monkeyssh/domain/services/hidden_agent_tools.dart';
 import 'package:monkeyssh/domain/services/host_key_verification.dart';
 import 'package:monkeyssh/domain/services/monetization_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
@@ -36,6 +40,7 @@ import 'package:monkeyssh/presentation/widgets/incoming_share.dart';
 import 'package:monkeyssh/presentation/widgets/incoming_share_picker.dart';
 
 import '../helpers/host_edit_fixture.dart';
+import '../helpers/mocks.dart' show MockSshService, MockSshSession;
 import '../helpers/test_fixtures.dart';
 import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
@@ -129,6 +134,7 @@ class _Flow {
     WidgetTester tester, {
     _DelayedConnection? connection,
     String? staleId,
+    SshService? reconnectOver,
     List<Host>? savedHosts,
     AcpPromptCapabilities prompt = const AcpPromptCapabilities(image: true),
   }) async {
@@ -148,6 +154,9 @@ class _Flow {
         fakeAcpSession(
           key: fakeAcpKey(hostId: 2),
           title: 'Repair the build',
+          status: reconnectOver == null
+              ? AcpConnectionStatus.ready
+              : AcpConnectionStatus.detached,
           capabilities: AcpAgentCapabilities(prompt: prompt),
         ),
         fakeAcpSession(
@@ -187,7 +196,7 @@ class _Flow {
         GoRoute(
           path: '/terminal/:hostId',
           name: Routes.terminal,
-          builder: (_, state) {
+          builder: (context, state) {
             final key = fakeAcpKey(
               hostId: int.parse(state.pathParameters['hostId']!),
             );
@@ -196,7 +205,8 @@ class _Flow {
               bridgeId: key.bridgeId,
               acpSessionId: key.acpSessionId,
               providerId: key.providerId,
-              connectOnMount: false,
+              connectOnMount: reconnectOver != null,
+              initialShare: IncomingShareScope.maybeOf(context)?.reconnect,
               attachmentActionsBuilder: (_, _) =>
                   const AcpComposerAttachmentActions(),
             );
@@ -209,6 +219,8 @@ class _Flow {
       ProviderScope(
         overrides: [
           authStateProvider.overrideWith(() => auth),
+          if (reconnectOver != null)
+            sshServiceProvider.overrideWithValue(reconnectOver),
           if (connection != null)
             activeSessionsProvider.overrideWith(() => connection),
           routerProvider.overrideWithValue(router),
@@ -443,6 +455,70 @@ void main() {
       await tester.pump(const Duration(seconds: 1));
     },
   );
+
+  for (final lock in [true, false]) {
+    testWidgets(
+      'share ${lock ? "lock" : "expiry"} dismisses only the automatic chat reconnect',
+      (tester) async {
+        final ssh = MockSshService();
+        final session = MockSshSession();
+        when(() => session.connectionId).thenReturn(7);
+        when(() => session.hostId).thenReturn(2);
+        when(() => ssh.getSessionsForHost(2)).thenReturn([session]);
+        final flow = _Flow(withHost: true)
+          ..items.add({..._photo(), 'remainingMs': 10000});
+        await flow.pump(tester, reconnectOver: ssh);
+        flow.manager.reconnectSessionResult = AcpSessionLaunchBlocked(
+          AcpConcurrencyRequiresChoice(
+            blockingSessionKeys: [fakeAcpKey(hostId: 99).value],
+          ),
+        );
+        await tester.tap(find.text('Repair the build'));
+        await _transition(tester);
+        final choice = find.text('Stop and continue free');
+        expect(choice, findsOneWidget);
+        final wanted = flow.manager.reconnectStillWanted.single!;
+        expect(wanted(), isTrue);
+        final other = showDialog<void>(
+          context: tester.element(choice),
+          builder: (_) => const AlertDialog(title: Text('Independent dialog')),
+        );
+        if (lock) {
+          flow.auth.lockForAutoLock();
+        } else {
+          await tester.pump(const Duration(seconds: 11));
+        }
+        await _transition(tester);
+        expect(wanted(), isFalse);
+        expect(find.text('Independent dialog'), findsOneWidget);
+        await tester.binding.handlePopRoute();
+        await _transition(tester);
+        await other;
+        expect(choice, findsNothing);
+        expect(flow.manager.reconnects, hasLength(1));
+        expect(flow.manager.sentPrompts, isEmpty);
+        if (lock) {
+          flow.auth.unlock();
+          await _transition(tester);
+          expect(find.byType(IncomingSharePicker), findsOneWidget);
+          await tester.tap(find.text('Discard'));
+          await _transition(tester);
+        }
+        expect(find.byType(IncomingSharePicker), findsNothing);
+        await tester.tap(find.text('Reconnect').hitTestable().first);
+        await _transition(tester);
+        expect(choice, findsOneWidget);
+        expect(flow.manager.reconnectStillWanted.last, isNull);
+        expect(flow.manager.reconnects, hasLength(2));
+        expect(
+          flow.manager.reconnectReplaceKeys.every((keys) => keys.isEmpty),
+          isTrue,
+        );
+        verifyNever(() => ssh.disconnect(7));
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+  }
 
   testWidgets('Files cancel targets only the pending share connection', (
     tester,
@@ -728,6 +804,41 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );
+
+  testWidgets('hiding an agent filters only its recent share suggestions', (
+    tester,
+  ) async {
+    final flow = _Flow(
+      recents: [
+        for (final id in [2, 3])
+          AcpRecentSessionRef(
+            hostId: id,
+            providerId: AcpBuiltinProviderIds.copilotCli,
+            bridgeId: 'old-$id',
+            acpSessionId: 'session-$id',
+            title: 'Resume on host $id',
+            createdAt: DateTime(2026),
+            lastActivityAt: DateTime(2026),
+          ),
+      ],
+    )..items.add(_photo());
+    await flow.pump(tester, savedHosts: [testHost(id: 2), testHost(id: 3)]);
+    final container = ProviderScope.containerOf(
+      tester.element(find.byType(IncomingSharePicker)),
+      listen: false,
+    );
+    final tools = container.read(hiddenAgentToolsProvider(2).notifier);
+    expect(find.text('Resume on host 2'), findsOneWidget);
+    await tools.setHidden(AgentLaunchTool.copilotCli, hidden: true);
+    await _transition(tester);
+    expect(find.text('Resume on host 2'), findsNothing);
+    expect(find.text('Resume on host 3'), findsOneWidget);
+    expect(find.text('Repair the build'), findsOneWidget);
+    await tools.setHidden(AgentLaunchTool.copilotCli, hidden: false);
+    await _transition(tester);
+    expect(find.text('Resume on host 2'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 
   testWidgets(
     'duplicate host labels show endpoints and distinguish matching recent sessions',

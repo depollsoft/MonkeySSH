@@ -40,6 +40,7 @@ Future<AcpConcurrencyChoice?> showAcpConcurrencyChoice(
   required AcpConcurrencyRequiresChoice decision,
   required AcpSessionManagerState managerState,
   bool allowStopAndContinue = true,
+  ShareRouteRegistration? registerShareRoute,
   Future<void>? cancellation,
 }) {
   final blocking = decision.blockingSessionKeys
@@ -48,6 +49,7 @@ Future<AcpConcurrencyChoice?> showAcpConcurrencyChoice(
       .toList(growable: false);
   return showAcpLaunchSheet<AcpConcurrencyChoice>(
     context,
+    register: registerShareRoute,
     cancellation: cancellation,
     builder: (context) => _ConcurrencyChoiceSheet(
       feature: decision.requiredFeature,
@@ -71,6 +73,7 @@ Future<AcpSessionLaunchResult?> resolveAcpConcurrencyBlock(
   required Future<AcpSessionLaunchResult?> Function(List<AcpSessionKey> replace)
   relaunch,
   bool allowStopAndContinue = true,
+  ShareRouteRegistration? registerShareRoute,
   Future<void>? cancellation,
 }) async {
   final manager = ref.read(acpSessionManagerProvider);
@@ -78,6 +81,7 @@ Future<AcpSessionLaunchResult?> resolveAcpConcurrencyBlock(
     context,
     decision: decision,
     managerState: manager.state,
+    registerShareRoute: registerShareRoute,
     allowStopAndContinue: allowStopAndContinue,
     cancellation: cancellation,
   );

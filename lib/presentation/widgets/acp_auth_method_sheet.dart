@@ -88,10 +88,12 @@ final class AcpAuthRefreshRequested extends AcpAuthMethodSelection {
 Future<AcpAuthMethodSelection?> showAcpAuthMethodSheet(
   BuildContext context, {
   required AcpAuthenticationRequest request,
+  ShareRouteRegistration? registerShareRoute,
   bool offerProviderCommand = false,
   bool offerRefreshAction = false,
 }) => showAcpLaunchSheet<AcpAuthMethodSelection>(
   context,
+  register: registerShareRoute,
   builder: (context) => AcpAuthMethodSheet(
     request: request,
     offerProviderCommand: offerProviderCommand,
@@ -107,20 +109,24 @@ Future<AcpAuthMethodSelection?> showAcpAuthMethodSheet(
 /// refresh sign-in outside the sheet; the launch is then declined.
 AcpAuthenticationChooser acpAuthenticationChooser(
   BuildContext context, {
+  ShareReconnect? share,
   bool offerProviderCommand = false,
   VoidCallback? onProviderCommand,
   VoidCallback? onRefreshRequested,
 }) => (request) async {
   // A launch outlives the sheet or screen that started it, and its agent can
   // ask while the user is elsewhere. Ask over whatever is on screen then.
+  if (share != null && (!context.mounted || !share.isCurrent())) return null;
   final host = context.mounted ? context : appNavigatorKey.currentContext;
   if (host == null || !host.mounted) return null;
   final selection = await showAcpAuthMethodSheet(
     host,
+    registerShareRoute: share?.register,
     request: request,
     offerProviderCommand: offerProviderCommand,
     offerRefreshAction: onRefreshRequested != null,
   );
+  if (share != null && (!context.mounted || !share.isCurrent())) return null;
   switch (selection) {
     case AcpAuthMethodChosen(:final choice):
       return choice;
@@ -160,6 +166,7 @@ Future<bool> runAcpTerminalSignIn(
   List<KeyboardToolbarSnippetFolder> snippetFolders =
       const <KeyboardToolbarSnippetFolder>[],
   bool? snippetKeyTokensReady,
+  ShareRouteRegistration? registerShareRoute,
 }) async {
   final messenger = ScaffoldMessenger.maybeOf(context);
   var launch = requested;
@@ -250,6 +257,7 @@ Future<bool> runAcpTerminalSignIn(
   }
   return showAcpSignInTerminal(
     context,
+    registerShareRoute: registerShareRoute,
     launch: launch,
     browserNonce: browserNonce,
     createBrowserSession: () =>
@@ -448,6 +456,7 @@ Future<bool?> runAcpProviderTerminalSignIn(
   List<KeyboardToolbarSnippetFolder> snippetFolders =
       const <KeyboardToolbarSnippetFolder>[],
   bool? snippetKeyTokensReady,
+  ShareRouteRegistration? registerShareRoute,
 }) async {
   final activeSession =
       session ??
@@ -484,6 +493,7 @@ Future<bool?> runAcpProviderTerminalSignIn(
     context,
     ref,
     launch,
+    registerShareRoute: registerShareRoute,
     session: activeSession,
     terminalTheme: terminalTheme,
     fontFamily: fontFamily,

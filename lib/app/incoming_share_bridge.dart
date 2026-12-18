@@ -107,17 +107,31 @@ class _IncomingShareBridgeState extends ConsumerState<IncomingShareBridge> {
     final picker = _picker;
     if (picker == null) return;
     _picker = null;
+    _dismissLaunchPrompts();
+    _removeRoute(picker);
+  }
+
+  void _trackPrompt(ModalRoute<Object?> route, VoidCallback? onRevoke) {
+    _sessionSheets[route] = onRevoke;
+    unawaited(
+      route.completed.then((_) {
+        _sessionSheets.remove(route);
+      }),
+    );
+  }
+
+  void _dismissLaunchPrompts() {
     for (final sheet in _sessionSheets.entries.toList().reversed) {
       sheet.value?.call();
       _removeRoute(sheet.key);
     }
     _sessionSheets.clear();
-    _removeRoute(picker);
   }
 
   void _releaseDestination() {
     _connecting?.cancel();
     _connecting = null;
+    if (_destination != null) _dismissLaunchPrompts();
     _destination = null;
     _shareId = null;
     _owner = null;
@@ -261,12 +275,7 @@ class _IncomingShareBridgeState extends ConsumerState<IncomingShareBridge> {
         onAddHost: _addHost,
         onSessionSheet: (route, {onRevoke}) {
           if (!_allowed || _expired || _picker != picker) return false;
-          _sessionSheets[route] = onRevoke;
-          unawaited(
-            route.completed.then((_) {
-              _sessionSheets.remove(route);
-            }),
-          );
+          _trackPrompt(route, onRevoke);
           return true;
         },
       ),
@@ -457,6 +466,16 @@ class _IncomingShareBridgeState extends ConsumerState<IncomingShareBridge> {
           }),
         );
       },
+      reconnect: target?.session == null
+          ? null
+          : (
+              isCurrent: current,
+              register: (route, {onRevoke}) {
+                if (!current()) return false;
+                _trackPrompt(route, onRevoke);
+                return true;
+              },
+            ),
       onReconnect: (from, to) {
         final next = target?.reconnected(from, to);
         if (!current() || next == null) return;

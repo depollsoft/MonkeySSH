@@ -18,6 +18,7 @@ Future<SshConnectionResult> connectToHostWithProgressDialog(
   Host host, {
   bool forceNew = true,
   SshConnectionCancellationToken? cancellationToken,
+  ShareRouteRegistration? registerShareRoute,
 }) async {
   final navigator = Navigator.of(context, rootNavigator: true);
   final sessionsNotifier = ref.read(activeSessionsProvider.notifier);
@@ -27,7 +28,7 @@ Future<SshConnectionResult> connectToHostWithProgressDialog(
   final useHostThemeOverrides = monetizationState.allowsFeature(
     MonetizationFeature.hostSpecificThemes,
   );
-  final register = AcpLaunchScope.maybeOf(context);
+  final register = registerShareRoute ?? AcpLaunchScope.maybeOf(context);
   final token = cancellationToken ?? SshConnectionCancellationToken();
   Object? owner;
   bool ownsProgress() =>

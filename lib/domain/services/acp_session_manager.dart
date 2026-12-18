@@ -941,6 +941,9 @@ class AcpSessionManager {
   /// is locked or [stillWanted], when given, says no. See [setAppLocked] for
   /// a lock that comes while it loads.
   ///
+  /// A foreground reconnect can also supply [stillWanted] to revoke an
+  /// automatic open before committing a replacement or starting a bridge.
+  ///
   /// [verifyResume] requests a user-initiated, existing-bridge-only attach.
   /// It can undo a lock detach once unlocked. Selection is still deferred
   /// until the caller verifies the foreground. Queued prompts stay held
@@ -1108,8 +1111,11 @@ class AcpSessionManager {
       bridgeId: bridgeId,
       acpSessionId: acpSessionId,
     );
-    if (background?.userInitiated == true &&
-        (_appLocked || !(stillWanted?.call() ?? true))) {
+    bool cancelled() =>
+        (background?.userInitiated == true ||
+            (selectOnSuccess && stillWanted != null)) &&
+        (_appLocked || !(stillWanted?.call() ?? true));
+    if (cancelled()) {
       return AcpSessionLaunchFailed(key, acpBackgroundReconnectDeferred);
     }
     // The caller looked the bridge up before this call: once anything has
@@ -1120,6 +1126,11 @@ class AcpSessionManager {
     if (snapshot != null && snapshot.state.isLive) {
       // Already attached, or still opening: nothing to resolve.
       return _runOnBridges([key.bridge], () async {
+        if (cancelled()) {
+          return _Done(
+            AcpSessionLaunchFailed(key, acpBackgroundReconnectDeferred),
+          );
+        }
         final existing = _controllers[key.value];
         if (existing != null && existing.state.isLive) {
           if (selectOnSuccess) _select(key.value);
@@ -1261,6 +1272,9 @@ class AcpSessionManager {
       }
     }
 
+    if (cancelled()) {
+      return AcpSessionLaunchFailed(key, acpBackgroundReconnectDeferred);
+    }
     try {
       await _stopSessions(replace);
     } on Object catch (error) {
@@ -1268,6 +1282,11 @@ class AcpSessionManager {
     }
 
     return _runOnBridges([key.bridge], () async {
+      if (cancelled()) {
+        return _Done(
+          AcpSessionLaunchFailed(key, acpBackgroundReconnectDeferred),
+        );
+      }
       // Another operation may have opened or closed it meanwhile.
       final existing = _controllers[key.value];
       if (existing != null && existing.state.isLive) {
@@ -1349,6 +1368,10 @@ class AcpSessionManager {
         final reservation = _reserveSlot();
         final pending = () async {
           await existing?.disposeLocal();
+          if (cancelled()) {
+            reservation.release();
+            return AcpSessionLaunchFailed(key, acpBackgroundReconnectDeferred);
+          }
           final restarted = await _startBridgeAndSession(
             hostId: hostId,
             launch: resolvedLaunch,

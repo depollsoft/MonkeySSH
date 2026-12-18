@@ -102,6 +102,7 @@ import '../widgets/acp_entry_actions.dart';
 import '../widgets/acp_floating_surface.dart';
 import '../widgets/acp_inline_image.dart';
 import '../widgets/acp_inline_terminal.dart';
+import '../widgets/acp_launch_routes.dart';
 import '../widgets/acp_markdown_paths.dart';
 import '../widgets/acp_mcp_app_actions.dart';
 import '../widgets/acp_mcp_app_card.dart';
@@ -292,6 +293,7 @@ class AgentChatScreen extends ConsumerStatefulWidget {
     this.embedded = false,
     this.connectionId,
     this.connectOnMount = true,
+    this.initialShare,
     this.preferredFontSize,
     this.preferredFontFamily,
     this.preferredTerminalTheme,
@@ -344,6 +346,9 @@ class AgentChatScreen extends ConsumerStatefulWidget {
   /// The terminal shell disables this while it already owns the same reconnect
   /// future, avoiding a duplicate attempt during an immediate native handoff.
   final bool connectOnMount;
+
+  /// Owns only the automatic reconnect on first opening this share target.
+  final ShareReconnect? initialShare;
 
   /// Terminal/session font size used by the embedded conversation.
   final double? preferredFontSize;
@@ -585,7 +590,10 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     _unread = AcpUnreadVisit(ref.read(acpLastSeenRegistryProvider))
       ..begin(_key);
     if (widget.connectOnMount) {
-      WidgetsBinding.instance.addPostFrameCallback((_) => _ensureConnected());
+      final share = widget.initialShare;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) unawaited(_ensureConnected(share: share));
+      });
     }
     WidgetsBinding.instance.addPostFrameCallback(
       (_) => _consumePendingComposerContext(),
@@ -1389,7 +1397,13 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   Future<void> _ensureConnected({
     bool takeOver = false,
     bool forceReconnect = false,
+    ShareReconnect? share,
   }) async {
+    bool current() => mounted && (share?.isCurrent() ?? true);
+    if (share?.isCurrent() == false) {
+      setState(() => _connecting = false);
+      return;
+    }
     final manager = ref.read(acpSessionManagerProvider);
     final existing = manager.state.byKeyValue(_key.value);
     if (existing != null && existing.isLive) {
@@ -1423,16 +1437,16 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     });
     try {
       final recents = await manager.loadRecentSessions();
+      if (!current()) return;
       final match = recents.where((r) => r.key.value == _key.value).firstOrNull;
       // A chat first opened read-only from a native window is tracked but
       // not recorded as recent; its tracked directory is the session's own.
       final result = await _reconnect(
         cwd: existing?.cwd ?? match?.cwd ?? '~',
         takeOver: takeOver,
+        share: share,
       );
-      if (!mounted) {
-        return;
-      }
+      if (!mounted || share?.isCurrent() == false) return;
       switch (result) {
         case AcpSessionLaunchStarted(:final key):
           final keyChanged = key != _key;
@@ -1460,6 +1474,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
             context,
             ref,
             terminalSignIn,
+            registerShareRoute: share?.register,
             terminalTheme: widget.preferredTerminalTheme,
             fontFamily: widget.preferredFontFamily,
             fontSize: widget.preferredFontSize,
@@ -1467,9 +1482,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
           // The login ran outside the agent connection, and the agent that
           // refused the session may keep its old credentials: stop its
           // bridge so the reconnect starts and initializes a fresh one.
-          if (signedIn && mounted) {
+          if (signedIn && current()) {
             await manager.stopUnusedBridge(_key);
-            if (mounted) await _ensureConnected();
+            if (current()) await _ensureConnected(share: share);
           }
         case AcpSessionLaunchFailed(:final error):
           setState(() {
@@ -1477,13 +1492,17 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
             _connectError = error;
           });
           if (_providerSignInRequested) {
-            await _openTerminalForAuth(errorKind: error.kind, reconnect: true);
+            await _openTerminalForAuth(
+              errorKind: error.kind,
+              reconnect: true,
+              share: share,
+            );
           }
         case AcpSessionLaunchBlocked() || null:
           setState(() => _connecting = false);
       }
     } on Object {
-      if (mounted) {
+      if (current()) {
         setState(() {
           _connecting = false;
           _connectError = const AcpSessionError(
@@ -1491,6 +1510,10 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
             message: 'Could not reconnect to this session.',
           );
         });
+      }
+    } finally {
+      if (mounted && _connecting && !current()) {
+        setState(() => _connecting = false);
       }
     }
   }
@@ -1518,9 +1541,16 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   Future<AcpSessionLaunchResult?> _reconnect({
     required String cwd,
     bool takeOver = false,
+    ShareReconnect? share,
   }) async {
     final manager = ref.read(acpSessionManagerProvider);
-    final connection = await ensureAcpHostConnection(context, ref, _key.hostId);
+    final connection = await ensureAcpHostConnection(
+      context,
+      ref,
+      _key.hostId,
+      registerShareRoute: share?.register,
+    );
+    if (!mounted || share?.isCurrent() == false) return null;
     if (!connection.success) {
       return AcpSessionLaunchFailed(
         _key,
@@ -1534,13 +1564,15 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     final launchPreferences = await ref
         .read(hostCliLaunchPreferencesServiceProvider)
         .getPreferencesForHost(_key.hostId);
-    if (!mounted) return null;
+    if (!mounted || share?.isCurrent() == false) return null;
     final existingPolicy = manager.state
         .byKeyValue(_key.value)
         ?.permissionPolicy;
     return runAcpLaunchWithConcurrencyResolution(
       context,
       ref,
+      isCurrent: share?.isCurrent,
+      registerShareRoute: share?.register,
       launch: (replace) {
         _providerSignInRequested = false;
         return manager.reconnectSession(
@@ -1549,10 +1581,15 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
           bridgeId: _key.bridgeId,
           acpSessionId: _key.acpSessionId,
           cwd: cwd,
-          confirmInstall: (request) =>
-              confirmAcpMonkeyMuxInstall(context, request),
+          stillWanted: share?.isCurrent,
+          confirmInstall: (request) => confirmAcpMonkeyMuxInstall(
+            context,
+            request,
+            registerShareRoute: share?.register,
+          ),
           chooseAuthentication: acpAuthenticationChooser(
             context,
+            share: share,
             offerProviderCommand: _hasProviderSignInCommand,
             onProviderCommand: () => _providerSignInRequested = true,
           ),
@@ -4665,6 +4702,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     bool restartLiveSession = false,
     bool retrySetup = false,
     bool reconnect = false,
+    ShareReconnect? share,
   }) async {
     final providerLabel =
         _lastSession?.providerLabel ??
@@ -4676,13 +4714,14 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       hostId: widget.hostId,
       providerId: widget.providerId,
       providerLabel: providerLabel,
+      registerShareRoute: share?.register,
       workingDirectory: _lastSession?.cwd ?? '~',
       errorKind: errorKind,
       terminalTheme: widget.preferredTerminalTheme,
       fontFamily: widget.preferredFontFamily,
       fontSize: widget.preferredFontSize,
     );
-    if (!mounted) return;
+    if (!mounted || share?.isCurrent() == false) return;
     if (signedIn == null) {
       if (widget.embedded) {
         widget.onExitEmbedded?.call();
@@ -4726,7 +4765,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     if (retrySetup) {
       await _retrySetup();
     } else if (reconnect) {
-      await _ensureConnected();
+      await _ensureConnected(share: share);
     }
   }
 

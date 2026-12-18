@@ -8,6 +8,13 @@ typedef ShareRouteRegistration = bool Function(
   VoidCallback? onRevoke,
 });
 
+/// Only the automatic reopen of the selected chat belongs to a handoff.
+/// Manual reconnects and other chats on the same socket have no such owner.
+typedef ShareReconnect = ({
+  bool Function() isCurrent,
+  ShareRouteRegistration register,
+});
+
 /// A launch started by a share owns only the routes it registered.
 /// Ordinary session launches use the normal app navigation helpers.
 class AcpLaunchScope extends InheritedWidget {
@@ -44,8 +51,9 @@ class AcpLaunchScope extends InheritedWidget {
 Future<T?> showAcpLaunchDialog<T>({
   required BuildContext context,
   required WidgetBuilder builder,
+  ShareRouteRegistration? registerShareRoute,
 }) {
-  final register = AcpLaunchScope.maybeOf(context);
+  final register = registerShareRoute ?? AcpLaunchScope.maybeOf(context);
   if (register == null) {
     return showDialog<T>(context: context, builder: builder);
   }

@@ -8796,6 +8796,28 @@ void registerDomainServicesAcpSessionManagerTests() {
               nextSequence: 1,
             );
 
+        test('a revoked foreground share cannot stop a live chat to resume another', () async {
+          final key = await startCopilot();
+          final gate = heldGate();
+          connector.listGate = gate.future;
+          var wanted = true;
+          final pending = manager.reconnectSession(
+            hostId: key.hostId,
+            providerId: key.providerId,
+            bridgeId: 'another-bridge',
+            acpSessionId: 'another-session',
+            cwd: '/repo',
+            replace: [key],
+            stillWanted: () => wanted,
+          );
+          await _pump();
+          wanted = false;
+          gate.complete();
+          expect(await pending, isDeferred());
+          expect(manager.state.byKeyValue(key.value)?.isLive, isTrue);
+          expect(connector.servers[key.bridgeId]!.closed, isFalse);
+        });
+
         test('Continue holds queued prompts until verification and parks a cancelled parent', () async {
           final key = await startCopilot();
           manager.setAppLocked(locked: true);
