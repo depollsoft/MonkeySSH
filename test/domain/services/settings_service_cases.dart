@@ -1008,6 +1008,58 @@ void registerDomainServicesSettingsServiceTests() {
           expect(service.isPreloaded, isTrue);
           expect(service.peekString(SettingKeys.themeMode), 'light');
         });
+
+        test('muxSidebarExpandedNotifierProvider persists across runs and serializes toggles', () async {
+          final container = ProviderContainer(
+            overrides: [
+              databaseProvider.overrideWithValue(db),
+              settingsServiceProvider.overrideWithValue(service),
+            ],
+          );
+          addTearDown(container.dispose);
+
+          expect(container.read(muxSidebarExpandedNotifierProvider), isFalse);
+
+          // Optimistic update reflects immediately before awaiting SQLite.
+          final firstWrite = container
+              .read(muxSidebarExpandedNotifierProvider.notifier)
+              .setExpanded(expanded: true);
+          expect(container.read(muxSidebarExpandedNotifierProvider), isTrue);
+          await firstWrite;
+          expect(await service.getBool(SettingKeys.muxSidebarExpanded), isTrue);
+
+          // A fresh SettingsService + ProviderContainer simulates a new run.
+          final restartedService = SettingsService(db);
+          await restartedService.preload();
+          final restartedContainer = ProviderContainer(
+            overrides: [
+              databaseProvider.overrideWithValue(db),
+              settingsServiceProvider.overrideWithValue(restartedService),
+            ],
+          );
+          addTearDown(restartedContainer.dispose);
+          expect(
+            restartedContainer.read(muxSidebarExpandedNotifierProvider),
+            isTrue,
+          );
+
+          // Rapid toggles serialize writes and persist the final choice.
+          final notifier = restartedContainer.read(
+            muxSidebarExpandedNotifierProvider.notifier,
+          );
+          final collapse = notifier.setExpanded(expanded: false);
+          final expand = notifier.setExpanded(expanded: true);
+          final finalCollapse = notifier.setExpanded(expanded: false);
+          expect(
+            restartedContainer.read(muxSidebarExpandedNotifierProvider),
+            isFalse,
+          );
+          await Future.wait([collapse, expand, finalCollapse]);
+          expect(
+            await restartedService.getBool(SettingKeys.muxSidebarExpanded),
+            isFalse,
+          );
+        });
       });
     });
   });

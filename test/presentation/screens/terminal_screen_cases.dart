@@ -23373,6 +23373,315 @@ void registerTerminalScreenTests({required int partIndex}) {
         variant: TargetPlatformVariant.only(TargetPlatform.iOS),
       );
 
+      testWidgets(
+        'remembers MonkeyMux sidebar expansion across connections and app runs '
+        'on a large screen',
+        (tester) async {
+          await tester.binding.setSurfaceSize(const Size(1100, 800));
+          addTearDown(() => tester.binding.setSurfaceSize(null));
+
+          final firstSettings = SettingsService(db);
+          await firstSettings.preload();
+          final tmuxService = _MockTmuxService();
+          final monkeyMuxService = _MockMonkeyMuxService();
+          const windows = <TmuxWindow>[
+            TmuxWindow(index: 0, id: '@1', name: 'shell', isActive: true),
+            TmuxWindow(index: 1, id: '@2', name: 'agent', isActive: false),
+          ];
+
+          host = _buildHost(
+            id: host.id,
+            tmuxSessionName: 'work',
+            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+          );
+          final secondHost = _buildHost(
+            id: 2,
+            tmuxSessionName: 'ops',
+            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+          );
+          const secondConfig = SshConnectionConfig(
+            hostname: 'second.example.com',
+            port: 22,
+            username: 'root',
+          );
+          final secondClient = _MockSshClient();
+          final secondShell = _MockShellChannel();
+          final secondStdout = StreamController<Uint8List>.broadcast();
+          final secondDone = Completer<void>();
+          addTearDown(secondStdout.close);
+          when(
+            () => secondClient.execute(
+              _trueColorLoginShellCommand(secondConfig, hostId: secondHost.id),
+              pty: any(named: 'pty'),
+            ),
+          ).thenAnswer((_) async => secondShell);
+          when(() => secondShell.stdout).thenAnswer((_) => secondStdout.stream);
+          when(() => secondShell.stderr)
+              .thenAnswer((_) => const Stream<Uint8List>.empty());
+          when(() => secondShell.done).thenAnswer((_) => secondDone.future);
+          when(() => secondShell.write(any())).thenReturn(null);
+          final secondSession = SshSession(
+            connectionId: 42,
+            hostId: secondHost.id,
+            config: secondConfig,
+            client: secondClient,
+          )..getOrCreateTerminal();
+
+          when(() => hostRepository.getById(secondHost.id))
+              .thenAnswer((_) async => secondHost);
+          when(() => hostRepository.watchById(secondHost.id))
+              .thenAnswer((_) => Stream.value(secondHost));
+          when(
+            () => monkeyMuxService.hasForegroundClientOrThrow(session, 'work'),
+          ).thenAnswer((_) async => true);
+          when(() => monkeyMuxService.listWindows(session, 'work'))
+              .thenAnswer((_) async => windows);
+          when(() => monkeyMuxService.watchWindowChanges(session, 'work'))
+              .thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
+          when(
+            () => monkeyMuxService.hasForegroundClientOrThrow(
+              secondSession,
+              'ops',
+            ),
+          ).thenAnswer((_) async => true);
+          when(() => monkeyMuxService.listWindows(secondSession, 'ops'))
+              .thenAnswer((_) async => windows);
+          when(() => monkeyMuxService.watchWindowChanges(secondSession, 'ops'))
+              .thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
+          when(() => tmuxService.prefetchInstalledAgentTools(any()))
+              .thenAnswer((_) async {});
+
+          final activeSessions = _TestActiveSessionsNotifier(
+            session,
+            reconnectSession: secondSession,
+          );
+          final routeTarget = ValueNotifier<({int hostId, int connectionId})>((
+            hostId: host.id,
+            connectionId: session.connectionId,
+          ));
+          addTearDown(routeTarget.dispose);
+          final handleFinder = find.byKey(const ValueKey('tmux-handle-bar'));
+
+          // First connection starts collapsed by default.
+          await tester.pumpWidget(
+            buildScreen(
+              activeSessions: activeSessions,
+              overrides: [
+                settingsServiceProvider.overrideWithValue(firstSettings),
+                tmuxServiceProvider.overrideWithValue(tmuxService),
+                monkeyMuxServiceProvider.overrideWithValue(monkeyMuxService),
+                androidDeviceDebugPlatformProvider.overrideWithValue(
+                  _FakeAndroidDeviceDebugPlatform(),
+                ),
+              ],
+              child: MaterialApp(
+                theme: _defaultLightTheme(),
+                home: ValueListenableBuilder<({int hostId, int connectionId})>(
+                  valueListenable: routeTarget,
+                  builder: (context, target, _) => TerminalScreen(
+                    key: ValueKey('conn-${target.connectionId}'),
+                    hostId: target.hostId,
+                    connectionId: target.connectionId,
+                  ),
+                ),
+              ),
+            ),
+          );
+          await _settle(tester);
+          expect(tester.getSize(handleFinder).width, tmuxSidebarCollapsedWidth);
+
+          // Expanding the sidebar persists the preference.
+          await tester.tap(handleFinder);
+          await _settle(tester);
+          expect(tester.getSize(handleFinder).width, tmuxSidebarExpandedWidth);
+          expect(
+            await firstSettings.getBool(SettingKeys.muxSidebarExpanded),
+            isTrue,
+          );
+
+          // Opening a different connection in the same app run starts with
+          // the sidebar already expanded.
+          routeTarget.value = (
+            hostId: secondHost.id,
+            connectionId: secondSession.connectionId,
+          );
+          await _settle(tester);
+          expect(tester.getSize(handleFinder).width, tmuxSidebarExpandedWidth);
+          expect(
+            tester.getRect(find.byType(MonkeyTerminalView)).left,
+            closeTo(tmuxSidebarExpandedWidth, 0.1),
+          );
+
+          // Simulating a fresh app run (new ProviderScope + preloaded
+          // SettingsService on the same database) remembers the expanded pane.
+          await tester.pumpWidget(const SizedBox.shrink());
+          await _settle(tester);
+          final restartedSettings = SettingsService(db);
+          await restartedSettings.preload();
+          await pumpScreen(
+            tester,
+            activeSessions: _TestActiveSessionsNotifier(session),
+            tmuxService: tmuxService,
+            monkeyMuxService: monkeyMuxService,
+            overrides: [
+              settingsServiceProvider.overrideWithValue(restartedSettings),
+            ],
+          );
+          await _settle(tester);
+          expect(tester.getSize(handleFinder).width, tmuxSidebarExpandedWidth);
+
+          // Collapsing the sidebar persists the collapsed state across runs.
+          await tester.tap(handleFinder);
+          await _settle(tester);
+          expect(tester.getSize(handleFinder).width, tmuxSidebarCollapsedWidth);
+          expect(
+            await restartedSettings.getBool(SettingKeys.muxSidebarExpanded),
+            isFalse,
+          );
+
+          await tester.pumpWidget(const SizedBox.shrink());
+          await _settle(tester);
+          final thirdRunSettings = SettingsService(db);
+          await thirdRunSettings.preload();
+          await pumpScreen(
+            tester,
+            activeSessions: _TestActiveSessionsNotifier(session),
+            tmuxService: tmuxService,
+            monkeyMuxService: monkeyMuxService,
+            overrides: [
+              settingsServiceProvider.overrideWithValue(thirdRunSettings),
+            ],
+          );
+          await _settle(tester);
+          expect(tester.getSize(handleFinder).width, tmuxSidebarCollapsedWidth);
+          await tester.pump(const Duration(seconds: 3));
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+      );
+
+      testWidgets(
+        'sticky sidebar preference does not auto-expand the small-screen '
+        'overlay and restores when widened',
+        (tester) async {
+          await tester.binding.setSurfaceSize(const Size(430, 800));
+          addTearDown(() => tester.binding.setSurfaceSize(null));
+
+          final settings = SettingsService(db);
+          await settings.setBool(SettingKeys.muxSidebarExpanded, value: true);
+          await settings.preload();
+
+          final tmuxService = _MockTmuxService();
+          await pumpTmuxScreen(
+            tester,
+            tmuxService,
+            settingsServiceOverride: settings,
+          );
+          await _settle(tester);
+
+          // Narrow overlay stays collapsed despite the sticky sidebar setting.
+          expect(
+            find.byKey(const ValueKey('tmux-terminal-dismiss-region')),
+            findsNothing,
+          );
+
+          // Opening and dismissing the narrow overlay leaves the sticky
+          // sidebar preference intact.
+          await tester.tap(find.byKey(const ValueKey('tmux-handle-bar')));
+          await _settle(tester);
+          expect(
+            find.byKey(const ValueKey('tmux-terminal-dismiss-region')),
+            findsOneWidget,
+          );
+          await tester.tapAt(const Offset(20, 120));
+          await _settle(tester);
+          expect(
+            find.byKey(const ValueKey('tmux-terminal-dismiss-region')),
+            findsNothing,
+          );
+          expect(
+            await settings.getBool(SettingKeys.muxSidebarExpanded),
+            isTrue,
+          );
+
+          // Widening to a large screen restores the expanded sidebar.
+          await tester.binding.setSurfaceSize(const Size(1100, 800));
+          await _settle(tester);
+          expect(
+            tester.getSize(find.byKey(const ValueKey('tmux-handle-bar'))).width,
+            tmuxSidebarExpandedWidth,
+          );
+          await tester.pump(const Duration(seconds: 3));
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+      );
+
+      testWidgets(
+        'hiding and showing the tmux bar preserves sticky sidebar expansion '
+        'while dragging left persists collapse',
+        (tester) async {
+          await tester.binding.setSurfaceSize(const Size(1100, 800));
+          addTearDown(() => tester.binding.setSurfaceSize(null));
+
+          final settings = SettingsService(db);
+          await settings.preload();
+          final tmuxService = _MockTmuxService();
+          await pumpTmuxScreen(
+            tester,
+            tmuxService,
+            settingsServiceOverride: settings,
+          );
+          await _settle(tester);
+
+          final handleFinder = find.byKey(const ValueKey('tmux-handle-bar'));
+          expect(tester.getSize(handleFinder).width, tmuxSidebarCollapsedWidth);
+
+          // Dragging right expands and persists true.
+          await tester.drag(
+            find.byKey(const ValueKey('tmux-sidebar-window-0')),
+            const Offset(80, 0),
+            kind: PointerDeviceKind.mouse,
+            touchSlopX: 0,
+          );
+          await _settle(tester);
+          expect(tester.getSize(handleFinder).width, tmuxSidebarExpandedWidth);
+          expect(
+            await settings.getBool(SettingKeys.muxSidebarExpanded),
+            isTrue,
+          );
+
+          // Hiding and showing the tmux bar keeps the sticky preference.
+          await openTerminalOverflowSubmenu(tester, 'Options');
+          await tester.tap(find.text('Hide tmux bar'));
+          await _settle(tester);
+          expect(handleFinder, findsNothing);
+          expect(
+            await settings.getBool(SettingKeys.muxSidebarExpanded),
+            isTrue,
+          );
+
+          await openTerminalOverflowSubmenu(tester, 'Options');
+          await tester.tap(find.text('Show tmux bar'));
+          await _settle(tester);
+          expect(tester.getSize(handleFinder).width, tmuxSidebarExpandedWidth);
+
+          // Dragging left collapses and persists false.
+          await tester.drag(
+            find.text('shell'),
+            const Offset(-80, 0),
+            kind: PointerDeviceKind.mouse,
+            touchSlopX: 0,
+          );
+          await _settle(tester);
+          expect(tester.getSize(handleFinder).width, tmuxSidebarCollapsedWidth);
+          expect(
+            await settings.getBool(SettingKeys.muxSidebarExpanded),
+            isFalse,
+          );
+          await tester.pump(const Duration(seconds: 3));
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+      );
+
       testWidgets('touching the terminal dismisses the expanded tmux bar', (
         tester,
       ) async {

@@ -1119,13 +1119,18 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   String? _pendingInitialNativeAcpSessionRef;
   bool _activatingInitialTmuxWindow = false;
   bool _showTmuxBar = true;
-  bool _isTmuxBarExpanded = false;
+  bool _stickySidebarExpanded = false;
+  bool _isTmuxSidebarExpanded = false;
+  bool _isTmuxOverlayExpanded = false;
   bool _isTmuxBarArranging = false;
   // Whether a fold layout keeps the mux navigator open on its own page.
   bool _tmuxNavigatorPinned = false;
   // Whether the mux navigator currently sits in a docked sidebar (or fold
   // page) beside the viewport rather than a bottom overlay covering it.
   bool _isTmuxBarSidebar = false;
+
+  bool get _isTmuxBarExpanded =>
+      _isTmuxBarSidebar ? _isTmuxSidebarExpanded : _isTmuxOverlayExpanded;
   // Whether the keyboard leaves a propped fold's navigator page too short
   // for a window row.
   bool _proppedNavigatorCovered = false;
@@ -1281,6 +1286,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   _terminalThemeSettingsSubscription;
   late final ProviderSubscription<ThemeMode> _themeModeSubscription;
   late final ProviderSubscription<bool> _shellCompletionsSubscription;
+  late final ProviderSubscription<bool> _muxSidebarExpandedSubscription;
   late final ProviderSubscription<Object?> _acpHandoffSubscription;
   Timer? _localClipboardSyncTimer;
   Timer? _remoteClipboardSyncTimer;
@@ -2404,7 +2410,25 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       terminalConnectionBackendServiceProvider,
     );
     _deviceDebugSessionRegistry = ref.read(deviceDebugSessionServiceProvider);
-    _isTmuxBarExpanded = widget.initiallyExpandTmuxWindows;
+    _stickySidebarExpanded = ref.read(muxSidebarExpandedNotifierProvider);
+    _isTmuxSidebarExpanded =
+        widget.initiallyExpandTmuxWindows || _stickySidebarExpanded;
+    _isTmuxOverlayExpanded = widget.initiallyExpandTmuxWindows;
+    _muxSidebarExpandedSubscription = ref.listenManual<bool>(
+      muxSidebarExpandedNotifierProvider,
+      (previous, next) {
+        _stickySidebarExpanded = next;
+        if (!mounted || _isTmuxSidebarExpanded == next) {
+          return;
+        }
+        setState(() {
+          _isTmuxSidebarExpanded = next;
+        });
+        if (_isTmuxBarSidebar) {
+          _tmuxBarKey.currentState?.setExpandedForSidebarSync(next);
+        }
+      },
+    );
     _pendingInitialTmuxWindowTarget = _buildInitialTmuxWindowTarget(widget);
     _pendingInitialNativeAcpSessionKey = widget.initialNativeAcpSessionKey;
     _pendingInitialNativeAcpBridgeId = widget.initialNativeAcpSessionKey == null
@@ -8360,7 +8384,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _muxVersion = null;
     _activeMuxBackend = RemoteMuxBackend.tmux;
     _tmuxStateConnectionId = null;
-    _isTmuxBarExpanded = false;
+    _isTmuxSidebarExpanded = _stickySidebarExpanded;
+    _isTmuxOverlayExpanded = false;
     _isTmuxBarArranging = false;
     _tmuxSidebarDragOffset.value = 0;
     _remoteMuxStartupTool = null;
@@ -9136,7 +9161,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _stopTmuxForegroundVerification();
     _isTmuxActive = false;
     _tmuxOwnershipConfirmed = false;
-    _isTmuxBarExpanded = false;
+    _isTmuxSidebarExpanded = _stickySidebarExpanded;
+    _isTmuxOverlayExpanded = false;
     _isTmuxBarArranging = false;
     _tmuxSidebarDragOffset.value = 0;
     _muxVersion = null;
@@ -9501,7 +9527,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         _terminalViewportReservedWidth =
             expectedTmuxBarPlacement == TmuxBarPlacement.sidebar
             ? resolveTmuxSidebarWidth(
-                isExpanded: _isTmuxBarExpanded,
+                isExpanded: _isTmuxSidebarExpanded,
                 dragOffset: _tmuxSidebarDragOffset.value,
               )
             : 0.0;
@@ -9570,7 +9596,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
                 // up took over the bar's slot, and the bar's GlobalKey moved
                 // its whole subtree under a new MediaQuery on every expand and
                 // collapse.
-                if (showTmux && _isTmuxBarExpanded)
+                if (showTmux && _isTmuxOverlayExpanded)
                   Positioned.fill(
                     key: const ValueKey('tmux-terminal-dismiss-layer'),
                     child: Listener(
@@ -9642,7 +9668,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           ),
           builder: (context, dragOffset, child) {
             final sidebarWidth = resolveTmuxSidebarWidth(
-              isExpanded: _isTmuxBarExpanded,
+              isExpanded: _isTmuxSidebarExpanded,
               dragOffset: dragOffset,
             );
             _terminalViewportReservedWidth = sidebarWidth;
@@ -9911,7 +9937,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       recoveryGeneration: _tmuxBarRecoveryGeneration,
       isProUser: isProUser,
       startClisInYoloMode: _startClisInYoloMode,
-      initiallyExpanded: widget.initiallyExpandTmuxWindows,
+      initiallyExpanded: placement == TmuxBarPlacement.sidebar
+          ? _isTmuxSidebarExpanded
+          : _isTmuxOverlayExpanded,
       ref: ref,
       onAction: _handleTmuxAction,
       onOverlayOpening: _nativeComposerFocusController.hideSelectionOverlay,
@@ -10231,22 +10259,41 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     );
   }
 
-  void _handleTmuxBarExpandedChanged(bool expanded) {
+  void _handleTmuxBarExpandedChanged(
+    bool expanded, {
+    required bool userInitiated,
+  }) {
     if (!mounted) {
       return;
     }
+    final isSidebar = _tmuxBarKey.currentState?.isSidebar ?? _isTmuxBarSidebar;
     if (!expanded) {
       _handleTmuxBarCollapsedForKeyboard();
     }
-    if (_isTmuxBarExpanded == expanded &&
+    if (userInitiated && isSidebar && !_tmuxNavigatorPinned) {
+      _stickySidebarExpanded = expanded;
+      unawaited(
+        ref
+            .read(muxSidebarExpandedNotifierProvider.notifier)
+            .setExpanded(expanded: expanded),
+      );
+    }
+    final currentExpanded = isSidebar
+        ? _isTmuxSidebarExpanded
+        : _isTmuxOverlayExpanded;
+    if (currentExpanded == expanded &&
         _tmuxSidebarDragOffset.value == 0 &&
         (expanded || !_isTmuxBarArranging)) {
       return;
     }
     _tmuxSidebarDragOffset.value = 0;
-    if (_isTmuxBarExpanded != expanded || (!expanded && _isTmuxBarArranging)) {
+    if (currentExpanded != expanded || (!expanded && _isTmuxBarArranging)) {
       setState(() {
-        _isTmuxBarExpanded = expanded;
+        if (isSidebar) {
+          _isTmuxSidebarExpanded = expanded;
+        } else {
+          _isTmuxOverlayExpanded = expanded;
+        }
         if (!expanded) {
           _isTmuxBarArranging = false;
         }
@@ -10307,7 +10354,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (!collapsed && mounted) {
       _tmuxSidebarDragOffset.value = 0;
       setState(() {
-        _isTmuxBarExpanded = false;
+        if (_isTmuxBarSidebar) {
+          _isTmuxSidebarExpanded = false;
+        } else {
+          _isTmuxOverlayExpanded = false;
+        }
         _isTmuxBarArranging = false;
       });
     }
@@ -14347,6 +14398,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _terminalThemeSettingsSubscription.close();
     _themeModeSubscription.close();
     _shellCompletionsSubscription.close();
+    _muxSidebarExpandedSubscription.close();
     _acpHandoffSubscription.close();
     unawaited(_muxWindowStates.cancel());
     _agentUpdateCheckTimer?.cancel();
@@ -18483,7 +18535,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         if (!shouldShowTmuxBar) {
           _collapseTmuxBarIfExpanded();
         }
-        setState(() => _showTmuxBar = shouldShowTmuxBar);
+        setState(() {
+          _showTmuxBar = shouldShowTmuxBar;
+          if (shouldShowTmuxBar) {
+            _isTmuxSidebarExpanded = _stickySidebarExpanded;
+          }
+        });
         break;
       case 'toggle_tap_keyboard':
         final notifier = ref.read(tapToShowKeyboardNotifierProvider.notifier);

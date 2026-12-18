@@ -260,6 +260,7 @@ class AcpSessionManager {
     Duration detachedTurnPollInterval = const Duration(seconds: 3),
     Duration? sessionLoadReplayIdleGap = const Duration(seconds: 2),
     Duration authStatusRefreshWait = acpAuthStatusRefreshWait,
+    Duration handoffRetryBaseDelay = const Duration(seconds: 1),
     String Function()? idempotencyKeyFactory,
   }) : _connector = connector,
        _recentSessions = recentSessions,
@@ -277,6 +278,7 @@ class AcpSessionManager {
        _detachedTurnPollInterval = detachedTurnPollInterval,
        _sessionLoadReplayIdleGap = sessionLoadReplayIdleGap,
        _authStatusRefreshWait = authStatusRefreshWait,
+       _handoffRetryBaseDelay = handoffRetryBaseDelay,
        _idempotencyKeyFactory = idempotencyKeyFactory ?? const Uuid().v4;
 
   final AcpBridgeConnector _connector;
@@ -297,6 +299,7 @@ class AcpSessionManager {
   final Duration _detachedTurnPollInterval;
   final Duration? _sessionLoadReplayIdleGap;
   final Duration _authStatusRefreshWait;
+  final Duration _handoffRetryBaseDelay;
   final String Function() _idempotencyKeyFactory;
 
   final Map<String, _SessionController> _controllers =
@@ -7701,6 +7704,9 @@ class _SessionController {
   var _writingOwnPrompt = false;
   // Whether the transport was connected when its state was last reported.
   var _queueTransportConnected = false;
+  // Whether this attachment has already completed at least one connected
+  // handshake, so subsequent connected transitions trigger handoff refresh.
+  var _hadTransportConnect = false;
   // A prompt from outside this client arrived while its own turn ran. Queued
   // prompts wait until its turn is known to have ended.
   var _remotePromptCrossedOwnTurn = false;
@@ -7728,6 +7734,14 @@ class _SessionController {
   StreamSubscription<void>? _backgroundWorkChangesSub;
   StreamSubscription<AcpSessionSetupResult>? _sessionSetupsSub;
   var _handoffConfigGeneration = 0;
+  var _handoffConfigDeferredUntilConnect = false;
+  var _handoffConfiguredWithAgents = false;
+  var _sentDiscoveryFailureOnAttachment = false;
+  var _lastConfiguredAutoApprove = false;
+  Future<void>? _handoffConfigFuture;
+  Timer? _handoffRetryTimer;
+  var _handoffRetryAttempts = 0;
+  static const _maxHandoffRetryAttempts = 5;
   StreamSubscription<List<cap.AcpPendingClientRequest>>? _capabilityRequestsSub;
   StreamSubscription<MonkeyMuxAcpTransportState>? _transportSub;
   StreamSubscription<MonkeyMuxAcpBridgeException>? _transportErrorSub;
@@ -7982,12 +7996,75 @@ class _SessionController {
     return await host.offersHandoffForHost(_key.hostId);
   }
 
+  void _resetHandoffAttachmentState() {
+    _handoffConfigGeneration++;
+    _handoffConfigFuture = null;
+    _handoffRetryTimer?.cancel();
+    _handoffRetryTimer = null;
+    _handoffRetryAttempts = 0;
+    _handoffConfigDeferredUntilConnect = false;
+    _handoffConfiguredWithAgents = false;
+    _sentDiscoveryFailureOnAttachment = false;
+    _lastConfiguredAutoApprove = false;
+    _hadTransportConnect = false;
+    _queueTransportConnected = false;
+  }
+
+  void _scheduleHandoffRetry() {
+    if (_disposed ||
+        !_holdsAttachment ||
+        _handoffRetryAttempts >= _maxHandoffRetryAttempts) {
+      return;
+    }
+    final delay =
+        _manager._handoffRetryBaseDelay * (1 << _handoffRetryAttempts);
+    _handoffRetryAttempts++;
+    _handoffRetryTimer?.cancel();
+    _handoffRetryTimer = Timer(delay, () {
+      _handoffRetryTimer = null;
+      if (_disposed || !_holdsAttachment) return;
+      unawaited(_configureHandoff(isRetry: true));
+    });
+  }
+
+  Future<void> _awaitLatestHandoffConfig() async {
+    while (!_disposed && _holdsAttachment) {
+      final pending = _handoffConfigFuture;
+      if (pending == null) break;
+      await pending;
+    }
+  }
+
   /// Tells the bridge how to start other agents, so it can carry out this
   /// session's handoffs while the app is away. Working that out asks the host
   /// what is installed, so it runs beside session setup, never ahead of it.
-  Future<void> _configureHandoff() async {
+  Future<void> _configureHandoff({bool isRetry = false}) {
+    final future = _runConfigureHandoff(isRetry: isRetry);
+    _handoffConfigFuture = future;
+    unawaited(
+      future.whenComplete(() {
+        if (identical(_handoffConfigFuture, future)) {
+          _handoffConfigFuture = null;
+        }
+      }),
+    );
+    return future;
+  }
+
+  Future<void> _runConfigureHandoff({bool isRetry = false}) async {
     final host = _manager.handoffHost;
-    if (host == null || _disposed || !attachment.supportsAgentHandoff) return;
+    if (host == null || _disposed || !_holdsAttachment) return;
+    if (!attachment.supportsAgentHandoff) {
+      // On reconnect with retained initialization, ensureInitialized() returns
+      // before the new transport receives the bridge hello that advertises
+      // agent_handoff. Defer until the transport connects.
+      _handoffConfigDeferredUntilConnect = true;
+      return;
+    }
+    _handoffConfigDeferredUntilConnect = false;
+    _handoffRetryTimer?.cancel();
+    _handoffRetryTimer = null;
+    if (!isRetry) _handoffRetryAttempts = 0;
     final generation = ++_handoffConfigGeneration;
     final autoApprove = _autoApprovePermissions;
     final enabled = await host.offersHandoffForHost(_key.hostId);
@@ -7998,6 +8075,20 @@ class _SessionController {
         generation != _handoffConfigGeneration ||
         !_holdsAttachment) {
       return;
+    }
+    final downgradingAutoApprove = _lastConfiguredAutoApprove && !autoApprove;
+    if (config.enabled && config.discoveryFailed) {
+      _scheduleHandoffRetry();
+      if ((_handoffConfiguredWithAgents ||
+              (isRetry && _sentDiscoveryFailureOnAttachment)) &&
+          !downgradingAutoApprove) {
+        _diagnostics.warning(
+          'acp.handoff',
+          'configure_deferred',
+          fields: {'hostId': _key.hostId, 'attempt': _handoffRetryAttempts},
+        );
+        return;
+      }
     }
     try {
       await attachment.client.configureHandoff(
@@ -8010,6 +8101,17 @@ class _SessionController {
           ),
         ),
       );
+      _lastConfiguredAutoApprove = config.enabled && config.autoApprove;
+      if (!config.enabled) {
+        _handoffConfiguredWithAgents = false;
+        _sentDiscoveryFailureOnAttachment = false;
+      } else if (!config.discoveryFailed) {
+        _handoffConfiguredWithAgents = true;
+        _sentDiscoveryFailureOnAttachment = false;
+        _handoffRetryAttempts = 0;
+      } else {
+        _sentDiscoveryFailureOnAttachment = true;
+      }
       _diagnostics.info(
         'acp.handoff',
         'configured',
@@ -8895,6 +8997,7 @@ class _SessionController {
   /// [_BridgeAttachment.release] for the meaning of [permanent].
   Future<bool> _releaseLease({bool permanent = false}) async {
     if (!_holdsAttachment) return false;
+    _resetHandoffAttachmentState();
     final deliveredSequence = attachment.lastDeliveredSequence;
     if (deliveredSequence > _lastAcknowledgedBridgeSequence) {
       _lastAcknowledgedBridgeSequence = deliveredSequence;
@@ -10467,6 +10570,10 @@ class _SessionController {
     _transportSub = attachment.transportStates.listen(_onTransportState);
     _transportErrorSub = attachment.transportErrors.listen(_onTransportError);
     _subscribeAuthStatus();
+    if (attachment.isTransportConnected) {
+      _queueTransportConnected = true;
+      _hadTransportConnect = true;
+    }
     // Seed from a shared attachment that already entered reconnect backoff
     // before this controller subscribed, so setup completion does not promote
     // a disconnected session to ready.
@@ -15325,11 +15432,31 @@ class _SessionController {
     final reconnected = connected && !_queueTransportConnected;
     _queueTransportConnected = connected;
     if (reconnected) {
+      final shouldConfigureHandoff =
+          _hadTransportConnect ||
+          _handoffConfigDeferredUntilConnect ||
+          _handoffRetryTimer != null;
+      _hadTransportConnect = true;
       _reseedActiveModelFromRemote = true;
       // The bridge may not have read what was last written to the
       // connection this one replaces.
       scheduleMicrotask(() {
         if (_disposed || !_queueTransportConnected) return;
+        if (shouldConfigureHandoff) {
+          unawaited(
+            _configureHandoff().whenComplete(() {
+              if (_disposed || !_queueTransportConnected) return;
+              unawaited(
+                _awaitLatestHandoffConfig().whenComplete(() {
+                  if (_disposed || !_queueTransportConnected) return;
+                  _resendQueueOps();
+                  unawaited(_drainPromptQueue());
+                }),
+              );
+            }),
+          );
+          return;
+        }
         _resendQueueOps();
         unawaited(_drainPromptQueue());
       });
@@ -15567,6 +15694,8 @@ class _SessionController {
   Future<void> disposeLocal({bool permanent = true}) async {
     if (_disposed) return;
     _disposed = true;
+    _handoffRetryTimer?.cancel();
+    _handoffRetryTimer = null;
     _recentPersistTimer?.cancel();
     _recentPersistTimer = null;
     _backgroundWork.dispose();
@@ -15622,6 +15751,7 @@ class _SessionController {
   }
 
   Future<void> _cancelSubscriptions() async {
+    _resetHandoffAttachmentState();
     _failPendingV2Turn(const AcpConnectionClosedException());
     _liveRootExecutionState = null;
     _appliedRootExecutionState = null;
