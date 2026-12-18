@@ -1350,8 +1350,11 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
         connectionId: connectionId,
         session: session,
         onOpenInBrowser: _openPortForwardBrowserTunnel,
-        // The user chose here, so a reconnect must not place the hold again.
-        onLinkHoldEnded: () => _linkPortForwardsReleased = true,
+        onLinkHoldEnded: () {
+          if (mounted && identical(session, _activeSession())) {
+            _forwardingApproval = connectionId;
+          }
+        },
       );
     } finally {
       _restoreTemporarilyDismissedTerminalKeyboard(shouldRestoreKeyboard);

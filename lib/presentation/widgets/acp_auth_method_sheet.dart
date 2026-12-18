@@ -38,6 +38,7 @@ import '../../domain/services/ssh_service.dart';
 import '../../domain/services/terminal_theme_service.dart';
 import '../providers/entity_list_providers.dart';
 import 'acp_connection_support.dart';
+import 'acp_launch_routes.dart';
 import 'acp_sign_in_terminal.dart';
 import 'cursor_block.dart';
 import 'keyboard_toolbar.dart';
@@ -87,19 +88,23 @@ final class AcpAuthRefreshRequested extends AcpAuthMethodSelection {
 Future<AcpAuthMethodSelection?> showAcpAuthMethodSheet(
   BuildContext context, {
   required AcpAuthenticationRequest request,
+  ShareRouteRegistration? registerShareRoute,
   bool offerProviderCommand = false,
   bool offerRefreshAction = false,
-}) => showModalBottomSheet<AcpAuthMethodSelection>(
-  context: context,
-  isScrollControlled: true,
-  useSafeArea: true,
-  showDragHandle: true,
-  builder: (context) => AcpAuthMethodSheet(
-    request: request,
-    offerProviderCommand: offerProviderCommand,
-    offerRefreshAction: offerRefreshAction,
-  ),
-);
+}) {
+  final key = GlobalKey<_AcpAuthMethodSheetState>();
+  return showAcpLaunchSheet<AcpAuthMethodSelection>(
+    context,
+    register: registerShareRoute,
+    onRevoke: () => key.currentState?._revoke(),
+    builder: (context) => AcpAuthMethodSheet(
+      key: key,
+      request: request,
+      offerProviderCommand: offerProviderCommand,
+      offerRefreshAction: offerRefreshAction,
+    ),
+  );
+}
 
 /// Builds a launch-time chooser that asks with [showAcpAuthMethodSheet].
 ///
@@ -109,20 +114,24 @@ Future<AcpAuthMethodSelection?> showAcpAuthMethodSheet(
 /// refresh sign-in outside the sheet; the launch is then declined.
 AcpAuthenticationChooser acpAuthenticationChooser(
   BuildContext context, {
+  ShareReconnect? share,
   bool offerProviderCommand = false,
   VoidCallback? onProviderCommand,
   VoidCallback? onRefreshRequested,
 }) => (request) async {
   // A launch outlives the sheet or screen that started it, and its agent can
   // ask while the user is elsewhere. Ask over whatever is on screen then.
+  if (share != null && (!context.mounted || !share.isCurrent())) return null;
   final host = context.mounted ? context : appNavigatorKey.currentContext;
   if (host == null || !host.mounted) return null;
   final selection = await showAcpAuthMethodSheet(
     host,
+    registerShareRoute: share?.register,
     request: request,
     offerProviderCommand: offerProviderCommand,
     offerRefreshAction: onRefreshRequested != null,
   );
+  if (share != null && (!context.mounted || !share.isCurrent())) return null;
   switch (selection) {
     case AcpAuthMethodChosen(:final choice):
       return choice;
@@ -162,6 +171,7 @@ Future<bool> runAcpTerminalSignIn(
   List<KeyboardToolbarSnippetFolder> snippetFolders =
       const <KeyboardToolbarSnippetFolder>[],
   bool? snippetKeyTokensReady,
+  ShareRouteRegistration? registerShareRoute,
 }) async {
   final messenger = ScaffoldMessenger.maybeOf(context);
   var launch = requested;
@@ -252,6 +262,7 @@ Future<bool> runAcpTerminalSignIn(
   }
   return showAcpSignInTerminal(
     context,
+    registerShareRoute: registerShareRoute,
     launch: launch,
     browserNonce: browserNonce,
     createBrowserSession: () =>
@@ -266,12 +277,14 @@ Future<bool> runAcpTerminalSignIn(
     onLoadSnippets: snippetRepo != null
         ? () => _loadSignInTerminalSnippets(snippetRepo)
         : null,
-    start: ({required columns, required rows}) => startAcpSignInOverSsh(
-      activeSession,
-      command,
-      columns: columns,
-      rows: rows,
-    ),
+    start: ({required columns, required rows, required cancelled}) =>
+        startAcpSignInOverSsh(
+          activeSession,
+          command,
+          cancelled: cancelled,
+          columns: columns,
+          rows: rows,
+        ),
   );
 }
 
@@ -450,6 +463,7 @@ Future<bool?> runAcpProviderTerminalSignIn(
   List<KeyboardToolbarSnippetFolder> snippetFolders =
       const <KeyboardToolbarSnippetFolder>[],
   bool? snippetKeyTokensReady,
+  ShareRouteRegistration? registerShareRoute,
 }) async {
   final activeSession =
       session ??
@@ -486,6 +500,7 @@ Future<bool?> runAcpProviderTerminalSignIn(
     context,
     ref,
     launch,
+    registerShareRoute: registerShareRoute,
     session: activeSession,
     terminalTheme: terminalTheme,
     fontFamily: fontFamily,
@@ -533,6 +548,14 @@ class _AcpAuthMethodSheetState extends State<AcpAuthMethodSheet> {
   var _refreshing = false;
   var _generation = 0;
   AcpRequestCancellation? _pendingSignIn;
+  bool _revoked = false;
+
+  void _revoke() {
+    _revoked = true;
+    _generation++;
+    _pendingSignIn?.cancel();
+    _pendingSignIn = null;
+  }
 
   @override
   void dispose() {
@@ -542,7 +565,7 @@ class _AcpAuthMethodSheetState extends State<AcpAuthMethodSheet> {
   }
 
   Future<void> _choose(AcpAuthMethod method) async {
-    if (method.isEnvVar || _refreshing) return;
+    if (_revoked || method.isEnvVar || _refreshing) return;
     if (method.isTerminal) {
       Navigator.of(context)
           .pop(AcpAuthMethodChosen(AcpAuthenticationInTerminal(method)));
@@ -566,8 +589,10 @@ class _AcpAuthMethodSheetState extends State<AcpAuthMethodSheet> {
     if (identical(_pendingSignIn, cancellation)) _pendingSignIn = null;
     if (!mounted || generation != _generation) return;
     if (error == null) {
-      Navigator.of(context)
-          .pop(const AcpAuthMethodChosen(AcpAuthenticationCompleted()));
+      AcpLaunchScope.complete(
+        context,
+        const AcpAuthMethodChosen(AcpAuthenticationCompleted()),
+      );
       return;
     }
     setState(() {
@@ -579,7 +604,9 @@ class _AcpAuthMethodSheetState extends State<AcpAuthMethodSheet> {
 
   Future<void> _refreshAuthentication() async {
     final refresh = widget.request.refreshAuthentication;
-    if (refresh == null || _refreshing || _authenticating != null) return;
+    if (_revoked || refresh == null || _refreshing || _authenticating != null) {
+      return;
+    }
     final generation = ++_generation;
     setState(() {
       _refreshing = true;
@@ -588,8 +615,10 @@ class _AcpAuthMethodSheetState extends State<AcpAuthMethodSheet> {
     final error = await refresh();
     if (!mounted || generation != _generation) return;
     if (error == null) {
-      Navigator.of(context)
-          .pop(const AcpAuthMethodChosen(AcpAuthenticationCompleted()));
+      AcpLaunchScope.complete(
+        context,
+        const AcpAuthMethodChosen(AcpAuthenticationCompleted()),
+      );
       return;
     }
     setState(() {
@@ -601,9 +630,7 @@ class _AcpAuthMethodSheetState extends State<AcpAuthMethodSheet> {
   void _cancel() {
     // Stop waiting and tell the agent to stop its login flow; the launch then
     // gives up and releases the agent connection.
-    _pendingSignIn?.cancel();
-    _pendingSignIn = null;
-    _generation++;
+    _revoke();
     Navigator.of(context).pop();
   }
 

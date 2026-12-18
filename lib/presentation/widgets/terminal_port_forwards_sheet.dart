@@ -187,7 +187,10 @@ class _TerminalPortForwardsSheetState
           // starts it, even though the host setting is on.
           isHeld:
               (autoForwardPorts ?? false) &&
-              sessions.isAutomaticForwardingHeld(widget.hostId),
+              sessions.isForwardingHeldForConnection(
+                widget.hostId,
+                widget.connectionId,
+              ),
         ),
         const Divider(height: 1),
         Expanded(
@@ -308,7 +311,10 @@ class _TerminalPortForwardsSheetState
     final onLinkHoldEnded = widget.onLinkHoldEnded;
     setState(() => _isUpdatingAutoForwardPorts = true);
     try {
-      await sessions.releaseAutomaticForwardingHold(widget.hostId);
+      await sessions.startForwardingForConnection(
+        widget.hostId,
+        widget.connectionId,
+      );
       onLinkHoldEnded?.call();
       if (mounted) {
         _showMessage('Detecting open ports on this host.');
@@ -340,13 +346,15 @@ class _TerminalPortForwardsSheetState
     }
     // Captured before the first await so dismissing the sheet mid-save still
     // applies the change to live sessions.
+    final hostId = widget.hostId;
+    final connectionId = widget.connectionId;
     final hostRepository = ref.read(hostRepositoryProvider);
     final sessions = ref.read(activeSessionsProvider.notifier);
     final onLinkHoldEnded = widget.onLinkHoldEnded;
     setState(() => _isUpdatingAutoForwardPorts = true);
     try {
       final updated = await hostRepository.setAutoForwardPorts(
-        widget.hostId,
+        hostId,
         enabled: enabled,
       );
       if (!updated) {
@@ -355,10 +363,16 @@ class _TerminalPortForwardsSheetState
         }
         return;
       }
-      // Toggling here is an explicit choice, so it also ends any hold a
-      // link-opened connection placed on automatic forwarding.
-      await sessions.releaseAutomaticForwardingHold(widget.hostId);
-      onLinkHoldEnded?.call();
+      // Turning detection off changes the saved preference. It grants
+      // no permission to start the connection's saved forwards.
+      if (enabled &&
+          sessions.getConnectionsForHost(hostId).contains(connectionId)) {
+        await sessions.startForwardingForConnection(hostId, connectionId);
+        onLinkHoldEnded?.call();
+      } else {
+        // Also applies if the displayed connection closed during the save.
+        await sessions.reconfigureAutomaticPortForwardingForHost(hostId);
+      }
       if (mounted) {
         _showMessage(
           enabled

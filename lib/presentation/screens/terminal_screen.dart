@@ -125,6 +125,7 @@ import '../widgets/acp_auth_method_sheet.dart';
 import '../widgets/acp_composer.dart';
 import '../widgets/acp_connection_support.dart';
 import '../widgets/acp_diff.dart' show legibleDiffColor;
+import '../widgets/acp_launch_routes.dart';
 import '../widgets/acp_message_thread.dart' show kAcpMessageThreadPadding;
 import '../widgets/acp_native_badge.dart';
 import '../widgets/acp_native_starting_view.dart';
@@ -144,6 +145,7 @@ import '../widgets/connection_attempt_dialog.dart';
 import '../widgets/cursor_block.dart';
 import '../widgets/device_debug_sheet.dart';
 import '../widgets/display_fold.dart';
+import '../widgets/incoming_share.dart';
 import '../widgets/keyboard_list_navigation.dart';
 import '../widgets/keyboard_toolbar.dart';
 import '../widgets/monkey_terminal_view.dart';
@@ -813,6 +815,8 @@ class TerminalScreen extends ConsumerStatefulWidget {
     this.initialTmuxWindowRequiresVisibleSession = false,
     this.openedFromNotification = false,
     this.openedFromLink = false,
+    this.openedFromShare = false,
+    this.shareId,
     this.startPresetAgent = false,
     this.initiallyExpandTmuxWindows = false,
     this.initiallyShowKeyboard = false,
@@ -867,6 +871,12 @@ class TerminalScreen extends ConsumerStatefulWidget {
   /// running MonkeyMux preset workspace without starting the agent. A target
   /// window that no longer exists is reported, not ignored.
   final bool openedFromLink;
+
+  /// A share authorizes only the requested connection or chat.
+  final bool openedFromShare;
+
+  /// Required only for initial navigation to a staged item.
+  final String? shareId;
 
   /// Whether the user just confirmed this host's launch preset in a link's
   /// review, so the screen's first connection runs it without asking again
@@ -1002,6 +1012,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   bool _suppressTerminalAutoScrollFromTerminalRefresh = false;
   bool _isConnecting = true;
   bool _connectionCancelled = false;
+  SshConnectionCancellationToken? _connectionAttempt;
   String? _error;
   bool _showKeyboardToolbar = !_hideStoreScreenshotKeyboardToolbar;
   bool _detectedSensitiveKeyboardPrompt = false;
@@ -1102,6 +1113,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   Object? _continuationChatLease;
   AcpResumeDecision? _finishContinueDispatch;
   AcpSessionKey? _pendingInitialNativeAcpSessionKey;
+  ShareReconnect? _pendingShareReconnect;
   late bool _pendingInitialShell = widget.initiallyShowShell;
   String? _pendingInitialNativeAcpBridgeId;
   String? _pendingInitialNativeAcpSessionRef;
@@ -1486,8 +1498,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   /// is still owed. The first auto-connect that runs the preset spends it,
   /// so a reconnect or a retry never starts the agent a second time.
   late bool _confirmedPresetLaunchPending = widget.startPresetAgent;
-  bool _linkPortForwardsReleased = false;
-  bool _linkPortForwardOfferShown = false;
+  int? _forwardingApproval;
+  int? _forwardingOffer;
   bool _restoreKeyboardAfterAppResume = false;
   final GlobalKey _terminalOverflowMenuButtonKey = GlobalKey();
   double? _terminalOverflowMenuAnchorTopCache;
@@ -2311,20 +2323,22 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     required String title,
     required String Function(TerminalCommandReview review) messageBuilder,
     required String confirmLabel,
-    VoidCallback? onReviewShown,
+    ValueChanged<TerminalCommandReview>? onReviewShown,
+    IncomingShareScope? share,
   }) async {
     while (mounted) {
       final review = buildReview(_terminalCommandAfterInsertion(insertedText));
-      if (!review.requiresReview) {
+      if (share == null && !review.requiresReview) {
         return true;
       }
 
-      onReviewShown?.call();
+      onReviewShown?.call(review);
       final shouldInsert = await _confirmCommandInsertion(
         title: title,
         message: messageBuilder(review),
         confirmLabel: confirmLabel,
         review: review,
+        share: share,
       );
       if (!mounted || !shouldInsert) {
         return false;
@@ -3934,6 +3948,16 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
   Future<void> _loadHostAndConnect() async {
     if (!mounted) return;
+    final initialGeneration = _connectGeneration;
+    final handoff = _shareHandoff;
+    final shareConnect = handoff?.connect;
+    final current = handoff?.isCurrent;
+    if (widget.shareId != null &&
+        (shareConnect == null || current?.call() != true)) {
+      _cancelConnectionAttempt();
+      return;
+    }
+    _pendingShareReconnect = handoff?.reconnect;
     // Load host data first for theme
     final hostRepo = ref.read(hostRepositoryProvider);
     final presetService = ref.read(agentLaunchPresetServiceProvider);
@@ -4039,7 +4063,15 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         }
       }
     }
-    await _connect(preferredConnectionId: connectionId, forceNew: forceNew);
+    // A cancellation or explicit retry may have superseded the initial
+    // lookup while the host, theme or existing mux sessions were loading.
+    if (_connectionCancelled || initialGeneration != _connectGeneration) return;
+    await _connect(
+      preferredConnectionId: connectionId,
+      forceNew: forceNew,
+      shareConnect: shareConnect,
+      initialShareCurrent: current,
+    );
   }
 
   Future<void> _loadTheme({
@@ -4148,10 +4180,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
   Future<void> _connect({
     int? preferredConnectionId,
+    ShareConnect? shareConnect,
+    bool Function()? initialShareCurrent,
     bool forceNew = false,
     bool showProgressDialog = false,
   }) async {
-    if (!mounted) return;
+    if (!mounted || _connectionCancelled) return;
     final connectGeneration = ++_connectGeneration;
     bool isCurrentConnect() =>
         mounted &&
@@ -4161,7 +4195,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
     // Clean up any previous connection state before reconnecting.
     await _releaseShellStreams(awaitCancel: true);
-    if (!mounted || connectGeneration != _connectGeneration) return;
+    if (!isCurrentConnect()) return;
+    if (initialShareCurrent?.call() == false) {
+      _cancelConnectionAttempt();
+      return;
+    }
     _hideShellCompletionPopup();
     _clearOwnedTerminalCallbacks(dropHeldInput: true);
     _shell = null;
@@ -4170,7 +4208,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
     setState(() {
       _isConnecting = true;
-      _connectionCancelled = false;
       _error = null;
       _connectionOpenedWorkingDirectory = null;
     });
@@ -4240,23 +4277,40 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           ref.read(monetizationServiceProvider).currentState;
 
       if (!mounted || !isCurrentConnect()) return;
-      if (_holdsLinkPortForwards) {
-        _sessionsNotifier!.holdAutomaticForwardingUntilStarted(widget.hostId);
-      }
-      final result = showProgressDialog && _host != null
-          ? await connectToHostWithProgressDialog(
-              context,
-              ref,
-              _host!,
-              forceNew: shouldForceNew,
-            )
-          : await _sessionsNotifier!.connect(
-              widget.hostId,
-              forceNew: shouldForceNew,
-              useHostThemeOverrides: monetizationState.allowsFeature(
-                MonetizationFeature.hostSpecificThemes,
-              ),
+      final useHostThemeOverrides = monetizationState.allowsFeature(
+        MonetizationFeature.hostSpecificThemes,
+      );
+      final token = _connectionAttempt =
+          !widget.openedFromShare && _holdsLinkPortForwards()
+          ? SshConnectionCancellationToken.forLink()
+          : SshConnectionCancellationToken(
+              deferAutomaticForwarding: widget.openedFromShare,
             );
+      final SshConnectionResult result;
+      try {
+        result = shareConnect != null
+            ? await shareConnect(
+                forceNew: shouldForceNew,
+                cancellationToken: token,
+                useHostThemeOverrides: useHostThemeOverrides,
+              )
+            : showProgressDialog && _host != null
+            ? await connectToHostWithProgressDialog(
+                context,
+                ref,
+                _host!,
+                forceNew: shouldForceNew,
+                cancellationToken: token,
+              )
+            : await _sessionsNotifier!.connect(
+                widget.hostId,
+                forceNew: shouldForceNew,
+                cancellationToken: token,
+                useHostThemeOverrides: useHostThemeOverrides,
+              );
+      } finally {
+        if (identical(_connectionAttempt, token)) _connectionAttempt = null;
+      }
 
       if (!mounted || connectGeneration != _connectGeneration) return;
 
@@ -6145,15 +6199,17 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     final autoStartForwards = forwards.where((f) => f.autoStart).toList();
     if (autoStartForwards.isEmpty) return;
     // A link never opens tunnels on its own; _offerLinkPortForwards asks.
-    if (_holdsLinkPortForwards && !confirmed) return;
+    if (_holdsLinkPortForwards(session.connectionId) && !confirmed) return;
 
     var startedCount = 0;
     final failedNames = <String>[];
     for (final forward in autoStartForwards) {
+      if (!mounted || !identical(session, _activeSession())) return;
       final result = await activatePortForwardOnConnectedSession(
         sessions: ref.read(activeSessionsProvider.notifier),
         portForward: forward,
         preferredConnectionId: session.connectionId,
+        requiredSession: session,
       );
       switch (result.status) {
         case PortForwardActivationStatus.started:
@@ -6189,11 +6245,28 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
   }
 
-  /// Whether a link or a link's preset review opened this terminal and the
-  /// user has not started its port forwarding yet.
-  bool get _holdsLinkPortForwards =>
-      (widget.openedFromLink || widget.startPresetAgent) &&
-      !_linkPortForwardsReleased;
+  // Link approvals last for this screen. A share approval belongs only
+  // to the reviewed connection, even if a reconnect uses the same host.
+  bool _shareHoldsForwarding(int connectionId) =>
+      widget.openedFromShare ||
+      ref
+          .read(activeSessionsProvider.notifier)
+          .isShareForwardingHeld(connectionId);
+
+  bool _holdsLinkPortForwards([int? connectionId]) {
+    if (connectionId != null) {
+      if (_shareHoldsForwarding(connectionId)) {
+        return _forwardingApproval != connectionId;
+      }
+      if (ref
+          .read(activeSessionsProvider.notifier)
+          .isForwardingHeldForConnection(widget.hostId, connectionId)) {
+        return true;
+      }
+    }
+    return (widget.openedFromLink || widget.startPresetAgent) &&
+        _forwardingApproval == null;
+  }
 
   /// Spends the launch the user confirmed in a link's preset review and
   /// reports whether it was still owed.
@@ -6203,21 +6276,30 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     return pending;
   }
 
-  /// Offers, once per screen and after any command review, the port
-  /// forwarding a link held back: auto-start forwards and open-port
-  /// detection.
+  /// Offers forwarding after command review, once per link screen or
+  /// newly opened share connection.
   Future<void> _offerLinkPortForwards(SshSession session) async {
-    if (!_holdsLinkPortForwards || _linkPortForwardOfferShown) return;
+    bool needsOffer() =>
+        _holdsLinkPortForwards(session.connectionId) &&
+        (_shareHoldsForwarding(session.connectionId)
+            ? _forwardingOffer != session.connectionId
+            : _forwardingOffer == null);
+    if (!needsOffer()) return;
     final forwards = await ref
         .read(portForwardRepositoryProvider)
         .getByHostId(widget.hostId);
-    if (!mounted) return;
+    if (!mounted || !identical(session, _activeSession()) || !needsOffer()) {
+      return;
+    }
     final sessions = ref.read(activeSessionsProvider.notifier);
     // Offer only what the link actually held back: detection the host has
     // switched on, and auto-start forwards not already running.
     final heldDetection =
         (_host?.autoForwardPorts ?? false) &&
-        sessions.isAutomaticForwardingHeld(widget.hostId);
+        sessions.isForwardingHeldForConnection(
+          widget.hostId,
+          session.connectionId,
+        );
     final idleAutoStart = forwards.any(
       (forward) =>
           forward.autoStart &&
@@ -6227,22 +6309,27 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           ),
     );
     if (!heldDetection && !idleAutoStart) return;
-    _linkPortForwardOfferShown = true;
+    _forwardingOffer = session.connectionId;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: const Text(
-          'A link opened this connection, so port forwarding is off until '
-          'you start it.',
+        content: Text(
+          _shareHoldsForwarding(session.connectionId)
+              ? 'A share opened this connection. Port forwarding is off until you start it.'
+              : 'A link opened this connection, so port forwarding is off until '
+                    'you start it.',
         ),
         action: SnackBarAction(
           label: 'Start',
           onPressed: () {
-            if (!mounted) return;
-            _linkPortForwardsReleased = true;
+            if (!mounted || !identical(session, _activeSession())) return;
+            _forwardingApproval = session.connectionId;
             unawaited(
               ref
                   .read(activeSessionsProvider.notifier)
-                  .releaseAutomaticForwardingHold(widget.hostId),
+                  .startForwardingForConnection(
+                    widget.hostId,
+                    session.connectionId,
+                  ),
             );
             unawaited(_startPortForwards(session, confirmed: true));
           },
@@ -6296,9 +6383,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       return (command: attachCommand, handled: true);
     }
 
-    // A continuation may attach an existing MonkeyMux workspace above,
-    // but never starts a preset, runs a snippet or offers a new workspace.
-    if (_continuationTarget != null) {
+    // Both can attach a selected workspace above. Neither authorizes
+    // a saved command, snippet, preset or a new workspace.
+    if (widget.openedFromShare || _continuationTarget != null) {
       return (command: null, handled: true);
     }
 
@@ -9238,7 +9325,15 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
                       )
                       .firstOrNull
                 : null);
-        if (manager.setupFailure(target) != null ||
+        // A recent chosen for sharing may have lost its window. Let the
+        // embedded chat reconnect it through the normal permission flow.
+        if (_pendingShareReconnect?.isCurrent() == false) return;
+        final share = IncomingShareScope.maybeOf(context);
+        final shareTarget =
+            share?.destination?.matches(target) == true &&
+            share?.isCurrent?.call() != false;
+        if (shareTarget ||
+            manager.setupFailure(target) != null ||
             (tracked != null && tracked.isLive)) {
           _openNativeAcpSession(tracked?.key ?? target);
           return;
@@ -10004,6 +10099,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
                   )
                   .firstOrNull;
     if (window == null || !window.isNativeAcp) return;
+    // A restarted window can contain a different conversation. Opening a
+    // share only authorizes the selected chat, so use its recent entry.
+    if (_pendingShareReconnect != null &&
+        window.nativeAcpBridgeId != target?.bridgeId) {
+      return;
+    }
     // A restart can start a new session, so a window matched by a bridge it
     // replaced opens whichever session its current bridge has.
     final requestedSessionId = window.nativeAcpBridgeId == target?.bridgeId
@@ -10015,10 +10116,14 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         : null;
     _pendingInitialNativeAcpSessionKey = null;
     _clearPendingInitialMuxWindowTargets();
+    final share = _pendingShareReconnect;
+    _pendingShareReconnect = null;
+    if (share?.isCurrent() == false) return;
     unawaited(
       _openNativeWindowFromSnapshot(
         session,
         window,
+        share: share,
         requestedSessionId: requestedSessionId?.isEmpty == true
             ? null
             : requestedSessionId,
@@ -10030,6 +10135,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   Future<void> _openNativeWindowFromSnapshot(
     SshSession session,
     TmuxWindow window, {
+    ShareReconnect? share,
     String? requestedSessionId,
     String? requestedSessionRef,
     bool showLiveChatImmediately = false,
@@ -10040,6 +10146,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         session,
         windowIndex: window.index,
         windowId: window.id,
+        share: share,
         bridgeId: window.nativeAcpBridgeId!,
         providerId: window.nativeAcpProviderId!,
         workingDirectory: window.currentPath,
@@ -11351,6 +11458,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     String? requestedSessionId,
     String? requestedSessionRef,
     int? requestGeneration,
+    ShareReconnect? share,
     bool showLiveChatImmediately = false,
     bool restoringViewport = false,
     _DefaultMuxWindow? defaultWindow,
@@ -11360,6 +11468,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     // after this screen was disposed or switched to another session. Nothing
     // below may pause parsing or call setState for a session it doesn't own.
     if (!mounted ||
+        share?.isCurrent() == false ||
         !identical(sshSession, _activeSession()) ||
         !_isTmuxActive ||
         _activeMuxBackend != RemoteMuxBackend.monkeyMux ||
@@ -11455,6 +11564,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             requestedSessionId: requestedSessionId,
             requestedSessionRef: requestedSessionRef,
             requestGeneration: requestedGeneration,
+            share: share,
             showLiveChatImmediately: showLiveChatImmediately,
             restoringViewport: restoringViewport,
             defaultWindow: defaultWindow,
@@ -11512,6 +11622,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           requestedSessionId: requestedSessionId,
           requestedSessionRef: requestedSessionRef,
           requestGeneration: requestedGeneration,
+          share: share,
           tracked: tracked,
           matchesRequestedSession: matchesRequestedSession,
           alreadyShown: showNow,
@@ -11606,6 +11717,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     required String providerId,
     required int requestGeneration,
     required AcpSessionState? tracked,
+    required ShareReconnect? share,
     required bool Function(String) matchesRequestedSession,
     required bool alreadyShown,
     required _DefaultMuxWindow? defaultWindow,
@@ -11618,6 +11730,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   }) async {
     bool requestIsCurrent() =>
         mounted &&
+        share?.isCurrent() != false &&
         identical(sshSession, _activeSession()) &&
         _isTmuxActive &&
         _activeMuxBackend == RemoteMuxBackend.monkeyMux &&
@@ -11774,15 +11887,25 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         : (_workingDirectoryPath ?? _host?.tmuxWorkingDirectory ?? '~');
     Future<AcpSessionLaunchResult> reconnect({
       List<AcpSessionKey> replace = const <AcpSessionKey>[],
+      bool afterSignIn = false,
     }) => manager.reconnectSession(
       hostId: sshSession.hostId,
       providerId: providerId,
       bridgeId: bridgeId,
       acpSessionId: acpSessionId,
       cwd: cwd,
-      confirmInstall: (request) => confirmAcpMonkeyMuxInstall(context, request),
+      confirmInstall: (request) => confirmAcpMonkeyMuxInstall(
+        context,
+        request,
+        stillWanted: share == null ? null : requestIsCurrent,
+        registerShareRoute: share?.register,
+      ),
+      chooseAuthentication: share == null
+          ? null
+          : acpAuthenticationChooser(context, share: share),
+      stillWanted: share == null ? null : requestIsCurrent,
       autoApprovePermissions: _startClisInYoloMode,
-      knownRemoteBridge: bridge,
+      knownRemoteBridge: afterSignIn ? null : bridge,
       replace: replace,
     );
 
@@ -11882,13 +12005,40 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
     try {
       if (!mounted) return;
-      final result = await runAcpLaunchWithConcurrencyResolution(
+      var result = await runAcpLaunchWithConcurrencyResolution(
         context,
         ref,
         launch: (replace) => reconnectWithTransportRetry(replace: replace),
         isCurrent: requestIsCurrent,
+        registerShareRoute: share?.register,
         cancellation: cancellation,
       );
+      // A terminal method runs outside the refusing agent. Retry only
+      // after explicit sign-in, without replaying a prior replacement.
+      if (mounted &&
+          share != null &&
+          requestIsCurrent() &&
+          result is AcpSessionLaunchFailed &&
+          result.terminalAuthentication != null) {
+        final signIn = result.terminalAuthentication!;
+        final signedIn = await runAcpTerminalSignIn(
+          context,
+          ref,
+          signIn,
+          session: sshSession,
+          registerShareRoute: share.register,
+          terminalTheme: _currentTheme,
+        );
+        if (signedIn && requestIsCurrent()) {
+          await manager.stopUnusedBridge(
+            provisionalKey,
+            stillWanted: requestIsCurrent,
+          );
+          if (requestIsCurrent()) result = await reconnect(afterSignIn: true);
+        } else {
+          result = null;
+        }
+      }
       if (result == null) {
         // A superseding request dismisses the sheet; restore for it too.
         restoreAfterFailedHandoff(
@@ -11906,6 +12056,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         case AcpSessionLaunchStarted(:final key):
           if (_activeNativeAcpSessionKey == provisionalKey &&
               key != provisionalKey) {
+            IncomingShareScope.maybeOf(context)?.onReconnect
+                ?.call(provisionalKey, key);
             _openNativeAcpSession(key, preserveNavigationGeneration: true);
           }
           if (key.bridgeId != bridgeId) {
@@ -11960,6 +12112,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
     _pendingInitialNativeAcpSessionKey = null;
     _clearPendingInitialMuxWindowTargets();
+    if (_pendingShareReconnect?.isCurrent() == false) return;
     _openNativeAcpSession(target, allowWithoutMux: true);
   }
 
@@ -12470,8 +12623,14 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     final initialContinue =
         widget.continueTarget?.chat == key &&
         !_nativeAgentViewKeys.containsKey(key.value);
+    final initialShare =
+        key == widget.initialNativeAcpSessionKey &&
+            !_nativeAgentViewKeys.containsKey(key.value)
+        ? _pendingShareReconnect
+        : null;
     return AgentChatScreen(
       connectionId: _connectionId,
+      initialShare: initialShare,
       key: _nativeAgentViewKeys.putIfAbsent(key.value, GlobalKey.new),
       hostId: key.hostId,
       providerId: key.providerId,
@@ -14039,6 +14198,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     );
   }
 
+  IncomingShareScope? get _shareHandoff => IncomingShareScope.forHost(
+    context,
+    widget.hostId,
+    upload: false,
+    shareId: widget.shareId,
+  );
+
   /// Abandons the in-flight connection attempt for this terminal's host.
   void _cancelConnectionAttempt() {
     _forcedMonkeyMuxReloadRequest?.cancel();
@@ -14049,10 +14215,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       Navigator.of(context).pop();
       return;
     }
-    final cancelled = ref
-        .read(activeSessionsProvider.notifier)
-        .cancelConnectionAttempt(widget.hostId);
-    if (!cancelled && mounted) {
+    final token = _connectionAttempt;
+    if (token != null) {
+      token.cancel();
+    } else if (mounted) {
       setState(() {
         _isConnecting = false;
         _connectionCancelled = true;
@@ -14065,7 +14231,21 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (_isConnecting) {
       return;
     }
-    _connectGeneration++;
+    // Capture the owner before releasing the old streams. If the share
+    // expires during that await, never fall through to an ordinary connect.
+    final handoff = showProgressDialog ? null : _shareHandoff;
+    if (!showProgressDialog &&
+        widget.shareId != null &&
+        (handoff?.connect == null || handoff?.isCurrent?.call() != true)) {
+      // The original destination no longer authorizes a fresh connection.
+      // Leave the disconnected terminal open for an explicit Reconnect.
+      if (mounted) setState(() => _error = 'Connection closed');
+      return;
+    }
+    _pendingShareReconnect = handoff?.reconnect;
+    final generation = ++_connectGeneration;
+    bool current() =>
+        mounted && !_connectionCancelled && generation == _connectGeneration;
     _unconfirmedNotificationReuseConnectionId = null;
     _preserveNativeTargetForReconnect(fallbackToActive: true);
     _rememberMonkeyMuxReconnectTarget(_observedSession ?? _activeSession());
@@ -14098,14 +14278,18 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _connectionLostWhileBackgrounded = false;
     try {
       await _releaseShellStreams(awaitCancel: true);
+      if (!current()) return;
       _shell = null;
       if (previousConnectionId != null) {
         await _disconnectConnection(previousConnectionId);
       }
-      if (!mounted) {
-        return;
-      }
-      await _connect(forceNew: true, showProgressDialog: showProgressDialog);
+      if (!current()) return;
+      await _connect(
+        forceNew: true,
+        showProgressDialog: showProgressDialog,
+        shareConnect: handoff?.connect,
+        initialShareCurrent: handoff?.isCurrent,
+      );
     } finally {
       if (!mounted) {
         _isConnecting = false;
@@ -14139,6 +14323,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
   @override
   void dispose() {
+    _connectionAttempt?.cancel();
     if (_continuationTarget != null) _continuationToken.cancel();
     // A launch whose command may already be running is kept and checked,
     // never removed blind.
@@ -14263,7 +14448,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       }
       if (_connectionLostWhileBackgrounded && mounted) {
         _connectionLostWhileBackgrounded = false;
-        _terminal.write('\r\n[reconnecting...]\r\n');
+        if (widget.shareId == null ||
+            _shareHandoff?.isCurrent?.call() == true) {
+          _terminal.write('\r\n[reconnecting...]\r\n');
+        }
         unawaited(_reconnect(showProgressDialog: false));
       } else if (session != null &&
           _activeNativeAcpSessionKey == null &&
@@ -15278,6 +15466,43 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           keyboardButton,
       ],
     ];
+    final incoming = IncomingShareScope.maybeOf(context);
+    final destination = incoming?.destination;
+    final displayedChat = _activeNativeAcpSessionKey;
+    final Widget? shareBar;
+    if (incoming == null ||
+        destination == null ||
+        destination.hostId != widget.hostId ||
+        destination.upload) {
+      shareBar = null;
+    } else if (destination.session != null) {
+      final atTarget =
+          displayedChat != null && destination.matches(displayedChat);
+      shareBar = atTarget && _activeNativeAcpSessionState != null
+          ? null
+          : IncomingShareBar(
+              share: incoming,
+              message: atTarget ? 'Waiting for agent' : 'Share pending',
+              label: 'Choose agent',
+              onPressed: incoming.chooseAgain,
+            );
+    } else {
+      shareBar = IncomingShareBar(
+        share: incoming,
+        label: showsNativeAgent ? 'Show terminal' : 'Review paste',
+        onPressed: showsNativeAgent
+            ? _showTerminalViewport
+            : connectionState == SshConnectionState.connected &&
+                  activeSession?.hostId == widget.hostId
+            ? () => unawaited(
+                _pasteClipboard(
+                  promptText: incoming.item!.text,
+                  share: incoming,
+                ),
+              )
+            : null,
+      );
+    }
     final terminalBody = Builder(
       builder: (bodyContext) {
         final showsKeyboardToolbar =
@@ -15443,6 +15668,14 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
                       extraKeysButton,
                       overflowMenu,
                     ],
+            ),
+      bottomNavigationBar: shareBar == null
+          ? null
+          : Padding(
+              padding: EdgeInsets.only(
+                bottom: MediaQuery.viewInsetsOf(context).bottom,
+              ),
+              child: SafeArea(top: false, child: shareBar),
             ),
       body: verticalBar == null
           ? terminalBody

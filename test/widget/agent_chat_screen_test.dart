@@ -424,6 +424,7 @@ class _HandoffManager extends FakeAcpSessionManager {
     AcpSessionWorkspaceOptions? workspace,
     bool unarchiveFirst = false,
     ValueChanged<AcpSessionKey>? onSessionPublished,
+    bool Function()? stillWanted,
   }) async {
     resumePermissionPolicies.add(
       permissionPolicy ??

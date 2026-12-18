@@ -236,6 +236,7 @@ class FastfileDeliveryTest < Minitest::Test
       xyz.depollsoft.monkeyssh.private
       xyz.depollsoft.monkeyssh.private.ConnectionStatusLiveActivity
       xyz.depollsoft.monkeyssh.private.NotificationService
+      xyz.depollsoft.monkeyssh.private.Share
     ]
     assert_equal [expected], registered
     options = @harness.calls.assoc(:match).last
@@ -250,12 +251,14 @@ class FastfileDeliveryTest < Minitest::Test
       xyz.depollsoft.monkeyssh
       xyz.depollsoft.monkeyssh.ConnectionStatusLiveActivity
       xyz.depollsoft.monkeyssh.NotificationService
+      xyz.depollsoft.monkeyssh.Share
     ], @harness.calls.assoc(:match).last[:app_identifier]
     signing = @harness.calls.select { |name, _| name == :update_code_signing_settings }.map(&:last)
     assert_equal(
       {
         'Runner' => 'match AppStore xyz.depollsoft.monkeyssh',
         'ConnectionStatusLiveActivityExtension' => 'match AppStore xyz.depollsoft.monkeyssh.ConnectionStatusLiveActivity',
+        'ShareExtension' => 'match AppStore xyz.depollsoft.monkeyssh.Share',
         'NotificationServiceExtension' => 'match AppStore xyz.depollsoft.monkeyssh.NotificationService',
       },
       signing.to_h { |options| [options[:targets].first, options[:profile_name]] },
@@ -265,6 +268,28 @@ class FastfileDeliveryTest < Minitest::Test
 
   def test_unknown_scheme_is_refused_before_signing
     assert_raises(RuntimeError) { @harness.signing_app_ids(scheme: 'Staging') }
+  end
+
+  def test_share_resigning_requires_the_matching_group_on_both_profiles
+    %w[app.production app.private].each do |app_id|
+      group = "group.#{app_id}.share"
+      profiles = { 'runner' => [group], 'share' => [group] }
+      @harness.lanes[:profile_app_groups] = proc { |options| profiles.fetch(options.fetch(:entitlements_path)) }
+      validate = lambda do
+        @harness.verify_share_profiles(app_identifier: app_id, runner_path: 'runner', share_path: 'share')
+      end
+      validate.call
+      profiles.keys.each do |path|
+        [nil, [], ['group.wrong.share'], group, [group, 'group.other.share']].each do |invalid|
+          profiles[path] = invalid
+          error = assert_raises(RuntimeError) { validate.call }
+          assert_includes error.message, path.capitalize
+          assert_includes error.message, group
+          assert_includes error.message, 'Regenerate iOS Provisioning Profiles'
+        end
+        profiles[path] = [group]
+      end
+    end
   end
 
   def test_resigned_app_keeps_the_profiles_keychain_groups_first

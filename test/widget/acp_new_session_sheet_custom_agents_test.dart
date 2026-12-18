@@ -60,6 +60,7 @@ class _FakeHostService extends AcpCustomProviderHostService {
     SshSession session,
     AcpCustomProviderDefinition definition, {
     int max = 20,
+    bool Function()? stillWanted,
   }) async {
     listCalls++;
     return listing ??
@@ -105,6 +106,7 @@ class _ResumingManager extends FakeAcpSessionManager {
     AcpSessionWorkspaceOptions? workspace,
     bool unarchiveFirst = false,
     ValueChanged<AcpSessionKey>? onSessionPublished,
+    bool Function()? stillWanted,
   }) async {
     resumes.add((providerId: providerId, acpSessionId: acpSessionId, cwd: cwd));
     resumeWorkspaces.add(workspace);

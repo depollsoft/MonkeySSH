@@ -61,7 +61,6 @@ class AcpComposerDraftPersistence {
   AcpRestoredDraftNotice? _lastNotice;
 
   /// Whether the saved draft has been read and applied, so edits are saved.
-  @visibleForTesting
   bool get isReady => _ready;
 
   /// Restores the session's draft and starts saving edits.

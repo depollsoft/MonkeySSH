@@ -84,11 +84,16 @@ Future<({List<_FakeSignInProcess> processes, bool? Function() result})> _open(
             result = await showAcpSignInTerminal(
               context,
               launch: _launch,
-              start: ({required columns, required rows}) async {
-                final process = _FakeSignInProcess();
-                processes.add(process);
-                return process;
-              },
+              start:
+                  ({
+                    required columns,
+                    required rows,
+                    required cancelled,
+                  }) async {
+                    final process = _FakeSignInProcess();
+                    processes.add(process);
+                    return process;
+                  },
             );
             completed = true;
           },
@@ -137,6 +142,52 @@ void registerWidgetAcpSignInTerminalTests() {
       process.close();
       await stdout.close();
     });
+
+    testWidgets(
+      'share revocation reaches a pending terminal sign-in before route removal',
+      (tester) async {
+        VoidCallback? revoke;
+        bool Function()? guard;
+        final pending = Completer<AcpSignInProcess>();
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Builder(
+              builder: (context) => ElevatedButton(
+                onPressed: () async {
+                  await showAcpSignInTerminal(
+                    context,
+                    launch: _launch,
+                    registerShareRoute: (route, {onRevoke}) {
+                      revoke = onRevoke;
+                      return true;
+                    },
+                    start:
+                        ({
+                          required columns,
+                          required rows,
+                          required cancelled,
+                        }) {
+                          guard = cancelled;
+                          return pending.future;
+                        },
+                  );
+                },
+                child: const Text('open'),
+              ),
+            ),
+          ),
+        );
+        await tester.tap(find.text('open'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+        expect(guard!(), isFalse);
+        revoke!();
+        expect(guard!(), isTrue);
+        await tester.pumpWidget(const SizedBox.shrink());
+        pending.completeError(StateError('revoked'));
+        await tester.pump();
+      },
+    );
 
     testWidgets('a zero exit status closes the terminal as signed in', (
       tester,
@@ -223,8 +274,11 @@ void registerWidgetAcpSignInTerminalTests() {
                 result = await showAcpSignInTerminal(
                   context,
                   launch: _launch,
-                  start: ({required columns, required rows}) =>
-                      Future<AcpSignInProcess>.error(StateError('no channel')),
+                  start:
+                      ({required columns, required rows, required cancelled}) =>
+                          Future<AcpSignInProcess>.error(
+                            StateError('no channel'),
+                          ),
                 );
               },
               child: const Text('open'),
@@ -320,6 +374,43 @@ void registerWidgetAcpSignInTerminalTests() {
         );
         process.exit.complete(0);
         await tester.pump();
+      },
+    );
+
+    testWidgets(
+      'revoked share ignores sign-in browser frames before the next frame',
+      (tester) async {
+        const nonce = '0123456789abcdef0123456789abcdef';
+        var revoked = false;
+        final launched = <Uri>[];
+        final browser = AcpAuthBrowserSession(
+          urlLauncher: (uri, {required mode}) async {
+            launched.add(uri);
+            return true;
+          },
+        );
+        final process = _FakeSignInProcess();
+        await tester.pumpWidget(
+          MaterialApp(
+            home: AcpSignInTerminalScreen(
+              launch: _launch,
+              browserNonce: nonce,
+              createBrowserSession: () => browser,
+              cancelled: () => revoked,
+              start: ({required columns, required rows}) async => process,
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+        revoked = true;
+        process.emit(
+          '\x1b]$acpSignInBrowserOscPrefix$nonce;https://example.org/login\x07',
+        );
+        await tester.pump();
+        expect(launched, isEmpty);
+        expect(find.text('https://example.org/login'), findsNothing);
+        await tester.pumpWidget(const SizedBox.shrink());
       },
     );
 
@@ -515,6 +606,48 @@ void registerWidgetAcpSignInTerminalTests() {
               .sensitiveInput,
           isFalse,
         );
+      },
+    );
+
+    testWidgets(
+      'revoked share stops delayed sign-in snippet input while still mounted',
+      (tester) async {
+        var revoked = false;
+        final process = _FakeSignInProcess();
+        const snippet = KeyboardToolbarSnippet(
+          id: 1,
+          name: 'Login',
+          command: 'first{delay:500}second{key:enter}',
+        );
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: ThemeData(platform: TargetPlatform.iOS),
+            home: AcpSignInTerminalScreen(
+              launch: _launch,
+              snippets: const [snippet],
+              snippetKeyTokensReady: true,
+              cancelled: () => revoked,
+              start: ({required columns, required rows}) async => process,
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+        final toolbar = tester.widget<KeyboardToolbar>(
+          find.byType(KeyboardToolbar),
+        );
+        unawaited(
+          Future<void>.sync(() => toolbar.onSnippetPasteRequested!(snippet)),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+        String writes() =>
+            utf8.decode(process.written.expand((chunk) => chunk).toList());
+        expect(writes(), 'first');
+        revoked = true;
+        await tester.pump(const Duration(seconds: 1));
+        expect(writes(), 'first');
+        await tester.pumpWidget(const SizedBox.shrink());
       },
     );
 

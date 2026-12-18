@@ -468,6 +468,47 @@ void registerRouterTests() {
         expect(router.configuration.topOnEnter, isNull);
       });
 
+      test('share launches mark terminal and embedded agent routes only', () {
+        final router = container.read(routerProvider);
+        final route = router.configuration.routes
+            .whereType<GoRoute>()
+            .singleWhere((route) => route.name == Routes.terminal);
+        for (final location in [
+          '/terminal/3',
+          buildAgentChatLocation(
+            hostId: 3,
+            providerId: 'test',
+            bridgeId: 'bridge',
+            acpSessionId: 'chat',
+          ),
+        ]) {
+          final uri = Uri.parse(location);
+          final shared = _terminalScreenFor(
+            router: router,
+            route: route,
+            uri: uri,
+            extra: incomingShareLaunch,
+          );
+          final normal = _terminalScreenFor(
+            router: router,
+            route: route,
+            uri: uri,
+          );
+          final handoff = _terminalScreenFor(
+            router: router,
+            route: route,
+            uri: uri,
+            extra: const {incomingShareLaunch: 'handoff-id'},
+          );
+          expect(handoff.shareId, 'handoff-id');
+          expect(handoff.openedFromShare, isTrue);
+          expect(shared.shareId, isNull);
+          expect(shared.openedFromShare, isTrue);
+          expect(normal.openedFromShare, isFalse);
+          expect(shared.key, isNot(normal.key));
+        }
+      });
+
       test('link-opened terminal routes review automation and refresh', () {
         final router = container.read(routerProvider);
         final route = router.configuration.routes

@@ -469,7 +469,10 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
 
   /// Pastes the clipboard into the terminal. [promptText], when given, is
   /// pasted instead of the clipboard, through the same review.
-  Future<void> _pasteClipboard({String? promptText}) async {
+  Future<void> _pasteClipboard({
+    String? promptText,
+    IncomingShareScope? share,
+  }) async {
     if (_isRestartingActiveTerminalWindow) return;
     var inputGeneration = _terminalUserInputGeneration;
     // Whatever path the paste takes, it goes only where it was asked for.
@@ -528,39 +531,56 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
         return;
       }
 
+      final reviewedText = share == null
+          ? text
+          : pasteMode.terminal.normalizePasteText(text);
+      if (reviewedText.isEmpty) {
+        _showClipboardMessage(
+          'No text remains after terminal controls are removed.',
+        );
+        return;
+      }
+
       // A shell prompt always reviews. A hunk prompt is also reviewed in any
       // other program that is not a known agent (psql, a REPL, a nested
       // shell), where a line break without bracketed paste runs a line.
       final requiredReview =
+          share != null ||
           _shouldReviewTerminalCommandInsertion ||
           (promptText != null && !_isAgentToolActive);
       var reviewedBracketedPasteMode = _effectiveTerminalBracketedPasteMode(
         pasteMode,
       );
+      String? reviewedCommand;
       if (requiredReview) {
         var modeStableAfterReview = false;
         for (var reviewAttempt = 0; reviewAttempt < 2; reviewAttempt++) {
-          var reviewShown = false;
+          reviewedCommand = null;
           final shouldPaste = await _confirmTerminalInsertionIfNeeded(
-            insertedText: text,
+            insertedText: reviewedText,
             buildReview: (commandText) => assessClipboardPasteCommand(
               commandText,
               bracketedPasteModeEnabled: reviewedBracketedPasteMode,
             ),
-            title: promptText == null
+            share: share,
+            title: share != null
+                ? 'Review shared text'
+                : promptText == null
                 ? 'Review clipboard paste'
                 : 'Review prompt paste',
-            messageBuilder: (review) => review.bracketedPasteModeEnabled
+            messageBuilder: (review) => share != null
+                ? 'Paste into this terminal? Line breaks or control characters can run commands.'
+                : review.bracketedPasteModeEnabled
                 ? 'This ${promptText == null ? 'clipboard content' : 'prompt'} looks risky even with bracketed paste enabled.'
                 : 'This ${promptText == null ? 'clipboard content' : 'prompt'} could execute multiple or reshaped commands.',
-            confirmLabel: 'Paste anyway',
-            onReviewShown: () => reviewShown = true,
+            confirmLabel: share != null ? 'Paste' : 'Paste anyway',
+            onReviewShown: (review) => reviewedCommand = review.command,
           );
           if (!shouldPaste) {
             _restoreTerminalFocus(showSystemKeyboard: _isMobilePlatform);
             return;
           }
-          if (!reviewShown) {
+          if (reviewedCommand == null) {
             modeStableAfterReview = true;
             break;
           }
@@ -606,7 +626,13 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
         return;
       }
 
-      if (_terminalUserInputGeneration != inputGeneration) {
+      // Remote output can redraw the input line during the final mux
+      // lookup without changing the window or local input generation.
+      if (_terminalUserInputGeneration != inputGeneration ||
+          (share != null &&
+              (pasteMode.terminal.normalizePasteText(text) != reviewedText ||
+                  _terminalCommandAfterInsertion(reviewedText) !=
+                      reviewedCommand))) {
         DiagnosticsLogService.instance.warning(
           'terminal.clipboard',
           'text_input_skipped_intervening_input',
@@ -622,6 +648,12 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
       final usedBracketedPaste = _effectiveTerminalBracketedPasteMode(
         pasteMode,
       );
+      if (share != null &&
+          (!mounted ||
+              ModalRoute.isCurrentOf(context) != true ||
+              !share.finish())) {
+        return;
+      }
       _followLiveOutput();
       pasteTerminalTextWithBracketedPasteMode(
         terminal: pasteMode.terminal,
@@ -643,16 +675,18 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
           'modeRefreshSucceeded': pasteMode.refreshSucceeded,
         },
       );
-      unawaited(
-        ref
-            .read(telemetryServiceProvider)
-            .logTerminalPasteUsed(
-              source: promptText == null
-                  ? 'clipboard_text'
-                  : 'working_tree_hunk',
-              requiredReview: requiredReview,
-            ),
-      );
+      if (share == null) {
+        unawaited(
+          ref
+              .read(telemetryServiceProvider)
+              .logTerminalPasteUsed(
+                source: promptText == null
+                    ? 'clipboard_text'
+                    : 'working_tree_hunk',
+                requiredReview: requiredReview,
+              ),
+        );
+      }
       _terminalController.clearSelection();
       _restoreTerminalFocus(showSystemKeyboard: _isMobilePlatform);
     } on PlatformException catch (error) {
@@ -2104,36 +2138,51 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
     required String message,
     required String confirmLabel,
     required TerminalCommandReview review,
+    IncomingShareScope? share,
   }) async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      requestFocus: terminalOverlayRouteRequestFocus(context),
-      builder: (context) => AlertDialog(
-        title: Text(title),
-        content: _buildCommandReviewContent(review: review, message: message),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: Text(confirmLabel),
-          ),
-        ],
+    final requestFocus = terminalOverlayRouteRequestFocus(context);
+    Widget buildReview(BuildContext context) => AlertDialog(
+      title: Text(title),
+      content: _buildCommandReviewContent(
+        review: review,
+        message: message,
+        share: share,
       ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context, false),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.pop(context, true),
+          child: Text(confirmLabel),
+        ),
+      ],
     );
+    final confirmed = share == null
+        ? await showDialog<bool>(
+            context: context,
+            requestFocus: requestFocus,
+            builder: buildReview,
+          )
+        : await share.confirm(context, buildReview, requestFocus: requestFocus);
     return confirmed ?? false;
   }
 
   Widget _buildCommandReviewContent({
     required TerminalCommandReview review,
     required String message,
+    IncomingShareScope? share,
   }) {
     final reasons = describeTerminalCommandReview(review);
     const maxPreviewLength = 2000;
     final command = review.command;
-    final commandPreview = command.length <= maxPreviewLength
+    final config = share == null || _redactStoreScreenshotIdentities
+        ? null
+        : _activeSession()?.config;
+    final commandPreview = share != null
+        ? shareReviewLiteral(command)
+        : command.length <= maxPreviewLength
         ? command
         : '${command.substring(0, maxPreviewLength)}\n'
               '... truncated ${command.length - maxPreviewLength} characters ...';
@@ -2142,6 +2191,23 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
+          if (share != null) ...[
+            if (share.destination?.hostLabel case final host?)
+              Text(host, style: Theme.of(context).textTheme.titleMedium),
+            if (config != null)
+              ShareEndpoint(
+                username: config.username,
+                hostname: config.hostname,
+                portNumber: config.port,
+              ),
+            const SizedBox(height: FluttyTheme.spacingMd),
+          ],
+          if (share != null && commandPreview != command) ...[
+            const Text(
+              'Hidden characters use escapes. Backslashes are doubled.',
+            ),
+            const SizedBox(height: FluttyTheme.spacingSm),
+          ],
           Text(message),
           if (reasons.isNotEmpty) ...[
             const SizedBox(height: 12),
@@ -2175,6 +2241,7 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
             ),
             child: SelectableText(
               commandPreview,
+              textDirection: share == null ? null : TextDirection.ltr,
               style: FluttyTheme.monoStyle.copyWith(
                 color: Theme.of(context).colorScheme.onSurface,
               ),

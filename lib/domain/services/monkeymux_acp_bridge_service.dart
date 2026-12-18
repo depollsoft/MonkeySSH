@@ -1095,6 +1095,7 @@ final class MonkeyMuxAcpBridgeService {
     MonkeyMuxInstallConfirmation? confirmInstall,
     String? replaceBridgeId,
     String? resumeSessionId,
+    bool Function()? cancelled,
   }) async {
     final resumeSession = _resumeSessionArgument(resumeSessionId);
     _validateLaunch(providerId, providerLabel, cwd);
@@ -1153,6 +1154,7 @@ final class MonkeyMuxAcpBridgeService {
       final message = await _runStartHelper(
         session,
         installation,
+        cancelled: cancelled,
         providerId: providerId,
         providerLabel: providerLabel,
         providerCommand: providerCommand,
@@ -1316,6 +1318,7 @@ final class MonkeyMuxAcpBridgeService {
     Future<MonkeyMuxOrchestratorPolicy> Function()? replacementPolicy,
     String? replaceBridgeId,
     String? resumeSessionId,
+    bool Function()? cancelled,
   }) async {
     final arguments = [
       'acp',
@@ -1346,6 +1349,7 @@ final class MonkeyMuxAcpBridgeService {
         session,
         installation,
         arguments,
+        cancelled: cancelled,
         responseTimeout: const Duration(seconds: 25),
       );
     }
@@ -1357,6 +1361,7 @@ final class MonkeyMuxAcpBridgeService {
       final result = await monkeyMuxService.startAcpBridge(
         session,
         sessionName,
+        cancelled: cancelled,
         providerId: providerId,
         provider: providerLabel,
         command: providerCommand,
@@ -1459,14 +1464,23 @@ final class MonkeyMuxAcpBridgeService {
     SshSession session,
     String bridgeId, {
     bool waitForExit = false,
+    bool Function()? cancelled,
   }) async {
+    if (cancelled != null && waitForExit) {
+      throw ArgumentError('A revocable stop cannot wait for provider exit.');
+    }
     _validateBridgeId(bridgeId);
     final installation = await _installer.ensureInstalled(
       session,
       priority: SshExecPriority.normal,
     );
     if (!waitForExit) {
-      await _sendStopRequest(session, installation, bridgeId);
+      await _sendStopRequest(
+        session,
+        installation,
+        bridgeId,
+        cancelled: cancelled,
+      );
       _diagnostics.info(
         'acp.bridge',
         'stop_success',
@@ -1574,13 +1588,14 @@ final class MonkeyMuxAcpBridgeService {
   Future<void> _sendStopRequest(
     SshSession session,
     MonkeyMuxInstallation installation,
-    String bridgeId,
-  ) async {
+    String bridgeId, {
+    bool Function()? cancelled,
+  }) async {
     final message = await _runHelper(session, installation, [
       'acp',
       'stop',
       bridgeId,
-    ]);
+    ], cancelled: cancelled);
     _requireType(message, 'stopping');
     if (_readBridgeId(message['bridgeId']) != bridgeId) {
       throw const MonkeyMuxAcpBridgeException(
@@ -1715,6 +1730,7 @@ final class MonkeyMuxAcpBridgeService {
     List<String> arguments, {
     SshExecPriority priority = SshExecPriority.normal,
     Duration responseTimeout = _helperTimeout,
+    bool Function()? cancelled,
   }) async {
     final command = _buildHelperCommand(installation, arguments);
     final workspace = MonkeyMuxService.workspaceName(session);
@@ -1727,6 +1743,7 @@ final class MonkeyMuxAcpBridgeService {
           workspace,
           command,
           priority: priority,
+          cancelled: cancelled,
         );
         if (result.exitCode != 0) {
           throw const MonkeyMuxAcpBridgeException(
@@ -1736,10 +1753,17 @@ final class MonkeyMuxAcpBridgeService {
         }
         bytes = utf8.encode(result.output);
       } else {
-        bytes = await session.runQueuedExec(
-          () => _readHelperOutput(session, command, responseTimeout),
-          priority: priority,
-        );
+        bytes = await session.runQueuedExec(() {
+          if (cancelled?.call() == true) {
+            throw const MonkeyMuxInstallException('Agent launch cancelled.');
+          }
+          return _readHelperOutput(
+            session,
+            command,
+            responseTimeout,
+            cancelled,
+          );
+        }, priority: priority);
       }
       if (bytes.isEmpty) {
         throw const MonkeyMuxAcpBridgeException(
@@ -1762,8 +1786,12 @@ final class MonkeyMuxAcpBridgeService {
     SshSession session,
     String command,
     Duration responseTimeout,
+    bool Function()? cancelled,
   ) async {
-    final channel = await openSshExec(session.execute(command), _helperTimeout);
+    final channel = await openSshExec(
+      session.executeWhileAuthorized(command, cancelled),
+      _helperTimeout,
+    );
     final stderr = channel.stderr.listen((_) {}, onError: _ignoreStreamError);
     try {
       final bytes = <int>[];

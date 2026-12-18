@@ -298,6 +298,120 @@ final class AcpAttachmentPreparationService {
   /// Safe diagnostics sink.
   final DiagnosticsLogger diagnostics;
 
+  // Memory candidates are immutable. Do not re-decode a multi-megabyte
+  // text file on every composer keystroke while the user decides.
+  static final _encodedTextSize = Expando<int>();
+
+  int _jsonTextBytes(AcpMemoryAttachmentCandidate file) {
+    final cached = _encodedTextSize[file];
+    if (cached != null) return cached;
+    try {
+      return _encodedTextSize[file] = utf8
+          .encode(jsonEncode(_decodeUtf8(file.bytes)))
+          .length;
+    } on AcpAttachmentException {
+      return _encodedTextSize[file] = -1;
+    }
+  }
+
+  /// Measures a draft item without opening streams or authorizing an upload.
+  /// Native media counts against the RPC frame, while embedded resources
+  /// and paste chips also spend the agent's smaller prompt-wide budget.
+  ({int frameBytes, int embeddedWireBytes}) inlinePayloadBytes(
+    AcpAttachmentCandidate file,
+    AcpPromptCapabilities capabilities, {
+    required int remainingEmbeddedWireBytes,
+    AcpAttachmentFallback fallback = AcpAttachmentFallback.reject,
+  }) {
+    // Only a previously approved item may become a link on Send. Its
+    // destination depends on the remote home directory. Reserve room for
+    // the escaped URI here and check the actual frame again on Send.
+    const uploadLink = (frameBytes: 64 * 1024, embeddedWireBytes: 0);
+    if (file is AcpRemoteFileAttachmentCandidate) {
+      return (
+        frameBytes: utf8
+            .encode(jsonEncode(_remoteFileUri(file.remotePath)))
+            .length,
+        embeddedWireBytes: 0,
+      );
+    }
+    final size = file.sizeBytes;
+    if (size == null) {
+      throw const AcpAttachmentException(
+        AcpAttachmentFailure.unreadable,
+        'Unknown attachment size.',
+      );
+    }
+    const tooLarge = AcpAttachmentException(
+      AcpAttachmentFailure.inlineSizeLimit,
+      'The attachment is too large to embed.',
+    );
+    int textBytes() {
+      // Unopened UTF-8 can consist entirely of control characters. Each
+      // byte can become a six-byte JSON escape, plus the two quotes.
+      final bytes = file is AcpMemoryAttachmentCandidate
+          ? _jsonTextBytes(file)
+          : 6 * size + 2;
+      if (bytes < 0) {
+        throw const AcpAttachmentException(
+          AcpAttachmentFailure.invalidUtf8,
+          'Invalid UTF-8.',
+        );
+      }
+      return bytes;
+    }
+
+    if (file is AcpMemoryAttachmentCandidate && file.isPastedText) {
+      if (size >
+          math.min(limits.maxEmbeddedBytes, remainingEmbeddedWireBytes)) {
+        if (fallback == AcpAttachmentFallback.remoteUpload) {
+          _validatePastedTextUtf8(file.bytes);
+          return uploadLink;
+        }
+        throw tooLarge;
+      }
+      return (frameBytes: textBytes(), embeddedWireBytes: size);
+    }
+    final mimeType = _inlineMimeType(
+      name: file.name,
+      resolved: _resolveMimeType(
+        name: file.name,
+        supplied: file.mimeType,
+        headerBytes: file is AcpMemoryAttachmentCandidate
+            ? file.bytes.take(limits.mimeSniffBytes).toList()
+            : const <int>[],
+      ),
+      capabilities: capabilities,
+    );
+    final kind = _inlineKind(
+      mimeType: mimeType,
+      sizeBytes: size,
+      capabilities: capabilities,
+      remainingEmbeddedWireBytes: remainingEmbeddedWireBytes,
+    );
+    if (kind == null) {
+      if (!file.inlineOnly && fallback == AcpAttachmentFallback.remoteUpload) {
+        return uploadLink;
+      }
+      if (_canEmbedContext(mimeType, capabilities) ||
+          _mediaInlineLimit(mimeType, capabilities) != null) {
+        throw tooLarge;
+      }
+      throw AcpAttachmentException(
+        AcpAttachmentFailure.unsupportedCapability,
+        _isVideoMimeType(mimeType)
+            ? 'Choose SFTP to upload this video.'
+            : 'This agent can’t embed the file. Choose another agent or SFTP.',
+      );
+    }
+    return (
+      frameBytes: kind == _AcpInlineKind.textResource
+          ? textBytes()
+          : ((size + 2) ~/ 3) * 4,
+      embeddedWireBytes: _embeddedWireBytesForKind(kind, size),
+    );
+  }
+
   /// Prepares an ordered ACP prompt.
   Future<List<AcpContentBlock>> prepare({
     required AcpPromptDraft draft,
@@ -493,7 +607,8 @@ final class AcpAttachmentPreparationService {
         );
       }
     }
-    if (draft.fallback != AcpAttachmentFallback.remoteUpload) {
+    if (candidate.inlineOnly ||
+        draft.fallback != AcpAttachmentFallback.remoteUpload) {
       throw const AcpAttachmentException(
         AcpAttachmentFailure.inlineSizeLimit,
         'Pasted text exceeds the inline byte limit.',
@@ -856,6 +971,16 @@ final class AcpAttachmentPreparationService {
     required void Function(AcpAttachmentUploadProgress progress)?
     onUploadProgress,
   }) async {
+    if (draft.candidate.inlineOnly) {
+      throw AcpAttachmentException(
+        _mediaInlineLimit(mimeType, capabilities) != null ||
+                _canEmbedContext(mimeType, capabilities)
+            ? AcpAttachmentFailure.inlineSizeLimit
+            : AcpAttachmentFailure.unsupportedCapability,
+        'This shared file no longer fits inline. Shorten the draft or share the file again to choose SFTP.',
+        inlineOnly: true,
+      );
+    }
     if (draft.fallback != AcpAttachmentFallback.remoteUpload) {
       if (_isAudioMimeType(mimeType) && capabilities.audio) {
         throw AcpAttachmentException(

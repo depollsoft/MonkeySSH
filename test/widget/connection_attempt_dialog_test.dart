@@ -70,6 +70,7 @@ class _FailingActiveSessionsNotifier extends ActiveSessionsNotifier {
   @override
   Future<SshConnectionResult> connect(
     int hostId, {
+    SshConnectionCancellationToken? cancellationToken,
     bool forceNew = false,
     bool useHostThemeOverrides = true,
   }) => result.future;
@@ -172,7 +173,7 @@ void main() {
       });
     }
 
-    testWidgets('cancels a stalled connection from the dialog', (tester) async {
+    testWidgets('Cancel leaves a second share pending', (tester) async {
       final sshService = _StalledSshService();
       final hostRepository = MockHostRepository();
       when(() => hostRepository.getById(any())).thenAnswer((_) async => null);
@@ -210,9 +211,16 @@ void main() {
         ),
       );
 
-      await tester.tap(find.text('Connect'));
+      final notifier = ProviderScope.containerOf(
+        tester.element(find.text('Connect')),
+        listen: false,
+      ).read(activeSessionsProvider.notifier);
+      final share = SshConnectionCancellationToken();
+      final previous = notifier.connect(_host().id, cancellationToken: share);
       await tester.pump();
       await sshService.connectStarted.future;
+      await tester.tap(find.text('Connect'));
+      await tester.pump();
       await tester.pump();
 
       expect(find.text('Connecting to stalled box'), findsOneWidget);
@@ -221,6 +229,9 @@ void main() {
       await tester.tap(find.widgetWithText(TextButton, 'Cancel'));
       await tester.pumpAndSettle();
 
+      expect(share.isCancelled, isFalse);
+      share.cancel();
+      expect((await previous).cancelled, isTrue);
       expect(result, isNotNull);
       expect(result!.cancelled, isTrue);
       expect(result!.success, isFalse);

@@ -23,10 +23,12 @@ class _FakeAssetBundle extends CachingAssetBundle {
 
   final Map<String, Uint8List> assets;
   final loads = <String>[];
+  Future<void>? loadGate;
 
   @override
   Future<ByteData> load(String key) async {
     loads.add(key);
+    await loadGate;
     final bytes = assets[key];
     if (bytes == null) {
       throw StateError('Missing test asset: $key');
@@ -70,8 +72,10 @@ class _FakeRemoteFileService extends RemoteFileService {
     required String remotePath,
     required Uint8List bytes,
     bool applyPrivateMode = true,
+    void Function()? beforeWrite,
     FutureOr<void> Function(int uploadedBytes)? onProgress,
   }) async {
+    beforeWrite?.call();
     uploadCount++;
     uploadedPath = remotePath;
     await onProgress?.call(bytes.length ~/ 2);
@@ -150,6 +154,245 @@ void main() {
         },
       );
     }
+  }
+
+  for (final windows in [false, true]) {
+    test(
+      'revocation during helper upload removes only the staging file (windows=$windows)',
+      () async {
+        final harness = _InstallHarness(
+          windows: windows,
+          remote: windows
+              ? _FakeRemoteFileService(homeDirectory: '/C:/Users/proof')
+              : null,
+        );
+        if (windows) {
+          when(() => harness.client.execute(any(), pty: any(named: 'pty')))
+              .thenAnswer((invocation) async {
+                final command = invocation.positionalArguments.single as String;
+                harness.commands.add(command);
+                return _execSession(
+                  _windowsOutputForCommand(
+                    command,
+                    expectedSha: harness.digest,
+                    remoteFileService: harness.remote,
+                  ),
+                );
+              });
+        }
+        final gate = Completer<void>();
+        harness.remote.midUploadPause = gate.future;
+        var current = true;
+        final install = harness.installer.ensureInstalled(
+          harness.session,
+          confirmInstall: (request) async {
+            request.bindApproval!(() => current);
+            return true;
+          },
+        );
+        await _waitUntil(() => harness.remote.uploadCount == 1);
+        current = false;
+        gate.complete();
+        await expectLater(
+          install,
+          throwsA(isA<MonkeyMuxInstallDeclinedException>()),
+        );
+        final removed = verify(() => harness.sftp.remove(captureAny()))
+            .captured;
+        expect(removed, [harness.remote.uploadedPath]);
+        expect(harness.remote.uploadedPath, endsWith('.tmp'));
+        verifyNever(() => harness.sftp.rename(any(), any()));
+        expect(
+          harness.commands.any((command) => command.contains('mv -f')),
+          isFalse,
+        );
+      },
+    );
+  }
+
+  for (final revoke in [true, false]) {
+    test(
+      'Windows share publishes with one guarded operation (revoke=$revoke)',
+      () async {
+        final h = _InstallHarness(
+          windows: true,
+          remote: _FakeRemoteFileService(homeDirectory: '/C:/Users/proof’s'),
+        );
+        var valid = true;
+        final published = <String>[];
+        final maintenance = <String>[];
+        when(() => h.client.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((call) async {
+              final cmd = call.positionalArguments.single as String;
+              if (revoke && cmd.contains('certutil') && h.remote.uploaded) {
+                valid = false;
+              }
+              return _execSession(
+                _windowsOutputForCommand(
+                  cmd,
+                  expectedSha: h.digest,
+                  remoteFileService: h.remote,
+                ),
+              );
+            });
+        when(
+          () => h.client.execute(
+            any(),
+            pty: any(named: 'pty'),
+            cancelled: any(named: 'cancelled', that: isNotNull),
+          ),
+        ).thenAnswer((call) async {
+          final cancelled = call.namedArguments[#cancelled] as bool Function();
+          expect(cancelled(), isFalse);
+          final script = decodeEncodedPowerShell(
+            call.positionalArguments.single as String,
+          );
+          if (!script.contains('MONKEYMUX_PUBLISHED')) {
+            maintenance.add(script);
+            return _execSession('MONKEYMUX_LAUNCHER_MANAGED');
+          }
+          published.add(script);
+          return _execSession('MONKEYMUX_PUBLISHED\r\n');
+        });
+        final install = h.installer.ensureInstalled(
+          h.session,
+          confirmInstall: (request) async {
+            request.bindApproval!(() => valid);
+            return true;
+          },
+        );
+        if (revoke) {
+          await expectLater(
+            install,
+            throwsA(isA<MonkeyMuxInstallDeclinedException>()),
+          );
+          expect(published, isEmpty);
+          verify(() => h.sftp.remove(h.remote.uploadedPath!)).called(1);
+        } else {
+          await install;
+          expect(published.single, contains('[System.IO.File]::Replace'));
+          expect(published.single, contains('[NullString]::Value'));
+          expect(published.single, contains('[System.IO.File]::Move'));
+          expect(published.single, isNot(contains('Remove-Item')));
+          await pumpEventQueue();
+          expect(maintenance, hasLength(2));
+          expect(maintenance.first, contains('MONKEYMUX_LAUNCHER_MANAGED'));
+          expect(maintenance.last, contains('MONKEYMUX_CLEANUP'));
+        }
+        verifyNever(() => h.sftp.remove(any(that: endsWith('monkeymux.exe'))));
+        verifyNever(() => h.sftp.rename(any(), any()));
+      },
+    );
+  }
+
+  test(
+    'Windows share replaces an existing helper without a backup under Windows PowerShell',
+    () async {
+      final dir = await Directory.systemTemp.createTemp('share-publish');
+      addTearDown(() => dir.delete(recursive: true));
+      final source = File('${dir.path}/verified.tmp')..writeAsStringSync('new');
+      final target = File('${dir.path}/current.exe')..writeAsStringSync('old');
+      final result = await Process.run('powershell.exe', [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        windowsHelperPublishScript(source.path, target.path),
+      ]);
+      expect(result.exitCode, 0, reason: result.stderr.toString());
+      expect(target.readAsStringSync(), 'new');
+      expect(source.existsSync(), isFalse);
+      expect(dir.listSync(), hasLength(1));
+    },
+    skip: !Platform.isWindows,
+    tags: ['windows-ci'],
+  );
+
+  test('revoking after Windows helper publish skips launcher changes and preserves the binary', () async {
+    final h = _InstallHarness(
+      windows: true,
+      remote: _FakeRemoteFileService(homeDirectory: '/C:/Users/proof'),
+    );
+    var valid = true;
+    final commands = <String>[];
+    when(() => h.client.execute(any(), pty: any(named: 'pty')))
+        .thenAnswer((call) async {
+          final command = call.positionalArguments.single as String;
+          commands.add(command);
+          return _execSession(
+            _windowsOutputForCommand(
+              command,
+              expectedSha: h.digest,
+              remoteFileService: h.remote,
+            ),
+          );
+        });
+    when(
+      () => h.client.execute(
+        any(),
+        pty: any(named: 'pty'),
+        cancelled: any(named: 'cancelled', that: isNotNull),
+      ),
+    ).thenAnswer((call) async {
+      commands.add(call.positionalArguments.single as String);
+      valid = false;
+      return _execSession('MONKEYMUX_PUBLISHED');
+    });
+    final installed = await h.installer.ensureInstalled(
+      h.session,
+      confirmInstall: (request) async {
+        request.bindApproval!(() => valid);
+        return true;
+      },
+    );
+    await pumpEventQueue();
+    expect(installed.installedDuringCall, isTrue);
+    expect(
+      commands.where((cmd) => cmd.startsWith('powershell ')),
+      hasLength(1),
+    );
+    verifyNever(() => h.sftp.remove(any()));
+  });
+
+  for (final shareOwns in [true, false]) {
+    test(
+      'revocation during helper loading applies only to the caller that approved (share=$shareOwns)',
+      () async {
+        final harness = _InstallHarness();
+        final gate = Completer<void>();
+        final confirmed = Completer<void>();
+        var current = true;
+        harness.bundle.loadGate = gate.future;
+        final install = harness.installer.ensureInstalled(
+          harness.session,
+          confirmInstall: (request) async {
+            if (shareOwns) request.bindApproval!(() => current);
+            confirmed.complete();
+            return true;
+          },
+        );
+        await confirmed.future.timeout(const Duration(seconds: 4));
+        final joined = harness.installer.ensureInstalled(
+          harness.session,
+          confirmInstall: (_) async => fail('Do not prompt twice'),
+        );
+        await pumpEventQueue();
+        current = false;
+        gate.complete();
+        if (shareOwns) {
+          await Future.wait([
+            for (final pending in [install, joined])
+              expectLater(
+                pending,
+                throwsA(isA<MonkeyMuxInstallDeclinedException>()),
+              ),
+          ]);
+          expect(harness.remote.uploadCount, 0);
+        } else {
+          await Future.wait([install, joined]);
+          expect(harness.remote.uploadCount, 1);
+        }
+      },
+    );
   }
 
   test(

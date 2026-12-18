@@ -55,6 +55,7 @@ import '../providers/entity_list_providers.dart';
 import 'acp_auth_method_sheet.dart';
 import 'acp_connection_support.dart';
 import 'acp_custom_agent_launch.dart';
+import 'acp_launch_routes.dart';
 import 'acp_new_session_options_section.dart';
 import 'acp_session_presentation.dart';
 import 'acp_session_status_badge.dart';
@@ -74,17 +75,20 @@ Future<AcpNativeLaunch?> showAcpNewSessionSheet(
   String? initialWorkingDirectory,
   bool lockHost = false,
   bool lockProvider = false,
-}) => showModalBottomSheet<AcpNativeLaunch>(
-  context: context,
-  isScrollControlled: true,
-  useSafeArea: true,
-  showDragHandle: true,
+  bool allowPresetPrompt = true,
+  ShareRouteRegistration? registerShareRoute,
+  bool Function()? isShareCurrent,
+}) => showAcpLaunchSheet<AcpNativeLaunch>(
+  context,
+  register: registerShareRoute,
   builder: (context) => _NewSessionSheet(
     initialHostId: initialHostId,
     initialProviderId: initialProviderId,
     initialWorkingDirectory: initialWorkingDirectory,
     lockHost: lockHost,
     lockProvider: lockProvider,
+    allowPresetPrompt: allowPresetPrompt,
+    isShareCurrent: isShareCurrent,
   ),
 );
 
@@ -226,6 +230,8 @@ class _NewSessionSheet extends ConsumerStatefulWidget {
     this.initialWorkingDirectory,
     this.lockHost = false,
     this.lockProvider = false,
+    this.allowPresetPrompt = true,
+    this.isShareCurrent,
   });
 
   final int? initialHostId;
@@ -233,6 +239,8 @@ class _NewSessionSheet extends ConsumerStatefulWidget {
   final String? initialWorkingDirectory;
   final bool lockHost;
   final bool lockProvider;
+  final bool allowPresetPrompt;
+  final bool Function()? isShareCurrent;
 
   @override
   ConsumerState<_NewSessionSheet> createState() => _NewSessionSheetState();
@@ -242,6 +250,17 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
   /// The "Start a new session" row among the recent sessions.
   static const Object _newSessionChoice = Object();
 
+  late final bool _fromShare;
+  ModalRoute<Object?>? _launchRoute;
+
+  // A nested auth or concurrency choice may cover the form. A pop, lock or
+  // expiry ends its authority even while an awaited launch still owns it.
+  bool _shareActive() =>
+      mounted &&
+      (_launchRoute?.isActive ?? true) &&
+      (widget.isShareCurrent?.call() ?? true);
+
+  bool Function()? get _stillWanted => _fromShare ? _shareActive : null;
   int? _hostId;
   String? _providerId;
   final TextEditingController _cwd = TextEditingController();
@@ -302,6 +321,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
   @override
   void initState() {
     super.initState();
+    _fromShare = AcpLaunchScope.maybeOf(context) != null;
     _hostId = widget.initialHostId;
     _providerId = widget.initialProviderId;
     final initialWorkingDirectory = widget.initialWorkingDirectory?.trim();
@@ -501,6 +521,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
 
   /// The preset prompt a new session sends once, if any.
   String? get _initialPrompt {
+    if (!widget.allowPresetPrompt) return null;
     final prompt = _selectedPreset?.initialPrompt?.trim();
     return _sendInitialPrompt &&
             !_resuming &&
@@ -536,7 +557,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
       final launch = await ref
           .read(agentWorktreeLauncherProvider)
           .begin(
-            SshAgentWorktreeShell(session),
+            SshAgentWorktreeShell(session, stillWanted: _stillWanted),
             hostId: hostId,
             preset: preset,
             windowsHost: session.remoteIsWindows,
@@ -752,16 +773,26 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
     }
   }
 
-  Future<bool> _confirmInstall(MonkeyMuxInstallRequest request) =>
-      confirmAcpMonkeyMuxInstall(context, request);
+  Future<bool> _confirmInstall(MonkeyMuxInstallRequest request) => mounted
+      ? confirmAcpMonkeyMuxInstall(context, request, stillWanted: _stillWanted)
+      : Future.value(false);
 
   Future<void> _openHostTerminal() async {
     final hostId = _hostId;
     if (hostId == null || !mounted) return;
+    if (_fromShare &&
+        (!_shareActive() || ModalRoute.isCurrentOf(context) != true)) {
+      return;
+    }
     final router = GoRouter.of(context);
     Navigator.of(context).pop();
     router.go(buildTmuxAlertHomeLocation());
-    unawaited(router.push<void>('/terminal/$hostId'));
+    unawaited(
+      router.push<void>(
+        '/terminal/$hostId',
+        extra: _fromShare ? incomingShareLaunch : null,
+      ),
+    );
   }
 
   String _providerDisplayLabel(String providerId) {
@@ -797,7 +828,9 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
     }
     if (signedIn) {
       if (failedKey != null && _selectedRecent != null) {
-        await ref.read(acpSessionManagerProvider).stopUnusedBridge(failedKey);
+        await ref
+            .read(acpSessionManagerProvider)
+            .stopUnusedBridge(failedKey, stillWanted: _stillWanted);
         if (!mounted) return;
       }
       await _start(afterSignIn: true);
@@ -814,6 +847,9 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
   Future<AcpAuthenticationChoice?> _chooseAuthentication(
     AcpAuthenticationRequest request,
   ) {
+    if (_fromShare && !_shareActive()) {
+      return Future<AcpAuthenticationChoice?>.value();
+    }
     _authChooserShown = true;
     // The sheet closes once the session is tracked; an agent that asks to
     // sign in later is answered over whatever is on screen.
@@ -836,7 +872,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
   }) async {
     final hostId = _hostId;
     final providerId = _providerId;
-    if (hostId == null || providerId == null) {
+    if (hostId == null || providerId == null || _stillWanted?.call() == false) {
       return null;
     }
     final manager = ref.read(acpSessionManagerProvider);
@@ -844,7 +880,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
     final launchPreferences = await ref
         .read(hostCliLaunchPreferencesServiceProvider)
         .getPreferencesForHost(hostId);
-    if (!mounted) return null;
+    if (!mounted || _stillWanted?.call() == false) return null;
 
     final knownHost = ref
         .read(allHostsProvider)
@@ -858,7 +894,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
       hostId,
       knownHost: knownHost,
     );
-    if (!mounted) {
+    if (!mounted || _stillWanted?.call() == false) {
       return null;
     }
     if (!connection.success) {
@@ -903,7 +939,9 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
         startInYoloMode: launchPreferences.startInYoloMode,
         onProfileSelected: (profile) => selectedProfile = profile,
       );
-      if (!mounted || launch == null) return null;
+      if (!mounted || launch == null || _stillWanted?.call() == false) {
+        return null;
+      }
       if (launch.terminal) {
         await _openHostTerminal();
         return null;
@@ -924,7 +962,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
               sshSession,
               customProvider,
             );
-      if (!mounted) return null;
+      if (!mounted || _stillWanted?.call() == false) return null;
       final windowsProblem = sshSession.remoteIsWindows
           ? acpWindowsCustomLaunchProblem(
               label: customProvider.label,
@@ -954,6 +992,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
     if (customProvider != null && agentSession != null) {
       final sessionCwd = agentSession.cwd.trim();
       return manager.resumeProviderSession(
+        stillWanted: _stillWanted,
         hostId: hostId,
         providerId: providerId,
         acpSessionId: agentSession.sessionId,
@@ -978,7 +1017,11 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
         providerId,
         sshSession,
       );
-      if (!mounted || worktreeDirectory == null) return null;
+      if (!mounted ||
+          worktreeDirectory == null ||
+          _stillWanted?.call() == false) {
+        return null;
+      }
       launchCwd = worktreeDirectory;
     }
     final providerLabelOverride = formatAcpProfileProviderLabel(
@@ -987,6 +1030,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
     );
     if (recent != null) {
       return manager.reconnectSession(
+        stillWanted: _stillWanted,
         hostId: recent.hostId,
         providerId: recent.providerId,
         bridgeId: recent.bridgeId,
@@ -1003,6 +1047,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
       );
     }
     return manager.startNewSession(
+      stillWanted: _stillWanted,
       hostId: hostId,
       providerId: providerId,
       cwd: launchCwd,
@@ -1043,12 +1088,16 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
   ) async {
     final hostId = _hostId;
     if (hostId == null) return null;
+    if (_fromShare) {
+      _launchRoute ??= ModalRoute.of(context);
+      if (!_shareActive()) return null;
+    }
     // Listing starts the agent, so act on the stored definition, not the
     // copy this sheet was built with.
     final definition = await ref
         .read(acpCustomProviderLookupProvider)
         .getCustomProvider(definitionId);
-    if (!mounted) return null;
+    if (!mounted || _stillWanted?.call() == false) return null;
     if (definition == null || !definition.isCommandApproved) {
       return const AcpCustomAgentSessionListing(
         AcpCustomAgentSessionListStatus.notApproved,
@@ -1067,15 +1116,24 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
       knownHost: knownHost,
     );
     final connectionId = connection.connectionId;
-    if (!mounted || !connection.success || connectionId == null) return null;
+    if (!mounted ||
+        !connection.success ||
+        connectionId == null ||
+        _stillWanted?.call() == false) {
+      return null;
+    }
     final session = ref.read(sshServiceProvider).getSession(connectionId);
     if (session == null) return null;
     return ref
         .read(acpCustomProviderHostServiceProvider)
-        .listSessions(session, definition);
+        .listSessions(session, definition, stillWanted: _stillWanted);
   }
 
   Future<void> _start({bool afterSignIn = false}) async {
+    if (_fromShare) {
+      _launchRoute ??= ModalRoute.of(context);
+      if (!_shareActive()) return;
+    }
     setState(() {
       _busy = true;
       _error = null;
@@ -1094,8 +1152,8 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
       _handedOff = true;
       _settleStarted(key, manager: manager, prompt: prompt);
       if (mounted) {
-        Navigator.of(context)
-            .pop(AcpNativeLaunch(key: key, outcome: outcome.future));
+        final result = AcpNativeLaunch(key: key, outcome: outcome.future);
+        AcpLaunchScope.complete(context, result);
       }
     }
 
@@ -1106,7 +1164,9 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
       final result = await _launch(
         replace: replace,
         reuseResolvedLaunch: reuseResolvedLaunch,
-        onSessionPublished: handOff,
+        // The share picker cannot enter a provisional chat. Keep its form
+        // alive to handle sign-in until setup returns a named session.
+        onSessionPublished: _fromShare ? null : handOff,
       );
       if (result case AcpSessionLaunchStarted(:final key)) {
         _settleStarted(key, manager: manager, prompt: prompt);
@@ -1118,6 +1178,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
       final result = await runAcpLaunchWithConcurrencyResolution(
         context,
         ref,
+        isCurrent: _stillWanted,
         launch: (replace) => launchAndSettle(
           replace: replace,
           reuseResolvedLaunch: replace.isEmpty && afterSignIn,
@@ -1125,14 +1186,16 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
       );
       outcome.complete(result);
       // Its chat has it from here.
-      if (_handedOff || !mounted) {
+      if (_handedOff || !mounted || _stillWanted?.call() == false) {
         return;
       }
       switch (result) {
         case AcpSessionLaunchStarted(:final key):
           // Already running, so it was never set up here.
-          Navigator.of(context)
-              .pop(AcpNativeLaunch(key: key, outcome: outcome.future));
+          AcpLaunchScope.complete(
+            context,
+            AcpNativeLaunch(key: key, outcome: outcome.future),
+          );
         case AcpSessionLaunchFailed(
           :final key,
           :final error,
@@ -1150,7 +1213,9 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
             // the recent session's agent running with its old credentials,
             // so stop it and let the retry resume into a new one.
             if (key != null && _selectedRecent != null) {
-              await ref.read(acpSessionManagerProvider).stopUnusedBridge(key);
+              await ref
+                  .read(acpSessionManagerProvider)
+                  .stopUnusedBridge(key, stillWanted: _stillWanted);
               if (!mounted) return;
             }
             await _start(afterSignIn: true);
@@ -1180,6 +1245,11 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
         });
       }
     } finally {
+      // An inactive app may resume with this sheet still mounted. The
+      // invalidated operation must not leave it busy or block Back.
+      if (_fromShare && mounted && _busy && !_shareActive()) {
+        setState(() => _busy = false);
+      }
       // A started launch has already settled its worktree. Anything else
       // leaves no worktree behind, and a later start creates a fresh one.
       _abandonPendingWorktree();
@@ -1234,7 +1304,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
         : AcpSessionErrorKind.authenticationRequired;
     final hasCommand =
         acpTerminalAuthCommandFor(providerId, errorKind: errorKind) != null;
-    final confirmed = await showDialog<bool>(
+    final confirmed = await showAcpLaunchDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
         title: Text(
@@ -1689,7 +1759,9 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
       return const SizedBox.shrink();
     }
     final worktree = preset.worktree;
-    final prompt = preset.initialPrompt?.trim() ?? '';
+    final prompt = widget.allowPresetPrompt
+        ? preset.initialPrompt?.trim() ?? ''
+        : '';
     if (worktree == null && prompt.isEmpty) {
       return const SizedBox.shrink();
     }

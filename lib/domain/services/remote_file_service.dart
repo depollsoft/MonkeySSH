@@ -111,6 +111,38 @@ Future<SftpFileAttrs?> _statOrNull(SftpClient sftp, String path) async {
   }
 }
 
+/// Verify every directory entry that a path-based SFTP rename traverses.
+/// A private scratch folder cannot protect its own name from a writer in
+/// its parent. Only root and the staging account may control this chain.
+Future<int?> _shareParentOwner(SftpClient sftp, String remotePath) async {
+  const refused = RemoteFileRefusedException(
+    'Cannot verify a private upload path.',
+  );
+  if (_collapseSftpPath(remotePath) != remotePath) throw refused;
+  final root = _splitSftpWindowsDriveRoot(remotePath)?.root ?? '/';
+  var directory = root;
+  int? owner;
+  final parts = remotePath.substring(root.length).split('/');
+  for (var i = 0; i < parts.length; i++) {
+    final attrs = await _statOrNull(sftp, directory);
+    final mode = attrs?.mode;
+    final uid = attrs?.userID;
+    if (mode == null ||
+        mode.type != SftpFileType.directory ||
+        mode.groupWrite ||
+        mode.otherWrite ||
+        uid == null) {
+      throw refused;
+    }
+    if (uid != 0) {
+      if (owner != null && owner != uid) throw refused;
+      owner = uid;
+    }
+    if (i + 1 < parts.length) directory = joinRemotePath(directory, parts[i]);
+  }
+  return owner;
+}
+
 /// Attributes of a file just created through [file] at [path], from the
 /// handle when the server supports that.
 Future<SftpFileAttrs?> _createdFileAttrs(
@@ -729,6 +761,7 @@ class RemoteFileService {
     required String remotePath,
     required Stream<List<int>> stream,
     bool applyPrivateMode = true,
+    void Function()? beforeWrite,
     FutureOr<void> Function(int uploadedBytes)? onProgress,
   }) async {
     final remoteFile = await sftp.open(
@@ -738,7 +771,12 @@ class RemoteFileService {
           SftpFileOpenMode.create |
           SftpFileOpenMode.truncate,
     );
-    await _writeAndClose(remoteFile, stream, onProgress);
+    await _writeAndClose(
+      remoteFile,
+      stream,
+      onProgress,
+      beforeWrite: beforeWrite,
+    );
     if (applyPrivateMode) {
       await sftp.setStat(remotePath, SftpFileAttrs(mode: remoteUploadFileMode));
     }
@@ -747,10 +785,16 @@ class RemoteFileService {
   Future<void> _writeAndClose(
     SftpFile remoteFile,
     Stream<List<int>> stream,
-    FutureOr<void> Function(int uploadedBytes)? onProgress,
-  ) async {
+    FutureOr<void> Function(int uploadedBytes)? onProgress, {
+    void Function()? beforeWrite,
+  }) async {
     try {
-      await _writePipelined(remoteFile, stream, onProgress);
+      await _writePipelined(
+        remoteFile,
+        stream,
+        onProgress,
+        beforeWrite: beforeWrite,
+      );
     } on Object catch (error, stackTrace) {
       try {
         final closeFuture = remoteFile.close();
@@ -774,8 +818,9 @@ class RemoteFileService {
   Future<void> _writePipelined(
     SftpFile remoteFile,
     Stream<List<int>> stream,
-    FutureOr<void> Function(int uploadedBytes)? onProgress,
-  ) async {
+    FutureOr<void> Function(int uploadedBytes)? onProgress, {
+    void Function()? beforeWrite,
+  }) async {
     final normalized = _normalizeByteStream(stream);
     final pendingSlices = <({int offset, Uint8List bytes})>[];
     final completedBySeq = <int, ({int endOffset, int byteCount})>{};
@@ -908,9 +953,11 @@ class RemoteFileService {
         outstandingBytes += byteCount;
         syncSubscription();
 
-        Future<void>.sync(
-          () => remoteFile.writeBytes(slice.bytes, offset: slice.offset),
-        ).then<void>(
+        Future<void>.sync(() {
+          // The remote file may have opened after the caller lost approval.
+          beforeWrite?.call();
+          return remoteFile.writeBytes(slice.bytes, offset: slice.offset);
+        }).then<void>(
           (_) {
             inFlightWrites -= 1;
             if (!stopped) {
@@ -1161,19 +1208,32 @@ class RemoteFileService {
   /// exclusive in-place create (`O_CREAT | O_EXCL`) after verifying the server
   /// did not open the file with wider permissions than [newFileMode]. Throws
   /// [RemoteFileAlreadyExistsException] when an entry already exists.
+  /// With [requireStaging], never leave an in-place partial file on failure.
+  /// [onPublishedCleanup] lets a dedicated channel outlive the receipt until
+  /// the bounded cleanup of the empty staging directory finishes.
   Future<void> createFileBytes({
     required SftpClient sftp,
     required String remotePath,
     required Uint8List bytes,
     SftpFileMode? newFileMode,
     int? newFileGroupID,
+    bool requireStaging = false,
+    void Function(Future<void> cleanup)? onPublishedCleanup,
   }) async {
+    final parentOwner = requireStaging
+        ? await _shareParentOwner(sftp, remotePath)
+        : null;
     final targetMode = newFileMode ?? remoteUploadFileMode;
     if (await exists(sftp, remotePath)) {
       throw const RemoteFileAlreadyExistsException();
     }
 
     Future<void> writeInPlace() async {
+      if (requireStaging) {
+        throw const RemoteFileRefusedException(
+          'This folder does not support private staging.',
+        );
+      }
       final SftpFile file;
       try {
         file = await sftp.open(
@@ -1237,13 +1297,30 @@ class RemoteFileService {
 
     final temporaryPath = '$scratch/new';
     var temporaryExists = false;
+    var published = false;
+    int? stagingOwner;
     try {
-      try {
-        // A server may ignore mkdir's mode. The directory is still empty, so
-        // making it private now leaves nothing to race.
-        await sftp.setStat(scratch, private);
-      } on SftpStatusError {
-        return await writeInPlace();
+      if (requireStaging) {
+        // Do not chmod a path that may have been substituted. Verify the
+        // actual result of mkdir without following links.
+        final directory = await _statOrNull(sftp, scratch);
+        final mode = directory?.mode;
+        stagingOwner = directory?.userID;
+        if (stagingOwner == null ||
+            (parentOwner != null && parentOwner != stagingOwner) ||
+            mode == null ||
+            mode.type != SftpFileType.directory ||
+            (mode.value & 0x1FF) != remoteUploadDirectoryMode.value) {
+          throw const RemoteFileRefusedException(
+            'Could not verify private staging directory permissions.',
+          );
+        }
+      } else {
+        try {
+          await sftp.setStat(scratch, private);
+        } on SftpStatusError {
+          return await writeInPlace();
+        }
       }
       final temporaryFile = await sftp.open(
         temporaryPath,
@@ -1271,6 +1348,22 @@ class RemoteFileService {
           await _cleanUpQuietly(temporaryFile.close());
           return await writeInPlace();
         }
+        if (requireStaging) {
+          final staged = await _createdFileAttrs(
+            sftp,
+            temporaryFile,
+            temporaryPath,
+          );
+          final mode = staged?.mode;
+          if (staged?.userID != stagingOwner ||
+              mode == null ||
+              mode.type != SftpFileType.regularFile ||
+              (mode.value & 0xFFF) != remoteUploadFileMode.value) {
+            throw const RemoteFileRefusedException(
+              'Could not verify private upload permissions.',
+            );
+          }
+        }
         temporaryFileOpen = false;
         await _writeAndClose(
           temporaryFile,
@@ -1294,17 +1387,36 @@ class RemoteFileService {
         rethrow;
       }
       temporaryExists = false;
+      published = true;
     } finally {
       if (temporaryExists) await _cleanUpQuietly(sftp.remove(temporaryPath));
-      await _cleanUpQuietly(sftp.rmdir(scratch));
+      if (requireStaging && published) {
+        // The no-replace rename has committed the share. A stalled or
+        // failed removal of the empty directory cannot undo that receipt.
+        final cleanup = _cleanUpQuietly(
+          Future<void>.sync(() => sftp.rmdir(scratch))
+              .timeout(_cancelDrainTimeout),
+          published: true,
+        );
+        onPublishedCleanup?.call(cleanup);
+      } else {
+        await _cleanUpQuietly(sftp.rmdir(scratch));
+      }
     }
   }
 
-  Future<void> _cleanUpQuietly(Future<void> removal) async {
+  Future<void> _cleanUpQuietly(
+    Future<void> removal, {
+    bool published = false,
+  }) async {
     try {
       await removal;
     } on Object catch (error) {
-      if (error is! Exception && !isExpectedSshOperationError(error)) rethrow;
+      if (!published &&
+          error is! Exception &&
+          !isExpectedSshOperationError(error)) {
+        rethrow;
+      }
       DiagnosticsLogService.instance.warning(
         'sftp.upload',
         'cleanup_failed',
@@ -1330,8 +1442,10 @@ class RemoteFileService {
     required String remotePath,
     required Uint8List bytes,
     bool applyPrivateMode = true,
+    void Function()? beforeWrite,
     FutureOr<void> Function(int uploadedBytes)? onProgress,
   }) => uploadStream(
+    beforeWrite: beforeWrite,
     sftp: sftp,
     remotePath: remotePath,
     stream: Stream<List<int>>.value(bytes),

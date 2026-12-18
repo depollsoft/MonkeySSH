@@ -6290,6 +6290,44 @@ if(-not \$watcher.HasExited){& taskkill.exe /PID \$watcher.Id /T /F *> \$null}
       );
     }
 
+    test('a cancelled share cannot overwrite the newer same-host connection progress', () async {
+      final service = _CancellableConnectSshService(expectedAttempts: 2);
+      final hosts = MockHostRepository();
+      when(() => hosts.getById(any())).thenAnswer((_) async => null);
+      final local = ProviderContainer(
+        overrides: [
+          sshServiceProvider.overrideWithValue(service),
+          hostRepositoryProvider.overrideWithValue(hosts),
+          portForwardRepositoryProvider.overrideWithValue(
+            _emptyPortForwardRepository(),
+          ),
+        ],
+      );
+      addTearDown(local.dispose);
+      final notifier = local.read(activeSessionsProvider.notifier);
+      final token = SshConnectionCancellationToken();
+      final first = notifier.connect(
+        42,
+        cancellationToken: token,
+        forceNew: true,
+      );
+      await service.connectStarted.future;
+      final firstOwner = notifier.connectionProgressOwner(42);
+      final second = notifier.connect(42, forceNew: true);
+      await service.allAttemptsStarted.future;
+      final secondOwner = notifier.connectionProgressOwner(42);
+      expect(secondOwner, isNot(same(firstOwner)));
+      final progress = notifier.getConnectionAttempt(42);
+      token.cancel();
+      expect((await first).cancelled, isTrue);
+      expect(notifier.connectionProgressOwner(42), same(secondOwner));
+      expect(notifier.getConnectionAttempt(42), same(progress));
+      expect(progress?.isInProgress, isTrue);
+      expect(service.receivedTokens.last.isCancelled, isFalse);
+      expect(notifier.cancelConnectionAttempt(42), isTrue);
+      expect((await second).cancelled, isTrue);
+    });
+
     test('cancelConnectionAttempt is a no-op without an attempt', () async {
       final notifier = container.read(activeSessionsProvider.notifier);
 
@@ -6367,6 +6405,125 @@ if(-not \$watcher.HasExited){& taskkill.exe /PID \$watcher.Id /T /F *> \$null}
         isNotNull,
         reason: 'a reused session belongs to the earlier caller',
       );
+    });
+
+    for (final revoke in [true, false]) {
+      test(
+        'a share only holds forwarding on its own new connection (revoked=$revoke)',
+        () async {
+          final gate = Completer<void>();
+          final service = _FakeActiveSessionsSshService(connectGate: gate);
+          final hosts = MockHostRepository();
+          when(() => hosts.getById(42))
+              .thenAnswer((_) async => _automaticForwardHost(enabled: true));
+          final local = ProviderContainer(
+            overrides: [
+              sshServiceProvider.overrideWithValue(service),
+              hostRepositoryProvider.overrideWithValue(hosts),
+              portForwardRepositoryProvider.overrideWithValue(
+                _emptyPortForwardRepository(),
+              ),
+            ],
+          );
+          addTearDown(local.dispose);
+          final notifier = local.read(activeSessionsProvider.notifier);
+          final normal = notifier.connect(42, forceNew: true);
+          await service.connectStarted.future;
+          final token = SshConnectionCancellationToken(
+            deferAutomaticForwarding: true,
+          );
+          final shared = notifier.connect(
+            42,
+            forceNew: true,
+            cancellationToken: token,
+          );
+          await pumpEventQueue();
+          expect(notifier.isAutomaticForwardingHeld(42), isFalse);
+          if (revoke) token.cancel();
+          gate.complete();
+          final other = await normal;
+          final result = await shared;
+          expect(result.cancelled, revoke);
+          await notifier.reconfigureAutomaticPortForwardingForHost(42);
+          final ordinary =
+              service.getSession(other.connectionId!)!
+                  as _RecordingAutomaticForwardSession;
+          expect(ordinary.automaticConfigurations.last.enabled, isTrue);
+          expect(notifier.isAutomaticForwardingHeld(42), isFalse);
+          if (!revoke) {
+            final owned =
+                service.getSession(result.connectionId!)!
+                    as _RecordingAutomaticForwardSession;
+            expect(owned.automaticConfigurations.last.enabled, isFalse);
+            await notifier.disconnect(other.connectionId!);
+            expect(
+              notifier.isForwardingHeldForConnection(42, owned.connectionId),
+              isTrue,
+            );
+            await notifier.startForwardingForConnection(42, owned.connectionId);
+            expect(owned.automaticConfigurations.last.enabled, isTrue);
+          }
+          await notifier.disconnectAll();
+        },
+      );
+    }
+
+    test(
+      'a link and share keep independent forwarding decisions on one host',
+      () async {
+        final notifier = container.read(activeSessionsProvider.notifier);
+        final both = await Future.wait([
+          notifier.connect(
+            42,
+            forceNew: true,
+            cancellationToken: SshConnectionCancellationToken.forLink(),
+          ),
+          notifier.connect(
+            42,
+            forceNew: true,
+            cancellationToken: SshConnectionCancellationToken(
+              deferAutomaticForwarding: true,
+            ),
+          ),
+        ]);
+        final link = both.first.connectionId!;
+        final share = both.last.connectionId!;
+        expect(notifier.isForwardingHeldForConnection(42, link), isTrue);
+        expect(notifier.isShareForwardingHeld(link), isFalse);
+        expect(notifier.isShareForwardingHeld(share), isTrue);
+        for (var tap = 0; tap < 2; tap++) {
+          await notifier.startForwardingForConnection(42, share);
+          expect(notifier.isForwardingHeldForConnection(42, share), isFalse);
+          expect(notifier.isForwardingHeldForConnection(42, link), isTrue);
+        }
+        await notifier.startForwardingForConnection(42, link);
+        expect(notifier.isForwardingHeldForConnection(42, link), isFalse);
+      },
+    );
+
+    test('Start on a share releases only the displayed connection', () async {
+      final notifier = container.read(activeSessionsProvider.notifier);
+      Future<int> shared() async => (await notifier.connect(
+        42,
+        forceNew: true,
+        cancellationToken: SshConnectionCancellationToken(
+          deferAutomaticForwarding: true,
+        ),
+      )).connectionId!;
+      final first = await shared();
+      final other = await shared();
+      expect(notifier.isForwardingHeldForConnection(42, first), isTrue);
+      expect(notifier.isForwardingHeldForConnection(42, other), isTrue);
+      await notifier.releaseAutomaticForwardingHold(42);
+      expect(notifier.isForwardingHeldForConnection(42, other), isTrue);
+      await notifier.startForwardingForConnection(42, first);
+      expect(notifier.isForwardingHeldForConnection(42, first), isFalse);
+      expect(notifier.isForwardingHeldForConnection(42, other), isTrue);
+      await notifier.disconnect(first);
+      await notifier.startForwardingForConnection(42, first);
+      expect(notifier.isForwardingHeldForConnection(42, other), isTrue);
+      await notifier.startForwardingForConnection(42, other);
+      expect(notifier.isForwardingHeldForConnection(42, other), isFalse);
     });
 
     test('a link hold keeps automatic forwarding off until released', () async {
@@ -7212,6 +7369,32 @@ if(-not \$watcher.HasExited){& taskkill.exe /PID \$watcher.Id /T /F *> \$null}
       expect(
         notifier.getConnectionAttempt(42)?.latestMessage,
         'Connection closed',
+      );
+    });
+
+    test('a share-authorized exec reports a closed transport', () async {
+      final notifier = container.read(activeSessionsProvider.notifier);
+      final result = await notifier.connect(42, forceNew: true);
+      final id = result.connectionId!;
+      final session = notifier.getSession(id)!;
+      when(
+        () => fakeSshService
+            .clientFor(id)
+            .execute(
+              any(),
+              pty: any(named: 'pty'),
+              cancelled: any(named: 'cancelled'),
+            ),
+      ).thenThrow(SSHStateError('Transport is closed'));
+      await expectLater(
+        session.executeWhileAuthorized('true', () => false),
+        throwsA(isA<SSHStateError>()),
+      );
+      await pumpEventQueue();
+      expect(notifier.getSession(id), isNull);
+      expect(
+        notifier.getConnectionAttempt(42)?.latestMessage,
+        'Connection became unresponsive. Reconnect to continue.',
       );
     });
 
@@ -9498,6 +9681,48 @@ if(-not \$watcher.HasExited){& taskkill.exe /PID \$watcher.Id /T /F *> \$null}
       },
     );
 
+    for (final keyboard in [true, false]) {
+      test(
+        'cancelled authentication ignores a late response, keyboard-interactive $keyboard',
+        () async {
+          final token = SshConnectionCancellationToken();
+          final response = Completer<List<String>?>();
+          final shown = Completer<SshAuthChallenge>();
+          final fixture = await _AuthenticationFixture.create(
+            hostname: 'demo.example.org',
+            keyBytes: [2, 4, 6],
+            promptHandler: (challenge) {
+              shown.complete(challenge);
+              return response.future;
+            },
+          );
+          const config = SshConnectionConfig(
+            hostname: 'demo.example.org',
+            port: 22,
+            username: 'demo',
+          );
+          final result = await fixture.service.connect(
+            config,
+            cancellationToken: token,
+          );
+          expect(result.success, isTrue);
+          final answer = Future<Object?>.sync(
+            () => keyboard
+                ? fixture.capturedUserInfo!(
+                    SSHUserInfoRequest('Sign in', '', [
+                      SSHUserInfoPrompt('Code', false),
+                    ]),
+                  )
+                : fixture.capturedPassword!(),
+          );
+          expect((await shown.future).cancellation, same(token.cancelled));
+          token.cancel();
+          response.complete(['synthetic']);
+          expect(await answer, isNull);
+        },
+      );
+    }
+
     test(
       'connect maps keyboard-interactive prompts to the interactive handler',
       () async {
@@ -10729,6 +10954,42 @@ if(-not \$watcher.HasExited){& taskkill.exe /PID \$watcher.Id /T /F *> \$null}
         expect(storedHost!.hostKey, originalHostKey.encodedHostKey);
       },
     );
+
+    test('cancelling a host key prompt ignores a late approval without saving trust', () async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      final repository = KnownHostsRepository(db);
+      final prompted = Completer<HostKeyVerificationRequest>();
+      final answer = Completer<HostKeyTrustDecision>();
+      final token = SshConnectionCancellationToken();
+      var sockets = 0;
+      final service = SshService(
+        knownHostsRepository: repository,
+        hostKeyPromptHandler: (request) {
+          prompted.complete(request);
+          return answer.future;
+        },
+        socketConnector: (host, port, {timeout}) async {
+          sockets++;
+          return _FakeHostKeySocket(_ed25519HostKeyBlob([1, 2, 3]));
+        },
+      );
+      const config = SshConnectionConfig(
+        hostname: 'staged.example.org',
+        port: 22,
+        username: 'demo',
+      );
+      final pending = service.connect(config, cancellationToken: token);
+      final request = await prompted.future;
+      expect(request.cancellation, same(token.cancelled));
+      token.cancel();
+      final result = await pending;
+      expect(result.cancelled, isTrue);
+      answer.complete(HostKeyTrustDecision.trust);
+      await Future<void>.delayed(Duration.zero);
+      expect(await repository.getByHost(config.hostname, config.port), isNull);
+      expect(sockets, 1);
+    });
 
     test('connect fails if host key changes after trust prompt', () async {
       final db = AppDatabase.forTesting(NativeDatabase.memory());

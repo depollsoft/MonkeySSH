@@ -25,6 +25,7 @@ import '../presentation/widgets/system_bottom_inset.dart';
 import 'app_link_navigation.dart';
 import 'app_metadata.dart';
 import 'auth_lifecycle_controller.dart';
+import 'incoming_share_bridge.dart';
 import 'notification_navigation.dart';
 import 'push_notification_bridge.dart';
 import 'router.dart';
@@ -90,7 +91,9 @@ class FluttyApp extends ConsumerWidget {
               child: PlatformKeyboardInsetMediaQuery(
                 child: SwipeSnackBarMessenger(
                   child: AppShortcutsHost(
-                    child: child ?? const SizedBox.shrink(),
+                    child: IncomingShareBridge(
+                      child: child ?? const SizedBox.shrink(),
+                    ),
                   ),
                 ),
               ),

@@ -56,6 +56,7 @@ class _FakeActiveSessions extends ActiveSessionsNotifier {
   @override
   Future<SshConnectionResult> connect(
     int hostId, {
+    SshConnectionCancellationToken? cancellationToken,
     bool forceNew = false,
     bool useHostThemeOverrides = true,
   }) async {
@@ -132,9 +133,11 @@ class _PromptRecordingManager extends FakeAcpSessionManager {
     List<AcpSessionKey> replace = const <AcpSessionKey>[],
     AcpSessionWorkspaceOptions? workspace,
     ValueChanged<AcpSessionKey>? onSessionPublished,
+    bool Function()? stillWanted,
   }) async {
     await startGate?.future;
     return super.startNewSession(
+      stillWanted: stillWanted,
       hostId: hostId,
       providerId: providerId,
       cwd: cwd,
@@ -190,6 +193,8 @@ Future<AcpSessionKey? Function()> _pumpAndLaunch(
   List<AcpProvider>? providers,
   AgentWorktreeLauncher? worktreeLauncher,
   bool useRouter = false,
+  bool fromShare = false,
+  bool Function()? isShareCurrent,
 }) async {
   AcpSessionKey? returned;
   var completed = false;
@@ -282,6 +287,11 @@ Future<AcpSessionKey? Function()> _pumpAndLaunch(
                         initialProviderId: initialProviderId,
                         initialWorkingDirectory: initialWorkingDirectory,
                         lockHost: lockHost,
+                        registerShareRoute: fromShare
+                            ? (_, {onRevoke}) => true
+                            : null,
+                        allowPresetPrompt: !fromShare,
+                        isShareCurrent: isShareCurrent,
                         lockProvider: lockProvider,
                       ))?.key;
                       completed = true;
@@ -950,6 +960,95 @@ void main() {
           methods: methods,
           authenticate: (_, {cancellation, onBrowserLaunch}) async => null,
         );
+
+    testWidgets(
+      'share setup revokes the pending launch before the form is removed',
+      (tester) async {
+        var current = true;
+        final gate = Completer<void>();
+        addTearDown(() => gate.isCompleted ? null : gate.complete());
+        final manager = FakeAcpSessionManager()
+          ..startSetupState = fakeAcpSession(
+            key: fakeAcpKey(acpSessionId: ''),
+            status: AcpConnectionStatus.initializing,
+          )
+          ..startSetupGate = gate
+          ..startNewSessionResult = AcpSessionLaunchStarted(key);
+        final result = await _pumpAndLaunch(
+          tester,
+          manager,
+          startSession: false,
+          fromShare: true,
+          isShareCurrent: () => current,
+          activeSession: _cursorSession(),
+          initialProviderId: AcpBuiltinProviderIds.cursorAgent,
+        );
+        final button = find.widgetWithText(FilledButton, 'Start session');
+        await tester.ensureVisible(button);
+        await tester.pumpAndSettle();
+        await tester.tap(button);
+        for (var i = 0; i < 12; i++) {
+          await tester.pump(const Duration(milliseconds: 50));
+        }
+        final wanted = manager.startStillWanted.single!;
+        expect(wanted(), isTrue);
+        current = false;
+        expect(wanted(), isFalse);
+        gate.complete();
+        await tester.pumpAndSettle();
+        expect(tester.widget<FilledButton>(button).onPressed, isNotNull);
+        expect(result(), isNull);
+        expect(manager.sentPrompts, isEmpty);
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+
+    testWidgets(
+      'share setup keeps sign-in available after provisional publication',
+      (tester) async {
+        final gate = Completer<void>();
+        final manager = FakeAcpSessionManager()
+          ..startSetupState = fakeAcpSession(
+            key: fakeAcpKey(acpSessionId: ''),
+            status: AcpConnectionStatus.initializing,
+          )
+          ..startSetupGate = gate
+          ..startNewSessionResult = AcpSessionLaunchStarted(key);
+        addTearDown(() => gate.isCompleted ? null : gate.complete());
+        final result = await _pumpAndLaunch(
+          tester,
+          manager,
+          startSession: false,
+          fromShare: true,
+          activeSession: _cursorSession(),
+          initialProviderId: AcpBuiltinProviderIds.cursorAgent,
+        );
+        final button = find.widgetWithText(FilledButton, 'Start session');
+        await tester.ensureVisible(button);
+        await tester.pumpAndSettle();
+        await tester.tap(button);
+        for (var i = 0; i < 12; i++) {
+          await tester.pump(const Duration(milliseconds: 50));
+        }
+        expect(result(), isNull);
+        final decision = manager.startChoosers.single!(
+          requestFor(const [agentLogin]),
+        );
+        for (var i = 0; i < 10; i++) {
+          await tester.pump(const Duration(milliseconds: 50));
+        }
+        expect(find.text('Agent login'), findsOneWidget);
+        await tester.tap(find.text('Agent login'));
+        for (var i = 0; i < 10; i++) {
+          await tester.pump(const Duration(milliseconds: 50));
+        }
+        expect(await decision, isA<AcpAuthenticationCompleted>());
+        gate.complete();
+        await tester.pumpAndSettle();
+        expect(result(), key);
+        expect(manager.sentPrompts, isEmpty);
+      },
+    );
 
     testWidgets('offers the agent methods and skips the legacy prompt when '
         'declined', (tester) async {

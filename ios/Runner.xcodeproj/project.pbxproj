@@ -36,6 +36,11 @@
 		E605969F97F6E0350347CAC8 /* PushNotificationContextKeychain.swift in Sources */ = {isa = PBXBuildFile; fileRef = 25EB4A49F611F536FDD2D327 /* PushNotificationContextKeychain.swift */; };
 		F282391CEEDF4515759E057E /* AppIcon-production.icon in Resources */ = {isa = PBXBuildFile; fileRef = 9FEC3F55B80F78C630674143 /* AppIcon-production.icon */; };
 		F8EA8191DE4116532C59A3CE /* ConnectionStatusLiveActivityWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA8C22083AFB91079DC3816C /* ConnectionStatusLiveActivityWidget.swift */; };
+		68EA80AC2DB8888A3714C7BC /* ShareInbox.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B49AD8FE967D4BB321C733A /* ShareInbox.swift */; };
+		86AF8A42ED0BDECC551741AA /* ShareViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 596EA6F76F8EA681661262CB /* ShareViewController.swift */; };
+		90B937055D922D85324F11F5 /* ShareExtension.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = 4BE4618C8142AC4D2490E861 /* ShareExtension.appex */; };
+		BC5B2277B918715EC3AA5F1E /* ShareInbox.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B49AD8FE967D4BB321C733A /* ShareInbox.swift */; };
+		E164656677B7EB058E3F8568 /* IncomingShareChannel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 45A607AB1BAE87A96D0B1D28 /* IncomingShareChannel.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -60,6 +65,13 @@
 			remoteGlobalIDString = 8523C1B2B3E7456958B6FE0A;
 			remoteInfo = ConnectionStatusLiveActivityExtension;
 		};
+		BCB2F9C48694D12359E2D798 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 97C146E61CF9000F007C117D /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 9B7FE805BA868F1250728FE2;
+			remoteInfo = ShareExtension;
+		};
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXCopyFilesBuildPhase section */
@@ -81,6 +93,7 @@
 			files = (
 				3E2CF8BC78FB07EDD52634C4 /* ConnectionStatusLiveActivityExtension.appex in Embed App Extensions */,
 				6167E7E62F07478D84277493 /* NotificationServiceExtension.appex in Embed App Extensions */,
+				90B937055D922D85324F11F5 /* ShareExtension.appex in Embed App Extensions */,
 			);
 			name = "Embed App Extensions";
 			runOnlyForDeploymentPostprocessing = 0;
@@ -125,9 +138,22 @@
 		FD3CAE4A415FCB873BBF3DA8 /* SocksBrowserProxyChannel.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = SocksBrowserProxyChannel.swift; sourceTree = "<group>"; };
 		F36DEBA9E700BD89E5FB9BAE /* PushNotificationPresentation.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = PushNotificationPresentation.swift; sourceTree = "<group>"; };
 		F3C4D832FA62E72B092FF66A /* NotificationServiceExtension.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = NotificationServiceExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		2B49AD8FE967D4BB321C733A /* ShareInbox.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ShareInbox.swift; sourceTree = "<group>"; };
+		45A607AB1BAE87A96D0B1D28 /* IncomingShareChannel.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = IncomingShareChannel.swift; sourceTree = "<group>"; };
+		4BE4618C8142AC4D2490E861 /* ShareExtension.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = ShareExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		596EA6F76F8EA681661262CB /* ShareViewController.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ShareViewController.swift; sourceTree = "<group>"; };
+		AD0F20F92DDEDC000B2882C1 /* Info.plist */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		B6019672581AAFCB2E5590C9 /* ShareExtension.entitlements */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.plist.entitlements; path = ShareExtension.entitlements; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
+		029BC446E386A07993EDE1A0 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		0D2D0E7B918000A197D35F99 /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
@@ -211,6 +237,7 @@
 				0397D0AD6EE3931D31DC4383 /* Frameworks */,
 				AAB50C8F47A4F0E624CEC4AB /* ConnectionStatusLiveActivityExtension */,
 				4556B008A15F4183764F6F99 /* NotificationServiceExtension */,
+				F08E61D9302404BB98CE3728 /* ShareExtension */,
 			);
 			sourceTree = "<group>";
 		};
@@ -221,6 +248,7 @@
 				331C8081294A63A400263BE5 /* RunnerTests.xctest */,
 				C0B9F2DC4F6E27526B4B2044 /* ConnectionStatusLiveActivityExtension.appex */,
 				F3C4D832FA62E72B092FF66A /* NotificationServiceExtension.appex */,
+				4BE4618C8142AC4D2490E861 /* ShareExtension.appex */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -246,6 +274,7 @@
 				D1F0A93C5B7E4C2A9F6E8B14 /* AppPermissionsPlugin.swift */,
 				FD3CAE4A415FCB873BBF3DA8 /* SocksBrowserProxyChannel.swift */,
 				25EB4A49F611F536FDD2D327 /* PushNotificationContextKeychain.swift */,
+				45A607AB1BAE87A96D0B1D28 /* IncomingShareChannel.swift */,
 			);
 			path = Runner;
 			sourceTree = "<group>";
@@ -260,6 +289,18 @@
 			);
 			name = ConnectionStatusLiveActivityExtension;
 			path = ConnectionStatusLiveActivityExtension;
+			sourceTree = "<group>";
+		};
+		F08E61D9302404BB98CE3728 /* ShareExtension */ = {
+			isa = PBXGroup;
+			children = (
+				AD0F20F92DDEDC000B2882C1 /* Info.plist */,
+				B6019672581AAFCB2E5590C9 /* ShareExtension.entitlements */,
+				2B49AD8FE967D4BB321C733A /* ShareInbox.swift */,
+				596EA6F76F8EA681661262CB /* ShareViewController.swift */,
+			);
+			name = ShareExtension;
+			path = ShareExtension;
 			sourceTree = "<group>";
 		};
 		FC03CC4466EB64971979C6AC /* iOS */ = {
@@ -346,6 +387,7 @@
 			dependencies = (
 				BF01824D252E381CD192DB8E /* PBXTargetDependency */,
 				2D5432ECC690F9BAB62763E8 /* PBXTargetDependency */,
+				AFA80CD3980D2D44FB5245E8 /* PBXTargetDependency */,
 			);
 			name = Runner;
 			packageProductDependencies = (
@@ -354,6 +396,24 @@
 			productName = Runner;
 			productReference = 97C146EE1CF9000F007C117D /* Runner.app */;
 			productType = "com.apple.product-type.application";
+		};
+		9B7FE805BA868F1250728FE2 /* ShareExtension */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 523C342E2F5DDA94F12D6608 /* Build configuration list for PBXNativeTarget "ShareExtension" */;
+			buildPhases = (
+				D74EBFD0F4B542D96F97B23A /* Sources */,
+				029BC446E386A07993EDE1A0 /* Frameworks */,
+				F65A35A94F0C732740A1EFFB /* Resources */,
+				C48FE08CFEC7A06F3952CD0D /* Stamp Extension Version */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = ShareExtension;
+			productName = ShareExtension;
+			productReference = 4BE4618C8142AC4D2490E861 /* ShareExtension.appex */;
+			productType = "com.apple.product-type.app-extension";
 		};
 /* End PBXNativeTarget section */
 
@@ -400,6 +460,7 @@
 				331C8080294A63A400263BE5 /* RunnerTests */,
 				8523C1B2B3E7456958B6FE0A /* ConnectionStatusLiveActivityExtension */,
 				33841F8B16628F1E420DD9E9 /* NotificationServiceExtension */,
+				9B7FE805BA868F1250728FE2 /* ShareExtension */,
 			);
 		};
 /* End PBXProject section */
@@ -438,6 +499,13 @@
 			buildActionMask = 2147483647;
 			files = (
 				11A5A1B98F1D4C6EA1B2C301 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		F65A35A94F0C732740A1EFFB /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -523,6 +591,28 @@
 			shellScript = "set -eu\n\nif [ -f \"${SRCROOT}/Flutter/flutter_export_environment.sh\" ]; then\n  . \"${SRCROOT}/Flutter/flutter_export_environment.sh\"\nfi\n\nMARKETING_VERSION_VALUE=\"${MARKETING_VERSION:-${FLUTTER_BUILD_NAME:-}}\"\nCURRENT_PROJECT_VERSION_VALUE=\"${CURRENT_PROJECT_VERSION:-${FLUTTER_BUILD_NUMBER:-}}\"\n\nif [ -z \"$MARKETING_VERSION_VALUE\" ] || [ -z \"$CURRENT_PROJECT_VERSION_VALUE\" ]; then\n  echo \"error: Extension version build settings are missing.\" >&2\n  exit 1\nfi\n\nINFO_PLIST=\"${TARGET_BUILD_DIR}/${INFOPLIST_PATH}\"\n/usr/libexec/PlistBuddy -c \"Delete :CFBundleShortVersionString\" \"$INFO_PLIST\" >/dev/null 2>&1 || true\n/usr/libexec/PlistBuddy -c \"Delete :CFBundleVersion\" \"$INFO_PLIST\" >/dev/null 2>&1 || true\n/usr/libexec/PlistBuddy -c \"Add :CFBundleShortVersionString string $MARKETING_VERSION_VALUE\" \"$INFO_PLIST\"\n/usr/libexec/PlistBuddy -c \"Add :CFBundleVersion string $CURRENT_PROJECT_VERSION_VALUE\" \"$INFO_PLIST\"\nprintf '%s+%s\\n' \"$MARKETING_VERSION_VALUE\" \"$CURRENT_PROJECT_VERSION_VALUE\" > \"${SCRIPT_OUTPUT_FILE_0}\"\n";
 			showEnvVarsInLog = 0;
 		};
+		C48FE08CFEC7A06F3952CD0D /* Stamp Extension Version */ = {
+			isa = PBXShellScriptBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+				"${SRCROOT}/Flutter/flutter_export_environment.sh",
+				"${TARGET_BUILD_DIR}/${INFOPLIST_PATH}",
+			);
+			name = "Stamp Extension Version";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+				"$(DERIVED_FILE_DIR)/ShareExtension-version-stamp.txt",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -eu\n\nif [ -f \"${SRCROOT}/Flutter/flutter_export_environment.sh\" ]; then\n  . \"${SRCROOT}/Flutter/flutter_export_environment.sh\"\nfi\n\nMARKETING_VERSION_VALUE=\"${MARKETING_VERSION:-${FLUTTER_BUILD_NAME:-}}\"\nCURRENT_PROJECT_VERSION_VALUE=\"${CURRENT_PROJECT_VERSION:-${FLUTTER_BUILD_NUMBER:-}}\"\n\nif [ -z \"$MARKETING_VERSION_VALUE\" ] || [ -z \"$CURRENT_PROJECT_VERSION_VALUE\" ]; then\n  echo \"error: Extension version build settings are missing.\" >&2\n  exit 1\nfi\n\nINFO_PLIST=\"${TARGET_BUILD_DIR}/${INFOPLIST_PATH}\"\n/usr/libexec/PlistBuddy -c \"Delete :CFBundleShortVersionString\" \"$INFO_PLIST\" >/dev/null 2>&1 || true\n/usr/libexec/PlistBuddy -c \"Delete :CFBundleVersion\" \"$INFO_PLIST\" >/dev/null 2>&1 || true\n/usr/libexec/PlistBuddy -c \"Add :CFBundleShortVersionString string $MARKETING_VERSION_VALUE\" \"$INFO_PLIST\"\n/usr/libexec/PlistBuddy -c \"Add :CFBundleVersion string $CURRENT_PROJECT_VERSION_VALUE\" \"$INFO_PLIST\"\nprintf '%s+%s\\n' \"$MARKETING_VERSION_VALUE\" \"$CURRENT_PROJECT_VERSION_VALUE\" > \"${SCRIPT_OUTPUT_FILE_0}\"\n";
+			showEnvVarsInLog = 0;
+		};
 		E5C1A441D2E64C77B8A1F901 /* Stamp Extension Version */ = {
 			isa = PBXShellScriptBuildPhase;
 			buildActionMask = 2147483647;
@@ -576,6 +666,17 @@
 				C7A4E912B8D34F50A12C6E7B /* PushNotificationPresentation.swift in Sources */,
 				3F74579C47C886D108F4B412 /* SceneDelegate.swift in Sources */,
 				47541F856D9653B06245AFD7 /* MainFlutterViewController.swift in Sources */,
+				E164656677B7EB058E3F8568 /* IncomingShareChannel.swift in Sources */,
+				68EA80AC2DB8888A3714C7BC /* ShareInbox.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		D74EBFD0F4B542D96F97B23A /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				86AF8A42ED0BDECC551741AA /* ShareViewController.swift in Sources */,
+				BC5B2277B918715EC3AA5F1E /* ShareInbox.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -602,6 +703,12 @@
 			isa = PBXTargetDependency;
 			target = 97C146ED1CF9000F007C117D /* Runner */;
 			targetProxy = 331C8085294A63A400263BE5 /* PBXContainerItemProxy */;
+		};
+		AFA80CD3980D2D44FB5245E8 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			name = ShareExtension;
+			target = 9B7FE805BA868F1250728FE2 /* ShareExtension */;
+			targetProxy = BCB2F9C48694D12359E2D798 /* PBXContainerItemProxy */;
 		};
 		BF01824D252E381CD192DB8E /* PBXTargetDependency */ = {
 			isa = PBXTargetDependency;
@@ -870,6 +977,37 @@
 				VERSIONING_SYSTEM = "apple-generic";
 			};
 			name = Profile;
+		};
+		259DFA345CC23E7AADA2187E /* Release-Production */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CLANG_ENABLE_OBJC_WEAK = NO;
+				CODE_SIGN_ENTITLEMENTS = ShareExtension/ShareExtension.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = "$(FLUTTER_BUILD_NUMBER)";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = ShareExtension/Info.plist;
+				INFOPLIST_KEY_CFBundleShortVersionString = "$(MARKETING_VERSION)";
+				INFOPLIST_KEY_CFBundleVersion = "$(CURRENT_PROJECT_VERSION)";
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = "$(FLUTTER_BUILD_NAME)";
+				MONKEYSSH_APP_BUNDLE_ID = xyz.depollsoft.monkeyssh;
+				PRODUCT_BUNDLE_IDENTIFIER = xyz.depollsoft.monkeyssh.Share;
+				PRODUCT_NAME = ShareExtension;
+				SHARE_DISPLAY_NAME = MonkeySSH;
+				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				VALIDATE_PRODUCT = YES;
+				VERSIONING_SYSTEM = "apple-generic";
+			};
+			name = "Release-Production";
 		};
 		2D797989C15793AA9FF5E87F /* Debug */ = {
 			isa = XCBuildConfiguration;
@@ -1155,6 +1293,38 @@
 			};
 			name = "Debug-Production";
 		};
+		614A0C95414A210A4DFD1D7E /* Profile-Private */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CLANG_ENABLE_OBJC_WEAK = NO;
+				CODE_SIGN_ENTITLEMENTS = ShareExtension/ShareExtension.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = "$(FLUTTER_BUILD_NUMBER)";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = ShareExtension/Info.plist;
+				INFOPLIST_KEY_CFBundleShortVersionString = "$(MARKETING_VERSION)";
+				INFOPLIST_KEY_CFBundleVersion = "$(CURRENT_PROJECT_VERSION)";
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = "$(FLUTTER_BUILD_NAME)";
+				MONKEYSSH_APP_BUNDLE_ID = xyz.depollsoft.monkeyssh.private;
+				PRODUCT_BUNDLE_IDENTIFIER = xyz.depollsoft.monkeyssh.private.Share;
+				PRODUCT_NAME = ShareExtension;
+				SDKROOT = iphoneos;
+				SHARE_DISPLAY_NAME = "MonkeySSH Private";
+				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				VALIDATE_PRODUCT = YES;
+				VERSIONING_SYSTEM = "apple-generic";
+			};
+			name = "Profile-Private";
+		};
 		6A5F71672D6AD0C320B55F56 /* Debug-Private */ = {
 			isa = XCBuildConfiguration;
 			baseConfigurationReference = 9740EEB21CF90195004384FC /* Debug.xcconfig */;
@@ -1213,6 +1383,38 @@
 				VERSIONING_SYSTEM = "apple-generic";
 			};
 			name = "Release-Production";
+		};
+		6DA6C0FA19974FE9D34BA38E /* Profile */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CLANG_ENABLE_OBJC_WEAK = NO;
+				CODE_SIGN_ENTITLEMENTS = ShareExtension/ShareExtension.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = "$(FLUTTER_BUILD_NUMBER)";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = ShareExtension/Info.plist;
+				INFOPLIST_KEY_CFBundleShortVersionString = "$(MARKETING_VERSION)";
+				INFOPLIST_KEY_CFBundleVersion = "$(CURRENT_PROJECT_VERSION)";
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = "$(FLUTTER_BUILD_NAME)";
+				MONKEYSSH_APP_BUNDLE_ID = xyz.depollsoft.monkeyssh;
+				PRODUCT_BUNDLE_IDENTIFIER = xyz.depollsoft.monkeyssh.Share;
+				PRODUCT_NAME = ShareExtension;
+				SDKROOT = iphoneos;
+				SHARE_DISPLAY_NAME = MonkeySSH;
+				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				VALIDATE_PRODUCT = YES;
+				VERSIONING_SYSTEM = "apple-generic";
+			};
+			name = Profile;
 		};
 		703E9BD39C4DE0163F523094 /* Release */ = {
 			isa = XCBuildConfiguration;
@@ -1347,6 +1549,67 @@
 				VERSIONING_SYSTEM = "apple-generic";
 			};
 			name = Profile;
+		};
+		88BE74B609E338853A104DC9 /* Release-Private */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CLANG_ENABLE_OBJC_WEAK = NO;
+				CODE_SIGN_ENTITLEMENTS = ShareExtension/ShareExtension.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = "$(FLUTTER_BUILD_NUMBER)";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = ShareExtension/Info.plist;
+				INFOPLIST_KEY_CFBundleShortVersionString = "$(MARKETING_VERSION)";
+				INFOPLIST_KEY_CFBundleVersion = "$(CURRENT_PROJECT_VERSION)";
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = "$(FLUTTER_BUILD_NAME)";
+				MONKEYSSH_APP_BUNDLE_ID = xyz.depollsoft.monkeyssh.private;
+				PRODUCT_BUNDLE_IDENTIFIER = xyz.depollsoft.monkeyssh.private.Share;
+				PRODUCT_NAME = ShareExtension;
+				SHARE_DISPLAY_NAME = "MonkeySSH Private";
+				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				VALIDATE_PRODUCT = YES;
+				VERSIONING_SYSTEM = "apple-generic";
+			};
+			name = "Release-Private";
+		};
+		89588FF3C28461ABC9E69B19 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CLANG_ENABLE_OBJC_WEAK = NO;
+				CODE_SIGN_ENTITLEMENTS = ShareExtension/ShareExtension.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = "$(FLUTTER_BUILD_NUMBER)";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = ShareExtension/Info.plist;
+				INFOPLIST_KEY_CFBundleShortVersionString = "$(MARKETING_VERSION)";
+				INFOPLIST_KEY_CFBundleVersion = "$(CURRENT_PROJECT_VERSION)";
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = "$(FLUTTER_BUILD_NAME)";
+				MONKEYSSH_APP_BUNDLE_ID = xyz.depollsoft.monkeyssh;
+				PRODUCT_BUNDLE_IDENTIFIER = xyz.depollsoft.monkeyssh.Share;
+				PRODUCT_NAME = ShareExtension;
+				SHARE_DISPLAY_NAME = MonkeySSH;
+				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				VERSIONING_SYSTEM = "apple-generic";
+			};
+			name = Debug;
 		};
 		905B7977191D5A913E2E8A9E /* Profile-Production */ = {
 			isa = XCBuildConfiguration;
@@ -1554,6 +1817,38 @@
 			};
 			name = Release;
 		};
+		998178728934DF2F21EEB2CB /* Profile-Production */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CLANG_ENABLE_OBJC_WEAK = NO;
+				CODE_SIGN_ENTITLEMENTS = ShareExtension/ShareExtension.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = "$(FLUTTER_BUILD_NUMBER)";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = ShareExtension/Info.plist;
+				INFOPLIST_KEY_CFBundleShortVersionString = "$(MARKETING_VERSION)";
+				INFOPLIST_KEY_CFBundleVersion = "$(CURRENT_PROJECT_VERSION)";
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = "$(FLUTTER_BUILD_NAME)";
+				MONKEYSSH_APP_BUNDLE_ID = xyz.depollsoft.monkeyssh;
+				PRODUCT_BUNDLE_IDENTIFIER = xyz.depollsoft.monkeyssh.Share;
+				PRODUCT_NAME = ShareExtension;
+				SDKROOT = iphoneos;
+				SHARE_DISPLAY_NAME = MonkeySSH;
+				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				VALIDATE_PRODUCT = YES;
+				VERSIONING_SYSTEM = "apple-generic";
+			};
+			name = "Profile-Production";
+		};
 		9BE5085D70E3E3EA1838ADDC /* Release-Private */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
@@ -1598,6 +1893,37 @@
 				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Runner.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Runner";
 			};
 			name = "Profile-Production";
+		};
+		A6AAD224DF96E265EF050173 /* Debug-Production */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CLANG_ENABLE_OBJC_WEAK = NO;
+				CODE_SIGN_ENTITLEMENTS = ShareExtension/ShareExtension.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = "$(FLUTTER_BUILD_NUMBER)";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = ShareExtension/Info.plist;
+				INFOPLIST_KEY_CFBundleShortVersionString = "$(MARKETING_VERSION)";
+				INFOPLIST_KEY_CFBundleVersion = "$(CURRENT_PROJECT_VERSION)";
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = "$(FLUTTER_BUILD_NAME)";
+				MONKEYSSH_APP_BUNDLE_ID = xyz.depollsoft.monkeyssh;
+				PRODUCT_BUNDLE_IDENTIFIER = xyz.depollsoft.monkeyssh.Share;
+				PRODUCT_NAME = ShareExtension;
+				SDKROOT = iphoneos;
+				SHARE_DISPLAY_NAME = MonkeySSH;
+				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				VERSIONING_SYSTEM = "apple-generic";
+			};
+			name = "Debug-Production";
 		};
 		AB6F7CD37F5294FC05585009 /* Debug-Private */ = {
 			isa = XCBuildConfiguration;
@@ -2009,6 +2335,69 @@
 			};
 			name = "Debug-Private";
 		};
+		E55282B62B3F51FCB0794274 /* Debug-Private */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CLANG_ENABLE_OBJC_WEAK = NO;
+				CODE_SIGN_ENTITLEMENTS = ShareExtension/ShareExtension.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = "$(FLUTTER_BUILD_NUMBER)";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = ShareExtension/Info.plist;
+				INFOPLIST_KEY_CFBundleShortVersionString = "$(MARKETING_VERSION)";
+				INFOPLIST_KEY_CFBundleVersion = "$(CURRENT_PROJECT_VERSION)";
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = "$(FLUTTER_BUILD_NAME)";
+				MONKEYSSH_APP_BUNDLE_ID = xyz.depollsoft.monkeyssh.private;
+				PRODUCT_BUNDLE_IDENTIFIER = xyz.depollsoft.monkeyssh.private.Share;
+				PRODUCT_NAME = ShareExtension;
+				SDKROOT = iphoneos;
+				SHARE_DISPLAY_NAME = "MonkeySSH Private";
+				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				VERSIONING_SYSTEM = "apple-generic";
+			};
+			name = "Debug-Private";
+		};
+		E9E608E7FF77A2EA627C3430 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CLANG_ENABLE_OBJC_WEAK = NO;
+				CODE_SIGN_ENTITLEMENTS = ShareExtension/ShareExtension.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = "$(FLUTTER_BUILD_NUMBER)";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = ShareExtension/Info.plist;
+				INFOPLIST_KEY_CFBundleShortVersionString = "$(MARKETING_VERSION)";
+				INFOPLIST_KEY_CFBundleVersion = "$(CURRENT_PROJECT_VERSION)";
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = "$(FLUTTER_BUILD_NAME)";
+				MONKEYSSH_APP_BUNDLE_ID = xyz.depollsoft.monkeyssh;
+				PRODUCT_BUNDLE_IDENTIFIER = xyz.depollsoft.monkeyssh.Share;
+				PRODUCT_NAME = ShareExtension;
+				SDKROOT = iphoneos;
+				SHARE_DISPLAY_NAME = MonkeySSH;
+				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				VALIDATE_PRODUCT = YES;
+				VERSIONING_SYSTEM = "apple-generic";
+			};
+			name = Release;
+		};
 		EC32CBA867E8301358CB0EDB /* Profile-Private */ = {
 			isa = XCBuildConfiguration;
 			baseConfigurationReference = 7AFA3C8E1D35360C0083082E /* Release.xcconfig */;
@@ -2052,6 +2441,22 @@
 				020DDA331F715B95F0F4D061 /* Debug-Production */,
 				AF8C8120E82B2969C80A97F1 /* Release-Production */,
 				A10F860127CB3CBD23545AA3 /* Profile-Production */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		523C342E2F5DDA94F12D6608 /* Build configuration list for PBXNativeTarget "ShareExtension" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				E9E608E7FF77A2EA627C3430 /* Release */,
+				89588FF3C28461ABC9E69B19 /* Debug */,
+				6DA6C0FA19974FE9D34BA38E /* Profile */,
+				E55282B62B3F51FCB0794274 /* Debug-Private */,
+				88BE74B609E338853A104DC9 /* Release-Private */,
+				614A0C95414A210A4DFD1D7E /* Profile-Private */,
+				A6AAD224DF96E265EF050173 /* Debug-Production */,
+				259DFA345CC23E7AADA2187E /* Release-Production */,
+				998178728934DF2F21EEB2CB /* Profile-Production */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;

@@ -371,6 +371,31 @@ void registerDomainServicesAcpSessionManagerWriterLeaseTests() {
       },
     );
 
+    test(
+      'a revoked share cannot replace the selected read-only chat',
+      () async {
+        final key = await loseLeaseAfterOnePrompt();
+        connector.heldBy = null;
+        final priorAgents = connector.agents.length;
+        final result = await manager.reconnectSession(
+          hostId: key.hostId,
+          providerId: key.providerId,
+          bridgeId: key.bridgeId,
+          acpSessionId: key.acpSessionId,
+          cwd: '/repo',
+          // Lose authorization when the replacement loads its history.
+          stillWanted: () =>
+              connector.agents.length == priorAgents ||
+              !connector.agents.last.methods.contains('session/load'),
+        );
+        expect(result, isA<AcpSessionLaunchFailed>());
+        expect(connector.agents.last.methods, contains('session/load'));
+        expect(_timelineTexts(stateOf(key)), ['kept']);
+        expect(stateOf(key).remoteWriter!.label, 'iPhone');
+        expect(manager.state.selectedKey, key.value);
+      },
+    );
+
     test('a take over that fails keeps the read-only transcript', () async {
       final key = await loseLeaseAfterOnePrompt();
       connector.failNextAttach = true;

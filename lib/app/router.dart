@@ -38,6 +38,16 @@ import 'keyboard_dismiss_route_observer.dart';
 import 'routes.dart';
 import 'telemetry_route_observer.dart';
 
+/// In-process navigation marker. Shared content never enters the location.
+const incomingShareLaunch = 'incomingShareLaunch';
+
+/// The opaque initial handoff. The plain marker is the user's separate
+/// Open Terminal action, which suppresses automation but needs no draft.
+String? incomingShareId(Object? extra) => switch (extra) {
+  {incomingShareLaunch: final String id} => id,
+  _ => null,
+};
+
 /// Root navigator key used for global modal prompts.
 final appNavigatorKey = GlobalKey<NavigatorState>(debugLabel: 'appNavigator');
 
@@ -163,6 +173,7 @@ final routerProvider = Provider<GoRouter>((ref) {
               openInEditor: openInEditor,
               createIfMissing: createIfMissing,
               showCloseButton: true,
+              shareId: incomingShareId(state.extra),
             ),
           );
         },
@@ -423,6 +434,7 @@ _LiveMaterialPage<void> _buildTerminalRoutePage({
       state.uri.queryParameters['showKeyboard'] == '1';
   final pasteDemoImage = state.uri.queryParameters['pasteDemoImage'] == '1';
   final linkTap = state.uri.queryParameters[appLinkTapQueryKey];
+  final shareId = incomingShareId(state.extra);
   final startPresetAgent =
       state.uri.queryParameters[appLinkPresetRunQueryKey] == '1';
   if (hostId == null) {
@@ -485,6 +497,8 @@ _LiveMaterialPage<void> _buildTerminalRoutePage({
           initialRequest,
           state.uri.queryParameters['notificationTap'],
           linkTap,
+          state.extra == incomingShareLaunch,
+          shareId,
           startPresetAgent,
           initiallyExpandTmuxWindows,
           initiallyShowKeyboard,
@@ -507,6 +521,8 @@ _LiveMaterialPage<void> _buildTerminalRoutePage({
       openedFromNotification:
           state.uri.queryParameters['notificationTap'] != null,
       openedFromLink: linkTap != null,
+      openedFromShare: state.extra == incomingShareLaunch || shareId != null,
+      shareId: shareId,
       startPresetAgent: startPresetAgent,
       initiallyExpandTmuxWindows: initiallyExpandTmuxWindows,
       initiallyShowKeyboard: initiallyShowKeyboard,

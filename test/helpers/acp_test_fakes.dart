@@ -400,6 +400,7 @@ class FakeAcpBridgeConnector implements AcpBridgeConnector {
     required String cwd,
     MonkeyMuxInstallConfirmation? confirmInstall,
     String? resumeSessionId,
+    bool Function()? cancelled,
   }) async {
     started.add((
       providerId: providerId,
@@ -450,6 +451,7 @@ class FakeAcpBridgeConnector implements AcpBridgeConnector {
     int hostId,
     String bridgeId, {
     bool waitForExit = false,
+    bool Function()? cancelled,
   }) async {
     stoppedBridges.add(bridgeId);
     availableBridges.remove(bridgeId);

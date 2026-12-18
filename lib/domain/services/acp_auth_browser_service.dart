@@ -377,9 +377,13 @@ final class AcpAuthBrowserSession {
 
   /// Opens [uri] on this device, first establishing ephemeral same-port SSH
   /// tunnels for any loopback callback targets inside [uri].
-  Future<AcpAuthBrowserOpenResult> openUrl(Uri uri) async {
+  Future<AcpAuthBrowserOpenResult> openUrl(
+    Uri uri, {
+    bool Function()? cancelled,
+  }) async {
+    bool stopped() => _closed || cancelled?.call() == true;
     final safeUri = parseSafeAcpAuthUri(uri.toString());
-    if (_closed || safeUri == null) {
+    if (stopped() || safeUri == null) {
       return const AcpAuthBrowserOpenResult(
         launched: false,
         hasLoopbackTarget: false,
@@ -394,6 +398,7 @@ final class AcpAuthBrowserSession {
     var loopbackBindFailed = false;
     if (targets.isNotEmpty && _remoteConnector != null) {
       for (final target in targets) {
+        if (stopped()) break;
         final bound = await _ensureLoopbackForward(target);
         if (bound) {
           loopbackForwarded = true;
@@ -402,7 +407,7 @@ final class AcpAuthBrowserSession {
         }
       }
     }
-    if (_closed) {
+    if (stopped()) {
       return AcpAuthBrowserOpenResult(
         launched: false,
         hasLoopbackTarget: targets.isNotEmpty,
@@ -427,7 +432,7 @@ final class AcpAuthBrowserSession {
       } on Object {
         launched = false;
       }
-      if (_closed) {
+      if (stopped()) {
         if (usedInApp) {
           await _dismissInAppBrowser();
         }
@@ -440,7 +445,7 @@ final class AcpAuthBrowserSession {
         );
       }
     }
-    if (!launched && !_closed) {
+    if (!launched && !stopped()) {
       try {
         launched = await _urlLauncher(
           safeUri,
@@ -451,7 +456,7 @@ final class AcpAuthBrowserSession {
       }
     }
     if (usedInApp) {
-      if (_closed) {
+      if (stopped()) {
         await _dismissInAppBrowser();
       } else {
         _openedInAppBrowser = true;

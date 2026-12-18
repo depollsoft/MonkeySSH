@@ -177,6 +177,7 @@ class MonkeyMuxInstallRequest {
     required this.platform,
     required this.version,
     required this.size,
+    this.bindApproval,
   });
 
   /// Remote platform key for the helper, for example `linux-amd64`.
@@ -187,6 +188,10 @@ class MonkeyMuxInstallRequest {
 
   /// Helper binary size in bytes.
   final int size;
+
+  /// Only the caller actually prompted can make its approval revocable.
+  /// Other callers may be waiting for the same in-flight installation.
+  final void Function(bool Function() isCurrent)? bindApproval;
 }
 
 /// Progress of an approved MonkeyMux helper upload on one SSH connection.
@@ -246,6 +251,23 @@ class MonkeyMuxInstallDeclinedException extends MonkeyMuxInstallException {
   const MonkeyMuxInstallDeclinedException()
     : super('MonkeyMux install was canceled.');
 }
+
+/// Publishes a verified helper without deleting a concurrently installed one.
+@visibleForTesting
+String windowsHelperPublishScript(
+  String temporaryCommandPath,
+  String executablePath,
+) => [
+  r"$ErrorActionPreference = 'Stop'",
+  '\$source = ${powerShellSingleQuote(temporaryCommandPath)}',
+  '\$target = ${powerShellSingleQuote(executablePath)}',
+  r'if ([System.IO.File]::Exists($target)) {',
+  r'  [System.IO.File]::Replace($source, $target, [NullString]::Value)',
+  '} else {',
+  r'  [System.IO.File]::Move($source, $target)',
+  '}',
+  "Write-Output 'MONKEYMUX_PUBLISHED'",
+].join('\n');
 
 /// Installs and verifies the bundled MonkeyMux helper on a remote host.
 class MonkeyMuxInstallerService {
@@ -479,6 +501,8 @@ class MonkeyMuxInstallerService {
               isWindows: isWindows,
               priority: priority,
             );
+      bool Function()? approved;
+      bool revoked() => approved?.call() == false;
       if (reused) {
         DiagnosticsLogService.instance.info(
           'monkeymux.install',
@@ -486,7 +510,14 @@ class MonkeyMuxInstallerService {
           fields: {'connectionId': session.connectionId, 'platform': platform},
         );
       } else {
+        void checkApproval() {
+          if (revoked()) {
+            throw const MonkeyMuxInstallDeclinedException();
+          }
+        }
+
         final installRequest = MonkeyMuxInstallRequest(
+          bindApproval: (isCurrent) => approved = isCurrent,
           platform: platform,
           version: manifest.version,
           size: entry.size,
@@ -546,7 +577,9 @@ class MonkeyMuxInstallerService {
           MonkeyMuxInstallProgress(uploadedBytes: 0, totalBytes: entry.size),
         );
 
+        checkApproval();
         final assetBytes = await _loadAssetBytes(entry);
+        checkApproval();
         DiagnosticsLogService.instance.info(
           'monkeymux.install',
           'upload_start',
@@ -557,6 +590,7 @@ class MonkeyMuxInstallerService {
           },
         );
         final activeSftp = await ensureSftp();
+        checkApproval();
         await _remoteFileService.ensureDirectoryExists(
           activeSftp,
           installDirectory,
@@ -569,12 +603,14 @@ class MonkeyMuxInstallerService {
         final temporaryCommandPath = isWindows
             ? sftpPathToWindowsShellPath(temporaryExecutablePath)
             : temporaryExecutablePath;
+        checkApproval();
         var installStage = 'upload';
         try {
           await _remoteFileService.uploadBytes(
             sftp: activeSftp,
             remotePath: temporaryExecutablePath,
             bytes: assetBytes,
+            beforeWrite: approved == null ? null : checkApproval,
             onProgress: (uploadedBytes) => _setUploadProgress(
               session.connectionId,
               MonkeyMuxInstallProgress(
@@ -583,6 +619,7 @@ class MonkeyMuxInstallerService {
               ),
             ),
           );
+          checkApproval();
           if (isWindows) {
             installStage = 'verify_upload';
             if (!await _remoteShaMatches(
@@ -596,21 +633,43 @@ class MonkeyMuxInstallerService {
                 'Uploaded MonkeyMux checksum verification failed.',
               );
             }
-            // Only a corrupt copy of this exact build can occupy the target.
-            // Keep real permission errors visible; only absence is harmless.
-            installStage = 'remove_target';
-            try {
-              await activeSftp.remove(executableSftpPath);
-            } on SftpStatusError catch (error) {
-              if (error.code != SftpStatusCode.noSuchFile) {
-                rethrow;
+            checkApproval();
+            if (approved != null) {
+              // The destination may have changed during verification. A
+              // revocable launch must not leave a delete/rename gap.
+              installStage = 'publish_upload';
+              final script = windowsHelperPublishScript(
+                temporaryCommandPath,
+                executablePath,
+              );
+              final output = await _runRawRemoteCommand(
+                session,
+                buildCompactWindowsPowerShellCommand(script),
+                priority: priority,
+                cancelled: revoked,
+              );
+              if (output.trim() != 'MONKEYMUX_PUBLISHED') {
+                throw const MonkeyMuxInstallException(
+                  'Could not publish the Windows helper.',
+                );
               }
+            } else {
+              // Only a corrupt copy of this exact build can occupy the target.
+              // Keep real permission errors visible; only absence is harmless.
+              installStage = 'remove_target';
+              try {
+                await activeSftp.remove(executableSftpPath);
+              } on SftpStatusError catch (error) {
+                if (error.code != SftpStatusCode.noSuchFile) {
+                  rethrow;
+                }
+              }
+              installStage = 'rename_upload';
+              await activeSftp.rename(
+                temporaryExecutablePath,
+                executableSftpPath,
+              );
             }
-            installStage = 'rename_upload';
-            await activeSftp.rename(
-              temporaryExecutablePath,
-              executableSftpPath,
-            );
           } else {
             installStage = 'finalize_upload';
             if (signedMac) {
@@ -622,6 +681,7 @@ class MonkeyMuxInstallerService {
                 manifest.version,
                 priority,
                 install: true,
+                cancelled: approved == null ? null : revoked,
               );
             } else {
               final temp = shellEscapePosixArg(temporaryExecutablePath);
@@ -632,6 +692,7 @@ class MonkeyMuxInstallerService {
                 '[ "\${__monkeymux_sha__%% *}" = ${shellEscapePosixArg(entry.sha256)} ] && '
                 'chmod 700 $temp && mv -f $temp ${shellEscapePosixArg(executableSftpPath)}',
                 priority: priority,
+                cancelled: approved == null ? null : revoked,
               );
             }
           }
@@ -684,6 +745,7 @@ class MonkeyMuxInstallerService {
           );
       await _ensureDirectCommandLauncherBestEffort(
         session,
+        cancelled: approved == null ? null : revoked,
         homeDirectory: homeDirectory,
         executablePath: executablePath,
         installation: installation,
@@ -708,6 +770,7 @@ class MonkeyMuxInstallerService {
     String version,
     SshExecPriority priority, {
     bool install = false,
+    bool Function()? cancelled,
   }) async {
     final path = shellEscapePosixArg(executable);
     final digest = shellEscapePosixArg(entry.sha256);
@@ -724,6 +787,7 @@ class MonkeyMuxInstallerService {
                 '$_verifyMacHelper $path 2>/dev/null; then '
                 '$path mac-select $request; else echo missing; fi',
       priority: priority,
+      cancelled: cancelled,
     );
     if (!install && output.trim() == 'missing') return null;
     final match = RegExp(r'^(\d+\.\d+\.\d+) ([a-f0-9]{64})$')
@@ -751,6 +815,7 @@ class MonkeyMuxInstallerService {
     required String executablePath,
     required MonkeyMuxInstallation installation,
     required SshExecPriority priority,
+    required bool Function()? cancelled,
   }) async {
     try {
       final cleanup = await _ensureDirectCommandLauncher(
@@ -759,11 +824,12 @@ class MonkeyMuxInstallerService {
         executablePath: executablePath,
         installation: installation,
         priority: priority,
+        cancelled: cancelled,
       );
       if (cleanup != null) {
         // Run once per verified install/reuse, outside the critical attach path.
         // The queue reserves a slot for user actions even during a slow scan.
-        unawaited(_cleanupBuilds(session, cleanup));
+        unawaited(_cleanupBuilds(session, cleanup, cancelled));
       }
     } on Object catch (error) {
       DiagnosticsLogService.instance.warning(
@@ -778,12 +844,17 @@ class MonkeyMuxInstallerService {
     }
   }
 
-  Future<void> _cleanupBuilds(SshSession session, String command) async {
+  Future<void> _cleanupBuilds(
+    SshSession session,
+    String command,
+    bool Function()? cancelled,
+  ) async {
     try {
       final output = await _runRawRemoteCommand(
         session,
         command,
         priority: SshExecPriority.low,
+        cancelled: cancelled,
       );
       final cleanup = RegExp(r'MONKEYMUX_CLEANUP:(\d+):(\d+)')
           .firstMatch(output);
@@ -817,6 +888,7 @@ class MonkeyMuxInstallerService {
     required String executablePath,
     required MonkeyMuxInstallation installation,
     required SshExecPriority priority,
+    required bool Function()? cancelled,
   }) async {
     final platform = installation.platform;
     final version = installation.version;
@@ -851,7 +923,7 @@ class MonkeyMuxInstallerService {
         '    try {',
         r'      $Lines | Set-Content -LiteralPath $temp -Encoding Ascii',
         r'      if (Test-Path -LiteralPath $Destination) {',
-        r'        [System.IO.File]::Replace($temp, $Destination, $null)',
+        r'        [System.IO.File]::Replace($temp, $Destination, [NullString]::Value)',
         '      } else {',
         r'        [System.IO.File]::Move($temp, $Destination)',
         '      }',
@@ -886,6 +958,7 @@ class MonkeyMuxInstallerService {
         session,
         buildCompactWindowsPowerShellCommand(script),
         priority: priority,
+        cancelled: cancelled,
       );
       if (!output.contains('MONKEYMUX_LAUNCHER_MANAGED') &&
           !output.contains('MONKEYMUX_LAUNCHER_PRESERVED')) {
@@ -912,6 +985,7 @@ class MonkeyMuxInstallerService {
         session,
         '${shellEscapePosixArg(installation.executablePath)} mac-launcher',
         priority: priority,
+        cancelled: cancelled,
       );
     } else {
       final managedPrefix = joinRemotePath(
@@ -934,6 +1008,7 @@ class MonkeyMuxInstallerService {
         '${shellEscapePosixArg(launcherSftpPath)} ;; '
         'esac; fi',
         priority: priority,
+        cancelled: cancelled,
       );
     }
     DiagnosticsLogService.instance.info(
@@ -1254,9 +1329,10 @@ Future<String> _runRemoteCommand(
   SshSession session,
   String command, {
   SshExecPriority priority = SshExecPriority.normal,
+  bool Function()? cancelled,
 }) => session.runQueuedExec(() async {
   final execSession = await openSshExec(
-    session.execute(_markRemoteCommandDone(command)),
+    session.executeWhileAuthorized(_markRemoteCommandDone(command), cancelled),
     _monkeyMuxInstallTimeout,
   );
   var finished = false;
@@ -1292,9 +1368,10 @@ Future<String> _runRawRemoteCommand(
   SshSession session,
   String command, {
   SshExecPriority priority = SshExecPriority.normal,
+  bool Function()? cancelled,
 }) => session.runQueuedExec(() async {
   final execSession = await openSshExec(
-    session.execute(command),
+    session.executeWhileAuthorized(command, cancelled),
     _monkeyMuxInstallTimeout,
   );
   final chunks = StreamIterator(

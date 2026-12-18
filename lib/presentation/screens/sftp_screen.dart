@@ -23,6 +23,7 @@ import '../../data/repositories/host_repository.dart';
 import '../../domain/models/monetization.dart';
 import '../../domain/models/terminal_themes.dart';
 import '../../domain/services/android_saf_export_service.dart';
+import '../../domain/services/auth_service.dart';
 import '../../domain/services/diagnostics_log_service.dart';
 import '../../domain/services/monetization_service.dart';
 import '../../domain/services/remote_archive_service.dart';
@@ -34,6 +35,7 @@ import '../../domain/services/ssh_service.dart';
 import '../../domain/services/telemetry_service.dart';
 import '../../domain/services/terminal_theme_service.dart';
 import '../../domain/services/web_image_fetcher.dart';
+import '../models/incoming_share.dart';
 import '../widgets/bounded_image_decode.dart';
 import '../widgets/brand_empty_state.dart';
 import '../widgets/brand_error_state.dart';
@@ -42,6 +44,7 @@ import '../widgets/connection_preview_snippet.dart';
 import '../widgets/delete_confirmation_dialog.dart';
 import '../widgets/display_fold.dart';
 import '../widgets/image_viewer_screen.dart';
+import '../widgets/incoming_share.dart';
 import '../widgets/markdown_document_view.dart';
 import '../widgets/syntax_highlight_controller.dart';
 import '../widgets/syntax_highlight_language.dart';
@@ -281,8 +284,12 @@ class SftpScreen extends ConsumerStatefulWidget {
     this.openInEditor = false,
     this.createIfMissing = false,
     this.showCloseButton = false,
+    this.shareId,
     super.key,
   });
+
+  /// Initial upload handoff to validate before opening this browser.
+  final String? shareId;
 
   /// The host ID to connect to.
   final int hostId;
@@ -338,6 +345,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
   /// A refresh of the directory on screen is in flight; its rows stay up.
   bool _isRefreshingInPlace = false;
   bool _isConnectingSession = false;
+  SshConnectionCancellationToken? _connectionAttempt;
   String? _error;
   final List<String> _pathHistory = ['/'];
   String? _hostLabel;
@@ -393,11 +401,13 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       !_batchRunning;
 
   // In wide, short windows a floating action can cover the trailing file
-  // controls. Give Add a stable slot alongside the other browser actions.
+  // controls. Give Add a toolbar slot there and during upload review, where
+  // the bottom action already belongs to the staged file.
   bool get _useToolbarAdd =>
+      _uploadForHost(context) != null ||
       MediaQuery.sizeOf(context).width -
-          MediaQuery.paddingOf(context).horizontal >=
-      600;
+              MediaQuery.paddingOf(context).horizontal >=
+          600;
 
   void _addToFolder() {
     _clearHighlightedFile();
@@ -417,7 +427,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       widget.tmuxPaneDirectory,
     );
     unawaited(_loadViewSettings());
-    _connect();
+    _connect(initial: true);
   }
 
   @override
@@ -455,6 +465,8 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
   void dispose() {
     // Work started here stops with the browser rather than running on with
     // no progress, Cancel or results.
+    _connectionAttempt?.cancel();
+    _shareReceipt?.dispose();
     _batchProgress?.cancel();
     _flushPendingFilterSave();
     _folderRevision.dispose();
@@ -467,14 +479,26 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     super.dispose();
   }
 
-  /// Abandons the in-flight SSH connection attempt for this browser's host.
-  void _cancelConnectionAttempt() {
-    ref
-        .read(activeSessionsProvider.notifier)
-        .cancelConnectionAttempt(widget.hostId);
-  }
+  /// Cancel the operation this browser started even if its share expired.
+  void _cancelConnectionAttempt() => _connectionAttempt?.cancel();
 
-  Future<void> _connect() async {
+  Future<void> _connect({bool initial = false}) async {
+    final handoff = IncomingShareScope.forHost(
+      context,
+      widget.hostId,
+      upload: true,
+      shareId: initial ? widget.shareId : _claimedUploadId ?? widget.shareId,
+    );
+    final shareConnect = handoff?.connect;
+    if (initial &&
+        widget.shareId != null &&
+        (shareConnect == null || handoff?.isCurrent?.call() != true)) {
+      setState(() {
+        _isLoading = false;
+        _error = 'Share no longer available. Retry to open Files.';
+      });
+      return;
+    }
     setState(() {
       _isLoading = true;
       _error = null;
@@ -501,13 +525,24 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       // Connect if not already connected
       if (session == null) {
         setState(() => _isConnectingSession = true);
+        final token = _connectionAttempt = SshConnectionCancellationToken(
+          deferAutomaticForwarding: shareConnect != null,
+        );
         final SshConnectionResult result;
         try {
-          result = await sessionsNotifier.connect(
-            widget.hostId,
-            useHostThemeOverrides: useHostThemeOverrides,
-          );
+          result = shareConnect != null
+              ? await shareConnect(
+                  cancellationToken: token,
+                  forceNew: false,
+                  useHostThemeOverrides: useHostThemeOverrides,
+                )
+              : await sessionsNotifier.connect(
+                  widget.hostId,
+                  cancellationToken: token,
+                  useHostThemeOverrides: useHostThemeOverrides,
+                );
         } finally {
+          if (identical(_connectionAttempt, token)) _connectionAttempt = null;
           if (mounted) {
             setState(() => _isConnectingSession = false);
           }
@@ -872,6 +907,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
   Future<bool> _reconnectSftpAndLoadDirectory(
     String path, {
     required int request,
+    bool Function()? stillWanted,
     List<String>? nextHistory,
     bool showError = true,
     bool showRefreshProgress = true,
@@ -903,7 +939,9 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
 
     try {
       final sftp = await _openSftpClient(session);
-      if (!mounted || request != _directoryRequest) {
+      if (!mounted ||
+          request != _directoryRequest ||
+          stillWanted?.call() == false) {
         return false;
       }
       _sftp = sftp;
@@ -1722,7 +1760,13 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
               },
               tooltip: 'Refresh',
             ),
-            if (_canAddToFolder && _useToolbarAdd)
+            if (_canAddToFolder && _uploadForHost(context) != null)
+              IconButton(
+                tooltip: 'Add to folder',
+                icon: const Icon(Icons.add),
+                onPressed: _addToFolder,
+              )
+            else if (_canAddToFolder && _useToolbarAdd)
               IconButton.filled(
                 tooltip: 'Add to folder',
                 icon: const Icon(Icons.add),
@@ -1798,6 +1842,8 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
                 ],
               ),
             ),
+            if (_sharedUpload(context) case final bar?)
+              SafeArea(top: false, child: bar),
           ],
         ),
       ),
@@ -2689,6 +2735,417 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
           // Temporary storage may already have removed the staging directory.
         }
       }
+    }
+  }
+
+  bool _uploadingShare = false;
+  bool _reconnectingShare = false;
+  String? _claimedUploadId;
+
+  bool get _uploadSocketConnected {
+    final id = _connectionId;
+    if (id == null) return false;
+    final sessions = ref.read(activeSessionsProvider.notifier);
+    final session = sessions.getSession(id);
+    return session != null &&
+        session.hostId == widget.hostId &&
+        !session.isClosing &&
+        sessions.getState(id) == SshConnectionState.connected;
+  }
+
+  /// Only the explicit Reconnect action can replace a lost SSH socket.
+  /// Re-open the reviewed directory and leave Upload for another tap.
+  Future<bool> _reconnectUpload(IncomingShareScope share, int request) async {
+    final path = _currentPath;
+    bool current() =>
+        mounted &&
+        request == _directoryRequest &&
+        share.isCurrent?.call() != false;
+    if (!_uploadSocketConnected) {
+      final connect = share.connect;
+      if (connect == null || _connectionAttempt != null || !current()) {
+        return false;
+      }
+      final token = _connectionAttempt = SshConnectionCancellationToken(
+        deferAutomaticForwarding: true,
+      );
+      try {
+        final plan =
+            ref.read(monetizationStateProvider).asData?.value ??
+            ref.read(monetizationServiceProvider).currentState;
+        final result = await connect(
+          cancellationToken: token,
+          forceNew: true,
+          useHostThemeOverrides: plan.allowsFeature(
+            MonetizationFeature.hostSpecificThemes,
+          ),
+        );
+        if (!current() ||
+            token.isCancelled ||
+            !result.success ||
+            result.connectionId == null) {
+          return false;
+        }
+        _connectionId = result.connectionId;
+        _sftp = null;
+        if (!_uploadSocketConnected) return false;
+      } on Object catch (error) {
+        if (error is! Exception && !isExpectedSshOperationError(error)) rethrow;
+        return false;
+      } finally {
+        if (identical(_connectionAttempt, token)) _connectionAttempt = null;
+      }
+    }
+    final loaded = await _reconnectSftpAndLoadDirectory(
+      path,
+      request: request,
+      showError: false,
+      stillWanted: current,
+    );
+    // Do not offer Upload against a directory the new socket failed to list.
+    if (!loaded && mounted && request == _directoryRequest) _sftp = null;
+    return loaded;
+  }
+
+  // Keep retry feedback beside the action, scoped to one folder and choice.
+  ({ShareDestination? target, int request, String message})? _shareError;
+  AppLifecycleListener? _shareReceipt;
+
+  Future<void> _uploadedShare(
+    SftpClient sftp,
+    String directory,
+    ModalRoute<Object?>? route,
+    int request,
+  ) async {
+    if (!mounted ||
+        _sftp != sftp ||
+        _currentPath != directory ||
+        request != _directoryRequest) {
+      return;
+    }
+    if (WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
+      _shareReceipt?.dispose();
+      _shareReceipt = AppLifecycleListener(
+        onResume: () {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted) return;
+            _shareReceipt?.dispose();
+            _shareReceipt = null;
+            final auth = ref.read(authStateProvider);
+            if (auth == AuthState.unlocked || auth == AuthState.notConfigured) {
+              unawaited(_uploadedShare(sftp, directory, route, request));
+            }
+          });
+          // Cleanup may have finished several frames before resume.
+          WidgetsBinding.instance.ensureVisualUpdate();
+        },
+      );
+      return;
+    }
+    if (route?.isCurrent == true || ModalRoute.isCurrentOf(context) == true) {
+      _showMessage('File uploaded');
+    }
+    await _loadDirectory(directory);
+  }
+
+  IncomingShareScope? _uploadForHost(BuildContext context) {
+    final share = IncomingShareScope.maybeOf(context);
+    if (_isSelectionMode ||
+        share?.destination?.upload != true ||
+        share?.destination?.hostId != widget.hostId) {
+      return null;
+    }
+    return share;
+  }
+
+  Widget? _sharedUpload(
+    BuildContext source, {
+    ModalRoute<Object?>? owner,
+    bool blocked = false,
+  }) {
+    final share = _uploadForHost(source);
+    if (share == null ||
+        _selectionActive ||
+        _movingFiles != null ||
+        _batchRunning) {
+      return null;
+    }
+    // Only an already usable folder can adopt a new warm share. A failed
+    // or expired page must leave navigation to the new handoff.
+    final id = share.shareId;
+    if (id != null && id != widget.shareId && id != _claimedUploadId) {
+      if (_sftp == null ||
+          !_uploadSocketConnected ||
+          _error != null ||
+          _isLoading ||
+          ModalRoute.isCurrentOf(source) != true) {
+        return null;
+      }
+      _claimedUploadId = id;
+    }
+    if (_uploadingShare) {
+      return const LinearProgressIndicator(
+        semanticsLabel: 'Uploading shared file',
+      );
+    }
+    // The directory and the split document pane have separate builders.
+    // Keep the action in either pane current while the browser is idle.
+    return Consumer(
+      builder: (context, ref, _) {
+        final id = _connectionId;
+        if (id != null) {
+          ref.watch(activeSessionsProvider.select((states) => states[id]));
+        }
+        return _uploadAction(source, share, owner: owner, blocked: blocked);
+      },
+    );
+  }
+
+  Widget _uploadAction(
+    BuildContext source,
+    IncomingShareScope share, {
+    required ModalRoute<Object?>? owner,
+    required bool blocked,
+  }) {
+    final error = _shareError;
+    final request = _directoryRequest;
+    final feedback =
+        error != null &&
+            error.target == share.destination &&
+            error.request == request
+        ? error.message
+        : null;
+    // An inactive timeout closes the channel. Reconnect only at the user's
+    // request, without repeating the write or losing the timeout warning.
+    final reconnect =
+        !_isLoading &&
+        _connectionId != null &&
+        (_sftp == null || !_uploadSocketConnected);
+    VoidCallback? action;
+    if (!blocked && !_isLoading && !_reconnectingShare) {
+      if (reconnect) {
+        action = () async {
+          if (_reconnectingShare ||
+              request != _directoryRequest ||
+              ModalRoute.isCurrentOf(source) != true ||
+              share.isCurrent?.call() == false) {
+            return;
+          }
+          setState(() => _reconnectingShare = true);
+          _folderRevision.value++;
+          try {
+            final connected = await _reconnectUpload(share, request);
+            if (!connected && mounted && request == _directoryRequest) {
+              _shareError = (
+                target: share.destination,
+                request: request,
+                message:
+                    'Couldn’t reconnect. Check the connection and try again.',
+              );
+            }
+          } finally {
+            if (mounted) {
+              setState(() => _reconnectingShare = false);
+              _folderRevision.value++;
+            }
+          }
+        };
+      } else if (_sftp != null && _error == null) {
+        action = () => unawaited(_confirmSharedUpload(source, share));
+      }
+    }
+    return IncomingShareBar(
+      share: share,
+      ownerRoute: owner,
+      feedback: feedback,
+      label: reconnect ? 'Reconnect' : 'Upload here',
+      onPressed: action,
+    );
+  }
+
+  void _setUploadingShare(bool value) {
+    setState(() => _uploadingShare = value);
+    // A document route paints a separate snapshot of this directory.
+    _folderRevision.value++;
+  }
+
+  Future<void> _confirmSharedUpload(
+    BuildContext source,
+    IncomingShareScope share,
+  ) async {
+    final file = share.item!.attachment!;
+    final sftp = _sftp;
+    final directory = _currentPath;
+    if (sftp == null || _uploadingShare) return;
+    final invalid = validateSftpUploadFileName(file.name);
+    if (invalid != null) {
+      _showMessage(invalid);
+      return;
+    }
+    final path = joinRemotePath(directory, file.name);
+    final displayPath = shareReviewLiteral(path);
+    final connectionId = _connectionId;
+    final session = connectionId == null
+        ? null
+        : ref.read(activeSessionsProvider.notifier).getSession(connectionId);
+    if (session == null ||
+        session.isClosing ||
+        session.hostId != widget.hostId) {
+      _showMessage('Reconnect before uploading this file.');
+      return;
+    }
+    final config = _redactStoreScreenshotIdentities ? null : session.config;
+    final host = share.destination?.hostLabel ?? _hostLabel;
+    final request = _directoryRequest;
+    final reviewRoute = ModalRoute.of(source);
+    final confirmed = await share.confirm(
+      source,
+      (context) => AlertDialog(
+        scrollable: true,
+        title: const Text('Upload shared file?'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (host != null)
+              Text(host, style: Theme.of(context).textTheme.titleMedium),
+            if (config != null)
+              ShareEndpoint(
+                username: config.username,
+                hostname: config.hostname,
+                portNumber: config.port,
+              ),
+            const Divider(height: FluttyTheme.spacingLg),
+            Text(
+              displayPath,
+              style: FluttyTheme.monoStyle.copyWith(
+                color: Theme.of(context).colorScheme.onSurface,
+              ),
+              textDirection: TextDirection.ltr,
+            ),
+            const SizedBox(height: FluttyTheme.spacingMd),
+            if (displayPath != path) ...[
+              const Text(
+                'Hidden characters use escapes. Backslashes are doubled.',
+              ),
+              const SizedBox(height: FluttyTheme.spacingSm),
+            ],
+            const Text('Existing files won’t be replaced.'),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Upload'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted ||
+        confirmed != true ||
+        !source.mounted ||
+        reviewRoute?.isCurrent != true ||
+        request != _directoryRequest ||
+        connectionId != _connectionId ||
+        session.isClosing ||
+        !_uploadSocketConnected ||
+        !identical(
+          session,
+          ref.read(activeSessionsProvider.notifier).getSession(connectionId!),
+        ) ||
+        sftp != _sftp ||
+        _selectionActive ||
+        _movingFiles != null ||
+        _batchRunning ||
+        _currentPath != directory ||
+        _uploadingShare ||
+        share.isCurrent?.call() == false) {
+      return;
+    }
+    _shareError = null;
+    _setUploadingShare(true);
+    try {
+      Future<void> write() async {
+        // This transfer owns its channel. A timeout must never retire a
+        // browser client shared with an editor or another active upload.
+        final opening = session.openStandaloneSftp();
+        final SftpClient transfer;
+        try {
+          transfer = await withSftpOperationTimeout(opening);
+        } on TimeoutException {
+          session.discardSftpOpen(opening);
+          rethrow;
+        }
+        Future<void>? cleanup;
+        try {
+          if (!mounted ||
+              !source.mounted ||
+              reviewRoute?.isCurrent != true ||
+              request != _directoryRequest ||
+              directory != _currentPath ||
+              connectionId != _connectionId ||
+              !_uploadSocketConnected ||
+              session.isClosing ||
+              share.isCurrent?.call() == false) {
+            throw StateError('The shared upload was cancelled.');
+          }
+          await withSftpOperationTimeout(
+            ref
+                .read(remoteFileServiceProvider)
+                .createFileBytes(
+                  sftp: transfer,
+                  remotePath: path,
+                  bytes: file.bytes,
+                  requireStaging: true,
+                  onPublishedCleanup: (pending) => cleanup = pending,
+                ),
+            timeout: const Duration(minutes: 2),
+          );
+        } finally {
+          void release() => session.discardSftpClient(transfer);
+          if (cleanup case final pending?) {
+            pending.whenComplete(release).ignore();
+          } else {
+            release();
+          }
+        }
+      }
+
+      final upload = share.upload;
+      final showReceipt = upload != null
+          ? await upload(write)
+          : await write().then((_) => share.finish());
+      if (showReceipt) {
+        await _uploadedShare(sftp, directory, reviewRoute, request);
+      }
+    } on Object catch (error) {
+      if (!mounted ||
+          request != _directoryRequest ||
+          connectionId != _connectionId ||
+          directory != _currentPath) {
+        return;
+      }
+      // A failure can arrive while suspended. Keep only a fixed message.
+      // The bar checks the original destination and request when it returns.
+      _shareError = (
+        target: share.destination,
+        request: request,
+        message: switch (error) {
+          TimeoutException() =>
+            'Upload timed out. Check the folder before retrying.',
+          RemoteFileRefusedException() =>
+            'Can’t stage this file privately. Choose another folder.',
+          RemoteFileAlreadyExistsException() =>
+            'A file with that name already exists. Choose another folder.',
+          _ => 'Upload failed. Check the connection and try again.',
+        },
+      );
+    } finally {
+      if (mounted) _setUploadingShare(false);
     }
   }
 

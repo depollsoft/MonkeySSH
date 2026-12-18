@@ -692,6 +692,7 @@ class _RecordingTelemetrySink implements AcpTelemetrySink {
 
 /// Minimal in-memory filesystem used to test capability-service wiring.
 class _FakeCapabilityFileSystem implements AcpRemoteFileSystem {
+  Future<void> Function()? beforeRead;
   final files = <String, Uint8List>{};
   final writes = <String, String>{};
 
@@ -703,6 +704,7 @@ class _FakeCapabilityFileSystem implements AcpRemoteFileSystem {
 
   @override
   Future<Uint8List> read(String path, {required int maxBytes}) async {
+    await beforeRead?.call();
     final bytes = files[path];
     if (bytes == null) {
       throw const AcpClientCapabilityException('Missing file');
@@ -826,6 +828,7 @@ class _FakeConnector
     required String cwd,
     MonkeyMuxInstallConfirmation? confirmInstall,
     String? resumeSessionId,
+    bool Function()? cancelled,
   }) async {
     if (startError case final error?) throw error;
     startResumeSessionIds.add(resumeSessionId);
@@ -906,6 +909,7 @@ class _FakeConnector
     int hostId,
     String bridgeId, {
     bool waitForExit = false,
+    bool Function()? cancelled,
   }) async {
     stoppedBridges.add(bridgeId);
     if (stopError case final error?) throw error;
@@ -2557,6 +2561,38 @@ void registerDomainServicesAcpSessionManagerTests() {
       );
 
       group('output the attach replays ahead of a history load', () {
+        test(
+          'a share revoked during bridge replay sends no session load',
+          () async {
+            final gate = Completer<void>();
+            final replay = Completer<_FakeAcpServer>();
+            final remote = _FakeConnector()
+              ..availableBridges.add('replay-bridge')
+              ..waitForReplay = (server) {
+                replay.complete(server);
+                return gate.future;
+              };
+            final target = buildManagerWith(remote);
+            var current = true;
+            final opening = target.reconnectSession(
+              hostId: 1,
+              providerId: AcpBuiltinProviderIds.copilotCli,
+              bridgeId: 'replay-bridge',
+              acpSessionId: 'hist-session',
+              cwd: '/repo',
+              stillWanted: () => current,
+            );
+            final server = await replay.future.timeout(
+              const Duration(seconds: 5),
+            );
+            current = false;
+            gate.complete();
+            expect(await opening, isA<AcpSessionLaunchFailed>());
+            expect(server.loadRequests, isEmpty);
+            expect(remote.stoppedBridges, isEmpty);
+          },
+        );
+
         Future<AcpSessionState> reconnect({
           required List<Map<String, Object?>> loaded,
         }) async {
@@ -8795,6 +8831,273 @@ void registerDomainServicesAcpSessionManagerTests() {
               startedAt: DateTime(2026),
               nextSequence: 1,
             );
+
+        test('a revoked foreground share cannot stop a live chat to resume another', () async {
+          final key = await startCopilot();
+          final gate = heldGate();
+          connector.listGate = gate.future;
+          var wanted = true;
+          final pending = manager.reconnectSession(
+            hostId: key.hostId,
+            providerId: key.providerId,
+            bridgeId: 'another-bridge',
+            acpSessionId: 'another-session',
+            cwd: '/repo',
+            replace: [key],
+            stillWanted: () => wanted,
+          );
+          await _pump();
+          wanted = false;
+          gate.complete();
+          expect(await pending, isDeferred());
+          expect(manager.state.byKeyValue(key.value)?.isLive, isTrue);
+          expect(connector.servers[key.bridgeId]!.closed, isFalse);
+        });
+
+        test(
+          'a share revoked while another chat loads does not queue a late stop',
+          () async {
+            isPro = true;
+            final gate = heldGate();
+            final (restored, remote, first) = await restoredWithHeldLoad(gate);
+            final loading = reconnect(restored, first, background: true);
+            await _pump();
+            expect(remote.servers[first.bridgeId]!.loadRequests, hasLength(1));
+            var wanted = true;
+            final pending = restored.reconnectSession(
+              hostId: first.hostId,
+              providerId: first.providerId,
+              bridgeId: 'other',
+              acpSessionId: 'other-session',
+              cwd: '/repo',
+              replace: [first],
+              stillWanted: () => wanted,
+            );
+            await _pump();
+            wanted = false;
+            gate.complete();
+            await loading;
+            expect(await pending, isDeferred());
+            expect(restored.state.byKeyValue(first.value)?.isLive, isTrue);
+            expect(remote.servers[first.bridgeId]!.closed, isFalse);
+          },
+        );
+
+        test(
+          'a share revoked during an Antigravity id lookup starts no bridge',
+          () async {
+            final gate = heldGate();
+            final reading = Completer<void>();
+            final fs = _FakeCapabilityFileSystem()
+              ..beforeRead = () {
+                reading.complete();
+                return gate.future;
+              };
+            final remote = _FakeConnector(
+              capabilityBinding: AcpHostCapabilityBinding(
+                fileSystem: fs,
+                terminalExecutor: _FakeCapabilityTerminalExecutor(),
+              ),
+            );
+            final restored = buildManagerWith(remote);
+            var wanted = true;
+            final pending = restored.reconnectSession(
+              hostId: 1,
+              providerId: AcpBuiltinProviderIds.antigravity,
+              bridgeId: 'expired-bridge',
+              acpSessionId: 'adapter-id',
+              cwd: '/repo',
+              stillWanted: () => wanted,
+            );
+            await reading.future.timeout(const Duration(seconds: 5));
+            wanted = false;
+            gate.complete();
+            expect(await pending, isDeferred());
+            expect(remote.startedBridges, isEmpty);
+            expect(await start(restored), isA<AcpSessionKey>());
+          },
+        );
+
+        test('a revoked share cannot replace the retained transcript during a reload', () async {
+          final gate = heldGate();
+          final remote = _FakeConnector(
+            serverFactory: (_, _) => _FakeAcpServer(
+              loadResponseGate: gate.future,
+              replayUpdatesOnLoad: const [
+                {
+                  'sessionUpdate': 'agent_message_chunk',
+                  'content': {'type': 'text', 'text': 'Replacement'},
+                },
+              ],
+            ),
+          );
+          final target = buildManagerWith(remote);
+          final key = await start(target);
+          List<String> messages() => [
+            for (final message
+                in target.state
+                    .byKeyValue(key.value)!
+                    .timeline
+                    .entries
+                    .whereType<AcpMessageEntry>())
+              for (final block in message.content.whereType<AcpTextContent>())
+                block.text,
+          ];
+          remote.servers[key.bridgeId]!.pushUpdate(key.acpSessionId, {
+            'sessionUpdate': 'agent_message_chunk',
+            'content': {'type': 'text', 'text': 'Original'},
+          });
+          await _pump();
+          expect(messages(), ['Original']);
+          await target.detachSession(
+            key,
+            reason: AcpDetachReason.connectionLost,
+          );
+          remote.skippedHistoricalReplay = true;
+          var current = true;
+          final opening = reconnect(target, key, stillWanted: () => current);
+          await _pump();
+          expect(remote.servers[key.bridgeId]!.loadRequests, hasLength(1));
+          current = false;
+          gate.complete();
+          expect(await opening, isCancelled());
+          expect(messages(), ['Original']);
+          expect(await reconnect(target, key), isA<AcpSessionLaunchStarted>());
+          expect(messages(), ['Replacement']);
+        });
+
+        for (final existing in [true, false]) {
+          test(
+            'a revoked share cannot select a chat after history loads (existing=$existing)',
+            () async {
+              isPro = true;
+              final gate = heldGate();
+              final (target, remote, first) = existing
+                  ? await detachedWithHeldReload(gate)
+                  : await restoredWithHeldLoad(gate);
+              final selected = await start(target);
+              var wanted = true;
+              final opening = reconnect(
+                target,
+                first,
+                stillWanted: () => wanted,
+              );
+              await _pump();
+              final server = remote.servers[first.bridgeId]!;
+              expect(server.loadRequests, hasLength(1));
+              expect(target.state.selectedKey, selected.value);
+              wanted = false;
+              gate.complete();
+              expect(await opening, isCancelled());
+              // Detached sessions keep their mux window but no live lease.
+              expect(target.liveSessionLease(first), isNull);
+              expect(
+                target.state.byKeyValue(first.value)?.status,
+                existing ? AcpConnectionStatus.detached : null,
+              );
+              expect(target.state.byKeyValue(selected.value)?.isLive, isTrue);
+              expect(target.state.selectedKey, selected.value);
+              expect(remote.stoppedBridges, isEmpty);
+              expect(server.closed, isTrue);
+              expect(
+                await reconnect(target, first),
+                isA<AcpSessionLaunchStarted>(),
+              );
+            },
+          );
+        }
+
+        test('share cancellation follows a session joined on a different running bridge', () async {
+          final gate = heldGate();
+          connector.availableBridges.add('already-running');
+          connector.bridgeRunningSession = (_) {
+            connector.listGate = gate.future;
+            return 'already-running';
+          };
+          var wanted = true;
+          final pending = manager.reconnectSession(
+            hostId: 1,
+            providerId: AcpBuiltinProviderIds.copilotCli,
+            bridgeId: 'gone',
+            acpSessionId: 'other-session',
+            cwd: '/repo',
+            stillWanted: () => wanted,
+          );
+          await _pump();
+          expect(connector.listGate, isNotNull);
+          wanted = false;
+          gate.complete();
+          expect(await pending, isDeferred());
+          expect(manager.state.selectedKey, isNull);
+          expect(connector.stoppedBridges, isEmpty);
+          expect(connector.connectTakeOvers, isEmpty);
+        });
+
+        for (final resume in [false, true]) {
+          test(
+            'revoked share setup leaves a blocked chat running (resume=$resume)',
+            () async {
+              isPro = true;
+              final gate = heldGate();
+              final (target, remote, first) = await restoredWithHeldLoad(gate);
+              isPro = false;
+              final loading = reconnect(target, first, background: true);
+              await _pump();
+              expect(
+                remote.servers[first.bridgeId]!.loadRequests,
+                hasLength(1),
+              );
+              final before = remote.startedBridges.length;
+              var wanted = true;
+              final launch = resume
+                  ? target.resumeProviderSession(
+                      hostId: 1,
+                      providerId: first.providerId,
+                      acpSessionId: 'second',
+                      cwd: '/repo',
+                      replace: [first],
+                      stillWanted: () => wanted,
+                    )
+                  : target.startNewSession(
+                      hostId: 1,
+                      providerId: first.providerId,
+                      cwd: '/repo',
+                      replace: [first],
+                      stillWanted: () => wanted,
+                    );
+              await _pump();
+              wanted = false;
+              gate.complete();
+              await loading;
+              expect(await launch, isDeferred());
+              expect(target.liveSessionKeyValues, {first.value});
+              expect(remote.stoppedBridges, isEmpty);
+              expect(remote.startedBridges, hasLength(before));
+            },
+          );
+        }
+
+        test('an expired share keeps a detached transcript if the original bridge exited', () async {
+          final gate = heldGate();
+          final (target, remote, first) = await detachedWithHeldReload(gate);
+          remote.availableBridges.remove(first.bridgeId);
+          var wanted = true;
+          final pending = reconnect(target, first, stillWanted: () => wanted);
+          await _pump();
+          expect(remote.startedBridges, hasLength(2));
+          expect(
+            target.state.byKeyValue(first.value)?.status,
+            AcpConnectionStatus.detached,
+          );
+          wanted = false;
+          gate.complete();
+          expect(await pending, isCancelled());
+          expect(
+            target.state.byKeyValue(first.value)?.status,
+            AcpConnectionStatus.detached,
+          );
+          expect(remote.stoppedBridges, [remote.startedBridges.last]);
+        });
 
         test('Continue holds queued prompts until verification and parks a cancelled parent', () async {
           final key = await startCopilot();

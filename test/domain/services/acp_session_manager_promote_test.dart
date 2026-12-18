@@ -101,6 +101,7 @@ class _FakePromoteConnector
     required List<String> launchArgv,
     required String cwd,
     String? resumeSessionId,
+    bool Function()? cancelled,
     MonkeyMuxInstallConfirmation? confirmInstall,
   }) async => MonkeyMuxAcpBridgeStartResult(bridgeId: _allocBridgeId());
 
@@ -214,6 +215,7 @@ class _FakePromoteConnector
     int hostId,
     String bridgeId, {
     bool waitForExit = false,
+    bool Function()? cancelled,
   }) async {
     await _transports[bridgeId]?.close();
   }

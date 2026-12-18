@@ -368,6 +368,7 @@ final class _FakeConnector implements AcpBridgeConnector {
     required String cwd,
     MonkeyMuxInstallConfirmation? confirmInstall,
     String? resumeSessionId,
+    bool Function()? cancelled,
   }) async {
     final id = 'bridge-${++_nextBridge}';
     return MonkeyMuxAcpBridgeStartResult(bridgeId: id);
@@ -420,6 +421,7 @@ final class _FakeConnector implements AcpBridgeConnector {
     int hostId,
     String bridgeId, {
     bool waitForExit = false,
+    bool Function()? cancelled,
   }) async {}
 
   @override

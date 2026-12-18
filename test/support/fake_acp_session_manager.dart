@@ -384,6 +384,9 @@ class FakeAcpSessionManager extends AcpSessionManager {
   /// The stop reason [prompt] ends with.
   AcpStopReason promptStopReason = AcpStopReason.endTurn;
 
+  /// Revocation checks for newly started sessions.
+  final List<bool Function()?> startStillWanted = [];
+
   /// Sign-in choosers passed to [startNewSession], in call order.
   final List<AcpAuthenticationChooser?> startChoosers =
       <AcpAuthenticationChooser?>[];
@@ -769,6 +772,7 @@ class FakeAcpSessionManager extends AcpSessionManager {
     List<AcpSessionKey> replace = const <AcpSessionKey>[],
     AcpSessionWorkspaceOptions? workspace,
     ValueChanged<AcpSessionKey>? onSessionPublished,
+    bool Function()? stillWanted,
   }) async {
     final resolvedPolicy =
         permissionPolicy ??
@@ -780,6 +784,7 @@ class FakeAcpSessionManager extends AcpSessionManager {
     startPermissionPolicies.add(resolvedPolicy);
     startAutoApprovePermissions.add(resolvedPolicy == AcpPermissionPolicy.yolo);
     startWorkspaces.add(workspace);
+    startStillWanted.add(stillWanted);
     startChoosers.add(chooseAuthentication);
     await _askChooser(chooseAuthentication);
     final setup = startSetupState;
@@ -1075,7 +1080,11 @@ class FakeAcpSessionManager extends AcpSessionManager {
   final List<String> stoppedUnusedBridges = <String>[];
 
   @override
-  Future<void> stopUnusedBridge(AcpSessionKey key) async {
+  Future<void> stopUnusedBridge(
+    AcpSessionKey key, {
+    bool Function()? stillWanted,
+  }) async {
+    if (stillWanted?.call() == false) return;
     stoppedUnusedBridges.add(key.value);
   }
 

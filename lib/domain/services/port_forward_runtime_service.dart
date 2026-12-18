@@ -88,12 +88,14 @@ bool shouldApplyPortForwardLive({
 /// An already-active rule is reused. If an edit changed its runtime
 /// configuration, every connected session currently owning the rule is
 /// restarted with the saved configuration. Otherwise the preferred connected
-/// session for the host is used.
+/// session for the host is used. A confirmation bound to [requiredSession]
+/// cannot fall back to a sibling if that connection closes while queued.
 Future<PortForwardActivationResult> activatePortForwardOnConnectedSession({
   required ActiveSessionsNotifier sessions,
   required PortForward portForward,
   PortForward? previous,
   int? preferredConnectionId,
+  SshSession? requiredSession,
 }) {
   final deletedCreatedAt = _deletedPortForwardCreatedAt[portForward.id];
   if (deletedCreatedAt != null && deletedCreatedAt != portForward.createdAt) {
@@ -112,6 +114,7 @@ Future<PortForwardActivationResult> activatePortForwardOnConnectedSession({
       portForward: portForward,
       previous: previous,
       preferredConnectionId: preferredConnectionId,
+      requiredSession: requiredSession,
     );
   });
 }
@@ -121,6 +124,7 @@ Future<PortForwardActivationResult> _activatePortForwardOnConnectedSession({
   required PortForward portForward,
   PortForward? previous,
   int? preferredConnectionId,
+  SshSession? requiredSession,
 }) async {
   if (previous != null && previous.hostId != portForward.hostId) {
     await _stopPortForwardOnConnectedSessions(
@@ -168,7 +172,16 @@ Future<PortForwardActivationResult> _activatePortForwardOnConnectedSession({
   }
 
   SshSession? targetSession;
-  if (preferredConnectionId != null) {
+  if (requiredSession != null) {
+    if (!connectedSessions.any(
+      (session) => identical(session, requiredSession),
+    )) {
+      return const PortForwardActivationResult(
+        status: PortForwardActivationStatus.noConnectedSession,
+      );
+    }
+    targetSession = requiredSession;
+  } else if (preferredConnectionId != null) {
     targetSession = connectedSessions
         .where((session) => session.connectionId == preferredConnectionId)
         .firstOrNull;

@@ -52,6 +52,10 @@ class MainActivity : FlutterFragmentActivity() {
     private var hasRequestedNotificationPermission = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // The inbox owns the payload. Never retain the incoming text, URI
+        // or ClipData on the Activity, including after recreation.
+        val delivery = intent
+        if (delivery?.action == Intent.ACTION_SEND) setIntent(Intent(Intent.ACTION_MAIN))
         MonkeySshApplication.from(this).ensureSharedFlutterEngine()
         super.onCreate(savedInstanceState)
         SshServiceChannelHandler.attachActivity(this)
@@ -61,6 +65,7 @@ class MainActivity : FlutterFragmentActivity() {
         // a fresh launch carries a new link.
         if (savedInstanceState == null) {
             captureAppLink(intent)
+            MonkeySshApplication.from(this).incomingShares.capture(delivery)
         }
     }
 
@@ -298,10 +303,12 @@ class MainActivity : FlutterFragmentActivity() {
     }
 
     override fun onNewIntent(intent: Intent) {
-        setIntent(intent)
-        super.onNewIntent(intent)
-        handleTransferIntent(intent)
-        captureAppLink(intent)
+        val retained = if (intent.action == Intent.ACTION_SEND) Intent(Intent.ACTION_MAIN) else intent
+        setIntent(retained)
+        super.onNewIntent(retained)
+        handleTransferIntent(retained)
+        captureAppLink(retained)
+        MonkeySshApplication.from(this).incomingShares.capture(intent)
     }
 
     override fun onDestroy() {

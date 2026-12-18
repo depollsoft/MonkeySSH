@@ -642,6 +642,7 @@ class SSHClient {
   /// used to read and write to the remote side.
   Future<SSHSession> execute(
     String command, {
+    bool Function()? cancelled,
     SSHPtyConfig? pty,
     SSHX11Config? x11,
     Map<String, String>? environment,
@@ -660,7 +661,12 @@ class SSHClient {
       ).followedBy([
         _SessionRequest(
           'execute',
-          () => channelController.sendExec(command),
+          // MonkeySSH: a revocable operation can lose authorization while
+          // the channel opens. A declined required request closes the unused
+          // channel in either setup mode, without sending the command.
+          () => cancelled?.call() == true
+              ? Future<bool>.value(false)
+              : channelController.sendExec(command),
           required: true,
         ),
       ]),

@@ -65,7 +65,10 @@ String buildAgentWorktreeStdinPayload(String script) =>
 /// Runs worktree scripts on an SSH connection's short-command exec queue.
 final class SshAgentWorktreeShell implements AgentWorktreeShell {
   /// Creates a shell for [session].
-  const SshAgentWorktreeShell(this.session);
+  const SshAgentWorktreeShell(this.session, {this.stillWanted});
+
+  /// Revocable share authorization for planning and creation only.
+  final bool Function()? stillWanted;
 
   /// Connection the scripts run on.
   final SshSession session;
@@ -75,12 +78,34 @@ final class SshAgentWorktreeShell implements AgentWorktreeShell {
     String script, {
     required Duration timeout,
   }) => session.runQueuedExec(() async {
-    final exec = await openSshExec(
-      session.execute(agentWorktreeExecCommand),
-      const Duration(seconds: 10),
+    void checkAuthorization() {
+      // No script went out. The pending worktree record can be forgotten.
+      if (stillWanted?.call() == false) {
+        throw const AgentWorktreeException(AgentWorktreeErrorKind.addFailed);
+      }
+    }
+
+    checkAuthorization();
+    var refused = false;
+    final wanted = stillWanted;
+    // Distinguish an explicit local refusal from an uncertain transport
+    // failure: only the latter needs recovery of the pending record.
+    final opening = session.executeWhileAuthorized(
+      agentWorktreeExecCommand,
+      wanted == null ? null : () => refused = !wanted(),
     );
+    final exec = await openSshExec(opening, const Duration(seconds: 10))
+        .catchError((Object error, StackTrace stack) {
+          if (refused) {
+            throw const AgentWorktreeException(
+              AgentWorktreeErrorKind.addFailed,
+            );
+          }
+          Error.throwWithStackTrace(error, stack);
+        });
     var finished = false;
     try {
+      checkAuthorization();
       final stdout = StringBuffer();
       final stdoutDone = exec.stdout
           .cast<List<int>>()
@@ -871,6 +896,8 @@ class AgentWorktreeService {
     final AgentWorktreeExecResult result;
     try {
       result = await shell.run(script, timeout: timeout);
+    } on AgentWorktreeException {
+      rethrow;
     } on Object catch (error) {
       if (error is! Exception && !isExpectedSshOperationError(error)) {
         rethrow;

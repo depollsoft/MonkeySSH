@@ -58,6 +58,20 @@ void registerTerminalInputTests() {
     expect(output, ['abcdefg\rh\ri\r']);
   });
 
+  test('paste preview matches the payload without writing input', () {
+    for (final lineFeed in [false, true]) {
+      final output = <String>[];
+      final terminal = Terminal(onOutput: output.add)
+        ..setLineFeedMode(lineFeed);
+      const text = 'a\x1b[7mb\u202ec\t\r\nd\x07';
+      final preview = terminal.normalizePasteText(text);
+      expect(output, isEmpty);
+      expect(preview, lineFeed ? 'ab\u202ec\t\r\nd' : 'ab\u202ec\t\rd');
+      terminal.paste(text);
+      expect(output.single, preview);
+    }
+  });
+
   test('bracketed paste wraps sanitized text', () {
     final output = <String>[];
     final terminal = Terminal(onOutput: output.add);

@@ -1433,12 +1433,30 @@ class SshConnectionCancelledException implements Exception {
   String toString() => message;
 }
 
+enum _ForwardingHold { link, share }
+
 /// Cooperative cancellation signal for a single SSH connection attempt.
 ///
 /// A token is single-use: once [cancel] is called it stays cancelled. Long
 /// waits inside [SshService.connect] race against [cancelled] so a stalled
 /// attempt can be abandoned immediately instead of waiting for its timeout.
 class SshConnectionCancellationToken {
+  /// Creates a single-use token for one connection attempt.
+  SshConnectionCancellationToken({bool deferAutomaticForwarding = false})
+    : _hold = deferAutomaticForwarding ? _ForwardingHold.share : null;
+
+  /// A link grants permission to connect without starting saved forwards.
+  SshConnectionCancellationToken.forLink() : _hold = _ForwardingHold.link;
+
+  final _ForwardingHold? _hold;
+
+  /// A new connection needs a separate decision to start forwarding.
+  /// Reusing a connection never changes its configuration.
+  bool get deferAutomaticForwarding => _hold != null;
+
+  // The notifier can retain progress ownership without retaining the token
+  // and its cancellation listeners.
+  final Object _progressKey = Object();
   final Completer<void> _cancelled = Completer<void>();
 
   /// Whether cancellation has been requested.
@@ -2442,10 +2460,17 @@ class SshService {
           'timeoutSeconds': config.connectionTimeout.inSeconds,
         },
       );
-      final verificationService = _createHostKeyVerificationService(config);
+      final verificationService = _createHostKeyVerificationService(
+        config,
+        cancellationToken,
+      );
       final gate = _InteractiveAuthGate();
       authGate = gate;
-      final authHandlers = _buildInteractiveAuthHandlers(config, gate);
+      final authHandlers = _buildInteractiveAuthHandlers(
+        config,
+        gate,
+        cancellationToken,
+      );
 
       final identitiesFuture = parsedIdentities != null
           ? Future<List<SSHKeyPair>?>.value(parsedIdentities)
@@ -2737,6 +2762,7 @@ class SshService {
         pendingHostTrustUpdate = await guard(
           verificationService.verify(presentedHostKey),
         );
+        cancellationToken?.throwIfCancelled();
         await pendingHostTrustUpdate!.persistTrustDecision(knownHosts);
         await authenticate(
           await openEndpointSocket(),
@@ -2796,6 +2822,7 @@ class SshService {
         SshConnectionState.connected,
         isJumpHost ? 'Jump host connected.' : 'SSH connection established.',
       );
+      cancellationToken?.throwIfCancelled();
       if (pendingHostTrustUpdate != null) {
         await pendingHostTrustUpdate.commitAfterAuthentication(knownHosts);
       } else {
@@ -2881,6 +2908,7 @@ class SshService {
   _InteractiveAuthHandlers _buildInteractiveAuthHandlers(
     SshConnectionConfig config,
     _InteractiveAuthGate gate,
+    SshConnectionCancellationToken? cancellationToken,
   ) {
     final staticPassword = config.password;
     final promptHandler = interactiveAuthPromptHandler;
@@ -2889,11 +2917,13 @@ class SshService {
     SSHPasswordRequestHandler? onPasswordRequest;
     if (staticPassword != null) {
       onPasswordRequest = () {
+        if (cancellationToken?.isCancelled ?? false) return null;
         gate.recordAnswer();
         return staticPassword;
       };
     } else if (promptHandler != null) {
       onPasswordRequest = () {
+        if (cancellationToken?.isCancelled ?? false) return null;
         final replayed = gate.takeReplayPassword();
         if (replayed != null) {
           gate.recordAnswer(typedPassword: replayed);
@@ -2902,6 +2932,7 @@ class SshService {
         return gate.guard(() async {
           final responses = await promptHandler(
             SshAuthChallenge(
+              cancellation: cancellationToken?.cancelled,
               hostLabel: hostLabel,
               username: config.username,
               name: '',
@@ -2909,6 +2940,7 @@ class SshService {
               prompts: const [SshAuthPrompt(prompt: 'Password:', echo: false)],
             ),
           );
+          if (cancellationToken?.isCancelled ?? false) return null;
           if (responses == null || responses.isEmpty) {
             gate.recordDeclined();
             return null;
@@ -2922,6 +2954,7 @@ class SshService {
     SSHUserInfoRequestHandler? onUserInfoRequest;
     if (staticPassword != null || promptHandler != null) {
       onUserInfoRequest = (request) async {
+        if (cancellationToken?.isCancelled ?? false) return null;
         final prompts = request.prompts;
         // A keyboard-interactive info request may legitimately carry zero
         // prompts (e.g. an informational banner, RFC 4256). It must be
@@ -2966,6 +2999,7 @@ class SshService {
         return gate.guard(() async {
           final responses = await promptHandler(
             SshAuthChallenge(
+              cancellation: cancellationToken?.cancelled,
               hostLabel: hostLabel,
               username: config.username,
               name: request.name,
@@ -2980,6 +3014,7 @@ class SshService {
                   .toList(growable: false),
             ),
           );
+          if (cancellationToken?.isCancelled ?? false) return null;
           if (responses == null) {
             gate.recordDeclined();
           } else {
@@ -3136,6 +3171,7 @@ class SshService {
 
   HostKeyVerificationService _createHostKeyVerificationService(
     SshConnectionConfig config,
+    SshConnectionCancellationToken? token,
   ) {
     final repository = knownHostsRepository;
     if (repository == null) {
@@ -3148,6 +3184,7 @@ class SshService {
     return HostKeyVerificationService(
       knownHostsRepository: repository,
       promptHandler: hostKeyPromptHandler,
+      cancellation: token?.cancelled,
     );
   }
 
@@ -5765,8 +5802,26 @@ class SshSession {
     _notifyPreviewChanged();
   }
 
+  /// Checks a revocable handoff before opening a channel and again at exec.
+  Future<SSHSession> executeWhileAuthorized(
+    String command,
+    bool Function()? cancelled, {
+    SSHPtyConfig? pty,
+  }) async {
+    if (cancelled == null) return execute(command, pty: pty);
+    if (cancelled()) throw const SshConnectionCancelledException();
+    return _execute(command, pty: pty, cancelled: cancelled);
+  }
+
   /// Execute a command.
-  Future<SSHSession> execute(String command, {SSHPtyConfig? pty}) async {
+  Future<SSHSession> execute(String command, {SSHPtyConfig? pty}) =>
+      _execute(command, pty: pty);
+
+  Future<SSHSession> _execute(
+    String command, {
+    SSHPtyConfig? pty,
+    bool Function()? cancelled,
+  }) async {
     DiagnosticsLogService.instance.debug(
       'ssh.exec',
       'open_start',
@@ -5777,7 +5832,9 @@ class SshSession {
       },
     );
     try {
-      final execSession = await client.execute(command, pty: pty);
+      final execSession = cancelled == null
+          ? await client.execute(command, pty: pty)
+          : await client.execute(command, pty: pty, cancelled: cancelled);
       DiagnosticsLogService.instance.debug(
         'ssh.exec',
         'open_success',
@@ -8049,6 +8106,7 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
   final Map<int, int> _connectionHostIds = {};
   final Map<int, String> _connectionSessionTitles = {};
   final Map<int, ConnectionAttemptStatus> _connectionAttempts = {};
+  final _progressOwners = <int, Object>{};
   final Map<int, Set<SshConnectionCancellationToken>>
   _connectionCancellationTokens = {};
   final Map<int, StreamSubscription<void>> _disconnectSubscriptions = {};
@@ -8075,6 +8133,7 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
   final Map<String, SerialTaskQueue> _automaticForwardReconfigurationQueues =
       {};
   final Set<int> _automaticForwardHeldHostIds = {};
+  final Map<int, _ForwardingHold> _forwardingHolds = {};
   Timer? _previewStateRefreshTimer;
   Future<void>? _resumeLivenessProbeFuture;
   final Map<int, ({int hostId, Future<void> future})>
@@ -8118,8 +8177,10 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
       _automaticForwardHeldHostIds.clear();
     });
     _connectionHostIds.clear();
+    _forwardingHolds.clear();
     _connectionSessionTitles.clear();
     _connectionAttempts.clear();
+    _progressOwners.clear();
     _connectionCancellationTokens.clear();
     return {};
   }
@@ -8129,14 +8190,19 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
   /// The cancellation token is registered before any `await` so a cancel
   /// request that arrives while the attempt is still warming up is honored,
   /// and it is torn down again once the attempt settles.
+  /// Pass a fresh [cancellationToken] when a single screen or dialog owns
+  /// this attempt. Cancelling it leaves other same-host attempts alone.
   Future<SshConnectionResult> connect(
     int hostId, {
+    SshConnectionCancellationToken? cancellationToken,
     bool forceNew = false,
     bool useHostThemeOverrides = true,
   }) async {
     try {
       return await _connectHost(
         hostId,
+        cancellationToken:
+            cancellationToken ?? SshConnectionCancellationToken(),
         forceNew: forceNew,
         useHostThemeOverrides: useHostThemeOverrides,
       );
@@ -8166,7 +8232,7 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
         hostId,
         forceNew: false,
         useHostThemeOverrides: useHostThemeOverrides,
-        token: cancellationToken,
+        cancellationToken: cancellationToken,
       );
     } finally {
       _dropUnclaimedAutomaticForwardingHold(hostId);
@@ -8175,11 +8241,14 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
 
   Future<SshConnectionResult> _connectHost(
     int hostId, {
+    required SshConnectionCancellationToken cancellationToken,
     required bool forceNew,
     required bool useHostThemeOverrides,
-    SshConnectionCancellationToken? token,
   }) async {
-    final cancellationToken = token ?? SshConnectionCancellationToken();
+    // Only the newest attempt may publish progress for a host. An older
+    // cancellation or late callback can outlive a new connection dialog.
+    _progressOwners[hostId] = cancellationToken._progressKey;
+    _connectionAttempts.remove(hostId);
     _connectionCancellationTokens
         .putIfAbsent(hostId, () => <SshConnectionCancellationToken>{})
         .add(cancellationToken);
@@ -8219,6 +8288,7 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
         state: SshConnectionState.error,
         message: 'Connection cancelled',
       ),
+      owner: cancellationToken,
       cancelled: true,
     );
     DiagnosticsLogService.instance.info(
@@ -8274,13 +8344,15 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
         state: SshConnectionState.connecting,
         message: 'Preparing connection…',
       ),
+      owner: cancellationToken,
       resetLog: true,
       cancelRequested: false,
     );
 
     final result = await _sshService.connectToHost(
       hostId,
-      onProgress: (update) => _updateConnectionAttempt(hostId, update),
+      onProgress: (update) =>
+          _updateConnectionAttempt(hostId, update, owner: cancellationToken),
       useHostThemeOverrides: useHostThemeOverrides,
       cancellationToken: cancellationToken,
     );
@@ -8292,6 +8364,7 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
           state: SshConnectionState.error,
           message: result.error ?? 'Connection cancelled',
         ),
+        owner: cancellationToken,
         cancelled: true,
       );
       unawaited(
@@ -8313,6 +8386,13 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
     if (result.success && result.connectionId != null) {
       final connectionId = result.connectionId!;
       _connectionHostIds[connectionId] = hostId;
+      // Publish the hold with this new connection, never while the host
+      // lookup or SSH handshake is pending. A late cancellation disconnects
+      // this socket and drops its hold without touching a sibling.
+      if (cancellationToken._hold case final hold?
+          when !result.reusedConnection) {
+        _forwardingHolds[connectionId] = hold;
+      }
       final session = _sshService.getSession(connectionId);
       if (session != null) {
         _attachSessionListeners(session);
@@ -8327,6 +8407,7 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
           state: SshConnectionState.connected,
           message: 'Connection established. Opening terminal…',
         ),
+        owner: cancellationToken,
       );
       unawaited(_queueBackgroundStatusSync());
       unawaited(
@@ -8356,6 +8437,7 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
           state: SshConnectionState.error,
           message: result.error ?? 'Connection failed',
         ),
+        owner: cancellationToken,
       );
       unawaited(
         telemetry.logConnectionFailed(
@@ -8454,6 +8536,7 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
       );
     }
     _connectionHostIds.remove(connectionId);
+    _forwardingHolds.remove(connectionId);
     _connectionSessionTitles.remove(connectionId);
   }
 
@@ -8469,6 +8552,7 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
       _detachConnection(session.connectionId, session, 'disconnect_all');
     }
     _connectionAttempts.clear();
+    _progressOwners.clear();
     _automaticForwardDesiredExclusionsByHost.clear();
     _automaticForwardShellOwnedByEndpoint.clear();
     try {
@@ -8591,14 +8675,17 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
         .map(getSession)
         .whereType<SshSession>()
         .toList(growable: false);
-    final connectedSessions = sessions
+    final eligible = sessions.where(
+      (session) => !_forwardingHolds.containsKey(session.connectionId),
+    );
+    final connectedSessions = eligible
         .where(
           (session) =>
               getState(session.connectionId) == SshConnectionState.connected,
         )
         .toList(growable: false);
     final owner = connectedSessions.isEmpty ? null : connectedSessions.last;
-    final processRoots = sessions
+    final processRoots = eligible
         .expand((session) => session.automaticPortForwardProcessRoots)
         .toSet();
     final activeManualRemoteListeners = _manualListenerExclusions(
@@ -8694,7 +8781,7 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
         _allowsAutomaticForwarding(host) && resolvedProxyName != null
         ? '$resolvedProxyName.localhost'
         : null;
-    final shellLineageTokens = sessions
+    final shellLineageTokens = eligible
         .map((session) => session.shellLineageToken)
         .toSet();
     Future<void> configureSession(
@@ -8786,16 +8873,36 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
     }
   }
 
-  /// Whether a link-opened connection is holding [hostId]'s automatic
-  /// forwarding off.
+  /// Whether an app link is holding the host's forwarding off.
   bool isAutomaticForwardingHeld(int hostId) =>
       _automaticForwardHeldHostIds.contains(hostId);
 
-  /// Ends a hold from [holdAutomaticForwardingUntilStarted] and applies the
-  /// host's automatic forwarding setting.
+  /// A Files or chat handoff can create a socket before Terminal opens.
+  bool isShareForwardingHeld(int connectionId) =>
+      _forwardingHolds[connectionId] == _ForwardingHold.share;
+
+  /// Includes the hold belonging to this particular share connection.
+  bool isForwardingHeldForConnection(int hostId, int connectionId) =>
+      isAutomaticForwardingHeld(hostId) ||
+      (_connectionHostIds[connectionId] == hostId &&
+          _forwardingHolds.containsKey(connectionId));
+
+  /// Ends a host-wide link hold. Share holds require the exact connection.
   Future<void> releaseAutomaticForwardingHold(int hostId) {
     _automaticForwardHeldHostIds.remove(hostId);
     return reconfigureAutomaticPortForwardingForHost(hostId);
+  }
+
+  /// A Start action can authorize only the displayed connection. A stale
+  /// action cannot release a later connection's hold.
+  Future<void> startForwardingForConnection(int hostId, int connectionId) {
+    if (!getConnectionsForHost(hostId).contains(connectionId)) {
+      return Future<void>.value();
+    }
+    if (_forwardingHolds.remove(connectionId) != null) {
+      return reconfigureAutomaticPortForwardingForHost(hostId);
+    }
+    return releaseAutomaticForwardingHold(hostId);
   }
 
   bool _allowsAutomaticForwarding(Host host) =>
@@ -8861,6 +8968,7 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
           .where(
             (session) =>
                 _sshEndpointKey(session.config) == endpointKey &&
+                !_forwardingHolds.containsKey(session.connectionId) &&
                 getState(session.connectionId) == SshConnectionState.connected,
           )
           .map((session) => session.hostId)
@@ -8977,6 +9085,10 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
     );
   }
 
+  /// Identifies the attempt whose progress is displayed for [hostId].
+  /// Compare by identity before clearing a dialog's status after an await.
+  Object? connectionProgressOwner(int hostId) => _progressOwners[hostId];
+
   /// Get the current connection attempt state for a host.
   ConnectionAttemptStatus? getConnectionAttempt(int hostId) =>
       _connectionAttempts[hostId];
@@ -9054,6 +9166,7 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
 
   /// Clear the current connection attempt state for a host.
   void clearConnectionAttempt(int hostId) {
+    _progressOwners.remove(hostId);
     if (_connectionAttempts.remove(hostId) != null) {
       state = {...state};
     }
@@ -9496,7 +9609,12 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
     bool resetLog = false,
     bool? cancelRequested,
     bool cancelled = false,
+    SshConnectionCancellationToken? owner,
   }) {
+    if (owner != null &&
+        !identical(_progressOwners[hostId], owner._progressKey)) {
+      return;
+    }
     final existing = resetLog ? null : _connectionAttempts[hostId];
     final nextLogLines = <String>[if (existing != null) ...existing.logLines];
     if (nextLogLines.isEmpty || nextLogLines.last != update.message) {
