@@ -34,12 +34,8 @@ MAX_COMPOSE_DURATION = 28.0
 CAPTION_LEAD_S = 0.45
 PIXEL_LAUNCHER_PACKAGE = 'com.google.android.apps.nexuslauncher'
 OVERLAY_FPS = 30
-COPILOT_PROMPT = (
-    'Visually describe only what is shown in the attached light-mode '
-    'MonkeySSH screenshot and call out the strongest store-listing details. '
-    'Do not run tools, read other files, or load skills.'
-)
-CLAUDE_PROMPT = 'Summarize the riskiest release checks'
+COPILOT_PROMPT = 'Which hosts are shown? Use the image only.'
+CLAUDE_PROMPT = 'List two reconnect risks. No tools.'
 
 
 @dataclass(frozen=True)
