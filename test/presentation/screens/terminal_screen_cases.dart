@@ -23158,6 +23158,165 @@ void registerTerminalScreenTests({required int partIndex}) {
           );
           await tester.pump(const Duration(seconds: 3));
         }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+        testWidgets('aligns the native loading view with the loaded chat '
+            'beside a vertical bar', (tester) async {
+          useOuterDisplay(tester);
+          final tmuxService = _MockTmuxService();
+          final monkeyMuxService = _MockMonkeyMuxService();
+          const bridgeId = '0123456789abcdef0123456789abcdef';
+          final key = fakeAcpKey(
+            hostId: host.id,
+            providerId: AcpBuiltinProviderIds.antigravity,
+            bridgeId: bridgeId,
+            acpSessionId: 'native-session',
+          );
+          final startingSession = fakeAcpSession(
+            key: key,
+            providerLabel: 'Antigravity',
+            status: AcpConnectionStatus.initializing,
+          );
+          final acpManager = FakeAcpSessionManager()
+            ..remoteBridges = [
+              MonkeyMuxAcpBridgeMetadata(
+                id: bridgeId,
+                providerId: AcpBuiltinProviderIds.antigravity,
+                sessionId: key.acpSessionId,
+                cwd: '/home/dev/project',
+                provider: 'Antigravity',
+                commandHash: 'hash',
+                state: MonkeyMuxAcpProviderState.running,
+                clientCount: 0,
+                pendingRequestCount: 0,
+                inFlightTurnCount: 0,
+                lastActivity: DateTime(2026),
+                startedAt: DateTime(2026),
+                nextSequence: 1,
+              ),
+            ]
+            ..reconnectSessionResult = AcpSessionLaunchStarted(key)
+            ..reconnectSessionState = startingSession;
+          addTearDown(acpManager.dispose);
+
+          final viewGate = Completer<void>();
+          const windows = <TmuxWindow>[
+            TmuxWindow(index: 0, id: '@1', name: 'shell', isActive: true),
+            TmuxWindow(
+              index: 1,
+              id: '@2',
+              name: 'Antigravity',
+              isActive: false,
+              currentPath: '/home/dev/project',
+              nativeAcpBridgeId: bridgeId,
+              nativeAcpProviderId: AcpBuiltinProviderIds.antigravity,
+            ),
+          ];
+          host = _buildHost(
+            id: host.id,
+            tmuxSessionName: 'work',
+            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+          );
+          when(
+            () => monkeyMuxService.hasForegroundClientOrThrow(session, 'work'),
+          ).thenAnswer((_) async => true);
+          when(() => monkeyMuxService.listWindows(session, 'work'))
+              .thenAnswer((_) async => windows);
+          when(() => monkeyMuxService.watchWindowChanges(session, 'work'))
+              .thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
+          when(() => monkeyMuxService.viewAcpWindow(session, 'work', bridgeId))
+              .thenAnswer((_) => viewGate.future);
+          when(() => tmuxService.prefetchInstalledAgentTools(session))
+              .thenAnswer((_) async {});
+
+          await pumpScreen(
+            tester,
+            tmuxService: tmuxService,
+            monkeyMuxService: monkeyMuxService,
+            acpSessionManager: acpManager,
+            monetizationState: _freeMonetizationState,
+            verticalBar: verticalBar,
+          );
+          await _settle(tester);
+
+          await tester.tap(find.byKey(const ValueKey('tmux-handle-bar')));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 350));
+          await tester.tap(find.byKey(muxWindowRowKey(windows[1])));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 100));
+
+          // Pre-load launch view in TerminalScreen (before AgentChatScreen).
+          expect(find.byType(AgentChatScreen), findsNothing);
+          final startingFinder = find.byKey(
+            const ValueKey<String>('native-agent-starting'),
+          );
+          expect(startingFinder, findsOneWidget);
+          final preLoadRect = tester.getRect(startingFinder);
+          final preLoadIcon = tester.getRect(
+            find.descendant(
+              of: startingFinder,
+              matching: find.byType(AgentToolIcon),
+            ),
+          );
+          final safeWidth = outerDisplay.width - 84;
+          expect(preLoadRect.left, 0);
+          expect(preLoadRect.right, safeWidth);
+          expect(preLoadIcon.center.dx, safeWidth / 2);
+
+          // Finish launching so embedded AgentChatScreen mounts.
+          viewGate.complete();
+          for (
+            var attempt = 0;
+            attempt < 30 &&
+                (find.byType(AgentChatScreen).evaluate().isEmpty ||
+                    startingFinder.evaluate().isEmpty);
+            attempt++
+          ) {
+            await tester.pump(const Duration(milliseconds: 50));
+          }
+          expect(find.byType(AgentChatScreen), findsOneWidget);
+          expect(startingFinder, findsOneWidget);
+
+          final loadedRect = tester.getRect(startingFinder);
+          final loadedIcon = tester.getRect(
+            find.descendant(
+              of: startingFinder,
+              matching: find.byType(AgentToolIcon),
+            ),
+          );
+          expect(loadedRect.left, preLoadRect.left);
+          expect(loadedRect.right, preLoadRect.right);
+          expect(loadedIcon.center.dx, preLoadIcon.center.dx);
+          await tester.pump(const Duration(seconds: 3));
+        }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+        testWidgets('centers connecting progress clear of the vertical bar', (
+          tester,
+        ) async {
+          useOuterDisplay(tester);
+          final connectGate = Completer<void>();
+          final activeSessions = _TestActiveSessionsNotifier(
+            session,
+            connectCompleter: connectGate,
+          )..disconnectedConnectionIds.add(session.connectionId);
+
+          await pumpScreen(
+            tester,
+            activeSessions: activeSessions,
+            verticalBar: verticalBar,
+            resolveConnection: true,
+          );
+          await tester.pump();
+
+          expect(find.text('connecting…'), findsOneWidget);
+          final labelCenterX = tester
+              .getRect(find.text('connecting…'))
+              .center
+              .dx;
+          expect(labelCenterX, (outerDisplay.width - 84) / 2);
+          connectGate.complete();
+          await tester.pump(const Duration(seconds: 3));
+        }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
       });
 
       testWidgets('keeps the window sidebar rows clear of only their own '

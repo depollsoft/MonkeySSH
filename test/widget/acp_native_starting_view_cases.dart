@@ -65,5 +65,62 @@ void registerAcpNativeStartingViewTests() {
       expect(find.text('opening persistent agent session…'), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
+
+    testWidgets(
+      'centers within horizontal safe area insets without double-insetting',
+      (tester) async {
+        const size = Size(466, 678);
+        tester.view
+          ..physicalSize = size
+          ..devicePixelRatio = 1
+          ..padding = const FakeViewPadding(left: 16, right: 84, bottom: 34)
+          ..viewPadding = const FakeViewPadding(
+            left: 16,
+            right: 84,
+            bottom: 34,
+          );
+        addTearDown(tester.view.reset);
+
+        const view = AcpNativeStartingView(
+          providerLabel: 'Antigravity',
+          detail: 'checking native adapter…',
+          resuming: false,
+          tool: AgentLaunchTool.antigravity,
+        );
+
+        await tester.pumpWidget(const MaterialApp(home: Scaffold(body: view)));
+
+        final starting = find.byKey(
+          const ValueKey<String>('native-agent-starting'),
+        );
+        final bareRect = tester.getRect(starting);
+        final bareIconCenterX = tester
+            .getRect(find.byType(AgentToolIcon))
+            .center
+            .dx;
+        expect(bareRect.left, 16);
+        expect(bareRect.right, size.width - 84);
+        expect(bareIconCenterX, (16 + size.width - 84) / 2);
+
+        // Inside an existing horizontal SafeArea (as in AgentChatScreen), the
+        // alignment matches without applying the inset a second time.
+        await tester.pumpWidget(
+          const MaterialApp(
+            home: Scaffold(
+              body: SafeArea(top: false, bottom: false, child: view),
+            ),
+          ),
+        );
+
+        final wrappedRect = tester.getRect(starting);
+        final wrappedIconCenterX = tester
+            .getRect(find.byType(AgentToolIcon))
+            .center
+            .dx;
+        expect(wrappedRect.left, bareRect.left);
+        expect(wrappedRect.right, bareRect.right);
+        expect(wrappedIconCenterX, bareIconCenterX);
+      },
+    );
   });
 }

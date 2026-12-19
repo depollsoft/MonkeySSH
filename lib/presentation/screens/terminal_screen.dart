@@ -16672,51 +16672,55 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     fit: StackFit.expand,
     children: [
       ExcludeFocus(child: AbsorbPointer(child: child)),
-      Center(
-        child: Padding(
-          padding: const EdgeInsets.all(24),
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 360),
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                color: theme.colorScheme.surface,
-                borderRadius: BorderRadius.circular(FluttyTheme.radiusLg),
-                border: Border.all(color: theme.colorScheme.outlineVariant),
-              ),
-              child: Padding(
-                padding: const EdgeInsets.all(20),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(
-                      Icons.wifi_off_rounded,
-                      size: 48,
-                      color: theme.colorScheme.error,
-                    ),
-                    const SizedBox(height: 12),
-                    Text(
-                      showsDisconnectedOverlay
-                          ? 'Disconnected'
-                          : 'Connection Error',
-                      style: FluttyTheme.displayMono(
-                        fontSize: 18,
-                        color: theme.colorScheme.onSurface,
+      SafeArea(
+        top: false,
+        bottom: false,
+        child: Center(
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 360),
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  color: theme.colorScheme.surface,
+                  borderRadius: BorderRadius.circular(FluttyTheme.radiusLg),
+                  border: Border.all(color: theme.colorScheme.outlineVariant),
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.all(20),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        Icons.wifi_off_rounded,
+                        size: 48,
+                        color: theme.colorScheme.error,
                       ),
-                      textAlign: TextAlign.center,
-                    ),
-                    const SizedBox(height: 8),
-                    Text(
-                      message,
-                      style: theme.textTheme.bodyMedium,
-                      textAlign: TextAlign.center,
-                    ),
-                    const SizedBox(height: 16),
-                    FilledButton.icon(
-                      onPressed: _isConnecting ? null : _reconnect,
-                      icon: const Icon(Icons.refresh),
-                      label: const Text('Reconnect'),
-                    ),
-                  ],
+                      const SizedBox(height: 12),
+                      Text(
+                        showsDisconnectedOverlay
+                            ? 'Disconnected'
+                            : 'Connection Error',
+                        style: FluttyTheme.displayMono(
+                          fontSize: 18,
+                          color: theme.colorScheme.onSurface,
+                        ),
+                        textAlign: TextAlign.center,
+                      ),
+                      const SizedBox(height: 8),
+                      Text(
+                        message,
+                        style: theme.textTheme.bodyMedium,
+                        textAlign: TextAlign.center,
+                      ),
+                      const SizedBox(height: 16),
+                      FilledButton.icon(
+                        onPressed: _isConnecting ? null : _reconnect,
+                        icon: const Icon(Icons.refresh),
+                        label: const Text('Reconnect'),
+                      ),
+                    ],
+                  ),
                 ),
               ),
             ),
@@ -16731,36 +16735,40 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     bool resolvingWindow = false,
   }) {
     final theme = Theme.of(context);
-    return Center(
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          const CursorBlock(size: 32),
-          const SizedBox(height: 16),
-          ValueListenableBuilder<bool>(
-            valueListenable: _creatingWorktree,
-            builder: (context, creatingWorktree, _) => Text(
-              isCancellingConnection
-                  ? 'cancelling…'
-                  : creatingWorktree
-                  ? AgentWorktreeCreatingIndicator.label
-                  : _continuationTarget != null
-                  ? 'resuming…'
-                  : 'connecting…',
-              style: FluttyTheme.monoStyle.copyWith(
-                color: theme.colorScheme.onSurfaceVariant,
+    return SafeArea(
+      top: false,
+      bottom: false,
+      child: Center(
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            const CursorBlock(size: 32),
+            const SizedBox(height: 16),
+            ValueListenableBuilder<bool>(
+              valueListenable: _creatingWorktree,
+              builder: (context, creatingWorktree, _) => Text(
+                isCancellingConnection
+                    ? 'cancelling…'
+                    : creatingWorktree
+                    ? AgentWorktreeCreatingIndicator.label
+                    : _continuationTarget != null
+                    ? 'resuming…'
+                    : 'connecting…',
+                style: FluttyTheme.monoStyle.copyWith(
+                  color: theme.colorScheme.onSurfaceVariant,
+                ),
               ),
             ),
-          ),
-          const SizedBox(height: 16),
-          TextButton.icon(
-            onPressed: isCancellingConnection || resolvingWindow
-                ? null
-                : _cancelConnectionAttempt,
-            icon: const Icon(Icons.close),
-            label: const Text('Cancel'),
-          ),
-        ],
+            const SizedBox(height: 16),
+            TextButton.icon(
+              onPressed: isCancellingConnection || resolvingWindow
+                  ? null
+                  : _cancelConnectionAttempt,
+              icon: const Icon(Icons.close),
+              label: const Text('Cancel'),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -16814,12 +16822,16 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         hasOverlayMessage: true,
         isMobile: isMobile,
       );
-      return BrandErrorState(
-        title: _connectionCancelled
-            ? 'Connection Cancelled'
-            : 'Connection Error',
-        message: overlayMessage,
-        onRetry: _reconnect,
+      return SafeArea(
+        top: false,
+        bottom: false,
+        child: BrandErrorState(
+          title: _connectionCancelled
+              ? 'Connection Cancelled'
+              : 'Connection Error',
+          message: overlayMessage,
+          onRetry: _reconnect,
+        ),
       );
     }
 
@@ -16861,18 +16873,22 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         _activeMuxBackend == RemoteMuxBackend.monkeyMux &&
         placeholder != null &&
         placeholder.isNativeAcp) {
-      return Center(
-        child: FilledButton.tonalIcon(
-          icon: const Icon(Icons.chat_outlined),
-          label: const Text('Open native chat'),
-          onPressed: () => unawaited(
-            _handleTmuxAction(
-              TmuxOpenAcpWindowAction(
-                windowIndex: placeholder.index,
-                windowId: placeholder.id,
-                bridgeId: placeholder.nativeAcpBridgeId!,
-                providerId: placeholder.nativeAcpProviderId!,
-                workingDirectory: placeholder.currentPath,
+      return SafeArea(
+        top: false,
+        bottom: false,
+        child: Center(
+          child: FilledButton.tonalIcon(
+            icon: const Icon(Icons.chat_outlined),
+            label: const Text('Open native chat'),
+            onPressed: () => unawaited(
+              _handleTmuxAction(
+                TmuxOpenAcpWindowAction(
+                  windowIndex: placeholder.index,
+                  windowId: placeholder.id,
+                  bridgeId: placeholder.nativeAcpBridgeId!,
+                  providerId: placeholder.nativeAcpProviderId!,
+                  workingDirectory: placeholder.currentPath,
+                ),
               ),
             ),
           ),
