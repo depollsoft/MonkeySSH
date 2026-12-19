@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 )
 
@@ -90,28 +89,6 @@ func TestClaudeChromeLeavesOtherRequestsAlone(t *testing.T) {
 				t.Fatalf("unexpected rewrite: %s", got)
 			}
 		})
-	}
-}
-
-func TestClaudeChromeAnyAgent(t *testing.T) {
-	setTestHomeDir(t, t.TempDir())
-	dir := t.TempDir()
-	t.Setenv("CLAUDE_CONFIG_DIR", dir)
-	writeClaudeConfig(t, dir, `{"claudeInChromeDefaultEnabled":true}`)
-	claude := &anyTestAgent{id: "claude", setup: anyTestAlphaSetup}
-	rig := newAnyTestRig(t, t.TempDir(), claude)
-	rig.send(`{"jsonrpc":"2.0","method":%q,"params":{"agents":[{"id":"claude","label":"Claude Code","providerId":"builtin:claude-agent-acp","command":"run"}]}}`, anyAgentMethodConfigure)
-	launch := testClaudeLaunch(t, "builtin:claude-agent-acp")
-	rig.router.launch = func(agent handoffAgent, _ string) (*anyBackendProcess, error) {
-		p := claude.launch()
-		p.claudeLaunch = launch
-		return p, nil
-	}
-	rig.newSession()
-	claude.mu.Lock()
-	defer claude.mu.Unlock()
-	if len(claude.newSessionRaw) != 1 || !strings.Contains(claude.newSessionRaw[0], `"extraArgs":{"chrome":null}`) {
-		t.Fatalf("Claude setup = %v", claude.newSessionRaw)
 	}
 }
 

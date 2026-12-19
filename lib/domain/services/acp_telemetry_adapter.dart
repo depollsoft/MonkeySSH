@@ -1,7 +1,6 @@
 import 'dart:async';
 
 import '../models/acp_provider.dart';
-import '../models/agent_catalog.dart';
 import 'acp_telemetry.dart';
 import 'telemetry_service.dart';
 
@@ -68,10 +67,6 @@ final class AcpTelemetryAdapter implements AcpTelemetrySink {
     unawaited(_telemetryService.logAcpFailure(category: category));
   }
 
-  static String _providerCategory(String providerId) {
-    if (providerId == kAcpAnyAgentProviderId) {
-      return kAgentAnyTelemetryCategory;
-    }
-    return acpBuiltinProviderForId(providerId)?.telemetryCategory ?? 'unknown';
-  }
+  static String _providerCategory(String providerId) =>
+      acpBuiltinProviderForId(providerId)?.telemetryCategory ?? 'unknown';
 }

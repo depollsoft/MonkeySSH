@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'acp_active_model.dart';
 import 'acp_background_work.dart';
 import 'acp_elicitation.dart';
+import 'acp_handoff.dart';
 import 'acp_permission_policy.dart';
 import 'acp_protocol.dart';
 import 'acp_session_keys.dart';
@@ -444,6 +445,8 @@ final class AcpSessionState {
         const <AcpAwaitingElicitation>[],
     List<McpUiModelContext> mcpUiModelContexts = const <McpUiModelContext>[],
     this.transportState,
+    this.pendingHandoffContext,
+    this.handoffContextResetAfterOrder,
     this.error,
     this.warning,
     this.timeline = const AcpTimeline.empty(),
@@ -633,6 +636,7 @@ final class AcpSessionState {
       status == AcpConnectionStatus.ready &&
       promptStatus == AcpPromptStatus.streaming &&
       steeringMessageId == null &&
+      pendingHandoffContext == null &&
       initialization != null;
 
   /// Permission requests awaiting a user decision.
@@ -655,6 +659,17 @@ final class AcpSessionState {
 
   /// Latest transport state, when connected through a MonkeyMux bridge.
   final MonkeyMuxAcpTransportState? transportState;
+
+  /// Context carried over from a previous agent chat, waiting to accompany the
+  /// first non-slash prompt sent to this session.
+  final AcpPendingHandoffContext? pendingHandoffContext;
+
+  /// Highest timeline entry `order` included in the most recent successful
+  /// fresh-conversation reset command (`/clear`, `/new`, `/reset`).
+  ///
+  /// Handing off to another agent skips timeline entries at or before this
+  /// boundary so cleared conversation history is not carried forward.
+  final int? handoffContextResetAfterOrder;
 
   /// Latest fatal, safe error surfaced for this session, if any.
   final AcpSessionError? error;
@@ -797,6 +812,10 @@ final class AcpSessionState {
     List<AcpAwaitingElicitation>? awaitingElicitations,
     List<McpUiModelContext>? mcpUiModelContexts,
     MonkeyMuxAcpTransportState? transportState,
+    AcpPendingHandoffContext? pendingHandoffContext,
+    bool clearPendingHandoffContext = false,
+    int? handoffContextResetAfterOrder,
+    bool clearHandoffContextResetAfterOrder = false,
     AcpSessionError? error,
     bool clearError = false,
     AcpSessionError? warning,
@@ -871,6 +890,12 @@ final class AcpSessionState {
     awaitingElicitations: awaitingElicitations ?? this.awaitingElicitations,
     mcpUiModelContexts: mcpUiModelContexts ?? this.mcpUiModelContexts,
     transportState: transportState ?? this.transportState,
+    pendingHandoffContext: clearPendingHandoffContext
+        ? null
+        : (pendingHandoffContext ?? this.pendingHandoffContext),
+    handoffContextResetAfterOrder: clearHandoffContextResetAfterOrder
+        ? null
+        : (handoffContextResetAfterOrder ?? this.handoffContextResetAfterOrder),
     error: clearError ? null : (error ?? this.error),
     warning: clearWarning ? null : (warning ?? this.warning),
     timeline: timeline ?? this.timeline,
@@ -927,6 +952,9 @@ final class AcpSessionState {
           steeringMessageId == other.steeringMessageId &&
           editingQueuedMessageId == other.editingQueuedMessageId &&
           transportState == other.transportState &&
+          pendingHandoffContext == other.pendingHandoffContext &&
+          handoffContextResetAfterOrder ==
+              other.handoffContextResetAfterOrder &&
           error == other.error &&
           warning == other.warning &&
           timeline == other.timeline &&
@@ -991,6 +1019,8 @@ final class AcpSessionState {
       editingQueuedMessageId,
       sessionUpdatedAt,
       activeModel,
+      pendingHandoffContext,
+      handoffContextResetAfterOrder,
     ),
     usage,
     lastTurnUsage,

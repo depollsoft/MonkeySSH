@@ -330,26 +330,20 @@ void registerTmuxToolPickerSheetTests() {
         }
       });
 
-      testWidgets('offers an any-agent chat only when it can be started', (
+      testWidgets('does not offer a generic Any agent chat option', (
         tester,
       ) async {
-        var started = 0;
-        Widget sheet({VoidCallback? onAnyAgent}) => _wrap(
-          TmuxToolPickerSheet(
-            installedToolsFuture: Future.value({AgentLaunchTool.claudeCode}),
-            onToolSelected: (_) {},
-            onEmptyWindow: () {},
-            onAnyAgent: onAnyAgent,
+        await tester.pumpWidget(
+          _wrap(
+            TmuxToolPickerSheet(
+              installedToolsFuture: Future.value({AgentLaunchTool.claudeCode}),
+              onToolSelected: (_) {},
+              onEmptyWindow: () {},
+            ),
           ),
         );
-        await tester.pumpWidget(sheet());
         await tester.pump();
         expect(find.text('Any agent'), findsNothing);
-
-        await tester.pumpWidget(sheet(onAnyAgent: () => started++));
-        await tester.pump();
-        await tester.tap(find.text('Any agent'));
-        expect(started, 1);
       });
 
       testWidgets('invokes callback when a detected tool is tapped', (
@@ -453,14 +447,14 @@ void registerTmuxToolPickerSheetTests() {
               nativeAcpProviderId: AcpBuiltinProviderIds.openClaw,
               nativeAcpSessionId: 'native-openclaw-id',
             ),
-            // Any-agent native window (no canonical built-in tool).
+            // Custom provider native window (no canonical built-in tool).
             TmuxWindow(
               index: 4,
-              name: 'Any agent',
+              name: 'Custom agent',
               isActive: false,
-              nativeAcpBridgeId: 'bridge-any',
-              nativeAcpProviderId: kAgentAnyProviderId,
-              nativeAcpSessionId: 'native-any-id',
+              nativeAcpBridgeId: 'bridge-custom',
+              nativeAcpProviderId: 'custom:goose',
+              nativeAcpSessionId: 'native-custom-id',
             ),
           ],
         );

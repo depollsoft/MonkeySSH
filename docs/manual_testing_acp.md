@@ -218,56 +218,31 @@ MonkeyMux runs the handoff on the host, so it carries on while the app is away.
 10. Turn the setting off and ask Claude, in the same chat, to hand off again.
     It is told handoff is turned off.
 
-## Any-agent chat
+## Handing a native chat to another agent
 
-Needs the same setup as agent handoff: a MonkeyMux host with two agents
-installed and signed in, and **Settings → agents → Agent handoff** turned on.
+Needs a MonkeyMux host with at least two supported agents installed and signed
+in. Does not require the host **Agent handoff** toggle (that toggle controls
+MCP task delegation only).
 
-1. Open the new-window menu. **Any agent** is listed above **Empty terminal**;
-   with the setting off it is not. Start it. The chat opens on the model you
-   picked last in an any-agent chat, or on the first agent that starts.
-2. Open the model selector. Every installed agent is a group; the group of
-   the model in use is open and the others are one row each. A group reads
-   **Not available** with the reason when its agent is not signed in or could
-   not start. The first chat on a host starts each agent once to list its
-   models, so groups fill in over the first half minute; later chats list
-   them at once.
-3. Send a message. A line naming the agent and model appears above the
-   answer. The other selectors (effort, mode) are those of that agent.
-4. Pick a model of another agent and ask it about something only the first
-   agent was told. It knows, a line above its answer reads **Handed off:**
-   with both agents, and the other selectors and the slash commands are now
-   its own. Its first answer takes as long as the agent takes to start.
-5. Switch back and ask the first agent what the second one said. It knows.
-   Pick another model of the same agent: the line reads **Model changed:**.
-6. Have one agent run a command and change a file, then ask the other what
-   the first one ran and changed without reading anything. It knows the
-   command, its result and the file. Both see the same working directory.
-7. Close and reopen the app. The chat shows every turn with its status
-   lines. Close the chat, then reopen it from Recents: the same, and the
-   next answer still knows the conversation.
-8. With YOLO mode off, ask for a command. The permission request appears in
-   the chat whichever agent asked.
-9. Send `/clear`. A **New context** line appears. Ask either agent what was
-   said before: neither knows.
-10. Close the chat. The agents' processes end with it.
-
-### Handing a normal chat to another agent
-
-1. Start a normal native chat with one agent and exchange a message or two.
+1. Start a native chat with one agent and exchange a message or two.
 2. Open the model selector. Below the agent's own models, **Hand off to**
-   lists the other agents that are set up. It is absent with the setting
-   off, while a turn runs it refuses with a notice, and an agent that cannot
-   load stored sessions offers none.
-3. Pick an agent. A bar reads **handing off to** with its name, then the chat
-   reloads with the same conversation, as an **Any agent** chat whose model
-   selector has a group per agent with the picked agent selected.
-4. Ask about something from before the handoff. The new agent knows, and its
-   answer sits under a **Handed off:** line.
-5. Pick the first agent's model again and ask what the other one said. It
-   knows, and still remembers its own earlier turns.
-6. A chat nobody has written in yet hands off too: the any-agent chat opens
-   empty on the picked agent.
+   lists the other agents set up on this host (respecting hidden-agent
+   settings). While a turn runs it refuses with a notice.
+3. Pick another agent. A bar reads **handing off to** with its name, then a
+   real chat opens for the picked agent in the same working directory and
+   permission mode, and the previous chat stops.
+4. Before you send a message, a compact **Handed off from** banner appears
+   above the composer showing that conversation context will be sent with your
+   next prompt (with a dismiss button if you want a fresh start instead).
+5. Ask about something from before the handoff. The new agent knows, a compact
+   **Handed off from** status row sits above your message (expandable to
+   inspect the carried context), and your own message bubble stays clean.
+6. Close and reopen the chat from Recents. The **Handed off from** status row
+   and clean prompt bubble stay intact on replay.
+7. Hand off again from the new agent to a third agent (or back to the first).
+   The conversation context carries forward into the next real agent chat.
+8. A chat nobody has written in yet hands off cleanly too: the new agent opens
+   empty with no handoff context banner.
 
 ## Audio
 

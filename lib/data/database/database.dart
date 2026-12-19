@@ -145,7 +145,7 @@ class Hosts extends Table {
   IntColumn get notificationsMutedUntilMs => integer().nullable()();
 
   /// Whether native agent chats on this host may delegate tasks to other host
-  /// agents and start "Any agent" chats.
+  /// agents.
   BoolColumn get agentHandoff => boolean().withDefault(const Constant(false))();
 
   /// Whether MonkeyMux on this host exposes workspace orchestrator MCP tools

@@ -12,20 +12,12 @@ import (
 var (
 	startAcpBridgeForPromote           = startAcpBridgeInProcess
 	claimAcpSessionStartForPromote     = claimAcpSessionStart
-	resolveAnyAgentDemoteTarget        = defaultResolveAnyAgentDemoteTarget
 	waitForCodexSessionOnPromote       = waitForCodexSession
 	stopNativeAcpBridgeIfIdleForDemote = requestAcpBridgeStopIfIdleAndWait
 )
 
-func promoteTargetAcpSessionID(providerID string, tool string, sessionID string) string {
-	if providerID != anyAgentProviderID {
-		return sessionID
-	}
-	handoffAgentID := tool
-	if tool == "cursor-agent" {
-		handoffAgentID = "cursor"
-	}
-	return handoffAgentID + "~" + sessionID
+func promoteTargetAcpSessionID(_ string, _ string, sessionID string) string {
+	return sessionID
 }
 
 // promoteWindowToAcp gracefully shuts down a live CLI agent running in a
@@ -78,7 +70,7 @@ func (s *muxServer) promoteWindowToAcp(
 		s.mu.Unlock()
 		return nil, "", "", "", fmt.Errorf("agent %q does not support native ACP chat", tool)
 	}
-	if request.ProviderID != anyAgentProviderID && nativeAgentToolForProvider(request.ProviderID) != tool {
+	if nativeAgentToolForProvider(request.ProviderID) != tool {
 		s.mu.Unlock()
 		return nil, "", "", "", fmt.Errorf("ACP provider %q does not match live agent %q", request.ProviderID, tool)
 	}
@@ -303,7 +295,7 @@ func (c *controlClient) promoteWindowToAcpAsync(s *muxServer, request controlMes
 }
 
 // normalizeAgentToolForDemote maps a canonical wireId or handoffId (such as
-// "cursor" from any-agent) to the agentRegistry key.
+// "cursor") to the agentRegistry key.
 func normalizeAgentToolForDemote(raw string) string {
 	trimmed := strings.TrimSpace(strings.ToLower(raw))
 	if trimmed == "" {
@@ -316,39 +308,6 @@ func normalizeAgentToolForDemote(raw string) string {
 		return "cursor-agent"
 	}
 	return agentToolFromCommandName(trimmed)
-}
-
-func defaultResolveAnyAgentDemoteTarget(
-	nativeSessionID string,
-	requestedTool string,
-	requestedSessionID string,
-) (string, string) {
-	routerSessionID := firstNonEmptyString(strings.TrimSpace(requestedSessionID), strings.TrimSpace(nativeSessionID))
-	if routerSessionID != "" {
-		if dir, err := defaultAnyStoreDir(); err == nil {
-			if store, err := newAnyStore(dir); err == nil {
-				meta, ok := store.loadMeta(routerSessionID)
-				store.close()
-				if ok && meta.Agent != "" {
-					if backend, hasBackend := meta.Backends[meta.Agent]; hasBackend && strings.TrimSpace(backend.SessionID) != "" {
-						tool := normalizeAgentToolForDemote(meta.Agent)
-						if tool != "" {
-							return tool, strings.TrimSpace(backend.SessionID)
-						}
-					}
-				}
-			}
-		}
-		if agent, native, adopted := anyAdoptedSession(routerSessionID); adopted {
-			if tool := normalizeAgentToolForDemote(agent); tool != "" && strings.TrimSpace(native) != "" {
-				return tool, strings.TrimSpace(native)
-			}
-		}
-		// Never fall back to trusting an unresolved any-agent router UUID as a
-		// backend CLI session ID.
-		return "", ""
-	}
-	return "", ""
 }
 
 // demoteAcpWindowToTerminal stops an active native ACP bridge window and
@@ -440,24 +399,12 @@ func (s *muxServer) demoteAcpWindowToTerminal(request controlMessage) (*muxWindo
 			nativeSessionID = strings.TrimSpace(info.SessionID)
 		}
 	}
-	var tool string
-	var sessionID string
-	var validatedBridgeSessionID string
-	if providerID == anyAgentProviderID {
-		validatedBridgeSessionID = firstNonEmptyString(selectedAcpSessionID, nativeSessionID)
-		tool, sessionID = resolveAnyAgentDemoteTarget(
-			nativeSessionID,
-			request.AgentTool,
-			selectedAcpSessionID,
-		)
-	} else {
-		tool = nativeAgentToolForProvider(providerID)
-		if tool == "" && request.AgentTool != "" {
-			tool = normalizeAgentToolForDemote(request.AgentTool)
-		}
-		validatedBridgeSessionID = selectedAcpSessionID
-		sessionID = firstNonEmptyString(selectedAcpSessionID, nativeSessionID)
+	tool := nativeAgentToolForProvider(providerID)
+	if tool == "" && request.AgentTool != "" {
+		tool = normalizeAgentToolForDemote(request.AgentTool)
 	}
+	validatedBridgeSessionID := selectedAcpSessionID
+	sessionID := firstNonEmptyString(selectedAcpSessionID, nativeSessionID)
 	if tool == "" {
 		rollbackWindow()
 		return nil, errors.New("native ACP provider does not map to a resumable CLI agent")

@@ -21,12 +21,6 @@ func TestPromoteTargetAcpSessionID(t *testing.T) {
 	if got := promoteTargetAcpSessionID("builtin:claude-agent-acp", "claude", uuid); got != uuid {
 		t.Fatalf("native provider target = %q, want %q", got, uuid)
 	}
-	if got := promoteTargetAcpSessionID(anyAgentProviderID, "claude", uuid); got != "claude~"+uuid {
-		t.Fatalf("any-agent claude target = %q, want %q", got, "claude~"+uuid)
-	}
-	if got := promoteTargetAcpSessionID(anyAgentProviderID, "cursor-agent", uuid); got != "cursor~"+uuid {
-		t.Fatalf("any-agent cursor-agent target = %q, want %q", got, "cursor~"+uuid)
-	}
 }
 
 func TestNormalizeAgentToolForDemote(t *testing.T) {
@@ -47,40 +41,6 @@ func TestNormalizeAgentToolForDemote(t *testing.T) {
 		if got := normalizeAgentToolForDemote(input); got != want {
 			t.Errorf("normalizeAgentToolForDemote(%q) = %q, want %q", input, got, want)
 		}
-	}
-}
-
-func TestDefaultResolveAnyAgentDemoteTarget(t *testing.T) {
-	home := t.TempDir()
-	setTestHomeDir(t, home)
-
-	tool, sessionID := defaultResolveAnyAgentDemoteTarget(
-		"claude~11111111-1111-4111-8111-111111111111",
-		"",
-		"",
-	)
-	if tool != "claude" || sessionID != "11111111-1111-4111-8111-111111111111" {
-		t.Fatalf("got (%q, %q), want (claude, uuid)", tool, sessionID)
-	}
-
-	tool, sessionID = defaultResolveAnyAgentDemoteTarget(
-		"cursor~22222222-2222-4222-8222-222222222222",
-		"",
-		"",
-	)
-	if tool != "cursor-agent" || sessionID != "22222222-2222-4222-8222-222222222222" {
-		t.Fatalf("got (%q, %q), want (cursor-agent, uuid)", tool, sessionID)
-	}
-
-	// An unresolved plain router UUID must be rejected rather than passed as
-	// a backend CLI session ID.
-	tool, sessionID = defaultResolveAnyAgentDemoteTarget(
-		"plain-uuid",
-		"codex",
-		"33333333-3333-4333-8333-333333333333",
-	)
-	if tool != "" || sessionID != "" {
-		t.Fatalf("got (%q, %q), want empty for unresolved router UUID", tool, sessionID)
 	}
 }
 

@@ -11,7 +11,6 @@ import 'package:monkeyssh/data/repositories/host_repository.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_handoff.dart';
 import 'package:monkeyssh/domain/models/acp_permission_policy.dart';
-import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
@@ -1314,159 +1313,385 @@ void registerDomainServicesAcpHandoffServiceTests() {
       expect(configs(secondWire).last['enabled'], isFalse);
     });
 
-    test(
-      'any-agent does not send empty agents on discovery failure and recovers '
-      'via automatic retry',
-      () async {
-        agents.error = Exception('upgrade reset');
-        final key = await start(providerId: kAcpAnyAgentProviderId);
-        final wire = wireOf(key);
-        // Ask mode disables bridge auto-approval without forwarding an empty
-        // enabled agent list to any-agent.
-        expect(configs(wire), hasLength(1));
-        expect(configs(wire).single['enabled'], isFalse);
-        expect(configs(wire).single['autoApprove'], isFalse);
+    group('pending handoff context delivery', () {
+      const sampleHandoff = AcpPendingHandoffContext(
+        sourceAgentLabel: 'Claude Code',
+        sourceModelLabel: 'Sonnet',
+        note:
+            '$kAcpHandoffContextHeaderPrefix'
+            'Claude Code · Sonnet. This note is from MonkeySSH, not the user. '
+            'Below is what happened in the previous chat, oldest first: what '
+            'was said, commands run, and files changed. Those changes are '
+            'already on disk in the working directory. It is context, not a '
+            'new request. Do not answer this note: answer the user\'s message '
+            'that follows it.]\n\n'
+            '#1 · User:\nCheck parser\n\n'
+            '$kAcpHandoffContextFooter',
+      );
 
-        agents.error = null;
-        await Future<void>.delayed(const Duration(milliseconds: 60));
-        expect(configs(wire).last['enabled'], isTrue);
-        expect(configs(wire).last['agents'], hasLength(2));
-      },
-    );
-
-    test('any-agent keeps configured agents across transient refresh errors, '
-        'retires YOLO backends with safe commands on downgrade, and blocks '
-        'prompts if no safe commands are known', () async {
-      // Case 1: YOLO config provides safeCommand, so downgrading during a
-      // discovery failure immediately sends safe Ask-mode commands to retire
-      // permissive backends while keeping the model picker intact.
-      agents.customAgents = const [
-        AcpHandoffAgent(
-          id: 'codex',
+      Future<
+        ({
+          AcpSessionManager mgr,
+          FakeAcpBridgeConnector conn,
+          AcpSessionKey key,
+        })
+      >
+      startWithHandoff(
+        AcpPendingHandoffContext handoff, {
+        bool sharesQueue = false,
+        FutureOr<bool> Function(
+          FakeAcpTransport transport,
+          Object id,
+          String method,
+          Map<String, Object?> params,
+        )?
+        onRequest,
+      }) async {
+        final conn = FakeAcpBridgeConnector(
+          supportsAgentHandoff: true,
+          transportFactory: (_, _, _, {required takeOver}) =>
+              FakeAcpTransport(autoReplyPrompt: true, onRequest: onRequest),
+        )..sharesQueue = sharesQueue;
+        final mgr = AcpSessionManager(
+          connector: conn,
+          recentSessions: AcpRecentSessionsService(SettingsService(database)),
+          isProUnlocked: () => true,
+          diagnostics: const NoopDiagnosticsLogger(),
+          detachedTurnPollInterval: const Duration(milliseconds: 10),
+        );
+        addTearDown(mgr.dispose);
+        final result = await mgr.startNewSession(
+          hostId: 1,
           providerId: AcpBuiltinProviderIds.codex,
-          label: 'Codex',
-          aliases: ['codex-cli'],
-          command: 'exec codex-acp --yolo',
-          safeCommand: 'exec codex-acp',
-        ),
-        AcpHandoffAgent.unavailable(
-          id: 'antigravity',
-          providerId: AcpBuiltinProviderIds.antigravity,
-          label: 'Antigravity',
-          problem: 'Antigravity is not set up for native chat.',
-        ),
-      ];
-      final key = await start(
-        providerId: kAcpAnyAgentProviderId,
-        autoApprove: true,
-      );
-      final wire = wireOf(key);
-      expect(configs(wire), hasLength(1));
-      expect(configs(wire).single['agents'], hasLength(2));
-
-      // A transient discovery failure during refresh after cache expiry must
-      // not overwrite the router with an empty agent list.
-      now = now.add(service.cacheFor + const Duration(seconds: 1));
-      agents.error = Exception('transient');
-      service.settingChanged(hostId: 1);
-      await _pump();
-      expect(configs(wire), hasLength(1));
-
-      // Downgrading YOLO -> Ask applies the known safe commands immediately.
-      await manager.setAutoApprovePermissions(key, enabled: false);
-      await _pump();
-      expect(configs(wire), hasLength(2));
-      expect(configs(wire).last['enabled'], isTrue);
-      expect(configs(wire).last['autoApprove'], isFalse);
-      expect(
-        ((configs(wire).last['agents']! as List).first as Map)['command'],
-        'exec codex-acp',
-      );
-
-      agents
-        ..customAgents = null
-        ..error = null;
-      await Future<void>.delayed(const Duration(milliseconds: 80));
-      expect(configs(wire).last['enabled'], isTrue);
-      expect(configs(wire).last['autoApprove'], isFalse);
-      expect(configs(wire).last['agents'], hasLength(2));
-
-      // Case 2: YOLO config without known safeCommand downgrades bridge
-      // auto-approval via enabled=false and blocks prompts until Ask discovery
-      // succeeds.
-      now = now.add(service.cacheFor + const Duration(seconds: 1));
-      final unverifiedKey = await start(
-        providerId: kAcpAnyAgentProviderId,
-        autoApprove: true,
-      );
-      final unverifiedWire = wireOf(unverifiedKey);
-      now = now.add(service.cacheFor + const Duration(seconds: 1));
-      agents.error = Exception('offline');
-      await manager.setAutoApprovePermissions(unverifiedKey, enabled: false);
-      await _pump();
-      expect(configs(unverifiedWire).last['enabled'], isFalse);
-      expect(configs(unverifiedWire).last['autoApprove'], isFalse);
-
-      await expectLater(
-        manager.prompt(unverifiedKey, const [AcpTextContent('blocked')]),
-        throwsA(isA<AcpPromptNotSentException>()),
-      );
-      expect(unverifiedWire.paramsFor('session/prompt'), isEmpty);
-
-      agents.error = null;
-      final recoveredPrompt = manager.prompt(unverifiedKey, const [
-        AcpTextContent('allowed after Ask sync'),
-      ]);
-      await _pump();
-      expect(configs(unverifiedWire).last['enabled'], isTrue);
-      expect(configs(unverifiedWire).last['autoApprove'], isFalse);
-      expect(unverifiedWire.paramsFor('session/prompt'), hasLength(1));
-      recoveredPrompt.ignore();
-    });
-
-    test(
-      'detaching a YOLO any-agent chat, switching to Ask, and reconnecting '
-      'while discovery fails disables bridge auto-approval on reconnect',
-      () async {
-        final key = await start(
-          providerId: kAcpAnyAgentProviderId,
-          autoApprove: true,
-        );
-        connector.stateControllers.last.add(
-          MonkeyMuxAcpTransportState(
-            bridgeId: key.bridgeId,
-            status: MonkeyMuxAcpTransportStatus.connected,
-            lastDeliveredSequence: 0,
-          ),
-        );
-        await _pump();
-        await manager.detachSession(
-          key,
-          reason: AcpDetachReason.connectionLost,
-        );
-        await manager.setAutoApprovePermissions(key, enabled: false);
-
-        now = now.add(service.cacheFor + const Duration(seconds: 1));
-        agents.error = Exception('offline');
-        final reconnectResult = await manager.reconnectSession(
-          hostId: key.hostId,
-          providerId: key.providerId,
-          bridgeId: key.bridgeId,
-          acpSessionId: key.acpSessionId,
           cwd: '/repo',
+          pendingHandoffContext: handoff,
         );
-        expect(reconnectResult, isA<AcpSessionLaunchStarted>());
+        await _pump();
+        return (
+          mgr: mgr,
+          conn: conn,
+          key: (result as AcpSessionLaunchStarted).key,
+        );
+      }
+
+      List<List<Map<String, Object?>>> sentPromptBlocks(
+        FakeAcpTransport wire,
+      ) => [
+        for (final params in wire.paramsFor('session/prompt'))
+          (params['prompt']! as List).cast<Map<String, Object?>>(),
+      ];
+
+      test('prepends context on the first non-slash prompt and keeps it across '
+          'non-reset slash commands', () async {
+        final env = await startWithHandoff(sampleHandoff);
+        final wire = env.conn.transports[env.key.bridgeId]!;
+        expect(
+          env.mgr.state.byKeyValue(env.key.value)!.pendingHandoffContext,
+          sampleHandoff,
+        );
+
+        // Non-reset slash command goes through as-is and keeps context armed.
+        await env.mgr.prompt(env.key, const [AcpTextContent('/help')]);
+        expect(
+          env.mgr.state.byKeyValue(env.key.value)!.pendingHandoffContext,
+          sampleHandoff,
+        );
+
+        // First real prompt receives the handoff note ahead of user blocks.
+        await env.mgr.prompt(env.key, const [
+          AcpTextContent('Continue fixing it'),
+        ]);
+        expect(
+          env.mgr.state.byKeyValue(env.key.value)!.pendingHandoffContext,
+          isNull,
+        );
+
+        // Subsequent prompts do not re-send the handoff note.
+        await env.mgr.prompt(env.key, const [AcpTextContent('Run tests')]);
+
+        final prompts = sentPromptBlocks(wire);
+        expect(prompts, hasLength(3));
+        expect(prompts[0], [const AcpTextContent('/help').toJson()]);
+        expect(prompts[1], [
+          AcpTextContent(sampleHandoff.note).toJson(),
+          const AcpTextContent('Continue fixing it').toJson(),
+        ]);
+        expect(prompts[2], [const AcpTextContent('Run tests').toJson()]);
+      });
+
+      test(
+        'clears pending context on /clear and via explicit dismiss',
+        () async {
+          final env1 = await startWithHandoff(sampleHandoff);
+          final wire1 = env1.conn.transports[env1.key.bridgeId]!;
+          await env1.mgr.prompt(env1.key, const [AcpTextContent('/clear')]);
+          expect(
+            env1.mgr.state.byKeyValue(env1.key.value)!.pendingHandoffContext,
+            isNull,
+          );
+          await env1.mgr.prompt(env1.key, const [
+            AcpTextContent('Fresh start'),
+          ]);
+          expect(sentPromptBlocks(wire1), [
+            [const AcpTextContent('/clear').toJson()],
+            [const AcpTextContent('Fresh start').toJson()],
+          ]);
+
+          final env2 = await startWithHandoff(sampleHandoff);
+          final wire2 = env2.conn.transports[env2.key.bridgeId]!;
+          env2.mgr.clearPendingHandoffContext(env2.key);
+          expect(
+            env2.mgr.state.byKeyValue(env2.key.value)!.pendingHandoffContext,
+            isNull,
+          );
+          await env2.mgr.prompt(env2.key, const [
+            AcpTextContent('Without context'),
+          ]);
+          expect(sentPromptBlocks(wire2), [
+            [const AcpTextContent('Without context').toJson()],
+          ]);
+        },
+      );
+
+      test('restores pending context when the first prompt fails before any '
+          'agent output arrives', () async {
+        var failFirstPrompt = true;
+        final env = await startWithHandoff(
+          sampleHandoff,
+          onRequest: (transport, id, method, params) {
+            if (method == 'session/prompt' && failFirstPrompt) {
+              failFirstPrompt = false;
+              transport.replyError(id, -32000, 'Temporary failure');
+              return true;
+            }
+            return false;
+          },
+        );
+        final wire = env.conn.transports[env.key.bridgeId]!;
+
+        await expectLater(
+          env.mgr.prompt(env.key, const [AcpTextContent('Try first')]),
+          throwsA(anything),
+        );
+        expect(
+          env.mgr.state.byKeyValue(env.key.value)!.pendingHandoffContext,
+          sampleHandoff,
+        );
+
+        // Retry still carries the handoff context.
+        await env.mgr.prompt(env.key, const [AcpTextContent('Try again')]);
+        expect(
+          env.mgr.state.byKeyValue(env.key.value)!.pendingHandoffContext,
+          isNull,
+        );
+        expect(sentPromptBlocks(wire).last, [
+          AcpTextContent(sampleHandoff.note).toJson(),
+          const AcpTextContent('Try again').toJson(),
+        ]);
+      });
+
+      test('records delivered handoff context in the live timeline immediately '
+          'and tracks /clear reset boundaries', () async {
+        final env = await startWithHandoff(sampleHandoff);
+        await env.mgr.prompt(env.key, const [
+          AcpTextContent('Continue fixing it'),
+        ]);
+
+        final afterFirst = env.mgr.state.byKeyValue(env.key.value)!;
+        final userEntry = afterFirst.timeline.entries
+            .whereType<AcpMessageEntry>()
+            .singleWhere((entry) => entry.role == AcpMessageRole.user);
+        final parsed = parseAcpHandoffContextBlocks(userEntry.content);
+        expect(parsed, isNotNull);
+        expect(parsed!.sourceLabel, 'Claude Code · Sonnet');
+        expect(parsed.contextBody, contains('Check parser'));
+
+        // Switching again before any history replay preserves earlier context.
+        final hopAgain = buildAcpHandoffContext(
+          timeline: afterFirst.timeline,
+          sourceAgentLabel: 'Codex',
+          resetAfterOrder: afterFirst.handoffContextResetAfterOrder,
+        )!;
+        expect(hopAgain.note, contains('Check parser'));
+        expect(hopAgain.note, contains('Continue fixing it'));
+
+        // Running /clear records a reset boundary so a later switch drops
+        // everything up through /clear.
+        await env.mgr.prompt(env.key, const [AcpTextContent('/clear')]);
+        final afterClear = env.mgr.state.byKeyValue(env.key.value)!;
+        expect(afterClear.handoffContextResetAfterOrder, isNotNull);
+        expect(
+          buildAcpHandoffContext(
+            timeline: afterClear.timeline,
+            sourceAgentLabel: 'Codex',
+            resetAfterOrder: afterClear.handoffContextResetAfterOrder,
+          ),
+          isNull,
+        );
+      });
+
+      test('keeps queued prompts local on shared-queue bridges until pending '
+          'handoff context is delivered', () async {
+        Completer<void>? releaseHelp;
+        final env = await startWithHandoff(
+          sampleHandoff,
+          sharesQueue: true,
+          onRequest: (transport, id, method, params) {
+            if (method == 'session/prompt') {
+              final blocks = (params['prompt']! as List)
+                  .cast<Map<String, Object?>>();
+              if (blocks.length == 1 && blocks.single['text'] == '/help') {
+                releaseHelp = Completer<void>();
+                unawaited(
+                  releaseHelp!.future.then((_) {
+                    transport.reply(id, const {'stopReason': 'end_turn'});
+                  }),
+                );
+                return true;
+              }
+            }
+            return false;
+          },
+        );
+        final wire = env.conn.transports[env.key.bridgeId]!;
+
+        // Send /help, then queue the first real prompt while /help is active.
+        final helpFuture = env.mgr.prompt(env.key, const [
+          AcpTextContent('/help'),
+        ]);
+        await _pump();
+        final followUpFuture = env.mgr.prompt(env.key, const [
+          AcpTextContent('Continue fixing it'),
+        ]);
         await _pump();
 
-        final secondWire = wireOf(key);
-        expect(configs(secondWire).last['enabled'], isFalse);
-        expect(configs(secondWire).last['autoApprove'], isFalse);
-      },
-    );
+        // The bridge queue must not receive the un-prefixed follow-up prompt.
+        expect(
+          (env.conn.queueOps[env.key.bridgeId] ?? const []).where(
+            (op) => op['op'] == 'add',
+          ),
+          isEmpty,
+        );
+
+        releaseHelp!.complete();
+        await Future.wait([helpFuture, followUpFuture]);
+
+        expect(
+          env.mgr.state.byKeyValue(env.key.value)!.pendingHandoffContext,
+          isNull,
+        );
+        expect(sentPromptBlocks(wire), [
+          [const AcpTextContent('/help').toJson()],
+          [
+            AcpTextContent(sampleHandoff.note).toJson(),
+            const AcpTextContent('Continue fixing it').toJson(),
+          ],
+        ]);
+      });
+
+      test('blocks steering while handoff context is pending and keeps '
+          'follow-ups local until unresolved handoff delivery settles', () async {
+        Completer<void>? releaseFirst;
+        var promptCount = 0;
+        final env = await startWithHandoff(
+          sampleHandoff,
+          sharesQueue: true,
+          onRequest: (transport, id, method, params) {
+            if (method == 'session/prompt') {
+              promptCount++;
+              if (promptCount == 1) {
+                releaseFirst = Completer<void>();
+                unawaited(
+                  releaseFirst!.future.then((_) {
+                    transport.replyError(id, -32000, 'Pre-output failure');
+                  }),
+                );
+                return true;
+              }
+            }
+            return false;
+          },
+        );
+        final wire = env.conn.transports[env.key.bridgeId]!;
+
+        // Send first ordinary prompt (clears pending banner, but delivery is
+        // still unresolved until output or response arrives).
+        final first = env.mgr.prompt(env.key, const [
+          AcpTextContent('First attempt'),
+        ]);
+        await _pump();
+
+        // Queue a follow-up while the first prompt is unresolved.
+        late String queuedId;
+        final second = env.mgr.prompt(env.key, const [
+          AcpTextContent('Follow-up prompt'),
+        ], onQueued: (id) => queuedId = id);
+        await _pump();
+
+        // Follow-up stays local (not pushed to bridge queue) and cannot steer.
+        expect(
+          (env.conn.queueOps[env.key.bridgeId] ?? const []).where(
+            (op) => op['op'] == 'add',
+          ),
+          isEmpty,
+        );
+        expect(await env.mgr.steerQueuedPrompt(env.key, queuedId), isNull);
+
+        // First prompt fails pre-output -> pending context is restored and
+        // immediately prepended to the locally retained follow-up prompt!
+        releaseFirst!.complete();
+        await expectLater(first, throwsA(anything));
+        await second;
+
+        expect(
+          env.mgr.state.byKeyValue(env.key.value)!.pendingHandoffContext,
+          isNull,
+        );
+        expect(sentPromptBlocks(wire).last, [
+          AcpTextContent(sampleHandoff.note).toJson(),
+          const AcpTextContent('Follow-up prompt').toJson(),
+        ]);
+      });
+
+      test('clears stored plan when /clear succeeds so later turns do not '
+          'carry pre-clear plan entries', () async {
+        final env = await startWithHandoff(sampleHandoff);
+        env.conn.transports[env.key.bridgeId]!.notify('session/update', {
+          'sessionId': env.key.acpSessionId,
+          'update': {
+            'sessionUpdate': 'plan',
+            'entries': [
+              {
+                'content': 'Stale pre-clear step',
+                'priority': 'medium',
+                'status': 'pending',
+              },
+            ],
+          },
+        });
+        await _pump();
+        expect(env.mgr.state.byKeyValue(env.key.value)!.plan, hasLength(1));
+
+        await env.mgr.prompt(env.key, const [AcpTextContent('/clear')]);
+        final afterClear = env.mgr.state.byKeyValue(env.key.value)!;
+        expect(afterClear.plan, isEmpty);
+
+        await env.mgr.prompt(env.key, const [AcpTextContent('New task')]);
+        final afterNewTurn = env.mgr.state.byKeyValue(env.key.value)!;
+        final handoff = buildAcpHandoffContext(
+          timeline: afterNewTurn.timeline,
+          sourceAgentLabel: 'Codex',
+          plan: afterNewTurn.plan,
+          resetAfterOrder: afterNewTurn.handoffContextResetAfterOrder,
+        )!;
+        expect(handoff.note, contains('New task'));
+        expect(handoff.note, isNot(contains('Stale pre-clear step')));
+      });
+    });
 
     test('reconnect configures handoff once the replacement transport completes '
         'its hello handshake', () async {
-      final key = await start(providerId: kAcpAnyAgentProviderId);
+      final key = await start();
       connector.stateControllers.last.add(
         MonkeyMuxAcpTransportState(
           bridgeId: key.bridgeId,
@@ -1511,10 +1736,10 @@ void registerDomainServicesAcpHandoffServiceTests() {
 
     test(
       'transport reconnect after a drop immediately re-runs handoff discovery '
-      'and recovers any-agent',
+      'and recovers configured agents',
       () async {
         agents.error = Exception('MonkeyMuxInstallException');
-        final key = await start(providerId: kAcpAnyAgentProviderId);
+        final key = await start();
         final wire = wireOf(key);
         connector.stateControllers.last.add(
           MonkeyMuxAcpTransportState(
@@ -1524,7 +1749,7 @@ void registerDomainServicesAcpHandoffServiceTests() {
           ),
         );
         await _pump();
-        expect(configs(wire).every((c) => c['enabled'] == false), isTrue);
+        expect(configs(wire).last['agents'], isEmpty);
 
         // Simulate server_runtime_reset dropping and reconnecting the channel.
         connector.stateControllers.last.add(
@@ -1546,62 +1771,6 @@ void registerDomainServicesAcpHandoffServiceTests() {
 
         expect(configs(wire).last['enabled'], isTrue);
         expect(configs(wire).last['agents'], hasLength(2));
-      },
-    );
-
-    test(
-      'prompting an any-agent chat with no selectable models re-configures '
-      'handoff before sending session/prompt and holds shared queue ops',
-      () async {
-        connector.sharesQueue = true;
-        final key = await start(providerId: kAcpAnyAgentProviderId);
-        // Simulate a bridge already stuck with empty any_agent_model options.
-        final wire = wireOf(key)
-          ..notify('session/update', {
-            'sessionId': key.acpSessionId,
-            'update': {
-              'sessionUpdate': 'config_option_update',
-              'configOptions': [
-                {
-                  'id': kAcpAnyAgentModelOptionId,
-                  'name': 'Model',
-                  'category': 'model',
-                  'type': 'select',
-                  'currentValue': '',
-                  'options': <Object?>[],
-                },
-              ],
-            },
-          });
-        await _pump();
-
-        now = now.add(service.cacheFor + const Duration(seconds: 1));
-        final discoveryGate = Completer<void>();
-        agents.gate = discoveryGate;
-        final methodsBefore = wire.methods.length;
-        final firstPrompt = manager.prompt(key, const [
-          AcpTextContent('Retry message'),
-        ]);
-        // Submitting a second prompt while recovery discovery is awaited must
-        // not hand either prompt to the bridge's shared queue prematurely.
-        final secondPrompt = manager.prompt(key, const [
-          AcpTextContent('Follow-up message'),
-        ]);
-        await _pump();
-        expect(connector.queueOps[key.bridgeId], isNull);
-        expect(wire.methods.sublist(methodsBefore), isEmpty);
-
-        discoveryGate.complete();
-        await _pump();
-
-        final addedMethods = wire.methods.sublist(methodsBefore);
-        final configureIndex = addedMethods.indexOf(kAcpHandoffConfigureMethod);
-        final promptIndex = addedMethods.indexOf('session/prompt');
-        expect(configureIndex, isNonNegative);
-        expect(promptIndex, greaterThan(configureIndex));
-        expect(configs(wire).last['agents'], hasLength(2));
-        firstPrompt.ignore();
-        secondPrompt.ignore();
       },
     );
 
@@ -1649,7 +1818,7 @@ void registerDomainServicesAcpHandoffServiceTests() {
 
         // When no agent is launchable and at least one failed transiently
         // (even alongside a permanently unavailable agent), treat as failed
-        // discovery so any-agent does not receive an authoritative empty set.
+        // discovery so callers do not cache an authoritative empty set.
         now = now.add(service.cacheFor + const Duration(seconds: 1));
         agents.customAgents = const [
           AcpHandoffAgent.unavailable(
@@ -1671,120 +1840,5 @@ void registerDomainServicesAcpHandoffServiceTests() {
         expect(noLaunchable.agents, isEmpty);
       },
     );
-
-    test(
-      'fresh Ask any-agent attach with failed discovery blocks prompts until '
-      'Ask configuration succeeds',
-      () async {
-        agents.error = Exception('offline');
-        final key = await start(providerId: kAcpAnyAgentProviderId);
-        final wire = wireOf(key);
-        expect(configs(wire).single['enabled'], isFalse);
-
-        await expectLater(
-          manager.prompt(key, const [AcpTextContent('blocked')]),
-          throwsA(isA<AcpPromptNotSentException>()),
-        );
-        expect(wire.paramsFor('session/prompt'), isEmpty);
-
-        agents.error = null;
-        final allowed = manager.prompt(key, const [AcpTextContent('go')]);
-        await _pump();
-        expect(configs(wire).last['enabled'], isTrue);
-        expect(configs(wire).last['autoApprove'], isFalse);
-        expect(wire.paramsFor('session/prompt'), hasLength(1));
-        allowed.ignore();
-      },
-    );
-
-    test('steerQueuedPrompt is blocked during an active turn when YOLO-to-Ask '
-        'safe command sync is still pending', () async {
-      final key = await start(
-        providerId: kAcpAnyAgentProviderId,
-        autoApprove: true,
-      );
-      final wire = wireOf(key)
-        ..agentCapabilities = const <String, Object?>{
-          'loadSession': true,
-          '_meta': <String, Object?>{
-            'steering': <String, Object?>{'supported': true},
-          },
-        };
-      final first = manager.prompt(key, const [AcpTextContent('running')]);
-      await _pump();
-
-      late String queuedId;
-      final second = manager.prompt(key, const [
-        AcpTextContent('queued steer'),
-      ], onQueued: (id) => queuedId = id);
-      await _pump();
-
-      now = now.add(service.cacheFor + const Duration(seconds: 1));
-      agents.error = Exception('offline');
-      await manager.setAutoApprovePermissions(key, enabled: false);
-      await _pump();
-
-      final outcome = await manager.steerQueuedPrompt(key, queuedId);
-      expect(outcome, isNull);
-      expect(wire.paramsFor('_session/steering'), isEmpty);
-
-      first.ignore();
-      second.ignore();
-    });
-
-    test('prompt-time recovery waits for a superseding configuration before '
-        'dispatching session/prompt', () async {
-      final key = await start(providerId: kAcpAnyAgentProviderId);
-      final wire = wireOf(key)
-        ..notify('session/update', {
-          'sessionId': key.acpSessionId,
-          'update': {
-            'sessionUpdate': 'config_option_update',
-            'configOptions': [
-              {
-                'id': kAcpAnyAgentModelOptionId,
-                'name': 'Model',
-                'category': 'model',
-                'type': 'select',
-                'currentValue': '',
-                'options': <Object?>[],
-              },
-            ],
-          },
-        });
-      await _pump();
-
-      now = now.add(service.cacheFor + const Duration(seconds: 1));
-      final firstGate = Completer<void>();
-      agents.gate = firstGate;
-      final methodsBefore = wire.methods.length;
-      final promptFuture = manager.prompt(key, const [
-        AcpTextContent('wait for winner'),
-      ]);
-      await _pump();
-
-      // Trigger a superseding configure (as on reconnect / setting change)
-      // with its own gate so the first call becomes stale and returns early.
-      now = now.add(service.cacheFor + const Duration(seconds: 1));
-      final secondGate = Completer<void>();
-      agents.gate = secondGate;
-      service.settingChanged(hostId: 1);
-      firstGate.complete();
-      await _pump();
-
-      // First call returned stale, but second call is still in flight, so
-      // session/prompt must NOT have been sent yet.
-      expect(wire.methods.sublist(methodsBefore), isEmpty);
-
-      secondGate.complete();
-      await _pump();
-
-      final added = wire.methods.sublist(methodsBefore);
-      final configureIndex = added.indexOf(kAcpHandoffConfigureMethod);
-      final promptIndex = added.indexOf('session/prompt');
-      expect(configureIndex, isNonNegative);
-      expect(promptIndex, greaterThan(configureIndex));
-      promptFuture.ignore();
-    });
   });
 }

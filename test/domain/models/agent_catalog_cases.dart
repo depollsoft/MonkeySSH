@@ -30,8 +30,6 @@ void registerDomainModelsAgentCatalogTests() {
         File('docs/agent-contract.json').readAsStringSync(),
       ) as Map<String, Object?>;
       expect(contract['schemaVersion'], 1);
-      expect(contract['anyAgentProviderId'], kAgentAnyProviderId);
-      expect(contract['anyAgentProviderId'], kAcpAnyAgentProviderId);
       expect(contract['steeringMinVersions'], kAgentAcpSteeringMinVersions);
       expect(contract['piUsageProviders'], kPiUsageProviders);
 
@@ -232,13 +230,6 @@ void registerDomainModelsAgentCatalogTests() {
           nativeAcpBridgeId: 'bridge-1',
           nativeAcpProviderId: 'builtin:cursor-agent-acp',
         );
-        const nativeAnyAgent = TmuxWindow(
-          index: 1,
-          name: 'Claude refactor',
-          isActive: false,
-          nativeAcpBridgeId: 'bridge-2',
-          nativeAcpProviderId: kAgentAnyProviderId,
-        );
         const nativeCustom = TmuxWindow(
           index: 2,
           name: 'Codex review',
@@ -260,7 +251,6 @@ void registerDomainModelsAgentCatalogTests() {
         );
 
         expect(nativeBuiltin.displayAgentTool, AgentLaunchTool.cursorAgent);
-        expect(nativeAnyAgent.displayAgentTool, isNull);
         expect(nativeCustom.displayAgentTool, isNull);
         expect(terminalPane.displayAgentTool, AgentLaunchTool.grokBuild);
         expect(unsupportedPane.displayAgentTool, isNull);
@@ -339,12 +329,6 @@ void registerDomainModelsAgentCatalogTests() {
             providerId: AcpBuiltinProviderIds.claudeAgent,
             model: 'anthropic/claude',
           ),
-        ),
-        isNull,
-      );
-      expect(
-        usageModelProviderForSession(
-          session(providerId: kAgentAnyProviderId, model: 'anthropic/claude'),
         ),
         isNull,
       );
@@ -576,41 +560,30 @@ void registerDomainModelsAgentCatalogTests() {
       },
     );
 
-    test(
-      'TelemetryService allowlists all 11 agent labels and any_agent',
-      () async {
-        final analytics = FakeTelemetryAnalyticsClient();
-        final service = TelemetryService(
-          status: TelemetryServiceStatus.ready,
-          collectionEnabled: true,
-          diagnosticsLogger: const NoopDiagnosticsLogger(),
-          analyticsClient: analytics,
-          crashReporter: FakeTelemetryCrashReporter(),
-        );
+    test('TelemetryService allowlists all 11 agent labels', () async {
+      final analytics = FakeTelemetryAnalyticsClient();
+      final service = TelemetryService(
+        status: TelemetryServiceStatus.ready,
+        collectionEnabled: true,
+        diagnosticsLogger: const NoopDiagnosticsLogger(),
+        analyticsClient: analytics,
+        crashReporter: FakeTelemetryCrashReporter(),
+      );
 
-        for (final descriptor in agentCatalog) {
-          await service.logAgentSessionsDetected(
-            tool: descriptor.identity.label,
-            sessionCount: 1,
-            failed: false,
-          );
-        }
-        await service.logAcpSessionOpened(
-          providerCategory: kAgentAnyTelemetryCategory,
-          isReconnect: false,
+      for (final descriptor in agentCatalog) {
+        await service.logAgentSessionsDetected(
+          tool: descriptor.identity.label,
+          sessionCount: 1,
+          failed: false,
         );
+      }
 
-        final toolEvents = analytics.events
-            .where((event) => event.name == 'agent_sessions_detected')
-            .map((event) => event.parameters['tool'])
-            .toList();
-        expect(toolEvents, hasLength(agentCatalog.length));
-        expect(toolEvents, isNot(contains('unknown')));
-        expect(
-          analytics.events.last.parameters['provider_category'],
-          'any_agent',
-        );
-      },
-    );
+      final toolEvents = analytics.events
+          .where((event) => event.name == 'agent_sessions_detected')
+          .map((event) => event.parameters['tool'])
+          .toList();
+      expect(toolEvents, hasLength(agentCatalog.length));
+      expect(toolEvents, isNot(contains('unknown')));
+    });
   });
 }

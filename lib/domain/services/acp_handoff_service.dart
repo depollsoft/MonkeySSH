@@ -60,7 +60,12 @@ class AcpHandoffService implements AcpHandoffHost {
   final DateTime Function() _clock;
   final DiagnosticsLogger _diagnostics;
   final _cache = <(int, bool), _CachedAgents>{};
+  final _changes = StreamController<int?>.broadcast();
   var _disposed = false;
+
+  /// Emits the host ID (or `null` for all hosts) whenever handoff settings or
+  /// agent visibility change so mounted chats refresh their switcher list.
+  Stream<int?> get changes => _changes.stream;
 
   @override
   FutureOr<bool> offersHandoffForHost(int hostId) =>
@@ -71,12 +76,14 @@ class AcpHandoffService implements AcpHandoffHost {
   void settingChanged({int? hostId}) {
     if (_disposed) return;
     _manager.refreshHandoffConfig(hostId: hostId);
+    if (!_changes.isClosed) _changes.add(hostId);
   }
 
   /// Stops offering handoff to new chats.
   void dispose() {
     _disposed = true;
     _cache.clear();
+    unawaited(_changes.close());
     if (identical(_manager.handoffHost, this)) _manager.handoffHost = null;
   }
 

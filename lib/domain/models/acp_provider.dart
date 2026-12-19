@@ -19,25 +19,8 @@ const acpBuiltinProviderIdPrefix = kAgentBuiltinAcpProviderIdPrefix;
 const _listEquality = ListEquality<String>();
 const _mapEquality = MapEquality<String, String>();
 
-/// Provider of an "any agent" chat: one native chat answered by whichever
-/// installed agent's model is selected, turn by turn.
-///
-/// It is not in [acpBuiltinProviders] because nothing is installed for it:
-/// MonkeyMux itself is the provider process, and starts the real agents.
-const kAcpAnyAgentProviderId = kAgentAnyProviderId;
-
-/// Name of an any-agent chat.
-const kAcpAnyAgentLabel = 'Any agent';
-
-/// The command MonkeyMux is sent for an any-agent chat. MonkeyMux runs its
-/// own executable whatever this says; it only names the kind of chat.
-final acpAnyAgentLaunchCommand = AcpLaunchCommand(
-  executable: 'monkeymux',
-  arguments: const ['acp-any'],
-);
-
 /// Returns the built-in ACP provider matching [providerId], or `null` for
-/// `any-agent`, custom providers, and unrecognized IDs.
+/// custom providers and unrecognized IDs.
 AcpBuiltinProvider? acpBuiltinProviderForId(String providerId) =>
     acpBuiltinProviders.firstWhereOrNull(
       (provider) => provider.id == providerId,
@@ -46,19 +29,16 @@ AcpBuiltinProvider? acpBuiltinProviderForId(String providerId) =>
 /// Whether [providerId] is a provider the app defines, so its command needs
 /// no approval by the user.
 bool isAcpAppDefinedProviderId(String providerId) =>
-    providerId == kAcpAnyAgentProviderId ||
     acpBuiltinProviderForId(providerId) != null;
 
 /// Whether [providerId] refers to a user-defined custom provider rather than
-/// an app-defined built-in or `any-agent` provider.
+/// an app-defined built-in provider.
 bool isAcpCustomProviderId(String providerId) =>
     !isAcpAppDefinedProviderId(providerId);
 
 /// The name of a provider the app defines, or `null` for any other id.
 String? acpAppDefinedProviderLabel(String providerId) =>
-    providerId == kAcpAnyAgentProviderId
-    ? kAcpAnyAgentLabel
-    : acpBuiltinProviderForId(providerId)?.label;
+    acpBuiltinProviderForId(providerId)?.label;
 
 /// Resolves the terminal-agent identity sharing a built-in ACP provider.
 AgentLaunchTool? agentLaunchToolForBuiltinAcpProviderId(String providerId) =>

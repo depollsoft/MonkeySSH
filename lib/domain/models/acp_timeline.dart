@@ -943,8 +943,8 @@ final class AcpChildRuntime {
   /// Explicitly reported model name or identifier (for example `GPT-5.4`).
   final String? model;
 
-  /// Stamped parent-backend default model (for example in an any-agent chat),
-  /// used only when neither the child nor its launching tool reports a model.
+  /// Stamped parent-backend default model, used only when neither the child nor
+  /// its launching tool reports a model.
   final String? defaultModel;
 
   /// Announcing parent child session ID when this child is nested inside
@@ -2119,7 +2119,7 @@ class AcpTimelineBuilder {
     _ambiguousEchoes.clear();
     _rememberPromptEcho(messageId, content);
     _pendingLocalUserMessageId = messageId;
-    return markLocalUserPromptSent(messageId);
+    return markLocalUserPromptSent(messageId, content: content);
   }
 
   /// Ends the root conversation's open message at a prompt's response.
@@ -2692,24 +2692,44 @@ class AcpTimelineBuilder {
   }
 
   /// Places a waiting prompt after the output received before its delivery.
-  AcpTimeline markLocalUserPromptSent(String messageId) {
-    if (_promoteQueuedPromptIfPresent(messageId)) {
+  ///
+  /// When [content] is provided, the promoted timeline entry records that
+  /// dispatched payload (for example, a prompt prepended with handoff context)
+  /// instead of the raw queued blocks.
+  AcpTimeline markLocalUserPromptSent(
+    String messageId, {
+    List<AcpContentBlock>? content,
+  }) {
+    if (_promoteQueuedPromptIfPresent(messageId, content: content)) {
       _enforceLimits();
     }
     return snapshot();
   }
 
-  bool _promoteQueuedPromptIfPresent(String messageId) {
+  bool _promoteQueuedPromptIfPresent(
+    String messageId, {
+    List<AcpContentBlock>? content,
+  }) {
     final queued = _queuedPrompts.remove(messageId);
     if (queued == null) return false;
-    final sent = AcpMessageEntry(
-      role: queued.role,
-      order: _nextOrder++,
-      messageId: messageId,
-      droppedSize: queued.droppedSize,
-      startedAt: queued.startedAt,
-      content: queued.content,
-    );
+    final sent = content == null
+        ? AcpMessageEntry(
+            role: queued.role,
+            order: _nextOrder++,
+            messageId: messageId,
+            droppedSize: queued.droppedSize,
+            startedAt: queued.startedAt,
+            content: queued.content,
+          )
+        : _boundedMessageEntry(
+            AcpMessageEntry(
+              role: queued.role,
+              order: _nextOrder++,
+              messageId: messageId,
+              startedAt: queued.startedAt,
+              content: content,
+            ),
+          );
     _entries.add(sent);
     _totalBytes += approximateTimelineEntryBytes(sent);
     _openMessages.remove(null);

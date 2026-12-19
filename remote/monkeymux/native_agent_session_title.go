@@ -42,7 +42,6 @@ type nativeAgentTitleState struct {
 	bridgeID     string
 	tool         string
 	sessionID    string
-	anySessionID string
 	rawSessionID string
 	cwd          string
 	sessionTitle string
@@ -52,7 +51,7 @@ type nativeAgentTitleState struct {
 
 // readAgentSessionTitle returns the label of a window's agent session.
 // Native ACP windows consult their bridge first, then fall back to the agent's
-// registered session title reader (or the builtin:any-agent router store).
+// registered session title reader.
 // Terminal windows consult the store only for agents that opt in via
 // titles.titleInTerminalWindows (Pi and Antigravity).
 func (w *muxWindow) readAgentSessionTitle(tool, sessionID, sessionPath, bridgeID string, now time.Time) string {
@@ -75,8 +74,6 @@ func (w *muxWindow) readAgentSessionTitleAndNativeSessionID(
 		// when the window is created and never changes.
 		if providerTool := nativeAgentToolForProvider(w.nativeAcpProviderID); providerTool != "" {
 			tool = providerTool
-		} else if w.nativeAcpProviderID == anyAgentProviderID {
-			tool = anyAgentProviderID
 		}
 		return w.nativeAgentTitle.titleAndSessionID(tool, bridgeID, knownNativeSessionID, now)
 	}
@@ -105,8 +102,7 @@ func (lookup *nativeAgentSessionTitle) terminalTitle(tool, sessionID, sessionPat
 // or "" when neither the bridge nor the agent's session store has a title yet.
 // Any ACP bridge (built-in or custom) can report the title it saw in
 // session_info_update or session/set_title; built-in agents whose ACP adapter
-// hosts the CLI's own session id (and builtin:any-agent, whose router persists
-// session metadata in its own store) also fall back to reading that store.
+// hosts the CLI's own session id also fall back to reading that store.
 func (lookup *nativeAgentSessionTitle) title(tool, bridgeID string, now time.Time) string {
 	title, _ := lookup.titleAndSessionID(tool, bridgeID, "", now)
 	return title
@@ -127,7 +123,7 @@ func (lookup *nativeAgentSessionTitle) titleAndSessionID(tool, bridgeID, knownSe
 	staleSession := knownSessionID != "" && state.rawSessionID != knownSessionID
 	if state.checkedAt.IsZero() ||
 		staleSession ||
-		(state.rawSessionID == "" && state.sessionID == "" && state.anySessionID == "" && state.sessionTitle == "") ||
+		(state.rawSessionID == "" && state.sessionID == "" && state.sessionTitle == "") ||
 		now.Sub(state.checkedAt) >= nativeAgentSessionLookupInterval {
 		// A bridge can load another session, rename the current one, and an
 		// agent may write a new session's file only after its first prompt,
@@ -138,11 +134,6 @@ func (lookup *nativeAgentSessionTitle) titleAndSessionID(tool, bridgeID, knownSe
 			state.cwd = info.Cwd
 			rawSessionID := strings.TrimSpace(info.SessionID)
 			state.rawSessionID = rawSessionID
-			if tool == anyAgentProviderID {
-				state.anySessionID = rawSessionID
-			} else {
-				state.anySessionID = ""
-			}
 			sessionID := rawSessionID
 			if !safePiSessionIDPattern.MatchString(sessionID) {
 				sessionID = ""
@@ -164,9 +155,6 @@ func (lookup *nativeAgentSessionTitle) titleAndSessionID(tool, bridgeID, knownSe
 	if state.sessionTitle != "" {
 		return state.sessionTitle, state.rawSessionID
 	}
-	if tool == anyAgentProviderID && state.anySessionID != "" {
-		return anyAgentSessionTitle(state.anySessionID), state.rawSessionID
-	}
 	if titles == nil || titles.newReader == nil || state.sessionID == "" {
 		return "", state.rawSessionID
 	}
@@ -178,21 +166,6 @@ func (lookup *nativeAgentSessionTitle) titleAndSessionID(tool, bridgeID, knownSe
 		home = ""
 	}
 	return state.reader.readTitle(home, state.sessionID, "", state.cwd, now), state.rawSessionID
-}
-
-// anyAgentSessionTitle reads the persisted title of a builtin:any-agent chat
-// from the router's state store when the bridge has not seen a live
-// session_info_update yet.
-func anyAgentSessionTitle(sessionID string) string {
-	dir, err := defaultAnyStoreDir()
-	if err != nil {
-		return ""
-	}
-	meta, ok := (&anyStore{dir: dir}).loadMeta(sessionID)
-	if !ok {
-		return ""
-	}
-	return summarizePiSessionTitle(meta.Title)
 }
 
 // jsonlTail reads an append-only JSON Lines file incrementally: each call

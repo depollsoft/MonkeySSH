@@ -1,7 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_background_work.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
-import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/agent_catalog.dart';
@@ -168,10 +167,6 @@ void main() {
         agentAcpRuntimeDefinitionForProviderId(AcpBuiltinProviderIds.openCode)
             ?.id,
         'cli:opencode',
-      );
-      expect(
-        agentAcpRuntimeDefinitionForProviderId(kAcpAnyAgentProviderId),
-        isNull,
       );
       expect(agentAcpRuntimeDefinitionForProviderId('custom:my-agent'), isNull);
       expect(

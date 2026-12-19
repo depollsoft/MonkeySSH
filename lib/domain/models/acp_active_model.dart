@@ -1,6 +1,5 @@
 import 'package:flutter/foundation.dart';
 
-import 'acp_handoff.dart';
 import 'acp_protocol.dart';
 import 'agent_catalog.dart';
 
@@ -20,8 +19,7 @@ final class AcpActiveModel {
     this.routedModel,
   });
 
-  /// Canonical model identifier from `configOptions` or legacy `modelState`
-  /// (for Any-agent sessions this is `<agent>/<model>`).
+  /// Canonical model identifier from `configOptions` or legacy `modelState`.
   final String id;
 
   /// Human-readable label shown in the usage indicator and model-change log.
@@ -63,27 +61,6 @@ String? normalizeAcpProviderModelLabel(
   return resolved;
 }
 
-String? _nonBlank(String? value) {
-  final trimmed = value?.trim();
-  return trimmed == null || trimmed.isEmpty ? null : trimmed;
-}
-
-String? _joinAgentAndModel(String? agentLabel, String? modelLabel) {
-  final agent = _nonBlank(agentLabel);
-  final model = _nonBlank(modelLabel);
-  final parts = <String>[?agent, ?model];
-  return parts.isEmpty ? null : parts.join(' · ');
-}
-
-AgentDescriptor? _agentDescriptorForToken(String? value) {
-  final trimmed = _nonBlank(value);
-  if (trimmed == null) return null;
-  return agentDescriptorForAcpProviderId(trimmed) ??
-      agentDescriptorForHandoffId(trimmed) ??
-      agentDescriptorForLabel(trimmed) ??
-      agentDescriptorForMetadata(trimmed);
-}
-
 /// Resolves the model represented by [configOptions] and legacy [modelState]
 /// for a session owned by [providerId].
 ///
@@ -98,57 +75,6 @@ AcpActiveModel? resolveAcpSessionModel({
   String? overrideModelId,
   Map<String, String> overrideOptionValues = const <String, String>{},
 }) {
-  if (providerId == kAgentAnyProviderId) {
-    for (final option in configOptions) {
-      if (option is! AcpSelectConfigOption ||
-          option.id != kAcpAnyAgentModelOptionId) {
-        continue;
-      }
-      final current =
-          (overrideModelId ??
-                  overrideOptionValues[option.id] ??
-                  option.currentValue)
-              .trim();
-      if (current.isEmpty) return null;
-      final slash = current.indexOf('/');
-      final agentPrefix = slash > 0 ? current.substring(0, slash) : '';
-      final rawModelPart = slash >= 0 ? current.substring(slash + 1) : '';
-      String? activeAgentLabel;
-      String? activeProviderId;
-      String? activeModelLabel;
-      for (final group in option.groups) {
-        for (final item in group.options) {
-          if (item.value.trim() == current) {
-            activeAgentLabel = _nonBlank(group.name);
-            activeModelLabel = _nonBlank(item.name);
-          }
-        }
-      }
-      for (final item in option.options) {
-        if (item.value.trim() == current) {
-          activeModelLabel ??= _nonBlank(item.name);
-        }
-      }
-      if (agentPrefix.isNotEmpty) {
-        final descriptor = _agentDescriptorForToken(agentPrefix);
-        activeProviderId = descriptor?.identity.acpProviderId ?? agentPrefix;
-        activeAgentLabel ??= descriptor?.identity.label;
-      }
-      if (activeModelLabel == null && rawModelPart.isNotEmpty) {
-        activeModelLabel = rawModelPart;
-      }
-      activeModelLabel = normalizeAcpProviderModelLabel(
-        activeProviderId,
-        rawModelPart,
-        activeModelLabel,
-      );
-      final label = _joinAgentAndModel(activeAgentLabel, activeModelLabel);
-      if (label == null) return null;
-      return AcpActiveModel(id: current, label: label);
-    }
-    return null;
-  }
-
   final byId = <String, String>{};
   final byLowerId = <String, String>{};
   void recordModel(String id, String name) {

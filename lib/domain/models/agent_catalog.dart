@@ -45,17 +45,11 @@ abstract final class AcpBuiltinProviderIds {
   static const openClaw = '${kAgentBuiltinAcpProviderIdPrefix}openclaw-acp';
 }
 
-/// Provider ID for MonkeyMux's "any agent" native chat.
-const kAgentAnyProviderId = '${kAgentBuiltinAcpProviderIdPrefix}any-agent';
-
-/// Telemetry category for an "any agent" native chat.
-const kAgentAnyTelemetryCategory = 'any_agent';
-
 /// Minimum adapter versions required before steering with host-owned idle
 /// fallback is safe to advertise.
 ///
 /// Mirrors `steeringMinVersions` in `docs/agent-contract.json` and
-/// `remote/monkeymux/acp_any_agent.go`.
+/// `remote/monkeymux/agent_registry.go`.
 const kAgentAcpSteeringMinVersions = <String, String>{
   '@agentclientprotocol/codex-acp': '2.4.0',
   '@agentclientprotocol/claude-agent-acp': '0.64.0',
@@ -1250,7 +1244,7 @@ AgentDescriptor? agentDescriptorForHandoffId(String? handoffId) {
 
 /// Resolves an [AgentDescriptor] from a built-in ACP provider ID.
 ///
-/// Returns `null` for `builtin:any-agent` and custom provider IDs.
+/// Returns `null` for custom and unrecognized provider IDs.
 AgentDescriptor? agentDescriptorForAcpProviderId(String? providerId) {
   final normalized = providerId?.trim();
   if (normalized == null || normalized.isEmpty) return null;

@@ -451,11 +451,8 @@ type acpBridge struct {
 	hostChildReplays map[string]string
 	// handoffLauncher starts the agents this bridge's agent hands tasks
 	// to; handoffParent is the bridge whose agent started this one.
-	// handoffCachedModels optionally looks up cached models for an agent id
-	// (wired to the any-agent disk cache on real servers).
-	handoffLauncher     handoffLauncher
-	handoffCachedModels func(agentID string) []handoffModelOption
-	handoffParent       string
+	handoffLauncher handoffLauncher
+	handoffParent   string
 	// resumeSessionID is the session this bridge was started to load, until
 	// a session is set up on it; see acp_session_claim.go.
 	resumeSessionID string
@@ -1440,13 +1437,6 @@ func newAcpBridge(
 		return nil, err
 	}
 	cmd := newAcpProviderCommand(command)
-	if providerID == anyAgentProviderID {
-		// An any-agent chat's provider is MonkeyMux itself, which starts the
-		// real agents; the client's command only names the kind of chat.
-		if cmd, err = anyAgentProviderCommand(); err != nil {
-			return nil, err
-		}
-	}
 	cmd.Dir = expandedCwd
 	cmdEnv := withForwardedAgentSocket(withoutEnvironmentKeys(os.Environ(), retiredSessionEnvVar))
 	cmdEnv, customInstructionsViaEnv := withAcpBridgeCustomInstructionsEnv(providerID, expandedCwd, cmdEnv)

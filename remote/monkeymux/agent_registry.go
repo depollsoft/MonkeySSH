@@ -8,12 +8,8 @@ import (
 	"time"
 )
 
-// anyAgentProviderID is the built-in ACP multi-agent router provider id.
-// Keep aligned with docs/agent-contract.json.
-const anyAgentProviderID = "builtin:any-agent"
-
 // acpSteeringMinVersions lists the minimum backend ACP adapter versions that
-// support mid-turn prompt steering for builtin:any-agent.
+// support mid-turn prompt steering with host-owned idle fallback.
 // Keep aligned with docs/agent-contract.json.
 var acpSteeringMinVersions = map[string]string{
 	"@agentclientprotocol/codex-acp":        "2.4.0",

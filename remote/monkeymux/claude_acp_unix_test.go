@@ -6,8 +6,42 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
+	"sync"
 	"testing"
 )
+
+type claudeTestProviderProcess struct {
+	claudeLaunch claudeAcpLaunch
+	stdout       io.Reader
+	stop         func()
+}
+
+func launchClaudeTestProvider(providerID, command, cwd string) (*claudeTestProviderProcess, error) {
+	cmd := newAcpProviderCommand(command)
+	cmd.Dir = cwd
+	cmd.Env = slices.Clone(os.Environ())
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	claudeLaunch := prepareClaudeAcpLaunch(cmd, providerID)
+	if err := cmd.Start(); err != nil {
+		claudeLaunch.close()
+		return nil, err
+	}
+	var once sync.Once
+	return &claudeTestProviderProcess{
+		claudeLaunch: claudeLaunch,
+		stdout:       stdout,
+		stop: func() {
+			once.Do(func() {
+				_ = cmd.Wait()
+				claudeLaunch.close()
+			})
+		},
+	}, nil
+}
 
 func TestNativeClaudeUsesCompatibleHostCLI(t *testing.T) {
 	t.Setenv("MONKEYMUX_TEST_CLI", "1")
@@ -55,7 +89,7 @@ func TestNativeClaudeUsesCompatibleHostCLI(t *testing.T) {
 			if tc.override != "unset" {
 				t.Setenv(key, tc.override)
 			}
-			process, err := launchAnyBackend(handoffAgent{ProviderID: tc.provider, Command: claudePosixPreamble + `printf %s "${CLAUDE_CODE_EXECUTABLE-unset}"`}, bin)
+			process, err := launchClaudeTestProvider(tc.provider, claudePosixPreamble+`printf %s "${CLAUDE_CODE_EXECUTABLE-unset}"`, bin)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -101,7 +135,7 @@ func TestClaudeChromeLaunchEnvironment(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			process, err := launchAnyBackend(handoffAgent{ProviderID: spec.providerID, Command: command}, home)
+			process, err := launchClaudeTestProvider(spec.providerID, command, home)
 			if err != nil {
 				t.Fatal(err)
 			}

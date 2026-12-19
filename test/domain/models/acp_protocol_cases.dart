@@ -75,7 +75,6 @@ void registerAcpProtocolTests() {
         ),
         isTrue,
       );
-      expect(supports('monkeymux-any-agent', '0.1.0'), isTrue);
       expect(supports('custom', '1.0.0'), isTrue);
       expect(supports(null, null), isTrue);
       expect(supports('OpenCode', '2.4.4', steering: true), isTrue);
