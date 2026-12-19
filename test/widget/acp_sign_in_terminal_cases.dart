@@ -958,5 +958,80 @@ void registerWidgetAcpSignInTerminalTests() {
       expect(session.processes.single.closed, isTrue);
       expect(session.result(), isTrue);
     });
+
+    testWidgets(
+      'paints the terminal background all the way behind the keyboard',
+      (tester) async {
+        tester.view
+          ..physicalSize = const Size(390, 844)
+          ..devicePixelRatio = 1.0
+          ..viewInsets = const FakeViewPadding(bottom: 300);
+        addTearDown(() {
+          tester.view
+            ..resetPhysicalSize()
+            ..resetDevicePixelRatio()
+            ..resetViewInsets();
+        });
+
+        final process = _FakeSignInProcess();
+        const scaffoldBg = Color(0xFFF8F9FC);
+        const surfaceHigh = Color(0xFFEEF0F6);
+        final lightTheme = ThemeData(
+          platform: TargetPlatform.iOS,
+          scaffoldBackgroundColor: scaffoldBg,
+          colorScheme: const ColorScheme.light(
+            surfaceContainerHigh: surfaceHigh,
+          ),
+        );
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: lightTheme,
+            home: AcpSignInTerminalScreen(
+              launch: _launch,
+              terminalTheme: TerminalThemes.dracula,
+              start: ({required columns, required rows}) async => process,
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+
+        final scaffoldFinder = find.byType(Scaffold);
+        final scaffold = tester.widget<Scaffold>(scaffoldFinder);
+        expect(scaffold.backgroundColor, TerminalThemes.dracula.background);
+        expect(tester.getRect(scaffoldFinder).bottom, 844);
+
+        final scaffoldMaterial = tester.widget<Material>(
+          find
+              .descendant(of: scaffoldFinder, matching: find.byType(Material))
+              .first,
+        );
+        expect(scaffoldMaterial.color, TerminalThemes.dracula.background);
+        expect(
+          tester
+              .getRect(
+                find
+                    .descendant(
+                      of: scaffoldFinder,
+                      matching: find.byType(Material),
+                    )
+                    .first,
+              )
+              .bottom,
+          844,
+        );
+
+        // The description keeps its scaffold surface for readable contrast.
+        final descriptionBox = tester.widget<ColoredBox>(
+          find
+              .ancestor(
+                of: find.text('Follow the prompts to finish signing in.'),
+                matching: find.byType(ColoredBox),
+              )
+              .first,
+        );
+        expect(descriptionBox.color, scaffoldBg);
+      },
+    );
   });
 }
