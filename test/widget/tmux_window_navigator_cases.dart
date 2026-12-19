@@ -904,9 +904,10 @@ void registerTmuxWindowNavigatorTests() {
               local ? findsNothing : findsOneWidget,
             );
             expect(
-              find.byIcon(Icons.check_rounded),
-              local ? findsOneWidget : findsNothing,
+              tester.widget<ListTile>(find.byType(ListTile)).selected,
+              local,
             );
+            expect(find.byIcon(Icons.check_rounded), findsNothing);
             expect(find.text('running'), findsNothing);
             final close = findTooltip('Close window “Review results”');
             expect(
@@ -1010,9 +1011,6 @@ void registerTmuxWindowNavigatorTests() {
                   .style!
                   .color!;
               final title = textColor(presentation.title);
-              final mark = tester.widget<Icon>(
-                find.byIcon(Icons.check_rounded),
-              );
               check(title, 'title');
               final status = tester.widget<MuxWindowStatusBadge>(
                 find.byType(MuxWindowStatusBadge),
@@ -1028,12 +1026,10 @@ void registerTmuxWindowNavigatorTests() {
                 on: statusFill,
               );
               check(textColor(presentation.subtitle!), 'detail');
-              check(mark.color!, 'check');
               check(
                 tester.widget<Icon>(find.byIcon(Icons.close)).color!,
                 'close',
               );
-              expect(mark.color, title);
               // A muted body style can pass AA yet dim the selected title.
               final surfaceInk = Color.alphaBlend(scheme.onSurface, fill);
               check(
@@ -5757,7 +5753,7 @@ void registerTmuxWindowNavigatorTests() {
                 of: nativeRow,
                 matching: find.byIcon(Icons.check_rounded),
               ),
-              showsChat ? findsOneWidget : findsNothing,
+              findsNothing,
             );
             expect(
               find.descendant(

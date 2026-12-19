@@ -2954,7 +2954,6 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
         : widget.inBar
         ? scheme.surfaceContainerHighest
         : scheme.surface;
-    final checkColor = legibleColor(scheme.onSurface, background: fill);
     final secondaryColor = legibleColor(
       scheme.onSurfaceVariant,
       background: fill,
@@ -3000,19 +2999,6 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
     final identitySlot = Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        // Reserve the check's column in both modes so neither focus nor
-        // Arrange changes how much room the title has to wrap.
-        SizedBox(
-          width: 16,
-          child: p.isActive
-              ? Icon(
-                  Icons.check_rounded,
-                  key: ValueKey('$prefix-selected-$identity'),
-                  size: 16,
-                  color: checkColor,
-                )
-              : null,
-        ),
         MuxWindowNumber(
           key: orphan ? ValueKey('$prefix-number-slot-$identity') : null,
           index: p.index,
@@ -3142,7 +3128,10 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
         titleAlignment: ListTileTitleAlignment.center,
         selected: p.isActive,
         selectedTileColor: scheme.primaryContainer,
-        contentPadding: const EdgeInsetsDirectional.only(start: 2, end: 4),
+        contentPadding: EdgeInsetsDirectional.only(
+          start: widget.inBar ? 12 : 16,
+          end: 4,
+        ),
         horizontalTitleGap: 8,
         minLeadingWidth: 48,
         shape: orphan

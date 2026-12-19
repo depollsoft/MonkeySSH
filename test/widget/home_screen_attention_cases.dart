@@ -1933,7 +1933,7 @@ void registerWidgetHomeScreenAttentionTests() {
                 of: row,
                 matching: find.byIcon(Icons.check_rounded),
               ),
-              here ? findsOneWidget : findsNothing,
+              findsNothing,
             );
           }
         }
