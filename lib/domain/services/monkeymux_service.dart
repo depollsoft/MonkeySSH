@@ -611,6 +611,8 @@ class MonkeyMuxService
     @visibleForTesting Duration? lowPriorityControlResponseTimeout,
     @visibleForTesting
     Duration clientVisibilityRetryDelay = const Duration(seconds: 2),
+    @visibleForTesting
+    Duration attachProbeConfirmationValidity = const Duration(seconds: 10),
     bool Function() isAppBackgrounded = _appIsBackgrounded,
   }) : _installer = installer,
        _agentSessionMetadataPeriodicRefreshInterval =
@@ -618,10 +620,16 @@ class MonkeyMuxService
        _controlResponseTimeout = controlResponseTimeout,
        _lowPriorityControlResponseTimeout = lowPriorityControlResponseTimeout,
        _clientVisibilityRetryDelay = clientVisibilityRetryDelay,
+       _attachProbeConfirmationValidity = attachProbeConfirmationValidity,
        _isAppBackgrounded = isAppBackgrounded;
 
   final MonkeyMuxInstallerService _installer;
   final Duration _agentSessionMetadataPeriodicRefreshInterval;
+
+  /// How long a watcher's "no attach" answer stays trusted after a fresh
+  /// connection agreed with it. The helper can be replaced at any time after
+  /// that check, so the check has to be repeated while probes keep failing.
+  final Duration _attachProbeConfirmationValidity;
 
   /// Reports whether the app is backgrounded, which pauses periodic probes.
   final bool Function() _isAppBackgrounded;
@@ -2026,7 +2034,11 @@ class MonkeyMuxService
       'clientId': session.monkeyMuxClientId,
     };
     final response = await _runControlCommand(session, sessionName, request);
-    if (response.hasForegroundClient) return true;
+    if (response.hasForegroundClient) {
+      _states[_MonkeyMuxWatchKey(session.connectionId, sessionName)]
+          ?.clearAttachProbeConfirmation();
+      return true;
+    }
     return _confirmDetachedOnCurrentServer(session, sessionName, request);
   }
 
@@ -2037,8 +2049,12 @@ class MonkeyMuxService
   /// terminal attaches to its replacement. Recovery from the replacement is
   /// driven by the terminal screen, which the user can leave before it runs,
   /// so a watcher can be left on the outgoing helper, reporting no attach for
-  /// as long as the connection lives. One fresh connection per watcher
-  /// connection tells the two servers apart and moves the watcher over.
+  /// as long as the connection lives. A fresh connection tells the two servers
+  /// apart and moves the watcher over. An agreeing answer is trusted only
+  /// briefly, because the replacement can happen after it.
+  ///
+  /// A failed fresh connection throws: the watcher's answer is then unverified
+  /// and must not count as a detach.
   Future<bool> _confirmDetachedOnCurrentServer(
     SshSession session,
     String sessionName,
@@ -2051,32 +2067,34 @@ class MonkeyMuxService
     if (state == null ||
         watcher == null ||
         watcher.isDisposed ||
-        connection == null ||
-        identical(state.attachProbeConfirmedConnection, connection)) {
+        connection == null) {
+      return false;
+    }
+    final confirmedAt = state.attachProbeConfirmedAt;
+    if (identical(state.attachProbeConfirmedConnection, connection) &&
+        confirmedAt != null &&
+        DateTime.now().difference(confirmedAt) <
+            _attachProbeConfirmationValidity) {
       return false;
     }
     final watcherStatus = watcher.connectionStatus;
-    final _MonkeyMuxControlResponse fresh;
-    try {
-      final installation = await _installer.ensureInstalled(session);
-      final command = _buildMonkeyMuxControlCommand(installation, sessionName);
-      fresh = await session.runQueuedExec(
-        () => _runOneShotControlCommand(session, command, {
-          'id': _nextControlRequestId(),
-          ...request,
-        }),
-      );
-    } on Object {
-      // The watcher's answer stands; the next false probe checks again.
-      return false;
-    }
+    final installation = await _installer.ensureInstalled(session);
+    final command = _buildMonkeyMuxControlCommand(installation, sessionName);
+    final fresh = await session.runQueuedExec(
+      () => _runOneShotControlCommand(session, command, {
+        'id': _nextControlRequestId(),
+        ...request,
+      }),
+    );
     if (!identical(_states[key], state) ||
         !identical(state.observer, watcher) ||
         !identical(watcher.controlConnection, connection)) {
       return fresh.hasForegroundClient;
     }
     if (_isSameMonkeyMuxServer(watcherStatus, fresh)) {
-      state.attachProbeConfirmedConnection = connection;
+      state
+        ..attachProbeConfirmedConnection = connection
+        ..attachProbeConfirmedAt = DateTime.now();
       return fresh.hasForegroundClient;
     }
     DiagnosticsLogService.instance.warning(
@@ -3794,8 +3812,15 @@ class _MonkeyMuxSessionState {
   String? outgoingHelperVersion;
 
   /// The watcher connection whose "no attach" answer a fresh connection has
-  /// confirmed came from the server that owns the public socket.
+  /// confirmed came from the server that owns the public socket, and when.
   Object? attachProbeConfirmedConnection;
+  DateTime? attachProbeConfirmedAt;
+
+  void clearAttachProbeConfirmation() {
+    attachProbeConfirmedConnection = null;
+    attachProbeConfirmedAt = null;
+  }
+
   Future<List<TmuxWindow>>? windowListRequest;
   Future<void>? agentMetadataRequest;
   Set<int>? agentMetadataRequestPanePids;
@@ -3840,7 +3865,7 @@ class _MonkeyMuxSessionState {
     agentMetadataLastPanePids = null;
     agentMetadataUnchangedCount = 0;
     lastReportedLiveWindowIds = null;
-    attachProbeConfirmedConnection = null;
+    clearAttachProbeConfirmation();
     serverStatus = null;
     windowListRequest = null;
     agentMetadataRequest = null;
