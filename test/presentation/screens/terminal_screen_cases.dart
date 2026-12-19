@@ -30932,6 +30932,128 @@ void registerTerminalScreenTests({required int partIndex}) {
           expect(shellWrites.map(utf8.decode).join(), contains('ls'));
         },
       );
+
+      testWidgets(
+        'paints the terminal background behind the keyboard even when the app '
+        'surface differs and follows OSC 11 updates',
+        (tester) async {
+          tester.view
+            ..physicalSize = const Size(390, 844)
+            ..devicePixelRatio = 1.0
+            ..viewInsets = const FakeViewPadding(bottom: 300);
+          addTearDown(() {
+            tester.view
+              ..resetPhysicalSize()
+              ..resetDevicePixelRatio()
+              ..resetViewInsets();
+          });
+
+          const appScaffoldBg = Color(0xFFF8F9FC);
+          const osc11Bg = Color(0xFF1A2B3C);
+          final appTheme = ThemeData(
+            scaffoldBackgroundColor: appScaffoldBg,
+            colorScheme: const ColorScheme.light(),
+          );
+
+          await pumpScreen(tester, theme: appTheme);
+          await _settle(tester);
+
+          final container = ProviderScope.containerOf(
+            tester.element(find.byType(TerminalScreen)),
+          );
+          await container
+              .read(terminalThemeSettingsProvider.notifier)
+              .setLightTheme(monkey_themes.TerminalThemes.dracula.id);
+          await _settle(tester);
+
+          final scaffoldFinder = find.byType(Scaffold);
+          expect(
+            tester.widget<Scaffold>(scaffoldFinder).backgroundColor,
+            monkey_themes.TerminalThemes.dracula.background,
+          );
+          final scaffoldMaterialFinder = find
+              .descendant(of: scaffoldFinder, matching: find.byType(Material))
+              .first;
+          expect(
+            tester.widget<Material>(scaffoldMaterialFinder).color,
+            monkey_themes.TerminalThemes.dracula.background,
+          );
+          expect(tester.getRect(scaffoldMaterialFinder).bottom, 844);
+
+          // Remote OSC 11 updates the session's active terminal background.
+          session.terminal?.write('\x1b]11;#1a2b3c\x07');
+          await _settle(tester);
+
+          expect(
+            tester.widget<Scaffold>(scaffoldFinder).backgroundColor,
+            osc11Bg,
+          );
+          expect(
+            tester.widget<Material>(scaffoldMaterialFinder).color,
+            osc11Bg,
+          );
+          expect(tester.getRect(scaffoldMaterialFinder).bottom, 844);
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+      );
+
+      testWidgets(
+        'paints the chat scaffold background behind the keyboard for embedded '
+        'native agent chats',
+        (tester) async {
+          tester.view
+            ..physicalSize = const Size(390, 844)
+            ..devicePixelRatio = 1.0
+            ..viewInsets = const FakeViewPadding(bottom: 300);
+          addTearDown(() {
+            tester.view
+              ..resetPhysicalSize()
+              ..resetDevicePixelRatio()
+              ..resetViewInsets();
+          });
+
+          const appScaffoldBg = Color(0xFF0D0D12);
+          const appSurface = Color(0xFF16161D);
+          final appTheme = ThemeData(
+            brightness: Brightness.dark,
+            scaffoldBackgroundColor: appScaffoldBg,
+            colorScheme: const ColorScheme.dark(surface: appSurface),
+          );
+
+          final sessionKey = fakeAcpKey(hostId: host.id);
+          final acpManager = FakeAcpSessionManager(
+            sessions: [fakeAcpSession(key: sessionKey)],
+          );
+          addTearDown(acpManager.dispose);
+
+          await pumpScreen(
+            tester,
+            theme: appTheme,
+            themeMode: ThemeMode.dark,
+            acpSessionManager: acpManager,
+            initialNativeAcpSessionKey: sessionKey,
+          );
+          await _settle(tester);
+
+          final outerScaffoldFinder = find.byType(Scaffold).first;
+          expect(
+            tester.widget<Scaffold>(outerScaffoldFinder).backgroundColor,
+            appScaffoldBg,
+          );
+          final scaffoldMaterialFinder = find
+              .descendant(
+                of: outerScaffoldFinder,
+                matching: find.byType(Material),
+              )
+              .first;
+          expect(
+            tester.widget<Material>(scaffoldMaterialFinder).color,
+            appScaffoldBg,
+          );
+          expect(tester.getRect(scaffoldMaterialFinder).bottom, 844);
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+      );
     }
   });
 }

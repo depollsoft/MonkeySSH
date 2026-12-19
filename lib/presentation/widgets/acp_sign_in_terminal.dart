@@ -1569,6 +1569,7 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
     }
 
     return Scaffold(
+      backgroundColor: terminalTheme.background,
       appBar: VerticalBarAppBar(
         AppBar(
           leading: IconButton(
@@ -1614,33 +1615,39 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
       body: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          SafeArea(
-            top: false,
-            bottom: false,
-            child: _SignInStatusBanner(
-              phase: _phase,
-              exitStatus: _exitStatus,
-              touchInput: isMobile,
-              onRetry: () => unawaited(_run()),
+          ColoredBox(
+            color: scheme.surfaceContainerHigh,
+            child: SafeArea(
+              top: false,
+              bottom: false,
+              child: _SignInStatusBanner(
+                phase: _phase,
+                exitStatus: _exitStatus,
+                touchInput: isMobile,
+                onRetry: () => unawaited(_run()),
+              ),
             ),
           ),
           if (description != null && description.isNotEmpty)
-            SafeArea(
-              top: false,
-              bottom: false,
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(
-                  FluttyTheme.spacingMd,
-                  FluttyTheme.spacingSm,
-                  FluttyTheme.spacingMd,
-                  FluttyTheme.spacingSm,
-                ),
-                child: Text(
-                  description,
-                  maxLines: 4,
-                  overflow: TextOverflow.ellipsis,
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: scheme.onSurfaceVariant,
+            ColoredBox(
+              color: theme.scaffoldBackgroundColor,
+              child: SafeArea(
+                top: false,
+                bottom: false,
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(
+                    FluttyTheme.spacingMd,
+                    FluttyTheme.spacingSm,
+                    FluttyTheme.spacingMd,
+                    FluttyTheme.spacingSm,
+                  ),
+                  child: Text(
+                    description,
+                    maxLines: 4,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: scheme.onSurfaceVariant,
+                    ),
                   ),
                 ),
               ),
@@ -1652,13 +1659,16 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
             ),
           ),
           if (_link case final link?)
-            SafeArea(
-              top: false,
-              bottom: false,
-              child: _SignInLinkBar(
-                link: link,
-                onOpen: () => _openLink(link),
-                onCopy: () => _copyLink(link),
+            ColoredBox(
+              color: scheme.surfaceContainerHigh,
+              child: SafeArea(
+                top: false,
+                bottom: false,
+                child: _SignInLinkBar(
+                  link: link,
+                  onOpen: () => _openLink(link),
+                  onCopy: () => _copyLink(link),
+                ),
               ),
             ),
           if (isMobile && running)

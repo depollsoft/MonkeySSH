@@ -15680,7 +15680,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     );
     final scaffold = Scaffold(
       resizeToAvoidBottomInset: !isMobile || systemKeyboardVisible,
-      backgroundColor: theme.colorScheme.surface,
+      backgroundColor: resolveTerminalScaffoldBackgroundColor(
+        showsNativeAgent: showsNativeAgent,
+        terminalBackground: terminalTheme.background,
+        scaffoldBackground: theme.scaffoldBackgroundColor,
+      ),
       appBar: verticalBar != null
           ? null
           : AppBar(
