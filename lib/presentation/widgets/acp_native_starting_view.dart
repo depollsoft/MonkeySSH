@@ -33,57 +33,61 @@ class AcpNativeStartingView extends StatelessWidget {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
     final action = resuming ? 'resuming' : 'starting';
-    return Semantics(
-      key: const ValueKey<String>('native-agent-starting'),
-      container: true,
-      liveRegion: true,
-      label: '$action $providerLabel. $detail',
-      child: LayoutBuilder(
-        builder: (context, constraints) => SingleChildScrollView(
-          child: ConstrainedBox(
-            constraints: BoxConstraints(minHeight: constraints.maxHeight),
-            child: Center(
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 360),
-                child: Padding(
-                  padding: const EdgeInsets.all(FluttyTheme.spacingLg),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      AgentToolIcon(
-                        tool: tool,
-                        toolName: providerLabel,
-                        size: 34,
-                        color: colorScheme.onSurfaceVariant,
-                      ),
-                      const SizedBox(height: FluttyTheme.spacingMd),
-                      Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          const CursorBlock(size: 22),
-                          const SizedBox(width: FluttyTheme.spacingSm),
-                          Flexible(
-                            child: Text(
-                              '$action $providerLabel',
-                              textAlign: TextAlign.center,
-                              style: FluttyTheme.monoStyle.copyWith(
-                                color: colorScheme.onSurface,
-                                fontSize: 16,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: FluttyTheme.spacingSm),
-                      Text(
-                        detail,
-                        textAlign: TextAlign.center,
-                        style: theme.textTheme.bodyMedium?.copyWith(
+    return SafeArea(
+      top: false,
+      bottom: false,
+      child: Semantics(
+        key: const ValueKey<String>('native-agent-starting'),
+        container: true,
+        liveRegion: true,
+        label: '$action $providerLabel. $detail',
+        child: LayoutBuilder(
+          builder: (context, constraints) => SingleChildScrollView(
+            child: ConstrainedBox(
+              constraints: BoxConstraints(minHeight: constraints.maxHeight),
+              child: Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 360),
+                  child: Padding(
+                    padding: const EdgeInsets.all(FluttyTheme.spacingLg),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        AgentToolIcon(
+                          tool: tool,
+                          toolName: providerLabel,
+                          size: 34,
                           color: colorScheme.onSurfaceVariant,
                         ),
-                      ),
-                    ],
+                        const SizedBox(height: FluttyTheme.spacingMd),
+                        Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const CursorBlock(size: 22),
+                            const SizedBox(width: FluttyTheme.spacingSm),
+                            Flexible(
+                              child: Text(
+                                '$action $providerLabel',
+                                textAlign: TextAlign.center,
+                                style: FluttyTheme.monoStyle.copyWith(
+                                  color: colorScheme.onSurface,
+                                  fontSize: 16,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: FluttyTheme.spacingSm),
+                        Text(
+                          detail,
+                          textAlign: TextAlign.center,
+                          style: theme.textTheme.bodyMedium?.copyWith(
+                            color: colorScheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
               ),
