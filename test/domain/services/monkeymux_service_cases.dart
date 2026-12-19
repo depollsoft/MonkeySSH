@@ -1582,22 +1582,25 @@ exit 17
         final installer = _MockMonkeyMuxInstaller();
         final session = _buildSession(client, connectionId: 8992);
         final outputs = <StreamController<Uint8List>>[];
-        SSHSession connect({required String version, required bool attached}) {
+        SSHSession connect({required String serverId, required bool attached}) {
           final output = StreamController<Uint8List>();
           outputs.add(output);
           return _buildAttachStateControlSession(
             output,
-            version: version,
+            version: '0.1.14',
+            serverId: serverId,
             attached: attached,
           );
         }
 
         // The outgoing helper keeps answering its watcher; the public socket
-        // and every later connection belong to the replacement.
+        // and every later connection belong to the replacement. A reload
+        // replaces a helper with one of the same version, so only the server
+        // ID tells them apart.
         final controls = [
-          connect(version: '0.1.13', attached: false),
-          connect(version: '0.1.14', attached: true),
-          connect(version: '0.1.14', attached: true),
+          connect(serverId: 'outgoing', attached: false),
+          connect(serverId: 'replacement', attached: true),
+          connect(serverId: 'replacement', attached: true),
         ];
         for (final priority in [SshExecPriority.low, SshExecPriority.normal]) {
           when(() => installer.ensureInstalled(session, priority: priority))
@@ -1621,7 +1624,6 @@ exit 17
           }
         });
         await service.listWindows(session, 'work');
-        expect(await service.detectedVersion(session, 'work'), '0.1.13');
 
         expect(
           await service.hasForegroundClientOrThrow(session, 'work'),
@@ -1633,7 +1635,6 @@ exit 17
           isTrue,
         );
         expect(opens, 3);
-        expect(await service.detectedVersion(session, 'work'), '0.1.14');
       });
 
       test(
@@ -1659,6 +1660,7 @@ exit 17
                 return _buildAttachStateControlSession(
                   output,
                   version: '0.1.14',
+                  serverId: 'same',
                   attached: false,
                 );
               });
@@ -4926,11 +4928,17 @@ SSHSession _buildAttachStateControlSession(
   StreamController<Uint8List> stdoutController, {
   required String version,
   required bool attached,
+  String? serverId,
 }) {
   void send(Map<String, Object?> message) => stdoutController.add(
     Uint8List.fromList(utf8.encode('${jsonEncode(message)}\n')),
   );
-  send({'type': 'hello', 'status': 'ok', 'version': version});
+  send({
+    'type': 'hello',
+    'status': 'ok',
+    'version': version,
+    'serverId': ?serverId,
+  });
   final session = _buildSilentControlSession(stdoutController);
   when(() => session.write(any())).thenAnswer((invocation) {
     final data = invocation.positionalArguments.single as List<int>;
