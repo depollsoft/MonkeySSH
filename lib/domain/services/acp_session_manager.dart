@@ -4751,6 +4751,7 @@ class AcpSessionManager {
           retrySessionId != null && inheritedConfirmedHistory;
       final retryFallbackOnMissing =
           retrySessionId != null && fallbackToFreshSessionOnMissing;
+      final retryPendingHandoff = controller.state.pendingHandoffContext;
       _setupFailures
         ..remove(value)
         ..[value] = _FailedSetup(
@@ -4779,6 +4780,7 @@ class AcpSessionManager {
                         unarchiveFirst: pendingUnarchive,
                         fallbackToFreshSessionOnMissing: retryFallbackOnMissing,
                         hadConfirmedHistory: retryConfirmedHistory,
+                        pendingHandoffContext: retryPendingHandoff,
                         onSessionPublished: onSessionPublished,
                       )
                     : _launchProviderSession(
@@ -4793,6 +4795,7 @@ class AcpSessionManager {
                         unarchiveFirst: pendingUnarchive,
                         fallbackToFreshSessionOnMissing: retryFallbackOnMissing,
                         hadConfirmedHistory: retryConfirmedHistory,
+                        pendingHandoffContext: retryPendingHandoff,
                         onSessionPublished: onSessionPublished,
                       )
               : ({
@@ -8479,9 +8482,19 @@ class _SessionController {
     final turnModelChange = turn.modelChange ?? peerModelChange;
     final queued = turn.queued;
     if (result != null) {
+      final slashCommand = queued == null
+          ? null
+          : acpLeadingSlashCommand(queued.content);
+      final resetSucceeded =
+          slashCommand != null &&
+          kAcpHandoffFreshSlashCommands.contains(slashCommand) &&
+          result.stopReason != AcpStopReason.cancelled;
       if (running) {
         _stopDetachedTurnMonitor();
         final timeline = _endPromptTurn();
+        final resetAfterOrder = resetSucceeded
+            ? timeline.entries.lastOrNull?.order
+            : null;
         _update(
           (s) => s.copyWith(
             backgroundWork: _effectiveBackgroundWork(),
@@ -8490,15 +8503,34 @@ class _SessionController {
             lastStopReason: result!.stopReason,
             lastTurnUsage: result.usage,
             clearLastTurnUsage: result.usage == null,
+            handoffContextResetAfterOrder: resetAfterOrder,
+            plan: resetSucceeded ? const <AcpPlanEntry>[] : null,
             lastActivityAt: _clock(),
           ),
         );
       } else if (justEnded) {
+        final resetAfterOrder = resetSucceeded
+            ? _timelineBuilder.snapshot().entries.lastOrNull?.order
+            : null;
         _update(
           (s) => s.copyWith(
             lastStopReason: result!.stopReason,
             lastTurnUsage: result.usage,
             clearLastTurnUsage: result.usage == null,
+            handoffContextResetAfterOrder: resetAfterOrder,
+            plan: resetSucceeded ? const <AcpPlanEntry>[] : null,
+          ),
+        );
+      } else if (resetSucceeded) {
+        final resetAfterOrder = _timelineBuilder
+            .snapshot()
+            .entries
+            .lastOrNull
+            ?.order;
+        _update(
+          (s) => s.copyWith(
+            handoffContextResetAfterOrder: resetAfterOrder,
+            plan: const <AcpPlanEntry>[],
           ),
         );
       }
@@ -14098,7 +14130,9 @@ class _SessionController {
               _shareWaitingPrompts();
             },
             onResponseReceived: (result) {
-              if (trackingHandoffDelivery && _handoffDeliveryInFlight) {
+              if (trackingHandoffDelivery &&
+                  _handoffDeliveryInFlight &&
+                  !result.isAsyncAck) {
                 _handoffDeliveryInFlight = false;
                 _shareWaitingPrompts();
               }
