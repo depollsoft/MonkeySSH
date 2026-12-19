@@ -2021,11 +2021,97 @@ class MonkeyMuxService
     if (isAppReviewDemoSession(session)) {
       return true;
     }
-    final response = await _runControlCommand(session, sessionName, {
+    final request = <String, Object?>{
       'type': 'query_attach_state',
       'clientId': session.monkeyMuxClientId,
-    });
-    return response.hasForegroundClient;
+    };
+    final response = await _runControlCommand(session, sessionName, request);
+    if (response.hasForegroundClient) return true;
+    return _confirmDetachedOnCurrentServer(session, sessionName, request);
+  }
+
+  /// Checks a watcher's "no attach" answer against the public socket.
+  ///
+  /// A helper that was replaced while it hosts native agent sessions keeps
+  /// running and keeps answering the watcher that connected to it, but the
+  /// terminal attaches to its replacement. Recovery from the replacement is
+  /// driven by the terminal screen, which the user can leave before it runs,
+  /// so a watcher can be left on the outgoing helper, reporting no attach for
+  /// as long as the connection lives. One fresh connection per watcher
+  /// connection tells the two servers apart and moves the watcher over.
+  Future<bool> _confirmDetachedOnCurrentServer(
+    SshSession session,
+    String sessionName,
+    Map<String, Object?> request,
+  ) async {
+    final key = _MonkeyMuxWatchKey(session.connectionId, sessionName);
+    final state = _states[key];
+    final watcher = state?.observer;
+    final connection = watcher?.controlConnection;
+    if (state == null ||
+        watcher == null ||
+        watcher.isDisposed ||
+        connection == null ||
+        identical(state.attachProbeConfirmedConnection, connection)) {
+      return false;
+    }
+    final watcherStatus = watcher.connectionStatus;
+    final _MonkeyMuxControlResponse fresh;
+    try {
+      final installation = await _installer.ensureInstalled(session);
+      final command = _buildMonkeyMuxControlCommand(installation, sessionName);
+      fresh = await session.runQueuedExec(
+        () => _runOneShotControlCommand(session, command, {
+          'id': _nextControlRequestId(),
+          ...request,
+        }),
+      );
+    } on Object {
+      // The watcher's answer stands; the next false probe checks again.
+      return false;
+    }
+    if (!identical(_states[key], state) ||
+        !identical(state.observer, watcher) ||
+        !identical(watcher.controlConnection, connection)) {
+      return fresh.hasForegroundClient;
+    }
+    if (_isSameMonkeyMuxServer(watcherStatus, fresh)) {
+      state.attachProbeConfirmedConnection = connection;
+      return fresh.hasForegroundClient;
+    }
+    DiagnosticsLogService.instance.warning(
+      'monkeymux.watch',
+      'stale_server_watcher',
+      fields: {
+        'connectionId': session.connectionId,
+        'hasForegroundClient': fresh.hasForegroundClient,
+      },
+    );
+    await resetServerRuntime(session.connectionId, sessionName);
+    return fresh.hasForegroundClient;
+  }
+
+  /// Whether a watcher's hello and a fresh reply name the same server. Helpers
+  /// without server IDs are told apart by version; with neither, the two are
+  /// taken to be the same so the watcher is not recycled on a guess.
+  static bool _isSameMonkeyMuxServer(
+    MonkeyMuxServerStatus? watcher,
+    _MonkeyMuxControlResponse fresh,
+  ) {
+    String? clean(String? value) {
+      final trimmed = value?.trim();
+      return trimmed == null || trimmed.isEmpty ? null : trimmed;
+    }
+
+    final watcherId = clean(watcher?.serverId);
+    final freshId = clean(fresh.serverId);
+    if (watcherId != null && freshId != null) return watcherId == freshId;
+    final watcherVersion = clean(watcher?.version);
+    final freshVersion = clean(fresh.version);
+    if (watcherVersion != null && freshVersion != null) {
+      return watcherVersion == freshVersion;
+    }
+    return true;
   }
 
   @override
@@ -3706,6 +3792,10 @@ class _MonkeyMuxSessionState {
   // A reconnect away from an outgoing helper, and the version it left.
   Future<void>? outgoingHelperRecycle;
   String? outgoingHelperVersion;
+
+  /// The watcher connection whose "no attach" answer a fresh connection has
+  /// confirmed came from the server that owns the public socket.
+  Object? attachProbeConfirmedConnection;
   Future<List<TmuxWindow>>? windowListRequest;
   Future<void>? agentMetadataRequest;
   Set<int>? agentMetadataRequestPanePids;
@@ -3750,6 +3840,7 @@ class _MonkeyMuxSessionState {
     agentMetadataLastPanePids = null;
     agentMetadataUnchangedCount = 0;
     lastReportedLiveWindowIds = null;
+    attachProbeConfirmedConnection = null;
     serverStatus = null;
     windowListRequest = null;
     agentMetadataRequest = null;
@@ -4363,6 +4454,9 @@ class _MonkeyMuxWindowChangeObserver {
 
   /// The current control connection; a reconnection replaces it.
   Object? get controlConnection => _controlSession;
+
+  /// The hello of the current control connection, if it has arrived.
+  MonkeyMuxServerStatus? get connectionStatus => _connectionStatus;
 
   /// Whether this observer has been torn down and can no longer run commands.
   bool get isDisposed => _disposed;

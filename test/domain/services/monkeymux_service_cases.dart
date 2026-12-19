@@ -1577,6 +1577,114 @@ exit 17
         expect(opens, 2);
       });
 
+      test('attach probe moves a watcher off a replaced helper', () async {
+        final client = MockSshClient();
+        final installer = _MockMonkeyMuxInstaller();
+        final session = _buildSession(client, connectionId: 8992);
+        final outputs = <StreamController<Uint8List>>[];
+        SSHSession connect({required String version, required bool attached}) {
+          final output = StreamController<Uint8List>();
+          outputs.add(output);
+          return _buildAttachStateControlSession(
+            output,
+            version: version,
+            attached: attached,
+          );
+        }
+
+        // The outgoing helper keeps answering its watcher; the public socket
+        // and every later connection belong to the replacement.
+        final controls = [
+          connect(version: '0.1.13', attached: false),
+          connect(version: '0.1.14', attached: true),
+          connect(version: '0.1.14', attached: true),
+        ];
+        for (final priority in [SshExecPriority.low, SshExecPriority.normal]) {
+          when(() => installer.ensureInstalled(session, priority: priority))
+              .thenAnswer((_) async => _fakeInstallation);
+        }
+        var opens = 0;
+        when(() => client.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((_) async => controls[opens++]);
+        final service = MonkeyMuxService(
+          installer: installer,
+          agentSessionMetadataPeriodicRefreshInterval: Duration.zero,
+        );
+        final subscription = service
+            .watchWindowChanges(session, 'work')
+            .listen((_) {});
+        addTearDown(() async {
+          await subscription.cancel();
+          await service.clearCache(session.connectionId);
+          for (final output in outputs) {
+            await output.close();
+          }
+        });
+        await service.listWindows(session, 'work');
+        expect(await service.detectedVersion(session, 'work'), '0.1.13');
+
+        expect(
+          await service.hasForegroundClientOrThrow(session, 'work'),
+          isTrue,
+        );
+        expect(opens, 3);
+        expect(
+          await service.hasForegroundClientOrThrow(session, 'work'),
+          isTrue,
+        );
+        expect(opens, 3);
+        expect(await service.detectedVersion(session, 'work'), '0.1.14');
+      });
+
+      test('attach probe confirms a detached watcher only once', () async {
+        final client = MockSshClient();
+        final installer = _MockMonkeyMuxInstaller();
+        final session = _buildSession(client, connectionId: 8993);
+        final outputs = <StreamController<Uint8List>>[];
+        for (final priority in [SshExecPriority.low, SshExecPriority.normal]) {
+          when(() => installer.ensureInstalled(session, priority: priority))
+              .thenAnswer((_) async => _fakeInstallation);
+        }
+        var opens = 0;
+        when(() => client.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((_) async {
+              opens++;
+              final output = StreamController<Uint8List>();
+              outputs.add(output);
+              return _buildAttachStateControlSession(
+                output,
+                version: '0.1.14',
+                attached: false,
+              );
+            });
+        final service = MonkeyMuxService(
+          installer: installer,
+          agentSessionMetadataPeriodicRefreshInterval: Duration.zero,
+        );
+        final subscription = service
+            .watchWindowChanges(session, 'work')
+            .listen((_) {});
+        addTearDown(() async {
+          await subscription.cancel();
+          await service.clearCache(session.connectionId);
+          for (final output in outputs) {
+            await output.close();
+          }
+        });
+        await service.listWindows(session, 'work');
+
+        expect(
+          await service.hasForegroundClientOrThrow(session, 'work'),
+          isFalse,
+        );
+        expect(opens, 2);
+        expect(
+          await service.hasForegroundClientOrThrow(session, 'work'),
+          isFalse,
+        );
+        expect(opens, 2);
+      });
+
       test('recycles a watcher without closing existing consumers', () async {
         final client = MockSshClient();
         final installer = _MockMonkeyMuxInstaller();
@@ -4684,6 +4792,42 @@ SSHSession _buildSilentControlSession(
   when(() => session.stdin).thenAnswer((_) => stdinSink);
   when(session.close).thenAnswer((_) {});
   when(() => session.write(any())).thenAnswer((_) {});
+  return session;
+}
+
+/// A control connection that says hello as [version] and answers attach
+/// queries with [attached] and everything else with a window list.
+SSHSession _buildAttachStateControlSession(
+  StreamController<Uint8List> stdoutController, {
+  required String version,
+  required bool attached,
+}) {
+  void send(Map<String, Object?> message) => stdoutController.add(
+    Uint8List.fromList(utf8.encode('${jsonEncode(message)}\n')),
+  );
+  send({'type': 'hello', 'status': 'ok', 'version': version});
+  final session = _buildSilentControlSession(stdoutController);
+  when(() => session.write(any())).thenAnswer((invocation) {
+    final data = invocation.positionalArguments.single as List<int>;
+    final request = jsonDecode(utf8.decode(data)) as Map<String, Object?>;
+    scheduleMicrotask(
+      () => send(
+        request['type'] == 'query_attach_state'
+            ? {
+                'id': request['id'],
+                'type': 'attach_state',
+                'status': 'ok',
+                'hasForegroundClient': attached,
+              }
+            : {
+                'id': request['id'],
+                'type': 'window_list',
+                'status': 'ok',
+                'windows': [_fakeWindowJson],
+              },
+      ),
+    );
+  });
   return session;
 }
 
