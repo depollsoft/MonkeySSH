@@ -467,6 +467,7 @@ class KeyboardShortcutsSettingsTile extends StatelessWidget {
       key: const ValueKey('settings-keyboard-shortcuts'),
       leading: Icon(
         isCommand ? Icons.keyboard_command_key : Icons.keyboard_outlined,
+        size: 22,
       ),
       title: const Text('Keyboard shortcuts'),
       subtitle: Text(

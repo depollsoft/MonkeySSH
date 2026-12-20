@@ -69,7 +69,7 @@ class AcpCustomProvidersSettingsTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) => ListTile(
     key: const ValueKey('settings-acp-custom-providers'),
-    leading: const Icon(Icons.terminal),
+    leading: const Icon(Icons.terminal, size: 22),
     title: const Text('Custom agents'),
     subtitle: const Text('Any ACP agent, started by a command you approve'),
     trailing: const Icon(Icons.chevron_right),

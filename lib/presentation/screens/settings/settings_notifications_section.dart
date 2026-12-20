@@ -96,7 +96,7 @@ class NotificationsSettingsBody extends ConsumerWidget {
           error: (_, _) => SettingsGroupCard(
             children: [
               ListTile(
-                leading: const Icon(Icons.refresh),
+                leading: const Icon(Icons.refresh, size: 22),
                 title: const Text('Could not load host alerts'),
                 subtitle: const Text('Tap to try again'),
                 onTap: () => ref.invalidate(_notificationHostsProvider),

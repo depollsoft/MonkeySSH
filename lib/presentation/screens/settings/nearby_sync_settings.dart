@@ -49,7 +49,7 @@ class NearbySyncSettings extends ConsumerWidget {
           children: [
             if (!sync.enabled)
               ListTile(
-                leading: const Icon(Icons.devices_rounded),
+                leading: const Icon(Icons.devices_rounded, size: 22),
                 title: const Text('Nearby sync'),
                 subtitle: const Text(
                   'Pair your devices to sync over Wi-Fi while both apps are open.',
@@ -61,14 +61,14 @@ class NearbySyncSettings extends ConsumerWidget {
               )
             else ...[
               ListTile(
-                leading: const Icon(Icons.sync_rounded),
+                leading: const Icon(Icons.sync_rounded, size: 22),
                 title: const Text('Sync now'),
                 subtitle: Text(status),
                 onTap: !hasAccess || sync.checking ? null : sync.syncNow,
               ),
               if (conflict != null)
                 ListTile(
-                  leading: const Icon(Icons.difference_outlined),
+                  leading: const Icon(Icons.difference_outlined, size: 22),
                   title: const Text('Review conflicting edits'),
                   subtitle: const Text(
                     'Choose how to combine the changes on your devices.',
@@ -113,12 +113,12 @@ class NearbySyncSettings extends ConsumerWidget {
                         },
                 ),
               ListTile(
-                leading: const Icon(Icons.qr_code_rounded),
+                leading: const Icon(Icons.qr_code_rounded, size: 22),
                 title: const Text('Pair another device'),
                 onTap: () => unawaited(_pair(context, ref, sync)),
               ),
               ListTile(
-                leading: const Icon(Icons.link_off_rounded),
+                leading: const Icon(Icons.link_off_rounded, size: 22),
                 title: const Text('Leave sync group'),
                 onTap: () => unawaited(_leave(context, sync)),
               ),

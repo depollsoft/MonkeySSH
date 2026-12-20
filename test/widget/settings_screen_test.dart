@@ -927,6 +927,49 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
+    for (final viewport in [const Size(390, 844), const Size(951, 669)]) {
+      testWidgets(
+        'terminal settings align icons and labels at ${viewport.width}',
+        (tester) async {
+          final db = AppDatabase.forTesting(NativeDatabase.memory());
+          addTearDown(db.close);
+          await _pumpSettingsScreen(tester, db: db, viewport: viewport);
+          await _openCategory(tester, SettingsCategory.terminal);
+
+          double iconCenter(String title) {
+            final tile = find.widgetWithText(ListTile, title);
+            final icon = tester.widget<ListTile>(tile).leading!;
+            return tester
+                .getCenter(
+                  find.descendant(of: tile, matching: find.byWidget(icon)),
+                )
+                .dx;
+          }
+
+          for (final (first, second) in [
+            ('Clickable file paths', 'Path link underlines'),
+            ('Remote can update clipboard', 'Remote can read clipboard'),
+            ('Tap to show keyboard', 'Keyboard shortcuts'),
+          ]) {
+            await tester.scrollUntilVisible(
+              find.text(second),
+              200,
+              scrollable: find.byType(Scrollable).last,
+            );
+            await tester.pumpAndSettle();
+
+            expect(iconCenter(second), iconCenter(first), reason: second);
+            expect(
+              tester.getTopLeft(find.text(second)).dx,
+              tester.getTopLeft(find.text(first)).dx,
+              reason: second,
+            );
+          }
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+      );
+    }
+
     for (final platform in [TargetPlatform.iOS, TargetPlatform.android]) {
       testWidgets('explains platform-specific local clipboard reads', (
         tester,
