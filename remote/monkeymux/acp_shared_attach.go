@@ -177,10 +177,6 @@ func (c *acpBridgeClient) identity() string {
 	return "client:" + c.id
 }
 
-func acpBroadcastRequestMethod(method string) bool {
-	return method == acpPermissionRequestMethod || method == acpElicitationMethod
-}
-
 // acpRequestResource names the terminal or MCP connection a provider request
 // is about, which lives on the device that created it.
 func acpRequestResource(method string, params json.RawMessage) string {

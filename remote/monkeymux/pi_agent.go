@@ -234,10 +234,6 @@ type piRestoreSession struct {
 	identityExact bool
 }
 
-func piRestoreDiscovery(restore *serverRestore, processes map[int]processInfo, panePids map[int]struct{}, cache *restoreOverrideCache) {
-	applyPiRestoreSessions(restore, discoverPiSessionsWithCache(restore, processes, panePids, cache))
-}
-
 func applyPiRestoreSessions(restore *serverRestore, sessions map[int]piRestoreSession) {
 	for i := range restore.Windows {
 		if isNativeAcpRestoreWindow(restore.Windows[i]) || agentToolCandidateForRestore(restore.Windows[i]) != "pi" {

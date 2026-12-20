@@ -293,6 +293,60 @@ func assertClaimWaitsForProvider(t *testing.T, bridge *acpBridge, socket, sessio
 	}
 }
 
+func newTestServerWithNativeBridgeWindow(t *testing.T, name string, bridge *acpBridge, extraWindows ...*muxWindow) *muxServer {
+	t.Helper()
+	server := newMuxServer(name)
+	server.trackInProcessAcpBridge(bridge)
+	windows := make([]*muxWindow, 0, 1+len(extraWindows))
+	windows = append(windows, &muxWindow{
+		id:                  "@1",
+		index:               0,
+		nativeAcpBridgeID:   bridge.id,
+		nativeAcpProviderID: "test:agent",
+		lastActivity:        time.Now(),
+	})
+	windows = append(windows, extraWindows...)
+	server.windows = windows
+	server.activeID = "@1"
+	return server
+}
+
+func attachControlPipeWindowRemoved(t *testing.T, server *muxServer, windowID string) <-chan struct{} {
+	t.Helper()
+	serverConn, clientConn := net.Pipe()
+	t.Cleanup(func() {
+		_ = clientConn.Close()
+		_ = serverConn.Close()
+	})
+	go server.handleControl(serverConn, bufio.NewReader(serverConn))
+
+	removed := make(chan struct{})
+	go func() {
+		scanner := bufio.NewScanner(clientConn)
+		for scanner.Scan() {
+			var response controlResponse
+			if json.Unmarshal(scanner.Bytes(), &response) == nil &&
+				response.Type == "window_removed" &&
+				response.Window != nil &&
+				response.Window.ID == windowID {
+				close(removed)
+				return
+			}
+		}
+	}()
+
+	// Wait until handleControl registers the control client (initial hello +
+	// window_list are sent under s.mu before handleControl reads).
+	waitUntil(t, 2*time.Second, 10*time.Millisecond, func() bool {
+		server.mu.Lock()
+		defer server.mu.Unlock()
+		return len(server.controls) == 1
+	}, func() {
+		t.Fatal("control client did not register")
+	})
+	return removed
+}
+
 func TestCloseNativeWindowReturnsBeforeSlowProviderExits(t *testing.T) {
 	t.Setenv("XDG_RUNTIME_DIR", shortUnixSocketDir(t))
 	bridge, socket := startSlowClaimBridge(t, acpBridgeForChat("session-slow"))
@@ -329,18 +383,7 @@ func TestCloseNativeWindowReturnsBeforeSlowProviderExits(t *testing.T) {
 		}
 	}()
 
-	server := newMuxServer("fast-close")
-	server.trackInProcessAcpBridge(bridge)
-	server.windows = []*muxWindow{
-		{
-			id:                  "@1",
-			index:               0,
-			nativeAcpBridgeID:   bridge.id,
-			nativeAcpProviderID: "test:agent",
-			lastActivity:        time.Now(),
-		},
-	}
-	server.activeID = "@1"
+	server := newTestServerWithNativeBridgeWindow(t, "fast-close", bridge)
 
 	started := time.Now()
 	shouldShutdown, err := server.closeWindow("@1")
@@ -434,19 +477,8 @@ func TestStoppingBridgePreservesPrimarySessionAcrossLateSetupResponse(t *testing
 	bridge.sessionSetupRequests[acpRequestKey(json.RawMessage(`"late-setup-1"`))] = ""
 	bridge.mu.Unlock()
 
-	server := newMuxServer("late-setup-close")
+	server := newTestServerWithNativeBridgeWindow(t, "late-setup-close", bridge)
 	t.Cleanup(server.close)
-	server.trackInProcessAcpBridge(bridge)
-	server.windows = []*muxWindow{
-		{
-			id:                  "@1",
-			index:               0,
-			nativeAcpBridgeID:   bridge.id,
-			nativeAcpProviderID: "test:agent",
-			lastActivity:        time.Now(),
-		},
-	}
-	server.activeID = "@1"
 
 	if _, err := server.closeWindow("@1"); err != nil {
 		t.Fatalf("closeWindow = %v, want nil", err)
@@ -482,56 +514,14 @@ func TestMarkWindowClosedMarksBridgeStoppedBeforeBroadcastingRemoval(t *testing.
 	t.Setenv("XDG_RUNTIME_DIR", shortUnixSocketDir(t))
 	bridge, socket := startSlowClaimBridge(t, acpBridgeForChat("session-wait-exit"))
 
-	server := newMuxServer("wait-exit")
+	server := newTestServerWithNativeBridgeWindow(t, "wait-exit", bridge, &muxWindow{
+		id:           "@2",
+		index:        1,
+		lastActivity: time.Now(),
+	})
 	t.Cleanup(server.close)
-	server.trackInProcessAcpBridge(bridge)
-	server.windows = []*muxWindow{
-		{
-			id:                  "@1",
-			index:               0,
-			nativeAcpBridgeID:   bridge.id,
-			nativeAcpProviderID: "test:agent",
-			lastActivity:        time.Now(),
-		},
-		{
-			id:           "@2",
-			index:        1,
-			lastActivity: time.Now(),
-		},
-	}
-	server.activeID = "@1"
 
-	serverConn, clientConn := net.Pipe()
-	t.Cleanup(func() {
-		_ = clientConn.Close()
-		_ = serverConn.Close()
-	})
-	go server.handleControl(serverConn, bufio.NewReader(serverConn))
-
-	removed := make(chan struct{})
-	go func() {
-		scanner := bufio.NewScanner(clientConn)
-		for scanner.Scan() {
-			var response controlResponse
-			if json.Unmarshal(scanner.Bytes(), &response) == nil &&
-				response.Type == "window_removed" &&
-				response.Window != nil &&
-				response.Window.ID == "@1" {
-				close(removed)
-				return
-			}
-		}
-	}()
-
-	// Wait until handleControl registers the control client (initial hello +
-	// window_list are sent under s.mu before handleControl reads).
-	waitUntil(t, 2*time.Second, 10*time.Millisecond, func() bool {
-		server.mu.Lock()
-		defer server.mu.Unlock()
-		return len(server.controls) == 1
-	}, func() {
-		t.Fatal("control client did not register")
-	})
+	removed := attachControlPipeWindowRemoved(t, server, "@1")
 
 	markDone := make(chan struct{})
 	started := time.Now()
@@ -572,19 +562,8 @@ func TestStoppingBridgePreservesPendingSetupTargetBeforeResponse(t *testing.T) {
 	bridge.sessionSetupRequests[acpRequestKey(json.RawMessage(`"pending-load-1"`))] = "session-pending-target"
 	bridge.mu.Unlock()
 
-	server := newMuxServer("pending-setup-close")
+	server := newTestServerWithNativeBridgeWindow(t, "pending-setup-close", bridge)
 	t.Cleanup(server.close)
-	server.trackInProcessAcpBridge(bridge)
-	server.windows = []*muxWindow{
-		{
-			id:                  "@1",
-			index:               0,
-			nativeAcpBridgeID:   bridge.id,
-			nativeAcpProviderID: "test:agent",
-			lastActivity:        time.Now(),
-		},
-	}
-	server.activeID = "@1"
 
 	if _, err := server.closeWindow("@1"); err != nil {
 		t.Fatalf("closeWindow = %v, want nil", err)
@@ -621,19 +600,8 @@ func TestStoppingBridgeCapturesSetupRegisteredAfterStopStartedBeforeInputClose(t
 		t.Fatalf("forwardInputFromClient(session/load) = %v, want nil while stdin is still open", err)
 	}
 
-	server := newMuxServer("raced-load-close")
+	server := newTestServerWithNativeBridgeWindow(t, "raced-load-close", bridge)
 	t.Cleanup(server.close)
-	server.trackInProcessAcpBridge(bridge)
-	server.windows = []*muxWindow{
-		{
-			id:                  "@1",
-			index:               0,
-			nativeAcpBridgeID:   bridge.id,
-			nativeAcpProviderID: "test:agent",
-			lastActivity:        time.Now(),
-		},
-	}
-	server.activeID = "@1"
 
 	if _, err := server.closeWindow("@1"); err != nil {
 		t.Fatalf("closeWindow = %v, want nil", err)
@@ -673,56 +641,16 @@ func TestServerCloseWaitsForMarkWindowClosedBridgeTeardown(t *testing.T) {
 	}
 
 	servedDone := make(chan struct{})
-	server := newMuxServer("shutdown-after-mark-closed")
-	server.trackInProcessAcpBridge(&acpBridge{
+	server := newTestServerWithNativeBridgeWindow(t, "shutdown-after-mark-closed", &acpBridge{
 		id:         bridgeID,
 		servedDone: servedDone,
+	}, &muxWindow{
+		id:           "@2",
+		index:        1,
+		lastActivity: time.Now(),
 	})
-	server.windows = []*muxWindow{
-		{
-			id:                  "@1",
-			index:               0,
-			nativeAcpBridgeID:   bridgeID,
-			nativeAcpProviderID: "test:agent",
-			lastActivity:        time.Now(),
-		},
-		{
-			id:           "@2",
-			index:        1,
-			lastActivity: time.Now(),
-		},
-	}
-	server.activeID = "@1"
 
-	serverConn, clientConn := net.Pipe()
-	t.Cleanup(func() {
-		_ = clientConn.Close()
-		_ = serverConn.Close()
-	})
-	go server.handleControl(serverConn, bufio.NewReader(serverConn))
-
-	removed := make(chan struct{})
-	go func() {
-		scanner := bufio.NewScanner(clientConn)
-		for scanner.Scan() {
-			var response controlResponse
-			if json.Unmarshal(scanner.Bytes(), &response) == nil &&
-				response.Type == "window_removed" &&
-				response.Window != nil &&
-				response.Window.ID == "@1" {
-				close(removed)
-				return
-			}
-		}
-	}()
-
-	waitUntil(t, 2*time.Second, 10*time.Millisecond, func() bool {
-		server.mu.Lock()
-		defer server.mu.Unlock()
-		return len(server.controls) == 1
-	}, func() {
-		t.Fatal("control client did not register")
-	})
+	removed := attachControlPipeWindowRemoved(t, server, "@1")
 
 	markDone := make(chan struct{})
 	go func() {

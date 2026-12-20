@@ -32,16 +32,7 @@ func bindingTestStore(t *testing.T, tool string) (string, func(string, string, t
 	}
 	write := func(path, data string, at time.Time) string {
 		t.Helper()
-		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chtimes(path, at, at); err != nil {
-			t.Fatal(err)
-		}
-		return path
+		return bindingTestWriteFile(t, path, data, at)
 	}
 	var sqlite, db string
 	if tool == "opencode" {
@@ -92,6 +83,65 @@ func bindingTestStore(t *testing.T, tool string) (string, func(string, string, t
 func bindingTestWindow(tool, cwd, id string, started time.Time) *muxWindow {
 	return &muxWindow{id: id, cwd: cwd, command: tool, agentTool: tool, agentToolConfirmed: true,
 		agentSessionWatch: newAgentSessionWatch(tool, cwd, started, agentSessionBaseline(readAgentSessionCandidates(tool)))}
+}
+
+func bindingTestSingleWindow(t *testing.T, tool string, started time.Time) (string, func(string, string, time.Time) string, *muxServer, *muxWindow) {
+	t.Helper()
+	cwd, write := bindingTestStore(t, tool)
+	w := bindingTestWindow(tool, cwd, "@1", started)
+	return cwd, write, &muxServer{windows: []*muxWindow{w}}, w
+}
+
+func bindingTestSinglePane(t *testing.T, tool string, started time.Time) (string, func(string, string, time.Time) string, *muxServer, *muxWindow, map[int]processInfo) {
+	t.Helper()
+	cwd, write, s, w := bindingTestSingleWindow(t, tool, started)
+	w.proc = bindingTestProcess{pid: 100}
+	processes := map[int]processInfo{
+		100: {pid: 100, comm: "zsh"},
+		101: {pid: 101, ppid: 100, comm: tool, args: tool},
+	}
+	return cwd, write, s, w, processes
+}
+
+func bindingTestSingleRestore(id, tool, cmd string, panePID int, cwd string) *serverRestore {
+	return &serverRestore{Windows: []restoreWindowState{{
+		ID:                 id,
+		AgentTool:          tool,
+		AgentToolConfirmed: true,
+		CurrentCommand:     cmd,
+		PanePid:            panePID,
+		Cwd:                cwd,
+	}}}
+}
+
+func writeAntigravitySummaryRow(t *testing.T, root, id, cwd, parent string, depth int) {
+	t.Helper()
+	sqlite, err := exec.LookPath("sqlite3")
+	if err != nil {
+		t.Skip("sqlite3 unavailable")
+	}
+	// A Windows path has its drive after the URI's root slash:
+	// file:///C:/Users/me.
+	uriPath := filepath.ToSlash(cwd)
+	if !strings.HasPrefix(uriPath, "/") {
+		uriPath = "/" + uriPath
+	}
+	workspaces := fmt.Sprintf(`["file://%s"]`, uriPath)
+	quote := func(v string) string { return "'" + strings.ReplaceAll(v, "'", "''") + "'" }
+	query := fmt.Sprintf(
+		"PRAGMA journal_mode=WAL; CREATE TABLE conversation_summaries (conversation_id TEXT, workspace_uris TEXT, parent_conversation_id TEXT, nesting_depth INTEGER); INSERT INTO conversation_summaries VALUES (%s, %s, %s, %d);",
+		quote(id), quote(workspaces), quote(parent), depth,
+	)
+	if out, err := exec.Command(sqlite, filepath.Join(root, "conversation_summaries.db"), query).CombinedOutput(); err != nil {
+		t.Fatalf("create summary: %v: %s", err, out)
+	}
+}
+
+func stubOpenCodeSessionReader(t *testing.T, fn func() []openCodeSessionEntry) {
+	t.Helper()
+	original := openCodeSessionEntriesReader
+	openCodeSessionEntriesReader = fn
+	t.Cleanup(func() { openCodeSessionEntriesReader = original })
 }
 
 func pollBindingTest(s *muxServer, w *muxWindow, at time.Time, args string, paths ...string) {
@@ -233,10 +283,8 @@ func TestAgentSessionBindingRejectsUnsafeCandidates(t *testing.T) {
 }
 
 func TestAgentSessionBindingFallbackAndExclusivity(t *testing.T) {
-	cwd, write := bindingTestStore(t, "codex")
 	started := time.Now().Truncate(time.Second)
-	w := bindingTestWindow("codex", cwd, "@1", started)
-	s := &muxServer{windows: []*muxWindow{w}}
+	cwd, write, s, w := bindingTestSingleWindow(t, "codex", started)
 	pollBindingTest(s, w, started.Add(time.Second), "")
 	if w.agentSessionID != "" {
 		t.Fatal("empty store bound a session")
@@ -247,15 +295,8 @@ func TestAgentSessionBindingFallbackAndExclusivity(t *testing.T) {
 	if w.agentSessionID != "" {
 		t.Fatal("exited watch bound a session")
 	}
-	originalTable, originalStart, originalCwd, originalFiles := processTableForMetadata, processStartedAtForMetadata, processWorkingDirectoryForMetadata, processOpenFilePathsForMetadata
-	t.Cleanup(func() {
-		processTableForMetadata, processStartedAtForMetadata, processWorkingDirectoryForMetadata, processOpenFilePathsForMetadata = originalTable, originalStart, originalCwd, originalFiles
-	})
-	processTableForMetadata = func() map[int]processInfo { return map[int]processInfo{123: {pid: 123, comm: "codex", args: "codex"}} }
-	processStartedAtForMetadata = func(int) time.Time { return started }
-	processWorkingDirectoryForMetadata = func(int) string { return cwd }
-	processOpenFilePathsForMetadata = func(int) []string { return nil }
-	restore := &serverRestore{Windows: []restoreWindowState{{ID: "@1", AgentTool: "codex", AgentToolConfirmed: true, CurrentCommand: "codex", PanePid: 123, Cwd: cwd}}}
+	bindingTestProcesses(t, cwd, started, map[int]processInfo{123: {pid: 123, comm: "codex", args: "codex"}}, nil)
+	restore := bindingTestSingleRestore("@1", "codex", "codex", 123, cwd)
 	enrichRestoreWithAgentSessionIDs(restore)
 	if restore.Windows[0].AgentSessionID != bindingTestIDs[0] {
 		t.Fatalf("fallback no longer works: %+v", restore.Windows)
@@ -289,30 +330,26 @@ func (p bindingTestProcess) Pid() int { return p.pid }
 
 func TestAgentSessionBindingRefreshUsesAgentPID(t *testing.T) {
 	cwd, write := bindingTestStore(t, "codex")
-	originalTable, originalStart, originalCwd, originalFiles := processTableForMetadata, processStartedAtForMetadata, processWorkingDirectoryForMetadata, processOpenFilePathsForMetadata
-	t.Cleanup(func() {
-		processTableForMetadata, processStartedAtForMetadata, processWorkingDirectoryForMetadata, processOpenFilePathsForMetadata = originalTable, originalStart, originalCwd, originalFiles
-	})
 	started := time.Now().Add(-time.Second)
-	processTableForMetadata = func() map[int]processInfo {
-		return map[int]processInfo{
-			100: {pid: 100, comm: "zsh", args: "zsh"}, 101: {pid: 101, ppid: 100, comm: "codex", args: "codex"},
-			200: {pid: 200, comm: "zsh", args: "zsh"}, 201: {pid: 201, ppid: 200, comm: "codex", args: "codex"},
-		}
+	processes := map[int]processInfo{
+		100: {pid: 100, comm: "zsh", args: "zsh"}, 101: {pid: 101, ppid: 100, comm: "codex", args: "codex"},
+		200: {pid: 200, comm: "zsh", args: "zsh"}, 201: {pid: 201, ppid: 200, comm: "codex", args: "codex"},
 	}
+	first := bindingTestWindow("codex", cwd, "@1", started)
+	second := bindingTestWindow("codex", cwd, "@2", started)
+	first.proc, second.proc = bindingTestProcess{pid: 100}, bindingTestProcess{pid: 200}
+	s := &muxServer{windows: []*muxWindow{first, second}}
+	paths := map[int][]string{
+		101: {write(bindingTestIDs[0], cwd, started.Add(time.Second))},
+		201: {write(bindingTestIDs[1], cwd, started.Add(time.Second))},
+	}
+	bindingTestProcesses(t, cwd, started, processes, paths)
 	processStartedAtForMetadata = func(pid int) time.Time {
 		if pid != 101 && pid != 201 {
 			t.Fatalf("probed shell PID %d", pid)
 		}
 		return started
 	}
-	processWorkingDirectoryForMetadata = func(int) string { return cwd }
-	first := bindingTestWindow("codex", cwd, "@1", started)
-	second := bindingTestWindow("codex", cwd, "@2", started)
-	first.proc, second.proc = bindingTestProcess{pid: 100}, bindingTestProcess{pid: 200}
-	s := &muxServer{windows: []*muxWindow{first, second}}
-	paths := map[int]string{101: write(bindingTestIDs[0], cwd, started.Add(time.Second)), 201: write(bindingTestIDs[1], cwd, started.Add(time.Second))}
-	processOpenFilePathsForMetadata = func(pid int) []string { return []string{paths[pid]} }
 	s.refreshAgentSessionBinding(second.id)
 	s.refreshAgentSessionBinding(first.id)
 	if first.agentSessionID != bindingTestIDs[0] || second.agentSessionID != bindingTestIDs[1] {
@@ -353,10 +390,8 @@ func TestAgentSessionBindingLaunchBaselineAndPending(t *testing.T) {
 func TestAgentSessionBindingOldWorkspaceSession(t *testing.T) {
 	for _, tool := range []string{"opencode", "cursor-agent", "antigravity"} {
 		t.Run(tool, func(t *testing.T) {
-			cwd, write := bindingTestStore(t, tool)
 			started := time.Now().Truncate(time.Second)
-			w := bindingTestWindow(tool, cwd, "@1", started)
-			s := &muxServer{windows: []*muxWindow{w}}
+			cwd, write, s, w := bindingTestSingleWindow(t, tool, started)
 			path := write(bindingTestIDs[0], cwd, started.Add(-time.Hour))
 			home, _ := os.UserHomeDir()
 			switch tool {
@@ -384,20 +419,14 @@ func TestAgentSessionBindingOldWorkspaceSession(t *testing.T) {
 
 func TestAgentSessionBindingLateAgentAndReplacement(t *testing.T) {
 	cwd, write := bindingTestStore(t, "codex")
-	originalTable, originalStart, originalCwd, originalFiles := processTableForMetadata, processStartedAtForMetadata, processWorkingDirectoryForMetadata, processOpenFilePathsForMetadata
-	t.Cleanup(func() {
-		processTableForMetadata, processStartedAtForMetadata, processWorkingDirectoryForMetadata, processOpenFilePathsForMetadata = originalTable, originalStart, originalCwd, originalFiles
-	})
 	started := time.Now().Add(-time.Second)
 	pid := 101
+	bindingTestProcesses(t, cwd, started, nil, nil)
 	processTableForMetadata = func() map[int]processInfo {
 		return map[int]processInfo{
 			100: {pid: 100, comm: "zsh", args: "zsh"}, pid: {pid: pid, ppid: 100, comm: "codex", args: "codex"},
 		}
 	}
-	processStartedAtForMetadata = func(int) time.Time { return started }
-	processWorkingDirectoryForMetadata = func(int) string { return cwd }
-	processOpenFilePathsForMetadata = func(int) []string { return nil }
 	// This pane began as a shell, so there is no launch baseline yet.
 	w := &muxWindow{id: "@1", cwd: cwd, foregroundCommand: "codex", proc: bindingTestProcess{pid: 100}}
 	s := &muxServer{windows: []*muxWindow{w}}
@@ -536,12 +565,9 @@ func TestAgentSessionBindingPIDOwnership(t *testing.T) {
 }
 
 func TestAgentSessionBindingClaudeRegistryChanges(t *testing.T) {
-	cwd, _ := bindingTestStore(t, "claude")
 	started := time.Now().Add(-time.Second)
-	w := bindingTestWindow("claude", cwd, "@1", started)
-	w.proc = bindingTestProcess{pid: 100}
-	s := &muxServer{windows: []*muxWindow{w}}
-	processes := map[int]processInfo{100: {pid: 100, comm: "zsh"}, 101: {pid: 101, ppid: 100, comm: "claude", args: "claude --resume " + bindingTestIDs[0]}}
+	cwd, _, s, w, processes := bindingTestSinglePane(t, "claude", started)
+	processes[101] = processInfo{pid: 101, ppid: 100, comm: "claude", args: "claude --resume " + bindingTestIDs[0]}
 	bindingTestProcesses(t, cwd, started, processes, nil)
 	bindingTestRegistry(t, 101, bindingTestIDs[0], cwd, started)
 	s.refreshAgentSessionBinding(w.id)
@@ -735,14 +761,11 @@ func TestAgentSessionBindingExactClaudeHookRetiresChangedProcess(t *testing.T) {
 }
 
 func TestAgentSessionBindingCodexDescendantFileBeatsTiming(t *testing.T) {
-	cwd, write := bindingTestStore(t, "codex")
 	started := time.Now().Add(-10 * time.Minute)
-	w := bindingTestWindow("codex", cwd, "@1", started)
-	w.proc = bindingTestProcess{pid: 100}
-	s := &muxServer{windows: []*muxWindow{w}}
+	cwd, write, s, w, processes := bindingTestSinglePane(t, "codex", started)
 	write(bindingTestIDs[0], cwd, time.Now())
 	owned := write(bindingTestIDs[1], cwd, time.Now())
-	processes := map[int]processInfo{100: {pid: 100, comm: "zsh"}, 101: {pid: 101, ppid: 100, comm: "codex", args: "codex"}, 102: {pid: 102, ppid: 101, comm: "worker"}}
+	processes[102] = processInfo{pid: 102, ppid: 101, comm: "worker"}
 	bindingTestProcesses(t, cwd, started, processes, map[int][]string{102: {owned}})
 	s.refreshAgentSessionBinding(w.id)
 	if w.agentSessionID != bindingTestIDs[1] || !w.agentSessionIdentityExact {
@@ -817,12 +840,8 @@ func TestAgentSessionBindingRejectsSubagents(t *testing.T) {
 func TestAgentSessionBindingWatchLivesUntilProcessExit(t *testing.T) {
 	for _, tool := range []string{"codex", "opencode"} {
 		t.Run(tool, func(t *testing.T) {
-			cwd, write := bindingTestStore(t, tool)
 			started := time.Now().Add(-10 * time.Minute)
-			w := bindingTestWindow(tool, cwd, "@1", started)
-			w.proc = bindingTestProcess{pid: 100}
-			s := &muxServer{windows: []*muxWindow{w}}
-			processes := map[int]processInfo{100: {pid: 100, comm: "zsh"}, 101: {pid: 101, ppid: 100, comm: tool, args: tool}}
+			cwd, write, s, w, processes := bindingTestSinglePane(t, tool, started)
 			bindingTestProcesses(t, cwd, started, processes, nil)
 			s.refreshAgentSessionBinding(w.id)
 			if w.agentSessionWatch.done {
@@ -858,34 +877,17 @@ func TestAgentSessionBindingWatchLivesUntilProcessExit(t *testing.T) {
 func TestAgentSessionBindingAntigravityConversations(t *testing.T) {
 	for _, mode := range []string{"workspace", "presence", "missing-summaries", "subagent"} {
 		t.Run(mode, func(t *testing.T) {
-			cwd, _ := bindingTestStore(t, "antigravity")
+			started := time.Now().Add(-time.Second)
+			cwd, _, s, w := bindingTestSingleWindow(t, "antigravity", started)
 			home, _ := os.UserHomeDir()
 			root := filepath.Join(home, ".gemini", "antigravity-cli")
-			started := time.Now().Add(-time.Second)
-			w := bindingTestWindow("antigravity", cwd, "@1", started)
-			s := &muxServer{windows: []*muxWindow{w}}
 			path := bindingTestWriteFile(t, filepath.Join(root, "conversations", bindingTestIDs[0]+".db"), "", time.Now())
 			if mode != "missing-summaries" {
-				sqlite, err := exec.LookPath("sqlite3")
-				if err != nil {
-					t.Skip("sqlite3 unavailable")
-				}
 				parent, depth := "", 0
 				if mode == "subagent" {
 					parent, depth = bindingTestIDs[1], 1
 				}
-				// A Windows path has its drive after the URI's root slash:
-				// file:///C:/Users/me.
-				uriPath := filepath.ToSlash(cwd)
-				if !strings.HasPrefix(uriPath, "/") {
-					uriPath = "/" + uriPath
-				}
-				workspaces := fmt.Sprintf(`["file://%s"]`, uriPath)
-				quote := func(v string) string { return "'" + strings.ReplaceAll(v, "'", "''") + "'" }
-				query := fmt.Sprintf("PRAGMA journal_mode=WAL; CREATE TABLE conversation_summaries (conversation_id TEXT, workspace_uris TEXT, parent_conversation_id TEXT, nesting_depth INTEGER); INSERT INTO conversation_summaries VALUES (%s, %s, %s, %d);", quote(bindingTestIDs[0]), quote(workspaces), quote(parent), depth)
-				if out, err := exec.Command(sqlite, filepath.Join(root, "conversation_summaries.db"), query).CombinedOutput(); err != nil {
-					t.Fatalf("create summary: %v: %s", err, out)
-				}
+				writeAntigravitySummaryRow(t, root, bindingTestIDs[0], cwd, parent, depth)
 			}
 			var open []string
 			if mode == "presence" || mode == "missing-summaries" {
@@ -926,11 +928,9 @@ func TestSlowLaunchSharesScanAndRequiresExactSession(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const tool, cwd, id = "opencode", "/project", "ses_late"
 		s := &muxServer{}
-		original := openCodeSessionEntriesReader
-		defer func() { openCodeSessionEntriesReader = original }()
 		var reads int
 		release := make(chan struct{})
-		openCodeSessionEntriesReader = func() []openCodeSessionEntry {
+		stubOpenCodeSessionReader(t, func() []openCodeSessionEntry {
 			reads++
 			select {
 			case <-release:
@@ -938,7 +938,7 @@ func TestSlowLaunchSharesScanAndRequiresExactSession(t *testing.T) {
 				t.Error("launch waited for the entire store scan")
 			}
 			return []openCodeSessionEntry{{sessionID: id, directory: cwd, createdAt: time.Now()}}
-		}
+		})
 
 		// Neither the first launch nor a second one joining the same read
 		// can wait indefinitely. The clock advances without real sleeps.
@@ -979,12 +979,10 @@ func TestBackedOffWatchConsumesSlowScanWithoutReusingLaunchBaseline(t *testing.T
 	synctest.Test(t, func(t *testing.T) {
 		const tool, cwd, id = "opencode", "/project", "ses_slow"
 		started := time.Now().Add(-time.Minute)
-		original := openCodeSessionEntriesReader
-		defer func() { openCodeSessionEntriesReader = original }()
-		openCodeSessionEntriesReader = func() []openCodeSessionEntry {
+		stubOpenCodeSessionReader(t, func() []openCodeSessionEntry {
 			time.Sleep(2 * agentSessionStoreWait)
 			return []openCodeSessionEntry{{sessionID: id, directory: cwd, createdAt: started.Add(time.Second)}}
-		}
+		})
 		bindingTestProcesses(t, cwd, started, map[int]processInfo{
 			100: {pid: 100, comm: "zsh"},
 			101: {pid: 101, ppid: 100, comm: tool, args: tool},
@@ -1016,13 +1014,11 @@ func TestBackedOffWatchConsumesSlowScanWithoutReusingLaunchBaseline(t *testing.T
 
 func TestSlowSessionScanDoesNotDelayWindowShutdown(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		original := openCodeSessionEntriesReader
-		defer func() { openCodeSessionEntriesReader = original }()
 		release := make(chan struct{})
-		openCodeSessionEntriesReader = func() []openCodeSessionEntry {
+		stubOpenCodeSessionReader(t, func() []openCodeSessionEntry {
 			<-release
 			return []openCodeSessionEntry{{sessionID: "ses_late"}}
-		}
+		})
 		s := &muxServer{}
 		s.agentSessionStore("opencode", time.Now())
 		s.mu.Lock()
@@ -1102,11 +1098,9 @@ func TestAgentSessionStoreRereadsOnlyChangedFiles(t *testing.T) {
 }
 
 func TestAgentSessionBindingProvisionalRegistryConfirmation(t *testing.T) {
-	cwd, _ := bindingTestStore(t, "claude")
 	started := time.Now()
-	w := bindingTestWindow("claude", cwd, "@1", started)
+	cwd, _, s, w := bindingTestSingleWindow(t, "claude", started)
 	w.agentSessionAssigned, w.agentSessionID = true, bindingTestIDs[0]
-	s := &muxServer{windows: []*muxWindow{w}}
 	bindingTestRegistry(t, 101, bindingTestIDs[0], cwd, started)
 	pollBindingTest(s, w, started, "")
 	if !w.agentSessionIdentityExact {
@@ -1117,12 +1111,8 @@ func TestAgentSessionBindingProvisionalRegistryConfirmation(t *testing.T) {
 func TestAgentSessionBindingExitBeforeFirstPromptAndClose(t *testing.T) {
 	for _, mode := range []string{"exit", "close", "probe-failure"} {
 		t.Run(mode, func(t *testing.T) {
-			cwd, write := bindingTestStore(t, "codex")
 			started := time.Now().Add(-10 * time.Minute)
-			w := bindingTestWindow("codex", cwd, "@1", started)
-			w.proc = bindingTestProcess{pid: 100}
-			s := &muxServer{windows: []*muxWindow{w}}
-			processes := map[int]processInfo{100: {pid: 100, comm: "zsh"}, 101: {pid: 101, ppid: 100, comm: "codex", args: "codex"}}
+			cwd, write, s, w, processes := bindingTestSinglePane(t, "codex", started)
 			bindingTestProcesses(t, cwd, started, processes, nil)
 			s.refreshAgentSessionBinding(w.id)
 			bindingTestNextPoll(s, w)
@@ -1151,12 +1141,8 @@ func TestAgentSessionBindingExitBeforeFirstPromptAndClose(t *testing.T) {
 }
 
 func TestAgentSessionBindingReplacementDoesNotInheritExactID(t *testing.T) {
-	cwd, write := bindingTestStore(t, "codex")
 	started := time.Now().Add(-time.Second)
-	w := bindingTestWindow("codex", cwd, "@1", started)
-	w.proc = bindingTestProcess{pid: 100}
-	s := &muxServer{windows: []*muxWindow{w}}
-	processes := map[int]processInfo{100: {pid: 100, comm: "zsh"}, 101: {pid: 101, ppid: 100, comm: "codex", args: "codex"}}
+	cwd, write, s, w, processes := bindingTestSinglePane(t, "codex", started)
 	files := map[int][]string{101: {write(bindingTestIDs[0], cwd, time.Now())}}
 	bindingTestProcesses(t, cwd, started, processes, files)
 	s.refreshAgentSessionBinding(w.id)
@@ -1174,10 +1160,8 @@ func TestAgentSessionBindingReplacementDoesNotInheritExactID(t *testing.T) {
 }
 
 func TestAgentSessionBindingResumeBeforeStoreCreation(t *testing.T) {
-	cwd, _ := bindingTestStore(t, "codex")
 	started := time.Now()
-	w := bindingTestWindow("codex", cwd, "@1", started)
-	s := &muxServer{windows: []*muxWindow{w}}
+	_, _, s, w := bindingTestSingleWindow(t, "codex", started)
 	pollBindingTest(s, w, started, bindingTestIDs[0])
 	if w.agentSessionID != bindingTestIDs[0] || !w.agentSessionIdentityExact {
 		t.Fatal("explicit resume waited for a lazy file")
@@ -1185,11 +1169,9 @@ func TestAgentSessionBindingResumeBeforeStoreCreation(t *testing.T) {
 }
 
 func TestAgentSessionBindingProvisionalCursorDirectory(t *testing.T) {
-	cwd, _ := bindingTestStore(t, "cursor-agent")
 	started := time.Now()
-	w := bindingTestWindow("cursor-agent", cwd, "@1", started)
+	_, _, s, w := bindingTestSingleWindow(t, "cursor-agent", started)
 	w.agentSessionAssigned, w.agentSessionID = true, bindingTestIDs[0]
-	s := &muxServer{windows: []*muxWindow{w}}
 	home, _ := os.UserHomeDir()
 	if err := os.MkdirAll(filepath.Join(home, ".cursor", "chats", "workspace", bindingTestIDs[0]), 0700); err != nil {
 		t.Fatal(err)
@@ -1201,11 +1183,9 @@ func TestAgentSessionBindingProvisionalCursorDirectory(t *testing.T) {
 }
 
 func TestAgentSessionBindingCopilotUsesFreshestOwnedLock(t *testing.T) {
-	cwd, _ := bindingTestStore(t, "copilot")
 	started := time.Now().Add(-time.Minute)
-	w := bindingTestWindow("copilot", cwd, "@1", started)
+	_, _, s, w := bindingTestSingleWindow(t, "copilot", started)
 	w.agentSessionWatch.pid = 101
-	s := &muxServer{windows: []*muxWindow{w}}
 	home, _ := os.UserHomeDir()
 	for i, id := range bindingTestIDs {
 		bindingTestWriteFile(t, filepath.Join(home, ".copilot", "session-state", id, "inuse.101.lock"), "101", started.Add(time.Duration(i+1)*time.Second))
@@ -1271,7 +1251,7 @@ func TestRestoreAgentSessionRejectsLiveForeignOwner(t *testing.T) {
 					}
 					// No watcher has polled: the force-update snapshot must resolve
 					// ownership itself, even while the foreign transcript is newer.
-					restore := &serverRestore{Windows: []restoreWindowState{{ID: "@1", AgentTool: tool, AgentToolConfirmed: true, CurrentCommand: tool, PanePid: 100, Cwd: cwd}}}
+					restore := bindingTestSingleRestore("@1", tool, tool, 100, cwd)
 					enrichRestoreWithAgentSessionIDs(restore)
 					want := ""
 					if ownEntry {
@@ -1370,7 +1350,7 @@ func TestAgentSessionOwnershipForeignWorkers(t *testing.T) {
 			if got := excludeForeignAgentSessions(tool, candidates, own, watch, ""); len(got) != 0 {
 				t.Fatal("watcher retained a candidate held by a foreign worker")
 			}
-			restore := &serverRestore{Windows: []restoreWindowState{{ID: "@1", AgentTool: tool, AgentToolConfirmed: true, CurrentCommand: executable, PanePid: 100, Cwd: cwd}}}
+			restore := bindingTestSingleRestore("@1", tool, executable, 100, cwd)
 			enrichRestoreWithAgentSessionIDs(restore)
 			if got := restore.Windows[0].AgentSessionID; got != "" {
 				t.Fatalf("restore took foreign worker's session %q", got)
@@ -1551,18 +1531,11 @@ func TestRestoreAgentExitedBeforeSnapshot(t *testing.T) {
 func TestAgentSessionFallbacksRejectForeignOwners(t *testing.T) {
 	for _, tool := range []string{"claude", "copilot", "codex", "opencode", "antigravity", "cursor-agent"} {
 		t.Run(tool, func(t *testing.T) {
-			cwd, write := bindingTestStore(t, tool)
 			started := time.Now().Add(-time.Minute)
-			w := bindingTestWindow(tool, cwd, "@1", started)
-			w.proc = bindingTestProcess{pid: 100}
-			s := &muxServer{windows: []*muxWindow{w}}
+			cwd, write, s, w, processes := bindingTestSinglePane(t, tool, started)
 			home, _ := os.UserHomeDir()
 			id := bindingTestIDs[1]
-			processes := map[int]processInfo{
-				100: {pid: 100, comm: "zsh"},
-				101: {pid: 101, ppid: 100, comm: tool, args: tool},
-				201: {pid: 201, comm: tool, args: tool},
-			}
+			processes[201] = processInfo{pid: 201, comm: tool, args: tool}
 			files := map[int][]string{}
 			bindingTestProcesses(t, cwd, started, processes, files)
 			switch tool {
@@ -1584,7 +1557,7 @@ func TestAgentSessionFallbacksRejectForeignOwners(t *testing.T) {
 			if w.agentSessionID != "" {
 				t.Fatalf("watcher took foreign session %q", w.agentSessionID)
 			}
-			restore := &serverRestore{Windows: []restoreWindowState{{ID: w.id, AgentTool: tool, AgentToolConfirmed: true, CurrentCommand: tool, PanePid: 100, Cwd: cwd}}}
+			restore := bindingTestSingleRestore(w.id, tool, tool, 100, cwd)
 			enrichRestoreWithAgentSessionIDs(restore)
 			if restore.Windows[0].AgentSessionID != "" {
 				t.Fatalf("restore took foreign session %q", restore.Windows[0].AgentSessionID)
@@ -1618,27 +1591,12 @@ func TestRestoreAntigravityExactOwnershipBeforeHistory(t *testing.T) {
 			// pane's tree must never bind the parent window.
 			want := ""
 			if signal != "database-without-summary" {
-				sqlite, err := exec.LookPath("sqlite3")
-				if err != nil {
-					t.Skip("sqlite3 unavailable")
-				}
-				quote := func(v string) string { return "'" + strings.ReplaceAll(v, "'", "''") + "'" }
-				// A Windows path has its drive after the URI's root slash:
-				// file:///C:/Users/me.
-				uriPath := filepath.ToSlash(cwd)
-				if !strings.HasPrefix(uriPath, "/") {
-					uriPath = "/" + uriPath
-				}
-				workspaces := fmt.Sprintf(`["file://%s"]`, uriPath)
-				query := fmt.Sprintf("PRAGMA journal_mode=WAL; CREATE TABLE conversation_summaries (conversation_id TEXT, workspace_uris TEXT, parent_conversation_id TEXT, nesting_depth INTEGER); INSERT INTO conversation_summaries VALUES (%s, %s, '', 0);", quote(id), quote(workspaces))
-				if out, err := exec.Command(sqlite, filepath.Join(root, "conversation_summaries.db"), query).CombinedOutput(); err != nil {
-					t.Fatalf("create summary: %v: %s", err, out)
-				}
+				writeAntigravitySummaryRow(t, root, id, cwd, "", 0)
 				want = id
 			}
 			processes := map[int]processInfo{100: {pid: 100, comm: "zsh"}, 101: {pid: 101, ppid: 100, comm: "agy", args: "agy"}, 102: {pid: 102, ppid: 101, comm: "worker"}}
 			bindingTestProcesses(t, cwd, time.Now().Add(-time.Minute), processes, map[int][]string{102: {path}})
-			restore := &serverRestore{Windows: []restoreWindowState{{ID: "@1", AgentTool: "antigravity", AgentToolConfirmed: true, CurrentCommand: "agy", PanePid: 100, Cwd: cwd}}}
+			restore := bindingTestSingleRestore("@1", "antigravity", "agy", 100, cwd)
 			enrichRestoreWithAgentSessionIDs(restore)
 			if got := restore.Windows[0].AgentSessionID; got != want {
 				t.Fatalf("exact %s signal without history = %q, want %q", signal, got, want)

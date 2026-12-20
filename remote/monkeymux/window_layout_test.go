@@ -581,6 +581,7 @@ func TestWindowLayoutConcurrentMutationsRaceSafe(t *testing.T) {
 }
 
 func TestWindowLayoutReserveRestoreWindowIDs(t *testing.T) {
+	t.Parallel()
 	restore := []restoreWindowState{
 		{ID: "@5", Name: "pinned-five", Pinned: true},
 		{ID: "@2", Name: "unpinned-two"},
@@ -645,6 +646,7 @@ func TestWindowLayoutRestorePreservesWindowIDsWhenReordered(t *testing.T) {
 }
 
 func TestWindowLayoutServerIDAndStateRevision(t *testing.T) {
+	t.Parallel()
 	server := newWindowLayoutTestServer(t, 2)
 	peer, hello, initialList := connectLayoutControlPeer(t, server)
 

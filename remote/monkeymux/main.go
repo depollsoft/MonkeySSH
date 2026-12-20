@@ -101,7 +101,6 @@ const (
 	runCommandWindowsRawCmdCapability = "run-command-windows-raw-cmd-v1"
 	windowRestartCapability           = "window-restart"
 	windowPromoteDemoteCapability     = "window-promote-demote-v1"
-	socketTimeout                     = 2 * time.Second
 	attachWriteTimeout                = time.Second
 	attachTransitionTimeout           = 3 * time.Second
 	terminalResponseMaxOutstanding    = 64
@@ -211,6 +210,8 @@ const (
 	// desktop notifications retained per window; oldest is dropped first.
 	maxPendingWindowOscNotifications = 8
 )
+
+var socketTimeout = 2 * time.Second
 
 const terminalParserResetSequence = "\x1b\\"
 
@@ -4584,16 +4585,14 @@ type processTableCache struct {
 
 var commandProcessTableCache processTableCache
 
-var processOpenFilePathsForMetadata = defaultProcessOpenFilePathsForMetadata
+var processOpenFilePathsForMetadata = func(pid int) []string {
+	return lsofFieldN("-nP", "-p", strconv.Itoa(pid), "-Fn")
+}
 
 var processWorkingDirectoryForMetadata = defaultProcessWorkingDirectoryForMetadata
 
 func cachedProcessTable(now time.Time) map[int]processInfo {
 	return processTableSnapshot(now, false)
-}
-
-func refreshCachedProcessTable(now time.Time) map[int]processInfo {
-	return processTableSnapshot(now, true)
 }
 
 func processTableSnapshot(now time.Time, force bool) map[int]processInfo {
@@ -5038,10 +5037,6 @@ func lsofFieldN(args ...string) []string {
 		}
 	}
 	return paths
-}
-
-func defaultProcessOpenFilePathsForMetadata(pid int) []string {
-	return lsofFieldN("-nP", "-p", strconv.Itoa(pid), "-Fn")
 }
 
 func defaultProcessWorkingDirectoryForMetadata(pid int) string {
@@ -6247,32 +6242,7 @@ func (s *muxServer) createWindowWithStarter(
 		drainExitedWindowOutput(window, readerDone)
 		s.markWindowClosedForWindow(window, window.id)
 	}()
-	s.broadcast(controlResponse{
-		Type:          "window_added",
-		Session:       s.session,
-		ServerID:      serverID,
-		OrderRevision: orderRevision,
-		StateRevision: stateRevision,
-		Window:        addedSnapshot,
-	})
-	s.broadcast(controlResponse{
-		Type:          "window_list",
-		Session:       s.session,
-		ServerID:      serverID,
-		OrderRevision: orderRevision,
-		StateRevision: stateRevision,
-		Windows:       snapshots,
-	})
-	if shouldActivate {
-		s.broadcast(controlResponse{
-			Type:          "active_window_changed",
-			Session:       s.session,
-			ServerID:      serverID,
-			OrderRevision: orderRevision,
-			StateRevision: stateRevision,
-			Windows:       snapshots,
-		})
-	}
+	s.broadcastWindowMutation("window_added", addedSnapshot, snapshots, serverID, orderRevision, stateRevision, shouldActivate)
 	return window, nil
 }
 
@@ -6725,19 +6695,7 @@ func (s *muxServer) refreshProcessMetadataAndBroadcast(window *muxWindow) {
 	window.metadataRefreshInFlight = false
 	if !s.closed && s.windowByIDLocked(window.id) == window && !window.closed &&
 		window.broadcastIdentityLocked() != before {
-		snap := s.snapshotLocked(window)
-		serverID := s.serverIDLocked()
-		orderRevision := s.orderRevisionLocked()
-		stateRevision := s.bumpStateRevisionLocked()
-		window.lastBroadcast = time.Now()
-		s.broadcastLocked(controlResponse{
-			Type:          "window_updated",
-			Session:       s.session,
-			ServerID:      serverID,
-			OrderRevision: orderRevision,
-			StateRevision: stateRevision,
-			Window:        &snap,
-		})
+		s.broadcastWindowStateLocked(window, true)
 	}
 	s.mu.Unlock()
 }
@@ -7114,19 +7072,7 @@ func (s *muxServer) handleWindowOutputForWindow(target *muxWindow, windowID stri
 				s.pendingResizeHeight > 0 &&
 				terminalViewportTransitionSafe(window)
 		if shouldBroadcastUpdate && !s.closed {
-			snap := s.snapshotLocked(window)
-			serverID := s.serverIDLocked()
-			orderRevision := s.orderRevisionLocked()
-			stateRevision := s.bumpStateRevisionLocked()
-			window.lastBroadcast = time.Now()
-			s.broadcastLocked(controlResponse{
-				Type:          "window_updated",
-				Session:       s.session,
-				ServerID:      serverID,
-				OrderRevision: orderRevision,
-				StateRevision: stateRevision,
-				Window:        &snap,
-			})
+			s.broadcastWindowStateLocked(window, true)
 		}
 	}
 	s.mu.Unlock()
@@ -7430,34 +7376,9 @@ func (s *muxServer) markWindowClosedForWindow(target *muxWindow, windowID string
 		_, _, _ = beginStopNativeAcpBridgeForWindow(nativeAcpBridgeID)
 	}
 
-	s.broadcast(controlResponse{
-		Type:          "window_removed",
-		Session:       s.session,
-		ServerID:      serverID,
-		OrderRevision: orderRevision,
-		StateRevision: stateRevision,
-		Window:        &windowSnapshot{ID: windowID},
-	})
-	s.broadcast(controlResponse{
-		Type:          "window_list",
-		Session:       s.session,
-		ServerID:      serverID,
-		OrderRevision: orderRevision,
-		StateRevision: stateRevision,
-		Windows:       snapshots,
-	})
-	if activeChanged {
-		s.broadcast(controlResponse{
-			Type:          "active_window_changed",
-			Session:       s.session,
-			ServerID:      serverID,
-			OrderRevision: orderRevision,
-			StateRevision: stateRevision,
-			Windows:       snapshots,
-		})
-		if redrew {
-			signalForegroundResize(foregroundProcessGroup)
-		}
+	s.broadcastWindowMutation("window_removed", &windowSnapshot{ID: windowID}, snapshots, serverID, orderRevision, stateRevision, activeChanged)
+	if activeChanged && redrew {
+		signalForegroundResize(foregroundProcessGroup)
 	}
 	if nativeAcpBridgeID != "" {
 		_ = stopNativeAcpBridgeForWindow(nativeAcpBridgeID)
@@ -9768,7 +9689,7 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 	}
 	switch request.Type {
 	case "ping":
-		client.send(controlResponse{ID: request.ID, Type: "pong", Status: "ok"})
+		client.sendOK(request.ID, "pong", "")
 	case orchestratorReloadPolicyCommand:
 		// Real servers consult the file on every request. Drop any cached
 		// fallback grant without reading the file under the server lock.
@@ -9779,12 +9700,7 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 		s.orchestratorMcpOverride = &disabled
 		s.mu.Unlock()
 		s.orchestratorWriteMu.Unlock()
-		client.send(controlResponse{
-			ID:      request.ID,
-			Type:    "orchestrator_mcp_updated",
-			Status:  "ok",
-			Session: s.session,
-		})
+		client.sendOK(request.ID, "orchestrator_mcp_updated", s.session)
 	case orchestratorSetPolicyCommand:
 		if request.OrchestratorMcp == nil {
 			client.sendError(request, errors.New("missing orchestratorMcp flag"))
@@ -9794,19 +9710,9 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 			client.sendError(request, fmt.Errorf("failed to persist orchestrator policy: %w", err))
 			return
 		}
-		client.send(controlResponse{
-			ID:      request.ID,
-			Type:    "orchestrator_mcp_updated",
-			Status:  "ok",
-			Session: s.session,
-		})
+		client.sendOK(request.ID, "orchestrator_mcp_updated", s.session)
 	case "orchestrator_status":
-		client.send(controlResponse{
-			ID:      request.ID,
-			Type:    "orchestrator_status",
-			Status:  "ok",
-			Session: s.session,
-		})
+		client.sendOK(request.ID, "orchestrator_status", s.session)
 	case "list_windows":
 		respond := func() {
 			s.refreshAllProcessMetadataAndBroadcastChanges()
@@ -9945,7 +9851,7 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 			client.sendError(request, errors.New("native agent window not found"))
 			return
 		}
-		client.send(controlResponse{ID: request.ID, Type: "acp_window_viewed", Status: "ok"})
+		client.sendOK(request.ID, "acp_window_viewed", "")
 	case "select_window":
 		s.focusAttachClientByID(request.ClientID, 0, 0, false)
 		id := request.WindowID
@@ -9973,7 +9879,7 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 			client.sendError(request, err)
 			return
 		}
-		client.send(controlResponse{ID: request.ID, Type: "window_selected", Status: "ok"})
+		client.sendOK(request.ID, "window_selected", "")
 	case "replay_active_window":
 		// The app asks for this when its terminal missed output, for example
 		// while a native chat covered it. The window is resolved when the
@@ -9987,7 +9893,7 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 			client.sendError(request, err)
 			return
 		}
-		client.send(controlResponse{ID: request.ID, Type: "window_replayed", Status: "ok"})
+		client.sendOK(request.ID, "window_replayed", "")
 	case "request_images":
 		served := s.replayRequestedImages(request.ClientID, request.ImageIDs)
 		client.send(controlResponse{
@@ -10018,7 +9924,7 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 			client.sendError(request, err)
 			return
 		}
-		client.send(controlResponse{ID: request.ID, Type: "window_closed", Status: "ok"})
+		client.sendOK(request.ID, "window_closed", "")
 		if shouldShutdown {
 			go s.closeIfIdle()
 		}
@@ -10053,7 +9959,7 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 			request.Height,
 			request.Redraw,
 		)
-		client.send(controlResponse{ID: request.ID, Type: "resized", Status: "ok"})
+		client.sendOK(request.ID, "resized", "")
 	case "resize_window":
 		if request.Width < 20 || request.Width > 500 || request.Height < 5 || request.Height > 250 {
 			client.sendError(request, errors.New("terminal size out of range (cols 20..500, rows 5..250)"))
@@ -10082,7 +9988,7 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 			request.CellWidth,
 			request.CellHeight,
 		)
-		client.send(controlResponse{ID: request.ID, Type: "cell_size", Status: "ok"})
+		client.sendOK(request.ID, "cell_size", "")
 	case "focus_client":
 		if strings.TrimSpace(request.ClientID) == "" {
 			client.sendError(request, errors.New("missing client id"))
@@ -10192,7 +10098,7 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 						client.sendError(request, err)
 						return
 					}
-					client.send(controlResponse{ID: request.ID, Type: "input_injected", Status: "ok"})
+					client.sendOK(request.ID, "input_injected", "")
 				},
 			); err != nil {
 				client.sendError(request, err)
@@ -10216,19 +10122,19 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 			client.sendError(request, err)
 			return
 		}
-		client.send(controlResponse{ID: request.ID, Type: "input_injected", Status: "ok"})
+		client.sendOK(request.ID, "input_injected", "")
 	case "client_visibility":
 		if strings.TrimSpace(request.ClientID) == "" {
 			client.sendError(request, errors.New("missing client id"))
 			return
 		}
 		s.setClientVisibility(request, client)
-		client.send(controlResponse{ID: request.ID, Type: "client_visibility", Status: "ok"})
+		client.sendOK(request.ID, "client_visibility", "")
 	case "focus_changed":
 		s.focusAttachClientByID(request.ClientID, request.Width, request.Height, false)
 		respond := func() {
 			s.sendThemeHint(request.Data)
-			client.send(controlResponse{ID: request.ID, Type: "focus_hint_sent", Status: "ok"})
+			client.sendOK(request.ID, "focus_hint_sent", "")
 		}
 		if client != nil && client.conn != nil {
 			if err := s.themeWork.enqueue(respond); err != nil {
@@ -10248,7 +10154,7 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 				// hint after it has been delivered.
 				s.forceForegroundRedraw(themeWindowID)
 			}
-			client.send(controlResponse{ID: request.ID, Type: "theme_hint_ack", Status: "ok"})
+			client.sendOK(request.ID, "theme_hint_ack", "")
 		}
 		if client != nil && client.conn != nil {
 			if err := s.themeWork.enqueue(respond); err != nil {
@@ -10261,7 +10167,7 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 		s.mu.Lock()
 		s.discardRecovery = !request.KeepRecovery
 		s.mu.Unlock()
-		client.send(controlResponse{ID: request.ID, Type: "shutdown", Status: "ok"})
+		client.sendOK(request.ID, "shutdown", "")
 		go s.close()
 	case "push_register", "push_unregister", "push_presence", "push_test", "push_test_targeted", "push_orchestrator_notify":
 		s.handlePushControl(client, request)
@@ -10435,6 +10341,15 @@ func (c *controlClient) finishOutput() {
 	c.finishOnce.Do(func() {
 		_ = c.conn.Close()
 		close(c.finished)
+	})
+}
+
+func (c *controlClient) sendOK(id, respType, session string) {
+	c.send(controlResponse{
+		ID:      id,
+		Type:    respType,
+		Status:  "ok",
+		Session: session,
 	})
 }
 
@@ -10702,19 +10617,7 @@ func (s *muxServer) setNativeAcpSessionID(windowID, bridgeID, sessionID string, 
 		window.agentSessionTitle = ""
 	}
 	window.nativeAcpSessionID = sessionID
-	snapshot := s.snapshotLocked(window)
-	serverID := s.serverIDLocked()
-	orderRevision := s.orderRevisionLocked()
-	stateRevision := s.bumpStateRevisionLocked()
-	window.lastBroadcast = time.Now()
-	s.broadcastLocked(controlResponse{
-		Type:          "window_updated",
-		Session:       s.session,
-		ServerID:      serverID,
-		OrderRevision: orderRevision,
-		StateRevision: stateRevision,
-		Window:        &snapshot,
-	})
+	s.broadcastWindowStateLocked(window, true)
 	s.mu.Unlock()
 }
 
@@ -10882,6 +10785,61 @@ func (s *muxServer) broadcastLocked(response controlResponse) {
 	}
 }
 
+func (s *muxServer) broadcastWindowStateLocked(window *muxWindow, stampLastBroadcast bool) {
+	snap := s.snapshotLocked(window)
+	serverID := s.serverIDLocked()
+	orderRevision := s.orderRevisionLocked()
+	stateRevision := s.bumpStateRevisionLocked()
+	if stampLastBroadcast {
+		window.lastBroadcast = time.Now()
+	}
+	s.broadcastLocked(controlResponse{
+		Type:          "window_updated",
+		Session:       s.session,
+		ServerID:      serverID,
+		OrderRevision: orderRevision,
+		StateRevision: stateRevision,
+		Window:        &snap,
+	})
+}
+
+func (s *muxServer) broadcastWindowMutation(
+	eventType string,
+	window *windowSnapshot,
+	snapshots []windowSnapshot,
+	serverID string,
+	orderRevision uint64,
+	stateRevision uint64,
+	activeChanged bool,
+) {
+	s.broadcast(controlResponse{
+		Type:          eventType,
+		Session:       s.session,
+		ServerID:      serverID,
+		OrderRevision: orderRevision,
+		StateRevision: stateRevision,
+		Window:        window,
+	})
+	s.broadcast(controlResponse{
+		Type:          "window_list",
+		Session:       s.session,
+		ServerID:      serverID,
+		OrderRevision: orderRevision,
+		StateRevision: stateRevision,
+		Windows:       snapshots,
+	})
+	if activeChanged {
+		s.broadcast(controlResponse{
+			Type:          "active_window_changed",
+			Session:       s.session,
+			ServerID:      serverID,
+			OrderRevision: orderRevision,
+			StateRevision: stateRevision,
+			Windows:       snapshots,
+		})
+	}
+}
+
 // broadcastWindowListCached snapshots and enqueues the current window list
 // atomically under s.mu before triggering a single-flight background metadata
 // refresh, ensuring no newer window_updated can be queued ahead of it.
@@ -10966,19 +10924,7 @@ func (s *muxServer) refreshWindowProcessMetadataAndBroadcast(window *muxWindow) 
 	s.mu.Lock()
 	if !s.closed && s.windowByIDLocked(window.id) == window && !window.closed &&
 		window.broadcastIdentityLocked() != before {
-		snap := s.snapshotLocked(window)
-		serverID := s.serverIDLocked()
-		orderRevision := s.orderRevisionLocked()
-		stateRevision := s.bumpStateRevisionLocked()
-		window.lastBroadcast = time.Now()
-		s.broadcastLocked(controlResponse{
-			Type:          "window_updated",
-			Session:       s.session,
-			ServerID:      serverID,
-			OrderRevision: orderRevision,
-			StateRevision: stateRevision,
-			Window:        &snap,
-		})
+		s.broadcastWindowStateLocked(window, true)
 	}
 	s.mu.Unlock()
 }
@@ -11345,15 +11291,7 @@ func (s *muxServer) acknowledgeWindowAlertsLocked(window *muxWindow) {
 	if window.alert || len(window.notificationOscs) != 0 {
 		window.alert = false
 		window.notificationOscs = nil
-		snapshot := s.snapshotLocked(window)
-		s.broadcastLocked(controlResponse{
-			Type:          "window_updated",
-			Session:       s.session,
-			ServerID:      s.serverIDLocked(),
-			OrderRevision: s.orderRevisionLocked(),
-			StateRevision: s.bumpStateRevisionLocked(),
-			Window:        &snapshot,
-		})
+		s.broadcastWindowStateLocked(window, false)
 	}
 }
 
@@ -11732,34 +11670,9 @@ func (s *muxServer) closeWindowWithHandoff(windowID string, handoff bool) (bool,
 	s.attachMu.Unlock()
 	s.notePushWindowClosed(windowID, nativeAcpBridgeID)
 
-	s.broadcast(controlResponse{
-		Type:          "window_removed",
-		Session:       s.session,
-		ServerID:      serverID,
-		OrderRevision: orderRevision,
-		StateRevision: stateRevision,
-		Window:        &windowSnapshot{ID: windowID},
-	})
-	s.broadcast(controlResponse{
-		Type:          "window_list",
-		Session:       s.session,
-		ServerID:      serverID,
-		OrderRevision: orderRevision,
-		StateRevision: stateRevision,
-		Windows:       snapshots,
-	})
-	if activeChanged {
-		s.broadcast(controlResponse{
-			Type:          "active_window_changed",
-			Session:       s.session,
-			ServerID:      serverID,
-			OrderRevision: orderRevision,
-			StateRevision: stateRevision,
-			Windows:       snapshots,
-		})
-		if redrew {
-			signalForegroundResize(foregroundProcessGroup)
-		}
+	s.broadcastWindowMutation("window_removed", &windowSnapshot{ID: windowID}, snapshots, serverID, orderRevision, stateRevision, activeChanged)
+	if activeChanged && redrew {
+		signalForegroundResize(foregroundProcessGroup)
 	}
 	if process != nil {
 		process.Hangup()
@@ -13451,17 +13364,13 @@ func appendGroupedPrivateModeReplay(
 			// turned it on is no longer in the foreground; the prefix already
 			// disabled it, so the reattached client ends up in the effective
 			// (off) state instead of spewing mouse reports at a shell prompt.
-			if isMouseWheelMode(mode) && !window.mouseTrackingActiveLocked() {
+			if (mode == "1000" || mode == "1002" || mode == "1003") && !window.mouseTrackingActiveLocked() {
 				continue
 			}
 			replay = appendPrivateModeReplay(replay, mode, true)
 		}
 	}
 	return replay
-}
-
-func isMouseWheelMode(mode string) bool {
-	return mode == "1000" || mode == "1002" || mode == "1003"
 }
 
 func appendPrivateModeReplay(replay []byte, mode string, enabled bool) []byte {
@@ -18793,7 +18702,7 @@ func (s *muxServer) refreshProcessMetadataWithForce(windowID string, force bool)
 	command := existingCommand
 	if needCommandLookup {
 		if force {
-			command = commandNameForProcessGroupWithProcesses(pgrp, refreshCachedProcessTable(now))
+			command = commandNameForProcessGroupWithProcesses(pgrp, processTableSnapshot(now, true))
 		} else {
 			command = commandNameForProcessGroup(pgrp)
 		}
@@ -20613,19 +20522,7 @@ func (s *muxServer) refreshQuietAgentSessionTitles() bool {
 			s.mu.Unlock()
 			continue
 		}
-		snapshot := s.snapshotLocked(window)
-		serverID := s.serverIDLocked()
-		orderRevision := s.orderRevisionLocked()
-		stateRevision := s.bumpStateRevisionLocked()
-		window.lastBroadcast = time.Now()
-		s.broadcastLocked(controlResponse{
-			Type:          "window_updated",
-			Session:       s.session,
-			ServerID:      serverID,
-			OrderRevision: orderRevision,
-			StateRevision: stateRevision,
-			Window:        &snapshot,
-		})
+		s.broadcastWindowStateLocked(window, true)
 		s.mu.Unlock()
 	}
 	return true

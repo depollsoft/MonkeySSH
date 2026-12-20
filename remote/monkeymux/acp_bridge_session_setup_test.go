@@ -33,6 +33,7 @@ func attachSessionSetupTestClient(
 }
 
 func TestAcpBridgePrimesSessionSetupOnMidTurnAttach(t *testing.T) {
+	t.Parallel()
 	bridge := newTestAcpBridge()
 	defer close(bridge.done)
 
@@ -153,6 +154,7 @@ func TestAcpBridgePrimesSessionSetupOnMidTurnAttach(t *testing.T) {
 }
 
 func TestAcpBridgeUpdatesAndBroadcastsSessionSetupOnOptionChanges(t *testing.T) {
+	t.Parallel()
 	bridge := newTestAcpBridge()
 	defer close(bridge.done)
 
@@ -261,6 +263,7 @@ func TestAcpBridgeUpdatesAndBroadcastsSessionSetupOnOptionChanges(t *testing.T) 
 }
 
 func TestAcpBridgeDeliversSessionSetupAfterStaleReplayedSelectorUpdates(t *testing.T) {
+	t.Parallel()
 	bridge := newTestAcpBridge()
 	defer close(bridge.done)
 
@@ -333,6 +336,7 @@ func TestAcpBridgeDeliversSessionSetupAfterStaleReplayedSelectorUpdates(t *testi
 }
 
 func TestOrchestratorInitSessionSendsUnattendedCapabilitiesAndFallsBackToV1(t *testing.T) {
+	t.Parallel()
 	providerInR, providerInW := io.Pipe()
 	bridge := newTestAcpBridge()
 	bridge.stdin = providerInW
@@ -455,6 +459,7 @@ func TestOrchestratorInitSessionSendsUnattendedCapabilitiesAndFallsBackToV1(t *t
 }
 
 func TestAcpBridgeSessionSetupDoesNotConflateUnrelatedModeControls(t *testing.T) {
+	t.Parallel()
 	bridge := newTestAcpBridge()
 	defer close(bridge.done)
 
@@ -512,6 +517,7 @@ func TestAcpBridgeSessionSetupDoesNotConflateUnrelatedModeControls(t *testing.T)
 }
 
 func TestAcpBridgeSessionSetupPersistsProviderMetaModesAndEmptyConfigClear(t *testing.T) {
+	t.Parallel()
 	bridge := newTestAcpBridge()
 	defer close(bridge.done)
 
@@ -597,6 +603,7 @@ func TestAcpBridgeSessionSetupPersistsProviderMetaModesAndEmptyConfigClear(t *te
 }
 
 func TestAcpBridgeOptionFallbacksDoNotOverwriteAuthoritativeUpdates(t *testing.T) {
+	t.Parallel()
 	bridge := newTestAcpBridge()
 	defer close(bridge.done)
 
@@ -674,6 +681,7 @@ func TestAcpBridgeOptionFallbacksDoNotOverwriteAuthoritativeUpdates(t *testing.T
 }
 
 func TestAcpBridgeSessionSetupMatchesV2ConfigIdOptions(t *testing.T) {
+	t.Parallel()
 	bridge := newTestAcpBridge()
 	defer close(bridge.done)
 
@@ -710,6 +718,7 @@ func TestAcpBridgeSessionSetupMatchesV2ConfigIdOptions(t *testing.T) {
 }
 
 func TestAcpBridgePerOptionConfigObservationTracking(t *testing.T) {
+	t.Parallel()
 	bridge := newTestAcpBridge()
 	defer close(bridge.done)
 

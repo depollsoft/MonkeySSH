@@ -59,10 +59,6 @@ type museSessionCache struct {
 	entries map[string]museSessionCacheEntry
 }
 
-func museSessionIDFromOpenPath(_, path string) string {
-	return museSessionIDFromPath(path)
-}
-
 var readMuseSessionMetadataForOpenPath = readMuseSessionMetadata
 
 func museDirectOpenPathIdentity(path string) (string, bool) {
@@ -83,10 +79,6 @@ func museRecentSessions() []recentAgentSession {
 		sessions = append(sessions, recentAgentSession{entry.id, entry.cwd, entry.updated})
 	}
 	return sessions
-}
-
-func readMuseSessionCandidatesForHome(_ string) []agentSessionCandidate {
-	return readMuseSessionCandidates()
 }
 
 func readMuseSessionCandidates() []agentSessionCandidate {

@@ -397,7 +397,7 @@ func appendVTGlyph(out []byte, cell vtCell, plan vtGlyphPlan, clustered bool, ha
 			out = appendVTGraphemeMode(out, set)
 			mode = set
 		}
-		out = append(out, encodeRune(buf[:], r)...)
+		out = append(out, buf[:encodeRuneInto(buf[:], r)]...)
 	}
 	if mode != clustered {
 		out = appendVTGraphemeMode(out, clustered)

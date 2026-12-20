@@ -22,6 +22,82 @@ import (
 	"time"
 )
 
+func listenTestUnixAcpSocket(t *testing.T, bridgeID string) (net.Listener, string) {
+	t.Helper()
+	socket, err := acpSocketPath(bridgeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	return listener, socket
+}
+
+func serveFakeAcpCommandListener(t *testing.T, bridgeID, command, response string) func() {
+	t.Helper()
+	listener, _ := listenTestUnixAcpSocket(t, bridgeID)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			_ = conn.SetDeadline(time.Now().Add(2 * socketTimeout))
+			message, err := readAcpWireFrame(bufio.NewReader(conn))
+			if err == nil && message.Command == command {
+				if response == "" {
+					_, _ = io.Copy(io.Discard, conn)
+				} else {
+					_, _ = io.WriteString(conn, response)
+				}
+			}
+			_ = conn.Close()
+		}
+	}()
+	return func() {
+		_ = listener.Close()
+		<-done
+	}
+}
+
+func stubAcpRuntimeGOOSAndKeychain(t *testing.T, goos string, probe func() int) {
+	t.Helper()
+	originalGOOS := acpRuntimeGOOS
+	originalProbe := cursorAgentKeychainProbe
+	t.Cleanup(func() {
+		acpRuntimeGOOS = originalGOOS
+		cursorAgentKeychainProbe = originalProbe
+	})
+	t.Setenv("CURSOR_API_KEY", "")
+	t.Setenv("AGENT_CLI_CREDENTIAL_STORE", "")
+	acpRuntimeGOOS = goos
+	cursorAgentKeychainProbe = probe
+}
+
+func dialAndSendAcpFrame(t *testing.T, bridgeID string, msg acpWireMessage) (net.Conn, *bufio.Reader) {
+	t.Helper()
+	conn, err := dialAcpBridge(bridgeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if msg.Version == 0 {
+		msg.Version = acpBridgeProtocolVersion
+	}
+	if msg.BridgeID == "" {
+		msg.BridgeID = bridgeID
+	}
+	if err := writeAcpWireFrame(conn, msg); err != nil {
+		_ = conn.Close()
+		t.Fatal(err)
+	}
+	return conn, bufio.NewReader(conn)
+}
+
 func TestRequestAcpBridgeStopAndWaitTreatsMissingBridgeAsStopped(t *testing.T) {
 	runtimeRoot := shortUnixSocketDir(t)
 	t.Setenv("XDG_RUNTIME_DIR", runtimeRoot)
@@ -294,18 +370,8 @@ func TestStopAcpBridgeIfUnattachedSparesABridgeWithAClient(t *testing.T) {
 	t.Cleanup(func() { acpStopUnattachedWait, acpStopUnattachedRetry = previousWait, previousRetry })
 	attach := func() net.Conn {
 		t.Helper()
-		conn, err := dialAcpBridge(bridge.id)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := writeAcpWireFrame(conn, acpWireMessage{
-			Version:  acpBridgeProtocolVersion,
-			Type:     "hello",
-			BridgeID: bridge.id,
-		}); err != nil {
-			t.Fatal(err)
-		}
-		if hello := readTestAcpFrame(t, bufio.NewReader(conn), conn); hello.Type != "hello" {
+		conn, reader := dialAndSendAcpFrame(t, bridge.id, acpWireMessage{Type: "hello"})
+		if hello := readTestAcpFrame(t, reader, conn); hello.Type != "hello" {
 			t.Fatalf("attach hello = %#v", hello)
 		}
 		return conn
@@ -526,18 +592,10 @@ func TestRequestAcpBridgeStopAndWaitRespectsLifetimeLock(t *testing.T) {
 		t.Cleanup(func() { acpStopWaitTimeout = previousWait })
 
 		const bridgeID = "1234567890abcdef1234567890abcdef"
-		socket, err := acpSocketPath(bridgeID)
-		if err != nil {
-			t.Fatal(err)
-		}
+		listener, socket := listenTestUnixAcpSocket(t, bridgeID)
 		release := holdAcpBridgeLifetime(socket)
 		var releasing atomic.Bool
 		done := make(chan struct{})
-		listener, err := net.Listen("unix", socket)
-		if err != nil {
-			release()
-			t.Fatal(err)
-		}
 		t.Cleanup(func() {
 			_ = listener.Close()
 			<-done
@@ -560,7 +618,7 @@ func TestRequestAcpBridgeStopAndWaitRespectsLifetimeLock(t *testing.T) {
 			release()
 		}()
 
-		err = requestAcpBridgeStopAndWait(bridgeID)
+		err := requestAcpBridgeStopAndWait(bridgeID)
 		if err != nil {
 			t.Fatalf("requestAcpBridgeStopAndWait = %v, want nil after lock release", err)
 		}
@@ -577,17 +635,8 @@ func TestRequestAcpBridgeStopAndWaitRespectsLifetimeLock(t *testing.T) {
 		t.Cleanup(func() { acpStopWaitTimeout = previousWait })
 
 		const bridgeID = "abcdef1234567890abcdef1234567890"
-		socket, err := acpSocketPath(bridgeID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		release := holdAcpBridgeLifetime(socket)
-		t.Cleanup(release)
-		listener, err := net.Listen("unix", socket)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = listener.Close() })
+		listener, socket := listenTestUnixAcpSocket(t, bridgeID)
+		t.Cleanup(holdAcpBridgeLifetime(socket))
 		go func() {
 			conn, err := listener.Accept()
 			if err != nil {
@@ -627,11 +676,7 @@ func TestRequestAcpBridgeStopAndWaitRespectsLifetimeLock(t *testing.T) {
 			_ = file.Close()
 			t.Skip("current user bypasses file permissions")
 		}
-		listener, err := net.Listen("unix", socket)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = listener.Close() })
+		listener, _ := listenTestUnixAcpSocket(t, bridgeID)
 		go func() {
 			conn, err := listener.Accept()
 			if err != nil {
@@ -714,35 +759,8 @@ func TestRequestAcpBridgeStopAndWaitPreservesStatusFailures(t *testing.T) {
 		t.Run(response, func(t *testing.T) {
 			t.Setenv("XDG_RUNTIME_DIR", shortUnixSocketDir(t))
 			bridge := newTestAcpBridge()
-			socket, err := acpSocketPath(bridge.id)
-			if err != nil {
-				t.Fatal(err)
-			}
-			listener, err := net.Listen("unix", socket)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer listener.Close()
-			done := make(chan struct{})
-			go func() {
-				defer close(done)
-				for {
-					conn, err := listener.Accept()
-					if err != nil {
-						return
-					}
-					_ = conn.SetDeadline(time.Now().Add(2 * socketTimeout))
-					message, err := readAcpWireFrame(bufio.NewReader(conn))
-					if err == nil && message.Command == "status" {
-						if response == "" {
-							_, _ = io.Copy(io.Discard, conn)
-						} else {
-							_, _ = io.WriteString(conn, response)
-						}
-					}
-					_ = conn.Close()
-				}
-			}()
+			stopListener := serveFakeAcpCommandListener(t, bridge.id, "status", response)
+			defer stopListener()
 			server := newMuxServer("test")
 			server.windows = []*muxWindow{{id: "@1", nativeAcpBridgeID: bridge.id}}
 			server.activeID = "@1"
@@ -777,8 +795,7 @@ func TestRequestAcpBridgeStopAndWaitPreservesStatusFailures(t *testing.T) {
 					t.Error("status request exceeded its deadline")
 				}
 			}
-			_ = listener.Close()
-			<-done
+			stopListener()
 			if _, err := server.closeWindow("@1"); err != nil {
 				t.Fatalf("retry after bridge disappeared: %v", err)
 			}
@@ -802,35 +819,8 @@ func TestCloseNativeWindowPreservesRetryableWindowOnStopReplyFailures(t *testing
 		t.Run(response, func(t *testing.T) {
 			t.Setenv("XDG_RUNTIME_DIR", shortUnixSocketDir(t))
 			bridge := newTestAcpBridge()
-			socket, err := acpSocketPath(bridge.id)
-			if err != nil {
-				t.Fatal(err)
-			}
-			listener, err := net.Listen("unix", socket)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer listener.Close()
-			done := make(chan struct{})
-			go func() {
-				defer close(done)
-				for {
-					conn, err := listener.Accept()
-					if err != nil {
-						return
-					}
-					_ = conn.SetDeadline(time.Now().Add(2 * socketTimeout))
-					message, err := readAcpWireFrame(bufio.NewReader(conn))
-					if err == nil && message.Command == "stop" {
-						if response == "" {
-							_, _ = io.Copy(io.Discard, conn)
-						} else {
-							_, _ = io.WriteString(conn, response)
-						}
-					}
-					_ = conn.Close()
-				}
-			}()
+			stopListener := serveFakeAcpCommandListener(t, bridge.id, "stop", response)
+			defer stopListener()
 			server := newMuxServer("test")
 			server.windows = []*muxWindow{{id: "@1", nativeAcpBridgeID: bridge.id}}
 			server.activeID = "@1"
@@ -859,8 +849,7 @@ func TestCloseNativeWindowPreservesRetryableWindowOnStopReplyFailures(t *testing
 				t.Error("stop request exceeded its deadline")
 			}
 
-			_ = listener.Close()
-			<-done
+			stopListener()
 			if _, err := server.closeWindow("@1"); err != nil {
 				t.Fatalf("retry after bridge disappeared: %v", err)
 			}
@@ -875,17 +864,9 @@ func TestCloseNativeWindowWaitsForLegacyBridgeWithoutAsyncStopCapability(t *test
 	t.Cleanup(func() { acpStopWaitTimeout = previousWait })
 
 	bridge := newTestAcpBridge()
-	socket, err := acpSocketPath(bridge.id)
-	if err != nil {
-		t.Fatal(err)
-	}
+	listener, socket := listenTestUnixAcpSocket(t, bridge.id)
 	release := holdAcpBridgeLifetime(socket)
 	var released atomic.Bool
-	listener, err := net.Listen("unix", socket)
-	if err != nil {
-		release()
-		t.Fatal(err)
-	}
 	done := make(chan struct{})
 	t.Cleanup(func() {
 		_ = listener.Close()
@@ -1697,16 +1678,7 @@ func TestAcpProviderExitWaitsForFinalOutputDrain(t *testing.T) {
 }
 
 func TestValidateAcpProviderEnvironmentDetectsLockedCursorKeychain(t *testing.T) {
-	originalGOOS := acpRuntimeGOOS
-	originalProbe := cursorAgentKeychainProbe
-	t.Cleanup(func() {
-		acpRuntimeGOOS = originalGOOS
-		cursorAgentKeychainProbe = originalProbe
-	})
-	t.Setenv("CURSOR_API_KEY", "")
-	t.Setenv("AGENT_CLI_CREDENTIAL_STORE", "")
-	acpRuntimeGOOS = "darwin"
-	cursorAgentKeychainProbe = func() int { return 36 }
+	stubAcpRuntimeGOOSAndKeychain(t, "darwin", func() int { return 36 })
 
 	if err := validateAcpProviderEnvironment(cursorAgentAcpProviderID); !errors.Is(err, errCursorAgentKeychainLocked) {
 		t.Fatalf("locked Cursor keychain error = %v", err)
@@ -2209,19 +2181,8 @@ func TestAcpBridgeStartConnectListStatusAndStop(t *testing.T) {
 		t.Fatalf("status = %#v", status)
 	}
 
-	conn, err := dialAcpBridge(bridge.id)
-	if err != nil {
-		t.Fatal(err)
-	}
+	conn, reader := dialAndSendAcpFrame(t, bridge.id, acpWireMessage{Type: "hello"})
 	defer conn.Close()
-	if err := writeAcpWireFrame(conn, acpWireMessage{
-		Version:  acpBridgeProtocolVersion,
-		Type:     "hello",
-		BridgeID: bridge.id,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	reader := bufio.NewReader(conn)
 	hello := readTestAcpFrame(t, reader, conn)
 	if hello.Type != "hello" || !hello.CanSend || hello.Bridge == nil {
 		t.Fatalf("attach hello = %#v", hello)
@@ -2242,19 +2203,7 @@ func TestAcpReconnectReplaysAfterAck(t *testing.T) {
 	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"one"}`), "", nil)
 	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"two"}`), "", nil)
 
-	conn, err := dialAcpBridge(bridge.id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := writeAcpWireFrame(conn, acpWireMessage{
-		Version:  acpBridgeProtocolVersion,
-		Type:     "hello",
-		BridgeID: bridge.id,
-		LastAck:  1,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	reader := bufio.NewReader(conn)
+	conn, reader := dialAndSendAcpFrame(t, bridge.id, acpWireMessage{Type: "hello", LastAck: 1})
 	_ = readTestAcpFrame(t, reader, conn) // hello
 	replayed := readTestAcpFrame(t, reader, conn)
 	if replayed.Type != "output" || replayed.Sequence != 2 {
@@ -2269,20 +2218,8 @@ func TestAcpReconnectReplaysAfterAck(t *testing.T) {
 	}
 	_ = conn.Close()
 
-	conn, err = dialAcpBridge(bridge.id)
-	if err != nil {
-		t.Fatal(err)
-	}
+	conn, reader = dialAndSendAcpFrame(t, bridge.id, acpWireMessage{Type: "hello", LastAck: 2})
 	defer conn.Close()
-	if err := writeAcpWireFrame(conn, acpWireMessage{
-		Version:  acpBridgeProtocolVersion,
-		Type:     "hello",
-		BridgeID: bridge.id,
-		LastAck:  2,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	reader = bufio.NewReader(conn)
 	_ = readTestAcpFrame(t, reader, conn)
 	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"three"}`), "", nil)
 	next := readTestAcpFrame(t, reader, conn)
@@ -2316,19 +2253,8 @@ func TestAcpReplayOverflowSignalsRetainedSequence(t *testing.T) {
 		Data:     json.RawMessage(`{"jsonrpc":"2.0","method":"update"}`),
 	}, "", acpEventRoute{})
 	bridge.mu.Unlock()
-	conn, err := dialAcpBridge(bridge.id)
-	if err != nil {
-		t.Fatal(err)
-	}
+	conn, reader := dialAndSendAcpFrame(t, bridge.id, acpWireMessage{Type: "hello"})
 	defer conn.Close()
-	if err := writeAcpWireFrame(conn, acpWireMessage{
-		Version:  acpBridgeProtocolVersion,
-		Type:     "hello",
-		BridgeID: bridge.id,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	reader := bufio.NewReader(conn)
 	_ = readTestAcpFrame(t, reader, conn)
 	overflow := readTestAcpFrame(t, reader, conn)
 	if overflow.Type != "overflow" || overflow.RetainedFrom != 2 {
@@ -2397,16 +2323,7 @@ func TestAcpIdleCleanupRequiresTrueIdle(t *testing.T) {
 }
 
 func TestCursorAcpProviderRejectsLockedKeychainBeforeLaunch(t *testing.T) {
-	originalGOOS := acpRuntimeGOOS
-	originalProbe := cursorAgentKeychainProbe
-	t.Cleanup(func() {
-		acpRuntimeGOOS = originalGOOS
-		cursorAgentKeychainProbe = originalProbe
-	})
-	t.Setenv("CURSOR_API_KEY", "")
-	t.Setenv("AGENT_CLI_CREDENTIAL_STORE", "")
-	acpRuntimeGOOS = "darwin"
-	cursorAgentKeychainProbe = func() int { return 36 }
+	stubAcpRuntimeGOOSAndKeychain(t, "darwin", func() int { return 36 })
 
 	bridge, err := newAcpBridge(
 		"0123456789abcdef0123456789abcdef",
@@ -2421,16 +2338,7 @@ func TestCursorAcpProviderRejectsLockedKeychainBeforeLaunch(t *testing.T) {
 }
 
 func TestStartAcpBridgePreservesLockedKeychainError(t *testing.T) {
-	originalGOOS := acpRuntimeGOOS
-	originalProbe := cursorAgentKeychainProbe
-	t.Cleanup(func() {
-		acpRuntimeGOOS = originalGOOS
-		cursorAgentKeychainProbe = originalProbe
-	})
-	t.Setenv("CURSOR_API_KEY", "")
-	t.Setenv("AGENT_CLI_CREDENTIAL_STORE", "")
-	acpRuntimeGOOS = "darwin"
-	cursorAgentKeychainProbe = func() int { return 36 }
+	stubAcpRuntimeGOOSAndKeychain(t, "darwin", func() int { return 36 })
 
 	bridge, err := startAcpBridgeInProcess(
 		context.Background(),

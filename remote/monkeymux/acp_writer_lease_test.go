@@ -665,117 +665,91 @@ func TestAcpDuplicateAnswerLeavesTheReplayCopyForARetry(t *testing.T) {
 	}
 }
 
-func TestAcpWriterLeaseNoticeAlwaysCarriesTheCount(t *testing.T) {
+func TestAcpWriterLeaseAcceptedInputCounts(t *testing.T) {
 	t.Parallel()
-	bridge, _ := newCancelTestBridge(t)
-	newTestLeaseClock(bridge)
-
-	ipad, ipadReader, _ := attachLeaseClient(t, bridge, "iPad", testTokenIPad, false)
-	attachLeaseClient(t, bridge, "iPhone", testTokenIPhone, true)
-	_ = ipad.SetReadDeadline(time.Now().Add(time.Second))
-	raw, err := ipadReader.ReadBytes('\n')
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Zero is written out, so a client can tell it from a bridge that does
-	// not count.
-	if !bytes.Contains(raw, []byte(`"type":"lease"`)) ||
-		!bytes.Contains(raw, []byte(`"acceptedInputs":0`)) {
-		t.Fatalf("lease notice = %s, want an explicit zero count", raw)
-	}
-}
-
-func TestAcpWriterLeaseReportsThePreviousConnectionsCount(t *testing.T) {
-	t.Parallel()
-	bridge, lines := newCancelTestBridge(t)
-	newTestLeaseClock(bridge)
-
-	first, _, firstHello := attachLeaseClient(t, bridge, "iPad", testTokenIPad, false)
-	sendTestClientInput(t, first, `{"jsonrpc":"2.0","method":"one"}`)
-	sendTestClientInput(t, first, `{"jsonrpc":"2.0","method":"two"}`)
-	_ = nextProviderLine(t, lines)
-	_ = nextProviderLine(t, lines)
-	// A network switch: the same process reattaches as writer.
-	_, _, hello := reattachLeaseClient(t, bridge, "iPad", testTokenIPad, firstHello)
-	if !hello.CanSend || hello.PreviousAcceptedInputs == nil ||
-		*hello.PreviousAcceptedInputs != 2 {
-		t.Fatalf("reattach hello = %#v, want the old connection's count 2", hello)
-	}
-}
-
-func TestAcpWriterLeaseProbeReportsThePreviousConnectionsCount(t *testing.T) {
-	t.Parallel()
-	bridge, lines := newCancelTestBridge(t)
-	newTestLeaseClock(bridge)
-
-	ipad, _, ipadHello := attachLeaseClient(t, bridge, "iPad", testTokenIPad, false)
-	sendTestClientInput(t, ipad, `{"jsonrpc":"2.0","method":"one"}`)
-	_ = nextProviderLine(t, lines)
-	attachLeaseClient(t, bridge, "iPhone", testTokenIPhone, true)
-
-	// The iPad wakes on a new connection and finds the chat taken.
-	_, _, probe := reattachLeaseClient(t, bridge, "iPad", testTokenIPad, ipadHello)
-	if probe.CanSend || probe.PreviousAcceptedInputs == nil ||
-		*probe.PreviousAcceptedInputs != 1 {
-		t.Fatalf("probe = %#v, want the old connection's count 1", probe)
-	}
-}
-
-func TestAcpWriterLeaseTokenlessResumeAttachesAfresh(t *testing.T) {
-	t.Parallel()
-	bridge, _ := newCancelTestBridge(t)
-	newTestLeaseClock(bridge)
-	publishTestProviderFrame(t, bridge, `{"jsonrpc":"2.0","method":"history"}`)
-
-	attachLeaseClient(t, bridge, "iPad", "", false)
-	other, _, _ := attachLeaseClient(t, bridge, "iPhone", "", true)
-	_ = other.Close()
-	waitForNoWriter(t, bridge)
-
-	// Without tokens the bridge cannot tell the two apart, so it must not
-	// assume the resuming client is the one that wrote last.
-	ipad, ipadReader := attachTestClient(t, bridge, acpWireMessage{
-		Capabilities: []string{acpWriterLeaseCapability},
-		DeviceLabel:  "iPad",
-		LastAck:      1,
+	t.Run("notice always carries explicit zero count", func(t *testing.T) {
+		t.Parallel()
+		bridge, _ := newCancelTestBridge(t)
+		newTestLeaseClock(bridge)
+		ipad, ipadReader, _ := attachLeaseClient(t, bridge, "iPad", testTokenIPad, false)
+		attachLeaseClient(t, bridge, "iPhone", testTokenIPhone, true)
+		_ = ipad.SetReadDeadline(time.Now().Add(time.Second))
+		raw, err := ipadReader.ReadBytes('\n')
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Zero is written out, so a client can tell it from a bridge that does not count.
+		if !bytes.Contains(raw, []byte(`"type":"lease"`)) || !bytes.Contains(raw, []byte(`"acceptedInputs":0`)) {
+			t.Fatalf("lease notice = %s, want an explicit zero count", raw)
+		}
 	})
-	if hello := readTestAcpFrame(t, ipadReader, ipad); hello.CanSend {
-		t.Fatalf("tokenless resume = %#v, want a probe", hello)
-	}
-}
 
-func TestAcpWriterLeaseLostHelloKeepsTheEarlierCount(t *testing.T) {
-	t.Parallel()
-	bridge, lines := newCancelTestBridge(t)
-	newTestLeaseClock(bridge)
+	t.Run("tokenless resume attaches as probe", func(t *testing.T) {
+		t.Parallel()
+		bridge, _ := newCancelTestBridge(t)
+		newTestLeaseClock(bridge)
+		publishTestProviderFrame(t, bridge, `{"jsonrpc":"2.0","method":"history"}`)
+		attachLeaseClient(t, bridge, "iPad", "", false)
+		other, _, _ := attachLeaseClient(t, bridge, "iPhone", "", true)
+		_ = other.Close()
+		waitForNoWriter(t, bridge)
+		// Without tokens the bridge cannot tell the two apart.
+		ipad, ipadReader := attachTestClient(t, bridge, acpWireMessage{
+			Capabilities: []string{acpWriterLeaseCapability}, DeviceLabel: "iPad", LastAck: 1,
+		})
+		if hello := readTestAcpFrame(t, ipadReader, ipad); hello.CanSend {
+			t.Fatalf("tokenless resume = %#v, want a probe", hello)
+		}
+	})
 
-	first, _, firstHello := attachLeaseClient(t, bridge, "iPad", testTokenIPad, false)
-	sendTestClientInput(t, first, testPromptInput)
-	_ = nextProviderLine(t, lines)
-	// The app reconnects, but this connection's hello never reaches it, so
-	// it sends nothing and the bridge sees it leave with a count of zero.
-	lost, _, _ := reattachLeaseClient(t, bridge, "iPad", testTokenIPad, firstHello)
-	_ = lost.Close()
-	waitForNoWriter(t, bridge)
-
-	// The next connection still asks about the one whose hello it read.
-	_, _, hello := reattachLeaseClient(t, bridge, "iPad", testTokenIPad, firstHello)
-	if hello.PreviousAcceptedInputs == nil || *hello.PreviousAcceptedInputs != 1 {
-		t.Fatalf("hello = %#v, want the first connection's count 1", hello)
-	}
-}
-
-func TestAcpWriterLeaseReportsNoCountForAnotherProcess(t *testing.T) {
-	t.Parallel()
-	bridge, lines := newCancelTestBridge(t)
-	newTestLeaseClock(bridge)
-
-	ipad, _, ipadHello := attachLeaseClient(t, bridge, "iPad", testTokenIPad, false)
-	sendTestClientInput(t, ipad, testPromptInput)
-	_ = nextProviderLine(t, lines)
-	_, _, hello := reattachLeaseClient(t, bridge, "iPhone", testTokenIPhone, ipadHello)
-	if hello.PreviousAcceptedInputs != nil {
-		t.Fatalf("hello = %#v, want no count for another process's connection", hello)
+	const (
+		inOne = `{"jsonrpc":"2.0","method":"one"}`
+		inTwo = `{"jsonrpc":"2.0","method":"two"}`
+	)
+	for _, tc := range []struct {
+		name           string
+		inputs         []string
+		takeover       bool
+		lostReconnect  bool
+		label, token   string
+		checkCanSend   bool
+		wantCanSend    bool
+		wantPrevInputs int // -1 means expect nil
+	}{
+		{"reattach reports previous count", []string{inOne, inTwo}, false, false, "iPad", testTokenIPad, true, true, 2},
+		{"probe reports previous count", []string{inOne}, true, false, "iPad", testTokenIPad, true, false, 1},
+		{"lost hello keeps earlier count", []string{testPromptInput}, false, true, "iPad", testTokenIPad, false, false, 1},
+		{"no count for another process", []string{testPromptInput}, false, false, "iPhone", testTokenIPhone, false, false, -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			bridge, lines := newCancelTestBridge(t)
+			newTestLeaseClock(bridge)
+			first, _, firstHello := attachLeaseClient(t, bridge, "iPad", testTokenIPad, false)
+			for _, input := range tc.inputs {
+				sendTestClientInput(t, first, input)
+				_ = nextProviderLine(t, lines)
+			}
+			if tc.takeover {
+				attachLeaseClient(t, bridge, "iPhone", testTokenIPhone, true)
+			}
+			if tc.lostReconnect {
+				lost, _, _ := reattachLeaseClient(t, bridge, "iPad", testTokenIPad, firstHello)
+				_ = lost.Close()
+				waitForNoWriter(t, bridge)
+			}
+			_, _, hello := reattachLeaseClient(t, bridge, tc.label, tc.token, firstHello)
+			if tc.checkCanSend && hello.CanSend != tc.wantCanSend {
+				t.Fatalf("hello.CanSend = %v, want %v (%#v)", hello.CanSend, tc.wantCanSend, hello)
+			}
+			if tc.wantPrevInputs < 0 {
+				if hello.PreviousAcceptedInputs != nil {
+					t.Fatalf("hello = %#v, want nil PreviousAcceptedInputs", hello)
+				}
+			} else if hello.PreviousAcceptedInputs == nil || *hello.PreviousAcceptedInputs != uint64(tc.wantPrevInputs) {
+				t.Fatalf("hello = %#v, want PreviousAcceptedInputs=%d", hello, tc.wantPrevInputs)
+			}
+		})
 	}
 }
 

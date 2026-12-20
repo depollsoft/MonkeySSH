@@ -108,6 +108,7 @@ func TestSplitQueryWhileChatYieldsPrimary(t *testing.T) {
 }
 
 func TestChatPausesOriginalQueryParser(t *testing.T) {
+	t.Parallel()
 	s, _, _, phone := newVisibilityTestServer(t)
 	s.handleWindowOutput("@1", []byte("\x1b[1"))
 	waitForTestAttachWrites(t, s)
@@ -122,6 +123,7 @@ func TestChatPausesOriginalQueryParser(t *testing.T) {
 }
 
 func TestCursorReportWhileChatPausesTerminal(t *testing.T) {
+	t.Parallel()
 	s, ptys, _, phone := newVisibilityTestServer(t)
 	s.setClientVisibility(controlMessage{ClientID: "phone", Hidden: true, ParsingPaused: true}, nil)
 	s.handleWindowOutput("@1", []byte("\x1b[5;10H"+cursorPositionQuery+"\x1b[1;1H"))
@@ -136,6 +138,7 @@ func TestCursorReportWhileChatPausesTerminal(t *testing.T) {
 }
 
 func TestDeferredCursorQueryFollowsFrameOnChatResume(t *testing.T) {
+	t.Parallel()
 	s, _, _, phone := newVisibilityTestServer(t)
 	s.setClientVisibility(controlMessage{ClientID: "phone", Hidden: true, ParsingPaused: true}, nil)
 	s.handleWindowOutput("@1", []byte("updated\x1b[6"))

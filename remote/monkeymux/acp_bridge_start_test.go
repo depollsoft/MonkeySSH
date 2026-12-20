@@ -32,7 +32,10 @@ func setupAcpStartTest(t *testing.T) string {
 // than an ordinary socket request. The provider is already running.
 func TestStartAcpBridgeAllowsSlowListenerSetup(t *testing.T) {
 	command := setupAcpStartTest(t)
-	beforeAcpBridgeLifetimeRename = func(string) { time.Sleep(socketTimeout + 100*time.Millisecond) }
+	originalTimeout := socketTimeout
+	socketTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { socketTimeout = originalTimeout })
+	beforeAcpBridgeLifetimeRename = func(string) { time.Sleep(socketTimeout + 50*time.Millisecond) }
 	originalArgs := nativeAcpWindowArguments
 	t.Cleanup(func() { nativeAcpWindowArguments = originalArgs })
 	// The test binary cannot run "acp wait". Keep a shell in the window.

@@ -43,44 +43,9 @@ func stubWindowsProcessCommandLineForTest(t *testing.T, argvByPID map[int][]stri
 }
 
 func TestRestoreShellOverrideRequiresActiveWindowsConsoleProcess(t *testing.T) {
-	home := t.TempDir()
-	setTestHomeDir(t, home)
-	cwd := filepath.Join(t.TempDir(), "repo")
-	if err := os.MkdirAll(cwd, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	const codexID = "12345678-1234-4123-8123-123456789abc"
-	rolloutDir := filepath.Join(home, ".codex", "sessions", "2026", "12", "05")
-	if err := os.MkdirAll(rolloutDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	rolloutPath := filepath.Join(rolloutDir, "rollout-2026-12-05T00-00-00-"+codexID+".jsonl")
-	if err := os.WriteFile(rolloutPath, []byte(`{"type":"session_meta","payload":{"id":"`+codexID+`","cwd":"`+cwd+`"}}`+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	started := time.Now().Add(-2 * time.Second)
-	previousTable := processTableForMetadata
-	previousStarted := processStartedAtForMetadata
-	previousOpenFiles := processOpenFilePathsForMetadata
-	previousCwd := processWorkingDirectoryForMetadata
-	t.Cleanup(func() {
-		processTableForMetadata = previousTable
-		processStartedAtForMetadata = previousStarted
-		processOpenFilePathsForMetadata = previousOpenFiles
-		processWorkingDirectoryForMetadata = previousCwd
-	})
-	processStartedAtForMetadata = func(int) time.Time { return started }
-	processWorkingDirectoryForMetadata = func(int) string { return cwd }
-	processOpenFilePathsForMetadata = func(pid int) []string {
-		if pid == 101 {
-			return []string{rolloutPath}
-		}
-		return nil
-	}
+	fixture := setupCodexForegroundRestoreFixture(t, 101)
 
 	shellHistory := []byte("PS C:\\repo> ")
-	encodedHistory := base64.StdEncoding.EncodeToString(shellHistory)
 	baseProcesses := map[int]processInfo{
 		100: {pid: 100, ppid: 1, pgid: 1, comm: "pwsh.exe", args: "pwsh.exe"},
 		101: {pid: 101, ppid: 100, pgid: 100, comm: "codex.exe", args: "codex.exe"},
@@ -246,36 +211,16 @@ func TestRestoreShellOverrideRequiresActiveWindowsConsoleProcess(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			processTableForMetadata = func() map[int]processInfo { return tc.processes }
 			stubWindowsActiveConsoleForTest(t, map[int][]int{100: tc.consolePIDs}, tc.exeByPID)
-			restore := &serverRestore{
-				Windows: []restoreWindowState{{
-					ID:                    "@1",
-					Name:                  "Codex",
-					Cwd:                   cwd,
-					CurrentCommand:        "pwsh.exe",
-					PaneTitle:             "Codex",
-					PanePid:               100,
-					HistoryBase64:         encodedHistory,
-					HistoryStartsAtGround: true,
-				}},
-			}
-			enrichRestoreWithAgentSessionIDs(restore)
-			window := restore.Windows[0]
-			if got := agentToolForRestore(window); got != tc.wantTool {
-				t.Fatalf("agentToolForRestore = %q, want %q", got, tc.wantTool)
-			}
-			if window.AgentToolConfirmed != tc.wantConfirmed {
-				t.Fatalf("AgentToolConfirmed = %v, want %v", window.AgentToolConfirmed, tc.wantConfirmed)
-			}
-			options := createWindowOptionsForRestore(window, false)
-			if tc.wantShellHistory {
-				if options.command != "" || string(options.history) != string(shellHistory) {
-					t.Fatalf("shell options: command=%q history=%q", options.command, options.history)
-				}
-			} else {
-				if options.command == "" || len(options.history) != 0 {
-					t.Fatalf("agent options: command=%q history=%q", options.command, options.history)
-				}
-			}
+			assertCodexForegroundRestoreOutcome(
+				t,
+				fixture.cwd,
+				"pwsh.exe",
+				shellHistory,
+				tc.wantTool,
+				tc.wantConfirmed,
+				"",
+				tc.wantShellHistory,
+			)
 		})
 	}
 }

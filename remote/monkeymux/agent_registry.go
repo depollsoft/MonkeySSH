@@ -4,6 +4,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -234,12 +235,12 @@ func init() {
 				sessionIDPattern:  agentIdentityUUIDPattern,
 				resumeArgPatterns: []*regexp.Regexp{museResumeArgumentPattern},
 				fileBacked:        true,
-				readCandidates:    readMuseSessionCandidatesForHome,
+				readCandidates:    func(_ string) []agentSessionCandidate { return readMuseSessionCandidates() },
 				recentSessionsProvider: func() func(string) []recentAgentSession {
 					return storedSessionsByDirectory(normalizedMetadataPath, museRecentSessions)
 				},
 				probeOpenFiles:         true,
-				sessionIDFromOpenPath:  museSessionIDFromOpenPath,
+				sessionIDFromOpenPath:  func(_, path string) string { return museSessionIDFromPath(path) },
 				directOpenPathIdentity: museDirectOpenPathIdentity,
 			},
 		},
@@ -262,7 +263,9 @@ func init() {
 				sessionIDBlockers:   []string{"--resume", "-r", "--continue", "-c", "--session-id", "--fork-session"},
 			},
 			hooks: &agentHookSpec{
-				hookIdentity: claudeHookIdentity,
+				hookIdentity: func(hook agentHookPayload, _ *agentIdentity) bool {
+					return hook.Event == "SessionStart" && hook.AgentID == ""
+				},
 			},
 			sessions: &agentSessionSpec{
 				sessionIDPattern:       agentIdentityUUIDPattern,
@@ -274,10 +277,12 @@ func init() {
 				recentSessionsProvider: claudeRecentSessionsProvider,
 				filterForCwd:           claudeFilterCandidatesForCwd,
 				probeOpenFiles:         true,
-				directOpenPathIdentity: claudeDirectOpenPathIdentity,
+				directOpenPathIdentity: func(path string) (string, bool) { return claudeSessionIDFromProjectFile(path), false },
 				foreignOwners:          claudeForeignOwners,
 				followSessionChanges:   true,
-				readRegistryForPID:     claudeFollowRegistryForPID,
+				readRegistryForPID: func(home string, pid int) agentSessionCandidate {
+					return readClaudeSessionRegistryEntry(filepath.Join(home, ".claude", "sessions", strconv.Itoa(pid)+".json"))
+				},
 			},
 			titles: &agentTitleSpec{
 				newReader: func() agentSessionTitleReader { return &claudeSessionTitleScan{} },
@@ -349,8 +354,8 @@ func init() {
 					return storedSessionsByDirectory(normalizedMetadataPath, codexRecentSessions)
 				},
 				probeOpenFiles:         true,
-				sessionIDFromOpenPath:  codexSessionIDFromOpenPath,
-				directOpenPathIdentity: codexDirectOpenPathIdentity,
+				sessionIDFromOpenPath:  func(_, path string) string { return codexSessionIDFromRolloutFile(path) },
+				directOpenPathIdentity: func(path string) (string, bool) { return codexSessionIDFromRolloutFile(path), false },
 			},
 			titles: &agentTitleSpec{
 				newReader: func() agentSessionTitleReader { return &codexSessionTitleScan{} },
@@ -448,8 +453,10 @@ func init() {
 				sessionIDPattern:  agentIdentityUUIDPattern,
 				resumeArgPatterns: []*regexp.Regexp{resumeFlagArgumentPattern},
 				fileBacked:        true,
-				existsInStore:     cursorSessionExistsInStore,
-				readCandidates:    readCursorSessionCandidates,
+				existsInStore: func(home, id string) bool {
+					return childRegularFileExists(filepath.Join(home, ".cursor", "chats"), filepath.Join(id, "meta.json"))
+				},
+				readCandidates: readCursorSessionCandidates,
 				recentSessionsProvider: func() func(string) []recentAgentSession {
 					return storedSessionsByDirectory(normalizedAgentWorkspacePath, cursorRecentSessions)
 				},
@@ -487,10 +494,12 @@ func init() {
 				osc1337Handler: (*muxWindow).applyPiIdentityPayloadLocked,
 			},
 			sessions: &agentSessionSpec{
-				sessionIDPattern:       safePiSessionIDPattern,
-				resumeArgPatterns:      []*regexp.Regexp{sessionFlagArgumentPattern, sessionIDFlagArgumentPattern},
-				needsWindowActivity:    true,
-				customRestoreDiscovery: piRestoreDiscovery,
+				sessionIDPattern:    safePiSessionIDPattern,
+				resumeArgPatterns:   []*regexp.Regexp{sessionFlagArgumentPattern, sessionIDFlagArgumentPattern},
+				needsWindowActivity: true,
+				customRestoreDiscovery: func(restore *serverRestore, processes map[int]processInfo, panePids map[int]struct{}, cache *restoreOverrideCache) {
+					applyPiRestoreSessions(restore, discoverPiSessionsWithCache(restore, processes, panePids, cache))
+				},
 			},
 			titles: &agentTitleSpec{
 				newReader:              func() agentSessionTitleReader { return &piSessionTitleReader{} },

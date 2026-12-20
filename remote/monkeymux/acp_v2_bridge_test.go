@@ -12,6 +12,7 @@ import (
 )
 
 func TestIsAcpV2InitializeResult(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		raw  string
@@ -63,6 +64,7 @@ func TestIsAcpV2InitializeResult(t *testing.T) {
 }
 
 func TestMcpUiProxyPassesThroughAcpAndPreservesV2Stdio(t *testing.T) {
+	t.Parallel()
 	bridge, lines, sockPath := newMcpUiTestBridge(t)
 	conn, _, _ := dialMcpUiTestClient(t, sockPath, acpWireMessage{})
 
@@ -130,6 +132,7 @@ func TestMcpUiProxyPassesThroughAcpAndPreservesV2Stdio(t *testing.T) {
 }
 
 func TestHandoffMcpServersV2TypeAndAcpPassthrough(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name       string
 		initResult string
@@ -215,6 +218,7 @@ func TestHandoffMcpServersV2TypeAndAcpPassthrough(t *testing.T) {
 }
 
 func TestDetachedMcpOverAcpRequestsReturn33001(t *testing.T) {
+	t.Parallel()
 	bridge, lines, sockPath := newMcpUiTestBridge(t)
 
 	// 1. Detached: all three MCP-over-ACP agent->client requests get immediate -33001 errors.
@@ -323,6 +327,7 @@ func TestDetachedMcpOverAcpRequestsReturn33001(t *testing.T) {
 }
 
 func TestAcpV2SessionResumeWithReplayFromActsAsLoad(t *testing.T) {
+	t.Parallel()
 	if !isAcpSessionSetupMethod("session/resume") {
 		t.Fatal("session/resume must be a session setup method")
 	}
@@ -366,6 +371,7 @@ func TestAcpV2SessionResumeWithReplayFromActsAsLoad(t *testing.T) {
 }
 
 func TestAcpV2PushSignalsPermissionAndAsyncStateUpdate(t *testing.T) {
+	t.Parallel()
 	t.Run("v2 async prompt completes on idle state_update and counts v2 permission", func(t *testing.T) {
 		bridge, lines, sockPath := newMcpUiTestBridge(t)
 		conn, _, _ := dialMcpUiTestClient(t, sockPath, acpWireMessage{})
@@ -461,6 +467,7 @@ func TestAcpV2PushSignalsPermissionAndAsyncStateUpdate(t *testing.T) {
 }
 
 func TestHandoffRelayAndHostTurnSupportAcpV2(t *testing.T) {
+	t.Parallel()
 	// Verify handoffRelaysUpdate accepts v2 conversation updates and excludes state_update.
 	for _, kind := range []string{
 		"agent_message",
@@ -564,6 +571,7 @@ func TestHandoffRelayAndHostTurnSupportAcpV2(t *testing.T) {
 }
 
 func TestHostApprovePermissionExcludesInteractionRequests(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name   string
 		params string
@@ -731,6 +739,7 @@ func TestHostApprovePermissionExcludesInteractionRequests(t *testing.T) {
 }
 
 func TestAcpV2LatePromptAckDoesNotReactivateSettledTurn(t *testing.T) {
+	t.Parallel()
 	bridge, lines, sockPath := newMcpUiTestBridge(t)
 	conn, _, _ := dialMcpUiTestClient(t, sockPath, acpWireMessage{})
 
@@ -819,6 +828,7 @@ func TestAcpV2LatePromptAckDoesNotReactivateSettledTurn(t *testing.T) {
 }
 
 func TestAcpV2IdleBeforeAckWithoutRunningAndInitialResumeSnapshot(t *testing.T) {
+	t.Parallel()
 	bridge, lines, sockPath := newMcpUiTestBridge(t)
 	conn, _, _ := dialMcpUiTestClient(t, sockPath, acpWireMessage{})
 
@@ -866,6 +876,7 @@ func TestAcpV2IdleBeforeAckWithoutRunningAndInitialResumeSnapshot(t *testing.T) 
 }
 
 func TestAcpV2OverlappingPromptsForegroundTracking(t *testing.T) {
+	t.Parallel()
 	setupV2Bridge := func(t *testing.T) (*acpBridge, <-chan string, func(string), func(string) bool, func()) {
 		t.Helper()
 		bridge, lines, sockPath := newMcpUiTestBridge(t)
@@ -997,6 +1008,7 @@ func TestAcpV2OverlappingPromptsForegroundTracking(t *testing.T) {
 }
 
 func TestMcpOverAcpHostRelayAndClientDisconnectFailFast(t *testing.T) {
+	t.Parallel()
 	assertDetachedMcpError := func(t *testing.T, raw string, wantID string) {
 		t.Helper()
 		var resp struct {
@@ -1159,6 +1171,7 @@ func TestMcpOverAcpHostRelayAndClientDisconnectFailFast(t *testing.T) {
 }
 
 func TestAcpHostTurnToolUpdateNoTruncateAndV2MessageOrder(t *testing.T) {
+	t.Parallel()
 	t.Run("ordinary tool_call_update between chunks preserves prefix", func(t *testing.T) {
 		turn := &acpHostTurn{}
 		turn.observe("agent_message_chunk", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"before tool"}}}}`))
@@ -1218,6 +1231,7 @@ func TestAcpHostTurnToolUpdateNoTruncateAndV2MessageOrder(t *testing.T) {
 }
 
 func TestAcpV2TranscriptTailReconcilesUserMessageEchoAckAndUpserts(t *testing.T) {
+	t.Parallel()
 	extractUserMessages := func(frames []acpWireMessage) []struct {
 		Kind      string
 		MessageID string

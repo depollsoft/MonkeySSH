@@ -16,7 +16,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 	"unicode/utf8"
 )
@@ -407,10 +406,6 @@ func persistOrchestratorPolicy(dir string, enabled, unverified bool) error {
 	return err
 }
 
-func isOrchestratorMcpEnabledForSocket(socket string, env []string) bool {
-	return orchestratorAccessForSocket(socket, env) == nil
-}
-
 func orchestratorAccessForSocket(socket string, env []string) error {
 	if !orchestratorMcpEnabled(env) {
 		return errOrchestratorSessionOff
@@ -564,7 +559,7 @@ func orchestratorMcpArgsFromEnv(env []string) ([]string, bool) {
 	if socketPath == "" && session == "" {
 		return nil, false
 	}
-	if !isOrchestratorMcpEnabledForSocket(socketPath, env) {
+	if orchestratorAccessForSocket(socketPath, env) != nil {
 		return nil, false
 	}
 	return buildOrchestratorMcpArgs(socketPath, session, windowID, windowToken, ""), true
@@ -1939,153 +1934,18 @@ func runOrchestratorMcpServer(
 	out io.Writer,
 	call func(ctx context.Context, tool string, args json.RawMessage) orchestratorToolOutcome,
 ) error {
-	var writeMu sync.Mutex
-	write := func(id json.RawMessage, key string, value any) {
-		data, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, key: value})
-		if err != nil {
-			return
-		}
-		writeMu.Lock()
-		defer writeMu.Unlock()
-		_, _ = out.Write(append(data, '\n'))
-	}
-	fail := func(id json.RawMessage, code int, message string) {
-		write(id, "error", map[string]any{"code": code, "message": message})
-	}
-
-	ctx, cancelAll := context.WithCancel(context.Background())
-	defer cancelAll()
-	var callsMu sync.Mutex
-	calls := map[string]context.CancelFunc{}
-	var running sync.WaitGroup
-	defer running.Wait()
-	defer cancelAll()
-
-	reader := bufio.NewReaderSize(in, 64*1024)
-	for {
-		line, err := readOrchestratorMcpLine(reader)
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return nil
-			}
-			return err
-		}
-		if len(bytes.TrimSpace(line)) == 0 {
-			continue
-		}
-		var message struct {
-			ID     json.RawMessage `json:"id"`
-			Method string          `json:"method"`
-			Params json.RawMessage `json:"params"`
-		}
-		if json.Unmarshal(line, &message) != nil {
-			fail(json.RawMessage(`null`), -32700, "parse error")
-			continue
-		}
-		hasID := len(message.ID) > 0 && string(message.ID) != "null"
-		switch message.Method {
-		case "initialize":
-			var params struct {
-				ProtocolVersion string `json:"protocolVersion"`
-			}
-			_ = json.Unmarshal(message.Params, &params)
-			version := handoffMcpProtocolVersions[0]
-			if slices.Contains(handoffMcpProtocolVersions, params.ProtocolVersion) {
-				version = params.ProtocolVersion
-			}
-			write(message.ID, "result", map[string]any{
-				"protocolVersion": version,
-				"capabilities":    map[string]any{"tools": map[string]any{}},
-				"serverInfo": map[string]any{
-					"name":    orchestratorMcpServerName,
-					"title":   "MonkeyMux orchestrator",
-					"version": monkeyMuxVersion,
-				},
-				"instructions": orchestratorMcpInstructions,
-			})
-		case "notifications/initialized":
-			// Standard MCP client ready notification; no reply.
-		case "ping":
-			if hasID {
-				write(message.ID, "result", map[string]any{})
-			}
-		case "tools/list":
-			if hasID {
-				write(message.ID, "result", map[string]any{"tools": orchestratorMcpTools})
-			}
-		case "tools/call":
-			var params struct {
-				Name      string          `json:"name"`
-				Arguments json.RawMessage `json:"arguments"`
-			}
-			if json.Unmarshal(message.Params, &params) != nil || orchestratorToolProperties(params.Name) == nil {
-				if hasID {
-					fail(message.ID, -32602, "unknown tool")
-				}
-				continue
-			}
-			if !hasID {
-				continue
-			}
-			key := string(message.ID)
-			callCtx, cancel := context.WithCancel(ctx)
-			callsMu.Lock()
-			calls[key] = cancel
-			callsMu.Unlock()
-			running.Add(1)
-			go func() {
-				defer running.Done()
-				outcome := call(callCtx, params.Name, params.Arguments)
-				cancelled := callCtx.Err() != nil
-				callsMu.Lock()
-				delete(calls, key)
-				callsMu.Unlock()
-				cancel()
-				if cancelled {
-					return
-				}
-				write(message.ID, "result", map[string]any{
-					"content": []map[string]any{{"type": "text", "text": outcome.Text}},
-					"isError": outcome.IsError,
-				})
-			}()
-		case "notifications/cancelled":
-			var params struct {
-				RequestID json.RawMessage `json:"requestId"`
-			}
-			if json.Unmarshal(message.Params, &params) == nil {
-				callsMu.Lock()
-				cancel := calls[string(params.RequestID)]
-				callsMu.Unlock()
-				if cancel != nil {
-					cancel()
-				}
-			}
-		default:
-			if hasID {
-				fail(message.ID, -32601, "method not found")
-			}
-		}
-	}
-}
-
-func readOrchestratorMcpLine(reader *bufio.Reader) ([]byte, error) {
-	var line []byte
-	for {
-		chunk, err := reader.ReadSlice('\n')
-		line = append(line, chunk...)
-		if len(line) > orchestratorMcpMaxLineBytes {
-			return nil, errors.New("MCP message exceeds limit")
-		}
-		if err == nil {
-			return line, nil
-		}
-		if errors.Is(err, bufio.ErrBufferFull) {
-			continue
-		}
-		if errors.Is(err, io.EOF) && len(line) > 0 {
-			return line, nil
-		}
-		return nil, err
-	}
+	return runMcpStdioServer(in, out, mcpStdioServerConfig{
+		serverName:   orchestratorMcpServerName,
+		serverTitle:  "MonkeyMux orchestrator",
+		instructions: orchestratorMcpInstructions,
+		maxLineBytes: orchestratorMcpMaxLineBytes,
+		tools:        orchestratorMcpTools,
+		validTool: func(name string) bool {
+			return orchestratorToolProperties(name) != nil
+		},
+		call: func(ctx context.Context, _ string, tool string, args json.RawMessage) (string, bool) {
+			outcome := call(ctx, tool, args)
+			return outcome.Text, outcome.IsError
+		},
+	})
 }

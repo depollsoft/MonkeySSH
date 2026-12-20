@@ -1058,12 +1058,53 @@ func resolveOrchestratorCwd(rawCwd, fallbackCwd string) (string, error) {
 
 // --- Tool implementations ---
 
-func (c *orchestratorClient) toolListWorkspaces(ctx context.Context, rawArgs json.RawMessage) orchestratorToolOutcome {
-	var args struct {
-		IncludeAgents bool `json:"include_agents"`
+func decodeOrchestratorArgs[T any](raw json.RawMessage, required bool) (T, *orchestratorToolOutcome) {
+	var args T
+	if (required && len(raw) == 0) || (len(raw) > 0 && json.Unmarshal(raw, &args) != nil) {
+		out := orchestratorErrorOutcome("invalid arguments")
+		return args, &out
 	}
-	if len(rawArgs) > 0 && json.Unmarshal(rawArgs, &args) != nil {
-		return orchestratorErrorOutcome("invalid arguments")
+	return args, nil
+}
+
+func (c *orchestratorClient) resolveToolWindow(ctx context.Context, workspace, target string, defaultSelf bool) (string, string, windowSnapshot, *orchestratorToolOutcome) {
+	session, windows, callerID, err := c.fetchWindows(ctx, workspace)
+	if err != nil {
+		out := orchestratorErrorOutcome("%v", err)
+		return "", "", windowSnapshot{}, &out
+	}
+	spec := strings.TrimSpace(target)
+	if defaultSelf && spec == "" && callerID != "" {
+		spec = "self"
+	}
+	resolved, err := resolveWindowTarget(windows, callerID, spec)
+	if err != nil {
+		out := orchestratorErrorOutcome("%v", err)
+		return "", "", windowSnapshot{}, &out
+	}
+	return session, callerID, resolved, nil
+}
+
+func (c *orchestratorClient) resolveToolWindowList(ctx context.Context, workspace string, specs []string) (string, []windowSnapshot, *orchestratorToolOutcome) {
+	session, windows, callerID, err := c.fetchWindows(ctx, workspace)
+	if err != nil {
+		out := orchestratorErrorOutcome("%v", err)
+		return "", nil, &out
+	}
+	targets, err := resolveWindowTargetList(windows, callerID, specs)
+	if err != nil {
+		out := orchestratorErrorOutcome("%v", err)
+		return "", nil, &out
+	}
+	return session, targets, nil
+}
+
+func (c *orchestratorClient) toolListWorkspaces(ctx context.Context, rawArgs json.RawMessage) orchestratorToolOutcome {
+	args, errOut := decodeOrchestratorArgs[struct {
+		IncludeAgents bool `json:"include_agents"`
+	}](rawArgs, false)
+	if errOut != nil {
+		return *errOut
 	}
 	sessions, err := orchestratorListSessions()
 	if err != nil {
@@ -1131,18 +1172,18 @@ func (c *orchestratorClient) toolListWorkspaces(ctx context.Context, rawArgs jso
 }
 
 type orchestratorLaunchRequest struct {
-	Name            string
-	Cwd             string
-	Agent           string
-	AgentArgs       []string
-	Yolo            bool
-	ResumeSession   string
-	ContinueLast    bool
-	Command         string
-	Args            []string
-	Env             map[string]string
-	Prompt          string
-	OrchestratorMCP *bool
+	Name            string            `json:"name"`
+	Cwd             string            `json:"cwd"`
+	Agent           string            `json:"agent"`
+	AgentArgs       []string          `json:"agent_args"`
+	Yolo            bool              `json:"yolo"`
+	ResumeSession   string            `json:"resume_session"`
+	ContinueLast    bool              `json:"continue_last"`
+	Command         string            `json:"command"`
+	Args            []string          `json:"args"`
+	Env             map[string]string `json:"env"`
+	Prompt          string            `json:"prompt"`
+	OrchestratorMCP *bool             `json:"orchestrator_mcp"`
 }
 
 type preparedOrchestratorLaunch struct {
@@ -1280,42 +1321,18 @@ func (c *orchestratorClient) createSessionWithInitialWindow(
 }
 
 func (c *orchestratorClient) toolCreateWorkspace(ctx context.Context, rawArgs json.RawMessage) orchestratorToolOutcome {
-	var args struct {
-		Workspace          string            `json:"workspace"`
-		Name               string            `json:"name"`
-		Cwd                string            `json:"cwd"`
-		Agent              string            `json:"agent"`
-		AgentArgs          []string          `json:"agent_args"`
-		Yolo               bool              `json:"yolo"`
-		ResumeSession      string            `json:"resume_session"`
-		ContinueLast       bool              `json:"continue_last"`
-		Command            string            `json:"command"`
-		Args               []string          `json:"args"`
-		Env                map[string]string `json:"env"`
-		Cols               int               `json:"cols"`
-		Rows               int               `json:"rows"`
-		Prompt             string            `json:"prompt"`
-		BootTimeoutSeconds int               `json:"boot_timeout_seconds"`
-		OrchestratorMCP    *bool             `json:"orchestrator_mcp"`
-	}
-	if len(rawArgs) == 0 || json.Unmarshal(rawArgs, &args) != nil {
-		return orchestratorErrorOutcome("invalid arguments")
+	args, errOut := decodeOrchestratorArgs[struct {
+		orchestratorLaunchRequest
+		Workspace          string `json:"workspace"`
+		Cols               int    `json:"cols"`
+		Rows               int    `json:"rows"`
+		BootTimeoutSeconds int    `json:"boot_timeout_seconds"`
+	}](rawArgs, true)
+	if errOut != nil {
+		return *errOut
 	}
 	session := strings.TrimSpace(args.Workspace)
-	spec, err := prepareOrchestratorLaunchSpec(orchestratorLaunchRequest{
-		Name:            args.Name,
-		Cwd:             args.Cwd,
-		Agent:           args.Agent,
-		AgentArgs:       args.AgentArgs,
-		Yolo:            args.Yolo,
-		ResumeSession:   args.ResumeSession,
-		ContinueLast:    args.ContinueLast,
-		Command:         args.Command,
-		Args:            args.Args,
-		Env:             args.Env,
-		Prompt:          args.Prompt,
-		OrchestratorMCP: args.OrchestratorMCP,
-	})
+	spec, err := prepareOrchestratorLaunchSpec(args.orchestratorLaunchRequest)
 	if err != nil {
 		return orchestratorErrorOutcome("%v", err)
 	}
@@ -1350,12 +1367,12 @@ func (c *orchestratorClient) toolCreateWorkspace(ctx context.Context, rawArgs js
 }
 
 func (c *orchestratorClient) toolKillWorkspace(ctx context.Context, rawArgs json.RawMessage) orchestratorToolOutcome {
-	var args struct {
+	args, errOut := decodeOrchestratorArgs[struct {
 		Workspace string `json:"workspace"`
 		AllowSelf bool   `json:"allow_self"`
-	}
-	if len(rawArgs) == 0 || json.Unmarshal(rawArgs, &args) != nil {
-		return orchestratorErrorOutcome("invalid arguments")
+	}](rawArgs, true)
+	if errOut != nil {
+		return *errOut
 	}
 	session := strings.TrimSpace(args.Workspace)
 	if err := validateSessionName(session); err != nil {
@@ -1399,13 +1416,13 @@ func (c *orchestratorClient) toolListAvailableAgents(ctx context.Context) orches
 }
 
 func (c *orchestratorClient) toolListWindows(ctx context.Context, rawArgs json.RawMessage) orchestratorToolOutcome {
-	var args struct {
+	args, errOut := decodeOrchestratorArgs[struct {
 		Workspace      string `json:"workspace"`
 		IncludePreview bool   `json:"include_preview"`
 		PreviewLines   int    `json:"preview_lines"`
-	}
-	if len(rawArgs) > 0 && json.Unmarshal(rawArgs, &args) != nil {
-		return orchestratorErrorOutcome("invalid arguments")
+	}](rawArgs, false)
+	if errOut != nil {
+		return *errOut
 	}
 	previewLines := args.PreviewLines
 	if previewLines <= 0 {
@@ -1447,33 +1464,22 @@ func (c *orchestratorClient) callerFallbackCwd(ctx context.Context, session stri
 }
 
 func (c *orchestratorClient) toolCreateWindow(ctx context.Context, rawArgs json.RawMessage) orchestratorToolOutcome {
-	var args struct {
+	args, errOut := decodeOrchestratorArgs[struct {
+		orchestratorLaunchRequest
 		Workspace          string                     `json:"workspace"`
 		CreateWorkspace    bool                       `json:"create_workspace"`
 		Kind               string                     `json:"kind"`
-		Name               string                     `json:"name"`
-		Cwd                string                     `json:"cwd"`
-		Agent              string                     `json:"agent"`
-		AgentArgs          []string                   `json:"agent_args"`
-		Yolo               bool                       `json:"yolo"`
-		ResumeSession      string                     `json:"resume_session"`
-		ContinueLast       bool                       `json:"continue_last"`
 		Model              string                     `json:"model"`
 		Mode               string                     `json:"mode"`
 		ThoughtLevel       string                     `json:"thought_level"`
 		ConfigOptions      map[string]json.RawMessage `json:"config_options"`
-		Command            string                     `json:"command"`
-		Args               []string                   `json:"args"`
-		Env                map[string]string          `json:"env"`
 		Cols               int                        `json:"cols"`
 		Rows               int                        `json:"rows"`
-		Prompt             string                     `json:"prompt"`
 		BootTimeoutSeconds int                        `json:"boot_timeout_seconds"`
 		Background         *bool                      `json:"background"`
-		OrchestratorMCP    *bool                      `json:"orchestrator_mcp"`
-	}
-	if len(rawArgs) > 0 && json.Unmarshal(rawArgs, &args) != nil {
-		return orchestratorErrorOutcome("invalid arguments")
+	}](rawArgs, false)
+	if errOut != nil {
+		return *errOut
 	}
 
 	kind := strings.ToLower(strings.TrimSpace(args.Kind))
@@ -1520,20 +1526,7 @@ func (c *orchestratorClient) toolCreateWindow(ctx context.Context, rawArgs json.
 		return orchestratorErrorOutcome("`model`, `mode`, `thought_level`, and `config_options` are only supported with `kind: \"acp\"`")
 	}
 
-	spec, err := prepareOrchestratorLaunchSpec(orchestratorLaunchRequest{
-		Name:            args.Name,
-		Cwd:             args.Cwd,
-		Agent:           args.Agent,
-		AgentArgs:       args.AgentArgs,
-		Yolo:            args.Yolo,
-		ResumeSession:   args.ResumeSession,
-		ContinueLast:    args.ContinueLast,
-		Command:         args.Command,
-		Args:            args.Args,
-		Env:             args.Env,
-		Prompt:          args.Prompt,
-		OrchestratorMCP: args.OrchestratorMCP,
-	})
+	spec, err := prepareOrchestratorLaunchSpec(args.orchestratorLaunchRequest)
 	if err != nil {
 		return orchestratorErrorOutcome("%v", err)
 	}
@@ -1877,12 +1870,12 @@ func (c *orchestratorClient) deliverInitialPromptWithTimeout(
 }
 
 func (c *orchestratorClient) toolSelectWindow(ctx context.Context, rawArgs json.RawMessage) orchestratorToolOutcome {
-	var args struct {
+	args, errOut := decodeOrchestratorArgs[struct {
 		Workspace string `json:"workspace"`
 		Window    string `json:"window"`
-	}
-	if len(rawArgs) == 0 || json.Unmarshal(rawArgs, &args) != nil {
-		return orchestratorErrorOutcome("invalid arguments")
+	}](rawArgs, true)
+	if errOut != nil {
+		return *errOut
 	}
 	target := strings.TrimSpace(args.Window)
 	if target == "" {
@@ -1893,13 +1886,9 @@ func (c *orchestratorClient) toolSelectWindow(ctx context.Context, rawArgs json.
 	if lower == "next" || lower == "previous" || lower == "prev" || lower == "last" {
 		req.WindowID = lower
 	} else {
-		_, windows, callerID, err := c.fetchWindows(ctx, args.Workspace)
-		if err != nil {
-			return orchestratorErrorOutcome("%v", err)
-		}
-		resolved, err := resolveWindowTarget(windows, callerID, target)
-		if err != nil {
-			return orchestratorErrorOutcome("%v", err)
+		_, _, resolved, errOut := c.resolveToolWindow(ctx, args.Workspace, target, false)
+		if errOut != nil {
+			return *errOut
 		}
 		req.WindowID = resolved.ID
 	}
@@ -1925,28 +1914,20 @@ func (c *orchestratorClient) toolSelectWindow(ctx context.Context, rawArgs json.
 }
 
 func (c *orchestratorClient) toolRenameWindow(ctx context.Context, rawArgs json.RawMessage) orchestratorToolOutcome {
-	var args struct {
+	args, errOut := decodeOrchestratorArgs[struct {
 		Workspace string `json:"workspace"`
 		Window    string `json:"window"`
 		Name      string `json:"name"`
-	}
-	if len(rawArgs) == 0 || json.Unmarshal(rawArgs, &args) != nil {
-		return orchestratorErrorOutcome("invalid arguments")
+	}](rawArgs, true)
+	if errOut != nil {
+		return *errOut
 	}
 	if strings.TrimSpace(args.Name) == "" {
 		return orchestratorErrorOutcome("`name` is required")
 	}
-	_, windows, callerID, err := c.fetchWindows(ctx, args.Workspace)
-	if err != nil {
-		return orchestratorErrorOutcome("%v", err)
-	}
-	target := strings.TrimSpace(args.Window)
-	if target == "" && callerID != "" {
-		target = "self"
-	}
-	resolved, err := resolveWindowTarget(windows, callerID, target)
-	if err != nil {
-		return orchestratorErrorOutcome("%v", err)
+	_, callerID, resolved, errOut := c.resolveToolWindow(ctx, args.Workspace, args.Window, true)
+	if errOut != nil {
+		return *errOut
 	}
 	resp, err := c.controlRoundTrip(ctx, args.Workspace, controlMessage{
 		Type:     "rename_window",
@@ -1968,24 +1949,20 @@ func (c *orchestratorClient) toolRenameWindow(ctx context.Context, rawArgs json.
 }
 
 func (c *orchestratorClient) toolCloseWindow(ctx context.Context, rawArgs json.RawMessage) orchestratorToolOutcome {
-	var args struct {
+	args, errOut := decodeOrchestratorArgs[struct {
 		Workspace string `json:"workspace"`
 		Window    string `json:"window"`
 		AllowSelf bool   `json:"allow_self"`
-	}
-	if len(rawArgs) == 0 || json.Unmarshal(rawArgs, &args) != nil {
-		return orchestratorErrorOutcome("invalid arguments")
+	}](rawArgs, true)
+	if errOut != nil {
+		return *errOut
 	}
 	if strings.TrimSpace(args.Window) == "" {
 		return orchestratorErrorOutcome("`window` is required")
 	}
-	session, windows, callerID, err := c.fetchWindows(ctx, args.Workspace)
-	if err != nil {
-		return orchestratorErrorOutcome("%v", err)
-	}
-	resolved, err := resolveWindowTarget(windows, callerID, args.Window)
-	if err != nil {
-		return orchestratorErrorOutcome("%v", err)
+	session, callerID, resolved, errOut := c.resolveToolWindow(ctx, args.Workspace, args.Window, false)
+	if errOut != nil {
+		return *errOut
 	}
 	if callerID != "" && resolved.ID == callerID && !args.AllowSelf {
 		return orchestratorErrorOutcome("refusing to close your own window %s without `allow_self: true`", resolved.ID)
@@ -2080,7 +2057,7 @@ func filterTerminalLinesByPattern(lines []string, re *regexp.Regexp, contextLine
 }
 
 func (c *orchestratorClient) toolReadWindow(ctx context.Context, rawArgs json.RawMessage) orchestratorToolOutcome {
-	var args struct {
+	args, errOut := decodeOrchestratorArgs[struct {
 		Workspace         string `json:"workspace"`
 		Window            string `json:"window"`
 		Lines             int    `json:"lines"`
@@ -2090,9 +2067,9 @@ func (c *orchestratorClient) toolReadWindow(ctx context.Context, rawArgs json.Ra
 		SinceCursor       string `json:"since_cursor"`
 		Pattern           string `json:"pattern"`
 		ContextLines      int    `json:"context_lines"`
-	}
-	if len(rawArgs) > 0 && json.Unmarshal(rawArgs, &args) != nil {
-		return orchestratorErrorOutcome("invalid arguments")
+	}](rawArgs, false)
+	if errOut != nil {
+		return *errOut
 	}
 	lines := args.Lines
 	if lines <= 0 {
@@ -2128,13 +2105,9 @@ func (c *orchestratorClient) toolReadWindow(ctx context.Context, rawArgs json.Ra
 	}
 	contextLines := min(max(args.ContextLines, 0), 5)
 
-	session, windows, callerID, err := c.fetchWindows(ctx, args.Workspace)
-	if err != nil {
-		return orchestratorErrorOutcome("%v", err)
-	}
-	resolved, err := resolveWindowTarget(windows, callerID, args.Window)
-	if err != nil {
-		return orchestratorErrorOutcome("%v", err)
+	session, callerID, resolved, errOut := c.resolveToolWindow(ctx, args.Workspace, args.Window, false)
+	if errOut != nil {
+		return *errOut
 	}
 
 	if resolved.NativeAcpBridgeID != "" {
@@ -2280,27 +2253,23 @@ func (c *orchestratorClient) toolReadWindow(ctx context.Context, rawArgs json.Ra
 }
 
 func (c *orchestratorClient) toolConfigureWindow(ctx context.Context, rawArgs json.RawMessage) orchestratorToolOutcome {
-	var args struct {
+	args, errOut := decodeOrchestratorArgs[struct {
 		Workspace     string                     `json:"workspace"`
 		Window        string                     `json:"window"`
 		Model         string                     `json:"model"`
 		Mode          string                     `json:"mode"`
 		ThoughtLevel  string                     `json:"thought_level"`
 		ConfigOptions map[string]json.RawMessage `json:"config_options"`
-	}
-	if len(rawArgs) == 0 || json.Unmarshal(rawArgs, &args) != nil {
-		return orchestratorErrorOutcome("invalid arguments")
+	}](rawArgs, true)
+	if errOut != nil {
+		return *errOut
 	}
 	if strings.TrimSpace(args.Window) == "" {
 		return orchestratorErrorOutcome("`window` is required")
 	}
-	session, windows, callerID, err := c.fetchWindows(ctx, args.Workspace)
-	if err != nil {
-		return orchestratorErrorOutcome("%v", err)
-	}
-	resolved, err := resolveWindowTarget(windows, callerID, args.Window)
-	if err != nil {
-		return orchestratorErrorOutcome("%v", err)
+	session, _, resolved, errOut := c.resolveToolWindow(ctx, args.Workspace, args.Window, false)
+	if errOut != nil {
+		return *errOut
 	}
 	if resolved.NativeAcpBridgeID == "" {
 		return orchestratorErrorOutcome("window %s is a terminal window; `configure_window` only applies to native ACP windows", resolved.ID)
@@ -2323,27 +2292,23 @@ func (c *orchestratorClient) toolConfigureWindow(ctx context.Context, rawArgs js
 }
 
 func (c *orchestratorClient) toolResizeWindow(ctx context.Context, rawArgs json.RawMessage) orchestratorToolOutcome {
-	var args struct {
+	args, errOut := decodeOrchestratorArgs[struct {
 		Workspace string `json:"workspace"`
 		Window    string `json:"window"`
 		Cols      int    `json:"cols"`
 		Rows      int    `json:"rows"`
-	}
-	if len(rawArgs) == 0 || json.Unmarshal(rawArgs, &args) != nil {
-		return orchestratorErrorOutcome("invalid arguments")
+	}](rawArgs, true)
+	if errOut != nil {
+		return *errOut
 	}
 	if args.Cols < 20 || args.Cols > 500 || args.Rows < 5 || args.Rows > 250 {
 		return orchestratorErrorOutcome("`cols` must be 20..500 and `rows` must be 5..250")
 	}
 	targetWindowID := ""
 	if strings.TrimSpace(args.Window) != "" {
-		_, windows, callerID, err := c.fetchWindows(ctx, args.Workspace)
-		if err != nil {
-			return orchestratorErrorOutcome("%v", err)
-		}
-		resolved, err := resolveWindowTarget(windows, callerID, args.Window)
-		if err != nil {
-			return orchestratorErrorOutcome("%v", err)
+		_, _, resolved, errOut := c.resolveToolWindow(ctx, args.Workspace, args.Window, false)
+		if errOut != nil {
+			return *errOut
 		}
 		targetWindowID = resolved.ID
 	}
@@ -2375,13 +2340,13 @@ type orchestratorRecentSessionItem struct {
 }
 
 func (c *orchestratorClient) toolListRecentSessions(ctx context.Context, rawArgs json.RawMessage) orchestratorToolOutcome {
-	var args struct {
+	args, errOut := decodeOrchestratorArgs[struct {
 		Agent string `json:"agent"`
 		Cwd   string `json:"cwd"`
 		Limit int    `json:"limit"`
-	}
-	if len(rawArgs) > 0 && json.Unmarshal(rawArgs, &args) != nil {
-		return orchestratorErrorOutcome("invalid arguments")
+	}](rawArgs, false)
+	if errOut != nil {
+		return *errOut
 	}
 	limit := args.Limit
 	if limit <= 0 {
@@ -2469,11 +2434,57 @@ func orchestratorWatchOutcome(resp acpOrchestratorWatchResponse) orchestratorToo
 	return orchestratorJSONOutcome(resp)
 }
 
+func validateOrchestratorWaitOptions(
+	rawMode string,
+	rawCondition string,
+	pattern string,
+	quietSeconds *float64,
+	checkPatternLength bool,
+) (mode string, condition string, quietSec float64, errOut *orchestratorToolOutcome) {
+	mode = strings.ToLower(strings.TrimSpace(rawMode))
+	if mode == "" {
+		mode = "any"
+	}
+	if mode != "any" && mode != "all" {
+		out := orchestratorErrorOutcome("`mode` must be \"any\" or \"all\"")
+		return "", "", 0, &out
+	}
+	condition = strings.ToLower(strings.TrimSpace(rawCondition))
+	if condition == "" {
+		condition = "idle_or_blocked"
+	}
+	switch condition {
+	case "idle_or_blocked", "idle", "blocked", "pattern", "changed", "closed":
+	default:
+		out := orchestratorErrorOutcome("unsupported condition %q", condition)
+		return "", "", 0, &out
+	}
+	if condition == "pattern" {
+		if strings.TrimSpace(pattern) == "" {
+			out := orchestratorErrorOutcome("`pattern` is required when `condition` is \"pattern\"")
+			return "", "", 0, &out
+		}
+		if checkPatternLength && len(pattern) > orchestratorMaxPatternBytes {
+			out := orchestratorErrorOutcome("`pattern` is too long (max %d bytes)", orchestratorMaxPatternBytes)
+			return "", "", 0, &out
+		}
+		if _, err := regexp.Compile(pattern); err != nil {
+			out := orchestratorErrorOutcome("invalid pattern: %v", err)
+			return "", "", 0, &out
+		}
+	}
+	quietSec = 2.0
+	if quietSeconds != nil {
+		quietSec = min(max(*quietSeconds, 0.5), 30)
+	}
+	return mode, condition, quietSec, nil
+}
+
 func (c *orchestratorClient) toolWatchWindows(ctx context.Context, rawArgs json.RawMessage) orchestratorToolOutcome {
 	if c.bridgeID == "" {
 		return orchestratorErrorOutcome("`watch_windows` async wakeup is supported for native ACP orchestrators; in a terminal window use `wait_for_windows`")
 	}
-	var args struct {
+	args, errOut := decodeOrchestratorArgs[struct {
 		Action         string   `json:"action"`
 		WatchID        string   `json:"watch_id"`
 		Workspace      string   `json:"workspace"`
@@ -2484,9 +2495,9 @@ func (c *orchestratorClient) toolWatchWindows(ctx context.Context, rawArgs json.
 		QuietSeconds   *float64 `json:"quiet_seconds"`
 		TimeoutSeconds *float64 `json:"timeout_seconds"`
 		NotifyUser     bool     `json:"notify_user"`
-	}
-	if len(rawArgs) > 0 && json.Unmarshal(rawArgs, &args) != nil {
-		return orchestratorErrorOutcome("invalid arguments")
+	}](rawArgs, false)
+	if errOut != nil {
+		return *errOut
 	}
 	action := strings.ToLower(strings.TrimSpace(args.Action))
 	if action == "" {
@@ -2516,48 +2527,17 @@ func (c *orchestratorClient) toolWatchWindows(ctx context.Context, rawArgs json.
 		}
 		return orchestratorWatchOutcome(resp)
 	case "start":
-		mode := strings.ToLower(strings.TrimSpace(args.Mode))
-		if mode == "" {
-			mode = "any"
-		}
-		if mode != "any" && mode != "all" {
-			return orchestratorErrorOutcome("`mode` must be \"any\" or \"all\"")
-		}
-		condition := strings.ToLower(strings.TrimSpace(args.Condition))
-		if condition == "" {
-			condition = "idle_or_blocked"
-		}
-		switch condition {
-		case "idle_or_blocked", "idle", "blocked", "pattern", "changed", "closed":
-		default:
-			return orchestratorErrorOutcome("unsupported condition %q", condition)
-		}
-		if condition == "pattern" {
-			if strings.TrimSpace(args.Pattern) == "" {
-				return orchestratorErrorOutcome("`pattern` is required when `condition` is \"pattern\"")
-			}
-			if len(args.Pattern) > orchestratorMaxPatternBytes {
-				return orchestratorErrorOutcome("`pattern` is too long (max %d bytes)", orchestratorMaxPatternBytes)
-			}
-			if _, err := regexp.Compile(args.Pattern); err != nil {
-				return orchestratorErrorOutcome("invalid pattern: %v", err)
-			}
-		}
-		quietSec := 2.0
-		if args.QuietSeconds != nil {
-			quietSec = min(max(*args.QuietSeconds, 0.5), 30)
+		mode, condition, quietSec, errOut := validateOrchestratorWaitOptions(args.Mode, args.Condition, args.Pattern, args.QuietSeconds, true)
+		if errOut != nil {
+			return *errOut
 		}
 		timeoutSec := orchestratorDefaultWatchTimeout
 		if args.TimeoutSeconds != nil {
 			timeoutSec = min(max(*args.TimeoutSeconds, 5), orchestratorMaxWatchTimeout)
 		}
-		session, windows, callerID, err := c.fetchWindows(ctx, args.Workspace)
-		if err != nil {
-			return orchestratorErrorOutcome("%v", err)
-		}
-		targets, err := resolveWindowTargetList(windows, callerID, args.Windows)
-		if err != nil {
-			return orchestratorErrorOutcome("%v", err)
+		session, targets, errOut := c.resolveToolWindowList(ctx, args.Workspace, args.Windows)
+		if errOut != nil {
+			return *errOut
 		}
 		if len(targets) == 0 {
 			return orchestratorErrorOutcome("no windows to watch")
@@ -2588,15 +2568,15 @@ func (c *orchestratorClient) toolWatchWindows(ctx context.Context, rawArgs json.
 }
 
 func (c *orchestratorClient) toolNotifyUser(ctx context.Context, rawArgs json.RawMessage) orchestratorToolOutcome {
-	var args struct {
+	args, errOut := decodeOrchestratorArgs[struct {
 		Message   string `json:"message"`
 		Kind      string `json:"kind"`
 		Workspace string `json:"workspace"`
 		Window    string `json:"window"`
 		Force     bool   `json:"force"`
-	}
-	if len(rawArgs) == 0 || json.Unmarshal(rawArgs, &args) != nil {
-		return orchestratorErrorOutcome("invalid arguments")
+	}](rawArgs, true)
+	if errOut != nil {
+		return *errOut
 	}
 	msg := strings.TrimSpace(args.Message)
 	if msg == "" {
@@ -2722,16 +2702,16 @@ func (c *orchestratorClient) injectTerminalPrompt(
 }
 
 func (c *orchestratorClient) toolSendPrompt(ctx context.Context, rawArgs json.RawMessage) orchestratorToolOutcome {
-	var args struct {
+	args, errOut := decodeOrchestratorArgs[struct {
 		Workspace      string `json:"workspace"`
 		Window         string `json:"window"`
 		Text           string `json:"text"`
 		Submit         *bool  `json:"submit"`
 		BracketedPaste *bool  `json:"bracketed_paste"`
 		WaitSeconds    int    `json:"wait_seconds"`
-	}
-	if len(rawArgs) == 0 || json.Unmarshal(rawArgs, &args) != nil {
-		return orchestratorErrorOutcome("invalid arguments")
+	}](rawArgs, true)
+	if errOut != nil {
+		return *errOut
 	}
 	if strings.TrimSpace(args.Window) == "" {
 		return orchestratorErrorOutcome("`window` is required")
@@ -2745,13 +2725,9 @@ func (c *orchestratorClient) toolSendPrompt(ctx context.Context, rawArgs json.Ra
 	}
 	waitSeconds := min(max(args.WaitSeconds, 0), orchestratorAcpMaxPromptWaitSeconds)
 
-	session, windows, callerID, err := c.fetchWindows(ctx, args.Workspace)
-	if err != nil {
-		return orchestratorErrorOutcome("%v", err)
-	}
-	resolved, err := resolveWindowTarget(windows, callerID, args.Window)
-	if err != nil {
-		return orchestratorErrorOutcome("%v", err)
+	session, _, resolved, errOut := c.resolveToolWindow(ctx, args.Workspace, args.Window, false)
+	if errOut != nil {
+		return *errOut
 	}
 
 	if resolved.NativeAcpBridgeID != "" {
@@ -2803,14 +2779,14 @@ func (c *orchestratorClient) toolSendPrompt(ctx context.Context, rawArgs json.Ra
 }
 
 func (c *orchestratorClient) toolSendKeys(ctx context.Context, rawArgs json.RawMessage) orchestratorToolOutcome {
-	var args struct {
+	args, errOut := decodeOrchestratorArgs[struct {
 		Workspace string   `json:"workspace"`
 		Window    string   `json:"window"`
 		Keys      []string `json:"keys"`
 		DelayMs   *int     `json:"delay_ms"`
-	}
-	if len(rawArgs) == 0 || json.Unmarshal(rawArgs, &args) != nil {
-		return orchestratorErrorOutcome("invalid arguments")
+	}](rawArgs, true)
+	if errOut != nil {
+		return *errOut
 	}
 	if strings.TrimSpace(args.Window) == "" {
 		return orchestratorErrorOutcome("`window` is required")
@@ -2824,13 +2800,9 @@ func (c *orchestratorClient) toolSendKeys(ctx context.Context, rawArgs json.RawM
 		delayMs = min(max(*args.DelayMs, 0), 2000)
 	}
 
-	session, windows, callerID, err := c.fetchWindows(ctx, args.Workspace)
-	if err != nil {
-		return orchestratorErrorOutcome("%v", err)
-	}
-	resolved, err := resolveWindowTarget(windows, callerID, args.Window)
-	if err != nil {
-		return orchestratorErrorOutcome("%v", err)
+	session, _, resolved, errOut := c.resolveToolWindow(ctx, args.Workspace, args.Window, false)
+	if errOut != nil {
+		return *errOut
 	}
 
 	if resolved.NativeAcpBridgeID != "" {
@@ -2883,15 +2855,15 @@ func (c *orchestratorClient) toolSendKeys(ctx context.Context, rawArgs json.RawM
 }
 
 func (c *orchestratorClient) toolBroadcastPrompt(ctx context.Context, rawArgs json.RawMessage) orchestratorToolOutcome {
-	var args struct {
+	args, errOut := decodeOrchestratorArgs[struct {
 		Workspace      string   `json:"workspace"`
 		Windows        []string `json:"windows"`
 		Text           string   `json:"text"`
 		Submit         *bool    `json:"submit"`
 		BracketedPaste *bool    `json:"bracketed_paste"`
-	}
-	if len(rawArgs) == 0 || json.Unmarshal(rawArgs, &args) != nil {
-		return orchestratorErrorOutcome("invalid arguments")
+	}](rawArgs, true)
+	if errOut != nil {
+		return *errOut
 	}
 	if len(args.Windows) == 0 {
 		return orchestratorErrorOutcome("`windows` must contain at least one target")
@@ -2904,13 +2876,9 @@ func (c *orchestratorClient) toolBroadcastPrompt(ctx context.Context, rawArgs js
 		submit = *args.Submit
 	}
 
-	session, windows, callerID, err := c.fetchWindows(ctx, args.Workspace)
-	if err != nil {
-		return orchestratorErrorOutcome("%v", err)
-	}
-	targets, err := resolveWindowTargetList(windows, callerID, args.Windows)
-	if err != nil {
-		return orchestratorErrorOutcome("%v", err)
+	session, targets, errOut := c.resolveToolWindowList(ctx, args.Workspace, args.Windows)
+	if errOut != nil {
+		return *errOut
 	}
 	if len(targets) == 0 {
 		return orchestratorErrorOutcome("no target windows matched")
@@ -3017,7 +2985,7 @@ type orchestratorWaitResult struct {
 }
 
 func (c *orchestratorClient) toolWaitForWindows(ctx context.Context, rawArgs json.RawMessage) orchestratorToolOutcome {
-	var args struct {
+	args, errOut := decodeOrchestratorArgs[struct {
 		Workspace      string   `json:"workspace"`
 		Windows        []string `json:"windows"`
 		Mode           string   `json:"mode"`
@@ -3026,37 +2994,13 @@ func (c *orchestratorClient) toolWaitForWindows(ctx context.Context, rawArgs jso
 		QuietSeconds   *float64 `json:"quiet_seconds"`
 		TimeoutSeconds *float64 `json:"timeout_seconds"`
 		IncludePreview *bool    `json:"include_preview"`
+	}](rawArgs, false)
+	if errOut != nil {
+		return *errOut
 	}
-	if len(rawArgs) > 0 && json.Unmarshal(rawArgs, &args) != nil {
-		return orchestratorErrorOutcome("invalid arguments")
-	}
-	mode := strings.ToLower(strings.TrimSpace(args.Mode))
-	if mode == "" {
-		mode = "any"
-	}
-	if mode != "any" && mode != "all" {
-		return orchestratorErrorOutcome("`mode` must be \"any\" or \"all\"")
-	}
-	condition := strings.ToLower(strings.TrimSpace(args.Condition))
-	if condition == "" {
-		condition = "idle_or_blocked"
-	}
-	switch condition {
-	case "idle_or_blocked", "idle", "blocked", "pattern", "changed", "closed":
-	default:
-		return orchestratorErrorOutcome("unsupported condition %q", condition)
-	}
-	if condition == "pattern" && strings.TrimSpace(args.Pattern) == "" {
-		return orchestratorErrorOutcome("`pattern` is required when `condition` is \"pattern\"")
-	}
-	if condition == "pattern" {
-		if _, err := regexp.Compile(args.Pattern); err != nil {
-			return orchestratorErrorOutcome("invalid pattern: %v", err)
-		}
-	}
-	quietSec := 2.0
-	if args.QuietSeconds != nil {
-		quietSec = min(max(*args.QuietSeconds, 0.5), 30)
+	mode, condition, quietSec, errOut := validateOrchestratorWaitOptions(args.Mode, args.Condition, args.Pattern, args.QuietSeconds, false)
+	if errOut != nil {
+		return *errOut
 	}
 	timeoutSec := 30.0
 	if args.TimeoutSeconds != nil {
@@ -3067,13 +3011,9 @@ func (c *orchestratorClient) toolWaitForWindows(ctx context.Context, rawArgs jso
 		includePreview = *args.IncludePreview
 	}
 
-	_, windows, callerID, err := c.fetchWindows(ctx, args.Workspace)
-	if err != nil {
-		return orchestratorErrorOutcome("%v", err)
-	}
-	targets, err := resolveWindowTargetList(windows, callerID, args.Windows)
-	if err != nil {
-		return orchestratorErrorOutcome("%v", err)
+	_, targets, errOut := c.resolveToolWindowList(ctx, args.Workspace, args.Windows)
+	if errOut != nil {
+		return *errOut
 	}
 	if len(targets) == 0 {
 		return orchestratorErrorOutcome("no windows to watch")

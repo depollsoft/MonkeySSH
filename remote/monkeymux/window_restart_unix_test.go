@@ -32,17 +32,91 @@ while :; do sleep 1; done
 	}
 }
 
-func TestRestartWindowPreservesSlotAndRunsUpdatedBinary(t *testing.T) {
+func setupRestartUnixHome(t *testing.T) string {
+	t.Helper()
 	home := t.TempDir()
+	setTestHomeDir(t, home)
+	t.Setenv("SHELL", "/bin/sh")
+	return home
+}
+
+func setupFakeClaudeRestartEnv(t *testing.T, version string) (home, claudePath, logPath string) {
+	t.Helper()
+	home = t.TempDir()
 	setTestHomeDir(t, home)
 	binDir := filepath.Join(home, "bin")
 	if err := os.MkdirAll(binDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	logPath := filepath.Join(home, "launch.log")
-	claudePath := filepath.Join(binDir, "claude")
-	writeFakeClaudeBinary(t, claudePath, "1.0.0", logPath)
+	logPath = filepath.Join(home, "launch.log")
+	claudePath = filepath.Join(binDir, "claude")
+	writeFakeClaudeBinary(t, claudePath, version, logPath)
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return home, claudePath, logPath
+}
+
+func waitForFakeClaudeLog(t *testing.T, logPath string, desc string, substrs ...string) {
+	t.Helper()
+	waitUntil(t, 5*time.Second, 20*time.Millisecond, func() bool {
+		data, _ := os.ReadFile(logPath)
+		text := string(data)
+		for _, sub := range substrs {
+			if !strings.Contains(text, sub) {
+				return false
+			}
+		}
+		return true
+	}, func() {
+		data, _ := os.ReadFile(logPath)
+		t.Fatalf("timed out waiting for %s; log=%q", desc, string(data))
+	})
+}
+
+func stubAcpBridgeReplaceHooks(
+	t *testing.T,
+	stopFn func(string) error,
+	startFn func(context.Context, string, string, string, string, func(*acpBridge)) (*acpBridge, error),
+	withSleepArgs bool,
+) {
+	t.Helper()
+	origStop := stopNativeAcpBridgeForWindow
+	origStart := startAcpBridgeForReplace
+	origArgs := nativeAcpWindowArguments
+	t.Cleanup(func() {
+		stopNativeAcpBridgeForWindow = origStop
+		startAcpBridgeForReplace = origStart
+		nativeAcpWindowArguments = origArgs
+	})
+	if stopFn != nil {
+		stopNativeAcpBridgeForWindow = stopFn
+	}
+	if startFn != nil {
+		startAcpBridgeForReplace = startFn
+	}
+	if withSleepArgs {
+		nativeAcpWindowArguments = func(string) ([]string, error) {
+			return []string{"/bin/sh", "-c", "sleep 60"}, nil
+		}
+	}
+}
+
+func copilotReplaceBridgeMsg(reqID, replaceBridgeID, provider, command, cwd string) controlMessage {
+	if provider == "" {
+		provider = "Copilot"
+	}
+	return controlMessage{
+		ID:              reqID,
+		Type:            "start_acp_bridge",
+		ReplaceBridgeID: replaceBridgeID,
+		ProviderID:      "copilot-cli",
+		Provider:        provider,
+		Command:         command,
+		Cwd:             cwd,
+	}
+}
+
+func TestRestartWindowPreservesSlotAndRunsUpdatedBinary(t *testing.T) {
+	home, claudePath, logPath := setupFakeClaudeRestartEnv(t, "1.0.0")
 
 	server := newMuxServer("test-restart-slot")
 	defer server.close()
@@ -72,13 +146,7 @@ func TestRestartWindowPreservesSlotAndRunsUpdatedBinary(t *testing.T) {
 	}
 
 	// Wait until the initial launch recorded v1.0.0.
-	waitUntil(t, 5*time.Second, 20*time.Millisecond, func() bool {
-		data, _ := os.ReadFile(logPath)
-		return strings.Contains(string(data), "1.0.0|")
-	}, func() {
-		data, _ := os.ReadFile(logPath)
-		t.Fatalf("timed out waiting for initial fake claude v1.0.0 launch; log=%q", string(data))
-	})
+	waitForFakeClaudeLog(t, logPath, "initial fake claude v1.0.0 launch", "1.0.0|")
 
 	// Upgrade the binary on disk while the window is running.
 	writeFakeClaudeBinary(t, claudePath, "2.0.0", logPath)
@@ -105,28 +173,11 @@ func TestRestartWindowPreservesSlotAndRunsUpdatedBinary(t *testing.T) {
 	}
 
 	// Confirm the replacement launched the updated v2.0.0 binary with --resume.
-	waitUntil(t, 5*time.Second, 20*time.Millisecond, func() bool {
-		data, _ := os.ReadFile(logPath)
-		text := string(data)
-		return strings.Contains(text, "2.0.0|") &&
-			strings.Contains(text, "--resume 11111111-1111-4111-8111-111111111111")
-	}, func() {
-		data, _ := os.ReadFile(logPath)
-		t.Fatalf("timed out waiting for restarted fake claude v2.0.0 with --resume; log=%q", string(data))
-	})
+	waitForFakeClaudeLog(t, logPath, "restarted fake claude v2.0.0 with --resume", "2.0.0|", "--resume 11111111-1111-4111-8111-111111111111")
 }
 
 func TestRestartSingleWindowDoesNotShutDownServer(t *testing.T) {
-	home := t.TempDir()
-	setTestHomeDir(t, home)
-	binDir := filepath.Join(home, "bin")
-	if err := os.MkdirAll(binDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	logPath := filepath.Join(home, "launch.log")
-	claudePath := filepath.Join(binDir, "claude")
-	writeFakeClaudeBinary(t, claudePath, "1.0.0", logPath)
-	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	home, claudePath, logPath := setupFakeClaudeRestartEnv(t, "1.0.0")
 
 	server := newMuxServer("test-restart-single")
 	defer server.close()
@@ -144,13 +195,7 @@ func TestRestartSingleWindowDoesNotShutDownServer(t *testing.T) {
 		t.Fatalf("create only window: %v", err)
 	}
 
-	waitUntil(t, 5*time.Second, 20*time.Millisecond, func() bool {
-		data, _ := os.ReadFile(logPath)
-		return strings.Contains(string(data), "1.0.0|")
-	}, func() {
-		data, _ := os.ReadFile(logPath)
-		t.Fatalf("timed out waiting for initial launch; log=%q", string(data))
-	})
+	waitForFakeClaudeLog(t, logPath, "initial launch", "1.0.0|")
 
 	writeFakeClaudeBinary(t, claudePath, "1.5.0", logPath)
 	restarted, err := server.restartWindow(only.id, false)
@@ -167,13 +212,7 @@ func TestRestartSingleWindowDoesNotShutDownServer(t *testing.T) {
 	if len(snaps) != 1 || snaps[0].ID != restarted.id || !snaps[0].Active {
 		t.Fatalf("unexpected snapshots after sole-window restart: %+v", snaps)
 	}
-	waitUntil(t, 5*time.Second, 20*time.Millisecond, func() bool {
-		data, _ := os.ReadFile(logPath)
-		return strings.Contains(string(data), "1.5.0|")
-	}, func() {
-		data, _ := os.ReadFile(logPath)
-		t.Fatalf("timed out waiting for restarted fake claude v1.5.0; log=%q", string(data))
-	})
+	waitForFakeClaudeLog(t, logPath, "restarted fake claude v1.5.0", "1.5.0|")
 }
 
 func TestRestartNonResumableWindowRefusesWithoutClosing(t *testing.T) {
@@ -200,9 +239,7 @@ func TestRestartNonResumableWindowRefusesWithoutClosing(t *testing.T) {
 }
 
 func TestReplaceAcpBridgeWindowGuardsInvalidAndConcurrentRequests(t *testing.T) {
-	home := t.TempDir()
-	setTestHomeDir(t, home)
-	t.Setenv("SHELL", "/bin/sh")
+	home := setupRestartUnixHome(t)
 
 	server := newMuxServer("replace-guards")
 	t.Cleanup(server.close)
@@ -220,15 +257,7 @@ func TestReplaceAcpBridgeWindowGuardsInvalidAndConcurrentRequests(t *testing.T) 
 	}
 
 	client := &controlClient{}
-	handled, err := client.replaceAcpBridgeWindow(context.Background(), server, controlMessage{
-		ID:              "req-invalid",
-		Type:            "start_acp_bridge",
-		ReplaceBridgeID: bridgeID,
-		ProviderID:      "copilot-cli",
-		Provider:        "Copilot",
-		Command:         "",
-		Cwd:             home,
-	})
+	handled, err := client.replaceAcpBridgeWindow(context.Background(), server, copilotReplaceBridgeMsg("req-invalid", bridgeID, "", "", home))
 	if !handled || err == nil {
 		t.Fatalf("expected invalid launch to be rejected before retiring window, got handled=%v err=%v", handled, err)
 	}
@@ -240,54 +269,28 @@ func TestReplaceAcpBridgeWindowGuardsInvalidAndConcurrentRequests(t *testing.T) 
 	win.restarting = true
 	server.mu.Unlock()
 
-	handled, err = client.replaceAcpBridgeWindow(context.Background(), server, controlMessage{
-		ID:              "req-dup",
-		Type:            "start_acp_bridge",
-		ReplaceBridgeID: bridgeID,
-		ProviderID:      "copilot-cli",
-		Provider:        "Copilot",
-		Command:         "copilot --acp",
-		Cwd:             home,
-	})
+	handled, err = client.replaceAcpBridgeWindow(context.Background(), server, copilotReplaceBridgeMsg("req-dup", bridgeID, "", "copilot --acp", home))
 	if !handled || err == nil || !strings.Contains(err.Error(), "already restarting") {
 		t.Fatalf("expected concurrent replace to be rejected, got handled=%v err=%v", handled, err)
 	}
 }
 
 func TestReplaceAcpBridgeWindowRejectsConcurrentAfterRetireAndPreservesFocus(t *testing.T) {
-	home := t.TempDir()
-	setTestHomeDir(t, home)
-	t.Setenv("SHELL", "/bin/sh")
-
-	origStop := stopNativeAcpBridgeForWindow
-	origStart := startAcpBridgeForReplace
-	origArgs := nativeAcpWindowArguments
-	t.Cleanup(func() {
-		stopNativeAcpBridgeForWindow = origStop
-		startAcpBridgeForReplace = origStart
-		nativeAcpWindowArguments = origArgs
-	})
-	stopNativeAcpBridgeForWindow = func(string) error { return nil }
-	nativeAcpWindowArguments = func(string) ([]string, error) {
-		return []string{"/bin/sh", "-c", "sleep 60"}, nil
-	}
+	home := setupRestartUnixHome(t)
 
 	startedCh := make(chan struct{})
 	releaseCh := make(chan struct{})
 	var startCalls atomic.Int32
-	startAcpBridgeForReplace = func(
-		ctx context.Context,
-		providerID string,
-		providerLabel string,
-		command string,
-		cwd string,
-		configure func(*acpBridge),
-	) (*acpBridge, error) {
-		startCalls.Add(1)
-		close(startedCh)
-		<-releaseCh
-		return &acpBridge{id: "fedcba9876543210fedcba9876543210"}, nil
-	}
+	stubAcpBridgeReplaceHooks(t,
+		func(string) error { return nil },
+		func(context.Context, string, string, string, string, func(*acpBridge)) (*acpBridge, error) {
+			startCalls.Add(1)
+			close(startedCh)
+			<-releaseCh
+			return &acpBridge{id: "fedcba9876543210fedcba9876543210"}, nil
+		},
+		true,
+	)
 
 	server := newMuxServer("replace-concurrent-focus")
 	t.Cleanup(server.close)
@@ -312,15 +315,7 @@ func TestReplaceAcpBridgeWindowRejectsConcurrentAfterRetireAndPreservesFocus(t *
 	}
 
 	client := &controlClient{}
-	req := controlMessage{
-		ID:              "req-1",
-		Type:            "start_acp_bridge",
-		ReplaceBridgeID: bridgeID,
-		ProviderID:      "copilot-cli",
-		Provider:        "Copilot",
-		Command:         "copilot --acp",
-		Cwd:             home,
-	}
+	req := copilotReplaceBridgeMsg("req-1", bridgeID, "", "copilot --acp", home)
 
 	type replaceResult struct {
 		handled bool
@@ -336,15 +331,7 @@ func TestReplaceAcpBridgeWindowRejectsConcurrentAfterRetireAndPreservesFocus(t *
 
 	// Old window has now been retired; a second replacement request for the
 	// same bridge ID must still be rejected instead of starting a duplicate.
-	dupHandled, dupErr := client.replaceAcpBridgeWindow(context.Background(), server, controlMessage{
-		ID:              "req-2",
-		Type:            "start_acp_bridge",
-		ReplaceBridgeID: bridgeID,
-		ProviderID:      "copilot-cli",
-		Provider:        "Copilot",
-		Command:         "copilot --acp",
-		Cwd:             home,
-	})
+	dupHandled, dupErr := client.replaceAcpBridgeWindow(context.Background(), server, copilotReplaceBridgeMsg("req-2", bridgeID, "", "copilot --acp", home))
 	if !dupHandled || dupErr == nil || !strings.Contains(dupErr.Error(), "already restarting") {
 		t.Fatalf("expected second replace after retire to be rejected, got handled=%v err=%v", dupHandled, dupErr)
 	}
@@ -375,31 +362,18 @@ func TestReplaceAcpBridgeWindowRejectsConcurrentAfterRetireAndPreservesFocus(t *
 }
 
 func TestReplaceAcpBridgeWindowPropagatesStopErrorAndPreservesWindow(t *testing.T) {
-	home := t.TempDir()
-	setTestHomeDir(t, home)
-	t.Setenv("SHELL", "/bin/sh")
-
-	origStop := stopNativeAcpBridgeForWindow
-	origStart := startAcpBridgeForReplace
-	t.Cleanup(func() {
-		stopNativeAcpBridgeForWindow = origStop
-		startAcpBridgeForReplace = origStart
-	})
+	home := setupRestartUnixHome(t)
 
 	stopErr := errors.New("bridge busy")
-	stopNativeAcpBridgeForWindow = func(string) error { return stopErr }
 	var startCalls atomic.Int32
-	startAcpBridgeForReplace = func(
-		ctx context.Context,
-		providerID string,
-		providerLabel string,
-		command string,
-		cwd string,
-		configure func(*acpBridge),
-	) (*acpBridge, error) {
-		startCalls.Add(1)
-		return nil, errors.New("unexpected start")
-	}
+	stubAcpBridgeReplaceHooks(t,
+		func(string) error { return stopErr },
+		func(context.Context, string, string, string, string, func(*acpBridge)) (*acpBridge, error) {
+			startCalls.Add(1)
+			return nil, errors.New("unexpected start")
+		},
+		false,
+	)
 
 	server := newMuxServer("replace-stop-error")
 	t.Cleanup(server.close)
@@ -417,15 +391,7 @@ func TestReplaceAcpBridgeWindowPropagatesStopErrorAndPreservesWindow(t *testing.
 	}
 
 	client := &controlClient{}
-	handled, err := client.replaceAcpBridgeWindow(context.Background(), server, controlMessage{
-		ID:              "req-stop-fail",
-		Type:            "start_acp_bridge",
-		ReplaceBridgeID: bridgeID,
-		ProviderID:      "copilot-cli",
-		Provider:        "Copilot",
-		Command:         "copilot --acp",
-		Cwd:             home,
-	})
+	handled, err := client.replaceAcpBridgeWindow(context.Background(), server, copilotReplaceBridgeMsg("req-stop-fail", bridgeID, "", "copilot --acp", home))
 	if !handled || !errors.Is(err, stopErr) {
 		t.Fatalf("expected stop error to propagate, got handled=%v err=%v", handled, err)
 	}
@@ -445,15 +411,7 @@ func TestReplaceAcpBridgeWindowPropagatesStopErrorAndPreservesWindow(t *testing.
 	}
 
 	// Missing-window fallback must also propagate bridge stop errors.
-	handled, err = client.replaceAcpBridgeWindow(context.Background(), server, controlMessage{
-		ID:              "req-missing-stop-fail",
-		Type:            "start_acp_bridge",
-		ReplaceBridgeID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-		ProviderID:      "copilot-cli",
-		Provider:        "Copilot",
-		Command:         "copilot --acp",
-		Cwd:             home,
-	})
+	handled, err = client.replaceAcpBridgeWindow(context.Background(), server, copilotReplaceBridgeMsg("req-missing-stop-fail", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "", "copilot --acp", home))
 	if !handled || !errors.Is(err, stopErr) {
 		t.Fatalf("expected missing-window fallback to propagate stop error, got handled=%v err=%v", handled, err)
 	}
@@ -463,27 +421,14 @@ func TestReplaceAcpBridgeWindowPropagatesStopErrorAndPreservesWindow(t *testing.
 }
 
 func TestReplaceSoleAcpBridgeWindowFailureTriggersIdleShutdown(t *testing.T) {
-	home := t.TempDir()
-	setTestHomeDir(t, home)
-	t.Setenv("SHELL", "/bin/sh")
-
-	origStop := stopNativeAcpBridgeForWindow
-	origStart := startAcpBridgeForReplace
-	t.Cleanup(func() {
-		stopNativeAcpBridgeForWindow = origStop
-		startAcpBridgeForReplace = origStart
-	})
-	stopNativeAcpBridgeForWindow = func(string) error { return nil }
-	startAcpBridgeForReplace = func(
-		ctx context.Context,
-		providerID string,
-		providerLabel string,
-		command string,
-		cwd string,
-		configure func(*acpBridge),
-	) (*acpBridge, error) {
-		return nil, errors.New("start failed")
-	}
+	home := setupRestartUnixHome(t)
+	stubAcpBridgeReplaceHooks(t,
+		func(string) error { return nil },
+		func(context.Context, string, string, string, string, func(*acpBridge)) (*acpBridge, error) {
+			return nil, errors.New("start failed")
+		},
+		false,
+	)
 
 	server := newMuxServer("replace-sole-fail")
 	t.Cleanup(server.close)
@@ -500,15 +445,7 @@ func TestReplaceSoleAcpBridgeWindowFailureTriggersIdleShutdown(t *testing.T) {
 	}
 
 	client := &controlClient{}
-	handled, err := client.replaceAcpBridgeWindow(context.Background(), server, controlMessage{
-		ID:              "req-sole-fail",
-		Type:            "start_acp_bridge",
-		ReplaceBridgeID: bridgeID,
-		ProviderID:      "copilot-cli",
-		Provider:        "Copilot",
-		Command:         "copilot --acp",
-		Cwd:             home,
-	})
+	handled, err := client.replaceAcpBridgeWindow(context.Background(), server, copilotReplaceBridgeMsg("req-sole-fail", bridgeID, "", "copilot --acp", home))
 	if !handled || err == nil {
 		t.Fatalf("expected failed sole replacement, got handled=%v err=%v", handled, err)
 	}
@@ -523,9 +460,7 @@ func TestReplaceSoleAcpBridgeWindowFailureTriggersIdleShutdown(t *testing.T) {
 }
 
 func TestRefreshProcessMetadataSkipsProcessStartLookupForShellsAndUnchangedAgents(t *testing.T) {
-	home := t.TempDir()
-	setTestHomeDir(t, home)
-	t.Setenv("SHELL", "/bin/sh")
+	home := setupRestartUnixHome(t)
 
 	origStarted := processStartedAtForMetadata
 	origVersion := detectRunningAgentVersionForMetadata
@@ -688,17 +623,7 @@ func TestRefreshProcessMetadataSkipsProcessStartLookupForShellsAndUnchangedAgent
 }
 
 func TestOverlappingRestartsPreserveWindowOrder(t *testing.T) {
-	home := t.TempDir()
-	setTestHomeDir(t, home)
-	t.Setenv("SHELL", "/bin/sh")
-
-	origStop := stopNativeAcpBridgeForWindow
-	origStart := startAcpBridgeForReplace
-	t.Cleanup(func() {
-		stopNativeAcpBridgeForWindow = origStop
-		startAcpBridgeForReplace = origStart
-	})
-	stopNativeAcpBridgeForWindow = func(string) error { return nil }
+	home := setupRestartUnixHome(t)
 
 	aRetired := make(chan struct{})
 	bRetired := make(chan struct{})
@@ -712,27 +637,24 @@ func TestOverlappingRestartsPreserveWindowOrder(t *testing.T) {
 		bridgeB2 = "44444444444444444444444444444444"
 	)
 
-	startAcpBridgeForReplace = func(
-		ctx context.Context,
-		providerID string,
-		providerLabel string,
-		command string,
-		cwd string,
-		configure func(*acpBridge),
-	) (*acpBridge, error) {
-		switch providerLabel {
-		case "AgentA":
-			close(aRetired)
-			<-releaseA
-			return &acpBridge{id: bridgeA2}, nil
-		case "AgentB":
-			close(bRetired)
-			<-releaseB
-			return &acpBridge{id: bridgeB2}, nil
-		default:
-			return nil, fmt.Errorf("unexpected provider %q", providerLabel)
-		}
-	}
+	stubAcpBridgeReplaceHooks(t,
+		func(string) error { return nil },
+		func(_ context.Context, _ string, providerLabel string, _ string, _ string, _ func(*acpBridge)) (*acpBridge, error) {
+			switch providerLabel {
+			case "AgentA":
+				close(aRetired)
+				<-releaseA
+				return &acpBridge{id: bridgeA2}, nil
+			case "AgentB":
+				close(bRetired)
+				<-releaseB
+				return &acpBridge{id: bridgeB2}, nil
+			default:
+				return nil, fmt.Errorf("unexpected provider %q", providerLabel)
+			}
+		},
+		false,
+	)
 
 	server := newMuxServer("overlap-order")
 	t.Cleanup(server.close)
@@ -770,29 +692,13 @@ func TestOverlappingRestartsPreserveWindowOrder(t *testing.T) {
 
 	// Retire A first, then retire B while A is still starting its replacement.
 	go func() {
-		_, err := client.replaceAcpBridgeWindow(context.Background(), server, controlMessage{
-			ID:              "req-a",
-			Type:            "start_acp_bridge",
-			ReplaceBridgeID: bridgeA1,
-			ProviderID:      "copilot-cli",
-			Provider:        "AgentA",
-			Command:         "copilot --acp",
-			Cwd:             home,
-		})
+		_, err := client.replaceAcpBridgeWindow(context.Background(), server, copilotReplaceBridgeMsg("req-a", bridgeA1, "AgentA", "copilot --acp", home))
 		doneA <- err
 	}()
 	<-aRetired
 
 	go func() {
-		_, err := client.replaceAcpBridgeWindow(context.Background(), server, controlMessage{
-			ID:              "req-b",
-			Type:            "start_acp_bridge",
-			ReplaceBridgeID: bridgeB1,
-			ProviderID:      "copilot-cli",
-			Provider:        "AgentB",
-			Command:         "copilot --acp",
-			Cwd:             home,
-		})
+		_, err := client.replaceAcpBridgeWindow(context.Background(), server, copilotReplaceBridgeMsg("req-b", bridgeB1, "AgentB", "copilot --acp", home))
 		doneB <- err
 	}()
 	<-bRetired
@@ -820,9 +726,7 @@ func TestOverlappingRestartsPreserveWindowOrder(t *testing.T) {
 }
 
 func TestRestartRejectedAfterDeferredExitClosesSoleWindow(t *testing.T) {
-	home := t.TempDir()
-	setTestHomeDir(t, home)
-	t.Setenv("SHELL", "/bin/sh")
+	home := setupRestartUnixHome(t)
 
 	origEnrich := enrichRestoreForRestart
 	t.Cleanup(func() {
@@ -928,35 +832,22 @@ func TestRestartWindowRejectsShellPaneRetainingAgentMetadata(t *testing.T) {
 }
 
 func TestReplaceAcpBridgeWindowRemembersRetiredBridges(t *testing.T) {
-	home := t.TempDir()
-	setTestHomeDir(t, home)
-	t.Setenv("SHELL", "/bin/sh")
-
-	origStop := stopNativeAcpBridgeForWindow
-	origStart := startAcpBridgeForReplace
-	origArgs := nativeAcpWindowArguments
-	t.Cleanup(func() {
-		stopNativeAcpBridgeForWindow = origStop
-		startAcpBridgeForReplace = origStart
-		nativeAcpWindowArguments = origArgs
-	})
-	stopNativeAcpBridgeForWindow = func(string) error { return nil }
-	nativeAcpWindowArguments = func(string) ([]string, error) {
-		return []string{"/bin/sh", "-c", "sleep 60"}, nil
-	}
+	home := setupRestartUnixHome(t)
 	bridgeIDs := []string{
 		"0123456789abcdef0123456789abcdef",
 		"11111111111111111111111111111111",
 		"22222222222222222222222222222222",
 	}
 	next := 1
-	startAcpBridgeForReplace = func(
-		context.Context, string, string, string, string, func(*acpBridge),
-	) (*acpBridge, error) {
-		bridge := &acpBridge{id: bridgeIDs[next]}
-		next++
-		return bridge, nil
-	}
+	stubAcpBridgeReplaceHooks(t,
+		func(string) error { return nil },
+		func(context.Context, string, string, string, string, func(*acpBridge)) (*acpBridge, error) {
+			bridge := &acpBridge{id: bridgeIDs[next]}
+			next++
+			return bridge, nil
+		},
+		true,
+	)
 
 	server := newMuxServer("replace-remembers-bridges")
 	t.Cleanup(server.close)
@@ -972,15 +863,7 @@ func TestReplaceAcpBridgeWindowRemembersRetiredBridges(t *testing.T) {
 
 	client := &controlClient{}
 	for round := 0; round < 2; round++ {
-		handled, err := client.replaceAcpBridgeWindow(context.Background(), server, controlMessage{
-			ID:              fmt.Sprintf("req-%d", round),
-			Type:            "start_acp_bridge",
-			ReplaceBridgeID: bridgeIDs[round],
-			ProviderID:      "copilot-cli",
-			Provider:        "Copilot",
-			Command:         "copilot --acp",
-			Cwd:             home,
-		})
+		handled, err := client.replaceAcpBridgeWindow(context.Background(), server, copilotReplaceBridgeMsg(fmt.Sprintf("req-%d", round), bridgeIDs[round], "", "copilot --acp", home))
 		if !handled || err != nil {
 			t.Fatalf("replace %d: handled=%v err=%v", round, handled, err)
 		}

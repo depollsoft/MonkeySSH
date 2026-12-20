@@ -113,10 +113,6 @@ func cursorPrepareLaunch(ctx *agentLaunchContext) ([]string, []string, error) {
 	return []string{"--plugin-dir", filepath.Join(directory, plugin)}, ctx.env, nil
 }
 
-func cursorSessionExistsInStore(home, id string) bool {
-	return childRegularFileExists(filepath.Join(home, ".cursor", "chats"), filepath.Join(id, "meta.json"))
-}
-
 // Cursor persists chats under ~/.cursor/chats/<workspaceHash>/<chatId>/meta.json.
 // A fresh `cursor-agent` launch carries no resumable id in its process args.
 // Current Cursor Agent writes hasConversation=false even for the chat id owned

@@ -176,6 +176,39 @@ func (s *muxServer) normalizeWindowPartitionLocked() {
 	s.reindexWindowsLocked()
 }
 
+func (s *muxServer) sendWindowLayoutResponseLocked(client *controlClient, requestID, respType string, broadcast bool) {
+	serverID := s.serverIDLocked()
+	var rev uint64
+	if broadcast {
+		rev = s.bumpOrderRevisionLocked()
+	} else {
+		rev = s.orderRevisionLocked()
+	}
+	stateRev := s.stateRevisionLocked()
+	snaps := s.snapshotsLocked()
+	if broadcast {
+		s.broadcastLocked(controlResponse{
+			Type:             "window_list",
+			Session:          s.session,
+			ServerID:         serverID,
+			OrderRevision:    rev,
+			StateRevision:    stateRev,
+			AppliedRequestID: requestID,
+			Windows:          snaps,
+		})
+	}
+	client.send(controlResponse{
+		ID:            requestID,
+		Type:          respType,
+		Status:        "ok",
+		Session:       s.session,
+		ServerID:      serverID,
+		OrderRevision: rev,
+		StateRevision: stateRev,
+		Windows:       snaps,
+	})
+}
+
 func (s *muxServer) handlePinWindowRequest(client *controlClient, request controlMessage) {
 	windowID := strings.TrimSpace(request.WindowID)
 	if windowID == "" {
@@ -197,20 +230,7 @@ func (s *muxServer) handlePinWindowRequest(client *controlClient, request contro
 		return
 	}
 	if target.pinned == desiredPinned {
-		serverID := s.serverIDLocked()
-		rev := s.orderRevisionLocked()
-		stateRev := s.stateRevisionLocked()
-		snaps := s.snapshotsLocked()
-		client.send(controlResponse{
-			ID:            request.ID,
-			Type:          "window_pinned",
-			Status:        "ok",
-			Session:       s.session,
-			ServerID:      serverID,
-			OrderRevision: rev,
-			StateRevision: stateRev,
-			Windows:       snaps,
-		})
+		s.sendWindowLayoutResponseLocked(client, request.ID, "window_pinned", false)
 		return
 	}
 
@@ -242,29 +262,7 @@ func (s *muxServer) handlePinWindowRequest(client *controlClient, request contro
 	next = append(next, closed...)
 	s.windows = next
 	s.reindexWindowsLocked()
-	serverID := s.serverIDLocked()
-	rev := s.bumpOrderRevisionLocked()
-	stateRev := s.stateRevisionLocked()
-	snaps := s.snapshotsLocked()
-	s.broadcastLocked(controlResponse{
-		Type:             "window_list",
-		Session:          s.session,
-		ServerID:         serverID,
-		OrderRevision:    rev,
-		StateRevision:    stateRev,
-		AppliedRequestID: request.ID,
-		Windows:          snaps,
-	})
-	client.send(controlResponse{
-		ID:            request.ID,
-		Type:          "window_pinned",
-		Status:        "ok",
-		Session:       s.session,
-		ServerID:      serverID,
-		OrderRevision: rev,
-		StateRevision: stateRev,
-		Windows:       snaps,
-	})
+	s.sendWindowLayoutResponseLocked(client, request.ID, "window_pinned", true)
 }
 
 func (s *muxServer) handleMoveWindowRequest(client *controlClient, request controlMessage) {
@@ -304,20 +302,7 @@ func (s *muxServer) handleMoveWindowRequest(client *controlClient, request contr
 		return
 	}
 	if !request.BeforeWindowID.isNull && anchorID == source.id {
-		serverID := s.serverIDLocked()
-		rev := s.orderRevisionLocked()
-		stateRev := s.stateRevisionLocked()
-		snaps := s.snapshotsLocked()
-		client.send(controlResponse{
-			ID:            request.ID,
-			Type:          "window_moved",
-			Status:        "ok",
-			Session:       s.session,
-			ServerID:      serverID,
-			OrderRevision: rev,
-			StateRevision: stateRev,
-			Windows:       snaps,
-		})
+		s.sendWindowLayoutResponseLocked(client, request.ID, "window_moved", false)
 		return
 	}
 	var anchor *muxWindow
@@ -394,20 +379,7 @@ func (s *muxServer) handleMoveWindowRequest(client *controlClient, request contr
 		}
 	}
 	if !changed {
-		serverID := s.serverIDLocked()
-		rev := s.orderRevisionLocked()
-		stateRev := s.stateRevisionLocked()
-		snaps := s.snapshotsLocked()
-		client.send(controlResponse{
-			ID:            request.ID,
-			Type:          "window_moved",
-			Status:        "ok",
-			Session:       s.session,
-			ServerID:      serverID,
-			OrderRevision: rev,
-			StateRevision: stateRev,
-			Windows:       snaps,
-		})
+		s.sendWindowLayoutResponseLocked(client, request.ID, "window_moved", false)
 		return
 	}
 
@@ -416,27 +388,5 @@ func (s *muxServer) handleMoveWindowRequest(client *controlClient, request contr
 	next = append(next, closed...)
 	s.windows = next
 	s.reindexWindowsLocked()
-	serverID := s.serverIDLocked()
-	rev := s.bumpOrderRevisionLocked()
-	stateRev := s.stateRevisionLocked()
-	snaps := s.snapshotsLocked()
-	s.broadcastLocked(controlResponse{
-		Type:             "window_list",
-		Session:          s.session,
-		ServerID:         serverID,
-		OrderRevision:    rev,
-		StateRevision:    stateRev,
-		AppliedRequestID: request.ID,
-		Windows:          snaps,
-	})
-	client.send(controlResponse{
-		ID:            request.ID,
-		Type:          "window_moved",
-		Status:        "ok",
-		Session:       s.session,
-		ServerID:      serverID,
-		OrderRevision: rev,
-		StateRevision: stateRev,
-		Windows:       snaps,
-	})
+	s.sendWindowLayoutResponseLocked(client, request.ID, "window_moved", true)
 }

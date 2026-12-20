@@ -11,10 +11,6 @@ import (
 	"time"
 )
 
-func claudeHookIdentity(hook agentHookPayload, _ *agentIdentity) bool {
-	return hook.Event == "SessionStart" && hook.AgentID == ""
-}
-
 func claudePrepareLaunch(ctx *agentLaunchContext) ([]string, []string, error) {
 	path, err := ctx.writeJSON("monkeymux-claude-hooks.json", map[string]any{
 		"hooks": map[string]any{"SessionStart": []any{map[string]any{
@@ -112,10 +108,6 @@ func readClaudeSessionRegistryEntry(path string) agentSessionCandidate {
 		ownerPID: raw.PID,
 		registry: true,
 	}
-}
-
-func claudeFollowRegistryForPID(home string, pid int) agentSessionCandidate {
-	return readClaudeSessionRegistryEntry(filepath.Join(home, ".claude", "sessions", strconv.Itoa(pid)+".json"))
 }
 
 func claudeForeignOwners(home string) []agentSessionOwner {
@@ -278,10 +270,6 @@ type claudeSessionTitleScan struct {
 	aiTitle     string
 	lastPrompt  string
 	firstPrompt string
-}
-
-func claudeDirectOpenPathIdentity(path string) (string, bool) {
-	return claudeSessionIDFromProjectFile(path), false
 }
 
 func (scan *claudeSessionTitleScan) readTitle(home, sessionID, _, _ string, now time.Time) string {

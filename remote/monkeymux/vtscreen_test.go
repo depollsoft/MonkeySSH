@@ -756,99 +756,114 @@ func TestVTScreenDumpFile(t *testing.T) {
 	}
 }
 
-func TestVTScreenPendingWrapSurvivesFrame(t *testing.T) {
+func TestVTScreenFramePreservesState(t *testing.T) {
 	t.Parallel()
-	s := newTerminalScreen(5, 3)
-	s.Write([]byte("abcde"))
-	replica := newTerminalScreen(5, 3)
-	replica.Write([]byte("\x1b[?6l\x1b[r\x1b[0m\x1b[?7h"))
-	replica.Write(s.RenderFrame())
-	s.Write([]byte("X"))
-	replica.Write([]byte("X"))
-	if got := replica.TextRows(); got[0] != "abcde" || got[1] != "X" {
-		t.Fatalf("client did not defer the wrap like the model: %q", got)
+	cases := []struct {
+		name        string
+		cols, rows  int
+		clientSetup string
+		source      string
+		after       string
+		wantRows    map[int]string
+	}{
+		{"pending wrap", 5, 3, "\x1b[?6l\x1b[r\x1b[0m\x1b[?7h", "abcde", "X", map[int]string{0: "abcde", 1: "X"}},
+		{"saved cursor", 10, 4, "\x1b[?6l\x1b[r\x1b[0m", "\x1b[3;5H\x1b7\x1b[1;1Hhi", "\x1b8Z", map[int]string{0: "hi", 2: "    Z"}},
+		// The client keeps a cursor saved with a wrap pending at viewWidth and
+		// DECRC restores it (terminal_state_regression_test.dart).
+		{"saved cursor pending wrap", 5, 3, "\x1b[?6l\x1b[r\x1b[0m", "ABCDE\x1b7\r\x1b[2;2H", "\x1b8Z", map[int]string{0: "ABCDE", 1: "Z"}},
+		{"rebuilds default tab stops", 20, 1, "\x1b[3g\x1b[1;3H\x1bH", "", "\x1b[1;1H\tX", map[int]string{0: "        X"}},
 	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTerminalScreen(tc.cols, tc.rows)
+			if tc.source != "" {
+				s.Write([]byte(tc.source))
+			}
+			replica := newTerminalScreen(tc.cols, tc.rows)
+			if tc.clientSetup != "" {
+				replica.Write([]byte(tc.clientSetup))
+			}
+			replica.Write(s.RenderFrame())
+			replica.Write([]byte(tc.after))
+			got := replica.TextRows()
+			for row, want := range tc.wantRows {
+				if got[row] != want {
+					t.Fatalf("row %d = %q, want %q (all=%q)", row, got[row], want, got)
+				}
+			}
+		})
+	}
+	t.Run("saved cursor direct and resize", func(t *testing.T) {
+		s := newTerminalScreen(5, 3)
+		s.Write([]byte("ABCDE\x1b7\r\x1b8Z"))
+		if got := s.TextRows(); got[0] != "ABCDE" || got[1] != "Z" {
+			t.Fatalf("DECRC dropped the deferred wrap: %q", got)
+		}
+		// A resize ends it, keeping the column past the old edge.
+		s = newTerminalScreen(5, 3)
+		s.Write([]byte("ABCDE\x1b7\r"))
+		s.Resize(7, 3)
+		s.Write([]byte("\x1b8Z"))
+		if got := s.TextRows(); got[0] != "ABCDEZ" {
+			t.Fatalf("DECRC after widening: %q", got)
+		}
+	})
 }
 
-func TestVTScreenSavedCursorSurvivesFrame(t *testing.T) {
+func TestVTScreenModesAndSequences(t *testing.T) {
 	t.Parallel()
-	s := newTerminalScreen(10, 4)
-	s.Write([]byte("\x1b[3;5H\x1b7\x1b[1;1Hhi"))
-	replica := newTerminalScreen(10, 4)
-	replica.Write([]byte("\x1b[?6l\x1b[r\x1b[0m"))
-	replica.Write(s.RenderFrame())
-	replica.Write([]byte("\x1b8Z"))
-	if got := replica.TextRows(); got[2] != "    Z" || got[0] != "hi" {
-		t.Fatalf("DECRC after the frame landed elsewhere: %q", got)
+	cases := []struct {
+		name             string
+		cols, rows       int
+		input            string
+		wantRows         map[int]string
+		wantOriginFalse  bool
+		resizeCols       int
+		wantResizedRows  map[int]string
+		checkDecstrReset bool
+	}{
+		{"REP box drawing", 10, 3, "\x1b(0q\x1b[4b\x1b(B", map[int]string{0: "─────"}, false, 0, nil, false},
+		// REP repeats the glyph shown, whatever the character set is now, and nothing after RIS.
+		{"REP after charset change", 10, 2, "\x1b(0q\x1b(B\x1b[2b", map[int]string{0: "───"}, false, 0, nil, false},
+		{"REP after RIS", 10, 2, "x\x1bc\x1b[2b", map[int]string{0: ""}, false, 0, nil, false},
+		{"DECSTR resets region and modes", 10, 3, "\x1b[2;3r\x1b[?6h\x1b[4h\x1b[31m\x1b[!p", nil, false, 0, nil, true},
+		{"DECSTR keeps pending wrap", 5, 2, "\rxxxxx\x1b[!pa", map[int]string{0: "xxxxx", 1: "a"}, false, 0, nil, false},
+		{"DECALN writes separate lines", 10, 3, "\x1b[H0123456789ab\x1b#8", map[int]string{0: "EEEEEEEEEE", 2: "EEEEEEEEEE"}, false, 12, map[int]string{0: "EEEEEEEEEE", 1: "EEEEEEEEEE"}, false},
+		{"raw 8-bit CSI", 10, 2, "abc\x9b2Jd", map[int]string{0: "   d"}, false, 0, nil, false},
+		{"mode 47 keeps alternate screen", 10, 2, "\x1b[?47h\x1b[HALT\x1b[?47l\x1b[?47h", map[int]string{0: "ALT"}, false, 0, nil, false},
+		// ✳ is E2 9C B3: the 9C inside it must not end the title.
+		{"C1 ST inside strings", 20, 2, "\x9d0;\xe2\x9c\xb3 Claude\x9cok\x1b]2;title\x9c!\x1bPdata\x9c?", map[int]string{0: "ok!?"}, false, 0, nil, false},
+		// SCOSC/SCORC and mode 1048 are DECSC/DECRC, origin mode included.
+		{"SCORC restores origin mode", 10, 8, "\x1b[6;5H\x1b[s\x1b[5;7r\x1b[?6h\x1b[u\x1b[1;1HX", map[int]string{0: "X"}, true, 0, nil, false},
+		{"SCORC restores DECSC", 10, 8, "\x1b[r\x1b[2;2H\x1b7\x1b[4;4H\x1b[uY", map[int]string{1: " Y"}, false, 0, nil, false},
+		{"mode 1048 restores DECSC", 10, 8, "\x1b[6;5H\x1b[?1048h\x1b[5;7r\x1b[?6h\x1b[?1048l\x1b[1;1HZ", map[int]string{0: "Z"}, true, 0, nil, false},
 	}
-}
-
-func TestVTScreenSavedCursorKeepsPendingWrap(t *testing.T) {
-	t.Parallel()
-	// The client keeps a cursor saved with a wrap pending at viewWidth and
-	// DECRC restores it (terminal_state_regression_test.dart).
-	s := newTerminalScreen(5, 3)
-	s.Write([]byte("ABCDE\x1b7\r\x1b8Z"))
-	if got := s.TextRows(); got[0] != "ABCDE" || got[1] != "Z" {
-		t.Fatalf("DECRC dropped the deferred wrap: %q", got)
-	}
-	s = newTerminalScreen(5, 3)
-	s.Write([]byte("ABCDE\x1b7\r\x1b[2;2H"))
-	replica := newTerminalScreen(5, 3)
-	replica.Write([]byte("\x1b[?6l\x1b[r\x1b[0m"))
-	replica.Write(s.RenderFrame())
-	replica.Write([]byte("\x1b8Z"))
-	if got := replica.TextRows(); got[0] != "ABCDE" || got[1] != "Z" {
-		t.Fatalf("a saved deferred wrap did not survive the frame: %q", got)
-	}
-	// A resize ends it, keeping the column past the old edge.
-	s = newTerminalScreen(5, 3)
-	s.Write([]byte("ABCDE\x1b7\r"))
-	s.Resize(7, 3)
-	s.Write([]byte("\x1b8Z"))
-	if got := s.TextRows(); got[0] != "ABCDEZ" {
-		t.Fatalf("DECRC after widening: %q", got)
-	}
-}
-
-func TestVTScreenRepeatSoftResetAndAlignment(t *testing.T) {
-	t.Parallel()
-	s := newTerminalScreen(10, 3)
-	s.Write([]byte("\x1b(0q\x1b[4b\x1b(B"))
-	if got := s.TextRows()[0]; got != "─────" {
-		t.Fatalf("REP: %q", got)
-	}
-	s.Write([]byte("\x1b[2;3r\x1b[?6h\x1b[4h\x1b[31m\x1b[!p"))
-	if s.top != 0 || s.bottom != 2 || s.originMode || s.insertMode || s.attrs != (vtAttrs{}) {
-		t.Fatal("DECSTR did not reset region, modes and rendition")
-	}
-	// It keeps a pending wrap: the next glyph goes to the next row.
-	wrap := newTerminalScreen(5, 2)
-	wrap.Write([]byte("\rxxxxx\x1b[!pa"))
-	if got := wrap.TextRows(); got[0] != "xxxxx" || got[1] != "a" {
-		t.Fatalf("DECSTR at a pending wrap: %q", got)
-	}
-	s.Write([]byte("\x1b[H0123456789ab\x1b#8"))
-	if got := s.TextRows(); got[0] != "EEEEEEEEEE" || got[2] != "EEEEEEEEEE" {
-		t.Fatalf("DECALN: %q", got)
-	}
-	// The rows it writes are separate lines, so a width change keeps them.
-	s.Resize(12, 3)
-	if got := s.TextRows(); got[0] != "EEEEEEEEEE" || got[1] != "EEEEEEEEEE" {
-		t.Fatalf("DECALN rows joined by a reflow: %q", got)
-	}
-}
-
-func TestVTScreenRawC1AndMode47(t *testing.T) {
-	t.Parallel()
-	s := newTerminalScreen(10, 2)
-	s.Write([]byte("abc\x9b2Jd"))
-	if got := s.TextRows()[0]; got != "   d" {
-		t.Fatalf("raw 8-bit CSI must act as CSI: %q", got)
-	}
-	s.Write([]byte("\x1b[?47h\x1b[HALT\x1b[?47l\x1b[?47h"))
-	if got := s.TextRows()[0]; got != "ALT" {
-		t.Fatalf("mode 47 must keep the alternate screen: %q", got)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTerminalScreen(tc.cols, tc.rows)
+			s.Write([]byte(tc.input))
+			if tc.checkDecstrReset && (s.top != 0 || s.bottom != tc.rows-1 || s.originMode || s.insertMode || s.attrs != (vtAttrs{})) {
+				t.Fatal("DECSTR did not reset region, modes and rendition")
+			}
+			if tc.wantOriginFalse && s.originMode {
+				t.Fatalf("originMode = true, want false (rows=%q)", s.TextRows())
+			}
+			got := s.TextRows()
+			for row, want := range tc.wantRows {
+				if got[row] != want {
+					t.Fatalf("row %d = %q, want %q (all=%q)", row, got[row], want, got)
+				}
+			}
+			if tc.resizeCols > 0 {
+				s.Resize(tc.resizeCols, tc.rows)
+				got = s.TextRows()
+				for row, want := range tc.wantResizedRows {
+					if got[row] != want {
+						t.Fatalf("after resize row %d = %q, want %q (all=%q)", row, got[row], want, got)
+					}
+				}
+			}
+		})
 	}
 }
 
@@ -896,35 +911,46 @@ func TestVTScreenScreenSwitchKeepsCursor(t *testing.T) {
 	}
 }
 
-// SCOSC and SCORC, and mode 1048, are DECSC and DECRC, origin mode included,
-// as in xterm and the client.
-func TestVTScreenSCOCursorIsDECSC(t *testing.T) {
+func TestVTScreenWideGlyphInsertIntegrity(t *testing.T) {
 	t.Parallel()
-	s := newTerminalScreen(10, 8)
-	s.Write([]byte("\x1b[6;5H\x1b[s\x1b[5;7r\x1b[?6h\x1b[u\x1b[1;1HX"))
-	if s.originMode || s.TextRows()[0] != "X" {
-		t.Fatalf("SCORC must restore origin mode: origin=%v rows=%q", s.originMode, s.TextRows())
+	cases := []struct {
+		name      string
+		cols      int
+		input     string
+		wantFirst string
+		followUp  string
+		wantAfter string
+	}{
+		{"ICH splits wide glyph safely", 8, "a漢bcde\x1b[1;3H\x1b[2@", "", "", ""},
+		{"insert mode keeps wide pairs", 6, "ab漢cd\x1b[1;1H\x1b[4hX", "Xab漢c", "\x1b[4l\x1b[1;4HY", "XabY c"},
 	}
-	s.Write([]byte("\x1b[r\x1b[2;2H\x1b7\x1b[4;4H\x1b[uY"))
-	if got := s.TextRows()[1]; got != " Y" {
-		t.Fatalf("SCORC must restore what DECSC saved: %q", got)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTerminalScreen(tc.cols, 1)
+			s.Write([]byte(tc.input))
+			row := s.grid().rows[0]
+			for i, cell := range row {
+				if cell.width == 2 && (i+1 >= len(row) || row[i+1].width != 0) {
+					t.Fatalf("wide lead at %d lost its continuation: %q", i, s.TextRows()[0])
+				}
+				if cell.width == 0 && (i == 0 || row[i-1].width != 2) {
+					t.Fatalf("orphan continuation at %d: %q", i, s.TextRows()[0])
+				}
+			}
+			if tc.wantFirst != "" {
+				if got := s.TextRows()[0]; got != tc.wantFirst {
+					t.Fatalf("insert shifted wrongly: %q, want %q", got, tc.wantFirst)
+				}
+			}
+			if tc.followUp != "" {
+				s.Write([]byte(tc.followUp))
+				if got := s.TextRows()[0]; got != tc.wantAfter {
+					t.Fatalf("splitting a shifted pair: %q, want %q", got, tc.wantAfter)
+				}
+			}
+			vtRoundTrip(t, s)
+		})
 	}
-	s.Write([]byte("\x1b[6;5H\x1b[?1048h\x1b[5;7r\x1b[?6h\x1b[?1048l\x1b[1;1HZ"))
-	if s.originMode || s.TextRows()[0] != "Z" {
-		t.Fatalf("mode 1048 must save and restore like DECSC: origin=%v rows=%q", s.originMode, s.TextRows())
-	}
-}
-
-func TestVTScreenInsertCharsSplitsWideGlyphSafely(t *testing.T) {
-	t.Parallel()
-	s := newTerminalScreen(8, 1)
-	s.Write([]byte("a漢bcde\x1b[1;3H\x1b[2@"))
-	for i, cell := range s.grid().rows[0] {
-		if cell.width == 2 && (i+1 >= 8 || s.grid().rows[0][i+1].width != 0) {
-			t.Fatalf("wide glyph at %d lost its continuation cell", i)
-		}
-	}
-	vtRoundTrip(t, s)
 }
 
 func TestVTScreenASCIIFastPathMatchesSlowPath(t *testing.T) {
@@ -989,50 +1015,6 @@ func TestVTScreenBounds(t *testing.T) {
 	s.Write([]byte("e" + strings.Repeat("\u0301", 100)))
 	if got := len(s.grid().rows[0][1].comb); got != vtCombiningLimit {
 		t.Fatalf("combining marks unbounded: %d", got)
-	}
-}
-
-func TestVTScreenC1TerminatorInsideStrings(t *testing.T) {
-	t.Parallel()
-	s := newTerminalScreen(20, 2)
-	// ✳ is E2 9C B3: the 9C inside it must not end the title.
-	s.Write([]byte("\x9d0;\xe2\x9c\xb3 Claude\x9cok\x1b]2;title\x9c!\x1bPdata\x9c?"))
-	if got := s.TextRows()[0]; got != "ok!?" {
-		t.Fatalf("C1 ST handling: %q", got)
-	}
-}
-
-func TestVTScreenInsertModeKeepsWidePairs(t *testing.T) {
-	t.Parallel()
-	s := newTerminalScreen(6, 1)
-	s.Write([]byte("ab漢cd\x1b[1;1H\x1b[4hX"))
-	row := s.grid().rows[0]
-	for i, cell := range row {
-		if cell.width == 2 && (i+1 >= len(row) || row[i+1].width != 0) {
-			t.Fatalf("wide lead at %d lost its continuation: %q", i, s.TextRows()[0])
-		}
-		if cell.width == 0 && (i == 0 || row[i-1].width != 2) {
-			t.Fatalf("orphan continuation at %d: %q", i, s.TextRows()[0])
-		}
-	}
-	if got := s.TextRows()[0]; got != "Xab漢c" {
-		t.Fatalf("insert shifted wrongly: %q", got)
-	}
-	s.Write([]byte("\x1b[4l\x1b[1;4HY"))
-	if got := s.TextRows()[0]; got != "XabY c" {
-		t.Fatalf("splitting a shifted pair: %q", got)
-	}
-	vtRoundTrip(t, s)
-}
-
-func TestVTScreenFrameRebuildsDefaultTabStops(t *testing.T) {
-	t.Parallel()
-	client := newTerminalScreen(20, 1)
-	client.Write([]byte("\x1b[3g\x1b[1;3H\x1bH"))
-	client.Write(newTerminalScreen(20, 1).RenderFrame())
-	client.Write([]byte("\x1b[1;1H\tX"))
-	if got := client.TextRows()[0]; got != "        X" {
-		t.Fatalf("frame left the client's custom tab stops: %q", got)
 	}
 }
 
@@ -1227,35 +1209,19 @@ func TestVTScreenTracksKittyPlaceholderImageIDs(t *testing.T) {
 	if got := s.PlaceholderImageIDs(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("RIS dropped the placeholder ids: %v", got)
 	}
-}
 
-func TestVTScreenPlaceholderImageIDsAreBounded(t *testing.T) {
-	t.Parallel()
-	s := newTerminalScreen(20, 2)
-	for i := 1; i <= vtKittyPlaceholderIDLimit+16; i++ {
-		s.Write([]byte(fmt.Sprintf("\x1b[38;2;%d;%d;%dm\U0010EEEE̅̅",
-			(i>>16)&0xFF, (i>>8)&0xFF, i&0xFF)))
-	}
-	got := s.PlaceholderImageIDs()
-	if len(got) != vtKittyPlaceholderIDLimit {
-		t.Fatalf("retained %d placeholder ids, want %d", len(got), vtKittyPlaceholderIDLimit)
-	}
-	if got[0] != "17" || got[len(got)-1] != fmt.Sprint(vtKittyPlaceholderIDLimit+16) {
-		t.Fatalf("oldest ids were not evicted first: %q..%q", got[0], got[len(got)-1])
-	}
-}
-
-// REP repeats the glyph shown, whatever the character set is now, and nothing
-// after RIS, as the client does.
-func TestVTScreenRepeatAfterCharsetChangeAndReset(t *testing.T) {
-	t.Parallel()
-	s := newTerminalScreen(10, 2)
-	s.Write([]byte("\x1b(0q\x1b(B\x1b[2b"))
-	if got := s.TextRows()[0]; got != "───" {
-		t.Fatalf("REP after the charset change: %q", got)
-	}
-	s.Write([]byte("x\x1bc\x1b[2b"))
-	if got := s.TextRows()[0]; got != "" {
-		t.Fatalf("REP after RIS: %q", got)
-	}
+	t.Run("bounded", func(t *testing.T) {
+		bounded := newTerminalScreen(20, 2)
+		for i := 1; i <= vtKittyPlaceholderIDLimit+16; i++ {
+			bounded.Write([]byte(fmt.Sprintf("\x1b[38;2;%d;%d;%dm\U0010EEEE̅̅",
+				(i>>16)&0xFF, (i>>8)&0xFF, i&0xFF)))
+		}
+		got := bounded.PlaceholderImageIDs()
+		if len(got) != vtKittyPlaceholderIDLimit {
+			t.Fatalf("retained %d placeholder ids, want %d", len(got), vtKittyPlaceholderIDLimit)
+		}
+		if got[0] != "17" || got[len(got)-1] != fmt.Sprint(vtKittyPlaceholderIDLimit+16) {
+			t.Fatalf("oldest ids were not evicted first: %q..%q", got[0], got[len(got)-1])
+		}
+	})
 }

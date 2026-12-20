@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -24,14 +25,6 @@ func codexGracefulShutdown(window *muxWindow) func(time.Time) {
 	return func(deadline time.Time) {
 		process.shutdownCodex(window, deadline)
 	}
-}
-
-func codexSessionIDFromOpenPath(_, path string) string {
-	return codexSessionIDFromRolloutFile(path)
-}
-
-func codexDirectOpenPathIdentity(path string) (string, bool) {
-	return codexSessionIDFromRolloutFile(path), false
 }
 
 func codexHookIdentity(hook agentHookPayload, _ *agentIdentity) bool {
@@ -70,7 +63,7 @@ func codexPrepareLaunch(ctx *agentLaunchContext) ([]string, []string, error) {
 	if mcpArgs, ok := ctx.codexOrchestratorMcpArgs(); ok {
 		prefix = append(prefix, mcpArgs...)
 	}
-	if instArgs := codexCustomInstructionsArgs(ctx.customInstructions(), ctx.args, ctx.env, ctx.effectiveCwd()); len(instArgs) > 0 {
+	if instArgs := codexCustomInstructionsArgsForOS(ctx.customInstructions(), ctx.args, ctx.env, ctx.effectiveCwd(), runtime.GOOS); len(instArgs) > 0 {
 		prefix = append(prefix, instArgs...)
 	}
 	return prefix, ctx.env, nil
@@ -137,9 +130,7 @@ const (
 	codexRecentSessionsInspectCap = 60
 )
 
-var decodeCodexRolloutFile = defaultDecodeCodexRolloutFile
-
-func defaultDecodeCodexRolloutFile(path string) (string, string) {
+var decodeCodexRolloutFile = func(path string) (string, string) {
 	return codexSessionIDFromRolloutFile(path), normalizedMetadataPath(codexRolloutWorkingDirectory(path))
 }
 

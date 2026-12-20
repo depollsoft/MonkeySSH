@@ -266,7 +266,7 @@ func runMockStdioMcpServer() {
 							},
 						})
 					case "ui://dash/slow":
-						time.Sleep(2 * time.Second)
+						time.Sleep(400 * time.Millisecond)
 						writeResp(map[string]any{
 							"jsonrpc": "2.0",
 							"id":      req.ID,

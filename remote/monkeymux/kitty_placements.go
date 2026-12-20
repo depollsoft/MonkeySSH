@@ -105,7 +105,7 @@ type kittyRetainedPlacement struct {
 // its relative placements hang off whatever its placement id.
 func (p kittyRetainedPlacement) key() string {
 	if p.virtual() {
-		return kittyVirtualPlacementKey(p.imageID)
+		return p.imageID + "/virtual"
 	}
 	return kittyPlacementKey(p.imageID, p.placementID)
 }
@@ -114,10 +114,6 @@ func (p kittyRetainedPlacement) virtual() bool { return p.parent == "" }
 
 func kittyPlacementKey(imageID, placementID string) string {
 	return imageID + "/" + placementID
-}
-
-func kittyVirtualPlacementKey(imageID string) string {
-	return imageID + "/virtual"
 }
 
 // kittyRootPlacementKey names the virtual placement a retained root

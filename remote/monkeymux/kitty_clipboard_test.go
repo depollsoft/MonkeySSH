@@ -64,6 +64,39 @@ func windowPtyOutput(t *testing.T, window *muxWindow) string {
 	return window.pty.(*recordingPty).String()
 }
 
+func startKittyClipboardAttachPipe(t *testing.T, server *muxServer) (*io.PipeWriter, *recordingConn, *attachClient) {
+	t.Helper()
+	input, writer := io.Pipe()
+	attach := &recordingConn{}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		server.handleAttach(attach, bufio.NewReader(input), controlMessage{
+			Width:          80,
+			Height:         24,
+			CapabilityHint: kittyClipboardHintFixture,
+		})
+	}()
+	t.Cleanup(func() {
+		_ = writer.Close()
+		_ = input.Close()
+		<-done
+	})
+	var client *attachClient
+	waitUntil(t, 2*time.Second, time.Millisecond, func() bool {
+		server.mu.Lock()
+		defer server.mu.Unlock()
+		if server.attachConn == nil {
+			return false
+		}
+		client = server.attachClients[attach]
+		return client != nil
+	}, func() {
+		t.Fatal("attach never became primary")
+	})
+	return writer, attach, client
+}
+
 func TestKittyClipboardWindowTagRoundTrip(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -121,6 +154,7 @@ func TestKittyClipboardRequestFromOnScreenWindowIsTaggedForPrimaryOnly(t *testin
 }
 
 func TestKittyClipboardWhileChatPausesTerminal(t *testing.T) {
+	t.Parallel()
 	for _, phase := range []string{"before output", "during redraw"} {
 		t.Run(phase, func(t *testing.T) {
 			server, first, _, attach := newKittyClipboardTestServer(t)
@@ -465,43 +499,14 @@ func nextQueuedInputAction(client *attachClient) (attachInputAction, bool) {
 }
 
 func TestKittyClipboardRepliesRouteBackThroughAttach(t *testing.T) {
-	restore := stubForegroundResize(t)
-	defer restore()
+	t.Cleanup(stubForegroundResize(t))
 	server := newMuxServer("kitty-clipboard-attach")
 	first := &muxWindow{id: "@1", pty: &recordingPty{}, lastActivity: time.Now()}
 	second := &muxWindow{id: "@2", index: 1, pty: &recordingPty{}, lastActivity: time.Now()}
 	server.windows = []*muxWindow{first, second}
 	server.activeID = "@1"
 
-	input, writer := io.Pipe()
-	attach := &recordingConn{}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		server.handleAttach(attach, bufio.NewReader(input), controlMessage{
-			Width:          80,
-			Height:         24,
-			CapabilityHint: kittyClipboardHintFixture,
-		})
-	}()
-	defer func() {
-		_ = writer.Close()
-		_ = input.Close()
-		<-done
-	}()
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		server.mu.Lock()
-		attached := server.attachConn != nil
-		server.mu.Unlock()
-		if attached {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("attach never became primary")
-		}
-		time.Sleep(time.Millisecond)
-	}
+	writer, attach, _ := startKittyClipboardAttachPipe(t, server)
 
 	server.handleWindowOutput("@1", []byte("\x1b]5522;type=read:id=r;dGV4dC9wbGFpbg==\x1b\\"))
 	waitForAttachOutput(t, attach, "id="+kittyClipboardTagWindow1+".1")
@@ -521,7 +526,7 @@ func TestKittyClipboardRepliesRouteBackThroughAttach(t *testing.T) {
 	want := "\x1b]5522;type=read:status=OK:id=r\x1b\\" +
 		"\x1b]5522;type=read:status=DATA:mime=dGV4dC9wbGFpbg==:id=r;aGk=\x1b\\" +
 		"\x1b]5522;type=read:status=DONE:id=r\x1b\\"
-	deadline = time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(2 * time.Second)
 	for first.pty.(*recordingPty).String() != want {
 		if time.Now().After(deadline) {
 			t.Fatalf("asking window got %q, want %q", first.pty.(*recordingPty).String(), want)
@@ -1137,41 +1142,12 @@ func TestKittyClipboardAnsweredWriteIsNotAnsweredAgain(t *testing.T) {
 // owed, since only then can it start one. Once the client has finished
 // answering, it goes straight to the window, however recent the request.
 func TestKittyClipboardEscapeIsNotHeldOnceRepliesAreDone(t *testing.T) {
-	restore := stubForegroundResize(t)
-	defer restore()
+	t.Cleanup(stubForegroundResize(t))
 	server := newMuxServer("kitty-clipboard-escape")
 	window := &muxWindow{id: "@1", pty: &recordingPty{}, lastActivity: time.Now()}
 	server.windows = []*muxWindow{window}
 	server.activeID = "@1"
-	input, writer := io.Pipe()
-	attach := &recordingConn{}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		server.handleAttach(attach, bufio.NewReader(input), controlMessage{
-			Width:          80,
-			Height:         24,
-			CapabilityHint: kittyClipboardHintFixture,
-		})
-	}()
-	defer func() {
-		_ = writer.Close()
-		_ = input.Close()
-		<-done
-	}()
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		server.mu.Lock()
-		attached := server.attachConn != nil
-		server.mu.Unlock()
-		if attached {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("attach never became primary")
-		}
-		time.Sleep(time.Millisecond)
-	}
+	writer, attach, _ := startKittyClipboardAttachPipe(t, server)
 	waitForEscape := func(prefix string, within time.Duration) {
 		t.Helper()
 		if _, err := writer.Write([]byte("\x1b")); err != nil {
@@ -1195,7 +1171,7 @@ func TestKittyClipboardEscapeIsNotHeldOnceRepliesAreDone(t *testing.T) {
 		t.Fatal(err)
 	}
 	answered := "\x1b]5522;type=read:status=OK:id=r\x1b\\\x1b]5522;type=read:status=DONE:id=r\x1b\\"
-	deadline = time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(2 * time.Second)
 	for window.pty.(*recordingPty).String() != answered {
 		if time.Now().After(deadline) {
 			t.Fatalf("window got %q, want %q", window.pty.(*recordingPty).String(), answered)
@@ -1967,40 +1943,13 @@ func TestKittyClipboardAnsweredRequestHoldsInputOnlyWhileItsReplyCanCome(t *test
 // to the write, split right after its ESC ], reaches no program, and once it
 // has ended Alt+] goes straight through again.
 func TestKittyClipboardAltBracketAroundALateSplitReplyThroughAttach(t *testing.T) {
-	restore := stubForegroundResize(t)
-	defer restore()
+	t.Cleanup(stubForegroundResize(t))
 	server := newMuxServer("kitty-clipboard-alt-bracket")
 	first := &muxWindow{id: "@1", pty: &recordingPty{}, lastActivity: time.Now()}
 	second := &muxWindow{id: "@2", index: 1, pty: &recordingPty{}, lastActivity: time.Now()}
 	server.windows = []*muxWindow{first, second}
 	server.activeID = "@1"
-	input, writer := io.Pipe()
-	attach := &recordingConn{}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		server.handleAttach(attach, bufio.NewReader(input), controlMessage{
-			Width:          80,
-			Height:         24,
-			CapabilityHint: kittyClipboardHintFixture,
-		})
-	}()
-	defer func() {
-		_ = writer.Close()
-		_ = input.Close()
-		<-done
-	}()
-	var client *attachClient
-	deadline := time.Now().Add(2 * time.Second)
-	for client == nil {
-		server.mu.Lock()
-		client = server.attachClients[attach]
-		server.mu.Unlock()
-		if time.Now().After(deadline) {
-			t.Fatal("attach never became primary")
-		}
-		time.Sleep(time.Millisecond)
-	}
+	writer, attach, client := startKittyClipboardAttachPipe(t, server)
 	const carryTimeout = 300 * time.Millisecond
 	client.inputDispatchMu.Lock()
 	client.kittyClipboardInput.ambiguousCarryTimeout = carryTimeout
@@ -2041,7 +1990,7 @@ func TestKittyClipboardAltBracketAroundALateSplitReplyThroughAttach(t *testing.T
 
 	write("\x1b]")
 	write("5522;type=write:status=EPERM:id=" + tag + "\x1b\\")
-	deadline = time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(2 * time.Second)
 	for {
 		client.kittyClipboardInput.answeredMu.Lock()
 		waiting := len(client.kittyClipboardInput.answered)

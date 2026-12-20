@@ -31,6 +31,7 @@ func TestBundledConPtyPreservesKittyGraphics(t *testing.T) {
 		runConPtyTestHelper()
 		os.Exit(0)
 	}
+	t.Parallel()
 
 	backend := loadTestConPtyBackend(t)
 	commandLine := conPtyTestCommand(t)
@@ -75,6 +76,7 @@ func testConPtyVTPaste(t *testing.T, reportKeys bool) {
 		runConPtyBracketedPasteTestHelper()
 		os.Exit(0)
 	}
+	t.Parallel()
 
 	backend := loadTestConPtyBackend(t)
 	commandLine := conPtyTestCommand(t)
@@ -134,6 +136,7 @@ func TestBundledConPtyNativeInputDoesNotLeakProtocolText(t *testing.T) {
 		runConPtyBracketedPasteTestHelper()
 		os.Exit(0)
 	}
+	t.Parallel()
 	backend := loadTestConPtyBackend(t)
 	write, read, console, process, pid, err := startConPtyWithBackend(
 		backend, conPtyTestCommand(t), append(os.Environ(), conPtyBracketedPasteHelperEnvironment, "MONKEYMUX_CONPTY_NATIVE_INPUT=1"), "", 120, 40,
@@ -355,12 +358,16 @@ func runConPtyBracketedPasteTestHelper() {
 	)
 }
 
+var conPtyTestCacheMu sync.Mutex
+
 func loadTestConPtyBackend(t *testing.T) *conPtyBackend {
 	t.Helper()
+	conPtyTestCacheMu.Lock()
 	previous := conPtyCacheRoot
 	conPtyCacheRoot = t.TempDir()
-	t.Cleanup(func() { conPtyCacheRoot = previous })
 	backend, err := loadBundledConPtyBackend()
+	conPtyCacheRoot = previous
+	conPtyTestCacheMu.Unlock()
 	if err != nil {
 		t.Fatalf("load bundled ConPTY: %v", err)
 	}
@@ -466,6 +473,7 @@ func TestConPtyFixtureCleanupTerminatesUnfinishedChild(t *testing.T) {
 		runConPtyBracketedPasteTestHelper()
 		os.Exit(0)
 	}
+	t.Parallel()
 	backend := loadTestConPtyBackend(t)
 	command := conPtyTestCommand(t)
 	closed := 0
@@ -519,6 +527,7 @@ func TestConsoleInputModeReaderIsPersistentAndTracksChanges(t *testing.T) {
 		runConPtyBracketedPasteTestHelper()
 		os.Exit(0)
 	}
+	t.Parallel()
 	backend := loadTestConPtyBackend(t)
 	env := append(os.Environ(), conPtyBracketedPasteHelperEnvironment,
 		"MONKEYMUX_CONPTY_NATIVE_INPUT=1", "MONKEYMUX_CONPTY_MODE_TOGGLE=1")

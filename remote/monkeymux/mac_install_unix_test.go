@@ -65,6 +65,7 @@ func requireMacDefault(t *testing.T, s buildStore, b macBuild) {
 }
 
 func TestMacSelectionRequiresCompatibilityAndRetainsDistinctBuilds(t *testing.T) {
+	t.Parallel()
 	s := testMacStore(t)
 	old := installMacBuild(t, s, "0.1.9", "1", "old")
 	newer := installMacBuild(t, s, "0.1.10", "1", "new")
@@ -100,6 +101,7 @@ func TestMacSelectionRequiresCompatibilityAndRetainsDistinctBuilds(t *testing.T)
 // installer must see the inherited lock until pinning finishes, even if
 // the other release has exactly the same version number.
 func TestMacAttachPinsBeforeReleasingInstallLock(t *testing.T) {
+	t.Parallel()
 	s := testMacStore(t)
 	old := installMacBuild(t, s, "0.1.312", "1", "old")
 	rebuild := installMacBuild(t, s, old.version, "1", "rebuild")
@@ -151,6 +153,7 @@ func TestMacAttachPinsBeforeReleasingInstallLock(t *testing.T) {
 }
 
 func TestMacConcurrentPromotionAndDaemonPin(t *testing.T) {
+	t.Parallel()
 	s := testMacStore(t)
 	old := installMacBuild(t, s, "0.1.9", "1", "original")
 	pin, err := s.pinCurrent(old.version)
@@ -202,6 +205,7 @@ func TestMacConcurrentPromotionAndDaemonPin(t *testing.T) {
 }
 
 func TestMacDowngradeRequiresVerifiedUnambiguousConfirmation(t *testing.T) {
+	t.Parallel()
 	s := testMacStore(t)
 	old := installMacBuild(t, s, "0.1.9", "1", "original")
 	newer := installMacBuild(t, s, "0.1.10", "1", "newer")
@@ -240,6 +244,7 @@ func TestMacDowngradeRequiresVerifiedUnambiguousConfirmation(t *testing.T) {
 }
 
 func TestMacDowngradeRechecksAfterPrompt(t *testing.T) {
+	t.Parallel()
 	s := testMacStore(t)
 	old := installMacBuild(t, s, "0.1.9", "1", "original")
 	installMacBuild(t, s, "0.1.10", "1", "newer")
@@ -263,6 +268,7 @@ func TestMacDowngradeRechecksAfterPrompt(t *testing.T) {
 }
 
 func TestMacInstallRejectsUntrustedOrMismatchedBytes(t *testing.T) {
+	t.Parallel()
 	s := testMacStore(t)
 	old := installMacBuild(t, s, "0.1.9", "1", "original")
 	newer, path := stageMacBuild(t, s, "0.1.10", "1", "new")
@@ -285,6 +291,7 @@ func TestMacInstallRejectsUntrustedOrMismatchedBytes(t *testing.T) {
 }
 
 func TestNewerRunningServerCannotBeDowngraded(t *testing.T) {
+	t.Parallel()
 	for _, policy := range []string{serverUpdatePolicyAlways, serverUpdatePolicyForce, serverUpdatePolicyPrompt} {
 		status := runningServerStatus{version: "50.0.0"}
 		if got, err := prepareRunningServerReplacement("work", status, policy, false); got != nil || err != nil {
@@ -297,6 +304,7 @@ func TestNewerRunningServerCannotBeDowngraded(t *testing.T) {
 }
 
 func TestMacRepairRequiresVerifiedUpload(t *testing.T) {
+	t.Parallel()
 	for _, damage := range []string{"mode", "signature"} {
 		t.Run(damage, func(t *testing.T) {
 			s := testMacStore(t)
@@ -332,6 +340,7 @@ func TestMacRepairRequiresVerifiedUpload(t *testing.T) {
 }
 
 func TestMacLauncherSerializesPreviewWithFirstPromotion(t *testing.T) {
+	t.Parallel()
 	s := testMacStore(t)
 	launcher := filepath.Join(t.TempDir(), "local bin", "monkeymux")
 	preview := s.path("0.1.9")
@@ -399,6 +408,7 @@ func TestMacLauncherSerializesPreviewWithFirstPromotion(t *testing.T) {
 }
 
 func TestMacLauncherPreservesCustomTargets(t *testing.T) {
+	t.Parallel()
 	s := testMacStore(t)
 	build := installMacBuild(t, s, "0.1.10", "1", "signed")
 	dir := t.TempDir()

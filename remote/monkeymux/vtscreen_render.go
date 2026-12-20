@@ -913,11 +913,6 @@ func appendVTCSICount(out []byte, count int, final byte) []byte {
 
 const utf8Max = 4
 
-func encodeRune(buf []byte, r rune) []byte {
-	n := encodeRuneInto(buf, r)
-	return buf[:n]
-}
-
 func encodeRuneInto(buf []byte, r rune) int {
 	switch {
 	case r < 0x80:

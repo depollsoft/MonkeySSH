@@ -2432,7 +2432,7 @@ func (b *acpBridge) trackClientRequestFromClient(clientID string, envelope acpEn
 			b.inFlightPromptSessions[id] = session
 		}
 	}
-	if isAcpAuthMethod(envelope.method) {
+	if envelope.method == "authenticate" || envelope.method == "auth/login" {
 		if b.inFlightAuthRequests == nil {
 			b.inFlightAuthRequests = map[string]struct{}{}
 		}
@@ -3106,7 +3106,7 @@ func (b *acpBridge) publishRouted(
 			envelope.method == acpPermissionRequestMethod
 		// A reused id names a new request; only an older one was cancelled.
 		b.forgetCancelledRequestLocked(pendingID)
-		if acpBroadcastRequestMethod(envelope.method) {
+		if envelope.method == acpPermissionRequestMethod || envelope.method == acpElicitationMethod {
 			// Every device may answer; the first answer is the one sent on.
 			delete(b.directed, pendingID)
 		} else {

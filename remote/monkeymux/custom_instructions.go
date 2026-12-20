@@ -1101,10 +1101,6 @@ func unescapeTOMLBasicString(raw string) (string, bool) {
 	return sb.String(), true
 }
 
-func codexCustomInstructionsArgs(bundle customInstructionsBundle, args, env []string, cwd string) []string {
-	return codexCustomInstructionsArgsForOS(bundle, args, env, cwd, runtime.GOOS)
-}
-
 func codexCustomInstructionsArgsForOS(bundle customInstructionsBundle, args, env []string, cwd, goos string) []string {
 	if !bundle.HasInstructions() ||
 		isAgentNonInteractiveSubcommand("codex", args) ||

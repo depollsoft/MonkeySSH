@@ -211,14 +211,58 @@ func (b *acpBridge) applyOrchestratorMcpPolicyLocked(enabled, unverified bool) e
 	return nil
 }
 
+func writeAcpWireError(conn net.Conn, message string) {
+	_ = writeAcpWireFrame(conn, acpWireMessage{
+		Version: acpBridgeProtocolVersion,
+		Type:    "error",
+		Error:   message,
+	})
+}
+
+func writeAcpWireJSON(conn net.Conn, frameType string, payload any) {
+	data, err := json.Marshal(payload)
+	if err != nil {
+		writeAcpWireError(conn, "failed to encode response")
+		return
+	}
+	_ = writeAcpWireFrame(conn, acpWireMessage{
+		Version: acpBridgeProtocolVersion,
+		Type:    frameType,
+		Data:    data,
+	})
+}
+
+func (b *acpBridge) requireOrchestratorAccess(conn net.Conn) bool {
+	if err := b.orchestratorAccess(); err != nil {
+		writeAcpWireError(conn, err.Error())
+		return false
+	}
+	return true
+}
+
+func (b *acpBridge) requireOrchestratorRunningSession(conn net.Conn, reqSessionID string) (string, bool) {
+	b.mu.Lock()
+	running := b.state == "running"
+	sessionID := strings.TrimSpace(reqSessionID)
+	if sessionID == "" {
+		sessionID = b.sessionID
+	}
+	b.mu.Unlock()
+	if !running {
+		writeAcpWireError(conn, errAcpHostProviderGone.Error())
+		return "", false
+	}
+	if sessionID == "" {
+		writeAcpWireError(conn, "ACP bridge has no active session yet")
+		return "", false
+	}
+	return sessionID, true
+}
+
 func (b *acpBridge) handleOrchestratorSetPolicyCommand(conn net.Conn, message acpWireMessage) {
 	reload := message.Command == orchestratorReloadPolicyCommand
 	if !reload && message.OrchestratorMcp == nil {
-		_ = writeAcpWireFrame(conn, acpWireMessage{
-			Version: acpBridgeProtocolVersion,
-			Type:    "error",
-			Error:   "missing orchestratorMcp flag",
-		})
+		writeAcpWireError(conn, "missing orchestratorMcp flag")
 		return
 	}
 	var enabled bool
@@ -242,11 +286,7 @@ func (b *acpBridge) handleOrchestratorSetPolicyCommand(conn net.Conn, message ac
 		b.stopOrchestratorWatches()
 	}
 	if err != nil {
-		_ = writeAcpWireFrame(conn, acpWireMessage{
-			Version: acpBridgeProtocolVersion,
-			Type:    "error",
-			Error:   fmt.Sprintf("failed to update orchestrator MCP policy: %v", err),
-		})
+		writeAcpWireError(conn, fmt.Sprintf("failed to update orchestrator MCP policy: %v", err))
 		return
 	}
 	_ = writeAcpWireFrame(conn, acpWireMessage{
@@ -449,12 +489,7 @@ func (b *acpBridge) injectOrchestratorMcpServerForRequest(
 }
 
 func (b *acpBridge) handleOrchestratorTranscriptCommand(conn net.Conn, message acpWireMessage) {
-	if err := b.orchestratorAccess(); err != nil {
-		_ = writeAcpWireFrame(conn, acpWireMessage{
-			Version: acpBridgeProtocolVersion,
-			Type:    "error",
-			Error:   err.Error(),
-		})
+	if !b.requireOrchestratorAccess(conn) {
 		return
 	}
 	var req acpOrchestratorTranscriptRequest
@@ -480,20 +515,7 @@ func (b *acpBridge) handleOrchestratorTranscriptCommand(conn net.Conn, message a
 		maxChars = orchestratorAcpMaxTranscriptChars
 	}
 	resp := b.orchestratorTranscriptSnapshotWithOptions(req, maxEntries, maxChars)
-	data, err := json.Marshal(resp)
-	if err != nil {
-		_ = writeAcpWireFrame(conn, acpWireMessage{
-			Version: acpBridgeProtocolVersion,
-			Type:    "error",
-			Error:   "failed to encode transcript",
-		})
-		return
-	}
-	_ = writeAcpWireFrame(conn, acpWireMessage{
-		Version: acpBridgeProtocolVersion,
-		Type:    acpOrchestratorTranscriptCommand,
-		Data:    data,
-	})
+	writeAcpWireJSON(conn, acpOrchestratorTranscriptCommand, resp)
 }
 
 type extractedOrchestratorTranscriptItem struct {
@@ -1232,52 +1254,20 @@ func extractAcpEntryText(entry *acpTranscriptEntry) string {
 }
 
 func (b *acpBridge) handleOrchestratorPromptCommand(conn net.Conn, message acpWireMessage) {
-	if err := b.orchestratorAccess(); err != nil {
-		_ = writeAcpWireFrame(conn, acpWireMessage{
-			Version: acpBridgeProtocolVersion,
-			Type:    "error",
-			Error:   err.Error(),
-		})
+	if !b.requireOrchestratorAccess(conn) {
 		return
 	}
 	var req acpOrchestratorPromptRequest
 	if len(message.Data) == 0 || json.Unmarshal(message.Data, &req) != nil {
-		_ = writeAcpWireFrame(conn, acpWireMessage{
-			Version: acpBridgeProtocolVersion,
-			Type:    "error",
-			Error:   "invalid orchestrator prompt request",
-		})
+		writeAcpWireError(conn, "invalid orchestrator prompt request")
 		return
 	}
 	if strings.TrimSpace(req.Text) == "" || len(req.Text) > orchestratorAcpMaxPromptBytes {
-		_ = writeAcpWireFrame(conn, acpWireMessage{
-			Version: acpBridgeProtocolVersion,
-			Type:    "error",
-			Error:   "prompt text is required",
-		})
+		writeAcpWireError(conn, "prompt text is required")
 		return
 	}
-	b.mu.Lock()
-	running := b.state == "running"
-	sessionID := strings.TrimSpace(req.SessionID)
-	if sessionID == "" {
-		sessionID = b.sessionID
-	}
-	b.mu.Unlock()
-	if !running {
-		_ = writeAcpWireFrame(conn, acpWireMessage{
-			Version: acpBridgeProtocolVersion,
-			Type:    "error",
-			Error:   errAcpHostProviderGone.Error(),
-		})
-		return
-	}
-	if sessionID == "" {
-		_ = writeAcpWireFrame(conn, acpWireMessage{
-			Version: acpBridgeProtocolVersion,
-			Type:    "error",
-			Error:   "ACP bridge has no active session yet",
-		})
+	sessionID, ok := b.requireOrchestratorRunningSession(conn, req.SessionID)
+	if !ok {
 		return
 	}
 
@@ -1410,69 +1400,28 @@ func (b *acpBridge) handleOrchestratorPromptCommand(conn net.Conn, message acpWi
 		}
 	}
 
-	data, err := json.Marshal(resp)
-	if err != nil {
-		return
-	}
-	_ = writeAcpWireFrame(conn, acpWireMessage{
-		Version: acpBridgeProtocolVersion,
-		Type:    acpOrchestratorPromptCommand,
-		Data:    data,
-	})
+	writeAcpWireJSON(conn, acpOrchestratorPromptCommand, resp)
 }
 
 func (b *acpBridge) handleOrchestratorCancelCommand(conn net.Conn, message acpWireMessage) {
-	if err := b.orchestratorAccess(); err != nil {
-		_ = writeAcpWireFrame(conn, acpWireMessage{
-			Version: acpBridgeProtocolVersion,
-			Type:    "error",
-			Error:   err.Error(),
-		})
+	if !b.requireOrchestratorAccess(conn) {
 		return
 	}
 	var req acpOrchestratorCancelRequest
 	if len(message.Data) > 0 {
 		_ = json.Unmarshal(message.Data, &req)
 	}
-	b.mu.Lock()
-	running := b.state == "running"
-	sessionID := strings.TrimSpace(req.SessionID)
-	if sessionID == "" {
-		sessionID = b.sessionID
-	}
-	b.mu.Unlock()
-	if !running {
-		_ = writeAcpWireFrame(conn, acpWireMessage{
-			Version: acpBridgeProtocolVersion,
-			Type:    "error",
-			Error:   errAcpHostProviderGone.Error(),
-		})
-		return
-	}
-	if sessionID == "" {
-		_ = writeAcpWireFrame(conn, acpWireMessage{
-			Version: acpBridgeProtocolVersion,
-			Type:    "error",
-			Error:   "ACP bridge has no active session yet",
-		})
+	sessionID, ok := b.requireOrchestratorRunningSession(conn, req.SessionID)
+	if !ok {
 		return
 	}
 	if err := b.hostNotify("session/cancel", map[string]any{"sessionId": sessionID}); err != nil {
-		_ = writeAcpWireFrame(conn, acpWireMessage{
-			Version: acpBridgeProtocolVersion,
-			Type:    "error",
-			Error:   err.Error(),
-		})
+		writeAcpWireError(conn, err.Error())
 		return
 	}
-	data, _ := json.Marshal(acpOrchestratorCancelResponse{
+	writeAcpWireJSON(conn, acpOrchestratorCancelCommand, acpOrchestratorCancelResponse{
 		Status:    "cancelled",
 		SessionID: sessionID,
-	})
-	_ = writeAcpWireFrame(conn, acpWireMessage{
-		Version: acpBridgeProtocolVersion,
-		Type:    acpOrchestratorCancelCommand,
-		Data:    data,
 	})
 }
 
