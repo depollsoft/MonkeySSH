@@ -98,7 +98,7 @@ func (s *muxServer) restoreWindowStateLocked(window *muxWindow) restoreWindowSta
 		NativeAcpPreviousBridgeIDs: window.nativeAcpPreviousBridgeIDs,
 		NativeAcpProviderID:        window.nativeAcpProviderID,
 		NativeAcpSessionID:         window.nativeAcpSessionID,
-		NativeAcpStoreUnverified:   window.nativeAcpStoreUnverified,
+		NativeAcpDefaultStore:      window.nativeAcpDefaultStore,
 		OrchestratorMcpDisabled:    window.orchestratorMcpDisabled,
 		LastActivityEpochSeconds:   window.lastActivity.Unix(),
 		CursorVisible:              window.cursorVisible,
@@ -589,13 +589,14 @@ func (c *controlClient) replaceAcpBridgeWindow(
 		return true, errors.New("unable to create native agent window")
 	}
 	options := createWindowOptions{
-		name:                firstNonEmptyString(oldWindowName, request.Provider),
-		background:          request.Background,
-		pinned:              oldPinned,
-		cwd:                 request.Cwd,
-		args:                windowArgs,
-		nativeAcpBridgeID:   bridgeID,
-		nativeAcpProviderID: request.ProviderID,
+		name:                  firstNonEmptyString(oldWindowName, request.Provider),
+		background:            request.Background,
+		pinned:                oldPinned,
+		cwd:                   request.Cwd,
+		args:                  windowArgs,
+		nativeAcpBridgeID:     bridgeID,
+		nativeAcpProviderID:   request.ProviderID,
+		nativeAcpDefaultStore: !request.Orchestrator || request.NativeAcpDefaultStore,
 	}
 	if disableChildOrchestrator {
 		disabled := false

@@ -10162,17 +10162,25 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     choice.pending = false;
     final sessionId = active.nativeAcpSessionId;
     if (sessionId != null && active.nativeAcpPreviousBridgeIds.isNotEmpty) {
-      final tracked = ref
-          .read(acpSessionManagerProvider)
-          .state
-          .byKeyValue(
-            AcpSessionKey.of(
-              hostId: session.hostId,
-              providerId: active.nativeAcpProviderId!,
-              bridgeId: active.nativeAcpBridgeId!,
-              acpSessionId: sessionId,
-            ).value,
-          );
+      final key = AcpSessionKey.of(
+        hostId: session.hostId,
+        providerId: active.nativeAcpProviderId!,
+        bridgeId: active.nativeAcpBridgeId!,
+        acpSessionId: sessionId,
+      );
+      final manager = ref.read(acpSessionManagerProvider);
+      if (manager.pendingBridgeAdoption(key) case final adoption?) {
+        choice.pending = true;
+        unawaited(
+          adoption.then((_) {
+            if (mounted && identical(choice, _defaultMuxWindow)) {
+              _resumeDefaultNativeWindow();
+            }
+          }),
+        );
+        return;
+      }
+      final tracked = manager.state.byKeyValue(key.value);
       if (tracked?.status == AcpConnectionStatus.detached &&
           tracked?.detachReason != AcpDetachReason.connectionLost) {
         return;

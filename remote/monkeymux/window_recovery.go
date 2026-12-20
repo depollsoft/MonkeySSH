@@ -80,7 +80,9 @@ func (s *muxServer) recoveryWindowsLocked() []recoveryWindow {
 			OrchestratorMcpDisabled: w.orchestratorMcpDisabled,
 		}
 		if w.nativeAcpBridgeID != "" {
-			if w.nativeAcpStoreUnverified {
+			// A live handoff from an older server lacks this evidence.
+			// Never assume that an inherited chat used the default store.
+			if !w.nativeAcpDefaultStore {
 				continue
 			}
 			window.NativeAcpBridgeID = w.nativeAcpBridgeID
@@ -125,6 +127,7 @@ func (r windowRecovery) restore() *serverRestore {
 			state.NativeAcpPreviousBridgeIDs = previousNativeAcpBridgeIDs(saved.NativeAcpPreviousBridgeIDs, saved.NativeAcpBridgeID, "")
 			state.NativeAcpProviderID = saved.NativeAcpProviderID
 			state.NativeAcpSessionID = saved.NativeAcpSessionID
+			state.NativeAcpDefaultStore = true
 		} else if tool := saved.AgentTool; agentToolRelaunchable(tool) {
 			state.AgentTool = tool
 			if agentToolResumable(tool) && agentSessionIDValid(tool, saved.AgentSessionID) {

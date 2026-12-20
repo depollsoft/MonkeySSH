@@ -22,7 +22,7 @@ func TestWindowRecoveryOnlyRelaunchesConfirmedAgents(t *testing.T) {
 		{id: "@6", name: "project", cwd: "second", foregroundCommand: "claude", agentSessionID: sessionID,
 			agentSessionIdentityExact: true, orchestratorMcpDisabled: true},
 		{id: "@1", name: "closed", closed: true},
-		{id: "@5", name: "native", nativeAcpProviderID: "builtin:claude-agent-acp", nativeAcpBridgeID: "private bridge"},
+		{id: "@5", name: "native", nativeAcpProviderID: "builtin:claude-agent-acp", nativeAcpBridgeID: "private bridge", nativeAcpDefaultStore: true},
 		{id: "@8", name: "inferred", foregroundCommand: "copilot", agentSessionID: sessionID},
 		{id: "@9", name: "work", command: "zsh"},
 	}
@@ -61,9 +61,9 @@ func TestWindowRecoveryRejectsIncompleteOrCustomChats(t *testing.T) {
 	const provider = "builtin:codex-acp"
 	s := newMuxServer("work")
 	s.windows = []*muxWindow{
-		{id: "@1", name: "Codex", nativeAcpBridgeID: id, nativeAcpProviderID: provider},
-		{id: "@2", name: "Codex", nativeAcpBridgeID: id, nativeAcpProviderID: "custom:codex-acp", nativeAcpSessionID: "session"},
-		{id: "@3", name: "Codex", nativeAcpBridgeID: id, nativeAcpProviderID: provider, nativeAcpSessionID: "session", nativeAcpStoreUnverified: true},
+		{id: "@1", name: "Codex", nativeAcpBridgeID: id, nativeAcpProviderID: provider, nativeAcpDefaultStore: true},
+		{id: "@2", name: "Codex", nativeAcpBridgeID: id, nativeAcpProviderID: "custom:codex-acp", nativeAcpSessionID: "session", nativeAcpDefaultStore: true},
+		{id: "@3", name: "Codex", nativeAcpBridgeID: id, nativeAcpProviderID: provider, nativeAcpSessionID: "session"},
 	}
 	if saved := s.recoveryWindowsLocked(); len(saved) != 0 {
 		t.Fatalf("unexpected fallback windows: %+v", saved)

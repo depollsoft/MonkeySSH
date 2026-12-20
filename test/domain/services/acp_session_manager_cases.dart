@@ -8727,6 +8727,64 @@ void registerDomainServicesAcpSessionManagerTests() {
         }
 
         test(
+          'a restored bridge waits for a detach already requested',
+          () async {
+            final old = await start(manager);
+            final next = AcpSessionKey(
+              host: old.host,
+              provider: old.provider,
+              bridgeId: 'new',
+              acpSessionId: old.acpSessionId,
+            );
+            connector.availableBridges.add(next.bridgeId);
+            final detaching = manager.detachSession(old);
+            manager.adoptRestoredBridge(
+              next,
+              previousBridgeIds: [old.bridgeId],
+            );
+            final loading = reconnect(manager, next, background: true);
+            await detaching;
+            expect(await loading, isCancelled());
+            expect(manager.state.sessions.single.key, next);
+            expect(
+              manager.state.sessions.single.detachReason,
+              AcpDetachReason.user,
+            );
+            expect(connector.servers[next.bridgeId], isNull);
+          },
+        );
+
+        test(
+          'a retry on a cold restored bridge still checks the lock',
+          () async {
+            final custom = _FakeConnector(
+              serverFactory: (_, _) => _FakeAcpServer(rejectInitialize: true),
+            );
+            final target = buildManagerWith(custom);
+            custom.availableBridges.add('restored');
+            final result = await target.reconnectSession(
+              hostId: 1,
+              providerId: AcpBuiltinProviderIds.copilotCli,
+              bridgeId: 'restored',
+              acpSessionId: 'session',
+              cwd: '/repo',
+              restoredWindow: true,
+              onSessionPublished: (_) {},
+            );
+            final key = (result as AcpSessionLaunchFailed).key!;
+            expect(target.setupFailure(key), isNotNull);
+            final gate = heldGate();
+            custom.listGate = gate.future;
+            final retry = target.retrySetup(key);
+            await _pump();
+            target.setAppLocked(locked: true);
+            gate.complete();
+            expect(await retry, isDeferred());
+            expect(custom.connectionAcknowledgements['restored'], [0]);
+          },
+        );
+
+        test(
           'a lock during cold restored bridge lookup prevents attach',
           () async {
             final old = await start(manager);

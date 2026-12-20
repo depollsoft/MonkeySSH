@@ -69,7 +69,9 @@ whose launch profile cannot be verified, chats without a confirmed session ID
 and providers that cannot start are skipped. Agent launches with orchestrator
 argument or environment overrides also stay out of recovery because they may
 use a different session store. Try opening those chats from Recents.
-Old checkpoints lack native chat identities. Other programs come back as
+Old checkpoints lack native chat identities. A chat inherited from a helper
+older than 0.1.331 needs a restart on the new helper before it can be saved
+with a verified store. Other programs come back as
 shells. Running processes and scrollback do not survive a reboot.
 
 Each server checks the layout once a second and saves changes atomically in a

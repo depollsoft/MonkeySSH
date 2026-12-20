@@ -1125,6 +1125,10 @@ class AcpSessionManager {
       bridgeId: bridgeId,
       acpSessionId: acpSessionId,
     );
+    if (_bridgeAdoptions[key.value] case final adoption?) {
+      await adoption;
+      if (_disposed) throw const AcpConnectionClosedException();
+    }
     // A cold app can discover a restored process before it has a controller
     // for the lock handler to detach. Guard both lookup and history loading.
     final snapshot = _controllers[key.value];
@@ -1570,14 +1574,14 @@ class AcpSessionManager {
         return _Continue(pending);
       }
 
-      // Only configure a newly started adapter with no previous client or
-      // traffic. An existing writer may already have applied its settings.
+      // A disconnect can interrupt setup after initialize but before the
+      // settings reach the adapter. Until the first successful session/load,
+      // reapply the saved settings when the unclaimed adapter is opened.
       final freshAdapter =
           recoveredWindow &&
           liveBridge.providerId == providerId &&
           liveBridge.sessionId == null &&
           liveBridge.reportsSession(acpSessionId) &&
-          liveBridge.nextSequence == 0 &&
           liveBridge.clientCount == 0 &&
           liveBridge.writer == null;
       return _Continue(
@@ -1602,6 +1606,7 @@ class AcpSessionManager {
           replacing: heldElsewhere || restored ? existing : null,
           loadStoredSession: restored || freshAdapter,
           freshHelperAdapter: freshAdapter,
+          restoredWindow: recoveredWindow,
           onSessionPublished: onSessionPublished,
           background: background,
         ),
@@ -2987,6 +2992,12 @@ class AcpSessionManager {
     }
   }
 
+  final _bridgeAdoptions = <String, Future<void>>{};
+
+  /// Waits for a prior bridge's teardown before choosing the default chat.
+  Future<void>? pendingBridgeAdoption(AcpSessionKey key) =>
+      _bridgeAdoptions[key.value];
+
   /// Moves a detached conversation to the new bridge reported for its
   /// restored window. Keep the transcript, draft and detach reason while
   /// waiting for the next open. A fork on the same old bridge stays separate.
@@ -3003,7 +3014,10 @@ class AcpSessionManager {
         unawaited(_recentBridgeMoves.remove(key.value));
       }),
     );
-    if (_controllers.containsKey(key.value)) return;
+    if (_controllers.containsKey(key.value) ||
+        _bridgeAdoptions.containsKey(key.value)) {
+      return;
+    }
     for (final id in previousBridgeIds.reversed) {
       final old = AcpSessionKey(
         host: key.host,
@@ -3012,26 +3026,59 @@ class AcpSessionManager {
         acpSessionId: key.acpSessionId,
       );
       final controller = _controllers[old.value];
-      if (controller == null ||
-          controller.state.status != AcpConnectionStatus.detached ||
-          controller._holdsAttachment ||
-          controller._replacementSessionId != null ||
-          _closedWindowBridges.contains(old.bridge.value) ||
+      if (controller == null) continue;
+      if (controller._dispatchHolds > 0 ||
+          (controller.state.status == AcpConnectionStatus.detached &&
+              controller._holdsAttachment) ||
           _hasBridgeWork({old.bridge.value, key.bridge.value})) {
-        continue;
+        // A detach publishes before releasing its lease. Join the lifecycle
+        // queue behind it and recheck both identities once it settles.
+        _bridgeAdoptions[key.value] = _finishBridgeAdoption(old, key)
+            .whenComplete(() {
+              unawaited(_bridgeAdoptions.remove(key.value));
+            });
+      } else {
+        _adoptDetachedController(old, key);
       }
-      _controllers.remove(old.value);
-      controller
-        .._key = key
-        .._state = controller.state.copyWith(key: key)
-        .._commitPublishedState();
-      _controllers[key.value] = controller;
-      if (_selectedKeyValue == old.value) _selectedKeyValue = key.value;
-      _recordSuccessor(old.value, key.value);
-      _rekey(old, key);
-      _emit();
       return;
     }
+  }
+
+  Future<void> _finishBridgeAdoption(
+    AcpSessionKey old,
+    AcpSessionKey key,
+  ) async {
+    try {
+      await _runOnBridges<void>([old.bridge, key.bridge], () async {
+        _adoptDetachedController(old, key);
+        return const _Done(null);
+      });
+    } on AcpConnectionClosedException {
+      // The session manager was disposed while the detach finished.
+    }
+  }
+
+  void _adoptDetachedController(AcpSessionKey old, AcpSessionKey key) {
+    final controller = _controllers[old.value];
+    if (controller == null ||
+        _controllers.containsKey(key.value) ||
+        controller.state.status != AcpConnectionStatus.detached ||
+        controller._holdsAttachment ||
+        controller._replacementSessionId != null ||
+        _closedWindowBridges.contains(old.bridge.value) ||
+        _closedWindowBridges.contains(key.bridge.value)) {
+      return;
+    }
+    _controllers.remove(old.value);
+    controller
+      .._key = key
+      .._state = controller.state.copyWith(key: key)
+      .._commitPublishedState();
+    _controllers[key.value] = controller;
+    if (_selectedKeyValue == old.value) _selectedKeyValue = key.value;
+    _recordSuccessor(old.value, key.value);
+    _rekey(old, key);
+    _emit();
   }
 
   /// Returns the key [key]'s session is currently tracked under.
@@ -4591,6 +4638,7 @@ class AcpSessionManager {
     bool selectOnSuccess = true,
     bool startedBridge = false,
     bool freshHelperAdapter = false,
+    bool restoredWindow = false,
     DateTime? bridgeStartedAt,
     bool takeOver = false,
     _SessionController? replacing,
@@ -4928,6 +4976,7 @@ class AcpSessionManager {
                   required replace,
                   required onSessionPublished,
                 }) => reconnectSession(
+                  restoredWindow: restoredWindow,
                   hostId: hostId,
                   providerId: launch.providerId,
                   bridgeId: bridgeId,

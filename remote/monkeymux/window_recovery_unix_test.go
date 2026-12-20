@@ -149,7 +149,7 @@ func TestWindowRecoveryRestoresNativeChatsWithoutShellCopies(t *testing.T) {
 	old.activeID = "@4"
 	old.windows = []*muxWindow{
 		{id: "@4", name: "Codex", cwd: cwd, pinned: true, nativeAcpBridgeID: oldID,
-			nativeAcpProviderID: provider, nativeAcpSessionID: conversation, nativeAcpPreviousBridgeIDs: []string{earlierID},
+			nativeAcpProviderID: provider, nativeAcpSessionID: conversation, nativeAcpDefaultStore: true, nativeAcpPreviousBridgeIDs: []string{earlierID},
 			orchestratorMcpDisabled: true, launchCommand: "private", history: []byte("private")},
 		{id: "@6", name: "shell", cwd: cwd, command: "zsh"},
 	}
@@ -198,7 +198,18 @@ func TestWindowRecoveryRestoresNativeChatsWithoutShellCopies(t *testing.T) {
 	}
 	server.mu.Lock()
 	windows := server.snapshotsLocked()
+	next := server.recoveryWindowsLocked()
 	server.mu.Unlock()
+	if len(next) != 2 || next[0].NativeAcpSessionID != conversation {
+		t.Fatalf("restored chat lost from next checkpoint: %+v", next)
+	}
+	if !restoreFromWindowSnapshots(windows).Windows[0].NativeAcpDefaultStore {
+		t.Fatal("verified store lost on upgrade")
+	}
+	windows[0].NativeAcpDefaultStore = false
+	if restoreFromWindowSnapshots(windows).Windows[0].NativeAcpDefaultStore {
+		t.Fatal("assumed a default store for an older helper")
+	}
 	if len(windows) != 2 || windows[0].ID != "@4" || !windows[0].Pinned || !windows[0].Active ||
 		windows[1].ID != "@6" || windows[1].NativeAcpBridgeID != "" {
 		t.Fatalf("lost layout: %+v", windows)
