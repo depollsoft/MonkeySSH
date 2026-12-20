@@ -209,10 +209,22 @@ class NearbyGroup {
           ? const <String, SyncRecord>{}
           : await snapshot();
       if (initiator) await send('library', mine);
-      final theirs = SyncCipher.decodeLibrary(
-        await receive('library', limit: SyncCipher.maxBytes),
-      );
-      if (!initiator) await send('library', mine);
+      final payload = await receive('library', limit: SyncCipher.maxBytes);
+      if (previewOnly && payload['previewError'] == 'tooLarge') {
+        throw const SyncSizeLimitExceeded();
+      }
+      final theirs = SyncCipher.decodeLibrary(payload);
+      if (!initiator) {
+        try {
+          await send('library', mine);
+        } on SyncSizeLimitExceeded {
+          if (!peerPreview) rethrow;
+          // Only a reader that explicitly requested a preview can receive
+          // this authenticated error in place of the library.
+          await send('library', {'previewError': 'tooLarge'});
+          return;
+        }
+      }
       check();
       if (!previewOnly && !peerPreview) await accept(theirs);
       await send('receipt', const {});

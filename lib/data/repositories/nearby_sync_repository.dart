@@ -468,7 +468,14 @@ class NearbySyncRepository {
       if (joining != null) {
         final current = InitialSyncPreview.compare(
           code: joining.code,
-          rows: rows,
+          rows: rows.map((ref, row) {
+            final kind = _Kind.of(ref);
+            return MapEntry(ref, {
+              for (final column in kind.columns) column: row[column],
+              for (final column in kind.refs.keys) column: row[column],
+              'createdAt': row['createdAt'],
+            });
+          }),
           local: local,
           group: peer,
           respondingDevices: joining.members.length,
@@ -642,37 +649,72 @@ class NearbySyncRepository {
         final byDepth = depth(b).compareTo(depth(a));
         return byDepth == 0 ? a.compareTo(b) : byDepth;
       });
-    final matches = <String, String>{};
-    for (final ref in refs) {
-      if (matches.containsKey(ref)) continue;
-      for (final id in candidates[keys[ref]] ?? const <String>{}) {
-        // A failed candidate must release all its tentative assignments.
-        final proposed = <String, String>{};
-        final claimed = <String>{};
-        bool bind(String local, String remote) {
-          final bound = matches[local] ?? proposed[local];
-          if (bound != null) return bound == remote;
-          if (candidates[keys[local]]?.contains(remote) != true ||
-              !claimed.add(remote)) {
-            return false;
-          }
-          proposed[local] = remote;
-          final target = peer[remote]!.value!;
-          for (final link in links[local]!.entries) {
-            if (!bind(link.value, target[link.key] as String)) return false;
-          }
-          return true;
-        }
-
-        if (!bind(ref, id)) continue;
-        matches.addAll(proposed);
-        for (final entry in proposed.entries) {
-          candidates[keys[entry.key]]!.remove(entry.value);
-        }
-        break;
+    // Upper bound before considering shared links. Most libraries reach
+    // it on the first pass. Only branch when a record has interchangeable
+    // candidates and its choice would also bind a dependency.
+    final capacity = candidates.map((key, ids) => MapEntry(key, ids.length));
+    var possible = 0;
+    for (final key in keys.values) {
+      if ((capacity[key] ?? 0) > 0) {
+        possible++;
+        capacity[key] = capacity[key]! - 1;
       }
     }
-    return matches;
+    var best = <String, String>{};
+    final offsets = <int, int>{};
+    // Duplicate graphs can have factorially many arrangements. Bound the
+    // search and decline ambiguous replacements rather than guess.
+    var remaining = 100000;
+    while (true) {
+      final available = candidates.map((key, ids) => MapEntry(key, {...ids}));
+      final matches = <String, String>{};
+      int? retry;
+      for (final (index, ref) in refs.indexed) {
+        if (matches.containsKey(ref)) continue;
+        final options = available[keys[ref]];
+        if (options == null || options.isEmpty) continue;
+        var skip = offsets[index] ?? 0;
+        for (final id in options) {
+          // A failed candidate must release all its tentative assignments.
+          final proposed = <String, String>{};
+          final claimed = <String>{};
+          bool bind(String local, String remote) {
+            final bound = matches[local] ?? proposed[local];
+            if (bound != null) return bound == remote;
+            if (available[keys[local]]?.contains(remote) != true ||
+                !claimed.add(remote)) {
+              return false;
+            }
+            proposed[local] = remote;
+            final target = peer[remote]!.value!;
+            for (final link in links[local]!.entries) {
+              if (!bind(link.value, target[link.key] as String)) return false;
+            }
+            return true;
+          }
+
+          if (--remaining < 0) throw const AmbiguousSyncMatches();
+          if (!bind(ref, id)) continue;
+          if (skip-- > 0) continue;
+          if (proposed.length > 1 &&
+              options.length > (offsets[index] ?? 0) + 1) {
+            retry = index;
+          }
+          matches.addAll(proposed);
+          for (final entry in proposed.entries) {
+            available[keys[entry.key]]!.remove(entry.value);
+          }
+          break;
+        }
+      }
+      if (matches.length > best.length) best = matches;
+      if (best.length == possible || retry == null) return best;
+      // Rewind the most recent decision with another possible assignment.
+      // Rebuild the suffix so no binding from the previous branch survives.
+      final branch = retry;
+      offsets.removeWhere((index, _) => index > branch);
+      offsets[branch] = (offsets[branch] ?? 0) + 1;
+    }
   }
 
   SyncLibrary _groupLibrary(List<SyncLibrary> members) {

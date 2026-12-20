@@ -184,10 +184,14 @@ class NearbyNetwork {
       // bounded number of simultaneous connections and no open listener.
       await Future<void>.delayed(const Duration(seconds: 2));
       if (_closed) return;
-      final peers = _peers.values.toList();
-      for (var i = 0; i < peers.length && !_closed; i += 4) {
-        await Future.wait(peers.skip(i).take(4).map(_connect));
+      final peers = _peers.values.toList().iterator;
+      Future<void> sample() async {
+        while (!_closed && peers.moveNext()) {
+          await _connect(peers.current);
+        }
       }
+
+      await Future.wait(List.generate(4, (_) => sample()));
       return;
     }
     // A Wi-Fi handoff or DHCP renewal can happen without a lifecycle

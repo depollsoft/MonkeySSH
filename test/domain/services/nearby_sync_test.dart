@@ -1712,6 +1712,87 @@ void main() {
       expect(errors.single, isA<SyncSchemaMismatch>());
     });
 
+    test('group replacement reconsiders a duplicate shared by two hosts', () async {
+      final group = await b.db
+          .into(b.db.groups)
+          .insert(GroupsCompanion.insert(name: 'same'));
+      final originalGroup = (await b.db.select(b.db.groups).get()).single;
+      await a.db.into(a.db.groups).insert(originalGroup.toCompanion(false));
+      for (final name in ['one', 'two']) {
+        final host = await b.add(name);
+        await b.hosts.updateFields(host, HostsCompanion(groupId: Value(group)));
+        await a.hosts.insert((await b.hosts.getById(host))!.toCompanion(false));
+      }
+      final local = await a.hosts.getAll();
+      final draft =
+          '${SettingKeys.acpComposerDraftHostPrefixes(local.last.id).first}"test"]';
+      final settings = SettingsService(a.db);
+      await settings.setString(draft, 'unsent');
+      final remote = await b.snapshot();
+      final first = remote.values.singleWhere(
+        (record) => record.value?['label'] == 'one',
+      );
+      // The first candidate for "one" points at a folder with no "two".
+      final members = [
+        {
+          ...remote,
+          'group:!duplicate': remote[first.value!['groupId']]!,
+          'host:!duplicate': SyncRecord(first.version, {
+            ...first.value!,
+            'groupId': 'group:!duplicate',
+          }),
+        },
+      ];
+      final preview = await review(members);
+      expect(preview.common, 3);
+      expect(preview.localOnly, 0);
+      await join(preview, members, InitialSyncMode.group);
+      for (final host in local) {
+        expect((await a.hosts.getById(host.id))!.groupId, group);
+      }
+      expect(await settings.getString(draft), 'unsent');
+    });
+
+    test(
+      'local snippet usage does not invalidate the reviewed library',
+      () async {
+        await a.db
+            .into(a.db.snippets)
+            .insert(SnippetsCompanion.insert(name: 'sample', command: 'ls'));
+        final members = [await b.snapshot()];
+        final preview = await review(members);
+        await a.db
+            .update(a.db.snippets)
+            .write(
+              SnippetsCompanion(
+                lastUsedAt: Value(DateTime.now()),
+                usageCount: const Value(3),
+              ),
+            );
+        await join(preview, members, InitialSyncMode.merge);
+        expect((await a.db.select(a.db.snippets).getSingle()).usageCount, 3);
+      },
+    );
+
+    test(
+      'an oversized member sends a size error to the preview reader',
+      () async {
+        await b.db
+            .into(b.db.snippets)
+            .insert(
+              SnippetsCompanion.insert(
+                name: 'sample',
+                command: 'x' * SyncCipher.maxBytes,
+              ),
+            );
+        await expectLater(
+          _exchange(a, b, preview: (_) => fail('No partial library')),
+          throwsA(isA<SyncSizeLimitExceeded>()),
+        );
+        expect(await a.sync.enrollment.first, isNull);
+      },
+    );
+
     test(
       'a merge keeps a restored record separate from a group deletion',
       () async {
@@ -1739,13 +1820,17 @@ void main() {
     test('preview discovery never listens or advertises, and samples a service once', () async {
       final discovery = _Discovery();
       final group = NearbyGroup.preview(a.code);
-      final service = BonsoirService(
-        name: NearbyGroup(a.code).advertise(),
-        type: '_monkeyssh._tcp',
-        port: 6000,
-        hostAddresses: const ['192.168.0.1'],
-      );
-      var attempts = 0;
+      final services = [
+        for (var port = 6000; port <= 6004; port++)
+          BonsoirService(
+            name: NearbyGroup(a.code).advertise(),
+            type: '_monkeyssh._tcp',
+            port: port,
+            hostAddresses: const ['192.168.0.1'],
+          ),
+      ];
+      final lastStarted = Completer<void>();
+      final attempts = <int>[];
       final network = NearbyNetwork(
         group: group,
         snapshot: a.snapshot,
@@ -1755,21 +1840,29 @@ void main() {
         address: () async => InternetAddress.loopbackIPv4,
         discovery: discovery,
         broadcast: (_) => fail('Preview advertised'),
-        connect: (_, _) async {
-          attempts++;
+        connect: (_, port) async {
+          attempts.add(port);
+          // The first peer cannot finish until a worker reaches the fifth.
+          if (port == 6000) await lastStarted.future;
+          if (port == 6004) lastStarted.complete();
           throw const SocketException('offline');
         },
       );
       addTearDown(network.close);
       await network.start();
       for (var i = 0; i < 2; i++) {
-        discovery.events.add(
-          BonsoirDiscoveryServiceResolvedEvent(service: service),
-        );
+        for (final service in services) {
+          discovery.events.add(
+            BonsoirDiscoveryServiceResolvedEvent(service: service),
+          );
+        }
       }
-      expect(attempts, 0);
-      await network.sync();
-      expect(attempts, 1);
+      expect(attempts, isEmpty);
+      await network.sync().timeout(const Duration(seconds: 8));
+      expect(
+        attempts,
+        unorderedEquals(services.map((service) => service.port)),
+      );
     });
 
     test(

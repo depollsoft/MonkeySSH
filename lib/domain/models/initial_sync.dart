@@ -93,6 +93,12 @@ class InitialSyncPreview {
       _revision == other._revision;
 }
 
+/// Duplicate records prevent a safe, bounded match of linked items.
+class AmbiguousSyncMatches implements Exception {
+  /// Asks the user to distinguish identical linked records.
+  const AmbiguousSyncMatches();
+}
+
 /// The reviewed data changed before the user committed a choice.
 class InitialSyncChanged implements Exception {
   /// Creates a stale preview error.

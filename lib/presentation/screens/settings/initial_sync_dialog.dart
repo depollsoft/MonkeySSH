@@ -93,6 +93,7 @@ class _InitialSyncDialogState extends State<InitialSyncDialog> {
       _applying = false;
       _confirming = false;
       _error = switch (error) {
+        AmbiguousSyncMatches() => 'Too many identical linked items to match safely. Rename duplicate folders or hosts and try again.',
         InitialSyncChanged() => 'The libraries or responding devices changed. Review a fresh preview before joining.',
         NoSyncMember() => 'No paired device replied. Keep MonkeySSH open and unlocked on an existing member of this group on the same local network.',
         SyncConflict(localOnly: true) =>
