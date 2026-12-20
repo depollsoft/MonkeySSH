@@ -32,13 +32,20 @@ import '../support/fake_acp_session_manager.dart';
 import '../support/memory_settings_service.dart';
 
 void main() {
-  group('loadResumableAcpSessions archive filter', () {
+  group('AcpResumableSessionPickerConfig archive filter', () {
     final key = fakeAcpKey();
+    final session = fakeAcpSession(
+      key: key,
+      cwd: '/repo',
+      capabilities: const AcpAgentCapabilities(
+        session: AcpSessionCapabilities(list: true, archive: true),
+      ),
+    );
 
     test(
       'maps archived flag onto ToolSessionInfo and forwards archive filter',
       () async {
-        final manager = FakeAcpSessionManager()
+        final manager = FakeAcpSessionManager(sessions: [session])
           ..storedSessions = const [
             AcpSessionInfo(
               sessionId: 'active-1',
@@ -56,14 +63,15 @@ void main() {
           ];
         addTearDown(manager.dispose);
 
-        final result = await loadResumableAcpSessions(
-          manager: manager,
-          key: key,
+        final config = AcpResumableSessionPickerConfig.resolve(
           toolName: 'Claude Code',
-          max: 10,
-          cwd: '/repo',
-          archived: AcpSessionArchiveFilter.include,
-        ).single;
+          manager: manager,
+          acpSession: session,
+          workingDirectory: '/repo',
+        );
+        final result = await config
+            .loadSessionsWithArchiveFilter!(10, AcpSessionArchiveFilter.include)
+            .single;
 
         expect(manager.storedSessionArchiveFilters, [
           AcpSessionArchiveFilter.include,
@@ -79,7 +87,8 @@ void main() {
       'falls back to filesystem discovery on exclude, but never on include or '
       'only',
       () async {
-        final manager = FakeAcpSessionManager()..storedSessions = const [];
+        final manager = FakeAcpSessionManager(sessions: [session])
+          ..storedSessions = const [];
         addTearDown(manager.dispose);
 
         for (final filter in const [
@@ -87,13 +96,11 @@ void main() {
           AcpSessionArchiveFilter.include,
         ]) {
           var fellBack = false;
-          final result = await loadResumableAcpSessions(
-            manager: manager,
-            key: key,
+          final config = AcpResumableSessionPickerConfig.resolve(
             toolName: 'Claude Code',
-            max: 10,
-            archived: filter,
-            fallback: () {
+            manager: manager,
+            acpSession: session,
+            discoverFallback: (_) {
               fellBack = true;
               return Stream.value(
                 DiscoveredSessionsResult(
@@ -107,7 +114,9 @@ void main() {
                 ),
               );
             },
-          ).single;
+          );
+          final result =
+              await config.loadSessionsWithArchiveFilter!(10, filter).single;
 
           expect(fellBack, isFalse, reason: 'filter=$filter');
           expect(result.sessions, isEmpty);
@@ -115,13 +124,11 @@ void main() {
 
         // Active (exclude) filter still falls back when session/list is empty.
         var excludeFellBack = false;
-        final excludeResult = await loadResumableAcpSessions(
-          manager: manager,
-          key: key,
+        final excludeConfig = AcpResumableSessionPickerConfig.resolve(
           toolName: 'Claude Code',
-          max: 10,
-          archived: AcpSessionArchiveFilter.exclude,
-          fallback: () {
+          manager: manager,
+          acpSession: session,
+          discoverFallback: (_) {
             excludeFellBack = true;
             return Stream.value(
               DiscoveredSessionsResult(
@@ -135,7 +142,10 @@ void main() {
               ),
             );
           },
-        ).single;
+        );
+        final excludeResult = await excludeConfig
+            .loadSessionsWithArchiveFilter!(10, AcpSessionArchiveFilter.exclude)
+            .single;
 
         expect(excludeFellBack, isTrue);
         expect(excludeResult.sessions.single.sessionId, 'disk-only');

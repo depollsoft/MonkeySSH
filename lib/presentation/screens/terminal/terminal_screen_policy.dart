@@ -1225,25 +1225,6 @@ List<TmuxWindow>? resolveTmuxBarDisplayedWindows(
   return didChangeActiveWindow ? displayedWindows : windowList;
 }
 
-/// Resolves whether the tmux bar should keep or clear its optimistic selection
-/// after tmux reports a new window list.
-int? resolveTmuxBarPendingSelectedWindowIndex(
-  Iterable<TmuxWindow>? windows, {
-  int? pendingSelectedWindowIndex,
-}) {
-  if (pendingSelectedWindowIndex == null || windows == null) {
-    return pendingSelectedWindowIndex;
-  }
-  final windowList = windows.toList(growable: false);
-  if (!windowList.any((window) => window.index == pendingSelectedWindowIndex)) {
-    return null;
-  }
-  if (activeTmuxWindow(windowList)?.index == pendingSelectedWindowIndex) {
-    return null;
-  }
-  return pendingSelectedWindowIndex;
-}
-
 /// Resolves whether the tmux bar should keep or clear its key-based optimistic
 /// selection after the multiplexer reports a new window list.
 String? resolveTmuxBarPendingSelectedWindowKey(

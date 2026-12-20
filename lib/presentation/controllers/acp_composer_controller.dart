@@ -269,7 +269,7 @@ class AcpComposerController extends ChangeNotifier {
   AcpSessionState? _session;
   List<AcpAvailableCommand> _clientCommands = const <AcpAvailableCommand>[];
   void Function(AcpAvailableCommand command)? _onClientCommand;
-  AcpShellCommandHandler? _onShellCommand;
+  final AcpShellCommandHandler? _onShellCommand;
   var _sendingPaused = false;
   var _text = '';
   var _caret = 0;
@@ -958,20 +958,6 @@ class AcpComposerController extends ChangeNotifier {
     }
     _error = null;
     notifyListeners();
-  }
-
-  /// Sets the handler invoked when the user runs a leading `!` shell command.
-  ///
-  /// Returning `true` clears the composer text while leaving any staged
-  /// attachments untouched for the next agent prompt.
-  void setShellCommandHandler(AcpShellCommandHandler? onRun) {
-    final hadHandler = _onShellCommand != null;
-    _onShellCommand = onRun;
-    if (_disposed) return;
-    if (hadHandler != (onRun != null)) {
-      _recomputeSlash();
-      notifyListeners();
-    }
   }
 
   /// Sets the commands this app runs itself, such as `/resume`.

@@ -59,13 +59,10 @@ void registerMonkeyTerminalPainterLifetimeTests() {
       final canvas = _ParagraphCanvas();
       painter
         ..paintCellForeground(canvas, Offset.zero, first)
-        ..paintCellForeground(canvas, Offset.zero, second)
-        ..paintCellInlineUnderline(canvas, Offset.zero, first)
-        ..paintCellInlineUnderline(canvas, Offset.zero, second);
+        ..paintCellForeground(canvas, Offset.zero, second);
       final drawn = canvas.paragraphs;
-      expect(drawn, hasLength(4));
+      expect(drawn, hasLength(2));
       expect(identical(drawn[0], drawn[1]), isFalse);
-      expect(identical(drawn[2], drawn[3]), isFalse);
     });
 
     test('grapheme clusters are drawn whole, outside style runs', () {
@@ -131,7 +128,7 @@ void registerMonkeyTerminalPainterLifetimeTests() {
       expect(bytes.any((byte) => byte != 0), isTrue);
     });
 
-    test('painter disposal clears glyph, underline, and style-run caches', () {
+    test('painter disposal clears glyph and style-run caches', () {
       final painter = MonkeyTerminalPainter(
         theme: TerminalThemes.defaultTheme,
         textStyle: const TerminalStyle(fontSize: 17),
@@ -144,10 +141,8 @@ void registerMonkeyTerminalPainterLifetimeTests() {
       final cell = CellData.empty();
       line.getCellData(0, cell);
       final canvas = _ParagraphCanvas();
-      painter
-        ..paintCellForeground(canvas, Offset.zero, cell)
-        ..paintCellInlineUnderline(canvas, Offset.zero, cell);
-      expect(canvas.paragraphs, hasLength(2));
+      painter.paintCellForeground(canvas, Offset.zero, cell);
+      expect(canvas.paragraphs, hasLength(1));
       expect(canvas.paragraphs.every((p) => !p.debugDisposed), isTrue);
 
       final recorder = ui.PictureRecorder();

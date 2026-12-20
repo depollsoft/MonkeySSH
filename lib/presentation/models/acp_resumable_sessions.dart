@@ -145,44 +145,6 @@ List<ToolSessionInfo> liveAcpToolSessionsForHost(
   return sessions;
 }
 
-/// Folds live ACP sessions on [hostId] into a discovered-sessions snapshot so
-/// provider lists reflect live native chats even when SSH discovery is empty
-/// or failed for that tool.
-DiscoveredSessionsResult mergeLiveAcpSessionsIntoDiscoveredResult(
-  DiscoveredSessionsResult result,
-  AcpSessionManagerState acpState, {
-  required int hostId,
-  String? toolName,
-  String? acpBridgeId,
-  Set<String> excludedSessionIds = const <String>{},
-}) {
-  final liveSessions = liveAcpToolSessionsForHost(
-    acpState,
-    hostId: hostId,
-    toolName: toolName,
-    acpBridgeId: acpBridgeId,
-    excludedSessionIds: excludedSessionIds,
-  );
-  if (liveSessions.isEmpty) return result;
-  final sessionsByIdentity = <String, ToolSessionInfo>{
-    for (final session in result.sessions)
-      '${session.toolName}\u001f${session.sessionId}': session,
-  };
-  for (final session in liveSessions) {
-    sessionsByIdentity.putIfAbsent(
-      '${session.toolName}\u001f${session.sessionId}',
-      () => session,
-    );
-  }
-  final liveTools = liveSessions.map((session) => session.toolName).toSet();
-  return DiscoveredSessionsResult(
-    sessions: sessionsByIdentity.values.toList(growable: false),
-    failedTools: result.failedTools.where((tool) => !liveTools.contains(tool)),
-    attemptedTools: <String>{...result.attemptedTools, ...liveTools},
-    incompleteTools: result.incompleteTools,
-  );
-}
-
 /// Resolved data loaders and ACP actions for the recent-session picker sheet.
 ///
 /// Shared by native chat `/resume`, the MonkeyMux bar and navigator recent
@@ -547,31 +509,6 @@ _loadResumableAcpSessionsWithSource({
     yield (result: item, fromAcp: false);
   }
 }
-
-/// Loads the stored sessions a native chat can resume in place.
-///
-/// The running agent is asked first (`session/list`): it answers over the
-/// connection that is already open, and every id it returns is one it can
-/// load. When it does not list sessions, fails, or knows none, [fallback]
-/// reads the agent's session files on the host instead. Without a [fallback]
-/// the agent's own failure is reported.
-Stream<DiscoveredSessionsResult> loadResumableAcpSessions({
-  required AcpSessionManager manager,
-  required AcpSessionKey key,
-  required String toolName,
-  required int max,
-  String? cwd,
-  AcpSessionArchiveFilter? archived,
-  Stream<DiscoveredSessionsResult> Function()? fallback,
-}) => _loadResumableAcpSessionsWithSource(
-  manager: manager,
-  key: key,
-  toolName: toolName,
-  max: max,
-  cwd: cwd,
-  archived: archived,
-  fallback: fallback,
-).map((entry) => entry.result);
 
 /// Converts an agent's session list into picker rows, newest first.
 ///

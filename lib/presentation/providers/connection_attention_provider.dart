@@ -591,10 +591,6 @@ final class WaitingOnYouItem extends WaitingEntry {
   AgentLaunchTool? get tool =>
       agentLaunchToolForBuiltinAcpProviderId(key.providerId);
 
-  /// The session inside its owning terminal, where its MonkeyMux window and
-  /// pending request are shown.
-  String get chatLocation => terminalLocation();
-
   /// The session inside the MonkeyMux window on [connectionId] (when known)
   /// that hosts its bridge, the same destination a notification tap resolves
   /// to.

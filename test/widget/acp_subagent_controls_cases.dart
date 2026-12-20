@@ -559,10 +559,6 @@ void registerWidgetAcpSubagentControlsTests() {
         final entries = mapAcpSessionTimeline(session);
         final items = acpOngoingActivity(session, entries, const []);
         final agents = acpSessionSubagents(session, entries);
-        final summary = resolveAcpOngoingActivitySummary(
-          items: items,
-          agents: agents,
-        )!;
         final sheetSurface = FluttyTheme.light.colorScheme.surface;
         await tester.pumpWidget(
           MaterialApp(
@@ -575,24 +571,13 @@ void registerWidgetAcpSubagentControlsTests() {
               ),
               child: Scaffold(
                 backgroundColor: sheetSurface,
-                body: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    AcpOngoingActivitySheetHeader(
-                      summary: summary,
-                      surfaceColor: sheetSurface,
-                    ),
-                    Flexible(
-                      child: AcpOngoingActivityList(
-                        items: items,
-                        agents: agents,
-                        surfaceColor: sheetSurface,
-                        onOpenAgent: (_) {},
-                        onSelect: (_) {},
-                        onStop: (_) {},
-                      ),
-                    ),
-                  ],
+                body: AcpOngoingActivityList(
+                  items: items,
+                  agents: agents,
+                  surfaceColor: sheetSurface,
+                  onOpenAgent: (_) {},
+                  onSelect: (_) {},
+                  onStop: (_) {},
                 ),
               ),
             ),
@@ -625,7 +610,7 @@ void registerWidgetAcpSubagentControlsTests() {
         expect(taskSub.top, greaterThanOrEqualTo(taskTitle.bottom - 1));
         expect(taskStatus.top, greaterThanOrEqualTo(taskSub.bottom - 1));
 
-        // Stop button and header icon meet WCAG AA (4.5:1) on light surface.
+        // Stop button meets WCAG AA (4.5:1) on light surface.
         double contrastRatio(Color a, Color b) {
           final l1 = a.computeLuminance();
           final l2 = b.computeLuminance();
@@ -638,17 +623,6 @@ void registerWidgetAcpSubagentControlsTests() {
         final stopColor = stopButton.style!.foregroundColor!.resolve(const {})!;
         expect(
           contrastRatio(stopColor, sheetSurface),
-          greaterThanOrEqualTo(4.5),
-        );
-
-        final headerIcon = tester.widget<Icon>(
-          find.descendant(
-            of: find.byType(AcpOngoingActivitySheetHeader),
-            matching: find.byType(Icon),
-          ),
-        );
-        expect(
-          contrastRatio(headerIcon.color!, sheetSurface),
           greaterThanOrEqualTo(4.5),
         );
       },

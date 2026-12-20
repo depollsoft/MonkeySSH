@@ -149,9 +149,12 @@ void registerWidgetConnectionsWaitingSectionTests() {
       expect(_chevron, findsNWidgets(2));
 
       await tester.tap(find.text('Fix the flaky test'));
-      expect(opened, [permission.chatLocation]);
+      expect(opened, [permission.terminalLocation()]);
       await tester.tap(_chevron.last);
-      expect(opened, [permission.chatLocation, signIn.chatLocation]);
+      expect(opened, [
+        permission.terminalLocation(),
+        signIn.terminalLocation(),
+      ]);
     });
 
     testWidgets(

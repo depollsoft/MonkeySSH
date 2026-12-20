@@ -423,27 +423,6 @@ void registerTerminalScreenLayoutTests() {
         );
       });
 
-      test('clears optimistic selection once tmux confirms it', () {
-        const windows = <TmuxWindow>[
-          TmuxWindow(index: 0, name: 'shell', isActive: false),
-          TmuxWindow(
-            index: 1,
-            name: 'copilot',
-            isActive: true,
-            currentCommand: 'copilot',
-            paneTitle: '✨ Editing main.dart',
-          ),
-        ];
-
-        expect(
-          resolveTmuxBarPendingSelectedWindowIndex(
-            windows,
-            pendingSelectedWindowIndex: 1,
-          ),
-          isNull,
-        );
-      });
-
       test('uses the active tmux foreground tool for the handle icon', () {
         const windows = <TmuxWindow>[
           TmuxWindow(

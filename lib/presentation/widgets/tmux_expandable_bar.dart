@@ -601,9 +601,6 @@ class _TmuxExpandableBarState extends State<_TmuxExpandableBar>
   bool get _canArrangeWindows =>
       _canEditLayout && (_displayedWindows?.length ?? 0) >= 2;
 
-  /// Whether the bar is currently in inline Arrange mode.
-  bool get isArranging => _arranging;
-
   void _bindLayoutSupportListenable() {
     _layoutSupportListenable?.removeListener(_handleLayoutSupportChanged);
     final next = _layoutService?.windowLayoutSupportListenable(

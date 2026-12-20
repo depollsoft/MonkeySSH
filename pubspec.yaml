@@ -172,7 +172,6 @@ flutter:
     - assets/version_codenames.json
     - assets/fonts/OFL-Inter.txt
     - assets/fonts/OFL-JetBrainsMono.txt
-    # - assets/icons/
 
   fonts:
     - family: Inter

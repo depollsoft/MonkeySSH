@@ -931,17 +931,6 @@ void registerPresentationControllersAcpInlineTerminalControllerTests() {
           'u2',
           'usage',
         ]);
-
-        // resolveAcpInlineTerminalAnchorId skips usage, status, and queued prompts.
-        final withQueued = <AcpTimelineEntry>[
-          ...base,
-          AcpUserPromptEntry(
-            id: 'q1',
-            queued: true,
-            parts: const [AcpTextPart('waiting')],
-          ),
-        ];
-        expect(resolveAcpInlineTerminalAnchorId(withQueued), 'u2');
       },
     );
   });

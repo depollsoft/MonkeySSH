@@ -490,94 +490,15 @@ AcpOngoingActivitySummary? resolveAcpOngoingActivitySummary({
   return null;
 }
 
-/// Sheet header displaying [summary] with AA-legible accent color and
-/// segment-aware line wrapping so middle dots never dangle at line ends.
-class AcpOngoingActivitySheetHeader extends StatelessWidget {
-  /// Creates a modal sheet header for ongoing activity.
-  const AcpOngoingActivitySheetHeader({
-    required this.summary,
-    this.surfaceColor,
-    super.key,
-  });
-
-  /// Summary returned by [resolveAcpOngoingActivitySummary].
-  final AcpOngoingActivitySummary summary;
-
-  /// Background fill behind the header for WCAG AA contrast.
-  final Color? surfaceColor;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final colors = theme.colorScheme;
-    final background =
-        surfaceColor ??
-        theme.bottomSheetTheme.backgroundColor ??
-        colors.surface;
-    final accentColor = summary.muted
-        ? colors.onSurfaceVariant
-        : legibleColor(
-            summary.needsInput ? colors.error : colors.primary,
-            background: background,
-          );
-    final titleStyle = (theme.textTheme.titleSmall ?? const TextStyle())
-        .copyWith(fontWeight: FontWeight.w600, color: colors.onSurface);
-    final hasCounter = summary.counter != null && summary.counter!.isNotEmpty;
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(
-        AcpCardMetrics.inset + 6,
-        0,
-        AcpCardMetrics.inset + 6,
-        FluttyTheme.spacingSm,
-      ),
-      child: Row(
-        children: [
-          AcpCardLeading(
-            child: Icon(
-              summary.icon,
-              size: AcpCardMetrics.leadingExtent,
-              color: accentColor,
-            ),
-          ),
-          const SizedBox(width: AcpCardMetrics.leadingGap),
-          Expanded(
-            child: hasCounter
-                ? Text.rich(
-                    buildAcpActivitySummarySpan(
-                      label: summary.label,
-                      counter: summary.counter,
-                      counterLeads: summary.counterLeads,
-                      labelStyle: titleStyle,
-                      monoStyle: AcpChatTypography.monoStyleOf(context)
-                          .copyWith(fontSize: 13),
-                    ),
-                    maxLines: 3,
-                    overflow: TextOverflow.ellipsis,
-                  )
-                : _SummarySegmentsText(
-                    label: summary.label,
-                    maxLines: 3,
-                    style: titleStyle,
-                  ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
 /// Packs ` · `-delimited summary segments onto whole lines so a separator dot
 /// never trails a line and count/label pairs never split across lines.
 class _SummarySegmentsText extends StatelessWidget {
-  const _SummarySegmentsText({
-    required this.label,
-    required this.style,
-    this.maxLines = 2,
-  });
+  const _SummarySegmentsText({required this.label, required this.style});
+
+  static const _maxLines = 2;
 
   final String label;
   final TextStyle? style;
-  final int maxLines;
 
   @override
   Widget build(BuildContext context) {
@@ -585,7 +506,7 @@ class _SummarySegmentsText extends StatelessWidget {
     if (segments.length <= 1) {
       return Text(
         label,
-        maxLines: maxLines,
+        maxLines: _maxLines,
         overflow: TextOverflow.ellipsis,
         style: style,
       );
@@ -599,7 +520,7 @@ class _SummarySegmentsText extends StatelessWidget {
         if (!maxWidth.isFinite || maxWidth <= 0) {
           return Text(
             label,
-            maxLines: maxLines,
+            maxLines: _maxLines,
             overflow: TextOverflow.ellipsis,
             style: style,
           );
@@ -645,7 +566,7 @@ class _SummarySegmentsText extends StatelessWidget {
         ].join('\n');
         return Text(
           formatted,
-          maxLines: maxLines,
+          maxLines: _maxLines,
           overflow: TextOverflow.ellipsis,
           style: style,
         );

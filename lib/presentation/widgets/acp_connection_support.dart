@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:collection/collection.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -212,45 +211,6 @@ String formatAcpTerminalAuthCommand(
   // files directly and restricted PowerShell policies block it.
   final executionPolicy = isPs1 ? '-ExecutionPolicy Bypass ' : '';
   return 'powershell -NoProfile $executionPolicy-Command "$psInvocation"';
-}
-
-/// Copies the provider's terminal recovery command for [hostId] to the
-/// clipboard and confirms with a snackbar. Returns the resolved command, or
-/// `null` when the provider has none; callers then open the terminal.
-Future<AcpLaunchCommand?> copyAcpTerminalAuthCommand(
-  BuildContext context,
-  WidgetRef ref, {
-  required String providerId,
-  required int hostId,
-  AcpSessionErrorKind? errorKind,
-}) async {
-  final session = ref
-      .read(sshServiceProvider)
-      .getSessionsForHost(hostId)
-      .firstOrNull;
-  final command = await resolveAcpTerminalAuthCommand(
-    providerId: providerId,
-    session: session,
-    monkeyMux: ref.read(monkeyMuxServiceProvider),
-    errorKind: errorKind,
-  );
-  if (command == null || !context.mounted) {
-    return command;
-  }
-  final messenger = ScaffoldMessenger.of(context);
-  await Clipboard.setData(
-    ClipboardData(
-      text: formatAcpTerminalAuthCommand(
-        command,
-        windows: session?.remoteIsWindows ?? false,
-      ),
-    ),
-  );
-  final message = errorKind == AcpSessionErrorKind.keychainLocked
-      ? 'Keychain unlock command copied — run it in the terminal.'
-      : 'Sign-in command copied — run it in the terminal.';
-  messenger.showSnackBar(SnackBar(content: Text(message)));
-  return command;
 }
 
 /// Warms approved ACP executable paths while the terminal is already usable.

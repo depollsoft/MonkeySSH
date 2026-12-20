@@ -8,7 +8,6 @@ import 'package:monkeyssh/data/repositories/host_repository.dart';
 import 'package:monkeyssh/data/repositories/port_forward_repository.dart';
 import 'package:monkeyssh/data/repositories/snippet_repository.dart';
 import 'package:monkeyssh/domain/services/agent_launch_preset_service.dart';
-import 'package:monkeyssh/domain/services/agent_management_service.dart';
 import 'package:monkeyssh/domain/services/agent_session_discovery_service.dart';
 import 'package:monkeyssh/domain/services/auth_service.dart';
 import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
@@ -63,10 +62,6 @@ class MockHostCliLaunchPreferencesService extends Mock
 /// Mock [AgentLaunchPresetService].
 class MockAgentLaunchPresetService extends Mock
     implements AgentLaunchPresetService {}
-
-/// Mock [AgentManagementService].
-class MockAgentManagementService extends Mock
-    implements AgentManagementService {}
 
 /// Mock [AgentSessionDiscoveryService].
 class MockAgentSessionDiscoveryService extends Mock

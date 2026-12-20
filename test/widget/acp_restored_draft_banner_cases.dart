@@ -135,59 +135,89 @@ void registerWidgetAcpRestoredDraftBannerTests() {
       expect(find.byType(AcpRestoredDraftBanner), findsNothing);
     });
 
-    test('the note counts attachments that could not be restored', () {
+    Future<String> pumpDetail(
+      WidgetTester tester,
+      AcpRestoredDraftNotice notice,
+    ) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: FluttyTheme.dark,
+          home: Scaffold(
+            body: AcpRestoredDraftBanner(notice: notice, onDismiss: () {}),
+          ),
+        ),
+      );
+      final texts = tester.widgetList<Text>(
+        find.descendant(
+          of: find.byType(AcpRestoredDraftBanner),
+          matching: find.byType(Text),
+        ),
+      );
+      return texts.last.textSpan!.toPlainText();
+    }
+
+    testWidgets('the note counts attachments that could not be restored', (
+      tester,
+    ) async {
       expect(
-        AcpRestoredDraftBanner.detailFor(
+        await pumpDetail(
+          tester,
           const AcpRestoredDraftNotice(unavailableAttachmentCount: 1),
         ),
         'Saved before MonkeySSH closed. '
         '1 attachment couldn’t be restored and was removed.',
       );
       expect(
-        AcpRestoredDraftBanner.detailFor(
+        await pumpDetail(
+          tester,
           const AcpRestoredDraftNotice(unavailableAttachmentCount: 3),
         ),
         endsWith('3 attachments couldn’t be restored and were removed.'),
       );
     });
 
-    test('the note names lost attachments, then counts the rest', () {
-      String detail(int count, List<String> names) =>
-          AcpRestoredDraftBanner.detailFor(
-            AcpRestoredDraftNotice(
-              unavailableAttachmentCount: count,
-              unavailableAttachmentNames: names,
-              fromEarlierRun: false,
-            ),
-          );
+    testWidgets('the note names lost attachments, then counts the rest', (
+      tester,
+    ) async {
+      Future<String> detail(int count, List<String> names) => pumpDetail(
+        tester,
+        AcpRestoredDraftNotice(
+          unavailableAttachmentCount: count,
+          unavailableAttachmentNames: names,
+          fromEarlierRun: false,
+        ),
+      );
 
       expect(
-        detail(1, ['ci-log.txt']),
+        await detail(1, ['ci-log.txt']),
         'ci-log.txt couldn’t be restored and was removed.',
       );
       expect(
-        detail(2, ['ci-log.txt', 'Pasted image.png']),
+        await detail(2, ['ci-log.txt', 'Pasted image.png']),
         'ci-log.txt and Pasted image.png couldn’t be restored and were '
         'removed.',
       );
       expect(
-        detail(4, ['a.txt', 'b.txt', 'c.txt']),
+        await detail(4, ['a.txt', 'b.txt', 'c.txt']),
         'a.txt, b.txt and 2 more couldn’t be restored and were removed.',
       );
       expect(
-        detail(3, ['a.txt']),
+        await detail(3, ['a.txt']),
         'a.txt and 2 more couldn’t be restored and were removed.',
       );
       expect(
-        detail(1, ['screenshot-2026-10-15-at-09.41.27-terminal.png']),
+        await detail(1, ['screenshot-2026-10-15-at-09.41.27-terminal.png']),
         'screenshot-2026-10-15-at-09….png couldn’t be restored and was '
         'removed.',
       );
     });
 
-    test('a draft from this run does not claim the app closed', () {
+    testWidgets('a draft from this run does not claim the app closed', (
+      tester,
+    ) async {
       expect(
-        AcpRestoredDraftBanner.detailFor(
+        await pumpDetail(
+          tester,
           const AcpRestoredDraftNotice(
             unavailableAttachmentCount: 1,
             unavailableAttachmentNames: ['Pasted image.png'],

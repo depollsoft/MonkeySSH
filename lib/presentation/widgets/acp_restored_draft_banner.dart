@@ -34,12 +34,8 @@ class AcpRestoredDraftBanner extends StatelessWidget {
       ? 'unsent draft restored'
       : 'unsent draft not restored';
 
-  /// The banner's explanatory line for [notice].
-  static String detailFor(AcpRestoredDraftNotice notice) =>
-      _detailParts(notice).map((part) => part.text).join();
-
-  /// [detailFor] in parts, with attachment names marked so they can be set
-  /// apart.
+  /// The banner's explanatory line in parts, with attachment names marked so
+  /// they can be set apart.
   static List<({String text, bool isName})> _detailParts(
     AcpRestoredDraftNotice notice,
   ) {

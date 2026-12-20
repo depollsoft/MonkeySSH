@@ -2247,7 +2247,6 @@ class MonkeyTerminalPainter extends TerminalPainter {
   // `_paragraphCache` so the two key spaces can never collide.
   final _runParagraphCache = ParagraphCache(4096);
   static const _maxCachedRunLength = 64;
-  final _inlineUnderlineParagraphCache = ParagraphCache(1024);
   final _cursorCellData = CellData.empty();
   // Scratch cell and code-unit buffer for the per-row passes. They never nest,
   // so one of each is enough.
@@ -2320,11 +2319,6 @@ class MonkeyTerminalPainter extends TerminalPainter {
       }
     }
   }
-
-  /// Number of pictures currently awaiting deferred disposal.
-  @visibleForTesting
-  static int get pendingDeferredPictureDisposalCount =>
-      _pendingPictureDisposals.length + _deferredPictureDisposals.length;
 
   // OpenType features that turn adjacent glyphs into a single ligature or a
   // context-dependent alternate. A batched run concatenates several cells into
@@ -2413,7 +2407,6 @@ class MonkeyTerminalPainter extends TerminalPainter {
   void _clearCaches() {
     _cacheGeneration++;
     _paragraphCache.clear();
-    _inlineUnderlineParagraphCache.clear();
     _runParagraphCache.clear();
     _runTextStyleCache.clear();
     if (_foregroundPictureCache.isNotEmpty) {
@@ -3147,45 +3140,6 @@ class MonkeyTerminalPainter extends TerminalPainter {
     final widthScale = doubleWidth ? 2 : 1;
     final size = Size(cellSize.width * widthScale + 1, cellSize.height);
     canvas.drawRect(offset & size, paint);
-  }
-
-  void paintCellInlineUnderline(
-    Canvas canvas,
-    Offset offset,
-    CellData cellData,
-  ) {
-    final charCode = cellData.content & CellContent.codepointMask;
-    if (charCode == 0) {
-      return;
-    }
-
-    final cacheKey = (cellData.paintKey, textScaler);
-    var paragraph = _inlineUnderlineParagraphCache.getLayoutFromCache(cacheKey);
-
-    if (paragraph == null) {
-      final cellFlags = cellData.flags;
-      final style = textStyle
-          .toTextStyle(
-            color: Colors.transparent,
-            bold: cellFlags & CellFlags.bold != 0,
-            italic: cellFlags & CellFlags.italic != 0,
-            underline: true,
-          )
-          .copyWith(
-            decorationColor: resolveMonkeyTerminalCellForegroundColor(cellData),
-          );
-
-      final char = _cellGlyphText(charCode == 0x20 ? 0xA0 : charCode, cellData);
-
-      paragraph = _inlineUnderlineParagraphCache.performAndCacheLayout(
-        char,
-        style,
-        textScaler,
-        cacheKey,
-      );
-    }
-
-    canvas.drawParagraph(paragraph, offset);
   }
 
   @override

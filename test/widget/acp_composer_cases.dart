@@ -196,11 +196,13 @@ AcpComposerController _makeController(
   AcpSessionState? session,
   AcpAttachmentPreparationService preparationService =
       const AcpAttachmentPreparationService(),
+  AcpShellCommandHandler? onShellCommand,
 }) => AcpComposerController(
   manager: manager,
   sessionKey: _key(),
   preparationService: preparationService,
   initialSession: session ?? _session(),
+  onShellCommand: onShellCommand,
 );
 
 /// Registers tests from acp_composer_test.dart.
@@ -384,8 +386,10 @@ void registerWidgetAcpComposerTests() {
     testWidgets(
       'Markdown ignores escapes, identifiers, code and shell commands',
       (tester) async {
-        final controller = _makeController(_RecordingManager())
-          ..setShellCommandHandler((_, {required sendToAgent}) => true);
+        final controller = _makeController(
+          _RecordingManager(),
+          onShellCommand: (_, {required sendToAgent}) => true,
+        );
         addTearDown(controller.dispose);
         await _pump(tester, controller);
         const source =
@@ -1990,6 +1994,7 @@ void registerWidgetAcpComposerTests() {
         manager: QueuedAcpSessionManager(),
         sessionKey: _key(),
         initialSession: session,
+        onShellCommand: (_, {required sendToAgent}) => true,
       )..setText('follow up');
       addTearDown(controller.dispose);
       final semantics = tester.ensureSemantics();
@@ -2061,9 +2066,7 @@ void registerWidgetAcpComposerTests() {
       await tester.pump();
       expect(canOpenOptions(), isTrue);
 
-      controller
-        ..setShellCommandHandler((_, {required sendToAgent}) => true)
-        ..setText('!pwd');
+      controller.setText('!pwd');
       await tester.pump();
       final shell = tester.getSemantics(find.bySemanticsLabel('Run command'));
       expect(

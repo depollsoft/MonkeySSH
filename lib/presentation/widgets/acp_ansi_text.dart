@@ -280,8 +280,7 @@ final class _AnsiCell {
 /// carriage returns, backspaces, horizontal cursor moves, erase-in-line, and
 /// ANSI SGR color/style escapes.
 ///
-/// The resulting visible text matches `acpPlainTerminalText(raw)` (trimmed on
-/// the right when [trimTrailing] is true).
+/// Trailing whitespace on each line is trimmed when [trimTrailing] is true.
 List<TextSpan> acpStyledTerminalSpans(
   String raw, {
   required TextStyle baseStyle,

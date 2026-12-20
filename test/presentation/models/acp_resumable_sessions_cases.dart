@@ -14,6 +14,7 @@ import '../../support/fake_acp_session_manager.dart';
 void registerAcpResumableSessionsTests() {
   group('acp_resumable_sessions', () {
     final key = fakeAcpKey();
+    final baseSession = fakeAcpSession(key: key);
     DiscoveredSessionsResult fromFiles() => DiscoveredSessionsResult(
       sessions: [
         const ToolSessionInfo(toolName: 'Codex', sessionId: 'from-files'),
@@ -21,8 +22,22 @@ void registerAcpResumableSessionsTests() {
       attemptedTools: const ['Codex'],
     );
 
+    Stream<DiscoveredSessionsResult> loadResumable({
+      required FakeAcpSessionManager manager,
+      required String toolName,
+      required int max,
+      String? cwd,
+      Stream<DiscoveredSessionsResult> Function()? fallback,
+    }) => AcpResumableSessionPickerConfig.resolve(
+      toolName: toolName,
+      manager: manager,
+      acpSession: baseSession,
+      workingDirectory: cwd,
+      discoverFallback: fallback == null ? null : (_) => fallback(),
+    ).loadSessions(max);
+
     test('lists the agent\'s own sessions newest first', () async {
-      final manager = FakeAcpSessionManager()
+      final manager = FakeAcpSessionManager(sessions: [baseSession])
         ..storedSessions = const [
           AcpSessionInfo(sessionId: 'undated', cwd: ''),
           AcpSessionInfo(
@@ -41,9 +56,8 @@ void registerAcpResumableSessionsTests() {
         ];
       var fellBack = false;
 
-      final result = await loadResumableAcpSessions(
+      final result = await loadResumable(
         manager: manager,
-        key: key,
         toolName: 'Codex',
         max: 20,
         cwd: '/repo',
@@ -74,10 +88,9 @@ void registerAcpResumableSessionsTests() {
     });
 
     test('reads session files when the agent does not list sessions', () async {
-      final manager = FakeAcpSessionManager();
-      final result = await loadResumableAcpSessions(
+      final manager = FakeAcpSessionManager(sessions: [baseSession]);
+      final result = await loadResumable(
         manager: manager,
-        key: key,
         toolName: 'Codex',
         max: 20,
         fallback: () => Stream.value(fromFiles()),
@@ -86,10 +99,10 @@ void registerAcpResumableSessionsTests() {
     });
 
     test('reads session files when the agent lists none', () async {
-      final manager = FakeAcpSessionManager()..storedSessions = const [];
-      final result = await loadResumableAcpSessions(
+      final manager = FakeAcpSessionManager(sessions: [baseSession])
+        ..storedSessions = const [];
+      final result = await loadResumable(
         manager: manager,
-        key: key,
         toolName: 'Codex',
         max: 20,
         fallback: () => Stream.value(fromFiles()),
@@ -99,10 +112,10 @@ void registerAcpResumableSessionsTests() {
 
     test('without session files, an empty list stays empty and a failure is '
         'reported', () async {
-      final empty = FakeAcpSessionManager()..storedSessions = const [];
-      final result = await loadResumableAcpSessions(
+      final empty = FakeAcpSessionManager(sessions: [baseSession])
+        ..storedSessions = const [];
+      final result = await loadResumable(
         manager: empty,
-        key: key,
         toolName: 'My agent',
         max: 20,
       ).single;
@@ -110,9 +123,8 @@ void registerAcpResumableSessionsTests() {
       expect(result.attemptedTools, {'My agent'});
 
       await expectLater(
-        loadResumableAcpSessions(
-          manager: FakeAcpSessionManager(),
-          key: key,
+        loadResumable(
+          manager: FakeAcpSessionManager(sessions: [baseSession]),
           toolName: 'My agent',
           max: 20,
         ).drain<void>(),
@@ -499,33 +511,6 @@ void registerAcpResumableSessionsTests() {
         ['ses-restored'],
       );
       expect(restoredActive.sessions.single.archived, isFalse);
-    });
-
-    test('mergeLiveAcpSessionsIntoDiscoveredResult surfaces live ACP tools '
-        'and clears prior discovery failure for that tool', () {
-      final liveSession = fakeAcpSession(
-        key: fakeAcpKey(
-          hostId: 7,
-          providerId: AcpBuiltinProviderIds.codex,
-          bridgeId: 'b-1',
-          acpSessionId: 'ses-live',
-        ),
-        cwd: '/repo',
-        title: 'Live Codex work',
-      );
-      final merged = mergeLiveAcpSessionsIntoDiscoveredResult(
-        DiscoveredSessionsResult(
-          sessions: const <ToolSessionInfo>[],
-          failedTools: const <String>['Codex'],
-          attemptedTools: const <String>['Codex'],
-        ),
-        AcpSessionManagerState(sessions: [liveSession]),
-        hostId: 7,
-      );
-      expect(merged.sessions.single.sessionId, 'ses-live');
-      expect(merged.sessions.single.toolName, 'Codex');
-      expect(merged.failedTools, isEmpty);
-      expect(merged.attemptedTools, contains('Codex'));
     });
   });
 }

@@ -26,24 +26,6 @@ void registerWidgetAcpTerminalOutputTests() {
     setUp(() => FluttyTheme.debugUseSystemFonts = true);
     tearDown(() => FluttyTheme.debugUseSystemFonts = false);
 
-    test('plain terminal text strips escapes and resolves overwrites', () {
-      expect(
-        acpPlainTerminalText(
-          '\x1B[32mPASS\x1B[0m a\r\n'
-          '10%\r50%\r100%\n'
-          '\x1B]0;title\x07done\r',
-        ),
-        'PASS a\n100%\ndone',
-      );
-      // A carriage return moves the cursor; it does not erase the line.
-      expect(acpPlainTerminalText('abc\rX'), 'Xbc');
-      expect(acpPlainTerminalText('loading 50%\rdone\x1B[K'), 'done');
-      expect(acpPlainTerminalText('old line\r\x1B[2Knew'), 'new');
-      expect(acpPlainTerminalText('ab\x08c'), 'ac');
-      expect(acpPlainTerminalText('12345\x1B[3Gx'), '12x45');
-      expect(acpPlainTerminalText('😀😀\rA'), 'A😀');
-    });
-
     testWidgets('shows live output and exit status for an embedded terminal', (
       tester,
     ) async {
