@@ -1814,45 +1814,54 @@ void main() {
       },
     );
 
-    test(
-      'independent split folders do not multiply the search space',
-      () async {
-        for (var i = 0; i < 8; i++) {
-          final group = await b.db
-              .into(b.db.groups)
-              .insert(GroupsCompanion.insert(name: 'group $i'));
-          for (final label in ['A', 'B', 'C']) {
-            final host = await b.add('$label$i');
-            await b.hosts.updateFields(
-              host,
-              HostsCompanion(groupId: Value(group)),
-            );
-            await a.hosts.insert(
-              (await b.hosts.getById(host))!.toCompanion(false),
-            );
-          }
+    test('independent split folders with a shared key do not multiply the search space', () async {
+      final key = await b.keys.insert(
+        SshKeysCompanion.insert(
+          name: 'shared',
+          keyType: 'rsa',
+          publicKey: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOwEkW+K+T0BVhCHT/6o4p9FdlaUJD/yPJfHziYQuwnK test',
+          privateKey: 'private value',
+        ),
+      );
+      await a.keys.insert((await b.keys.getAll()).single.toCompanion(false));
+      for (var i = 0; i < 8; i++) {
+        final group = await b.db
+            .into(b.db.groups)
+            .insert(GroupsCompanion.insert(name: 'group $i'));
+        for (final label in ['A', 'B', 'C']) {
+          final host = await b.add('$label$i');
+          await b.hosts.updateFields(
+            host,
+            HostsCompanion(groupId: Value(group), keyId: Value(key)),
+          );
+          await a.hosts.insert(
+            (await b.hosts.getById(host))!.toCompanion(false),
+          );
         }
-        for (final group in await b.db.select(b.db.groups).get()) {
-          await a.db.into(a.db.groups).insert(group.toCompanion(false));
-        }
-        final remote = await b.snapshot();
-        for (final entry in remote.entries.toList()) {
-          final row = entry.value.value!;
-          if ((row['label'] as String?)?.startsWith('A') != true) continue;
-          final copy = 'group:copy-${row['label']}';
-          remote[copy] = remote[row['groupId']]!;
-          remote[entry.key] = SyncRecord(entry.value.version, {
-            ...row,
-            'groupId': copy,
-          });
-        }
-        final preview = await review([remote]);
-        expect(preview.common, 24);
-        expect(preview.localOnly, 8);
-        await join(preview, [remote], InitialSyncMode.merge);
-        expect(await a.hosts.getAll(), hasLength(32));
-      },
-    );
+      }
+      for (final group in await b.db.select(b.db.groups).get()) {
+        await a.db.into(a.db.groups).insert(group.toCompanion(false));
+      }
+      final remote = await b.snapshot();
+      for (final entry in remote.entries.toList()) {
+        final row = entry.value.value!;
+        if ((row['label'] as String?)?.startsWith('A') != true) continue;
+        final copy = 'group:copy-${row['label']}';
+        remote[copy] = remote[row['groupId']]!;
+        remote[entry.key] = SyncRecord(entry.value.version, {
+          ...row,
+          'groupId': copy,
+        });
+      }
+      final preview = await review([remote]);
+      expect(preview.common, 25);
+      expect(preview.localOnly, 8);
+      await join(preview, [remote], InitialSyncMode.merge);
+      final hosts = await a.hosts.getAll();
+      expect(hosts, hasLength(32));
+      expect(hosts.every((host) => host.keyId == key), isTrue);
+      expect(await a.keys.getAll(), hasLength(1));
+    });
 
     test('preview counts all peers and caps distinct record revisions', () {
       final replies = InitialSyncReplies();

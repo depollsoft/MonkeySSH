@@ -665,14 +665,32 @@ class NearbySyncRepository {
       final key = entry.value;
       if (!candidates.containsKey(key)) continue;
       (byKey[key] ??= []).add(entry.key);
-      for (final target in links[entry.key]!.values) {
+    }
+
+    // index() inserts dependencies before their referrers. Commit unique
+    // pairs as soon as all their own links are fixed. A common SSH key or
+    // jump host then cannot couple otherwise independent searches.
+    final result = <String, String>{};
+    for (final entry in keys.entries) {
+      final key = entry.value;
+      final local = byKey[key];
+      if (local == null) continue;
+      final unresolved = links[entry.key]!
+        ..removeWhere((_, target) => result.containsKey(target));
+      if (unresolved.isEmpty &&
+          local.length == 1 &&
+          candidates[key]!.length == 1) {
+        result[entry.key] = candidates[key]!.single;
+        byKey.remove(key);
+        continue;
+      }
+      for (final target in unresolved.values) {
         final other = keys[target]!;
         (neighbors[key] ??= {}).add(other);
         (neighbors[other] ??= {}).add(key);
       }
     }
 
-    final result = <String, String>{};
     final visited = <String>{};
     for (final start in byKey.keys) {
       if (!visited.add(start)) continue;
