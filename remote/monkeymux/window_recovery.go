@@ -457,7 +457,7 @@ func (s *muxServer) startRecoveryWriter() {
 	}
 	writer := &recoveryWriter{final: make(chan []recoveryWindow, 1), done: make(chan struct{})}
 	s.recovery = writer
-	state := windowRecovery{Version: 1, Session: s.session, ServerID: s.serverIDLocked(), Windows: s.recoveryWindowsLocked()}
+	state := windowRecovery{Session: s.session, ServerID: s.serverIDLocked(), Windows: s.recoveryWindowsLocked()}
 	s.mu.Unlock()
 	go func() {
 		defer close(writer.done)
@@ -521,6 +521,15 @@ func (r windowRecovery) save(dir string) error {
 	if len(r.Windows) == 0 {
 		return removeRecoveryFile(path)
 	}
+	// A v1 helper would discard the native fields and open shell copies.
+	// Retain rollback compatibility for terminal-only workspaces.
+	r.Version = 1
+	for _, w := range r.Windows {
+		if w.NativeAcpBridgeID != "" {
+			r.Version = 2
+			break
+		}
+	}
 	data, err := json.Marshal(r)
 	if err != nil {
 		return err
@@ -540,7 +549,7 @@ func readWindowRecovery(dir, filename string) (*windowRecovery, string) {
 	}
 	data, err := os.ReadFile(path)
 	var r windowRecovery
-	if err != nil || json.Unmarshal(data, &r) != nil || r.Version != 1 || r.ServerID == "" ||
+	if err != nil || json.Unmarshal(data, &r) != nil || (r.Version != 1 && r.Version != 2) || r.ServerID == "" ||
 		validateSessionName(r.Session) != nil || recoveryFilename(r.Session) != filename || len(r.Windows) == 0 {
 		return nil, ""
 	}

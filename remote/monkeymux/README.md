@@ -71,9 +71,12 @@ store and a confirmed session ID. It skips custom providers, package runners
 that might install an adapter, profile-based Hermes and OpenClaw chats, and
 orchestrator launches with argument or environment overrides. If the agent
 cannot start, try opening the chat from Recents.
-Old checkpoints lack native chat identities. A chat inherited from a helper
-older than 0.1.331 needs a restart on the new helper before it can be saved
-with a verified store. Other programs come back as
+
+Checkpoints with native chats require helper 0.1.331 or later. After a
+downgrade, older helpers cannot recover these layouts. Terminal-only
+checkpoints remain compatible. Old checkpoints lack native chat identities.
+A chat inherited from an older helper needs a restart on the new helper
+before it can be saved with a verified store. Other programs come back as
 shells. Running processes and scrollback do not survive a reboot.
 
 Each server checks the layout once a second and saves changes atomically in a

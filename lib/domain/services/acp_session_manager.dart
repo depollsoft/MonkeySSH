@@ -9424,15 +9424,10 @@ class _SessionController {
         final recovering = reattachingLiveBridge && liveBridge.recoveryPending;
         var setupBridge = liveBridge;
         if (recovering) {
-          _checkSetupAuthorization(cancelled);
-          final current = await attachment.readStatus();
-          _checkSetupAuthorization(cancelled);
-          if (current.id != bridgeId ||
-              current.providerId != providerId ||
-              current.state != MonkeyMuxAcpProviderState.running) {
-            throw const AcpConnectionClosedException();
-          }
-          setupBridge = current;
+          setupBridge = await _restoredBridgeForSetup(
+            existingSessionId,
+            cancelled,
+          );
         }
         final exact = userInitiatedResume || recovering;
         final requireLoad =
@@ -9553,6 +9548,47 @@ class _SessionController {
     // so the readiness transition's earlier drain could not send input.
     scheduleMicrotask(() => unawaited(_drainPromptQueue()));
     return _key;
+  }
+
+  // A peer's initial load is setup, not a running prompt. Stay in the
+  // initializing state with permission routing enabled until it settles.
+  Future<MonkeyMuxAcpBridgeMetadata> _restoredBridgeForSetup(
+    String sessionId,
+    bool Function()? cancelled,
+  ) async {
+    final waiting = Stopwatch();
+    while (true) {
+      _checkSetupAuthorization(cancelled);
+      if (_disposed || !_holdsAttachment) {
+        throw const AcpConnectionClosedException();
+      }
+      final current = await attachment.readStatus();
+      _checkSetupAuthorization(cancelled);
+      if (_disposed ||
+          !_holdsAttachment ||
+          current.id != _key.bridgeId ||
+          current.providerId != _key.providerId ||
+          current.state != MonkeyMuxAcpProviderState.running) {
+        throw const AcpConnectionClosedException();
+      }
+      if (!current.recoveryPending || !current.hasTurnInFlightFor(sessionId)) {
+        if (!waiting.isRunning || current.sessionId == sessionId) {
+          return current;
+        }
+        break;
+      }
+      if (waiting.elapsed >= const Duration(seconds: 60)) break;
+      waiting.start();
+      await Future<void>.delayed(const Duration(milliseconds: 350));
+    }
+    throw _LaunchException(
+      _key,
+      const AcpSessionError(
+        kind: AcpSessionErrorKind.bridgeUnavailable,
+        message: 'The other device did not finish restoring this conversation. Try again.',
+        retryable: true,
+      ),
+    );
   }
 
   /// Runs session setup, letting [chooseAuthentication] resolve one

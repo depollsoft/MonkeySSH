@@ -161,6 +161,10 @@ func TestWindowRecoveryRestoresNativeChatsWithoutShellCopies(t *testing.T) {
 		t.Fatal(err)
 	}
 	removeSessionPIDFile(old.session)
+	checkpoint, _ := readWindowRecovery(recoveryDirectory(), recoveryFilename(old.session))
+	if checkpoint == nil || checkpoint.Version != 2 {
+		t.Fatal("a v1 helper could interpret chats as shells")
+	}
 	offer := availableRecovery(old.session)
 	if offer == nil || offer.Windows != 2 || offer.NativeChats != 1 || offer.Agents != 0 || offer.Preview[0].Tool != "codex" {
 		t.Fatalf("lost native chat in preview: %+v", offer)

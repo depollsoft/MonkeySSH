@@ -823,10 +823,11 @@ void registerDomainServicesAcpAuthProvidersManagerTests() {
         'initialize',
         'providers/set',
         'already loaded',
-        'load in progress',
+        'peer load failed',
+        'peer load finished',
       ]) {
         test(
-          'a restored adapter applies settings before load unless locked at $lockAt',
+          'a restored adapter checks provider settings and peer load ($lockAt)',
           () async {
             await store.save(1, _agentId, _gateway);
             await store.save(
@@ -835,22 +836,31 @@ void registerDomainServicesAcpAuthProvidersManagerTests() {
               const AcpModelProviderOverride.disabled('second'),
             );
             final agent = _Agent(authStatus: false);
+            final joining = lockAt?.startsWith('peer load') ?? false;
+            var checks = 0;
             final connector = agent.connector(
-              metadataBuilder: (id) => MonkeyMuxAcpBridgeMetadata(
-                id: id,
-                provider: 'Copilot CLI',
-                providerId: _agentId,
-                commandHash: 'hash',
-                state: MonkeyMuxAcpProviderState.running,
-                openSessionIds: const {'existing'},
-                recoveryPending: lockAt != 'already loaded',
-                clientCount: 1,
-                pendingRequestCount: 0,
-                inFlightTurnCount: lockAt == 'load in progress' ? 1 : 0,
-                lastActivity: DateTime(2026),
-                startedAt: DateTime(2026),
-                nextSequence: 4,
-              ),
+              metadataBuilder: (id) {
+                final busy = joining && ++checks <= 2;
+                final loaded =
+                    lockAt == 'already loaded' ||
+                    (lockAt == 'peer load finished' && !busy);
+                return MonkeyMuxAcpBridgeMetadata(
+                  id: id,
+                  provider: 'Copilot CLI',
+                  providerId: _agentId,
+                  commandHash: 'hash',
+                  state: MonkeyMuxAcpProviderState.running,
+                  openSessionIds: const {'existing'},
+                  recoveryPending: !loaded,
+                  sessionId: loaded ? 'existing' : null,
+                  clientCount: 1,
+                  pendingRequestCount: 0,
+                  inFlightTurnCount: busy ? 1 : 0,
+                  lastActivity: DateTime(2026),
+                  startedAt: DateTime(2026),
+                  nextSequence: 4,
+                );
+              },
             );
             final manager = build(connector);
             agent.beforeReply = (method) {
@@ -892,11 +902,18 @@ void registerDomainServicesAcpAuthProvidersManagerTests() {
               ),
             );
             final methods = connector.transports[key.bridgeId]!.methods;
-            if (lockAt == 'load in progress') {
+            if (joining) expect(checks, greaterThanOrEqualTo(3));
+            if (lockAt == 'peer load failed') {
               expect(methods, isNot(contains('session/load')));
               expect(methods, isNot(contains('session/resume')));
+              expect(
+                (result as AcpSessionLaunchFailed).error.retryable,
+                isTrue,
+              );
+              expect(manager.liveSessionKeyValues, isEmpty);
+              return;
             }
-            if (lockAt == 'already loaded' || lockAt == 'load in progress') {
+            if (lockAt == 'already loaded' || lockAt == 'peer load finished') {
               expect(result, isA<AcpSessionLaunchStarted>());
               expect(methods, isNot(contains('providers/set')));
             } else if (lockAt == null) {

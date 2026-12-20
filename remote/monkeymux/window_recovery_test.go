@@ -110,7 +110,7 @@ func TestWindowRecoverySurvivesLossOfRuntimeDirectory(t *testing.T) {
 		t.Helper()
 		waitUntil(t, 5*time.Second, 20*time.Millisecond, func() bool {
 			r, _ := readWindowRecovery(recoveryDirectory(), recoveryFilename(session))
-			return r != nil && r.Windows[0].Name == want
+			return r != nil && r.Version == 1 && r.Windows[0].Name == want
 		}, func() { t.Fatalf("no checkpoint for %q", want) })
 	}
 	checkpoint("old")
