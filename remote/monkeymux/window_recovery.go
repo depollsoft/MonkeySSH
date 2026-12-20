@@ -254,7 +254,44 @@ func (s *muxServer) recoverNativeChat(ctx context.Context, state restoreWindowSt
 	return bridge, nil
 }
 
+// Grok ships a cursor-agent alias that can shadow an installed Cursor.
+// Check both the path and the symlink destination, and keep searching.
+func recoveryCursorExecutable(path string) (string, error) {
+	isGrok := func(candidate string) bool {
+		normalized := strings.ToLower(filepath.ToSlash(candidate))
+		base := trimGrokExecutableSuffix(filepath.Base(normalized))
+		return strings.Contains(normalized, "/.grok/") || base == "agent-host" || strings.HasPrefix(base, "agent-host-")
+	}
+	for _, dir := range filepath.SplitList(path) {
+		if !filepath.IsAbs(dir) {
+			continue
+		}
+		candidate, err := exec.LookPath(filepath.Join(dir, "cursor-agent"))
+		if err != nil || isGrok(candidate) {
+			continue
+		}
+		resolved, err := filepath.EvalSymlinks(candidate)
+		if err == nil && !isGrok(resolved) {
+			return candidate, nil
+		}
+	}
+	return "", exec.ErrNotFound
+}
+
 func (s *muxServer) recoveryExecutable(ctx context.Context, name, cwd string) (string, error) {
+	if name == "cursor-agent" {
+		path, err := recoveryCursorExecutable(os.Getenv("PATH"))
+		if err == nil || runtime.GOOS == "windows" || ctx.Err() != nil {
+			return path, err
+		}
+		// A single command -v would stop at the shadowing alias.
+		profilePath, status, _, probeErr := s.runShellCommandContextWithOptions(ctx,
+			orchestratorPosixLaunchPrefix+`printf '%s' "$PATH"`, runCommandOptions{cwd: cwd, stdoutOnly: true})
+		if probeErr != nil || status != 0 {
+			return "", err
+		}
+		return recoveryCursorExecutable(profilePath)
+	}
 	path, err := orchestratorLookPath(name)
 	if err == nil || runtime.GOOS == "windows" || ctx.Err() != nil {
 		return path, err

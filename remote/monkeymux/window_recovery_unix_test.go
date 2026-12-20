@@ -372,3 +372,45 @@ exec sleep 30
 	bridge.stop()
 	<-bridge.servedDone
 }
+
+func TestWindowRecoveryFindsCursorPastGrokAliases(t *testing.T) {
+	isolateTestRuntime(t)
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("SHELL", "/bin/sh")
+	server := newMuxServer("test")
+	defer server.close()
+	grok := filepath.Join(dir, ".grok", "bin")
+	shim := filepath.Join(dir, "shim")
+	real := filepath.Join(dir, "cursor")
+	for _, d := range []string{grok, shim, real} {
+		if err := os.MkdirAll(d, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	host := filepath.Join(dir, "agent-host-2.0")
+	cursor := filepath.Join(real, "cursor-agent")
+	for _, path := range []string{host, cursor, filepath.Join(grok, "cursor-agent")} {
+		if err := os.WriteFile(path, []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(host, filepath.Join(shim, "cursor-agent")); err != nil {
+		t.Fatal(err)
+	}
+	shadowed := grok + ":" + shim + ":/usr/bin:/bin"
+	t.Setenv("PATH", shadowed+":"+real)
+	if got, err := server.recoveryExecutable(t.Context(), "cursor-agent", dir); err != nil || got != cursor {
+		t.Fatalf("inherited PATH selected %q, %v", got, err)
+	}
+	t.Setenv("PATH", shadowed)
+	if got, err := server.recoveryExecutable(t.Context(), "cursor-agent", dir); err == nil || got != "" {
+		t.Fatal("accepted Grok as Cursor")
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".profile"), []byte("export PATH=\"$PATH:$HOME/cursor\"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := server.recoveryExecutable(t.Context(), "cursor-agent", dir); err != nil || got != cursor {
+		t.Fatalf("profile PATH selected %q, %v", got, err)
+	}
+}
