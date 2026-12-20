@@ -76,7 +76,10 @@ class _Agent {
     if (providers) 'providers': <String, Object?>{},
   };
 
-  FakeAcpBridgeConnector connector() => FakeAcpBridgeConnector(
+  FakeAcpBridgeConnector connector({
+    MonkeyMuxAcpBridgeMetadata Function(String)? metadataBuilder,
+  }) => FakeAcpBridgeConnector(
+    metadataBuilder: metadataBuilder,
     transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
       agentCapabilities: capabilities,
       autoReplyPrompt: true,
@@ -815,7 +818,12 @@ void registerDomainServicesAcpAuthProvidersManagerTests() {
         expect(manager.state.byKeyValue(key.value)!.warning, isNull);
       });
 
-      for (final lockAt in [null, 'initialize', 'providers/set']) {
+      for (final lockAt in [
+        null,
+        'initialize',
+        'providers/set',
+        'already loaded',
+      ]) {
         test(
           'a restored adapter applies settings before load unless locked at $lockAt',
           () async {
@@ -826,7 +834,23 @@ void registerDomainServicesAcpAuthProvidersManagerTests() {
               const AcpModelProviderOverride.disabled('second'),
             );
             final agent = _Agent(authStatus: false);
-            final connector = agent.connector();
+            final connector = agent.connector(
+              metadataBuilder: (id) => MonkeyMuxAcpBridgeMetadata(
+                id: id,
+                provider: 'Copilot CLI',
+                providerId: _agentId,
+                commandHash: 'hash',
+                state: MonkeyMuxAcpProviderState.running,
+                openSessionIds: const {'existing'},
+                recoveryPending: lockAt != 'already loaded',
+                clientCount: 1,
+                pendingRequestCount: 0,
+                inFlightTurnCount: 0,
+                lastActivity: DateTime(2026),
+                startedAt: DateTime(2026),
+                nextSequence: 4,
+              ),
+            );
             final manager = build(connector);
             agent.beforeReply = (method) {
               if (method == lockAt) manager.setAppLocked(locked: true);
@@ -851,7 +875,12 @@ void registerDomainServicesAcpAuthProvidersManagerTests() {
                 state: MonkeyMuxAcpProviderState.running,
                 openSessionIds: {key.acpSessionId},
                 recoveryPending: true,
-                clientCount: 0,
+                clientCount: 1,
+                writer: MonkeyMuxAcpLeaseHolder(
+                  label: 'old',
+                  lastActiveAt: DateTime(2026),
+                  stale: true,
+                ),
                 pendingRequestCount: 0,
                 inFlightTurnCount: 0,
                 lastActivity: DateTime(2026),
@@ -860,7 +889,10 @@ void registerDomainServicesAcpAuthProvidersManagerTests() {
               ),
             );
             final methods = connector.transports[key.bridgeId]!.methods;
-            if (lockAt == null) {
+            if (lockAt == 'already loaded') {
+              expect(result, isA<AcpSessionLaunchStarted>());
+              expect(methods, isNot(contains('providers/set')));
+            } else if (lockAt == null) {
               expect(result, isA<AcpSessionLaunchStarted>());
               expect(
                 methods,

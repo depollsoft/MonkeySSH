@@ -1592,8 +1592,7 @@ class AcpSessionManager {
           liveBridge.providerId == providerId &&
           liveBridge.sessionId == null &&
           liveBridge.reportsSession(acpSessionId) &&
-          liveBridge.clientCount == 0 &&
-          liveBridge.writer == null;
+          liveBridge.recoveryPending;
       return _Continue(
         _attachAndOpen(
           hostId: hostId,
@@ -2916,17 +2915,40 @@ class AcpSessionManager {
     int hostId,
     String agentId, {
     bool Function()? cancelled,
+    String? recoveryBridgeId,
+    String? recoverySessionId,
   }) {
     final store = _modelProviders;
     if (store == null) return null;
-    return (client) => applySavedAcpModelProviders(
-      store: store,
-      client: client,
-      hostId: hostId,
-      agentId: agentId,
-      diagnostics: _diagnostics,
-      cancelled: cancelled,
-    );
+    return (client) async {
+      if (recoveryBridgeId != null) {
+        // A previous writer can finish loading or disconnect during the
+        // handshake. Check the actual claim after this client initializes.
+        if (cancelled?.call() == true ||
+            !(client.initialization?.agentCapabilities.providers ?? false)) {
+          return 0;
+        }
+        final current = await _connector.bridgeStatus(hostId, recoveryBridgeId);
+        if (!current.recoveryPending ||
+            current.id != recoveryBridgeId ||
+            current.providerId != agentId ||
+            current.sessionId != null ||
+            current.state != MonkeyMuxAcpProviderState.running ||
+            current.clientCount != 1 ||
+            recoverySessionId == null ||
+            !current.reportsSession(recoverySessionId)) {
+          return 0;
+        }
+      }
+      return applySavedAcpModelProviders(
+        store: store,
+        client: client,
+        hostId: hostId,
+        agentId: agentId,
+        diagnostics: _diagnostics,
+        cancelled: cancelled,
+      );
+    };
   }
 
   /// Detaches locally from [key] while leaving the remote bridge running.
@@ -4696,6 +4718,8 @@ class AcpSessionManager {
                   hostId,
                   launch.providerId,
                   cancelled: cancelled,
+                  recoveryBridgeId: freshHelperAdapter ? bridgeId : null,
+                  recoverySessionId: existingSessionId,
                 )
               : null,
         );
@@ -15984,6 +16008,12 @@ class _SessionController {
       final queued = _promptQueue.removeFirst();
       if (queued.localMessageId == _state.steeringMessageId) continue;
       if (!queued.completer.isCompleted) {
+        // After a reboot the old bridge cannot confirm which prompts it
+        // dispatched. Offer the composer its normal lost-turn recovery.
+        if (queued.inBridgeQueue && attachment.bridgeKey != _key.bridge) {
+          queued.completer.completeError(const AcpConnectionClosedException());
+          continue;
+        }
         queued.completer.completeError(
           // The bridge still sends what waits in its queue, unless the
           // agent is being stopped and the bridge with it.

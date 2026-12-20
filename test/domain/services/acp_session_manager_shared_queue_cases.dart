@@ -1014,6 +1014,45 @@ void registerDomainServicesAcpSessionManagerSharedQueueTests() {
       waiting.second.ignore();
     });
 
+    test(
+      'a restored chat reports lost queue delivery without resending',
+      () async {
+        final key = await start();
+        final waiting = await queueBehindTurn(key);
+        waiting.first.ignore();
+        final lost = expectLater(
+          waiting.second,
+          throwsA(isA<AcpConnectionClosedException>()),
+        );
+        await manager.detachSession(
+          key,
+          reason: AcpDetachReason.connectionLost,
+        );
+        final next = AcpSessionKey(
+          host: key.host,
+          provider: key.provider,
+          bridgeId: 'restored',
+          acpSessionId: key.acpSessionId,
+        );
+        connector.availableBridges
+          ..clear()
+          ..add(next.bridgeId);
+        manager.adoptRestoredBridge(next, previousBridgeIds: [key.bridgeId]);
+        final opened = await manager.reconnectSession(
+          hostId: next.hostId,
+          providerId: next.providerId,
+          bridgeId: next.bridgeId,
+          acpSessionId: next.acpSessionId,
+          cwd: '/repo',
+          restoredWindow: true,
+        );
+        expect(opened, isA<AcpSessionLaunchStarted>());
+        await lost;
+        expect(promptTexts, ['one']);
+        expect(ops(next), isEmpty);
+      },
+    );
+
     test('closing the app leaves a prompt in the bridge queued, and hands '
         'back one that never got there', () async {
       final key = await start();
