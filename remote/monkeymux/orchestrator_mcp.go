@@ -751,10 +751,6 @@ func (ctx *agentLaunchContext) codexOrchestratorMcpArgs() ([]string, bool) {
 	return []string{"-c", codexOrchestratorMcpConfig(mcpCmd, mcpArgs)}, true
 }
 
-func (ctx *agentLaunchContext) cursorOrchestratorMcpPayload() (plugin string, payload []byte, hasMcp bool, err error) {
-	return ctx.cursorLaunchPluginPayload("")
-}
-
 func (ctx *agentLaunchContext) cursorLaunchPluginPayload(ruleContent string) (plugin string, payload []byte, hasMcp bool, err error) {
 	mcpCmd, mcpArgs, ok := ctx.orchestratorMcpCommand()
 	if ok {
@@ -784,17 +780,6 @@ func (ctx *agentLaunchContext) cursorLaunchPluginPayload(ruleContent string) (pl
 	}
 	digest := h.Sum(nil)
 	return fmt.Sprintf("monkeymux-cursor-plugin-%x", digest[:8]), payload, hasMcp, nil
-}
-
-// prepareWindowsOrchestratorMcpLaunch injects portable launch options on
-// Windows (where Unix identity hook scripts are not used).
-func prepareWindowsOrchestratorMcpLaunch(
-	tool string,
-	args []string,
-	env []string,
-	executable string,
-) ([]string, []string, bool) {
-	return prepareWindowsAgentLaunch(tool, args, env, executable, "")
 }
 
 // prepareWindowsAgentLaunch injects portable orchestrator MCP and MonkeyMux

@@ -263,7 +263,7 @@ func TestQuietTitleRefreshTitlesNativeClaudeCodexAndCopilotWindows(t *testing.T)
 
 	// A terminal window of the same agent is left to its own title sources.
 	terminal := &muxWindow{id: "@4", name: "claude", foregroundCommand: "claude", agentTool: "claude", agentToolConfirmed: true}
-	if got := terminal.readAgentSessionTitle("claude", "", "", "", time.Now()); got != "" {
+	if got, _ := terminal.readAgentSessionTitleAndNativeSessionID("claude", "", "", "", "", time.Now()); got != "" {
 		t.Fatalf("terminal window title = %q, want empty", got)
 	}
 }

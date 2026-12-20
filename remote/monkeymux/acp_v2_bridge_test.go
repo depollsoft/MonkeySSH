@@ -628,7 +628,7 @@ func TestHostApprovePermissionExcludesInteractionRequests(t *testing.T) {
 		})
 	}
 
-	// Verify acpPermissionToolCallID decodes strictly by subject.type (matching Flutter).
+	// Verify parseAcpPermissionIdentifiers decodes strictly by subject.type (matching Flutter).
 	idCases := []struct {
 		name            string
 		params          string
@@ -668,8 +668,8 @@ func TestHostApprovePermissionExcludesInteractionRequests(t *testing.T) {
 	}
 	for _, tc := range idCases {
 		t.Run("decode/"+tc.name, func(t *testing.T) {
-			if got := acpPermissionToolCallID(json.RawMessage(tc.params)); got != tc.wantID {
-				t.Fatalf("acpPermissionToolCallID = %q, want %q", got, tc.wantID)
+			if got := parseAcpPermissionIdentifiers(json.RawMessage(tc.params)).canonicalID; got != tc.wantID {
+				t.Fatalf("parseAcpPermissionIdentifiers.canonicalID = %q, want %q", got, tc.wantID)
 			}
 			if got := acpIsInteractionPermission(json.RawMessage(tc.params)); got != tc.wantInteraction {
 				t.Fatalf("acpIsInteractionPermission = %v, want %v", got, tc.wantInteraction)

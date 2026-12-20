@@ -2123,17 +2123,6 @@ func marshalAcpChildMonkeySSHMeta(m acpChildMonkeySSHMeta) json.RawMessage {
 	return raw
 }
 
-// acpChildRetainedMeta retains only bounded MonkeySSH child metadata
-// (per-child Ask override, agent identity, and model) so reattaching clients
-// and history loads preserve them.
-func acpChildRetainedMeta(raw json.RawMessage) json.RawMessage {
-	m, ok := parseAcpChildMonkeySSHMeta(raw)
-	if !ok {
-		return nil
-	}
-	return marshalAcpChildMonkeySSHMeta(m)
-}
-
 func clearAcpChildRetainedMetaModel(raw json.RawMessage) json.RawMessage {
 	m, ok := parseAcpChildMonkeySSHMeta(raw)
 	if !ok {

@@ -1804,21 +1804,6 @@ func windowShowsAgentExitFallback(lines []string) bool {
 	return false
 }
 
-// deliverInitialPrompt waits briefly for a newly created window to emit its
-// first output and settle before injecting an initial prompt, so shells and
-// TUIs do not drop early bytes during startup. For explicit `agent` launches,
-// it verifies the intended agent (not MonkeyMux's recovery shell) owns the
-// window before submitting input.
-func (c *orchestratorClient) deliverInitialPrompt(
-	ctx context.Context,
-	session string,
-	windowID string,
-	expectedAgentTool string,
-	text string,
-) error {
-	return c.deliverInitialPromptWithTimeout(ctx, session, windowID, expectedAgentTool, text, orchestratorBootWaitMax)
-}
-
 func (c *orchestratorClient) deliverInitialPromptWithTimeout(
 	ctx context.Context,
 	session string,

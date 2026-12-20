@@ -53,10 +53,6 @@ export default {
 };
 `
 
-func resolveOpenCodeExecutable() (string, string, error) {
-	return resolveAgentExecutableFromOrder(agentRegistry["opencode"].launch.executableSearchOrder, "opencode")
-}
-
 func openCodePrepareLaunch(ctx *agentLaunchContext) ([]string, []string, error) {
 	directory, err := ctx.runtimeDir()
 	if err != nil {

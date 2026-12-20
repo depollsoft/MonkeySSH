@@ -938,14 +938,6 @@ func piSessionWasSuperseded(
 	return false
 }
 
-func piProcessesByPane(
-	processes map[int]processInfo,
-	panePids map[int]struct{},
-	knownPiPanePids map[int]struct{},
-) map[int]processInfo {
-	return piProcessesByPaneForRestore(processes, panePids, knownPiPanePids, nil, nil)
-}
-
 func piProcessesByPaneForRestore(
 	processes map[int]processInfo,
 	panePids map[int]struct{},

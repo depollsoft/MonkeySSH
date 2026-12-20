@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"testing"
@@ -364,8 +365,8 @@ func TestPushInFlightFollowUpClearsUseDistinctCollapseKeysPerAlias(t *testing.T)
 	h.addPushStatusWindow("@3", "")
 
 	closeTime := h.clock.now
-	h.notifier.sendClearSync(aliasA.id, aliasA.record.HostRef, h.server.session, "@2", "", closeTime)
-	h.notifier.sendClearSync(aliasB.id, aliasB.record.HostRef, h.server.session, "@2", "", closeTime)
+	h.notifier.sendClearSyncContext(context.Background(), aliasA.id, aliasA.record.HostRef, h.server.session, "@2", "", closeTime)
+	h.notifier.sendClearSyncContext(context.Background(), aliasB.id, aliasB.record.HostRef, h.server.session, "@2", "", closeTime)
 
 	received := h.endpoint.received()
 	if len(received) != 2 {

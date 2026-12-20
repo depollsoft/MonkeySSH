@@ -720,20 +720,6 @@ func (b *acpBridge) hostAwaitIdle(ctx context.Context, idle <-chan acpStateUpdat
 	}
 }
 
-// notifyClients sends every attached client a frame outside the replay
-// sequence.
-func (b *acpBridge) notifyClients(data json.RawMessage) {
-	b.mu.Lock()
-	clients := make([]*acpBridgeClient, 0, len(b.clients))
-	for _, client := range b.clients {
-		clients = append(clients, client)
-	}
-	b.mu.Unlock()
-	for _, client := range clients {
-		b.enqueueDirectOutput(client, data)
-	}
-}
-
 const acpInteractionToolCallPrefix = "interaction_"
 
 func acpJSONString(raw json.RawMessage) string {
@@ -850,15 +836,6 @@ func parseAcpPermissionIdentifiers(requestParams json.RawMessage) acpPermissionI
 	}
 }
 
-// acpPermissionToolCallID extracts the toolCallId from a
-// session/request_permission params object strictly aligned with Flutter:
-// v1 (params.toolCall.toolCallId) and ACP v2 decoded by subject.type
-// ("tool_call" -> params.subject.toolCall.toolCallId,
-// "command" -> params.subject.toolCallId).
-func acpPermissionToolCallID(requestParams json.RawMessage) string {
-	return parseAcpPermissionIdentifiers(requestParams).canonicalID
-}
-
 // acpIsInteractionPermission reports whether a permission request is an
 // interaction_* user-input question or carries conflicting toolCallId fields,
 // which must never be auto-approved.
@@ -936,11 +913,6 @@ func (b *acpBridge) hostPublishRaw(data json.RawMessage) bool {
 	running := b.state == "running"
 	b.mu.Unlock()
 	return running && b.publish("output", data, "", nil)
-}
-
-// hostPublishUpdate publishes a live session/update for sessionID.
-func (b *acpBridge) hostPublishUpdate(sessionID string, update map[string]any) bool {
-	return b.hostPublishUpdateContext(context.Background(), sessionID, update)
 }
 
 // hostPublishUpdateContext publishes a live session/update for sessionID,

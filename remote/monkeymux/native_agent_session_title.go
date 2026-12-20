@@ -49,16 +49,6 @@ type nativeAgentTitleState struct {
 	reader       agentSessionTitleReader
 }
 
-// readAgentSessionTitle returns the label of a window's agent session.
-// Native ACP windows consult their bridge first, then fall back to the agent's
-// registered session title reader.
-// Terminal windows consult the store only for agents that opt in via
-// titles.titleInTerminalWindows (Pi and Antigravity).
-func (w *muxWindow) readAgentSessionTitle(tool, sessionID, sessionPath, bridgeID string, now time.Time) string {
-	title, _ := w.readAgentSessionTitleAndNativeSessionID(tool, sessionID, sessionPath, bridgeID, "", now)
-	return title
-}
-
 // readAgentSessionTitleAndNativeSessionID returns the window's agent session
 // label and, for native ACP windows, the bridge's current ACP session ID.
 // When knownNativeSessionID is non-empty and differs from the cached bridge

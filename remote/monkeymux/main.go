@@ -6449,15 +6449,6 @@ func (q *windowInjectInputQueue) close(err error) {
 	}
 }
 
-func (s *muxServer) enqueueWindowInjectedInput(
-	windowID string,
-	data []byte,
-	bracketedPaste bool,
-	onDone func(error),
-) error {
-	return s.enqueueWindowInjectedInputWithSubmit(windowID, data, bracketedPaste, false, 0, false, onDone)
-}
-
 func (s *muxServer) enqueueWindowInjectedInputWithSubmit(
 	windowID string,
 	data []byte,
@@ -10843,20 +10834,6 @@ func (c *controlClient) runShellCommandAsync(s *muxServer, request controlMessag
 	}()
 }
 
-func (c *controlClient) runShellCommand(
-	s *muxServer,
-	commandKey string,
-	command string,
-) (string, int, error) {
-	output, exitCode, _, err := c.runShellCommandWithOptions(
-		s,
-		commandKey,
-		command,
-		runCommandOptions{timeout: runCommandTimeout},
-	)
-	return output, exitCode, err
-}
-
 func (c *controlClient) runShellCommandWithOptions(
 	s *muxServer,
 	commandKey string,
@@ -11103,18 +11080,6 @@ func (s *muxServer) snapshotLocked(window *muxWindow) windowSnapshot {
 		ProgramStatus:              window.programStatusSummaryLocked().snapshot(),
 		ProgramStatusReporter:      window.programStatusReporter != nil,
 	}
-}
-
-func (s *muxServer) runShellCommandContext(
-	ctx context.Context,
-	command string,
-) (string, int, error) {
-	output, exitCode, _, err := s.runShellCommandContextWithOptions(
-		ctx,
-		command,
-		runCommandOptions{},
-	)
-	return output, exitCode, err
 }
 
 func (s *muxServer) runShellCommandContextWithOptions(
@@ -20911,15 +20876,6 @@ func requestServerShutdownWithRecovery(session string, keepRecovery bool) error 
 	}
 	defer conn.Close()
 	return sendServerShutdownWithTimeout(conn, session, socketTimeout, keepRecovery)
-}
-
-func requestServerShutdownOnConnectionWithTimeout(conn net.Conn, session string, timeout time.Duration) error {
-	defer conn.Close()
-	return sendServerShutdownWithTimeout(conn, session, timeout, false)
-}
-
-func sendServerShutdown(conn net.Conn, session string) error {
-	return sendServerShutdownWithTimeout(conn, session, socketTimeout, false)
 }
 
 func sendServerShutdownWithTimeout(conn net.Conn, session string, timeout time.Duration, keepRecovery bool) error {

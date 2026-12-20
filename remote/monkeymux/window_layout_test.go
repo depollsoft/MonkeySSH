@@ -243,7 +243,7 @@ func TestWindowLayoutMoveSemanticsAndValidation(t *testing.T) {
 		Type:           "move_window",
 		WindowID:       "@2",
 		Pinned:         boolPtr(true),
-		BeforeWindowID: windowAnchorID("@1"),
+		BeforeWindowID: nullableWindowID{set: true, value: "@1"},
 	})
 	b := peer.readNext()
 	reply := peer.readNext()
@@ -274,7 +274,7 @@ func TestWindowLayoutMoveSemanticsAndValidation(t *testing.T) {
 		Type:           "move_window",
 		WindowID:       "@3",
 		Pinned:         boolPtr(false),
-		BeforeWindowID: windowAnchorEnd(),
+		BeforeWindowID: nullableWindowID{set: true, isNull: true},
 	})
 	_ = peer.readNext()
 	reply = peer.readNext()
@@ -290,7 +290,7 @@ func TestWindowLayoutMoveSemanticsAndValidation(t *testing.T) {
 		Type:           "move_window",
 		WindowID:       "@3",
 		Pinned:         boolPtr(false),
-		BeforeWindowID: windowAnchorEnd(),
+		BeforeWindowID: nullableWindowID{set: true, isNull: true},
 	})
 	reply = peer.readNext()
 	if reply.Type != "window_moved" || reply.ID != "m4" || reply.OrderRevision != 4 {
@@ -304,7 +304,7 @@ func TestWindowLayoutMoveSemanticsAndValidation(t *testing.T) {
 		Type:           "move_window",
 		WindowID:       "@1",
 		Pinned:         boolPtr(true),
-		BeforeWindowID: windowAnchorID("@1"),
+		BeforeWindowID: nullableWindowID{set: true, value: "@1"},
 	})
 	reply = peer.readNext()
 	if reply.Type != "window_moved" || reply.ID != "m5" || reply.OrderRevision != 4 {
@@ -540,7 +540,7 @@ func TestWindowLayoutConcurrentMutationsRaceSafe(t *testing.T) {
 				Type:           "move_window",
 				WindowID:       "@4",
 				Pinned:         boolPtr(false),
-				BeforeWindowID: windowAnchorID("@3"),
+				BeforeWindowID: nullableWindowID{set: true, value: "@3"},
 			})
 		}
 	}()

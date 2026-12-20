@@ -81,14 +81,6 @@ type nullableWindowID struct {
 	value  string
 }
 
-func windowAnchorID(id string) nullableWindowID {
-	return nullableWindowID{set: true, value: id}
-}
-
-func windowAnchorEnd() nullableWindowID {
-	return nullableWindowID{set: true, isNull: true}
-}
-
 func (n nullableWindowID) IsZero() bool {
 	return !n.set
 }

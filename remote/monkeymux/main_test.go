@@ -12598,7 +12598,7 @@ func TestRunShellCommandUsesServerEnvironment(t *testing.T) {
 	t.Setenv("MONKEYMUX_TEST_ENV", "ok")
 	server := newMuxServer("test")
 
-	output, exitCode, err := server.runShellCommandContext(context.Background(), "printf %s \"$MONKEYMUX_TEST_ENV\"")
+	output, exitCode, _, err := server.runShellCommandContextWithOptions(context.Background(), "printf %s \"$MONKEYMUX_TEST_ENV\"", runCommandOptions{})
 	if err != nil {
 		t.Fatalf("runShellCommand returned error: %v", err)
 	}
@@ -12659,7 +12659,7 @@ func TestRunShellCommandReportsExitCode(t *testing.T) {
 	t.Setenv("SHELL", "/bin/sh")
 	server := newMuxServer("test")
 
-	_, exitCode, err := server.runShellCommandContext(context.Background(), "exit 7")
+	_, exitCode, _, err := server.runShellCommandContextWithOptions(context.Background(), "exit 7", runCommandOptions{})
 	if err != nil {
 		t.Fatalf("runShellCommand returned error: %v", err)
 	}
@@ -12672,7 +12672,7 @@ func TestRunShellCommandBoundsOutput(t *testing.T) {
 	t.Setenv("SHELL", "/bin/sh")
 	server := newMuxServer("test")
 
-	output, _, err := server.runShellCommandContext(context.Background(), "yes x")
+	output, _, _, err := server.runShellCommandContextWithOptions(context.Background(), "yes x", runCommandOptions{})
 	if !errors.Is(err, errRunCommandOutputLimit) {
 		t.Fatalf("runShellCommand error = %v, want output limit", err)
 	}
@@ -13211,7 +13211,7 @@ func TestControlClientCloseCancelsRunCommand(t *testing.T) {
 
 	startedAt := time.Now()
 	go func() {
-		_, _, err := client.runShellCommand(server, "slow-command", "sleep 30")
+		_, _, _, err := client.runShellCommandWithOptions(server, "slow-command", "sleep 30", runCommandOptions{timeout: runCommandTimeout})
 		done <- err
 	}()
 	waitForTrackedCommand(t, client)
@@ -13798,8 +13798,8 @@ func TestRunShellCommandCancellationBoundsInheritedPipes(t *testing.T) {
 	defer cancel()
 	finished := make(chan error, 1)
 	go func() {
-		_, _, err := newMuxServer("test").runShellCommandContext(ctx,
-			shellQuote(executable)+" -test.run=^TestRunShellCommandCancellationBoundsInheritedPipes$")
+		_, _, _, err := newMuxServer("test").runShellCommandContextWithOptions(ctx,
+			shellQuote(executable)+" -test.run=^TestRunShellCommandCancellationBoundsInheritedPipes$", runCommandOptions{})
 		finished <- err
 	}()
 	deadline := time.Now().Add(3 * time.Second)
@@ -13871,7 +13871,8 @@ func TestRequestServerShutdownWaitsForMatchingAcknowledgement(t *testing.T) {
 			done := make(chan struct{})
 			started := time.Now()
 			go func() {
-				requestServerShutdownOnConnectionWithTimeout(conn, session, shutdownTimeout)
+				defer conn.Close()
+				_ = sendServerShutdownWithTimeout(conn, session, shutdownTimeout, false)
 				close(done)
 			}()
 			_ = peer.SetDeadline(time.Now().Add(shutdownTimeout + 2*time.Second))

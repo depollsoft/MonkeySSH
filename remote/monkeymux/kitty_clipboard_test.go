@@ -545,7 +545,7 @@ func TestKittyPasteEventsModeIsTrackedAndReplayed(t *testing.T) {
 	t.Parallel()
 	window := &muxWindow{id: "@1", privateModes: map[string]bool{}}
 	window.observeTerminalModesLocked([]byte("\x1b[?5522h"))
-	if !window.privateModes[kittyPasteEventsMode] {
+	if !window.privateModes["5522"] {
 		t.Fatalf("private modes = %v, want 5522 set", window.privateModes)
 	}
 	if replay := string(terminalModePostReplaySequence(window)); !strings.Contains(replay, "\x1b[?5522h") {
@@ -554,17 +554,17 @@ func TestKittyPasteEventsModeIsTrackedAndReplayed(t *testing.T) {
 	if !strings.Contains(activeWindowReplayPrefix, "\x1b[?5522l") {
 		t.Fatal("replay prefix does not turn paste events off for windows without them")
 	}
-	if _, kept := privateModesForRestore(window.privateModes)[kittyPasteEventsMode]; kept {
+	if _, kept := privateModesForRestore(window.privateModes)["5522"]; kept {
 		t.Fatal("5522 survives an upgrade restore, but the new process has not asked for it")
 	}
 
 	// DECSTR leaves it, as in kitty and Ghostty; RIS clears it.
 	window.observeTerminalModesLocked([]byte("\x1b[!p"))
-	if !window.privateModes[kittyPasteEventsMode] {
+	if !window.privateModes["5522"] {
 		t.Fatal("DECSTR cleared 5522")
 	}
 	window.observeTerminalModesLocked([]byte("\x1bc"))
-	if window.privateModes[kittyPasteEventsMode] {
+	if window.privateModes["5522"] {
 		t.Fatal("RIS kept 5522")
 	}
 }

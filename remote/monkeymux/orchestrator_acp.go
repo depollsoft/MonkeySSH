@@ -536,10 +536,6 @@ func truncateOrchestratorTranscriptItem(item *acpOrchestratorTranscriptItem, lim
 	}
 }
 
-func (b *acpBridge) orchestratorTranscriptSnapshot(maxEntries, maxChars int) acpOrchestratorTranscriptResponse {
-	return b.orchestratorTranscriptSnapshotWithOptions(acpOrchestratorTranscriptRequest{}, maxEntries, maxChars)
-}
-
 func (b *acpBridge) orchestratorTranscriptSnapshotWithOptions(
 	req acpOrchestratorTranscriptRequest,
 	maxEntries int,

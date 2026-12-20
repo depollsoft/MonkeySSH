@@ -291,12 +291,6 @@ func handoffShowAs(data json.RawMessage, own string, shown string) json.RawMessa
 	return rewritten
 }
 
-// showPrompt puts what the calling agent wrote to a task's agent at the
-// start of that agent's turn, as the message it answers.
-func (s *handoffBridgeState) showPrompt(b *acpBridge, task *handoffTask, text string) {
-	s.showPromptContext(context.Background(), b, task, text)
-}
-
 func (s *handoffBridgeState) showPromptContext(ctx context.Context, b *acpBridge, task *handoffTask, text string) {
 	b.hostPublishUpdateContext(ctx, task.shown, map[string]any{
 		"sessionUpdate": "user_message_chunk",

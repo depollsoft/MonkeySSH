@@ -47,7 +47,6 @@ import (
 
 const (
 	kittyClipboardOscCode = "5522"
-	kittyPasteEventsMode  = "5522"
 
 	// kittyClipboardWindowTagPrefix starts the id MonkeyMux gives a forwarded
 	// request: the prefix, the window id in hex, then "." and the request's

@@ -1558,9 +1558,9 @@ func TestOrchestratorDeliverInitialPromptAbortsOnAgentFallbackShell(t *testing.T
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	marker := filepath.Join(t.TempDir(), "should-not-exist")
-	err = client.deliverInitialPrompt(ctx, "", win.id, "claude", fmt.Sprintf("touch %q", marker))
+	err = client.deliverInitialPromptWithTimeout(ctx, "", win.id, "claude", fmt.Sprintf("touch %q", marker), orchestratorBootWaitMax)
 	if err == nil {
-		t.Fatal("expected deliverInitialPrompt to abort instead of executing in fallback shell")
+		t.Fatal("expected deliverInitialPromptWithTimeout to abort instead of executing in fallback shell")
 	}
 	time.Sleep(250 * time.Millisecond)
 	if _, statErr := os.Stat(marker); statErr == nil {

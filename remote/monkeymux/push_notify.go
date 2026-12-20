@@ -1672,20 +1672,6 @@ func (s *muxServer) deliverPushWindowClosed(closed pushClosedWindow) {
 	}
 }
 
-// sendClearSync delivers a silent clear push inline on the caller's goroutine
-// (used when an in-flight push lands after its window already closed, so the
-// caller's inflight wait group and post slot cover the follow-up clear).
-func (n *pushNotifier) sendClearSync(
-	deviceID string,
-	hostRef string,
-	session string,
-	windowID string,
-	bridgeID string,
-	closedAt time.Time,
-) {
-	n.sendClearSyncContext(context.Background(), deviceID, hostRef, session, windowID, bridgeID, closedAt)
-}
-
 func (n *pushNotifier) sendClearSyncContext(
 	ctx context.Context,
 	deviceID string,
@@ -2436,10 +2422,6 @@ func (n *pushNotifier) waitRetry(ctx context.Context, d time.Duration) bool {
 	case <-ctx.Done():
 		return false
 	}
-}
-
-func (n *pushNotifier) postOnce(body []byte) (int, time.Duration, error) {
-	return n.postOnceContext(context.Background(), body)
 }
 
 func (n *pushNotifier) postOnceContext(ctx context.Context, body []byte) (int, time.Duration, error) {

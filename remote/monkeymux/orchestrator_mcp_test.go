@@ -397,9 +397,9 @@ func TestOrchestratorAgentLaunchMcpInjection(t *testing.T) {
 	// Windows helper injects MCP configs cleanly across all 5 wrapped tools
 	// without injecting unrelated Claude --settings overrides.
 	for _, tool := range []string{"claude", "copilot", "codex", "opencode", "cursor-agent"} {
-		winArgs, winEnv, changed := prepareWindowsOrchestratorMcpLaunch(tool, []string{"prompt"}, env, exe)
+		winArgs, winEnv, changed := prepareWindowsAgentLaunch(tool, []string{"prompt"}, env, exe, "")
 		if !changed {
-			t.Fatalf("prepareWindowsOrchestratorMcpLaunch(%q) did not inject", tool)
+			t.Fatalf("prepareWindowsAgentLaunch(%q) did not inject", tool)
 		}
 		if tool == "claude" && (len(winArgs) != 4 || winArgs[0] != "--mcp-config" || winArgs[2] != "--" || winArgs[3] != "prompt") {
 			t.Fatalf("windows claude args = %q", winArgs)
@@ -411,7 +411,7 @@ func TestOrchestratorAgentLaunchMcpInjection(t *testing.T) {
 		}
 	}
 	// Windows Claude with leading flag omits unnecessary "--".
-	winClaudeFlagArgs, _, changed := prepareWindowsOrchestratorMcpLaunch("claude", []string{"--resume", "abc"}, env, exe)
+	winClaudeFlagArgs, _, changed := prepareWindowsAgentLaunch("claude", []string{"--resume", "abc"}, env, exe, "")
 	if !changed || len(winClaudeFlagArgs) != 4 || winClaudeFlagArgs[0] != "--mcp-config" || winClaudeFlagArgs[2] != "--resume" {
 		t.Fatalf("windows claude flag args = %q", winClaudeFlagArgs)
 	}
@@ -660,7 +660,7 @@ func TestOrchestratorAcpTranscriptExtraction(t *testing.T) {
 			data:      json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"All 42 tests passed."}}}}`),
 		},
 	}
-	snap := b.orchestratorTranscriptSnapshot(10, 4096)
+	snap := b.orchestratorTranscriptSnapshotWithOptions(acpOrchestratorTranscriptRequest{}, 10, 4096)
 	if len(snap.Items) != 3 {
 		t.Fatalf("expected 3 transcript items, got %+v", snap.Items)
 	}
@@ -695,7 +695,7 @@ func TestOrchestratorAcpTranscriptExtraction(t *testing.T) {
 			data:      json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-v2","update":{"sessionUpdate":"agent_message","messageId":"m2","content":[{"type":"text","text":"Second message"}]}}}`),
 		},
 	}
-	v2Snap := bV2.orchestratorTranscriptSnapshot(10, 4096)
+	v2Snap := bV2.orchestratorTranscriptSnapshotWithOptions(acpOrchestratorTranscriptRequest{}, 10, 4096)
 	if len(v2Snap.Items) != 2 {
 		t.Fatalf("expected 2 distinct v2 messages, got %+v", v2Snap.Items)
 	}
@@ -791,7 +791,7 @@ func TestOrchestratorAcpTranscriptTitleTruncationBudget(t *testing.T) {
 	b.nextSequence = 1
 	b.transcript.serial = 1
 
-	snap := b.orchestratorTranscriptSnapshot(10, 256)
+	snap := b.orchestratorTranscriptSnapshotWithOptions(acpOrchestratorTranscriptRequest{}, 10, 256)
 	if !snap.Truncated {
 		t.Fatal("expected oversized tool-call title snapshot to report Truncated=true")
 	}
@@ -857,7 +857,7 @@ func TestOrchestratorAcpPendingOptionsSubagentsAndIncrementalCursor(t *testing.T
 	b.nextSequence = 1
 	b.transcript.serial = 1
 
-	snap := b.orchestratorTranscriptSnapshot(10, 4096)
+	snap := b.orchestratorTranscriptSnapshotWithOptions(acpOrchestratorTranscriptRequest{}, 10, 4096)
 	if len(snap.PendingRequests) != 2 {
 		t.Fatalf("expected 2 pending requests, got %+v", snap.PendingRequests)
 	}
