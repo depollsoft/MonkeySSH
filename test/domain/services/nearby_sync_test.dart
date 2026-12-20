@@ -1649,9 +1649,10 @@ void main() {
       final discovery = _Discovery();
       final group = NearbyGroup.preview(a.code);
       final peers = <int, String>{
-        for (final port in [6001, 6002, 6003]) port: group.advertise(),
+        for (final port in [6001, 6002, 6003, 6004]) port: group.advertise(),
       };
       final errors = <Object>[];
+      final repairs = <Object>[];
       final replies = <SyncLibrary>[];
       final exchanges = <Future<void>>[];
       final network = NearbyNetwork(
@@ -1671,16 +1672,19 @@ void main() {
           final client = await Socket.connect(listener.address, listener.port);
           final peer = await first;
           await listener.close();
+          var connected = true;
           final exchange = NearbyGroup(a.code).exchange(
             peer,
             initiator: false,
             advertisement: peers[port]!,
             snapshot: () async {
-              if (port == 6002) throw StateError('disconnected');
+              if (port == 6002) connected = false;
+              if (port == 6004) throw const UnreadableSyncSecrets();
               return b.snapshot();
             },
             accept: (_) async => fail('Preview wrote to a member'),
-            active: () => true,
+            active: () => connected,
+            onPreviewFailure: repairs.add,
             schemaVersion: port == 6003 ? 2 : 1,
           );
           exchanges.add(switch (port) {
@@ -1707,9 +1711,16 @@ void main() {
       }
       await network.sync();
       await Future.wait(exchanges);
-      expect(exchanges, hasLength(3));
+      expect(exchanges, hasLength(4));
       expect(replies, hasLength(1));
-      expect(errors.single, isA<SyncSchemaMismatch>());
+      expect(repairs.single, isA<UnreadableSyncSecrets>());
+      expect(
+        errors,
+        unorderedEquals([
+          isA<SyncSchemaMismatch>(),
+          isA<MemberLibraryUnavailable>(),
+        ]),
+      );
     });
 
     test('group replacement reconsiders a duplicate shared by two hosts', () async {
@@ -1800,6 +1811,46 @@ void main() {
           expect((await a.hosts.getById(entry.key))!.groupId, group);
           expect(await settings.getString(entry.value), 'unsent');
         }
+      },
+    );
+
+    test(
+      'independent split folders do not multiply the search space',
+      () async {
+        for (var i = 0; i < 8; i++) {
+          final group = await b.db
+              .into(b.db.groups)
+              .insert(GroupsCompanion.insert(name: 'group $i'));
+          for (final label in ['A', 'B', 'C']) {
+            final host = await b.add('$label$i');
+            await b.hosts.updateFields(
+              host,
+              HostsCompanion(groupId: Value(group)),
+            );
+            await a.hosts.insert(
+              (await b.hosts.getById(host))!.toCompanion(false),
+            );
+          }
+        }
+        for (final group in await b.db.select(b.db.groups).get()) {
+          await a.db.into(a.db.groups).insert(group.toCompanion(false));
+        }
+        final remote = await b.snapshot();
+        for (final entry in remote.entries.toList()) {
+          final row = entry.value.value!;
+          if ((row['label'] as String?)?.startsWith('A') != true) continue;
+          final copy = 'group:copy-${row['label']}';
+          remote[copy] = remote[row['groupId']]!;
+          remote[entry.key] = SyncRecord(entry.value.version, {
+            ...row,
+            'groupId': copy,
+          });
+        }
+        final preview = await review([remote]);
+        expect(preview.common, 24);
+        expect(preview.localOnly, 8);
+        await join(preview, [remote], InitialSyncMode.merge);
+        expect(await a.hosts.getAll(), hasLength(32));
       },
     );
 
@@ -1921,14 +1972,21 @@ void main() {
       addTearDown(network.close);
       await network.start();
       for (var i = 0; i < 2; i++) {
-        for (final service in services) {
+        for (final service in services.take(4)) {
           discovery.events.add(
             BonsoirDiscoveryServiceResolvedEvent(service: service),
           );
         }
       }
       expect(attempts, isEmpty);
-      await network.sync().timeout(const Duration(seconds: 8));
+      final sampling = network.sync();
+      // A late resolution must fill a free slot even after the initial
+      // discovery interval has ended.
+      await Future<void>.delayed(const Duration(milliseconds: 2100));
+      discovery.events.add(
+        BonsoirDiscoveryServiceResolvedEvent(service: services.last),
+      );
+      await sampling.timeout(const Duration(seconds: 8));
       expect(
         attempts,
         unorderedEquals(services.map((service) => service.port)),

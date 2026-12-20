@@ -602,60 +602,119 @@ class NearbySyncRepository {
   // folder to reuse. Binding the folders first could discard that host's
   // local identity, chat history and drafts during a group import.
   Map<String, String> _matchExisting(Map<String, _Row> rows, SyncLibrary peer) {
-    String signature(String id, _Row row) {
-      final kind = _Kind.of(id);
-      return _digest({
-        'kind': kind.name,
-        for (final key in kind.columns) key: row[key],
-        'createdAt': row['createdAt'],
-        for (final key in kind.refs.keys) key: row[key] != null,
-      });
-    }
-
-    final candidates = <String, Set<String>>{};
-    for (final id in peer.keys.toList()..sort()) {
-      if (peer[id]!.value case final row?) {
-        (candidates[signature(id, row)] ??= {}).add(id);
-      }
-    }
-    final keys = rows.map((ref, row) => MapEntry(ref, signature(ref, row)));
-    final links = {
-      for (final entry in rows.entries)
-        entry.key: {
-          for (final field in _Kind.of(entry.key).refs.entries)
-            if (entry.value[field.key] case final int link)
-              field.key: '${field.value}:$link',
-        },
-    };
-    // Give referrers first choice of otherwise interchangeable targets.
+    // Index by content all the way down the reference graph. Local SQL
+    // IDs and remote stable IDs differ even for identical dependencies.
     final levels = <String, int>{};
-    final visiting = <String>{};
-    int depth(String ref) {
-      if (levels[ref] case final level?) return level;
-      if (!visiting.add(ref) || links[ref] == null) {
-        throw const FormatException('Missing or circular reference');
+    final links = <String, Map<String, String>>{};
+    Map<String, String> index(
+      Map<String, _Row> records, {
+      required bool local,
+    }) {
+      final keys = <String, String>{};
+      final visiting = <String>{};
+      String signature(String id) {
+        if (keys[id] case final saved?) return saved;
+        final row = records[id];
+        if (row == null || !visiting.add(id)) {
+          throw const FormatException('Missing or circular reference');
+        }
+        final kind = _Kind.of(id);
+        final refs = <String, String>{};
+        final value = <String, dynamic>{
+          'kind': kind.name,
+          for (final column in kind.columns) column: row[column],
+          'createdAt': row['createdAt'],
+        };
+        var level = 0;
+        for (final field in kind.refs.entries) {
+          final link = row[field.key];
+          if (link == null) continue;
+          final target = local ? '${field.value}:$link' : link as String;
+          refs[field.key] = target;
+          value[field.key] = signature(target);
+          if (local && levels[target]! >= level) level = levels[target]! + 1;
+        }
+        if (local) {
+          levels[id] = level;
+          links[id] = refs;
+        }
+        visiting.remove(id);
+        return keys[id] = _digest(value);
       }
-      var level = 0;
-      for (final child in links[ref]!.values) {
-        final next = depth(child) + 1;
-        if (next > level) level = next;
+
+      for (final id in records.keys) {
+        signature(id);
       }
-      visiting.remove(ref);
-      return levels[ref] = level;
+      return keys;
     }
 
-    final refs = rows.keys.toList()
-      ..sort((a, b) {
-        final byDepth = depth(b).compareTo(depth(a));
-        return byDepth == 0 ? a.compareTo(b) : byDepth;
-      });
+    final keys = index(rows, local: true);
+    final remote = index({
+      for (final entry in peer.entries) entry.key: ?entry.value.value,
+    }, local: false);
+    final candidates = <String, Set<String>>{};
+    for (final id in remote.keys.toList()..sort()) {
+      (candidates[remote[id]!] ??= {}).add(id);
+    }
+    // Only records sharing a candidate or a dependency can constrain each
+    // other. Solve these components separately to avoid multiplying choices
+    // across unrelated folders. A missing candidate cannot constrain a link.
+    final byKey = <String, List<String>>{};
+    final neighbors = <String, Set<String>>{};
+    for (final entry in keys.entries) {
+      final key = entry.value;
+      if (!candidates.containsKey(key)) continue;
+      (byKey[key] ??= []).add(entry.key);
+      for (final target in links[entry.key]!.values) {
+        final other = keys[target]!;
+        (neighbors[key] ??= {}).add(other);
+        (neighbors[other] ??= {}).add(key);
+      }
+    }
+
+    final result = <String, String>{};
+    final visited = <String>{};
+    for (final start in byKey.keys) {
+      if (!visited.add(start)) continue;
+      final queue = [start];
+      for (var i = 0; i < queue.length; i++) {
+        for (final next in neighbors[queue[i]] ?? const <String>{}) {
+          if (visited.add(next)) queue.add(next);
+        }
+      }
+      final refs = [for (final key in queue) ...byKey[key]!]
+        ..sort((a, b) {
+          final byDepth = levels[b]!.compareTo(levels[a]!);
+          return byDepth == 0 ? a.compareTo(b) : byDepth;
+        });
+      result.addAll(
+        _matchComponent(
+          refs,
+          {for (final key in queue) key: candidates[key]!},
+          keys,
+          links,
+          peer,
+        ),
+      );
+    }
+    return result;
+  }
+
+  Map<String, String> _matchComponent(
+    List<String> refs,
+    Map<String, Set<String>> candidates,
+    Map<String, String> keys,
+    Map<String, Map<String, String>> links,
+    SyncLibrary peer,
+  ) {
     // Upper bound before considering shared links. Most libraries reach
     // it on the first pass. Only branch when a record has interchangeable
     // candidates and its choice would also bind a dependency.
     final capacity = candidates.map((key, ids) => MapEntry(key, ids.length));
     final localCounts = <String, int>{};
     var possible = 0;
-    for (final key in keys.values) {
+    for (final ref in refs) {
+      final key = keys[ref]!;
       localCounts[key] = (localCounts[key] ?? 0) + 1;
       if ((capacity[key] ?? 0) > 0) {
         possible++;

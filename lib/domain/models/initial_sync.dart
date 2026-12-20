@@ -135,6 +135,12 @@ class InitialSyncChanged implements Exception {
   const InitialSyncChanged();
 }
 
+/// A member acknowledged the request but cannot read its library.
+class MemberLibraryUnavailable implements Exception {
+  /// Check for a repair prompt on the existing member.
+  const MemberLibraryUnavailable();
+}
+
 /// No authenticated member supplied a snapshot. Never interpret this as empty.
 class NoSyncMember implements Exception {
   /// Creates a missing-member error.

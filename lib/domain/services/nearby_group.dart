@@ -7,6 +7,7 @@ import 'package:async/async.dart';
 import 'package:crypto/crypto.dart' as crypto;
 import 'package:cryptography/cryptography.dart';
 
+import '../models/initial_sync.dart';
 import 'sync_snapshot.dart';
 
 /// Group secret transferred privately between trusted devices. A fresh
@@ -127,6 +128,7 @@ class NearbyGroup {
     required bool Function() active,
     void Function()? onAuthenticated,
     void Function()? onPreview,
+    void Function(Object)? onPreviewFailure,
     int schemaVersion = 1,
     Duration proofTimeout = const Duration(seconds: 4),
   }) async {
@@ -202,18 +204,44 @@ class NearbyGroup {
       timer.cancel();
       timer = Timer(const Duration(seconds: 20), socket.destroy);
       // Alternate the large frames so simultaneous flushes can't deadlock.
-      if (previewOnly && peerPreview) throw const SyncSchemaMismatch();
+      if (initiator ? peerPreview : previewOnly) {
+        throw const SyncSchemaMismatch();
+      }
       // Keep the empty frame compatible with older group members. Even a
       // peer that ignores the optional flag has no local edits to apply.
-      final mine = previewOnly
+      var mine = previewOnly || peerPreview
           ? const <String, SyncRecord>{}
           : await snapshot();
       if (initiator) await send('library', mine);
-      final payload = await receive('library', limit: SyncCipher.maxBytes);
-      if (previewOnly && payload['previewError'] == 'tooLarge') {
-        throw const SyncSizeLimitExceeded();
+      final payload = await receive(
+        'library',
+        limit: peerPreview ? 64 : SyncCipher.maxBytes,
+      );
+      if (previewOnly && payload.containsKey('previewError')) {
+        if (payload['previewError'] == 'tooLarge') {
+          throw const SyncSizeLimitExceeded();
+        }
+        throw const MemberLibraryUnavailable();
       }
       final theirs = SyncCipher.decodeLibrary(payload);
+      if (peerPreview) {
+        if (theirs.isNotEmpty) {
+          throw const FormatException('Invalid preview request');
+        }
+        try {
+          mine = await snapshot();
+        } on Object catch (error) {
+          // Only the member sees detailed repair instructions. A generic
+          // authenticated error prevents a partial join on the reader.
+          onPreviewFailure?.call(error);
+          await send('library', {
+            'previewError': error is SyncSizeLimitExceeded
+                ? 'tooLarge'
+                : 'unavailable',
+          });
+          return;
+        }
+      }
       if (!initiator) {
         try {
           await send('library', mine);
