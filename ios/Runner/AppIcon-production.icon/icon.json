@@ -1,7 +1,20 @@
 {
-  "fill": {
-    "solid": "srgb:0.07843,0.45882,0.42353,1.00000"
-  },
+  "fill-specializations": [
+    {
+      "value": {
+        "solid": "srgb:0.07843,0.45882,0.42353,1.00000"
+      }
+    },
+    {
+      "appearance": "dark",
+      "value": {
+        "linear-gradient": [
+          "srgb:0.20784,0.37647,0.37255,1.00000",
+          "srgb:0.13725,0.23922,0.25098,1.00000"
+        ]
+      }
+    }
+  ],
   "groups": [
     {
       "layers": [
