@@ -213,9 +213,6 @@ final class AcpMcpIncomingRequest {
 
   /// Cooperative cancellation handle for this individual request.
   final AcpMcpRequestCancellation? cancellation;
-
-  /// Whether this request arrived over Revision 1 (stateless) framing.
-  bool get isStateless => requestId != null;
 }
 
 /// One incoming MCP-over-ACP notification routed to a registered server handler.
@@ -423,16 +420,9 @@ final class AcpMcpOverAcpBridge {
       method == kAcpMcpConnectMethod ||
       method == kAcpMcpDisconnectMethod;
 
-  /// Currently registered server identifiers.
-  Set<String> get registeredServerIds =>
-      Set<String>.unmodifiable(_servers.keys);
-
   /// Active Revision 2 connection identifiers.
   Set<String> get activeConnectionIds =>
       Set<String>.unmodifiable(_connections.keys);
-
-  /// Whether [serverId] is currently registered.
-  bool hasServer(String serverId) => _servers.containsKey(serverId);
 
   /// Registers [handler] under [serverId].
   ///

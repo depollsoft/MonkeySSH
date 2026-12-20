@@ -1175,15 +1175,6 @@ final class AcpBackgroundToolView {
   );
 }
 
-/// Whether the agent reported that [entry]'s terminal exited, with or without
-/// an exit code: `_meta.terminal_exit` can carry `null` for both the code and
-/// the signal.
-bool acpToolTerminalExited(AcpToolCallEntry entry) =>
-    entry.meta['terminal_exit'] is Map ||
-    entry.streamedTerminalExitCode != null ||
-    entry.streamedTerminalSignal != null ||
-    _shellExitInfoOf(entry.rawOutput).hasShellExit;
-
 /// Background command facts of a merged timeline [entry], or `null`.
 AcpBackgroundCommandFacts? acpBackgroundCommandFacts(AcpToolCallEntry entry) {
   final command =

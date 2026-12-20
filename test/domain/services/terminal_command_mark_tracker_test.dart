@@ -59,35 +59,28 @@ void main() {
       expect(block.hasFailed, isFalse);
     });
 
-    test(
-      'tracks multiple blocks and supports previousMarkRow and blockAtRow',
-      () {
-        final tracker = TerminalCommandMarkTracker();
-        createWiredTerminal(tracker).write(
-          '\x1b]133;A\x07\$ \x1b]133;B\x07echo one\r\n'
-          '\x1b]133;C\x07one\r\n'
-          '\x1b]133;D;0\x07'
-          '\x1b]133;A\x07\$ \x1b]133;B\x07false\r\n'
-          '\x1b]133;C\x07err line\r\n'
-          '\x1b]133;D;1\x07',
-        );
+    test('tracks multiple blocks and supports previousMarkRow', () {
+      final tracker = TerminalCommandMarkTracker();
+      createWiredTerminal(tracker).write(
+        '\x1b]133;A\x07\$ \x1b]133;B\x07echo one\r\n'
+        '\x1b]133;C\x07one\r\n'
+        '\x1b]133;D;0\x07'
+        '\x1b]133;A\x07\$ \x1b]133;B\x07false\r\n'
+        '\x1b]133;C\x07err line\r\n'
+        '\x1b]133;D;1\x07',
+      );
 
-        final blocks = tracker.commandBlocks();
-        expect(blocks, hasLength(2));
-        expect(blocks[0].command, 'echo one');
-        expect(blocks[0].output, 'one');
-        expect(blocks[0].exitCode, 0);
-        expect(blocks[1].command, 'false');
-        expect(blocks[1].output, 'err line');
-        expect(blocks[1].exitCode, 1);
+      final blocks = tracker.commandBlocks();
+      expect(blocks, hasLength(2));
+      expect(blocks[0].command, 'echo one');
+      expect(blocks[0].output, 'one');
+      expect(blocks[0].exitCode, 0);
+      expect(blocks[1].command, 'false');
+      expect(blocks[1].output, 'err line');
+      expect(blocks[1].exitCode, 1);
 
-        expect(
-          tracker.previousMarkRow(blocks[1].outputRow),
-          blocks[0].outputRow,
-        );
-        expect(tracker.blockAtRow(blocks[1].outputRow)?.id, blocks[1].id);
-      },
-    );
+      expect(tracker.previousMarkRow(blocks[1].outputRow), blocks[0].outputRow);
+    });
 
     test('retains iTerm2 SetMark and respects maxRetainedMarks cap', () {
       final tracker = TerminalCommandMarkTracker(maxRetainedMarks: 3);

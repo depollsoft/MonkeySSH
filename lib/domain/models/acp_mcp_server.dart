@@ -45,9 +45,6 @@ enum AcpMcpServerTransport {
   bool get isRemote =>
       this == AcpMcpServerTransport.http || this == AcpMcpServerTransport.sse;
 
-  /// Whether this transport is tunneled over the ACP connection itself.
-  bool get isAcp => this == AcpMcpServerTransport.acp;
-
   /// Parses a stored transport value.
   static AcpMcpServerTransport? fromStorageValue(Object? value) =>
       AcpMcpServerTransport.values.firstWhereOrNull(
@@ -144,13 +141,6 @@ final class AcpMcpServerConfig {
   /// example after a migration). Such a server is never sent to an agent
   /// until its secrets are re-entered.
   final bool hasUnreadableSecrets;
-
-  /// Number of secret values (env values or header values) on this server.
-  int get secretCount => switch (transport) {
-    AcpMcpServerTransport.stdio => env.length,
-    AcpMcpServerTransport.http || AcpMcpServerTransport.sse => headers.length,
-    AcpMcpServerTransport.acp => 0,
-  };
 
   /// ACP `McpServer` JSON for `session/new`, `load`, `resume`, and `fork`.
   ///

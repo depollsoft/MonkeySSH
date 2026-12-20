@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
+import 'package:monkeyssh/domain/models/acp_permission_policy.dart';
 import 'package:monkeyssh/domain/services/acp_client.dart';
 import 'package:monkeyssh/domain/services/acp_client_capability_service.dart';
 import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
@@ -529,7 +530,10 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
       test(
         'runtime YOLO overrides stay scoped to one shared session',
         () async {
-          service.setSessionAutoApprovePermissions('session-1', enabled: true);
+          service.setSessionPermissionPolicy(
+            'session-1',
+            AcpPermissionPolicy.yolo,
+          );
           transport
             ..sendRequest('permission-yolo-1', 'session/request_permission', {
               'sessionId': 'session-1',
@@ -562,7 +566,10 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
             'session-2',
           ]);
 
-          service.setSessionAutoApprovePermissions('session-1', enabled: false);
+          service.setSessionPermissionPolicy(
+            'session-1',
+            AcpPermissionPolicy.ask,
+          );
           transport.sendRequest(
             'permission-ask-1',
             'session/request_permission',
@@ -972,9 +979,9 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
         test(
           'creates and truncates empty files with autoApprove=$autoApprove',
           () async {
-            service.setSessionAutoApprovePermissions(
+            service.setSessionPermissionPolicy(
               'session-1',
-              enabled: autoApprove,
+              autoApprove ? AcpPermissionPolicy.yolo : AcpPermissionPolicy.ask,
             );
             files.files['/workspace/existing.txt'] = Uint8List.fromList([1]);
             for (final name in ['new', 'existing']) {
@@ -1673,7 +1680,10 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
         test('auto-approved write completion respects $boundary teardown', () async {
           final gate = Completer<void>();
           files.writeGate = gate.future;
-          service.setSessionAutoApprovePermissions('session-1', enabled: true);
+          service.setSessionPermissionPolicy(
+            'session-1',
+            AcpPermissionPolicy.yolo,
+          );
           transport.sendRequest('gated-write', 'fs/write_text_file', {
             'sessionId': 'session-1',
             'path': '/workspace/a.txt',

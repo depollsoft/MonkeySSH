@@ -130,12 +130,6 @@ abstract final class AcpPermissionPolicyEvaluator {
     'copy',
   };
 
-  /// Whether [kind] is a read-only tool kind (`read`, `search`, `think`).
-  static bool isReadKind(AcpToolKind? kind) =>
-      kind == AcpToolKind.read ||
-      kind == AcpToolKind.search ||
-      kind == AcpToolKind.think;
-
   /// Whether [kind] is a workspace file-mutation tool kind (`edit`, `delete`,
   /// `move`).
   ///

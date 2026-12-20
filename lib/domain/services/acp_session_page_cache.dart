@@ -88,13 +88,6 @@ final class AcpSessionPageCache {
   final LinkedHashMap<String, _CachedSessionPage> _continuations =
       LinkedHashMap<String, _CachedSessionPage>();
 
-  /// Number of currently cached continuation tails.
-  int get cachedContinuationCount => _continuations.length;
-
-  /// Whether [cursor] is currently tracked as a local continuation token
-  /// (strict map membership — never prefix-matched).
-  bool containsCursor(String cursor) => _continuations.containsKey(cursor);
-
   /// Fetches one bounded page for [cwd] and [cursor].
   ///
   /// When [cursor] is a tracked local continuation key in this cache, validates

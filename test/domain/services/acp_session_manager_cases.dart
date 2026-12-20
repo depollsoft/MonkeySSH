@@ -5611,13 +5611,6 @@ void registerDomainServicesAcpSessionManagerTests() {
           local.state.byKeyValue(key.value)!.initialization?.supportsSteering,
           isFalse,
         );
-        expect(
-          local.state
-              .byKeyValue(key.value)!
-              .initialization
-              ?.supportsNativeSteering,
-          isTrue,
-        );
 
         final active = local.prompt(key, const [AcpTextContent('active')]);
         await _pump();

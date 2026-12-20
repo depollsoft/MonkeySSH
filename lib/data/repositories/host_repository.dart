@@ -174,16 +174,6 @@ class HostRepository {
           )
           .distinct();
 
-  /// Reads all hosts' agent feature flags keyed by host ID without decrypting
-  /// secrets.
-  Future<Map<int, HostAgentFeatures>> getAllAgentFeatures() async {
-    final rows = await _allAgentFeaturesQuery().get();
-    return {
-      for (final row in rows)
-        row.read(_db.hosts.id)!: _agentFeaturesFromRow(row),
-    };
-  }
-
   /// Watches all hosts' agent feature flags keyed by host ID without
   /// decrypting secrets.
   Stream<Map<int, HostAgentFeatures>> watchAllAgentFeatures() =>

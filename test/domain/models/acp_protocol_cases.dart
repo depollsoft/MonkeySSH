@@ -104,7 +104,6 @@ void registerAcpProtocolTests() {
       });
       expect(v2Claude.isV2, isTrue);
       expect(v2Claude.supportsSteering, isFalse);
-      expect(v2Claude.supportsNativeSteering, isTrue);
 
       final v1Plain = AcpInitializeResult.fromJson({
         'protocolVersion': 1,
@@ -113,7 +112,6 @@ void registerAcpProtocolTests() {
       });
       expect(v1Plain.isV2, isFalse);
       expect(v1Plain.supportsSteering, isFalse);
-      expect(v1Plain.supportsNativeSteering, isFalse);
     });
 
     test('parses capabilities and preserves unknown extensions', () {
@@ -243,7 +241,7 @@ void registerAcpProtocolTests() {
         });
         expect(
           [
-            for (final method in usableAcpAuthMethods(result.authMethods))
+            for (final method in displayableAcpAuthMethods(result.authMethods))
               [method.id, method.type, ...method.args],
           ],
           expected[adapter],

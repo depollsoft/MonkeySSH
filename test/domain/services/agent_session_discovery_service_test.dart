@@ -777,53 +777,6 @@ branch refs/heads/fix/session-resumption
     });
   });
 
-  group('orderedDiscoveredSessionTools', () {
-    test('includes all known providers in a stable order', () {
-      final ordered = orderedDiscoveredSessionTools(
-        {
-          'Claude Code': const <ToolSessionInfo>[],
-          'Codex': const <ToolSessionInfo>[],
-        },
-        const ['Antigravity'],
-      );
-
-      expect(ordered, [
-        'Claude Code',
-        'Copilot CLI',
-        'Codex',
-        'OpenCode',
-        'Antigravity',
-        'Cursor Agent',
-        'Pi',
-        'Hermes',
-        'Grok Build',
-        'Muse Code',
-      ]);
-    });
-
-    test('moves the preferred tool to the front and appends unknown tools', () {
-      final ordered = orderedDiscoveredSessionTools(
-        const {'Custom Tool': <ToolSessionInfo>[]},
-        const ['Custom Tool'],
-        preferredToolName: 'Codex',
-      );
-
-      expect(ordered, [
-        'Codex',
-        'Claude Code',
-        'Copilot CLI',
-        'OpenCode',
-        'Antigravity',
-        'Cursor Agent',
-        'Pi',
-        'Hermes',
-        'Grok Build',
-        'Muse Code',
-        'Custom Tool',
-      ]);
-    });
-  });
-
   group('normalizeDiscoveredSessionInfo', () {
     for (final (summaries, expected) in [
       (

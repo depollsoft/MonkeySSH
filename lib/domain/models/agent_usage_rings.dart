@@ -71,16 +71,6 @@ String? usageModelProviderForSession(AcpSessionState? session) {
   };
 }
 
-/// Reads Pi's live provider-qualified model selection, never a saved default.
-String? piUsageModelProvider(AcpSessionState? session) {
-  if (session == null ||
-      session.key.providerId !=
-          agentDescriptorFor(AgentLaunchTool.pi).identity.acpProviderId) {
-    return null;
-  }
-  return usageModelProviderForSession(session);
-}
-
 /// Agents with numerical quota readers, including multi-provider agents with a
 /// known active model provider.
 bool supportsAgentUsageRings(AgentLaunchTool tool, {String? modelProvider}) =>

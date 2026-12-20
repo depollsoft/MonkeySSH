@@ -202,8 +202,11 @@ void main() {
 
     test('enforces https-only URLs and rejects unsafe schemes', () {
       expect(
-        isValidAcpRegistryHttpsUrl('https://example.com/a.tar.gz'),
-        isTrue,
+        validateAcpRegistryHttpsUrl(
+          'https://example.com/a.tar.gz',
+          fieldName: 'archive',
+        ),
+        'https://example.com/a.tar.gz',
       );
       for (final badUrl in const [
         'http://example.com/a.tar.gz',
@@ -214,7 +217,6 @@ void main() {
         'https://',
         '',
       ]) {
-        expect(isValidAcpRegistryHttpsUrl(badUrl), isFalse, reason: badUrl);
         expect(
           () => AcpRegistryBinaryTarget.fromJson(<String, Object?>{
             'archive': badUrl,
@@ -346,10 +348,12 @@ void main() {
         isNotNull,
       );
       // Non-musl linux-aarch64 falls back to static linux-aarch64-musl target.
+      final linuxTarget = claude.distribution.binaryTargetForPlatform(
+        'Linux',
+        'arm64',
+      )!;
       expect(
-        claude.distribution
-            .binaryTargetForPlatform('Linux', 'arm64')
-            ?.normalizedRelativeCmd,
+        validateAcpRegistryBinaryCmd(linuxTarget.cmd),
         'bin/claude-agent-acp',
       );
     });

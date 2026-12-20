@@ -346,39 +346,6 @@ int compareDiscoveredSessionsByRecency(ToolSessionInfo a, ToolSessionInfo b) {
   return (a.summary ?? '').compareTo(b.summary ?? '');
 }
 
-/// Known discovery provider labels derived from [AgentLaunchTool.uiDisplayOrder].
-final List<String> _knownDiscoveredSessionTools = AgentLaunchTool.uiDisplayOrder
-    .map((tool) => tool.discoveredSessionToolName)
-    .whereType<String>()
-    .toList(growable: false);
-
-/// Orders discovered-session providers for UI rendering in a stable list.
-///
-/// The known provider rows stay visible in a fixed order so incremental
-/// streaming updates do not insert or remove rows while the menu is open. Any
-/// unexpected provider names are appended alphabetically after the known set.
-List<String> orderedDiscoveredSessionTools(
-  Map<String, List<ToolSessionInfo>> grouped,
-  Iterable<String> attemptedTools, {
-  String? preferredToolName,
-}) {
-  final knownTools = _knownDiscoveredSessionTools.toSet();
-  final ordered = List<String>.of(_knownDiscoveredSessionTools);
-  final extraTools = <String>{
-    ...grouped.keys,
-    ...attemptedTools,
-  }.where((tool) => !knownTools.contains(tool)).toList()..sort();
-  if (preferredToolName case final preferred? when preferred.isNotEmpty) {
-    if (ordered.remove(preferred)) {
-      ordered.insert(0, preferred);
-    } else if (extraTools.remove(preferred)) {
-      ordered.insert(0, preferred);
-    }
-  }
-  ordered.addAll(extraTools);
-  return ordered;
-}
-
 /// Discovered session results plus any tool histories that could not be read.
 class DiscoveredSessionsResult {
   /// Creates a new [DiscoveredSessionsResult].

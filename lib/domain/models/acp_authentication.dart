@@ -59,10 +59,6 @@ bool isUsableAcpAuthMethod(AcpAuthMethod method) {
   return true;
 }
 
-/// Returns the advertised methods MonkeySSH can complete, in agent order.
-List<AcpAuthMethod> usableAcpAuthMethods(Iterable<AcpAuthMethod> methods) =>
-    List<AcpAuthMethod>.unmodifiable(methods.where(isUsableAcpAuthMethod));
-
 /// Whether [method] is an `env_var` authentication method carrying environment
 /// variable setup guidance for the user.
 ///

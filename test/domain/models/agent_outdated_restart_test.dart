@@ -99,53 +99,6 @@ TmuxWindow _terminalWindow({
 );
 
 void main() {
-  group('isAgentVersionOutdated', () {
-    test('compares semver, prereleases, and Muse revisions accurately', () {
-      expect(
-        isAgentVersionOutdated(
-          runningVersion: '2.1.50',
-          installedVersion: '2.1.55',
-        ),
-        isTrue,
-      );
-      expect(
-        isAgentVersionOutdated(
-          runningVersion: 'v1.0.0-beta.1',
-          installedVersion: '1.0.0',
-        ),
-        isTrue,
-      );
-      expect(
-        isAgentVersionOutdated(
-          runningVersion: '0.2.1-R10',
-          installedVersion: '0.2.1-R12',
-        ),
-        isTrue,
-      );
-      expect(
-        isAgentVersionOutdated(
-          runningVersion: '2.1.55',
-          installedVersion: '2.1.55',
-        ),
-        isFalse,
-      );
-      expect(
-        isAgentVersionOutdated(
-          runningVersion: '2.2.0',
-          installedVersion: '2.1.55',
-        ),
-        isFalse,
-      );
-      expect(
-        isAgentVersionOutdated(
-          runningVersion: 'dev',
-          installedVersion: '2.1.55',
-        ),
-        isFalse,
-      );
-    });
-  });
-
   group('runtime definition lookup', () {
     test('maps built-in ACP providers to standalone or shared CLI runtime', () {
       expect(

@@ -442,9 +442,3 @@ final acpRegistryServiceProvider = Provider<AcpRegistryService>((ref) {
   ref.onDispose(service.dispose);
   return service;
 });
-
-/// Provider for the currently fetched [AcpRegistryCatalog].
-final acpRegistryCatalogProvider =
-    FutureProvider.autoDispose<AcpRegistryCatalog>(
-      (ref) => ref.watch(acpRegistryServiceProvider).fetchCatalog(),
-    );

@@ -49,7 +49,6 @@ import 'acp_copilot_event_bridge.dart';
 import 'acp_executable_probe.dart';
 import 'acp_history_load_worker.dart';
 import 'acp_json_rpc_connection.dart';
-import 'acp_mcp_over_acp_bridge.dart';
 import 'acp_mcp_server_service.dart';
 import 'acp_model_provider_store.dart';
 import 'acp_provider_service.dart';
@@ -1905,10 +1904,6 @@ class AcpSessionManager {
     key,
     enabled ? AcpPermissionPolicy.yolo : AcpPermissionPolicy.ask,
   );
-
-  /// Returns the MCP-over-ACP bridge bound to [key]'s attachment, if any.
-  AcpMcpOverAcpBridge? mcpBridgeFor(AcpSessionKey key) =>
-      _controllerFor(key)?.attachment.capabilityService?.mcpBridge;
 
   /// Sets the legacy session mode.
   Future<void> setMode(AcpSessionKey key, String modeId) =>
@@ -5219,10 +5214,6 @@ class AcpSessionManager {
       );
     }
   }
-
-  /// Loads the saved instructions for the folder chosen in the launch sheet.
-  Future<String?> loadWorkspaceInstructions(int hostId, String cwd) async =>
-      (await loadWorkspaceInstructionsEntry(hostId, cwd))?.text;
 
   /// Loads the saved instructions and mode for the folder chosen in the launch
   /// sheet.

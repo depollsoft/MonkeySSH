@@ -1991,25 +1991,25 @@ void main() {
 
   test('parses adapter probe output through the requested allowlist', () {
     expect(
-      parseMonkeyMuxAcpExecutableProbeOutput(
+      parseMonkeyMuxAcpExecutableProbeResult(
         'profile chatter\n'
         'claude-agent-acp\u001f/Users/demo/bin/claude-agent-acp\n'
         'npx\u001f/opt/homebrew/bin/npx\n'
         'npx\u001fnpx\n'
         'unrequested\u001f/usr/bin/unrequested\n',
         const {'claude-agent-acp', 'npx'},
-      ),
+      ).paths,
       {
         'claude-agent-acp': '/Users/demo/bin/claude-agent-acp',
         'npx': '/opt/homebrew/bin/npx',
       },
     );
     expect(
-      parseMonkeyMuxAcpExecutableProbeOutput(
+      parseMonkeyMuxAcpExecutableProbeResult(
         'npx\u001fC:/Program Files/nodejs/npx.cmd\n'
         'pi-acp\u001f/Users/Demo User/bin/not-pi\n',
         const {'npx', 'pi-acp'},
-      ),
+      ).paths,
       {'npx': 'C:/Program Files/nodejs/npx.cmd'},
     );
     final parsed = parseMonkeyMuxAcpExecutableProbeResult(
@@ -2029,12 +2029,12 @@ void main() {
       throwsArgumentError,
     );
     expect(
-      parseMonkeyMuxAcpExecutableProbeOutput(
+      parseMonkeyMuxAcpExecutableProbeResult(
         'grok\u001f/Users/demo/.grok/bin/grok\n'
         'agent\u001f/Users/demo/.grok/bin/agent\n'
         'cursor-agent\u001fC:/Users/demo/.grok/bin/agent-host.exe\n',
         const {'grok', 'agent', 'cursor-agent'},
-      ),
+      ).paths,
       {'grok': '/Users/demo/.grok/bin/grok'},
     );
     expect(
@@ -2482,15 +2482,18 @@ touch "$HOME/installed"
         'muse\u001f/tools/custom-muse\n'
         'npx\u001f/tools/unapproved-adapter\n';
     expect(
-      parseMonkeyMuxAcpExecutableProbeOutput(output, const ['muse', 'npx']),
+      parseMonkeyMuxAcpExecutableProbeResult(output, const [
+        'muse',
+        'npx',
+      ]).paths,
       isEmpty,
     );
     expect(
-      parseMonkeyMuxAcpExecutableProbeOutput(
+      parseMonkeyMuxAcpExecutableProbeResult(
         output,
         const ['muse', 'npx'],
         dependencyNames: const {'muse'},
-      ),
+      ).paths,
       {'muse': '/tools/custom-muse'},
     );
   });

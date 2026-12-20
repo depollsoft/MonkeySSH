@@ -286,10 +286,6 @@ class MonkeyMuxWindowLayoutController {
   /// Whether any optimistic layout intent is awaiting server settlement.
   bool get hasPendingIntents => _pendingOps.isNotEmpty;
 
-  /// Whether revision-based stale-frame filtering is active.
-  bool get hasRevisionTracking =>
-      _confirmedOrderRevision != null || _confirmedStateRevision != null;
-
   /// Accepts or rejects a frame from [serverId] opened at [connectionEpoch].
   ///
   /// Transitions cleanly to a newer daemon incarnation while rejecting late

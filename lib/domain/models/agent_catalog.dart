@@ -1159,11 +1159,6 @@ final Map<String, AgentDescriptor> _descriptorsByWireId = Map.unmodifiable({
   for (final descriptor in agentCatalog) descriptor.identity.wireId: descriptor,
 });
 
-final Map<String, AgentDescriptor> _descriptorsByUsageId = Map.unmodifiable({
-  for (final descriptor in agentCatalog)
-    descriptor.identity.usageId: descriptor,
-});
-
 final Map<String, AgentDescriptor> _descriptorsByHandoffId = Map.unmodifiable({
   for (final descriptor in agentCatalog)
     descriptor.identity.handoffId: descriptor,
@@ -1226,13 +1221,6 @@ AgentDescriptor? agentDescriptorForWireId(String? wireId) {
   final normalized = wireId?.trim();
   if (normalized == null || normalized.isEmpty) return null;
   return _descriptorsByWireId[normalized];
-}
-
-/// Resolves an [AgentDescriptor] from its quota-probe / runtime usage ID.
-AgentDescriptor? agentDescriptorForUsageId(String? usageId) {
-  final normalized = usageId?.trim();
-  if (normalized == null || normalized.isEmpty) return null;
-  return _descriptorsByUsageId[normalized];
 }
 
 /// Resolves an [AgentDescriptor] from its short handoff ID.

@@ -97,10 +97,6 @@ class AgentLaunchPreset {
   /// Whether each launch creates a new git worktree first.
   bool get launchesInNewWorktree => worktree != null;
 
-  /// Whether a native session started from this preset sends a prompt.
-  bool get hasInitialPrompt =>
-      initialPrompt != null && initialPrompt!.trim().isNotEmpty;
-
   /// This preset launching in [directory] without creating a worktree, used
   /// once the worktree for a launch exists.
   AgentLaunchPreset launchingIn(String directory) => AgentLaunchPreset(

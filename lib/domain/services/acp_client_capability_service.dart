@@ -808,15 +808,6 @@ final class AcpClientCapabilityService {
     _sessionPolicyRevisions[sessionId] = ++_stateRevision;
   }
 
-  /// Overrides Ask/YOLO behavior for one ACP session sharing this bridge.
-  void setSessionAutoApprovePermissions(
-    String sessionId, {
-    required bool enabled,
-  }) => setSessionPermissionPolicy(
-    sessionId,
-    enabled ? AcpPermissionPolicy.yolo : AcpPermissionPolicy.ask,
-  );
-
   /// Whether other devices may be attached to this bridge at the same time,
   /// each with chats of its own. Set by whoever attaches this service.
   bool Function() sharesBridge = () => false;
@@ -851,17 +842,6 @@ final class AcpClientCapabilityService {
         isPosix: _isPosixForSession(sessionId),
       );
 
-  /// Records an incremental `tool_call_content_chunk` for fail-closed workspace
-  /// containment evaluation under [AcpPermissionPolicy.autoAcceptEdits].
-  void observeToolCallContentChunk(
-    String sessionId,
-    AcpToolCallContentChunkUpdate update,
-  ) => _toolCallPathTracker.observeContentChunk(
-    sessionId,
-    update,
-    isPosix: _isPosixForSession(sessionId),
-  );
-
   /// Clears tracked tool-call metadata for [sessionId] (such as an ended
   /// child or synthetic `copilot-task:*` session) without cancelling terminals
   /// or pending requests.
@@ -871,9 +851,6 @@ final class AcpClientCapabilityService {
   }
 
   AcpMcpOverAcpBridge? _mcpBridge;
-
-  /// Whether an MCP-over-ACP bridge has been initialized on this service.
-  bool get hasMcpBridge => _mcpBridge != null;
 
   /// Dual-revision MCP-over-ACP bridge handling `mcp/message`, `mcp/connect`,
   /// and `mcp/disconnect` requests and notifications while attached.

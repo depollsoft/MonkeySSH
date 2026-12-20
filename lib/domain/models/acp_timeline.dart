@@ -444,12 +444,6 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
   /// Signal reported by `_meta.terminal_exit`.
   final String? streamedTerminalSignal;
 
-  /// Whether this entry has live streaming output (either accumulated via
-  /// `_meta.terminal_output` or bound to a client-managed terminal).
-  bool get hasLiveOutput =>
-      (streamedTerminalOutput?.isNotEmpty ?? false) ||
-      content.any((item) => item is AcpToolTerminal);
-
   /// Whether this entry was synthesized from an uncorrelated
   /// `monkeyssh/mcp_ui/tool_event` notification.
   bool get isSyntheticMcpUi =>

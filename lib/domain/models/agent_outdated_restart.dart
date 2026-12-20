@@ -49,20 +49,6 @@ final class AgentOutdatedRestartOffer {
       Object.hash(agentLabel, runningVersion, installedVersion, dismissalKey);
 }
 
-/// Returns whether [runningVersion] is strictly older than [installedVersion].
-///
-/// Unparseable or missing versions return `false` so unknown builds never
-/// trigger spurious restart prompts.
-bool isAgentVersionOutdated({
-  required String? runningVersion,
-  required String? installedVersion,
-}) {
-  final running = parseAgentVersion(runningVersion ?? '');
-  final installed = parseAgentVersion(installedVersion ?? '');
-  if (running == null || installed == null) return false;
-  return compareAgentVersions(running, installed) < 0;
-}
-
 /// Whether a terminal [tool] supports resuming a session by ID on restart.
 bool agentToolSupportsTerminalResume(AgentLaunchTool tool) =>
     agentDescriptorFor(tool).resume.resumeFlag.trim().isNotEmpty;

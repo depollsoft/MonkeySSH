@@ -48,14 +48,6 @@ enum AcpRegistryDistributionKind {
   binary,
 }
 
-/// Returns whether [value] is a safe `https://` URL accepted for registry
-/// metadata and binary archives.
-///
-/// Rejects `http://`, `file://`, `javascript:`, embedded credentials, control
-/// characters, whitespace, and missing hosts.
-bool isValidAcpRegistryHttpsUrl(String value) =>
-    _tryValidateHttpsUrl(value) != null;
-
 /// Validates and returns [value] as an `https://` URL string, or throws a
 /// [FormatException] when invalid.
 String validateAcpRegistryHttpsUrl(String value, {required String fieldName}) {
@@ -261,19 +253,6 @@ String suggestAcpRegistryCustomProviderId(
   return validateAcpCustomProviderId(candidate);
 }
 
-/// Default POSIX path where [buildAcpRegistryBinaryInstallCommand] extracts a
-/// registry binary executable.
-String defaultAcpRegistryBinaryExecutablePath({
-  required String agentId,
-  required String version,
-  required String relativeCmd,
-}) {
-  final safeId = validateAcpRegistryId(agentId);
-  final safeVersion = validateAcpRegistryVersion(version);
-  final safeCmd = validateAcpRegistryBinaryCmd(relativeCmd);
-  return '~/$acpRegistryBinaryInstallRoot/$safeId/$safeVersion/$safeCmd';
-}
-
 /// Package-runner (`npx` or `uvx`) distribution target for a registry agent.
 @immutable
 final class AcpRegistryPackageTarget {
@@ -390,10 +369,6 @@ final class AcpRegistryBinaryTarget {
 
   /// Optional lowercase 64-character hex SHA-256 digest of [archive].
   final String? sha256;
-
-  /// Normalized relative POSIX path for [cmd], validated to stay within the
-  /// extraction directory.
-  String get normalizedRelativeCmd => validateAcpRegistryBinaryCmd(cmd);
 
   /// Whether [archive] ends with a POSIX-extractable extension (`.tar.gz`,
   /// `.tgz`, or `.zip`).

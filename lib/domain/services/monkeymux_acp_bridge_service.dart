@@ -809,20 +809,6 @@ AcpExecutableProbeResult parseMonkeyMuxAcpExecutableProbeResult(
   );
 }
 
-/// Parses executable-probe output into allowlisted absolute paths.
-///
-/// [dependencyNames] are presence checks, never adapter launch overrides. Their
-/// executable basenames may differ when the provider supports an explicit path.
-Map<String, String> parseMonkeyMuxAcpExecutableProbeOutput(
-  String output,
-  Iterable<String> requested, {
-  Set<String> dependencyNames = const {},
-}) => parseMonkeyMuxAcpExecutableProbeResult(
-  output,
-  requested,
-  dependencyNames: dependencyNames,
-).paths;
-
 const _acpSupportMarker = '__monkeyssh_acp_support__=';
 
 /// What an ACP support check found.
