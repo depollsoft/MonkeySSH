@@ -1089,6 +1089,12 @@ final class MonkeyMuxAcpBridgeService {
       executable: argv.first,
       arguments: argv.skip(1).toList(),
     );
+    // A pinned package-runner fallback may need a download. Recovery
+    // can only relaunch installed adapters.
+    final fallback = builtin.adapterFallbackCommand;
+    if (fallback != null && listEquals(command.arguments, fallback.arguments)) {
+      return false;
+    }
     return command == builtin.launchCommand ||
         isApprovedAcpBuiltinLaunchOverride(builtin, command) ||
         command ==
@@ -4897,6 +4903,7 @@ MonkeyMuxAcpBridgeMetadata _parseBridgeMetadata(Object? value) {
     inFlightTurnCount: inFlightCount,
     inFlightSessionRefs: _readSessionRefs(map['inFlightSessionRefs']),
     openSessionIds: _readOpenSessionIds(map['openSessionIds']),
+    recoveryPending: map['recoveryPending'] == true,
     activeSubagentCount: _readNonNegativeInt(map['activeSubagentCount']) ?? 0,
     lastActivity: DateTime.fromMillisecondsSinceEpoch(
       lastActivity * 1000,

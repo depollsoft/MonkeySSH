@@ -74,6 +74,7 @@ final class MonkeyMuxAcpBridgeMetadata {
     this.providerId,
     this.sessionId,
     this.openSessionIds = const {},
+    this.recoveryPending = false,
     this.sessionTitle,
     this.cwd,
     this.pendingPermissionCount,
@@ -90,6 +91,9 @@ final class MonkeyMuxAcpBridgeMetadata {
 
   /// Stable ACP provider identifier, when supplied by a current helper.
   final String? providerId;
+
+  /// The helper restarted this adapter but has yet to load its saved chat.
+  final bool recoveryPending;
 
   /// Most recent setup on the bridge. It can belong to a sibling fork.
   final String? sessionId;

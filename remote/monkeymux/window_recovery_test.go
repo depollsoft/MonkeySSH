@@ -56,6 +56,15 @@ func TestWindowRecoveryOnlyRelaunchesConfirmedAgents(t *testing.T) {
 	}
 }
 
+func TestWindowRecoverySkipsRunningAndStoppingOwnersOnly(t *testing.T) {
+	for _, state := range []string{"running", "stopped", "exited"} {
+		info := acpBridgeInfo{State: state, ProviderID: "provider", SessionID: "session"}
+		if got := recoverySessionOccupied(info, "provider", "session"); got != (state != "exited") {
+			t.Fatalf("occupied for %s: %v", state, got)
+		}
+	}
+}
+
 func TestWindowRecoveryRejectsIncompleteOrCustomChats(t *testing.T) {
 	const id = "0123456789abcdef0123456789abcdef"
 	const provider = "builtin:codex-acp"

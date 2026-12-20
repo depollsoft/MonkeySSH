@@ -1132,7 +1132,7 @@ class AcpSessionManager {
     // A cold app can discover a restored process before it has a controller
     // for the lock handler to detach. Guard both lookup and history loading.
     final snapshot = _controllers[key.value];
-    final recoveredWindow =
+    var recoveredWindow =
         restoredWindow ||
         (snapshot != null && snapshot.attachment.bridgeKey != key.bridge);
     bool cancelled() =>
@@ -1263,6 +1263,15 @@ class AcpSessionManager {
       } on Object catch (error) {
         lookupFailure = AcpSessionLaunchFailed(key, _mapBridgeError(error));
       }
+    }
+
+    // Opening Recents can join a helper-restored adapter through the
+    // session claim before this device has seen its workspace snapshot.
+    if (remoteBridge != null &&
+        remoteBridge.recoveryPending &&
+        remoteBridge.providerId == providerId &&
+        remoteBridge.reportsSession(acpSessionId)) {
+      recoveredWindow = true;
     }
 
     bool bridgeCanResume() {

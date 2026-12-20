@@ -155,6 +155,9 @@ func (s *muxServer) supportsAgyAcp(ctx context.Context, executable, cwd string) 
 	// Use the same launch environment for shims that need a profile-managed
 	// interpreter, but invoke only the help command on the resolved binary.
 	spec := orchestratorBuiltinAcpSpecs["antigravity"]
+	if runtime.GOOS == "windows" {
+		spec.windowsPreamble = recoveryWindowsProfile + spec.windowsPreamble
+	}
 	command, err := spec.shellCommandForOS(runtime.GOOS, []string{executable, "--help"}, nil)
 	if err != nil {
 		return false
@@ -166,11 +169,46 @@ func (s *muxServer) supportsAgyAcp(ctx context.Context, executable, cwd string) 
 	return err == nil && status == 0 && ctx.Err() == nil && agyAcpHelp.MatchString(output)
 }
 
+// Publish stopping status synchronously, then reap off the readiness path.
+// A startup timeout may precede socket publication, so retain that claim
+// until the process and its listener are both gone.
+func (s *muxServer) abortRecoveredChat(bridge *acpBridge, release func()) {
+	bridge.beginStop()
+	s.mu.Lock()
+	tracked := !s.closed
+	if tracked {
+		s.closingBridges.Add(1)
+	}
+	s.mu.Unlock()
+	finish := func() {
+		bridge.stop()
+		<-bridge.servedDone
+		if release != nil {
+			release()
+		}
+	}
+	if !tracked {
+		finish()
+		return
+	}
+	go func() {
+		defer s.closingBridges.Done()
+		finish()
+	}()
+}
+
 // These references live only for one restore. Bridges started during this
 // pass can answer a session claim in memory. Always probe other owners.
 type nativeRecovery struct {
-	agySupport map[string]bool
-	bridges    map[string]*acpBridge
+	agySupport  map[string]bool
+	bridges     map[string]*acpBridge
+	windowsPath *string
+}
+
+func recoverySessionOccupied(info acpBridgeInfo, providerID, sessionID string) bool {
+	// An exited provider no longer owns the session even if its status
+	// socket is still around. A stopping provider may still be writing.
+	return info.State != "exited" && acpBridgeMatchesSession(info, providerID, sessionID)
 }
 
 // recoverNativeChat starts the adapter only after Restore was accepted.
@@ -182,8 +220,8 @@ func (s *muxServer) recoverNativeChat(ctx context.Context, state restoreWindowSt
 	}
 	tool := nativeAgentToolForProvider(state.NativeAcpProviderID)
 	var executable string
-	_, providerID, label, command, _, err := resolveBuiltinAcpLaunch(ctx, tool, false, nil, nil, func(name string) (string, error) {
-		path, err := s.recoveryExecutable(ctx, name, state.Cwd)
+	_, providerID, label, command, _, err := resolveBuiltinAcpLaunch(ctx, tool, false, nil, nil, true, func(name string) (string, error) {
+		path, err := s.recoveryExecutable(ctx, name, state.Cwd, recovery)
 		if name == orchestratorBuiltinAcpSpecs[tool].executable {
 			executable = path
 		}
@@ -209,7 +247,11 @@ func (s *muxServer) recoverNativeChat(ctx context.Context, state restoreWindowSt
 	if err != nil {
 		return nil, err
 	}
-	defer release()
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
 	ids, err := listAcpBridgeIDs()
 	if err != nil {
 		return nil, err
@@ -219,7 +261,7 @@ func (s *muxServer) recoverNativeChat(ctx context.Context, state restoreWindowSt
 			return nil, err
 		}
 		if local := recovery.bridges[id]; local != nil {
-			if acpBridgeMatchesSession(local.snapshot(), providerID, state.NativeAcpSessionID) {
+			if recoverySessionOccupied(local.snapshot(), providerID, state.NativeAcpSessionID) {
 				return nil, errAcpSessionStartBusy
 			}
 			continue
@@ -231,17 +273,21 @@ func (s *muxServer) recoverNativeChat(ctx context.Context, state restoreWindowSt
 			}
 			return nil, err
 		}
-		if acpBridgeMatchesSession(info, providerID, state.NativeAcpSessionID) {
+		if recoverySessionOccupied(info, providerID, state.NativeAcpSessionID) {
 			return nil, errAcpSessionStartBusy
 		}
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	bridge, err := startAcpBridgeInProcess(ctx, providerID, label, command, state.Cwd, func(b *acpBridge) {
+	bridge, err := startAcpBridgeWithAbort(ctx, providerID, label, command, state.Cwd, func(b *acpBridge) {
 		acpBridgeForChat(state.NativeAcpSessionID)(b)
+		b.recoveredChat = true
 		b.setOrchestratorContext(s.session, s.socketPath, "")
 		b.setDisableChildOrchestratorMcp(state.OrchestratorMcpDisabled)
+	}, func(b *acpBridge) {
+		s.abortRecoveredChat(b, release)
+		release = nil
 	})
 	if err != nil {
 		return nil, err
@@ -256,7 +302,7 @@ func (s *muxServer) recoverNativeChat(ctx context.Context, state restoreWindowSt
 
 // Grok ships a cursor-agent alias that can shadow an installed Cursor.
 // Check both the path and the symlink destination, and keep searching.
-func recoveryCursorExecutable(path string) (string, error) {
+func recoveryExecutableInPath(path, name string) (string, error) {
 	isGrok := func(candidate string) bool {
 		normalized := strings.ToLower(filepath.ToSlash(candidate))
 		base := trimGrokExecutableSuffix(filepath.Base(normalized))
@@ -266,8 +312,14 @@ func recoveryCursorExecutable(path string) (string, error) {
 		if !filepath.IsAbs(dir) {
 			continue
 		}
-		candidate, err := exec.LookPath(filepath.Join(dir, "cursor-agent"))
-		if err != nil || isGrok(candidate) {
+		candidate, err := exec.LookPath(filepath.Join(dir, name))
+		if err != nil {
+			continue
+		}
+		if name != "cursor-agent" && name != "agent" {
+			return candidate, nil
+		}
+		if isGrok(candidate) {
 			continue
 		}
 		resolved, err := filepath.EvalSymlinks(candidate)
@@ -278,33 +330,54 @@ func recoveryCursorExecutable(path string) (string, error) {
 	return "", exec.ErrNotFound
 }
 
-func (s *muxServer) recoveryExecutable(ctx context.Context, name, cwd string) (string, error) {
-	if name == "cursor-agent" {
-		path, err := recoveryCursorExecutable(os.Getenv("PATH"))
-		if err == nil || runtime.GOOS == "windows" || ctx.Err() != nil {
-			return path, err
+// Keep ACP adapter names separate from terminal commands. Only the direct
+// CLI implementations share the registry's executable search order.
+func recoveryExecutableNames(name string) []string {
+	switch name {
+	case "opencode", "copilot", "agy":
+		return agentRegistry[agentToolFromCommandName(name)].launch.executableSearchOrder
+	case "cursor-agent":
+		return []string{"cursor-agent", "agent"}
+	}
+	return []string{name}
+}
+
+func (s *muxServer) recoveryExecutable(ctx context.Context, name, cwd string, recovery *nativeRecovery) (string, error) {
+	names := recoveryExecutableNames(name)
+	find := func(path string) (string, error) {
+		for _, candidate := range names {
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
+			if executable, err := recoveryExecutableInPath(path, candidate); err == nil {
+				return executable, nil
+			}
 		}
-		// A single command -v would stop at the shadowing alias.
-		profilePath, status, _, probeErr := s.runShellCommandContextWithOptions(ctx,
-			orchestratorPosixLaunchPrefix+`printf '%s' "$PATH"`, runCommandOptions{cwd: cwd, stdoutOnly: true})
-		if probeErr != nil || status != 0 {
-			return "", err
+		return "", exec.ErrNotFound
+	}
+	if path, err := find(os.Getenv("PATH")); err == nil {
+		return path, nil
+	}
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	// A single command -v would stop at a shadowing Grok alias.
+	probe := orchestratorPosixLaunchPrefix + `printf '%s' "$PATH"`
+	if runtime.GOOS == "windows" {
+		if recovery.windowsPath != nil {
+			return find(*recovery.windowsPath)
 		}
-		return recoveryCursorExecutable(profilePath)
+		probe = "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " +
+			encodePowerShellCommandUTF16LE(recoveryWindowsProfile+`[Console]::OutputEncoding=[Text.Encoding]::UTF8;[Console]::Write($env:Path)`)
 	}
-	path, err := orchestratorLookPath(name)
-	if err == nil || runtime.GOOS == "windows" || ctx.Err() != nil {
-		return path, err
+	profilePath, status, _, probeErr := s.runShellCommandContextWithOptions(ctx, probe, runCommandOptions{cwd: cwd, stdoutOnly: true})
+	if probeErr != nil || status != 0 {
+		return "", exec.ErrNotFound
 	}
-	// The server already imports login and common install directories.
-	// A non-login shell can add more when it sources the launch profiles.
-	output, status, _, probeErr := s.runShellCommandContextWithOptions(ctx,
-		orchestratorPosixLaunchPrefix+"command -v "+shellQuote(name), runCommandOptions{cwd: cwd, stdoutOnly: true})
-	path = strings.TrimSuffix(output, "\n")
-	if probeErr != nil || status != 0 || !filepath.IsAbs(path) {
-		return "", err
+	if runtime.GOOS == "windows" {
+		recovery.windowsPath = &profilePath
 	}
-	return exec.LookPath(path)
+	return find(profilePath)
 }
 
 func recoveryDirectory() string {

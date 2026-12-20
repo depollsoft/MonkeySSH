@@ -5498,7 +5498,13 @@ func (s *muxServer) restoreOrCreateInitialWindow(
 	restored := 0
 	// All native starts share one budget. Leave room for the login PATH
 	// probe, the terminal windows and the first control handshake.
-	recoveryCtx, cancel := context.WithTimeout(context.Background(), socketTimeout/3)
+	budget := socketTimeout / 3
+	if runtime.GOOS == "windows" {
+		// Windows has no login PATH probe before recovery. Use that time
+		// for one PowerShell user and profile PATH lookup.
+		budget += socketTimeout / 3
+	}
+	recoveryCtx, cancel := context.WithTimeout(context.Background(), budget)
 	defer cancel()
 	var native nativeRecovery
 	for i, state := range restore.Windows {
@@ -5514,7 +5520,7 @@ func (s *muxServer) restoreOrCreateInitialWindow(
 		options := createWindowOptionsForRestore(state, restore.StartInYoloMode)
 		options.windowID = reservedIDs[i]
 		if recovered != nil && len(options.args) == 0 {
-			recovered.stop()
+			s.abortRecoveredChat(recovered, nil)
 			continue
 		}
 		window, err := s.createWindow(options)
@@ -5528,7 +5534,7 @@ func (s *muxServer) restoreOrCreateInitialWindow(
 		}
 		if err != nil {
 			if recovered != nil {
-				recovered.stop()
+				s.abortRecoveredChat(recovered, nil)
 			}
 			continue
 		}
@@ -10545,6 +10551,14 @@ func startAcpBridgeInProcess(
 	cwd string,
 	configure func(*acpBridge),
 ) (*acpBridge, error) {
+	return startAcpBridgeWithAbort(ctx, providerID, provider, command, cwd, configure, (*acpBridge).stop)
+}
+
+func startAcpBridgeWithAbort(
+	ctx context.Context,
+	providerID, provider, command, cwd string,
+	configure, abort func(*acpBridge),
+) (*acpBridge, error) {
 	if err := validateAcpLaunch(provider, command, cwd); err != nil {
 		return nil, err
 	}
@@ -10584,7 +10598,7 @@ func startAcpBridgeInProcess(
 		}
 	case <-ctx.Done():
 	}
-	bridge.stop()
+	abort(bridge)
 	return nil, errors.New("ACP bridge did not start")
 }
 

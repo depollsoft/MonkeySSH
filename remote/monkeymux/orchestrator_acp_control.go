@@ -1369,6 +1369,24 @@ const orchestratorCodexWindowsPreamble = `if($null -eq $env:NO_BROWSER){ $env:NO
 const claudePosixPreamble = `if [ -n "${MONKEYMUX_CLAUDE_PROBE:-}" ]; then __flClaude=$("$MONKEYMUX_CLAUDE_PROBE" acp claude-probe </dev/null 2>/dev/null) || __flClaude=; [ -z "$__flClaude" ] || export CLAUDE_CODE_EXECUTABLE="$__flClaude"; unset __flClaude MONKEYMUX_CLAUDE_PROBE MONKEYMUX_CLAUDE_DIR; fi; `
 const claudeWindowsPreamble = `if($env:MONKEYMUX_CLAUDE_PROBE){ $__flClaude=& $env:MONKEYMUX_CLAUDE_PROBE acp claude-probe; if($__flClaude){ $env:CLAUDE_CODE_EXECUTABLE=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($__flClaude)) }; $env:MONKEYMUX_CLAUDE_PROBE=$null; $env:MONKEYMUX_CLAUDE_DIR=$null };`
 
+// Keep the recovery lookup and launch in sync with the Windows client.
+// Restore the working directory even if a profile changes it.
+const recoveryWindowsProfile = `$ProgressPreference='SilentlyContinue';$savedLocation=$PWD; ` +
+	`$env:Path+=';'+[Environment]::ExpandEnvironmentVariables([string][Environment]::GetEnvironmentVariable('Path','User')); ` +
+	`if($env:LOCALAPPDATA){$env:Path+=';'+(Join-Path $env:LOCALAPPDATA 'Programs\muse')}; ` +
+	`foreach($p in @($PROFILE.AllUsersAllHosts,$PROFILE.AllUsersCurrentHost,$PROFILE.CurrentUserAllHosts,$PROFILE.CurrentUserCurrentHost)){if($p -and (Test-Path -LiteralPath $p)){try{& $p *> $null}catch{}}}; ` +
+	`Set-Location -LiteralPath $savedLocation -ErrorAction Stop; `
+
+// The official Muse shim is a batch file, which the adapter cannot spawn.
+// Follow only the launcher's validated version selection, without updating.
+const museWindowsPreamble = `if([string]::IsNullOrWhiteSpace($env:MUSE_CODE_EXECUTABLE)){ ` +
+	`$m=(Get-Command muse -CommandType Application,ExternalScript -ErrorAction Stop|Select-Object -First 1).Source; ` +
+	`if([IO.Path]::GetExtension($m) -ne '.exe'){$d=Split-Path -Parent $m; ` +
+	`$v=[IO.File]::ReadAllText((Join-Path $d '.muse-version')).Trim(); ` +
+	`if($v -notmatch '^\d+\.\d+\.\d+-R\d+(\.\d+)?$'){throw 'Invalid Muse version'}; ` +
+	`$m=Join-Path $d ('muse-bin-'+$v+'.exe')}; ` +
+	`if(!(Test-Path -LiteralPath $m -PathType Leaf)){throw 'Muse executable unavailable'}; $env:MUSE_CODE_EXECUTABLE=$m}; `
+
 var orchestratorBuiltinAcpSpecs = map[string]orchestratorBuiltinAcpSpec{
 	"copilot": {
 		providerID: "builtin:copilot-cli",
@@ -1438,10 +1456,11 @@ var orchestratorBuiltinAcpSpecs = map[string]orchestratorBuiltinAcpSpec{
 		yoloFlag:   "--yolo",
 	},
 	"muse": {
-		providerID:  "builtin:muse-code",
-		label:       "Muse Code",
-		executable:  "muse-code-acp",
-		requiredExe: "muse",
+		providerID:      "builtin:muse-code",
+		label:           "Muse Code",
+		executable:      "muse-code-acp",
+		requiredExe:     "muse",
+		windowsPreamble: museWindowsPreamble,
 	},
 }
 
@@ -1471,12 +1490,12 @@ func resolveOrchestratorBuiltinAcpLaunch(
 	extraArgs []string,
 	env map[string]string,
 ) (tool, providerID, label, command string, warnings []string, err error) {
-	return resolveBuiltinAcpLaunch(context.Background(), rawAgent, yolo, extraArgs, env, orchestratorLookPath)
+	return resolveBuiltinAcpLaunch(context.Background(), rawAgent, yolo, extraArgs, env, false, orchestratorLookPath)
 }
 
 func resolveBuiltinAcpLaunch(
 	ctx context.Context,
-	rawAgent string, yolo bool, extraArgs []string, env map[string]string,
+	rawAgent string, yolo bool, extraArgs []string, env map[string]string, recovery bool,
 	lookPath func(string) (string, error),
 ) (tool, providerID, label, command string, warnings []string, err error) {
 	tool, ok := resolveOrchestratorAgentTool(rawAgent)
@@ -1537,6 +1556,9 @@ func resolveBuiltinAcpLaunch(
 		mergedEnv[k] = v
 	}
 
+	if recovery && runtime.GOOS == "windows" {
+		spec.windowsPreamble = recoveryWindowsProfile + spec.windowsPreamble
+	}
 	cmdStr, err := spec.shellCommandForOS(runtime.GOOS, argv, mergedEnv)
 	if err != nil {
 		return "", "", "", "", nil, err

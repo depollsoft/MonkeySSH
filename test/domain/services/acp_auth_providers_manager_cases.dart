@@ -838,7 +838,6 @@ void registerDomainServicesAcpAuthProvidersManagerTests() {
               acpSessionId: 'existing',
             );
             final result = await manager.reconnectSession(
-              restoredWindow: true,
               hostId: key.hostId,
               providerId: key.providerId,
               bridgeId: key.bridgeId,
@@ -851,6 +850,7 @@ void registerDomainServicesAcpAuthProvidersManagerTests() {
                 commandHash: 'hash',
                 state: MonkeyMuxAcpProviderState.running,
                 openSessionIds: {key.acpSessionId},
+                recoveryPending: true,
                 clientCount: 0,
                 pendingRequestCount: 0,
                 inFlightTurnCount: 0,

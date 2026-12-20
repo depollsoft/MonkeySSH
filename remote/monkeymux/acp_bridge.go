@@ -178,20 +178,21 @@ type acpBridgeInfo struct {
 	// the one the bridge was started to load, until it is, and those its
 	// clients show. HandoffChild marks the bridge of an agent another agent
 	// handed a task to. See acp_session_claim.go.
-	OpenSessionIDs []string `json:"openSessionIds,omitempty"`
-	HandoffChild   bool     `json:"handoffChild,omitempty"`
-	SessionTitle   string   `json:"sessionTitle,omitempty"`
-	Cwd            string   `json:"cwd,omitempty"`
-	Provider       string   `json:"provider,omitempty"`
-	CommandHash    string   `json:"commandHash,omitempty"`
-	State          string   `json:"state"`
-	ClientCount    int      `json:"clientCount"`
-	PendingRequest int      `json:"pendingRequestCount"`
-	InFlightTurn   int      `json:"inFlightTurnCount"`
-	ActiveChildren int      `json:"activeSubagentCount,omitempty"` // child sessions still working
-	LastActivity   int64    `json:"lastActivityUnix"`
-	StartedAt      int64    `json:"startedAtUnix"`
-	NextSequence   uint64   `json:"nextSequence"`
+	RecoveryPending bool     `json:"recoveryPending,omitempty"`
+	OpenSessionIDs  []string `json:"openSessionIds,omitempty"`
+	HandoffChild    bool     `json:"handoffChild,omitempty"`
+	SessionTitle    string   `json:"sessionTitle,omitempty"`
+	Cwd             string   `json:"cwd,omitempty"`
+	Provider        string   `json:"provider,omitempty"`
+	CommandHash     string   `json:"commandHash,omitempty"`
+	State           string   `json:"state"`
+	ClientCount     int      `json:"clientCount"`
+	PendingRequest  int      `json:"pendingRequestCount"`
+	InFlightTurn    int      `json:"inFlightTurnCount"`
+	ActiveChildren  int      `json:"activeSubagentCount,omitempty"` // child sessions still working
+	LastActivity    int64    `json:"lastActivityUnix"`
+	StartedAt       int64    `json:"startedAtUnix"`
+	NextSequence    uint64   `json:"nextSequence"`
 	// InFlightSessionRefs names, by acpPushSessionIDRef, the sessions that
 	// InFlightTurn counts a request or a turn for, so a client showing one
 	// chat is not kept busy by another on the same bridge. It is null when
@@ -456,6 +457,7 @@ type acpBridge struct {
 	// resumeSessionID is the session this bridge was started to load, until
 	// a session is set up on it; see acp_session_claim.go.
 	resumeSessionID string
+	recoveredChat   bool
 	// handoffBusy holds the sessions with a handed-off task still running
 	// or a result still owed, which count as working like a subagent does.
 	handoffBusy map[string]bool
@@ -4613,24 +4615,25 @@ func (b *acpBridge) snapshotLocked() acpBridgeInfo {
 	// A held turn also ends when its last working child goes quiet.
 	b.settleHeldTurnsLocked(now)
 	info := acpBridgeInfo{
-		ID:             b.id,
-		ProviderID:     b.providerID,
-		SessionID:      b.sessionID,
-		OpenSessionIDs: b.openSessionIDsLocked(),
-		HandoffChild:   b.handoffParent != "",
-		SessionTitle:   b.sessionTitleLocked(),
-		Cwd:            b.cwd,
-		Provider:       b.provider,
-		CommandHash:    b.commandHash,
-		State:          b.state,
-		ClientCount:    len(b.clients),
-		PendingRequest: len(b.pendingRequests),
-		InFlightTurn:   len(b.inFlightTurns) + len(b.push.activeTurns),
-		LastActivity:   b.lastActivity.Unix(),
-		StartedAt:      b.startedAt.Unix(),
-		NextSequence:   b.nextSequence,
-		Writer:         b.writerInfoLocked(now),
-		ActiveChildren: b.activeSubagentCountLocked(now),
+		ID:              b.id,
+		ProviderID:      b.providerID,
+		SessionID:       b.sessionID,
+		OpenSessionIDs:  b.openSessionIDsLocked(),
+		RecoveryPending: b.recoveredChat && b.resumeSessionID != "" && b.sessionID == "",
+		HandoffChild:    b.handoffParent != "",
+		SessionTitle:    b.sessionTitleLocked(),
+		Cwd:             b.cwd,
+		Provider:        b.provider,
+		CommandHash:     b.commandHash,
+		State:           b.state,
+		ClientCount:     len(b.clients),
+		PendingRequest:  len(b.pendingRequests),
+		InFlightTurn:    len(b.inFlightTurns) + len(b.push.activeTurns),
+		LastActivity:    b.lastActivity.Unix(),
+		StartedAt:       b.startedAt.Unix(),
+		NextSequence:    b.nextSequence,
+		Writer:          b.writerInfoLocked(now),
+		ActiveChildren:  b.activeSubagentCountLocked(now),
 
 		InFlightSessionRefs: b.inFlightSessionRefsLocked(),
 

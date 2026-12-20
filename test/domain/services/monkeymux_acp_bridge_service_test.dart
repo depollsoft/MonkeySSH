@@ -1518,7 +1518,6 @@ void main() {
                     providerId: launch.providerId,
                     nativeAcpDefaultStore: const {
                       'builtin:cursor-agent-acp',
-                      'builtin:claude-agent-acp',
                       'builtin:opencode',
                       'builtin:antigravity-acp',
                     }.contains(launch.providerId),
@@ -2615,6 +2614,7 @@ touch "$HOME/installed"
                   {
                     ..._metadata(),
                     'openSessionIds': ['parent', '', 'x' * 257, 12],
+                    'recoveryPending': true,
                     'providerId': 'any-agent',
                     'provider': 'Any agent',
                     'sessionTitle': 'Fix UI Alignment And Reconnect State',
@@ -2638,6 +2638,7 @@ touch "$HOME/installed"
     expect(bridges, hasLength(3));
     expect(bridges[0].sessionTitle, 'Fix UI Alignment And Reconnect State');
     expect(bridges[0].openSessionIds, {'parent'});
+    expect(bridges[0].recoveryPending, isTrue);
     expect(bridges[0].reportsSession('parent'), isTrue);
     expect(bridges[0].reportsSession('session-1'), isTrue);
     expect(bridges[0].reportsSession('unrelated'), isFalse);

@@ -221,7 +221,7 @@ func TestWindowRecoveryRestoresNativeChatsWithoutShellCopies(t *testing.T) {
 		t.Fatalf("lost chat identity: %+v", chat)
 	}
 	info, err := acpBridgeStatus(chat.NativeAcpBridgeID)
-	if err != nil || !acpBridgeRunsSession(info, provider, conversation) || info.Cwd != cwd {
+	if err != nil || !info.RecoveryPending || !acpBridgeRunsSession(info, provider, conversation) || info.Cwd != cwd {
 		t.Fatalf("missing claimed session: %+v, %v", info, err)
 	}
 	// A second restore of the same conversation must not own or kill the
@@ -400,17 +400,78 @@ func TestWindowRecoveryFindsCursorPastGrokAliases(t *testing.T) {
 	}
 	shadowed := grok + ":" + shim + ":/usr/bin:/bin"
 	t.Setenv("PATH", shadowed+":"+real)
-	if got, err := server.recoveryExecutable(t.Context(), "cursor-agent", dir); err != nil || got != cursor {
+	if got, err := server.recoveryExecutable(t.Context(), "cursor-agent", dir, &nativeRecovery{}); err != nil || got != cursor {
 		t.Fatalf("inherited PATH selected %q, %v", got, err)
 	}
 	t.Setenv("PATH", shadowed)
-	if got, err := server.recoveryExecutable(t.Context(), "cursor-agent", dir); err == nil || got != "" {
+	if got, err := server.recoveryExecutable(t.Context(), "cursor-agent", dir, &nativeRecovery{}); err == nil || got != "" {
 		t.Fatal("accepted Grok as Cursor")
 	}
 	if err := os.WriteFile(filepath.Join(dir, ".profile"), []byte("export PATH=\"$PATH:$HOME/cursor\"\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := server.recoveryExecutable(t.Context(), "cursor-agent", dir); err != nil || got != cursor {
+	if got, err := server.recoveryExecutable(t.Context(), "cursor-agent", dir, &nativeRecovery{}); err != nil || got != cursor {
 		t.Fatalf("profile PATH selected %q, %v", got, err)
+	}
+}
+
+func TestWindowRecoveryResolvesDirectAgentAliases(t *testing.T) {
+	isolateTestRuntime(t)
+	server := newMuxServer("test")
+	defer server.close()
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+":/usr/bin:/bin")
+	for _, pair := range [][2]string{{"opencode", "open-code"}, {"opencode", "opencode2"}, {"copilot", "github-copilot"}, {"agy", "antigravity"}} {
+		alias := filepath.Join(dir, pair[1])
+		if err := os.WriteFile(alias, []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		path, err := server.recoveryExecutable(t.Context(), pair[0], dir, &nativeRecovery{})
+		if err != nil || path != alias {
+			t.Fatalf("wanted %q, got %q, %v", alias, path, err)
+		}
+	}
+}
+
+func TestWindowRecoveryAbortRetainsClaimUntilReaped(t *testing.T) {
+	isolateTestRuntime(t)
+	t.Setenv("XDG_RUNTIME_DIR", shortUnixSocketDir(t))
+	t.Setenv("SHELL", "/bin/sh")
+	server := newMuxServer("work")
+	defer server.close()
+	bridge, err := startAcpBridgeInProcess(t.Context(), "test:agent", "test", "exec sleep 30", t.TempDir(), acpBridgeForChat("chat"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	released := make(chan struct{})
+	// Hold the teardown after it publishes stopping state.
+	bridge.providerReapMu.Lock()
+	aborted := make(chan struct{})
+	go func() {
+		server.abortRecoveredChat(bridge, func() { close(released) })
+		close(aborted)
+	}()
+	select {
+	case <-aborted:
+	case <-time.After(time.Second):
+		bridge.providerReapMu.Unlock()
+		t.Fatal("abort blocked startup")
+	}
+	info := bridge.snapshot()
+	if info.State != "stopped" || !acpBridgeMatchesSession(info, "test:agent", "chat") {
+		bridge.providerReapMu.Unlock()
+		t.Fatal("stopping status lost the session")
+	}
+	select {
+	case <-released:
+		bridge.providerReapMu.Unlock()
+		t.Fatal("claim released before provider exit")
+	default:
+	}
+	bridge.providerReapMu.Unlock()
+	select {
+	case <-released:
+	case <-time.After(5 * time.Second):
+		t.Fatal("claim not released on exit")
 	}
 }
