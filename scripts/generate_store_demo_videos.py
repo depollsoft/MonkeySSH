@@ -192,17 +192,18 @@ def _compose_output(
             beat_offsets=beat_offsets,
         )
     elif output.kind == 'landscape_promo':
-        _compose_landscape_promo(
+        _compose_promo(
             raw_path=raw_path,
             output_path=output_path,
             beat_offsets=beat_offsets,
+            style=_landscape_promo_style(),
         )
     elif output.kind == 'portrait_ads':
-        _compose_promotional_video(
-            target=screenshot_target,
+        _compose_promo(
             raw_path=raw_path,
             output_path=output_path,
             beat_offsets=beat_offsets,
+            style=_portrait_promo_style(screenshot_target),
         )
     else:
         raise ValueError(f'Unknown video output kind: {output.kind}')
@@ -334,32 +335,170 @@ def _compute_beat_offsets(
     return [max(0.0, beat_times[beat] - origin) for beat in expected]
 
 
-def _compose_promotional_video(
+@dataclass(frozen=True)
+class _PromoStyle:
+    layout: dict[str, int]
+    tmpdir_prefix: str
+    bg_filter: str
+    silent_audio: bool
+    min_output_bytes: int
+    output_label: str
+    gradient_delta: tuple[int, int, int]
+    bg_glows: tuple[tuple[tuple[int, int, int, int], tuple[int, int, int, int]], ...]
+    bg_glow_blur: int
+    brand_font_size: int
+    tagline_font_size: int
+    brand_xy: tuple[int, int]
+    tagline_xy: tuple[int, int]
+    tagline_color: tuple[int, int, int]
+    halo_pad: int
+    halo_radius: int
+    halo_width: int
+    halo_blur: int
+    frame_pad: int
+    frame_radius: int
+    shadow_blur: int
+    text_x: int
+    text_w: int
+    text_top: int
+    font_sizes: tuple[int, int, int, int]
+    glow_size: int
+    glow_alpha: int
+    drift_top: tuple[float, float, float, float]
+    drift_bottom: tuple[float, float, float, float]
+    slide_px: int
+    slide_out: bool
+    timeline_x0: int
+    timeline_x1: int
+    timeline_y: int
+    timeline_nodes: tuple[int, int, int, int]
+    timeline_center_label: bool
+
+
+def _portrait_promo_style(target: store_screenshots.ScreenshotTarget) -> _PromoStyle:
+    layout = _promo_layout(target)
+    w, h = layout['canvas_width'], layout['canvas_height']
+    big = h > 2600
+    margin = int(w * 0.072)
+    brand_x = int(w * 0.08)
+    return _PromoStyle(
+        layout=layout,
+        tmpdir_prefix='monkeyssh-demo-compose-',
+        # Gentle living color drift plus imperceptible temporal grain keeps
+        # the gradient backdrop measurably in motion every frame, even during
+        # long static app holds, so freeze validation stays meaningful.
+        bg_filter="[1:v]format=rgba,hue=h='14*sin(2*PI*t/16)':s=1.06,noise=alls=8:allf=t[bg]",
+        silent_audio=False,
+        min_output_bytes=500_000,
+        output_label='composed demo video',
+        gradient_delta=(15, 8, 24),
+        bg_glows=(
+            ((-w // 3, -h // 8, w // 2, h // 3), (0, 201, 255, 72)),
+            ((w // 2, h // 5, w + w // 4, h), (167, 139, 250, 56)),
+            ((-w // 4, h // 2, w // 3, h + h // 5), (244, 114, 182, 36)),
+        ),
+        bg_glow_blur=90,
+        brand_font_size=40 if target.platform == 'ios' else 36,
+        tagline_font_size=22 if target.platform == 'ios' else 20,
+        brand_xy=(brand_x, int(h * 0.045)),
+        tagline_xy=(brand_x, int(h * 0.073)),
+        tagline_color=(208, 213, 221),
+        halo_pad=70,
+        halo_radius=120,
+        halo_width=26,
+        halo_blur=60,
+        frame_pad=18,
+        frame_radius=48,
+        shadow_blur=26,
+        text_x=margin,
+        text_w=w - 2 * margin,
+        text_top=int(h * 0.103),
+        font_sizes=(28, 62, 30, 34) if big else (23, 50, 25, 28),
+        glow_size=int(w * 0.5),
+        glow_alpha=80,
+        drift_top=(0.20, 0.10, 0.06, 0.012),
+        drift_bottom=(0.80, 0.10, 0.94, 0.012),
+        slide_px=48,
+        slide_out=True,
+        timeline_x0=margin,
+        timeline_x1=w - margin,
+        timeline_y=int(h * 0.955),
+        timeline_nodes=(11, 15, 9, 9),
+        timeline_center_label=True,
+    )
+
+
+def _landscape_promo_style() -> _PromoStyle:
+    layout = _landscape_layout()
+    w, h = layout['canvas_width'], layout['canvas_height']
+    panel_x = layout['screen_x'] + layout['screen_width'] + int(w * 0.045)
+    panel_w = w - panel_x - int(w * 0.05)
+    return _PromoStyle(
+        layout=layout,
+        tmpdir_prefix='monkeyssh-landscape-',
+        bg_filter="[1:v]format=rgba,hue=h='12*sin(2*PI*t/16)':s=1.05,noise=alls=6:allf=t[bg]",
+        silent_audio=True,
+        min_output_bytes=300_000,
+        output_label='landscape promo',
+        gradient_delta=(14, 8, 22),
+        bg_glows=(
+            ((-w // 5, -h // 3, w // 2, h // 2), (0, 201, 255, 60)),
+            ((w // 2, h // 3, w + w // 5, h + h // 4), (167, 139, 250, 52)),
+        ),
+        bg_glow_blur=120,
+        brand_font_size=38,
+        tagline_font_size=22,
+        brand_xy=(panel_x, int(h * 0.11)),
+        tagline_xy=(panel_x, int(h * 0.165)),
+        tagline_color=(206, 214, 229),
+        halo_pad=56,
+        halo_radius=96,
+        halo_width=20,
+        halo_blur=48,
+        frame_pad=16,
+        frame_radius=44,
+        shadow_blur=24,
+        text_x=panel_x,
+        text_w=panel_w,
+        text_top=int(h * 0.30),
+        font_sizes=(int(h * 0.026), int(h * 0.066), int(h * 0.030), int(h * 0.030)),
+        glow_size=int(w * 0.42),
+        glow_alpha=44,
+        drift_top=(0.72, 0.07, 0.26, 0.06),
+        drift_bottom=(0.83, 0.06, 0.80, 0.06),
+        slide_px=40,
+        slide_out=False,
+        timeline_x0=panel_x,
+        timeline_x1=panel_x + panel_w,
+        timeline_y=int(h * 0.88),
+        timeline_nodes=(10, 13, 8, 8),
+        timeline_center_label=False,
+    )
+
+
+def _compose_promo(
     *,
-    target: store_screenshots.ScreenshotTarget,
     raw_path: Path,
     output_path: Path,
     beat_offsets: list[float],
+    style: _PromoStyle,
 ) -> None:
     ffmpeg = shutil.which('ffmpeg')
     if ffmpeg is None:
-        raise RuntimeError('ffmpeg is required to compose store demo videos.')
+        raise RuntimeError(f'ffmpeg is required to compose the {style.output_label}.')
 
-    duration = _video_duration(raw_path)
-    duration = min(duration, MAX_COMPOSE_DURATION)
+    duration = min(_video_duration(raw_path), MAX_COMPOSE_DURATION)
     seg_starts = _segment_starts(beat_offsets, duration)
-    with tempfile.TemporaryDirectory(prefix='monkeyssh-demo-compose-') as tmpdir:
+    layout = style.layout
+    with tempfile.TemporaryDirectory(prefix=style.tmpdir_prefix) as tmpdir:
         tmpdir_path = Path(tmpdir)
-        layout = _promo_layout(target)
-
         base_path = tmpdir_path / 'base.png'
-        _create_promo_base(target, layout).save(base_path)
+        _create_promo_base(style).save(base_path)
 
         frames_dir = tmpdir_path / 'overlay-frames'
         frames_dir.mkdir(parents=True, exist_ok=True)
         _render_overlay_frames(
-            target=target,
-            layout=layout,
+            style=style,
             duration=duration,
             fps=OVERLAY_FPS,
             directory=frames_dir,
@@ -389,17 +528,17 @@ def _compose_promotional_video(
             '-i',
             str(frames_dir / 'frame-%05d.png'),
         ]
+        if style.silent_audio:
+            command.extend(
+                ['-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000'],
+            )
 
         filter_parts = [
             (
                 f'[0:v]scale={screen_w}:{screen_h}:'
                 'force_original_aspect_ratio=decrease,setsar=1[app]'
             ),
-            # Gentle living color drift plus imperceptible temporal grain keeps
-            # the gradient backdrop measurably in motion every frame, even during
-            # long static app holds, so freeze validation stays meaningful.
-            "[1:v]format=rgba,hue=h='14*sin(2*PI*t/16)':s=1.06,"
-            "noise=alls=8:allf=t[bg]",
+            style.bg_filter,
             (
                 f'[bg][app]overlay=x={screen_x}+({screen_w}-w)/2:'
                 f'y={screen_y}+({screen_h}-h)/2:shortest=1[comp]'
@@ -409,13 +548,10 @@ def _compose_promotional_video(
         ]
 
         output_path.parent.mkdir(parents=True, exist_ok=True)
+        command.extend(['-filter_complex', ';'.join(filter_parts), '-map', '[out]'])
+        command.extend(['-map', '3:a'] if style.silent_audio else ['-an'])
         command.extend(
             [
-                '-filter_complex',
-                ';'.join(filter_parts),
-                '-map',
-                '[out]',
-                '-an',
                 '-r',
                 str(OVERLAY_FPS),
                 '-t',
@@ -426,15 +562,18 @@ def _compose_promotional_video(
                 'high',
                 '-pix_fmt',
                 'yuv420p',
-                '-movflags',
-                '+faststart',
-                str(output_path),
             ]
         )
+        if style.silent_audio:
+            command.extend(['-c:a', 'aac', '-b:a', '256k', '-ac', '2'])
+        command.extend(['-movflags', '+faststart'])
+        if style.silent_audio:
+            command.append('-shortest')
+        command.append(str(output_path))
         subprocess.run(command, cwd=ROOT, check=True)
 
-    if output_path.stat().st_size < 500_000:
-        raise RuntimeError(f'{output_path} is too small to be a composed demo video')
+    if output_path.stat().st_size < style.min_output_bytes:
+        raise RuntimeError(f'{output_path} is too small to be a {style.output_label}')
     print(f'Wrote {display_path(output_path)}')
 
 
@@ -654,109 +793,6 @@ def _draw_app_preview_progress(
     )
 
 
-def _compose_landscape_promo(
-    *,
-    raw_path: Path,
-    output_path: Path,
-    beat_offsets: list[float],
-) -> None:
-    """Composes a 16:9 landscape branded promo for the Google Play preview slot
-    (uploaded to YouTube): the portrait app capture sits in a device frame on the
-    left with branded copy on the right. No black bars; the live app is visible
-    from the first frame."""
-    ffmpeg = shutil.which('ffmpeg')
-    if ffmpeg is None:
-        raise RuntimeError('ffmpeg is required to compose the landscape promo.')
-    duration = min(_video_duration(raw_path), MAX_COMPOSE_DURATION)
-    seg_starts = _segment_starts(beat_offsets, duration)
-    layout = _landscape_layout()
-    with tempfile.TemporaryDirectory(prefix='monkeyssh-landscape-') as tmpdir:
-        tmpdir_path = Path(tmpdir)
-        base_path = tmpdir_path / 'base.png'
-        _create_landscape_base(layout).save(base_path)
-        frames_dir = tmpdir_path / 'overlay-frames'
-        frames_dir.mkdir(parents=True, exist_ok=True)
-        _render_landscape_overlays(
-            layout=layout,
-            duration=duration,
-            fps=OVERLAY_FPS,
-            directory=frames_dir,
-            seg_starts=seg_starts,
-        )
-        screen_w = layout['screen_width']
-        screen_h = layout['screen_height']
-        screen_x = layout['screen_x']
-        screen_y = layout['screen_y']
-        filter_parts = [
-            (
-                f'[0:v]scale={screen_w}:{screen_h}:'
-                'force_original_aspect_ratio=decrease,setsar=1[app]'
-            ),
-            "[1:v]format=rgba,hue=h='12*sin(2*PI*t/16)':s=1.05,"
-            "noise=alls=6:allf=t[bg]",
-            (
-                f'[bg][app]overlay=x={screen_x}+({screen_w}-w)/2:'
-                f'y={screen_y}+({screen_h}-h)/2:shortest=1[comp]'
-            ),
-            '[comp][2:v]overlay=0:0:shortest=1[ov]',
-            '[ov]format=yuv420p[out]',
-        ]
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        command = [
-            ffmpeg,
-            '-y',
-            '-loglevel',
-            'error',
-            '-i',
-            str(raw_path),
-            '-loop',
-            '1',
-            '-t',
-            f'{duration:.3f}',
-            '-i',
-            str(base_path),
-            '-framerate',
-            str(OVERLAY_FPS),
-            '-i',
-            str(frames_dir / 'frame-%05d.png'),
-            '-f',
-            'lavfi',
-            '-i',
-            'anullsrc=channel_layout=stereo:sample_rate=48000',
-            '-filter_complex',
-            ';'.join(filter_parts),
-            '-map',
-            '[out]',
-            '-map',
-            '3:a',
-            '-r',
-            str(OVERLAY_FPS),
-            '-t',
-            f'{duration:.3f}',
-            '-c:v',
-            'libx264',
-            '-profile:v',
-            'high',
-            '-pix_fmt',
-            'yuv420p',
-            '-c:a',
-            'aac',
-            '-b:a',
-            '256k',
-            '-ac',
-            '2',
-            '-movflags',
-            '+faststart',
-            '-shortest',
-            str(output_path),
-        ]
-        subprocess.run(command, cwd=ROOT, check=True)
-
-    if output_path.stat().st_size < 300_000:
-        raise RuntimeError(f'{output_path} is too small to be a landscape promo')
-    print(f'Wrote {display_path(output_path)}')
-
-
 def _landscape_layout() -> dict[str, int]:
     width, height = 1920, 1080
     screen_h = int(height * 0.84)
@@ -771,208 +807,6 @@ def _landscape_layout() -> dict[str, int]:
         'screen_x': screen_x,
         'screen_y': screen_y,
     }
-
-
-def _create_landscape_base(layout: dict[str, int]) -> Image.Image:
-    width = layout['canvas_width']
-    height = layout['canvas_height']
-    image = Image.new('RGB', (width, height), (8, 10, 24))
-    draw = ImageDraw.Draw(image)
-    for y in range(height):
-        ratio = y / max(height - 1, 1)
-        draw.line(
-            [(0, y), (width, y)],
-            fill=(int(9 + ratio * 14), int(12 + ratio * 8), int(31 + ratio * 22)),
-        )
-    glows = Image.new('RGBA', image.size, (0, 0, 0, 0))
-    glow_draw = ImageDraw.Draw(glows)
-    glow_draw.ellipse(
-        (-width // 5, -height // 3, width // 2, height // 2), fill=(0, 201, 255, 60),
-    )
-    glow_draw.ellipse(
-        (width // 2, height // 3, width + width // 5, height + height // 4),
-        fill=(167, 139, 250, 52),
-    )
-    image = Image.alpha_composite(
-        image.convert('RGBA'), glows.filter(ImageFilter.GaussianBlur(radius=120)),
-    )
-    draw = ImageDraw.Draw(image)
-
-    brand_font = _load_font(38, bold=True, mono=True)
-    tagline_font = _load_font(22)
-    panel_x = layout['screen_x'] + layout['screen_width'] + int(width * 0.045)
-    draw.text((panel_x, int(height * 0.11)), 'MonkeySSH', font=brand_font, fill=(255, 255, 255))
-    draw.text(
-        (panel_x, int(height * 0.165)),
-        'Run coding agents over SSH, from anywhere',
-        font=tagline_font,
-        fill=(206, 214, 229),
-    )
-
-    screen_x = layout['screen_x']
-    screen_y = layout['screen_y']
-    screen_width = layout['screen_width']
-    screen_height = layout['screen_height']
-    halo = Image.new('RGBA', image.size, (0, 0, 0, 0))
-    halo_draw = ImageDraw.Draw(halo)
-    halo_draw.rounded_rectangle(
-        [
-            screen_x - 56,
-            screen_y - 56,
-            screen_x + screen_width + 56,
-            screen_y + screen_height + 56,
-        ],
-        radius=96,
-        outline=(0, 201, 255, 90),
-        width=20,
-    )
-    image = Image.alpha_composite(image, halo.filter(ImageFilter.GaussianBlur(radius=48)))
-    shadow = Image.new('RGBA', image.size, (0, 0, 0, 0))
-    shadow_draw = ImageDraw.Draw(shadow)
-    frame_rect = [
-        screen_x - 16,
-        screen_y - 16,
-        screen_x + screen_width + 16,
-        screen_y + screen_height + 16,
-    ]
-    shadow_draw.rounded_rectangle(frame_rect, radius=44, fill=(0, 0, 0, 170))
-    image = Image.alpha_composite(image, shadow.filter(ImageFilter.GaussianBlur(radius=24)))
-    draw = ImageDraw.Draw(image)
-    draw.rounded_rectangle(
-        frame_rect, radius=44, outline=(255, 255, 255, 80), width=4, fill=(5, 8, 22, 255),
-    )
-    return image
-
-
-def _render_landscape_overlays(
-    *,
-    layout: dict[str, int],
-    duration: float,
-    fps: int,
-    directory: Path,
-    seg_starts: list[float],
-) -> None:
-    width = layout['canvas_width']
-    height = layout['canvas_height']
-    segments = _promo_segments()
-    panel_x = layout['screen_x'] + layout['screen_width'] + int(width * 0.045)
-    panel_w = width - panel_x - int(width * 0.05)
-    fonts = {
-        'eyebrow': _load_font(int(height * 0.026), bold=True, mono=True),
-        'headline': _load_font(int(height * 0.066), bold=True),
-        'body': _load_font(int(height * 0.030)),
-        'label': _load_font(int(height * 0.030), bold=True, mono=True),
-    }
-    text_top = int(height * 0.30)
-    glow_sprites = [
-        _glow_sprite(segment.accent, int(width * 0.42), alpha=44) for segment in segments
-    ]
-    layers = [
-        _render_segment_text(segment, index + 1, len(segments), panel_w, fonts)
-        for index, segment in enumerate(segments)
-    ]
-    frame_count = int(math.ceil(duration * fps)) + 1
-    for index in range(frame_count):
-        t = min(index / fps, duration)
-        frame = Image.new('RGBA', (width, height), (0, 0, 0, 0))
-        _draw_landscape_drift_glow(frame, t, seg_starts, glow_sprites, layout)
-        for seg_index in range(len(segments)):
-            start, seg_len = _segment_span(seg_index, seg_starts, duration)
-            local = t - start
-            fade = 0.5
-            if local < -fade or local > seg_len + fade:
-                continue
-            alpha_in = _clamp01(local / fade)
-            alpha_out = (
-                1.0
-                if seg_index == len(segments) - 1
-                else _clamp01((seg_len - local) / fade)
-            )
-            env = min(alpha_in, alpha_out)
-            if env <= 0.01:
-                continue
-            layer = layers[seg_index].copy()
-            _scale_alpha(layer, env)
-            slide = int((1 - _ease_in_out(alpha_in)) * 40)
-            frame.alpha_composite(layer, (panel_x, text_top + slide))
-        _draw_landscape_timeline(
-            frame, t, segments, seg_starts, duration, panel_x, panel_w, height, fonts,
-        )
-        frame.save(directory / f'frame-{index:05d}.png')
-
-
-def _draw_landscape_drift_glow(
-    frame: Image.Image,
-    t: float,
-    seg_starts: list[float],
-    glow_sprites: list[Image.Image],
-    layout: dict[str, int],
-) -> None:
-    width = layout['canvas_width']
-    height = layout['canvas_height']
-    sprite = glow_sprites[_segment_at(t, seg_starts)]
-    size = sprite.width
-    phase = 2 * math.pi * t
-    top_x = int(width * 0.72 + math.sin(phase / 9) * width * 0.07) - size // 2
-    top_y = int(height * 0.26 + math.cos(phase / 11) * height * 0.06) - size // 2
-    frame.alpha_composite(sprite, (top_x, top_y))
-    bottom_x = int(width * 0.83 + math.sin(phase / 8 + 1.7) * width * 0.06) - size // 2
-    bottom_y = int(height * 0.80 + math.cos(phase / 10) * height * 0.06) - size // 2
-    frame.alpha_composite(sprite, (bottom_x, bottom_y))
-
-
-def _draw_landscape_timeline(
-    frame: Image.Image,
-    t: float,
-    segments: list[PromoSegment],
-    seg_starts: list[float],
-    duration: float,
-    panel_x: int,
-    panel_w: int,
-    height: int,
-    fonts: dict[str, ImageFont.ImageFont],
-) -> None:
-    draw = ImageDraw.Draw(frame)
-    count = len(segments)
-    seg_index = _segment_at(t, seg_starts)
-    accent = segments[seg_index].accent
-    track_y = int(height * 0.88)
-    x0 = panel_x
-    x1 = panel_x + panel_w
-    draw.rounded_rectangle([x0, track_y - 4, x1, track_y + 4], radius=4, fill=(255, 255, 255, 46))
-    progress = _clamp01(t / duration) if duration > 0 else 0.0
-    fill_x = int(x0 + (x1 - x0) * progress)
-    draw.rounded_rectangle([x0, track_y - 4, fill_x, track_y + 4], radius=4, fill=(*accent, 235))
-    for index, segment in enumerate(segments):
-        cx = int(x0 + (x1 - x0) * (index + 0.5) / count)
-        if index < seg_index:
-            node_r = 10
-            color = (*segment.accent, 235)
-        elif index == seg_index:
-            pulse = 0.5 + 0.5 * math.sin(2 * math.pi * t / 1.3)
-            node_r = int(13 + 3 * pulse)
-            draw.ellipse(
-                [cx - node_r - 8, track_y - node_r - 8, cx + node_r + 8, track_y + node_r + 8],
-                outline=(*segment.accent, 180),
-                width=3,
-            )
-            color = (*_lighten(segment.accent), 255)
-        else:
-            node_r = 8
-            color = (255, 255, 255, 70)
-        draw.ellipse(
-            [cx - node_r, track_y - node_r, cx + node_r, track_y + node_r], fill=color,
-        )
-    label = segments[seg_index].label
-    label_font = fonts['label']
-    label_h = _text_h(draw, label, label_font)
-    draw.text(
-        (x0, track_y - int(height * 0.05) - label_h),
-        label,
-        font=label_font,
-        fill=(*_lighten(accent), 255),
-    )
-
 
 
 def _promo_layout(target: store_screenshots.ScreenshotTarget) -> dict[str, int]:
@@ -1032,33 +866,29 @@ def _glow_sprite(accent: tuple[int, int, int], size: int, alpha: int) -> Image.I
 
 def _render_overlay_frames(
     *,
-    target: store_screenshots.ScreenshotTarget,
-    layout: dict[str, int],
+    style: _PromoStyle,
     duration: float,
     fps: int,
     directory: Path,
     seg_starts: list[float],
 ) -> int:
-    width = layout['canvas_width']
-    height = layout['canvas_height']
-    big = height > 2600
+    width = style.layout['canvas_width']
+    height = style.layout['canvas_height']
     segments = _promo_segments()
-    margin = int(width * 0.072)
+    eyebrow_sz, headline_sz, body_sz, label_sz = style.font_sizes
     fonts = {
-        'eyebrow': _load_font(28 if big else 23, bold=True, mono=True),
-        'headline': _load_font(62 if big else 50, bold=True),
-        'body': _load_font(30 if big else 25),
-        'label': _load_font(34 if big else 28, bold=True, mono=True),
+        'eyebrow': _load_font(eyebrow_sz, bold=True, mono=True),
+        'headline': _load_font(headline_sz, bold=True),
+        'body': _load_font(body_sz),
+        'label': _load_font(label_sz, bold=True, mono=True),
     }
 
-    glow_size = int(width * 0.5)
     glow_sprites = [
-        _glow_sprite(segment.accent, glow_size, alpha=80) for segment in segments
+        _glow_sprite(segment.accent, style.glow_size, alpha=style.glow_alpha)
+        for segment in segments
     ]
-
-    text_top = int(height * 0.103)
     layers = [
-        _render_segment_text(segment, index + 1, len(segments), width - 2 * margin, fonts)
+        _render_segment_text(segment, index + 1, len(segments), style.text_w, fonts)
         for index, segment in enumerate(segments)
     ]
 
@@ -1066,9 +896,9 @@ def _render_overlay_frames(
     for index in range(frame_count):
         t = min(index / fps, duration)
         frame = Image.new('RGBA', (width, height), (0, 0, 0, 0))
-        _draw_drift_glow(frame, t, seg_starts, glow_sprites, layout)
-        _draw_top_text(frame, t, layers, seg_starts, duration, margin, text_top)
-        _draw_timeline(frame, t, segments, seg_starts, duration, margin, width, height, fonts)
+        _draw_drift_glow(frame, t, seg_starts, glow_sprites, style)
+        _draw_top_text(frame, t, layers, seg_starts, duration, style)
+        _draw_timeline(frame, t, segments, seg_starts, duration, style, fonts)
         frame.save(directory / f'frame-{index:05d}.png')
     return frame_count
 
@@ -1116,19 +946,20 @@ def _draw_drift_glow(
     t: float,
     seg_starts: list[float],
     glow_sprites: list[Image.Image],
-    layout: dict[str, int],
+    style: _PromoStyle,
 ) -> None:
-    width = layout['canvas_width']
-    height = layout['canvas_height']
-    index = _segment_at(t, seg_starts)
-    sprite = glow_sprites[index]
+    width = style.layout['canvas_width']
+    height = style.layout['canvas_height']
+    sprite = glow_sprites[_segment_at(t, seg_starts)]
     size = sprite.width
     phase = 2 * math.pi * t
-    top_x = int(width * 0.20 + math.sin(phase / 9) * width * 0.10) - size // 2
-    top_y = int(height * 0.06 + math.cos(phase / 11) * height * 0.012) - size // 2
+    tx, tax, ty, tay = style.drift_top
+    top_x = int(width * tx + math.sin(phase / 9) * width * tax) - size // 2
+    top_y = int(height * ty + math.cos(phase / 11) * height * tay) - size // 2
     frame.alpha_composite(sprite, (top_x, top_y))
-    bottom_x = int(width * 0.80 + math.sin(phase / 8 + 1.7) * width * 0.10) - size // 2
-    bottom_y = int(height * 0.94 + math.cos(phase / 10) * height * 0.012) - size // 2
+    bx, bax, by, bay = style.drift_bottom
+    bottom_x = int(width * bx + math.sin(phase / 8 + 1.7) * width * bax) - size // 2
+    bottom_y = int(height * by + math.cos(phase / 10) * height * bay) - size // 2
     frame.alpha_composite(sprite, (bottom_x, bottom_y))
 
 
@@ -1138,8 +969,7 @@ def _draw_top_text(
     layers: list[Image.Image],
     seg_starts: list[float],
     duration: float,
-    margin: int,
-    text_top: int,
+    style: _PromoStyle,
 ) -> None:
     fade = 0.5
     for index in range(len(layers)):
@@ -1156,12 +986,12 @@ def _draw_top_text(
         env = min(alpha_in, alpha_out)
         if env <= 0.01:
             continue
-        slide = int((1 - _ease_in_out(alpha_in)) * 48) - int(
-            (1 - _ease_in_out(alpha_out)) * 48,
-        )
+        slide = int((1 - _ease_in_out(alpha_in)) * style.slide_px)
+        if style.slide_out:
+            slide -= int((1 - _ease_in_out(alpha_out)) * style.slide_px)
         layer = layers[index].copy()
         _scale_alpha(layer, env)
-        frame.alpha_composite(layer, (margin, text_top + slide))
+        frame.alpha_composite(layer, (style.text_x, style.text_top + slide))
 
 
 def _render_segment_text(
@@ -1266,50 +1096,38 @@ def _promo_segments() -> list[PromoSegment]:
     ]
 
 
-def _create_promo_base(
-    target: store_screenshots.ScreenshotTarget,
-    layout: dict[str, int],
-) -> Image.Image:
+def _create_promo_base(style: _PromoStyle) -> Image.Image:
+    layout = style.layout
     width = layout['canvas_width']
     height = layout['canvas_height']
+    dr, dg, db = style.gradient_delta
     image = Image.new('RGB', (width, height), (8, 10, 24))
     draw = ImageDraw.Draw(image)
     for y in range(height):
         ratio = y / max(height - 1, 1)
-        red = int(9 + ratio * 15)
-        green = int(12 + ratio * 8)
-        blue = int(31 + ratio * 24)
-        draw.line([(0, y), (width, y)], fill=(red, green, blue))
+        draw.line(
+            [(0, y), (width, y)],
+            fill=(int(9 + ratio * dr), int(12 + ratio * dg), int(31 + ratio * db)),
+        )
 
     glows = Image.new('RGBA', image.size, (0, 0, 0, 0))
     glow_draw = ImageDraw.Draw(glows)
-    glow_draw.ellipse(
-        (-width // 3, -height // 8, width // 2, height // 3),
-        fill=(0, 201, 255, 72),
-    )
-    glow_draw.ellipse(
-        (width // 2, height // 5, width + width // 4, height),
-        fill=(167, 139, 250, 56),
-    )
-    glow_draw.ellipse(
-        (-width // 4, height // 2, width // 3, height + height // 5),
-        fill=(244, 114, 182, 36),
-    )
+    for bbox, fill in style.bg_glows:
+        glow_draw.ellipse(bbox, fill=fill)
     image = Image.alpha_composite(
         image.convert('RGBA'),
-        glows.filter(ImageFilter.GaussianBlur(radius=90)),
+        glows.filter(ImageFilter.GaussianBlur(radius=style.bg_glow_blur)),
     )
     draw = ImageDraw.Draw(image)
 
-    brand_font = _load_font(40 if target.platform == 'ios' else 36, bold=True, mono=True)
-    tagline_font = _load_font(22 if target.platform == 'ios' else 20)
-    margin = int(width * 0.08)
-    draw.text((margin, int(height * 0.045)), 'MonkeySSH', font=brand_font, fill=(255, 255, 255))
+    brand_font = _load_font(style.brand_font_size, bold=True, mono=True)
+    tagline_font = _load_font(style.tagline_font_size)
+    draw.text(style.brand_xy, 'MonkeySSH', font=brand_font, fill=(255, 255, 255))
     draw.text(
-        (margin, int(height * 0.073)),
+        style.tagline_xy,
         'Run coding agents over SSH, from anywhere',
         font=tagline_font,
-        fill=(208, 213, 221),
+        fill=style.tagline_color,
     )
 
     screen_x = layout['screen_x']
@@ -1321,37 +1139,37 @@ def _create_promo_base(
     halo_draw = ImageDraw.Draw(halo)
     halo_draw.rounded_rectangle(
         [
-            screen_x - 70,
-            screen_y - 70,
-            screen_x + screen_width + 70,
-            screen_y + screen_height + 70,
+            screen_x - style.halo_pad,
+            screen_y - style.halo_pad,
+            screen_x + screen_width + style.halo_pad,
+            screen_y + screen_height + style.halo_pad,
         ],
-        radius=120,
+        radius=style.halo_radius,
         outline=(0, 201, 255, 90),
-        width=26,
+        width=style.halo_width,
     )
     image = Image.alpha_composite(
         image,
-        halo.filter(ImageFilter.GaussianBlur(radius=60)),
+        halo.filter(ImageFilter.GaussianBlur(radius=style.halo_blur)),
     )
 
     shadow = Image.new('RGBA', image.size, (0, 0, 0, 0))
     shadow_draw = ImageDraw.Draw(shadow)
     frame_rect = [
-        screen_x - 18,
-        screen_y - 18,
-        screen_x + screen_width + 18,
-        screen_y + screen_height + 18,
+        screen_x - style.frame_pad,
+        screen_y - style.frame_pad,
+        screen_x + screen_width + style.frame_pad,
+        screen_y + screen_height + style.frame_pad,
     ]
-    shadow_draw.rounded_rectangle(frame_rect, radius=48, fill=(0, 0, 0, 170))
+    shadow_draw.rounded_rectangle(frame_rect, radius=style.frame_radius, fill=(0, 0, 0, 170))
     image = Image.alpha_composite(
         image,
-        shadow.filter(ImageFilter.GaussianBlur(radius=26)),
+        shadow.filter(ImageFilter.GaussianBlur(radius=style.shadow_blur)),
     )
     draw = ImageDraw.Draw(image)
     draw.rounded_rectangle(
         frame_rect,
-        radius=48,
+        radius=style.frame_radius,
         outline=(255, 255, 255, 80),
         width=4,
         fill=(5, 8, 22, 255),
@@ -1366,19 +1184,20 @@ def _draw_timeline(
     segments: list[PromoSegment],
     seg_starts: list[float],
     duration: float,
-    margin: int,
-    width: int,
-    height: int,
+    style: _PromoStyle,
     fonts: dict[str, ImageFont.ImageFont],
 ) -> None:
     draw = ImageDraw.Draw(frame)
     count = len(segments)
     seg_index = _segment_at(t, seg_starts)
     accent = segments[seg_index].accent
+    width = style.layout['canvas_width']
+    height = style.layout['canvas_height']
+    past_r, active_r, ring_pad, future_r = style.timeline_nodes
 
-    track_y = int(height * 0.955)
-    x0 = margin
-    x1 = width - margin
+    track_y = style.timeline_y
+    x0 = style.timeline_x0
+    x1 = style.timeline_x1
     draw.rounded_rectangle(
         [x0, track_y - 4, x1, track_y + 4],
         radius=4,
@@ -1395,12 +1214,12 @@ def _draw_timeline(
     for index, segment in enumerate(segments):
         cx = int(x0 + (x1 - x0) * (index + 0.5) / count)
         if index < seg_index:
-            node_r = 11
+            node_r = past_r
             color = (*segment.accent, 235)
         elif index == seg_index:
             pulse = 0.5 + 0.5 * math.sin(2 * math.pi * t / 1.3)
-            node_r = int(15 + 3 * pulse)
-            ring_r = node_r + 9
+            node_r = int(active_r + 3 * pulse)
+            ring_r = node_r + ring_pad
             draw.ellipse(
                 [cx - ring_r, track_y - ring_r, cx + ring_r, track_y + ring_r],
                 outline=(*segment.accent, 180),
@@ -1408,7 +1227,7 @@ def _draw_timeline(
             )
             color = (*_lighten(segment.accent), 255)
         else:
-            node_r = 9
+            node_r = future_r
             color = (255, 255, 255, 70)
         draw.ellipse(
             [cx - node_r, track_y - node_r, cx + node_r, track_y + node_r],
@@ -1417,17 +1236,15 @@ def _draw_timeline(
 
     label = segments[seg_index].label
     label_font = fonts['label']
-    label_w = _text_w(draw, label, label_font)
     label_h = _text_h(draw, label, label_font)
-    # Seat the now-playing label in the clear band between the phone frame and
-    # the progress track so it never collides with either.
-    label_y = int(height * 0.933) - label_h // 2
-    draw.text(
-        ((width - label_w) // 2, label_y),
-        label,
-        font=label_font,
-        fill=(*_lighten(accent), 255),
-    )
+    if style.timeline_center_label:
+        label_w = _text_w(draw, label, label_font)
+        # Seat the now-playing label in the clear band between the phone frame and
+        # the progress track so it never collides with either.
+        label_xy = ((width - label_w) // 2, int(height * 0.933) - label_h // 2)
+    else:
+        label_xy = (x0, track_y - int(height * 0.05) - label_h)
+    draw.text(label_xy, label, font=label_font, fill=(*_lighten(accent), 255))
 
 
 def _draw_wrapped_text(

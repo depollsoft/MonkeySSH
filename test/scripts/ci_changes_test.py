@@ -1799,6 +1799,17 @@ class TestShardAndHelperScriptsTest(unittest.TestCase):
         ])
         self.assertEqual(spans, {'test/a_test.dart': 1.5, 'test/b_test.dart': 3.0})
 
+    def test_ci_timings_strips_utf8_bom_on_timestamps(self):
+        from ci_test_timings import suite_spans
+
+        spans = suite_spans([
+            'Test (Shard 0/10)\tRun tests\t\ufeff2026-12-20T09:00:01.0000000Z '
+            '✅ /home/runner/work/repo/repo/test/bom_test.dart: first',
+            'Test (Shard 0/10)\tRun tests\t2026-12-20T09:00:04.2500000Z '
+            '✅ /home/runner/work/repo/repo/test/bom_test.dart: second',
+        ])
+        self.assertEqual(spans, {'test/bom_test.dart': 3.25})
+
     def test_ci_test_shard_weights_bundled_cases_and_handles_empty_shards(self):
         import ci_test_shard as sharder
 

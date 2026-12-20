@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import re
 import shutil
 import subprocess
@@ -178,3 +179,41 @@ def display_path(path: Path | str) -> str:
         return str(path.relative_to(ROOT))
     except ValueError:
         return str(path)
+
+
+def _parse_variant_args(description: str) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=description)
+    parser.add_argument(
+        'variant',
+        choices=['production', 'private', 'both'],
+        nargs='?',
+        default='both',
+        help='Which app metadata set to validate.',
+    )
+    return parser.parse_args()
+
+
+def validate_metadata_text_file(
+    file_path: Path,
+    max_length: int,
+    *,
+    store_name: str,
+    missing_label: str = '',
+) -> None:
+    if not file_path.exists():
+        suffix = f' for {missing_label}' if missing_label else ''
+        raise FileNotFoundError(f'Missing metadata file{suffix}: {file_path}')
+
+    value = file_path.read_text(encoding='utf-8').rstrip('\r\n')
+    rel_path = file_path.relative_to(ROOT)
+    if not value.strip():
+        raise ValueError(f'{rel_path} must not be empty')
+
+    length = len(value)
+    if length > max_length:
+        raise ValueError(
+            f'{rel_path} is {length} characters long; '
+            f'{store_name} allows at most {max_length}',
+        )
+
+    print(f'Validated {rel_path} ({length}/{max_length} characters)')

@@ -1,9 +1,70 @@
 const {describe, test} = require('node:test');
 const assert = require('node:assert/strict');
-const {codexUsage, copilotUsage, claudeUsage, rpc} = require('../../assets/scripts/agent_usage_probe.cjs');
+const cp = require('child_process');
+const {EventEmitter} = require('node:events');
+const fs = require('fs');
+const http = require('http');
+const os = require('os');
+const path = require('path');
+const {PassThrough} = require('node:stream');
+const {
+  ACCOUNT_READERS,
+  AGENT_PROBES,
+  antigravity,
+  antigravityCli,
+  antigravitySupportsHeadlessUsage,
+  antigravityUsage,
+  claude,
+  claudeUsage,
+  codexOAuthUsage,
+  codexUsage,
+  configuredAccounts,
+  consumeClaudeReset,
+  consumeCodexReset,
+  copilotOAuthUsage,
+  copilotUsage,
+  cursor,
+  cursorUsage,
+  extractAntigravityCsrf,
+  fetchAnthropicOAuthUsage,
+  formatWindowDuration,
+  grok,
+  grokUsage,
+  hermesHome,
+  multiProvider,
+  museUsage,
+  nousUsage,
+  openclawUsage,
+  openCodeAccounts,
+  openCodeLimitsUsage,
+  openCodeReader,
+  openrouterUsage,
+  parseAntigravityLsof,
+  parseAntigravityProcNet,
+  parseAntigravityWindowsListeners,
+  probe,
+  providerNames,
+  providerUsage,
+  requestJson,
+  retryAfterSeconds,
+  rpc,
+} = require('../../assets/scripts/agent_usage_probe.cjs');
+
+async function withTempEnv(prefix, keys, fn, {stubHomedir = false} = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const saved = Object.fromEntries(keys.map(k => [k, process.env[k]]));
+  const homedir = os.homedir;
+  try {
+    if (stubHomedir) os.homedir = () => dir;
+    return await fn(dir);
+  } finally {
+    if (stubHomedir) os.homedir = homedir;
+    for (const k of keys) saved[k] == null ? delete process.env[k] : process.env[k] = saved[k];
+    fs.rmSync(dir, {recursive: true, force: true});
+  }
+}
 
 test('Retry-After accepts seconds and HTTP dates without exposing raw data', () => {
-  const {retryAfterSeconds} = require('../../assets/scripts/agent_usage_probe.cjs');
   const now = Date.UTC(2026, 8, 12, 12);
   assert.equal(retryAfterSeconds('900', now), 900);
   assert.equal(retryAfterSeconds('Sat, 12 Sep 2026 12:15:00 GMT', now), 900);
@@ -12,7 +73,6 @@ test('Retry-After accepts seconds and HTTP dates without exposing raw data', () 
 });
 
 test('multi-provider failures preserve the longest throttle hint and successful quotas', async () => {
-  const {multiProvider} = require('../../assets/scripts/agent_usage_probe.cjs');
   const result = await multiProvider('pi', [['anthropic', {}], ['openai', {}]], async id => {
     if (id === 'anthropic') throw Object.assign(new Error('rateLimited'), {retryAfterSeconds: 1200});
     return {windows:[{label:'Weekly', usedPercent:25}]};
@@ -23,15 +83,8 @@ test('multi-provider failures preserve the longest throttle hint and successful 
   assert.equal(result.windows[0].usedPercent, 25);
 });
 
-test('Claude and Cursor environment tokens bypass malformed and unreadable stores', async () => {
-  const fs = require('fs'), os = require('os'), path = require('path');
-  const {claude, cursor} = require('../../assets/scripts/agent_usage_probe.cjs');
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-override-'));
-  const keys = ['CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_OAUTH_TOKEN', 'CURSOR_AUTH_TOKEN', 'APPDATA', 'XDG_CONFIG_HOME'];
-  const saved = Object.fromEntries(keys.map(k => [k, process.env[k]]));
-  const homedir = os.homedir;
-  try {
-    os.homedir = () => dir;
+test('Claude and Cursor environment tokens bypass malformed and unreadable stores', () =>
+  withTempEnv('usage-override-', ['CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_OAUTH_TOKEN', 'CURSOR_AUTH_TOKEN', 'APPDATA', 'XDG_CONFIG_HOME'], async dir => {
     process.env.CLAUDE_CONFIG_DIR = dir;
     process.env.APPDATA = process.env.XDG_CONFIG_HOME = dir;
     process.env.CLAUDE_CODE_OAUTH_TOKEN = 'CLAUDE_OVERRIDE';
@@ -55,34 +108,23 @@ test('Claude and Cursor environment tokens bypass malformed and unreadable store
       });
       assert.equal(r.windows[0].restricted, false);
     }
-  } finally {
-    os.homedir = homedir;
-    for (const k of keys) saved[k] == null ? delete process.env[k] : process.env[k] = saved[k];
-    fs.rmSync(dir, {recursive:true,force:true});
-  }
-});
+  }, {stubHomedir: true}));
 
-test('Claude usage takes the sign-in that expires last from the file or the keychain', async () => {
-  const fs = require('fs'), os = require('os'), path = require('path');
-  const {claude} = require('../../assets/scripts/agent_usage_probe.cjs');
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-claude-stores-'));
-  const keys = ['CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_OAUTH_TOKEN'];
-  const saved = Object.fromEntries(keys.map(k => [k, process.env[k]]));
-  const homedir = os.homedir;
-  const signIn = (accessToken, expiresAt) => JSON.stringify({claudeAiOauth: {accessToken, expiresAt}});
-  const darwin = value => ({platform: 'darwin', readKeychain: service => {
-    assert.equal(service, 'Claude Code-credentials');
-    if (value instanceof Error) throw value;
-    return value;
-  }});
-  const tokenUsed = async options => {
-    let used;
-    await claude(async (_, request) => { used = request.token; return {five_hour: {utilization: 1}}; }, options);
-    return used;
-  };
-  try {
-    os.homedir = () => dir;
-    for (const k of keys) delete process.env[k];
+test('Claude usage takes the sign-in that expires last from the file or the keychain', () =>
+  withTempEnv('usage-claude-stores-', ['CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_OAUTH_TOKEN'], async dir => {
+    const signIn = (accessToken, expiresAt) => JSON.stringify({claudeAiOauth: {accessToken, expiresAt}});
+    const darwin = value => ({platform: 'darwin', readKeychain: service => {
+      assert.equal(service, 'Claude Code-credentials');
+      if (value instanceof Error) throw value;
+      return value;
+    }});
+    const tokenUsed = async options => {
+      let used;
+      await claude(async (_, request) => { used = request.token; return {five_hour: {utilization: 1}}; }, options);
+      return used;
+    };
+    delete process.env.CLAUDE_CONFIG_DIR;
+    delete process.env.CLAUDE_CODE_OAUTH_TOKEN;
     fs.mkdirSync(path.join(dir, '.claude'));
     const file = path.join(dir, '.claude', '.credentials.json');
     // An SSH session with the keychain locked wrote the file; Claude Code
@@ -103,19 +145,10 @@ test('Claude usage takes the sign-in that expires last from the file or the keyc
     fs.rmSync(file);
     await assert.rejects(claude(async () => ({}), darwin(null)), /signInRequired/);
     await assert.rejects(claude(async () => ({}), darwin(new Error('unavailable'))), /unavailable/);
-  } finally {
-    os.homedir = homedir;
-    for (const k of keys) saved[k] == null ? delete process.env[k] : process.env[k] = saved[k];
-    fs.rmSync(dir, {recursive: true, force: true});
-  }
-});
+  }, {stubHomedir: true}));
 
-test('Hermes copilot pool entries use GitHub quota and its provider label', async () => {
-  const fs = require('fs'), os = require('os'), path = require('path');
-  const {configuredAccounts, multiProvider, providerUsage} = require('../../assets/scripts/agent_usage_probe.cjs');
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-hermes-copilot-'));
-  const previous = process.env.HERMES_HOME;
-  try {
+test('Hermes copilot pool entries use GitHub quota and its provider label', () =>
+  withTempEnv('usage-hermes-copilot-', ['HERMES_HOME'], async dir => {
     process.env.HERMES_HOME = dir;
     fs.writeFileSync(path.join(dir, 'auth.json'), JSON.stringify({credential_pool:{copilot:[{access_token:'ghu_FIXTURE'}]}}));
     const result = await multiProvider('hermes', configuredAccounts('hermes'), (id, c) => providerUsage(id, c, async (url, options) => {
@@ -126,14 +159,9 @@ test('Hermes copilot pool entries use GitHub quota and its provider label', asyn
     assert.equal(result.status, 'available');
     assert.match(result.windows[0].label, /^GitHub Copilot/);
     assert.equal(result.windows[0].usedPercent, 25);
-  } finally {
-    previous == null ? delete process.env.HERMES_HOME : process.env.HERMES_HOME = previous;
-    fs.rmSync(dir, {recursive:true,force:true});
-  }
-});
+  }));
 
 test('OpenCode 2 accounts come from auth export, OpenCode 1 falls back to auth.json', async () => {
-  const {openCodeAccounts, multiProvider, providerUsage} = require('../../assets/scripts/agent_usage_probe.cjs');
   const calls = [];
   const exported = [
     {id: 'c1', integrationID: 'openai', label: 'PRIVATE_LABEL', active: true, value: {type: 'oauth', methodID: 'chatgpt-headless',
@@ -207,7 +235,6 @@ test('Codex uses all buckets without duplicating the legacy bucket', () => {
   assert.equal(result.resetCredits, 2);
 });
 
-const {consumeCodexReset} = require('../../assets/scripts/agent_usage_probe.cjs');
 const bank = {
   rateLimits: {primary: {usedPercent: 100, windowDurationMins: 300}},
   rateLimitResetCredits: {availableCount: 2, credits: [
@@ -258,7 +285,6 @@ test('Codex checks the same credit before spending once and only returns a known
 });
 
 test('saved reset balances stay scoped to the matching anonymous account', async () => {
-  const {multiProvider} = require('../../assets/scripts/agent_usage_probe.cjs');
   for (const id of ['opencode', 'hermes', 'pi']) {
     const result = await multiProvider(id, [['openai', {n: 0}], ['openai', {n: 2}]],
       async (_, c) => ({windows: [{label: 'Weekly', usedPercent: 100}], resetCredits: c.n, resetKey: 'SECRET'}));
@@ -285,7 +311,6 @@ test('Copilot distinguishes exhausted, unlimited, missing, and paid overage', ()
 });
 
 test('Claude reset grants keep their real scopes, filter unavailable entries and stay account-local', async () => {
-  const {fetchAnthropicOAuthUsage, multiProvider} = require('../../assets/scripts/agent_usage_probe.cjs');
   const grant = (id, extra = {}) => ({id, usable_now:true, resets_left:1, ...extra});
   const sample = {
     five_hour:{utilization:100}, seven_day:{utilization:35},
@@ -329,7 +354,6 @@ test('Claude reset grants keep their real scopes, filter unavailable entries and
 });
 
 test('an earlier exhaustion-only grant cannot hide a usable early reset', async () => {
-  const {fetchAnthropicOAuthUsage} = require('../../assets/scripts/agent_usage_probe.cjs');
   const grant = {type:'weekly', usable_now:true, resets_left:1};
   const read = percent => fetchAnthropicOAuthUsage('fixture', async () => ({
     five_hour:{utilization:100}, seven_day:{utilization:percent},
@@ -344,7 +368,6 @@ test('an earlier exhaustion-only grant cannot hide a usable early reset', async 
 });
 
 test('Claude retains quota data if reset inventory is unsupported and never retries throttling', async () => {
-  const {fetchAnthropicOAuthUsage} = require('../../assets/scripts/agent_usage_probe.cjs');
   const calls = [];
   const result = await fetchAnthropicOAuthUsage('fixture', async url => {
     calls.push(url);
@@ -361,20 +384,16 @@ test('Claude retains quota data if reset inventory is unsupported and never retr
   assert.equal(calls.length,3);
 });
 
-test('Claude redemption binds the original login, organization, grant and exhausted window and reuses the request ID', async () => {
-  const {claude, consumeClaudeReset} = require('../../assets/scripts/agent_usage_probe.cjs');
-  const fs = require('fs'), os = require('os'), path = require('path');
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-claude-grant-'));
-  const env = ['CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_OAUTH_TOKEN'].map(k => [k,process.env[k]]);
-  const config = path.join(dir,'.claude.json'), credentials = path.join(dir,'.credentials.json');
-  const account = (org,token) => {
-    fs.writeFileSync(config,JSON.stringify({oauthAccount:{organizationUuid:org}}));
-    fs.writeFileSync(credentials,JSON.stringify({claudeAiOauth:{accessToken:token}}));
-  };
-  try {
+test('Claude redemption binds the original login, organization, grant and exhausted window and reuses the request ID', () =>
+  withTempEnv('usage-claude-grant-', ['CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_OAUTH_TOKEN'], async dir => {
+    const config = path.join(dir, '.claude.json'), credentials = path.join(dir, '.credentials.json');
+    const account = (org, token) => {
+      fs.writeFileSync(config, JSON.stringify({oauthAccount:{organizationUuid:org}}));
+      fs.writeFileSync(credentials, JSON.stringify({claudeAiOauth:{accessToken:token}}));
+    };
     process.env.CLAUDE_CONFIG_DIR = dir;
     delete process.env.CLAUDE_CODE_OAUTH_TOKEN;
-    account('private-org','PRIVATE_LOGIN');
+    account('private-org', 'PRIVATE_LOGIN');
     const chosen = {id:'private-fable',type:'weekly',gives_back_weekly:true,usable_now:true,resets_left:2};
     const data = {seven_day:{utilization:40}, limits:[
       {kind:'weekly_scoped',percent:100,scope:{model:{display_name:'Fable'}}}],
@@ -434,11 +453,7 @@ test('Claude redemption binds the original login, organization, grant and exhaus
     process.env.CLAUDE_CODE_OAUTH_TOKEN = 'OVERRIDE';
     assert.equal((await claude(fetch)).claudeResets[0].key, undefined);
     assert.equal(await claim(),'changed');
-  } finally {
-    for (const [k,v] of env) v == null ? delete process.env[k] : process.env[k] = v;
-    fs.unlinkSync(credentials); fs.unlinkSync(config); fs.rmdirSync(dir);
-  }
-});
+  }));
 
 test('Claude accepts zero utilization and ignores account fields', () => {
   const result = claudeUsage({five_hour: {utilization: 0, resets_at: 'bad'},
@@ -507,8 +522,6 @@ test('Claude plans with and without a five-hour limit report only the meters the
 
 for (const framed of [false, true]) {
   test(`RPC drains final ${framed ? 'Content-Length' : 'JSONL'} response after process exit`, async t => {
-    const {EventEmitter} = require('node:events');
-    const {PassThrough} = require('node:stream');
     const child = new EventEmitter();
     child.stdin = new PassThrough();
     child.stdout = new PassThrough();
@@ -526,8 +539,6 @@ for (const framed of [false, true]) {
 }
 
 test('RPC rejects a closed process without a response', async t => {
-  const {EventEmitter} = require('node:events');
-  const {PassThrough} = require('node:stream');
   const child = new EventEmitter();
   child.stdin = new PassThrough();
   child.stdout = new PassThrough();
@@ -541,9 +552,6 @@ test('RPC rejects a closed process without a response', async t => {
   });
   await assert.rejects(rpc('agent', [], 'account/get', false, false), /unavailable/);
 });
-
-const {grok, grokUsage, cursorUsage, antigravityUsage, openclawUsage, codexOAuthUsage,
-  copilotOAuthUsage, openrouterUsage, nousUsage, multiProvider, configuredAccounts} = require('../../assets/scripts/agent_usage_probe.cjs');
 
 test('Grok prefers current credits and keeps on-demand and prepaid separate', () => {
   const r = grokUsage({config: {creditUsagePercent: 42.5,
@@ -607,10 +615,7 @@ test('Grok Build 2.0 usage JSON handles weekly/monthly plans, on-demand, and non
   assert.equal(fromCli.windows[0].usedPercent, 15);
 
   // Falls back to legacy ~/.grok/auth.json + billing proxy for Grok 1.x.
-  const fs = require('fs'), os = require('os'), path = require('path');
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-legacy-usage-'));
-  const prevHome = process.env.GROK_HOME;
-  try {
+  await withTempEnv('grok-legacy-usage-', ['GROK_HOME'], async dir => {
     process.env.GROK_HOME = dir;
     fs.writeFileSync(path.join(dir, 'auth.json'), JSON.stringify({
       'https://auth.x.ai::session': {key: 'token-1'},
@@ -668,10 +673,7 @@ test('Grok Build 2.0 usage JSON handles weekly/monthly plans, on-demand, and non
       /timeout/,
     );
     assert.equal(fetchCalled, false);
-  } finally {
-    prevHome == null ? delete process.env.GROK_HOME : process.env.GROK_HOME = prevHome;
-    fs.rmSync(dir, {recursive: true, force: true});
-  }
+  });
 });
 
 test('Cursor reports a restriction without inventing a percentage', () => {
@@ -739,16 +741,12 @@ test('OpenRouter and Nous expose balances without inventing allowances', () => {
   assert.equal(r.windows[2].usedPercent, 20);
 });
 
-test('Pi Sign in with ChatGPT reads the plan through a Codex sign-in for the same user', async () => {
-  const fs = require('fs'), os = require('os'), path = require('path');
-  const {providerUsage} = require('../../assets/scripts/agent_usage_probe.cjs');
-  const jwt = claims => ['e30', Buffer.from(JSON.stringify(claims)).toString('base64url'), 'SIG'].join('.');
-  const codex = (user, exp) => jwt({exp, 'https://api.openai.com/auth': {chatgpt_account_id: `ACCOUNT_${user}`, user_id: user}});
-  const later = Math.floor(Date.now() / 1000) + 3600;
-  const direct = jwt({exp: later, scope: 'openid offline_access resource.invoke chatgpt.tokens.use.direct'});
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-chatgpt-plan-'));
-  const previous = process.env.CODEX_HOME;
-  try {
+test('Pi Sign in with ChatGPT reads the plan through a Codex sign-in for the same user', () =>
+  withTempEnv('usage-chatgpt-plan-', ['CODEX_HOME'], async dir => {
+    const jwt = claims => ['e30', Buffer.from(JSON.stringify(claims)).toString('base64url'), 'SIG'].join('.');
+    const codex = (user, exp) => jwt({exp, 'https://api.openai.com/auth': {chatgpt_account_id: `ACCOUNT_${user}`, user_id: user}});
+    const later = Math.floor(Date.now() / 1000) + 3600;
+    const direct = jwt({exp: later, scope: 'openid offline_access resource.invoke chatgpt.tokens.use.direct'});
     process.env.CODEX_HOME = dir;
     fs.writeFileSync(path.join(dir, 'auth.json'), JSON.stringify({tokens: {access_token: codex('user-me', later), account_id: 'CLI_ACCOUNT'}}));
     const accounts = [['openai', {type: 'oauth', access: direct}],
@@ -781,11 +779,7 @@ test('Pi Sign in with ChatGPT reads the plan through a Codex sign-in for the sam
     requests.length = 0;
     await providerUsage('openai', {type: 'oauth', access: jwt({exp: later, scope: ['openid', 'chatgpt.tokens.use.direct']})}, fetch, []);
     assert.equal(requests[0][0], 'https://api.openai.com/v1/me');
-  } finally {
-    previous == null ? delete process.env.CODEX_HOME : process.env.CODEX_HOME = previous;
-    fs.rmSync(dir, {recursive: true, force: true});
-  }
-});
+  }));
 
 for (const id of ['pi', 'opencode', 'hermes']) {
   test(`${id} reads each configured account and isolates failed provider checks`, async () => {
@@ -806,12 +800,8 @@ for (const id of ['pi', 'opencode', 'hermes']) {
   });
 }
 
-test('saved accounts stay scoped to each tool and Hermes deduplicates its pool', () => {
-  const fs = require('fs'), os = require('os'), path = require('path');
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'monkeyssh-accounts-'));
-  const keys = ['PI_CODING_AGENT_DIR', 'XDG_DATA_HOME', 'HERMES_HOME', 'OPENCODE_AUTH_CONTENT'];
-  const previous = Object.fromEntries(keys.map(k => [k, process.env[k]]));
-  try {
+test('saved accounts stay scoped to each tool and Hermes deduplicates its pool', () =>
+  withTempEnv('monkeyssh-accounts-', ['PI_CODING_AGENT_DIR', 'XDG_DATA_HOME', 'HERMES_HOME', 'OPENCODE_AUTH_CONTENT'], dir => {
     delete process.env.OPENCODE_AUTH_CONTENT;
     process.env.PI_CODING_AGENT_DIR = path.join(dir, 'pi');
     process.env.XDG_DATA_HOME = path.join(dir, 'data');
@@ -828,15 +818,9 @@ test('saved accounts stay scoped to each tool and Hermes deduplicates its pool',
     for (const other of ['unknown-agent', 'claude', 'toString', '__proto__', '']) {
       assert.deepEqual(configuredAccounts(other), []);
     }
-  } finally {
-    for (const key of keys) previous[key] == null ? delete process.env[key] : process.env[key] = previous[key];
-    fs.rmSync(dir, {recursive: true, force: true});
-  }
-});
+  }));
 
 test('AGENT_PROBES and providerNames stay in parity with docs/agent-contract.json', async () => {
-  const fs = require('fs'), path = require('path');
-  const {AGENT_PROBES, ACCOUNT_READERS, providerNames, probe} = require('../../assets/scripts/agent_usage_probe.cjs');
   const contract = JSON.parse(
     fs.readFileSync(path.join(__dirname, '../../docs/agent-contract.json'), 'utf8'),
   );
@@ -863,7 +847,6 @@ test('AGENT_PROBES and providerNames stay in parity with docs/agent-contract.jso
 });
 
 test('formatWindowDuration maps standard and fallback window labels', () => {
-  const {formatWindowDuration} = require('../../assets/scripts/agent_usage_probe.cjs');
   assert.equal(formatWindowDuration(10080, 'Fallback'), 'Weekly');
   assert.equal(formatWindowDuration(300, 'Fallback'), '5 hours');
   assert.equal(formatWindowDuration(180, 'Fallback'), '180 minutes');
@@ -872,14 +855,11 @@ test('formatWindowDuration maps standard and fallback window labels', () => {
   }
 });
 
-test('agent-specific environment overrides stay scoped to their own probe', {skip: process.platform === 'win32'}, async () => {
-  const fs = require('fs'), os = require('os'), path = require('path');
-  const {probe} = require('../../assets/scripts/agent_usage_probe.cjs');
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'monkeyssh-probe-env-'));
-  const scopedKeys = ['COPILOT_TELEMETRY_ENABLED', 'MUSE_NO_AUTO_UPDATE', 'AGY_CLI_DISABLE_AUTO_UPDATE'];
-  const saved = Object.fromEntries(scopedKeys.map(k => [k, process.env[k]]));
-  try {
-    for (const k of scopedKeys) delete process.env[k];
+test('agent-specific environment overrides stay scoped to their own probe', {skip: process.platform === 'win32'}, () =>
+  withTempEnv('monkeyssh-probe-env-', ['COPILOT_TELEMETRY_ENABLED', 'MUSE_NO_AUTO_UPDATE', 'AGY_CLI_DISABLE_AUTO_UPDATE'], async dir => {
+    delete process.env.COPILOT_TELEMETRY_ENABLED;
+    delete process.env.MUSE_NO_AUTO_UPDATE;
+    delete process.env.AGY_CLI_DISABLE_AUTO_UPDATE;
 
     // Codex receives only global defaults (NO_COLOR, OTEL_SDK_DISABLED), not other agents' vars.
     const fakeCodex = path.join(dir, 'codex');
@@ -926,14 +906,9 @@ test('agent-specific environment overrides stay scoped to their own probe', {ski
     const museResult = await probe('muse', fakeMuse);
     assert.equal(museResult.status, 'available');
     assert.equal(museResult.windows[0].usedPercent, 15);
-  } finally {
-    for (const k of scopedKeys) saved[k] == null ? delete process.env[k] : process.env[k] = saved[k];
-    fs.rmSync(dir, {recursive: true, force: true});
-  }
-});
+  }));
 
 test('Hermes accounts come from the home Hermes uses on each platform', () => {
-  const {hermesHome} = require('../../assets/scripts/agent_usage_probe.cjs');
   const user = 'C:\\Users\\demo';
   assert.equal(hermesHome({}, 'linux', '/home/demo'), '/home/demo/.hermes');
   assert.equal(hermesHome({}, 'darwin', '/Users/demo'), '/Users/demo/.hermes');
@@ -946,7 +921,6 @@ test('Hermes accounts come from the home Hermes uses on each platform', () => {
 });
 
 test('Antigravity uses the quota-summary request schema and falls back on older CLIs', async () => {
-  const {antigravity} = require('../../assets/scripts/agent_usage_probe.cjs');
   const methods = [];
   const result = await antigravity([{port: 12345, csrf: 'CSRF_TOKEN'}], async (url, options) => {
     methods.push(url.split('/').pop());
@@ -966,15 +940,6 @@ test('Antigravity uses the quota-summary request schema and falls back on older 
 });
 
 test('Antigravity parses headless CLI /usage JSON and gates version >= 1.1.11', () => {
-  const {
-    antigravitySupportsHeadlessUsage,
-    antigravityUsage,
-    extractAntigravityCsrf,
-    parseAntigravityLsof,
-    parseAntigravityProcNet,
-    parseAntigravityWindowsListeners,
-  } = require('../../assets/scripts/agent_usage_probe.cjs');
-
   for (const rejected of [
     '',
     '1.0.99',
@@ -1056,12 +1021,8 @@ test('Antigravity parses headless CLI /usage JSON and gates version >= 1.1.11', 
   assert.ok(!JSON.stringify(parsed).includes('SECRET'));
 });
 
-test('Antigravity runs `agy -p /usage --output-format json` on 1.1.11+ and stops early when signed out', {skip: process.platform === 'win32'}, async () => {
-  const fs = require('fs'), os = require('os'), path = require('path');
-  const {antigravity, antigravityCli} = require('../../assets/scripts/agent_usage_probe.cjs');
-
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'monkeyssh-agy-cli-'));
-  try {
+test('Antigravity runs `agy -p /usage --output-format json` on 1.1.11+ and stops early when signed out', {skip: process.platform === 'win32'}, () =>
+  withTempEnv('monkeyssh-agy-cli-', [], async dir => {
     const makeFakeAgy = (name, body) => {
       const file = path.join(dir, name);
       fs.writeFileSync(file, `#!/usr/bin/env node\n${body}\n`, {mode: 0o700});
@@ -1201,17 +1162,11 @@ test('Antigravity runs `agy -p /usage --output-format json` on 1.1.11+ and stops
       ports: () => { throw new Error('should not scan ports after CLI timeout'); },
     }), /timeout/);
     assert.ok(Date.now() - t1 < 2500);
-  } finally {
-    fs.rmSync(dir, {recursive: true, force: true});
-  }
-});
+  }));
 
 
-test('OpenCode matches inline auth precedence, BOM files, and credential read failures', async () => {
-  const fs = require('fs'), os = require('os'), path = require('path');
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'monkeyssh-opencode-auth-'));
-  const previous = {XDG_DATA_HOME: process.env.XDG_DATA_HOME, OPENCODE_AUTH_CONTENT: process.env.OPENCODE_AUTH_CONTENT};
-  try {
+test('OpenCode matches inline auth precedence, BOM files, and credential read failures', () =>
+  withTempEnv('monkeyssh-opencode-auth-', ['XDG_DATA_HOME', 'OPENCODE_AUTH_CONTENT'], async dir => {
     process.env.XDG_DATA_HOME = dir;
     delete process.env.OPENCODE_AUTH_CONTENT;
     assert.deepEqual(configuredAccounts('opencode'), []);
@@ -1230,19 +1185,14 @@ test('OpenCode matches inline auth precedence, BOM files, and credential read fa
     assert.equal((await multiProvider('opencode')).notices[0].status, 'notReported');
     for (const malformed of ['{', 'null', '[]']) {
       fs.writeFileSync(file, malformed);
-      assert.deepEqual(await require('../../assets/scripts/agent_usage_probe.cjs').probe('opencode', ''), {status: 'unavailable'});
+      assert.deepEqual(await probe('opencode', ''), {status: 'unavailable'});
     }
     fs.rmSync(file);
     fs.mkdirSync(file);
     assert.throws(() => configuredAccounts('opencode'), /unavailable/);
-  } finally {
-    for (const [key, value] of Object.entries(previous)) value == null ? delete process.env[key] : process.env[key] = value;
-    fs.rmSync(dir, {recursive: true, force: true});
-  }
-});
+  }));
 
 test('Muse usage reads the subscription window and weekly allowance', () => {
-  const {museUsage} = require('../../assets/scripts/agent_usage_probe.cjs');
   const usage = {observedAtMs: 1793000000000, tier: 'pro',
     window: {usedPercent: 112, resetsAtMs: 1793001800000, windowDurationMins: 300},
     weekly: {usedPercent: 40, resetsAtMs: 1793500000000}};
@@ -1276,7 +1226,6 @@ test('Muse usage reads the subscription window and weekly allowance', () => {
 });
 
 test('OpenCode 2 Console limits report Go meters and spending budgets', () => {
-  const {openCodeLimitsUsage} = require('../../assets/scripts/agent_usage_probe.cjs');
   const reset = 1793001800000, iso = new Date(reset).toISOString();
   const meter = percent => ({percent, limited: false, resetsAt: reset});
   const budget = fields => ({id: 'b', limit: 50, spent: 10, scope: 'combined', per: 'set', coverage: 'all',
@@ -1307,7 +1256,6 @@ test('OpenCode 2 Console limits report Go meters and spending budgets', () => {
 });
 
 test('OpenCode 2 asks its own server for the active Console sign-in once', async () => {
-  const {openCodeReader, multiProvider} = require('../../assets/scripts/agent_usage_probe.cjs');
   const calls = [];
   const run = async (executable, args) => {
     calls.push([executable, ...args]);
@@ -1335,7 +1283,6 @@ test('OpenCode 2 asks its own server for the active Console sign-in once', async
 });
 
 test('version hints optimize OpenCode and only reject old Antigravity builds early', async t => {
-  const {antigravityCli, openCodeAccounts} = require('../../assets/scripts/agent_usage_probe.cjs');
   const openCodeCalls = [];
   const runOpenCode = async (executable, args) => {
     openCodeCalls.push([executable, ...args]);
@@ -1385,8 +1332,6 @@ test('version hints optimize OpenCode and only reject old Antigravity builds ear
 // environment variables, os.homedir, or child_process.spawn.
 describe('isolated subprocess and loopback probes', {concurrency: true}, () => {
   test('HTTP 429 shares one request and preserves only the sanitized cooldown', async () => {
-    const http = require('http');
-    const {requestJson} = require('../../assets/scripts/agent_usage_probe.cjs');
     let requests = 0;
     const server = http.createServer((request, response) => {
       requests++;
@@ -1435,13 +1380,8 @@ describe('isolated subprocess and loopback probes', {concurrency: true}, () => {
       error => error.message === 'unavailable');
   });
 
-  test('encoded SSH bootstrap returns only normalized data and handles initialization', async () => {
-    const fs = require('fs');
-    const os = require('os');
-    const path = require('path');
-    const cp = require('child_process');
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'monkeyssh-usage-test-'));
-    try {
+  test('encoded SSH bootstrap returns only normalized data and handles initialization', () =>
+    withTempEnv('monkeyssh-usage-test-', [], async dir => {
       const executable = path.join(dir, "codex quote ' fixture");
       fs.writeFileSync(executable, `#!/usr/bin/env node
         const readline = require('readline');
@@ -1466,11 +1406,9 @@ describe('isolated subprocess and loopback probes', {concurrency: true}, () => {
       assert.ok(stdout.startsWith('__monkeyssh_usage__='));
       assert.ok(!stdout.includes('SECRET'));
       assert.equal(JSON.parse(stdout.split('=')[1]).windows[0].usedPercent, 42);
-    } finally { fs.rmSync(dir, {recursive: true, force: true}); }
-  });
+    }));
 
   test('Windows stdin bootstrap accepts a fragmented payload without command expansion', async () => {
-    const fs = require('fs'), path = require('path'), cp = require('child_process');
     const script = fs.readFileSync(path.join(__dirname, '../../assets/scripts/agent_usage_probe.cjs')).toString('base64');
     const bootstrap = "process.env.MONKEYSSH_USAGE_PROBE='1';const r=require('readline').createInterface({input:process.stdin});r.once('line',s=>{r.close();eval(Buffer.from(s,'base64').toString())})";
     const child = cp.spawn(process.execPath, ['-e', bootstrap, Buffer.from(JSON.stringify({unknown: ''})).toString('base64')]);
@@ -1484,10 +1422,6 @@ describe('isolated subprocess and loopback probes', {concurrency: true}, () => {
   });
 
   test('Antigravity local fallback targets only the discovered loopback family and bypasses env proxies', async () => {
-    const cp = require('child_process');
-    const http = require('http');
-    const {antigravity} = require('../../assets/scripts/agent_usage_probe.cjs');
-
     // An IPv6-only listener's CSRF token must never be sent to 127.0.0.1 on the same port.
     const seen = [];
     const res = await antigravity([{host: '::1', port: 54321, csrf: 'IPV6_ONLY_CSRF'}], async (url, options) => {
@@ -1545,11 +1479,8 @@ describe('isolated subprocess and loopback probes', {concurrency: true}, () => {
     }
   });
 
-  test('Muse usage runs `muse usage --json` without updating Muse', {skip: process.platform === 'win32'}, async () => {
-    const fs = require('fs'), os = require('os'), path = require('path');
-    const {probe} = require('../../assets/scripts/agent_usage_probe.cjs');
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'muse-usage-'));
-    try {
+  test('Muse usage runs `muse usage --json` without updating Muse', {skip: process.platform === 'win32'}, () =>
+    withTempEnv('muse-usage-', [], async dir => {
       const muse = path.join(dir, 'muse');
       fs.writeFileSync(muse, '#!/bin/sh\n' +
         '[ "$1 $2 $#" = "usage --json 2" ] && [ "$MUSE_NO_AUTO_UPDATE" = 1 ] || exit 3\n' +
@@ -1562,8 +1493,5 @@ describe('isolated subprocess and loopback probes', {concurrency: true}, () => {
       fs.writeFileSync(muse, '#!/bin/sh\necho "muse usage: not logged in" >&2\nexit 1\n', {mode: 0o755});
       assert.deepEqual(await probe('muse', muse), {status: 'unavailable'});
       assert.deepEqual(await probe('muse', path.join(dir, 'missing')), {status: 'unavailable'});
-    } finally {
-      fs.rmSync(dir, {recursive: true, force: true});
-    }
-  });
+    }));
 });
