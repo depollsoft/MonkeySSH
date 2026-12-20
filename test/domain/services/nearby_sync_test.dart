@@ -1238,6 +1238,48 @@ void main() {
     expect(changed.autoConnectRequiresConfirmation, isTrue);
   });
 
+  test('an active dependent session defers the entire route change until disconnect', () async {
+    final jump = await a.add('bastion');
+    final host = await a.add('server');
+    await a.hosts.updateFields(host, HostsCompanion(jumpHostId: Value(jump)));
+    await _exchange(a, b);
+    final dependent = (await b.hosts.getAll()).singleWhere(
+      (h) => h.label == 'server',
+    );
+    final busy = {dependent.id};
+    final repo = NearbySyncRepository(
+      b.db,
+      b.hosts,
+      b.keys,
+      b.encryption,
+      isRouteInUse: busy.contains,
+    );
+    await a.hosts.updateFields(
+      jump,
+      const HostsCompanion(hostname: Value('changed.test')),
+    );
+    final remote = await a.snapshot();
+    Future<void> apply() async {
+      await repo.reconcile(
+        enrollment: b.link,
+        active: () => true,
+        remote: remote,
+      );
+    }
+
+    await expectLater(apply(), throwsA(isA<SyncRouteInUse>()));
+    expect(
+      (await b.hosts.getById(dependent.jumpHostId!))!.hostname,
+      'example.test',
+    );
+    busy.clear();
+    await apply();
+    expect(
+      (await b.hosts.getById(dependent.jumpHostId!))!.hostname,
+      'changed.test',
+    );
+  });
+
   test('the migration path never carries pairing authority', () async {
     final transfer = SecureTransferService(a.db, a.keys, a.hosts);
     final archive = await transfer.createMigrationData();

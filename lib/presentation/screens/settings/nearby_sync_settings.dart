@@ -168,7 +168,25 @@ class NearbySyncSettings extends ConsumerWidget {
         ),
       );
 
+  // There is one native capture policy per app window. Reserve it before
+  // even the entitlement check can yield, across all Settings instances.
+  static bool _pairing = false;
+
   Future<void> _pair(
+    BuildContext context,
+    WidgetRef ref,
+    NearbySyncController sync,
+  ) async {
+    if (_pairing) return;
+    _pairing = true;
+    try {
+      await _runPairing(context, ref, sync);
+    } finally {
+      _pairing = false;
+    }
+  }
+
+  Future<void> _runPairing(
     BuildContext context,
     WidgetRef ref,
     NearbySyncController sync,
@@ -260,10 +278,14 @@ class NearbySyncSettings extends ConsumerWidget {
       if (!existing) await sync.enroll(code);
       if (scanned != null || !context.mounted) return;
       if (!await sync.waitForPairing() || !context.mounted) return;
-      await showDialog<void>(
+      final route = DialogRoute<void>(
         context: context,
         builder: (_) => _PairingCode(code: code, sync: sync),
       );
+      await Navigator.of(context, rootNavigator: true).push(route);
+      // pop completes before disposal. Keep the lock until the QR has
+      // disappeared and its channel handler has been removed.
+      await route.completed;
     } on Object {
       if (context.mounted) _failed(context);
     }

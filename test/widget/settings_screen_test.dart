@@ -2199,12 +2199,25 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.textContaining('Last device reply'), findsOneWidget);
       verify(network.sync).called(1);
+      final pair = tester
+          .widget<ListTile>(
+            find.widgetWithText(ListTile, 'Pair another device'),
+          )
+          .onTap!;
+      pair();
+      pair();
+      await tester.pumpAndSettle();
+      expect(find.bySemanticsLabel('Private pairing code'), findsOneWidget);
+      expect(protection, [true, false, true]);
+      await tester.tap(find.text('Done'));
+      await tester.pumpAndSettle();
+      expect(find.bySemanticsLabel('Private pairing code'), findsNothing);
       await tester.tap(find.text('Leave sync group'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Leave group'));
       await tester.pumpAndSettle();
       expect(find.text('Nearby sync'), findsOneWidget);
-      expect(protection, [true, false]);
+      expect(protection, [true, false, true, false]);
       verify(network.close).called(1);
       await tester.pumpWidget(const SizedBox.shrink());
     }, variant: TargetPlatformVariant.only(TargetPlatform.android));

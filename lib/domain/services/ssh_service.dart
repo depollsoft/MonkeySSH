@@ -9093,6 +9093,12 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
   ConnectionAttemptStatus? getConnectionAttempt(int hostId) =>
       _connectionAttempts[hostId];
 
+  /// Whether changing this route could leave an active or pending session
+  /// connected to a destination different from the saved host.
+  bool isHostRouteInUse(int hostId) =>
+      _connectionCancellationTokens.containsKey(hostId) ||
+      getConnectionsForHost(hostId).isNotEmpty;
+
   /// Get all active connection IDs for a host.
   List<int> getConnectionsForHost(int hostId) {
     final matches = <SshSession>[];

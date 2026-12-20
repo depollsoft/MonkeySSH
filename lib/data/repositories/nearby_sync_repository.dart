@@ -138,6 +138,7 @@ class NearbySyncRepository {
     this.secrets, {
     this.onHostsChanged,
     this.onStopForward,
+    this.isRouteInUse,
   });
 
   /// Reconfigure live forwarding after, and only after, a host commit.
@@ -146,6 +147,9 @@ class NearbySyncRepository {
   /// Stops the previous runtime route after its replacement or deletion commits.
   final Future<void> Function(PortForward old, {required bool deleted})?
   onStopForward;
+
+  /// Active sessions keep their original route until disconnected.
+  final bool Function(int hostId)? isRouteInUse;
 
   /// Database owning the transaction.
   final AppDatabase db;
@@ -382,6 +386,11 @@ class NearbySyncRepository {
         }
       }
       final affected = _changedRoutes(local, merged);
+      // A terminal may still own a socket to the old endpoint. Defer the
+      // entire transaction instead of silently disconnecting it or letting
+      // the forwarding UI start new rules over that socket.
+      final routes = affected.map((key) => ids[key]).whereType<int>().toSet();
+      _guardRoutes(routes);
       // Capture ownership before _apply removes IDs or cascades a host delete.
       for (final entry in local.entries) {
         final before = entry.value.value;
@@ -417,6 +426,9 @@ class NearbySyncRepository {
         );
       }
       if (!active()) throw StateError('Sync stopped');
+      // Include attempts registered while this transaction was applying
+      // changes. Later connection attempts read the committed rows.
+      _guardRoutes(routes);
       return merged;
     });
     // Run every cleanup even if a sibling tunnel fails to close.
@@ -427,6 +439,11 @@ class NearbySyncRepository {
       if (changed && onHostsChanged != null) onHostsChanged!(removed),
     ]);
     return result;
+  }
+
+  void _guardRoutes(Iterable<int> ids) {
+    final inUse = isRouteInUse;
+    if (inUse != null && ids.any(inUse)) throw const SyncRouteInUse();
   }
 
   String _digest(_Row value) =>
@@ -1012,6 +1029,12 @@ class SyncStorageFailure implements Exception {
 class UnreadableSyncSecrets implements Exception {
   /// Creates the error.
   const UnreadableSyncSecrets();
+}
+
+/// An active terminal or connection attempt still uses the saved route.
+class SyncRouteInUse implements Exception {
+  /// Creates the error.
+  const SyncRouteInUse();
 }
 
 /// A changed address must not inherit a local agent-forwarding grant.

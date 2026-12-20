@@ -44,6 +44,11 @@ The initial exchange combines existing libraries. Identical original records
 with the same creation time and references can match. Separately created or
 edited copies can appear twice. Check those before deleting anything.
 
+If sync would change or delete a host while a session still uses its route,
+the update waits. Disconnect affected sessions, including those using a changed
+jump host, and tap **Sync now**. This preserves running terminals and prevents
+a forwarding rule from using the old destination.
+
 ## Timing and conflicts
 
 Opening or unlocking the app starts local discovery. A newly discovered peer

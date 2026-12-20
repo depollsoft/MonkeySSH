@@ -296,6 +296,7 @@ class NearbySyncController extends ChangeNotifier {
         SyncSizeLimitExceeded() => 'The library exceeds the 5 MiB sync limit. Save an encrypted backup, then reduce the library size.',
         UnreadableSyncSecrets() =>
           'Check saved passwords and keys. A secret could not be read.',
+        SyncRouteInUse() => 'Disconnect sessions using the changed host or jump host, then tap Sync now.',
         SyncForwardingEnabled() => 'Turn off SSH agent forwarding on hosts that use the changed route, including hosts that connect through a jump host.',
         FormatException() => 'Couldn’t merge this library. Check host and folder references and update both apps.',
         _ => 'Sync interrupted. Check local network access and try again.',
@@ -364,6 +365,8 @@ final nearbySyncProvider = Provider<NearbySyncController>((ref) {
       ref.watch(hostRepositoryProvider),
       ref.watch(keyRepositoryProvider),
       ref.watch(secretEncryptionServiceProvider),
+      isRouteInUse: (id) =>
+          ref.read(activeSessionsProvider.notifier).isHostRouteInUse(id),
       onStopForward: (old, {required deleted}) async {
         if (!ref.mounted) return;
         await stopPortForwardOnConnectedSessions(
