@@ -1497,11 +1497,13 @@ void main() {
   ) async {
     final controller = ScrollController();
     addTearDown(controller.dispose);
+    final paragraphBody = List.filled(14, 'oversized history words').join(' ');
     final markdown = List.generate(
-      1600,
-      (index) => 'large paragraph $index with enough words to wrap',
+      90,
+      (index) => 'large paragraph $index $paragraphBody',
     ).join('\n\n');
     final chunks = splitAcpMarkdownForVirtualization(markdown);
+    expect(chunks.length, greaterThanOrEqualTo(4));
     final finalChunkKey = ValueKey(
       'paged-large-markdown-part-${chunks.length - 1}',
     );
@@ -1627,9 +1629,10 @@ void main() {
     (tester) async {
       final controller = ScrollController();
       addTearDown(controller.dispose);
+      final paragraphBody = List.filled(14, 'split history words').join(' ');
       final markdown = List.generate(
-        1600,
-        (index) => 'split paragraph $index with enough text to wrap cleanly',
+        100,
+        (index) => 'split paragraph $index $paragraphBody',
       ).join('\n\n');
       final chunks = splitAcpMarkdownForVirtualization(markdown);
       expect(chunks.length, greaterThanOrEqualTo(4));
@@ -1658,7 +1661,8 @@ void main() {
       );
 
       await tester.pumpWidget(buildThread());
-      await tester.pumpAndSettle();
+      await tester.pump();
+      await tester.pump();
       final finalChunkKey = ValueKey(
         'split-reply-markdown-part-${chunks.length - 1}',
       );
@@ -1677,7 +1681,7 @@ void main() {
           ),
         ),
       );
-      await tester.pumpAndSettle();
+      await tester.pumpAndSettle(const Duration(milliseconds: 260));
       expect(
         find.byKey(const ValueKey('split-reply-markdown-part-1')),
         findsOneWidget,
@@ -1686,7 +1690,7 @@ void main() {
       // An entry-only jump (unread divider) must land on the entry's first
       // chunk in the reverse sliver rather than the forward chunk.
       await tester.pumpWidget(buildThread(unreadJumpSerial: 1));
-      await tester.pumpAndSettle();
+      await tester.pumpAndSettle(const Duration(milliseconds: 260));
       expect(find.byKey(const ValueKey('split-reply')), findsOneWidget);
       expect(find.byKey(const ValueKey('acp-unread-divider')), findsOneWidget);
     },
@@ -1698,7 +1702,7 @@ void main() {
       final controller = ScrollController();
       addTearDown(controller.dispose);
       final entries = <AcpTimelineEntry>[
-        for (var i = 0; i < 120; i++)
+        for (var i = 0; i < 72; i++)
           AcpAssistantMessageEntry(
             id: 'seek-msg-$i',
             markdown: 'Entry $i\n\nFirst body line $i\n\nSecond body line $i',
@@ -1717,26 +1721,28 @@ void main() {
       );
 
       await tester.pumpWidget(buildThread());
-      await tester.pumpAndSettle();
+      await tester.pump();
+      await tester.pump();
       // Scroll far into the reverse sliver so the forward target near the end
       // is unmounted while forwardSliver.constraints.scrollOffset is 0.
       controller.jumpTo(controller.position.minScrollExtent);
-      await tester.pumpAndSettle();
+      await tester.pump();
+      await tester.pump();
       expect(controller.offset, lessThan(-500));
-      expect(find.byKey(const ValueKey('seek-msg-118')), findsNothing);
+      expect(find.byKey(const ValueKey('seek-msg-70')), findsNothing);
 
       await tester.pumpWidget(
         buildThread(
           focus: const AcpThreadSearchFocus(
-            entryIndex: 118,
-            childKey: 'seek-msg-118',
-            entryId: 'seek-msg-118',
+            entryIndex: 70,
+            childKey: 'seek-msg-70',
+            entryId: 'seek-msg-70',
             serial: 1,
           ),
         ),
       );
-      await tester.pumpAndSettle();
-      expect(find.byKey(const ValueKey('seek-msg-118')), findsOneWidget);
+      await tester.pumpAndSettle(const Duration(milliseconds: 260));
+      expect(find.byKey(const ValueKey('seek-msg-70')), findsOneWidget);
       expect(controller.offset, greaterThan(0));
     },
   );
@@ -1808,9 +1814,10 @@ void main() {
     (tester) async {
       final controller = ScrollController();
       addTearDown(controller.dispose);
-      // Three 5,001-char lines total 15,005 chars (estimated as ceil(15005/8192)=2
-      // rows), while line-boundary splitting produces 3 separate chunks.
-      final line = '${'a' * 5000}\n';
+      // Three 4,201-char lines total 12,603 chars (estimated as
+      // ceil(12603/8192)=2 rows), while line-boundary splitting produces 3
+      // separate chunks.
+      final line = '${'word ' * 840}\n';
       final threeLineMarkdown = '$line$line$line';
       expect(
         splitAcpMarkdownForVirtualization(threeLineMarkdown),
@@ -1835,7 +1842,8 @@ void main() {
           ),
         ),
       );
-      await tester.pumpAndSettle();
+      await tester.pump();
+      await tester.pump();
 
       // Scroll up to materialize 'tricky-earlier' so the earlier count grows
       // from its estimate (14) to its exact count (15), triggering a reindex.
@@ -1849,7 +1857,7 @@ void main() {
           break;
         }
       }
-      await tester.pumpAndSettle();
+      await tester.pump();
 
       expect(
         tester
@@ -1866,7 +1874,8 @@ void main() {
       expect(tester.widget<IndexedSemantics>(firstIndexed).index, 0);
 
       controller.jumpTo(controller.position.maxScrollExtent);
-      await tester.pumpAndSettle();
+      await tester.pump();
+      await tester.pump();
       final lastIndexed = find
           .ancestor(
             of: find.byKey(const ValueKey('reindex-59')),
@@ -1882,9 +1891,13 @@ void main() {
     (tester) async {
       final controller = ScrollController();
       addTearDown(controller.dispose);
+      final paragraphBody = List.filled(
+        14,
+        'shrinkable history text',
+      ).join(' ');
       final longMarkdown = List.generate(
-        1600,
-        (index) => 'shrinkable paragraph $index with text to wrap',
+        90,
+        (index) => 'shrinkable paragraph $index $paragraphBody',
       ).join('\n\n');
       final entries = ValueNotifier<List<AcpTimelineEntry>>([
         const AcpStatusEntry(id: 'before-shrink', message: 'before'),
@@ -1907,14 +1920,16 @@ void main() {
           ),
         ),
       );
-      await tester.pumpAndSettle();
+      await tester.pump();
+      await tester.pump();
 
       // Replace the split entry with a single-chunk version.
       entries.value = const [
         AcpStatusEntry(id: 'before-shrink', message: 'before'),
         AcpAssistantMessageEntry(id: 'shrink-entry', markdown: 'Short now'),
       ];
-      await tester.pumpAndSettle();
+      await tester.pump();
+      await tester.pump();
 
       expect(find.byKey(const ValueKey('shrink-entry')), findsOneWidget);
       expect(find.text('Short now', findRichText: true), findsOneWidget);

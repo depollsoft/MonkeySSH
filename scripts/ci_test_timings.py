@@ -40,7 +40,7 @@ def suite_spans(lines):
         if not match:
             continue
         stamp, path = match.groups()
-        when = datetime.fromisoformat(stamp.replace('Z', '+00:00'))
+        when = datetime.fromisoformat(stamp.lstrip('\ufeff').replace('Z', '+00:00'))
         if path in first:
             spans[path] = (when - first[path]).total_seconds()
         else:

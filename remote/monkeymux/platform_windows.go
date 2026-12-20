@@ -50,7 +50,6 @@ type conPtyBackend struct {
 var (
 	conPtyBackendOnce sync.Once
 	preferredConPty   *conPtyBackend
-	conPtyCacheRoot   string
 )
 
 func systemConPtyBackend() *conPtyBackend {
@@ -72,7 +71,7 @@ func systemConPtyBackend() *conPtyBackend {
 
 func preferredConPtyBackend() *conPtyBackend {
 	conPtyBackendOnce.Do(func() {
-		backend, err := loadBundledConPtyBackend()
+		backend, err := loadBundledConPtyBackend("")
 		if err != nil {
 			log.Printf(
 				"bundled ConPTY unavailable; falling back to the system backend: %v",
@@ -86,8 +85,8 @@ func preferredConPtyBackend() *conPtyBackend {
 	return preferredConPty
 }
 
-func loadBundledConPtyBackend() (*conPtyBackend, error) {
-	dllPath, err := ensureBundledConPtyFiles()
+func loadBundledConPtyBackend(cacheRoot string) (*conPtyBackend, error) {
+	dllPath, err := ensureBundledConPtyFiles(cacheRoot)
 	if err != nil {
 		return nil, err
 	}
@@ -162,8 +161,8 @@ func conPtyHRESULT(operation string, hr uintptr, callErr error) error {
 	)
 }
 
-func ensureBundledConPtyFiles() (string, error) {
-	cacheDir := conPtyCacheRoot
+func ensureBundledConPtyFiles(cacheRoot string) (string, error) {
+	cacheDir := cacheRoot
 	if cacheDir == "" {
 		var err error
 		cacheDir, err = os.UserCacheDir()

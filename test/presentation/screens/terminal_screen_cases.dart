@@ -21367,7 +21367,9 @@ void registerTerminalScreenTests({required int partIndex}) {
 
         expect(tester.getSize(handleFinder).width, tmuxSidebarCollapsedWidth);
       }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+    }
 
+    if (partIndex == 3) {
       group('hardware keyboard shortcuts (#931)', () {
         Future<void> pressChord(
           WidgetTester tester,
@@ -25350,9 +25352,7 @@ void registerTerminalScreenTests({required int partIndex}) {
           variant: TargetPlatformVariant.only(TargetPlatform.android),
         );
       }
-    }
 
-    if (partIndex == 3) {
       testWidgets(
         'a confirmed tmux worktree preset runs on an imported host without a '
         'second review',

@@ -20,6 +20,7 @@ import 'command_output_marker_reader.dart';
 import 'diagnostics_log_service.dart';
 import 'monkeymux_service.dart';
 import 'remote_multiplexer_service.dart';
+import 'remote_shell_awk_helpers.dart';
 import 'shell_quoting.dart';
 import 'ssh_exec_queue.dart';
 import 'ssh_service.dart';
@@ -5767,59 +5768,7 @@ flutty_antigravity_first_prompt_title() {
   history_file="\$home/.gemini/antigravity-cli/history.jsonl"
   [ -r "\$history_file" ] || return 0
   raw_title=\$(awk -v wanted="\$session_id" '
-BEGIN {
-  quote = sprintf("%c", 34)
-  slash = sprintf("%c", 92)
-}
-function json_string(line, key,    marker, pos, rest, value, escaped, i, ch) {
-  marker = quote key quote
-  pos = index(line, marker)
-  if (!pos) return ""
-  rest = substr(line, pos + length(marker))
-  sub(/^[[:space:]]*:[[:space:]]*"/, "", rest)
-  value = ""
-  escaped = 0
-  for (i = 1; i <= length(rest); i++) {
-    ch = substr(rest, i, 1)
-    if (escaped) {
-      if (ch == "t" || ch == "n" || ch == "r" || ch == "b" || ch == "f") {
-        value = value " "
-      } else if (ch == "u" && i + 4 <= length(rest)) {
-        unicode = tolower(substr(rest, i + 1, 4))
-        if (unicode == "002f") {
-          value = value "/"
-        } else if (unicode == "0009" || unicode == "000a" ||
-                   unicode == "000b" || unicode == "000c" ||
-                   unicode == "000d" || unicode == "0020" ||
-                   unicode == "0085" || unicode == "00a0" ||
-                   unicode == "1680" || unicode == "2000" ||
-                   unicode == "2001" || unicode == "2002" ||
-                   unicode == "2003" || unicode == "2004" ||
-                   unicode == "2005" || unicode == "2006" ||
-                   unicode == "2007" || unicode == "2008" ||
-                   unicode == "2009" || unicode == "200a" ||
-                   unicode == "2028" || unicode == "2029" ||
-                   unicode == "202f" || unicode == "205f" ||
-                   unicode == "3000") {
-          value = value " "
-        } else {
-          value = value "u" unicode
-        }
-        i += 4
-      } else {
-        value = value ch
-      }
-      escaped = 0
-    } else if (ch == slash) {
-      escaped = 1
-    } else if (ch == quote) {
-      return value
-    } else {
-      value = value ch
-    }
-  }
-  return ""
-}
+$awkJsonStringFunctionSource
 {
   if (json_string(\$0, "conversationId") != wanted) next
   display = json_string(\$0, "display")
