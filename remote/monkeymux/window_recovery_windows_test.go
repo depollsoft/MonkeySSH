@@ -21,11 +21,13 @@ func TestRecoveryWindowsMuseShim(t *testing.T) {
 		}
 	}
 	// Resolve the selected binary without invoking the shim or updater.
-	script := "$env:MUSE_CODE_EXECUTABLE=$null;$env:Path=" + psSingleQuote(dir) + ";" + museWindowsPreamble + "[Console]::Write($env:MUSE_CODE_EXECUTABLE)"
+	script := "$ProgressPreference='SilentlyContinue';$env:MUSE_CODE_EXECUTABLE=$null;$env:Path=" + psSingleQuote(dir) + ";" + museWindowsPreamble + "[Console]::Write($env:MUSE_CODE_EXECUTABLE)"
 	command := func() *exec.Cmd {
 		return exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encodePowerShellCommandUTF16LE(script))
 	}
-	if output, err := command().CombinedOutput(); err != nil || !strings.EqualFold(strings.TrimSpace(string(output)), binary) {
+	// PowerShell can emit module-loading CLIXML on stderr. Only stdout
+	// contains the resolved path.
+	if output, err := command().Output(); err != nil || !strings.EqualFold(strings.TrimSpace(string(output)), binary) {
 		t.Fatalf("Muse resolution = %q, %v", output, err)
 	}
 	if err := os.WriteFile(version, []byte("../invalid"), 0600); err != nil {

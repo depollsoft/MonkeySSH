@@ -8726,6 +8726,43 @@ void registerDomainServicesAcpSessionManagerTests() {
           return gate;
         }
 
+        test('locking while replacing an exited recovery from Recents prevents attach', () async {
+          final gate = heldGate();
+          connector
+            ..startGate = gate.future
+            ..remoteMetadata = [
+              MonkeyMuxAcpBridgeMetadata(
+                id: 'expired',
+                provider: 'Copilot CLI',
+                providerId: AcpBuiltinProviderIds.copilotCli,
+                commandHash: 'hash',
+                state: MonkeyMuxAcpProviderState.exited,
+                openSessionIds: const {'saved'},
+                recoveryPending: true,
+                clientCount: 0,
+                pendingRequestCount: 0,
+                inFlightTurnCount: 0,
+                lastActivity: DateTime(2026),
+                startedAt: DateTime(2026),
+                nextSequence: 1,
+              ),
+            ];
+          final opening = manager.reconnectSession(
+            hostId: 1,
+            providerId: AcpBuiltinProviderIds.copilotCli,
+            bridgeId: 'expired',
+            acpSessionId: 'saved',
+            cwd: '/repo',
+          );
+          await _pump();
+          expect(connector.startedBridges, hasLength(1));
+          manager.setAppLocked(locked: true);
+          gate.complete();
+          expect(await opening, isA<AcpSessionLaunchFailed>());
+          expect(connector.servers, isEmpty);
+          expect(manager.liveSessionKeyValues, isEmpty);
+        });
+
         test(
           'a restored bridge waits for a detach already requested',
           () async {

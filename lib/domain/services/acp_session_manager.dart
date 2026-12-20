@@ -1143,10 +1143,6 @@ class AcpSessionManager {
     if (cancelled()) {
       return AcpSessionLaunchFailed(key, acpBackgroundReconnectDeferred);
     }
-    final foregroundCancelled =
-        selectOnSuccess && (stillWanted != null || recoveredWindow)
-        ? cancelled
-        : null;
     // The caller looked the bridge up before this call: once anything has
     // touched the bridge since, that answer is stale.
     final callerEpoch = _bridgeEpoch(key.bridge);
@@ -1273,6 +1269,11 @@ class AcpSessionManager {
         remoteBridge.reportsSession(acpSessionId)) {
       recoveredWindow = true;
     }
+
+    final foregroundCancelled =
+        selectOnSuccess && (stillWanted != null || recoveredWindow)
+        ? cancelled
+        : null;
 
     bool bridgeCanResume() {
       final bridge = remoteBridge;
