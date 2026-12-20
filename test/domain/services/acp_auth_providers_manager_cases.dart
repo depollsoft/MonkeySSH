@@ -823,6 +823,7 @@ void registerDomainServicesAcpAuthProvidersManagerTests() {
         'initialize',
         'providers/set',
         'already loaded',
+        'load in progress',
       ]) {
         test(
           'a restored adapter applies settings before load unless locked at $lockAt',
@@ -845,7 +846,7 @@ void registerDomainServicesAcpAuthProvidersManagerTests() {
                 recoveryPending: lockAt != 'already loaded',
                 clientCount: 1,
                 pendingRequestCount: 0,
-                inFlightTurnCount: 0,
+                inFlightTurnCount: lockAt == 'load in progress' ? 1 : 0,
                 lastActivity: DateTime(2026),
                 startedAt: DateTime(2026),
                 nextSequence: 4,
@@ -889,7 +890,7 @@ void registerDomainServicesAcpAuthProvidersManagerTests() {
               ),
             );
             final methods = connector.transports[key.bridgeId]!.methods;
-            if (lockAt == 'already loaded') {
+            if (lockAt == 'already loaded' || lockAt == 'load in progress') {
               expect(result, isA<AcpSessionLaunchStarted>());
               expect(methods, isNot(contains('providers/set')));
             } else if (lockAt == null) {

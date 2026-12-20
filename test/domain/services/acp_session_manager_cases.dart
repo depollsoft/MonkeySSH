@@ -8763,6 +8763,56 @@ void registerDomainServicesAcpSessionManagerTests() {
           expect(manager.liveSessionKeyValues, isEmpty);
         });
 
+        for (final replay in [null, 'provider replay']) {
+          test(
+            'a restored resume keeps messages only without replay ($replay)',
+            () async {
+              final custom = _FakeConnector(
+                serverFactory: (_, id) => _FakeAcpServer(
+                  supportsLoad: false,
+                  replayTextOnResume: id == 'new' ? replay : null,
+                ),
+              );
+              final target = buildManagerWith(custom);
+              final old = await start(target);
+              custom.servers[old.bridgeId]!.pushUpdate(old.acpSessionId, {
+                'sessionUpdate': 'agent_message_chunk',
+                'content': {'type': 'text', 'text': 'earlier conversation'},
+              });
+              await _pump();
+              await target.detachSession(
+                old,
+                reason: AcpDetachReason.connectionLost,
+              );
+              final next = AcpSessionKey(
+                host: old.host,
+                provider: old.provider,
+                bridgeId: 'new',
+                acpSessionId: old.acpSessionId,
+              );
+              custom.availableBridges.add(next.bridgeId);
+              target.adoptRestoredBridge(
+                next,
+                previousBridgeIds: [old.bridgeId],
+              );
+              expect(
+                await reconnect(target, next),
+                isA<AcpSessionLaunchStarted>(),
+              );
+              final state = target.state.sessions.single;
+              final message = state.timeline.entries
+                  .whereType<AcpMessageEntry>()
+                  .single;
+              expect(
+                message.content.whereType<AcpTextContent>().single.text,
+                replay ?? 'earlier conversation',
+              );
+              expect(state.pendingPermissions, isEmpty);
+              expect(state.timeline.queuedPrompts, isEmpty);
+            },
+          );
+        }
+
         test(
           'a restored bridge waits for a detach already requested',
           () async {

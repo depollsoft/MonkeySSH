@@ -5508,7 +5508,7 @@ func (s *muxServer) restoreOrCreateInitialWindow(
 	defer cancel()
 	var native nativeRecovery
 	for i, state := range restore.Windows {
-		var recovered *acpBridge
+		var recovered *recoveredNativeChat
 		if restore.Recovery && state.NativeAcpProviderID != "" {
 			bridge, err := s.recoverNativeChat(recoveryCtx, state, &native)
 			if err != nil {
@@ -5520,7 +5520,7 @@ func (s *muxServer) restoreOrCreateInitialWindow(
 		options := createWindowOptionsForRestore(state, restore.StartInYoloMode)
 		options.windowID = reservedIDs[i]
 		if recovered != nil && len(options.args) == 0 {
-			s.abortRecoveredChat(recovered, nil)
+			s.abortRecoveredChat(recovered.acpBridge, recovered.release)
 			continue
 		}
 		window, err := s.createWindow(options)
@@ -5534,7 +5534,7 @@ func (s *muxServer) restoreOrCreateInitialWindow(
 		}
 		if err != nil {
 			if recovered != nil {
-				s.abortRecoveredChat(recovered, nil)
+				s.abortRecoveredChat(recovered.acpBridge, recovered.release)
 			}
 			continue
 		}
@@ -5548,6 +5548,9 @@ func (s *muxServer) restoreOrCreateInitialWindow(
 		}
 		if options.nativeAcpBridgeID != "" {
 			s.seedNativeAcpSessionID(window.id, options.nativeAcpBridgeID, state.NativeAcpSessionID)
+		}
+		if recovered != nil {
+			recovered.release()
 		}
 		if lifecycle := agentRegistry[options.agentTool].lifecycle; lifecycle != nil && lifecycle.postRestoreWatch != nil {
 			lifecycle.postRestoreWatch(s, window, options)

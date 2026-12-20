@@ -211,10 +211,17 @@ func recoverySessionOccupied(info acpBridgeInfo, providerID, sessionID string) b
 	return info.State != "exited" && acpBridgeMatchesSession(info, providerID, sessionID)
 }
 
+// The session claim stays held until the window and callback are installed.
+// A concurrent start from Recents may then safely join the bridge.
+type recoveredNativeChat struct {
+	*acpBridge
+	release func()
+}
+
 // recoverNativeChat starts the adapter only after Restore was accepted.
 // The app initializes it and requests session/load on first attach. Claim
 // that session now, so another device cannot start a second writer.
-func (s *muxServer) recoverNativeChat(ctx context.Context, state restoreWindowState, recovery *nativeRecovery) (*acpBridge, error) {
+func (s *muxServer) recoverNativeChat(ctx context.Context, state restoreWindowState, recovery *nativeRecovery) (*recoveredNativeChat, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -298,7 +305,9 @@ func (s *muxServer) recoverNativeChat(ctx context.Context, state restoreWindowSt
 	}
 	recovery.bridges[bridge.id] = bridge
 	s.trackInProcessAcpBridge(bridge)
-	return bridge, nil
+	chat := &recoveredNativeChat{acpBridge: bridge, release: release}
+	release = nil
+	return chat, nil
 }
 
 // Grok ships a cursor-agent alias that can shadow an installed Cursor.

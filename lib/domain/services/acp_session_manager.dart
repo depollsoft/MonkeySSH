@@ -2936,6 +2936,7 @@ class AcpSessionManager {
             current.state != MonkeyMuxAcpProviderState.running ||
             current.clientCount != 1 ||
             recoverySessionId == null ||
+            current.hasTurnInFlightFor(recoverySessionId) ||
             !current.reportsSession(recoverySessionId)) {
           return 0;
         }
@@ -4872,6 +4873,7 @@ class AcpSessionManager {
     // has loaded its history and still owns the destination.
     if (cancelled != null) controller._dispatchHolds++;
     final openFuture = controller.open(
+      fallbackTranscript: restoring ? replacing._timelineBuilder : null,
       cancelled: cancelled,
       background: background,
       hostId: hostId,
@@ -9284,7 +9286,15 @@ class _SessionController {
     required String? existingSessionId,
     MonkeyMuxAcpBridgeMetadata? liveBridge,
     AcpAuthenticationChooser? chooseAuthentication,
+    AcpTimelineBuilder? fallbackTranscript,
   }) async {
+    if (fallbackTranscript != null) {
+      // Reserve the local message IDs without inheriting any queued input.
+      _timelineBuilder.retainPendingPromptsFrom(
+        fallbackTranscript,
+        pendingMessageIds: const {},
+      );
+    }
     final now = _clock();
     // Provisional key until the real session id is known.
     _key = AcpSessionKey.of(
@@ -9434,6 +9444,10 @@ class _SessionController {
               );
         if (holdHistoryReplay) {
           await _drainHistoryReplayNotifications();
+          if (fallbackTranscript != null &&
+              resolvedSessionId == existingSessionId) {
+            _timelineBuilder.retainConversationIfEmpty(fallbackTranscript);
+          }
           _applyHistoryUnavailableWarningIfNeeded();
         }
         if (existingSessionId != null &&

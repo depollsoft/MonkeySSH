@@ -221,6 +221,11 @@ func TestWindowRecoveryRestoresNativeChatsWithoutShellCopies(t *testing.T) {
 		t.Fatalf("lost chat identity: %+v", chat)
 	}
 	info, err := acpBridgeStatus(chat.NativeAcpBridgeID)
+	unlock, errLock := acquireAcpSessionStart(t.Context(), provider, conversation, false)
+	if errLock != nil {
+		t.Fatalf("claim still held after window creation: %v", errLock)
+	}
+	unlock()
 	if err != nil || !info.RecoveryPending || !acpBridgeRunsSession(info, provider, conversation) || info.Cwd != cwd {
 		t.Fatalf("missing claimed session: %+v, %v", info, err)
 	}
@@ -272,10 +277,18 @@ func TestWindowRecoveryReservesTimeForShellWhenChatsAreBusy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if recovery.bridges[bridge.id] != bridge {
+	if unlock, err := acquireAcpSessionStart(t.Context(), provider, state.NativeAcpSessionID, false); err == nil {
+		unlock()
+		bridge.release()
+		bridge.stop()
+		t.Fatal("claim released before window creation")
+	}
+	bridge.release()
+	if recovery.bridges[bridge.id] != bridge.acpBridge {
 		t.Fatal("missing local bridge")
 	}
 	if duplicate, err := server.recoverNativeChat(t.Context(), state, recovery); err == nil {
+		duplicate.release()
 		duplicate.stop()
 		t.Fatal("duplicate conversation in one recovery")
 	}
@@ -349,6 +362,7 @@ exec sleep 30
 	cache := &nativeRecovery{}
 	for range 2 {
 		if bridge, err := server.recoverNativeChat(t.Context(), state, cache); err == nil {
+			bridge.release()
 			bridge.stop()
 			t.Fatal("started an unsupported CLI")
 		}
@@ -369,6 +383,7 @@ exec sleep 30
 	if err != nil {
 		t.Fatal(err)
 	}
+	bridge.release()
 	bridge.stop()
 	<-bridge.servedDone
 }
