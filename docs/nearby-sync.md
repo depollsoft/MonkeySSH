@@ -27,7 +27,10 @@ On the paired device, select **Show text code** below the QR. On the new device
 choose **Enter code** and type the seven groups of eight characters. Spaces
 and capitalization are optional. A checksum catches typing errors before
 **Join group**. Both devices need the text-code option for this method.
-The QR works with existing groups.
+The QR works with existing groups. To read the code with VoiceOver or
+TalkBack, use headphones, then choose **Screen reader access → Allow reading**.
+You can navigate the seven groups individually. Access ends when you hide
+the code or switch away from the app.
 
 **Treat both forms of the code like a private key.** Each contains the reusable group secret.
 Anyone who copies it can join the group and read or change your library when

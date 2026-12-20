@@ -319,6 +319,8 @@ class NearbySyncSettings extends ConsumerWidget {
 
 enum _Action { create, scan, enter }
 
+enum _SpokenCode { hidden, warning, allowed }
+
 class _PrivatePairingDialog extends StatefulWidget {
   const _PrivatePairingDialog({
     required this.sync,
@@ -341,6 +343,7 @@ class _PrivatePairingDialogState extends State<_PrivatePairingDialog> {
   bool _captureChanged = false;
   bool _foreground = true;
   bool _showText = false;
+  _SpokenCode _spoken = _SpokenCode.hidden;
   bool _acknowledged = false;
   final _mac = defaultTargetPlatform == TargetPlatform.macOS;
 
@@ -356,7 +359,10 @@ class _PrivatePairingDialogState extends State<_PrivatePairingDialog> {
         } else {
           setState(() {
             _foreground = state == AppLifecycleState.resumed;
-            if (!_foreground) _acknowledged = false;
+            if (!_foreground) {
+              _acknowledged = false;
+              _spoken = _SpokenCode.hidden;
+            }
           });
         }
       },
@@ -369,7 +375,10 @@ class _PrivatePairingDialogState extends State<_PrivatePairingDialog> {
     _privacy.setMethodCallHandler((call) async {
       if (mounted && call.method == 'canDisplay') {
         _captureChanged = true;
-        setState(() => _private = call.arguments == true);
+        setState(() {
+          _private = call.arguments == true;
+          if (!_private) _spoken = _SpokenCode.hidden;
+        });
       }
     });
     unawaited(_protect());
@@ -393,7 +402,9 @@ class _PrivatePairingDialogState extends State<_PrivatePairingDialog> {
                 AppLifecycleState.resumed)) {
       _dismiss();
     } else if (mounted) {
-      setState(() {});
+      setState(() {
+        if (!_visible) _spoken = _SpokenCode.hidden;
+      });
     }
   }
 
@@ -402,6 +413,7 @@ class _PrivatePairingDialogState extends State<_PrivatePairingDialog> {
     setState(() {
       _private = false;
       _acknowledged = false;
+      _spoken = _SpokenCode.hidden;
     });
     if (ModalRoute.of(context)?.isCurrent == true) Navigator.pop(context);
   }
@@ -487,7 +499,17 @@ class _PrivatePairingDialogState extends State<_PrivatePairingDialog> {
                     'Pause screen recording or mirroring to show the pairing code.',
                   )
                 : _showText
-                ? _ManualPairingCode(code: code)
+                ? _ManualPairingCode(
+                    code: code,
+                    spoken: _spoken,
+                    onChanged: (state) {
+                      if (_visible &&
+                          _showText &&
+                          ModalRoute.of(context)?.isCurrent == true) {
+                        setState(() => _spoken = state);
+                      }
+                    },
+                  )
                 : PublicKeyQrCode(
                     data: code,
                     semanticLabel: 'Private pairing code',
@@ -496,7 +518,10 @@ class _PrivatePairingDialogState extends State<_PrivatePairingDialog> {
           ),
           TextButton.icon(
             onPressed: _visible
-                ? () => setState(() => _showText = !_showText)
+                ? () => setState(() {
+                    _showText = !_showText;
+                    _spoken = _SpokenCode.hidden;
+                  })
                 : null,
             icon: Icon(_showText ? Icons.qr_code : Icons.keyboard_outlined),
             label: Text(_showText ? 'Show QR code' : 'Show text code'),
@@ -516,22 +541,91 @@ class _PrivatePairingDialogState extends State<_PrivatePairingDialog> {
   }
 }
 
-/// Keep the key out of selection menus, semantics and the clipboard.
+/// Reading the secret aloud is a separate opt-in for this reveal only.
+/// Keep selection disabled even when the user allows screen reader access.
 class _ManualPairingCode extends StatelessWidget {
-  const _ManualPairingCode({required this.code});
+  const _ManualPairingCode({
+    required this.code,
+    required this.spoken,
+    required this.onChanged,
+  });
   final String code;
+  final _SpokenCode spoken;
+  final ValueChanged<_SpokenCode> onChanged;
 
   @override
-  Widget build(BuildContext context) => ExcludeSemantics(
-    child: SelectionContainer.disabled(
-      child: Text(
-        NearbyGroup(code).manualCode.replaceAll(' ', '\n'),
-        textDirection: TextDirection.ltr,
-        style: Theme.of(context).textTheme.titleMedium
-            ?.copyWith(fontFamily: 'monospace', letterSpacing: 2, height: 1.5),
-      ),
-    ),
-  );
+  Widget build(BuildContext context) {
+    final groups = NearbyGroup(code).manualCode.split(' ');
+    final style = Theme.of(context).textTheme.titleMedium
+        ?.copyWith(fontFamily: 'monospace', letterSpacing: 2, height: 1.5);
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (spoken == _SpokenCode.warning) ...[
+          Semantics(
+            liveRegion: true,
+            child: const Text(
+              'Your screen reader may speak this private code aloud. Use headphones or move somewhere private first.',
+            ),
+          ),
+          Wrap(
+            alignment: WrapAlignment.center,
+            children: [
+              TextButton(
+                onPressed: () => onChanged(_SpokenCode.hidden),
+                child: const Text('Cancel'),
+              ),
+              FilledButton(
+                onPressed: () => onChanged(_SpokenCode.allowed),
+                child: const Text('Allow reading'),
+              ),
+            ],
+          ),
+        ] else
+          TextButton.icon(
+            icon: const Icon(Icons.record_voice_over_outlined),
+            label: Text(
+              spoken == _SpokenCode.allowed
+                  ? 'Hide from screen reader'
+                  : 'Screen reader access',
+            ),
+            onPressed: () => onChanged(
+              spoken == _SpokenCode.allowed
+                  ? _SpokenCode.hidden
+                  : _SpokenCode.warning,
+            ),
+          ),
+        SelectionContainer.disabled(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (final (index, group) in groups.indexed)
+                if (spoken == _SpokenCode.allowed)
+                  Semantics(
+                    container: true,
+                    excludeSemantics: true,
+                    label:
+                        'Group ${index + 1} of ${groups.length}, ${group.split('').join(' ')}',
+                    child: Text(
+                      group,
+                      textDirection: TextDirection.ltr,
+                      style: style,
+                    ),
+                  )
+                else
+                  ExcludeSemantics(
+                    child: Text(
+                      group,
+                      textDirection: TextDirection.ltr,
+                      style: style,
+                    ),
+                  ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
 }
 
 class _ManualPairingInput extends StatefulWidget {

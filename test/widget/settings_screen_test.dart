@@ -2218,9 +2218,31 @@ void main() {
         await tap('Show code');
         expect(find.bySemanticsLabel('Private pairing code'), findsOneWidget);
         await tap('Show text code');
-        final shown = manual.replaceAll(' ', '\n');
+        final groups = manual.split(' ');
+        final shown = groups.first;
+        final spoken = 'Group 1 of 7, ${shown.split('').join(' ')}';
         expect(find.text(shown), findsOneWidget);
         expect(find.bySemanticsLabel(shown), findsNothing);
+        expect(find.bySemanticsLabel(spoken), findsNothing);
+        await tap('Screen reader access');
+        expect(
+          find.textContaining('speak this private code aloud'),
+          findsOneWidget,
+        );
+        expect(find.bySemanticsLabel(spoken), findsNothing);
+        await tap('Allow reading');
+        for (final (i, group) in groups.indexed) {
+          expect(
+            find.bySemanticsLabel(
+              'Group ${i + 1} of 7, ${group.split('').join(' ')}',
+            ),
+            findsOneWidget,
+          );
+        }
+        await tap('Hide from screen reader');
+        expect(find.bySemanticsLabel(spoken), findsNothing);
+        await tap('Screen reader access');
+        await tap('Allow reading');
         tester.binding.handleAppLifecycleStateChanged(
           AppLifecycleState.inactive,
         );
@@ -2231,7 +2253,11 @@ void main() {
         );
         await tester.pumpAndSettle();
         expect(find.text(shown), findsNothing);
-        await tap('Cancel');
+        expect(find.bySemanticsLabel(spoken), findsNothing);
+        await tap('Show code');
+        expect(find.text(shown), findsOneWidget);
+        expect(find.bySemanticsLabel(spoken), findsNothing);
+        await tap('Done');
         await tap('Leave sync group');
         await tap('Leave group');
         expect(sync.enabled, isFalse);
@@ -2262,6 +2288,11 @@ void main() {
       await tester.ensureVisible(find.text('Scan code'));
       await tester.tap(find.text('Scan code'));
       await tester.pumpAndSettle();
+      final result = buildSettingsSearchIndex(pushAvailable: false)
+          .singleWhere((e) => e.title == 'Nearby sync');
+      expect(result.matches('Enter code'), isTrue);
+      expect(result.matches('Show text code'), isTrue);
+      expect(result.matches('Scan code'), isTrue);
       expect(find.text('Use camera'), findsOneWidget);
       expect(find.byType(MobileScanner), findsNothing);
       await tester.tap(find.text('Cancel'));
@@ -2326,7 +2357,7 @@ void main() {
       await tester.tap(find.text('Show text code'));
       await tester.pumpAndSettle();
       final manual = NearbyGroup(await sync.pairingCode()).manualCode;
-      expect(find.text(manual.replaceAll(' ', '\n')), findsOneWidget);
+      expect(find.text(manual.split(' ').first), findsOneWidget);
       await tester.tap(find.text('Done'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Sync now'));
