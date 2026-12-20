@@ -267,9 +267,17 @@ func TestWindowRecoveryReservesTimeForShellWhenChatsAreBusy(t *testing.T) {
 	defer server.close()
 	state := restoreWindowState{NativeAcpProviderID: provider, NativeAcpSessionID: "available", Cwd: dir}
 	// The provider is on the profile's PATH only.
-	bridge, err := server.recoverNativeChat(t.Context(), state, nil)
+	recovery := &nativeRecovery{}
+	bridge, err := server.recoverNativeChat(t.Context(), state, recovery)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if recovery.bridges[bridge.id] != bridge {
+		t.Fatal("missing local bridge")
+	}
+	if duplicate, err := server.recoverNativeChat(t.Context(), state, recovery); err == nil {
+		duplicate.stop()
+		t.Fatal("duplicate conversation in one recovery")
 	}
 	bridge.stop()
 	<-bridge.servedDone
@@ -338,7 +346,7 @@ exec sleep 30
 	t.Setenv("HOME", dir)
 	t.Setenv("HELP_LINE", "  chat  Start an acp conversation")
 	t.Setenv("HELP_EXIT", "0")
-	cache := make(map[string]bool)
+	cache := &nativeRecovery{}
 	for range 2 {
 		if bridge, err := server.recoverNativeChat(t.Context(), state, cache); err == nil {
 			bridge.stop()
@@ -357,7 +365,7 @@ exec sleep 30
 		t.Fatal("sent an unintended prompt")
 	}
 	t.Setenv("HELP_EXIT", "0")
-	bridge, err := server.recoverNativeChat(t.Context(), state, make(map[string]bool))
+	bridge, err := server.recoverNativeChat(t.Context(), state, &nativeRecovery{})
 	if err != nil {
 		t.Fatal(err)
 	}

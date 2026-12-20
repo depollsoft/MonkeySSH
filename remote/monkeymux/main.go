@@ -745,7 +745,7 @@ type controlMessage struct {
 	// explicitly turns workspace orchestrator MCP on or off host-wide;
 	// WindowOrchestratorMcp opts a single spawned native ACP window out of
 	// receiving the orchestrator MCP server without changing host policy.
-	// Only the orchestrator knows whether its launch added store overrides.
+	// The launch builder must confirm that no session-store overrides apply.
 	NativeAcpDefaultStore bool                 `json:"nativeAcpDefaultStore,omitempty"`
 	Orchestrator          bool                 `json:"orchestrator,omitempty"`
 	OrchestratorMcp       *bool                `json:"orchestratorMcp,omitempty"`
@@ -5500,11 +5500,11 @@ func (s *muxServer) restoreOrCreateInitialWindow(
 	// probe, the terminal windows and the first control handshake.
 	recoveryCtx, cancel := context.WithTimeout(context.Background(), socketTimeout/3)
 	defer cancel()
-	agySupport := make(map[string]bool)
+	var native nativeRecovery
 	for i, state := range restore.Windows {
 		var recovered *acpBridge
 		if restore.Recovery && state.NativeAcpProviderID != "" {
-			bridge, err := s.recoverNativeChat(recoveryCtx, state, agySupport)
+			bridge, err := s.recoverNativeChat(recoveryCtx, state, &native)
 			if err != nil {
 				continue
 			}
@@ -10699,7 +10699,7 @@ func (c *controlClient) startAcpBridgeAsync(s *muxServer, request controlMessage
 			background:            request.Background,
 			nativeAcpBridgeID:     bridgeID,
 			nativeAcpProviderID:   request.ProviderID,
-			nativeAcpDefaultStore: !request.Orchestrator || request.NativeAcpDefaultStore,
+			nativeAcpDefaultStore: request.NativeAcpDefaultStore,
 			orchestratorMcp:       windowOrchestratorMcp,
 		})
 		if err != nil {

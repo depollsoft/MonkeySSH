@@ -166,10 +166,17 @@ func (s *muxServer) supportsAgyAcp(ctx context.Context, executable, cwd string) 
 	return err == nil && status == 0 && ctx.Err() == nil && agyAcpHelp.MatchString(output)
 }
 
+// These references live only for one restore. Bridges started during this
+// pass can answer a session claim in memory. Always probe other owners.
+type nativeRecovery struct {
+	agySupport map[string]bool
+	bridges    map[string]*acpBridge
+}
+
 // recoverNativeChat starts the adapter only after Restore was accepted.
 // The app initializes it and requests session/load on first attach. Claim
 // that session now, so another device cannot start a second writer.
-func (s *muxServer) recoverNativeChat(ctx context.Context, state restoreWindowState, agySupport map[string]bool) (*acpBridge, error) {
+func (s *muxServer) recoverNativeChat(ctx context.Context, state restoreWindowState, recovery *nativeRecovery) (*acpBridge, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -186,10 +193,13 @@ func (s *muxServer) recoverNativeChat(ctx context.Context, state restoreWindowSt
 		return nil, errors.New("native chat provider unavailable")
 	}
 	if tool == "antigravity" {
-		if _, checked := agySupport[executable]; !checked {
-			agySupport[executable] = s.supportsAgyAcp(ctx, executable, state.Cwd)
+		if recovery.agySupport == nil {
+			recovery.agySupport = make(map[string]bool)
 		}
-		if !agySupport[executable] {
+		if _, checked := recovery.agySupport[executable]; !checked {
+			recovery.agySupport[executable] = s.supportsAgyAcp(ctx, executable, state.Cwd)
+		}
+		if !recovery.agySupport[executable] {
 			return nil, errors.New("Antigravity ACP support unconfirmed")
 		}
 	}
@@ -207,6 +217,12 @@ func (s *muxServer) recoverNativeChat(ctx context.Context, state restoreWindowSt
 	for _, id := range ids {
 		if err := ctx.Err(); err != nil {
 			return nil, err
+		}
+		if local := recovery.bridges[id]; local != nil {
+			if acpBridgeMatchesSession(local.snapshot(), providerID, state.NativeAcpSessionID) {
+				return nil, errAcpSessionStartBusy
+			}
+			continue
 		}
 		info, err := acpBridgeStatusContext(ctx, id)
 		if err != nil {
@@ -230,6 +246,10 @@ func (s *muxServer) recoverNativeChat(ctx context.Context, state restoreWindowSt
 	if err != nil {
 		return nil, err
 	}
+	if recovery.bridges == nil {
+		recovery.bridges = make(map[string]*acpBridge)
+	}
+	recovery.bridges[bridge.id] = bridge
 	s.trackInProcessAcpBridge(bridge)
 	return bridge, nil
 }

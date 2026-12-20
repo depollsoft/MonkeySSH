@@ -2439,6 +2439,7 @@ class MonkeyMuxService
     required String provider,
     required String command,
     String? cwd,
+    bool nativeAcpDefaultStore = false,
     bool? orchestratorMcp,
     bool unverified = false,
     SshExecPriority priority = SshExecPriority.normal,
@@ -2483,6 +2484,7 @@ class MonkeyMuxService
     final trimmedCwd = cwd?.trim();
     final response = await observer.runCommand({
       'type': 'promote_window_to_acp',
+      if (nativeAcpDefaultStore) 'nativeAcpDefaultStore': true,
       'windowId': normalizedWindowId,
       'providerId': providerId,
       'provider': provider,
@@ -2641,6 +2643,7 @@ class MonkeyMuxService
     required String provider,
     required String command,
     required String cwd,
+    bool nativeAcpDefaultStore = false,
     bool? orchestratorMcp,
     bool unverified = false,
     Future<MonkeyMuxOrchestratorPolicy> Function()? replacementPolicy,
@@ -2707,6 +2710,7 @@ class MonkeyMuxService
         response = await observer.runCommand(
           {
             'type': 'start_acp_bridge',
+            if (nativeAcpDefaultStore) 'nativeAcpDefaultStore': true,
             // This device shows the bridge directly. Leave the shared terminal
             // selected for the other attached clients.
             'background': true,
@@ -2739,6 +2743,7 @@ class MonkeyMuxService
         sessionName,
         {
           'type': 'start_acp_bridge',
+          if (nativeAcpDefaultStore) 'nativeAcpDefaultStore': true,
           // This device shows the bridge directly. Leave the shared terminal
           // selected for the other attached clients.
           'background': true,

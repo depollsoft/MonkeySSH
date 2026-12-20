@@ -596,7 +596,7 @@ func (c *controlClient) replaceAcpBridgeWindow(
 		args:                  windowArgs,
 		nativeAcpBridgeID:     bridgeID,
 		nativeAcpProviderID:   request.ProviderID,
-		nativeAcpDefaultStore: !request.Orchestrator || request.NativeAcpDefaultStore,
+		nativeAcpDefaultStore: request.NativeAcpDefaultStore,
 	}
 	if disableChildOrchestrator {
 		disabled := false
