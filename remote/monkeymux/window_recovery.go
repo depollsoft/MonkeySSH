@@ -226,27 +226,11 @@ func (s *muxServer) recoverNativeChat(ctx context.Context, state restoreWindowSt
 		return nil, err
 	}
 	tool := nativeAgentToolForProvider(state.NativeAcpProviderID)
-	var executable string
 	_, providerID, label, command, _, err := resolveBuiltinAcpLaunch(ctx, tool, false, nil, nil, true, func(name string) (string, error) {
-		path, err := s.recoveryExecutable(ctx, name, state.Cwd, recovery)
-		if name == orchestratorBuiltinAcpSpecs[tool].executable {
-			executable = path
-		}
-		return path, err
+		return s.recoveryExecutable(ctx, name, state.Cwd, recovery)
 	})
 	if err != nil || providerID != state.NativeAcpProviderID || !validAcpSessionID(state.NativeAcpSessionID) {
 		return nil, errors.New("native chat provider unavailable")
-	}
-	if tool == "antigravity" {
-		if recovery.agySupport == nil {
-			recovery.agySupport = make(map[string]bool)
-		}
-		if _, checked := recovery.agySupport[executable]; !checked {
-			recovery.agySupport[executable] = s.supportsAgyAcp(ctx, executable, state.Cwd)
-		}
-		if !recovery.agySupport[executable] {
-			return nil, errors.New("Antigravity ACP support unconfirmed")
-		}
 	}
 	// Use the same cross-process lock as a normal start, but never join or
 	// stop another workspace's bridge. A busy or stopping owner keeps it.
@@ -352,16 +336,55 @@ func recoveryExecutableNames(name string) []string {
 	return []string{name}
 }
 
+// Muse's adapter can launch a native binary outside PATH. A configured
+// but unusable override must not silently fall through to another install.
+func (s *muxServer) recoveryMuseOverride(ctx context.Context, cwd string) (string, error) {
+	probe := orchestratorPosixLaunchPrefix + `printf '%s' "${MUSE_CODE_EXECUTABLE-}"`
+	if runtime.GOOS == "windows" {
+		probe = "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " +
+			encodePowerShellCommandUTF16LE(recoveryWindowsProfile+`[Console]::OutputEncoding=[Text.Encoding]::UTF8;[Console]::Write([string]$env:MUSE_CODE_EXECUTABLE)`)
+	}
+	path, status, _, err := s.runShellCommandContextWithOptions(ctx, probe, runCommandOptions{cwd: cwd, stdoutOnly: true})
+	if err != nil || status != 0 {
+		return "", exec.ErrNotFound
+	}
+	if path == "" {
+		return "", nil
+	}
+	if !filepath.IsAbs(path) || (runtime.GOOS == "windows" && !strings.EqualFold(filepath.Ext(path), ".exe")) {
+		return "", exec.ErrNotFound
+	}
+	return exec.LookPath(path)
+}
+
 func (s *muxServer) recoveryExecutable(ctx context.Context, name, cwd string, recovery *nativeRecovery) (string, error) {
+	if name == "muse" {
+		if path, err := s.recoveryMuseOverride(ctx, cwd); err != nil || path != "" {
+			return path, err
+		}
+	}
 	names := recoveryExecutableNames(name)
 	find := func(path string) (string, error) {
 		for _, candidate := range names {
 			if err := ctx.Err(); err != nil {
 				return "", err
 			}
-			if executable, err := recoveryExecutableInPath(path, candidate); err == nil {
-				return executable, nil
+			executable, err := recoveryExecutableInPath(path, candidate)
+			if err != nil {
+				continue
 			}
+			if name == "agy" {
+				if recovery.agySupport == nil {
+					recovery.agySupport = make(map[string]bool)
+				}
+				if _, checked := recovery.agySupport[executable]; !checked {
+					recovery.agySupport[executable] = s.supportsAgyAcp(ctx, executable, cwd)
+				}
+				if !recovery.agySupport[executable] {
+					continue
+				}
+			}
+			return executable, nil
 		}
 		return "", exec.ErrNotFound
 	}

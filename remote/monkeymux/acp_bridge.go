@@ -2541,7 +2541,7 @@ func (b *acpBridge) untrackClientRequest(id string) {
 	delete(b.announcedSteers, id)
 	delete(b.inFlightAuthRequests, id)
 	delete(b.privateResponseClients, id)
-	delete(b.sessionSetupRequests, id)
+	b.finishSessionSetupRequestLocked(id)
 	delete(b.sessionOptionRequests, id)
 	delete(b.setTitleRequests, id)
 	delete(b.configOptionRequests, id)
@@ -2937,6 +2937,21 @@ func parseAcpUserMessageID(raw json.RawMessage) string {
 	return acpJSONIdentifier(params.Update.MessageID)
 }
 
+// Rearm exclusive setup for retries if a load failed or was never written.
+// A successful load has already established the session and cleared the
+// pending ID. Devices may share the chat while any load is in progress.
+func (b *acpBridge) finishSessionSetupRequestLocked(id string) {
+	session, ok := b.sessionSetupRequests[id]
+	if !ok {
+		return
+	}
+	delete(b.sessionSetupRequests, id)
+	if b.recoveredChat && b.recoverySetup == nil && b.sessionID == "" &&
+		session != "" && session == b.resumeSessionID && !b.sessionSetupInFlightLocked(session) {
+		b.recoverySetup = make(chan struct{})
+	}
+}
+
 func (b *acpBridge) sessionSetupInFlightLocked(sessionID string) bool {
 	if sessionID == "" {
 		return false
@@ -3263,7 +3278,7 @@ func (b *acpBridge) publishRouted(
 				requestedSessionID,
 				succeeded,
 			)
-			delete(b.sessionSetupRequests, providerResponseID)
+			b.finishSessionSetupRequestLocked(providerResponseID)
 		}
 		if optReq, ok := b.sessionOptionRequests[providerResponseID]; ok {
 			if len(envelope.Error) == 0 {

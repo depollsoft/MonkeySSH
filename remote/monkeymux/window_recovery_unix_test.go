@@ -440,9 +440,13 @@ func TestWindowRecoveryResolvesDirectAgentAliases(t *testing.T) {
 	defer server.close()
 	dir := t.TempDir()
 	t.Setenv("PATH", dir+":/usr/bin:/bin")
+	t.Setenv("SHELL", "/bin/sh")
+	if err := os.WriteFile(filepath.Join(dir, "agy"), []byte("#!/bin/sh\necho legacy\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
 	for _, pair := range [][2]string{{"opencode", "open-code"}, {"opencode", "opencode2"}, {"copilot", "github-copilot"}, {"agy", "antigravity"}} {
 		alias := filepath.Join(dir, pair[1])
-		if err := os.WriteFile(alias, []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+		if err := os.WriteFile(alias, []byte("#!/bin/sh\necho '  acp  Supported'\n"), 0700); err != nil {
 			t.Fatal(err)
 		}
 		path, err := server.recoveryExecutable(t.Context(), pair[0], dir, &nativeRecovery{})
@@ -492,5 +496,36 @@ func TestWindowRecoveryAbortRetainsClaimUntilReaped(t *testing.T) {
 	case <-released:
 	case <-time.After(5 * time.Second):
 		t.Fatal("claim not released on exit")
+	}
+}
+
+func TestWindowRecoveryMuseOverridePrecedesPath(t *testing.T) {
+	isolateTestRuntime(t)
+	server := newMuxServer("test")
+	defer server.close()
+	dir, other := t.TempDir(), t.TempDir()
+	t.Setenv("PATH", dir+":/usr/bin:/bin")
+	t.Setenv("SHELL", "/bin/sh")
+	for _, base := range []string{dir, other} {
+		if err := os.WriteFile(filepath.Join(base, "muse"), []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, override := range []string{filepath.Join(other, "muse"), "", "relative"} {
+		t.Setenv("MUSE_CODE_EXECUTABLE", override)
+		got, err := server.recoveryExecutable(t.Context(), "muse", dir, &nativeRecovery{})
+		if override == "relative" {
+			if err == nil {
+				t.Fatal("used PATH despite invalid override")
+			}
+			continue
+		}
+		want := override
+		if want == "" {
+			want = filepath.Join(dir, "muse")
+		}
+		if err != nil || got != want {
+			t.Fatalf("got %q, %v; want %q", got, err, want)
+		}
 	}
 }

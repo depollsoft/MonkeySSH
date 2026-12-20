@@ -216,6 +216,29 @@ func TestAcpSharedAttachWaitsForRestoredProviderSettings(t *testing.T) {
 	}
 }
 
+func TestRecoveredChatRearmsSetupOnFailedLoad(t *testing.T) {
+	bridge, lines := newCancelTestBridge(t)
+	bridge.recoveredChat = true
+	bridge.recoverySetup = make(chan struct{})
+	bridge.resumeSessionID = "s"
+	first, _, _ := attachSharedClient(t, bridge, "iPad", testTokenIPad, 0)
+	sendTestClientInput(t, first, testLoadInput)
+	nextProviderLine(t, lines)
+	publishTestProviderFrame(t, bridge, `{"jsonrpc":"2.0","id":"load-1","error":{"code":-32603,"message":"retry"}}`)
+	bridge.mu.Lock()
+	rearmed := bridge.recoverySetup != nil && bridge.resumeSessionID == "s"
+	bridge.mu.Unlock()
+	if !rearmed {
+		t.Fatal("failed load left retries open to simultaneous setup")
+	}
+	sendTestClientInput(t, first, testLoadInput)
+	nextProviderLine(t, lines)
+	publishTestProviderFrame(t, bridge, `{"jsonrpc":"2.0","id":"load-1","result":{}}`)
+	if bridge.snapshot().RecoveryPending {
+		t.Fatal("completed recovery still pending")
+	}
+}
+
 func TestAcpSharedAttachLetsEveryDeviceSendAndReceive(t *testing.T) {
 	t.Parallel()
 	bridge, lines := newCancelTestBridge(t)
