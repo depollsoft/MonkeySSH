@@ -16,7 +16,7 @@ Saved credentials and private keys are stored locally using platform security fe
 
 If you enable nearby sync, MonkeySSH advertises a temporary service name and port
 on your local network while the app is open and unlocked. Devices on that network
-can see the advertisement and network addresses. Paired devices exchange encrypted
+can see the advertisement, network addresses and any local host name published by the operating system. Paired devices exchange encrypted
 copies of hosts, passwords, SSH keys and passphrases, snippets, folders, forwarding
 rules and their change history directly. Each group member can read and change
 those records. MonkeySSH operates no relay or storage for this feature.

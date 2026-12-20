@@ -63,9 +63,12 @@ class NearbyGroup {
     required Future<SyncLibrary> Function() snapshot,
     required Future<void> Function(SyncLibrary) accept,
     required bool Function() active,
+    void Function()? onAuthenticated,
+    int schemaVersion = 1,
+    Duration proofTimeout = const Duration(seconds: 4),
   }) async {
     final input = ChunkedStreamReader<int>(socket);
-    final timer = Timer(const Duration(seconds: 20), socket.destroy);
+    var timer = Timer(proofTimeout, socket.destroy);
     void check() {
       if (!timer.isActive || !active()) throw StateError('Sync stopped');
     }
@@ -73,7 +76,7 @@ class NearbyGroup {
     Future<Uint8List> read(int length) async {
       final bytes = await input.readBytes(length);
       if (bytes.length != length) {
-        throw const FormatException('Incomplete exchange');
+        throw const SocketException('Interrupted sync');
       }
       check();
       return bytes;
@@ -101,8 +104,8 @@ class NearbyGroup {
       final cipher = SyncCipher(key);
       final sendRole = initiator ? 'client' : 'server';
       final receiveRole = initiator ? 'server' : 'client';
-      Future<void> send(String step, SyncLibrary data) async {
-        final bytes = await cipher.seal('$sendRole:$step', data);
+      Future<void> send(String step, SyncFields data) async {
+        final bytes = await cipher.sealMessage('$sendRole:$step', data);
         check();
         socket
           ..add((ByteData(4)..setUint32(0, bytes.length)).buffer.asUint8List())
@@ -110,19 +113,31 @@ class NearbyGroup {
         await socket.flush();
       }
 
-      Future<SyncLibrary> receive(String step, {int limit = 30}) async {
+      Future<SyncFields> receive(String step, {int limit = 64}) async {
         final length = ByteData.sublistView(await read(4)).getUint32(0);
-        if (length > limit) throw const FormatException('Oversized message');
-        return cipher.open('$receiveRole:$step', await read(length));
+        if (length > limit) {
+          if (step == 'library') throw const SyncSizeLimitExceeded();
+          throw const FormatException('Oversized message');
+        }
+        return cipher.openMessage('$receiveRole:$step', await read(length));
       }
 
-      await send('proof', const {});
-      await receive('proof');
+      // Bump the schema before changing portable columns or merge units.
+      // Neither side reads credentials until the peer proves membership
+      // and confirms it understands the complete library.
+      await send('proof', {'schema': schemaVersion});
+      final proof = await receive('proof');
       check();
+      onAuthenticated?.call();
+      if (proof['schema'] != schemaVersion) throw const SyncSchemaMismatch();
+      timer.cancel();
+      timer = Timer(const Duration(seconds: 20), socket.destroy);
       // Alternate the large frames so simultaneous flushes can't deadlock.
       final mine = await snapshot();
       if (initiator) await send('library', mine);
-      final theirs = await receive('library', limit: SyncCipher.maxBytes);
+      final theirs = SyncCipher.decodeLibrary(
+        await receive('library', limit: SyncCipher.maxBytes),
+      );
       if (!initiator) await send('library', mine);
       check();
       await accept(theirs);

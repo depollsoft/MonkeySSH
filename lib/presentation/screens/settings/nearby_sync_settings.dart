@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
@@ -247,15 +248,21 @@ class NearbySyncSettings extends ConsumerWidget {
         reason: 'Authenticate to share your encrypted library',
       );
       if (!authorized || !context.mounted || sync.enabled != existing) return;
+      if (!await sync.waitForPairing() ||
+          !context.mounted ||
+          sync.enabled != existing) {
+        return;
+      }
       final code = existing
           ? await sync.pairingCode()
           : scanned ?? NearbyGroup.generate();
       if (!context.mounted) return;
       if (!existing) await sync.enroll(code);
       if (scanned != null || !context.mounted) return;
+      if (!await sync.waitForPairing() || !context.mounted) return;
       await showDialog<void>(
         context: context,
-        builder: (_) => _PairingCode(code: code),
+        builder: (_) => _PairingCode(code: code, sync: sync),
       );
     } on Object {
       if (context.mounted) _failed(context);
@@ -266,28 +273,75 @@ class NearbySyncSettings extends ConsumerWidget {
 enum _Action { create, join }
 
 class _PairingCode extends StatefulWidget {
-  const _PairingCode({required this.code});
+  const _PairingCode({required this.code, required this.sync});
+  final NearbySyncController sync;
   final String code;
   @override
   State<_PairingCode> createState() => _PairingCodeState();
 }
 
 class _PairingCodeState extends State<_PairingCode> {
+  static const _privacy = MethodChannel(
+    'xyz.depollsoft.monkeyssh/pairing_privacy',
+  );
   late final AppLifecycleListener _listener;
+  bool _private = false;
+  bool _foreground = true;
+
   @override
   void initState() {
     super.initState();
     _listener = AppLifecycleListener(
-      onInactive: () {
-        if (mounted && ModalRoute.of(context)?.isCurrent == true) {
-          Navigator.pop(context);
+      onStateChange: (state) {
+        if (state == AppLifecycleState.hidden ||
+            state == AppLifecycleState.paused ||
+            state == AppLifecycleState.detached) {
+          _dismiss();
+        } else {
+          setState(() => _foreground = state == AppLifecycleState.resumed);
         }
       },
     );
+    widget.sync.addListener(_checkAccess);
+    _privacy.setMethodCallHandler((call) async {
+      if (mounted && call.method == 'canDisplay') {
+        setState(() => _private = call.arguments == true);
+      }
+    });
+    unawaited(_protect());
+  }
+
+  Future<void> _protect() async {
+    try {
+      final available = await _privacy.invokeMethod<bool>('protect', true);
+      if (mounted) setState(() => _private = available == true);
+    } on Exception {
+      // Fail closed if the native screen-capture check isn't available.
+    }
+  }
+
+  void _checkAccess() {
+    if (!widget.sync.enabled ||
+        (!widget.sync.canPair &&
+            WidgetsBinding.instance.lifecycleState ==
+                AppLifecycleState.resumed)) {
+      _dismiss();
+    } else if (mounted) {
+      setState(() {});
+    }
+  }
+
+  void _dismiss() {
+    if (!mounted) return;
+    setState(() => _private = false);
+    if (ModalRoute.of(context)?.isCurrent == true) Navigator.pop(context);
   }
 
   @override
   void dispose() {
+    _privacy.setMethodCallHandler(null);
+    _privacy.invokeMethod<bool>('protect', false).ignore();
+    widget.sync.removeListener(_checkAccess);
     _listener.dispose();
     super.dispose();
   }
@@ -304,11 +358,17 @@ class _PairingCodeState extends State<_PairingCode> {
         ),
         Padding(
           padding: const EdgeInsets.symmetric(vertical: 16),
-          child: PublicKeyQrCode(
-            data: widget.code,
-            semanticLabel: 'Private pairing code',
-            size: 208,
-          ),
+          child: !_foreground || !widget.sync.canPair || !widget.sync.enabled
+              ? const SizedBox.square(dimension: 208)
+              : !_private
+              ? const Text(
+                  'Pause screen recording or mirroring to show the pairing code.',
+                )
+              : PublicKeyQrCode(
+                  data: widget.code,
+                  semanticLabel: 'Private pairing code',
+                  size: 208,
+                ),
         ),
         const Text(
           'Keep this code private. Anyone with a copy can join this group and access your SSH keys.',
@@ -341,8 +401,8 @@ class _ScannerState extends State<_Scanner> {
     content: Column(
       mainAxisSize: MainAxisSize.min,
       children: [
-        AspectRatio(
-          aspectRatio: 1,
+        SizedBox.square(
+          dimension: 240,
           child: MobileScanner(
             errorBuilder: (_, _) => const Center(
               child: Text(
@@ -355,14 +415,18 @@ class _ScannerState extends State<_Scanner> {
                   ModalRoute.of(context)?.isCurrent != true) {
                 return;
               }
-              final code = capture.barcodes.firstOrNull?.rawValue;
-              if (code == null) return;
-              try {
-                NearbyGroup(code);
-                _done = true;
-                Navigator.pop(context, code);
-              } on FormatException {
-                if (!_invalid) setState(() => _invalid = true);
+              for (final barcode in capture.barcodes) {
+                if (barcode.format != BarcodeFormat.qrCode) continue;
+                final code = barcode.rawValue;
+                if (code == null) continue;
+                try {
+                  NearbyGroup(code);
+                  _done = true;
+                  Navigator.pop(context, code);
+                  return;
+                } on FormatException {
+                  if (!_invalid) setState(() => _invalid = true);
+                }
               }
             },
           ),

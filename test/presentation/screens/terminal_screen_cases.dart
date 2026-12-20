@@ -26046,6 +26046,64 @@ void registerTerminalScreenTests({required int partIndex}) {
         await tester.pump();
       }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 
+      testWidgets(
+        'reconnect reloads inline approvals after a synced endpoint change',
+        (tester) async {
+          host = _buildHost(id: host.id, autoConnectCommand: 'before');
+          session = SshSession(
+            connectionId: 7,
+            hostId: host.id,
+            client: sshClient,
+            config: session.config,
+          );
+          final activeSessions = _TestActiveSessionsNotifier(session);
+          await pumpScreen(
+            tester,
+            activeSessions: activeSessions,
+            resolveConnection: true,
+          );
+          await tester.pump(const Duration(milliseconds: 300));
+          expect(shellWrites.map(utf8.decode).join(), contains('before'));
+          shellWrites.clear();
+          await activeSessions.disconnect(session.connectionId);
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 100));
+          host = host.copyWith(
+            hostname: 'another.example.com',
+            autoConnectRequiresConfirmation: true,
+          );
+          _stubTrueColorLoginShell(
+            sshClient,
+            shellChannel,
+            config: SshConnectionConfig.fromHost(host),
+          );
+          activeSessions.reconnectSession = SshSession(
+            connectionId: 8,
+            hostId: host.id,
+            client: sshClient,
+            config: SshConnectionConfig.fromHost(host),
+          );
+          await tester.tap(find.text('Reconnect'));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 300));
+          await tester.pump(const Duration(milliseconds: 300));
+          await tester.pump();
+          expect(activeSessions.connectForceNewValues, hasLength(2));
+          expect(
+            shellWrites.map(utf8.decode).join(),
+            isNot(contains('before')),
+          );
+          expect(
+            find.text('Review imported auto-connect command'),
+            findsOneWidget,
+          );
+          await tester.tap(find.text('Skip'));
+          await tester.pump(const Duration(milliseconds: 300));
+          await tester.pumpWidget(const SizedBox.shrink());
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+      );
+
       testWidgets('reconnect reviews a snippet changed by a paired device', (
         tester,
       ) async {

@@ -2145,6 +2145,15 @@ void main() {
     testWidgets('create a group, request a reply, then leave it', (
       tester,
     ) async {
+      const privacy = MethodChannel('xyz.depollsoft.monkeyssh/pairing_privacy');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      final protection = <bool>[];
+      messenger.setMockMethodCallHandler(privacy, (call) async {
+        protection.add(call.arguments as bool);
+        return true;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(privacy, null));
       final db = AppDatabase.forTesting(NativeDatabase.memory());
       addTearDown(db.close);
       final secrets = SecretEncryptionService.forTesting();
@@ -2178,6 +2187,12 @@ void main() {
       await tester.tap(find.text('Start group'));
       await tester.pumpAndSettle();
       expect(find.bySemanticsLabel('Private pairing code'), findsOneWidget);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      await tester.pump();
+      expect(find.bySemanticsLabel('Private pairing code'), findsNothing);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump();
+      expect(find.bySemanticsLabel('Private pairing code'), findsOneWidget);
       await tester.tap(find.text('Done'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Sync now'));
@@ -2189,6 +2204,7 @@ void main() {
       await tester.tap(find.text('Leave group'));
       await tester.pumpAndSettle();
       expect(find.text('Nearby sync'), findsOneWidget);
+      expect(protection, [true, false]);
       verify(network.close).called(1);
       await tester.pumpWidget(const SizedBox.shrink());
     }, variant: TargetPlatformVariant.only(TargetPlatform.android));

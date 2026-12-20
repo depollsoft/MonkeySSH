@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:bonsoir/bonsoir.dart';
 import 'package:drift/drift.dart' hide isNotNull, isNull;
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -17,15 +18,50 @@ import 'package:monkeyssh/domain/services/secure_transfer_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/sync_snapshot.dart';
 
+class _Broadcast extends Fake implements BonsoirBroadcast {
+  final started = Completer<void>();
+  final finish = Completer<void>();
+  bool stopped = false;
+  @override
+  Future<void> initialize() async {}
+  @override
+  bool get isReady => !stopped;
+  @override
+  Stream<BonsoirBroadcastEvent>? get eventStream => const Stream.empty();
+  @override
+  Future<void> start() async {
+    started.complete();
+    await finish.future;
+  }
+
+  @override
+  Future<void> stop() async {
+    stopped = true;
+  }
+}
+
+class _Discovery extends Fake implements BonsoirDiscovery {
+  @override
+  bool get isReady => false;
+}
+
 class _Network extends Fake implements NearbyNetwork {
   final started = Completer<void>();
   bool closed = false;
   int checks = 0;
   late void Function() receipt;
+  @override
+  late Future<void> Function(SyncLibrary) accept;
+  late void Function(Object) report;
   late Future<SyncLibrary> Function() capture;
 
   @override
-  Future<void> start() async => started.complete();
+  Future<void> start() async {
+    started.complete();
+    await startGate;
+  }
+
+  Future<void>? startGate;
 
   @override
   Future<void> sync() async {
@@ -73,7 +109,12 @@ class _Device {
   );
 }
 
-Future<void> _exchange(_Device a, _Device b, {bool failCommit = false}) async {
+Future<void> _exchange(
+  _Device a,
+  _Device b, {
+  bool failCommit = false,
+  int schema = 1,
+}) async {
   final listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
   final accept = listener.first;
   final client = await Socket.connect(listener.address, listener.port);
@@ -92,6 +133,7 @@ Future<void> _exchange(_Device a, _Device b, {bool failCommit = false}) async {
       NearbyGroup(b.code).exchange(
         server,
         initiator: false,
+        schemaVersion: schema,
         advertisement: name,
         snapshot: b.snapshot,
         accept: failCommit
@@ -192,7 +234,7 @@ void main() {
         SshKeysCompanion.insert(
           name: 'demo',
           keyType: 'rsa',
-          publicKey: 'public',
+          publicKey: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOwEkW+K+T0BVhCHT/6o4p9FdlaUJD/yPJfHziYQuwnK test',
           privateKey: 'private value',
           passphrase: const Value('key phrase'),
         ),
@@ -522,7 +564,7 @@ void main() {
       SshKeysCompanion.insert(
         name: 'Shared',
         keyType: 'rsa',
-        publicKey: 'public',
+        publicKey: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOwEkW+K+T0BVhCHT/6o4p9FdlaUJD/yPJfHziYQuwnK test',
         privateKey: 'private',
       ),
     );
@@ -587,7 +629,7 @@ void main() {
         SshKeysCompanion.insert(
           name: 'Old',
           keyType: 'rsa',
-          publicKey: 'public',
+          publicKey: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOwEkW+K+T0BVhCHT/6o4p9FdlaUJD/yPJfHziYQuwnK test',
           privateKey: 'private',
         ),
       );
@@ -627,7 +669,7 @@ void main() {
         SshKeysCompanion.insert(
           name: 'Shared',
           keyType: 'rsa',
-          publicKey: 'public',
+          publicKey: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOwEkW+K+T0BVhCHT/6o4p9FdlaUJD/yPJfHziYQuwnK test',
           privateKey: 'private',
         ),
       );
@@ -732,6 +774,244 @@ void main() {
       (await a.hosts.getById(host))!.autoConnectRequiresConfirmation,
       isTrue,
     );
+  });
+
+  test(
+    'concurrent jump-host edits can be resolved without losing either host',
+    () async {
+      final x = await a.add('first');
+      final y = await a.add('second');
+      await _exchange(a, b);
+      await a.hosts.updateFields(x, HostsCompanion(jumpHostId: Value(y)));
+      final peers = await b.hosts.getAll();
+      final bx = peers.singleWhere((h) => h.label == 'first');
+      final by = peers.singleWhere((h) => h.label == 'second');
+      await b.hosts.updateFields(
+        by.id,
+        HostsCompanion(jumpHostId: Value(bx.id)),
+      );
+      final remote = await b.snapshot();
+      late final SyncConflict conflict;
+      try {
+        await a.accept(remote);
+        fail('Expected cycle conflict');
+      } on SyncConflict catch (error) {
+        conflict = error;
+      }
+      expect(conflict.choices, hasLength(2));
+      await a.sync.reconcile(
+        enrollment: a.link,
+        active: () => true,
+        remote: remote,
+        decisions: {conflict.id: conflict.choices.keys.first},
+      );
+      await _exchange(a, b);
+      for (final device in [a, b]) {
+        final all = await device.hosts.getAll();
+        expect(all, hasLength(2));
+        expect(all.where((h) => h.jumpHostId != null), hasLength(1));
+      }
+    },
+  );
+
+  test(
+    'a third device cannot hide a pending conflict with a stale host',
+    () async {
+      final id = await a.add('before');
+      await _exchange(a, b);
+      await _exchange(b, c);
+      final stale = await c.snapshot();
+      await a.hosts.updateFields(
+        id,
+        const HostsCompanion(label: Value('first')),
+      );
+      final other = (await b.hosts.getAll()).single;
+      await b.hosts.updateFields(
+        other.id,
+        const HostsCompanion(label: Value('second')),
+      );
+      final network = _Network();
+      final controller = NearbySyncController(
+        a.sync,
+        networkFactory:
+            ({
+              required group,
+              required snapshot,
+              required accept,
+              required onReceipt,
+              required onError,
+            }) {
+              network
+                ..accept = accept
+                ..report = onError
+                ..capture = snapshot
+                ..receipt = onReceipt;
+              return network;
+            },
+      );
+      addTearDown(controller.dispose);
+      controller.setAllowed(allowed: true);
+      await network.started.future;
+      await network.capture();
+      final remote = await b.snapshot();
+      try {
+        await network.accept(remote);
+        fail('Missing conflict');
+      } on SyncConflict catch (error) {
+        network.report(error);
+      }
+      final issue = controller.conflict!;
+      await network.accept(stale);
+      network.receipt();
+      expect(controller.conflict, same(issue));
+      final resolved = await a.sync.reconcile(
+        enrollment: a.link,
+        active: () => true,
+        remote: remote,
+        decisions: {issue.id: issue.choices.keys.last},
+      );
+      await network.accept(resolved);
+      expect(controller.conflict, isNull);
+      network.report(const SyncSizeLimitExceeded());
+      expect(controller.problem, contains('5 MiB'));
+    },
+  );
+
+  test(
+    'closing during Bonjour startup stops the eventual registration',
+    () async {
+      final broadcast = _Broadcast();
+      final network = NearbyNetwork(
+        group: NearbyGroup(a.code),
+        snapshot: a.snapshot,
+        accept: a.accept,
+        onReceipt: () {},
+        onError: (_) {},
+        address: () async => InternetAddress.loopbackIPv4,
+        discovery: _Discovery(),
+        broadcast: (_) => broadcast,
+      );
+      final opening = network.start();
+      await broadcast.started.future;
+      network.close();
+      broadcast.finish.complete();
+      await opening;
+      expect(broadcast.stopped, isTrue);
+    },
+  );
+
+  test('schema mismatches fail before either library is read', () async {
+    await expectLater(
+      _exchange(a, b, schema: 2),
+      throwsA(isA<SyncSchemaMismatch>()),
+    );
+    expect([a.reads, b.reads], [0, 0]);
+  });
+
+  test('rejects incompatible fields, invalid ports and foreign envelopes atomically', () async {
+    await a.add('host');
+    final record = (await a.snapshot()).entries.single;
+    Future<void> import(Map<String, dynamic> changes) => b.accept({
+      record.key: SyncRecord(record.value.version, {
+        ...record.value.value!,
+        ...changes,
+      }),
+    });
+    await expectLater(
+      import({'futureField': true}),
+      throwsA(isA<SyncSchemaMismatch>()),
+    );
+    await expectLater(import({'port': 65536}), throwsFormatException);
+    await expectLater(
+      import({'password': await a.encryption.encryptRequired('secret')}),
+      throwsFormatException,
+    );
+    await expectLater(import({'label': false}), throwsFormatException);
+    expect(await b.hosts.getAll(), isEmpty);
+  });
+
+  test('peer field order alone cannot cause a new local revision', () async {
+    await a.add('host');
+    final record = (await a.snapshot()).entries.single;
+    await b.accept({
+      record.key: SyncRecord(
+        record.value.version,
+        Map.fromEntries(record.value.value!.entries.toList().reversed),
+      ),
+    });
+    expect((await b.snapshot())[record.key]!.version, record.value.version);
+  });
+
+  test('replacement clears local enrollment and prior versions', () async {
+    final archive = await SecureTransferService(
+      a.db,
+      a.keys,
+      a.hosts,
+    ).createMigrationData();
+    await SecureTransferService(
+      b.db,
+      b.keys,
+      b.hosts,
+    ).importMigrationData(data: archive, mode: MigrationImportMode.replace);
+    expect(await b.sync.enrollment.first, isNull);
+    expect(
+      await SettingsService(b.db).getString(SettingKeys.nearbySyncState),
+      isNull,
+    );
+    await expectLater(b.snapshot(), throwsStateError);
+  });
+
+  test('pairing waits through an inactive biometric callback and sync awaits startup', () async {
+    final network = _Network();
+    final open = Completer<void>();
+    final controller = NearbySyncController(
+      a.sync,
+      networkFactory:
+          ({
+            required group,
+            required snapshot,
+            required accept,
+            required onReceipt,
+            required onError,
+          }) {
+            network
+              ..capture = snapshot
+              ..accept = accept
+              ..receipt = onReceipt
+              ..report = onError
+              ..startGate = open.future;
+            return network;
+          },
+    );
+    addTearDown(controller.dispose);
+    final waiting = controller.waitForPairing();
+    expect(controller.canPair, isFalse);
+    controller.setAllowed(allowed: true);
+    expect(await waiting, isTrue);
+    await network.started.future;
+    final checking = controller.syncNow();
+    await Future<void>.delayed(Duration.zero);
+    expect(network.checks, 0);
+    open.complete();
+    await checking;
+    expect(network.checks, 1);
+    final host = await a.hosts.insert(
+      HostsCompanion.insert(
+        label: 'orphan',
+        hostname: 'example.test',
+        username: 'user',
+        keyId: const Value(9876),
+      ),
+    );
+    try {
+      await network.capture();
+      fail('Expected a missing link');
+    } on SyncConflict catch (issue) {
+      network.report(issue);
+    }
+    await controller.choose(controller.conflict!.choices.keys.single);
+    expect(controller.conflict, isNull);
+    expect((await a.hosts.getById(host))!.keyId, isNull);
   });
 
   test('the migration path never carries pairing authority', () async {

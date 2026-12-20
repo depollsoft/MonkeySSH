@@ -22,7 +22,10 @@ even if those two devices are never open together.
 **Treat the QR code like a private key.** It contains the reusable group secret.
 Anyone who copies it can join the group and read or change your library when
 reachable. Never scan a code sent to you by someone else. Don't save a screenshot
-or include one in a bug report.
+or include one in a bug report. Android requests screenshot protection while
+the code is open. On iOS the app hides it during detected screen recording or
+mirroring, but a still screenshot can capture it. The code also disappears
+when the app moves to the background.
 
 ## What moves
 
@@ -61,7 +64,14 @@ a concurrently edited address. SSH key material, startup settings and the
 endpoints of a forwarding rule also stay together within their respective
 records. Deleting an item that another device edited or still needs prompts
 for a decision. Keep both devices open during resolution. A new change to
-the disputed field invalidates an earlier choice.
+the disputed field invalidates an earlier choice. If two changes create a loop
+in jump hosts or folders, choose which link to remove. The Import & Export
+entry in Settings flags pending conflicts and sync problems.
+
+A sync library must fit in a 5 MiB encrypted frame. If it gets too large,
+save a recovery archive first, then remove unnecessary data. The limit
+includes deletion markers. If enough old markers accumulate, create a fresh
+group after every device has caught up and you have saved a backup.
 
 ## Recovery and leaving
 
@@ -82,21 +92,27 @@ and pair them again. There is no remote wipe.
 ## Implementation and verification
 
 The app advertises `_monkeyssh._tcp` with a fresh random name and truncated
-HMAC per foreground session. Discovery filters likely peers. Authentication
+HMAC per foreground session. The operating system may also advertise its
+mDNS host name. The listener binds to a private address on a supported
+Wi-Fi or Ethernet interface. Discovery filters likely peers. Authentication
 happens on the TCP connection. Both sides generate ephemeral X25519 keys,
 reject an all-zero shared secret, and use HKDF-SHA256 over the shared secret
 and random 256-bit group key. The ordered public keys and advertised name bind
-the session. Each side sends a small authenticated proof before opening the
-library. AES-256-GCM frames use fresh nonces and bind the role and protocol step
+the session. Each side sends a small authenticated proof with the sync schema
+version before opening the library. Both versions must match, and complete
+records must have the agreed columns. Update both apps if they disagree.
+The proof deadline is four seconds. The transfer gets another 20 seconds. AES-256-GCM frames use fresh nonces and bind the role and protocol step
 as associated data. A complete encrypted snapshot is limited to 5 MiB.
-Receipts follow committed transactions. This protocol needs independent
-security review before general release.
+Receipts follow committed transactions. Keep deletion markers so devices that
+have been offline can distinguish deleted records from new ones. Each exchange
+sends the full library. This protocol should receive an independent security
+audit before general release.
 
 The device stores enrollment and per-row metadata under the existing encrypted
 database secret mechanism. A stable portable identity maps to installation-local
 SQLite IDs. A version vector tracks each independent field or related set of
 fields. A record-wide vector orders deletions against edits. Snapshots from
-older builds without field history use that record-wide vector for each field.
+the same schema without field history use that record-wide vector for each field.
 Encrypted field hashes detect changes without storing a second set of credentials.
 Deletion markers propagate through other members. Merge runs against a fresh
 local read inside a Drift transaction. Unresolved conflicts, missing dependencies and

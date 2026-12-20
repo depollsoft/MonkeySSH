@@ -139,7 +139,7 @@ class SyncRecord {
   ) {
     if (raw == null) return const {};
     return (raw as SyncFields).map((key, v) {
-      final clock = (v as Map).cast<String, int>();
+      final clock = Map<String, int>.from(v as Map);
       if (clock.isEmpty ||
           clock.values.any((n) => n < 1) ||
           !_covers(version, clock)) {
@@ -192,7 +192,27 @@ class SyncRecord {
 /// A user decision is needed for concurrent edits to one record.
 class SyncConflict implements Exception {
   /// Creates a conflict with choices keyed by the exact versions reviewed.
-  const SyncConflict(this.id, this.choices, {this.explanation});
+  const SyncConflict(
+    this.id,
+    this.choices, {
+    this.explanation,
+    this.localOnly = false,
+    this.requiredVersions = const {},
+  });
+
+  /// Whether this conflict is resolved by re-reading the local library alone.
+  final bool localOnly;
+
+  /// Versions involved in this particular dispute. Seeing the same record
+  /// on a stale third device cannot prove the disputed edits were combined.
+  final Map<String, SyncVersion> requiredVersions;
+
+  /// Whether a successful exchange has incorporated every disputed edit.
+  bool resolvedBy(SyncLibrary library) =>
+      requiredVersions.isNotEmpty &&
+      requiredVersions.entries.every(
+        (e) => _covers(library[e.key]?.version ?? const {}, e.value),
+      );
 
   /// Describes the conflict without revealing secrets.
   final String? explanation;
@@ -259,6 +279,9 @@ _Candidate _choose(
   throw SyncConflict(
     id,
     choices,
+    requiredVersions: {
+      id.split('/').first: _join(candidates.map((c) => c.record.version)),
+    },
     explanation: candidates.any((c) => c.data == null)
         ? 'One device deleted this item while another edited it.'
         : 'Choose which version to use for ${differing.join(', ')}. Other independent edits will be kept.',
@@ -298,6 +321,14 @@ SyncLibrary mergeSyncLibraries(
 
     final row = {...latest.first.data!};
     final parts = [for (final c in latest) _parts(id, c.data!)];
+    if (latest.any(
+      (candidate) => !const SetEquality<String>().equals(
+        candidate.data!.keys.toSet(),
+        row.keys.toSet(),
+      ),
+    )) {
+      throw const SyncSchemaMismatch();
+    }
     final clocks = <String, SyncVersion>{};
     for (final unit in parts.first.keys) {
       final candidates = _latest([
@@ -325,6 +356,18 @@ SyncLibrary mergeSyncLibraries(
   return merged;
 }
 
+/// The peer uses a different set of portable fields or record types.
+class SyncSchemaMismatch implements Exception {
+  /// Creates the error.
+  const SyncSchemaMismatch();
+}
+
+/// A whole-library frame would exceed the protocol limit.
+class SyncSizeLimitExceeded implements Exception {
+  /// Creates the error.
+  const SyncSizeLimitExceeded();
+}
+
 /// AES-GCM framing for a single authenticated device exchange.
 class SyncCipher {
   /// Creates a cipher for one ephemeral session.
@@ -337,22 +380,32 @@ class SyncCipher {
   static const maxBytes = 5 * 1024 * 1024;
 
   /// Encrypts a complete revision with a fresh nonce.
-  Future<Uint8List> seal(String name, SyncLibrary records) async {
+  Future<Uint8List> seal(String name, SyncLibrary records) =>
+      sealMessage(name, records);
+
+  /// Seals a protocol message, including the authenticated schema negotiation.
+  Future<Uint8List> sealMessage(
+    String name,
+    Map<String, dynamic> message,
+  ) async {
+    final clear = utf8.encode(jsonEncode(message));
+    if (clear.length + 28 > maxBytes) throw const SyncSizeLimitExceeded();
     final box = await _algorithm.encrypt(
-      utf8.encode(jsonEncode(records)),
+      clear,
       secretKey: _key,
       aad: utf8.encode(name),
     );
-    final bytes = box.concatenation();
-    if (bytes.length > maxBytes) {
-      throw const FormatException('Backup too large');
-    }
-    return bytes;
+    return box.concatenation();
   }
 
   /// Authenticates the direction and step before returning any data.
-  Future<SyncLibrary> open(String name, Uint8List bytes) async {
-    if (bytes.length < 28 || bytes.length > maxBytes) {
+  Future<SyncLibrary> open(String name, Uint8List bytes) async =>
+      decodeLibrary(await openMessage(name, bytes));
+
+  /// Opens one frame. Schema information is trusted only after authentication.
+  Future<SyncFields> openMessage(String name, Uint8List bytes) async {
+    if (bytes.length > maxBytes) throw const SyncSizeLimitExceeded();
+    if (bytes.length < 28) {
       throw const FormatException('Invalid backup size');
     }
     final clear = await _algorithm.decrypt(
@@ -360,14 +413,22 @@ class SyncCipher {
       secretKey: _key,
       aad: utf8.encode(name),
     );
-    return decodeLibrary(
-      jsonDecode(utf8.decode(clear)) as Map<String, dynamic>,
-    );
+    final payload = jsonDecode(utf8.decode(clear));
+    if (payload is! SyncFields) {
+      throw const FormatException('Invalid sync message');
+    }
+    return payload;
   }
 
   /// Reads the authenticated records from a peer.
-  static SyncLibrary decodeLibrary(Map<String, dynamic> records) => records.map(
-    (id, record) =>
-        MapEntry(id, SyncRecord.fromJson(record as Map<String, dynamic>)),
-  );
+  static SyncLibrary decodeLibrary(SyncFields records) {
+    try {
+      return records.map(
+        (id, record) => MapEntry(id, SyncRecord.fromJson(record as SyncFields)),
+      );
+    } on Object catch (error) {
+      if (error is! TypeError) rethrow;
+      throw const FormatException('Malformed library records');
+    }
+  }
 }

@@ -15,6 +15,7 @@ import 'monetization_service.dart';
 import 'nearby_group.dart';
 import 'nearby_network.dart';
 import 'settings_service.dart';
+import 'ssh_service.dart';
 import 'sync_snapshot.dart';
 
 /// Release platforms with the local network permissions and QR scanner.
@@ -58,7 +59,31 @@ class NearbySyncController extends ChangeNotifier {
   Timer? _debounce;
   Timer? _retry;
   bool _allowed = false;
-  bool _starting = false;
+  Future<void>? _starting;
+  bool _disposed = false;
+
+  /// QR material is available only while unlocked and in the foreground.
+  bool get canPair => _allowed && !_disposed;
+
+  /// A biometric sheet can finish just before the platform resumes us.
+  /// Never start network activity or reveal a code until both gates reopen.
+  Future<bool> waitForPairing() async {
+    if (canPair) return true;
+    if (_disposed) return false;
+    final ready = Completer<void>();
+    void changed() {
+      if (canPair && !ready.isCompleted) ready.complete();
+    }
+
+    addListener(changed);
+    try {
+      await ready.future.timeout(const Duration(seconds: 5), onTimeout: () {});
+      return canPair;
+    } finally {
+      removeListener(changed);
+    }
+  }
+
   int _generation = 0;
   final _decisions = <String, String>{};
 
@@ -78,13 +103,21 @@ class NearbySyncController extends ChangeNotifier {
   bool checking = false;
 
   /// Reconciles lifecycle, app lock and entitlement changes.
-  void setAllowed({required bool allowed}) {
-    if (allowed == _allowed) return;
+  void setAllowed({required bool allowed, bool transient = false}) {
+    if (allowed == _allowed) {
+      if (!allowed &&
+          !transient &&
+          (conflict != null || _decisions.isNotEmpty)) {
+        _stop();
+        notifyListeners();
+      }
+      return;
+    }
     _allowed = allowed;
     if (allowed) {
       unawaited(_start());
     } else {
-      _stop();
+      _stop(transient: transient);
     }
     notifyListeners();
   }
@@ -94,15 +127,14 @@ class NearbySyncController extends ChangeNotifier {
     if (!_allowed) throw StateError('Sync unavailable');
     NearbyGroup(code);
     await _repository.enroll(code);
-    if (!_allowed) throw StateError('Sync paused');
   }
 
   /// Only call after authenticating the user to reveal the QR.
   Future<String> pairingCode() async {
     final value = _enrollment;
     if (!_allowed || value == null) throw StateError('Unavailable');
-    final code = await _repository.secrets.decryptNullable(value);
-    if (!_allowed || value != _enrollment || code == null) {
+    final code = await _repository.readPairingCode(value);
+    if (!_allowed || value != _enrollment) {
       throw StateError('Unavailable');
     }
     return code;
@@ -117,62 +149,108 @@ class NearbySyncController extends ChangeNotifier {
   /// Resolves only the versions shown, then asks the peer again.
   Future<void> choose(String token) async {
     final issue = conflict;
-    if (issue == null || !issue.choices.containsKey(token)) return;
+    final enrollment = _enrollment;
+    if (!canPair ||
+        enrollment == null ||
+        issue == null ||
+        !issue.choices.containsKey(token)) {
+      return;
+    }
     _decisions[issue.id] = token;
-    conflict = null;
     // The peer will see our choice on the following exchange, even when
     // choosing the local value didn't cause a database table notification.
     final generation = _generation;
+    if (issue.localOnly) {
+      try {
+        await _repository.reconcile(
+          enrollment: enrollment,
+          active: () => generation == _generation,
+          decisions: _decisions,
+        );
+        if (generation != _generation) return;
+        _decisions.remove(issue.id);
+        conflict = null;
+        problem = null;
+        notifyListeners();
+      } on Object catch (error) {
+        if (generation == _generation) _error(error);
+      }
+      return;
+    }
     await syncNow();
-    if (_generation == generation &&
-        conflict == null &&
-        _decisions.isNotEmpty) {
+    if (_generation == generation && conflict == null) {
+      _decisions.remove(issue.id);
       await syncNow();
     }
   }
 
-  void _stop() {
+  void _stop({bool transient = false}) {
     _generation++;
     _network?.close();
     _network = null;
     _changes?.cancel().ignore();
     _changes = null;
     _retry?.cancel();
+    _retry = null;
     _debounce?.cancel();
-    _decisions.clear();
-    conflict = null;
+    if (!transient) {
+      _decisions.clear();
+      conflict = null;
+      problem = null;
+    }
     checking = false;
-    _starting = false;
-    problem = null;
+    _starting = null;
   }
 
-  Future<void> _start() async {
+  Future<void> _start() {
     final value = _enrollment;
-    if (!_allowed || value == null || _starting || _network != null) return;
-    _starting = true;
-    final generation = _generation;
+    if (!_allowed || value == null) return Future.value();
+    final starting = _starting;
+    if (starting != null) return starting;
+    if (_network != null) return Future.value();
+    _retry ??= Timer.periodic(const Duration(minutes: 1), (_) {
+      final network = _network;
+      if (network == null) {
+        unawaited(_start());
+      } else if (_starting == null) {
+        unawaited(network.sync());
+      }
+    });
+    return _starting = _open(value, _generation);
+  }
+
+  Future<void> _open(String value, int generation) async {
     bool active() => generation == _generation;
     try {
       final code = await pairingCode();
       if (!active()) return;
       final network = _network = _networkFactory(
         group: NearbyGroup(code),
-        snapshot: () => _repository.reconcile(
-          enrollment: value,
-          active: active,
-          decisions: _decisions,
-        ),
+        snapshot: () async {
+          final library = await _repository.reconcile(
+            enrollment: value,
+            active: active,
+            decisions: _decisions,
+          );
+          if (active() && conflict?.localOnly == true) {
+            _decisions.remove(conflict!.id);
+            conflict = null;
+            notifyListeners();
+          }
+          return library;
+        },
         accept: (remote) async {
-          await _repository.reconcile(
+          final merged = await _repository.reconcile(
             enrollment: value,
             active: active,
             remote: remote,
             decisions: _decisions,
           );
           if (!active()) return;
-          if (conflict case final issue?
-              when remote.containsKey(issue.recordId)) {
+          if (conflict case final issue? when issue.resolvedBy(merged)) {
             conflict = null;
+            _decisions.clear();
+            notifyListeners();
           }
         },
         onReceipt: () {
@@ -194,10 +272,6 @@ class NearbySyncController extends ChangeNotifier {
           () => unawaited(network.sync()),
         );
       }, onError: _error);
-      _retry = Timer.periodic(
-        const Duration(minutes: 1),
-        (_) => unawaited(network.sync()),
-      );
     } on Object catch (error) {
       if (active()) {
         _network?.close();
@@ -205,15 +279,20 @@ class NearbySyncController extends ChangeNotifier {
         _error(error);
       }
     } finally {
-      if (active()) _starting = false;
+      if (active()) _starting = null;
     }
   }
 
   void _error(Object error) {
     if (error is SyncConflict) {
+      problem = null;
       conflict = error;
     } else {
       problem = switch (error) {
+        SyncSchemaMismatch() =>
+          'Update MonkeySSH on both devices to use the same sync format.',
+        SyncStorageFailure() => 'Couldn’t read local pairing data. Unlock this device or leave and rejoin the group.',
+        SyncSizeLimitExceeded() => 'The library exceeds the 5 MiB sync limit. Save an encrypted backup, then reduce the library size.',
         UnreadableSyncSecrets() =>
           'Check saved passwords and keys. A secret could not be read.',
         SyncForwardingEnabled() => 'Turn off SSH agent forwarding before syncing a changed host address.',
@@ -236,10 +315,12 @@ class NearbySyncController extends ChangeNotifier {
       await _start();
       if (generation != _generation) return;
       await _network?.sync();
-      if (lastReceipt == before && problem == null) {
+      if (lastReceipt == before && problem == null && conflict == null) {
         await Future<void>.delayed(const Duration(seconds: 3));
       }
-      if (generation == _generation && lastReceipt == before) {
+      if (generation == _generation &&
+          lastReceipt == before &&
+          conflict == null) {
         problem ??= 'No reply yet. Open MonkeySSH on another paired device on the same Wi-Fi.';
       }
     } finally {
@@ -252,6 +333,7 @@ class NearbySyncController extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
     _stop();
     _enrollments.cancel().ignore();
     super.dispose();
@@ -281,17 +363,32 @@ final nearbySyncProvider = Provider<NearbySyncController>((ref) {
       ref.watch(hostRepositoryProvider),
       ref.watch(keyRepositoryProvider),
       ref.watch(secretEncryptionServiceProvider),
+      onHostsChanged: (removed) async {
+        if (!ref.mounted) return;
+        final sessions = ref.read(activeSessionsProvider.notifier);
+        for (final id in removed) {
+          for (final connection in sessions.getConnectionsForHost(id)) {
+            await sessions
+                .getSession(connection)
+                ?.configureAutomaticPortForwarding(enabled: false);
+          }
+        }
+        if (ref.mounted) {
+          await sessions.reconfigureAutomaticPortForwardingForConnectedHosts();
+        }
+      },
     ),
   );
   void update() {
     final auth = ref.read(authStateProvider);
     final paid = ref.read(monetizationStateProvider).asData?.value;
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    final authorized =
+        (auth == AuthState.unlocked || auth == AuthState.notConfigured) &&
+        paid?.allowsFeature(MonetizationFeature.migrationImportExport) == true;
     controller.setAllowed(
-      allowed:
-          WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed &&
-          (auth == AuthState.unlocked || auth == AuthState.notConfigured) &&
-          paid?.allowsFeature(MonetizationFeature.migrationImportExport) ==
-              true,
+      allowed: authorized && lifecycle == AppLifecycleState.resumed,
+      transient: authorized && lifecycle == AppLifecycleState.inactive,
     );
   }
 

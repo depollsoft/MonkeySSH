@@ -10,6 +10,7 @@ import android.provider.OpenableColumns
 import android.util.Log
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
+import android.view.WindowManager
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
@@ -38,6 +39,8 @@ class MainActivity : FlutterFragmentActivity() {
     private val clipboardChannel = "xyz.depollsoft.monkeyssh/clipboard_content"
     private val transferChannel = "xyz.depollsoft.monkeyssh/transfer"
     private val maxTransferPayloadBytes = 10 * 1024 * 1024
+    private var pairingPrivacyChannel: MethodChannel? = null
+    private var securedForPairing = false
     private var clipboardMethodChannel: MethodChannel? = null
     private var transferMethodChannel: MethodChannel? = null
     private var terminalImeKeyMethodChannel: MethodChannel? = null
@@ -91,6 +94,28 @@ class MainActivity : FlutterFragmentActivity() {
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+        pairingPrivacyChannel = MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "xyz.depollsoft.monkeyssh/pairing_privacy",
+        ).also { channel ->
+            channel.setMethodCallHandler { call, result ->
+                if (call.method != "protect") {
+                    result.notImplemented()
+                    return@setMethodCallHandler
+                }
+                val secure = WindowManager.LayoutParams.FLAG_SECURE
+                if (call.arguments == true) {
+                    if ((window.attributes.flags and secure) == 0) {
+                        window.addFlags(secure)
+                        securedForPairing = true
+                    }
+                } else if (securedForPairing) {
+                    window.clearFlags(secure)
+                    securedForPairing = false
+                }
+                result.success(true)
+            }
+        }
         clipboardMethodChannel =
             MethodChannel(
                 flutterEngine.dartExecutor.binaryMessenger,
@@ -315,6 +340,8 @@ class MainActivity : FlutterFragmentActivity() {
         transferGeneration++
         ViewCompat.setOnApplyWindowInsetsListener(window.decorView, null)
         SshServiceChannelHandler.detachActivity(this)
+        pairingPrivacyChannel?.setMethodCallHandler(null)
+        pairingPrivacyChannel = null
         clipboardMethodChannel?.setMethodCallHandler(null)
         clipboardMethodChannel = null
         transferMethodChannel?.setMethodCallHandler(null)

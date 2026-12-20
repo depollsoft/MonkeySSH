@@ -716,15 +716,32 @@ class _HubCategories extends ConsumerWidget {
                 telemetryEnabled: telemetryEnabled,
               ),
             ),
-            buildCategoryTile(
-              SettingsCategory.transfer,
-              summary: supportsNearbySync
-                  ? 'Nearby sync and encrypted backups'
-                  : 'Encrypted .monkeysshx file',
-              trailing: hasTransferAccess || isTwoPane
-                  ? null
-                  : const PremiumBadge(),
-            ),
+            if (supportsNearbySync)
+              ListenableBuilder(
+                listenable: ref.watch(nearbySyncProvider),
+                builder: (context, _) {
+                  final sync = ref.read(nearbySyncProvider);
+                  return buildCategoryTile(
+                    SettingsCategory.transfer,
+                    summary: sync.conflict != null
+                        ? 'Nearby sync needs your review'
+                        : sync.problem != null
+                        ? 'Nearby sync needs attention'
+                        : 'Nearby sync and encrypted backups',
+                    trailing: hasTransferAccess || isTwoPane
+                        ? null
+                        : const PremiumBadge(),
+                  );
+                },
+              )
+            else
+              buildCategoryTile(
+                SettingsCategory.transfer,
+                summary: 'Encrypted .monkeysshx file',
+                trailing: hasTransferAccess || isTwoPane
+                    ? null
+                    : const PremiumBadge(),
+              ),
           ],
         ),
         const SettingsSectionHeader(title: 'system'),

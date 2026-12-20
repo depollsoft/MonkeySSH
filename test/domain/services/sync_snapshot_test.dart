@@ -133,6 +133,16 @@ void main() {
     );
   });
 
+  test('oversized libraries fail with an actionable size error', () async {
+    final cipher = SyncCipher(SecretKeyData.random(length: 32));
+    await expectLater(
+      cipher.seal('test', {
+        'one': SyncRecord(const {'a': 1}, {'notes': 'x' * SyncCipher.maxBytes}),
+      }),
+      throwsA(isA<SyncSizeLimitExceeded>()),
+    );
+  });
+
   test('rejects a field claiming a change beyond its record history', () {
     expect(
       () => SyncRecord.fromJson({

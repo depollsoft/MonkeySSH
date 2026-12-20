@@ -6365,11 +6365,40 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     );
   }
 
+  // A terminal can outlive a synced endpoint or startup change. Bind every
+  // new shell's automation to the current grant and the actual SSH endpoint.
+  Future<Host?> _startupHost(SshSession session) async {
+    final cached = _host;
+    if (cached == null || isAppReviewDemoHost(cached)) return cached;
+    final host = await ref.read(hostRepositoryProvider).getById(cached.id);
+    if (!mounted ||
+        !identical(session, _activeSession()) ||
+        host == null ||
+        host.hostname != session.config.hostname ||
+        host.port != session.config.port ||
+        host.username != session.config.username) {
+      return null;
+    }
+    if (host.hostname != cached.hostname ||
+        host.port != cached.port ||
+        host.username != cached.username ||
+        host.jumpHostId != cached.jumpHostId ||
+        host.autoConnectCommand != cached.autoConnectCommand ||
+        host.autoConnectSnippetId != cached.autoConnectSnippetId ||
+        host.tmuxSessionName != cached.tmuxSessionName ||
+        host.remoteMuxBackend != cached.remoteMuxBackend) {
+      _confirmedPresetLaunchPending = false;
+      _monkeyMuxReconnectSessionName = null;
+    }
+    _host = host;
+    return host;
+  }
+
   Future<({_PreparedRemoteMuxCommand? command, bool handled})>
   _prepareNewShellInitialAutoConnect(SshSession session) async {
-    var host = _host;
+    var host = await _startupHost(session);
     if (host == null) {
-      return (command: null, handled: false);
+      return (command: null, handled: true);
     }
     if (isAppReviewDemoHost(host)) {
       final sessionName =
@@ -6527,8 +6556,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   }
 
   Future<void> _runAutoConnectCommand(SshSession session) async {
-    final host = _host;
     final shell = _shell;
+    final host = await _startupHost(session);
+    if (!mounted || !identical(shell, _shell)) return;
     if (host == null || shell == null) {
       return;
     }
@@ -6649,7 +6679,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       // A terminal can retain its host across reconnects. Sync writes an
       // imported snippet and its review flag in one transaction. Read the
       // approval after the snippet so a new command cannot use a cached grant.
-      final saved = await ref.read(hostRepositoryProvider).getById(host.id);
+      final saved = await _startupHost(session);
       if (!mounted ||
           !identical(_shell, shell) ||
           saved == null ||

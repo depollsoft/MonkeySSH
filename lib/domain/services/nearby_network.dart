@@ -7,7 +7,7 @@ import 'nearby_group.dart';
 import 'sync_snapshot.dart';
 
 /// One foreground session. Advertises only a random authenticated instance
-/// name and an ephemeral TCP port, never a stable device or group identifier.
+/// name and an ephemeral TCP port. The OS may also publish its mDNS host name.
 class NearbyNetwork {
   /// Opens the network for one enrollment.
   NearbyNetwork({
@@ -16,7 +16,15 @@ class NearbyNetwork {
     required this.accept,
     required this.onReceipt,
     required this.onError,
-  });
+    BonsoirDiscovery? discovery,
+    BonsoirBroadcast Function(BonsoirService)? broadcast,
+    Future<InternetAddress> Function()? address,
+  }) : _discovery =
+           discovery ?? BonsoirDiscovery(type: _type, printLogs: false),
+       _broadcastFactory =
+           broadcast ??
+           ((service) => BonsoirBroadcast(service: service, printLogs: false)),
+       _address = address ?? _lanAddress;
 
   /// Shared secret used for service filtering and peer authentication.
   final NearbyGroup group;
@@ -36,9 +44,34 @@ class NearbyNetwork {
   static const _type = '_monkeyssh._tcp';
   late final _name = group.advertise();
   final _peers = <String, BonsoirService>{};
-  final _outbound = <String>{};
+  final _outbound = <String, Future<void>>{};
+  final _pending = <String>{};
   final _sockets = <Socket>{};
-  final _discovery = BonsoirDiscovery(type: _type, printLogs: false);
+  final BonsoirDiscovery _discovery;
+  final BonsoirBroadcast Function(BonsoirService) _broadcastFactory;
+  final Future<InternetAddress> Function() _address;
+  final _working = <String, String>{};
+  int _incoming = 0;
+  bool _opening = false;
+
+  static Future<InternetAddress> _lanAddress() async {
+    // Both Android and iOS expose private cellular addresses too. Never
+    // listen on all interfaces or fall back to cellular when Wi-Fi is off.
+    final interfaces = await NetworkInterface.list(
+      type: InternetAddressType.IPv4,
+    );
+    for (final interface in interfaces) {
+      if (!RegExp(r'^(en|eth|wlan|ap|bridge)[0-9]+$')
+          .hasMatch(interface.name)) {
+        continue;
+      }
+      for (final address in interface.addresses) {
+        if (_private(address)) return address;
+      }
+    }
+    throw const SocketException('Wi-Fi unavailable');
+  }
+
   BonsoirBroadcast? _broadcast;
   ServerSocket? _listener;
   StreamSubscription<BonsoirDiscoveryEvent>? _events;
@@ -47,34 +80,44 @@ class NearbyNetwork {
 
   /// Starts listening before announcing the port.
   Future<void> start() async {
-    final listener = _listener = await ServerSocket.bind(
-      InternetAddress.anyIPv4,
-      0,
-    );
+    if (_closed) return;
+    _opening = true;
+    try {
+      await _open();
+    } finally {
+      _opening = false;
+      if (_closed) _stopDiscovery();
+    }
+  }
+
+  Future<void> _open() async {
+    final address = await _address();
+    if (_closed) return;
+    final listener = _listener = await ServerSocket.bind(address, 0);
     if (_closed) {
       await listener.close();
       return;
     }
     listener.listen((socket) {
-      if (_closed || _sockets.length >= 8 || !_private(socket.remoteAddress)) {
+      if (_closed || _incoming >= 8 || !_private(socket.remoteAddress)) {
         socket.destroy();
         return;
       }
       unawaited(_exchange(socket, _name, initiator: false));
     }, onError: onError);
-    final broadcast = _broadcast = BonsoirBroadcast(
-      service: BonsoirService(name: _name, type: _type, port: listener.port),
-      printLogs: false,
+    final broadcast = _broadcast = _broadcastFactory(
+      BonsoirService(name: _name, type: _type, port: listener.port),
     );
     await broadcast.initialize();
-    if (_closed) return broadcast.stop();
+    if (_closed) return;
     _broadcastEvents = broadcast.eventStream!.listen((_) {}, onError: onError);
     await broadcast.start();
     if (_closed) return;
     await _discovery.initialize();
-    if (_closed) return _discovery.stop();
+    if (_closed) return;
     _events = _discovery.eventStream!.listen(_handle, onError: onError);
     await _discovery.start();
+    if (_closed) return;
   }
 
   // Ignore external destinations, even if advertised by a local participant.
@@ -97,6 +140,7 @@ class NearbyNetwork {
     }
     if (event is BonsoirDiscoveryServiceLostEvent) {
       _peers.remove(service.name);
+      _working.remove(service.name);
     } else if (event is BonsoirDiscoveryServiceFoundEvent &&
         service.hostAddresses.isEmpty) {
       unawaited(
@@ -117,10 +161,43 @@ class NearbyNetwork {
     await Future.wait(_peers.values.toList().map(_connect));
   }
 
-  Future<void> _connect(BonsoirService service) async {
-    if (_closed || !_outbound.add(service.name)) return;
+  Future<void> _connect(BonsoirService service) {
+    if (_closed) return Future.value();
+    final name = service.name;
+    final current = _outbound[name];
+    if (current != null) {
+      _pending.add(name);
+      return current;
+    }
+    return _outbound[name] = _drain(name);
+  }
+
+  Future<void> _drain(String name) async {
     try {
-      for (final raw in service.hostAddresses) {
+      do {
+        final service = _peers[name];
+        if (service == null || _closed) return;
+        await _contact(service);
+      } while (_pending.remove(name));
+    } finally {
+      unawaited(_outbound.remove(name));
+      _pending.remove(name);
+    }
+  }
+
+  Future<void> _contact(BonsoirService service) async {
+    try {
+      final candidates = <String>{
+        ?_working[service.name],
+        ...service.hostAddresses
+            .where((raw) {
+              final address = InternetAddress.tryParse(raw);
+              return address != null && _private(address);
+            })
+            .take(4),
+      };
+      for (final raw in candidates.take(4)) {
+        if (_closed) return;
         final address = InternetAddress.tryParse(raw);
         if (address == null || !_private(address)) continue;
         try {
@@ -133,25 +210,36 @@ class NearbyNetwork {
             socket.destroy();
             return;
           }
-          await _exchange(socket, service.name, initiator: true);
+          final verified = await _exchange(
+            socket,
+            service.name,
+            initiator: true,
+          );
+          if (verified && !_closed) _working[service.name] = raw;
           return;
         } on SocketException {
           continue;
         }
       }
       if (!_closed) onError(const SocketException('Peer unreachable'));
-    } finally {
-      _outbound.remove(service.name);
+      if (identical(_peers[service.name], service)) {
+        _peers.remove(service.name);
+        _working.remove(service.name);
+      }
+    } on Exception catch (error) {
+      if (!_closed) onError(error);
     }
   }
 
-  Future<void> _exchange(
+  Future<bool> _exchange(
     Socket socket,
     String name, {
     required bool initiator,
   }) async {
     socket.done.ignore();
     _sockets.add(socket);
+    if (!initiator) _incoming++;
+    var authenticated = false;
     try {
       await group.exchange(
         socket,
@@ -160,14 +248,17 @@ class NearbyNetwork {
         snapshot: snapshot,
         accept: accept,
         active: () => !_closed,
+        onAuthenticated: () => authenticated = true,
       );
       if (!_closed) onReceipt();
     } on Object catch (error) {
-      // Ignore unsolicited traffic, including peers without the group key.
-      if (!_closed && (initiator || error is SyncConflict)) onError(error);
+      // Unauthenticated inbound traffic cannot set a device's sync status.
+      if (!_closed && (initiator || authenticated)) onError(error);
     } finally {
       _sockets.remove(socket);
+      if (!initiator) _incoming--;
     }
+    return authenticated;
   }
 
   /// Disconnect synchronously on lock or backgrounding, then release DNS-SD.
@@ -178,6 +269,12 @@ class NearbyNetwork {
       socket.destroy();
     }
     _listener?.close().ignore();
+    // Do not race a plugin's still pending start() with stop(). Its
+    // completion path tears it down once registration has settled.
+    if (!_opening) _stopDiscovery();
+  }
+
+  void _stopDiscovery() {
     _events?.cancel().ignore();
     _broadcastEvents?.cancel().ignore();
     if (_discovery.isReady) _discovery.stop().ignore();
