@@ -54,7 +54,8 @@ a forwarding rule from using the old destination.
 Opening or unlocking the app starts local discovery. A newly discovered peer
 triggers an exchange. Changes trigger another check after a one-second pause.
 During foreground use the app also retries every minute. **Sync now** requests
-an exchange with discovered peers. If no one replies, keep both apps open,
+an exchange with discovered peers. Both checks restart discovery if the
+local IP address changes. If no one replies, keep both apps open,
 check local network permissions, and avoid guest Wi-Fi that isolates devices.
 The first version uses private IPv4 networks with Bonjour or Android network
 service discovery. Locking the app or putting it in the background stops sync.

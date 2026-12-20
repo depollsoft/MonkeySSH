@@ -6,6 +6,12 @@ import 'package:bonsoir/bonsoir.dart';
 import 'nearby_group.dart';
 import 'sync_snapshot.dart';
 
+/// The listener and DNS-SD registration need a fresh LAN address.
+class NearbyAddressChanged implements Exception {
+  /// Requests a fresh foreground session.
+  const NearbyAddressChanged();
+}
+
 /// One foreground session. Advertises only a random authenticated instance
 /// name and an ephemeral TCP port. The OS may also publish its mDNS host name.
 class NearbyNetwork {
@@ -167,6 +173,21 @@ class NearbyNetwork {
   /// Immediately contacts discovered members. Discovery stays active for
   /// members that appear later.
   Future<void> sync() async {
+    if (_closed) return;
+    // A Wi-Fi handoff or DHCP renewal can happen without a lifecycle
+    // transition. Never reuse the old network's peer addresses after it.
+    InternetAddress? address;
+    try {
+      address = await _address();
+    } on SocketException {
+      // Losing the interface also invalidates the current registration.
+    }
+    if (_closed) return;
+    if (address == null || _listener?.address.address != address.address) {
+      close();
+      onError(const NearbyAddressChanged());
+      return;
+    }
     await Future.wait(_peers.values.toList().map(_connect));
   }
 

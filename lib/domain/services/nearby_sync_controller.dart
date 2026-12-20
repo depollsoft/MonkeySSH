@@ -261,7 +261,18 @@ class NearbySyncController extends ChangeNotifier {
           notifyListeners();
         },
         onError: (error) {
-          if (active()) _error(error);
+          if (!active()) return;
+          if (error is NearbyAddressChanged) {
+            _stop(transient: true);
+            // The new browse starts an exchange for every paired service it
+            // finds. Keep unresolved decisions across the network change.
+            lastReceipt = null;
+            problem = null;
+            notifyListeners();
+            unawaited(_start());
+            return;
+          }
+          _error(error);
         },
       );
       await network.start();
@@ -317,6 +328,7 @@ class NearbySyncController extends ChangeNotifier {
       await _start();
       if (generation != _generation) return;
       await _network?.sync();
+      if (generation != _generation) return;
       if (lastReceipt == before && problem == null && conflict == null) {
         await Future<void>.delayed(const Duration(seconds: 3));
       }

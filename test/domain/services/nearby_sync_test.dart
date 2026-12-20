@@ -1326,6 +1326,50 @@ void main() {
     },
   );
 
+  test('foreground Wi-Fi change retires the old listener and starts fresh discovery', () async {
+    var address = InternetAddress.loopbackIPv4;
+    final first = _Broadcast()..finish.complete();
+    final replacement = _Network();
+    var count = 0;
+    final controller = NearbySyncController(
+      a.sync,
+      networkFactory:
+          ({
+            required group,
+            required snapshot,
+            required accept,
+            required onReceipt,
+            required onError,
+          }) {
+            if (++count > 1) {
+              replacement.receipt = onReceipt;
+              return replacement;
+            }
+            return NearbyNetwork(
+              group: group,
+              snapshot: snapshot,
+              accept: accept,
+              onReceipt: onReceipt,
+              onError: onError,
+              discovery: _Discovery(),
+              broadcast: (_) => first,
+              address: () async => address,
+            );
+          },
+    );
+    addTearDown(controller.dispose);
+    controller.setAllowed(allowed: true);
+    await first.started.future;
+    address = InternetAddress('192.168.1.42');
+    await controller.syncNow();
+    await replacement.started.future;
+    expect(first.stopped, isTrue);
+    expect(controller.checking, isFalse);
+    await controller.syncNow();
+    expect(replacement.checks, 1);
+    expect(controller.lastReceipt, isNotNull);
+  });
+
   test('the migration path never carries pairing authority', () async {
     final transfer = SecureTransferService(a.db, a.keys, a.hosts);
     final archive = await transfer.createMigrationData();
