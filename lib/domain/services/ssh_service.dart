@@ -2789,9 +2789,9 @@ class SshService {
             }
             return trusted;
           });
-        } on SSHHostkeyError {
-          if (!rejectedTrustedHostKey) rethrow;
-          await client!.close();
+        } on Object catch (error) {
+          if (!rejectedTrustedHostKey || !_isHostKeyError(error)) rethrow;
+          await client?.close();
           client = null;
           report(
             SshConnectionState.connecting,
@@ -2811,6 +2811,7 @@ class SshService {
           pendingHostTrustUpdate = await guard(
             verificationService.verify(changedHostKey),
           );
+          cancellationToken?.throwIfCancelled();
           await authenticate(
             await openEndpointSocket(),
             verifyProbedKey(changedHostKey),
@@ -2858,10 +2859,18 @@ class SshService {
       return const SshConnectionResult.userCancelled();
     } on Object catch (e) {
       final error = switch (e) {
-        HostKeyVerificationException(:final message) => message,
+        HostKeyVerificationException(:final message) ||
+        SSHInternalError(error: HostKeyVerificationException(:final message)) ||
+        SSHAuthAbortError(
+          reason: SSHInternalError(
+            error: HostKeyVerificationException(:final message),
+          ),
+        ) => message,
         FormatException(:final message) => message,
-        SSHHostkeyError(:final message) =>
-          'Host key verification failed: $message',
+        SSHHostkeyError(:final message) ||
+        SSHAuthAbortError(
+          reason: SSHHostkeyError(:final message),
+        ) => 'Host key verification failed: $message',
         SSHAuthFailError(:final message) => 'Authentication failed: $message',
         SSHChannelOpenError() => 'The SSH server refused the tunnel to the destination. Check forwarding permissions and the destination address.',
         SSHError() => 'The SSH connection failed. Reconnect to try again.',
@@ -3168,6 +3177,13 @@ class SshService {
     final reason = error.reason;
     return reason == null || reason is SSHSocketError;
   }
+
+  /// Whether [error] reports a host-key failure from `dartssh2`, either
+  /// directly or wrapped in an [SSHAuthAbortError] when the transport closes
+  /// before authentication completes.
+  static bool _isHostKeyError(Object error) =>
+      error is SSHHostkeyError ||
+      (error is SSHAuthAbortError && error.reason is SSHHostkeyError);
 
   HostKeyVerificationService _createHostKeyVerificationService(
     SshConnectionConfig config,
