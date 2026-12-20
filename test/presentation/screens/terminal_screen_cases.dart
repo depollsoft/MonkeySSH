@@ -15266,10 +15266,23 @@ void registerTerminalScreenTests({required int partIndex}) {
         },
       );
 
-      for (final source in ['push', 'local', 'reconnect', 'cold push']) {
+      for (final source in [
+        'push',
+        'local',
+        'reconnect',
+        'cold push',
+        'matching reference',
+        'missing reference',
+      ]) {
+        final hasReference = source.endsWith('reference');
+        final missingFork =
+            source == 'reconnect' || source == 'missing reference';
+        final byBridge = source.endsWith('push') || hasReference;
         testWidgets(
-          source == 'reconnect'
-              ? 'a reconnect to a missing fork does not open a different restored chat'
+          missingFork
+              ? 'a reconnect to a missing fork does not open a different restored chat ($source)'
+              : hasReference
+              ? 'a reconnect with the matching reference opens the restored chat'
               : 'a $source notification sent before its chat was restarted opens '
                     'the restarted chat',
           (tester) async {
@@ -15353,23 +15366,25 @@ void registerTerminalScreenTests({required int partIndex}) {
 
             await pumpScreen(
               tester,
-              openedFromNotification: source != 'reconnect',
+              openedFromNotification: source != 'reconnect' && !hasReference,
               initialTmuxSessionName: 'work',
               initialTmuxWindowIndex: 0,
               initialTmuxWindowId: '@1',
-              initialNativeAcpBridgeId: source.endsWith('push')
-                  ? retiredBridgeId
+              initialNativeAcpBridgeId: byBridge ? retiredBridgeId : null,
+              initialNativeAcpSessionRef: hasReference
+                  ? pushNativeChat(
+                      retiredBridgeId,
+                      missingFork ? retiredKey.acpSessionId : key.acpSessionId,
+                    )!.sessionRef
                   : null,
-              initialNativeAcpSessionKey: source.endsWith('push')
-                  ? null
-                  : retiredKey,
+              initialNativeAcpSessionKey: byBridge ? null : retiredKey,
               tmuxService: tmuxService,
               monkeyMuxService: monkeyMuxService,
               acpSessionManager: acpManager,
             );
             await _settle(tester);
 
-            if (source == 'reconnect') {
+            if (missingFork) {
               expect(find.byType(AgentChatScreen), findsNothing);
               expect(session.activeNativeAcpSessionKey, isNull);
               return;

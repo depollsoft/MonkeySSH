@@ -9348,12 +9348,28 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         target.sessionName != sessionName) {
       return null;
     }
-    return _matchMuxWindow(
+    final bridgeId = _pendingInitialNativeAcpBridgeId;
+    final window = _matchMuxWindow(
       windows,
-      bridgeId: _pendingInitialNativeAcpBridgeId,
+      bridgeId: bridgeId,
       windowId: target?.windowId,
       windowIndex: target?.windowIndex,
     );
+    // A disconnect during an open can leave only a fork reference. Both
+    // initial activation paths must verify it before following a retired
+    // bridge, even if the replacement is also the default window.
+    final reference = _pendingInitialNativeAcpSessionRef;
+    if (!_pendingNativeTargetFromNotification &&
+        reference != null &&
+        bridgeId != null &&
+        window != null &&
+        window.nativeAcpBridgeId != bridgeId &&
+        pushNativeChat(bridgeId, window.nativeAcpSessionId)?.sessionRef !=
+            reference) {
+      _defaultMuxWindow = null;
+      return null;
+    }
+    return window;
   }
 
   // A window id can be recycled. When a push identifies a bridge, never
