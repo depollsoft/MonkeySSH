@@ -74,6 +74,7 @@ class _RecordingSshSession extends SshSession {
   final List<int> localStarts = [];
   final List<int> remoteStarts = [];
   final List<int> stops = [];
+  bool failStop = false;
   final changes = StreamController<void>.broadcast();
 
   @override
@@ -133,6 +134,7 @@ class _RecordingSshSession extends SshSession {
   @override
   Future<void> stopForward(int portForwardId) async {
     stops.add(portForwardId);
+    if (failStop) throw StateError('close failed');
     if (tunnels.remove(portForwardId) != null) {
       changes.add(null);
     }
@@ -650,6 +652,47 @@ void registerDomainServicesPortForwardRuntimeServiceTests() {
       }
       expect(session.localStarts, isEmpty);
     });
+
+    test(
+      'failed cleanup tries every owner and blocks reactivation until retry',
+      () async {
+        final owners = [
+          for (final id in [72, 73])
+            _RecordingSshSession(
+              connectionId: id,
+              hostId: 10,
+              client: _MockSshClient(),
+            ),
+        ];
+        for (final session in owners) {
+          addTearDown(session.changes.close);
+        }
+        final sessions = _TestActiveSessionsNotifier(owners);
+        final rule = _portForward(id: 94);
+        owners.last.failStop = true;
+        Future<int> stop() => stopPortForwardOnConnectedSessions(
+          sessions: sessions,
+          portForward: rule,
+          deleted: false,
+          committed: true,
+        );
+        await expectLater(stop(), throwsStateError);
+        expect(owners.first.stops, [94]);
+        expect(owners.last.stops, [94]);
+        final blocked = await activatePortForwardOnConnectedSession(
+          sessions: sessions,
+          portForward: rule,
+        );
+        expect(blocked.status, PortForwardActivationStatus.superseded);
+        owners.last.failStop = false;
+        await stop();
+        final active = await activatePortForwardOnConnectedSession(
+          sessions: sessions,
+          portForward: rule,
+        );
+        expect(active.status, PortForwardActivationStatus.started);
+      },
+    );
 
     test('applies edits to a manually started non-auto rule', () {
       final session = _RecordingSshSession(

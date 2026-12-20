@@ -8,6 +8,7 @@ import 'package:uuid/uuid.dart';
 import '../../domain/models/auto_connect_command.dart';
 import '../../domain/models/port_forward_type.dart';
 import '../../domain/services/key_service.dart';
+import '../../domain/services/serial_task_queue.dart';
 import '../../domain/services/settings_service.dart';
 import '../../domain/services/sync_snapshot.dart';
 import '../database/database.dart';
@@ -279,6 +280,32 @@ class NearbySyncRepository {
     };
   }
 
+  // Live tunnels only exist for the life of this process. Keep failed
+  // cleanup here independently of the committed row history. Serialize
+  // exchanges through cleanup so another peer cannot acknowledge early.
+  final _exchanges = SerialTaskQueue();
+  final _pending = <Future<void> Function()>[];
+
+  /// Whether the committed library still needs a runtime change.
+  bool get hasPendingCleanup => _pending.isNotEmpty;
+
+  /// Allows Sync now to retry a failed stop even when the peer is offline.
+  Future<void> retryCleanup() => _exchanges.run(_flushCleanup);
+
+  Future<void> _flushCleanup() async {
+    if (_pending.isEmpty) return;
+    Future<void> attempt(Future<void> Function() action) async {
+      await action();
+      _pending.remove(action);
+    }
+
+    try {
+      await Future.wait(_pending.toList().map(attempt));
+    } on Object {
+      throw const SyncCleanupPending();
+    }
+  }
+
   /// Captures edits, including deletions, and applies peer changes atomically.
   /// No network I/O or decision dialog runs while the transaction is open.
   Future<SyncLibrary> reconcile({
@@ -286,7 +313,8 @@ class NearbySyncRepository {
     required bool Function() active,
     SyncLibrary remote = const {},
     Map<String, String> decisions = const {},
-  }) async {
+  }) => _exchanges.run(() async {
+    await _flushCleanup();
     final removed = <int>{};
     final stops = <PortForward, bool>{};
     var changed = false;
@@ -443,15 +471,17 @@ class NearbySyncRepository {
       _guardRoutes(routes);
       return merged;
     });
-    // Run every cleanup even if a sibling tunnel fails to close.
-    await Future.wait<void>([
-      if (onStopForward case final stop?)
-        for (final entry in stops.entries)
-          stop(entry.key, deleted: entry.value),
-      if (changed && onHostsChanged != null) onHostsChanged!(removed),
-    ]);
+    if (onStopForward case final stop?) {
+      for (final entry in stops.entries) {
+        _pending.add(() => stop(entry.key, deleted: entry.value));
+      }
+    }
+    if (changed && onHostsChanged != null) {
+      _pending.add(() => onHostsChanged!(removed));
+    }
+    await _flushCleanup();
     return result;
-  }
+  });
 
   void _guardRoutes(Iterable<int> ids) {
     final inUse = isRouteInUse;
@@ -1043,6 +1073,12 @@ class SyncStorageFailure implements Exception {
 class UnreadableSyncSecrets implements Exception {
   /// Creates the error.
   const UnreadableSyncSecrets();
+}
+
+/// Committed configuration is waiting for live tunnel cleanup.
+class SyncCleanupPending implements Exception {
+  /// Creates the retryable error.
+  const SyncCleanupPending();
 }
 
 /// An active terminal or connection attempt still uses the saved route.

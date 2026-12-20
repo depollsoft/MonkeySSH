@@ -251,6 +251,7 @@ Future<int> stopPortForwardOnConnectedSessions({
   required ActiveSessionsNotifier sessions,
   required PortForward portForward,
   bool deleted = true,
+  bool committed = false,
 }) async {
   final key = (portForward.id, portForward.createdAt);
   final token = Object();
@@ -271,10 +272,13 @@ Future<int> stopPortForwardOnConnectedSessions({
     completed = true;
     return stoppedCount;
   } finally {
-    if (!deleted && identical(_changingRoutes[key], token)) {
+    // A committed change must keep blocking stale starts through retries.
+    if (!deleted &&
+        (completed || !committed) &&
+        identical(_changingRoutes[key], token)) {
       _changingRoutes.remove(key);
     }
-    if (deleted && !completed) {
+    if (deleted && !completed && !committed) {
       restorePortForwardAfterFailedDeletion(portForward);
     }
   }
@@ -291,19 +295,18 @@ Future<int> _stopPortForwardOnConnectedSessions({
   required ActiveSessionsNotifier sessions,
   required PortForward portForward,
 }) async {
-  var stoppedCount = 0;
-  for (final session in _connectedSessionsForHost(
-    sessions,
-    portForward.hostId,
-  )) {
-    final wasActiveOrStarting =
-        session.isPortForwardActive(portForward.id) ||
-        session.isPortForwardStarting(portForward.id);
-    await session.stopForward(portForward.id);
-    if (wasActiveOrStarting) {
-      stoppedCount++;
-    }
-  }
+  final owners = _connectedSessionsForHost(sessions, portForward.hostId);
+  final stoppedCount = owners
+      .where(
+        (session) =>
+            session.isPortForwardActive(portForward.id) ||
+            session.isPortForwardStarting(portForward.id),
+      )
+      .length;
+  // An error on one owner must not prevent cleanup on the others.
+  await Future.wait(
+    owners.map((session) async => session.stopForward(portForward.id)),
+  );
   return stoppedCount;
 }
 

@@ -256,6 +256,10 @@ class NearbySyncController extends ChangeNotifier {
         },
         onReceipt: () {
           if (!active()) return;
+          if (_repository.hasPendingCleanup) {
+            _error(const SyncCleanupPending());
+            return;
+          }
           lastReceipt = DateTime.now();
           problem = null;
           notifyListeners();
@@ -301,6 +305,7 @@ class NearbySyncController extends ChangeNotifier {
       conflict = error;
     } else {
       problem = switch (error) {
+        SyncCleanupPending() => 'A tunnel could not be stopped. Tap Sync now to retry, or disconnect the affected session.',
         SyncSchemaMismatch() =>
           'Update MonkeySSH on both devices to use the same sync format.',
         SyncStorageFailure() => 'Couldn’t read local pairing data. Unlock this device or leave and rejoin the group.',
@@ -325,6 +330,15 @@ class NearbySyncController extends ChangeNotifier {
     problem = null;
     notifyListeners();
     try {
+      if (_repository.hasPendingCleanup) {
+        try {
+          await _repository.retryCleanup();
+        } on SyncCleanupPending catch (error) {
+          if (generation == _generation) _error(error);
+          return;
+        }
+        if (generation != _generation) return;
+      }
       await _start();
       if (generation != _generation) return;
       await _network?.sync();
@@ -385,6 +399,7 @@ final nearbySyncProvider = Provider<NearbySyncController>((ref) {
           sessions: ref.read(activeSessionsProvider.notifier),
           portForward: old,
           deleted: deleted,
+          committed: true,
         );
       },
       onHostsChanged: (removed) async {

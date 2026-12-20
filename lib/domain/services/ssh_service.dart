@@ -4833,6 +4833,9 @@ class SshSession {
 
   final _portForwardOperations = KeyedTaskGate<int>();
   final Set<int> _stoppingPortForwardIds = {};
+  // A failed close must remain reachable after the tunnel disappears from
+  // the live list. Retry only the failed operations, never the stop signals.
+  final _tunnelCleanup = <int, Set<FutureOr<void> Function()>>{};
   final _portForwardChanges = StreamController<void>.broadcast(sync: true);
   final _closeStarted = Completer<void>();
   bool _isClosing = false;
@@ -7612,17 +7615,36 @@ while($true){
       for (final stop in tunnel.connectionStops.toList(growable: false)) {
         if (!stop.isCompleted) stop.complete();
       }
-      await tunnel.subscription?.cancel();
-      for (final browserSubscription in tunnel.browserSubscriptions) {
-        await browserSubscription.cancel();
-      }
-      await tunnel.serverSocket?.close();
-      for (final browserServerSocket in tunnel.browserServerSockets) {
-        await browserServerSocket.close();
-      }
-      tunnel.remoteForward?.close();
-      await Future.wait(tunnel.connections);
-      _notifyPortForwardsChanged();
+      _tunnelCleanup[portForwardId] = {
+        if (tunnel.subscription case final subscription?) subscription.cancel,
+        for (final subscription in tunnel.browserSubscriptions)
+          subscription.cancel,
+        if (tunnel.serverSocket case final server?)
+          () async {
+            await server.close();
+          },
+        for (final server in tunnel.browserServerSockets)
+          () async {
+            await server.close();
+          },
+        if (tunnel.remoteForward case final remote?) remote.close,
+        () async {
+          await Future.wait(tunnel.connections);
+        },
+      };
+    }
+    final pending = _tunnelCleanup[portForwardId];
+    if (pending == null) return;
+    try {
+      await Future.wait(
+        pending.toList().map((close) async {
+          await close();
+          pending.remove(close);
+        }),
+      );
+      _tunnelCleanup.remove(portForwardId);
+    } finally {
+      if (tunnel != null) _notifyPortForwardsChanged();
     }
   }
 
@@ -7630,6 +7652,7 @@ while($true){
   Future<void> stopAllForwards() async {
     final portForwardIds = {
       ..._activeTunnels.keys,
+      ..._tunnelCleanup.keys,
       ..._portForwardOperations.keys,
     };
     for (final id in portForwardIds) {
@@ -7643,6 +7666,9 @@ while($true){
     bool isStop = false,
   }) => _portForwardOperations.run(portForwardId, () async {
     if (!isStop) {
+      if (_tunnelCleanup.containsKey(portForwardId)) {
+        await _stopForward(portForwardId);
+      }
       return operation();
     }
     _stoppingPortForwardIds.add(portForwardId);

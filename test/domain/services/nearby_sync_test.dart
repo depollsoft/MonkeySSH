@@ -1370,6 +1370,61 @@ void main() {
     expect(controller.lastReceipt, isNotNull);
   });
 
+  test('failed cleanup survives the committed deletion and retries only unfinished rules', () async {
+    final host = await a.add('host');
+    for (final port in [80, 81]) {
+      await a.db
+          .into(a.db.portForwards)
+          .insert(
+            PortForwardsCompanion.insert(
+              name: 'web-$port',
+              hostId: host,
+              forwardType: 'local',
+              localPort: 8000 + port,
+              remoteHost: 'localhost',
+              remotePort: port,
+            ),
+          );
+    }
+    await _exchange(a, b);
+    final attempts = <int, int>{};
+    final repo = NearbySyncRepository(
+      b.db,
+      b.hosts,
+      b.keys,
+      b.encryption,
+      onStopForward: (rule, {required deleted}) async {
+        final count = attempts.update(
+          rule.remotePort,
+          (n) => n + 1,
+          ifAbsent: () => 1,
+        );
+        if (rule.remotePort == 80 && count < 3) {
+          throw StateError('close failed');
+        }
+      },
+    );
+    await a.hosts.delete(host);
+    final remote = await a.snapshot();
+    Future<void> apply() async {
+      await repo.reconcile(
+        enrollment: b.link,
+        active: () => true,
+        remote: remote,
+      );
+    }
+
+    await expectLater(apply(), throwsA(isA<SyncCleanupPending>()));
+    expect(await b.db.select(b.db.portForwards).get(), isEmpty);
+    expect(repo.hasPendingCleanup, isTrue);
+    expect(attempts, {80: 1, 81: 1});
+    await expectLater(apply(), throwsA(isA<SyncCleanupPending>()));
+    await apply();
+    await apply();
+    expect(repo.hasPendingCleanup, isFalse);
+    expect(attempts, {80: 3, 81: 1});
+  });
+
   test('the migration path never carries pairing authority', () async {
     final transfer = SecureTransferService(a.db, a.keys, a.hosts);
     final archive = await transfer.createMigrationData();
