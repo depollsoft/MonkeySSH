@@ -2216,6 +2216,7 @@ void main() {
         await addHost('private');
         final code = NearbyGroup.generate();
         var available = false;
+        Completer<void>? stalledPeer;
         final sync = NearbySyncController(
           repo,
           networkFactory:
@@ -2229,7 +2230,10 @@ void main() {
                 final network = _NearbyNetwork();
                 when(network.start).thenAnswer((_) async {});
                 when(network.sync).thenAnswer((_) async {
-                  if (group.previewOnly && available) await accept(const {});
+                  if (group.previewOnly && available) {
+                    await accept(const {});
+                    await stalledPeer?.future;
+                  }
                 });
                 return network;
               },
@@ -2261,8 +2265,19 @@ void main() {
         await tap('Preview');
         expect(find.textContaining('No paired device replied'), findsOneWidget);
         available = true;
-        await tap('Retry');
+        stalledPeer = Completer<void>();
+        await tester.tap(find.text('Retry'));
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 31));
+        await tester.pumpAndSettle();
+        stalledPeer.complete();
+        stalledPeer = null;
         expect(find.text('private'), findsNothing);
+        expect(
+          find.bySemanticsLabel('Hosts on this device, 1'),
+          findsOneWidget,
+        );
+        expect(find.bySemanticsLabel('Hosts in the group, 0'), findsOneWidget);
         await tap('Use the existing group’s library');
         await tap('Continue');
         expect(
@@ -2281,6 +2296,30 @@ void main() {
         sync.setAllowed(allowed: true);
 
         await tap('Preview');
+        stalledPeer = Completer<void>();
+        final dialogContext = tester.element(find.byType(InitialSyncDialog));
+        await tester.tap(find.text('Join group'));
+        await tester.pump();
+        unawaited(
+          showDialog<void>(
+            context: dialogContext,
+            builder: (context) => AlertDialog(
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(context),
+                  child: const Text('Dismiss sheet'),
+                ),
+              ],
+            ),
+          ),
+        );
+        stalledPeer.complete();
+        stalledPeer = null;
+        await tester.pumpAndSettle();
+        await tap('Dismiss sheet');
+        expect(sync.enabled, isFalse);
+        expect(find.text('Retry'), findsOneWidget);
+        await tap('Retry');
         await tap('Use the existing group’s library');
         await tap('Continue');
         await addHost('later');

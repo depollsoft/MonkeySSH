@@ -191,7 +191,12 @@ class NearbySyncController extends ChangeNotifier {
     try {
       await reader.start().timeout(const Duration(seconds: 10));
       if (!active()) throw StateError('Pairing interrupted');
-      await reader.sync().timeout(const Duration(seconds: 30));
+      // Retire slow and stale advertisements at the sampling deadline.
+      // Fully acknowledged replies are still usable after the sockets close.
+      await reader.sync().timeout(
+        const Duration(seconds: 30),
+        onTimeout: reader.close,
+      );
       if (!active()) throw StateError('Pairing interrupted');
       if (failure case final Exception problem) throw problem;
       if (failure != null) throw StateError('Preview failed');

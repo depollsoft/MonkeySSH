@@ -1596,6 +1596,122 @@ void main() {
       expect(await a.sync.enrollment.first, isNull);
     });
 
+    for (final mode in [InitialSyncMode.merge, InitialSyncMode.group]) {
+      test(
+        '${mode.name} uses host links to distinguish identical groups and preserve drafts',
+        () async {
+          final groupId = await b.db
+              .into(b.db.groups)
+              .insert(GroupsCompanion.insert(name: 'work'));
+          final hostId = await b.add('target');
+          await b.hosts.updateFields(
+            hostId,
+            HostsCompanion(groupId: Value(groupId)),
+          );
+          final group = (await b.db.select(b.db.groups).get()).single;
+          final localGroup = await a.db
+              .into(a.db.groups)
+              .insert(
+                group.toCompanion(false).copyWith(id: const Value.absent()),
+              );
+          final host = (await b.hosts.getAll()).single;
+          final localHost = await a.hosts.insert(
+            host
+                .toCompanion(false)
+                .copyWith(id: const Value.absent(), groupId: Value(localGroup)),
+          );
+          final draft =
+              '${SettingKeys.acpComposerDraftHostPrefixes(localHost).first}"test"]';
+          final settings = SettingsService(a.db);
+          await settings.setString(draft, 'unsent');
+          final remote = await b.snapshot();
+          final linkedGroup = remote.keys.singleWhere(
+            (id) => id.startsWith('group:'),
+          );
+          final members = [
+            {...remote, 'group:zz-duplicate': remote[linkedGroup]!},
+          ];
+          final preview = await review(members);
+          expect(preview.common, 2);
+          expect(preview.localOnly, 0);
+          expect(preview.groupOnly, 1);
+          await join(preview, members, mode);
+          final saved = (await a.hosts.getAll()).single;
+          expect(saved.id, localHost);
+          expect(saved.groupId, localGroup);
+          expect(await settings.getString(draft), 'unsent');
+          expect(await a.db.select(a.db.groups).get(), hasLength(2));
+        },
+      );
+    }
+
+    test('preview keeps completed replies across interrupted peers and reports incompatible schemas', () async {
+      final discovery = _Discovery();
+      final group = NearbyGroup.preview(a.code);
+      final peers = <int, String>{
+        for (final port in [6001, 6002, 6003]) port: group.advertise(),
+      };
+      final errors = <Object>[];
+      final replies = <SyncLibrary>[];
+      final exchanges = <Future<void>>[];
+      final network = NearbyNetwork(
+        group: group,
+        snapshot: a.snapshot,
+        accept: (library) async => replies.add(library),
+        onReceipt: () => fail('No receipt during preview'),
+        onError: errors.add,
+        address: () async => InternetAddress.loopbackIPv4,
+        discovery: discovery,
+        connect: (_, port) async {
+          final listener = await ServerSocket.bind(
+            InternetAddress.loopbackIPv4,
+            0,
+          );
+          final first = listener.first;
+          final client = await Socket.connect(listener.address, listener.port);
+          final peer = await first;
+          await listener.close();
+          final exchange = NearbyGroup(a.code).exchange(
+            peer,
+            initiator: false,
+            advertisement: peers[port]!,
+            snapshot: () async {
+              if (port == 6002) throw StateError('disconnected');
+              return b.snapshot();
+            },
+            accept: (_) async => fail('Preview wrote to a member'),
+            active: () => true,
+            schemaVersion: port == 6003 ? 2 : 1,
+          );
+          exchanges.add(switch (port) {
+            6002 => expectLater(exchange, throwsStateError),
+            6003 => expectLater(exchange, throwsA(isA<SyncSchemaMismatch>())),
+            _ => exchange,
+          });
+          return client;
+        },
+      );
+      addTearDown(network.close);
+      await network.start();
+      for (final peer in peers.entries) {
+        discovery.events.add(
+          BonsoirDiscoveryServiceResolvedEvent(
+            service: BonsoirService(
+              name: peer.value,
+              type: '_monkeyssh._tcp',
+              port: peer.key,
+              hostAddresses: const ['192.168.0.1'],
+            ),
+          ),
+        );
+      }
+      await network.sync();
+      await Future.wait(exchanges);
+      expect(exchanges, hasLength(3));
+      expect(replies, hasLength(1));
+      expect(errors.single, isA<SyncSchemaMismatch>());
+    });
+
     test(
       'a merge keeps a restored record separate from a group deletion',
       () async {

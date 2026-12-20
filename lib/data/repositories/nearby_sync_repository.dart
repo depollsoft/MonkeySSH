@@ -388,20 +388,6 @@ class NearbySyncRepository {
       final peer = joining == null
           ? _validatePeer(remote)
           : _groupLibrary(joining.members);
-      // A matching group record may have been edited since it was created.
-      // Reuse its stable ID, once per exact match, including referenced rows.
-      final matches = <(String, String), List<String>>{};
-      if (joining != null) {
-        for (final entry in peer.entries) {
-          if (entry.value.value case final row?) {
-            final key = (_Kind.of(entry.key).name, _digest(row));
-            (matches[key] ??= []).add(entry.key);
-          }
-        }
-        for (final ids in matches.values) {
-          ids.sort();
-        }
-      }
       final writer = previous['writer'] as String;
       final counter = (previous['counter'] as int) + 1;
       final baseline = (previous['rows'] as Map).cast<String, _Row>();
@@ -417,6 +403,9 @@ class NearbySyncRepository {
         for (final entry in ids.entries)
           '${_Kind.of(entry.key).name}:${entry.value}': entry.key,
       };
+      final matches = joining == null
+          ? const <String, String>{}
+          : _matchExisting(rows, peer);
       final local = <String, SyncRecord>{};
       final mapping = <String, String>{};
       final visiting = <String>{};
@@ -442,10 +431,7 @@ class NearbySyncRepository {
         // originals. Subsequent edits keep the assigned identity, and duplicate
         // rows or re-creations never reuse a deleted identity.
         final hash = _digest(value);
-        final candidates = matches[(kind.name, hash)];
-        final matched = candidates != null && candidates.isNotEmpty
-            ? candidates.removeLast()
-            : null;
+        final matched = matches[ref];
         var id = known[ref] ?? matched ?? '${kind.name}:$hash';
         if (known[ref] == null &&
             matched == null &&
@@ -469,10 +455,7 @@ class NearbySyncRepository {
         return id;
       }
 
-      // Duplicate records compete for the same match. Keep the assignment
-      // stable even if SQL returns rows in a different order at confirmation.
-      final refs = joining == null ? rows.keys : (rows.keys.toList()..sort());
-      for (final ref in refs) {
+      for (final ref in rows.keys) {
         identify(ref);
       }
       for (final id in baseline.keys.where((id) => !local.containsKey(id))) {
@@ -606,6 +589,91 @@ class NearbySyncRepository {
     await _flushCleanup();
     return result;
   });
+
+  // Match records together with all their dependencies. In particular, if
+  // two folders are identical, a host pointing at one of them tells us which
+  // folder to reuse. Binding the folders first could discard that host's
+  // local identity, chat history and drafts during a group import.
+  Map<String, String> _matchExisting(Map<String, _Row> rows, SyncLibrary peer) {
+    String signature(String id, _Row row) {
+      final kind = _Kind.of(id);
+      return _digest({
+        'kind': kind.name,
+        for (final key in kind.columns) key: row[key],
+        'createdAt': row['createdAt'],
+        for (final key in kind.refs.keys) key: row[key] != null,
+      });
+    }
+
+    final candidates = <String, Set<String>>{};
+    for (final id in peer.keys.toList()..sort()) {
+      if (peer[id]!.value case final row?) {
+        (candidates[signature(id, row)] ??= {}).add(id);
+      }
+    }
+    final keys = rows.map((ref, row) => MapEntry(ref, signature(ref, row)));
+    final links = {
+      for (final entry in rows.entries)
+        entry.key: {
+          for (final field in _Kind.of(entry.key).refs.entries)
+            if (entry.value[field.key] case final int link)
+              field.key: '${field.value}:$link',
+        },
+    };
+    // Give referrers first choice of otherwise interchangeable targets.
+    final levels = <String, int>{};
+    final visiting = <String>{};
+    int depth(String ref) {
+      if (levels[ref] case final level?) return level;
+      if (!visiting.add(ref) || links[ref] == null) {
+        throw const FormatException('Missing or circular reference');
+      }
+      var level = 0;
+      for (final child in links[ref]!.values) {
+        final next = depth(child) + 1;
+        if (next > level) level = next;
+      }
+      visiting.remove(ref);
+      return levels[ref] = level;
+    }
+
+    final refs = rows.keys.toList()
+      ..sort((a, b) {
+        final byDepth = depth(b).compareTo(depth(a));
+        return byDepth == 0 ? a.compareTo(b) : byDepth;
+      });
+    final matches = <String, String>{};
+    for (final ref in refs) {
+      if (matches.containsKey(ref)) continue;
+      for (final id in candidates[keys[ref]] ?? const <String>{}) {
+        // A failed candidate must release all its tentative assignments.
+        final proposed = <String, String>{};
+        final claimed = <String>{};
+        bool bind(String local, String remote) {
+          final bound = matches[local] ?? proposed[local];
+          if (bound != null) return bound == remote;
+          if (candidates[keys[local]]?.contains(remote) != true ||
+              !claimed.add(remote)) {
+            return false;
+          }
+          proposed[local] = remote;
+          final target = peer[remote]!.value!;
+          for (final link in links[local]!.entries) {
+            if (!bind(link.value, target[link.key] as String)) return false;
+          }
+          return true;
+        }
+
+        if (!bind(ref, id)) continue;
+        matches.addAll(proposed);
+        for (final entry in proposed.entries) {
+          candidates[keys[entry.key]]!.remove(entry.value);
+        }
+        break;
+      }
+    }
+    return matches;
+  }
 
   SyncLibrary _groupLibrary(List<SyncLibrary> members) {
     if (members.isEmpty) throw const NoSyncMember();

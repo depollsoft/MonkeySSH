@@ -34,7 +34,8 @@ class _InitialSyncDialogState extends State<InitialSyncDialog> {
   String? _error;
   ModalRoute<void>? _route;
 
-  bool get _current => mounted && _route?.isCurrent == true;
+  bool get _active => mounted && _route?.isActive == true;
+  bool get _current => _active && _route!.isCurrent;
 
   @override
   void initState() {
@@ -79,14 +80,14 @@ class _InitialSyncDialogState extends State<InitialSyncDialog> {
         widget.code,
         current: () => _current,
       );
-      if (_current) setState(() => _preview = preview);
+      if (_active) setState(() => _preview = preview);
     } on Object catch (error) {
       _failed(error);
     }
   }
 
   void _failed(Object error) {
-    if (!_current) return;
+    if (!_active) return;
     setState(() {
       _preview = null;
       _applying = false;
@@ -126,7 +127,7 @@ class _InitialSyncDialogState extends State<InitialSyncDialog> {
       );
     } on SyncCleanupPending {
       // The transaction committed. The controller retries live cleanup.
-      if (mounted && _current) {
+      if (mounted && _active) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
             content: Text(
@@ -139,7 +140,11 @@ class _InitialSyncDialogState extends State<InitialSyncDialog> {
       _failed(error);
       return;
     }
-    if (mounted && _current) Navigator.pop(context);
+    if (mounted && _current) {
+      Navigator.pop(context);
+    } else if (_active) {
+      _route!.navigator?.removeRoute(_route!);
+    }
   }
 
   @override
@@ -291,8 +296,18 @@ class _Comparison extends StatelessWidget {
                     padding: const EdgeInsets.symmetric(vertical: 3),
                     child: Text(_names[row.kind]!),
                   ),
-                  Text('${row.local}', textAlign: TextAlign.end),
-                  Text('${row.group}', textAlign: TextAlign.end),
+                  Text(
+                    '${row.local}',
+                    textAlign: TextAlign.end,
+                    semanticsLabel:
+                        '${_names[row.kind]} on this device, ${row.local}',
+                  ),
+                  Text(
+                    '${row.group}',
+                    textAlign: TextAlign.end,
+                    semanticsLabel:
+                        '${_names[row.kind]} in the group, ${row.group}',
+                  ),
                 ],
               ),
           ],

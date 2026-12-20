@@ -133,7 +133,8 @@ class NearbyGroup {
     final input = ChunkedStreamReader<int>(socket);
     var timer = Timer(proofTimeout, socket.destroy);
     void check() {
-      if (!timer.isActive || !active()) throw StateError('Sync stopped');
+      if (!timer.isActive) throw TimeoutException('Sync timed out');
+      if (!active()) throw StateError('Sync stopped');
     }
 
     Future<Uint8List> read(int length) async {
@@ -194,14 +195,14 @@ class NearbyGroup {
       });
       final proof = await receive('proof');
       check();
+      final peerPreview = proof['preview'] == true;
+      if (previewOnly || peerPreview) onPreview?.call();
       onAuthenticated?.call();
       if (proof['schema'] != schemaVersion) throw const SyncSchemaMismatch();
       timer.cancel();
       timer = Timer(const Duration(seconds: 20), socket.destroy);
       // Alternate the large frames so simultaneous flushes can't deadlock.
-      final peerPreview = proof['preview'] == true;
       if (previewOnly && peerPreview) throw const SyncSchemaMismatch();
-      if (previewOnly || peerPreview) onPreview?.call();
       // Keep the empty frame compatible with older group members. Even a
       // peer that ignores the optional flag has no local edits to apply.
       final mine = previewOnly
@@ -213,9 +214,14 @@ class NearbyGroup {
       );
       if (!initiator) await send('library', mine);
       check();
-      if (!peerPreview) await accept(theirs);
+      if (!previewOnly && !peerPreview) await accept(theirs);
       await send('receipt', const {});
       await receive('receipt');
+      // At the sampling deadline only fully acknowledged replies count.
+      if (previewOnly) {
+        check();
+        await accept(theirs);
+      }
     } finally {
       timer.cancel();
       socket.destroy();

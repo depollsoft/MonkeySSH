@@ -261,6 +261,9 @@ class NearbyNetwork {
           return;
         } on SocketException {
           continue;
+        } on TimeoutException {
+          if (!group.previewOnly) rethrow;
+          continue;
         }
       }
       // TCP can fail while the service remains advertised. Bonjour need
@@ -294,8 +297,14 @@ class NearbyNetwork {
       );
       if (!_closed && !preview) onReceipt();
     } on Object catch (error) {
-      // Unauthenticated inbound traffic cannot set a device's sync status.
-      if (!_closed && (initiator || authenticated)) onError(error);
+      // Previewing or cancelling a join must not change a member's status.
+      // A lost connection only means that member didn't finish replying.
+      // Authenticated schema/data errors still invalidate the whole preview.
+      final interrupted = error is SocketException || error is TimeoutException;
+      final report = group.previewOnly
+          ? authenticated && !interrupted
+          : !preview && (initiator || authenticated);
+      if (!_closed && report) onError(error);
     } finally {
       _sockets.remove(socket);
       if (!initiator) _incoming--;
