@@ -1,0 +1,152 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:async/async.dart';
+import 'package:crypto/crypto.dart' as crypto;
+import 'package:cryptography/cryptography.dart';
+
+import 'sync_snapshot.dart';
+
+/// Group secret transferred optically between trusted devices. A fresh
+/// advertisement hides the group identity from passive discovery browsers.
+class NearbyGroup {
+  /// Parses the exact QR payload, rejecting passwords and other QR formats.
+  NearbyGroup(String code) : _key = _parse(code);
+
+  static const _prefix = 'monkeyssh-nearby-v1:';
+  final Uint8List _key;
+
+  /// Creates a new group without using a human-memorable password.
+  static String generate() =>
+      '$_prefix${base64Url.encode(SecretKeyData.random(length: 32).bytes)}';
+
+  static Uint8List _parse(String code) {
+    if (!code.startsWith(_prefix) || code.length != _prefix.length + 44) {
+      throw const FormatException('Invalid pairing code');
+    }
+    final key = base64Url.decode(code.substring(_prefix.length));
+    if (key.length != 32 || '$_prefix${base64Url.encode(key)}' != code) {
+      throw const FormatException('Invalid pairing code');
+    }
+    return key;
+  }
+
+  String _advert(String nonce) {
+    final tag = crypto.Hmac(
+      crypto.sha256,
+      _key,
+    ).convert(utf8.encode('discovery:$nonce'));
+    return '$nonce-${tag.toString().substring(0, 32)}';
+  }
+
+  /// Generates a fresh name for each foreground session.
+  String advertise() => _advert(
+    crypto.sha256
+        .convert(SecretKeyData.random(length: 32).bytes)
+        .toString()
+        .substring(0, 24),
+  );
+
+  /// Filters discovery results. A matching name never grants access by itself.
+  bool matches(String name) =>
+      name.length == 57 && _advert(name.substring(0, 24)) == name;
+
+  /// Performs one bounded, bidirectional exchange. Both parties prove group
+  /// membership before reading credentials from disk. A receipt is sent only
+  /// after a successful local transaction.
+  Future<void> exchange(
+    Socket socket, {
+    required bool initiator,
+    required String advertisement,
+    required Future<SyncLibrary> Function() snapshot,
+    required Future<void> Function(SyncLibrary) accept,
+    required bool Function() active,
+    void Function()? onAuthenticated,
+    int schemaVersion = 1,
+    Duration proofTimeout = const Duration(seconds: 4),
+  }) async {
+    final input = ChunkedStreamReader<int>(socket);
+    var timer = Timer(proofTimeout, socket.destroy);
+    void check() {
+      if (!timer.isActive || !active()) throw StateError('Sync stopped');
+    }
+
+    Future<Uint8List> read(int length) async {
+      final bytes = await input.readBytes(length);
+      if (bytes.length != length) {
+        throw const SocketException('Interrupted sync');
+      }
+      check();
+      return bytes;
+    }
+
+    try {
+      final algorithm = X25519();
+      final pair = await algorithm.newKeyPair();
+      final local = (await pair.extractPublicKey()).bytes;
+      socket.add(local);
+      await socket.flush();
+      final remote = await read(32);
+      final shared = await (await algorithm.sharedSecretKey(
+        keyPair: pair,
+        remotePublicKey: SimplePublicKey(remote, type: KeyPairType.x25519),
+      )).extractBytes();
+      if (shared.every((b) => b == 0)) {
+        throw const FormatException('Invalid peer');
+      }
+      final key = await Hkdf(hmac: Hmac.sha256(), outputLength: 32).deriveKey(
+        secretKey: SecretKey([...shared, ..._key]),
+        nonce: initiator ? [...local, ...remote] : [...remote, ...local],
+        info: utf8.encode('monkeyssh-nearby-v1:$advertisement'),
+      );
+      final cipher = SyncCipher(key);
+      final sendRole = initiator ? 'client' : 'server';
+      final receiveRole = initiator ? 'server' : 'client';
+      Future<void> send(String step, SyncFields data) async {
+        final bytes = await cipher.sealMessage('$sendRole:$step', data);
+        check();
+        socket
+          ..add((ByteData(4)..setUint32(0, bytes.length)).buffer.asUint8List())
+          ..add(bytes);
+        await socket.flush();
+      }
+
+      Future<SyncFields> receive(String step, {int limit = 64}) async {
+        final length = ByteData.sublistView(await read(4)).getUint32(0);
+        if (length > limit) {
+          if (step == 'library') throw const SyncSizeLimitExceeded();
+          throw const FormatException('Oversized message');
+        }
+        return cipher.openMessage('$receiveRole:$step', await read(length));
+      }
+
+      // Bump the schema before changing portable columns or merge units.
+      // Neither side reads credentials until the peer proves membership
+      // and confirms it understands the complete library.
+      await send('proof', {'schema': schemaVersion});
+      final proof = await receive('proof');
+      check();
+      onAuthenticated?.call();
+      if (proof['schema'] != schemaVersion) throw const SyncSchemaMismatch();
+      timer.cancel();
+      timer = Timer(const Duration(seconds: 20), socket.destroy);
+      // Alternate the large frames so simultaneous flushes can't deadlock.
+      final mine = await snapshot();
+      if (initiator) await send('library', mine);
+      final theirs = SyncCipher.decodeLibrary(
+        await receive('library', limit: SyncCipher.maxBytes),
+      );
+      if (!initiator) await send('library', mine);
+      check();
+      await accept(theirs);
+      await send('receipt', const {});
+      await receive('receipt');
+    } finally {
+      timer.cancel();
+      socket.destroy();
+      await input.cancel();
+    }
+  }
+}

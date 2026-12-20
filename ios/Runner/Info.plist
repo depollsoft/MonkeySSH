@@ -106,6 +106,12 @@
 	<true/>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>$(PRODUCT_NAME) needs photo library access to select files for transfer.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>$(PRODUCT_NAME) finds paired devices on your local network to sync encrypted hosts, SSH keys, snippets, and forwarding rules.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_monkeyssh._tcp</string>
+	</array>
 	<key>NSCameraUsageDescription</key>
 	<string>$(PRODUCT_NAME) uses the camera for QR scanning and browser pages you explicitly allow.</string>
 	<key>NSMicrophoneUsageDescription</key>

@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../data/database/database.dart';
+import '../../data/repositories/port_forward_repository.dart';
 import 'port_forward_runtime_service.dart';
 import 'ssh_service.dart';
 
@@ -105,6 +106,7 @@ Future<SocksForwardStartResult> startSocksForwardRoute(
   PortForward portForward, {
   int? preferredConnectionId,
   bool connectIfNeeded = true,
+  PortForwardLookup? readCurrent,
 }) async {
   SocksForwardRoute? findRoute() => findSocksForwardRoute(
     sessions,
@@ -141,6 +143,7 @@ Future<SocksForwardStartResult> startSocksForwardRoute(
   }
 
   final activation = await activatePortForwardOnConnectedSession(
+    readCurrent: readCurrent,
     sessions: sessions,
     portForward: portForward,
     preferredConnectionId: preferred,
@@ -207,8 +210,12 @@ class SessionSocksForwardRouteSource extends ChangeNotifier
   SessionSocksForwardRouteSource({
     required ActiveSessionsNotifier sessions,
     required this.portForward,
+    this.readCurrent,
     this.probeTimeout = const Duration(seconds: 1),
   }) : _sessions = sessions;
+
+  /// Checks saved routes before a browser restarts a listener.
+  final PortForwardLookup? readCurrent;
 
   /// The SOCKS forward this source tracks.
   final PortForward portForward;
@@ -269,7 +276,14 @@ class SessionSocksForwardRouteSource extends ChangeNotifier
     final current = _route;
     if (current != null) {
       final session = _sessions.getSession(current.connectionId);
-      if (session != null && await session.replacePortForward(portForward)) {
+      final lookup = readCurrent;
+      if (session != null &&
+          await startSavedPortForward(
+            session: session,
+            portForward: portForward,
+            restart: true,
+            readCurrent: lookup ?? ((_) async => portForward),
+          )) {
         refresh();
         final replaced = _findRoute();
         if (replaced != null) {
@@ -277,7 +291,11 @@ class SessionSocksForwardRouteSource extends ChangeNotifier
         }
       }
     }
-    final result = await startSocksForwardRoute(_sessions, portForward);
+    final result = await startSocksForwardRoute(
+      _sessions,
+      portForward,
+      readCurrent: readCurrent,
+    );
     refresh();
     return result.route == null && result.errorMessage == null
         ? const SocksForwardStartResult._(
@@ -388,6 +406,7 @@ final socksForwardRouteSourceFactoryProvider =
     Provider<SocksForwardRouteSource Function(PortForward portForward)>(
       (ref) =>
           (portForward) => SessionSocksForwardRouteSource(
+            readCurrent: ref.read(portForwardRepositoryProvider).getById,
             sessions: ref.read(activeSessionsProvider.notifier),
             portForward: portForward,
           ),

@@ -21,6 +21,12 @@ import 'settings_json_list.dart';
 
 /// Keys for app settings.
 abstract final class SettingKeys {
+  /// Encrypted local enrollment for nearby sync.
+  static const nearbySyncKey = 'nearby_sync_key';
+
+  /// Device-local mappings and per-record versions for nearby sync.
+  static const nearbySyncState = 'nearby_sync_state';
+
   /// Theme mode: 'system', 'light', 'dark'.
   static const themeMode = 'theme_mode';
 
@@ -256,6 +262,8 @@ class SettingsService {
       identical(Zone.current[_inTransactionZoneKey], this);
 
   static const _uncachedPrefixes = <String>[
+    SettingKeys.nearbySyncKey,
+    SettingKeys.nearbySyncState,
     SettingKeys.acpInlineTranscriptPrefix,
     SettingKeys.acpComposerDraftPrefix,
     SettingKeys.acpComposerDraftChipsPrefix,

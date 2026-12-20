@@ -12,6 +12,20 @@ When you connect to a server, your device sends the information required by SSH,
 
 Saved credentials and private keys are stored locally using platform security features where available. MonkeySSH supports PIN and biometric app unlock to help protect local app data. You are responsible for the servers, accounts, and keys you add to the app.
 
+## Nearby sync
+
+If you enable nearby sync, MonkeySSH advertises a temporary service name and port
+on your local network while the app is open and unlocked. Devices on that network
+can see the advertisement, network addresses and any local host name published by the operating system. Paired devices exchange encrypted
+copies of hosts, passwords, SSH keys and passphrases, snippets, folders, forwarding
+rules and their change history directly. Each group member can read and change
+those records. MonkeySSH operates no relay or storage for this feature.
+
+The pairing QR code contains the group secret. Protect it like a private key.
+Leaving the group deletes the pairing information on that device. Other devices
+keep their copies. If the code is exposed, form a new group on your trusted devices.
+An encrypted backup saved through Files is stored by the destination you choose.
+
 ## Files and clipboard
 
 If you use SFTP, remote editing, transfer bundles, clipboard sync, agent attachments, or document import/export features, MonkeySSH processes the files or text you select to complete that action. File and clipboard data is handled for the requested transfer, attachment, or edit operation and is not sent to MonkeySSH-operated cloud services.
@@ -46,7 +60,8 @@ MonkeySSH may request device permissions only when needed for a feature you choo
 
 - biometric authentication for unlocking the app
 - files, documents, or photo library access for import, export, upload, download, transfer packages, and agent attachments
-- camera, microphone, and location access only for pages in the in-app browser that you explicitly allow
+- camera access to scan a nearby sync pairing code, and local network access to find and sync with paired devices
+- camera, microphone, and location access for pages in the in-app browser that you explicitly allow
 - the current Wi-Fi network name, only when a host is configured to skip its jump host on networks you list
 - notifications or Live Activities for connection status, terminal alerts, and agent activity such as a finished turn or a pending permission request
 

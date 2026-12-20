@@ -5,6 +5,7 @@ import '../../../app/app_metadata.dart';
 import '../../../app/theme.dart';
 import '../../../domain/models/agent_catalog.dart';
 import '../../../domain/services/background_ssh_service.dart';
+import '../../../domain/services/nearby_sync_controller.dart';
 import '../../../domain/services/port_forward_browser_service.dart';
 import '../../shortcuts/app_shortcuts.dart';
 import '../../widgets/cursor_block.dart';
@@ -362,6 +363,15 @@ List<SettingsSearchEntry> buildSettingsSearchIndex({
     ),
 
     // Import & Export
+    if (supportsNearbySync)
+      const SettingsSearchEntry(
+        target: SettingsControl.nearbySync,
+        title: 'Nearby sync',
+        subtitle: 'Pair devices and sync over Wi-Fi',
+        category: SettingsCategory.transfer,
+        icon: Icons.devices_rounded,
+        keywords: ['sync now', 'qr', 'pair', 'nearby', 'pro'],
+      ),
     const SettingsSearchEntry(
       target: SettingsControl.exportData,
       title: 'Export app data',

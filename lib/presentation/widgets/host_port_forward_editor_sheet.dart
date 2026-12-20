@@ -437,6 +437,7 @@ class _PortForwardEditorFormState extends ConsumerState<PortForwardEditorForm> {
       )) {
         try {
           activationResult = await activatePortForwardOnConnectedSession(
+            readCurrent: repository.getById,
             sessions: sessions,
             portForward: savedPortForward,
             previous: previous,

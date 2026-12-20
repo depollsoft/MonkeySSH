@@ -2055,17 +2055,39 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
         command: snippet.command,
       );
 
+  // Capture every configured hop, including parent identities. A changed
+  // upstream address need not change the destination's own jumpHostId.
+  Future<String?> _approvalRoute(HostRepository hosts, Host destination) async {
+    final seen = <int>{};
+    final route = <List<Object>>[];
+    Host? hop = destination;
+    while (hop != null && seen.add(hop.id)) {
+      route.add([hop.id, hop.hostname, hop.port, hop.username]);
+      final next = hop.jumpHostId;
+      if (next == null) return jsonEncode(route);
+      hop = await hosts.getById(next);
+    }
+    return null;
+  }
+
   Future<bool> _reviewImportedAutoConnectCommand(
     TerminalCommandReview review,
-    Host host,
-  ) async {
-    // Trusting an imported host is persistent; a link review is one-off, so
-    // it never offers to trust the host even when the host was imported.
+    Host host, {
+    bool savedCommand = false,
+  }) async {
+    // Only the exact saved command or snippet can be trusted permanently.
+    // A generated attach or launch can mask a different saved command.
     final imported =
         review.reasons.contains(
           TerminalCommandReviewReason.importedAutoConnect,
         ) &&
         !review.reasons.contains(TerminalCommandReviewReason.openedFromLink);
+    final hosts = ref.read(hostRepositoryProvider);
+    final route = imported && savedCommand
+        ? await _approvalRoute(hosts, host)
+        : null;
+    if (!mounted) return false;
+    final canRemember = route != null;
     final decision = await showDialog<_AutoConnectReviewDecision>(
       context: context,
       requestFocus: terminalOverlayRouteRequestFocus(context),
@@ -2091,7 +2113,7 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
                 Navigator.pop(context, _AutoConnectReviewDecision.skip),
             child: const Text('Skip'),
           ),
-          if (imported)
+          if (canRemember)
             TextButton(
               onPressed: () =>
                   Navigator.pop(context, _AutoConnectReviewDecision.runOnce),
@@ -2103,7 +2125,7 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
                   Navigator.pop(context, _AutoConnectReviewDecision.runOnce),
               child: const Text('Run once'),
             ),
-          if (imported)
+          if (canRemember)
             FilledButton(
               onPressed: () => Navigator.pop(
                 context,
@@ -2120,14 +2142,38 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
       return false;
     }
     if (decision == _AutoConnectReviewDecision.trustAndRun) {
-      await ref
-          .read(hostRepositoryProvider)
-          .updateFields(
-            host.id,
-            const HostsCompanion(
-              autoConnectRequiresConfirmation: drift.Value(false),
-            ),
-          );
+      if (!canRemember) return false;
+      // A peer may have changed the command while the dialog was open.
+      // Check and persist in one transaction so the approval only applies
+      // to the configuration the user actually reviewed.
+      final snippets = ref.read(snippetRepositoryProvider);
+      final trusted = await ref.read(databaseProvider).transaction(() async {
+        final current = await hosts.getById(host.id);
+        if (current == null ||
+            await _approvalRoute(hosts, current) != route ||
+            current.tmuxSessionName != host.tmuxSessionName ||
+            current.remoteMuxBackend != host.remoteMuxBackend ||
+            current.autoConnectCommand != host.autoConnectCommand ||
+            current.autoConnectSnippetId != host.autoConnectSnippetId) {
+          return false;
+        }
+        if (current.autoConnectSnippetId case final id?) {
+          final snippet = await snippets.getById(id);
+          if (snippet == null ||
+              snippetLiteralText(snippet.command) != review.command) {
+            return false;
+          }
+        } else if (current.autoConnectCommand != review.command) {
+          return false;
+        }
+        return hosts.updateFields(
+          host.id,
+          const HostsCompanion(
+            autoConnectRequiresConfirmation: drift.Value(false),
+          ),
+        );
+      });
+      if (!trusted || !mounted) return false;
       _host = host.copyWith(autoConnectRequiresConfirmation: false);
     }
     return mounted;

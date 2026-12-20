@@ -6230,6 +6230,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     for (final forward in autoStartForwards) {
       if (!mounted || !identical(session, _activeSession())) return;
       final result = await activatePortForwardOnConnectedSession(
+        readCurrent: portForwardRepo.getById,
         sessions: ref.read(activeSessionsProvider.notifier),
         portForward: forward,
         preferredConnectionId: session.connectionId,
@@ -6365,11 +6366,50 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     );
   }
 
+  // A terminal can outlive a synced endpoint or startup change. Bind every
+  // new shell's automation to the current grant and the actual SSH endpoint.
+  Future<Host?> _startupHost(SshSession session) async {
+    final cached = _host;
+    if (cached == null || isAppReviewDemoHost(cached)) return cached;
+    final host = await ref.read(hostRepositoryProvider).getById(cached.id);
+    if (!mounted ||
+        !identical(session, _activeSession()) ||
+        host == null ||
+        host.hostname != session.config.hostname ||
+        host.port != session.config.port ||
+        host.username != session.config.username) {
+      return null;
+    }
+    // A paired device may have replaced the host or changed an upstream
+    // jump while this screen was disconnected. Re-read the local preset too.
+    final preset = await ref
+        .read(agentLaunchPresetServiceProvider)
+        .getPresetStateForHost(host.id);
+    if (!mounted || !identical(session, _activeSession())) return null;
+    _autoConnectAgentPreset = preset.preset;
+    _hasUnsupportedAutoConnectAgentPreset = preset.isUnsupported;
+    if ((!cached.autoConnectRequiresConfirmation &&
+            host.autoConnectRequiresConfirmation) ||
+        host.hostname != cached.hostname ||
+        host.port != cached.port ||
+        host.username != cached.username ||
+        host.jumpHostId != cached.jumpHostId ||
+        host.autoConnectCommand != cached.autoConnectCommand ||
+        host.autoConnectSnippetId != cached.autoConnectSnippetId ||
+        host.tmuxSessionName != cached.tmuxSessionName ||
+        host.remoteMuxBackend != cached.remoteMuxBackend) {
+      _confirmedPresetLaunchPending = false;
+      _monkeyMuxReconnectSessionName = null;
+    }
+    _host = host;
+    return host;
+  }
+
   Future<({_PreparedRemoteMuxCommand? command, bool handled})>
   _prepareNewShellInitialAutoConnect(SshSession session) async {
-    var host = _host;
+    var host = await _startupHost(session);
     if (host == null) {
-      return (command: null, handled: false);
+      return (command: null, handled: true);
     }
     if (isAppReviewDemoHost(host)) {
       final sessionName =
@@ -6527,8 +6567,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   }
 
   Future<void> _runAutoConnectCommand(SshSession session) async {
-    final host = _host;
     final shell = _shell;
+    final host = await _startupHost(session);
+    if (!mounted || !identical(shell, _shell)) return;
     if (host == null || shell == null) {
       return;
     }
@@ -6638,12 +6679,25 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       if (!mounted || !identical(_shell, shell)) return;
     }
 
+    var needsReview = host.autoConnectRequiresConfirmation;
     String? snippetCommand;
     int? resolvedSnippetId;
     final snippetId = host.autoConnectSnippetId;
     if (snippetId != null) {
       final snippetRepo = ref.read(snippetRepositoryProvider);
       final snippet = await snippetRepo.getById(snippetId);
+      if (!mounted) return;
+      // A terminal can retain its host across reconnects. Sync writes an
+      // imported snippet and its review flag in one transaction. Read the
+      // approval after the snippet so a new command cannot use a cached grant.
+      final saved = await _startupHost(session);
+      if (!mounted ||
+          !identical(_shell, shell) ||
+          saved == null ||
+          saved.autoConnectSnippetId != snippetId) {
+        return;
+      }
+      needsReview = saved.autoConnectRequiresConfirmation;
       if (snippet == null) {
         if (kDebugMode) {
           debugPrint(
@@ -6674,12 +6728,19 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         host.autoConnectSnippetId == null;
     final review = assessAutoConnectCommandExecution(
       command,
-      importedNeedsReview:
-          host.autoConnectRequiresConfirmation && !confirmedLaunch,
+      importedNeedsReview: needsReview && !confirmedLaunch,
       openedFromLink: widget.openedFromLink || widget.continueTarget != null,
     );
     if (review.requiresReview &&
-        !await _reviewImportedAutoConnectCommand(review, host)) {
+        !await _reviewImportedAutoConnectCommand(
+          review,
+          host,
+          savedCommand:
+              resolvedSnippetId != null ||
+              (agentPreset == null &&
+                  host.autoConnectSnippetId == null &&
+                  command == host.autoConnectCommand),
+        )) {
       return;
     }
 

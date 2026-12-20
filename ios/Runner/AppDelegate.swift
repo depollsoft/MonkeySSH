@@ -27,6 +27,7 @@ import UserNotifications
   private var keyboardVisibilityChannel: FlutterMethodChannel?
   private var socksBrowserProxyChannel: SocksBrowserProxyChannel?
   private var pushNotificationContextChannel: FlutterMethodChannel?
+  private var pairingPrivacyChannel: FlutterMethodChannel?
   private var clipboardChannel: FlutterMethodChannel?
   private var deliveredPushChannel: FlutterMethodChannel?
   /// Serial, so a delete and a later write reach the keychain in call order.
@@ -211,6 +212,7 @@ import UserNotifications
     setupAppleDatabaseChannel(with: registrar)
     setupKeyboardVisibilityChannel(with: registrar)
     setupClipboardChannel(with: registrar)
+    setupPairingPrivacy(with: registrar)
     socksBrowserProxyChannel = SocksBrowserProxyChannel.register(with: registrar)
     setupPushNotificationContextChannel(with: registrar)
     setupDeliveredPushChannel(with: registrar)
@@ -748,5 +750,47 @@ extension AppDelegate: FlutterSceneLifeCycleDelegate {
       handled = true
     }
     return handled
+  }
+}
+
+// UIKit reports recording and mirroring. A still screenshot has no
+// equivalent pre-capture callback on iOS.
+extension AppDelegate {
+  private func setupPairingPrivacy(with registrar: FlutterPluginRegistrar) {
+    let channel = FlutterMethodChannel(
+      name: "xyz.depollsoft.monkeyssh/pairing_privacy",
+      binaryMessenger: registrar.messenger()
+    )
+    pairingPrivacyChannel = channel
+    channel.setMethodCallHandler { [weak self] call, result in
+      guard call.method == "protect", let self else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
+      let center = NotificationCenter.default
+      center.removeObserver(self, name: UIScreen.capturedDidChangeNotification, object: nil)
+      if call.arguments as? Bool == true {
+        center.addObserver(
+          self,
+          selector: #selector(self.pairingCaptureChanged),
+          name: UIScreen.capturedDidChangeNotification,
+          object: nil
+        )
+      }
+      result(!self.pairingScreenCaptured)
+    }
+  }
+
+  private var pairingScreenCaptured: Bool {
+    UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.contains { scene in
+      if #available(iOS 17.0, *) {
+        return scene.traitCollection.sceneCaptureState == .active
+      }
+      return scene.screen.isCaptured
+    }
+  }
+
+  @objc private func pairingCaptureChanged() {
+    pairingPrivacyChannel?.invokeMethod("canDisplay", arguments: !pairingScreenCaptured)
   }
 }

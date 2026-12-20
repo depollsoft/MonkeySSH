@@ -9,6 +9,7 @@ import '../../domain/models/monetization.dart';
 import '../../domain/services/auth_service.dart';
 import '../../domain/services/diagnostics_log_service.dart';
 import '../../domain/services/monetization_service.dart';
+import '../../domain/services/nearby_sync_controller.dart';
 import '../../domain/services/push/push_notification_service.dart';
 import '../../domain/services/settings_service.dart';
 import '../../domain/services/telemetry_service.dart';
@@ -715,13 +716,32 @@ class _HubCategories extends ConsumerWidget {
                 telemetryEnabled: telemetryEnabled,
               ),
             ),
-            buildCategoryTile(
-              SettingsCategory.transfer,
-              summary: 'Encrypted .monkeysshx file',
-              trailing: hasTransferAccess || isTwoPane
-                  ? null
-                  : const PremiumBadge(),
-            ),
+            if (supportsNearbySync)
+              ListenableBuilder(
+                listenable: ref.watch(nearbySyncProvider),
+                builder: (context, _) {
+                  final sync = ref.read(nearbySyncProvider);
+                  return buildCategoryTile(
+                    SettingsCategory.transfer,
+                    summary: sync.conflict != null
+                        ? 'Nearby sync needs your review'
+                        : sync.problem != null
+                        ? 'Nearby sync needs attention'
+                        : 'Nearby sync and encrypted backups',
+                    trailing: hasTransferAccess || isTwoPane
+                        ? null
+                        : const PremiumBadge(),
+                  );
+                },
+              )
+            else
+              buildCategoryTile(
+                SettingsCategory.transfer,
+                summary: 'Encrypted .monkeysshx file',
+                trailing: hasTransferAccess || isTwoPane
+                    ? null
+                    : const PremiumBadge(),
+              ),
           ],
         ),
         const SettingsSectionHeader(title: 'system'),

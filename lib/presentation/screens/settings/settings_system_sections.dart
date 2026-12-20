@@ -12,6 +12,7 @@ import '../../../domain/models/monetization.dart';
 import '../../../domain/services/auth_service.dart';
 import '../../../domain/services/diagnostics_log_service.dart';
 import '../../../domain/services/monetization_service.dart';
+import '../../../domain/services/nearby_sync_controller.dart';
 import '../../../domain/services/secure_transfer_service.dart';
 import '../../../domain/services/ssh_service.dart';
 import '../../providers/entity_list_providers.dart';
@@ -21,6 +22,7 @@ import '../../widgets/premium_access.dart';
 import '../../widgets/premium_badge.dart';
 import '../settings_labels.dart';
 import '../transfer_screen.dart';
+import 'nearby_sync_settings.dart';
 import 'settings_components.dart';
 import 'settings_selection.dart';
 
@@ -45,16 +47,19 @@ class TransferSettingsBody extends ConsumerWidget {
     return SettingsDetailList(
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 32),
       children: [
+        if (supportsNearbySync) ...[
+          const SettingsSectionHeader(title: 'paired devices', topPadding: 0),
+          NearbySyncSettings(hasAccess: hasTransferAccess),
+        ],
+        const SettingsSectionHeader(title: 'backup & restore'),
         Padding(
-          padding: const EdgeInsets.fromLTRB(4, 0, 4, 4),
+          padding: const EdgeInsets.fromLTRB(4, 0, 4, 12),
           child: Text(
-            'Move hosts, SSH keys, snippets, and settings between devices '
-            'with a passphrase-encrypted .monkeysshx archive. Nothing leaves '
-            'your devices.',
+            'Save a passphrase-encrypted .monkeysshx backup in Files or '
+            'another location. Restoring a backup doesn’t pair devices.',
             style: theme.textTheme.bodyMedium?.copyWith(color: secondary),
           ),
         ),
-        const SettingsSectionHeader(title: 'migration'),
         SettingsGroupCard(
           children: [
             ListTile(

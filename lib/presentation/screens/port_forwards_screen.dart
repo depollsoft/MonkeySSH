@@ -165,12 +165,10 @@ class PortForwardsScreen extends ConsumerWidget {
       return;
     }
 
-    final started = await session.startLocalForward(
-      portForwardId: portForward.id,
-      localHost: portForward.localHost,
-      localPort: portForward.localPort,
-      remoteHost: portForward.remoteHost,
-      remotePort: portForward.remotePort,
+    final started = await startSavedPortForward(
+      session: session,
+      portForward: portForward,
+      readCurrent: ref.read(portForwardRepositoryProvider).getById,
     );
     if (!context.mounted) return;
     if (!started) {

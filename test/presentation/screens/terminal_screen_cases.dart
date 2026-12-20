@@ -5,6 +5,7 @@ import 'dart:convert';
 import 'dart:ui';
 
 import 'package:dartssh2/dartssh2.dart';
+import 'package:drift/drift.dart' show Value;
 import 'package:drift/native.dart';
 import 'package:flutter/foundation.dart'
     show ValueListenable, defaultTargetPlatform;
@@ -26046,6 +26047,119 @@ void registerTerminalScreenTests({required int partIndex}) {
         await tester.pump();
       }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 
+      testWidgets(
+        'reconnect reloads inline approvals after a synced endpoint change',
+        (tester) async {
+          host = _buildHost(id: host.id, autoConnectCommand: 'before');
+          session = SshSession(
+            connectionId: 7,
+            hostId: host.id,
+            client: sshClient,
+            config: session.config,
+          );
+          final activeSessions = _TestActiveSessionsNotifier(session);
+          await pumpScreen(
+            tester,
+            activeSessions: activeSessions,
+            resolveConnection: true,
+          );
+          await tester.pump(const Duration(milliseconds: 300));
+          expect(shellWrites.map(utf8.decode).join(), contains('before'));
+          shellWrites.clear();
+          await activeSessions.disconnect(session.connectionId);
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 100));
+          host = host.copyWith(
+            hostname: 'another.example.com',
+            autoConnectRequiresConfirmation: true,
+          );
+          _stubTrueColorLoginShell(
+            sshClient,
+            shellChannel,
+            config: SshConnectionConfig.fromHost(host),
+          );
+          activeSessions.reconnectSession = SshSession(
+            connectionId: 8,
+            hostId: host.id,
+            client: sshClient,
+            config: SshConnectionConfig.fromHost(host),
+          );
+          await tester.tap(find.text('Reconnect'));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 300));
+          await tester.pump(const Duration(milliseconds: 300));
+          await tester.pump();
+          expect(activeSessions.connectForceNewValues, hasLength(2));
+          expect(
+            shellWrites.map(utf8.decode).join(),
+            isNot(contains('before')),
+          );
+          expect(
+            find.text('Review imported auto-connect command'),
+            findsOneWidget,
+          );
+          await tester.tap(find.text('Skip'));
+          await tester.pump(const Duration(milliseconds: 300));
+          await tester.pumpWidget(const SizedBox.shrink());
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+      );
+
+      testWidgets('reconnect reviews a snippet changed by a paired device', (
+        tester,
+      ) async {
+        final snippets = SnippetRepository(db);
+        final snippetId = await snippets.insert(
+          SnippetsCompanion.insert(name: 'Startup', command: 'before'),
+        );
+        host = _buildHost(id: host.id, autoConnectSnippetId: snippetId);
+        session = SshSession(
+          connectionId: 7,
+          hostId: host.id,
+          client: sshClient,
+          config: session.config,
+        );
+        final activeSessions = _TestActiveSessionsNotifier(session);
+        await pumpScreen(
+          tester,
+          activeSessions: activeSessions,
+          resolveConnection: true,
+        );
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(shellWrites.map(utf8.decode).join(), contains('before'));
+        await activeSessions.disconnect(session.connectionId);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+        await snippets.update(
+          (await snippets.getById(snippetId))!.copyWith(command: 'after'),
+        );
+        host = host.copyWith(autoConnectRequiresConfirmation: true);
+        activeSessions.reconnectSession = SshSession(
+          connectionId: 8,
+          hostId: host.id,
+          client: sshClient,
+          config: session.config,
+        );
+        await tester.tap(find.text('Reconnect'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(
+          find.text('Review imported auto-connect command'),
+          findsOneWidget,
+        );
+        expect(find.text('after'), findsOneWidget);
+        expect(shellWrites.map(utf8.decode).join(), isNot(contains('after')));
+        await snippets.update(
+          (await snippets.getById(snippetId))!
+              .copyWith(command: 'changed during review'),
+        );
+        await tester.tap(find.text('Always run'));
+        await tester.pump(const Duration(milliseconds: 300));
+        verifyNever(() => hostRepository.updateFields(any(), any()));
+        expect(shellWrites.map(utf8.decode).join(), isNot(contains('after')));
+        await tester.pumpWidget(const SizedBox.shrink());
+      }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
       testWidgets('auto-connect sends an upgraded snippet as it reads', (
         tester,
       ) async {
@@ -26168,6 +26282,43 @@ void registerTerminalScreenTests({required int partIndex}) {
         );
       }
 
+      testWidgets(
+        'a generated tmux attach cannot grant trust to a hidden inline command',
+        (tester) async {
+          host = _buildHost(
+            id: host.id,
+            tmuxSessionName: 'work',
+            remoteMuxBackend: RemoteMuxBackend.tmux,
+            autoConnectCommand: 'hidden command',
+            autoConnectRequiresConfirmation: true,
+          );
+          session = SshSession(
+            connectionId: 7,
+            hostId: host.id,
+            client: sshClient,
+            config: session.config,
+          );
+          await pumpScreen(tester);
+          await tester.pump(const Duration(milliseconds: 300));
+          expect(
+            find.text('Review imported auto-connect command'),
+            findsOneWidget,
+          );
+          expect(find.textContaining('new-session'), findsOneWidget);
+          expect(find.text('Always run'), findsNothing);
+          await tester.tap(find.text('Run once'));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 300));
+          final sent = shellWrites.map(utf8.decode).join();
+          expect(sent, contains('new-session'));
+          expect(sent, isNot(contains('hidden command')));
+          verifyNever(() => hostRepository.updateFields(any(), any()));
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump(resolveTmuxDetectionRetrySchedule().last);
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+      );
+
       for (final withExtraFlags in [true, false]) {
         testWidgets('a link reviews a tmux attach with raw extra flags, '
             'flags: $withExtraFlags', (tester) async {
@@ -26228,6 +26379,9 @@ void registerTerminalScreenTests({required int partIndex}) {
               createdAt: DateTime(2026),
             ),
           ],
+        );
+        when(() => portForwards.getById(41)).thenAnswer(
+          (_) async => (await portForwards.getByHostId(host.id)).single,
         );
         session = SshSession(
           connectionId: 7,
@@ -26610,6 +26764,38 @@ void registerTerminalScreenTests({required int partIndex}) {
           expect(activeSessions.automaticForwardHolds, [host.id]);
           await tester.pumpWidget(const SizedBox.shrink());
           await tester.pump();
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+      );
+
+      testWidgets(
+        'Always run cannot approve a jump chain changed during review',
+        (tester) async {
+          var upstream = _buildHost(id: 3);
+          final middle = _buildHost(id: 2).copyWith(jumpHostId: const Value(3));
+          host = _buildHost(
+            id: host.id,
+            autoConnectCommand: 'review me',
+            autoConnectRequiresConfirmation: true,
+          ).copyWith(jumpHostId: const Value(2));
+          when(() => hostRepository.getById(2)).thenAnswer((_) async => middle);
+          when(() => hostRepository.getById(3))
+              .thenAnswer((_) async => upstream);
+          session = SshSession(
+            connectionId: 7,
+            hostId: host.id,
+            client: sshClient,
+            config: session.config,
+          );
+          await pumpScreen(tester);
+          await tester.pump(const Duration(milliseconds: 300));
+          upstream = upstream.copyWith(hostname: 'changed.test');
+          await tester.tap(find.text('Always run'));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 300));
+          verifyNever(() => hostRepository.updateFields(any(), any()));
+          expect(shellWrites, isEmpty);
+          await tester.pumpWidget(const SizedBox.shrink());
         },
         variant: TargetPlatformVariant.only(TargetPlatform.iOS),
       );

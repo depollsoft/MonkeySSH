@@ -99,6 +99,9 @@ enum SettingsControl {
   /// Share analytics and crash reports.
   analytics,
 
+  /// Nearby sync.
+  nearbySync,
+
   /// Export app data.
   exportData,
 

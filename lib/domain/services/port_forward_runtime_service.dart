@@ -6,6 +6,9 @@ import 'ssh_service.dart';
 
 final _portForwardRuntimeOperations = KeyedTaskGate<int>();
 final _deletedPortForwardCreatedAt = <int, DateTime>{};
+// Route changes and deletes can overlap for the same ID and creation time.
+// Only the last pending edit can release its own temporary activation block.
+final _changingRoutes = <(int, DateTime), Object>{};
 
 /// Outcome of applying a saved port forward to a connected SSH session.
 enum PortForwardActivationStatus {
@@ -96,26 +99,64 @@ Future<PortForwardActivationResult> activatePortForwardOnConnectedSession({
   PortForward? previous,
   int? preferredConnectionId,
   SshSession? requiredSession,
-}) {
-  final deletedCreatedAt = _deletedPortForwardCreatedAt[portForward.id];
-  if (deletedCreatedAt != null && deletedCreatedAt != portForward.createdAt) {
-    _deletedPortForwardCreatedAt.remove(portForward.id);
-  }
-  return _portForwardRuntimeOperations.run(portForward.id, () {
-    if (_deletedPortForwardCreatedAt[portForward.id] == portForward.createdAt) {
-      return Future<PortForwardActivationResult>.value(
-        const PortForwardActivationResult(
-          status: PortForwardActivationStatus.superseded,
-        ),
-      );
+  PortForwardLookup? readCurrent,
+}) => _runSavedActivation(
+  portForward,
+  readCurrent,
+  const PortForwardActivationResult(
+    status: PortForwardActivationStatus.superseded,
+  ),
+  () => _activatePortForwardOnConnectedSession(
+    sessions: sessions,
+    portForward: portForward,
+    previous: previous,
+    preferredConnectionId: preferredConnectionId,
+    requiredSession: requiredSession,
+  ),
+);
+
+/// Reads the current saved rule inside the activation gate.
+typedef PortForwardLookup = Future<PortForward?> Function(int id);
+
+/// Start a saved rule on exactly the session selected by the user. Browser
+/// and terminal actions share the same gate as automatic activation, edits
+/// and sync cleanup. They must not fall back to a sibling terminal.
+Future<bool> startSavedPortForward({
+  required SshSession session,
+  required PortForward portForward,
+  required PortForwardLookup readCurrent,
+  bool restart = false,
+}) => _runSavedActivation(portForward, readCurrent, false, () async {
+  if (session.isClosing || session.hostId != portForward.hostId) return false;
+  return restart
+      ? session.replacePortForward(portForward)
+      : session.startPortForward(portForward);
+});
+
+Future<T> _runSavedActivation<T>(
+  PortForward rule,
+  PortForwardLookup? readCurrent,
+  T superseded,
+  Future<T> Function() activate,
+) {
+  final key = (rule.id, rule.createdAt);
+  bool blocked() =>
+      _changingRoutes.containsKey(key) ||
+      _deletedPortForwardCreatedAt[rule.id] == rule.createdAt;
+  if (blocked()) return Future.value(superseded);
+  return _portForwardRuntimeOperations.run(rule.id, () async {
+    if (blocked()) return superseded;
+    if (readCurrent != null) {
+      final current = await readCurrent(rule.id);
+      if (blocked() ||
+          current == null ||
+          current.id != rule.id ||
+          portForwardRuntimeConfigurationChanged(rule, current) ||
+          (rule.autoStart && !current.autoStart)) {
+        return superseded;
+      }
     }
-    return _activatePortForwardOnConnectedSession(
-      sessions: sessions,
-      portForward: portForward,
-      previous: previous,
-      preferredConnectionId: preferredConnectionId,
-      requiredSession: requiredSession,
-    );
+    return activate();
   });
 }
 
@@ -204,11 +245,21 @@ Future<PortForwardActivationResult> _activatePortForwardOnConnectedSession({
 }
 
 /// Stops [portForward] on every connected session that currently owns it.
+/// For a route change, [deleted] is false so the replacement can be started
+/// explicitly with the same saved ID after cleanup.
 Future<int> stopPortForwardOnConnectedSessions({
   required ActiveSessionsNotifier sessions,
   required PortForward portForward,
+  bool deleted = true,
+  bool committed = false,
 }) async {
-  _deletedPortForwardCreatedAt[portForward.id] = portForward.createdAt;
+  final key = (portForward.id, portForward.createdAt);
+  final token = Object();
+  if (deleted) {
+    _deletedPortForwardCreatedAt[portForward.id] = portForward.createdAt;
+  } else {
+    _changingRoutes[key] = token;
+  }
   var completed = false;
   try {
     final stoppedCount = await _portForwardRuntimeOperations.run(
@@ -221,7 +272,13 @@ Future<int> stopPortForwardOnConnectedSessions({
     completed = true;
     return stoppedCount;
   } finally {
-    if (!completed) {
+    // A committed change must keep blocking stale starts through retries.
+    if (!deleted &&
+        (completed || !committed) &&
+        identical(_changingRoutes[key], token)) {
+      _changingRoutes.remove(key);
+    }
+    if (deleted && !completed && !committed) {
       restorePortForwardAfterFailedDeletion(portForward);
     }
   }
@@ -238,19 +295,18 @@ Future<int> _stopPortForwardOnConnectedSessions({
   required ActiveSessionsNotifier sessions,
   required PortForward portForward,
 }) async {
-  var stoppedCount = 0;
-  for (final session in _connectedSessionsForHost(
-    sessions,
-    portForward.hostId,
-  )) {
-    final wasActiveOrStarting =
-        session.isPortForwardActive(portForward.id) ||
-        session.isPortForwardStarting(portForward.id);
-    await session.stopForward(portForward.id);
-    if (wasActiveOrStarting) {
-      stoppedCount++;
-    }
-  }
+  final owners = _connectedSessionsForHost(sessions, portForward.hostId);
+  final stoppedCount = owners
+      .where(
+        (session) =>
+            session.isPortForwardActive(portForward.id) ||
+            session.isPortForwardStarting(portForward.id),
+      )
+      .length;
+  // An error on one owner must not prevent cleanup on the others.
+  await Future.wait(
+    owners.map((session) async => session.stopForward(portForward.id)),
+  );
   return stoppedCount;
 }
 

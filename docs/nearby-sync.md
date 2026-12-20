@@ -1,0 +1,131 @@
+# Nearby sync and recovery
+
+## Pair devices
+
+Nearby sync is an opt-in MonkeySSH Pro feature on iOS and Android. It needs
+no SSH host, MonkeySSH account, or cloud service. Each paired device keeps a
+copy of your library. A phone can carry an edit from a tablet to a third device
+even if those two devices are never open together.
+
+1. On each device with important data, use **Settings → Import & Export →
+   Export app data** to save an encrypted backup. Keep its passphrase separately.
+2. Connect both devices to the same Wi-Fi and leave MonkeySSH open and unlocked.
+   In **Settings → Import & Export → Nearby sync**, choose **Start group** on
+   one device. Allow local network access if prompted.
+3. On the second device choose **Scan code**. Scan the first device's QR code
+   directly from MonkeySSH and confirm you trust the group. To add another
+   device later, use **Pair another device** on any member.
+4. Tap **Sync now** to check the connection. A reply means another paired device
+   committed an exchange. It only confirms that peer. Check each device if
+   you have several.
+
+**Treat the QR code like a private key.** It contains the reusable group secret.
+Anyone who copies it can join the group and read or change your library when
+reachable. Never scan a code sent to you by someone else. Don't save a screenshot
+or include one in a bug report. Android requests screenshot protection on both the
+QR display and the scanning device. On iOS the app hides both during detected screen recording or
+mirroring, but a still screenshot can capture it. The code also disappears
+when the app moves to the background.
+
+## What moves
+
+| Shared | Stays local |
+| --- | --- |
+| Hosts, folders, jump host links, passwords, SSH keys and saved key passphrases | Trusted SSH host fingerprints, agent forwarding grants, device security and app settings |
+| Snippets, folders, connection commands, saved forwarding rules | Command approvals, snippet usage and last connection times, automatic forwarding approvals |
+| Changes and deletions of those records | Sessions, agent chats and drafts, files, notification preferences, telemetry choices |
+
+A received auto-connect command needs local review. Received snippets have
+auto-execute off and received forwarding rules have auto-start off. If you
+have enabled agent forwarding and another device changes that host's endpoint,
+turn off forwarding locally before accepting the change.
+
+The initial exchange combines existing libraries. Identical original records
+with the same creation time and references can match. Separately created or
+edited copies can appear twice. Check those before deleting anything.
+
+If sync would change or delete a host while a session still uses its route,
+the update waits. Disconnect affected sessions, including those using a changed
+jump host, and tap **Sync now**. This preserves running terminals and prevents
+a forwarding rule from using the old destination.
+
+## Timing and conflicts
+
+Opening or unlocking the app starts local discovery. A newly discovered peer
+triggers an exchange. Changes trigger another check after a one-second pause.
+During foreground use the app also retries every minute. **Sync now** requests
+an exchange with discovered peers. Both checks restart discovery if the
+local IP address changes. If no one replies, keep both apps open,
+check local network permissions, and avoid guest Wi-Fi that isolates devices.
+The first version uses private IPv4 networks with Bonjour or Android network
+service discovery. Locking the app or putting it in the background stops sync.
+
+Different fields on the same item can merge. Rename a host on your phone and
+update its password on a tablet, and both edits survive. If both devices change
+the label differently, **Review conflicting edits** asks which label to keep.
+Independent changes to other fields survive that choice.
+
+Connection details travel together so a password change cannot silently go to
+a concurrently edited address. SSH key material, startup settings and the
+endpoints of a forwarding rule also stay together within their respective
+records. Deleting an item that another device edited or still needs prompts
+for a decision. Keep both devices open during resolution. A new change to
+the disputed field invalidates an earlier choice. If two changes create a loop
+in jump hosts or folders, choose which link to remove. The Import & Export
+entry in Settings flags pending conflicts and sync problems.
+
+A sync library must fit in a 5 MiB encrypted frame. If it gets too large,
+save a recovery archive first, then remove unnecessary data. The limit
+includes deletion markers. If enough old markers accumulate, create a fresh
+group after every device has caught up and you have saved a backup.
+
+## Recovery and leaving
+
+Backups are separate, passphrase-encrypted `.monkeysshx` archives. Use
+**Export app data** and save a dated copy in Files, iCloud Drive, Google Drive,
+or another destination available in the system picker. The export is manual.
+Synced deletions can reach every paired device, so keep older backups.
+
+Use **Import app data** to recover an archive. Replacing the library removes
+this device's sync enrollment. Merging into a paired device can propagate
+restored records. Archives never grant membership in a sync group.
+
+**Leave sync group** removes this installation's pairing secret and version
+history, keeping its library. Other devices remain paired. If a device or code
+is lost, leave the old group on all remaining devices, then create a fresh group
+and pair them again. There is no remote wipe.
+
+## Implementation and verification
+
+The app advertises `_monkeyssh._tcp` with a fresh random name and truncated
+HMAC per foreground session. The operating system may also advertise its
+mDNS host name. The listener binds to a private address on a supported
+Wi-Fi or Ethernet interface. Discovery filters likely peers. Authentication
+happens on the TCP connection. Both sides generate ephemeral X25519 keys,
+reject an all-zero shared secret, and use HKDF-SHA256 over the shared secret
+and random 256-bit group key. The ordered public keys and advertised name bind
+the session. Each side sends a small authenticated proof with the sync schema
+version before opening the library. Both versions must match, and complete
+records must have the agreed columns. Update both apps if they disagree.
+The proof deadline is four seconds. The transfer gets another 20 seconds. AES-256-GCM frames use fresh nonces and bind the role and protocol step
+as associated data. A complete encrypted snapshot is limited to 5 MiB.
+Receipts follow committed transactions. Keep deletion markers so devices that
+have been offline can distinguish deleted records from new ones. Each exchange
+sends the full library. This protocol should receive an independent security
+audit before general release.
+
+The device stores enrollment and per-row metadata under the existing encrypted
+database secret mechanism. A stable portable identity maps to installation-local
+SQLite IDs. A version vector tracks each independent field or related set of
+fields. A record-wide vector orders deletions against edits. Snapshots from
+the same schema without field history use that record-wide vector for each field.
+Encrypted field hashes detect changes without storing a second set of credentials.
+Deletion markers propagate through other members. Merge runs against a fresh
+local read inside a Drift transaction. Unresolved conflicts, missing dependencies and
+unreadable secrets abort the transaction.
+
+Before release, test with physical iOS and Android devices using disposable
+credentials. Check pairing in each direction, denied permissions, background
+and lock during transfer, rejoining after restarting both apps, concurrent
+edit versus delete, and a third device catching up through the second. Restore
+an archive to a clean installation and verify it needs a new pairing.

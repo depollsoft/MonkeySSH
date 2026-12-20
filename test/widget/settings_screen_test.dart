@@ -11,11 +11,16 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 import 'package:local_auth/local_auth.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/app/app_metadata.dart';
 import 'package:monkeyssh/app/routes.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/data/database/database.dart';
+import 'package:monkeyssh/data/repositories/host_repository.dart';
+import 'package:monkeyssh/data/repositories/key_repository.dart';
+import 'package:monkeyssh/data/repositories/nearby_sync_repository.dart';
+import 'package:monkeyssh/data/security/secret_encryption_service.dart';
 import 'package:monkeyssh/domain/models/agent_catalog.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart'
     show AgentLaunchPreset;
@@ -25,6 +30,8 @@ import 'package:monkeyssh/domain/services/agent_launch_preset_service.dart';
 import 'package:monkeyssh/domain/services/auth_service.dart';
 import 'package:monkeyssh/domain/services/background_ssh_service.dart';
 import 'package:monkeyssh/domain/services/monetization_service.dart';
+import 'package:monkeyssh/domain/services/nearby_network.dart';
+import 'package:monkeyssh/domain/services/nearby_sync_controller.dart';
 import 'package:monkeyssh/domain/services/secure_transfer_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
@@ -112,6 +119,8 @@ class _ThrowingChangePinAuthService extends FakeAuthService {
 
 class _MockMonetizationService extends Mock implements MonetizationService {}
 
+class _NearbyNetwork extends Mock implements NearbyNetwork {}
+
 class _MockSecureTransferService extends Mock
     implements SecureTransferService {}
 
@@ -120,6 +129,7 @@ Future<void> _pumpSettingsScreen(
   required AppDatabase db,
   bool? pro,
   SecureTransferService? transferService,
+  NearbySyncController? nearby,
   bool settle = true,
   Size viewport = const Size(390, 844),
   SettingsCategory? initialCategory,
@@ -145,6 +155,7 @@ Future<void> _pumpSettingsScreen(
     ProviderScope(
       overrides: [
         databaseProvider.overrideWithValue(db),
+        if (nearby != null) nearbySyncProvider.overrideWithValue(nearby),
         if (transferService != null)
           secureTransferServiceProvider.overrideWithValue(transferService),
         if (pro != null) ...[
@@ -2131,6 +2142,147 @@ void main() {
       );
       expect(tile.onTap, isNull);
     });
+
+    testWidgets('create a group, request a reply, then leave it', (
+      tester,
+    ) async {
+      const privacy = MethodChannel('xyz.depollsoft.monkeyssh/pairing_privacy');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      final protection = <bool>[];
+      messenger.setMockMethodCallHandler(privacy, (call) async {
+        protection.add(call.arguments as bool);
+        return true;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(privacy, null));
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      final secrets = SecretEncryptionService.forTesting();
+      final repo = NearbySyncRepository(
+        db,
+        HostRepository(db, secrets),
+        KeyRepository(db, secrets),
+        secrets,
+      );
+      final network = _NearbyNetwork();
+      when(network.start).thenAnswer((_) async {});
+      final sync = NearbySyncController(
+        repo,
+        networkFactory:
+            ({
+              required group,
+              required snapshot,
+              required accept,
+              required onReceipt,
+              required onError,
+            }) {
+              when(network.sync).thenAnswer((_) async => onReceipt());
+              return network;
+            },
+      )..setAllowed(allowed: true);
+      addTearDown(sync.dispose);
+      await _pumpSettingsScreen(tester, db: db, pro: true, nearby: sync);
+      await _openCategory(tester, SettingsCategory.transfer);
+      await tester.tap(find.text('Nearby sync'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Start group'));
+      await tester.pumpAndSettle();
+      expect(find.bySemanticsLabel('Private pairing code'), findsOneWidget);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      await tester.pump();
+      expect(find.bySemanticsLabel('Private pairing code'), findsNothing);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump();
+      expect(find.bySemanticsLabel('Private pairing code'), findsOneWidget);
+      await tester.tap(find.text('Done'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Sync now'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Last device reply'), findsOneWidget);
+      verify(network.sync).called(1);
+      final pair = tester
+          .widget<ListTile>(
+            find.widgetWithText(ListTile, 'Pair another device'),
+          )
+          .onTap!;
+      pair();
+      pair();
+      await tester.pumpAndSettle();
+      expect(find.bySemanticsLabel('Private pairing code'), findsOneWidget);
+      expect(protection, [true, false, true]);
+      await tester.tap(find.text('Done'));
+      await tester.pumpAndSettle();
+      expect(find.bySemanticsLabel('Private pairing code'), findsNothing);
+      await tester.tap(find.text('Leave sync group'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Leave group'));
+      await tester.pumpAndSettle();
+      expect(find.text('Nearby sync'), findsOneWidget);
+      expect(protection, [true, false, true, false]);
+      verify(network.close).called(1);
+      await tester.pumpWidget(const SizedBox.shrink());
+    }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+    testWidgets(
+      'pairing scanner stays hidden when capture protection is unavailable',
+      (tester) async {
+        const privacy = MethodChannel(
+          'xyz.depollsoft.monkeyssh/pairing_privacy',
+        );
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        final protection = <bool>[];
+        final response = Completer<bool>();
+        messenger.setMockMethodCallHandler(privacy, (call) async {
+          protection.add(call.arguments as bool);
+          return response.future;
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(privacy, null));
+        final db = AppDatabase.forTesting(NativeDatabase.memory());
+        addTearDown(db.close);
+        await _pumpSettingsScreen(tester, db: db, pro: true);
+        await _openCategory(tester, SettingsCategory.transfer);
+        await tester.tap(find.text('Nearby sync'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Scan code'));
+        await tester.pumpAndSettle();
+        expect(protection, [true]);
+        expect(find.byType(MobileScanner), findsNothing);
+        response.complete(false);
+        await tester.pumpAndSettle();
+        expect(find.byType(MobileScanner), findsNothing);
+        expect(find.textContaining('Pause screen recording'), findsOneWidget);
+        await tester.tap(find.text('Cancel'));
+        await tester.pumpAndSettle();
+        expect(protection, [true, false]);
+        expect(
+          await SettingsService(db).getString(SettingKeys.nearbySyncKey),
+          isNull,
+        );
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+    );
+
+    testWidgets('nearby sync explains what travels before pairing', (
+      tester,
+    ) async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      await _pumpSettingsScreen(tester, db: db, pro: true);
+      await _openCategory(tester, SettingsCategory.transfer);
+      expect(find.text('Export app data'), findsOneWidget);
+      await tester.tap(find.text('Nearby sync'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('private keys'), findsOneWidget);
+      expect(find.text('Scan code'), findsOneWidget);
+      expect(find.text('Start group'), findsOneWidget);
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
+      expect(
+        await SettingsService(db).getString(SettingKeys.nearbySyncKey),
+        isNull,
+      );
+    }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
     testWidgets(
       'app data export shows unreadable secrets without reporting an error',

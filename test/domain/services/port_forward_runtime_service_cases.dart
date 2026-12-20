@@ -74,6 +74,7 @@ class _RecordingSshSession extends SshSession {
   final List<int> localStarts = [];
   final List<int> remoteStarts = [];
   final List<int> stops = [];
+  bool failStop = false;
   final changes = StreamController<void>.broadcast();
 
   @override
@@ -133,6 +134,7 @@ class _RecordingSshSession extends SshSession {
   @override
   Future<void> stopForward(int portForwardId) async {
     stops.add(portForwardId);
+    if (failStop) throw StateError('close failed');
     if (tunnels.remove(portForwardId) != null) {
       changes.add(null);
     }
@@ -558,6 +560,139 @@ void registerDomainServicesPortForwardRuntimeServiceTests() {
         PortForwardActivationStatus.noConnectedSession,
       );
     });
+
+    test(
+      'stopping a synced route leaves the replacement available to start',
+      () async {
+        final session = _RecordingSshSession(
+          connectionId: 7,
+          hostId: 10,
+          client: _MockSshClient(),
+        );
+        addTearDown(session.changes.close);
+        final sessions = _TestActiveSessionsNotifier([session]);
+        final original = _portForward(id: 90);
+        await activatePortForwardOnConnectedSession(
+          sessions: sessions,
+          portForward: original,
+        );
+        expect(
+          await stopPortForwardOnConnectedSessions(
+            sessions: sessions,
+            portForward: original,
+            deleted: false,
+          ),
+          1,
+        );
+        expect(session.isPortForwardActive(original.id), isFalse);
+        final result = await activatePortForwardOnConnectedSession(
+          sessions: sessions,
+          portForward: original.copyWith(remotePort: 83),
+        );
+        expect(result.status, PortForwardActivationStatus.started);
+      },
+    );
+
+    test(
+      'route cleanup cannot clear a queued deletion for the same rule',
+      () async {
+        final old = _portForward(id: 91);
+        final sessions = _TestActiveSessionsNotifier(const []);
+        final cleanup = stopPortForwardOnConnectedSessions(
+          sessions: sessions,
+          portForward: old,
+          deleted: false,
+        );
+        final deletion = stopPortForwardOnConnectedSessions(
+          sessions: sessions,
+          portForward: old,
+        );
+        await Future.wait([cleanup, deletion]);
+        final result = await activatePortForwardOnConnectedSession(
+          sessions: sessions,
+          portForward: old,
+        );
+        expect(result.status, PortForwardActivationStatus.superseded);
+        restorePortForwardAfterFailedDeletion(old);
+      },
+    );
+
+    test('an exact-session start rechecks the saved route after waiting for cleanup', () async {
+      final session = _RecordingSshSession(
+        connectionId: 7,
+        hostId: 10,
+        client: _MockSshClient(),
+      );
+      addTearDown(session.changes.close);
+      final rule = _portForward(id: 99);
+      final sessions = _TestActiveSessionsNotifier([session]);
+      final read = Completer<PortForward?>();
+      final starting = startSavedPortForward(
+        session: session,
+        portForward: rule,
+        readCurrent: (_) => read.future,
+      );
+      final stopping = stopPortForwardOnConnectedSessions(
+        sessions: sessions,
+        portForward: rule,
+        deleted: false,
+      );
+      read.complete(rule);
+      expect(await starting, isFalse);
+      await stopping;
+      for (final replacement in [null, rule.copyWith(remotePort: 8899)]) {
+        expect(
+          await startSavedPortForward(
+            session: session,
+            portForward: rule,
+            readCurrent: (_) async => replacement,
+          ),
+          isFalse,
+        );
+      }
+      expect(session.localStarts, isEmpty);
+    });
+
+    test(
+      'failed cleanup tries every owner and blocks reactivation until retry',
+      () async {
+        final owners = [
+          for (final id in [72, 73])
+            _RecordingSshSession(
+              connectionId: id,
+              hostId: 10,
+              client: _MockSshClient(),
+            ),
+        ];
+        for (final session in owners) {
+          addTearDown(session.changes.close);
+        }
+        final sessions = _TestActiveSessionsNotifier(owners);
+        final rule = _portForward(id: 94);
+        owners.last.failStop = true;
+        Future<int> stop() => stopPortForwardOnConnectedSessions(
+          sessions: sessions,
+          portForward: rule,
+          deleted: false,
+          committed: true,
+        );
+        await expectLater(stop(), throwsStateError);
+        expect(owners.first.stops, [94]);
+        expect(owners.last.stops, [94]);
+        final blocked = await activatePortForwardOnConnectedSession(
+          sessions: sessions,
+          portForward: rule,
+        );
+        expect(blocked.status, PortForwardActivationStatus.superseded);
+        owners.last.failStop = false;
+        await stop();
+        final active = await activatePortForwardOnConnectedSession(
+          sessions: sessions,
+          portForward: rule,
+        );
+        expect(active.status, PortForwardActivationStatus.started);
+      },
+    );
 
     test('applies edits to a manually started non-auto rule', () {
       final session = _RecordingSshSession(
