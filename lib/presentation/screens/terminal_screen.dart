@@ -10321,6 +10321,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     bool showLiveChatImmediately = false,
     _DefaultMuxWindow? defaultWindow,
   }) async {
+    final saved = window.nativeAcpPreviousBridgeIds.isNotEmpty
+        ? window.nativeAcpSessionId
+        : null;
+    final matchesReference =
+        requestedSessionRef == null ||
+        pushNativeChat(window.nativeAcpBridgeId, saved)?.sessionRef ==
+            requestedSessionRef;
     try {
       await _openServerOwnedNativeAcpWindow(
         session,
@@ -10331,11 +10338,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         providerId: window.nativeAcpProviderId!,
         workingDirectory: window.currentPath,
         requestedSessionId:
-            requestedSessionId ??
-            (requestedSessionRef == null &&
-                    window.nativeAcpPreviousBridgeIds.isNotEmpty
-                ? window.nativeAcpSessionId
-                : null),
+            requestedSessionId ?? (matchesReference ? saved : null),
         requestedSessionRef: requestedSessionRef,
         showLiveChatImmediately: showLiveChatImmediately,
         defaultWindow: defaultWindow,

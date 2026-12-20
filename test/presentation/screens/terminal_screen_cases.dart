@@ -15271,6 +15271,7 @@ void registerTerminalScreenTests({required int partIndex}) {
         'local',
         'reconnect',
         'cold push',
+        'loading push',
         'matching reference',
         'missing reference',
       ]) {
@@ -15307,7 +15308,10 @@ void registerTerminalScreenTests({required int partIndex}) {
             );
             final acpManager =
                 FakeAcpSessionManager(
-                    sessions: [if (source != 'cold push') restarted],
+                    sessions: [
+                      if (source != 'cold push' && source != 'loading push')
+                        restarted,
+                    ],
                   )
                   ..reconnectSessionState = restarted
                   ..reconnectSessionResult = AcpSessionLaunchStarted(key);
@@ -15370,8 +15374,14 @@ void registerTerminalScreenTests({required int partIndex}) {
               initialTmuxSessionName: 'work',
               initialTmuxWindowIndex: 0,
               initialTmuxWindowId: '@1',
-              initialNativeAcpBridgeId: byBridge ? retiredBridgeId : null,
-              initialNativeAcpSessionRef: hasReference
+              initialNativeAcpBridgeId: source == 'loading push'
+                  ? bridgeId
+                  : byBridge
+                  ? retiredBridgeId
+                  : null,
+              initialNativeAcpSessionRef: source == 'loading push'
+                  ? pushNativeChat(bridgeId, key.acpSessionId)!.sessionRef
+                  : hasReference
                   ? pushNativeChat(
                       retiredBridgeId,
                       missingFork ? retiredKey.acpSessionId : key.acpSessionId,

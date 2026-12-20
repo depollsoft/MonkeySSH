@@ -458,6 +458,7 @@ type acpBridge struct {
 	// a session is set up on it; see acp_session_claim.go.
 	resumeSessionID string
 	recoveredChat   bool
+	recoverySetup   chan struct{} // guarded by mu, closed when the first load starts
 	// handoffBusy holds the sessions with a handed-off task still running
 	// or a result still owed, which count as working like a subagent does.
 	handoffBusy map[string]bool
@@ -2466,6 +2467,11 @@ func (b *acpBridge) trackClientRequestFromClient(clientID string, envelope acpEn
 	if isAcpSessionSetupMethod(envelope.method) {
 		targetSessionID := acpSessionID(envelope.Params)
 		b.sessionSetupRequests[id] = targetSessionID
+		if b.recoverySetup != nil && targetSessionID == b.resumeSessionID &&
+			(envelope.method == "session/load" || envelope.method == "session/resume") {
+			close(b.recoverySetup)
+			b.recoverySetup = nil
+		}
 		if b.state == "stopped" {
 			b.recordStoppingSessionLocked(targetSessionID)
 		}
@@ -3722,6 +3728,33 @@ func (b *acpBridge) handleAttach(
 		displaced:      make(chan struct{}),
 	}
 	b.mu.Lock()
+	// A recovered provider accepts settings from one device before the
+	// first load. Join as soon as that load starts, so another device can
+	// answer any permissions the load itself raises.
+	setupBusy := false
+	if b.recoverySetup != nil && client.shared {
+		deadline := time.Now().Add(5 * time.Second)
+		for b.recoverySetup != nil && b.state == "running" && b.sharesInputLocked(client) &&
+			!b.wouldClaimWriterOnAttachLocked(client, lease, now) {
+			owner := b.clients[b.writerClientID]
+			if owner == nil || time.Now().After(deadline) {
+				// A slow setup stays with its owner. Return the usual
+				// read-only lease response within the handshake deadline.
+				setupBusy = true
+				break
+			}
+			ready := b.recoverySetup
+			b.mu.Unlock()
+			select {
+			case <-ready:
+			case <-owner.done:
+			case <-time.After(time.Until(deadline)):
+			}
+			b.mu.Lock()
+			now = b.clock()
+			client.lastSeen = now
+		}
+	}
 	// A connection accepted before stop may not send its hello until afterward.
 	// Pair registration with stop's state transition under the same lock.
 	if b.state == "stopped" {
@@ -3733,7 +3766,7 @@ func (b *acpBridge) handleAttach(
 	disconnect := b.reapStaleSharedLocked(now, client)
 	var displaced *acpBridgeClient
 	freshAttachRequired := b.resumeNeedsFreshAttachLocked(hello, lease)
-	wouldSend := !freshAttachRequired &&
+	wouldSend := !setupBusy && !freshAttachRequired &&
 		(b.wouldClaimWriterOnAttachLocked(client, lease, now) || b.sharesInputLocked(client))
 	if wouldSend && hello.OrchestratorMcp != nil {
 		if err := b.applyOrchestratorMcpPolicyLocked(*hello.OrchestratorMcp, hello.McpUnverified); err != nil {
@@ -3760,11 +3793,11 @@ func (b *acpBridge) handleAttach(
 			return
 		}
 	}
-	if !freshAttachRequired {
+	if !setupBusy && !freshAttachRequired {
 		displaced = b.claimWriterOnAttachLocked(client, lease, now)
 	}
 	canSend := b.writerClientID == clientID ||
-		(!freshAttachRequired && b.sharesInputLocked(client))
+		(!setupBusy && !freshAttachRequired && b.sharesInputLocked(client))
 	b.lastActivity = time.Now()
 	if !canSend && lease.aware {
 		snapshot := b.snapshotLocked()

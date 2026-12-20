@@ -283,6 +283,7 @@ func (s *muxServer) recoverNativeChat(ctx context.Context, state restoreWindowSt
 	bridge, err := startAcpBridgeWithAbort(ctx, providerID, label, command, state.Cwd, func(b *acpBridge) {
 		acpBridgeForChat(state.NativeAcpSessionID)(b)
 		b.recoveredChat = true
+		b.recoverySetup = make(chan struct{})
 		b.setOrchestratorContext(s.session, s.socketPath, "")
 		b.setDisableChildOrchestratorMcp(state.OrchestratorMcpDisabled)
 	}, func(b *acpBridge) {

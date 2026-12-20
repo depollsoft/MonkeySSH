@@ -172,6 +172,50 @@ func assertPrimary(t *testing.T, bridge *acpBridge, wantLabel string) {
 	}
 }
 
+func TestAcpSharedAttachWaitsForRestoredProviderSettings(t *testing.T) {
+	for _, disconnect := range []bool{false, true} {
+		bridge, lines := newCancelTestBridge(t)
+		bridge.recoveredChat = true
+		bridge.recoverySetup = make(chan struct{})
+		bridge.resumeSessionID = "s"
+		first, _, hello := attachSharedClient(t, bridge, "iPad", testTokenIPad, 0)
+		if !hello.CanSend {
+			t.Fatal("first device cannot initialize the chat")
+		}
+		second, reader := attachTestClient(t, bridge, acpWireMessage{
+			Capabilities: []string{acpWriterLeaseCapability, acpSharedAttachCapability},
+			DeviceLabel:  "phone", ClientToken: testTokenIPhone,
+		})
+		// Check that the second device has not been admitted while the
+		// first decides which provider settings apply.
+		_ = second.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+		if _, err := reader.Peek(1); err == nil {
+			t.Fatal("shared chat opened before setup")
+		}
+		if info := bridge.snapshot(); info.ClientCount != 1 {
+			t.Fatal("two clients would both skip configuration")
+		}
+		_ = second.SetReadDeadline(time.Time{})
+		if disconnect {
+			_ = first.Close()
+		} else {
+			sendTestClientInput(t, first, testLoadInput)
+			nextProviderLine(t, lines)
+		}
+		next := readTestAcpFrame(t, reader, second)
+		if !next.CanSend {
+			t.Fatalf("second device did not join, disconnect = %v", disconnect)
+		}
+		want := 2
+		if disconnect {
+			want = 1
+		}
+		if info := bridge.snapshot(); info.ClientCount != want {
+			t.Fatalf("client count = %d, want %d", info.ClientCount, want)
+		}
+	}
+}
+
 func TestAcpSharedAttachLetsEveryDeviceSendAndReceive(t *testing.T) {
 	t.Parallel()
 	bridge, lines := newCancelTestBridge(t)
