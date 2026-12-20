@@ -224,7 +224,18 @@ func TestRecoveredChatRearmsSetupOnFailedLoad(t *testing.T) {
 	first, _, _ := attachSharedClient(t, bridge, "iPad", testTokenIPad, 0)
 	sendTestClientInput(t, first, testLoadInput)
 	nextProviderLine(t, lines)
+	peer, reader, peerHello := attachSharedClient(t, bridge, "phone", testTokenIPhone, 0)
+	if !peerHello.CanSend {
+		t.Fatal("peer cannot answer permissions during a load")
+	}
 	publishTestProviderFrame(t, bridge, `{"jsonrpc":"2.0","id":"load-1","error":{"code":-32603,"message":"retry"}}`)
+	_ = readTestAcpFrame(t, reader, peer)
+	sendTestClientInput(t, peer, strings.Replace(testLoadInput, "load-1", "peer-load", 1))
+	refusal := readTestAcpFrame(t, reader, peer)
+	if !bytes.Contains(refusal.Data, []byte("peer-load")) || !bytes.Contains(refusal.Data, []byte("error")) {
+		t.Fatalf("peer retry was not refused: %+v", refusal)
+	}
+	expectNoProviderLine(t, lines)
 	bridge.mu.Lock()
 	rearmed := bridge.recoverySetup != nil && bridge.resumeSessionID == "s"
 	bridge.mu.Unlock()

@@ -459,6 +459,7 @@ type acpBridge struct {
 	resumeSessionID string
 	recoveredChat   bool
 	recoverySetup   chan struct{} // guarded by mu, closed when the first load starts
+	recoveryOwner   string        // connection admitted to configure this adapter
 	// handoffBusy holds the sessions with a handed-off task still running
 	// or a result still owed, which count as working like a subagent does.
 	handoffBusy map[string]bool
@@ -2428,15 +2429,25 @@ func acpSessionID(raw json.RawMessage) string {
 // returns. Only a successful setup response commits the session identity;
 // failed writes release all registrations.
 func (b *acpBridge) trackClientRequest(envelope acpEnvelope) (string, bool) {
-	return b.trackClientRequestFromClient("", envelope)
+	id, tracked, _ := b.trackClientRequestFromClient("", envelope)
+	return id, tracked
 }
 
-func (b *acpBridge) trackClientRequestFromClient(clientID string, envelope acpEnvelope) (string, bool) {
+// A peer admitted during a load can still be here when that load fails.
+// Check ownership and reserve the request under one lock. Replies to
+// permission requests have no method and remain available to every peer.
+func (b *acpBridge) trackClientRequestFromClient(clientID string, envelope acpEnvelope) (string, bool, error) {
 	if len(envelope.ID) == 0 || len(envelope.Method) == 0 {
-		return "", false
+		return "", false, nil
 	}
 	id := acpRequestKey(envelope.ID)
 	b.mu.Lock()
+	if b.recoveredChat && b.resumeSessionID != "" && clientID != "" &&
+		(envelope.method == "session/load" || envelope.method == "session/resume") &&
+		(b.recoveryOwner != clientID || b.sessionSetupInFlightLocked(b.resumeSessionID)) {
+		b.mu.Unlock()
+		return "", false, errAcpSessionStartBusy
+	}
 	b.inFlightTurns[id] = struct{}{}
 	if session := acpSessionID(envelope.Params); session != "" {
 		if b.inFlightSessions == nil {
@@ -2530,7 +2541,7 @@ func (b *acpBridge) trackClientRequestFromClient(clientID string, envelope acpEn
 		b.initializeRequestIDs[id] = struct{}{}
 	}
 	b.mu.Unlock()
-	return id, true
+	return id, true, nil
 }
 
 func (b *acpBridge) untrackClientRequest(id string) {
@@ -3997,6 +4008,9 @@ func (b *acpBridge) handleAttach(
 	if b.beforeClientVisible != nil {
 		b.beforeClientVisible()
 	}
+	if b.recoverySetup != nil && b.writerClientID == clientID {
+		b.recoveryOwner = clientID
+	}
 	b.clients[clientID] = client
 	delete(b.detached, client.identity())
 	// A device whose place was given up above is editing nothing now. The
@@ -4151,7 +4165,20 @@ func (b *acpBridge) forwardInputFromClient(
 	}
 	providerData := data
 	var rollbackMcpServers func()
-	requestID, trackedRequest := b.trackClientRequestFromClient(clientID, envelope)
+	requestID, trackedRequest, admissionErr := b.trackClientRequestFromClient(clientID, envelope)
+	if admissionErr != nil {
+		b.mu.Lock()
+		client := b.clients[clientID]
+		b.mu.Unlock()
+		if client != nil {
+			refusal, _ := json.Marshal(map[string]any{
+				"jsonrpc": "2.0", "id": envelope.ID,
+				"error": map[string]any{"code": -32603, "message": admissionErr.Error()},
+			})
+			b.publishNotice(refusal, acpEventRoute{only: client.identity()})
+		}
+		return nil
+	}
 	if isAcpSessionSetupMethod(envelope.method) {
 		providerData, rollbackMcpServers = b.rewriteSessionMcpServers(
 			b.injectOrchestratorMcpServerForRequest(
