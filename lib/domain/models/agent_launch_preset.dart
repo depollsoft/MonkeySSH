@@ -279,55 +279,9 @@ List<String> agentLaunchYoloSwitches(
 /// Splits [value] into words the way a POSIX shell would for plain
 /// arguments: quotes group and are removed, and backslashes escape. It never
 /// throws; an unterminated quote runs to the end.
-List<String> _splitShellWords(String value) {
-  final words = <String>[];
-  final current = StringBuffer();
-  var started = false;
-  var quote = _ShellQuoteMode.none;
-  for (var index = 0; index < value.length; index++) {
-    final character = value[index];
-    switch (quote) {
-      case _ShellQuoteMode.single:
-        if (character == "'") {
-          quote = _ShellQuoteMode.none;
-        } else {
-          current.write(character);
-        }
-      case _ShellQuoteMode.double:
-        if (character == '"') {
-          quote = _ShellQuoteMode.none;
-        } else if (character.codeUnitAt(0) == _backslashCodeUnit &&
-            index + 1 < value.length &&
-            r'"\$`'.contains(value[index + 1])) {
-          current.write(value[++index]);
-        } else {
-          current.write(character);
-        }
-      case _ShellQuoteMode.none:
-        if (character.trim().isEmpty) {
-          if (started) {
-            words.add(current.toString());
-            current.clear();
-            started = false;
-          }
-          continue;
-        }
-        started = true;
-        if (character == "'") {
-          quote = _ShellQuoteMode.single;
-        } else if (character == '"') {
-          quote = _ShellQuoteMode.double;
-        } else if (character.codeUnitAt(0) == _backslashCodeUnit &&
-            index + 1 < value.length) {
-          current.write(value[++index]);
-        } else {
-          current.write(character);
-        }
-    }
-  }
-  if (started) words.add(current.toString());
-  return words;
-}
+List<String> _splitShellWords(String value) => [
+  for (final token in _scanShellWords(value, strict: false)!) token.value,
+];
 
 /// Builds the shell command for a saved agent launch preset.
 String buildAgentLaunchCommand(
@@ -590,9 +544,11 @@ typedef _ShellWordToken = ({String value, bool hasShellExpansion});
 /// Splits [value] into POSIX shell words while tracking whether any unquoted
 /// or double-quoted shell expansion syntax appears in a word.
 ///
-/// Returns `null` when [value] has unbalanced quotes, a trailing unescaped
-/// backslash, an unquoted shell comment, or an unquoted newline.
-List<_ShellWordToken>? _tokenizeStrictShellWords(String value) {
+/// When [strict] is `true`, returns `null` if [value] has unbalanced quotes,
+/// a trailing unescaped backslash, an unquoted shell comment, or an unquoted
+/// newline; only ASCII space/tab separate words. When [strict] is `false`,
+/// never returns `null` and splits on any whitespace.
+List<_ShellWordToken>? _scanShellWords(String value, {required bool strict}) {
   final words = <_ShellWordToken>[];
   final current = StringBuffer();
   var started = false;
@@ -612,27 +568,32 @@ List<_ShellWordToken>? _tokenizeStrictShellWords(String value) {
           quote = _ShellQuoteMode.none;
         } else if (character.codeUnitAt(0) == _backslashCodeUnit) {
           if (index + 1 >= value.length) {
-            return null;
-          }
-          final next = value[index + 1];
-          if (r'"\$`'.contains(next)) {
-            current.write(value[++index]);
-          } else if (next == '\n') {
-            index++;
-          } else {
+            if (strict) return null;
             current.write(character);
+          } else {
+            final next = value[index + 1];
+            if (r'"\$`'.contains(next)) {
+              current.write(value[++index]);
+            } else if (strict && next == '\n') {
+              index++;
+            } else {
+              current.write(character);
+            }
           }
         } else {
-          if (character == r'$' || character == '`') {
+          if (strict && (character == r'$' || character == '`')) {
             hasShellExpansion = true;
           }
           current.write(character);
         }
       case _ShellQuoteMode.none:
-        if (character == '\n' || character == '\r') {
+        if (strict && (character == '\n' || character == '\r')) {
           return null;
         }
-        if (character == ' ' || character == '\t') {
+        final isSeparator = strict
+            ? (character == ' ' || character == '\t')
+            : character.trim().isEmpty;
+        if (isSeparator) {
           if (started) {
             words.add((
               value: current.toString(),
@@ -645,7 +606,7 @@ List<_ShellWordToken>? _tokenizeStrictShellWords(String value) {
           continue;
         }
         final isWordStart = !started;
-        if (isWordStart && character == '#') {
+        if (strict && isWordStart && character == '#') {
           return null;
         }
         started = true;
@@ -655,27 +616,30 @@ List<_ShellWordToken>? _tokenizeStrictShellWords(String value) {
           quote = _ShellQuoteMode.double;
         } else if (character.codeUnitAt(0) == _backslashCodeUnit) {
           if (index + 1 >= value.length) {
-            return null;
+            if (strict) return null;
+            current.write(character);
+          } else {
+            final next = value[++index];
+            if (strict && (next == '\n' || next == '\r')) {
+              return null;
+            }
+            current.write(next);
           }
-          final next = value[++index];
-          if (next == '\n' || next == '\r') {
-            return null;
-          }
-          current.write(next);
         } else {
-          if (r'$`*?[]{}()'.contains(character) ||
-              (character == '~' &&
-                  (isWordStart ||
-                      (index > 0 &&
-                          (value[index - 1] == '=' ||
-                              value[index - 1] == ':'))))) {
+          if (strict &&
+              (r'$`*?[]{}()'.contains(character) ||
+                  (character == '~' &&
+                      (isWordStart ||
+                          (index > 0 &&
+                              (value[index - 1] == '=' ||
+                                  value[index - 1] == ':')))))) {
             hasShellExpansion = true;
           }
           current.write(character);
         }
     }
   }
-  if (quote != _ShellQuoteMode.none) {
+  if (strict && quote != _ShellQuoteMode.none) {
     return null;
   }
   if (started) {
@@ -686,6 +650,14 @@ List<_ShellWordToken>? _tokenizeStrictShellWords(String value) {
   }
   return words;
 }
+
+/// Splits [value] into POSIX shell words while tracking whether any unquoted
+/// or double-quoted shell expansion syntax appears in a word.
+///
+/// Returns `null` when [value] has unbalanced quotes, a trailing unescaped
+/// backslash, an unquoted shell comment, or an unquoted newline.
+List<_ShellWordToken>? _tokenizeStrictShellWords(String value) =>
+    _scanShellWords(value, strict: true);
 
 /// POSIX shell bootstrap executed under `/bin/sh -c` when restarting a
 /// plain-tmux agent pane so non-POSIX `default-shell` settings (such as fish)

@@ -1061,6 +1061,76 @@ final class MonkeyMuxAcpBridgeService {
 
   String get _resolvedDeviceLabel => _deviceLabel ??= currentAcpDeviceLabel();
 
+  Future<
+    ({
+      MonkeyMuxInstallation installation,
+      String providerCommand,
+      String? sessionName,
+    })
+  >
+  _prepareBridgeLaunch(
+    SshSession session,
+    String providerId,
+    String providerLabel,
+    List<String> launchArgv,
+    String cwd, {
+    MonkeyMuxInstallConfirmation? confirmInstall,
+    String? replaceBridgeId,
+    String? requireWorkspaceMessage,
+  }) async {
+    _validateLaunch(providerId, providerLabel, cwd);
+    if (replaceBridgeId != null) _validateBridgeId(replaceBridgeId);
+    final sessionName = requireWorkspaceMessage == null
+        ? null
+        : MonkeyMuxService.workspaceName(session);
+    if (requireWorkspaceMessage != null &&
+        (_monkeyMuxService == null || sessionName == null)) {
+      throw MonkeyMuxAcpBridgeException(
+        MonkeyMuxAcpBridgeErrorKind.helperUnavailable,
+        requireWorkspaceMessage,
+      );
+    }
+    final installation = await _installer.ensureInstalled(
+      session,
+      priority: SshExecPriority.normal,
+      confirmInstall: confirmInstall,
+    );
+    // Custom agents carry an arbitrary label and argv, which Windows cannot
+    // always pass exactly. Built-in labels and argv are fixed and safe.
+    if (installation.isWindows &&
+        isAcpCustomProviderId(providerId) &&
+        acpWindowsCustomLaunchProblem(
+              label: providerLabel,
+              argv: launchArgv,
+              providerId: providerId,
+            ) !=
+            null) {
+      throw const MonkeyMuxAcpBridgeException(
+        MonkeyMuxAcpBridgeErrorKind.invalidLaunch,
+        'These agent arguments cannot be passed exactly on Windows.',
+      );
+    }
+    return (
+      installation: installation,
+      providerCommand: buildMonkeyMuxAcpProviderCommand(
+        launchArgv,
+        isWindows: installation.isWindows,
+        providerId: providerId,
+      ),
+      sessionName: sessionName,
+    );
+  }
+
+  Future<OrchestratorMcpHandshakeLease> _acquireOrchestratorLease(
+    OrchestratorMcpHandshakeAcquirer acquire,
+  ) async {
+    try {
+      return await acquire();
+    } on Object {
+      return OrchestratorMcpHandshakeLease.unverified();
+    }
+  }
+
   /// Starts a persistent bridge using the exact approved [launchArgv].
   ///
   /// When [replaceBridgeId] is provided, replaces that bridge in place inside
@@ -1084,52 +1154,29 @@ final class MonkeyMuxAcpBridgeService {
     bool Function()? cancelled,
   }) async {
     final resumeSession = _resumeSessionArgument(resumeSessionId);
-    _validateLaunch(providerId, providerLabel, cwd);
-    if (replaceBridgeId != null) {
-      _validateBridgeId(replaceBridgeId);
-      if (_monkeyMuxService == null ||
-          MonkeyMuxService.workspaceName(session) == null) {
-        throw const MonkeyMuxAcpBridgeException(
-          MonkeyMuxAcpBridgeErrorKind.helperUnavailable,
-          'In-place ACP bridge replacement requires an active MonkeyMux '
-          'workspace.',
-        );
-      }
-    }
-    final installation = await _installer.ensureInstalled(
+    final (
+      :installation,
+      :providerCommand,
+      sessionName: _,
+    ) = await _prepareBridgeLaunch(
       session,
-      priority: SshExecPriority.normal,
-      confirmInstall: confirmInstall,
-    );
-    // Custom agents carry an arbitrary label and argv, which Windows cannot
-    // always pass exactly. Built-in labels and argv are fixed and safe.
-    if (installation.isWindows &&
-        isAcpCustomProviderId(providerId) &&
-        acpWindowsCustomLaunchProblem(
-              label: providerLabel,
-              argv: launchArgv,
-              providerId: providerId,
-            ) !=
-            null) {
-      throw const MonkeyMuxAcpBridgeException(
-        MonkeyMuxAcpBridgeErrorKind.invalidLaunch,
-        'These agent arguments cannot be passed exactly on Windows.',
-      );
-    }
-    final providerCommand = buildMonkeyMuxAcpProviderCommand(
+      providerId,
+      providerLabel,
       launchArgv,
-      isWindows: installation.isWindows,
-      providerId: providerId,
+      cwd,
+      confirmInstall: confirmInstall,
+      replaceBridgeId: replaceBridgeId,
+      requireWorkspaceMessage: replaceBridgeId == null
+          ? null
+          : 'In-place ACP bridge replacement requires an active MonkeyMux '
+                'workspace.',
     );
     final startedAt = DateTime.now();
     OrchestratorMcpHandshakeLease? orchestratorLease;
     Future<MonkeyMuxOrchestratorPolicy> acquirePolicy() async {
-      try {
-        orchestratorLease = await orchestratorMcpHandshake!();
-      } on Object {
-        orchestratorLease = OrchestratorMcpHandshakeLease.unverified();
-      }
-      final lease = orchestratorLease!;
+      final lease = orchestratorLease = await _acquireOrchestratorLease(
+        orchestratorMcpHandshake!,
+      );
       return (enabled: lease.enabled, unverified: lease.unverified);
     }
 
@@ -1208,55 +1255,28 @@ final class MonkeyMuxAcpBridgeService {
     OrchestratorMcpHandshakeAcquirer? orchestratorMcpHandshake,
     MonkeyMuxInstallConfirmation? confirmInstall,
   }) async {
-    _validateLaunch(providerId, providerLabel, cwd);
-    final monkeyMux = _monkeyMuxService;
-    final sessionName = MonkeyMuxService.workspaceName(session);
-    if (monkeyMux == null || sessionName == null) {
-      throw const MonkeyMuxAcpBridgeException(
-        MonkeyMuxAcpBridgeErrorKind.helperUnavailable,
-        'Open in Native Chat requires an active MonkeyMux workspace.',
-      );
-    }
-    final installation = await _installer.ensureInstalled(
+    final prepared = await _prepareBridgeLaunch(
       session,
-      priority: SshExecPriority.normal,
-      confirmInstall: confirmInstall,
-    );
-    if (installation.isWindows &&
-        isAcpCustomProviderId(providerId) &&
-        acpWindowsCustomLaunchProblem(
-              label: providerLabel,
-              argv: launchArgv,
-              providerId: providerId,
-            ) !=
-            null) {
-      throw const MonkeyMuxAcpBridgeException(
-        MonkeyMuxAcpBridgeErrorKind.invalidLaunch,
-        'These agent arguments cannot be passed exactly on Windows.',
-      );
-    }
-    final providerCommand = buildMonkeyMuxAcpProviderCommand(
+      providerId,
+      providerLabel,
       launchArgv,
-      isWindows: installation.isWindows,
-      providerId: providerId,
+      cwd,
+      confirmInstall: confirmInstall,
+      requireWorkspaceMessage:
+          'Open in Native Chat requires an active MonkeyMux workspace.',
     );
     final startedAt = DateTime.now();
-    OrchestratorMcpHandshakeLease? orchestratorLease;
-    if (orchestratorMcpHandshake != null) {
-      try {
-        orchestratorLease = await orchestratorMcpHandshake();
-      } on Object {
-        orchestratorLease = OrchestratorMcpHandshakeLease.unverified();
-      }
-    }
+    final orchestratorLease = orchestratorMcpHandshake == null
+        ? null
+        : await _acquireOrchestratorLease(orchestratorMcpHandshake);
     try {
-      final result = await monkeyMux.promoteWindowToAcp(
+      final result = await _monkeyMuxService!.promoteWindowToAcp(
         session,
-        sessionName,
+        prepared.sessionName!,
         windowId: windowId,
         providerId: providerId,
         provider: providerLabel,
-        command: providerCommand,
+        command: prepared.providerCommand,
         cwd: cwd,
         orchestratorMcp: orchestratorLease != null
             ? orchestratorLease.enabled
