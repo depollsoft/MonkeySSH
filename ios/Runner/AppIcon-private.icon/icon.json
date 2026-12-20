@@ -1,26 +1,38 @@
 {
-  "fill-specializations" : [
-    {
-      "value" : {
-        "solid" : "srgb:0.07843,0.45882,0.42353,1.00000"
-      }
-    },
-    {
-      "appearance" : "dark",
-      "value" : {
-        "linear-gradient" : [
-          "srgb:0.07059,0.58431,0.52549,1.00000",
-          "srgb:0.00784,0.32941,0.34902,1.00000"
-        ]
-      }
-    }
-  ],
+  "fill" : {
+    "solid" : "srgb:0.07843,0.45882,0.42353,1.00000"
+  },
   "groups" : [
     {
       "layers" : [
         {
+          "blend-mode-specializations" : [
+            {
+              "value" : "normal"
+            },
+            {
+              "appearance" : "dark",
+              "value" : "lighten"
+            }
+          ],
           "image-name" : "silhouette.svg",
           "name" : "silhouette"
+        },
+        {
+          "fill" : {
+            "solid" : "srgb:0.07843,0.45882,0.42353,1.00000"
+          },
+          "hidden-specializations" : [
+            {
+              "value" : true
+            },
+            {
+              "appearance" : "dark",
+              "value" : false
+            }
+          ],
+          "image-name" : "silhouette.svg",
+          "name" : "Dark teal silhouette"
         }
       ],
       "shadow" : {
